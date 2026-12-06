@@ -15,8 +15,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const WEB = path.join(ROOT, "ext/mobile/web");
-const GOLDEN = [path.join(ROOT, "tests/mobile/golden_ui_v1_vectors.json"),
+const WEB = path.join(ROOT, "ext/touch/web");
+const GOLDEN = [path.join(ROOT, "tests/touch/golden_ui_v1_vectors.json"),
   path.resolve(ROOT, "../../slice_w_spec/golden_ui_v1_vectors.json"), process.env.ALIEN_UI_GOLDEN || ""].find((p) => p && existsSync(p));
 // Shipped codec plus the test-only core-side oracles (AMEV validation, Q16 pinch math) in ./am_web_ref.mjs.
 const REF = path.join(ROOT, "tests/web/am_web_ref.mjs");
@@ -244,7 +244,7 @@ async function booted(o = {}) {
 
 // =============================================================== 1. golden vectors
 const J = GOLDEN ? JSON.parse(readFileSync(GOLDEN, "utf8")) : null;
-test("golden: fixture located (tests/mobile or slice_w_spec)", () => ok(J, "golden_ui_v1_vectors.json not found; set ALIEN_UI_GOLDEN"));
+test("golden: fixture located (tests/touch or slice_w_spec)", () => ok(J, "golden_ui_v1_vectors.json not found; set ALIEN_UI_GOLDEN"));
 test("golden: contract 1.0 + profiles", () => {
   eq(J.contract_version, "1.0");
   for (const [k, v] of Object.entries(J.profiles)) { eq(amId(k), v, k); golden++; }

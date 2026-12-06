@@ -6,7 +6,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -147,9 +147,9 @@ fn xar_st_sk_edge_src() -> String {
     concat("(struct State (count i64))\n", "(data (Option a) (None) (Some (val a)))\n", "(type RegPid (? (pid (list (or str i64)))))\n", "(def nested-match ((o (Option i64))) -> str\n", "  (match o\n", "    ((Some 0) \"zero\")\n", "    ((Some (or 1 2)) \"small\")\n", "    ((Some _) \"other\")\n", "    (None \"none\")))\n", "(def partial-match ((o (Option i64))) -> i64\n", "  (match o\n", "    ((Some v) v)))\n", "(def qq-demo (x) `(a ,x))\n", "(def actor-wait () !actors (recv-match (nil 0) (x x) (after 10 -1)))\n", "(def helpers ((s State) (tag sym) (pr (pair i64 i64)))\n", "  (let* ((s2 (State-with-count s 9))\n", "         (ok (State-p s2))\n", "         (c (case tag ((a b) 1) (else 2))))\n", "    (match pr\n", "      ((cons h tail) (+ h (+ tail c)))\n", "      (_ (if ok 1 0)))))\n", "(print \"top\")\n")
 }
 
-/// Build the mobile UI fixture modeled on `examples/mobile/counter.aln`.
+/// Build the mobile UI fixture modeled on `examples/touch/counter.aln`.
 // local
-fn xar_st_sk_mobile_src() -> String {
+fn xar_st_sk_touch_src() -> String {
     concat("(struct State (count i64))\n", ";; Start the counter at zero on a fresh app instance.\n", "(def init () -> State (make-State 0))\n", ";; Increment only on the counter button's committed tap binding.\n", "(def update ((s State) (ev Event))\n", "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n", ";; Keep widget identities stable.\n", "(def view ((s State))\n", "  (let ((st (make-style -1 -1 0 16))\n", "        (button-style (make-style 1536 704 0 0)))\n", "    (v-vstack 1 st\n", "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n", "           (v-button 3 button-style \"Increment\" 1)))))\n")
 }
 
@@ -275,7 +275,7 @@ fn xar_st_kotlin_tool_check(td: Val, code: String) -> bool {
 pub fn xar_st_swift(td: Val) -> Val {
     let csrc = xar_st_sk_standalone_src();
     let esrc = xar_st_sk_edge_src();
-    let msrc = xar_st_sk_mobile_src();
+    let msrc = xar_st_sk_touch_src();
     let rsrc = xar_st_sk_regress_src();
     let cp = xar_parse_lisp(csrc);
     let ep = xar_parse_lisp(esrc);
@@ -413,7 +413,7 @@ pub fn xar_st_swift(td: Val) -> Val {
 pub fn xar_st_kotlin(td: Val) -> Val {
     let csrc = xar_st_sk_standalone_src();
     let esrc = xar_st_sk_edge_src();
-    let msrc = xar_st_sk_mobile_src();
+    let msrc = xar_st_sk_touch_src();
     let rsrc = xar_st_sk_regress_src();
     let cp = xar_parse_lisp(csrc);
     let ep = xar_parse_lisp(esrc);

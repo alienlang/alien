@@ -133,7 +133,7 @@
   (def mvc-resp-of ((w wt/WebResp)) -> MvcResp
     (make-mvcresp w nil (FlashNone)))
 
-  ;; MVC instance of the generic before-action outcome shared with exp.mobile.
+  ;; MVC instance of the generic before-action outcome shared with exp.touch.
   (type MvcBeforeOutcome (core/BeforeOutcome MvcCtx MvcResp))
 
   ;; Continue the before-action chain with ctx.

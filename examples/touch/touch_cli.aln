@@ -1,0 +1,529 @@
+#!/usr/bin/env alien-run
+(import exp.touch.bc_emit :as bc)
+(import exp.touch.aot_c11 :as aot)
+(import exp.touch.aot_arm64 :as arm64)
+(import exp.touch.dev_server :as ds)
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+(type TouchOpts (map str str))
+(struct TouchWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str) (ws-dir str))
+(struct TouchEdit (ambc str) (detected i64) (compile-us i64) (mtime-lag i64))
+
+;; Keep each subcommand's option namespace closed and reject duplicate flags.
+(def- options ((args (list str)) (keys (list str)) (flags (list str)) (opts TouchOpts)) -> (? TouchOpts)
+  (if (null args) opts
+    (let ((name (car args)))
+      (cond
+        ((has opts name) nil)
+        ((member name flags) (options (cdr args) keys flags (put opts name "yes")))
+        ((and (member name keys) (not (null (cdr args)))
+              (not (equal (cadr args) "")) (not (s/starts-with (cadr args) "--")))
+         (options (cddr args) keys flags (put opts name (cadr args))))))))
+
+;; Report malformed invocations without starting compilers or touching the output.
+(def- usage ((rc i64)) -> i64 !io
+  (print "Usage (from repository root):")
+  (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
+  (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release] [--direct-arm64]")
+  (print "  touch_cli.aln test [--quick] [--out SCRATCH_DIR]")
+  rc)
+
+;; Give all failed stages a common nonzero exit without disguising a tool error.
+(def- fail ((message str)) -> i64 !io
+  (print-err (cat "mobile: " message))
+  1)
+
+;; Run build tools without interpolating paths or options into a shell command.
+(def- run ((argv (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (not (= (len (at r 1)) 0)) (print (at r 1)) nil)
+    (if (not (= (len (at r 2)) 0)) (print-err (at r 2)) nil)
+    (= (at r 0) 0)))
+
+;; Verify prerequisites before starting a toolchain or mutating its staging area.
+(def- require-tool ((path str)) -> bool (!fs-ro !io)
+  (if (sh/exec-p path) t
+    (progn (print-err (cat "[SKIP] mobile tool prerequisite: " path " not found")) nil)))
+
+;; Short-circuit after the first failed stage: no partial product is published.
+(def- stages ((commands (list (list str)))) -> bool (!io !exec)
+  (or (null commands) (and (run (car commands)) (stages (cdr commands)))))
+
+;; Share the exact freestanding runtime source list between the host and APK.
+(def- core () -> (list str)
+  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"))
+
+;; Keep warning and release settings identical across native targets.
+(def- cflags ((release bool)) -> (list str)
+  (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core")
+          (if release (list "-DALIEN_TOUCH_RELEASE") nil)))
+
+;; Use installed NDK tools when configured; the ABI and API floor are fixed.
+(def- ndk-bin () -> str (!exec !fs-ro)
+  (let ((ndk (sh/getenv "ANDROID_NDK_HOME")))
+    (if (null ndk) "" (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/"))))
+
+;; Select the configured symbol reader or a local default for the artifact format.
+(def- nm-tool ((macho bool)) -> (? str) (!exec !fs-ro)
+  (let* ((given (sh/getenv "TOUCH_LLVM_NM"))
+         (ndk (ndk-bin)))
+    (cond
+      ((not (null given)) given)
+      ((and (not (equal ndk "")) (sh/exec-p (cat ndk "llvm-nm"))) (cat ndk "llvm-nm"))
+      (macho (sh/which "llvm-nm"))
+      (t (sh/sys-which "nm")))))
+
+;; Fail closed if nm cannot read the product or any reload symbol is present.
+(def- audit ((path str) (macho bool)) -> bool (!io !exec !fs-ro)
+  (let ((nm (nm-tool macho)))
+    (cond
+      ((null nm) (progn (print-err "[SKIP] release symbol audit: nm/llvm-nm not found") nil))
+      ((not (require-tool nm)) nil)
+      (t
+       (let* ((r (sh/exec-cmd (list nm path) ""))
+              (symbols (string-downcase (at r 1))))
+         (if (and (= (at r 0) 0) (not (s/contains symbols "reload")))
+           (progn (print "[PASS] release symbol audit: no reload symbols") t)
+           (progn (print-err (at r 2)) (print-err "release symbol audit failed") nil)))))))
+
+;; Publish a checked file by same-directory atomic rename, preserving old output on failure.
+(def- publish ((staged str) (path str)) -> i64 (!fs !fs-ro !exec !io)
+  (let ((tmp (sh/mktemp-file (sh/dirname path) ".mobile")))
+    (cond
+      ((null tmp) (fail "cannot create an output staging file"))
+      ((and (sh/cp-file staged tmp) (sys-rename tmp path))
+       (progn (print path) 0))
+      (t (progn (sys-unlink tmp) (fail (cat "cannot publish " path)))))))
+
+;; Compile through the checked frontend and preserve its diagnostic for editor iteration.
+(def- emit-bc ((source str)) -> (? str) !io
+  (match (bc/bc-compile-src source)
+    ((bc/BcOk data) data)
+    ((bc/BcErr code msg) (progn (fail (cat "AMBC (" (str code) "): " msg)) nil))))
+
+;; Emit native Mach-O (ios-arm64) or ELF64 (android-arm64) directly without clang.
+(def- build-direct-arm64 ((src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((macho (equal target "ios-arm64"))
+         (obj (cat dir "/direct-" target ".o"))
+         (tgt (if macho (arm64/TgtIosArm64) (arm64/TgtAndroidArm64)))
+         (r (arm64/aot-arm64-compile-src src "am_aot" tgt (arm64/AM-ARM64-PROFILE-WAVE3-V1))))
+    (if (arm64/aot-arm64-err? r)
+      (fail (cat "Direct ARM64 (" (str (arm64/aot-arm64-err-code r)) "): " (arm64/aot-arm64-err-msg r)))
+      (progn
+        (write-file obj (arm64/aot-arm64-ok-bytes r))
+        (if (or (not release) (audit obj macho))
+          (publish obj (cat out "/" target ".o"))
+          1)))))
+
+;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
+(def- build-aot ((src str) (target str) (release bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (and direct (or (equal target "ios-arm64") (equal target "android-arm64")))
+    (build-direct-arm64 src target release dir out)
+    (let* ((cc (sh/which "clang"))
+           (macho (equal target "ios-arm64"))
+           (android (equal target "android-arm64"))
+           (c (cat dir "/app.c"))
+           (obj (cat dir "/app.o")))
+      (if (null cc) (progn (print-err "[SKIP] AOT C11 object: clang not found") 1)
+        (match (aot/aot-compile-src src "am_aot")
+          ((aot/AotErr code msg) (fail (cat "AOT (" (str code) "): " msg)))
+          ((aot/AotOk data)
+           (write-file c data)
+           (if (and (run (append (list cc "-ffreestanding") (cflags release)
+                           (cond
+                             (macho (list "--target=arm64-apple-ios17.0"))
+                             (android (list "--target=aarch64-linux-android29" "-fPIC")))
+                           (list "-c" c "-o" obj)))
+                    (or (not release) (audit obj macho)))
+             (if (equal target "aot-c11") (publish c (cat out "/app.c"))
+               (publish obj (cat out "/" target ".o")))
+             1)))))))
+
+;; Enumerate only Java translation units in the two existing adapter source directories.
+(def- java-files ((dir str) (entries (list str))) -> (list str)
+  (cond
+    ((null entries) nil)
+    ((s/ends-with (car entries) ".java")
+     (cons (cat dir "/" (car entries)) (java-files dir (cdr entries))))
+    (t (java-files dir (cdr entries)))))
+
+;; Package one arbitrary app with the existing generic viewport/VM adapter activity.
+(def- apk-manifest ((release bool)) -> str
+  (cat "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.alien.touch.sdk\">"
+       "<uses-sdk android:minSdkVersion=\"29\" android:targetSdkVersion=\"35\"/>"
+       "<application android:allowBackup=\"false\" android:label=\"AlienTouch\" android:debuggable=\""
+       (if release "false" "true") "\" android:extractNativeLibs=\"true\" android:theme=\"@android:style/Theme.DeviceDefault.Light.NoActionBar\">"
+       "<activity android:name=\"com.alien.touch.sdk.AlienPulseFeedActivity\" android:exported=\"true\">"
+       "<intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter>"
+       "</activity></application></manifest>"))
+
+;; Build the Android JNI library from runtime sources; release embeds the checked AOT module.
+(def- apk-native ((cc str) (pack str) (dir str) (src str) (release bool)) -> bool (!io !exec !fs !fs-ro)
+  (let* ((lib (cat pack "/lib/arm64-v8a/libalien_touch_jni.so"))
+         (c (cat dir "/apk-aot.c"))
+         (args (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined")
+                       (cflags release) (core) (list "ext/touch/android/am_jni_bridge.c" "-o" lib))))
+    (if (not release)
+      (run (append args (list "ext/touch/core/am_reload.c")))
+      (match (aot/aot-compile-src src "am_aot")
+        ((aot/AotErr code msg) (progn (fail (cat "APK AOT (" (str code) "): " msg)) nil))
+        ((aot/AotOk text)
+         (write-file c text)
+         (and (run (append args (list "-DALIEN_TOUCH_ANDROID_EMBED_AOT"
+                                      "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"pulse_feed\"" c)))
+              (audit lib nil)))))))
+
+;; Install one debug signing identity per output directory, without clobbering a concurrent build.
+(def- create-debug-key ((keytool str) (ks str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+  (let ((generated (cat dir "/generated.p12")) (mv (sh/sys-which "mv")))
+    (if (or (null mv)
+            (not (run (list keytool "-genkeypair" "-keystore" generated "-storepass" "android"
+                            "-alias" "touch-debug" "-keyalg" "RSA" "-keysize" "2048"
+                            "-validity" "10000" "-dname" "CN=AlienTouch Debug")))) nil
+      (let ((staged (sh/mktemp-file (sh/dirname ks) ".touch-debug")))
+        (if (null staged) nil
+          (let ((ok (and (sh/cp-file generated staged) (sh/chmod "600" staged)
+                         (or (run (list mv "-n" "--" staged ks)) (sh/file-p ks))
+                         (sh/file-p ks))))
+            (sys-unlink staged)
+            ok))))))
+
+;; Sign and verify an installable APK. Release credentials are never accepted on argv.
+(def- sign-apk ((tools str) (jdk str) (dir str) (out str) (release bool)) -> bool (!io !exec !fs !fs-ro)
+  (let* ((ks (if release (sh/getenv "TOUCH_KEYSTORE")
+               (sh/getenv-or "TOUCH_DEBUG_KEYSTORE" (cat out "/.touch-debug.p12"))))
+         (alias (if release (sh/getenv "TOUCH_KEY_ALIAS") "touch-debug"))
+         (signer (cat tools "apksigner"))
+         (pass (if release "env:TOUCH_STORE_PASS" "pass:android"))
+         (key-pass (if release (sh/getenv "TOUCH_KEY_PASS") nil))
+         (apk (cat dir "/app.apk")))
+    (cond
+      ((or (null ks) (null alias) (and release (null (sh/getenv "TOUCH_STORE_PASS"))))
+       (progn (fail "release APK requires TOUCH_KEYSTORE, TOUCH_KEY_ALIAS and TOUCH_STORE_PASS") nil))
+      (t
+       (and (or (sh/file-p ks)
+                (and (not release) (create-debug-key (cat jdk "keytool") ks dir))
+                (progn (fail (cat "signing keystore unavailable: " ks)) nil))
+            (run (append (list signer "sign" "--ks" ks "--ks-key-alias" alias "--ks-pass" pass)
+                         (if key-pass (list "--key-pass" "env:TOUCH_KEY_PASS") nil)
+                         (list "--out" apk (cat dir "/aligned.apk"))))
+            (run (list signer "verify" "--min-sdk-version" "29" apk)))))))
+
+;; Assemble against SDK 35 without Gradle, then validate alignment and signature.
+(def- assemble-apk ((tools str) (jdk str) (platform str) (dir str) (pack str) (out str) (release bool))
+  -> bool (!io !fs !fs-ro !exec)
+  (let* ((classes (cat dir "/classes"))
+         (jar (cat jdk "jar"))
+         (jars (cat dir "/input.jar"))
+         (raw (cat dir "/unsigned.apk"))
+         (manifest (cat dir "/AndroidManifest.xml"))
+         (j1 "ext/touch/android/src/main/java/com/alien/touch")
+         (j2 "ext/touch/android/sdk/java/com/alien/touch/sdk")
+         (align (cat tools "zipalign")))
+    (write-file manifest (apk-manifest release))
+    (and (sh/mkdir-p classes)
+         (stages (list
+           (append (list (cat jdk "javac") "--release" "8" "-Xlint:-options" "-classpath" platform "-d" classes)
+                   (java-files j1 (sys-readdir j1)) (java-files j2 (sys-readdir j2)))
+           (list jar "--create" "--file" jars "-C" classes ".")
+           (list (cat tools "d8") "--lib" platform "--min-api" "29" "--output" pack jars)
+           (list (cat tools "aapt2") "link" "-I" platform "--manifest" manifest "-o" raw)
+           (list jar "--update" "--file" raw "-C" pack "classes.dex" "-C" pack "lib" "-C" pack "assets")
+           (list align "-P" "16" "-f" "4" raw (cat dir "/aligned.apk"))))
+         (sign-apk tools jdk dir out release)
+         (run (list align "-c" "-P" "16" "4" (cat dir "/app.apk"))))))
+
+;; Require every SDK/JDK executable before the first build stage runs.
+(def- tools-ready ((tools (list str))) -> bool (!io !fs-ro)
+  (or (null tools) (and (require-tool (car tools)) (tools-ready (cdr tools)))))
+
+;; Build an actual arm64-v8a installable APK, never a cross-object labeled APK.
+(def- build-apk ((src str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sdk (sh/getenv "ANDROID_HOME"))
+         (java (sh/getenv "JAVA_HOME"))
+         (ndk (ndk-bin)))
+    (if (or (null sdk) (null java) (equal ndk ""))
+      (progn (print-err "[SKIP] Android APK: set ANDROID_HOME, ANDROID_NDK_HOME and JAVA_HOME") 1)
+      (let* ((tools (cat sdk "/build-tools/35.0.0/"))
+             (platform (cat sdk "/platforms/android-35/android.jar"))
+             (jdk (cat java "/bin/"))
+             (cc (cat ndk "aarch64-linux-android29-clang"))
+             (pack (cat dir "/payload")))
+        (cond
+          ((not (sh/file-p platform)) (fail (cat "SDK platform not found: " platform)))
+          ((not (tools-ready (append (list cc (cat tools "d8") (cat tools "aapt2") (cat tools "zipalign")
+                                          (cat tools "apksigner") (cat jdk "javac") (cat jdk "jar"))
+                                     (if release nil (list (cat jdk "keytool")))))) 1)
+          (t
+           (let ((data (emit-bc src)))
+             (if (or (null data) (not (sh/mkdir-p (cat pack "/assets")))
+                     (not (sh/mkdir-p (cat pack "/lib/arm64-v8a")))) 1
+               (progn
+                 (write-file (cat pack "/assets/pulse_feed.ambc") data)
+                 (if (and (apk-native cc pack dir src release) (assemble-apk tools jdk platform dir pack out release))
+                   (publish (cat dir "/app.apk") (cat out "/app.apk")) 1))))))))))
+
+;; Route checked source through the requested builder in a private temporary workspace.
+(def- build-app ((source str) (target str) (out str) (release bool) (direct bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((not (sh/file-p source)) (fail (cat "not a regular file: " source)))
+    ((not (sh/mkdir-p out)) (fail (cat "cannot create directory: " out)))
+    (t
+     (let ((src (read-file source)))
+       (sh/with-temp-dir "mobile-build" (lambda ((dir str))
+         (cond
+           ((equal target "ambc")
+            (let ((data (emit-bc src)) (staged (cat dir "/app.ambc")))
+              (if (null data) 1
+                (progn (write-file staged data) (publish staged (cat out "/app.ambc"))))))
+           ((equal target "android-apk") (build-apk src release dir out))
+           (t (build-aot src target release direct dir out)))))))))
+
+;; Decode only fixed-size lowercase hex from the private binary adapter pipe.
+(def- nibble ((b i64)) -> i64
+  (cond ((and (>= b 48) (<= b 57)) (- b 48))
+        ((and (>= b 97) (<= b 102)) (- b 87)) (t -1)))
+
+;; Assemble exact wire bytes, failing on any malformed line.
+(def- hex-loop ((line str) (i i64) (acc (list str))) -> (? str)
+  (if (= i (len line)) (bytes-concat (reverse acc))
+    (let ((a (nibble (byte line i))) (b (nibble (byte line (+ i 1)))))
+      (if (or (< a 0) (< b 0)) nil
+        (hex-loop line (+ i 2) (cons (bytes-byte (+ (* 16 a) b)) acc))))))
+
+;; Decode one fixed-size record, refusing short, long or non-hex transport output.
+(def- decode-line ((line (? str)) (n i64)) -> (? str)
+  (if (and (stringp line) (= (len line) (* 2 n))) (hex-loop line 0 nil) nil))
+
+;; Accept only an authenticated final status. A lost reply is an uncertain outcome.
+(def- patch-status ((proc i64) (key str) (h str) (c str) (seq i64)) -> sym (!io !exec)
+  (let* ((line (proc-read-line proc)) (reply (decode-line line 36)))
+    (cond
+      ((equal line "not-sent") 'not-sent)
+      ((null reply) (progn (fail "reload reply unavailable") 'disconnected))
+      (t
+       (let* ((status (bytes-u32-at reply 0))
+              (signed (if (>= status 2147483648) (- status 4294967296) status)))
+         (cond
+           ((not (ds/reload-verify-host-reply key h c seq signed (sub reply 4 36)))
+            (progn (proc-write proc "x") (fail "reload reply authentication failed") 'disconnected))
+           ((not (= signed 0)) (progn (fail (cat "authenticated host rejected reload: " (str signed))) 'rejected))
+           (t 'applied)))))))
+
+;; Distinguish an unavailable peer before sending from a request that might have applied.
+(def- patch ((watch TouchWatch) (seq i64) (ambc str)) -> sym (!io !exec)
+  (let ((proc (touchwatch-pipe watch)) (key (touchwatch-key watch)))
+    (proc-write proc "o")
+    (let ((nonces (decode-line (proc-read-line proc) 32)))
+      (if (null nonces) 'not-sent
+        (let ((h (sub nonces 0 16)) (c (sub nonces 16 32)))
+          (match (ds/reload-build-request key h c seq ambc)
+            ((ds/ReloadErr _ msg) (progn (proc-write proc "x") (fail msg) 'disconnected))
+            ((ds/ReloadOk req)
+             (proc-write proc (cat "s" req))
+             (patch-status proc key h c seq))))))))
+
+;; Keep one verified compilation pending when no peer has received the request.
+(def- compile-edit ((source str) (detected i64) (stamp str)) -> (? TouchEdit) !io
+  (let* ((begin (sys-time-ns))
+         (data (emit-bc source))
+         (elapsed (/ (- (sys-time-ns) begin) 1000))
+         (lag (s/parse-int-strict stamp)))
+    (if (null data) nil (make-TouchEdit data detected elapsed (if (numberp lag) lag -1)))))
+
+;; Fan out a compiled AMBC payload simultaneously to optional WebSocket (--ws-port),
+;; Web/Wasm directory (--web-dir), and Android (--android-out adb|PATH) targets.
+(def- fanout-targets ((watch TouchWatch) (seq i64) (ambc str) (compile-us i64)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((wdir (touchwatch-web-dir watch))
+         (aout (touchwatch-android-out watch))
+         (wsdir (touchwatch-ws-dir watch))
+         (ws-ok (if (equal wsdir "")
+                  nil
+                  (and (sh/write-atomic (cat wsdir "/ws_pub.ambc") ambc 420)
+                       (sh/write-atomic (cat wsdir "/ws_pub.seq") (str seq) 420))))
+         (w-ok (if (equal wdir "")
+                 nil
+                 (and (sh/mkdir-p wdir)
+                      (sh/write-atomic (cat wdir "/hot.ambc") ambc 420)
+                      (sh/write-atomic (cat wdir "/hot.frame") (ds/reload-pack-web-frame seq ambc) 420)
+                      (sh/write-atomic (cat wdir "/rev.json") (ds/reload-web-rev-json seq (len ambc) compile-us) 420))))
+         (a-ok (cond
+                 ((equal aout "") nil)
+                 ((equal aout "adb")
+                  (let* ((adb (sh/which "adb"))
+                         (tmp (cat "/tmp/alien_touch_hot_" (str seq) ".ambc")))
+                    (if (or (null adb) (not (sh/write-atomic tmp ambc 420)))
+                      nil
+                      (and (= (at (sh/exec-cmd (list adb "push" tmp "/data/local/tmp/alien_hot.ambc") "") 0) 0)
+                           (= (at (sh/exec-cmd (list adb "shell" "am" "broadcast" "-a" "com.alien.touch.HOT_RELOAD") "") 0) 0)))))
+                 (t (sh/write-atomic aout ambc 420)))))
+    (cat "native" (cat (if ws-ok "+ws" "") (cat (if w-ok "+web" "") (if a-ok "+android" ""))))))
+
+;; Report end-to-end latency only after the authenticated host acknowledgment.
+(def- report-patch ((seq i64) (edit TouchEdit) (targets str)) -> i64 !io
+  (let ((delta (/ (- (sys-time-ns) (touchedit-detected edit)) 1000))
+        (lag (touchedit-mtime-lag edit)))
+    (print (cat "patched seq=" (str seq) " compile_us=" (str (touchedit-compile-us edit))
+                " detect_to_patch_us=" (str delta) " mtime_to_patch_us="
+                (if (>= lag 0) (str (+ lag delta)) "unknown")
+                " targets=" targets))
+    0))
+
+;; Watch for newer edits while retrying only payloads never sent to the external peer.
+(def- watch-loop ((watch TouchWatch) (last str) (seq i64) (pending (? TouchEdit))) -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((proc (touchwatch-pipe watch)))
+    (proc-write proc (if pending "p" "w"))
+    (let* ((stamp (proc-read-line proc))
+           (start (sys-time-ns)))
+      (cond
+        ((null stamp) (fail "watcher stopped"))
+        ((equal stamp "disconnected") (fail "managed reload host disconnected"))
+        (t
+         (let* ((source (if (equal stamp "retry") last (sh/read-file-or (touchwatch-path watch) last)))
+                (edit (if (equal source last) pending (compile-edit source start stamp))))
+           (if (null edit) (watch-loop watch source seq nil)
+             (let ((status (patch watch seq (touchedit-ambc edit))))
+               (cond
+                 ((eq status 'applied)
+                  (let ((tgts (fanout-targets watch seq (touchedit-ambc edit) (touchedit-compile-us edit))))
+                    (report-patch seq edit tgts)
+                    (if (touchwatch-once watch) 0 (watch-loop watch source (+ seq 1) nil))))
+                 ((and (touchwatch-managed watch) (or (eq status 'not-sent) (eq status 'disconnected)))
+                  (fail "managed reload host disconnected"))
+                 ((eq status 'not-sent)
+                  (if (null pending) (print "waiting for reload peer") nil)
+                  (watch-loop watch source seq edit))
+                 (t (watch-loop watch source (+ seq 1) nil)))))))))))
+
+;; Start a reload host with its stdout on this CLI's stderr. Nothing reads the stdout pipe proc-spawn gives a child,
+;; so a host that logged more than a pipe buffer blocked before it could connect. A relative path runs the file
+;; require-tool checked (proc-spawn searches system directories for a bare name); "./" keeps "-x" from being an option.
+(def- spawn-host ((exe str) (args (list str))) -> i64 !exec
+  (proc-spawn (append (list "/bin/sh" "-c" "exec \"$0\" \"$@\" >&2" (if (s/starts-with exe "/") exe (cat "./" exe)))
+                      args)))
+
+;; A caller-supplied host uses PORT INITIAL_AMBC KEY_FILE; default uses the same binary's mock host.
+(def- dev-session ((tool str) (path str) (opts TouchOpts) (dir str) (proc i64)) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((port (proc-read-line proc))
+         (fresh (decode-line (proc-read-line proc) 32))
+         (file (get-or opts "--key" ""))
+         (key (if (equal file "") fresh (sh/read-file-or file "")))
+         (src (read-file path))
+         (ambc (emit-bc src))
+         (initial (cat dir "/initial.ambc")))
+    (cond
+      ((or (null port) (null key) (not (= (len key) 32))) (fail "bridge failed or --key is not 32 raw bytes"))
+      ((null ambc) 1)
+      (t
+       (write-file initial ambc)
+       (let* ((host (get-or opts "--host-bin" ""))
+              (key-path (cat dir "/reload.key"))
+              (peer (if (equal file "")
+                      (progn (write-file key-path key)
+                             (spawn-host (if (equal host "") tool host)
+                                         (append (if (equal host "") (list "host") nil) (list port initial key-path))))
+                      nil))
+              (managed (numberp peer))
+              (wdir (get-or opts "--web-dir" ""))
+              (aout (get-or opts "--android-out" ""))
+              (ws-port-str (get-or opts "--ws-port" ""))
+              (ws-bin (cat dir "/ws_bridge"))
+              (ws-ready (cat dir "/ws_ready.txt"))
+              (ws-peer
+                (cond
+                  ((equal ws-port-str "") nil)
+                  ((and (sh/exec-p "./build/alien")
+                        (sh/write-atomic (cat dir "/ws_pub.ambc") ambc 420)
+                        (sh/write-atomic (cat dir "/ws_pub.seq") "0" 420)
+                        (run (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                   "--file" "examples/touch/dev_ws_bridge.aln" "--out-elf" ws-bin)))
+                   (let* ((p (proc-spawn (list ws-bin "--call" "main" "--" ws-port-str (cat dir "/ws_pub.ambc")
+                                               (cat dir "/ws_pub.seq") ws-ready)))
+                          (info (proc-read-line p)))
+                     (if (and (stringp info) (> (len info) 0))
+                       (progn (print (cat "ws://127.0.0.1:" info "/__alien_dev/ws (alien-dev-v1)")) p)
+                       p)))
+                  (t nil)))
+              (wsdir (if (numberp ws-peer) dir ""))
+              (watch (make-TouchWatch proc path key managed (has opts "--once") wdir aout wsdir))
+              (_init-fanout (fanout-targets watch 0 ambc 0))
+              (result (xa-try (lambda ()
+                        (if (and managed (progn (proc-write proc "r") (not (equal (proc-read-line proc) "ready"))))
+                          (fail "managed host did not mount and connect")
+                          (progn (print (cat "watching " path " on 127.0.0.1:" port))
+                                 (watch-loop watch src 1 nil)))))))
+         (proc-write proc nil)
+         (if (numberp ws-peer)
+           (progn (sh/write-atomic (cat dir "/ws_pub.seq") "QUIT" 420) (proc-wait ws-peer))
+           nil)
+         (if (and managed (equal host "")) (proc-wait peer) nil)
+         (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))
+
+;; Build a dev-only POSIX transport once, outside the incremental edit path.
+(def- dev ((path str) (opts TouchOpts) (port i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/sys-which "cc")) (host (get-or opts "--host-bin" "")))
+    (cond
+      ((not (sh/file-p path)) (fail (cat "not a regular file: " path)))
+      ((and (not (equal host "")) (not (require-tool host))) 1)
+      ((null cc) (progn (print-err "[SKIP] dev transport: cc not found") 1))
+      (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
+           (let ((tool (cat dir "/transport")))
+             (if (not (run (append (list cc "-Iext/touch/ios") (cflags nil) (core)
+                                  (list "ext/touch/core/am_reload.c" "ext/touch/ios/am_ios_reconciler.c"
+                                        "ext/touch/ios/AMUIKitMockRuntime.c" "examples/touch/touch_dev_posix.c" "-o" tool)))) 1
+               (let* ((bridge (proc-spawn (list tool "bridge" (str port) path)))
+                      (result (xa-try (lambda () (dev-session tool path opts dir bridge)))))
+                 (proc-wait bridge)
+                 (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))))))
+
+;; Delegate to the existing suites and retain their exact exit codes.
+(def- test-suite ((dir str) (quick bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((runner "./build/alien-run")
+        (script (if quick "tests/touch/run_touch_smoke.aln" "tests/touch/run_touch_tests.aln")))
+    (if (and (require-tool runner) (sh/mkdir-p dir))
+      (let ((r (sh/exec-cmd (list runner "--no-cache" script dir) "")))
+        (print (at r 1))
+        (print-err (at r 2))
+        (at r 0))
+      1)))
+
+;; Parse test flags independently so quick checks never recurse into CLI integration.
+(def- test-command ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--out") (list "--quick") (map))))
+    (if (null opts) (usage 2)
+      (let ((out (get-or opts "--out" "")) (quick (has opts "--quick")))
+        (if (equal out "") (sh/with-temp-dir "mobile-test" (lambda ((dir str)) (test-suite dir quick)))
+          (test-suite out quick))))))
+
+;; Validate target and output before reading the input program.
+(def- build-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--target" "--out") (list "--release" "--direct-arm64") (map))))
+    (if (null opts) (usage 2)
+      (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
+        (if (and (not (equal out "")) (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk")))
+          (build-app path target out (has opts "--release") (has opts "--direct-arm64")) (usage 2))))))
+
+;; Listen on an explicit local port, or let the kernel reserve one without a race.
+(def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (options args (list "--port" "--ws-port" "--host-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
+    (if (null opts) (usage 2)
+      (let ((p (s/parse-int-strict (get-or opts "--port" "0")))
+            (wp (s/parse-int-strict (get-or opts "--ws-port" "0"))))
+        (if (and (numberp p) (>= p 0) (<= p 65535)
+                 (numberp wp) (>= wp 0) (<= wp 65535)
+                 (not (and (has opts "--host-bin") (has opts "--key"))))
+          (dev path opts p) (usage 2))))))
+
+;; One opt-in entrypoint; never load the mobile profile into the stock compiler CLI.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (equal args (list "--help"))) (usage 0))
+      ((equal (car args) "test") (test-command (cdr args)))
+      ((null (cdr args)) (usage 2))
+      ((equal (car args) "dev") (dev-command (cadr args) (cddr args)))
+      ((equal (car args) "build") (build-command (cadr args) (cddr args)))
+      (t (usage 2)))))

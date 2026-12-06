@@ -135,8 +135,8 @@
     "      (_ (if ok 1 0)))))\n"
     "(print \"top\")\n"))
 
-;; Build the mobile UI fixture modeled on `examples/mobile/counter.aln`.
-(def- xar-st-sk-mobile-src () -> str
+;; Build the mobile UI fixture modeled on `examples/touch/counter.aln`.
+(def- xar-st-sk-touch-src () -> str
   (cat
     "(struct State (count i64))\n"
     ";; Start the counter at zero on a fresh app instance.\n"
@@ -260,7 +260,7 @@
 (def xar-st-swift (td) (!io !fs !exec)
   (let* ((csrc (xar-st-sk-standalone-src))
          (esrc (xar-st-sk-edge-src))
-         (msrc (xar-st-sk-mobile-src))
+         (msrc (xar-st-sk-touch-src))
          (rsrc (xar-st-sk-regress-src))
          (cp (xar-parse-lisp csrc))
          (ep (xar-parse-lisp esrc))
@@ -335,7 +335,7 @@
 (def xar-st-kotlin (td) (!io !fs !exec)
   (let* ((csrc (xar-st-sk-standalone-src))
          (esrc (xar-st-sk-edge-src))
-         (msrc (xar-st-sk-mobile-src))
+         (msrc (xar-st-sk-touch-src))
          (rsrc (xar-st-sk-regress-src))
          (cp (xar-parse-lisp csrc))
          (ep (xar-parse-lisp esrc))

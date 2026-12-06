@@ -1,6 +1,6 @@
 ;;; examples/alienpic/alienpic.aln -- Unified Cross-Platform AlienPic Reference App
 ;;; Runs identically on iOS (UIKit + SwiftUI bridge), Android (Views + Compose bridge),
-;;; and Web (freestanding alien_mobile_vm.wasm + thin AMBP DOM host / GitHub Pages PWA).
+;;; and Web (freestanding alien_touch_vm.wasm + thin AMBP DOM host / GitHub Pages PWA).
 ;;; Pure Mobile Profile (--strict-types, zero !dyn, AM_PROFILE_UI_V1 = 2).
 
 (caps timer haptic native)

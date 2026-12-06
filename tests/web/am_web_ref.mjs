@@ -1,7 +1,7 @@
 // Test-only Alien-UI v1 conformance oracles mirroring the Wasm core: AMEV record validation and Q16 pinch math.
 // Kept out of the shipped browser modules (none of them call these) so the 24 KiB core gzip budget holds.
-import { AmInvalid, evAdmitted, reader, utf8Decode } from "../../ext/mobile/web/am_web_codec.mjs";
-import { AM_Q4_COORD_MAX as Q4MAX, AM_Q4_COORD_MIN as Q4MIN } from "../../ext/mobile/web/am_web_protocol.mjs";
+import { AmInvalid, evAdmitted, reader, utf8Decode } from "../../ext/touch/web/am_web_codec.mjs";
+import { AM_Q4_COORD_MAX as Q4MAX, AM_Q4_COORD_MIN as Q4MIN } from "../../ext/touch/web/am_web_protocol.mjs";
 
 // Spec constant the generator does not emit: event ID 10 is a permanent hole in every wire profile.
 export const PERMANENT_HOLE_FORBIDDEN = 10;

@@ -6,7 +6,7 @@
 
 (import exp.sh :as sh)
 (import exp.crypto :as crypto)
-(import exp.mobile.bc_emit :as bc)
+(import exp.touch.bc_emit :as bc)
 
 ;; Abort build with diagnostic message if an invariant fails.
 (def- need ((ok bool) (msg str)) -> bool
@@ -67,7 +67,7 @@
 (def- build-bundle ((root str) (out-dir str) (retrain bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((play-dir (cat root "/examples/alienpic/playground"))
          (packs-src (cat play-dir "/packs"))
-         (web-core (cat root "/ext/mobile/web"))
+         (web-core (cat root "/ext/touch/web"))
          (pic-assets (cat root "/examples/alienpic/assets"))
          (brand-src (cat root "/docs/assets"))
          (out-assets (cat out-dir "/assets"))
@@ -103,14 +103,14 @@
                        "--sealed-out" (cat root "/tests/web/alienpic_ml_sealed_test.alndw")))
         (sh/rm-rf trainer-elf))
       t)
-    ;; 1. Build audited Dev alien_mobile_vm_dev.wasm (exports am_wasm_hot_reload)
+    ;; 1. Build audited Dev alien_touch_vm_dev.wasm (exports am_wasm_hot_reload)
     (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
                    (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
-    ;; 2. Build browser AMBC v1 compiler (alien_mobile_compiler.wasm)
+    ;; 2. Build browser AMBC v1 compiler (alien_touch_compiler.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
                    "--lib-dir" (cat root "/lib")
-                   "--file" (cat play-dir "/mobile_compiler_wasm.aln")
-                   "--out-obj" (cat out-dir "/alien_mobile_compiler.wasm")))
+                   "--file" (cat play-dir "/touch_compiler_wasm.aln")
+                   "--out-obj" (cat out-dir "/alien_touch_compiler.wasm")))
     ;; 3. Build browser AlienWeb + AlienDB backend (alienpic_backend.wasm)
     (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
                    "--lib-dir" (cat root "/lib")
@@ -150,8 +150,8 @@
     (copy-files pic-assets out-assets photos)
     (stage-all-packs packs-src out-packs)
     (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll failed")
-    (let* ((vm-gz (gz-bytes (cat out-dir "/alien_mobile_vm_dev.wasm")))
-           (cmp-gz (gz-bytes (cat out-dir "/alien_mobile_compiler.wasm")))
+    (let* ((vm-gz (gz-bytes (cat out-dir "/alien_touch_vm_dev.wasm")))
+           (cmp-gz (gz-bytes (cat out-dir "/alien_touch_compiler.wasm")))
            (be-gz (gz-bytes (cat out-dir "/alienpic_backend.wasm")))
            (wh-gz (gz-bytes (cat out-dir "/alienpic_warehouse.wasm")))
            (ml-gz (gz-bytes (cat out-dir "/alienpic_ml.wasm")))

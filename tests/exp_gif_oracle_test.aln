@@ -155,12 +155,12 @@
          (check-gif-file go-bin "Alien->Go transparent dithered GIF" p-trans)
          (check-gif-file go-bin "Alien->Go LZW-reset 128x96 GIF" p-reset)
          (or (not full)
-             (and (or (not (sh/file-p "docs/assets/mobile-iteration-ios.gif"))
-                      (check-gif-file go-bin "Go->Alien real docs/assets/mobile-iteration-ios.gif"
-                                      "docs/assets/mobile-iteration-ios.gif"))
-                  (or (not (sh/file-p "docs/assets/mobile-iteration-android.gif"))
-                      (check-gif-file go-bin "Go->Alien real docs/assets/mobile-iteration-android.gif"
-                                      "docs/assets/mobile-iteration-android.gif")))))))
+             (and (or (not (sh/file-p "docs/assets/touch-iteration-ios.gif"))
+                      (check-gif-file go-bin "Go->Alien real docs/assets/touch-iteration-ios.gif"
+                                      "docs/assets/touch-iteration-ios.gif"))
+                  (or (not (sh/file-p "docs/assets/touch-iteration-android.gif"))
+                      (check-gif-file go-bin "Go->Alien real docs/assets/touch-iteration-android.gif"
+                                      "docs/assets/touch-iteration-android.gif")))))))
 
 ;; Builds the temporary Go oracle once and runs the requested check scope.
 (def- run-oracle ((full bool)) -> str (!io !fs !exec)

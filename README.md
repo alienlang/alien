@@ -17,7 +17,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
 | **[1. Language](#1-language)** | C/C++, Rust, Go, Erlang, Python, Node.js | 19.3x-60.9x faster compiles (~34 ms cold); beats C `-O2`, Rust `-O`, Go, Node; [six-language ACR benchmarks](bench/acr/conc_bench/README.md) | [Language Intro](docs/language-intro.md) · [Guide](docs/language-guide.md) |
 | **[2. Database (AlienDB)](#2-database-aliendb)** | SQLite, LMDB, RocksDB, Valkey, Postgres, hnswlib, FTS5 | 8.3x LMDB & 12.9x SQLite PK; HNSW beats C++ `hnswlib` (23.5k uniform / 69.8k clustered QPS); BM25 1.5x-55x FTS5; 1M pager beats LMDB 4/4 & SQLite 4/4; PG17 parity at 1 client; paired AlienQL + SQL tables; 1,600/1,600 SQLite oracle | [AlienDB Guide](docs/ALIEN-DB-GUIDE.md) |
 | **[3. Web (AlienWeb)](#3-web-alienweb)** | Go `net/http`, Node.js, Nginx, gRPC | 474.6k req/s JSON API (2.21x Go, 3.66x Node); 574.8k RPC/s (beats C); 110.4k pages/s escaped SSR (1.23x C, 18.0x Go); TLS 1.3 + HTTP/2 1.28x Go | [AlienWeb Guide](docs/ALIEN-WEB-GUIDE.md) |
-| **[4. Mobile (AlienTouch)](#4-mobile-alientouch)** | SwiftUI, Android SDK/Compose, React Native | 0.17 ms iOS / 0.33 ms Android frames; 108x faster iOS & 234x faster Android live edits with preserved state | [AlienTouch Guide](docs/EXP-MOBILE.md) · [Examples](examples/mobile/README.md) |
+| **[4. Mobile (AlienTouch)](#4-mobile-alientouch)** | SwiftUI, Android SDK/Compose, React Native | 0.17 ms iOS / 0.33 ms Android frames; 108x faster iOS & 234x faster Android live edits with preserved state | [AlienTouch Guide](docs/EXP-TOUCH.md) · [Examples](examples/touch/README.md) |
 | **[5. Machine Learning (Alien-ML)](#5-machine-learning-alien-ml)** | PyTorch, Triton, CUDA C++, NCCL glue | 53/7/0 (0 PyTorch wins) on A100-80GB 60-cell Llama-3 inference; 140/144 (97.2%) on 192-vCPU Genoa CPU; 1.05x-3.70x 4xA100 TP2/TP4 | [Alien-ML Guide](docs/ML-GUIDE.md) |
 | **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** | DuckDB, Polars, DataFusion, ETL glue | Beats DuckDB, Polars, DataFusion & SQLite on Q1-Q10 (0.16 ms Q1) & 22/22 TPC-H SF1; 60M-row A100 GPU OLAP 40.1x-65.7x DuckDB; 1B-row 8xA100 Q6 in 1.86 ms | [AlienDW Guide](docs/ALIEN-DW-GUIDE.md) |
 | **[7. Operating System (AlienOS)](#7-operating-system-alienos)** | C microkernels, Go/Node IPC glue, POSIX ambient authority | 5/5 `/dev/kvm` Ring-0 syscalls match/beat C `-O3`; multi-domain CR3+PCID IPC 10.0x & fault+respawn 107x Linux; 1,000 domains in 1.18 ms (118x Linux); 2.57 ms KVM cold boot | [AlienOS API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Design](docs/ALIEN-OS-DESIGN.md) |
@@ -332,18 +332,18 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 4. Mobile (AlienTouch)
 
-**AlienTouch (`lib/exp/mobile/`, `ext/mobile/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
+**AlienTouch (`lib/exp/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
 
 - **Sub-millisecond 120 Hz frames & instant live edits:** **0.17 ms** iOS / **0.33 ms** Android p50 touch-to-frame (**49x** / **25x** under the 8.33 ms 120 Hz budget), and **108x faster** live edits than warm `swiftc` (**25.9 ms** vs 2.79 s) and **234x faster** than Android SDK (**25.6 ms** vs 5.98 s) while preserving zoom, scroll, and interaction state.
-- **Compact, deterministic & safe:** `<= 512 KiB` fixed widget slab, deterministic integer fixed-point flexbox layout, zero JS bridge, checked pure frontend (`--strict-types --caps none`), and fuel-bounded verified bytecode (`AMBC v1`, zero W^X JIT) alongside freestanding native AOT C11 and Direct Native ARM64 AOT (`lib/exp/mobile/aot_arm64.aln`, Mach-O/ELF64), with [Wave 3](docs/EXP-MOBILE-WAVE3.md) widgets and platform services.
+- **Compact, deterministic & safe:** `<= 512 KiB` fixed widget slab, deterministic integer fixed-point flexbox layout, zero JS bridge, checked pure frontend (`--strict-types --caps none`), and fuel-bounded verified bytecode (`AMBC v1`, zero W^X JIT) alongside freestanding native AOT C11 and Direct Native ARM64 AOT (`lib/exp/touch/aot_arm64.aln`, Mach-O/ELF64), with [Wave 3](docs/EXP-TOUCH-WAVE3.md) widgets and platform services.
 - **One codebase across 3 platforms:** Targets native iOS UIKit (`arm64-apple-ios17.0`), Android Views (`aarch64-linux-android29`), and Web/PWA (`wasm32-unknown-unknown`) via one contiguous binary patch buffer (`AMBP v1`) per frame.
 
-**Start here:** **[AlienTouch Guide & Architecture](docs/EXP-MOBILE.md)** · **[Examples & CLI](examples/mobile/README.md)**
+**Start here:** **[AlienTouch Guide & Architecture](docs/EXP-TOUCH.md)** · **[Examples & CLI](examples/touch/README.md)**
 
-**Alien** ([`examples/mobile/counter.aln`](examples/mobile/counter.aln), verbatim):
+**Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
 
 ```lisp
-;;; Run through exp.mobile's checked frontend, not the general Alien CLI.
+;;; Run through exp.touch's checked frontend, not the general Alien CLI.
 (struct State (count i64))
 
 ;; Start the counter at zero on a fresh app instance.
@@ -365,13 +365,13 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
            (v-button 3 button-style "Increment" 1)))))
 ```
 
-**Rendered Swift** (live output of `build/alien-render --lang swift examples/mobile/counter.aln`):
+**Rendered Swift** (live output of `build/alien-render --lang swift examples/touch/counter.aln`):
 
 ```swift
 // Generated by alien-render --lang swift
 // [Alien pure view (swift) | 3 fns, 1 structs | 0 effectful]
 
-/// Run through exp.mobile's checked frontend, not the general Alien CLI.
+/// Run through exp.touch's checked frontend, not the general Alien CLI.
 struct State {
     let count: Int64
 }
@@ -398,13 +398,13 @@ func view(_ s: State) -> Any? {
 }
 ```
 
-**Rendered Kotlin** (live output of `build/alien-render --lang kotlin examples/mobile/counter.aln`):
+**Rendered Kotlin** (live output of `build/alien-render --lang kotlin examples/touch/counter.aln`):
 
 ```kotlin
 // Generated by alien-render --lang kotlin
 // [Alien pure view (kotlin) | 3 fns, 1 structs | 0 effectful]
 
-// Run through exp.mobile's checked frontend, not the general Alien CLI.
+// Run through exp.touch's checked frontend, not the general Alien CLI.
 data class State(val count: Long)
 
 // Start the counter at zero on a fresh app instance.
@@ -468,14 +468,14 @@ fun view(s: State): Any? {
 }
 ```
 
-![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/mobile-iteration-combined.gif)
+![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
 | Live Device Capture (`AlienPic`, 10K Feed / 240 Alien Photos) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
 |---|---:|---:|---:|---|
 | **iOS (`iPhone 17 Pro / iOS 26.2`, UIKit + SF Symbols)** | **0.17 ms** p50 (`0.98 ms` max, 49x under 120Hz) | **0.27 ms** p50 | **25.9 ms** vs. **2.79 s** warm `swiftc` (**108x faster**) | **2.4x zoom & likes kept** (SwiftUI wiped) |
 | **Android (`Android 15 SDK 35`, Material 3 + View)** | **0.33 ms** p50 (`1.56 ms` max, 25x under 120Hz) | **0.51 ms** p50 | **25.6 ms** (`33.8 ms` adb) vs. **5.98 s** SDK (**234x faster**) | **2.4x zoom & likes kept** (Android wiped) |
 
-**Deep links:** [Architecture & Protocols](docs/EXP-MOBILE.md) · [Wave 3 & Direct ARM64 AOT](docs/EXP-MOBILE-WAVE3.md) · [Examples & `mobile_cli.aln`](examples/mobile/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/mobile/)
+**Deep links:** [Architecture & Protocols](docs/EXP-TOUCH.md) · [Wave 3 & Direct ARM64 AOT](docs/EXP-TOUCH-WAVE3.md) · [Examples & `touch_cli.aln`](examples/touch/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/touch/)
 
 ---
 
@@ -759,7 +759,7 @@ make check        # Full gate: test + examples + formal proof verification
 | **[API & Builtins Reference](docs/api-reference.md)** | Canonical builtins, embedded stdlib helpers, persistent collections, packed SIMD vectors, concurrency/actors, macros, `Option`/`Result`, and `lib/exp/` |
 | **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** | Embedded & distributed database (`lib/exp/db/`): schema/query DSL, MVCC/SI, WAL durability, 3-process Raft, PG v3 wire server, mobile `--lib`, and benchmarks |
 | **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** | Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 typed RPC, `SafeHtml`, WebSockets/SSE, `wasm32` browser RPC, live CDC, and MVCC leases |
-| **[AlienTouch Guide](docs/EXP-MOBILE.md)** | Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/mobile/`): checked frontend, `AMBC v1` hot-reload VM, freestanding AOT C11, and [`AlienPic`](examples/alienpic/README.md) |
+| **[AlienTouch Guide](docs/EXP-TOUCH.md)** | Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/touch/`): checked frontend, `AMBC v1` hot-reload VM, freestanding AOT C11, and [`AlienPic`](examples/alienpic/README.md) |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP distributed training, quantized LLM serving, and 158 proofs |
 | **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)** | Columnar lakehouse (`lib/exp/dw/`, 37 modules): `ALNDW1`/Arrow/Parquet/Iceberg v2, full SQL-99 + PGWire v3.0, 1B-row multi-GPU PTX OLAP, multimodal BM25+HNSW+TSDB, and 60 Lean proofs |
 | **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** | Zero-ambient-authority capability OS SDK (`lib/exp/os*.aln`, `--caps none`), linear IPC, capability-gated VFS, [bare-metal x86-64 KVM boot](docs/ALIEN-OS-BOOT.md), stateful Wasm32 kernel, and [three-layer design](docs/ALIEN-OS-DESIGN.md) |
@@ -778,10 +778,10 @@ make check        # Full gate: test + examples + formal proof verification
 
 - [`src/`](src/): 171 modular Stage-0 Alien compiler sources (`151` core + `20` opt-in ACR `xa_acr_*.aln` modules: frontend, AIR lowering/optimizer/register allocator, portable Alien-S runtime & OS PAL, `ELF64`/`Mach-O`/`COFF`/`Wasm` object writers, x86-64/AArch64/`wasm32` backends, and embedded stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
 - [`tools/`](tools/): 15 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`), Alien tooling scripts under [`tools/scripts/`](tools/scripts/), sharded tool sources, CI workflows ([`tools/ci/`](tools/ci/)), and the one-time Stage-0 C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
-- [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 47 ACR green-actor networking and distributed modules (`lib/acr_*.aln`), and opt-in stack packages under [`lib/exp/`](lib/exp/README.md) (`520+` top-level utility modules plus [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`mobile/`](lib/exp/mobile/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), and [`browser/`](lib/exp/browser/)).
-- [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/mobile/`).
-- [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML examples (`examples/ml/`), 8 AlienTouch examples (`examples/mobile/`), AlienWeb examples (`examples/web/`), the AlienOS microkernel prototype (`examples/alien_os/`), and the [`AlienPic`](examples/alienpic/README.md) cross-platform app (`examples/alienpic/`).
+- [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 47 ACR green-actor networking and distributed modules (`lib/acr_*.aln`), and opt-in stack packages under [`lib/exp/`](lib/exp/README.md) (`520+` top-level utility modules plus [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`mobile/`](lib/exp/touch/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), and [`browser/`](lib/exp/browser/)).
+- [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
+- [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML examples (`examples/ml/`), 8 AlienTouch examples (`examples/touch/`), AlienWeb examples (`examples/web/`), the AlienOS microkernel prototype (`examples/alien_os/`), and the [`AlienPic`](examples/alienpic/README.md) cross-platform app (`examples/alienpic/`).
 - [`docs/`](docs/): Stack user guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and auto-generated multi-language source views ([`docs/rendered/`](docs/rendered/)).
-- [`bench/`](bench/): 7-language Mini-Alien suite (`make bench`), 6-language ACR concurrency suite (`bench/acr/`), stack suites (`bench/db/`, `bench/web/`, `bench/mobile/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`), and machine-checked proof suites (`bench/verify/`).
+- [`bench/`](bench/): 7-language Mini-Alien suite (`make bench`), 6-language ACR concurrency suite (`bench/acr/`), stack suites (`bench/db/`, `bench/web/`, `bench/touch/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`), and machine-checked proof suites (`bench/verify/`).
 - [`tests/`](tests/): 24-phase compiler/runtime regression suite (`tests/regress/`) and per-pillar/subsystem test, fuzz, and chaos suites (`tests/{acr,compiler,crypto,db,web,mobile,ml,dw,multi_target}/`).
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.
