@@ -21,6 +21,7 @@
 #include <inttypes.h>
 #include <linux/kvm.h>
 #include <sched.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +55,7 @@
 #define G_IDT 0x4100
 #define G_TSS 0x5000
 #define G_KTABLE 0x6000
-#define G_SAVED_RSP 0x7000
+#define G_SAVED_RSP 0x7f80 /* low 12 bits clear of the kernel state, table and stack slots (no 4K aliasing) */
 #define G_EXC 0x8000
 #define G_GSAREA 0x9000
 #define G_STATE 0x10000
@@ -100,18 +101,25 @@
 #define NOSSP
 #endif
 
+/* noipa keeps a real call boundary; clang (sanitizer builds) only offers noinline. */
+#if defined(__clang__)
+#define NOIPA __attribute__((noinline))
+#else
+#define NOIPA __attribute__((noipa))
+#endif
+
 typedef int64_t (*khandler_fn)(int64_t, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t);
 typedef struct { uint64_t fn, p1, l1, p2, l2, pad[3]; } KDesc;
 _Static_assert(sizeof(KDesc) == 64, "descriptor stride is hard-coded in the entry stub");
 
-#define KHANDLER static __attribute__((noipa, used)) NOSSP
+#define KHANDLER static NOIPA __attribute__((used)) NOSSP
 #define CK_SUFFIX inl
 #define CK_LEAF static inline NOSSP
 #include "kvm_c_kernel.h"
 #undef CK_SUFFIX
 #undef CK_LEAF
 #define CK_SUFFIX ipa
-#define CK_LEAF static __attribute__((noipa)) NOSSP
+#define CK_LEAF static NOIPA NOSSP
 #include "kvm_c_kernel.h"
 #undef CK_SUFFIX
 #undef CK_LEAF
@@ -503,19 +511,38 @@ static int guest_open(Guest *g) {
 typedef struct { uint64_t cycles, sum, wall_ns; } Result;
 
 /* Runs one Ring-3 workload to completion (HLT) and decodes the exit registers. */
-static Result guest_run(Guest *g, int arm, int kind, int64_t n) {
-    uint64_t fns[KNOPS];
+/* Handler addresses of one arm, in the guest address space or the host's. */
+static void arm_fns(int arm, int guest, uint64_t fns[KNOPS]) {
     int impl = arms[arm].impl;
     for (int op = 0; op < KNOPS; ++op)
-        fns[op] = impl == I_AOS    ? G_AOS + aos.off[op]
-                  : impl == I_AOSB ? G_AOSB + aosb.off[op]
+        fns[op] = impl == I_AOS    ? (guest ? G_AOS : (uint64_t)(uintptr_t)aos.bytes) + aos.off[op]
+                  : impl == I_AOSB ? (guest ? G_AOSB : (uint64_t)(uintptr_t)aosb.bytes) + aosb.off[op]
                   : impl == I_C    ? (uint64_t)(uintptr_t)handlers_inl[op]
                                    : (uint64_t)(uintptr_t)handlers_ipa[op];
-    state_init(g->mem + G_STATE);
-    build_table((KDesc *)(g->mem + G_KTABLE), fns, G_STATE);
+}
+
+/* Trap probes corrupt one kernel object so the next syscall must hit an S1 check:
+ * P_SLICE shrinks the page-table slice to 8 bytes (pte_map then reads past it),
+ * P_U32 sets the IPC ring tail to 2^32-1 (the u32 store of tail+1 is out of range). */
+enum { P_NONE, P_SLICE, P_U32 };
+static void prepare(int probe, uint8_t *st, KDesc *tab, uint64_t st_addr, const uint64_t fns[KNOPS]) {
+    state_init(st);
+    build_table(tab, fns, st_addr);
+    if (probe == P_SLICE) tab[4].l1 = 8;
+    if (probe == P_U32) memset(st + ST_RING, 0xff, 8);
+}
+
+enum { XK_OK, XK_ALIEN_TRAP, XK_UD, XK_OTHER };
+typedef struct { int kind; Result r; } Exit;
+
+/* Runs one Ring-3 workload until the guest halts and classifies how it stopped. */
+static Exit guest_exec(Guest *g, int arm, int kind, int64_t n, int probe) {
+    uint64_t fns[KNOPS];
+    arm_fns(arm, 1, fns);
+    prepare(probe, g->mem + G_STATE, (KDesc *)(g->mem + G_KTABLE), G_STATE, fns);
     memset(g->mem + G_EXC, 0xff, 24);
-    if (set_msr(g, 0xc0000082, (uint64_t)(uintptr_t)(impl == I_FLOOR ? kvm_raw_entry : kvm_syscall_entry)))
-        die("LSTAR");
+    int floor = arms[arm].impl == I_FLOOR;
+    if (set_msr(g, 0xc0000082, (uint64_t)(uintptr_t)(floor ? kvm_raw_entry : kvm_syscall_entry))) die("LSTAR");
     struct kvm_regs r;
     memset(&r, 0, sizeof r);
     r.rip = (uint64_t)(uintptr_t)kvm_kstart;
@@ -530,39 +557,82 @@ static Result guest_run(Guest *g, int arm, int kind, int64_t n) {
     int64_t t1 = now_ns();
     if (rc < 0) die("KVM_RUN");
     if (ioctl(g->vcpu, KVM_GET_REGS, &r)) die("KVM_GET_REGS");
-    if (g->run->exit_reason != KVM_EXIT_HLT || r.rax != OP_EXIT) {
+    uint64_t vec;
+    memcpy(&vec, g->mem + G_EXC, sizeof vec);
+    Exit x = {XK_OTHER, {r.rdi, fold_state(r.rsi, g->mem + G_STATE), (uint64_t)(t1 - t0)}};
+    if (g->run->exit_reason == KVM_EXIT_HLT) {
+        if (r.rax == OP_EXIT) x.kind = XK_OK;
+        else if (r.rax == OP_ALIEN_TRAP && r.rdi == 99) x.kind = XK_ALIEN_TRAP;
+        else if (r.rax == OP_FAULT && vec == 6) x.kind = XK_UD;
+    }
+    if (x.kind == XK_OTHER || (x.kind != XK_OK && probe == P_NONE)) {
         uint64_t exc[3];
         memcpy(exc, g->mem + G_EXC, sizeof exc);
         fprintf(stderr,
                 "kvm_os_bench: %s/%s guest stopped: exit_reason=%u rax=%#llx rdi=%#llx rip=%#llx "
-                "vector=%#llx word0=%#llx word1=%#llx%s\n",
+                "vector=%#llx word0=%#llx word1=%#llx\n",
                 arms[arm].name, kind_names[kind], g->run->exit_reason, (unsigned long long)r.rax,
                 (unsigned long long)r.rdi, (unsigned long long)r.rip, (unsigned long long)exc[0],
-                (unsigned long long)exc[1], (unsigned long long)exc[2],
-                r.rax == OP_ALIEN_TRAP && r.rdi == 99 ? " (Alien-S bounds trap)" : "");
+                (unsigned long long)exc[1], (unsigned long long)exc[2]);
         exit(1);
     }
-    return (Result){r.rdi, fold_state(r.rsi, g->mem + G_STATE), (uint64_t)(t1 - t0)};
+    return x;
 }
 
+static Result guest_run(Guest *g, int arm, int kind, int64_t n) { return guest_exec(g, arm, kind, n, P_NONE).r; }
+
+static _Alignas(64) uint8_t host_state[ST_SIZE];
+static KDesc host_table[KNOPS];
+
 static Result direct_run(int arm, int kind, int64_t n) {
-    static _Alignas(64) uint8_t st[ST_SIZE];
-    static KDesc tab[KNOPS];
     uint64_t fns[KNOPS];
-    int impl = arms[arm].impl;
-    for (int op = 0; op < KNOPS; ++op)
-        fns[op] = impl == I_AOS    ? (uint64_t)(uintptr_t)(aos.bytes + aos.off[op])
-                  : impl == I_AOSB ? (uint64_t)(uintptr_t)(aosb.bytes + aosb.off[op])
-                  : impl == I_C    ? (uint64_t)(uintptr_t)handlers_inl[op]
-                                   : (uint64_t)(uintptr_t)handlers_ipa[op];
-    state_init(st);
-    build_table(tab, fns, (uint64_t)(uintptr_t)st);
+    arm_fns(arm, 0, fns);
+    prepare(P_NONE, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
     int64_t t0 = now_ns();
     uint64_t c0 = rdtsc_begin();
-    uint64_t sum = run_direct(tab, kind, n);
+    uint64_t sum = run_direct(host_table, kind, n);
     uint64_t c1 = rdtsc_end();
     int64_t t1 = now_ns();
-    return (Result){c1 - c0, fold_state(sum, st), (uint64_t)(t1 - t0)};
+    return (Result){c1 - c0, fold_state(sum, host_state), (uint64_t)(t1 - t0)};
+}
+
+/* Differential fuzz: one random syscall sequence (numbers 0..8, edge-case arguments) through an arm's
+ * handlers; returns the hash of every result and the final kernel state. */
+static uint64_t fuzz_arm(int arm, int64_t steps) {
+    static const int64_t edge[] = {0, 1, 2, 7, 8, 63, 64, 69, 255, 256, -1, -2, -8, -64, INT32_MAX,
+                                   (int64_t)UINT32_MAX, (int64_t)1 << 32, INT64_MAX, INT64_MIN};
+    uint64_t fns[KNOPS], x = UINT64_C(0x9e3779b97f4a7c15), h = 0;
+    arm_fns(arm, 0, fns);
+    prepare(P_NONE, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
+    for (int64_t i = 0; i < steps; ++i) {
+        int64_t v[3];
+        for (int j = 0; j < 3; ++j) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            v[j] = (x >> 60) < 6 ? edge[(x >> 8) % (sizeof edge / sizeof edge[0])] : (int64_t)(x >> (x & 31));
+        }
+        int op = (int)((uint64_t)v[2] % KNOPS);
+        h = (h ^ (uint64_t)kcall(host_table, op, v[0], v[1])) * UINT64_C(1099511628211);
+    }
+    return fold_state(h, host_state);
+}
+
+/* Direct-call trap probe in a child: Alien-S traps exit(99) via rt_prim_oob, C traps raise SIGILL. */
+static int direct_probe(int arm, int kind, int probe) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) die("fork");
+    if (pid == 0) {
+        uint64_t fns[KNOPS];
+        arm_fns(arm, 0, fns);
+        prepare(probe, host_state, host_table, (uint64_t)(uintptr_t)host_state, fns);
+        run_direct(host_table, kind, 1);
+        _exit(0);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid) die("waitpid");
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 99) return XK_ALIEN_TRAP;
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGILL) return XK_UD;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? XK_OK : XK_OTHER;
 }
 
 /* ---- Host Linux syscalls on the same pinned CPU ---- */
@@ -737,6 +807,9 @@ static void emit(const char *group, const char *kind, const char *arm, int round
            iters, syscalls, r.cycles, r.wall_ns, r.sum);
 }
 
+/* Every enabled arm must stop at the S1 check under both probes (Alien-S: rt_prim_oob; C: ud2). */
+static int trap_probes(Guest *g, int kvm_ok);
+
 static Result run_arm(Guest *g, int arm, int kind, int64_t n) {
     return arms[arm].kvm ? guest_run(g, arm, kind, n) : direct_run(arm, kind, n);
 }
@@ -747,6 +820,26 @@ static int arm_enabled(int arm, int kind, int kvm_ok) {
     if (arms[arm].impl == I_FLOOR && kind != K_NULL) return 0;
     if (arms[arm].impl == I_AOSB && !aosb.bytes) return 0;
     return !arms[arm].kvm || kvm_ok;
+}
+
+static int trap_probes(Guest *g, int kvm_ok) {
+    static const char *const probe_names[] = {"", "slice_bounds", "u32_range"};
+    static const int probe_kind[] = {0, K_PTE, K_IPC};
+    for (int a = 0; a < A_COUNT; ++a)
+        for (int p = P_SLICE; p <= P_U32; ++p) {
+            int k = probe_kind[p];
+            if (arms[a].impl == I_FLOOR || !arm_enabled(a, k, kvm_ok)) continue;
+            int want = arms[a].impl == I_AOS || arms[a].impl == I_AOSB ? XK_ALIEN_TRAP : XK_UD;
+            int got = arms[a].kvm ? guest_exec(g, a, k, 1, p).kind : direct_probe(a, k, p);
+            if (got != want) {
+                fprintf(stderr, "kvm_os_bench: trap probe %s/%s did not trap as expected (%d != %d)\n",
+                        arms[a].name, probe_names[p], got, want);
+                return -1;
+            }
+            printf("META trap_probe_%s_%s %s\n", arms[a].name, probe_names[p],
+                   want == XK_ALIEN_TRAP ? "alien_s_trap" : "ud2_trap");
+        }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -775,7 +868,15 @@ int main(int argc, char **argv) {
     if (no_kvm) kvm_skip_reason = "--no-kvm";
     uint64_t khz = kvm_ok && g.tsc_khz ? g.tsc_khz : calibrate_tsc_khz();
     print_meta(cpu, khz, kvm_ok);
-    if (!kvm_ok) printf("SKIP kvm %s\n", kvm_skip_reason ? kvm_skip_reason : "unavailable");
+    if (!kvm_ok) printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
+    if (trap_probes(&g, kvm_ok)) return 1;
+    uint64_t fz = fuzz_arm(6, 200000); /* c_direct is the oracle */
+    for (int a = 0; a < A_COUNT; ++a)
+        if (!arms[a].kvm && arm_enabled(a, K_NULL, kvm_ok) && fuzz_arm(a, 200000) != fz) {
+            fprintf(stderr, "kvm_os_bench: differential fuzz mismatch for %s\n", arms[a].name);
+            return 1;
+        }
+    printf("META fuzz_steps 200000\nMETA fuzz_hash %016" PRIx64 "\n", fz);
     /* Warm-up and oracle: every arm must agree with c_direct on a short run before timing. */
     uint64_t expect[K_COUNT];
     for (int k = 0; k < K_COUNT; ++k) {

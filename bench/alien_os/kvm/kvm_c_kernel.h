@@ -183,7 +183,7 @@ KHANDLER int64_t CK(sys_frame_free)(int64_t a0, int64_t a1, uint8_t *bm, int64_t
 KHANDLER int64_t CK(sys_pte_map)(int64_t a0, int64_t a1, uint8_t *pt, int64_t l1,
                                  const uint8_t *p2, int64_t l2) {
     (void)p2, (void)l2;
-    int64_t off = (a0 & 255) * 8, prev = ((a0 - 1) & 255) * 8;
+    int64_t off = (a0 & 255) * 8, prev = (int64_t)(((uint64_t)a0 - 1) & 255) * 8; /* i64 wraps, as in Alien-S */
     uint64_t pte = CK(pte_encode)((uint64_t)a1 << 12, 3, (uint64_t)(a0 & 2));
     CK(put64)(pt, CK(checked)(l1, off, 8), pte);
     uint64_t walked = CK(get64)(pt, CK(checked)(l1, prev, 8));

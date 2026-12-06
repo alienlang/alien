@@ -1,5 +1,6 @@
 ;;; AlienOS KVM benchmark kernel: Typed Alien-S syscall handlers over the S1 Layer-0 leaves.
-;;; Appended after src/xa_compiler_all.aln and tests/alien_s_os_selftest.aln by bench/alien_os/run_kvm_bench.aln.
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln and kvm_os_inline.aln by
+;;; bench/alien_os/run_kvm_bench.aln.
 ;;; Every handler has the uniform syscall ABI (a0, a1, slice1, slice2): the shared Ring-0 entry stub
 ;;; passes the two user arguments plus the kernel objects bound to the syscall number.
 
@@ -40,14 +41,52 @@
       (xa-os-kvm-offsets (cdr routines) tbl
         (cat acc name " " (str (- (xa-lbl-get-val name tbl) 4194304)) "\n")))))
 
+;; Build modes: "plain" (the original packed build), "inline" (call-leaf inlining), "inline-opt" (inlining
+;; plus the AIR-L optimizer); a "-align" suffix starts every routine on a 16-byte boundary like gcc.
+(def xa-os-kvm-mode-p (mode flag)
+  (cond
+    ((equal flag "inline") (or (equal mode "inline") (equal mode "inline-align") (xa-os-kvm-mode-p mode "opt")))
+    ((equal flag "opt") (or (equal mode "inline-opt") (equal mode "inline-opt-align")))
+    (t (or (equal mode "plain-align") (equal mode "inline-align") (equal mode "inline-opt-align")))))
+
+;; Lowers and verifies the kernel, then applies the mode's inlining and optimization, re-verifying the result.
+(def xa-os-kvm-build-mod (routines mode)
+  (let* ((m0 (xa-os-s-lower-and-verify routines "x86-64"))
+         (m1 (if (xa-os-kvm-mode-p mode "inline") (xa-os-il-mod m0 64) m0))
+         (m2 (if (xa-os-kvm-mode-p mode "opt") (xa-os-kvm-opt m1) m1)))
+    (xa-os-kvm-check m2)))
+
+;; Flattens per-routine code, optionally preceding every routine with a 16-byte nop alignment.
+(def xa-os-kvm-flatten (fn-irs align acc)
+  (cond
+    ((null fn-irs) acc)
+    (align (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (cons (list 51) (car fn-irs)))))
+    (t (xa-os-kvm-flatten (cdr fn-irs) align (xa-append-fast acc (car fn-irs))))))
+
+;; Runs the AIR-L optimizer, failing closed on an optimizer error.
+(def xa-os-kvm-opt (m)
+  (let ((r (xa-air-opt-l-mod m)))
+    (if (xa-air-err-p r) (error (cat "AIR-L opt failed: " (str (cdr r)))) (cdr r))))
+
+;; Re-runs the privileged AIR verifier and the S1 leaf checks (noguard, no GC values, zero MIR safepoints).
+(def xa-os-kvm-check (m)
+  (let ((v (xa-air-verify-mod-opts m t)))
+    (if (null (car v))
+      (error (cat "AIR verify failed after inlining: " (str (cdr v))))
+      (progn (xa-os-s-verify-fns (xa-air-mod-funcs m) "x86-64") m))))
+
 ;; Emits position-independent x86-64 text; a bounds trap re-enters the Ring-0 stub as syscall 60 (fatal).
 (def xa-os-kvm-emit (out offsets) !fs-rw
+  (xa-os-kvm-emit-mode out offsets "inline-opt-align"))
+
+;; xa-os-kvm-emit with an explicit build mode (see xa-os-kvm-mode-p).
+(def xa-os-kvm-emit-mode (out offsets mode) !fs-rw
   (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kvm-handlers)))
          (routines (xa-air-rt-s-expand-mod src))
-         (m (xa-os-s-lower-and-verify routines "x86-64"))
+         (m (xa-os-kvm-build-mod routines mode))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
-         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-s-flatten (nth 0 (cdr res)) nil)))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) (xa-os-kvm-mode-p mode "align") nil)))
          (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
          (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
          (core (xa-emit-elf-core (append entry ir trap) nil 0)))
