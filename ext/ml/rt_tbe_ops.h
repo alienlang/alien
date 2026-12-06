@@ -3340,7 +3340,7 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
     /* Ensure backing blocks are allocated for writable maps so sparse-hole
      * writes cannot fail later with ENOSPC/SIGBUS. */
     if (writable) {
-        int fa = posix_fallocate(fd, 0, (off_t)nbytes);
+        int fa = rt_posix_fallocate(fd, 0, (off_t)nbytes);
         if (fa != 0 && fa != EOPNOTSUPP && fa != EINVAL) {
             close(fd);
             return rt_op_err(errcode, errbuf, errsz, "ERR_IO",

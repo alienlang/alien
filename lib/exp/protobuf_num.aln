@@ -159,47 +159,64 @@
            (lz (skip-zeros all 0)))
       (values (sub all lz (trim-zeros all (len all))) (fx+ (fx- (len ip) lz) ex))))
 
-  ;; Doubles numerators (p > 0) or the denominator (p < 0) of the rounding interval, then builds 10^|k|.
-  (def- (f32-pow2 a b c d) ((vn a) (hn b) (ln c) (den d) (p i64) (k i64) (incl bool)) -> (values str i64)
-    (cond
-      ((fx>= p 30) (f32-pow2 (* (int vn) 1073741824) (* (int hn) 1073741824) (* (int ln) 1073741824) den (fx- p 30) k incl))
-      ((fx> p 0) (f32-pow2 (* (int vn) 2) (* (int hn) 2) (* (int ln) 2) den (fx- p 1) k incl))
-      ((fx<= p -30) (f32-pow2 vn hn ln (* (int den) 1073741824) (fx+ p 30) k incl))
-      ((fx< p 0) (f32-pow2 vn hn ln (* (int den) 2) (fx+ p 1) k incl))
-      (t (f32-build vn hn ln den 1 (if (fx< k 0) (fx- 0 k) k) k incl))))
-
-  ;; Builds t = 10^i, then scans decimal exponents downward from k.
-  (def- (f32-build a b c d e) ((vn a) (hn b) (ln c) (den d) (t e) (i i64) (k i64) (incl bool)) -> (values str i64)
-    (if (fx= i 0) (f32-scan vn hn ln den t k incl) (f32-build vn hn ln den (* (int t) 10) (fx- i 1) k incl)))
-
-  ;; Finds the largest k whose multiples of 10^k meet the interval [ln, hn]/den (t = 10^|k|), then picks the one
-  ;; nearest vn/den (ties to even): (values digits k) with value = digits * 10^k.
-  (def- (f32-scan a b c d e) ((vn a) (hn b) (ln c) (den d) (t e) (k i64) (incl bool)) -> (values str i64)
-    (let* ((tt (int t))
-           (pos (fx>= k 0))
-           (dd (if pos (* (int den) tt) (int den)))
-           (nh (if pos (int hn) (* (int hn) tt)))
-           (nl (if pos (int ln) (* (int ln) tt)))
-           (qmax (if (and (not incl) (= (mod nh dd) 0)) (- (/ nh dd) 1) (/ nh dd)))
-           (qmin (if (and (not incl) (= (mod nl dd) 0)) (+ (/ nl dd) 1) (/ (+ nl (- dd 1)) dd))))
-      (if (<= qmin qmax)
-        (let* ((nv (if pos (int vn) (* (int vn) tt)))
-               (q0 (/ nv dd))
-               (r2 (* 2 (mod nv dd)))
-               (qn (if (or (> r2 dd) (and (= r2 dd) (= (mod q0 2) 1))) (+ q0 1) q0)))
-          (values (str (cond ((< qn qmin) qmin) ((> qn qmax) qmax) (t qn))) k))
-        (f32-scan vn hn ln den (if (fx> k 0) (/ tt 10) (* tt 10)) (fx- k 1) incl))))
-
-  ;; Shortest digits and decimal-point position of a finite non-zero binary32 magnitude (exact interval search).
+  ;; Digits of a finite non-zero binary32 magnitude b as Python text_format prints a float field
+  ;; (google.protobuf type_checkers.ToShortestFloat): the value rounded half to even to p significant digits for the
+  ;; first p from 6 up whose decimal reads back as the same binary32. Returns (values digits point) with
+  ;; value = 0.digits * 10^point. The shortest round-trip decimal differs for subnormals (1e-45 for 1.4013e-45) and
+  ;; three powers of two such as 2^-96 (1.2621775e-29 for 1.26217745e-29), where Python and C++ agree.
   (def- f32-digits ((b i64)) -> (values str i64)
     (let* ((e8 (fxand (fxshr b 23) 255))
            (m23 (fxand b 8388607))
            (m (if (fx= e8 0) m23 (fxor m23 8388608)))
-           (e (if (fx= e8 0) -149 (fx- e8 150)))
-           (lower (if (and (fx= m23 0) (fx> e8 1)) (fx- (fx* 4 m) 1) (fx- (fx* 4 m) 2))))
-      (bind ((ds0 str) (dp0 i64)) (f64-digits (f32-of-bits (fxand b 2147483647)))
-        (bind ((ds str) (k i64)) (f32-pow2 (fx* 4 m) (fx+ (fx* 4 m) 2) lower 1 (fx- e 2) dp0 (fx= (fxand m 1) 0))
-          (values ds (fx+ k (len ds)))))))
+           (e (if (fx= e8 0) -149 (fx- e8 150))))
+      (bind ((ds0 str) (dp0 i64)) (f64-digits (f32-of-bits b))
+        (f32-frac b m 1 e dp0))))
+
+  ;; Builds the exact value num/den = m * 2^e (den a power of two), then tries 6 significant digits.
+  (def- (f32-frac x y) ((b i64) (num x) (den y) (e i64) (dp0 i64)) -> (values str i64)
+    (cond
+      ((fx>= e 30) (f32-frac b (* (int num) 1073741824) den (fx- e 30) dp0))
+      ((fx> e 0) (f32-frac b (* (int num) 2) den (fx- e 1) dp0))
+      ((fx<= e -30) (f32-frac b num (* (int den) 1073741824) (fx+ e 30) dp0))
+      ((fx< e 0) (f32-frac b num (* (int den) 2) (fx+ e 1) dp0))
+      (t (f32-try b num den dp0 6))))
+
+  ;; Tries p significant digits with the value below 10^dp0: builds tp = 10^|k| for k = dp0 - p, then rounds.
+  (def- (f32-try x y) ((b i64) (num x) (den y) (dp0 i64) (p i64)) -> (values str i64)
+    (let ((k (fx- dp0 p)))
+      (f32-pow10 b num den dp0 p 1 (if (fx< k 0) (fx- 0 k) k))))
+
+  ;; Accumulates tp = 10^i, then rounds.
+  (def- (f32-pow10 x y z) ((b i64) (num x) (den y) (dp0 i64) (p i64) (tp z) (i i64)) -> (values str i64)
+    (if (fx<= i 0)
+      (f32-round b num den dp0 p tp)
+      (f32-pow10 b num den dp0 p (* (int tp) 10) (fx- i 1))))
+
+  ;; binary32 bits nearest a positive finite f64 (ties to even), as Python's struct.pack('<f', x) rounds.
+  (def- f32-bits-near ((x f64)) -> i64
+    (bind ((e i64) (m i64)) (f64-decompose x)
+      (f64bits->f32bits (fxor (fxshl e 20) (fxshr m 32)) (fxand m 4294967295))))
+
+  ;; 10^n for 0 <= n <= 18.
+  (def- pow10 ((n i64)) -> i64
+    (if (fx<= n 0) 1 (fx* 10 (pow10 (fx- n 1)))))
+
+  ;; Rounds num/den to q = value / 10^k (k = dp0 - p, tp = 10^|k|) half to even, first moving dp0 when the value is
+  ;; not in [10^(dp0-1), 10^dp0); accepts q when its decimal reads back as b (9 digits always do), else tries p + 1.
+  (def- (f32-round x y z) ((b i64) (num x) (den y) (dp0 i64) (p i64) (tp z)) -> (values str i64)
+    (let* ((k (fx- dp0 p))
+           (a (if (fx< k 0) (* (int num) (int tp)) (int num)))
+           (d (if (fx< k 0) (int den) (* (int den) (int tp))))
+           (q0 (/ a d))
+           (r2 (* 2 (- a (* q0 d))))
+           (q (if (or (> r2 d) (and (= r2 d) (= (mod q0 2) 1))) (+ q0 1) q0))
+           (ds (str q)))
+      (cond
+        ((< q0 (pow10 (fx- p 1))) (f32-try b num den (fx- dp0 1) p))
+        ((not (< q0 (pow10 p))) (f32-try b num den (fx+ dp0 1) p))
+        ((or (fx>= p 9) (fx= (f32-bits-near (f64 (cat ds "e" (str k)))) b))
+         (values (sub ds 0 (trim-zeros ds (len ds))) (fx+ k (len ds))))
+        (t (f32-try b num den dp0 (fx+ p 1))))))
 
   ;; n ASCII zeros.
   (def- zeros ((n i64)) -> str

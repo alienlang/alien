@@ -118,21 +118,18 @@
       (let ((j (fx+ (bytes-find-byte s i q) 1)))
         (unquote-field s (fx+ j 1) end q (fx- left 1) (strbuf-push-slice! out s i j)))))
 
-  ;; Carries one decoded cell and its first following byte, or a structural failure.
-  (data CellRead (CellOk (value str) (end i64) (next-byte i64)) (CellErr (msg str)))
-
   ;; Check that a closed quote is followed by EOF, delimiter, or a line ending.
-  (def- read-quoted ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)) -> CellRead
+  (def- read-quoted ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)) -> (values bool str i64 i64)
     (bind (j doubles) (quoted-end s i n q max-field 0)
       (cond
-        ((fx= j -2) (CellErr "csv: field exceeds max-field-bytes"))
-        ((fx= j -1) (CellErr "csv: unclosed quoted field"))
+        ((fx= j -2) (values nil "csv: field exceeds max-field-bytes" 0 0))
+        ((fx= j -1) (values nil "csv: unclosed quoted field" 0 0))
         (t (let* ((end (fx+ j 1))
                   (b (if (fx< end n) (byte s end) -1)))
              (if (or (fx= b -1) (fx= b sep) (line-byte? b))
-               (CellOk (if (fx= doubles 0) (sub s i j)
+               (values t (if (fx= doubles 0) (sub s i j)
                          (unquote-field s i j q doubles (strbuf-new (fx- (fx- j i) doubles)))) end b)
-               (CellErr "csv: trailing byte after closing quote")))))))
+               (values nil "csv: trailing byte after closing quote" 0 0)))))))
 
   ;; The row scanner returns its width separately to enforce whole-document bounds.
   (data RowRead (RowOk (row Row) (width i64) (next i64)) (RowErr (msg str)))
@@ -143,6 +140,18 @@
       (let ((j (fx+ end 1)))
         (if (and (fx= b 13) (fx< j n) (fx= (byte s j) 10)) (fx+ j 1) j))))
 
+  ;; Decode the next field and its first following byte without allocating a tagged cell record.
+  (def- read-cell ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)) -> (values bool str i64 i64)
+    (if (and (fx< i n) (fx= (byte s i) q))
+      (read-quoted s (fx+ i 1) n sep q max-field)
+      (let* ((stop (fx+ i max-field))
+             (end (bare-end s i (if (fx< stop n) stop n) sep q))
+             (b (if (fx< end n) (byte s end) -1)))
+        (cond ((fx= b q) (values nil "csv: stray quote in unquoted field" 0 0))
+              ((or (fx= b -1) (fx= b sep) (line-byte? b))
+               (values t (if (fx= i end) "" (sub s i end)) end b))
+              (t (values nil "csv: field exceeds max-field-bytes" 0 0))))))
+
   ;; Decode a row without allocating any cell past the column or remaining cell limit.
   (def- read-row ((s str) (i i64) (n i64) (sep i64) (q i64) (max-field i64)
                  (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> RowRead
@@ -150,24 +159,12 @@
       ((fx>= width max-cols) (RowErr "csv: row exceeds max-cols"))
       ((fx>= width cell-budget) (RowErr "csv: input exceeds max-cells"))
       (t
-       (let ((cell
-              (if (and (fx< i n) (fx= (byte s i) q))
-                (read-quoted s (fx+ i 1) n sep q max-field)
-                (let* ((stop (fx+ i max-field))
-                       (end (bare-end s i (if (fx< stop n) stop n) sep q))
-                       (b (if (fx< end n) (byte s end) -1)))
-                  (cond
-                    ((fx= b q) (CellErr "csv: stray quote in unquoted field"))
-                    ((or (fx= b -1) (fx= b sep) (line-byte? b))
-                     (CellOk (if (fx= i end) "" (sub s i end)) end b))
-                    (t (CellErr "csv: field exceeds max-field-bytes")))))))
-         (match cell
-           ((CellErr msg) (RowErr msg))
-           ((CellOk value end b)
-            (let ((xs (cons value acc)) (count (fx+ width 1)))
-              (if (fx= b sep)
-                (read-row s (fx+ end 1) n sep q max-field max-cols cell-budget count xs)
-                (RowOk (list-to-vec (reverse xs)) count (next-record s end n b))))))))))
+       (bind ((ok bool) (value str) (end i64) (b i64)) (read-cell s i n sep q max-field)
+         (if (not ok) (RowErr value)
+           (let ((xs (cons value acc)) (count (fx+ width 1)))
+             (if (fx= b sep)
+               (read-row s (fx+ end 1) n sep q max-field max-cols cell-budget count xs)
+               (RowOk (list-to-vec (reverse xs)) count (next-record s end n b)))))))))
 
   ;; Consume records left to right. A terminator ends a row but never creates a phantom row.
   (def- read-rows ((s str) (i i64) (n i64) (sep i64) (q i64) (o CsvOpts)

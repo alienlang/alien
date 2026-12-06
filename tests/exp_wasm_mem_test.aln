@@ -1,0 +1,117 @@
+;;; tests/exp_wasm_mem_test.aln -- Bounds exp.wasm peak live heap on pathological modules within the default limits
+;;;
+;;; Each case builds one module of 4.5 to 12 MB, compiles (and, where it runs code, instantiates and calls) it with
+;;; wasm-default-config and returns "WASM_MEM_OK" only when every result is exact: a global initialized by a 4,000,000
+;;; step extended-constant i32.add chain, 12 passive element segments of 1,000,000 function indices beside an active
+;;; one called through call_indirect, a 1,500,000 x (local.get 0, drop) function body, 2,500,000 empty blocks and
+;;; 1,000,000 blocks that each branch to their own end. tests/run_exp_pkg_test.aln runs every case in its own process
+;;; under --gc-stats and requires PEAK_LIVE <= 96 MiB: constant expressions and element items were materialized as
+;;; lists (894 MB live for a 15 MB initializer, 556 MB for 16M element items) and code words, fixups and labels as
+;;; 24-byte list cells reversed at the end (195 to 487 MB for 3 to 7.5 MB bodies). Run with --strict-types --caps none.
+
+(import exp.wasm :as w)
+(import result :as r)
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Byte string of a list of byte values.
+(def- bs ((xs (list i64))) -> str
+  (bytes-concat (bs-loop xs nil)))
+
+;; One-byte strings of xs, in order.
+(def- bs-loop ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (bs-loop (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Unsigned LEB128 encoding of n as a byte string.
+(def- ub ((n i64)) -> str
+  (ub-loop n nil))
+
+;; Accumulates the unsigned LEB128 groups of n.
+(def- ub-loop ((n i64) (acc (list i64))) -> str
+  (let ((b (fxand n 127))
+        (rest (fxshr n 7)))
+    (if (fx= rest 0) (bs (reverse (cons b acc))) (ub-loop rest (cons (fxor b 128) acc)))))
+
+;; Section id with its size-prefixed body.
+(def- sec ((id i64) (body str)) -> str
+  (cat (bs (list id)) (ub (len body)) body))
+
+;; Module header followed by the given sections.
+(def- wmod ((secs (list str))) -> str
+  (bytes-concat (cons (bs (list 0 97 115 109 1 0 0 0)) secs)))
+
+;; Code section holding one function body (no locals) of the given instruction bytes.
+(def- code1 ((ins str)) -> str
+  (let ((body (cat (bs (list 0)) ins (bs (list 11)))))
+    (sec 10 (cat (ub 1) (ub (len body)) body))))
+
+;; Instance of a compiled module, or the error.
+(def- inst-of ((bytes str)) -> (r/Result w/WasmInstance str)
+  (match (w/wasm-compile bytes)
+    ((r/Err e) (r/Err e))
+    ((r/Ok m) (w/wasm-instantiate m (map)))))
+
+;; Results of calling export name with args on the instance of bytes, as text (or the error).
+(def- call-text ((bytes str) (name str) (args (list w/WasmVal))) -> str
+  (match (inst-of bytes)
+    ((r/Err e) e)
+    ((r/Ok i) (match (w/wasm-invoke i name args) ((r/Ok o) (w/wasm-vals-str (w/wasmoutcome-vals o))) ((r/Err e) e)))))
+
+;; "WASM_MEM_OK" when got equals want, else a failure naming the case.
+(def- verdict ((label str) (want str) (got str)) -> str
+  (if (equal want got) "WASM_MEM_OK" (cat "FAIL " label ": want " want " got " (if (fx> (len got) 200) (sub got 0 200) got))))
+
+;; Exported immutable i32 global g = i32.const 1 followed by 4,000,000 (i32.const 1, i32.add) steps (12 MB).
+(def case-cexpr () -> str
+  (let* ((init (cat (bs (list 65 1)) (rep (bs (list 65 1 106)) 4000000) (bs (list 11))))
+         (bytes (wmod (list (sec 6 (cat (ub 1) (bs (list 127 0)) init)) (sec 7 (cat (ub 1) (ub 1) "g" (bs (list 3 0))))))))
+    (match (inst-of bytes)
+      ((r/Err e) (verdict "cexpr" "i32:4000001" e))
+      ((r/Ok i) (verdict "cexpr" "i32:4000001"
+                  (match (w/wasm-global-get i "g") ((r/Ok v) (w/wasm-val-str v)) ((r/Err e) e)))))))
+
+;; A 1,000,000-slot table, 12 passive segments of 1,000,000 indices of function 1 (12 MB) and one active segment
+;; placing function 1 at slot 999,999, which the exported f0 calls through call_indirect (f1 returns 42).
+(def case-elems () -> str
+  (let* ((passive (rep (cat (bs (list 1 0)) (ub 1000000) (rep (bs (list 1)) 1000000)) 12))
+         (active (cat (bs (list 0 65)) (bs (list 191 132 61)) (bs (list 11 1 1))))
+         (f0 (cat (bs (list 65)) (bs (list 191 132 61)) (bs (list 17 0 0))))
+         (body0 (cat (bs (list 0)) f0 (bs (list 11))))
+         (body1 (bs (list 0 65 42 11)))
+         (bytes (wmod (list (sec 1 (bs (list 1 96 0 1 127))) (sec 3 (bs (list 2 0 0)))
+                            (sec 4 (cat (bs (list 1 112 0)) (ub 1000000))) (sec 7 (cat (ub 1) (ub 2) "f0" (bs (list 0 0))))
+                            (sec 9 (cat (ub 13) passive active))
+                            (sec 10 (cat (ub 2) (ub (len body0)) body0 (ub (len body1)) body1))))))
+    (verdict "elems" "i32:42" (call-text bytes "f0" nil))))
+
+;; Exported (i32) -> i32 function f: 1,500,000 x (local.get 0, drop) (4.5 MB), then local.get 0 + 1.
+(def case-body () -> str
+  (let ((bytes (wmod (list (sec 1 (bs (list 1 96 1 127 1 127))) (sec 3 (bs (list 1 0))) (sec 7 (cat (ub 1) (ub 1) "f" (bs (list 0 0))))
+                           (code1 (cat (rep (bs (list 32 0 26)) 1500000) (bs (list 32 0 65 1 106))))))))
+    (verdict "body" "i32:42" (call-text bytes "f" (list (w/wasm-i32 41))))))
+
+;; Exported () -> i32 function f: 2,500,000 x (block end) (7.5 MB), then i32.const 7.
+(def case-blocks () -> str
+  (let ((bytes (wmod (list (sec 1 (bs (list 1 96 0 1 127))) (sec 3 (bs (list 1 0))) (sec 7 (cat (ub 1) (ub 1) "f" (bs (list 0 0))))
+                           (code1 (cat (rep (bs (list 2 64 11)) 2500000) (bs (list 65 7))))))))
+    (verdict "blocks" "i32:7" (call-text bytes "f" nil))))
+
+;; Exported () -> i32 function f: 1,000,000 x (block br 0 end) (5 MB), then i32.const 9.
+(def case-brs () -> str
+  (let ((bytes (wmod (list (sec 1 (bs (list 1 96 0 1 127))) (sec 3 (bs (list 1 0))) (sec 7 (cat (ub 1) (ub 1) "f" (bs (list 0 0))))
+                           (code1 (cat (rep (bs (list 2 64 12 0 11)) 1000000) (bs (list 65 9))))))))
+    (verdict "brs" "i32:9" (call-text bytes "f" nil))))
+
+;; Runs every case in one process (the per-case heap bounds come from tests/run_exp_pkg_test.aln).
+(def main () -> str
+  (let ((rs (list (case-cexpr) (case-elems) (case-body) (case-blocks) (case-brs))))
+    (if (and (equal (nth 0 rs) "WASM_MEM_OK") (equal (nth 1 rs) "WASM_MEM_OK") (equal (nth 2 rs) "WASM_MEM_OK")
+             (equal (nth 3 rs) "WASM_MEM_OK") (equal (nth 4 rs) "WASM_MEM_OK"))
+      "WASM_MEM_OK"
+      (string-join rs "; "))))
