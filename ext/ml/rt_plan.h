@@ -2231,6 +2231,9 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
 
             if (!s) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
+            /* CR3-W2 begin: f32 exp / silu / rsqrt run on the stream-ordered CUDA vec kernels (plan + graph safe). */
+            if (st->is_cuda) return rt_cuda_vec_unary(st, op->sub_op, s, out_h, errcode, errbuf, errsz);
+            /* CR3-W2 end */
             return rt_op_ew_unary(st, op->sub_op, s, out_h, errcode, errbuf, errsz);
         }
         case POP_EW_BINARY: {
@@ -2238,7 +2241,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
 
             if (!sa || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
-            /* CR2-W3 begin: equal-numel f32 add / sub / mul / div run on the CUDA vec kernels. */
+            /* CR2-W3 begin: equal-numel f32 add / sub / mul / div (and CR3-W2 NaN-propagating max) run on the CUDA vec kernels. */
             if (st->is_cuda) return rt_cuda_vec_bin(st, op->sub_op, sa, sb, out_h, errcode, errbuf, errsz);
             /* CR2-W3 end */
             return rt_op_ew_binary(st, op->sub_op, sa, sb, out_h, errcode, errbuf, errsz);
