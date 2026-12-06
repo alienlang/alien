@@ -1,8 +1,8 @@
 ;;; lib/acr_tls_crypto.aln -- TLS 1.3 crypto primitives shared by lib/acr_tls.aln
 ;;; Byte helpers, HKDF-SHA256 and the
 ;;; TLS 1.3 key schedule, SHA-512, Ed25519 table helpers, NIST P-256 ECDSA, RSA-PSS/PKCS1-SHA256 and DER builders.
-;;; Its few macros only emit constants and lane expressions: the Ed25519 base-point comb table (computed at compile
-;;; time with exact integers), the SHA-512 constant tables and the SHA-512 32-bit lane rotations.
+;;; Its few macros only emit constants and lane expressions: the SHA-512 constant tables and the SHA-512 32-bit lane
+;;; rotations (the Ed25519 base-point comb table lives with the shared field arithmetic in exp.crypto_field25519).
 ;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file.
 
 (module acr_tls_crypto
@@ -11,7 +11,7 @@
     word64-hi word64-lo word64-be u16-be-at u24-be-at decimal-to-le32 le32-decimal u32 zero-bytes tls-cipher-key-len
     hkdf-extract-impl hkdf-expand-impl hkdf-expand-label-impl derive-secret-impl zero-key
     tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl
-    ed-identity ed-table-store ed-table-entry ed-comb-digits ed-comb-entry ed-expand-secret
+    ed-identity ed-table-store ed-table-entry ed-expand-secret
     ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
     ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
     der-bitstring ed25519-oid P256Point)
@@ -357,97 +357,6 @@
     (let ((m (ed-table-masks digit secret)))
       (list (ed-table-coord tbl m digit 0) (ed-table-coord tbl m digit 5)
             (ed-table-coord tbl m digit 10) (ed-table-coord tbl m digit 15))))
-
-  ;; Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
-  ;; string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
-  ;; five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
-  (defmacro ed-comb-table-lit ()
-    (let* ((p 57896044618658097711785492504343953926634992332820282019728792003956564819949)
-           (pow (lambda (self b e acc)
-                  (if (= e 0) acc
-                    (self self (mod (* b b) p) (/ e 2) (if (= (mod e 2) 1) (mod (* acc b) p) acc)))))
-           (inv (lambda (x) (pow pow (mod x p) (- p 2) 1)))
-           (d (mod (* -121665 (inv 121666)) p))
-           (add (lambda (a b)
-                  (let* ((x1 (car a)) (y1 (cdr a)) (x2 (car b)) (y2 (cdr b))
-                         (k (mod (* d x1 x2 y1 y2) p))
-                         (q (inv (* (+ 1 k) (- 1 k)))))
-                    (cons (mod (* (+ (* x1 y2) (* y1 x2)) (- 1 k) q) p)
-                          (mod (* (+ (* y1 y2) (* x1 x2)) (+ 1 k) q) p)))))
-           (limbs (lambda (self v i acc)
-                    (if (= i 5) acc
-                      (let ((r 2251799813685248))
-                        (self self (/ v r) (+ i 1) (cons (sub (bytes-u64 (mod v r)) 0 7) acc))))))
-           (niels (lambda (pt acc)
-                    (let ((x (car pt)) (y (cdr pt)))
-                      (limbs limbs (mod (* 2 d x y) p) 0
-                        (limbs limbs (mod (- y x) p) 0 (limbs limbs (mod (+ y x) p) 0 acc))))))
-           (dbl (lambda (self pt n) (if (= n 0) pt (self self (add pt pt) (- n 1)))))
-           (entries (lambda (self base cur k acc)
-                      (let ((acc (niels cur acc)))
-                        (if (= k 8) (cons (dbl dbl cur 5) acc) (self self base (add cur base) (+ k 1) acc)))))
-           (tables (lambda (self base j acc)
-                     (if (= j 32) acc
-                       (let ((r (entries entries base base 1 acc))) (self self (car r) (+ j 1) (cdr r))))))
-           (b (cons 15112221349535400772501151409588531511454012693041857206046113283949847762202
-                    46316835694926478169428394003475163141307993866256225615783033603165251855960)))
-      (bytes-concat (reverse (tables tables b 0 nil)))))
-
-  ;; The comb table above as a static constant string.
-  (def- ed-comb-table () -> str (ed-comb-table-lit))
-
-  ;; Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
-  ;; arithmetic carries only, so no step branches on a secret nibble.
-  (def- ed-comb-recode ((s str) (i i64) (carry i64) (e (!i64-vec 64))) -> (i64-vec 64)
-    (if (fx= i 64) e
-      (let* ((v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) 15) carry))
-             (c (if (fx= i 63) 0 (fxshr (fx+ v 8) 4)))
-             ((e (!i64-vec 64)) (put e i (fx- v (fxshl c 4)))))
-        (ed-comb-recode s (fx+ i 1) c e))))
-
-  ;; Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
-  ;; scalar, so the range check never depends on secret data.
-  (def ed-comb-digits ((s str)) -> (i64-vec 64)
-    (if (or (not (fx= (len s) 32)) (fx>= (byte s 31) 128)) (error "Ed25519 comb scalar must be below 2^255")
-      (ed-comb-recode s 0 0 (i64-vec-make 64 0))))
-
-  ;; All-ones when a equals b (both in 0..15), else zero, without a branch.
-  (def- ct-eq-mask ((a i64) (b i64)) -> i64
-    (fx- 0 (fxand (fxshr (fx- (fxxor a b) 1) 8) 1)))
-
-  ;; One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
-  (def- ed-comb-limb ((tbl str) (off i64) (m (i64-vec 9))) -> i64
-    (fxor (fxor (fxor (fxand (i64-vec-ref m 1) (bytes-u56-at tbl off))
-                      (fxand (i64-vec-ref m 2) (bytes-u56-at tbl (fx+ off 105))))
-                (fxor (fxand (i64-vec-ref m 3) (bytes-u56-at tbl (fx+ off 210)))
-                      (fxand (i64-vec-ref m 4) (bytes-u56-at tbl (fx+ off 315)))))
-          (fxor (fxor (fxand (i64-vec-ref m 5) (bytes-u56-at tbl (fx+ off 420)))
-                      (fxand (i64-vec-ref m 6) (bytes-u56-at tbl (fx+ off 525))))
-                (fxor (fxand (i64-vec-ref m 7) (bytes-u56-at tbl (fx+ off 630)))
-                      (fxand (i64-vec-ref m 8) (bytes-u56-at tbl (fx+ off 735)))))))
-
-  ;; Read the five limbs of a coordinate and include the identity limb under mask m[0].
-  (def- ed-comb-coord ((tbl str) (off i64) (m (i64-vec 9)) (one i64)) -> Field
-    (make-field (fxor (ed-comb-limb tbl off m) (fxand one (i64-vec-ref m 0)))
-                (ed-comb-limb tbl (fx+ off 7) m) (ed-comb-limb tbl (fx+ off 14) m)
-                (ed-comb-limb tbl (fx+ off 21) m) (ed-comb-limb tbl (fx+ off 28) m)))
-
-  ;; Masks selecting entry |digit| (0 meaning the identity) of a comb row.
-  (def- ed-comb-masks ((a i64) (m (!i64-vec 9)) (j i64)) -> (i64-vec 9)
-    (if (fx= j 9) m
-      (let (((m (!i64-vec 9)) (put m j (ct-eq-mask a j)))) (ed-comb-masks a m (fx+ j 1)))))
-
-  ;; Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
-  ;; with a full masked scan of the row; the caller applies the sign with masked selection.
-  (def ed-comb-entry ((row i64) (digit i64)) -> (pair (list Field) i64)
-    (let* ((neg (fxxor (fxshr (fx+ digit 16) 4) 1))
-           (a (fx- digit (fx* (fx* 2 neg) digit)))
-           (m (ed-comb-masks a (i64-vec-make 9 0) 0))
-           (tbl (ed-comb-table))
-           (base (fx* row 840)))
-      (cons (list (ed-comb-coord tbl base m 1) (ed-comb-coord tbl (fx+ base 35) m 1)
-                  (ed-comb-coord tbl (fx+ base 70) m 0))
-            neg)))
 
   ;; Expand Ed25519 secret: returns (cons scalar prefix).
   (def ed-expand-secret ((seed str)) -> (pair str str)

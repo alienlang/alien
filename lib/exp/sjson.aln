@@ -267,20 +267,74 @@
             (strbuf-push-str! out suffix)))
         (write-str-loop s 0 i n suffix (compact-byte out 34)))))
 
-  ;; Encode an array directly into the shared output without staging punctuation or element chunks.
-  (def- write-vec ((v JsonArr) (i i64) (n i64) (depth i64) (out !strbuf)) -> !strbuf
+  ;; Encode an array directly into the shared output without staging punctuation or element chunks; every element
+  ;; is written with the element shape hint eshape.
+  (def- write-vec ((v JsonArr) (i i64) (n i64) (depth i64) (eshape any) (out !strbuf)) -> !strbuf
     (if (fx>= i n) (compact-byte out 93)
       (let (((out !strbuf) (if (fx= i 0) out (compact-byte out 44))))
-        (write-vec v (fx+ i 1) n depth (write-compact (at v i) depth out)))))
+        (write-vec v (fx+ i 1) n depth eshape (write-compact (at v i) depth eshape out)))))
 
-  ;; Emit object keys in map-keys order, rejecting non-string keys before writing their values.
-  (def- write-map ((m (map any any)) (ks (list any)) (first bool) (depth i64) (out !strbuf)) -> !strbuf
+  ;; Emit object keys in map-keys order, rejecting non-string keys before writing their values; kids holds the shape
+  ;; hints of the values, aligned with ks, or nil.
+  (def- write-map ((m (map any any)) (ks (list any)) (kids (list any)) (first bool) (depth i64) (out !strbuf)) -> !strbuf
     (if (null ks) (compact-byte out 125)
       (let ((k (car ks)))
         (if (not (stringp k)) (error "exp.sjson/encode: JSON object keys must be strings")
           (let* (((out !strbuf) (if first out (compact-byte out 44)))
                  ((out !strbuf) (write-str k "\":" out)))
-            (write-map m (cdr ks) nil depth (write-compact (get m k) depth out)))))))
+            (write-map m (cdr ks) (if (null kids) nil (cdr kids)) nil depth
+                       (write-compact (get m k) depth (if (null kids) nil (car kids)) out)))))))
+
+  ;; Shape hints let same-shaped siblings (the rows of an array) reuse one canonical key order instead of sorting
+  ;; their keys again: a map whose keys are all strings has the shape (vec 0 key-count keys kid-shapes), kid-shapes
+  ;; aligned with keys; an array has (vec 1 element-shape); anything else has nil. A shape covers at most levels
+  ;; levels and budget nodes (one per map key, array or other value) and is nil below them, so a huge or shared (DAG)
+  ;; first element costs a bounded number of steps before anything is written; the remaining budget is returned.
+  (def- shape-of ((v any) (depth i64) (levels i64) (budget i64)) -> (values any i64)
+    (cond
+      ((or (fx>= depth 128) (fx<= levels 0) (fx<= budget 0)) (values nil budget))
+      ((mapp v)
+       (let ((k (len v)))
+         (if (or (fx= k 0) (fx> k budget))
+           (values nil (fx- budget 1))
+           (let ((ks (map-keys v)))
+             (if (not (string-list-p ks))
+               (values nil (fx- budget k))
+               (bind (kids (rest i64)) (kid-shapes v ks (fx+ depth 1) (fx- levels 1) (fx- budget k) nil)
+                 (values (vec 0 k ks kids) rest)))))))
+      ((and (vecp v) (fx> (len v) 0))
+       (bind (e (rest i64)) (shape-of (at v 0) (fx+ depth 1) (fx- levels 1) (fx- budget 1))
+         (values (vec 1 e) rest)))
+      (t (values nil (fx- budget 1)))))
+
+  ;; t when every element of xs is a string.
+  (def- string-list-p ((xs (list any))) -> bool
+    (or (null xs) (and (stringp (car xs)) (string-list-p (cdr xs)))))
+
+  ;; The shapes of a map's values in key order, sharing one node budget; returns them and the budget left.
+  (def- kid-shapes ((m (map any any)) (ks (list any)) (depth i64) (levels i64) (budget i64) (acc (list any)))
+    -> (values (list any) i64)
+    (if (null ks)
+      (values (reverse acc) budget)
+      (bind (kid (rest i64)) (shape-of (get m (car ks)) depth levels budget)
+        (kid-shapes m (cdr ks) depth levels rest (cons kid acc)))))
+
+  ;; t when every key of a shape is in m.
+  (def- all-has-p ((m (map any any)) (ks (list any))) -> bool
+    (or (null ks) (and (has m (car ks)) (all-has-p m (cdr ks)))))
+
+  ;; t when m has exactly the key set of a map shape, so (map-keys m) equals the shape's sorted key list.
+  (def- map-shape-p ((m (map any any)) (shape any)) -> bool
+    (and (vecp shape) (fx= (at shape 0) 0) (fx= (len m) (at shape 1)) (all-has-p m (at shape 2))))
+
+  ;; The element hint for an array: the one its own shape carries, else the first element's shape when there are
+  ;; several elements to share it (at most 8 levels and 256 nodes, and no more than 8 nodes per element, so building
+  ;; hints never costs more than a fixed multiple of the output).
+  (def- vec-elem-shape ((v JsonArr) (shape any) (depth i64)) -> any
+    (cond
+      ((and (vecp shape) (fx= (at shape 0) 1)) (at shape 1))
+      ((fx< (len v) 2) nil)
+      (t (bind (e (rest i64)) (shape-of (at v 0) (fx+ depth 1) 8 (if (fx< (len v) 32) (fx* 8 (len v)) 256)) e))))
 
   ;; Return a complete literal or raise for value kinds that have no JSON encoding.
   (def- compact-literal ((v any)) -> str
@@ -292,15 +346,17 @@
           ((pairp v) (error "exp.sjson/encode: lists are not JSON values (use vec for arrays)"))
           (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
 
-  ;; Carry one affine output through the compact encoder, including nested values.
-  (def- write-compact ((v any) (depth i64) (out !strbuf)) -> !strbuf
+  ;; Carry one affine output through the compact encoder, including nested values; shape is a same-shaped sibling's
+  ;; hint (or nil), so a map with exactly its key set reuses the sorted keys.
+  (def- write-compact ((v any) (depth i64) (shape any) (out !strbuf)) -> !strbuf
     (cond ((stringp v) (write-str v "\"" out))
           ((vecp v)
            (if (fx>= depth 128) (error "exp.sjson/encode: nesting depth exceeds 128")
-             (write-vec v 0 (len v) (fx+ depth 1) (compact-byte out 91))))
+             (write-vec v 0 (len v) (fx+ depth 1) (vec-elem-shape v shape depth) (compact-byte out 91))))
           ((mapp v)
-           (if (fx>= depth 128) (error "exp.sjson/encode: nesting depth exceeds 128")
-             (write-map v (map-keys v) t (fx+ depth 1) (compact-byte out 123))))
+           (cond ((fx>= depth 128) (error "exp.sjson/encode: nesting depth exceeds 128"))
+                 ((map-shape-p v shape) (write-map v (at shape 2) (at shape 3) t (fx+ depth 1) (compact-byte out 123)))
+                 (t (write-map v (map-keys v) nil t (fx+ depth 1) (compact-byte out 123)))))
           (t (let ((lit (compact-literal v)))
                (compact-room out (len lit) (strbuf-push-str! out lit))))))
 
@@ -366,7 +422,7 @@
   ;; Encodes an Alien value into compact RFC 8259 JSON with sorted object keys.
   (def encode ((v any)) -> str
     (if (or (stringp v) (vecp v) (mapp v))
-      (strbuf-to-str (write-compact v 0 (strbuf-new 256)))
+      (strbuf-to-str (write-compact v 0 nil (strbuf-new 256)))
       (compact-literal v)))
 
   ;; Encodes an Alien value into 2-space indented RFC 8259 JSON with sorted object keys.
@@ -486,9 +542,13 @@
                  (117 (parse-str-unicode s i n chunks k1))
                  (else (values nil (cat "sjson: invalid escape sequence at offset " (str i)) i))))))))))
 
-  ;; Parses a JSON string literal starting at the byte immediately after its opening quote.
+  ;; Parses a JSON string literal starting at the byte immediately after its opening quote. An escape-free ASCII body
+  ;; ends at the first special byte, so it costs one SIMD scan and one copy; any other body takes the full loop.
   (def- parse-string ((s str) (i i64) (n i64)) -> (values bool any i64)
-    (parse-str-loop s i n nil 0))
+    (let ((j (bytes-find-json-special s i n)))
+      (if (and (fx< j n) (fx= (byte s j) 34))
+        (values t (sub s i j) (fx+ j 1))
+        (parse-str-loop s i n nil 0))))
 
   ;; Scans and folds up to 18 decimal digits in a single pass without a token copy, returning (values acc end-pos).
   (def- scan-int-fast ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
@@ -529,7 +589,31 @@
              (values nil (cat "sjson: integer literal exceeds 4300 digits at offset " (str start)) start))
             (t (values t (string-to-number (sub s start p3)) p3)))))))
 
-  ;; Parses a strict RFC 8259 number at s[start..n) in one pass on the <=18-digit integer fast path.
+  ;; Exact binary64 powers of ten 10^1..10^15 for the Clinger fast path (every one is exactly representable).
+  (def- pow10-f64 ((k i64)) -> f64
+    (case k
+      (1 10.0) (2 100.0) (3 1000.0) (4 10000.0) (5 100000.0) (6 1000000.0) (7 10000000.0) (8 100000000.0)
+      (9 1000000000.0) (10 10000000000.0) (11 100000000000.0) (12 1000000000000.0) (13 10000000000000.0)
+      (14 100000000000000.0) (else 1000000000000000.0)))
+
+  ;; Clinger's fast path for a plain decimal of at most 15 significant digits with no exponent: the significand and
+  ;; 10^k are exact doubles, so one correctly rounded division yields the same bits as the full parse. dot is the
+  ;; '.' index and acc the integer-part value; an exponent, more digits or a malformed fraction falls back to
+  ;; parse-number-slow, which owns every error message.
+  (def- parse-float-fast ((s str) (start i64) (p1 i64) (dot i64) (acc i64) (n i64) (neg bool)) -> (values bool any i64)
+    (let* ((f0 (fx+ dot 1))
+           (room (fx- 15 (fx- dot p1)))
+           (lim (if (fx< (fx+ f0 room) n) (fx+ f0 room) n)))
+      (if (or (fx<= room 0) (fx>= f0 n) (not (digit-p (byte s f0))))
+        (parse-number-slow s start p1 dot n)
+        (bind ((m i64) (e i64)) (scan-int-fast s f0 lim acc)
+          (if (and (fx< e n) (let ((b (byte s e))) (or (digit-p b) (fx= b 101) (fx= b 69))))
+            (parse-number-slow s start p1 dot n)
+            (let ((fv (f64/ (f64 m) (pow10-f64 (fx- e f0)))))
+              (values t (if neg (f64* -1.0 fv) fv) e)))))))
+
+  ;; Parses a strict RFC 8259 number at s[start..n) in one pass on the <=18-digit integer fast path (short decimals
+  ;; take the Clinger path).
   (def- parse-number ((s str) (start i64) (n i64)) -> (values bool any i64)
     (let* ((neg (and (fx< start n) (fx= (byte s start) 45)))
            (p1 (if neg (fx+ start 1) start)))
@@ -547,7 +631,8 @@
                    (cond
                      ((and (fx>= nb 48) (fx<= nb 57))
                       (values nil (cat "sjson: leading zero not allowed at offset " (str p1)) p1))
-                     ((or (fx= nb 46) (fx= nb 101) (fx= nb 69))
+                     ((fx= nb 46) (parse-float-fast s start p1 p2 0 n neg))
+                     ((or (fx= nb 101) (fx= nb 69))
                       (parse-number-slow s start p1 p2 n))
                      (t (values t 0 p2)))))))
             (t
@@ -557,28 +642,60 @@
                  (if (fx>= p2 n)
                    (values t (if neg (fx- 0 acc) acc) p2)
                    (let ((nb (byte s p2)))
-                     (if (or (fx= nb 46) (fx= nb 101) (fx= nb 69)
-                             (and (fx>= nb 48) (fx<= nb 57)))
-                       (parse-number-slow s start p1 p2 n)
-                       (values t (if neg (fx- 0 acc) acc) p2))))))))))))
+                     (cond
+                       ((fx= nb 46) (parse-float-fast s start p1 p2 acc n neg))
+                       ((or (fx= nb 101) (fx= nb 69) (and (fx>= nb 48) (fx<= nb 57)))
+                        (parse-number-slow s start p1 p2 n))
+                       (t (values t (if neg (fx- 0 acc) acc) p2)))))))))))))
 
-  ;; Tail-recursively parses comma-separated JSON array elements after '[' into a flat vector.
-  (def- parse-array-loop ((s str) (i i64) (n i64) (depth i64) (acc (list any))) -> (values bool any i64)
+  ;; Parses one array element and the bytes after it: (values ok val next more), where more holds after ',' (next is
+  ;; the following element's first byte) and not after ']' (next is past the bracket); on failure val is the error.
+  (def- array-item ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64 bool)
     (bind ((ok bool) val (next i64)) (parse-value s i n depth)
       (if (not ok)
-        (values nil val next)
-        (let ((acc2 (cons val acc))
-              (p1 (bytes-skip-ws s next)))
+        (values nil val next nil)
+        (let ((p1 (bytes-skip-ws s next)))
           (cond
-            ((fx>= p1 n) (values nil "sjson: unterminated array" p1))
-            ((fx= (byte s p1) 93)
-             (values t (apply vec (reverse acc2)) (fx+ p1 1)))
+            ((fx>= p1 n) (values nil "sjson: unterminated array" p1 nil))
+            ((fx= (byte s p1) 93) (values t val (fx+ p1 1) nil))
             ((fx= (byte s p1) 44)
              (let ((p2 (bytes-skip-ws s (fx+ p1 1))))
                (if (or (fx>= p2 n) (fx= (byte s p2) 93))
-                 (values nil (cat "sjson: trailing comma or unexpected end in array at offset " (str p1)) p1)
-                 (parse-array-loop s p2 n depth acc2))))
-            (t (values nil (cat "sjson: expected ',' or ']' in array at offset " (str p1)) p1)))))))
+                 (values nil (cat "sjson: trailing comma or unexpected end in array at offset " (str p1)) p1 nil)
+                 (values t val p2 t))))
+            (t (values nil (cat "sjson: expected ',' or ']' in array at offset " (str p1)) p1 nil)))))))
+
+  ;; Parses the elements after the first four, consing them onto acc (newest first) until the closing bracket.
+  (def- parse-array-loop ((s str) (i i64) (n i64) (depth i64) (acc (list any))) -> (values bool any i64)
+    (bind ((ok bool) val (next i64) (more bool)) (array-item s i n depth)
+      (cond
+        ((not ok) (values nil val next))
+        (more (parse-array-loop s next n depth (cons val acc)))
+        (t (values t (apply vec (reverse (cons val acc))) next)))))
+
+  ;; Parses a non-empty array's elements from i: up to four are built with one direct vec call (most JSON arrays are
+  ;; that short), longer arrays continue through the list accumulator.
+  (def- parse-array-items ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64)
+    (bind ((ok0 bool) v0 (n0 i64) (m0 bool)) (array-item s i n depth)
+      (cond
+        ((not ok0) (values nil v0 n0))
+        ((not m0) (values t (vec v0) n0))
+        (t
+         (bind ((ok1 bool) v1 (n1 i64) (m1 bool)) (array-item s n0 n depth)
+           (cond
+             ((not ok1) (values nil v1 n1))
+             ((not m1) (values t (vec v0 v1) n1))
+             (t
+              (bind ((ok2 bool) v2 (n2 i64) (m2 bool)) (array-item s n1 n depth)
+                (cond
+                  ((not ok2) (values nil v2 n2))
+                  ((not m2) (values t (vec v0 v1 v2) n2))
+                  (t
+                   (bind ((ok3 bool) v3 (n3 i64) (m3 bool)) (array-item s n2 n depth)
+                     (cond
+                       ((not ok3) (values nil v3 n3))
+                       ((not m3) (values t (vec v0 v1 v2 v3) n3))
+                       (t (parse-array-loop s n3 n depth (list v3 v2 v1 v0)))))))))))))))
 
   ;; Parses a JSON array starting immediately after '[' at incremented nesting depth.
   (def- parse-array ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64)
@@ -586,7 +703,7 @@
       (cond
         ((fx>= p0 n) (values nil "sjson: unterminated array" p0))
         ((fx= (byte s p0) 93) (values t #() (fx+ p0 1)))
-        (t (parse-array-loop s p0 n depth nil)))))
+        (t (parse-array-items s p0 n depth)))))
 
   ;; Tail-recursively parses comma-separated JSON object string-key/value pairs into a HAMT map, rejecting duplicate
   ;; keys (I-JSON, RFC 7493) so parsers cannot disagree about which value wins.
@@ -627,35 +744,39 @@
          (let (((m0 JsonObj) (map)))
            (parse-object-loop s p0 n depth m0))))))
 
-  ;; Parses one RFC 8259 JSON value at s[i..n), enforcing a maximum container nesting depth of 128.
+  ;; Error result for a bad literal or a byte that cannot start a value.
+  (def- bad-token ((msg str) (i i64)) -> (values bool any i64)
+    (values nil (cat msg (str i)) i))
+
+  ;; Parses one RFC 8259 JSON value at s[i..n) through a jump table on its first byte, enforcing a maximum container
+  ;; nesting depth of 128.
   (def- parse-value ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64)
     (if (fx>= i n)
       (values nil "sjson: unexpected end of input" i)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (parse-string s (fx+ i 1) n))
-          ((fx= b 123)
-           (if (fx>= depth 128)
-             (values nil "sjson: nesting depth exceeds 128" i)
-             (parse-object s (fx+ i 1) n (fx+ depth 1))))
-          ((fx= b 91)
-           (if (fx>= depth 128)
-             (values nil "sjson: nesting depth exceeds 128" i)
-             (parse-array s (fx+ i 1) n (fx+ depth 1))))
-          ((fx= b 116)
-           (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "true"))
-             (values t '__sjson_true (fx+ i 4))
-             (values nil (cat "sjson: invalid literal at offset " (str i)) i)))
-          ((fx= b 102)
-           (if (and (fx<= (fx+ i 5) n) (string-eq-at s i "false"))
-             (values t '__sjson_false (fx+ i 5))
-             (values nil (cat "sjson: invalid literal at offset " (str i)) i)))
-          ((fx= b 110)
-           (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "null"))
-             (values t '__sjson_null (fx+ i 4))
-             (values nil (cat "sjson: invalid literal at offset " (str i)) i)))
-          ((or (fx= b 45) (digit-p b)) (parse-number s i n))
-          (t (values nil (cat "sjson: unexpected token at offset " (str i)) i))))))
+      (case (byte s i)
+        (34 (parse-string s (fx+ i 1) n))
+        (123
+         (if (fx>= depth 128)
+           (values nil "sjson: nesting depth exceeds 128" i)
+           (parse-object s (fx+ i 1) n (fx+ depth 1))))
+        (91
+         (if (fx>= depth 128)
+           (values nil "sjson: nesting depth exceeds 128" i)
+           (parse-array s (fx+ i 1) n (fx+ depth 1))))
+        (116
+         (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "true"))
+           (values t '__sjson_true (fx+ i 4))
+           (bad-token "sjson: invalid literal at offset " i)))
+        (102
+         (if (and (fx<= (fx+ i 5) n) (string-eq-at s i "false"))
+           (values t '__sjson_false (fx+ i 5))
+           (bad-token "sjson: invalid literal at offset " i)))
+        (110
+         (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "null"))
+           (values t '__sjson_null (fx+ i 4))
+           (bad-token "sjson: invalid literal at offset " i)))
+        ((45 48 49 50 51 52 53 54 55 56 57) (parse-number s i n))
+        (else (bad-token "sjson: unexpected token at offset " i)))))
 
   ;; Decodes a strict RFC 8259 JSON string, returning (ok . value) or (err . message). src is validated rather
   ;; than guarded, so a non-string input returns (err . "sjson: expected string input") instead of raising.

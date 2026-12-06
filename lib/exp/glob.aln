@@ -192,16 +192,9 @@
   (def- ascii-lower ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
 
-  ;; Returns true when string s[i..n) contains any NUL (0x00) byte.
-  (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
-      (t (has-nul-loop s (fx+ i 1) n))))
-
-  ;; Returns true when string s contains an embedded NUL byte.
+  ;; Returns true when string s contains an embedded NUL byte (one SIMD byte scan).
   (def- has-nul? ((s str)) -> bool
-    (has-nul-loop s 0 (len s)))
+    (fx>= (bytes-find-byte s 0 0) 0))
 
   ;; Allocates an empty 256-bit byte set represented as eight 32-bit fixnum words.
   (def- cset-new () -> !i64-vec
@@ -861,20 +854,18 @@
           (match-fixed-rev ops args classes p0 (fx- pi 1) s (fx- si 1) icase)
           nil))))
 
-  ;; Returns true when byte '/' (47) does not appear in s[i..end).
+  ;; Returns true when byte '/' (47) does not appear in s[i..end) (one SIMD byte scan).
   (def- no-slash-range? ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((fx= (byte s i) 47) nil)
-      (t (no-slash-range? s (fx+ i 1) end))))
+    (or (fx>= i end)
+        (let ((p (bytes-find-byte s i 47))) (or (fx< p 0) (fx>= p end)))))
 
-  ;; Returns true when folded byte target appears at least once in s[i..end).
+  ;; Returns true when folded byte target appears at least once in s[i..end) (a SIMD scan when case-sensitive).
   (def- range-has-byte? ((s str) (i i64) (end i64) (target i64) (icase bool)) -> bool
-    (if (fx>= i end)
-      nil
-      (let* ((raw-b (byte s i))
-             (b (if icase (ascii-lower raw-b) raw-b)))
-        (if (fx= b target) t (range-has-byte? s (fx+ i 1) end target icase)))))
+    (cond
+      ((fx>= i end) nil)
+      ((not icase) (let ((p (bytes-find-byte s i target))) (and (fx>= p 0) (fx< p end))))
+      ((fx= (ascii-lower (byte s i)) target) t)
+      (t (range-has-byte? s (fx+ i 1) end target icase))))
 
   ;; Returns true when at least one folded byte in s[i..end) belongs to class cid.
   (def- range-has-class? ((s str) (i i64) (end i64) (classes i64-vec) (cid i64) (icase bool)) -> bool
@@ -1003,6 +994,56 @@
          (nfa-run-loop ops args classes m s (fx+ i 1) end icase tail-any?
                        next-stamp nxt-base cur-base nl2 b2)))))
 
+  ;; Runs the Thompson NFA for ops[p0..p1) over s[s0..s1) in one stamped frontier buffer.
+  (def- nfa-match-range ((ops i64-vec) (args i64-vec) (classes i64-vec) (p0 i64) (p1 i64)
+                         (s str) (s0 i64) (s1 i64) (icase bool)) -> bool
+    (let* ((stride (fx+ p1 1))
+           (base-a (fx+ 1 stride))
+           (base-b (fx+ base-a stride))
+           (tail-any? (and (fx> p1 p0) (fx= (at ops (fx- p1 1)) (op-star-any))))
+           ((buf !i64-vec) (nfa-add-state ops p1 1 base-a p0 (i64-vec-make (fx+ 1 (fx* 3 stride)) 0)))
+           (clen (at buf 0)))
+      (nfa-run-loop ops args classes p1 s s0 s1 icase tail-any? 1 base-a base-b clen buf)))
+
+  ;; Classifies the ops after a leading '**/' for the segment-start matcher: 1 for fixed tokens and single-segment
+  ;; stars, 2 for fixed tokens ending in one '**' star, 0 for anything else (left to the NFA).
+  (def- gs-tail-shape ((ops i64-vec) (p i64) (p1 i64) (stars bool)) -> i64
+    (if (fx>= p p1)
+      1
+      (let ((op (at ops p)))
+        (cond
+          ((fx<= op 3) (gs-tail-shape ops (fx+ p 1) p1 stars))
+          ((fx= op 4) (gs-tail-shape ops (fx+ p 1) p1 t))
+          ((and (fx= op 5) (fx= (fx+ p 1) p1) (not stars)) 2)
+          (t 0)))))
+
+  ;; Tries the ops ops[yp0..m) after a leading '**/' against s[p..end): the uniform-star matcher for shape 1, the
+  ;; fixed prefix before the final '**' for shape 2.
+  (def- gs-try-at ((ops i64-vec) (args i64-vec) (classes i64-vec) (yp0 i64) (m i64) (shape i64)
+                   (s str) (p i64) (end i64) (icase bool)) -> bool
+    (if (fx= shape 1)
+      (match-star-loop ops args classes m s end icase yp0 p -1 -1 nil)
+      (and (fx<= (fx+ p (fx- (fx- m 1) yp0)) end) (match-fixed-fwd ops args classes yp0 (fx- m 1) s p icase))))
+
+  ;; Tries the ops after '**/' at s[p..end) and after every '/' in that range: '**/' consumes nothing or anything
+  ;; ending in '/', so the rest must match from a segment start.
+  (def- gs-starts-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (yp0 i64) (m i64) (shape i64)
+                        (s str) (p i64) (end i64) (icase bool)) -> bool
+    (or (gs-try-at ops args classes yp0 m shape s p end icase)
+        (let ((q (bytes-find-byte s p 47)))
+          (and (fx>= q 0) (fx< q end) (gs-starts-loop ops args classes yp0 m shape s (fx+ q 1) end icase)))))
+
+  ;; Matches a middle ops[p0..p1) that starts with '**/' by segment starts: 1 or 0 for a match or none, -1 when the
+  ;; rest has another globstar or the span has more than eight '/' (bounding the retries), leaving it to the NFA.
+  (def- match-gs-middle ((ops i64-vec) (args i64-vec) (classes i64-vec) (p0 i64) (p1 i64)
+                         (s str) (s0 i64) (s1 i64) (icase bool)) -> i64
+    (let ((shape (gs-tail-shape ops (fx+ p0 2) p1 nil)))
+      (cond
+        ((fx= shape 0) -1)
+        ((fx> (count-slashes s s0 s1 0) 8) -1)
+        ((gs-starts-loop ops args classes (fx+ p0 2) p1 shape s s0 s1 icase) 1)
+        (t 0))))
+
   ;; Verifies mandatory byte/class prefilters on long non-trivial middle spans before matching.
   (def- prefilter-range? ((br GlobBranch) (s str) (start i64) (end i64)) -> bool
     (let ((icase (globbranch-case-insensitive? br))
@@ -1054,20 +1095,21 @@
                    (no-slash-range? s mid-s0 mid-s1))
                   ((and (fx= mid-plen 2) (fx= (at ops mid-p0) (op-gs-enter)))
                    (or (fx= mid-s0 mid-s1) (fx= (byte s (fx- mid-s1 1)) 47)))
+                  ;; '**/' then '*' matches any middle: split it after its last '/' (or before it when it has none).
+                  ((and (fx= mid-plen 3) (fx= (at ops mid-p0) (op-gs-enter))
+                        (fx= (at ops (fx+ mid-p0 2)) (op-star-nonslash)))
+                   t)
                   ((and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end)))
                    nil)
                   ((fx= kind 2)
                    (match-star-loop ops args classes mid-p1 s mid-s1 icase mid-p0 mid-s0 -1 -1 nil))
                   (t
-                   (let* ((stride (fx+ mid-p1 1))
-                          (base-a (fx+ 1 stride))
-                          (base-b (fx+ base-a stride))
-                          (tail-any? (and (fx> mid-p1 mid-p0) (fx= (at ops (fx- mid-p1 1)) (op-star-any))))
-                          ((buf !i64-vec) (nfa-add-state ops mid-p1 1 base-a mid-p0
-                                                         (i64-vec-make (fx+ 1 (fx* 3 stride)) 0)))
-                          (clen (at buf 0)))
-                     (nfa-run-loop ops args classes mid-p1 s mid-s0 mid-s1 icase tail-any?
-                                   1 base-a base-b clen buf))))))))))))
+                   (let ((gs (if (and (fx> mid-plen 2) (fx= (at ops mid-p0) (op-gs-enter)))
+                               (match-gs-middle ops args classes mid-p0 mid-p1 s mid-s0 mid-s1 icase)
+                               -1)))
+                     (if (fx>= gs 0)
+                       (fx= gs 1)
+                       (nfa-match-range ops args classes mid-p0 mid-p1 s mid-s0 mid-s1 icase)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public Glob compilation and matching API
@@ -1128,11 +1170,13 @@
            (res/Ok (match-branches-loop brs 0 (vec-len brs) path plen)))))))
 
   ;; Convenience predicate matching path against g; returns nil on oversized/NUL paths (use
-  ;; glob-matches-checked for fail-closed error handling).
+  ;; glob-matches-checked for fail-closed error handling). Applies the same checks without building a Result.
   (def glob-matches? ((g Glob) (path str)) -> bool
-    (match (glob-matches-checked g path)
-      ((res/Ok b) b)
-      ((res/Err _) nil)))
+    (let ((plen (len path)))
+      (and (fx<= plen (glob-max-path-bytes g))
+           (not (has-nul? path))
+           (let ((brs (glob-branches g)))
+             (match-branches-loop brs 0 (vec-len brs) path plen)))))
 
   ;; Compiles pattern with opts and matches path in one step, returning (res/Err "glob: ...") on invalid inputs.
   (def (glob-match-str-opts? n) ((pattern str) (path str) (opts (GlobOpts n))) -> (res/Result bool str)
@@ -1356,11 +1400,10 @@
               ((res/Err _) (values "" eff-dir? t))
               ((res/Ok segs) (values (join-segs-loop path (reverse segs) (strbuf-new n)) eff-dir? nil))))))))
 
-  ;; Counts the number of '/' separators in normalized path[i..n) (segments = slashes + 1).
+  ;; Counts the '/' separators in path[i..n) with SIMD byte scans (for a normalized path, segments = slashes + 1).
   (def- count-slashes ((path str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (count-slashes path (fx+ i 1) n (if (fx= (byte path i) 47) (fx+ acc 1) acc))))
+    (let ((q (if (fx>= i n) -1 (bytes-find-byte path i 47))))
+      (if (or (fx< q 0) (fx>= q n)) acc (count-slashes path (fx+ q 1) n (fx+ acc 1)))))
 
   ;; Fills seg-ends[0..k-1] with the exclusive end offset of each prefix 0..k-1 of norm-path.
   (def- fill-seg-ends ((path str) (i i64) (n i64) (d i64) (se !i64-vec)) -> i64-vec

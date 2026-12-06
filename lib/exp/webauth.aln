@@ -153,6 +153,13 @@
   (def- jwt-header ((algorithm str)) -> str
     (cat "{\"alg\":\"" algorithm "\",\"typ\":\"JWT\"}"))
 
+  ;; The unpadded base64url form of jwt-header: a constant for each supported algorithm.
+  (def- jwt-header-b64 ((algorithm str)) -> str
+    (cond ((equal algorithm "HS256") "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9")
+          ((equal algorithm "HS512") "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9")
+          ((equal algorithm "EdDSA") "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9")
+          (t (crypto/base64url-nopad-encode (jwt-header algorithm)))))
+
   ;; Apply the explicit signing algorithm only after checking payload syntax and output length.
   (def- (jwt-sign a b) ((algorithm str) (raw-key a) (raw-payload b)) -> (res/Result str str)
     (let ((key (vec-ref (vec 0 raw-key) 1)) (payload (vec-ref (vec 0 raw-payload) 1)))
@@ -160,7 +167,7 @@
             ((not (stringp payload)) (bad "expected JSON payload string"))
             ((fx> (len payload) (byte-limit)) (bad "JWT exceeds byte limit"))
             ((not (jwt-object-p payload)) (bad "invalid JWT claims object"))
-            (t (let* ((input (cat (crypto/base64url-nopad-encode (jwt-header algorithm)) "."
+            (t (let* ((input (cat (jwt-header-b64 algorithm) "."
                                      (crypto/base64url-nopad-encode payload)))
                          (sig-len (fx/ (fx+ (fx* (signature-size algorithm) 4) 2) 3)))
                     (if (fx> (fx+ (fx+ (len input) 1) sig-len) (byte-limit))
@@ -180,14 +187,16 @@
   ;; Sign a compact EdDSA JWT with a raw Ed25519 seed.
   (def (jwt-sign-ed25519 a b) ((seed a) (payload b)) -> (res/Result str str) (jwt-sign "EdDSA" seed payload))
 
-  ;; Require strict JOSE header JSON and reject unsupported critical extensions.
+  ;; Require strict JOSE header JSON and reject unsupported critical extensions. The header this module signs is
+  ;; accepted by comparison alone: it decodes to exactly that JSON, which passes every check below.
   (def- jwt-header-p ((encoded str) (algorithm str)) -> bool
-    (match (crypto/base64url-nopad-decode encoded)
-      ((res/Err _e) nil)
-      ((res/Ok text)
-       (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
-         (and (car parsed) (mapp hdr) (equal (get hdr "alg") algorithm)
-              (not (has hdr "crit")) (not (has hdr "b64")))))))
+    (or (equal encoded (jwt-header-b64 algorithm))
+        (match (crypto/base64url-nopad-decode encoded)
+          ((res/Err _e) nil)
+          ((res/Ok text)
+           (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
+             (and (car parsed) (mapp hdr) (equal (get hdr "alg") algorithm)
+                  (not (has hdr "crit")) (not (has hdr "b64"))))))))
 
   ;; Verify the original compact signing input without algorithm fallback or key discovery.
   (def- jwt-signature-p ((algorithm str) (key str) (input str) (signature str)) -> bool

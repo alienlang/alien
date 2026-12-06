@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 81 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated
@@ -60,7 +60,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_crypto
 
-# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 import exp.crypto_field25519
 
@@ -441,142 +441,6 @@ def acr_tls_crypto__ed_table_entry(tbl: Annotated[list[int], 320], digit: int, s
         ed_table_coord(tbl, m, digit, 10),
         ed_table_coord(tbl, m, digit, 15)
     ]
-
-# Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
-# string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
-# five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
-# macro
-def acr_tls_crypto__ed_comb_table_lit():
-    p = 57896044618658097711785492504343953926634992332820282019728792003956564819949
-    pow = (lambda self, b, e, acc: (
-        acc
-        if al_num_eq(e, 0)
-        else self(self, ((b * b) % p), al_div(e, 2), (((acc * b) % p) if al_num_eq((e % 2), 1) else acc))
-    ))
-    inv = (lambda x: pow(pow, (x % p), (p - 2), 1))
-    d = ((-121665 * inv(121666)) % p)
-    add = (lambda a, b: (
-        lambda x1:
-            (
-                lambda y1:
-                    (
-                        lambda x2:
-                            (
-                                lambda y2:
-                                    (
-                                        lambda k:
-                                            (
-                                                lambda q:
-                                                    cons(((((x1 * y2) + (y1 * x2)) * (1 - k) * q) % p), ((((y1 * y2) + (x1 * x2)) * (1 + k) * q) % p))
-                                            )(inv(((1 + k) * (1 - k))))
-                                    )(((d * x1 * x2 * y1 * y2) % p))
-                            )(tail(b))
-                    )(head(b))
-            )(tail(a))
-    )(head(a)))
-    limbs = (lambda self, v, i, acc: (
-        acc
-        if al_num_eq(i, 5)
-        else (
-            lambda r:
-                self(self, al_div(v, r), (i + 1), cons(al_sub((bytes_u64((v % r))), 0, 7), acc))
-        )(2251799813685248)
-    ))
-    niels = (lambda pt, acc: (
-        lambda x, y:
-            limbs(limbs, ((2 * d * x * y) % p), 0, limbs(limbs, ((y - x) % p), 0, limbs(limbs, ((y + x) % p), 0, acc)))
-    )(head(pt), tail(pt)))
-    dbl = (lambda self, pt, n: (pt if al_num_eq(n, 0) else self(self, add(pt, pt), (n - 1))))
-    entries = (lambda self, base, cur, k, acc: (
-        lambda acc_2:
-            (
-                cons(dbl(dbl, cur, 5), acc_2)
-                if al_num_eq(k, 8)
-                else self(self, base, add(cur, base), (k + 1), acc_2)
-            )
-    )(niels(cur, acc)))
-    tables = (lambda self, base, j, acc: (
-        acc
-        if al_num_eq(j, 32)
-        else (lambda r: self(self, head(r), (j + 1), tail(r)))(entries(entries, base, base, 1, acc))
-    ))
-    b = cons(
-        15112221349535400772501151409588531511454012693041857206046113283949847762202,
-        46316835694926478169428394003475163141307993866256225615783033603165251855960
-    )
-    return bytes_concat(reverse(tables(tables, b, 0, None)))
-
-# The comb table above as a static constant string.
-# local
-def acr_tls_crypto__ed_comb_table() -> str:
-    return acr_tls_crypto__ed_comb_table_lit()
-
-# Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
-# arithmetic carries only, so no step branches on a secret nibble.
-# local
-def acr_tls_crypto__ed_comb_recode(s: str, i: int, carry: int, e: Annotated[list[int], 64]) -> Annotated[list[int], 64]:
-    if al_num_eq(i, 64):
-        return e
-    else:
-        v = al_wrap((((al_at(s, (i >> 1)) >> (al_wrap(((i & 1) << 2)) & 63)) & 15) + carry))
-        c = (0 if al_num_eq(i, 63) else (al_wrap((v + 8)) >> 4))
-        e_2: Annotated[list[int], 64] = map_put(e, i, al_wrap((v - al_wrap((c << 4)))))
-        return acr_tls_crypto__ed_comb_recode(s, al_wrap((i + 1)), c, e_2)
-
-# Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
-# scalar, so the range check never depends on secret data.
-def acr_tls_crypto__ed_comb_digits(s: str) -> Annotated[list[int], 64]:
-    if ((not al_num_eq(al_len(s), 32)) or (al_at(s, 31) >= 128)):
-        raise RuntimeError("Ed25519 comb scalar must be below 2^255")
-    else:
-        return acr_tls_crypto__ed_comb_recode(s, 0, 0, ([0] * 64))
-
-# All-ones when a equals b (both in 0..15), else zero, without a branch.
-# local
-def acr_tls_crypto__ct_eq_mask(a: int, b: int) -> int:
-    return al_wrap((0 - ((al_wrap(((a ^ b) - 1)) >> 8) & 1)))
-
-# One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
-# local
-def acr_tls_crypto__ed_comb_limb(tbl: str, off: int, m: Annotated[list[int], 9]) -> int:
-    return ((((m[1] & bytes_u56_at(tbl, off)) | (m[2] & bytes_u56_at(tbl, al_wrap((off + 105))))) | ((m[3] & bytes_u56_at(tbl, al_wrap((off + 210)))) | (m[4] & bytes_u56_at(tbl, al_wrap((off + 315)))))) | (((m[5] & bytes_u56_at(tbl, al_wrap((off + 420)))) | (m[6] & bytes_u56_at(tbl, al_wrap((off + 525))))) | ((m[7] & bytes_u56_at(tbl, al_wrap((off + 630)))) | (m[8] & bytes_u56_at(tbl, al_wrap((off + 735)))))))
-
-# Read the five limbs of a coordinate and include the identity limb under mask m[0].
-# local
-def acr_tls_crypto__ed_comb_coord(tbl: str, off: int, m: Annotated[list[int], 9], one: int) -> Field:
-    return make_field(
-        (acr_tls_crypto__ed_comb_limb(tbl, off, m) | (one & m[0])),
-        acr_tls_crypto__ed_comb_limb(tbl, al_wrap((off + 7)), m),
-        acr_tls_crypto__ed_comb_limb(tbl, al_wrap((off + 14)), m),
-        acr_tls_crypto__ed_comb_limb(tbl, al_wrap((off + 21)), m),
-        acr_tls_crypto__ed_comb_limb(tbl, al_wrap((off + 28)), m)
-    )
-
-# Masks selecting entry |digit| (0 meaning the identity) of a comb row.
-# local
-def acr_tls_crypto__ed_comb_masks(a: int, m: Annotated[list[int], 9], j: int) -> Annotated[list[int], 9]:
-    if al_num_eq(j, 9):
-        return m
-    else:
-        m_2: Annotated[list[int], 9] = map_put(m, j, acr_tls_crypto__ct_eq_mask(a, j))
-        return acr_tls_crypto__ed_comb_masks(a, m_2, al_wrap((j + 1)))
-
-# Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
-# with a full masked scan of the row; the caller applies the sign with masked selection.
-def acr_tls_crypto__ed_comb_entry(row: int, digit: int) -> tuple[list[Field], int]:
-    neg = ((al_wrap((digit + 16)) >> 4) ^ 1)
-    a = al_wrap((digit - al_wrap((al_wrap((2 * neg)) * digit))))
-    m = acr_tls_crypto__ed_comb_masks(a, ([0] * 9), 0)
-    tbl = acr_tls_crypto__ed_comb_table()
-    base = al_wrap((row * 840))
-    return cons(
-        [
-            acr_tls_crypto__ed_comb_coord(tbl, base, m, 1),
-            acr_tls_crypto__ed_comb_coord(tbl, al_wrap((base + 35)), m, 1),
-            acr_tls_crypto__ed_comb_coord(tbl, al_wrap((base + 70)), m, 0)
-        ],
-        neg
-    )
 
 # Expand Ed25519 secret: returns (cons scalar prefix).
 def acr_tls_crypto__ed_expand_secret(seed: str) -> tuple[str, str]:
