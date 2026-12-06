@@ -23,6 +23,7 @@
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
 (import exp.ml.runtime :as rt)
+(import exp.ml.runtime_build :as rb)
 (import exp.ml.quant :as qnt)
 (import exp.ml.simt_sim :as sim)
 (import exp.ml.ptx_interp :as pi)
@@ -142,10 +143,11 @@
         out-bin)
       (error (cat "build failed (" label "): " (at res 2))))))
 
-;; Returns the sanitizer clang path (ALIEN_ML_SAN_CC or PATH clang) when present, else nil.
-(def- clang-par () -> (? str) (!fs-ro !exec)
-  (let ((p (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
-    (if (and (fx> (len p) 0) (sh/file-p p)) p (sh/which "clang"))))
+;; Returns the sanitizer clang (ALIEN_ML_SAN_CC, else PATH clang) when both its ASan+UBSan and TSan runtimes work
+;; (probed in tmp), else nil so the clang builds report [SKIP].
+(def- clang-par ((tmp str)) -> (? str) (!fs !fs-ro !exec)
+  (let ((cc (rb/san-cc-for (list "-fsanitize=address,undefined") tmp)))
+    (if (and (fx> (len cc) 0) (equal cc (rb/san-cc-for (list "-fsanitize=thread") tmp))) cc nil)))
 
 ;; Runs the 4 m values of one case on sess; returns their QGEMM output bytes in m order (1 4 5 7).
 (def- q4-run-ms! ((sess rt/RtSession) (scheme sym) (qw any) (a7 f32-vec) (k i64) (ms (list i64)) (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
@@ -269,11 +271,11 @@
 ;; one case's data is live at a time).
 (def- test-q4-bitident! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((gcc (sh/which "gcc"))
-         (cpar (clang-par))
+         (cpar (clang-par tmpdir))
          (b-gcc (build-rt! "gcc -O3" (list (if (null gcc) (error "gcc not found") gcc) "-O3") (sh/path-join tmpdir "rt_gcc")))
          (extra (if (null cpar)
                   (progn
-                    (print "  [SKIP] clang builds (clang -O3, ASan+UBSan, TSan): clang not found")
+                    (print "  [SKIP] clang builds (clang -O3, ASan+UBSan, TSan): sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)")
                     nil)
                   (let ((b-clang (build-rt! "clang -O3" (list cpar "-O3") (sh/path-join tmpdir "rt_clang")))
                         (b-asan (build-rt! "clang ASan+UBSan"
