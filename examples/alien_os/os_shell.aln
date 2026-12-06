@@ -5,7 +5,6 @@
   (export os-exec-cmd)
 
   (import exp.str :as s)
-  (import exp.json :as json)
   (import os_kernel :as k)
 
   ;; Parse non-negative base-10 integer string `sv`, clamping safely to <= 10^12 to prevent fixnum overflow.
@@ -14,9 +13,8 @@
       acc
       (let ((c (at sv i)))
         (if (and (fx>= c 48) (fx<= c 57))
-          (if (fx> acc 100000000000)
-            1000000000000
-            (parse-uint-loop sv (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) defv))
+          (let ((next (fx+ (fx* acc 10) (fx- c 48))))
+            (parse-uint-loop sv (fx+ i 1) n (if (fx> next 1000000000000) 1000000000000 next) defv))
           defv))))
 
   ;; Parse non-negative decimal integer string with fallback `defv`.
@@ -33,17 +31,10 @@
       (t
        (split-ws-loop raw (fx+ i 1) n (if (fx< start 0) i start) acc))))
 
-  ;; Join list of strings `xs` with separator `sep`.
-  (def- join-str ((xs (list str)) (sep str) (acc str)) -> str
-    (cond
-      ((null xs) acc)
-      ((equal acc "") (join-str (cdr xs) sep (car xs)))
-      (t (join-str (cdr xs) sep (cat acc sep (car xs))))))
-
   ;; Format one domain row for `ps`.
   (def- fmt-doms ((ks (list str)) (doms (map str any)) (acc (list str))) -> str
     (if (null ks)
-      (join-str (reverse acc) "\n" "")
+      (string-join (reverse acc) "\n")
       (let* ((nm (car ks))
              (d (get doms nm))
              (line (cat "  " nm "  role=" (k/os-as-str (get-or d "role" "") "")
@@ -54,24 +45,23 @@
         (fmt-doms (cdr ks) doms (cons line acc)))))
 
   ;; Format capability table rows with live validity check against authoritative ObjectTable epochs.
-  (def- fmt-caps ((ks (list str)) (st (map str any)) (caps (map str any)) (acc (list str))) -> str
+  (def- fmt-caps ((ks (list str)) (live (map str bool)) (caps (map str any)) (acc (list str))) -> str
     (if (null ks)
-      (join-str (reverse acc) "\n" "")
+      (string-join (reverse acc) "\n")
       (let* ((cid (car ks))
              (c (get caps cid))
-             (chk (k/os-cap-check st cid 0))
-             (status (if (at chk 0) "VALID" "STALE/REVOKED"))
+             (status (if (get live cid) "VALID" "STALE/REVOKED"))
              (line (cat "  " cid "  owner=" (k/os-as-str (get-or c "owner" "") "")
                         "  obj=" (k/os-as-str (get-or c "obj_id" "") "")
                         "  ep=" (str (k/os-as-i64 (get-or c "obj_epoch" 0) 0))
                         "  rights=" (k/os-format-rights (k/os-as-i64 (get-or c "rights" 0) 0))
                         "  [" status "]")))
-        (fmt-caps (cdr ks) st caps (cons line acc)))))
+        (fmt-caps (cdr ks) live caps (cons line acc)))))
 
   ;; Format authoritative ObjectTable entries.
   (def- fmt-objs ((ks (list str)) (objs (map str any)) (acc (list str))) -> str
     (if (null ks)
-      (join-str (reverse acc) "\n" "")
+      (string-join (reverse acc) "\n")
       (let* ((oid (car ks))
              (o (get objs oid))
              (line (cat "  " oid "  kind=" (k/os-as-str (get-or o "kind" "") "")
@@ -83,7 +73,7 @@
   ;; Format physical frame ownership table.
   (def- fmt-frames ((ks (list str)) (frames (map str any)) (acc (list str))) -> str
     (if (null ks)
-      (join-str (reverse acc) "\n" "")
+      (string-join (reverse acc) "\n")
       (let* ((fid (car ks))
              (fr (get frames fid))
              (prev (k/os-as-str (get-or fr "prev_owner" "") ""))
@@ -97,7 +87,7 @@
   ;; Format a vector of audit strings or IPC records.
   (def- fmt-vec-lines ((xs (vec any)) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
-      (join-str (reverse acc) "\n" "")
+      (string-join (reverse acc) "\n")
       (let ((x (at xs i)))
         (fmt-vec-lines xs (fx+ i 1) n
           (cons (if (stringp x)
@@ -166,7 +156,7 @@
          "  grant <cap> <dom> <mask>      Monotonically attenuate capability (requires GRANT=32)\n"
          "  check-cap <cap> <req-mask>    Validate cap against authoritative ObjectTable epoch\n"
          "  revoke-obj <obj>              O(1) revoke-all via 64-bit object epoch bump\n"
-         "  revoke-slot <cap>             O(1) single-slot revocation\n"
+         "  revoke-slot <cap>             O(1) slot update, also invalidates descendants\n"
          "  alloc <dom> <label> <data>    Allocate 4 KiB physical frame\n"
          "  ipc-send <src> <dst> <frame>  Zero-copy linear frame transfer + sender tombstone\n"
          "  read-frame <dom> <frame>      Read frame (traps ERR_MOVED on use-after-move)\n"
@@ -186,27 +176,27 @@
         ((equal cmd "reset") (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
         ((equal cmd "status")
          (vec st (cat "AlienOS tick=" (str (k/os-as-i64 (get-or st "tick" 0) 0))
-                      " domains=" (str (len (map-keys (get-or st "domains" (map)))))
-                      " objects=" (str (len (map-keys (get-or st "objects" (map)))))
-                      " caps=" (str (len (map-keys (get-or st "caps" (map)))))
-                      " frames=" (str (len (map-keys (get-or st "frames" (map)))))
+                      " domains=" (str (map-len (get st "domains")))
+                      " objects=" (str (map-len (get st "objects")))
+                      " caps=" (str (map-len (get st "caps")))
+                      " frames=" (str (map-len (get st "frames")))
                       " ipc_moves=" (str (len (get-or st "ipc" (vec)))))))
         ((equal cmd "ps")
          (let ((doms (get-or st "domains" (map))))
            (vec st (cat "DOMAINS (Hardware MMU+IOMMU isolation, supervised by init):\n"
-                        (fmt-doms (s/sort-strings (map-keys doms)) doms nil)))))
+                        (fmt-doms (map-keys doms) doms nil)))))
         ((equal cmd "objects")
          (let ((objs (get-or st "objects" (map))))
            (vec st (cat "AUTHORITATIVE OBJECT TABLE (64-bit monotonic epochs):\n"
-                        (fmt-objs (s/sort-strings (map-keys objs)) objs nil)))))
+                        (fmt-objs (map-keys objs) objs nil)))))
         ((equal cmd "caps")
          (let ((caps (get-or st "caps" (map))))
            (vec st (cat "CAPABILITY TABLE (rights: R W X S V G K I):\n"
-                        (fmt-caps (s/sort-strings (map-keys caps)) st caps nil)))))
+                        (fmt-caps (map-keys caps) (k/os-cap-validities st) caps nil)))))
         ((equal cmd "frames")
          (let ((frs (get-or st "frames" (map))))
            (vec st (cat "PHYSICAL 4KiB FRAMES (linear ownership + tombstones):\n"
-                        (fmt-frames (s/sort-strings (map-keys frs)) frs nil)))))
+                        (fmt-frames (map-keys frs) frs nil)))))
         ((equal cmd "ipc")
          (let ((iv (get-or st "ipc" (vec))))
            (vec st (if (fx= (len iv) 0) "IPC RING LOG: (empty)"
@@ -216,7 +206,7 @@
            (vec st (cat "KERNEL AUDIT LOG:\n" (fmt-vec-lines av 0 (len av) nil)))))
         ((equal cmd "ls")
          (let ((fs (get-or st "fs" (map))))
-           (vec st (cat "RAMFS (/):\n  " (join-str (s/sort-strings (map-keys fs)) "\n  " "")))))
+           (vec st (cat "RAMFS (/):\n  " (string-join (map-keys fs) "\n  ")))))
         ((equal cmd "uam-demo") (run-uam-demo st))
         ((equal cmd "mir-demo") (vec st (run-mir-demo (if (fx>= na 1) (car args) ""))))
         ((equal cmd "tick") (k/os-tick st (if (fx>= na 1) (parse-uint (car args) 1) 1)))
@@ -228,7 +218,7 @@
         ((and (equal cmd "revoke-obj") (fx>= na 1)) (k/os-cap-revoke-obj st (nth 0 args)))
         ((and (equal cmd "revoke-slot") (fx>= na 1)) (k/os-cap-revoke-slot st (nth 0 args)))
         ((and (equal cmd "alloc") (fx>= na 3))
-         (k/os-frame-alloc st (nth 0 args) (nth 1 args) (join-str (cdr (cdr args)) " " "")))
+         (k/os-frame-alloc st (nth 0 args) (nth 1 args) (string-join (cdr (cdr args)) " ")))
         ((and (equal cmd "ipc-send") (fx>= na 3))
          (k/os-ipc-send-move st (nth 0 args) (nth 1 args) (nth 2 args)))
         ((and (equal cmd "read-frame") (fx>= na 2))
@@ -237,7 +227,7 @@
         ((and (equal cmd "cat") (fx>= na 1))
          (k/os-fs-read st (if (fx>= na 2) (nth 1 args) "shell") (nth 0 args)))
         ((and (equal cmd "write") (fx>= na 3))
-         (k/os-fs-write st (nth 1 args) (nth 0 args) (join-str (cdr (cdr args)) " " "")))
+         (k/os-fs-write st (nth 1 args) (nth 0 args) (string-join (cdr (cdr args)) " ")))
         (t (vec st (cat "Unknown or incomplete command: " cmd " (type 'help')"))))))
 
   ;; Execute one interactive command line against `st`, returning `(vec new-state output)`.
