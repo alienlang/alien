@@ -273,10 +273,11 @@
           (strip-edges-loop (cdr ids) (put txns nid (strip-edge-from-txn ntx rem-id is-gc))
                             rem-id is-gc)))))
 
-  ;; Abort txn-id, release its snapshots and rw-edges from neighbors, and increment aborted-count.
+  ;; Abort active txn-id, release its snapshots and rw-edges from neighbors, and increment aborted-count.
+  ;; No-op on unknown, already-aborted, or already-committed transactions (idempotent and SSI-safe).
   (def- do-abort-txn ((mgr SsiMgr) (txn-id i64)) -> SsiMgr
     (let ((tx (get (ssimgr-txns mgr) txn-id)))
-      (if (null tx)
+      (if (or (null tx) (not (active-state-p (ssitxn-state tx))))
         mgr
         (let* ((t1 (strip-edges-loop (map-keys (ssitxn-rw-in tx)) (ssimgr-txns mgr) txn-id nil))
                (t2 (strip-edges-loop (map-keys (ssitxn-rw-out tx)) t1 txn-id nil))
