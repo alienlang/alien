@@ -1,0 +1,167 @@
+;;; Numeric workspace and linear-time transforms for the time-series packages.
+(module exp.timeseries_core
+  (import result :as res)
+  (import exp.stats_num :as num)
+  (export TsLimits make-tslimits tslimits-max-elems tslimits-max-work ts-default-limits limits? fits?
+    series? probability? copy-into window ts-rolling-mean ts-rolling-std ts-ewma ts-ewm-var ts-diff ts-undiff)
+
+  ;; Bounds aggregate numeric workspace (lanes) and algorithm-specific work units per call.
+  (struct TsLimits (max-elems i64) (max-work i64))
+
+  ;; Caps both budgets at the native packed-vector ceiling.
+  (def ts-default-limits () -> TsLimits (make-tslimits 33554432 33554432))
+
+  ;; Rejects invalid user-provided budgets before arithmetic or allocation.
+  (def limits? ((lim TsLimits)) -> bool
+    (and (fx> (tslimits-max-elems lim) 0) (fx<= (tslimits-max-elems lim) 33554432)
+      (fx> (tslimits-max-work lim) 0) (fx<= (tslimits-max-work lim) 33554432)))
+
+  ;; Validates a nonnegative product without multiplying untrusted dimensions.
+  (def fits? ((a i64) (b i64) (cap i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0) (fx>= cap 0) (or (fx= b 0) (fx<= a (fx/ cap b)))))
+
+  ;; Rejects non-finite and out-of-budget input series.
+  (def series? ((xs f64-vec) (lim TsLimits)) -> bool
+    (and (limits? lim) (fx<= (f64-vec-len xs) (tslimits-max-elems lim)) (num/finite-vector? xs)))
+
+  ;; Admits endpoints for smoothing parameters but excludes NaN.
+  (def probability? ((p f64)) -> bool (and (not (f64< p 0.0)) (not (f64> p 1.0)) (num/finite? p)))
+
+  ;; Copies a validated range without cloning the private destination per write.
+  (def copy-into ((dst !f64-vec) (from f64-vec) (di i64) (si i64) (count i64)) -> !f64-vec
+    (if (fx= count 0) dst
+      (copy-into (f64-vec-set dst di (f64-vec-ref from si)) from (fx+ di 1) (fx+ si 1) (fx- count 1))))
+
+  ;; Collects an already validated window in a new packed vector.
+  (def window ((xs f64-vec) (start i64) (length i64)) -> f64-vec
+    (copy-into (f64-vec-make length 0.0) xs 0 start length))
+
+  ;; Anchors the running mean so large common offsets do not consume the precision of small updates.
+  (def- seed-mean ((xs f64-vec) (start i64) (w i64) (k i64) (anchor f64) (mu f64)) -> f64
+    (if (fx>= k w) mu
+      (let* ((x (f64- (f64-vec-ref xs (fx+ start k)) anchor)) (delta (f64- x mu)))
+        (seed-mean xs start w (fx+ k 1) anchor (f64+ mu (f64/ delta (f64 (fx+ k 1))))))))
+
+  ;; Emits complete means with a linear slide and a fresh local anchor every block.
+  (def- roll-mean ((xs f64-vec) (i i64) (w i64) (step i64) (anchor f64) (mu f64) (out !f64-vec)) -> f64-vec
+    (let* (((next !f64-vec) (f64-vec-set out i (f64+ mu anchor))) (j (fx+ i 1)))
+      (cond
+        ((fx= j (f64-vec-len next)) next)
+        ((fx= step w)
+         (let ((a (f64-vec-ref xs j))) (roll-mean xs j w 1 a (seed-mean xs j w 1 a 0.0) next)))
+        (t
+         (let* ((old (f64- (f64-vec-ref xs i) anchor)) (x (f64- (f64-vec-ref xs (fx+ i w)) anchor))
+                (mu2 (f64+ mu (f64/ (f64- x old) (f64 w)))))
+           (roll-mean xs j w (fx+ step 1) anchor mu2 next))))))
+
+  ;; Returns one mean for each complete window (first output ends at w-1).
+  (def ts-rolling-mean ((xs f64-vec) (w i64) (lim TsLimits)) -> (res/Result f64-vec str)
+    (let ((n (f64-vec-len xs)))
+      (cond
+        ((not (and (fx> w 0) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
+         (res/Err "rolling: invalid sample, window, or work limit"))
+        ((fx= w 1) (res/Ok xs))
+        (t (let* ((a (f64-vec-ref xs 0)) (mu (seed-mean xs 0 w 1 a 0.0))
+                  (v (roll-mean xs 0 w 1 a mu (f64-vec-make (fx+ (fx- n w) 1) 0.0))))
+             (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))
+
+  ;; Builds a right-to-left stack of anchored Welford moments for one full block.
+  (def- suffix-moments ((xs f64-vec) (base i64) (end i64) (i i64) (anchor f64) (mu f64) (m2 f64)
+                        (out !f64-vec)) -> !f64-vec
+    (if (fx< i base) out
+      (let* ((n (f64 (fx- end i))) (d (f64- (f64- (f64-vec-ref xs i) anchor) mu))
+             (next (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64- n 1.0) n)))))
+             (j (fx* 2 (fx- i base))))
+        (suffix-moments xs base end (fx- i 1) anchor next s
+          (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s)))))
+
+  ;; Prepares the next full left block; every emitted window starts early enough that this block fits.
+  (def- std-block ((xs f64-vec) (base i64) (w i64) (ddof i64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
+           (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0)))
+      (std-range xs base end base w ddof a b 0.0 0.0
+        (suffix-moments xs base end last a 0.0 0.0 suffix) out)))
+
+  ;; Slides by merging a left suffix and a growing right prefix with Chan's formula, never downdating M2.
+  (def- std-range ((xs f64-vec) (base i64) (end i64) (i i64) (w i64) (ddof i64) (a f64) (b f64)
+                   (mu f64) (m2 f64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((r (fx- i base)) (j (fx* 2 r)) (left (f64-vec-ref suffix (fx+ j 1)))
+           (sum (if (fx= r 0) left
+                  (let* ((d (f64+ (f64- b a) (f64- mu (f64-vec-ref suffix j))))
+                         (weight (f64* (f64 (fx- w r)) (f64/ (f64 r) (f64 w)))))
+                    (f64+ (f64+ left m2) (f64* d (f64* d weight))))))
+           (v (f64sqrt (f64/ sum (f64 (fx- w ddof))))) (next (fx+ i 1))
+           ((dst !f64-vec) (f64-vec-set out i v)))
+      (cond
+        ((fx= next (f64-vec-len dst)) dst)
+        ((fx= next end) (std-block xs end w ddof suffix dst))
+        (t (let* ((d (f64- (f64- (f64-vec-ref xs (fx+ end r)) b) mu)) (n (f64 (fx+ r 1)))
+                  (mu2 (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64 r) n))))))
+             (std-range xs base end next w ddof a b mu2 s suffix dst))))))
+
+  ;; Returns full-window standard deviations with bounded scratch and no subtraction of squared deviations.
+  (def ts-rolling-std ((xs f64-vec) (w i64) (ddof i64) (lim TsLimits)) -> (res/Result f64-vec str)
+    (let ((n (f64-vec-len xs)))
+      (if (not (and (fx>= ddof 0) (fx> w ddof) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
+        (res/Err "rolling: invalid sample, window, ddof, or work limit")
+        (let ((count (fx+ (fx- n w) 1)))
+          (cond
+            ((fx= w 1) (res/Ok (f64-vec-make n 0.0)))
+            ((not (fits? w 2 (fx- (tslimits-max-elems lim) count))) (res/Err "rolling: workspace exceeded"))
+            (t (let ((v (std-block xs 0 w ddof (f64-vec-make (fx* w 2) 0.0) (f64-vec-make count 0.0))))
+                 (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))))
+
+  ;; Updates the exponentially weighted population central moment without subtracting raw squares.
+  (def- ew-loop ((xs f64-vec) (i i64) (alpha f64) (mu f64) (v f64) (variance? bool)
+                 (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len xs)) out
+      (let* ((x (f64-vec-ref xs i)) (d (f64- x mu)) (mu2 (f64+ mu (f64* alpha d)))
+             (v2 (if variance? (f64* (f64- 1.0 alpha) (f64+ v (f64* (f64* alpha d) d))) 0.0)))
+        (ew-loop xs (fx+ i 1) alpha mu2 v2 variance? (f64-vec-set out i (if variance? v2 mu2))))))
+
+  ;; Handles exact endpoint weights before computing products, including 0 * extreme deviations.
+  (def- ew ((xs f64-vec) (alpha f64) (variance? bool) (lim TsLimits)) -> (res/Result f64-vec str)
+    (let ((n (f64-vec-len xs)))
+      (if (not (and (probability? alpha) (fx> n 0) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
+        (res/Err "ewm: empty/non-finite sample or invalid weight")
+        (let ((x (f64-vec-ref xs 0)))
+          (cond
+            ((f64= alpha 0.0) (res/Ok (f64-vec-make n (if variance? 0.0 x))))
+            ((f64= alpha 1.0) (res/Ok (if variance? (f64-vec-make n 0.0) xs)))
+            (t (let* (((out !f64-vec) (f64-vec-make n (if variance? 0.0 x)))
+                      (v (ew-loop xs 1 alpha x 0.0 variance? out)))
+                 (if (num/finite-vector? v) (res/Ok v) (res/Err "ewm: numerical overflow")))))))))
+
+  ;; Returns the recursive exponentially weighted mean seeded at the first sample.
+  (def ts-ewma ((xs f64-vec) (alpha f64) (lim TsLimits)) -> (res/Result f64-vec str) (ew xs alpha nil lim))
+
+  ;; Returns biased exponentially weighted central variance seeded at zero.
+  (def ts-ewm-var ((xs f64-vec) (alpha f64) (lim TsLimits)) -> (res/Result f64-vec str) (ew xs alpha t lim))
+
+  ;; Subtracts the lagged observation from each valid position.
+  (def- diff-loop ((xs f64-vec) (lag i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (diff-loop xs lag (fx+ i 1) (f64-vec-set out i (f64- (f64-vec-ref xs (fx+ i lag)) (f64-vec-ref xs i))))))
+
+  ;; Computes one lagged difference; repeat with lag 1 for higher nonseasonal orders.
+  (def ts-diff ((xs f64-vec) (lag i64) (lim TsLimits)) -> (res/Result f64-vec str)
+    (if (not (and (fx> lag 0) (fx< lag (f64-vec-len xs))
+               (fx<= (fx- (f64-vec-len xs) lag) (tslimits-max-work lim)) (series? xs lim)))
+      (res/Err "diff: invalid lag or series")
+      (let ((v (diff-loop xs lag 0 (f64-vec-make (fx- (f64-vec-len xs) lag) 0.0))))
+        (if (num/finite-vector? v) (res/Ok v) (res/Err "diff: numerical overflow")))))
+
+  ;; Reconstructs each lane using the seed or the already integrated output at its lag.
+  (def- undiff-loop ((xs f64-vec) (lag i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len xs)) out
+      (let ((y (f64+ (f64-vec-ref out i) (f64-vec-ref xs i))))
+        (undiff-loop xs lag (fx+ i 1) (f64-vec-set out (fx+ i lag) y)))))
+
+  ;; Prepends the original lag-length seed and integrates the supplied differences.
+  (def ts-undiff ((xs f64-vec) (seed-values f64-vec) (lim TsLimits)) -> (res/Result f64-vec str)
+    (let* ((lag (f64-vec-len seed-values)) (n (fx+ (f64-vec-len xs) lag)))
+      (if (not (and (fx> lag 0) (limits? lim) (fx<= n (tslimits-max-elems lim)) (fx<= n (tslimits-max-work lim))
+                 (num/finite-vector? xs) (num/finite-vector? seed-values)))
+        (res/Err "undiff: invalid seed, sample, or output size")
+        (let ((v (undiff-loop xs lag 0 (copy-into (f64-vec-make n 0.0) seed-values 0 0 lag))))
+          (if (num/finite-vector? v) (res/Ok v) (res/Err "undiff: numerical overflow")))))))

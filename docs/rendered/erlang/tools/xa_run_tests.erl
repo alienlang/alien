@@ -3635,6 +3635,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-timeseries-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["timeseries"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-search-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["search"]),
