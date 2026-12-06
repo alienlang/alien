@@ -5,8 +5,7 @@
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 
 /** Return additional static .data forms for distributed node diagnostics and ALNODE02 handshake labels. */
-// local
-function xaAcrReactorNodeDataForms(): unknown {
+export function xaAcrReactorNodeDataForms(): unknown {
   return [
     [
       sym("data"),
@@ -3017,8 +3016,7 @@ function xaAcrReactorNodeConnectRoutines(): unknown {
 }
 
 /** Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives. */
-// local
-function xaAcrReactorNodeRoutines(): unknown {
+export function xaAcrReactorNodeRoutines(): unknown {
   return xaAcrReactorConcat(
     [
       xaAcrReactorNodeHsRoutines(),

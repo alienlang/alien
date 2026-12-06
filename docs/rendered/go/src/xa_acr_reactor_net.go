@@ -1647,7 +1647,6 @@ func xaAcrReactorUnixWriteRoutines() any {
 }
 
 // Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
-// local
 func xaAcrReactorUnixRoutines() any {
 	return xaAcrReactorConcat(
 		[]any{
@@ -4561,7 +4560,6 @@ func xaAcrReactorTcpSendfileRoutines() any {
 }
 
 // Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
-// local
 func xaAcrReactorTcpRoutines() any {
 	return xaAcrReactorConcat(
 		[]any{
@@ -6499,7 +6497,6 @@ func xaAcrReactorV6UdpIoRoutines() any {
 }
 
 // Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
-// local
 func xaAcrReactorV6UdpRoutines() any {
 	return xaAcrReactorConcat(
 		[]any{
