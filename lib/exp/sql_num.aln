@@ -1,17 +1,27 @@
-;;; lib/exp/sql_num.aln -- SQLite number-text scanning and exact decimal rendering of doubles for exp.sql
-;;; Macro-free internal helper sub-module imported by lib/exp/sql.aln (not a public API).
+;;; lib/exp/sql_num.aln -- Pure SQLite-compatible number parsing and exact decimal formatting helpers for exp.sql
+;;; Internal macro-free helper module imported by exp.sql and exp.sql_parse; not a standalone public API.
 
 (module exp.sql_num
-  (export space-p digit-p skip-sp skip-digits skip-zeros numscan-rc scan-num text-to-real fix-num-text
-          real-text hex-text real-text-e20 fmt-fixed)
+  (export nan-p f64-inf space-p digit-p skip-sp skip-digits skip-zeros
+          Box64 make-box64 box64-v
+          NumScan make-numscan numscan-rc numscan-st numscan-me numscan-ee numscan-digits scan-num
+          fix-num-text text-to-real IntScan make-intscan intscan-rc intscan-val text-to-int
+          real-to-int-box real-int-p real-same-as-int real-text hex-text real-text-e20 fmt-fixed)
 
-  ;; True when the f64 is NaN (a private copy keeps the unboxed f64 calling convention on both sides).
-  (def- nan-p ((x f64)) -> bool
+  ;; Signed 64-bit integer box preserving the full SQLite range past 61-bit fixnums.
+  (struct Box64 (v i64))
+
+  ;; True when the f64 is NaN.
+  (def nan-p ((x f64)) -> bool
     (not (f64= x x)))
 
   ;; Positive infinity.
-  (def- f64-inf () -> f64
+  (def f64-inf () -> f64
     (f64 "inf"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Number parsing (sqlite3AtoF / sqlite3Atoi64 rules)
+  ;; ---------------------------------------------------------------------------
 
   ;; True for the bytes SQLite treats as space: space, \t, \n, \v, \f, \r.
   (def space-p ((c i64)) -> bool
@@ -98,6 +108,61 @@
            (b1 (if (and (fx> (len body) 0) (fx= (byte body 0) 46)) (cat "0" body) body))
            (b2 (if (and (fx> (len b1) 0) (fx= (byte b1 (fx- (len b1) 1)) 46)) (cat b1 "0") b1)))
       (cat sgn b2)))
+
+  ;; sqlite3Atoi64: the integer prefix of s, clamped to the 64-bit range, and its return code (0 exact,
+  ;; 1 trailing text, 2 overflow, 3 exactly 2^63, -1 no digits).
+  (struct IntScan (rc i64) (val Box64))
+
+  ;; Parses the integer prefix of s like sqlite3Atoi64 (runs past 19 significant digits overflow without BigInt parsing).
+  (def text-to-int ((s str)) -> IntScan
+    (let* ((n (len s))
+           (i0 (skip-sp s 0 n))
+           (neg (and (fx< i0 n) (fx= (byte s i0) 45)))
+           (i1 (if (and (fx< i0 n) (or (fx= (byte s i0) 45) (fx= (byte s i0) 43))) (fx+ i0 1) i0))
+           (iz (skip-zeros s i1 n))
+           (ie (skip-digits s iz n))
+           (nd (fx- ie iz))
+           (ovf (fx> nd 19))
+           (u (if (and (fx> nd 0) (not ovf)) (int (sub s iz ie)) 0))
+           (big (or ovf (> u 9223372036854775807)))
+           (v (cond
+                (big (if neg -9223372036854775808 9223372036854775807))
+                (neg (- u))
+                (t u)))
+           (trail (fx< (skip-sp s ie n) n))
+           (base (cond
+                   ((and (fx= nd 0) (fx= iz i1)) -1)
+                   (trail 1)
+                   (t 0)))
+           (rc (cond
+                 (ovf 2)
+                 ((< u 9223372036854775807) base)
+                 ((= u 9223372036854775808) (if neg base 3))
+                 ((= u 9223372036854775807) base)
+                 (t 2))))
+      (make-intscan rc (make-box64 (if (and (not ovf) (= u 9223372036854775808) neg) -9223372036854775808 v)))))
+
+  ;; f64 to integer as doubleToInt64: truncation toward zero, clamped to the 64-bit range.
+  (def real-to-int-box ((r f64)) -> Box64
+    (cond
+      ((nan-p r) (make-box64 0))
+      ((not (f64> r -9223372036854775808.0)) (make-box64 -9223372036854775808))
+      ((not (f64< r 9223372036854775807.0)) (make-box64 9223372036854775807))
+      (t (make-box64 (f64->int r)))))
+
+  ;; True when r is integral, within (-2^63, 2^63) and equal to its integer conversion (sqlite3VdbeIntegerAffinity).
+  (def real-int-p ((r f64)) -> bool
+    (and (f64> r -9223372036854775808.0) (f64< r 9223372036854775807.0)
+         (f64= r (f64 (f64->int r)))))
+
+  ;; sqlite3RealSameAsInt: zero, or an integral value within +-2^51.
+  (def real-same-as-int ((r f64)) -> bool
+    (or (f64= r 0.0)
+        (and (not (f64< r -2251799813685248.0)) (f64< r 2251799813685248.0) (f64= r (f64 (f64->int r))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact decimal expansion of doubles (for SQLite's %!.15g and round())
+  ;; ---------------------------------------------------------------------------
 
   ;; Little-endian base 10^9 limbs of a big natural number multiplied by k (k <= 2^28).
   (def- big-mul ((xs (list i64)) (k i64) (carry i64) (acc (list i64))) -> (list i64)
@@ -280,14 +345,14 @@
       ((not (f64< r (f64-inf))) "Inf")
       (t
        (let* ((d (dec-exact r))
-             (ds (dec-digits d))
-             (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
-             (rd (round-digits ds 21))
-             (carry (fx> (len rd) 21))
-             (digits (if carry (sub rd 0 21) rd))
-             (ex (if carry (fx+ x10 1) x10))
-             (frac (strip-zeros (sub digits 1 21))))
-        (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))))
+              (ds (dec-digits d))
+              (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
+              (rd (round-digits ds 21))
+              (carry (fx> (len rd) 21))
+              (digits (if carry (sub rd 0 21) rd))
+              (ex (if carry (fx+ x10 1) x10))
+              (frac (strip-zeros (sub digits 1 21))))
+         (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))))
 
   ;; Truncating integer division by 3 (C semantics).
   (def- tdiv3 ((x i64)) -> i64
