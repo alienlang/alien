@@ -181,7 +181,7 @@
 ;;;   ddg  Pure surface curvature, heat distances, harmonic UV, and implicit flow oracles; exact transcript parity and 60,000 edge trials.
 ;;;   geom3d  Exact hull and distance oracles, welded cube cases, and closed mesh processing. SHA-256 target parity and 51,200 malformed inputs at -O2/GC64K.
 ;;;   delaunay  Exact planar geometry oracles, cross-target SHA-256 parity and 50,000 bounded rejections at -O2/GC64K.
-;;;   ann      exp.ann, exp.ann_hnsw, exp.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/exp_ann_dos_time.aln, -O1/-O2).
+;;;   ann      exp.ann, exp.ann_hnsw, exp.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/exp_ann_dos_time.aln, -O1/-O2).
 ;;;   sig_stats DPSS, Welch, Hilbert, Burg/Yule-Walker and FastICA oracles; SHA-256 parity and bounded validation.
 ;;;   survival  Strict Kaplan-Meier, logrank, competing-risks, Cox and AFT oracles, parity and edge trials.
 ;;;   econ     Pure econometric oracles, native/GC64K/AArch64 transcript parity, and 56,000 wide-input trials per heap mode.
@@ -2801,11 +2801,11 @@
     (oracle-parity repo-dir alien tmp-dir "exp_ann")
     (run-modes repo-dir alien "exp_ann H2/M5 regressions & 60,000 hostile/wide-int fuzz trials" "tests/exp_ann_edge_test.aln"
       (list "--strict-types" "--caps" "none") "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" (all-modes))
-    (run-modes repo-dir alien "exp_ann R74 f64-sound exact certificate, PQ centroid range, AHN1 slab and edge regressions"
-      "tests/exp_ann_r74_regress_test.aln" (list "--strict-types" "--caps" "none") "ANN_R74_OK checks=12 ALL_TESTS_PASSED"
+    (run-modes repo-dir alien "exp_ann R74 f64-sound exact/PQ/IVF-PQ certificates, PQ centroid range, AHN1 slab and edges"
+      "tests/exp_ann_r74_regress_test.aln" (list "--strict-types" "--caps" "none") "ANN_R74_OK checks=19 ALL_TESTS_PASSED"
       (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_ann_r74" "tests/exp_ann_r74_regress_test.aln"
-      "ANN_R74_OK checks=12 ALL_TESTS_PASSED")
+      "ANN_R74_OK checks=19 ALL_TESTS_PASSED")
     (run-modes repo-dir alien "exp_ann full-degree AHN1 decode within 4x of one-edge decode" "tests/exp_ann_dos_time.aln"
       (list "--strict-types" "--caps" "io") "ANN_DOS_OK" (list 'o1 'o2))))
 
