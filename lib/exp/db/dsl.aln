@@ -153,8 +153,8 @@
            (ast-fn (mksym (string-downcase (str qname)) "-ast"))
            (qstr (string-downcase (str qname))))
       `(progn
-         (defmacro ,qname (tbl pk)
-           (list 'get tbl pk))
+         (def ,qname ((tbl (map i64 ,tname)) (pk i64)) -> (? ,tname)
+           (get tbl pk))
          (def ,ast-fn ((pk i64)) -> exp.db.sql_render/QueryAst
            (exp.db.sql_render/make-queryast
              ,qstr ,tlow nil

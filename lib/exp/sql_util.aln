@@ -11,12 +11,13 @@
     (fx>= (string-find (string-downcase s) needle 0) 0))
 
   ;; Column affinity of a declared type name (SQLite section 3.1 rules): 1 blob, 2 text, 3 numeric, 4 integer,
-  ;; 5 real (0 means no affinity).
-  (def decl-affinity ((decl str)) -> i64
+  ;; 5 real; omitted types (hastype nil) take blob affinity, while an explicit empty type ("") takes numeric.
+  (def decl-affinity ((decl str) (hastype bool)) -> i64
     (cond
+      ((not hastype) 1)
       ((has-ci decl "int") 4)
       ((or (has-ci decl "char") (has-ci decl "clob") (has-ci decl "text")) 2)
-      ((or (has-ci decl "blob") (fx= (len decl) 0)) 1)
+      ((has-ci decl "blob") 1)
       ((or (has-ci decl "real") (has-ci decl "floa") (has-ci decl "doub")) 5)
       (t 3)))
 

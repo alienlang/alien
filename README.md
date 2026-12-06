@@ -10,7 +10,7 @@
 
 **A minimalist, speed-obsessed, memory-safe, formally verifiable native language designed for AI agents, with zero human syntax overhead.**
 
-Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**) into standalone, static, zero-libc Linux ELF64 executables for **x86-64** and **AArch64**, strict W^X in-process JIT machine code, and kernel-checked **Lean 4** proofs. The day-to-day toolchain (compiler, linker, optimizer, evaluator, renderer, formatter, native verifier, fuzzer, test suite) is self-hosted in Alien and needs **no `gcc`, no `as`/`ld`, no `libc`, and no Python**.
+Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**) to **10 targets** across **x86-64**, **AArch64**, and **WebAssembly (`wasm32`)** with no external assembler: standalone, static, zero-libc Linux ELF64 executables by default, relocatable ELF64 / Apple Silicon Mach-O 64 / Win64 COFF64 objects for Linux, macOS, iOS, Android, and Windows (with C-ABI FFI), final `.wasm` / WASI modules, strict W^X in-process JIT machine code, and kernel-checked **Lean 4** proofs. The day-to-day toolchain (compiler, linker, optimizer, evaluator, renderer, formatter, native verifier, fuzzer, LSP, profiler, property tester, test suite) is self-hosted in Alien and needs **no `gcc`, no `as`/`ld`, no `libc`, and no Python**.
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
@@ -18,24 +18,25 @@ For updates follow [@yarivs](http://x.com/yarivs).
 
 ## Highlights
 
-- **Zero Syntax Overhead**: Pure S-expression ASTs eliminate parser ceremony and syntax edge cases, letting AI agents generate, edit, and transform code reliably while compiling directly to native x86-64 and AArch64 machine code.
-- **Pure & Immutable by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with [transitive capabilities](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!net`, `!try`), giving deterministic tests, data-race-free parallelism, stronger compiler optimization, static `--caps none` containment, and 1-to-1 Lean 4 proofs ([why purity matters](#4-pure-by-default--static-capability-checking)).
-- **Optional Strong Static Typing**: Gradual static typing (generic ADTs, parameterized containers, nullable `(? T)` and closed unions `(or T1 T2 ...)` with flow-sensitive narrowing, fixed-arity `(tuple ...)`, parameterized `(future T)`, typed actors `(pid M)`, typed `&rest`, checked `(values ...)` and typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)` and effect-parameterized [`(struct (Router !e) ...)`](docs/language-guide.md#effect-parameterized-struct-data--type-e), [length-indexed vectors `(vec T N)`](docs/language-guide.md#length-indexed-vectors-vec-t-n), and affine uniqueness [`!T`](docs/language-guide.md#explicit-affine-unique-types-t)) catches bugs early and unlocks unboxed native speed, zero-allocation in-place updates, and AVX2 SIMD. Dial checking per command from [`--no-typecheck`](docs/cli-and-tooling.md#--no-typecheck-reference--compatibility) through default gradual typing to opt-in [`--strict-types`](docs/cli-and-tooling.md#--strict-types-reference--compatibility) ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
-- **Lightweight Traits & Constrained Generics**: Declare named method interfaces with `trait` (with `:super` supertraits and inherited default methods), provide implementations with `impl` for a concrete type or, parameterized, for a whole type constructor (`(impl ((a Ord)) (Ord (list a)) ...)`), and constrain generic type parameters (`(a Ord)`, `(a Eq Ord)`, composable with effect variables `!e`). Dispatch is resolved statically by monomorphization with no dictionaries, no vtables, and zero runtime overhead ([Language Guide](docs/language-guide.md#lightweight-traits--constrained-generics-trait-impl)).
-- **Exact Numbers, Typed Exactly**: Integers promote from 61-bit fixnums to arbitrary-precision BigInts automatically, and the type system says which you mean: `i64` guards the fixnum range, `int` admits any exact integer, and `num` admits any number including `f64`, in every type position from struct fields to closed unions to `impl` targets ([Language Guide](docs/language-guide.md#exact-numeric-types-int-num)).
-- **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) values, and isolated [`!try`](docs/language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
-- **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `146` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`; [verifiability benchmarks](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **20.4x–59.7x faster** than C `-O2` / Rust `-O` (~43 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **5.95x**, Node.js by up to **9.65x**, Go by up to **3.21x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
+- **Fast Compilation & Native Speed**: Compiles **19.3x–60.9x faster** than C `-O2` / Rust `-O` (~34 ms cold); in steady-state runtime, `-O2` beats `rustc -O` by up to **5.61x**, Node.js by up to **8.61x**, Go by up to **2.95x**, and `gcc -O2` by up to **2.50x** ([compile & runtime benchmarks](#compile-time--runtime)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
-- **Unified Concurrency & Opt-In Green Actors (`--acr`)**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-par-run-future) (`par-let`/`pmap`/`pfold`), [Erlang-style local/distributed OS-thread actors](docs/language-guide.md#actor-message-passing-primitives-actors), and the first-party opt-in **ACR** (`--acr`) M:N preemptive green-actor runtime (supervision trees, non-blocking TCP/UDP/Unix sockets, HTTP/1.1 and SSE, 100k+ live actors on x86-64 & AArch64 with zero stock overhead; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Lowest Agent Token Cost**: Most compact of all 7 benchmarked languages, using **1.5x–1.9x fewer LLM tokens** than Node.js, Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **1.5x–1.9x fewer LLM tokens** than Node.js, Go, Rust, and C11 (fewest of all 7 benchmarked languages, including Python) and keeping cold compiles around **~34 ms** ([token charts](#verifiability--token-efficiency), [compile benchmarks](#compile-time--runtime)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
-- **Human Code Review Views**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`docs/rendered/`](docs/rendered/), so humans do not need to read Lisp to review code.
-- **One Portable Compiler, Two Native Targets**: Every program, and the runtime itself, flows through AIR, a typed two-level SSA IR, to native x86-64 (AVX2/SSE2/FMA) and AArch64 (128-bit NEON) code; `--target aarch64-linux` cross-compiles from any host with no external toolchain ([AIR spec](docs/AIR.md)).
-- **Hardened Sandboxing**: Safely run untrusted or agent-generated code [in-process with W^X, fuel, and memory limits](docs/verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox), or inside an [OS-isolated `seccomp-bpf` subprocess](docs/verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit).
-- **Self-Hosted & Zero-Dependency**: The entire compiler (29 Stage-0 Alien modules) and all 14 native tools are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 512 Lean 4 theorems.
+<!-- BENCH:HIGHLIGHTS_CONC:START -->
+- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** concurrency benchmarks across 6 languages (**71.0 ns/hop** ping-pong, **633.0k req/s** HTTP/1.1 keep-alive, **50,000** live actors at **1.54 KB/actor**), unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust)).
+<!-- BENCH:HIGHLIGHTS_CONC:END -->
+- **Built-In Formal Verification (`0` Static Hazards, `0 sorry`)**: Inline refinement contracts and pure-by-default semantics eliminate mutation and aliasing hazards (`0` static verification hazards, 1-to-1 Lean 4 extraction with `0 sorry`, plus zero-dependency `--verify-native` and proof-carrying E-graph `--opt`; see [verifiability benchmarks](#verifiability--token-efficiency) for proof LOC and hazard counts).
+- **One Portable Compiler, 10 Targets, Zero External Assembler**: Lowers user code and the runtime through **AIR** to **10 targets** across **x86-64**, **AArch64**, and **WebAssembly (`wasm32`)** (`0 libc` static Linux ELF64 executables, relocatable ELF64 / Apple Silicon Mach-O 64 / Win64 COFF64 objects for Linux, macOS, iOS, Android, and Windows, plus final `.wasm` / WASI modules) with C-ABI FFI (`export-c`/`extern-c`), C99 headers, and mobile XCFramework/AAR builders ([Multi-Target Guide](docs/MULTI-TARGET.md), [AIR spec](docs/AIR.md)).
+- **Pure & Immutable by Default (Zero Data Races, Static Containment)**: Strictly immutable values and [transitive capability tags](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!ffi`) eliminate hidden-state and data-race bugs, enforce `--caps none` compile-time containment, and unlock GVN/BCE/FBIP optimizations ([why purity matters](#4-pure-by-default--static-capability-checking)).
+- **Zero-Allocation Speed via Gradual-to-Strict Types & Affine `!T`**: Dial checking per command from [`--no-typecheck`](docs/cli-and-tooling.md#--no-typecheck-reference--compatibility) through gradual typing (generic ADTs, `(? T)` narrowing, closed `(or ...)`, `(tuple ...)`, `(future T)`, `(pid M)`, [`(vec T N)`](docs/language-guide.md#length-indexed-vectors-vec-t-n), effect-polymorphic [`!e`](docs/language-guide.md#effect-parameterized-struct-data--type-e)) to [`--strict-types`](docs/cli-and-tooling.md#--strict-types-reference--compatibility), catching type bugs statically while unlocking unboxed `f64`, AVX2/NEON SIMD, and zero-allocation FBIP in-place updates via affine [`!T`](docs/language-guide.md#explicit-affine-unique-types-t) ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
+- **Zero-Overhead Traits & Exact Numeric Types**: Monomorphized `trait`/`impl` interfaces (`:super` supertraits, default methods, parameterized constructor impls) add zero vtables or runtime dispatch overhead, while `i64` (61-bit fixnum), `int` (arbitrary-precision exact integer), and `num` (exact + `f64`) eliminate silent integer overflow bugs ([Traits](docs/language-guide.md#lightweight-traits--constrained-generics-trait-impl), [Exact Numbers](docs/language-guide.md#exact-numeric-types-int-num)).
+- **Explicit 3-Layer Error Handling (Zero Unchecked Exceptions)**: Replaces hidden exception paths with pure default lookups, typed [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) propagation, and isolated [`!try`](docs/language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / actor supervision so expected errors stay statically checked and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
+- **Human Code Review Views (7 Languages, Zero Dual-Source Drift)**: Keep the repo 100% pure S-expressions for agents while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, **Erlang**, or **C++20** (plus `compact` Alien) on demand, in `git diff`, or under [`docs/rendered/`](docs/rendered/), with zero duplicate source files to maintain.
+- **Hardened Sandboxing (2 Isolation Tiers, Bounded Fuel & Memory)**: Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](docs/verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`) or [Tier-2 OS-isolated `seccomp-bpf` subprocesses](docs/verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
+- **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 14 Native Tools)**: The entire 101-module compiler (`87` core + `14` opt-in ACR), all 14 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies, and every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
+- **Opt-In Full-Stack ML (`exp.ml`, `0` Core Bytes Added)**: Unifies pure model authoring, higher-order autodiff, certifying Triton-like `deftile` PTX 7.x GPU kernels, distributed training, and quantized LLM inference while adding zero bytes to core Alien ([Alien-ML Guide](docs/ML-GUIDE.md), [ML benchmarks](#alien-ml-vs-pytorch--quantized-inference)).
 
 ---
 
@@ -51,11 +52,11 @@ Alien spans the full latency-vs-assurance spectrum in one language and runtime, 
 .aln source ─► reader + hygienic macros ─► typechecker, !T uniqueness, static caps
             ─► AIR-H (typed SSA, facts, FBIP reuse, unboxed f64)
             ─► AIR-L (GC/layout SSA, GVN, DCE) ─► hole-aware linear-scan RA
-            ─► x86-64 (AVX2/SSE2/FMA) or AArch64 (128-bit NEON)
-            ─► static ELF64 · XAO7 objects · W^X JIT
+            ─► x86-64 (AVX2/SSE2/FMA), AArch64 (128-bit NEON), or WebAssembly (wasm32)
+            ─► static ELF64 · ELF64/Mach-O/COFF .o · .wasm/WASI · XAO7 · W^X JIT
 ```
 
-One compiler (29 Stage-0 Alien modules under [`src/`](src/)), two native targets, and no external assembler, linker, or libc. The runtime is written in Alien-S and lowers through the same pipeline, and `--acr` swaps in the opt-in [ACR](docs/ACR.md) green-actor runtime. See the [AIR spec](docs/AIR.md), [Compiler Internals](docs/internals.md), and [compile & runtime benchmarks](#compile-time--runtime).
+One compiler (101 Stage-0 Alien modules under [`src/`](src/): 87 core + 14 opt-in ACR), 10 targets across 3 architectures, and no external assembler, linker, or libc for default Linux ELF64 executables or `.o`/`.obj`/`.wasm` emission. The runtime is written in Alien-S and lowers through the same pipeline, and `--acr` swaps in the opt-in [ACR](docs/ACR.md) green-actor runtime (epoll on Linux/Android, kqueue on Apple Silicon). See the [Multi-Target Guide](docs/MULTI-TARGET.md), [AIR spec](docs/AIR.md), [Compiler Internals](docs/internals.md), and [compile & runtime benchmarks](#compile-time--runtime).
 
 ---
 
@@ -184,7 +185,7 @@ Generic type parameters can also carry lightweight trait bounds (`trait` / `impl
 
 ### 3. Human-Readable Code Review (`--render`)
 
-Agents write pure S-expressions; humans review familiar typed **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** (with `;;` docblocks preserved automatically) without maintaining a second source of truth. The same `unwrap.aln` above renders cleanly across paradigms:
+Agents write pure S-expressions; humans review familiar typed **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, **Erlang**, or **C++20** (plus `compact` Alien, with `;;` docblocks preserved automatically) without maintaining a second source of truth. The same `unwrap.aln` above renders cleanly across paradigms:
 
 **Rust (`build/alien --file unwrap.aln --render rust`):**
 
@@ -415,7 +416,7 @@ build/alien --acr --file actors.aln --run main
 # => 369
 ```
 
-For massive concurrency (hundreds to 100k+ live actors), supervision trees ([`lib/acr_supervisor.aln`](lib/acr_supervisor.aln)), and non-blocking `epoll` TCP/Unix networking ([`lib/acr_net.aln`](lib/acr_net.aln), `unix-*`), pass `--acr` (zero overhead on default stock builds). See the **[Concurrency Guide](docs/concurrency-guide.md)** for full examples and guidance on when to pick pure fork-join, stock OS threads, or ACR, and compare head-to-head results in the [6-language concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust).
+For massive concurrency (hundreds to 100k+ live actors), supervision trees ([`lib/acr_supervisor.aln`](lib/acr_supervisor.aln)), non-blocking TCP/UDP/Unix/DNS networking ([`lib/acr_net.aln`](lib/acr_net.aln)), and pure-Alien protocol/distributed libraries (HTTP/1.1/2/3, TLS 1.3, QUIC, WebSocket, gRPC, Raft, CRDTs, SWIM, OTP/ETS; see [ACR Reference](docs/ACR.md)), pass `--acr` (zero overhead on default stock builds). See the **[Concurrency Guide](docs/concurrency-guide.md)** for full examples and guidance on when to pick pure fork-join, stock OS threads, or ACR, and compare head-to-head results in the [6-language concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust).
 
 > **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic [`defmacro`](docs/language-guide.md#staged-hygienic-macros-defmacro) (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
 >
@@ -451,27 +452,29 @@ build/alien --daemon-stop
 
 ---
 
-## Quickstart (Linux x86-64)
+## Quickstart
 
 ### Build & Test
 
 On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`):
 
 ```bash
-make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3) + all 14 native tools
-make examples     # Compile & run the core examples (Alien-ML runs separately)
+make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 14 native tools
+make examples     # Compile & run the 6 core examples (Alien-ML and Alien-Mobile run separately)
 make test         # Run all 24 test phases + tool self-tests (zero Python)
 make test-acr     # Run the strict x86-64 ACR suite, including WebSockets and distributed actors
 make test-acr-a64 # Run the AArch64 ACR suite under QEMU
 make check        # Full gate: test + examples + verify (Lean 4 proofs)
 ```
 
-On a brand-new host with **no prebuilt compiler binary**, run the one-time cold bootstrap first:
+On a brand-new host with **no prebuilt compiler binary** (Linux x86-64 or macOS Apple Silicon), run the one-time cold bootstrap first:
 
 ```bash
 make bootstrap    # Stage-0 C VM -> Stage-1 -> Stage-2 == Stage-3 fixed point, then builds tools
 make test
 ```
+
+*What "Stage-2 == Stage-3 fixed point" means: Stage 1 is compiled from Alien source by the one-time C Stage-0 VM, Stage 2 is compiled by Stage 1, and Stage 3 is compiled by Stage 2. Stage 2 and Stage 3 are byte-identical, proving deterministic, self-consistent self-hosting.*
 
 ### Everyday Commands
 
@@ -486,35 +489,105 @@ build/alien --file app.aln --strict-types --run main
 build/alien --file examples/hello_pure.aln --opt --opt-stats --run demo
 build/alien --file bench/mini_alien.aln -O2 --out-elf build/mini_alien_o2
 
-# Format, render for code review, or verify
+# Format, render for code review, verify, or run Alien-native dev tools
 build/alien --file app.aln --fmt-in-place
-build/alien --file examples/hello_pure.aln --render py --annotate
+build/alien --file examples/hello_pure.aln --render py --annotate   # py|js|ts|rust|go|erl|cpp|compact
 build/alien --file app.aln --verify-native --json
 build/alien --file app.aln --verify --opt --json
+build/alien-run --lib-dir lib tools/scripts/alien-lsp.aln --help
+build/alien-run --lib-dir lib tools/scripts/alien-flamegraph.aln --help
+build/alien-run --lib-dir lib tools/scripts/alien-prop.aln --help
 
 # Multi-file incremental build (.xao2 cache, 4 workers)
 build/alien-link --manifest app.manifest --out-elf build/app \
   --compiler build/alien-compiler --cache-dir .xao_cache --workers 4
 
-# Cross-compile to Linux AArch64 (runs natively or under qemu-aarch64)
+# Cross-compile with zero external assembler (10 targets across ELF64, Mach-O, COFF, WebAssembly)
 build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
+build/alien --target aarch64-apple-darwin --lib --file lib_app.aln --out-obj build/app_macos.o --emit-header build/app.h
+build/alien --target aarch64-linux-android --lib --file lib_app.aln --out-obj build/app_android.o
+build/alien --target x86-64-pc-windows-msvc --lib --file lib_app.aln --out-obj build/app_win64.obj
+build/alien --target wasm32-wasi --file app.aln --out-obj build/app.wasm
 
 # Run the loopback TCP echo example from docs/concurrency-guide.md (save as tcp_echo.aln)
 build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run main
 # => "hello-acr"
 ```
 
-> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs only `lean` (zero `python3`; failing closed if `lean` is missing). Run [`./tools/scripts/setup-deps.sh`](tools/scripts/setup-deps.sh) `--check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`); the optional `qemu-aarch64` runs AArch64 binaries on x86-64 hosts. See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
+> **Dependencies**: Default static Linux ELF64 binaries, relocatable `.o`/`.obj`/`.wasm` emission, and the compiler itself need only the OS kernel (zero `gcc`/`as`/`ld`/`libc`/Python); the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. External tools are only needed for: the one-time cold `make bootstrap` (C11 compiler + `libm`), `make verify` (`lean` only, zero `python3`), and optional host linking (`--link-*`, macOS `clang`, Android NDK, or Win64 `lld-link`/`link.exe`). Run [`./tools/scripts/setup-deps.sh`](tools/scripts/setup-deps.sh) `--check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`, `qemu-aarch64`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) and [Multi-Target Guide](docs/MULTI-TARGET.md) for the full matrix.
+
+---
+
+## AlienDB: Embedded, Distributed ACR & Unified Social-Graph Database (`exp.db`)
+
+**AlienDB (`exp.db`)** is an opt-in, pure-by-default, formally verified database ([`lib/exp/db/`](lib/exp/db/), 15 modules) built directly on Alien's type system, hygienic macros, Lean 4 verifier, and ACR green-actor runtime. One immutable core (`DbSnap`) serves embedded mobile/desktop `--lib` workloads, multi-shard distributed ACR clusters, 3-process TCP Raft consensus with Tier 2 `fdatasync` WAL, PostgreSQL v3.0 Extended Query wire clients, and a unified **TAO social graph + 2-tier Leader/Follower cache** ([AlienDB User Guide](docs/ALIEN-DB-GUIDE.md) · [Design Spec](docs/ALIEN-DB-DESIGN.md)).
+
+- **Native performance across 7 databases:** Beats SQLite3, LMDB, DuckDB, RocksDB, LevelDB, and Valkey/Redis across PK lookups (**8.3x vs LMDB, 12.9x vs SQLite3**), secondary indexes (**5.7x–12.8x**), 1M-row SIMD columnar scans (**7.7x vs DuckDB, 31.1x vs SQLite3**), 50k bulk ingest (**2.4x–4.7x**), buffered group-commit WAL (**2.34 ms** vs LevelDB 3.47 ms & RocksDB 4.37 ms), and all 5 TAO social-graph workloads (**4.1x–13.5x vs LMDB, 8.2x–48.3x vs SQLite3**).
+- **Verified & crash-hardened:** **10** mechanically extracted Lean 4 contracts (`--verify-native` / `--verify`, 215 VCs, `0 sorry`) + **38** Wave-56 sealed Lean 4 safety theorems (`bench/verify/db/AlienDbSafety.lean`, `0 sorry`), **100** deterministic `ChaosDisk` crash seeds, **1,400+** differential fuzz seeds (`tests/db/fuzz_db_test.aln`), and a live **3-process `SIGKILL` TCP Raft failover test** (~327 ms election, ~78 ms catch-up).
+- **Zero-ETL & SQL interoperability:** Compiles schemas and queries to native HAMT/B+Tree/SIMD loops *and* renders parameterized PostgreSQL/SQLite SQL (`sql_render.aln`), serves `exp.sql` compatibility (`sql_compat.aln`) and live PostgreSQL v3.0 Extended Query + First-Committer-Wins SI transactions (`acr_pg_srv.aln`), and cross-compiles to Linux, macOS, iOS, and Android via `--lib`.
+
+**Typed Schema, Verified Transaction, SIMD Query, TAO Graph & SQL Rendering** (one pure `--caps none` source):
+
+```lisp
+(import exp.db.dsl :as dsl)
+(import exp.db.sql_render :as sr)
+(import exp.db.tao :as tao)
+
+;; Compile-time typed table + PK lookup + 4x-unrolled SIMD filtered-SUM scan + SQL ASTs
+(dsl/deftable Account 1 "account"
+  (:pk id i64) (:col name str)
+  (:col balance i64 (:check (>= balance 0)))
+  (:col tier i64) (:index idx_tier tier) (:sync raft))
+
+(dsl/defquery-pk q-get-account Account "id")
+(dsl/defquery-sum-ge q-sum-rich Account "balance")
+
+;; Pure transaction verified mechanically by --verify-native and Lean 4 --verify (0 sorry)
+(dsl/deftxn transfer-balance ((src i64) (dst i64) (amt i64)) -> (tuple i64 i64)
+  :requires (and (>= src 0) (>= dst 0) (>= amt 0) (<= amt src))
+  :ensures (and (>= (tuple-get result 0) 0)
+                (= (+ (tuple-get result 0) (tuple-get result 1)) (+ src dst)))
+  (tuple (- src amt) (+ dst amt)))
+
+;; Unified TAO social graph (packed cache-line B+Tree: O(1) count, fast time-ordered range, atomic inverses)
+(let* ((g0 (tao/tao-register-inverse (tao/tao-empty) 'friend 'friend))
+       (g1 (tao/tao-assoc-add (tao/tao-obj-add (tao/tao-obj-add g0 1 'user "alice") 2 'user "bob")
+                              1 'friend 2 1700000001 "close"))
+       (sql-pg (sr/db-render-query (sr/DialectPostgres) (q-sum-rich-ast 500))))
+  (tuple (tao/tao-assoc-count g1 1 'friend) (tao/tao-assoc-range g1 1 'friend 0 10) sql-pg))
+```
+
+**Head-to-Head Benchmarks (3-run median, ms; bit-exact verified checksums across all engines):**
+
+| Engine | W1: 500k PK | W2: 50k Idx | W3: 1M Agg | W4a: 50k Bulk | W4b: 2k Tx (`:mem` / WAL) | TAO Load / `obj` / `rng` / `cnt` / FoF |
+|---|---:|---:|---:|---:|---:|---:|
+| **AlienDB `-O2`** | **17.48** | **5.55** | **1.03** col | **10.98** | **0.55** / **4.16** (**2.34** gc100) | **24.4 / 3.28 / 6.88 / 4.97 / 2.44** |
+| **LMDB 0.9.33** | 145.14 | 31.86 | 5.53 | 29.02 | -- / 12.67 (`NOSYNC`) | 56.7 / 44.2 / 28.5 / 42.2 / 13.9 |
+| **SQLite3 3.46.1** | 225.45 (`:mem`) | 43.18 | 32.07 | 43.61 | 2.02 / 12.85 (`OFF`) · 32.3 (`NORM`) | 200.8 / 82.9 / 66.7 / 239.9 / 29.4 |
+| **LevelDB 1.23** | 258.52 | 55.59 | 28.74 | 37.20 | -- / 3.47 (`off`) · 642 (`on`) | -- |
+| **RocksDB 9.7.3** | 300.74 | 70.88 | 54.78 | 51.77 | -- / 4.37 (`off`) · 514 (`on`) | 105.4 / 103.0 / 74.0 / 104.3 / 34.6 |
+| **Valkey 8.0.1 (pipe)** | 283.45 | -- | -- | 38.78 | 1.60 / 43.8 (1-RTT) | 145.2 / 109.5 / 67.8 / 87.1 / 30.1 |
+| **DuckDB 1.1.3** | 65,937.55 | 6,606.99 | 7.96 | 26.15 | 523.15 | 48.8 / 26,362 / 21,762 / 59,557 / 13,139 |
+
+- **Tier 2 real `fdatasync` group-commit (`W4b`, batch=50):** **30.0 ms** (66,500 power-loss-durable txns/s). **8-shard ACR (`W5`, 160k reads):** **0.36 ms** (~180x vs 8-file SQLite3 pthreads).
+- **Real mobile hardware (`--lib` / static AArch64):** On **Apple M4 Pro** (same-process C-ABI vs Apple `-lsqlite3`), AlienDB runs `W1` in **13.01 ms** vs 158.26 ms (**12.2x**), `W2` in **11.13 ms** vs 29.73 ms (**2.7x**), `W3` in **0.62 ms** vs 20.23 ms (**32.6x**), and `W7` TAO in **16.95 ms**. On **Android 15 AArch64**, AlienDB runs `W3` in **0.98 ms**, Tier 2 `fdatasync` `W4b` in **6.01 ms** (**4.40 ms** gc50), and TAO `obj_get` / `assoc_range` / 2-hop FoF in **3.53 / 13.60 / 3.79 ms**.
+
+**Start here:** **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** ([60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [DSL & SI](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-expdbdsl) · [Tier 2 WAL](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-expdbstorage-expdbwal) · [TAO Social Graph](docs/ALIEN-DB-GUIDE.md#6-unified-tao-social-graph--2-tier-acr-cache-expdbtao-expdbtao_acr) · [3-Process TCP Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-expdbacr_shard-expdbacr_raft_tcp) · [PG v3 Wire](docs/ALIEN-DB-GUIDE.md#8-sql-rendering-sql-compatibility--postgresql-v30-wire-server) · [Mobile `--lib`](docs/ALIEN-DB-GUIDE.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) · [Benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)) and **[AlienDB Design Specification](docs/ALIEN-DB-DESIGN.md)**.
 
 ---
 
 ## Alien-ML: Experimental Unified, Verified & Fast ML Stack
 
-**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that unifies model authoring, reverse-mode autodiff, GPU kernel compilation, distributed training, and quantized inference in **one pure, immutable S-expression language**, adding zero bytes to core Alien (`src/xa_*.aln` and static ELF64 defaults stay untouched). See the **[Alien-ML User Guide](docs/ML-GUIDE.md)** for full walkthroughs across PyTorch-style models, GPU kernels, distributed training, verification, and `sm_80+` GPU deployment, and jump straight to [Alien-ML benchmarks](#alien-ml-vs-pytorch--quantized-inference) for measured throughput.
+**Alien-ML (`exp.ml`)** is an opt-in, experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that covers models, autodiff, GPU kernels, distributed training, and quantized inference in one pure S-expression language, adding zero bytes to core Alien ([Alien-ML User Guide](docs/ML-GUIDE.md)).
 
-- **One AST from Transformers down to PTX (zero LLVM, zero compile-time CUDA/NCCL SDK)**: Pure functional `nn`/`ops`/`AdamW` + higher-order `autograd` (`TagLeaf`, `--caps none`, verified 5-step PyTorch `f32` parity within 1 ULP), HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA + strict `.safetensors`, custom SIMT kernels (`Alien-S-GPU` / `def-kernel` and the certifying Triton-like `deftile` DSL emitting direct PTX 7.x for `sm_80`/`sm_90` with `cp.async`, `mma.sync`, and CUDA Graphs, or headerless C11), distributed training (`DDP`, `ZeRO-1`, layer-level `FSDP` at **2.16x** lower peak memory, `1D TP`, `2x2 DPxTP`), and M9 quantized/PagedAttention inference (`q8_0`/`q8_vnni`/`q4`, ACR HTTP server). Runtime `dlopen` loads `libcuda.so.1`, `libcublas`, and `libnccl.so.2` on GPU hosts with no compile-time SDK.
-- **Formally verified & fail-closed**: **158 Lean 4 `0 sorry` theorems** (`1,634` VCs, `1,250` kernel certs across 7 pure modules), compile-time SIMT barrier uniformity and 32-bank SMEM bank-conflict analyzers, deterministic SIMT race simulation, 4-way GPU/PTX/C11 differential fuzzing, preflight collective schedule checks (`ERR_DIST_SCHEDULE_MISMATCH`) that prevent silent distributed hangs, and whole-graph `:donate` linear buffer ownership (`ERR_DOUBLE_DONATE`, `ERR_STALE_HANDLE`).
-- **Fast on CPU & GPU, readable by humans**: AVX-512F CPU microkernels and fused kernels compete directly with 8-thread PyTorch MKL (see [Alien-ML vs. PyTorch & Quantized Inference](#alien-ml-vs-pytorch--quantized-inference)), `ptxas`/`nvdisasm` auto-tuned `sm_80`/`sm_90` Tensor Core kernels reach 100% occupancy with 0 register spills, and `alien-render --lang py` (models/autograd) and `--lang cpp` (GPU kernels/verifiers) render idiomatic review views on demand.
+<!-- BENCH:ML_HEADLINE:START -->
+**vs PyTorch 2.5.1 (CPU):** 1.36x faster single GEMM, 1.17x faster batch-8 GEMM, 2.67x faster eager RMSNorm+GELU block, 3.50x faster fused block, 1.50x faster GPT-2 KV decode, 1.80x faster MiniGPT train step, 708x faster cold graph-plan compile ([details](#alien-ml-vs-pytorch--quantized-inference)).
+<!-- BENCH:ML_HEADLINE:END -->
+
+- **One pure AST, models to PTX:** `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA, and direct PTX 7.x kernels with no LLVM or compile-time CUDA SDK ([PyTorch track](docs/ML-GUIDE.md#track-1-for-pytorch-developers), [GPU kernels](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers)).
+- **Distributed & quantized:** DDP, ZeRO-1, FSDP, tensor parallelism, and `q8`/`q4` PagedAttention serving ([Distributed track](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers)).
+- **Verified & fail-closed:** 158 Lean 4 theorems (`0 sorry`), static barrier, bank-conflict, and race checks, and linear buffer ownership ([Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates)).
+- **Fast kernels, readable views:** AVX-512 CPU and 100%-occupancy `sm_80`/`sm_90` Tensor Core kernels (0 register spills), with Python/C++ review views via `alien-render`.
 
 **Pure Functional Model Block & Higher-Order Autograd** ([`block-loss`](examples/ml/guide/guide_02_autograd.aln#L20) in [`guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln), `--caps none`, zero `.grad` mutation; see [Track 1: PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) and the full MiniGPT + AdamW + `:donate` loop in [`guide_01_minigpt.aln`](examples/ml/guide/guide_01_minigpt.aln)):
 
@@ -573,11 +646,85 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+## AlienWeb: Native Web, Safe HTML & Typed RPC (`exp.web`)
+
+**AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR: multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, **`ALNR` v1** typed RPC, typed **`SafeHtml`** for escaped server rendering, and reactive live-view primitives. The native server needs no C libraries or reverse proxy. A **`wasm32-web`** codec and small JS bridge bring unary RPC to the browser, and **Lean 4** checks safety models for escaping, TLS, RPC credits, CDC and snapshot leases.
+
+| Workload | AlienWeb (`--acr -O2`) | C (`gcc -O3`, epoll) | vs. Go 1.27 | vs. Node.js v22 |
+|---|---:|---:|---:|---:|
+| **W1: Dynamic JSON API** | **494.6k req/s** | 617,372 req/s | **2.07x** | **3.90x** |
+| **W3: `ALNR` v1 Binary RPC** | **563.3k RPC/s** | 659,032 RPC/s | **1.06x** | **1.85x** |
+| **W4: Escaped HTML, 100-Row Table** | **68.5k pages/s** | 125,512 pages/s | **9.92x** | **4.44x** |
+| **W8a: HTTP + 10k In-Memory KV** | **493.0k req/s** | 644,876 req/s | **1.99x** | **4.17x** |
+
+Published Linux x86-64 snapshot: four workers, median of five runs. W4 uses a 64 KiB nursery. The C arm is a minimal baseline; W8a does not measure durable storage. See the [benchmark suite](bench/web/README.md) for exact rates, latency, memory and checksum methodology.
+
+**Try it:** save as `web-demo.aln`. It starts four `SO_REUSEPORT` acceptors on one loopback port, serves escaped HTML at `/`, and exposes a digit-checked JSON route at `/api/users/42`.
+
+```lisp
+(import result :as res)
+(import exp.web.types :as web)
+(import exp.web.router :as route)
+(import exp.web.html :as html)
+(import exp.web.server :as server)
+
+;; Compile routes once, then serve escaped HTML and a JSON endpoint.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (match (route/router-build
+           (list (route/make-routespec "GET" "/" 1)
+                 (route/make-routespec "GET" "/api/users/:id<i64>" 2)))
+    ((res/Err e) (print (web/web-err-msg e)) 1)
+    ((res/Ok routes)
+     (match (server/web-server-start 0
+              (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp
+                (match (route/router-match-with-head routes (web/webreq-method req) (web/webreq-path req))
+                  ((route/RouteHit m)
+                   (if (fx= (route/routematch-id m) 1)
+                     (web/resp-html-safe 200 nil (html/html-render-safe
+                       (html/h-el 'h1 nil (list (html/h-text "Hello <AlienWeb>")))))
+                     (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
+                  ((route/RouteMethodNotAllowed allow)
+                   (web/resp-with-header (web/resp-text 405 "Method Not Allowed") "allow" allow))
+                  ((route/RouteNotFound) (web/resp-text 404 "Not Found")))))
+       ((res/Err e) (print e) 1)
+       ((res/Ok srv)
+        (print (cat "Listening on port " (str (server/web-server-port srv))))
+        (recv-match ('stop 0)))))))
+```
+
+```bash
+./build/alien --acr --strict-types --lib-dir lib --file web-demo.aln --out-elf web-demo
+ALIEN_ACR_WORKERS=4 ./web-demo
+```
+
+**Start here:** **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[Architecture & Design](docs/ALIEN-WEB-DESIGN.md)** · **[Benchmarks](bench/web/README.md)** · **[Lean 4 Safety Models](bench/verify/web/AlienWebSafety.lean)**.
+
+---
+
+## Alien-Mobile: Cross-Platform Native iOS & Android UI (`exp.mobile`)
+
+**Alien-Mobile (`exp.mobile`)** is an opt-in experimental mobile UI engine ([`lib/exp/mobile/`](lib/exp/mobile/), [`ext/mobile/`](ext/mobile/), [`examples/mobile/`](examples/mobile/)) that compiles one checked pure S-expression app (`--strict-types --caps none`) to both a verified hot-reload register bytecode VM (`AMBC v1`, zero W^X JIT) and freestanding native AOT C11 (`arm64-apple-ios17.0` / `aarch64-linux-android29` / `wasm32-unknown-unknown`) driving native **UIKit** and **Android View** widgets via a single binary patch buffer per frame (`AMBP v1`), adding zero bytes to core Alien (`src/xa_*.aln`).
+
+Below are real **50 FPS** live-device captures (transcoded from 60 FPS Apple Silicon **iPhone 17 Pro / iOS 26.2** and **Android 15 Cuttlefish** recordings) running the 10,000-photo **[`AlienPic`](examples/mobile/alienpic.aln)** feed: fast scroll, hardware GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, double-tap heart burst, and a 1-line live theme hot reload mid-zoom vs. native SwiftUI and native Android SDK rebuilds:
+
+![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](docs/assets/mobile-iteration-ios.gif)
+
+![AlienPic vs Native Android 15: 50 FPS Live Capture](docs/assets/mobile-iteration-android.gif)
+
+| Live Device Capture (`AlienPic`, 10K Photo Feed) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
+|---|---:|---:|---:|---|
+| **iOS (`iPhone 17 Pro / iOS 26.2`, UIKit)** | **0.11 ms** p50 (`0.64 ms` max, 74x under 120Hz) | **0.23 ms** p50 | **21.9 ms** vs. **2.61 s** warm `swiftc` (**119x faster**) | **2.4x zoom & likes kept** (SwiftUI wiped) |
+| **Android (`Android 15 Cuttlefish`, View+JNI)** | **0.46 ms** p50 (`4.31 ms` max, 18x under 120Hz) | **0.69 ms** p50 | **12.4 ms** (`245 ms` adb) vs. **12.12 s** SDK (**978x faster**) | **2.4x zoom & likes kept** (Android wiped) |
+
+**Start here:** **[Alien-Mobile Architecture & Showcase](docs/EXP-MOBILE.md)** · **[Runnable Examples & Unified CLI (`mobile_cli.aln`)](examples/mobile/README.md)** · **[`AlienPic` 10K-Photo App Source](examples/mobile/alienpic.aln)** (raw JSON timings in [`bench/mobile/iteration_timings_ios.json`](bench/mobile/iteration_timings_ios.json) and [`bench/mobile/iteration_timings_android.json`](bench/mobile/iteration_timings_android.json)).
+
+---
+
 ## Benchmarks at a Glance
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
 >
-> **Macro expansion caching & compile-time measurement:** Pure `defmacro` expansions are content-hash cached automatically by `alien` in two tiers (per-module caching for private library macros like [`lib/acr_tls.aln`](lib/acr_tls.aln), so downstream callers pay zero macro cost even on fresh caller edits, and whole-program caching for local or exported macros; bypass with `--no-macro-cache` or `ALIEN_NO_MACRO_CACHE=1`, see [CLI & Tooling](docs/cli-and-tooling.md)). As a repo rule, compile times for macro-using code are measured with the macro expansion cache warm (reporting cold macro expansion separately when relevant) so libraries stay concise with macros instead of hand-unrolling source code to chase cold compile numbers. The `Cold Compile` row below measures the macro-free Mini-Alien benchmark corpus from scratch with no cache.
+> **Macros:** compile times are measured after macro expansion, which Alien caches by content hash, so the benchmark never rewards hand-unrolled or bloated code; no Mini-Alien implementation defines macros (Alien and every baseline; C keeps only the standard `_POSIX_C_SOURCE` feature-test define and Rust calls only standard-library macros such as `println!`).
 
 ### Compile Time & Runtime
 
@@ -590,17 +737,17 @@ Head-to-head across **7 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Cold Compile** | **43.5 / 47.2 ms** | 223.8 / 963.6 ms | 637.1 / 2,592.6 ms | 78.5 ms | n/a | 1,359.5 ms | n/a |
-| **Runtime:** `parse-audit` (`1.75M` nodes) | **188.7 / 114.0 ms** | 376.2 / 143.0 ms | 1,235.9 / 284.8 ms | 141.3 ms | 358.0 ms | 994.4 ms | 2,954.0 ms |
-| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **16.6 / 12.6 ms** | 29.4 / 18.6 ms | 92.4 / 26.1 ms | 32.7 ms | 104.7 ms | 202.8 ms | 450.1 ms |
-| **Runtime:** `parallel-batch` (`72` files, `5.96M` nodes) | **35.3 / 28.2 ms** | 230.6 / 78.0 ms | 586.2 / 168.2 ms | 90.8 ms | 272.6 ms | 471.3 ms | 1,373.2 ms |
-| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **18.5 ms** *(1-shot 29.2)* | 767.5 / 769.7 ms | 3,593.8 / 3,590.2 ms | 7,900.1 ms | 59.3 ms | 425.9 ms | 187.6 ms |
+| **Cold Compile** | **34.3 / 42.4 ms** | 171.3 / 816.5 ms | 544.1 / 2,090.3 ms | 69.2 ms | n/a | 929.5 ms | n/a |
+| **Runtime:** `parse-audit` (`1.83M` nodes) | **152.8 / 101.0 ms** | 318.1 / 131.7 ms | 1,130.7 / 265.9 ms | 128.9 ms | 282.1 ms | 743.2 ms | 2,298.7 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **12.4 / 12.1 ms** | 28.5 / 16.9 ms | 83.8 / 23.1 ms | 25.9 ms | 95.7 ms | 178.0 ms | 448.2 ms |
+| **Runtime:** `parallel-batch` (`72` files, `6.13M` nodes) | **33.0 / 30.2 ms** | 233.1 / 75.5 ms | 613.8 / 169.5 ms | 89.2 ms | 260.2 ms | 482.2 ms | 1,306.5 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **20.1 ms** *(1-shot 29.6)* | 707.6 / 716.9 ms | 3,311.9 / 3,266.8 ms | 14,587.8 ms | 47.8 ms | 320.9 ms | 169.3 ms |
 | **Lean 4 Verify** (7 thms / hyps / hazards) | **103 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
-| **Code Tokens / LOC / Binary** | **12.0k tok / 1,177 LOC / 361–370 KB** | 22.5k tok / 2,559 LOC / 66 KB | 22.1k tok / 2,327 LOC / 10.78 MB | 18.3k tok / 2,969 LOC / 5.65 MB | 17.5k tok / 1,754 LOC | 15.3k tok / 1,488 LOC / 38 KB | 12.3k tok / 1,356 LOC |
+| **Code Tokens / LOC / Binary** | **12.0k tok / 1,177 LOC / 367–372 KB** | 22.5k tok / 2,558 LOC / 66 KB | 22.1k tok / 2,327 LOC / 10.78 MB | 18.3k tok / 2,969 LOC / 5.65 MB | 17.5k tok / 1,754 LOC | 15.5k tok / 1,498 LOC / 38 KB | 12.3k tok / 1,356 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `1.75M`-node corpus, Alien `-O2` beats `rustc -O` by **2.50x** on `parse-audit` (`114.0` vs `284.8 ms`) and **5.95x** on `parallel-batch` (`28.2` vs `168.2 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.60x** on `eval-symbolic` (`12.6` vs `32.7 ms`), beats Node.js by **3.1x–9.6x**, Erlang/BEAM by **8.7x–16.7x**, and Python by **25.9x–48.6x**, and beats `gcc -O2` (`143.0` / `78.0 ms`), while compiling **20.4x–59.7x faster** than C `-O2` / Rust `-O`, **1.7x–1.8x** faster than Go, and **28.8x–31.3x** faster than Erlang `erlc`.
+In runtime comparison on the `1.83M`-node corpus, Alien `-O2` beats `rustc -O` by **2.63x** on `parse-audit` (`101.0` vs `265.9 ms`) and **5.61x** on `parallel-batch` (`30.2` vs `169.5 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.15x** on `eval-symbolic` (`12.1` vs `25.9 ms`), beats Node.js by **2.8x–8.6x**, Erlang/BEAM by **7.4x–16.0x**, and Python by **22.8x–43.2x**, and beats `gcc -O2` (`131.7` / `75.5 ms`), while compiling **19.3x–60.9x faster** than C `-O2` / Rust `-O`, **1.6x–2.0x** faster than Go, and **21.9x–27.1x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Node.js uses `new Function`, Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*
@@ -642,27 +789,29 @@ For full 7-language steady-state, 6-language concurrency, Alien-ML, verification
 | Guide | What's Inside |
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
-| **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
-| **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md)) |
+| **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `trait`/`impl`, `int`/`num`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
+| **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** | Opt-in verified embedded, distributed ACR, and unified TAO social-graph database (`lib/exp/db/`): DSL macros, MVCC/FCW SI, packed B+Tree, SIMD `ColSegment`, Tier 2 `fdatasync` WAL, 3-process TCP Raft, PG v3 Extended Query server, `--lib` mobile C-ABI, 48 Lean 4 theorems, and 7-DB benchmarks ([Design Spec](docs/ALIEN-DB-DESIGN.md)) |
+| **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md), [CPU ANN](docs/ML-ANN.md)) |
+| **[Alien-Mobile (`exp.mobile`)](docs/EXP-MOBILE.md)** | Opt-in cross-platform native iOS UIKit & Android View UI engine (`lib/exp/mobile/`, `ext/mobile/`): checked pure frontend, verified `AMBC v1` hot-reload VM & freestanding AOT C11 (`ios-arm64`, `android-arm64`, `wasm32`), `<=512 KiB` widget slab, and 50 FPS live-device [`AlienPic`](examples/mobile/alienpic.aln) showcase ([Examples & CLI](examples/mobile/README.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |
-| **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning for `--acr`, WebSocket/HTTPS libraries, distributed actor registry, and x86-64 and AArch64 verification |
+| **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning for `--acr` (Linux/Android `epoll`, Apple `kqueue`), pure-Alien protocol & distributed libs (HTTP/1.1/2/3, TLS 1.3, QUIC, WebSocket, gRPC, Raft, CRDTs, SWIM, OTP/ETS, hot reload), and x86-64 and AArch64 verification |
 | **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 12 embedded stdlib functions (6 `pvec-*` + 6 safe lookup/parse helpers), 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln) (`16` macros), [`lib/result.aln`](lib/result.aln) / [`lib/result_io.aln`](lib/result_io.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
-| **[CLI & Tooling](docs/cli-and-tooling.md)** | Execution & Checking Tradeoff Continuum, `--no-typecheck` & `--strict-types`, `alien` CLI modes, compiled-binary runtime flags, warm `AF_UNIX` daemon, `alien-link` `.xao` builds, `--render` & Git diffs, `alien-fmt` macro discovery, build targets & dependencies |
-| **[Multi-Target & C-ABI Guide](docs/MULTI-TARGET.md)** | Relocatable `.o` output (`ELF64` & Apple Silicon `Mach-O 64`), `--lib` / `--emit-header` / `--link-*`, `(export-c ...)` & `(extern-c ...)` (`!ffi`), macOS/iOS embedding, and Linux C `.a`/`.so` quickstart |
+| **[CLI & Tooling](docs/cli-and-tooling.md)** | Execution & Checking Tradeoff Continuum, `--no-typecheck` & `--strict-types`, `alien` CLI modes, compiled-binary runtime flags, warm `AF_UNIX` daemon, `alien-link` `.xao` builds, `--render` (`py`/`js`/`ts`/`rust`/`go`/`erl`/`cpp`/`compact`) & Git diffs, `alien-fmt`, LSP (`alien-lsp.aln`), flamegraph profiler (`alien-flamegraph.aln`), property testing (`alien-prop.aln`), build targets & dependencies |
+| **[Multi-Target & C-ABI Guide](docs/MULTI-TARGET.md)** | All 10 targets across `ELF64`, Apple Silicon `Mach-O 64`, Win64 `COFF64`, and WebAssembly/WASI (`.wasm`), `--lib` / `--emit-header` / `--emit-modulemap` / `--link-*`, FFI v2 (`export-c`, `extern-c`, callbacks, `!ffi`), Apple XCFramework & Android AAR builders, and [Alien-Mobile](docs/EXP-MOBILE.md) |
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
-| **[Compiler Internals & Known Issues](docs/internals.md)** | 74-module compiler layout (60 core + 14 opt-in ACR modules), AIR pipeline & native backends, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable [`xa-try`](docs/api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) runtime internals, Alien-S runtime authoring, and current known issues |
-| **[AIR Spec](docs/AIR.md)** | The compiler's typed two-level SSA IR: pipeline, value model, operations, GC and calling-convention contracts, and the x86-64 & AArch64 backend kits |
+| **[Compiler Internals & Known Issues](docs/internals.md)** | 101-module compiler layout (87 core + 14 opt-in ACR modules), AIR pipeline & native/Wasm backends, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable [`xa-try`](docs/api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) runtime internals, Alien-S runtime authoring, and current known issues |
+| **[AIR Spec](docs/AIR.md)** | The compiler's typed two-level SSA IR: pipeline, value model, operations, GC and calling-convention contracts, and the x86-64, AArch64, and `wasm32` backend kits |
 | **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 7-language, 6-language concurrency, Alien-ML & Lean 4 tables, token efficiency, binary footprint, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 40 modular Alien compiler sources (frontend, AIR core/lowering/optimizer/register allocator, portable Alien-S runtime, x86-64 & AArch64 backend kits, embedded stdlib, and the opt-in ACR `xa_acr_*.aln` modules) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
-- [`tools/`](tools/): 14 self-hosted native tools ([`alien`](tools/xa_cli.aln), [`alien-link`](tools/xa_xao_linker.aln), [`alien-opt`](tools/xa_opt.aln), [`alien-lean`](tools/xa_lean.aln), [`alien-verify`](tools/xa_verify.aln), [`alien-fmt`](tools/xa_fmt.aln), [`alien-ir-verify`](tools/xa_ir_verify.aln), [`alien-render`](tools/xa_render.aln), [`alien-eval`](tools/xa_eval_ext.aln), [`alien-air-eval`](tools/xa_air_eval.aln), [`alien-fuzz`](tools/xa_fuzz.aln), [`alien-test`](tools/xa_self_test.aln), [`alien-run`](tools/xa_run.aln), [`alien-runner`](tools/xa_run_tests.aln)), executable Alien maintenance scripts under [`tools/scripts/`](tools/scripts/) ([`render-src.aln`](tools/scripts/render-src.aln), [`update-bench-docs.aln`](tools/scripts/update-bench-docs.aln), [`sync-doc-links.aln`](tools/scripts/sync-doc-links.aln), [`alien-flamegraph.aln`](tools/scripts/alien-flamegraph.aln), and fresh-host [`setup-deps.sh`](tools/scripts/setup-deps.sh)), the `alien-render` source shards under [`tools/render/`](tools/render/) (shared core, backend, and self-test shards, concatenated with [`tools/xa_render.aln`](tools/xa_render.aln) into `build/xa_render_all.aln` by the `Makefile`), the `alien-air-eval` source shards under [`tools/air_eval/`](tools/air_eval/) (concatenated with [`tools/xa_air_eval.aln`](tools/xa_air_eval.aln) into `build/xa_air_eval_all.aln`), the `alien-fmt` source shards under [`tools/fmt/`](tools/fmt/) (concatenated with [`tools/xa_fmt.aln`](tools/xa_fmt.aln) into `build/xa_fmt_all.aln`), and the one-time Stage-0 C11 bootstrapper under [`tools/bootstrap/`](tools/bootstrap/).
-- [`lib/`](lib/): Standard libraries: pure hygienic [`macros.aln`](lib/macros.aln) (`16` macros: [`when`](lib/macros.aln#L326), [`unless`](lib/macros.aln#L330), [`if-let`](lib/macros.aln#L335), [`when-let`](lib/macros.aln#L346), [`->`](lib/macros.aln#L353), [`doto`](lib/macros.aln#L357), [`let-ok`](lib/macros.aln#L365), [`cond-let`](lib/macros.aln#L372), [`some->`](lib/macros.aln#L376), [`as->`](lib/macros.aln#L382), [`cond->`](lib/macros.aln#L394), [`and-let*`](lib/macros.aln#L411), [`let-result`](lib/macros.aln#L421), [`let-some`](lib/macros.aln#L427), [`newtype`](lib/macros.aln#L433), [`do-with`](lib/macros.aln#L454)), pure [`result.aln`](lib/result.aln) ([`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), ACR green-actor standard libraries [`acr_supervisor.aln`](lib/acr_supervisor.aln) (links, `trap-exit`, `one-for-one`/`one-for-all`/`rest-for-one` supervisors with sliding intensity windows) and [`acr_net.aln`](lib/acr_net.aln) (non-blocking `epoll` IPv4 TCP sockets), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions [`exp.str`](lib/exp/str.aln), [`exp.sjson`](lib/exp/sjson.aln), [`exp.cli`](lib/exp/cli.aln), [`exp.sh`](lib/exp/sh.aln), [`exp.bench`](lib/exp/bench.aln), [`exp.testkit`](lib/exp/testkit.aln); see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
-- [`examples/`](examples/): 6 core demos ([`hello_pure.aln`](examples/hello_pure.aln), [`macros_demo.aln`](examples/macros_demo.aln), [`multicore_actors.aln`](examples/multicore_actors.aln), [`tcp_actors.aln`](examples/tcp_actors.aln), [`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)) plus 13 opt-in [Alien-ML examples](docs/ML-GUIDE.md#60-second-quickstart). `make examples` runs the 6 core demos, with `--strict-types` for `hello_pure` and `multicore_actors`.
-- [`docs/`](docs/): User guides, Concurrency Guide, API reference, verification & security specs, compiler internals, AIR specification, ACR runtime reference, and brand/benchmark assets ([`docs/assets/`](docs/assets/)), and auto-generated multi-language source views under [`docs/rendered/`](docs/rendered/) ([`py/`](docs/rendered/py/), [`js/`](docs/rendered/js/), [`ts/`](docs/rendered/ts/), [`rust/`](docs/rendered/rust/), [`go/`](docs/rendered/go/), [`erlang/`](docs/rendered/erlang/)), kept up to date by `make all` / `make render-src`.
+- [`src/`](src/): 101 modular Stage-0 Alien compiler sources (`87` core + `14` opt-in ACR `xa_acr_*.aln` modules: frontend, AIR core/lowering/optimizer/register allocator, portable Alien-S runtime & OS PAL, `ELF64`/`Mach-O`/`COFF`/`Wasm` object writers, x86-64, AArch64 & `wasm32` backend kits, and embedded stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`tools/`](tools/): 14 self-hosted native tools ([`alien`](tools/xa_cli.aln), [`alien-link`](tools/xa_xao_linker.aln), [`alien-opt`](tools/xa_opt.aln), [`alien-lean`](tools/xa_lean.aln), [`alien-verify`](tools/xa_verify.aln), [`alien-fmt`](tools/xa_fmt.aln), [`alien-ir-verify`](tools/xa_ir_verify.aln), [`alien-render`](tools/xa_render.aln), [`alien-eval`](tools/xa_eval_ext.aln), [`alien-air-eval`](tools/xa_air_eval.aln), [`alien-fuzz`](tools/xa_fuzz.aln), [`alien-test`](tools/xa_self_test.aln), [`alien-run`](tools/xa_run.aln), [`alien-runner`](tools/xa_run_tests.aln)), executable Alien tooling scripts under [`tools/scripts/`](tools/scripts/) ([`alien-lsp.aln`](tools/scripts/alien-lsp.aln), [`alien-flamegraph.aln`](tools/scripts/alien-flamegraph.aln), [`alien-prop.aln`](tools/scripts/alien-prop.aln), [`build-xcframework.aln`](tools/scripts/build-xcframework.aln), [`build-android-aar.aln`](tools/scripts/build-android-aar.aln), [`render-src.aln`](tools/scripts/render-src.aln), [`update-bench-docs.aln`](tools/scripts/update-bench-docs.aln), [`sync-doc-links.aln`](tools/scripts/sync-doc-links.aln), and fresh-host [`setup-deps.sh`](tools/scripts/setup-deps.sh)), sharded tool sources under `tools/{air_eval,cli,eval,fmt,ir_verify,lean,link,opt,render,run,verify}/`, CI workflows under [`tools/ci/`](tools/ci/), and the one-time Stage-0 C11 bootstrapper under [`tools/bootstrap/`](tools/bootstrap/).
+- [`lib/`](lib/): Standard libraries: pure hygienic [`macros.aln`](lib/macros.aln) (`16` macros: [`when`](lib/macros.aln#L326), [`unless`](lib/macros.aln#L330), [`if-let`](lib/macros.aln#L335), [`when-let`](lib/macros.aln#L346), [`->`](lib/macros.aln#L353), [`doto`](lib/macros.aln#L357), [`let-ok`](lib/macros.aln#L365), [`cond-let`](lib/macros.aln#L372), [`some->`](lib/macros.aln#L376), [`as->`](lib/macros.aln#L382), [`cond->`](lib/macros.aln#L394), [`and-let*`](lib/macros.aln#L411), [`let-result`](lib/macros.aln#L421), [`let-some`](lib/macros.aln#L427), [`newtype`](lib/macros.aln#L433), [`do-with`](lib/macros.aln#L454)), pure [`result.aln`](lib/result.aln) ([`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), 33 ACR green-actor standard library modules (`lib/acr_*.aln`: [`acr_supervisor.aln`](lib/acr_supervisor.aln), [`acr_net.aln`](lib/acr_net.aln), [`acr_http.aln`](lib/acr_http.aln), [`acr_h2.aln`](lib/acr_h2.aln), [`acr_h3.aln`](lib/acr_h3.aln), [`acr_quic.aln`](lib/acr_quic.aln), [`acr_tls.aln`](lib/acr_tls.aln), [`acr_ws.aln`](lib/acr_ws.aln), [`acr_grpc.aln`](lib/acr_grpc.aln), [`acr_raft.aln`](lib/acr_raft.aln), [`acr_crdt.aln`](lib/acr_crdt.aln), [`acr_swim.aln`](lib/acr_swim.aln), [`acr_cluster.aln`](lib/acr_cluster.aln), [`acr_otp.aln`](lib/acr_otp.aln), [`acr_ets.aln`](lib/acr_ets.aln), [`acr_pg.aln`](lib/acr_pg.aln), [`acr_redis.aln`](lib/acr_redis.aln), [`acr_proto.aln`](lib/acr_proto.aln), [`acr_reload.aln`](lib/acr_reload.aln), [`acr_observer.aln`](lib/acr_observer.aln), [`acr_qos.aln`](lib/acr_qos.aln), [`acr_chaos.aln`](lib/acr_chaos.aln)), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (`85` top-level `.aln` modules covering JSON/YAML/TOML/XML/CBOR/MsgPack/Protobuf/Markdown/SQL/GraphQL/regex/crypto/Wasm/LSP/profiling/property-testing plus scripting extensions [`exp.str`](lib/exp/str.aln), [`exp.sjson`](lib/exp/sjson.aln), [`exp.cli`](lib/exp/cli.aln), [`exp.sh`](lib/exp/sh.aln), [`exp.bench`](lib/exp/bench.aln), [`exp.testkit`](lib/exp/testkit.aln), and the [`lib/exp/db/`](lib/exp/db/), [`lib/exp/ml/`](lib/exp/ml/), and [`lib/exp/mobile/`](lib/exp/mobile/) subpackages; see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
+- [`examples/`](examples/): 6 core demos ([`hello_pure.aln`](examples/hello_pure.aln), [`macros_demo.aln`](examples/macros_demo.aln), [`traits_demo.aln`](examples/traits_demo.aln), [`multicore_actors.aln`](examples/multicore_actors.aln), [`tcp_actors.aln`](examples/tcp_actors.aln), [`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)), 15 opt-in [Alien-ML examples](docs/ML-GUIDE.md#60-second-quickstart) (`examples/ml/`), and 7 opt-in [Alien-Mobile examples](examples/mobile/README.md) (`examples/mobile/`). `make examples` runs the 6 core demos, with `--strict-types` for `hello_pure` and `multicore_actors`.
+- [`docs/`](docs/): User guides, Concurrency Guide, Multi-Target & C-ABI Guide, API reference, verification & security specs, compiler internals, AIR specification, ACR runtime reference, and brand/benchmark assets ([`docs/assets/`](docs/assets/)), plus auto-generated multi-language source views under [`docs/rendered/`](docs/rendered/) ([`py/`](docs/rendered/py/), [`js/`](docs/rendered/js/), [`ts/`](docs/rendered/ts/), [`rust/`](docs/rendered/rust/), [`go/`](docs/rendered/go/), [`erlang/`](docs/rendered/erlang/)), kept up to date by `make all` / `make render-src`.
 - [`bench/`](bench/): 7-language Mini-Alien benchmark suite (`make bench`), ACR vs. stock & 6-language concurrency benchmarks ([`bench/acr/`](bench/acr/), `make bench-acr`), Alien-ML CPU & quantized inference benchmarks ([`bench/ml/`](bench/ml/)), the Workload 5 Lean 4 verification suite ([`bench/verify/`](bench/verify/), `make verify`), the ACR protocol, Raft, CRDT, and session-safety Lean 4 proofs ([`bench/verify/acr/`](bench/verify/acr/), `make verify-acr`), and the Alien-ML arena, speculative-decode and quantization Lean 4 proofs ([`bench/verify/ml/`](bench/verify/ml/), `make verify-ml`).
 - [`tests/regress/`](tests/regress/README): Regression test corpus executed by the 24-phase `alien-test` suite.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, branch/worktree workflow, coding best practices, documentation routing, and adversarial review policy.

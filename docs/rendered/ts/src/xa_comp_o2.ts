@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3644,6 +3644,36 @@ export function xaO2TrySinkSlice(vname: unknown, rhs: unknown, scope: unknown, m
         return null;
       }
     }
+  }
+}
+
+/** Lowercase constructor name of a parameterized impl's target `(C a ...)`, or nil when the target is not one. */
+export function xaTrBimplChead(ty: unknown): unknown {
+  if ((pairp(ty) && al_truthy(xaProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    return stringDowncase(al_str(head(ty)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Metadata record of one `(impl ...)` form for the unit's XIF1 interface: a concrete impl keys its record by the
+ * target type, a parameterized one by the target constructor plus its own constraint slot, which is what lets the
+ * linker reject two units implementing one trait for one whole constructor.
+ */
+export function xaTrImplAnyMeta(f: unknown, hdr: unknown): unknown {
+  if (al_truthy(xaTrPimplFormP(f))) {
+    const th = nth(2n, f);
+    return xaTrImplMeta(
+      f,
+      stringDowncase(al_str(head(th))),
+      xaTrBimplChead((pairp(tail(th)) ? nth(1n, th) : null)),
+      nth(1n, f)
+    );
+  } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)) && pairp(tail(hdr)))) {
+    return xaTrImplMeta(f, stringDowncase(al_str(head(hdr))), xaTrTyname(nth(1n, hdr)), null);
+  } else {
+    return null;
   }
 }
 
