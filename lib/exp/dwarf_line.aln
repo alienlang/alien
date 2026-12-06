@@ -4,7 +4,7 @@
 ;;; Reads DWARF 2, 3, 4, and 5 line-number programs (32-bit and 64-bit DWARF, little-endian and big-endian),
 ;;; including DWARF 5 directory/file tables with interned DW_FORM_line_strp (.debug_line_str) and DW_FORM_strp
 ;;; (.debug_str), strict string-byte and header-work budgets, O(1) DW_LNE_define_file via pvec, trailing zero
-;;; padding tolerance, per-CU range isolation, and prefix-max-end O(log N) range resolution.
+;;; padding tolerance, per-CU range isolation, and max-segment-tree O(log N) range resolution.
 
 (module exp.dwarf_line
   (import result :as r)
@@ -48,7 +48,8 @@
     (column i64)
     (is-stmt bool))
 
-  ;; Decoded .debug_line table with raw rows, sorted ranges, and prefix-max-end bounds for O(log N) lookup.
+  ;; Decoded .debug_line table with raw rows, sorted ranges, and a max segment tree over their ends (heap order,
+  ;; root at index 1) for O(log N) lookup.
   (struct DwarfLineTable
     (rows (vec DwarfLineEntry))
     (ranges (vec DwarfLineRange))
@@ -823,7 +824,7 @@
            (exec-std-slow ctx hdr op np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Multi-unit driver, per-CU range construction, and prefix-max-end O(log N) search
+  ;; Multi-unit driver, per-CU range construction, and max-segment-tree O(log N) search
   ;; ---------------------------------------------------------------------------
 
   ;; True when every byte in s[p..end) is 0x00 (used to tolerate trailing zero padding after valid CUs).
@@ -891,13 +892,33 @@
           (sb (dwarflinerange-start b)))
       (or (< sa sb) (and (= sa sb) (<= (dwarflinerange-end a) (dwarflinerange-end b))))))
 
-  ;; Precompute prefix-max-end vector for sorted ranges so range lookup needs no fixed scan cutoff.
-  (def- build-range-max-ends ((ranges (vec DwarfLineRange)) (i i64) (cur int) (acc (list int))) -> (vec int)
-    (if (fx>= i (len ranges))
-      (w/list-to-vec (reverse acc))
-      (let* ((e (dwarflinerange-end (at ranges i)))
-             (m (if (or (fx= i 0) (> e cur)) e cur)))
-        (build-range-max-ends ranges (fx+ i 1) m (cons m acc)))))
+  ;; Collects range ends as segment-tree leaves, padded with -1 up to cap entries (padding is never queried).
+  (def- seg-leaves ((ranges (vec DwarfLineRange)) (i i64) (cap i64) (acc (list int))) -> (list int)
+    (if (fx<= cap 0)
+      acc
+      (seg-leaves ranges (fx- i 1) (fx- cap 1)
+        (cons (if (and (fx>= i 0) (fx< i (len ranges))) (dwarflinerange-end (at ranges i)) -1) acc))))
+
+  ;; Pairs one tree level into its parent level (the max of each sibling pair), in order.
+  (def- seg-parent-level ((xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs)
+      (reverse acc)
+      (let ((a (car xs)) (b (car (cdr xs))))
+        (seg-parent-level (cdr (cdr xs)) (cons (if (> a b) a b) acc)))))
+
+  ;; Builds tree levels from the leaves up, returning them root-first.
+  (def- seg-levels ((level (list int)) (acc (list (list int)))) -> (list (list int))
+    (if (null (cdr level)) (cons level acc) (seg-levels (seg-parent-level level nil) (cons level acc))))
+
+  ;; Smallest power of two >= n (n >= 1).
+  (def- seg-cap ((n i64) (c i64)) -> i64
+    (if (fx>= c n) c (seg-cap n (fx* c 2))))
+
+  ;; Builds a max segment tree over the sorted ranges' ends in heap order (root at 1, leaves at [cap, 2 cap)), so
+  ;; a lookup finds the rightmost covering range in O(log N) even when one wide range spans many short ones.
+  (def- build-range-seg-tree ((ranges (vec DwarfLineRange))) -> (vec int)
+    (let ((cap (seg-cap (len ranges) 1)))
+      (w/list-to-vec (cons -1 (apply append (seg-levels (seg-leaves ranges (fx- cap 1) cap nil) nil))))))
 
   ;; Parse a .debug_line section with optional .debug_line_str and .debug_str sections (DWARF 2/3/4/5).
   (def dwarf-line-parse-with-strs ((debug-line str) (debug-line-str str) (debug-str str)
@@ -912,7 +933,7 @@
             ((r/Err e) (r/Err e))
             ((r/Ok ures)
              (let* ((ranges-vec (w/list-to-vec (w/sort-list (unitsres-ranges ures) range-le?)))
-                    (max-ends (build-range-max-ends ranges-vec 0 0 nil)))
+                    (max-ends (if (fx= (len ranges-vec) 0) (vec) (build-range-seg-tree ranges-vec))))
                (r/Ok (make-dwarflinetable (w/list-to-vec (unitsres-rows ures)) ranges-vec max-ends
                        (unitsres-units ures))))))))))
 
@@ -931,30 +952,29 @@
           (bsearch-range ranges addr (fx+ mid 1) hi mid)
           (bsearch-range ranges addr lo mid best)))))
 
-  ;; Walk back while prefix max-ends[idx] > addr to locate any covering range without a fixed step cap.
-  (def- scan-back-range ((ranges (vec DwarfLineRange)) (max-ends (vec int)) (addr int) (idx i64))
-    -> (r/Option DwarfLineRange)
-    (if (or (fx< idx 0) (<= (at max-ends idx) addr))
-      (r/None)
-      (let ((rg (at ranges idx)))
-        (if (and (<= (dwarflinerange-start rg) addr) (< addr (dwarflinerange-end rg)))
-          (r/Some rg)
-          (scan-back-range ranges max-ends addr (fx- idx 1))))))
+  ;; Returns the rightmost leaf j <= idx under tree node k (spanning leaves [lo, hi)) whose end exceeds addr, or -1.
+  ;; Only O(log N) nodes are visited: the boundary path to idx plus one successful descent.
+  (def- seg-rightmost ((tree (vec int)) (k i64) (lo i64) (hi i64) (idx i64) (addr int)) -> i64
+    (cond
+      ((or (fx> lo idx) (<= (at tree k) addr)) -1)
+      ((fx= (fx- hi lo) 1) lo)
+      (t (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+                (r (seg-rightmost tree (fx+ (fx* 2 k) 1) mid hi idx addr)))
+           (if (fx>= r 0) r (seg-rightmost tree (fx* 2 k) lo mid idx addr))))))
 
-  ;; Resolve address addr to its covering DwarfLineRange in O(log N), or None if unmapped.
+  ;; Resolve address addr to its covering DwarfLineRange in O(log N), or None if unmapped. Among ranges starting at
+  ;; or below addr, the covering one with the latest (start, end) sort position wins.
   (def dwarf-line-lookup ((tbl DwarfLineTable) (addr int)) -> (r/Option DwarfLineRange)
     (let* ((ranges (dwarflinetable-ranges tbl))
-           (max-ends (dwarflinetable-max-ends tbl))
+           (tree (dwarflinetable-max-ends tbl))
            (n (len ranges)))
       (if (fx= n 0)
         (r/None)
         (let ((idx (bsearch-range ranges addr 0 n -1)))
-          (if (or (fx< idx 0) (<= (at max-ends idx) addr))
+          (if (fx< idx 0)
             (r/None)
-            (let ((rg (at ranges idx)))
-              (if (< addr (dwarflinerange-end rg))
-                (r/Some rg)
-                (scan-back-range ranges max-ends addr (fx- idx 1)))))))))
+            (let ((j (seg-rightmost tree 1 0 (fxshr (len tree) 1) idx addr)))
+              (if (fx< j 0) (r/None) (r/Some (at ranges j)))))))))
 
   ;; Resolve address addr to (file . line) in O(log N), or None if unmapped.
   (def dwarf-addr2line ((tbl DwarfLineTable) (addr int)) -> (r/Option (pair str i64))
