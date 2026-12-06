@@ -102,13 +102,45 @@
            ((heap !i64-vec) (seed model s off n initial 0 (i64-vec-make (fx+ 1 (fx* 2 n)) 0))))
       (emit (merge-loop model s off n nodes heap) 0 (strbuf-new (if (fx< n 32) (fx* 4 n) 128)))))
 
+  ;; Left wins an equal rank, as in the heap's position tiebreaker.
+  (def- wins? ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (or (fx< b 0) (fx<= a b))))
+
+  ;; Emits up to four rank-mode IDs without allocating an intermediate buffer or strings per ID.
+  (def- emit-short ((a i64) (b i64) (c i64) (d i64)) -> (res/Result str str)
+    (let ((lo (bytes-u64 (fxor (fxshl b 32) a))))
+      (res/Ok (cond ((fx< c 0) lo)
+                    ((fx< d 0) (cat lo (bytes-u32 c)))
+                    (t (cat lo (bytes-u64 (fxor (fxshl d 32) c))))))))
+
+  ;; Finishes three live symbols when the whole span has already missed the rank table.
+  (def- finish-three ((a i64) (b i64) (c i64) (ab i64) (bc i64)) -> (res/Result str str)
+    (cond ((wins? ab bc) (emit-short ab c -1 -1))
+          ((fx>= bc 0) (emit-short a bc -1 -1))
+          (t (emit-short a b c -1))))
+
+  ;; Two to four bytes need at most two merges after a whole-piece miss. Keep all candidates in scalar slots.
+  (def- short-rank-piece ((model m/BpeModel) (s str) (off i64) (end i64) (initial i32-vec)) -> (res/Result str str)
+    (let* ((p1 (fx+ off 1)) (p2 (fx+ off 2))
+           (a (i32-vec-ref initial (byte s off))) (b (i32-vec-ref initial (byte s p1))))
+      (if (fx= p2 end) (emit-short a b -1 -1)
+        (let* ((p3 (fx+ off 3)) (c (i32-vec-ref initial (byte s p2)))
+               (ab (m/rank-at model s off p2)) (bc (m/rank-at model s p1 p3)))
+          (if (fx= p3 end) (finish-three a b c ab bc)
+            (let ((d (i32-vec-ref initial (byte s p3))) (cd (m/rank-at model s p2 end)))
+              (cond ((and (wins? ab bc) (wins? ab cd))
+                     (finish-three ab c d (m/rank-at model s off p3) cd))
+                    ((wins? bc cd)
+                     (finish-three a bc d (m/rank-at model s off p3) (m/rank-at model s p1 end)))
+                    ((fx>= cd 0)
+                     (finish-three a b cd ab (m/rank-at model s p1 end)))
+                    (t (emit-short a b c d)))))))))
+
   ;; Encodes a piece with no usable whole-piece hit in the caller's dictionary.
   (def encode-piece ((model m/BpeModel) (s str) (off i64) (end i64)) -> (res/Result str str)
     (let* ((n (fx- end off)) (initial (m/bpemodel-initial model)))
       (cond ((fx= n 1) (res/Err "bpe: byte is absent from the vocabulary"))
-            ((and (fx= n 2) (fx= (m/bpemodel-mode model) 0))
-             (res/Ok (cat (bytes-u32 (i32-vec-ref initial (byte s off)))
-                          (bytes-u32 (i32-vec-ref initial (byte s (fx+ off 1)))))))
+            ((and (fx>= n 2) (fx<= n 4) (fx= (m/bpemodel-mode model) 0)) (short-rank-piece model s off end initial))
             (t (heap-piece model s off n)))))
 
   ;; Materializes packed little-endian IDs for clients that need random-access lanes.

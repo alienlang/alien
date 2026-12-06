@@ -15,8 +15,6 @@
  * vkCreateShaderModule. With no loader, no Vulkan 1.1 device or no compute
  * queue, rt_vulkan_init returns RT_VULKAN_ERR_UNAVAILABLE with nothing leaked.
  *
- * Integration note: this module is not yet wired into alien_ml_rt.c.
- *
  * Contracts (same discipline as rt_metal_ops.h):
  *   - RtVulkanCtx is single-threaded; callers synchronize externally.
  *   - Every op is synchronous (submit + fence wait) and validates handles
@@ -155,6 +153,7 @@ typedef uint64_t VkSemaphore;
 #define VK_SUCCESS 0
 #define VK_TIMEOUT 2
 #define VK_INCOMPLETE 5
+#define VK_ERROR_DEVICE_LOST (-4)
 #define VK_NULL_HANDLE 0
 #define VK_WHOLE_SIZE (~0ULL)
 #define VK_MAKE_API_VERSION(variant, major, minor, patch) \

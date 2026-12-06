@@ -2256,10 +2256,18 @@ xa_xao_chk_ifitems(Xs) ->
                                                                             case case (Mh =:= "__xa_mod_meta") of true -> xa_mod_valid_meta_p(M); false -> nil end of
                                                                                 AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                                                 _ ->
-                                                                                    case al_truthy(xa_str_in(Mh, "__xa_trait_meta", "__xa_impl_meta")) of
+                                                                                    case case al_truthy(xa_str_in(Mh, "__xa_trait_meta", "__xa_impl_meta")) of
                                                                                         true ->
                                                                                             xa_tr_valid_meta_p(M);
                                                                                         false -> nil
+                                                                                    end of
+                                                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                                                        _ ->
+                                                                                            case case (Mh =:= "__xa_tgen_meta") of true -> xa_tgx_valid_meta_p(M); false -> nil end of
+                                                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                                                _ ->
+                                                                                                    case (Mh =:= "__xa_tgen_none") of true -> xa_tgx_valid_none_p(M); false -> nil end
+                                                                                            end
                                                                                     end
                                                                             end
                                                                     end
@@ -2562,7 +2570,7 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
     end,
     Mod0 = xa_cmod_upd(Mod0b, ':objpfx', Objid),
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
-    Mod1a = xa_xif_scan_unit(Mforms, Objid, Ifitems, Ifm, Privmap, Mod0e),
+    Mod1a = xa_xif_scan_unit(Mforms, Objid, xa_tgx_ext_items(Ifitems), Ifm, Privmap, Mod0e),
     Mod1 = xa_rstl_lower_cmod(
         case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
             true -> Mod1a;
@@ -2583,7 +2591,7 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
         false -> al_cons(al_cons("xa-std-proper-list-p", 1), Extalist)
     end,
     AliasMetas = xa_append_fast(Ifm, xa_ta_own_metas(Mforms, Ifm)),
-    MvRetMap = xa_xao_a64_mv_ret_map(Ifitems, AliasMetas, #{}),
+    MvRetMap = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(Ifitems), AliasMetas, #{}),
     ExtSigs = xa_xao_a64_ext_sigs_loop(Extalist1, LocalSet, MvRetMap, #{}),
     FnLblMapExt = xa_xao_a64_ext_lbls_loop(Extalist1, LocalSet, #{}),
     TopFn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(Mod1ty), FnLblMapExt, ("xa_top_" ++ Objid), 0),

@@ -282,28 +282,113 @@
   (def- html-special-p ((b i64)) -> bool
     (and (fx<= b 62) (fx= (byte "000000000000000000000000000000000010001100000000000000000000101" b) 49)))
 
-  ;; HTML text escaper into !strbuf: clean bytes only extend the current run, which is bulk-copied once before each
-  ;; entity and once at the end, so a string with no special byte costs a single scan plus a single append.
-  (def- push-escaped-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+  ;; Append the k = sh / 8 (0..6) pending bytes of the output word acc with at most two inline word stores.
+  (def- flush-acc! ((sb !strbuf) (acc i64) (sh i64)) -> !strbuf
     (cond
-      ((fx>= i n) (flush-run! s run-start n sb))
-      ((and (fx<= (fx+ i 4) n)
-            (fx> (byte s i) 62)
-            (fx> (byte s (fx+ i 1)) 62)
-            (fx> (byte s (fx+ i 2)) 62)
-            (fx> (byte s (fx+ i 3)) 62))
-       (push-escaped-loop s (fx+ i 4) n run-start sb))
-      (t
-       (let ((b (byte s i)))
-         (if (and (fx<= b 62) (fx>= b 34) (or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 39)))
-           (let* (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb))
-                  ((sb2 !strbuf) (strbuf-push-str! sb1 (case b (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (else "&#x27;")))))
-             (push-escaped-loop s (fx+ i 1) n (fx+ i 1) sb2))
-           (push-escaped-loop s (fx+ i 1) n run-start sb))))))
+      ((fx= sh 0) sb)
+      ((fx= sh 8) (strbuf-push-byte! sb acc))
+      ((fx= sh 16) (strbuf-push-u16! sb acc))
+      ((fx= sh 32) (strbuf-push-u32! sb acc))
+      ((fx= sh 24) (let (((sb1 !strbuf) (strbuf-push-u16! sb acc))) (strbuf-push-byte! sb1 (fxshr acc 16))))
+      ((fx= sh 40) (let (((sb1 !strbuf) (strbuf-push-u32! sb acc))) (strbuf-push-byte! sb1 (fxshr acc 32))))
+      (t (let (((sb1 !strbuf) (strbuf-push-u32! sb acc))) (strbuf-push-u16! sb1 (fxshr acc 32))))))
+
+  ;; Shift the nb-bit little-endian byte string v (nb <= 56) into the output word acc at bit sh, appending the word
+  ;; with one inline 7-byte store when it fills, and bind the new state to acc2 / sh2 / sb2 around body. fxshl
+  ;; wraps at 61 bits, so the low 56 bits of the merged word stay exact and v >> (56 - sh) is the spilled rest.
+  (defmacro acc-append (acc sh sb v nb acc2 sh2 sb2 body)
+    `(let* ((v# ,v)
+            (t# (fx+ ,sh ,nb))
+            (m# (fxor ,acc (fxshl v# ,sh))))
+       (if (fx< t# 56)
+         (let ((,acc2 m#) (,sh2 t#) ((,sb2 !strbuf) ,sb)) ,body)
+         (let* (((,sb2 !strbuf) (strbuf-push-u56! ,sb (fxand m# 72057594037927935)))
+                (,acc2 (fxshr v# (fx- 56 ,sh)))
+                (,sh2 (fx- t# 56)))
+           ,body))))
+
+  ;; Nonzero iff some byte of the 7-byte word v is zero (the haszero borrow test with the 0x01 broadcast, the
+  ;; all-ones 56-bit mask and the 0x80 high-bit mask). Its lowest set bit is exactly bit 7 of the lowest zero byte.
+  (defmacro swar-zero (v)
+    `(let ((v# ,v))
+       (fxand (fxand (fx- v# 282578800148737) (fxxor v# 72057594037927935)) 36170086419038336)))
+
+  ;; Byte mask of the HTML specials (& < > " ') and "#" in the 7-byte word w: b | 5 = 0x27 exactly for " # & ' and
+  ;; b | 2 = 0x3e exactly for < >. Zero proves all 7 bytes clean; otherwise the lowest set bit marks the first one.
+  (defmacro swar-special (w)
+    `(let ((w# ,w))
+       (fxor (swar-zero (fxxor (fxor w# 1412894000743685) 11020573205800743))
+             (swar-zero (fxxor (fxor w# 565157600297474) 17519885609221694)))))
+
+  ;; Byte index (0..6) of the single set bit 8p + 7 of low.
+  (defmacro low-byte-index (low)
+    `(let ((l# ,low))
+       (if (fx< l# 4294967296)
+         (if (fx< l# 65536) (if (fx< l# 256) 0 1) (if (fx< l# 16777216) 2 3))
+         (if (fx< l# 281474976710656) (if (fx< l# 1099511627776) 4 5) 6))))
+
+  ;; Little-endian word of the k (0..6) bytes s[i..i+k), for strings too short for one 7-byte load.
+  (def- small-word ((s str) (i i64) (k i64) (j i64) (w i64)) -> i64
+    (if (fx>= j k) w (small-word s i k (fx+ j 1) (fxor w (fxshl (byte s (fx+ i j)) (fx* 8 j))))))
+
+  ;; End of the run of whole clean 7-byte words of s starting at j (j itself when the word at j is not clean or
+  ;; does not fit before n).
+  (def- clean-words-end ((s str) (j i64) (n i64)) -> i64
+    (if (and (fx<= (fx+ j 7) n) (fx= (swar-special (bytes-u56-at s j)) 0)) (clean-words-end s (fx+ j 7) n) j))
+
+  ;; Continue the escaper at a clean 7-byte word w = s[i..i+7) with 14+ bytes left: a run of 3+ clean words is
+  ;; bulk-copied after flushing the output word, a shorter one merges w and resumes the scan after it.
+  (def- push-clean-words! ((s str) (i i64) (n i64) (acc i64) (sh i64) (w i64) (sb !strbuf)) -> !strbuf
+    (let ((j (clean-words-end s (fx+ i 7) n)))
+      (if (fx>= (fx- j i) 21)
+        (let* (((sb1 !strbuf) (flush-acc! sb acc sh))
+               ((sb2 !strbuf) (strbuf-push-slice! sb1 s i j)))
+          (push-escaped-loop s j n 0 0 sb2))
+        (acc-append acc sh sb w 56 a1 s1 b1 (push-escaped-loop s (fx+ i 7) n a1 s1 b1)))))
+
+  ;; HTML text escaper into !strbuf through a 7-byte output word (see acc-append), so a string costs about one
+  ;; inline append per 7 output bytes plus the final flush. Each step loads the next (up to) 7 input bytes as one
+  ;; word: a clean word is merged whole; otherwise its clean prefix and the entity of its first special byte are
+  ;; merged and the scan resumes after that byte ("#", the one non-special the word test flags, stays verbatim).
+  ;; A clean run of 3+ whole words is bulk-copied after flushing the word instead.
+  ;; The last 1..6 bytes of a string of 7+ bytes are re-read as the tail of the final 7-byte word.
+  (def- push-escaped-loop ((s str) (i i64) (n i64) (acc i64) (sh i64) (sb !strbuf)) -> !strbuf
+    (let ((k (fx- n i)))
+      (if (fx<= k 0)
+        (flush-acc! sb acc sh)
+        (let* ((kk (if (fx> k 7) 7 k))
+               (w (cond
+                    ((fx>= k 7) (bytes-u56-at s i))
+                    ((fx>= n 7) (fxshr (bytes-u56-at s (fx- n 7)) (fx* 8 (fx- 7 k))))
+                    (t (small-word s i k 0 0))))
+               (z (swar-special w)))
+          (if (fx= z 0)
+            (if (fx>= k 14)
+              (push-clean-words! s i n acc sh w sb)
+              (acc-append acc sh sb w (fx* 8 kk) a1 s1 b1 (push-escaped-loop s (fx+ i kk) n a1 s1 b1)))
+            (let* ((p (low-byte-index (fxand z (fx- 0 z))))
+                   (b (fxand (fxshr w (fx* 8 p)) 255)))
+              (if (fx= b 35)
+                (acc-append acc sh sb (fxand w (fx- (fxshl 1 (fx* 8 (fx+ p 1))) 1)) (fx* 8 (fx+ p 1)) a1 s1 b1
+                  (push-escaped-loop s (fx+ (fx+ i p) 1) n a1 s1 b1))
+                (let* ((e (cond
+                            ((fx= b 60) 997485606)
+                            ((fx= b 62) 997484326)
+                            ((fx= b 38) 255289286950)
+                            ((fx= b 34) 65371272212774)
+                            (t 65108255974182)))
+                       (eb (cond ((fx> b 59) 32) ((fx= b 38) 40) (t 48)))
+                       (pb (fx* 8 p))
+                       (pre (fxand w (fx- (fxshl 1 pb) 1))))
+                  (if (fx<= (fx+ pb eb) 56)
+                    (acc-append acc sh sb (fxor pre (fxshl e pb)) (fx+ pb eb) a1 s1 b1
+                      (push-escaped-loop s (fx+ (fx+ i p) 1) n a1 s1 b1))
+                    (acc-append acc sh sb pre pb a1 s1 b1
+                      (acc-append a1 s1 b1 e eb a2 s2 b2 (push-escaped-loop s (fx+ (fx+ i p) 1) n a2 s2 b2))))))))))))
 
   ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations.
   (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
-    (push-escaped-loop s 0 (len s) 0 sb))
+    (push-escaped-loop s 0 (len s) 0 0 sb))
 
   ;; Stream double-quoted HTML attribute value (stripping C0/DEL controls and escaping &, <, >, ", ') into !strbuf,
   ;; bulk-copying every clean run between dropped or escaped bytes.
@@ -343,11 +428,12 @@
       ((fx< i n) (url-class-loop u tbl (fx+ i 1) n (fxor acc (byte tbl (byte u i)))))
       (t (fxand acc 3))))
 
-  ;; Fast check for standard safe URL schemes using literal string-eq-at before case-insensitive fallback.
+  ;; Fast check for standard safe URL schemes: "https://" and "http://" as little-endian word compares ("http",
+  ;; "s://" and "p://"), then the case-insensitive and relative forms.
   (def- url-scheme-ok-p ((u str) (n i64)) -> bool
-    (or (string-eq-at u 0 "https://")
+    (or (and (fx>= n 8) (fx= (bytes-u32-at u 0) 1886680168) (fx= (bytes-u32-at u 4) 791624307))
         (local-single-slash-p u)
-        (string-eq-at u 0 "http://")
+        (and (fx>= n 7) (fx= (bytes-u32-at u 0) 1886680168) (fx= (bytes-u32-at u 3) 791624304))
         (starts-ci-p u "https://")
         (starts-ci-p u "http://")
         (starts-ci-p u "mailto:")

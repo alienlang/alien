@@ -1212,7 +1212,7 @@ xa_compile_xao7_air_x64_xme(Forms, Objid, Extforms) ->
     xa_compile_xao_air_x64_core_fmt(Forms, Objid, al_car(U), nil, al_cdr(U), true, true).
 
 %% The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion.
-% !caps: !jit
+% !caps: (!jit !try)
 xa_xao_iface_with_xme(Forms0, Extforms) ->
     _Shape = case ((Extforms =:= nil orelse Extforms =:= []) orelse
         ((is_list(Extforms) andalso Extforms =/= []) andalso al_null(al_cdr(Extforms)))) of
@@ -1234,7 +1234,7 @@ xa_xao_iface_with_xme(Forms0, Extforms) ->
     ).
 
 %% The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
-% !caps: !jit
+% !caps: (!jit !try)
 xa_xao_iface_xme(Forms0) ->
     xa_xao_iface_core(Forms0, nil, nil, true, true).
 

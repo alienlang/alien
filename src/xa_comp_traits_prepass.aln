@@ -491,8 +491,9 @@
          (xa-scan-export-c f rem mod))
         ((and (pairp f) (equal (car f) 'defvar)) (xa-scan-defvar f rem mod))
         (t
-         (let* ((v (cdr (cdr (cdr mod))))
-                (mod2 (xa-cmod-with-v mod (put v 4 (cons f (at v 4))))))
+         (let* ((f1 (xa-ref-lower-asserts f (xa-cmod-contracts-p mod)))
+                (v (cdr (cdr (cdr mod))))
+                (mod2 (xa-cmod-with-v mod (put v 4 (cons f1 (at v 4))))))
            (xa-scan-top-raw rem mod2)))))))))
 
 ;; Zero-allocation spine-walking step for `xa-scan-has-ffi-cb-p`, pushing only nested compound subforms.
@@ -988,7 +989,7 @@
          (reqs (xa-append-fast preqs (car cr)))
          (enss (if (null retpred) (nth 1 cr) (cons retpred (nth 1 cr))))
          (decs (nth 2 cr))
-         (real-body (nth 3 cr))
+         (real-body (xa-ref-lower-asserts (nth 3 cr) (xa-cmod-contracts-p mod)))
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
          (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
          (puniq (if (cdr pu) (car pu) nil))
@@ -1908,7 +1909,9 @@
                  (list "xa-std-parse-lisp" "xa-std-format-sexp" "xa-std-format-program" "xa-std-sort-keys" "xa-std-f64-parse")
                  nil))
              (tfn (xa-cmod-trace-fn mod))
-             (stds (if (and (not (null tfn)) (> (len tfn) 0)) (cons "xa-std-json-str" stds0) stds0))
+             (stds1 (if (and (not (null tfn)) (> (len tfn) 0)) (cons "xa-std-json-str" stds0) stds0))
+             ;; Wave-T14: linked private functions a sibling's template instance calls stay roots.
+             (stds (xa-append-fast (xa-tgx-keep mod) stds1))
              (r0 (xa-shake-seed-names stds funs nil nil))
              (roots exps))
         (if (null roots)

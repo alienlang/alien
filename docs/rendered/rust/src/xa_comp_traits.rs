@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2750,6 +2750,1197 @@ pub fn xa_tr_seed_loop(forms: Val, ctx: Val) -> Val {
         } else {
             xa_tr_seed_loop(tail(forms), ctx)
         }
+    }
+}
+
+/// Unwraps a definition module flattening left inside a `__xa_mod_top` wrapper.
+pub fn xa_tgx_unwrap(f: Val) -> Val {
+    if (pairp(f) && (head(f) == sym("__xa_mod_top")) && pairp(tail(f)) && pairp(tail(tail(f)))) {
+        nth(2, f)
+    } else {
+        f
+    }
+}
+
+/// Lowercase name of a well-formed `def`/`def-`/`defun`/`defun-local` form, or nil for any other form.
+pub fn xa_tgx_def_name(f: Val) -> Val {
+    if (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        pairp(tail(tail(f))) &&
+        al_truthy(&(xa_str_in(string_downcase(head(f).to_string()), "def", "def-", "defun", "defun-local")))) {
+        xa_tr_def_name(f)
+    } else {
+        None
+    }
+}
+
+/// Maps every definition name of an expanded unit to its form (a later definition wins, as it does when compiled);
+/// generated `__xat_` names (impl helpers, blanket templates) never cross a unit boundary this way.
+pub fn xa_tgx_def_table(forms: Val, acc: Val) -> Val {
+    if pairp(forms).is_none() {
+        acc
+    } else {
+        let f = xa_tgx_unwrap(head(forms));
+        let nm = xa_tgx_def_name(f);
+        xa_tgx_def_table(tail(forms), if (nm.is_none() || al_truthy(&(xa_tr_reserved_name_p(nm)))) {
+            acc
+        } else {
+            xa_avl_put(nm, f, acc)
+        })
+    }
+}
+
+/// Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
+pub fn xa_tgx_pub_p(f: Val, nm: Val, privmap: Val) -> Val {
+    if al_truthy(&(xa_str_in(string_downcase(head(f).to_string()), "def", "defun"))) {
+        (privmap.is_none() || (xa_mod_priv_hit(nm, privmap)).is_none())
+    } else {
+        None
+    }
+}
+
+/// Tests whether a definition is a trait-constrained generic template.
+pub fn xa_tgx_tmpl_p(f: Val) -> Val {
+    xa_tr_cparam_hdr_p(nth(1, f))
+}
+
+/// Pushes every element of a (possibly dotted) list onto a walk stack, a non-nil dotted tail included.
+pub fn xa_tgx_push_elems(xs: Val, stk: Val) -> Val {
+    if pairp(xs) {
+        xa_tgx_push_elems(tail(xs), cons(head(xs), stk))
+    } else if xs.is_none() {
+        stk
+    } else {
+        cons(xs, stk)
+    }
+}
+
+/// Explicit-stack walk collecting the lowercase names of every symbol a form mentions outside quoted data.
+pub fn xa_tgx_syms(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (symbolp(x) && (!x.is_none())) {
+            xa_tgx_syms(rem, xa_avl_put(string_downcase(x.to_string()), true, acc))
+        } else if pairp(x).is_none() {
+            xa_tgx_syms(rem, acc)
+        } else if (symbolp(head(x)) && (!head(x).is_none()) && (string_downcase(head(x).to_string()) == "quote")) {
+            xa_tgx_syms(rem, acc)
+        } else {
+            xa_tgx_syms(xa_tgx_push_elems(x, rem), acc)
+        }
+    }
+}
+
+/// Sorted lowercase names one definition's parameters, signature and body mention.
+pub fn xa_tgx_def_syms(f: Val) -> Val {
+    xa_avl_keys_stk(vec![xa_tgx_syms(vec![tail(tail(f))], None)], None)
+}
+
+/// Sorts the names one template body mentions into templates still to visit and ordinary unit functions.
+pub fn xa_tgx_classify(ks: Val, self_: Val, dtab: Val, work: Val, fs: Val) -> Val {
+    if ks.is_none() {
+        cons(work, fs)
+    } else {
+        let k = head(ks);
+        let hit = (if (k == self_) { None } else { xa_avl_get(k, dtab) });
+        if hit.is_none() {
+            xa_tgx_classify(tail(ks), self_, dtab, work, fs)
+        } else if al_truthy(&(xa_tgx_tmpl_p(tail(hit)))) {
+            xa_tgx_classify(tail(ks), self_, dtab, cons(k, work), fs)
+        } else {
+            xa_tgx_classify(tail(ks), self_, dtab, work, xa_avl_put(k, true, fs))
+        }
+    }
+}
+
+/// Template closure of a worklist: `(templates . functions)`, the templates reachable through template bodies and
+/// the ordinary unit functions those bodies name, both as AVL name sets.
+pub fn xa_tgx_closure(work: Val, dtab: Val, ts: Val, fs: Val) -> Val {
+    if work.is_none() {
+        cons(ts, fs)
+    } else {
+        let nm = head(work);
+        if al_truthy(&(xa_sb_has_p(nm, ts))) {
+            xa_tgx_closure(tail(work), dtab, ts, fs)
+        } else {
+            let r = xa_tgx_classify(xa_tgx_def_syms(tail(xa_avl_get(nm, dtab))), nm, dtab, tail(work), fs);
+            xa_tgx_closure(head(r), dtab, xa_avl_put(nm, true, ts), tail(r))
+        }
+    }
+}
+
+/// Tests whether an ordinary function a template calls can be linked from a sibling unit: a private one only when
+/// module-qualified, and never a variadic or effect-polymorphic definition whose calling convention an untyped
+/// extern call cannot reproduce (its `&rest` packing and effect instantiation live in the defining unit).
+pub fn xa_tgx_linkable_p(nm: Val, f: Val, privmap: Val) -> Val {
+    let hdr = nth(1, f);
+    let ps = nth(2, f);
+    if al_truthy(&(xa_proper_list_p(ps))) {
+        if (xa_rest_marker_idx(ps, 0) < 0) {
+            if (pairp(hdr).is_none() || xa_xif_hdr_has_effvar_p(tail(hdr)).is_none()) {
+                al_or(xa_tgx_pub_p(f, nm, privmap), || (string_find(nm, "/", 0) > 0))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tests every function of a closure with `xa-tgx-linkable-p`.
+pub fn xa_tgx_all_linkable_p(ks: Val, dtab: Val, privmap: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if al_truthy(&(xa_tgx_linkable_p(head(ks), tail(xa_avl_get(head(ks), dtab)), privmap))) {
+        xa_tgx_all_linkable_p(tail(ks), dtab, privmap)
+    } else {
+        None
+    }
+}
+
+/// Adds every name of a list to an AVL set.
+pub fn xa_tgx_union(ks: Val, set_2: Val) -> Val {
+    if ks.is_none() {
+        set_2
+    } else {
+        xa_tgx_union(tail(ks), xa_avl_put(head(ks), true, set_2))
+    }
+}
+
+/// Names of the public constrained generics of a unit, the roots of everything it publishes.
+pub fn xa_tgx_pub_roots(ks: Val, dtab: Val, privmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let f = tail(xa_avl_get(head(ks), dtab));
+        xa_tgx_pub_roots(tail(ks), dtab, privmap, if (al_truthy(&(xa_tgx_tmpl_p(f))) && al_truthy(&(xa_tgx_pub_p(f, head(ks), privmap)))) {
+            cons(head(ks), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Unions the closures of the roots whose closure is entirely linkable: `(templates functions refused)`, where
+/// `refused` pairs every other root with the first function of its closure a sibling unit cannot link.
+pub fn xa_tgx_plan_roots(roots: Val, dtab: Val, privmap: Val, ts: Val, fs: Val, bad: Val) -> Val {
+    if roots.is_none() {
+        vec![ts, fs, reverse(bad)]
+    } else {
+        let c = xa_tgx_closure(vec![head(roots)], dtab, None, None);
+        let fks = xa_avl_keys_stk(vec![tail(c)], None);
+        let nk = xa_tgx_first_unlinkable(fks, dtab, privmap);
+        xa_tgx_plan_roots(tail(roots), dtab, privmap, (if nk.is_none() { xa_tgx_union(xa_avl_keys_stk(vec![head(c)], None), ts) } else { ts }), (if nk.is_none() { xa_tgx_union(fks, fs) } else { fs }), (if nk.is_none() { bad } else { cons(cons(head(roots), nk), bad) }))
+    }
+}
+
+/// First function of a closure that fails `xa-tgx-linkable-p`, or nil when all of them link.
+pub fn xa_tgx_first_unlinkable(ks: Val, dtab: Val, privmap: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xa_tgx_linkable_p(head(ks), tail(xa_avl_get(head(ks), dtab)), privmap))) {
+        xa_tgx_first_unlinkable(tail(ks), dtab, privmap)
+    } else {
+        head(ks)
+    }
+}
+
+/// `(__xa_tgen_none "<name>" "<reason>")` records for the public constrained generics a unit cannot publish, so a
+/// sibling that calls one gets this diagnostic at compile time instead of an unresolved symbol at link time.
+pub fn xa_tgx_none_records(bad: Val, acc: Val) -> Val {
+    if bad.is_none() {
+        reverse(acc)
+    } else {
+        xa_tgx_none_records(tail(bad), cons(
+            vec![
+                sym("__xa_tgen_none"),
+                head(head(bad)),
+                concat("it calls ", concat(tail(head(bad)), ", which no sibling unit can link (a private top-level helper, or a variadic or effect-polymorphic one)"))
+            ],
+            acc
+        ))
+    }
+}
+
+/// Link-list entry `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` of one ordinary function a published template
+/// calls: the arity, unique-parameter mask and declared capability mask its compiled export carries, and its
+/// body-less signature stub (parameters, return type and capability spec), from which a caller's Pass B infers the
+/// types the call returns and its compile records the unique, typed and effectful signature, exactly as a sibling's
+/// `S` line would (`xa-tgx-ext-items`).
+pub fn xa_tgx_link_entry(nm: Val, f: Val, privmap: Val) -> Val {
+    let ps = nth(2, f);
+    let sig = xa_split_defun_sig(tail(tail(tail(f))));
+    let caps = if al_truthy(&(nth(2, sig))) {
+        head(head(xa_parse_fn_cap_spec_in(nth(3, sig), None)))
+    } else {
+        None
+    };
+    let sp = xa_xif_strip_params(ps, None);
+    let ctail = (if al_truthy(&(nth(2, sig))) { vec![nth(3, sig), None] } else { vec![None] });
+    let stub = cons(
+        sym("defun"),
+        cons(
+            nth(1, f),
+            cons(
+                sp,
+                (if al_truthy(&(nth(0, sig))) { cons(sym("->"), cons(nth(1, sig), ctail)) } else { ctail })
+            )
+        )
+    );
+    vec![
+        nm,
+        xa_xif_param_count(ps, 0),
+        xa_xao_pu_mask(head(xa_parse_param_uniques(ps, None, None)), 0, 0),
+        xa_caps_to_mask(caps),
+        (if al_truthy(&(xa_tgx_pub_p(f, nm, privmap))) { true } else { None }),
+        stub
+    ]
+}
+
+/// Link list of one template: an entry for every ordinary unit function its body names.
+pub fn xa_tgx_links(ks: Val, self_: Val, dtab: Val, privmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let hit = (if (head(ks) == self_) { None } else { xa_avl_get(head(ks), dtab) });
+        xa_tgx_links(tail(ks), self_, dtab, privmap, if (hit.is_none() || al_truthy(&(xa_tgx_tmpl_p(tail(hit))))) {
+            acc
+        } else {
+            cons(xa_tgx_link_entry(head(ks), tail(hit), privmap), acc)
+        })
+    }
+}
+
+/// Builds the `__xa_tgen_meta` records of a set of template names.
+pub fn xa_tgx_records(ks: Val, dtab: Val, privmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let f = tail(xa_avl_get(head(ks), dtab));
+        xa_tgx_records(tail(ks), dtab, privmap, cons(
+            vec![
+                sym("__xa_tgen_meta"),
+                head(ks),
+                (if al_truthy(&(xa_tgx_pub_p(f, head(ks), privmap))) { true } else { None }),
+                f,
+                xa_tgx_links(xa_tgx_def_syms(f), head(ks), dtab, privmap, None),
+                xa_tgx_frees(f, dtab)
+            ],
+            acc
+        ))
+    }
+}
+
+/// Free references of a template outside its own unit's definitions, sorted and lowercased: the stdlib, builtin
+/// and sibling-unit names its instances call in the caller's scope. The linker turns exactly these (with the link
+/// list) into the caller's candidate references, and the caller refuses to define any of them, so every instance of
+/// one specialization resolves them to the same symbols whichever unit emits it.
+pub fn xa_tgx_frees(f: Val, dtab: Val) -> Val {
+    let sig = xa_split_defun_sig(tail(tail(tail(f))));
+    let bnd = xa_sym_set_add_list(xa_pure_param_names(nth(2, f), None), None);
+    let fv = xa_free_vars_loop(xa_push_exprs_with(bnd, None, nth(4, sig)), None, None, None);
+    xa_tgx_frees_keep(xa_avl_keys_stk(vec![xa_tgx_lower_set(tail(fv), None)], None), dtab, None)
+}
+
+/// Lowercases a list of names into an AVL set.
+pub fn xa_tgx_lower_set(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_tgx_lower_set(tail(xs), xa_avl_put(string_downcase(head(xs).to_string()), true, acc))
+    }
+}
+
+/// Keeps the free names that are not definitions of the template's own unit (templates and linked functions
+/// travel by their own records), nor the reserved `__xat_` names Pass B generates.
+pub fn xa_tgx_frees_keep(ks: Val, dtab: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else if ((!(xa_avl_get(head(ks), dtab)).is_none()) ||
+        al_truthy(&(xa_tr_reserved_name_p(head(ks)))) ||
+        (head(ks) == "")) {
+        xa_tgx_frees_keep(tail(ks), dtab, acc)
+    } else {
+        xa_tgx_frees_keep(tail(ks), dtab, cons(head(ks), acc))
+    }
+}
+
+/// The private functions of a set, which the defining unit must compile as linkable symbols.
+pub fn xa_tgx_private_fns(ks: Val, dtab: Val, privmap: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        xa_tgx_private_fns(tail(ks), dtab, privmap, if al_truthy(&(xa_tgx_pub_p(tail(xa_avl_get(head(ks), dtab)), head(ks), privmap))) {
+            acc
+        } else {
+            cons(head(ks), acc)
+        })
+    }
+}
+
+/// Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
+/// records, every unit function they call and the private ones among those. Interface derivation and the unit's
+/// own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
+pub fn xa_tgx_plan(forms: Val, privmap: Val) -> Val {
+    let dtab = xa_tgx_def_table(forms, None);
+    let roots = xa_tgx_pub_roots(xa_avl_keys_stk(vec![dtab], None), dtab, privmap, None);
+    if roots.is_none() {
+        vec![None, None, None]
+    } else {
+        let pr = xa_tgx_plan_roots(roots, dtab, privmap, None, None, None);
+        let fks = xa_avl_keys_stk(vec![nth(1, pr)], None);
+        vec![
+            xa_append_fast(
+                xa_tgx_records(xa_avl_keys_stk(vec![nth(0, pr)], None), dtab, privmap, None),
+                xa_tgx_none_records(nth(2, pr), None)
+            ),
+            fks,
+            xa_tgx_private_fns(fks, dtab, privmap, None)
+        ]
+    }
+}
+
+/// Cheap gate: does a unit's source (a `module` body included) define any public constrained generic?
+pub fn xa_tgx_maybe_p(forms: Val) -> Val {
+    if pairp(forms).is_none() {
+        None
+    } else if (pairp(head(forms)) && symbolp(head(head(forms))) && pairp(tail(head(forms)))) {
+        let hn = string_downcase(head(head(forms)).to_string());
+        if (al_truthy(&(xa_str_in(hn, "def", "defun"))) &&
+            al_truthy(&(xa_tr_cparam_hdr_p(nth(1, head(forms)))))) {
+            true
+        } else if ((hn == "module") && al_truthy(&(xa_proper_list_p(head(forms))))) {
+            xa_tgx_maybe_p(xa_append_fast(tail(tail(head(forms))), tail(forms)))
+        } else {
+            xa_tgx_maybe_p(tail(forms))
+        }
+    } else {
+        xa_tgx_maybe_p(tail(forms))
+    }
+}
+
+/// Whole-program (sibling-free) expansion entry of a unit compile: `(forms . linked)` as
+/// `xa-expand-macros-seeded-x` returns it.
+pub fn xa_tgx_expand_plain(forms: Val, privmap: Val, plan_p: Val) -> Val {
+    if (xa_mac_top_needs_p(forms).is_none() && xa_tr_needs_p(forms).is_none()) {
+        cons(forms, None)
+    } else if (plan_p.is_none() || xa_tgx_maybe_p(forms).is_none()) {
+        cons(xa_expand_macros_body(forms, 0), None)
+    } else {
+        let pre = xa_expand_macros_pre_b(forms, 0);
+        cons(
+            xa_expand_macros_post_b(pre, 0),
+            (if (nth(1, pre)).is_none() { None } else { tail(xa_tgx_plan(nth(0, pre), privmap)) })
+        )
+    }
+}
+
+/// Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
+/// (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+// !caps: !jit
+pub fn xa_tgx_iface_pre_b(forms0: Val, ifm: Val, pins: Val) -> Val {
+    let mf0 = xa_expand_program_if(forms0, ifm);
+    let mf = (if al_truthy(&(xa_mod_has_forms_p(mf0))) { xa_expand_modules_if(mf0, ifm) } else { mf0 });
+    let ifa = xa_append_fast(ifm, pins);
+    if (xa_mac_top_needs_p(mf).is_none() && xa_tr_needs_p(mf).is_none()) {
+        None
+    } else if ifa.is_none() {
+        let pre = xa_expand_macros_pre_b(mf, 0);
+        if (nth(1, pre)).is_none() {
+            None
+        } else {
+            nth(0, pre)
+        }
+    } else {
+        let pre = xa_expand_seeded_pre_b(mf, ifa, None);
+        if tail(pre).is_none() {
+            None
+        } else {
+            head(pre)
+        }
+    }
+}
+
+/// The `__xa_tgen_meta` records a unit publishes. Without sibling metas (interface phase 1, `partial`) a unit whose
+/// templates need sibling declarations cannot expand yet: the attempt is trapped, and the unit publishes the
+/// `(__xa_tgen_retry)` marker instead, which makes the linker re-derive its interface with sibling metas (phase 2),
+/// where any failure is the real diagnostic its own compile would report.
+// !caps: (!jit !try)
+pub fn xa_tgx_iface_records(forms0: Val, ifm: Val, pins: Val, privmap: Val, partial: Val) -> Val {
+    if xa_tgx_maybe_p(forms0).is_none() {
+        None
+    } else if al_truthy(&(partial)) {
+        let r = xa_try(
+            (|| {
+                xa_tgx_iface_records_core(forms0, ifm, pins, privmap)
+            })
+        );
+        if (al_at(r, 0) == sym("ok")) {
+            al_at(r, 1)
+        } else {
+            vec![vec![sym("__xa_tgen_retry")]]
+        }
+    } else {
+        xa_tgx_iface_records_core(forms0, ifm, pins, privmap)
+    }
+}
+
+/// Untrapped body of `xa-tgx-iface-records`.
+// !caps: !jit
+pub fn xa_tgx_iface_records_core(forms0: Val, ifm: Val, pins: Val, privmap: Val) -> Val {
+    let pre = xa_tgx_iface_pre_b(forms0, ifm, pins);
+    if pre.is_none() {
+        None
+    } else {
+        head(xa_tgx_plan(pre, privmap))
+    }
+}
+
+/// Lowercase names of the published templates of a record list, the extra `T` triggers of their unit.
+pub fn xa_tgx_trigger_names(recs: Val, acc: Val) -> Val {
+    if recs.is_none() {
+        acc
+    } else if (al_truthy(&(xa_str_in(string_downcase(head(head(recs)).to_string()), "__xa_tgen_meta", "__xa_tgen_none"))) &&
+        stringp(nth(1, head(recs)))) {
+        xa_tgx_trigger_names(tail(recs), cons(nth(1, head(recs)), acc))
+    } else {
+        xa_tgx_trigger_names(tail(recs), acc)
+    }
+}
+
+/// The `__xa_tgen_meta` records of a list of interface items, the template imports of a unit compile.
+pub fn xa_tgx_pick_items(items: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        let m = if (al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) && pairp(tail(it))) {
+            nth(1, it)
+        } else {
+            None
+        };
+        xa_tgx_pick_items(tail(items), (if al_truthy(&(xa_tgx_meta_p(m))) { cons(m, acc) } else { acc }))
+    }
+}
+
+/// Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
+/// `__xa_tgen_retry` marker), case-insensitively.
+pub fn xa_tgx_meta_p(m: Val) -> Val {
+    if pairp(m) {
+        if symbolp(head(m)) {
+            if (!head(m).is_none()) {
+                xa_str_in(
+                    string_downcase(head(m).to_string()),
+                    "__xa_tgen_meta",
+                    "__xa_tgen_none",
+                    "__xa_tgen_retry"
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tests whether a Wave-T14 record is a refusal (`__xa_tgen_none`).
+pub fn xa_tgx_none_p(m: Val) -> Val {
+    (string_downcase(head(m).to_string()) == "__xa_tgen_none")
+}
+
+/// Splits Wave-T14 records into `(templates . refusals)`.
+pub fn xa_tgx_split_none(recs: Val, ts: Val, ns: Val) -> Val {
+    if recs.is_none() {
+        cons(reverse(ts), reverse(ns))
+    } else if al_truthy(&(xa_tgx_none_p(head(recs)))) {
+        xa_tgx_split_none(tail(recs), ts, cons(head(recs), ns))
+    } else {
+        xa_tgx_split_none(tail(recs), cons(head(recs), ts), ns)
+    }
+}
+
+/// Rejects this unit's call of a constrained generic its defining unit could not publish, with that unit's reason.
+pub fn xa_tgx_chk_none(ns: Val, used: Val) -> Val {
+    if ns.is_none() {
+        true
+    } else if al_truthy(&(xa_sb_has_p(nth(1, head(ns)), used))) {
+        panic!("{}", concat("Trait error: constrained generic ", concat(nth(1, head(ns)), concat(" of a separately compiled unit cannot be instantiated across units: ", nth(2, head(ns))))));
+    } else {
+        xa_tgx_chk_none(tail(ns), used)
+    }
+}
+
+/// Validates a `(__xa_tgen_none "<name>" "<reason>")` record.
+pub fn xa_tgx_valid_none_p(m: Val) -> Val {
+    if pairp(m) {
+        if al_truthy(&(xa_proper_list_p(m))) {
+            if (xa_list_len(m) == 3) {
+                if symbolp(head(m)) {
+                    if al_truthy(&(xa_tgx_none_p(m))) {
+                        if al_truthy(&(xa_tgx_valid_name_p(nth(1, m)))) {
+                            (stringp(nth(2, m)) && ((nth(2, m)).len() > 0))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tests whether an imported template or linked function is private to its unit: its record says so, or it is
+/// module-qualified and its module's `__xa_mod_meta` (when this unit sees it) does not export it, which wins over a
+/// record claiming otherwise.
+pub fn xa_tgx_priv_p(nm: Val, pub_: Val, mods: Val) -> Val {
+    if pub_.is_none() {
+        true
+    } else {
+        {
+            let m = xa_tr_name_mod(nm);
+            if m.is_none() {
+                None
+            } else {
+                let hit = xa_avl_get(m, mods);
+                ((!hit.is_none()) && (xa_sb_has_p(tail(xa_split_mod_prefix(nm)), nth(0, tail(hit)))).is_none())
+            }
+        }
+    }
+}
+
+/// Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
+/// in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
+pub fn xa_tgx_chk_capture(nm: Val, own: Val) -> Val {
+    if al_truthy(&(xa_sb_has_p(nm, own))) {
+        panic!("{}", concat("Trait error: this unit defines ", concat(nm, ", which a constrained generic of a separately compiled unit calls; rename the local definition")));
+    } else {
+        true
+    }
+}
+
+/// Rejects every free reference of an imported template that this unit defines privately (`def-`, `defun-local`, a
+/// private module member, a private stdlib override): the instance would call this unit's local definition instead
+/// of the one every other instance of the same specialization calls. A public definition is the one global symbol of
+/// that name in the manifest, so it is exactly what the reference means in every unit.
+pub fn xa_tgx_chk_capture_all(names: Val, own: Val) -> Val {
+    if pairp(names).is_none() {
+        true
+    } else {
+        let hit = xa_avl_get(head(names), own);
+        let _c = if (al_truthy(&(hit)) && (xa_tgx_pub_p(tail(hit), head(names), None)).is_none()) {
+            xa_tgx_chk_capture(head(names), own)
+        } else {
+            true
+        };
+        xa_tgx_chk_capture_all(tail(names), own)
+    }
+}
+
+/// Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+pub fn xa_tgx_link_privs(ls: Val, own: Val, mods: Val, priv_: Val) -> Val {
+    if pairp(ls).is_none() {
+        priv_
+    } else {
+        let e = head(ls);
+        let _cap = xa_tgx_chk_capture(nth(0, e), own);
+        xa_tgx_link_privs(tail(ls), own, mods, if al_truthy(&(xa_tgx_priv_p(nth(0, e), nth(4, e), mods))) {
+            xa_avl_put(nth(0, e), true, priv_)
+        } else {
+            priv_
+        })
+    }
+}
+
+/// Prepends the signature stubs of one template's link list onto `acc`.
+pub fn xa_tgx_link_stubs(ls: Val, acc: Val) -> Val {
+    if pairp(ls).is_none() {
+        acc
+    } else {
+        xa_tgx_link_stubs(tail(ls), cons(nth(5, head(ls)), acc))
+    }
+}
+
+/// Collects the imported template definitions with the signature stubs of the functions they link, and the private
+/// names among them: `(defs . private-set)`.
+pub fn xa_tgx_imports(recs: Val, own: Val, mods: Val, defs: Val, priv_: Val) -> Val {
+    if recs.is_none() {
+        cons(reverse(defs), priv_)
+    } else {
+        let r = head(recs);
+        let nm = nth(1, r);
+        let _cap = xa_tgx_chk_capture(nm, own);
+        let _fcap = xa_tgx_chk_capture_all(nth(5, r), own);
+        let priv1 = if al_truthy(&(xa_tgx_priv_p(nm, nth(2, r), mods))) {
+            xa_avl_put(nm, true, priv_)
+        } else {
+            priv_
+        };
+        xa_tgx_imports(tail(recs), own, mods, xa_tgx_link_stubs(nth(4, r), cons(nth(3, r), defs)), xa_tgx_link_privs(nth(4, r), own, mods, priv1))
+    }
+}
+
+/// First name of a sorted list that a private set holds, or nil.
+pub fn xa_tgx_first_priv(ks: Val, priv_: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xa_sb_has_p(head(ks), priv_))) {
+        head(ks)
+    } else {
+        xa_tgx_first_priv(tail(ks), priv_)
+    }
+}
+
+/// Templates imported from sibling units for Pass B (`xa-tr-pass-b-x`). This unit's own code (`forms`, before the
+/// templates join it) may name neither a private template nor a private linked function, exactly as module privacy
+/// forbids in a whole-program build, while the instances Pass B builds from a template keep its module-qualified
+/// name and so belong to the template's own module.
+pub fn xa_tgx_inject(forms: Val, ifm: Val, tgen: Val) -> Val {
+    if tgen.is_none() {
+        None
+    } else {
+        let own = xa_tgx_def_table(forms, None);
+        let sp = xa_tgx_split_none(tgen, None, None);
+        let used = xa_tgx_syms(vec![forms], None);
+        let _none = xa_tgx_chk_none(tail(sp), used);
+        let r = xa_tgx_imports(head(sp), own, xa_mod_ifm_mods(ifm, None), None, None);
+        let hit = if tail(r).is_none() {
+            None
+        } else {
+            xa_tgx_first_priv(xa_avl_keys_stk(vec![used], None), tail(r))
+        };
+        if hit.is_none() {
+            head(r)
+        } else {
+            panic!("{}", concat("Module error: ", concat(hit, " is private to the separately compiled unit that defines it")));
+        }
+    }
+}
+
+/// Rewrites the definitions of a unit's linked private functions to the public `defun` head, after privacy checks
+/// and module-private localization ran, so the object defines them as linkable symbols with the ordinary calling
+/// convention and guards (no closed-world assumption about their callers).
+pub fn xa_tgx_globalize(forms: Val, names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        forms
+    } else if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        let nm = xa_tgx_def_name(f);
+        xa_tgx_globalize(tail(forms), names, cons(
+            if (al_truthy(&(nm)) && al_truthy(&(xa_sb_has_p(nm, names)))) {
+                cons(sym("defun"), tail(f))
+            } else {
+                f
+            },
+            acc
+        ))
+    }
+}
+
+/// Records a unit's linked functions `(linked private)` in its globals: every one under `" ?tgx-keep"`, the roots tree
+/// shaking keeps (`xa-shake-mod-opts`), and the private ones under `" ?tgx"`, which the name-addressable export table
+/// leaves out (`xa-export-names-for`).
+pub fn xa_tgx_mark_mod(lk: Val, mod_: Val) -> Val {
+    if head(lk).is_none() {
+        mod_
+    } else {
+        xa_cmod_upd(
+            mod_,
+            _globs,
+            xa_sb_put(" ?tgx-keep", head(lk), xa_sb_put(" ?tgx", nth(1, lk), xa_cmod_xcmglobs(mod_)))
+        )
+    }
+}
+
+/// The linked private functions recorded by `xa-tgx-mark-mod` (left out of the export table), or nil.
+pub fn xa_tgx_marked(mod_: Val) -> Val {
+    let globs = xa_cmod_xcmglobs(mod_);
+    if globs.is_none() {
+        None
+    } else {
+        xa_sb_get_val(" ?tgx", globs)
+    }
+}
+
+/// Every linked function recorded by `xa-tgx-mark-mod`, public ones included (tree-shaking roots), or nil.
+pub fn xa_tgx_keep(mod_: Val) -> Val {
+    let globs = xa_cmod_xcmglobs(mod_);
+    if globs.is_none() {
+        None
+    } else {
+        xa_sb_get_val(" ?tgx-keep", globs)
+    }
+}
+
+/// Tests whether a value is an integer in `[lo, hi)` (fixnum bounds, so the value is a fixnum).
+pub fn xa_tgx_fx_in_p(x: Val, lo: Val, hi: Val) -> Val {
+    (numberp(x) && (f64p(x).is_none() && ((x >= lo) && (x < hi))))
+}
+
+/// Validates one generic header entry of a published template: a bare type or effect parameter, or a constrained
+/// `(a Trait ...)` list of symbols.
+pub fn xa_tgx_valid_tp_p(x: Val) -> Val {
+    if (symbolp(x) && (!x.is_none())) {
+        true
+    } else {
+        if pairp(x) {
+            if al_truthy(&(xa_proper_list_p(x))) {
+                (if pairp(tail(x)) { xa_tgx_all_syms_p(x) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Tests whether a proper list holds only non-nil symbols.
+pub fn xa_tgx_all_syms_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (symbolp(head(xs)) && (!head(xs).is_none())) {
+        xa_tgx_all_syms_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Tests every entry of a generic header tail with `xa-tgx-valid-tp-p`.
+pub fn xa_tgx_valid_tps_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && al_truthy(&(xa_tgx_valid_tp_p(head(xs))))) {
+        xa_tgx_valid_tps_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Validates a published name: a non-empty lowercase string outside the reserved `__xat_` namespace.
+pub fn xa_tgx_valid_name_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        ((nm.len() > 0) && ((nm == string_downcase(nm)) && xa_tr_reserved_name_p(nm).is_none()))
+    )
+}
+
+/// Validates the template definition of a `__xa_tgen_meta` record: a proper `def`/`def-`/`defun`/`defun-local`
+/// form defining exactly `nm` under a constrained generic header, with a proper parameter list and a body.
+pub fn xa_tgx_valid_def_p(f: Val, nm: Val) -> Val {
+    if pairp(f) {
+        if al_truthy(&(xa_proper_list_p(f))) {
+            if (xa_list_len(f) >= 4) {
+                if symbolp(head(f)) {
+                    if (!head(f).is_none()) {
+                        if al_truthy(&(xa_str_in(string_downcase(head(f).to_string()), "def", "def-", "defun", "defun-local"))) {
+                            if pairp(nth(1, f)) {
+                                if al_truthy(&(xa_proper_list_p(nth(1, f)))) {
+                                    if symbolp(head(nth(1, f))) {
+                                        if (!(head(nth(1, f))).is_none()) {
+                                            if (string_downcase((head(nth(1, f))).to_string()) == nm) {
+                                                if al_truthy(&(xa_tgx_valid_tps_p(tail(nth(1, f))))) {
+                                                    if al_truthy(&(xa_tr_cparam_hdr_p(nth(1, f)))) {
+                                                        if al_truthy(&(xa_proper_list_p(nth(2, f)))) {
+                                                            xa_tgx_has_body_p(tail(tail(tail(f))))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tests whether a body follows a definition's parameters, an optional `-> <ret>` and an optional capability spec,
+/// mirroring the linker's `xal-tgen-has-body-p`.
+pub fn xa_tgx_has_body_p(xs: Val) -> Val {
+    let r1 = (if (pairp(xs) && (head(xs) == sym("->")) && pairp(tail(xs))) { tail(tail(xs)) } else { xs });
+    let r2 = if (pairp(r1) && pairp(tail(r1)) && al_truthy(&(xa_tgx_cap_spec_p(head(r1))))) {
+        tail(r1)
+    } else {
+        r1
+    };
+    pairp(r2)
+}
+
+/// Validates a template's link list: `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` entries naming functions of the
+/// template's own module (a top-level template may link only public top-level functions), with an in-range arity,
+/// a unique mask of at most 60 parameter bits, a capability mask of defined bits (0..9) and a body-less `defun` stub
+/// of exactly that name and arity.
+pub fn xa_tgx_valid_links_p(ls: Val, mod_: Val) -> Val {
+    if ls.is_none() {
+        true
+    } else if pairp(ls).is_none() {
+        None
+    } else {
+        let e = head(ls);
+        if pairp(e) {
+            if al_truthy(&(xa_proper_list_p(e))) {
+                if (xa_list_len(e) == 6) {
+                    if al_truthy(&(xa_tgx_valid_name_p(nth(0, e)))) {
+                        if (xa_tr_name_mod(nth(0, e)) == mod_) {
+                            if al_truthy(&(xa_tgx_fx_in_p(nth(1, e), 0, 4096))) {
+                                if numberp(nth(2, e)) {
+                                    if (f64p(nth(2, e))).is_none() {
+                                        if al_truthy(&(xa_fixnum_fits(nth(2, e)))) {
+                                            if (nth(2, e) >= 0) {
+                                                if al_truthy(&(xa_tgx_fx_in_p(nth(3, e), 0, 1024))) {
+                                                    if ((nth(4, e)).is_none() || (nth(4, e) == true)) {
+                                                        if ((!mod_.is_none()) || (nth(4, e) == true)) {
+                                                            if al_truthy(&(xa_tgx_valid_stub_p(nth(5, e), nth(0, e), nth(1, e)))) {
+                                                                xa_tgx_valid_links_p(tail(ls), mod_)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Validates a link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` (a
+/// plain or generic header without trait constraints) with `ar` parameters and no `&rest` tail.
+/// Validates the tail of a signature stub after its parameter list: an optional `-> <ret>`, an optional capability
+/// spec (a `!cap` symbol or a proper list of them), then the `nil` body and nothing else.
+pub fn xa_tgx_valid_stub_tail_p(xs: Val) -> Val {
+    let r1 = (if (pairp(xs) && (head(xs) == sym("->")) && pairp(tail(xs))) { tail(tail(xs)) } else { xs });
+    let r2 = if (pairp(r1) && pairp(tail(r1)) && al_truthy(&(xa_tgx_cap_spec_p(head(r1))))) {
+        tail(r1)
+    } else {
+        r1
+    };
+    (pairp(r2) && (head(r2).is_none() && tail(r2).is_none()))
+}
+
+/// A capability spec: a `!cap` symbol or a non-empty proper list of them.
+pub fn xa_tgx_cap_spec_p(x: Val) -> Val {
+    al_or(
+        xa_sym_bang_p(x),
+        || if pairp(x) {
+            (if al_truthy(&(xa_proper_list_p(x))) { xa_tgx_all_bang_p(x) } else { None })
+        } else {
+            None
+        }
+    )
+}
+
+/// Tests whether a proper list holds only `!`-prefixed symbols.
+pub fn xa_tgx_all_bang_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if al_truthy(&(xa_sym_bang_p(head(xs)))) {
+        xa_tgx_all_bang_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+pub fn xa_tgx_valid_stub_p(st: Val, nm: Val, ar: Val) -> Val {
+    if pairp(st) {
+        if al_truthy(&(xa_proper_list_p(st))) {
+            if symbolp(head(st)) {
+                if (head(st) == sym("defun")) {
+                    if (xa_list_len(st) >= 4) {
+                        if al_truthy(&(xa_tgx_valid_stub_tail_p(tail(tail(tail(st)))))) {
+                            if al_truthy(&({
+                                    let hdr = nth(1, st);
+                                    if (symbolp(hdr) && (!hdr.is_none()) && (string_downcase(hdr.to_string()) == nm)) {
+                                        true
+                                    } else {
+                                        if pairp(hdr) {
+                                            if al_truthy(&(xa_proper_list_p(hdr))) {
+                                                if symbolp(head(hdr)) {
+                                                    if (!head(hdr).is_none()) {
+                                                        if (string_downcase(head(hdr).to_string()) == nm) {
+                                                            xa_tgx_all_syms_p(tail(hdr))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                })) {
+                                if al_truthy(&(xa_proper_list_p(nth(2, st)))) {
+                                    ((xa_rest_marker_idx(nth(2, st), 0) < 0) && (xa_xif_param_count(nth(2, st), 0) == ar))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validates a sibling's `__xa_tgen_meta` record before it may join this unit's Pass B, mirroring
+/// `xal-tgen-valid-p` in `tools/xao_linker/xa_xao_build.aln`, so both ends accept the same records.
+pub fn xa_tgx_valid_meta_p(m: Val) -> Val {
+    if pairp(m) {
+        if al_truthy(&(xa_proper_list_p(m))) {
+            if (xa_list_len(m) == 6) {
+                if symbolp(head(m)) {
+                    if (string_downcase(head(m).to_string()) == "__xa_tgen_meta") {
+                        if al_truthy(&(xa_tgx_valid_name_p(nth(1, m)))) {
+                            if ((nth(2, m)).is_none() || (nth(2, m) == true)) {
+                                if al_truthy(&(xa_tgx_valid_def_p(nth(3, m), nth(1, m)))) {
+                                    if al_truthy(&(xa_tgx_valid_links_p(nth(4, m), xa_tr_name_mod(nth(1, m))))) {
+                                        xa_tgx_valid_frees_p(nth(5, m))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validates a template's free-reference list: a proper list of non-empty lowercase names outside `__xat_`.
+pub fn xa_tgx_valid_frees_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) && al_truthy(&(xa_tgx_valid_name_p(head(xs))))) {
+        xa_tgx_valid_frees_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Drops every name an AVL set holds from a list, keeping order.
+pub fn xa_tgx_drop_names(names: Val, set_2: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_sb_has_p(head(names), set_2))) {
+        xa_tgx_drop_names(tail(names), set_2, acc)
+    } else {
+        xa_tgx_drop_names(tail(names), set_2, cons(head(names), acc))
+    }
+}
+
+/// Check-copy stubs for the imported templates this unit's own template check copies call. A check copy rewrites a
+/// call of another template to that template's `<fn>__xat__chk` copy (`xa-tr-rw-generic`), which an imported
+/// template never gets here (its defining unit checked it), so each one named is declared as a never-called
+/// `defun-local` with the template's abstract header, parameters, return type and capability spec, enough for the
+/// caller's check copy to typecheck and capability-check against.
+pub fn xa_tgx_chk_stubs(out: Val, extra: Val, ctx: Val) -> Val {
+    let used = xa_tgx_syms(vec![out], None);
+    xa_tgx_chk_stubs_loop(extra, used, ctx, None)
+}
+
+/// Builds one stub per imported template definition whose check-copy name `used` holds.
+pub fn xa_tgx_chk_stubs_loop(defs: Val, used: Val, ctx: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        let nm = xa_tgx_def_name(head(defs));
+        let hit = if (nm.is_none() || xa_tgx_tmpl_p(head(defs)).is_none()) {
+            None
+        } else {
+            xa_avl_get(concat("g:", nm), ctx)
+        };
+        xa_tgx_chk_stubs_loop(tail(defs), used, ctx, if (al_truthy(&(hit)) && al_truthy(&(xa_sb_has_p(xa_tr_chk_name(nm), used)))) {
+            cons(xa_tgx_chk_stub(nm, tail(hit)), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// The check-copy stub of one imported template from its Pass B signature record `g`.
+pub fn xa_tgx_chk_stub(nm: Val, g: Val) -> Val {
+    let hps = xa_append_fast(xa_tr_syms(nth(10, g), None), xa_tr_eff_syms(nth(11, g), None));
+    let nhdr = cons(string_to_symbol(xa_tr_chk_name(nm)), hps);
+    let body = vec![vec![sym("error"), "unreachable: cross-unit template check stub"]];
+    let tail_2 = (if al_truthy(&(nth(5, g))) { cons(nth(6, g), body) } else { body });
+    let full = if al_truthy(&(nth(3, g))) {
+        cons(sym("->"), cons(head(xa_tr_split_ret(nth(4, g))), tail_2))
+    } else {
+        tail_2
+    };
+    cons(sym("defun-local"), cons(nhdr, cons(nth(2, g), full)))
+}
+
+/// Interface items of a unit compile extended with one `(xif-sig "<fn>" <arity> <stub>)` item per function the link
+/// lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
+/// return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
+pub fn xa_tgx_ext_items(items: Val) -> Val {
+    let recs = xa_tgx_pick_items(items, None);
+    if recs.is_none() {
+        items
+    } else {
+        xa_append_fast(items, xa_tgx_link_sig_items(recs, xa_tgx_sig_names(items, None), None))
+    }
+}
+
+/// Names the `xif-sig` items of an item list declare, as an AVL set.
+pub fn xa_tgx_sig_names(items: Val, acc: Val) -> Val {
+    if items.is_none() {
+        acc
+    } else if (al_truthy(&(xa_xif_item_kind_p(head(items), "xif-sig"))) && stringp(nth(1, head(items)))) {
+        xa_tgx_sig_names(tail(items), xa_avl_put(string_downcase(nth(1, head(items))), true, acc))
+    } else {
+        xa_tgx_sig_names(tail(items), acc)
+    }
+}
+
+/// Builds the `xif-sig` items of the link lists of a record list, skipping names `seen` already holds.
+pub fn xa_tgx_link_sig_items(recs: Val, seen: Val, acc: Val) -> Val {
+    if recs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_tgx_none_p(head(recs)))) {
+        xa_tgx_link_sig_items(tail(recs), seen, acc)
+    } else {
+        let r = xa_tgx_link_sig_one(nth(4, head(recs)), seen, acc);
+        xa_tgx_link_sig_items(tail(recs), head(r), tail(r))
+    }
+}
+
+/// Adds one link list's `xif-sig` items: `(seen . acc)`.
+pub fn xa_tgx_link_sig_one(ls: Val, seen: Val, acc: Val) -> Val {
+    if pairp(ls).is_none() {
+        cons(seen, acc)
+    } else if al_truthy(&(xa_sb_has_p(nth(0, head(ls)), seen))) {
+        xa_tgx_link_sig_one(tail(ls), seen, acc)
+    } else {
+        xa_tgx_link_sig_one(tail(ls), xa_avl_put(nth(0, head(ls)), true, seen), cons(vec![sym("xif-sig"), nth(0, head(ls)), nth(1, head(ls)), nth(5, head(ls))], acc))
     }
 }
 

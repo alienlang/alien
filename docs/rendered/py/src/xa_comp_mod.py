@@ -1195,13 +1195,21 @@ def xa_filter_export_names(names, eset, acc):
         else:
             return xa_filter_export_names(tail(names), eset, acc)
 
-# Determine the list of externally visible exported function names (explicit exports, or all non-private functions).
+# Determine the list of externally visible exported function names (explicit exports, or all non-private functions),
+# leaving out the Wave-T14 linked private functions (`xa-tgx-marked`): they are linkable symbols for a sibling's
+# template instances, never names a host or sandbox may resolve.
 def xa_export_names_for(mod):
     exps = xa_cmod_xcmexports(mod)
-    if (al_bool((exps is None)) is None):
-        return xa_filter_export_names(xa_cmod_xcmfunord(mod), xa_build_name_set(exps, None), None)
+    names = (
+        xa_filter_export_names(xa_cmod_xcmfunord(mod), xa_build_name_set(exps, None), None)
+        if (al_bool((exps is None)) is None)
+        else xa_shake_collect_pub(xa_cmod_xcmfunord(mod), xa_cmod_xcmlocals(mod), None)
+    )
+    tgx = xa_tgx_marked(mod)
+    if (tgx is None):
+        return names
     else:
-        return xa_shake_collect_pub(xa_cmod_xcmfunord(mod), xa_cmod_xcmlocals(mod), None)
+        return xa_tgx_drop_names(names, xa_tgx_union(tgx, None), None)
 
 # Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 def xa_jit_export_uniq_loop(names, utbl):

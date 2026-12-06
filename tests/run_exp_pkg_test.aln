@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -37,6 +37,8 @@
 ;;;   zstd/lz4 strict pure frame and block suites (including CLI fixtures and AArch64 under QEMU), plus scale/bomb gates,
 ;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB) and the
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
+;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
+;;;         and live bidirectional references against bzip2, xz and Python, also under AArch64 QEMU.
 ;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it),
 ;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
 ;;;   webauth exp.webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
@@ -59,7 +61,7 @@
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
-;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), unclosed-fence list item regressions (tests/exp_markdown_open_fence_test.aln), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
+;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), unclosed-fence list item regressions (tests/exp_markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/exp_markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
 ;;;   semver   exp.semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
 ;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the tiny-chunk and 500k-trailer format heap bounds (tests/exp_http1_mem_test.aln).
 ;;;   csv      exp.csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
@@ -178,6 +180,11 @@
 ;;;         (tests/exp_xlsx_hostile_test.aln, 0 raises, <5 ms bombs/parens/huge-range) across all modes and AArch64, and
 ;;;         live bidirectional openpyxl differential oracle (tests/exp_xlsx_oracle_test.aln, 29 openpyxl->Alien + 22
 ;;;         Alien->openpyxl, 0 warnings; [SKIP] without python3 + openpyxl).
+;;;   raster   exp.raster, exp.svg and exp.ttf pure 2D anti-aliased rasterizer, SVG renderer and TrueType font engine:
+;;;         zero-caps strict compile checks of every lib/exp/{raster*,svg*,ttf}.aln module, deterministic conformance
+;;;         suite (--strict-types --caps none, verified SHA-256 parity across -O1/-O2/GC64K/AArch64), real-world
+;;;         docs/assets/bench-steady-state.svg + system TrueType font round-trip through exp.png, and the crafted
+;;;         hostile + 50,000-mutant SVG/TTF fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -919,6 +926,21 @@
       (run-a64-cases repo-dir alien tmp-dir (cat name "_r54") "tests/exp_compression_r54_regress_test.aln"
         (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
 
+;; Compiles the three public codec roots and exercises the strict library through native, GC and AArch64 binaries.
+(def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/exp_bzip2_xz_test.aln")
+         (edge "tests/exp_bzip2_xz_edge_test.aln"))
+    (->> tally
+      (run-modes repo-dir alien "exp.bzip2/exp.lzma/exp.xz strict pure" suite pure "BZIP2_XZ_PURE_OK" (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp_bzip2_xz" suite (list "main") "BZIP2_XZ_PURE_OK")
+      (run-modes repo-dir alien "exp.bzip2/exp.lzma/exp.xz 60k malformed or truncated inputs" edge pure
+        "BZIP2_XZ_EDGE_OK 60000 mutations, zero raises" (list 'o2 'o2gc))
+      (run-peak-live-cases repo-dir alien tmp-dir "exp.lzma empty range model allocation" edge pure
+        (list "lzma-empty-alloc") "LZMA_EMPTY_ALLOC_OK" (mem-limits 2097152 2097152 0) (list 'o2 'o2gc))
+      (run-marker-check repo-dir "exp.bzip2/exp.lzma/exp.xz live compatibility and 100 MiB expansion caps"
+        (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/run_exp_bzip2_xz_oracle.aln" alien tmp-dir)
+        nil "BZIP2_XZ_LIVE_ORACLE_OK"))))
+
 ;; Compile the zero-capability module and check the suite and the codec memory bound in every native and GC mode.
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -1411,8 +1433,9 @@
           t4)))))
 
 ;; Section markdown: zero-caps compile check of exp.markdown, pure suite in every mode and on AArch64, ReDoS timing guard,
-;; the CommonMark list tightness, tight-item paragraph and unclosed-fence list item regressions in every mode, and the
-;; 16 MB inline-syntax heap bound (each tests/exp_markdown_mem_test.aln case in its own process).
+;; the CommonMark list tightness, tight-item paragraph and unclosed-fence list item regressions in every mode, the lazy
+;; continuation regressions in every mode and on AArch64, and the 16 MB inline-syntax heap bound (each
+;; tests/exp_markdown_mem_test.aln case in its own process).
 (def run-markdown (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.markdown compiles with --caps none --strict-types -O2"
@@ -1428,6 +1451,9 @@
       (list "--strict-types" "--caps" "none") "MD_TIGHT_OK" (all-modes))
     (run-modes repo-dir alien "exp_markdown_open_fence --strict-types --caps none" "tests/exp_markdown_open_fence_test.aln"
       (list "--strict-types" "--caps" "none") "MD_OPEN_FENCE_OK" (all-modes))
+    (run-modes repo-dir alien "exp_markdown_lazy --strict-types --caps none" "tests/exp_markdown_lazy_test.aln"
+      (list "--strict-types" "--caps" "none") "MD_LAZY_OK" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_markdown_lazy" "tests/exp_markdown_lazy_test.aln")
     (run-peak-live-cases repo-dir alien tmp-dir "exp_markdown_mem" "tests/exp_markdown_mem_test.aln"
       (list "--strict-types" "--caps" "fs-ro") (markdown-mem-cases) "MD_MEM_OK" (mem-limits 134217728 2147483648 262144)
       (list 'o1 'o2))))
@@ -2520,6 +2546,45 @@
     (run-xlsx-hostile-a64 repo-dir alien tmp-dir)
     (run-xlsx-oracle repo-dir alien tmp-dir)))
 
+;; Runs real-assets on docs/assets/bench-steady-state.svg and DejaVuSans.ttf when the system font exists ([SKIP] otherwise).
+(def- run-raster-real-assets ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((font "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"))
+    (if (not (sh/file-p font))
+      (progn (print (cat "[SKIP] exp_raster real-assets: " (cat font " not found"))) tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_raster_real_o2"))
+             (t1 (run-marker-check repo-dir "exp_raster real-assets build -O2"
+                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                         "--file" "tests/exp_raster_test.aln" "--bin" bin) nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_raster real-assets bench-steady-state.svg + DejaVuSans.ttf -> PNG"
+            (list bin "--call" "real-assets" "--file-arg" "docs/assets/bench-steady-state.svg" "--file-arg" font)
+            nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Runs the 50,000-mutant SVG/TTF fuzz suite in one mode (-O2 or -O2 GC64K).
+(def- run-raster-fuzz50k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_raster_hostile 50,000 SVG/TTF mutants: 0 raises " (mode-label mode))
+    (append (cons alien (mode-flags mode))
+            (list "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
+                  "--file" "tests/exp_raster_hostile_test.aln" "--run" "fuzz50k"))
+    nil "FUZZ50K_PASSED" tally))
+
+;; Section raster: zero-caps strict compiles of all 8 modules, deterministic conformance suite (all modes + AArch64),
+;; real bench SVG + TrueType PNG round-trip, and crafted hostile + 50,000-mutant fuzz gates (-O2 & GC64K).
+(def run-raster ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "raster_math" "raster_path" "raster_stroke" "raster_scan" "raster" "ttf" "svg_parse" "svg"))
+    (run-modes repo-dir alien "exp_raster --strict-types --caps none" "tests/exp_raster_test.aln"
+      (list "--strict-types" "--caps" "none") "PIXEL_SHA256=d28b7808ffddcf1559b36099dfd1d7cc45f6eec38502f94a308d039761d056ce ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_raster" "tests/exp_raster_test.aln")
+    (run-raster-real-assets repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_raster_hostile crafted + 4k mutants --strict-types --caps io,try"
+      "tests/exp_raster_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_raster_hostile" "tests/exp_raster_hostile_test.aln" "io,try")
+    (run-raster-fuzz50k repo-dir alien 'o2)
+    (run-raster-fuzz50k repo-dir alien 'o2gc)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -2563,7 +2628,8 @@
          (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37))
          (t39 (if (or all-p (equal section "zstd")) (run-compression repo-dir alien tmp-dir "zstd" t38) t38))
          (t40 (if (or all-p (equal section "lz4")) (run-compression repo-dir alien tmp-dir "lz4" t39) t39))
-         (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40) t40))
+         (t40b (if (or all-p (equal section "bzip2xz")) (run-bzip2xz repo-dir alien tmp-dir t40) t40))
+         (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40b) t40b))
          (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41))
          (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
          (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
@@ -2587,8 +2653,9 @@
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
          (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62) t62))
          (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63) t63))
-         (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64)))
-    (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65)))
+         (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64))
+         (t66 (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65)))
+    (if (or all-p (equal section "raster")) (run-raster repo-dir alien tmp-dir t66) t66)))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
 (def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -2705,11 +2772,11 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto"
+  (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2781,7 +2848,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

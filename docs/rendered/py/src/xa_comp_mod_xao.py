@@ -1651,10 +1651,16 @@ def xa_xao_chk_ifitems(xs):
                                                         (xa_ta_valid_meta_p(m) if al_equal(mh, "__xa_type_meta") else None),
                                                         lambda: al_or(
                                                             (xa_mod_valid_meta_p(m) if al_equal(mh, "__xa_mod_meta") else None),
-                                                            lambda: (
-                                                                xa_tr_valid_meta_p(m)
-                                                                if al_truthy(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta"))
-                                                                else None
+                                                            lambda: al_or(
+                                                                (
+                                                                    xa_tr_valid_meta_p(m)
+                                                                    if al_truthy(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta"))
+                                                                    else None
+                                                                ),
+                                                                lambda: al_or(
+                                                                    (xa_tgx_valid_meta_p(m) if al_equal(mh, "__xa_tgen_meta") else None),
+                                                                    lambda: (xa_tgx_valid_none_p(m) if al_equal(mh, "__xa_tgen_none") else None)
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -1886,7 +1892,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e)
+    mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
     mod1 = xa_rstl_lower_cmod(
         (
             mod1a
@@ -1910,7 +1916,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
         else cons(cons("xa-std-proper-list-p", 1), extalist)
     )
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
-    mv_ret_map = xa_xao_a64_mv_ret_map(ifitems, alias_metas, {})
+    mv_ret_map = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(ifitems), alias_metas, {})
     ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, {})
     fn_lbl_map_ext = xa_xao_a64_ext_lbls_loop(extalist1, local_set, {})
     top_fn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(mod1ty), fn_lbl_map_ext, ("xa_top_" + objid), 0)

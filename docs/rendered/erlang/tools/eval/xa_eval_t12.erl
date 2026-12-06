@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 101 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xae_t12_quote_type_p/1, xae_t12_singleton_name/1, xae_t12_chk_singleton/1, xae_t12_singleton_pt/1, xae_t12_singleton_ok_p/2, xae_t12_lenvar_pt_p/1, xae_t12_lenvar_head/1, xae_t12_lenvar_var/1, xae_t12_lenvar_name/1, xae_t12_len_pfx/1, xae_t12_lenvar_pt/2, xae_t12_len_sym_p/1, xae_t12_chk_lenvar_scope/3, xae_t12_val_len/1, xae_t12_any_lenvar_p/1, xae_t12_lookup_lenvar/3, xae_t12_lenvar_loop/4, xae_t12_check_lenvars/3, xae_t12_rt_lenvar/3, xae_t12_refine_bad_head_p/1, xae_t12_all_pairs_p/1, xae_t12_binder_p/1, xae_t12_refine_shape_p/1, xae_t12_refine_base_p/3, xae_t12_refine_p/3, xae_t12_subst_sym/3, xae_t12_subst_preds/4, xae_t12_refine_merge/5, xae_t12_validate_refine/4, xae_t12_mod_refine_base_arity_p/5, xae_t12_mod_refine_base_p/3, xae_t12_maybe_refined_p/3, xae_t12_refine_of/3, xae_t12_preds_for/4, xae_t12_conj/1, xae_t12_ret_refine/3, xae_t12_field_reqs/4, xae_t12_field_upd_reqs/3, xae_t12_mem_p/2, xae_t12_missing/3, xae_t12_mems_name/2, xae_t12_singleton_members/2, xae_t12_static_ty/4, xae_t12_union_nom/2, xae_t12_case_keys/3, xae_t12_reject_quoted_key/1, xae_t12_chk_case_keys/4, xae_t12_key_names/2, xae_t12_chk_case_arms/2, xae_t12_env_ty/2, xae_t12_walk_list/4, xae_t12_bind_one/5, xae_t12_bind_params/5, xae_t12_walk_def/4, xae_t12_walk_lambda/4, xae_t12_walk_let/4, xae_t12_walk_bnd_inits/4, xae_t12_bind_bnds/4, xae_t12_walk_bind/4, xae_t12_walk_cl_bodies/5, xae_t12_walk_case/4, xae_t12_walk_store/5, xae_t12_walk/4, xae_t12_field_refined_p/2, xae_t12_any_refined_field_p/2, xae_t12_collect_noms/3, xae_t12_add_nom/2, xae_t12_fv_lim/0, xae_t12_fv_binder_head_p/1, xae_t12_fv_opaque_head_p/1, xae_t12_fv_literal_sym_p/1, xae_t12_fv_bnd_name/1, xae_t12_fv_add_names/2, xae_t12_fv_push_inits/3, xae_t12_fv_push_body/3, xae_t12_fv_lam_body/1, xae_t12_fv_scan/4, xae_t12_fv_chk_preds/3, xae_t12_chk_alias_fv/3, xae_t12_names_alias/3, xae_t12_collect_ref_aliases/3, xae_t12_chk_aliases/3, xae_t12_static_program/2]).
+-export([xae_t12_quote_type_p/1, xae_t12_singleton_name/1, xae_t12_chk_singleton/1, xae_t12_singleton_pt/1, xae_t12_singleton_ok_p/2, xae_t12_lenvar_pt_p/1, xae_t12_lenvar_head/1, xae_t12_lenvar_var/1, xae_t12_lenvar_name/1, xae_t12_len_pfx/1, xae_t12_lenvar_pt/2, xae_t12_len_sym_p/1, xae_t12_chk_lenvar_scope/3, xae_t12_val_len/1, xae_t12_any_lenvar_p/1, xae_t12_lookup_lenvar/3, xae_t12_lenvar_loop/4, xae_t12_check_lenvars/3, xae_t12_rt_lenvar/3, xae_t12_refine_bad_head_p/1, xae_t12_all_pairs_p/1, xae_t12_binder_p/1, xae_t12_refine_shape_p/1, xae_t12_refine_base_p/3, xae_t12_refine_p/3, xae_t12_subst_sym/3, xae_t12_subst_preds/4, xae_t12_refine_merge/5, xae_t12_validate_refine/4, xae_t12_mod_refine_base_arity_p/5, xae_t12_mod_refine_base_p/3, xae_t12_maybe_refined_p/3, xae_t12_refine_of/3, xae_t12_preds_for/4, xae_t12_conj/1, xae_t12_values_ret_preds/5, xae_t12_ret_refine/3, xae_t12_check_typed_binder/4, xae_t12_check_bind_list/4, xae_t12_bind_ens_results/2, xae_t12_bind_ens_slots/3, xae_t12_field_reqs/4, xae_t12_field_upd_reqs/3, xae_t12_mem_p/2, xae_t12_missing/3, xae_t12_mems_name/2, xae_t12_singleton_members/2, xae_t12_static_ty/4, xae_t12_union_nom/2, xae_t12_case_keys/3, xae_t12_reject_quoted_key/1, xae_t12_chk_case_keys/4, xae_t12_key_names/2, xae_t12_chk_case_arms/3, xae_t12_env_ty/2, xae_t12_drop_mem/3, xae_t12_eq_pair/1, xae_t12_narrow_sym_ty/3, xae_t12_narrow_env/3, xae_t12_narrow_list/3, xae_t12_find_tparam_idx/3, xae_t12_expr_ty/5, xae_t12_collect_fsigs/2, xae_t12_raw_param_tys/2, xae_t12_walk_list/5, xae_t12_bind_one/5, xae_t12_bind_params/5, xae_t12_walk_def/5, xae_t12_walk_lambda/5, xae_t12_walk_let/6, xae_t12_walk_letstar_bnds/6, xae_t12_walk_bnd_inits/5, xae_t12_bind_bnds/4, xae_t12_walk_bind/5, xae_t12_walk_cl_bodies/6, xae_t12_walk_if/5, xae_t12_walk_cond/5, xae_t12_walk_case/5, xae_t12_walk_store/6, xae_t12_walk_sc/6, xae_t12_walk/5, xae_t12_field_refined_p/2, xae_t12_any_refined_field_p/2, xae_t12_collect_noms/3, xae_t12_add_nom/2, xae_t12_fv_lim/0, xae_t12_fv_binder_head_p/1, xae_t12_fv_opaque_head_p/1, xae_t12_fv_literal_sym_p/1, xae_t12_fv_bnd_name/1, xae_t12_fv_add_names/2, xae_t12_fv_push_inits/3, xae_t12_fv_push_body/3, xae_t12_fv_lam_body/1, xae_t12_fv_scan/4, xae_t12_fv_chk_preds/3, xae_t12_chk_alias_fv/3, xae_t12_names_alias/3, xae_t12_collect_ref_aliases/3, xae_t12_chk_aliases/3, xae_t12_static_program/2]).
 
 %% Recognizes the reader's spelling of a singleton symbol literal type: `'ok` arrives as `(quote ok)`.
 % -spec xae_t12_quote_type_p(any()) -> boolean().
@@ -401,12 +401,27 @@ xae_t12_refine_of(Texpr, Smap, Tpset) ->
             end
     end.
 
-%% Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
+%% Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, `result`,
+%% or a nullable `(? T)` wrapper (enforced whenever the value is non-nil).
 xae_t12_preds_for(Texpr, Smap, Tpset, To) ->
-    R = xae_t12_refine_of(Texpr, Smap, Tpset),
-    case (R =:= nil orelse R =:= []) of
-        true -> nil;
-        false -> xae_t12_subst_preds(al_cdr(R), al_car(R), To, nil)
+    case ((is_list(Texpr) andalso Texpr =/= []) andalso
+        is_atom(al_car(Texpr)) andalso
+        (not al_null(al_car(Texpr))) andalso
+        (string:lowercase(al_str(al_car(Texpr))) =:= "?") andalso
+        al_pairp(al_cdr(Texpr)) andalso
+        al_null(al_cdr(al_cdr(Texpr)))) of
+        true ->
+            Inner = xae_t12_preds_for(al_car(al_cdr(Texpr)), Smap, Tpset, To),
+            case (Inner =:= nil orelse Inner =:= []) of
+                true -> nil;
+                false -> [['if', [null, To], true, xae_t12_conj(Inner)]]
+            end;
+        false ->
+            R = xae_t12_refine_of(Texpr, Smap, Tpset),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false -> xae_t12_subst_preds(al_cdr(R), al_car(R), To, nil)
+            end
     end.
 
 %% Conjoins a refinement's predicates into one expression (implicit conjunction), or nil when there are none.
@@ -419,17 +434,101 @@ xae_t12_conj(Ps) ->
         end
     end.
 
-%% Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
-%% conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
-xae_t12_ret_refine(Rawret, Smap, Tpset) ->
-    Ps = xae_t12_preds_for(Rawret, Smap, Tpset, result),
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> nil;
+%% Collects refinement predicates for every slot of a multi-value `(values T0 T1 ...)` return annotation.
+% -spec xae_t12_values_ret_preds(any(), integer(), any(), any(), any()) -> any().
+xae_t12_values_ret_preds(Slots, Idx, Smap, Tpset, Acc) ->
+    case (not (is_list(Slots) andalso Slots =/= [])) of
+        true -> lists:reverse(Acc);
         false ->
-            al_cons(case al_truthy(xae_t12_refine_p(Rawret, Smap, Tpset)) of
+            Rsym = case (Idx =:= 0) of
+                true -> result;
+                false -> al_sym(("__xa_cr" ++ al_str(Idx)))
+            end,
+            Ps = xae_t12_preds_for(al_car(Slots), Smap, Tpset, Rsym),
+            xae_t12_values_ret_preds(al_cdr(Slots), al_wrap((Idx + 1)), Smap, Tpset, xae_rev_append(Ps, Acc))
+    end.
+
+%% Splits a refinement return annotation (`-> Port`, `-> (? Port)`, `-> (values Port ...)`, or inline) into its
+%% base type and the conjunction of its predicates over `result` / `__xa_cr<k>`; nil when unrefined.
+xae_t12_ret_refine(Rawret, Smap, Tpset) ->
+    case ((is_list(Rawret) andalso Rawret =/= []) andalso
+        is_atom(al_car(Rawret)) andalso
+        (not al_null(al_car(Rawret))) andalso
+        (string:lowercase(al_str(al_car(Rawret))) =:= "values") andalso
+        al_pairp(al_cdr(Rawret))) of
+        true ->
+            Vps = xae_t12_values_ret_preds(al_cdr(Rawret), 0, Smap, Tpset, nil),
+            case (Vps =:= nil orelse Vps =:= []) of
+                true -> nil;
+                false -> al_cons(Rawret, xae_t12_conj(Vps))
+            end;
+        false ->
+            Ps = xae_t12_preds_for(Rawret, Smap, Tpset, result),
+            case (Ps =:= nil orelse Ps =:= []) of
+                true -> nil;
+                false ->
+                    al_cons(case al_truthy(xae_t12_refine_p(Rawret, Smap, Tpset)) of
     true -> al_car(Rawret);
     false -> Rawret
 end, xae_t12_conj(Ps))
+            end
+    end.
+
+%% Enforces a typed `let` / `let*` / `bind` binder's refinement predicate under `--check-contracts`.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12_check_typed_binder(any(), xae_lenv(), any(), string()) -> any().
+xae_t12_check_typed_binder(Lhs, Lenv, Genv, Who) ->
+    case (al_truthy(xae_genv_ctr(Genv)) andalso
+        (is_list(Lhs) andalso Lhs =/= []) andalso
+        is_atom(al_car(Lhs)) andalso
+        (not al_null(al_car(Lhs))) andalso
+        al_pairp(al_cdr(Lhs)) andalso
+        al_null(al_cdr(al_cdr(Lhs)))) of
+        true ->
+            Smap = xae_genv_structs(Genv),
+            Tsent = xae_lenv_find('__xa_tscope', Lenv),
+            Tpset = case (Tsent =:= nil orelse Tsent =:= []) of
+                true -> #{};
+                false -> al_car(al_cdr(Tsent))
+            end,
+            Ps = xae_t12_preds_for(al_car(al_cdr(Lhs)), Smap, Tpset, al_car(Lhs)),
+            case (Ps =:= nil orelse Ps =:= []) of
+                true -> {values, true, Genv};
+                false -> xae_check_contract_list(Ps, Lenv, Genv, Who, Who)
+            end;
+        false -> {values, true, Genv}
+    end.
+
+%% Enforces every refined typed binder of a `bind` / `mv-let` binder list under `--check-contracts`.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_t12_check_bind_list(any(), xae_lenv(), any(), string()) -> any().
+xae_t12_check_bind_list(RawVars, Lenv, Genv, Who) ->
+    case ((not al_truthy(xae_genv_ctr(Genv))) orelse (not (is_list(RawVars) andalso RawVars =/= []))) of
+        true -> {values, true, Genv};
+        false ->
+            {values, _Ok, Ng} = xae_t12_check_typed_binder(al_car(RawVars), Lenv, Genv, Who),
+            xae_t12_check_bind_list(al_cdr(RawVars), Lenv, Ng, Who)
+    end.
+
+%% Binds single or multi-value return slots (`result`, `__xa_cr1`, ...) into `call-lenv` for `ensures` checking.
+% -spec xae_t12_bind_ens_results(any(), xae_lenv()) -> xae_lenv().
+xae_t12_bind_ens_results(Res, CallLenv) ->
+    case al_truthy(xae_mvp(Res)) of
+        true -> xae_t12_bind_ens_slots(al_cdr(Res), 0, CallLenv);
+        false -> al_cons(al_cons(result, xae_single(Res)), CallLenv)
+    end.
+
+%% Helper binding positional multi-value slots into `env` for `ensures` evaluation.
+% -spec xae_t12_bind_ens_slots(any(), integer(), xae_lenv()) -> xae_lenv().
+xae_t12_bind_ens_slots(Vals, Idx, Env) ->
+    case (not (is_list(Vals) andalso Vals =/= [])) of
+        true -> Env;
+        false ->
+            Rsym = case (Idx =:= 0) of
+                true -> result;
+                false -> al_sym(("__xa_cr" ++ al_str(Idx)))
+            end,
+            xae_t12_bind_ens_slots(al_cdr(Vals), al_wrap((Idx + 1)), al_cons(al_cons(Rsym, al_car(Vals)), Env))
     end.
 
 %% Constructor `requires` clauses for a declaration's fields: each refined field's predicates rewritten onto that
@@ -509,7 +608,8 @@ xae_t12_singleton_members(Ms, Acc) ->
         end
     end.
 
-%% Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil.
+%% Static type of one annotation for the T12 audits: a declared closed singleton union (`syms`), a nullable
+%% wrapper (`opt`), a container element (`cont`/`pair`), a declared struct/ADT (`nom`), or nil.
 xae_t12_static_ty(Texpr, Smap, Tpset, Noms) ->
     Et = xae_expand_type(Texpr, Smap, Tpset, #{}, #{}),
     case al_truthy(xae_t12_quote_type_p(Et)) of
@@ -518,19 +618,45 @@ xae_t12_static_ty(Texpr, Smap, Tpset, Noms) ->
             true -> nil;
             false -> [syms | [Nm]]
         end;
-        false -> case ((is_list(Et) andalso Et =/= []) andalso
-            is_atom(al_car(Et)) andalso
-            (not al_null(al_car(Et))) andalso
-            (string:lowercase(al_str(al_car(Et))) =:= "or")) of
-            true -> Ms = xae_t12_singleton_members(al_cdr(Et), nil),
-            case (Ms =:= nil orelse Ms =:= []) of
-                true ->
-                    Nm_1 = xae_t12_union_nom(al_cdr(Et), Noms),
-                    case (Nm_1 =:= nil orelse Nm_1 =:= []) of
+        false -> case ((is_list(Et) andalso Et =/= []) andalso is_atom(al_car(Et)) andalso (not al_null(al_car(Et)))) of
+            true -> Hd = string:lowercase(al_str(al_car(Et))),
+            case (Hd =:= "or") of
+                true -> Ms = xae_t12_singleton_members(al_cdr(Et), nil),
+                case (Ms =:= nil orelse Ms =:= []) of
+                    true ->
+                        Nm_1 = xae_t12_union_nom(al_cdr(Et), Noms),
+                        case (Nm_1 =:= nil orelse Nm_1 =:= []) of
+                            true -> nil;
+                            false -> al_cons(nom, Nm_1)
+                        end;
+                    false -> al_cons(syms, Ms)
+                end;
+                false -> case ((Hd =:= "?") andalso al_pairp(al_cdr(Et)) andalso al_null(al_cdr(al_cdr(Et)))) of
+                    true -> In = xae_t12_static_ty(al_car(al_cdr(Et)), Smap, Tpset, Noms),
+                    case (In =:= nil orelse In =:= []) of
                         true -> nil;
-                        false -> al_cons(nom, Nm_1)
+                        false -> al_cons(opt, In)
                     end;
-                false -> al_cons(syms, Ms)
+                    false -> case (((Hd =:= "list") orelse (Hd =:= "vec") orelse (Hd =:= "pvec")) andalso al_pairp(al_cdr(Et))) of
+                        true -> El = xae_t12_static_ty(al_car(al_cdr(Et)), Smap, Tpset, Noms),
+                        case (El =:= nil orelse El =:= []) of
+                            true -> nil;
+                            false -> al_cons(cont, El)
+                        end;
+                        false -> case ((Hd =:= "pair") andalso
+                            al_pairp(al_cdr(Et)) andalso
+                            al_pairp(al_cdr(al_cdr(Et))) andalso
+                            al_null(al_cdr(al_cdr(al_cdr(Et))))) of
+                            true -> A = xae_t12_static_ty(al_car(al_cdr(Et)), Smap, Tpset, Noms),
+                            B = xae_t12_static_ty(al_nth(2, Et), Smap, Tpset, Noms),
+                            case ((A =:= nil orelse A =:= []) andalso (B =:= nil orelse B =:= [])) of
+                                true -> nil;
+                                false -> [pair | al_cons(A, B)]
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
             end;
             false -> case (is_atom(Et) andalso
                 (not (Et =:= nil orelse Et =:= [])) andalso
@@ -628,15 +754,24 @@ xae_t12_key_names(Keys, Acc) ->
     end.
 
 %% Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-%% absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
-%% (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
-xae_t12_chk_case_arms(Mems, Cls) ->
+%% absorbs the remaining members. Declared 2+ member unions (`inf` = nil) keep reachability under a catch-all,
+%% while narrowed/inferred unions (`inf` = t) and lone singletons get the open scan.
+% -spec xae_t12_chk_case_arms(any(), any(), boolean()) -> any().
+xae_t12_chk_case_arms(Mems, Cls, Inf) ->
     {values, Keys, Dflt} = xae_t12_case_keys(Cls, nil, nil),
     xae_t12_chk_case_keys(
         Keys,
         Mems,
         #{},
-        case al_truthy(Dflt) of true -> (not al_pairp(al_cdr(Mems))); false -> nil end
+        case al_truthy(Dflt) of
+            true ->
+                case Inf of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not al_pairp(al_cdr(Mems)))
+                end;
+            false -> nil
+        end
     ),
     case al_truthy(Dflt) of
         true -> true;
@@ -655,11 +790,286 @@ xae_t12_env_ty(X, Env) ->
         false -> nil
     end.
 
+%% Drops one member name from a closed singleton member list.
+% -spec xae_t12_drop_mem(string(), any(), any()) -> any().
+xae_t12_drop_mem(Nm, Mems, Acc) ->
+    case (not (is_list(Mems) andalso Mems =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Mems) =:= Nm) of
+            true -> xae_t12_drop_mem(Nm, al_cdr(Mems), Acc);
+            false -> xae_t12_drop_mem(Nm, al_cdr(Mems), al_cons(al_car(Mems), Acc))
+        end
+    end.
+
+%% Extracts `(var-key . sym-name)` from an `(eq x 's)` / `(equal 's x)` test, else nil.
+xae_t12_eq_pair(Args) ->
+    case (not ((is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        al_null(al_cdr(al_cdr(Args))))) of
+        true -> nil;
+        false ->
+            A = al_car(Args),
+            B = al_car(al_cdr(Args)),
+            An = case al_truthy(xae_t12_quote_type_p(A)) of
+                true -> xae_t12_singleton_name(A);
+                false -> nil
+            end,
+            Bn = case al_truthy(xae_t12_quote_type_p(B)) of
+                true -> xae_t12_singleton_name(B);
+                false -> nil
+            end,
+            case ((An =:= nil orelse An =:= []) andalso
+                (not (Bn =:= nil orelse Bn =:= [])) andalso
+                is_atom(A) andalso
+                (not (A =:= nil orelse A =:= []))) of
+                true -> al_cons(string:lowercase(al_str(A)), Bn);
+                false -> case ((Bn =:= nil orelse Bn =:= []) andalso
+                    (not (An =:= nil orelse An =:= [])) andalso
+                    is_atom(B) andalso
+                    (not (B =:= nil orelse B =:= []))) of
+                    true -> al_cons(string:lowercase(al_str(B)), An);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Narrows a closed singleton union (or optional wrapper around one) under an equality test and branch polarity.
+% -spec xae_t12_narrow_sym_ty(any(), string(), boolean()) -> any().
+xae_t12_narrow_sym_ty(Ty, Nm, Pol) ->
+    case (not (is_list(Ty) andalso Ty =/= [])) of
+        true -> Ty;
+        false -> case (al_car(Ty) =:= opt) of
+            true -> In = xae_t12_narrow_sym_ty(al_cdr(Ty), Nm, Pol),
+            case al_truthy(Pol) of
+                true -> In;
+                false -> case (In =:= nil orelse In =:= []) of
+                    true -> nil;
+                    false -> al_cons(opt, In)
+                end
+            end;
+            false -> case ((al_car(Ty) =:= syms) orelse (al_car(Ty) =:= 'syms-inf')) of
+                true -> Ms = al_cdr(Ty),
+                case al_truthy(Pol) of
+                    true ->
+                        case al_truthy(xae_t12_mem_p(Nm, Ms)) of
+                            true -> ['syms-inf' | [Nm]];
+                            false -> Ty
+                        end;
+                    false ->
+                        Rest = xae_t12_drop_mem(Nm, Ms, nil),
+                        case (Rest =:= nil orelse Rest =:= []) of
+                            true -> Ty;
+                            false -> al_cons('syms-inf', Rest)
+                        end
+                end;
+                false -> Ty
+            end
+        end
+    end.
+
+%% Applies flow-sensitive narrowing for unshadowed `if` / `cond` / `and` / `or` / `not` / `null` / `eq` / `equal` to `env`.
+% -spec xae_t12_narrow_env(any(), boolean(), any()) -> any().
+xae_t12_narrow_env(CondE, Pol, Env) ->
+    case (is_atom(CondE) andalso (not (CondE =:= nil orelse CondE =:= []))) of
+        true -> K = string:lowercase(al_str(CondE)),
+        Ty = maps:get(K, Env, nil),
+        case (al_truthy(Pol) andalso (is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= opt)) of
+            true -> al_put(Env, K, al_cdr(Ty));
+            false -> Env
+        end;
+        false -> case (not ((is_list(CondE) andalso CondE =/= []) andalso
+            is_atom(al_car(CondE)) andalso
+            (not al_null(al_car(CondE))))) of
+            true -> Env;
+            false -> Hn = string:lowercase(al_str(al_car(CondE))),
+            Args = al_cdr(CondE),
+            case maps:is_key(Hn, Env) of
+                true -> Env;
+                false -> case ((Hn =:= "not") andalso
+                    (is_list(Args) andalso Args =/= []) andalso
+                    al_null(al_cdr(al_cdr(CondE)))) of
+                    true -> xae_t12_narrow_env(al_car(Args), (not al_truthy(Pol)), Env);
+                    false -> case ((Hn =:= "and") andalso al_truthy(Pol)) of
+                        true -> xae_t12_narrow_list(Args, true, Env);
+                        false -> case ((Hn =:= "or") andalso (not al_truthy(Pol))) of
+                            true -> xae_t12_narrow_list(Args, nil, Env);
+                            false -> case ((Hn =:= "null") andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_null(al_cdr(Args)) andalso
+                                is_atom(al_car(Args)) andalso
+                                (not al_null(al_car(Args)))) of
+                                true -> K_1 = string:lowercase(al_str(al_car(Args))),
+                                Ty_1 = maps:get(K_1, Env, nil),
+                                case ((not al_truthy(Pol)) andalso
+                                    (is_list(Ty_1) andalso Ty_1 =/= []) andalso
+                                    (al_car(Ty_1) =:= opt)) of
+                                    true -> al_put(Env, K_1, al_cdr(Ty_1));
+                                    false -> Env
+                                end;
+                                false -> case ((Hn =:= "eq") orelse (Hn =:= "equal")) of
+                                    true -> Pr = xae_t12_eq_pair(Args),
+                                    case (Pr =:= nil orelse Pr =:= []) of
+                                        true -> Env;
+                                        false ->
+                                            Ty_2 = maps:get(al_car(Pr), Env, nil),
+                                            case (Ty_2 =:= nil orelse Ty_2 =:= []) of
+                                                true -> Env;
+                                                false -> al_put(Env, al_car(Pr), xae_t12_narrow_sym_ty(Ty_2, al_cdr(Pr), Pol))
+                                            end
+                                    end;
+                                    false -> Env
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Folds `xae-t12-narrow-env` across a conjunction or negated disjunction of tests.
+% -spec xae_t12_narrow_list(any(), boolean(), any()) -> any().
+xae_t12_narrow_list(Cs, Pol, Env) ->
+    case (not (is_list(Cs) andalso Cs =/= [])) of
+        true -> Env;
+        false -> xae_t12_narrow_list(al_cdr(Cs), Pol, xae_t12_narrow_env(al_car(Cs), Pol, Env))
+    end.
+
+%% Finds the parameter index whose raw type equals generic type parameter `tp`, or -1.
+% -spec xae_t12_find_tparam_idx(any(), string(), integer()) -> integer().
+xae_t12_find_tparam_idx(Ptys, Tp, Idx) ->
+    case (not (is_list(Ptys) andalso Ptys =/= [])) of
+        true -> -1;
+        false -> case (is_atom(al_car(Ptys)) andalso
+            (not al_null(al_car(Ptys))) andalso
+            (string:lowercase(al_str(al_car(Ptys))) =:= Tp)) of
+            true -> Idx;
+            false -> xae_t12_find_tparam_idx(al_cdr(Ptys), Tp, al_wrap((Idx + 1)))
+        end
+    end.
+
+%% Resolves the audited static type of a scrutinee expression: a local variable, unshadowed container read,
+%% or unshadowed annotated/generic call.
+xae_t12_expr_ty(E, Env, Fsigs, Smap, Noms) ->
+    case (is_atom(E) andalso (not (E =:= nil orelse E =:= []))) of
+        true -> maps:get(string:lowercase(al_str(E)), Env, nil);
+        false -> case (not ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E)) andalso (not al_null(al_car(E))))) of
+            true -> nil;
+            false -> Hn = string:lowercase(al_str(al_car(E))),
+            Args = al_cdr(E),
+            case maps:is_key(Hn, Env) of
+                true -> nil;
+                false -> case ((Hn =:= "car") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                    true -> Ct = xae_t12_expr_ty(al_car(Args), Env, Fsigs, Smap, Noms),
+                    case ((is_list(Ct) andalso Ct =/= []) andalso (al_car(Ct) =:= cont)) of
+                        true -> al_cdr(Ct);
+                        false -> case ((is_list(Ct) andalso Ct =/= []) andalso (al_car(Ct) =:= pair)) of
+                            true -> al_car(al_cdr(Ct));
+                            false -> nil
+                        end
+                    end;
+                    false -> case ((Hn =:= "cdr") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                        true -> Ct_1 = xae_t12_expr_ty(al_car(Args), Env, Fsigs, Smap, Noms),
+                        case ((is_list(Ct_1) andalso Ct_1 =/= []) andalso (al_car(Ct_1) =:= pair)) of
+                            true -> al_cdr(al_cdr(Ct_1));
+                            false -> nil
+                        end;
+                        false -> case (((Hn =:= "vec-ref") orelse (Hn =:= "pvec-ref") orelse (Hn =:= "at")) andalso
+                            (is_list(Args) andalso Args =/= [])) of
+                            true -> Ct_2 = xae_t12_expr_ty(al_car(Args), Env, Fsigs, Smap, Noms),
+                            case ((is_list(Ct_2) andalso Ct_2 =/= []) andalso (al_car(Ct_2) =:= cont)) of
+                                true -> al_cdr(Ct_2);
+                                false -> nil
+                            end;
+                            false -> case ((Hn =:= "nth") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                true -> Ct_3 = xae_t12_expr_ty(al_car(al_cdr(Args)), Env, Fsigs, Smap, Noms),
+                                case ((is_list(Ct_3) andalso Ct_3 =/= []) andalso (al_car(Ct_3) =:= cont)) of
+                                    true -> al_cdr(Ct_3);
+                                    false -> nil
+                                end;
+                                false -> case maps:is_key(Hn, Fsigs) of
+                                    true -> Sig = maps:get(Hn, Fsigs, nil),
+                                    Tpset = al_at(Sig, 0),
+                                    Ptys = al_at(Sig, 1),
+                                    Rty = al_at(Sig, 2),
+                                    case (Rty =:= nil orelse Rty =:= []) of
+                                        true -> nil;
+                                        false -> case (is_atom(Rty) andalso maps:is_key(string:lowercase(al_str(Rty)), Tpset)) of
+                                            true -> Ix = xae_t12_find_tparam_idx(Ptys, string:lowercase(al_str(Rty)), 0),
+                                            case ((Ix >= 0) andalso (Ix < xae_proper_list_len_loop(Args, 0))) of
+                                                true -> xae_t12_expr_ty(al_nth(Ix, Args), Env, Fsigs, Smap, Noms);
+                                                false -> nil
+                                            end;
+                                            false -> xae_t12_static_ty(Rty, Smap, Tpset, Noms)
+                                        end
+                                    end;
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Collects raw parameter/return types of top-level function definitions for call-return auditing.
+xae_t12_collect_fsigs(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            case (not ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F))))) of
+                true -> xae_t12_collect_fsigs(al_cdr(Forms), Acc);
+                false ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (((Hn =:= "progn") orelse (Hn =:= "module")) andalso al_truthy(xae_proper_list_p(F))) of
+                        true -> xae_t12_collect_fsigs(al_cdr(Forms), xae_t12_collect_fsigs(al_cdr(F), Acc));
+                        false -> case ((Hn =:= "__xa_mod_top") andalso (xae_proper_list_len_loop(F, 0) >= 3)) of
+                            true -> xae_t12_collect_fsigs(al_cdr(Forms), xae_t12_collect_fsigs([al_nth(2, F)], Acc));
+                            false -> case (((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) andalso
+                                al_pairp(al_cdr(F)) andalso
+                                al_pairp(al_cdr(al_cdr(F)))) of
+                                true -> Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
+                                Fnm = string:lowercase(al_str(al_at(Hinfo, 0))),
+                                Tpset = al_at(Hinfo, 2),
+                                Ptys = xae_t12_raw_param_tys(al_nth(2, F), nil),
+                                Rest = al_cdr(al_cdr(al_cdr(F))),
+                                Rty = case ((is_list(Rest) andalso Rest =/= []) andalso
+                                    is_atom(al_car(Rest)) andalso
+                                    (string:lowercase(al_str(al_car(Rest))) =:= "->") andalso
+                                    al_pairp(al_cdr(Rest))) of
+                                    true -> al_car(al_cdr(Rest));
+                                    false -> nil
+                                end,
+                                xae_t12_collect_fsigs(al_cdr(Forms), al_put(Acc, Fnm, al_vec([Tpset, Ptys, Rty])));
+                                false -> xae_t12_collect_fsigs(al_cdr(Forms), Acc)
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Extracts raw parameter type expressions (nil for untyped params) in positional order.
+xae_t12_raw_param_tys(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            xae_t12_raw_param_tys(
+                al_cdr(Ps),
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> al_car(al_cdr(P));
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
 %% Walks a list of expressions for the T12 static audits.
-xae_t12_walk_list(Xs, Env, Noms, Smap) ->
+xae_t12_walk_list(Xs, Env, Noms, Smap, Fsigs) ->
     case (is_list(Xs) andalso Xs =/= []) of
-        true -> xae_t12_walk(al_car(Xs), Env, Noms, Smap),
-        xae_t12_walk_list(al_cdr(Xs), Env, Noms, Smap);
+        true -> xae_t12_walk(al_car(Xs), Env, Noms, Smap, Fsigs),
+        xae_t12_walk_list(al_cdr(Xs), Env, Noms, Smap, Fsigs);
         false -> true
     end.
 
@@ -691,7 +1101,7 @@ xae_t12_bind_params(Ps, Env, Noms, Smap, Tpset) ->
     end.
 
 %% Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters.
-xae_t12_walk_def(Args, Env, Noms, Smap) ->
+xae_t12_walk_def(Args, Env, Noms, Smap, Fsigs) ->
     case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
         true -> true;
         false ->
@@ -701,36 +1111,69 @@ xae_t12_walk_def(Args, Env, Noms, Smap) ->
                 al_cdr(al_cdr(Args)),
                 xae_t12_bind_params(al_car(al_cdr(Args)), Env, Noms, Smap, Tpset),
                 Noms,
-                Smap
+                Smap,
+                Fsigs
             )
     end.
 
 %% Audits a `lambda` body under a scope extended with its own binders.
-xae_t12_walk_lambda(Args, Env, Noms, Smap) ->
-    case (not (is_list(Args) andalso Args =/= [])) of
-        true -> true;
-        false -> xae_t12_walk_list(al_cdr(Args), xae_t12_bind_params(al_car(Args), Env, Noms, Smap, #{}), Noms, Smap)
-    end.
-
-%% Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one.
-xae_t12_walk_let(Args, Env, Noms, Smap) ->
+xae_t12_walk_lambda(Args, Env, Noms, Smap, Fsigs) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> true;
         false ->
-            xae_t12_walk_bnd_inits(al_car(Args), Env, Noms, Smap),
-            xae_t12_walk_list(al_cdr(Args), xae_t12_bind_bnds(al_car(Args), Env, Noms, Smap), Noms, Smap)
+            xae_t12_walk_list(
+                al_cdr(Args),
+                xae_t12_bind_params(al_car(Args), Env, Noms, Smap, #{}),
+                Noms,
+                Smap,
+                Fsigs
+            )
+    end.
+
+%% Audits `let` / `let*` / `par-let`: sequential scope for `let*`, parallel scope for `let`/`par-let`.
+xae_t12_walk_let(Hn, Args, Env, Noms, Smap, Fsigs) ->
+    case (not (is_list(Args) andalso Args =/= [])) of
+        true -> true;
+        false -> case (Hn =:= "let*") of
+            true -> xae_t12_walk_letstar_bnds(al_car(Args), al_cdr(Args), Env, Noms, Smap, Fsigs);
+            false -> xae_t12_walk_bnd_inits(al_car(Args), Env, Noms, Smap, Fsigs),
+            xae_t12_walk_list(al_cdr(Args), xae_t12_bind_bnds(al_car(Args), Env, Noms, Smap), Noms, Smap, Fsigs)
+        end
+    end.
+
+%% Walks `let*` bindings sequentially so each binding's static type is visible to later initializers.
+xae_t12_walk_letstar_bnds(Bnds, Body, Env, Noms, Smap, Fsigs) ->
+    case (not (is_list(Bnds) andalso Bnds =/= [])) of
+        true -> xae_t12_walk_list(Body, Env, Noms, Smap, Fsigs);
+        false ->
+            B = al_car(Bnds),
+            case (is_list(B) andalso B =/= []) of
+                true -> xae_t12_walk_list(al_cdr(B), Env, Noms, Smap, Fsigs);
+                false -> true
+            end,
+            xae_t12_walk_letstar_bnds(
+                al_cdr(Bnds),
+                Body,
+                case (is_list(B) andalso B =/= []) of
+                    true -> xae_t12_bind_one(al_car(B), Env, Noms, Smap, #{});
+                    false -> Env
+                end,
+                Noms,
+                Smap,
+                Fsigs
+            )
     end.
 
 %% Walks the initializer expressions of a binding list.
-xae_t12_walk_bnd_inits(Bnds, Env, Noms, Smap) ->
+xae_t12_walk_bnd_inits(Bnds, Env, Noms, Smap, Fsigs) ->
     case (not (is_list(Bnds) andalso Bnds =/= [])) of
         true -> true;
         false ->
             case al_pairp(al_car(Bnds)) of
-                true -> xae_t12_walk_list(al_cdr(al_car(Bnds)), Env, Noms, Smap);
+                true -> xae_t12_walk_list(al_cdr(al_car(Bnds)), Env, Noms, Smap, Fsigs);
                 false -> true
             end,
-            xae_t12_walk_bnd_inits(al_cdr(Bnds), Env, Noms, Smap)
+            xae_t12_walk_bnd_inits(al_cdr(Bnds), Env, Noms, Smap, Fsigs)
     end.
 
 %% Extends a scope with every binding-list left-hand side, typed `(x T)` forms included.
@@ -750,23 +1193,24 @@ xae_t12_bind_bnds(Bnds, Env, Noms, Smap) ->
     end.
 
 %% Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one.
-xae_t12_walk_bind(Args, Env, Noms, Smap) ->
+xae_t12_walk_bind(Args, Env, Noms, Smap, Fsigs) ->
     case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
         true -> true;
         false ->
-            xae_t12_walk(al_car(al_cdr(Args)), Env, Noms, Smap),
+            xae_t12_walk(al_car(al_cdr(Args)), Env, Noms, Smap, Fsigs),
             xae_t12_walk_list(
                 al_cdr(al_cdr(Args)),
                 xae_t12_bind_params(al_car(Args), Env, Noms, Smap, #{}),
                 Noms,
-                Smap
+                Smap,
+                Fsigs
             )
     end.
 
 %% Walks only the bodies of clause lists whose binders this audit does not model, with a cleared scope so a
 %% pattern variable can never be mistaken for an outer binding.
-% -spec xae_t12_walk_cl_bodies(any(), any(), any(), any(), boolean()) -> any().
-xae_t12_walk_cl_bodies(Cls, Env, Noms, Smap, Clear) ->
+% -spec xae_t12_walk_cl_bodies(any(), any(), any(), any(), any(), boolean()) -> any().
+xae_t12_walk_cl_bodies(Cls, Env, Noms, Smap, Fsigs, Clear) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> true;
         false ->
@@ -779,33 +1223,70 @@ xae_t12_walk_cl_bodies(Cls, Env, Noms, Smap, Clear) ->
                             false -> Env
                         end,
                         Noms,
-                        Smap
+                        Smap,
+                        Fsigs
                     );
                 false -> true
             end,
-            xae_t12_walk_cl_bodies(al_cdr(Cls), Env, Noms, Smap, Clear)
+            xae_t12_walk_cl_bodies(al_cdr(Cls), Env, Noms, Smap, Fsigs, Clear)
+    end.
+
+%% Audits `if` with flow-sensitive narrowing on the true and false branches.
+xae_t12_walk_if(Args, Env, Noms, Smap, Fsigs) ->
+    case (not (is_list(Args) andalso Args =/= [])) of
+        true -> true;
+        false ->
+            C = al_car(Args),
+            xae_t12_walk(C, Env, Noms, Smap, Fsigs),
+            case al_pairp(al_cdr(Args)) of
+                true -> xae_t12_walk(al_car(al_cdr(Args)), xae_t12_narrow_env(C, true, Env), Noms, Smap, Fsigs);
+                false -> true
+            end,
+            case al_pairp(al_cdr(al_cdr(Args))) of
+                true -> xae_t12_walk(al_nth(2, Args), xae_t12_narrow_env(C, nil, Env), Noms, Smap, Fsigs);
+                false -> true
+            end
+    end.
+
+%% Audits `cond` clauses sequentially, propagating negated test narrowings to subsequent arms.
+xae_t12_walk_cond(Cls, Env, Noms, Smap, Fsigs) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> true;
+        false ->
+            Cl = al_car(Cls),
+            case (not (is_list(Cl) andalso Cl =/= [])) of
+                true -> xae_t12_walk_cond(al_cdr(Cls), Env, Noms, Smap, Fsigs);
+                false ->
+                    Test = al_car(Cl),
+                    xae_t12_walk(Test, Env, Noms, Smap, Fsigs),
+                    xae_t12_walk_list(al_cdr(Cl), xae_t12_narrow_env(Test, true, Env), Noms, Smap, Fsigs),
+                    xae_t12_walk_cond(al_cdr(Cls), xae_t12_narrow_env(Test, nil, Env), Noms, Smap, Fsigs)
+            end
     end.
 
 %% Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
 %% every arm body.
-xae_t12_walk_case(Args, Env, Noms, Smap) ->
+xae_t12_walk_case(Args, Env, Noms, Smap, Fsigs) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> true;
         false ->
-            Ty = xae_t12_env_ty(al_car(Args), Env),
-            xae_t12_walk(al_car(Args), Env, Noms, Smap),
+            Ty = xae_t12_expr_ty(al_car(Args), Env, Fsigs, Smap, Noms),
+            xae_t12_walk(al_car(Args), Env, Noms, Smap, Fsigs),
             case ((is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= syms)) of
-                true -> xae_t12_chk_case_arms(al_cdr(Ty), al_cdr(Args));
-                false -> true
+                true -> xae_t12_chk_case_arms(al_cdr(Ty), al_cdr(Args), nil);
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= 'syms-inf')) of
+                    true -> xae_t12_chk_case_arms(al_cdr(Ty), al_cdr(Args), true);
+                    false -> true
+                end
             end,
-            xae_t12_walk_cl_bodies(al_cdr(Args), Env, Noms, Smap, nil)
+            xae_t12_walk_cl_bodies(al_cdr(Args), Env, Noms, Smap, Fsigs, nil)
     end.
 
 %% Statically rejects `(vec-set s i v)` / `(put s i v)` on a value whose static type is a declared struct or
 %% ADT (a closed union with such a member included): structs are vectors at run time, so the write would reach
 %% a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
 %% `alien-verify` and `alien-lean`.
-xae_t12_walk_store(Op, Args, Env, Noms, Smap) ->
+xae_t12_walk_store(Op, Args, Env, Noms, Smap, Fsigs) ->
     Ty = case (is_list(Args) andalso Args =/= []) of
         true -> xae_t12_env_ty(al_car(Args), Env);
         false -> nil
@@ -814,51 +1295,73 @@ xae_t12_walk_store(Op, Args, Env, Noms, Smap) ->
         true -> xae_raise(("Type error: " ++ (Op ++ (" on a value of struct or ADT type " ++ (al_cdr(Ty) ++ " is not allowed (it would bypass that type's declared field invariants)")))));
         false -> true
     end,
-    xae_t12_walk_list(Args, Env, Noms, Smap).
+    xae_t12_walk_list(Args, Env, Noms, Smap, Fsigs).
+
+%% Audits short-circuit `and` / `or` operands sequentially, propagating truthy or falsy narrowings forward.
+% -spec xae_t12_walk_sc(any(), boolean(), any(), any(), any(), any()) -> any().
+xae_t12_walk_sc(Args, Pol, Env, Noms, Smap, Fsigs) ->
+    case (not (is_list(Args) andalso Args =/= [])) of
+        true -> true;
+        false ->
+            xae_t12_walk(al_car(Args), Env, Noms, Smap, Fsigs),
+            xae_t12_walk_sc(al_cdr(Args), Pol, xae_t12_narrow_env(al_car(Args), Pol, Env), Noms, Smap, Fsigs)
+    end.
 
 %% Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
 %% closed singleton union or a declared struct/ADT.
-xae_t12_walk(E, Env, Noms, Smap) ->
+xae_t12_walk(E, Env, Noms, Smap, Fsigs) ->
     case (not (is_list(E) andalso E =/= [])) of
         true -> true;
         false -> case (not (is_atom(al_car(E)) andalso (not al_null(al_car(E))))) of
-            true -> xae_t12_walk_list(E, Env, Noms, Smap);
+            true -> xae_t12_walk_list(E, Env, Noms, Smap, Fsigs);
             false -> Hn = string:lowercase(al_str(al_car(E))),
             Args = al_cdr(E),
             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit") orelse (Hn =:= "quasiquote")) of
                 true -> true;
                 false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
-                    true -> xae_t12_walk_def(Args, Env, Noms, Smap);
+                    true -> xae_t12_walk_def(Args, Env, Noms, Smap, Fsigs);
                     false -> case (Hn =:= "lambda") of
-                        true -> xae_t12_walk_lambda(Args, Env, Noms, Smap);
+                        true -> xae_t12_walk_lambda(Args, Env, Noms, Smap, Fsigs);
                         false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
-                            true -> xae_t12_walk_let(Args, Env, Noms, Smap);
+                            true -> xae_t12_walk_let(Hn, Args, Env, Noms, Smap, Fsigs);
                             false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
-                                true -> xae_t12_walk_bind(Args, Env, Noms, Smap);
-                                false -> case (Hn =:= "case") of
-                                    true -> xae_t12_walk_case(Args, Env, Noms, Smap);
-                                    false -> case (Hn =:= "vec-set") of
-                                        true -> xae_t12_walk_store("vec-set", Args, Env, Noms, Smap);
-                                        false -> case (Hn =:= "put") of
-                                            true -> xae_t12_walk_store("put", Args, Env, Noms, Smap);
-                                            false -> case (Hn =:= "match") of
-                                                true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true -> xae_t12_walk(al_car(Args), Env, Noms, Smap);
-                                                    false -> true
-                                                end,
-                                                xae_t12_walk_cl_bodies(al_cdr(Args), Env, Noms, Smap, true);
-                                                false -> case (Hn =:= "recv-match") of
-                                                    true -> xae_t12_walk_cl_bodies(Args, Env, Noms, Smap, true);
-                                                    false -> case ((Hn =:= "struct") orelse
-                                                        (Hn =:= "defstruct") orelse
-                                                        (Hn =:= "data") orelse
-                                                        (Hn =:= "type") orelse
-                                                        (Hn =:= "trait") orelse
-                                                        (Hn =:= "export") orelse
-                                                        (Hn =:= "import") orelse
-                                                        (Hn =:= "defmacro")) of
-                                                        true -> true;
-                                                        false -> xae_t12_walk_list(Args, Env, Noms, Smap)
+                                true -> xae_t12_walk_bind(Args, Env, Noms, Smap, Fsigs);
+                                false -> case (Hn =:= "if") of
+                                    true -> xae_t12_walk_if(Args, Env, Noms, Smap, Fsigs);
+                                    false -> case (Hn =:= "cond") of
+                                        true -> xae_t12_walk_cond(Args, Env, Noms, Smap, Fsigs);
+                                        false -> case ((Hn =:= "and") andalso (not maps:is_key("and", Env))) of
+                                            true -> xae_t12_walk_sc(Args, true, Env, Noms, Smap, Fsigs);
+                                            false -> case ((Hn =:= "or") andalso (not maps:is_key("or", Env))) of
+                                                true -> xae_t12_walk_sc(Args, nil, Env, Noms, Smap, Fsigs);
+                                                false -> case (Hn =:= "case") of
+                                                    true -> xae_t12_walk_case(Args, Env, Noms, Smap, Fsigs);
+                                                    false -> case (Hn =:= "vec-set") of
+                                                        true -> xae_t12_walk_store("vec-set", Args, Env, Noms, Smap, Fsigs);
+                                                        false -> case (Hn =:= "put") of
+                                                            true -> xae_t12_walk_store("put", Args, Env, Noms, Smap, Fsigs);
+                                                            false -> case (Hn =:= "match") of
+                                                                true -> case (is_list(Args) andalso Args =/= []) of
+                                                                    true -> xae_t12_walk(al_car(Args), Env, Noms, Smap, Fsigs);
+                                                                    false -> true
+                                                                end,
+                                                                xae_t12_walk_cl_bodies(al_cdr(Args), Env, Noms, Smap, Fsigs, true);
+                                                                false -> case (Hn =:= "recv-match") of
+                                                                    true -> xae_t12_walk_cl_bodies(Args, Env, Noms, Smap, Fsigs, true);
+                                                                    false -> case ((Hn =:= "struct") orelse
+                                                                        (Hn =:= "defstruct") orelse
+                                                                        (Hn =:= "data") orelse
+                                                                        (Hn =:= "type") orelse
+                                                                        (Hn =:= "trait") orelse
+                                                                        (Hn =:= "export") orelse
+                                                                        (Hn =:= "import") orelse
+                                                                        (Hn =:= "defmacro")) of
+                                                                        true -> true;
+                                                                        false -> xae_t12_walk_list(Args, Env, Noms, Smap, Fsigs)
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1233,7 +1736,13 @@ xae_t12_chk_aliases(Forms, Smap, Rtab) ->
 %% every annotation has already been validated.
 xae_t12_static_program(Forms, Smap) ->
     xae_t12_chk_aliases(Forms, Smap, xae_t12_collect_ref_aliases(Forms, Smap, #{})),
-    xae_t12_walk_list(Forms, #{}, xae_t12_collect_noms(Forms, #{}, Smap), Smap).
+    xae_t12_walk_list(
+        Forms,
+        #{},
+        xae_t12_collect_noms(Forms, #{}, Smap),
+        Smap,
+        xae_t12_collect_fsigs(Forms, #{})
+    ).
 
 %% Alien semantics helpers
 
@@ -1243,6 +1752,8 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -1291,6 +1802,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.
