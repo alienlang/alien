@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1141,8 +1141,9 @@ func xaAirLCmodParamDescs(params any, ptypes any, cmod any, acc any) any {
 	}
 }
 
-// Raw f64/i64 struct parameters `(pname sub nf)` of a definition: each one's struct guard wraps the whole body, so its
-// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`).
+// Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
+// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
+// whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
 func xaAirLCmodRawStructParams(params any, ptypes any, cmod any, acc any) any {
 	if ((params == nil) || (!pairp(ptypes))) {
 		return reverse(acc)
@@ -1160,6 +1161,8 @@ func xaAirLCmodRawStructParams(params any, ptypes any, cmod any, acc any) any {
 					return alCons([]any{pn, 120, nth(1, d)}, acc)
 				} else if alEq(alHead(d), alSym("raw-i64-struct")) {
 					return alCons([]any{pn, 152, nth(1, d)}, acc)
+				} else if alEq(alHead(d), alSym("struct")) {
+					return alCons([]any{pn, alSym("st"), alCons(nth(1, d), nth(2, d))}, acc)
 				} else {
 					return acc
 				}
@@ -3569,7 +3572,8 @@ func xaAirLCwOptRefineKind(inner any) any {
 	}
 }
 
-// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`) and optional (`(pn 'opt kind)`) parameters.
+// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
+// struct) and optional (`(pn 'opt kind)`) parameters.
 func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 	if ((rnames == nil) || (cg == nil)) {
 		return acc
@@ -3584,9 +3588,10 @@ func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 		)
 		pl := func() any { if alTruthy(ok) { return xaAirLCwStPlainLen(g) }; return nil }()
 		oknd := func() any { if (alTruthy(ok) && alTruthy(xaAirLCwOptP(g))) { return xaAirLCwOptRefineKind(alTail(g)) }; return nil }()
+		sacc := func() any { if (numberp(pl) && alEq(alHead(g), alSym("s")) && alEq(nth(1, g), alSym("struct"))) { return []any{[]any{pn, alSym("st"), alCons(nth(2, g), nth(3, g))}} }; return nil }()
 		nacc := func() any {
 			if numberp(pl) {
-				return alCons([]any{pn, 104, pl}, acc)
+				return alCons([]any{pn, 104, pl}, xaAppendFast(sacc, acc))
 			} else if (!(oknd == nil)) {
 				return alCons([]any{pn, alSym("opt"), oknd}, acc)
 			} else {
@@ -4629,6 +4634,130 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	}
 }
 
+// True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
+// scalar kind, or an exact boxed struct.
+func xaAirLSaccRgOkP(rgs any) any {
+	if (rgs == nil) {
+		return true
+	} else if (!pairp(rgs)) {
+		return nil
+	} else if (!(alTail(rgs) == nil)) {
+		return nil
+	} else if stringp(alHead(rgs)) {
+		return xaAirLKindTestableP(alHead(rgs))
+	} else {
+		return (pairp(alHead(rgs)) && alEq(alHead(alHead(rgs)), alSym("struct")))
+	}
+}
+
+// Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
+// `p` (the builtin, unshadowed by a definition of that name), else nil.
+func xaAirLSaccBodySlot(params any, body any, fnSigs any) any {
+	if ((!pairp(params)) || (!(alTail(params) == nil)) || (!pairp(body)) || (!(alTail(body) == nil))) {
+		return nil
+	} else {
+		e := alHead(body)
+		if (alTruthy(xaAirProperListP(e)) &&
+			(xaListLen(e) == 3) &&
+			symbolp(alHead(e)) &&
+			symbolp(nth(1, e)) &&
+			alEq(nth(1, e), alHead(params)) &&
+			numberp(nth(2, e)) &&
+			(!(f64p(nth(2, e))))) {
+			hn := symbolToString(alHead(e))
+			if ((alEqual(hn, "vec-ref") && (!(alTruthy(xaSbHasP(hn, fnSigs))))) ||
+				(alTruthy(xaBiAliasP(hn)) && alEqual(xaBiName(hn), "vec-ref"))) {
+				return nth(2, e)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
+// field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
+func xaAirLSaccEntry(d any, fnSigs any, cmod any) any {
+	fname := nth(0, d)
+	fhit := xaSbGet(fname, xaCmodXcmfuns(cmod))
+	ftypes := alHead(xaCmodTyptbl(cmod))
+	thit := func() any { if (ftypes == nil) { return nil }; return xaSbGet(fname, ftypes) }()
+	sig := xaSbGetVal(fname, fnSigs)
+	k := func() any { if (fhit == nil) { return nil }; return xaAirLSaccBodySlot(nth(2, alTail(fhit)), nth(3, alTail(fhit)), fnSigs) }()
+	pts := func() any { if (thit == nil) { return nil }; return alHead(alTail(thit)) }()
+	desc := func() any { if (pairp(pts) && (alTail(pts) == nil)) { return xaAirLCmodStructRetGuard(alHead(pts), cmod) }; return nil }()
+	if (numberp(k) &&
+		pairp(desc) &&
+		alEq(alHead(desc), alSym("struct")) &&
+		(k >= 1) &&
+		(k <= nth(1, desc)) &&
+		(nth(5, d) == nil) &&
+		(xaListLen(nth(1, d)) == 1) &&
+		alEqual(nth(2, d), 1) &&
+		pairp(sig) &&
+		(xaListLen(sig) <= 6) &&
+		alEqual(nth(1, sig), 1) &&
+		alEqual(nth(2, sig), 0) &&
+		(xaAirLNthOrNil(sig, 5) == nil) &&
+		alTruthy(xaAirLSaccRgOkP(nth(7, d)))) {
+		return []any{k, nth(1, desc), nth(2, desc), nth(7, d)}
+	} else {
+		return nil
+	}
+}
+
+// Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+func xaAirLSaccSigs(defs any, fnSigs any, cmod any) any {
+	if (defs == nil) {
+		return fnSigs
+	} else {
+		e := xaAirLSaccEntry(alHead(defs), fnSigs, cmod)
+		nm := nth(0, alHead(defs))
+		sig := func() any { if (e == nil) { return nil }; return xaSbGetVal(nm, fnSigs) }()
+		return xaAirLSaccSigs(
+			alTail(defs),
+			func() any {
+				if (e == nil) {
+					return fnSigs
+				} else {
+					return xaSbPut(
+						nm,
+						[]any{
+							nth(0, sig),
+							nth(1, sig),
+							nth(2, sig),
+							nth(3, sig),
+							xaAirLNthOrNil(sig, 4),
+							nil,
+							alSym("sacc"),
+							e,
+						},
+						fnSigs,
+					)
+				}
+			}(),
+			cmod,
+		)
+	}
+}
+
+// Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
+// instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+func xaAirLSaccApply(sd any, cmod any) any {
+	if ((!alTruthy(xaCmodO2P(cmod))) ||
+		(xaCmodTyptbl(cmod) == nil) ||
+		(!(xaCmodTraceFn(cmod) == nil)) ||
+		alTruthy(xaCmodNoTypecheckP(cmod)) ||
+		(!(xaCmodXcmprof(cmod) == nil)) ||
+		alTruthy(xaCmodContractsP(cmod))) {
+		return sd
+	} else {
+		return []any{xaAirLSaccSigs(nth(1, sd), nth(0, sd), cmod), nth(1, sd)}
+	}
+}
+
 // Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 // and resolve return arities.
 func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
@@ -4675,7 +4804,7 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 		if alTruthy(xaAirErrP(sr)) {
 			return sr
 		} else {
-			return xaAirOk(xaAirLCwApply(alTail(sr), cmod, tfn))
+			return xaAirOk(xaAirLSaccApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod))
 		}
 	}
 }

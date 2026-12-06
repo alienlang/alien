@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3083,6 +3083,15 @@ def xa_air_l_br_term(cvar, t_blk, f_blk, st):
         None
     )
 
+# Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`.
+def xa_air_l_sacc_copy(v, nv, st):
+    km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+    hit = (None if (km is None) else xa_sb_get_val(xa_air_l_sacc_key(v), km))
+    if pairp(hit):
+        return xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(xa_air_l_sacc_key(nv), hit, km))
+    else:
+        return st
+
 # Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
 # (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
 def xa_air_l_apply_refine(bname, ref_info, env, st):
@@ -3091,7 +3100,7 @@ def xa_air_l_apply_refine(bname, ref_info, env, st):
         orig_v = nth(2, ref_info)
         kind = nth(3, ref_info)
         rr = xa_air_l_emit1((sym_2 + "_r"), "val", "h.refine", [[sym("var"), orig_v], [sym("imm-fact"), ("fix" if al_equal(kind, "fix") else ["kind", kind])]], st)
-        return cons(xa_sb_put(sym_2, head(rr), env), tail(rr))
+        return cons(xa_sb_put(sym_2, head(rr), env), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
     else:
         return cons(env, st)
 

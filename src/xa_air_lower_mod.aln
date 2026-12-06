@@ -627,8 +627,9 @@
     (xa-air-l-cmod-param-descs (cdr params) (if (pairp ptypes) (cdr ptypes) nil) cmod
       (cons (if (pairp ptypes) (xa-air-l-cmod-struct-ret-guard (car ptypes) cmod) nil) acc))))
 
-;; Raw f64/i64 struct parameters `(pname sub nf)` of a definition: each one's struct guard wraps the whole body, so its
-;; fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`).
+;; Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
+;; fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
+;; whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
 (def xa-air-l-cmod-raw-struct-params (params ptypes cmod acc)
   (if (or (null params) (not (pairp ptypes)))
     (reverse acc)
@@ -639,6 +640,7 @@
           ((not (and (pairp d) (stringp pn))) acc)
           ((eq (car d) 'raw-f64-struct) (cons (list pn 120 (nth 1 d)) acc))
           ((eq (car d) 'raw-i64-struct) (cons (list pn 152 (nth 1 d)) acc))
+          ((eq (car d) 'struct) (cons (list pn 'st (cons (nth 1 d) (nth 2 d))) acc))
           (t acc))))))
 
 ;; Iterate over a compiler module's ordered function names to build normalized AIR def records and
@@ -2031,7 +2033,8 @@
     ((xa-air-l-cw-st-p inner) (xa-air-l-cw-st-base inner))
     (t nil)))
 
-;; Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`) and optional (`(pn 'opt kind)`) parameters.
+;; Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
+;; struct) and optional (`(pn 'opt kind)`) parameters.
 (def xa-air-l-cw-dropped-kst (rnames cg proofs acc)
   (if (or (null rnames) (null cg))
     acc
@@ -2040,8 +2043,11 @@
            (ok (and (stringp pn) (pairp proofs) (car proofs)))
            (pl (if ok (xa-air-l-cw-st-plain-len g) nil))
            (oknd (if (and ok (xa-air-l-cw-opt-p g)) (xa-air-l-cw-opt-refine-kind (cdr g)) nil))
+           (sacc (if (and (numberp pl) (eq (car g) 'S) (eq (nth 1 g) 'struct))
+                   (list (list pn 'st (cons (nth 2 g) (nth 3 g))))
+                   nil))
            (nacc (cond
-                   ((numberp pl) (cons (list pn 104 pl) acc))
+                   ((numberp pl) (cons (list pn 104 pl) (xa-append-fast sacc acc)))
                    ((not (null oknd)) (cons (list pn 'opt oknd) acc))
                    (t acc))))
       (xa-air-l-cw-dropped-kst (cdr rnames) (cdr cg) (if (pairp proofs) (cdr proofs) nil) nacc))))
@@ -2572,6 +2578,78 @@
                        (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
             (list (xa-air-l-rcc-apply defs (car sr) fn-sigs) (xa-air-l-cw-rewrite-defs defs (car sr) (cdr sr) cmod tfn nil))))))))
 
+;;; ----------------------------------------------------------------------------
+;;; 7c. -O2 Boxed Struct Field Accessor Inlining (xa-air-l-sacc-*)
+;;; ----------------------------------------------------------------------------
+;;; A boxed struct field accessor `(def S-f ((v S)) -> T (vec-ref v k))` is its parameter's struct guard, a slot load
+;;; and its return guard. Under -O2 its signature carries `'sacc (k nf tag rguards)` at slots 6..7 and every direct
+;;; call is lowered inline (`xa-air-l-emit-sacc-inline`): the same tests guard a constant-offset load, and any failing
+;;; test calls the accessor itself on a cold path, so errors are exactly the accessor's own.
+
+;; True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
+;; scalar kind, or an exact boxed struct.
+(def xa-air-l-sacc-rg-ok-p (rgs)
+  (cond
+    ((null rgs) t)
+    ((not (pairp rgs)) nil)
+    ((not (null (cdr rgs))) nil)
+    ((stringp (car rgs)) (xa-air-l-kind-testable-p (car rgs)))
+    (t (and (pairp (car rgs)) (eq (car (car rgs)) 'struct)))))
+
+;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
+;; `p` (the builtin, unshadowed by a definition of that name), else nil.
+(def xa-air-l-sacc-body-slot (params body fn-sigs)
+  (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body))))
+    nil
+    (let ((e (car body)))
+      (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 3) (symbolp (car e)) (symbolp (nth 1 e))
+               (eq (nth 1 e) (car params)) (numberp (nth 2 e)) (not (f64p (nth 2 e))))
+        (let ((hn (symbol-to-string (car e))))
+          (if (or (and (equal hn "vec-ref") (not (xa-sb-has-p hn fn-sigs)))
+                  (and (xa-bi-alias-p hn) (equal (xa-bi-name hn) "vec-ref")))
+            (nth 2 e)
+            nil))
+        nil))))
+
+;; Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
+;; field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
+(def xa-air-l-sacc-entry (d fn-sigs cmod)
+  (let* ((fname (nth 0 d))
+         (fhit (xa-sb-get fname (xa-cmod-xcmfuns cmod)))
+         (ftypes (car (xa-cmod-typtbl cmod)))
+         (thit (if (null ftypes) nil (xa-sb-get fname ftypes)))
+         (sig (xa-sb-get-val fname fn-sigs))
+         (k (if (null fhit) nil (xa-air-l-sacc-body-slot (nth 2 (cdr fhit)) (nth 3 (cdr fhit)) fn-sigs)))
+         (pts (if (null thit) nil (car (cdr thit))))
+         (desc (if (and (pairp pts) (null (cdr pts))) (xa-air-l-cmod-struct-ret-guard (car pts) cmod) nil)))
+    (if (and (numberp k) (pairp desc) (eq (car desc) 'struct) (fx>= k 1) (fx<= k (nth 1 desc))
+             (null (nth 5 d)) (fx= (xa-list-len (nth 1 d)) 1) (equal (nth 2 d) 1)
+             (pairp sig) (fx<= (xa-list-len sig) 6) (equal (nth 1 sig) 1) (equal (nth 2 sig) 0)
+             (null (xa-air-l-nth-or-nil sig 5)) (xa-air-l-sacc-rg-ok-p (nth 7 d)))
+      (list k (nth 1 desc) (nth 2 desc) (nth 7 d))
+      nil)))
+
+;; Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+(def xa-air-l-sacc-sigs (defs fn-sigs cmod)
+  (if (null defs)
+    fn-sigs
+    (let* ((e (xa-air-l-sacc-entry (car defs) fn-sigs cmod))
+           (nm (nth 0 (car defs)))
+           (sig (if (null e) nil (xa-sb-get-val nm fn-sigs))))
+      (xa-air-l-sacc-sigs (cdr defs)
+        (if (null e)
+          fn-sigs
+          (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (xa-air-l-nth-or-nil sig 4) nil 'sacc e) fn-sigs))
+        cmod))))
+
+;; Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
+;; instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+(def xa-air-l-sacc-apply (sd cmod)
+  (if (or (not (xa-cmod-o2-p cmod)) (null (xa-cmod-typtbl cmod)) (not (null (xa-cmod-trace-fn cmod)))
+          (xa-cmod-no-typecheck-p cmod) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
+    sd
+    (list (xa-air-l-sacc-sigs (nth 1 sd) (nth 0 sd) cmod) (nth 1 sd))))
+
 ;; Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 ;; and resolve return arities.
 (def xa-air-l-scan-cmod (cmod0 top-fn ext-sigs)
@@ -2601,7 +2679,7 @@
                    (xa-air-l-scan-top-loop tops fn-sigs0 defs-rev nil tfn))))
         (if (xa-air-err-p sr)
           sr
-          (xa-air-ok (xa-air-l-cw-apply (cdr sr) cmod tfn)))))))
+          (xa-air-ok (xa-air-l-sacc-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod)))))))
 
 ;; Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 ;; checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the

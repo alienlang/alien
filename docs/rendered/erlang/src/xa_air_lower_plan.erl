@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 141 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_ptr/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2]).
+-export([xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_cond_fixnum_and_sym/1, xa_air_l_cond_ref_sym/3, xa_air_l_known_opt_kind/3, xa_air_l_eval_cond/8, xa_air_l_eval_cond_at/8, xa_air_l_eval_cond_body/9, xa_air_l_cond_let_ok_p/3, xa_air_l_cond_let_binds_ok_p/2, xa_air_l_eval_cond_let/9, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_ffi_inline_p/1, xa_air_l_emit_ffi_addr_ptr/1, xa_air_l_emit_ffi_addr_guard/5, xa_air_l_emit_ffi_val_guard/4, xa_air_l_emit_ffi_cold_join/5, xa_air_l_emit_ffi_scalar/3, xa_air_l_retguard_fact/1, xa_air_l_emit_call1/4, xa_air_l_sacc_key/1, xa_air_l_sacc_note/3, xa_air_l_sacc_proven_p/4, xa_air_l_sacc_refine_field/3, xa_air_l_sacc_load/3, xa_air_l_emit_sacc_proven/4, xa_air_l_emit_sacc_checked/7, xa_air_l_emit_sacc_inline/4, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_direct_callee_sym_p/3, xa_air_l_direct_callee_p/3, xa_air_l_arity_err/4, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_extract_lam_ret/1, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_known_f64_ref/3, xa_air_l_emit_raw_known_i64_ref/3, xa_air_l_known_raw_struct_nf/4, xa_air_l_known_struct_map/3, xa_air_l_uniq_param_map/3, xa_air_l_emit_raw_checked_ref/4, xa_air_l_symcase_ascii_p/3, xa_air_l_symcase_byte_at/2, xa_air_l_symcase_key/3, xa_air_l_symcase_key3/4, xa_air_l_symcase_cands_loop/3, xa_air_l_symcase_clamp_cands_loop/3, xa_air_l_symcase_take/3, xa_air_l_symcase_pair_keys/5, xa_air_l_symcase_pair_keys3/6, xa_air_l_symcase_find_sels2/4, xa_air_l_symcase_find_sels1/3, xa_air_l_symcase_find_sels3/4, xa_air_l_symcase_find_sels/3, xa_air_l_symcase_next_pow2/2, xa_air_l_symcase_try_slots/5, xa_air_l_symcase_try_shifts/4, xa_air_l_symcase_try_mults/4, xa_air_l_symcase_try_ms/4, xa_air_l_symcase_solve/4, xa_air_l_symcase_prefix_slots/3, xa_air_l_symcase_prefix/2, xa_air_l_case_scan_keys/4, xa_air_l_case_scan_clauses/4, xa_air_l_case_filter_rem/4, xa_air_l_case_plan/1, xa_air_l_case_alloc_arms/4, xa_air_l_symcase_emit_byte/5, xa_air_l_symcase_emit_key/7, xa_air_l_symcase_build_slots/9, xa_air_l_symcase_emit_slot_blks/4, xa_air_l_symcase_emit_nonphf/5, xa_air_l_symcase_prefix_arms/8, xa_air_l_symcase_prefix_checks/5, xa_air_l_symcase_emit_prefix/7, xa_air_l_symcase_emit/6, xa_air_l_symcase_emit_phf/7, xa_air_l_case_fx_runs/2, xa_air_l_case_fx_merge/3, xa_air_l_case_fx_merge_pass/2, xa_air_l_case_fx_sort_loop/1, xa_air_l_case_fx_mk_arms/4, xa_air_l_case_fx_emit_bst/6, xa_air_l_case_fx_emit/7, xa_air_l_case_emit_rem_test/3, xa_air_l_case_emit_rem_chain/5, xa_air_l_step_sw_arm/10, xa_air_l_emit_case_plan/7, xa_air_l_emit_sb2_test/1, xa_air_l_emit_ffi_sb_gate/1, xa_air_l_emit_sb2_br/2]).
 
 %% Finalize a lowered expression value for the current tail/multi-value context and invoke the
 %% continuation machine.
@@ -1422,98 +1422,73 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
                 _Th2 = xa_air_l_st_set_loophdr(_Th1),
                 _Th3 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', SelfTgt, Cvargs]], nil, nil), _Th2),
                 xa_air_l_cont([term], Kstk, _Th3);
-                false -> case (al_truthy(EffTail) andalso
-                    (not al_truthy(HasRg)) andalso
-                    al_truthy(RtyOk) andalso
-                    ((Retcnt =:= xa_air_l_st_retcnt(St0)) orelse
-                        ((Retcnt >= 0) andalso
-                            ((xa_air_l_st_retcnt(St0) < 0) orelse (Retcnt =< xa_air_l_st_retcnt(St0)))))) of
-                    true -> St1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, nil), St0),
-                    xa_air_l_cont([term], Kstk, St1);
-                    false -> case (al_truthy(EffTail) andalso is_list(Tg) andalso al_truthy(RtyOk)) of
-                        true -> St1_1 = xa_air_l_close_blk(
-                            xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, [["ret-guard", Tg]]),
-                            St0
-                        ),
-                        xa_air_l_cont([term], Kstk, St1_1);
-                        false -> case (Retcnt =:= 0) of
-                            true -> St1_2 = xa_air_l_emit_0("call", al_cons(['imm-sym', Fname], Vargs), St0),
-                            xa_air_l_return([mv, nil], InTail, WantMv, Kstk, St1_2);
-                            false -> case ((Retcnt =:= 1) andalso (CalleeRty =:= "f64")) of
-                                true -> R = xa_air_l_emit1("rf", "f64", "call", al_cons(['imm-sym', Fname], Vargs), St0),
-                                B = xa_air_l_emit1_facts("r", "val", "h.f64.box", [[var, al_car(R)]], [["kind", "f64"]], al_cdr(R)),
-                                xa_air_l_return([ok, al_car(B)], InTail, WantMv, Kstk, al_cdr(B));
-                                false -> case (Retcnt =:= 1) of
-                                    true -> Rg0 = case ((is_list(CalleeRg) andalso CalleeRg =/= []) andalso al_null(al_cdr(CalleeRg))) of
-                                        true -> al_car(CalleeRg);
-                                        false -> nil
-                                    end,
-                                    Rfact = case is_list(Rg0) of
-                                        true -> case (Rg0 =:= "fix") of
-                                            true -> "fix";
-                                            false -> case al_truthy(xa_air_l_gk_int_p(Rg0)) of
-                                                true -> nil;
-                                                false -> case (not al_null(xa_air_kind_info(Rg0))) of
-                                                    true -> ["kind", Rg0];
-                                                    false -> nil
-                                                end
-                                            end
-                                        end;
-                                        false -> case (is_list(Rg0) andalso Rg0 =/= []) of
-                                            true -> case ((al_car(Rg0) =:= tup) orelse
-                                                (al_car(Rg0) =:= struct) orelse
-                                                (al_car(Rg0) =:= adt) orelse
-                                                (al_car(Rg0) =:= pvec)) of
-                                                true -> ["kind", "vec"];
-                                                false -> case (al_car(Rg0) =:= tvec) of
-                                                    true -> ["kind", al_nth(1, Rg0)];
-                                                    false -> case (al_car(Rg0) =:= 'raw-f64-struct') of
-                                                        true -> ["kind", "raw-f64-struct"];
-                                                        false -> case (al_car(Rg0) =:= 'raw-i64-struct') of
-                                                            true -> ["kind", "raw-i64-struct"];
-                                                            false -> case (al_truthy(xa_air_l_gk_symlit_p(Rg0)) orelse
-                                                                (al_truthy(xa_air_l_gk_or_p(Rg0)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(Rg0))))) of
-                                                                true -> ["kind", "symbol"];
-                                                                false -> nil
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end;
-                                            false -> nil
-                                        end
-                                    end,
-                                    R_1 = case (Rfact =:= nil orelse Rfact =:= []) of
-                                        true -> xa_air_l_emit1("r", "val", "call", al_cons(['imm-sym', Fname], Vargs), St0);
-                                        false -> xa_air_l_emit1_facts("r", "val", "call", al_cons(['imm-sym', Fname], Vargs), [Rfact], St0)
-                                    end,
-                                    xa_air_l_return([ok, al_car(R_1)], InTail, WantMv, Kstk, al_cdr(R_1));
-                                    false -> R_2 = xa_air_l_emit_mv(
-                                        "r",
-                                        xa_air_l_retcnt_capacity(Retcnt),
-                                        "call",
-                                        al_cons(['imm-sym', Fname], Vargs),
-                                        case (al_truthy(al_nth(6, Data)) andalso (Retcnt >= 2)) of
-                                            true -> [["mv-exact", true]];
+                false -> case (al_pairp(xa_air_l_nth_or_nil(Data, 8)) andalso
+                    (Retcnt =:= 1) andalso
+                    (Rcc =:= nil orelse Rcc =:= []) andalso
+                    (xa_list_len(Vnames) =:= 1)) of
+                    true -> R = xa_air_l_emit_sacc_inline(Fname, xa_air_l_nth_or_nil(Data, 8), al_car(Vnames), St0),
+                    xa_air_l_return([ok, al_car(R)], InTail, WantMv, Kstk, al_cdr(R));
+                    false -> case (al_truthy(EffTail) andalso
+                        (not al_truthy(HasRg)) andalso
+                        al_truthy(RtyOk) andalso
+                        ((Retcnt =:= xa_air_l_st_retcnt(St0)) orelse
+                            ((Retcnt >= 0) andalso
+                                ((xa_air_l_st_retcnt(St0) < 0) orelse (Retcnt =< xa_air_l_st_retcnt(St0)))))) of
+                        true -> St1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, nil), St0),
+                        xa_air_l_cont([term], Kstk, St1);
+                        false -> case (al_truthy(EffTail) andalso is_list(Tg) andalso al_truthy(RtyOk)) of
+                            true -> St1_1 = xa_air_l_close_blk(
+                                xa_air_mk_term("tailcall", al_cons(['imm-sym', Fname], Vargs), nil, [["ret-guard", Tg]]),
+                                St0
+                            ),
+                            xa_air_l_cont([term], Kstk, St1_1);
+                            false -> case (Retcnt =:= 0) of
+                                true -> St1_2 = xa_air_l_emit_0("call", al_cons(['imm-sym', Fname], Vargs), St0),
+                                xa_air_l_return([mv, nil], InTail, WantMv, Kstk, St1_2);
+                                false -> case ((Retcnt =:= 1) andalso (CalleeRty =:= "f64")) of
+                                    true -> R_1 = xa_air_l_emit1("rf", "f64", "call", al_cons(['imm-sym', Fname], Vargs), St0),
+                                    B = xa_air_l_emit1_facts("r", "val", "h.f64.box", [[var, al_car(R_1)]], [["kind", "f64"]], al_cdr(R_1)),
+                                    xa_air_l_return([ok, al_car(B)], InTail, WantMv, Kstk, al_cdr(B));
+                                    false -> case (Retcnt =:= 1) of
+                                        true -> Rg0 = case ((is_list(CalleeRg) andalso CalleeRg =/= []) andalso al_null(al_cdr(CalleeRg))) of
+                                            true -> al_car(CalleeRg);
                                             false -> nil
                                         end,
-                                        St0
-                                    ),
-                                    xa_air_l_return(
-                                        [
-                                            mv,
-                                            al_car(R_2),
-                                            nil,
-                                            case (Retcnt < 0) of
-                                                true -> "call";
+                                        R_2 = xa_air_l_emit_call1(Fname, Vargs, Rg0, St0),
+                                        xa_air_l_return(
+                                            [ok, al_car(R_2)],
+                                            InTail,
+                                            WantMv,
+                                            Kstk,
+                                            xa_air_l_sacc_note(al_car(R_2), Rg0, al_cdr(R_2))
+                                        );
+                                        false -> R_3 = xa_air_l_emit_mv(
+                                            "r",
+                                            xa_air_l_retcnt_capacity(Retcnt),
+                                            "call",
+                                            al_cons(['imm-sym', Fname], Vargs),
+                                            case (al_truthy(al_nth(6, Data)) andalso (Retcnt >= 2)) of
+                                                true -> [["mv-exact", true]];
                                                 false -> nil
-                                            end
-                                        ],
-                                        InTail,
-                                        WantMv,
-                                        Kstk,
-                                        al_cdr(R_2)
-                                    )
+                                            end,
+                                            St0
+                                        ),
+                                        xa_air_l_return(
+                                            [
+                                                mv,
+                                                al_car(R_3),
+                                                nil,
+                                                case (Retcnt < 0) of
+                                                    true -> "call";
+                                                    false -> nil
+                                                end
+                                            ],
+                                            InTail,
+                                            WantMv,
+                                            Kstk,
+                                            al_cdr(R_3)
+                                        )
+                                    end
                                 end
                             end
                         end
@@ -1521,6 +1496,167 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
                 end
             end
         end
+    end.
+
+%% Verifier-valid fact a single-value return guard descriptor proves for every value its callee returns, or nil.
+xa_air_l_retguard_fact(Rg0) ->
+    case is_list(Rg0) of
+        true -> case (Rg0 =:= "fix") of
+            true -> "fix";
+            false -> case al_truthy(xa_air_l_gk_int_p(Rg0)) of
+                true -> nil;
+                false -> case (not al_null(xa_air_kind_info(Rg0))) of
+                    true -> ["kind", Rg0];
+                    false -> nil
+                end
+            end
+        end;
+        false -> case (is_list(Rg0) andalso Rg0 =/= []) of
+            true -> case ((al_car(Rg0) =:= tup) orelse
+                (al_car(Rg0) =:= struct) orelse
+                (al_car(Rg0) =:= adt) orelse
+                (al_car(Rg0) =:= pvec)) of
+                true -> ["kind", "vec"];
+                false -> case (al_car(Rg0) =:= tvec) of
+                    true -> ["kind", al_nth(1, Rg0)];
+                    false -> case (al_car(Rg0) =:= 'raw-f64-struct') of
+                        true -> ["kind", "raw-f64-struct"];
+                        false -> case (al_car(Rg0) =:= 'raw-i64-struct') of
+                            true -> ["kind", "raw-i64-struct"];
+                            false -> case (al_truthy(xa_air_l_gk_symlit_p(Rg0)) orelse
+                                (al_truthy(xa_air_l_gk_or_p(Rg0)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(Rg0))))) of
+                                true -> ["kind", "symbol"];
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end;
+            false -> nil
+        end
+    end.
+
+%% Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
+xa_air_l_emit_call1(Fname, Vargs, Rg0, St) ->
+    Rfact = xa_air_l_retguard_fact(Rg0),
+    case (Rfact =:= nil orelse Rfact =:= []) of
+        true -> xa_air_l_emit1("r", "val", "call", al_cons(['imm-sym', Fname], Vargs), St);
+        false -> xa_air_l_emit1_facts("r", "val", "call", al_cons(['imm-sym', Fname], Vargs), [Rfact], St)
+    end.
+
+%% Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
+xa_air_l_sacc_key(V) ->
+    (V ++ " st").
+
+%% Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
+%% accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
+xa_air_l_sacc_note(V, Rg0, St) ->
+    case (is_list(V) andalso (is_list(Rg0) andalso Rg0 =/= []) andalso (al_car(Rg0) =:= struct)) of
+        true ->
+            Km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 2),
+            xa_air_l_st_set_fbip_at(
+                St,
+                2,
+                xa_sb_put(
+                    xa_air_l_sacc_key(V),
+                    al_cons(al_nth(1, Rg0), al_nth(2, Rg0)),
+                    case (Km =:= nil orelse Km =:= []) of
+                        true -> #{};
+                        false -> Km
+                    end
+                )
+            );
+        false -> St
+    end.
+
+%% True when SSA value `v` is proven to be a boxed struct with `nf` fields and tag `tag` in the current function.
+xa_air_l_sacc_proven_p(V, Nf, Tag, St) ->
+    Km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 2),
+    Hit = case ((Km =:= nil orelse Km =:= []) orelse (not is_list(V))) of
+        true -> nil;
+        false -> xa_sb_get_val(xa_air_l_sacc_key(V), Km)
+    end,
+    ((is_list(Hit) andalso Hit =/= []) andalso (al_car(Hit) =:= Nf) andalso (al_cdr(Hit) =:= Tag)).
+
+%% Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
+%% proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
+xa_air_l_sacc_refine_field(V, Rg0, St) ->
+    F = xa_air_l_retguard_fact(Rg0),
+    case (F =:= nil orelse F =:= []) of
+        true -> al_cons(V, St);
+        false -> xa_air_l_emit1("sarf", "val", "h.refine", [[var, V], ['imm-fact', F]], St)
+    end.
+
+%% Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
+%% leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
+xa_air_l_sacc_load(Obj, K, St) ->
+    Bf = xa_air_l_fresh_blk("safl_", St),
+    St1 = begin
+        _Th1 = al_cdr(Bf),
+        _Th2 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', al_car(Bf), nil]], nil, nil), _Th1),
+        xa_air_l_open_blk(al_car(Bf), nil, nil, _Th2)
+    end,
+    Rr = xa_air_l_emit1("sar", "val", "h.refine", [[var, Obj], ['imm-fact', ["kind", "vec"]]], St1),
+    xa_air_l_emit1(
+        "saf",
+        "val",
+        "l.load",
+        [['imm-type', "val"], [var, al_car(Rr)], ['imm-i', al_wrap((11 + al_wrap((8 * K))))]],
+        al_cdr(Rr)
+    ).
+
+%% Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
+%% own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
+xa_air_l_emit_sacc_proven(K, Rg0, Obj, St) ->
+    Fr = xa_air_l_sacc_load(Obj, K, St),
+    Gr = case (Rg0 =:= nil orelse Rg0 =:= []) of
+        true -> Fr;
+        false -> xa_air_l_emit_one_retguard_nonopt(al_car(Fr), Rg0, al_cdr(Fr))
+    end,
+    al_cons(al_car(Gr), xa_air_l_sacc_note(al_car(Gr), Rg0, al_cdr(Gr))).
+
+%% Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
+%% return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
+%% Returns `(result . st)`.
+xa_air_l_emit_sacc_checked(Fname, K, Nf, Tag, Rg0, Obj, St) ->
+    Bfld = xa_air_l_fresh_blk("sash_", St),
+    Bok = xa_air_l_fresh_blk("saok_", al_cdr(Bfld)),
+    Bslow = xa_air_l_fresh_blk("sasl_", al_cdr(Bok)),
+    Bj = xa_air_l_fresh_blk("saj_", al_cdr(Bslow)),
+    Sr = xa_air_l_emit_struct_retguard(Obj, [struct, Nf, Tag], al_car(Bfld), al_car(Bslow), al_cdr(Bj)),
+    Fr = xa_air_l_sacc_load(al_car(Sr), K, xa_air_l_open_blk(al_car(Bfld), nil, nil, al_cdr(Sr))),
+    Gr = case (Rg0 =:= nil orelse Rg0 =:= []) of
+        true -> xa_air_l_emit_guard_jump(al_car(Fr), al_car(Bok), al_cdr(Fr));
+        false -> xa_air_l_emit_guard_test_br(al_car(Fr), Rg0, al_car(Bok), al_car(Bslow), al_cdr(Fr))
+    end,
+    Vr = xa_air_l_sacc_refine_field(al_car(Fr), Rg0, xa_air_l_open_blk(al_car(Bok), nil, nil, al_cdr(Gr))),
+    St1 = xa_air_l_close_blk(
+        xa_air_mk_term("jump", [['blk-ref', al_car(Bj), [[var, al_car(Vr)]]]], nil, nil),
+        al_cdr(Vr)
+    ),
+    Cr = xa_air_l_emit_call1(Fname, [[var, Obj]], Rg0, xa_air_l_open_blk(al_car(Bslow), nil, ["cold"], St1)),
+    St2 = xa_air_l_close_blk(
+        xa_air_mk_term("jump", [['blk-ref', al_car(Bj), [[var, al_car(Cr)]]]], nil, nil),
+        al_cdr(Cr)
+    ),
+    Resr = xa_air_l_fresh_val("sav_", St2),
+    St3 = xa_air_l_open_blk(al_car(Bj), [[al_car(Resr), "val", nil]], nil, al_cdr(Resr)),
+    al_cons(al_car(Resr), xa_air_l_sacc_note(al_car(Resr), Rg0, St3)).
+
+%% Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+%% skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
+xa_air_l_emit_sacc_inline(Fname, Sacc, Obj, St) ->
+    K = al_nth(0, Sacc),
+    Nf = al_nth(1, Sacc),
+    Tag = al_nth(2, Sacc),
+    Rgs = al_nth(3, Sacc),
+    Rg0 = case (is_list(Rgs) andalso Rgs =/= []) of
+        true -> al_car(Rgs);
+        false -> nil
+    end,
+    case al_truthy(xa_air_l_sacc_proven_p(Obj, Nf, Tag, St)) of
+        true -> xa_air_l_emit_sacc_proven(K, Rg0, Obj, St);
+        false -> xa_air_l_emit_sacc_checked(Fname, K, Nf, Tag, Rg0, Obj, St)
     end.
 
 %% Closure call completion for finished call arguments, choosing tail, multi-value, and plain closure call emission.
@@ -1860,6 +1996,10 @@ xa_air_l_plan_call_opts(FnName, Argc, Args, Env, FnSigs, InTail, WantMv, PureClo
                                         al_nth(4, Sig),
                                         case (xa_list_len(Sig) > 5) of
                                             true -> al_nth(5, Sig);
+                                            false -> nil
+                                        end,
+                                        case ((xa_list_len(Sig) > 7) andalso (al_nth(6, Sig) =:= sacc)) of
+                                            true -> al_nth(7, Sig);
                                             false -> nil
                                         end
                                     ]
@@ -2805,8 +2945,9 @@ xa_air_l_known_raw_struct_nf(Sub, E, Env, St) ->
             end
     end.
 
-%% Map `(pname sub nf)` struct/tuple and `(pname 'opt kind)` optional parameter entries through the entry
-%% environment to SSA name -> `(sub . nf)` or `('opt . kind)`.
+%% Map `(pname sub nf)` struct/tuple, `(pname 'opt kind)` optional and `(pname 'st (nf . tag))` exact boxed struct
+%% parameter entries through the entry environment to SSA name -> `(sub . nf)` or `('opt . kind)`, and
+%% `xa-air-l-sacc-key` of the SSA name -> `(nf . tag)`.
 xa_air_l_known_struct_map(Kst, Env, Acc) ->
     case (Kst =:= nil orelse Kst =:= []) of
         true -> Acc;
@@ -2817,9 +2958,15 @@ xa_air_l_known_struct_map(Kst, Env, Acc) ->
             xa_air_l_known_struct_map(
                 al_cdr(Kst),
                 Env,
-                case (is_list(Vh) andalso (is_number(Tag) orelse (Tag =:= opt))) of
-                    true -> xa_sb_put(Vh, al_cons(Tag, al_nth(2, It)), Acc);
-                    false -> Acc
+                case (not is_list(Vh)) of
+                    true -> Acc;
+                    false -> case (Tag =:= st) of
+                        true -> xa_sb_put(xa_air_l_sacc_key(Vh), al_nth(2, It), Acc);
+                        false -> case (is_number(Tag) orelse (Tag =:= opt)) of
+                            true -> xa_sb_put(Vh, al_cons(Tag, al_nth(2, It)), Acc);
+                            false -> Acc
+                        end
+                    end
                 end
             )
     end.

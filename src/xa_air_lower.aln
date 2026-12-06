@@ -2138,6 +2138,12 @@
       (list (list 'var cvar) (list 'blk-ref t-blk margs) (list 'blk-ref f-blk margs))
       nil nil)))
 
+;; Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`.
+(def xa-air-l-sacc-copy (v nv st)
+  (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+         (hit (if (null km) nil (xa-sb-get-val (xa-air-l-sacc-key v) km))))
+    (if (pairp hit) (xa-air-l-st-set-fbip-at st 2 (xa-sb-put (xa-air-l-sacc-key nv) hit km)) st)))
+
 ;; Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
 ;; (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
 (def xa-air-l-apply-refine (bname ref-info env st)
@@ -2147,7 +2153,7 @@
            (kind (nth 3 ref-info))
            (rr (xa-air-l-emit1 (cat sym "_r") "val" "h.refine"
                  (list (list 'var orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind)))) st)))
-      (cons (xa-sb-put sym (car rr) env) (cdr rr)))
+      (cons (xa-sb-put sym (car rr) env) (xa-air-l-sacc-copy orig-v (car rr) (cdr rr))))
     (cons env st)))
 
 ;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so

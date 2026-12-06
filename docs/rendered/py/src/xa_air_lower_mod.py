@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -904,15 +904,16 @@ def xa_air_l_cmod_param_descs(params, ptypes, cmod, acc):
     else:
         return xa_air_l_cmod_param_descs(tail(params), (tail(ptypes) if pairp(ptypes) else None), cmod, cons((xa_air_l_cmod_struct_ret_guard(head(ptypes), cmod) if pairp(ptypes) else None), acc))
 
-# Raw f64/i64 struct parameters `(pname sub nf)` of a definition: each one's struct guard wraps the whole body, so its
-# fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`).
+# Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
+# fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
+# whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
 def xa_air_l_cmod_raw_struct_params(params, ptypes, cmod, acc):
     if ((params is None) or (not pairp(ptypes))):
         return reverse(acc)
     else:
         d = xa_air_l_cmod_struct_ret_guard(head(ptypes), cmod)
         pn = (symbol_to_string(head(params)) if symbolp(head(params)) else head(params))
-        return xa_air_l_cmod_raw_struct_params(tail(params), tail(ptypes), cmod, (acc if (not (pairp(d) and stringp(pn))) else (cons([pn, 120, nth(1, d)], acc) if al_eq(head(d), sym("raw-f64-struct")) else (cons([pn, 152, nth(1, d)], acc) if al_eq(head(d), sym("raw-i64-struct")) else acc))))
+        return xa_air_l_cmod_raw_struct_params(tail(params), tail(ptypes), cmod, (acc if (not (pairp(d) and stringp(pn))) else (cons([pn, 120, nth(1, d)], acc) if al_eq(head(d), sym("raw-f64-struct")) else (cons([pn, 152, nth(1, d)], acc) if al_eq(head(d), sym("raw-i64-struct")) else (cons([pn, sym("st"), cons(nth(1, d), nth(2, d))], acc) if al_eq(head(d), sym("struct")) else acc)))))
 
 # Iterate over a compiler module's ordered function names to build normalized AIR def records and
 # signature entries.
@@ -2709,7 +2710,8 @@ def xa_air_l_cw_opt_refine_kind(inner):
     else:
         return None
 
-# Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`) and optional (`(pn 'opt kind)`) parameters.
+# Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
+# struct) and optional (`(pn 'opt kind)`) parameters.
 def xa_air_l_cw_dropped_kst(rnames, cg, proofs, acc):
     if ((rnames is None) or (cg is None)):
         return acc
@@ -2723,7 +2725,12 @@ def xa_air_l_cw_dropped_kst(rnames, cg, proofs, acc):
             if (al_truthy(ok) and al_truthy(xa_air_l_cw_opt_p(g)))
             else None
         )
-        nacc = (cons([pn, 104, pl], acc) if numberp(pl) else (cons([pn, sym("opt"), oknd], acc) if (not (oknd is None)) else acc))
+        sacc = (
+            [[pn, sym("st"), cons(nth(2, g), nth(3, g))]]
+            if (numberp(pl) and al_eq(head(g), sym("s")) and al_eq(nth(1, g), sym("struct")))
+            else None
+        )
+        nacc = (cons([pn, 104, pl], xa_append_fast(sacc, acc)) if numberp(pl) else (cons([pn, sym("opt"), oknd], acc) if (not (oknd is None)) else acc))
         return xa_air_l_cw_dropped_kst(tail(rnames), tail(cg), (tail(proofs) if pairp(proofs) else None), nacc)
 
 # Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
@@ -3490,6 +3497,123 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
                 xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None)
             ]
 
+# True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
+# scalar kind, or an exact boxed struct.
+def xa_air_l_sacc_rg_ok_p(rgs):
+    if (rgs is None):
+        return True
+    elif (not pairp(rgs)):
+        return None
+    elif (not (tail(rgs) is None)):
+        return None
+    elif stringp(head(rgs)):
+        return xa_air_l_kind_testable_p(head(rgs))
+    else:
+        return (pairp(head(rgs)) and al_eq(head(head(rgs)), sym("struct")))
+
+# Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
+# `p` (the builtin, unshadowed by a definition of that name), else nil.
+def xa_air_l_sacc_body_slot(params, body, fn_sigs):
+    if ((not pairp(params)) or
+        (not (tail(params) is None)) or
+        (not pairp(body)) or
+        (not (tail(body) is None))):
+        return None
+    else:
+        e = head(body)
+        if (al_truthy(xa_air_proper_list_p(e)) and
+            al_num_eq(xa_list_len(e), 3) and
+            symbolp(head(e)) and
+            symbolp(nth(1, e)) and
+            al_eq(nth(1, e), head(params)) and
+            numberp(nth(2, e)) and
+            (not f64p(nth(2, e)))):
+            hn = symbol_to_string(head(e))
+            if ((al_equal(hn, "vec-ref") and (not al_truthy(xa_sb_has_p(hn, fn_sigs)))) or
+                (al_truthy(xa_bi_alias_p(hn)) and al_equal(xa_bi_name(hn), "vec-ref"))):
+                return nth(2, e)
+            else:
+                return None
+        else:
+            return None
+
+# Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
+# field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
+def xa_air_l_sacc_entry(d, fn_sigs, cmod):
+    fname = nth(0, d)
+    fhit = xa_sb_get(fname, xa_cmod_xcmfuns(cmod))
+    ftypes = head(xa_cmod_typtbl(cmod))
+    thit = (None if (ftypes is None) else xa_sb_get(fname, ftypes))
+    sig = xa_sb_get_val(fname, fn_sigs)
+    k = (
+        None
+        if (fhit is None)
+        else xa_air_l_sacc_body_slot(nth(2, tail(fhit)), nth(3, tail(fhit)), fn_sigs)
+    )
+    pts = (None if (thit is None) else head(tail(thit)))
+    desc = (
+        xa_air_l_cmod_struct_ret_guard(head(pts), cmod)
+        if (pairp(pts) and (tail(pts) is None))
+        else None
+    )
+    if (numberp(k) and
+        pairp(desc) and
+        al_eq(head(desc), sym("struct")) and
+        (k >= 1) and
+        (k <= nth(1, desc)) and
+        (nth(5, d) is None) and
+        al_num_eq(xa_list_len(nth(1, d)), 1) and
+        al_equal(nth(2, d), 1) and
+        pairp(sig) and
+        (xa_list_len(sig) <= 6) and
+        al_equal(nth(1, sig), 1) and
+        al_equal(nth(2, sig), 0) and
+        (xa_air_l_nth_or_nil(sig, 5) is None) and
+        al_truthy(xa_air_l_sacc_rg_ok_p(nth(7, d)))):
+        return [k, nth(1, desc), nth(2, desc), nth(7, d)]
+    else:
+        return None
+
+# Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+def xa_air_l_sacc_sigs(defs, fn_sigs, cmod):
+    if (defs is None):
+        return fn_sigs
+    else:
+        e = xa_air_l_sacc_entry(head(defs), fn_sigs, cmod)
+        nm = nth(0, head(defs))
+        sig = (None if (e is None) else xa_sb_get_val(nm, fn_sigs))
+        return xa_air_l_sacc_sigs(tail(defs), (
+            fn_sigs
+            if (e is None)
+            else xa_sb_put(
+                nm,
+                [
+                    nth(0, sig),
+                    nth(1, sig),
+                    nth(2, sig),
+                    nth(3, sig),
+                    xa_air_l_nth_or_nil(sig, 4),
+                    None,
+                    sym("sacc"),
+                    e
+                ],
+                fn_sigs
+            )
+        ), cmod)
+
+# Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
+# instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+def xa_air_l_sacc_apply(sd, cmod):
+    if ((not al_truthy(xa_cmod_o2_p(cmod))) or
+        (xa_cmod_typtbl(cmod) is None) or
+        (not (xa_cmod_trace_fn(cmod) is None)) or
+        al_truthy(xa_cmod_no_typecheck_p(cmod)) or
+        (not (xa_cmod_xcmprof(cmod) is None)) or
+        al_truthy(xa_cmod_contracts_p(cmod))):
+        return sd
+    else:
+        return [xa_air_l_sacc_sigs(nth(1, sd), nth(0, sd), cmod), nth(1, sd)]
+
 # Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 # and resolve return arities.
 def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
@@ -3515,7 +3639,7 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
         if al_truthy(xa_air_err_p(sr)):
             return sr
         else:
-            return xa_air_ok(xa_air_l_cw_apply(tail(sr), cmod, tfn))
+            return xa_air_ok(xa_air_l_sacc_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod))
 
 # Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 # checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 141 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1829,6 +1829,9 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 			__th_2,
 		)
 		return xaAirLCont([]any{alSym("term")}, kstk, __th_3)
+	} else if (pairp(xaAirLNthOrNil(data, 8)) && (retcnt == 1) && (rcc == nil) && (xaListLen(vnames) == 1)) {
+		r := xaAirLEmitSaccInline(fname, xaAirLNthOrNil(data, 8), alHead(vnames), st0)
+		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 	} else if (alTruthy(effTail) &&
 		(!alTruthy(hasRg)) &&
 		alTruthy(rtyOk) &&
@@ -1866,54 +1869,14 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 		return xaAirLReturn([]any{alSym("ok"), alHead(b)}, inTail, wantMv, kstk, alTail(b))
 	} else if (retcnt == 1) {
 		rg0 := func() any { if (pairp(calleeRg) && (alTail(calleeRg) == nil)) { return alHead(calleeRg) }; return nil }()
-		rfact := func() any {
-			if stringp(rg0) {
-				if alEqual(rg0, "fix") {
-					return "fix"
-				} else if alTruthy(xaAirLGkIntP(rg0)) {
-					return nil
-				} else if (!(xaAirKindInfo(rg0) == nil)) {
-					return []any{"kind", rg0}
-				} else {
-					return nil
-				}
-			} else if pairp(rg0) {
-				if (alEq(alHead(rg0), alSym("tup")) ||
-					alEq(alHead(rg0), alSym("struct")) ||
-					alEq(alHead(rg0), alSym("adt")) ||
-					alEq(alHead(rg0), alSym("pvec"))) {
-					return []any{"kind", "vec"}
-				} else if alEq(alHead(rg0), alSym("tvec")) {
-					return []any{"kind", nth(1, rg0)}
-				} else if alEq(alHead(rg0), alSym("raw-f64-struct")) {
-					return []any{"kind", "raw-f64-struct"}
-				} else if alEq(alHead(rg0), alSym("raw-i64-struct")) {
-					return []any{"kind", "raw-i64-struct"}
-				} else if (alTruthy(xaAirLGkSymlitP(rg0)) ||
-					(alTruthy(xaAirLGkOrP(rg0)) && alTruthy(xaAirLCwAllSymlitP(alTail(rg0))))) {
-					return []any{"kind", "symbol"}
-				} else {
-					return nil
-				}
-			} else {
-				return nil
-			}
-		}()
-		r := func() any {
-			if (rfact == nil) {
-				return xaAirLEmit1("r", "val", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
-			} else {
-				return xaAirLEmit1Facts(
-					"r",
-					"val",
-					"call",
-					alCons([]any{alSym("imm-sym"), fname}, vargs),
-					[]any{rfact},
-					st0,
-				)
-			}
-		}()
-		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+		r := xaAirLEmitCall1(fname, vargs, rg0, st0)
+		return xaAirLReturn(
+			[]any{alSym("ok"), alHead(r)},
+			inTail,
+			wantMv,
+			kstk,
+			xaAirLSaccNote(alHead(r), rg0, alTail(r)),
+		)
 	} else {
 		r := xaAirLEmitMv(
 			"r",
@@ -1935,6 +1898,208 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 			kstk,
 			alTail(r),
 		)
+	}
+}
+
+// Verifier-valid fact a single-value return guard descriptor proves for every value its callee returns, or nil.
+func xaAirLRetguardFact(rg0 any) any {
+	if stringp(rg0) {
+		if alEqual(rg0, "fix") {
+			return "fix"
+		} else if alTruthy(xaAirLGkIntP(rg0)) {
+			return nil
+		} else if (!(xaAirKindInfo(rg0) == nil)) {
+			return []any{"kind", rg0}
+		} else {
+			return nil
+		}
+	} else if pairp(rg0) {
+		if (alEq(alHead(rg0), alSym("tup")) ||
+			alEq(alHead(rg0), alSym("struct")) ||
+			alEq(alHead(rg0), alSym("adt")) ||
+			alEq(alHead(rg0), alSym("pvec"))) {
+			return []any{"kind", "vec"}
+		} else if alEq(alHead(rg0), alSym("tvec")) {
+			return []any{"kind", nth(1, rg0)}
+		} else if alEq(alHead(rg0), alSym("raw-f64-struct")) {
+			return []any{"kind", "raw-f64-struct"}
+		} else if alEq(alHead(rg0), alSym("raw-i64-struct")) {
+			return []any{"kind", "raw-i64-struct"}
+		} else if (alTruthy(xaAirLGkSymlitP(rg0)) ||
+			(alTruthy(xaAirLGkOrP(rg0)) && alTruthy(xaAirLCwAllSymlitP(alTail(rg0))))) {
+			return []any{"kind", "symbol"}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
+func xaAirLEmitCall1(fname any, vargs any, rg0 any, st any) any {
+	rfact := xaAirLRetguardFact(rg0)
+	if (rfact == nil) {
+		return xaAirLEmit1("r", "val", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st)
+	} else {
+		return xaAirLEmit1Facts(
+			"r",
+			"val",
+			"call",
+			alCons([]any{alSym("imm-sym"), fname}, vargs),
+			[]any{rfact},
+			st,
+		)
+	}
+}
+
+// Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
+func xaAirLSaccKey(v any) any {
+	return alCat(v, " st")
+}
+
+// Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
+// accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
+func xaAirLSaccNote(v any, rg0 any, st any) any {
+	if (stringp(v) && pairp(rg0) && alEq(alHead(rg0), alSym("struct"))) {
+		km := xaAirLNthOrNil(xaAirLStFbip(st), 2)
+		return xaAirLStSetFbipAt(
+			st,
+			2,
+			xaSbPut(
+				xaAirLSaccKey(v),
+				alCons(nth(1, rg0), nth(2, rg0)),
+				func() any { if (km == nil) { return map[any]any{} }; return km }(),
+			),
+		)
+	} else {
+		return st
+	}
+}
+
+// True when SSA value `v` is proven to be a boxed struct with `nf` fields and tag `tag` in the current function.
+func xaAirLSaccProvenP(v any, nf any, tag any, st any) any {
+	km := xaAirLNthOrNil(xaAirLStFbip(st), 2)
+	hit := func() any { if ((km == nil) || (!stringp(v))) { return nil }; return xaSbGetVal(xaAirLSaccKey(v), km) }()
+	return (pairp(hit) && alEqual(alHead(hit), nf) && alEqual(alTail(hit), tag))
+}
+
+// Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
+// proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
+func xaAirLSaccRefineField(v any, rg0 any, st any) any {
+	f := xaAirLRetguardFact(rg0)
+	if (f == nil) {
+		return alCons(v, st)
+	} else {
+		return xaAirLEmit1(
+			"sarf",
+			"val",
+			"h.refine",
+			[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), f}},
+			st,
+		)
+	}
+}
+
+// Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
+// leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
+func xaAirLSaccLoad(obj any, k any, st any) any {
+	bf := xaAirLFreshBlk("safl_", st)
+	st1 := func() any {
+		__th_1 := alTail(bf)
+		__th_2 := xaAirLCloseBlk(
+			xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), alHead(bf), nil}}, nil, nil),
+			__th_1,
+		)
+		return xaAirLOpenBlk(alHead(bf), nil, nil, __th_2)
+	}()
+	rr := xaAirLEmit1(
+		"sar",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), obj}, []any{alSym("imm-fact"), []any{"kind", "vec"}}},
+		st1,
+	)
+	return xaAirLEmit1(
+		"saf",
+		"val",
+		"l.load",
+		[]any{
+			[]any{alSym("imm-type"), "val"},
+			[]any{alSym("var"), alHead(rr)},
+			[]any{alSym("imm-i"), alWrap((11 + alWrap((8 * k))))},
+		},
+		alTail(rr),
+	)
+}
+
+// Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
+// own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
+func xaAirLEmitSaccProven(k any, rg0 any, obj any, st any) any {
+	fr := xaAirLSaccLoad(obj, k, st)
+	gr := func() any { if (rg0 == nil) { return fr }; return xaAirLEmitOneRetguardNonopt(alHead(fr), rg0, alTail(fr)) }()
+	return alCons(alHead(gr), xaAirLSaccNote(alHead(gr), rg0, alTail(gr)))
+}
+
+// Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
+// return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
+// Returns `(result . st)`.
+func xaAirLEmitSaccChecked(fname any, k any, nf any, tag any, rg0 any, obj any, st any) any {
+	bfld := xaAirLFreshBlk("sash_", st)
+	bok := xaAirLFreshBlk("saok_", alTail(bfld))
+	bslow := xaAirLFreshBlk("sasl_", alTail(bok))
+	bj := xaAirLFreshBlk("saj_", alTail(bslow))
+	sr := xaAirLEmitStructRetguard(
+		obj,
+		[]any{alSym("struct"), nf, tag},
+		alHead(bfld),
+		alHead(bslow),
+		alTail(bj),
+	)
+	fr := xaAirLSaccLoad(alHead(sr), k, xaAirLOpenBlk(alHead(bfld), nil, nil, alTail(sr)))
+	gr := func() any { if (rg0 == nil) { return xaAirLEmitGuardJump(alHead(fr), alHead(bok), alTail(fr)) }; return xaAirLEmitGuardTestBr(alHead(fr), rg0, alHead(bok), alHead(bslow), alTail(fr)) }()
+	vr := xaAirLSaccRefineField(alHead(fr), rg0, xaAirLOpenBlk(alHead(bok), nil, nil, alTail(gr)))
+	st1 := xaAirLCloseBlk(
+		xaAirMkTerm(
+			"jump",
+			[]any{[]any{alSym("blk-ref"), alHead(bj), []any{[]any{alSym("var"), alHead(vr)}}}},
+			nil,
+			nil,
+		),
+		alTail(vr),
+	)
+	cr := xaAirLEmitCall1(
+		fname,
+		[]any{[]any{alSym("var"), obj}},
+		rg0,
+		xaAirLOpenBlk(alHead(bslow), nil, []any{"cold"}, st1),
+	)
+	st2 := xaAirLCloseBlk(
+		xaAirMkTerm(
+			"jump",
+			[]any{[]any{alSym("blk-ref"), alHead(bj), []any{[]any{alSym("var"), alHead(cr)}}}},
+			nil,
+			nil,
+		),
+		alTail(cr),
+	)
+	resr := xaAirLFreshVal("sav_", st2)
+	st3 := xaAirLOpenBlk(alHead(bj), []any{[]any{alHead(resr), "val", nil}}, nil, alTail(resr))
+	return alCons(alHead(resr), xaAirLSaccNote(alHead(resr), rg0, st3))
+}
+
+// Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+// skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
+func xaAirLEmitSaccInline(fname any, sacc any, obj any, st any) any {
+	k := nth(0, sacc)
+	nf := nth(1, sacc)
+	tag := nth(2, sacc)
+	rgs := nth(3, sacc)
+	rg0 := func() any { if pairp(rgs) { return alHead(rgs) }; return nil }()
+	if alTruthy(xaAirLSaccProvenP(obj, nf, tag, st)) {
+		return xaAirLEmitSaccProven(k, rg0, obj, st)
+	} else {
+		return xaAirLEmitSaccChecked(fname, k, nf, tag, rg0, obj, st)
 	}
 }
 
@@ -2258,6 +2423,7 @@ func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inT
 						nth(3, sig),
 						nth(4, sig),
 						func() any { if (xaListLen(sig) > 5) { return nth(5, sig) }; return nil }(),
+						func() any { if ((xaListLen(sig) > 7) && alEq(nth(6, sig), alSym("sacc"))) { return nth(7, sig) }; return nil }(),
 					},
 				},
 			)
@@ -3270,8 +3436,9 @@ func xaAirLKnownRawStructNf(sub any, e any, env any, st any) any {
 	}
 }
 
-// Map `(pname sub nf)` struct/tuple and `(pname 'opt kind)` optional parameter entries through the entry
-// environment to SSA name -> `(sub . nf)` or `('opt . kind)`.
+// Map `(pname sub nf)` struct/tuple, `(pname 'opt kind)` optional and `(pname 'st (nf . tag))` exact boxed struct
+// parameter entries through the entry environment to SSA name -> `(sub . nf)` or `('opt . kind)`, and
+// `xa-air-l-sacc-key` of the SSA name -> `(nf . tag)`.
 func xaAirLKnownStructMap(kst any, env any, acc any) any {
 	if (kst == nil) {
 		return acc
@@ -3282,7 +3449,17 @@ func xaAirLKnownStructMap(kst any, env any, acc any) any {
 		return xaAirLKnownStructMap(
 			alTail(kst),
 			env,
-			func() any { if (stringp(vh) && (numberp(tag) || alEq(tag, alSym("opt")))) { return xaSbPut(vh, alCons(tag, nth(2, it)), acc) }; return acc }(),
+			func() any {
+				if (!stringp(vh)) {
+					return acc
+				} else if alEq(tag, alSym("st")) {
+					return xaSbPut(xaAirLSaccKey(vh), nth(2, it), acc)
+				} else if (numberp(tag) || alEq(tag, alSym("opt"))) {
+					return xaSbPut(vh, alCons(tag, nth(2, it)), acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
