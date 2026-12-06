@@ -1,6 +1,7 @@
 /-
-  MlKemProofs: Formal verification of Alien's pure FIPS 203 ML-KEM-768/1024 implementation
+  MlKemProofs: Hand-modelled proofs for Alien's pure FIPS 203 ML-KEM-768/1024 implementation
   (`lib/exp/crypto_mlkem_ntt.aln` and `lib/exp/crypto_mlkem.aln`), per `docs/ALIEN-CRYPTO-DESIGN.md` S4.2.
+  This is not an extracted source bridge or a proof of compiled constant-time execution.
   Init-only Lean 4.36.0 (no Mathlib, no Lake, zero sorry, zero axiom, zero opaque, 100% `#print axioms`).
 
   What is proved:
@@ -13,7 +14,8 @@
      - `mont-red` (`qinv = 62209`, `q * 62209 = 1 mod 2^16`): outputs `r in (-q, q)` with
        `r * 2^16 = a mod q` for all `|a| < q * 2^15`, with zero 61-bit fixnum overflow.
      - `barrett-red` (`v = 20159`, `>> 26`): exact congruence mod `q` and tight centered range
-       `[-1664, 1664]` for all `|a| < 2^15` (including worst-case `bm-pairs` `8q = 26,632`), zero overflow.
+       `[-1664, 1664]` for all `|a| < 2^15` (including the conservative `bm-pairs` envelope `8q = 26,632`),
+       zero overflow.
      - `cadd-q`: maps `[-q, q)` into `[0, q)` branch-free with exact congruence mod `q`.
   4. All 128 NTT zetas & NTT/INTT invertibility + layer growth bounds:
      - Every one of Alien's 128 table entries equals `17^BitRev7(i) * 2^16 mod 3329` (centered in `[-1664, 1664]`).
@@ -22,8 +24,9 @@
        `montRed(invntt(ntt(f))) = f mod q` on `R_q = Z_q[X]/(X^256 + 1)`.
      - `basemul` computes exact multiplication in `Z_q[X]/(X^2 - gamma_p)` scaled by `2^-16 mod q`, with
        all 128 signed gammas `+-alienZeta(64 + p/2)` verified equal to `17^(2*BitRev7(p)+1) * 2^16 mod q`.
-     - Layer growth bounds: `ntt` stays `< 7q` before layer 7 and `< 8q < 2^15` before Barrett reduction;
-       `invntt` stays strictly in `(-q, q)` at every layer; `basemul-acc-at` (`k <= 4`) stays `< 8q < 2^15`
+       This is componentwise algebra, not a proof that the NTT maps negacyclic multiplication to `basemul`.
+     - Layer growth bounds: `ntt` stays `< 7q < 2^15` through all seven layers before Barrett reduction;
+       `invntt` stays strictly in `(-q, q)` at every layer; `basemul-acc-at` (`k <= 4`) stays `< 7q < 2^15`
        even for unchecked 12-bit decapsulation secret keys (`[0, 4095]`).
   5. Division-free Barrett `Compress_d` / `Decompress_d` (anti-KyberSlash):
      - Exact multiply-shift `(y * 330282857) >> 40 = y / 3329` for all `y < 346,086,168` (tight bound!).
@@ -36,8 +39,8 @@
        `d = 12` with `ByteEncode_12` / `ByteDecode_12`, round-trip, and `count-ge-q` exactness.
      - `ekValid ek k` accepts iff `len(ek) = 384*k + 32` and every 12-bit coefficient of `ek[0..384*k]` is `< 3329`,
        preserving arbitrary 32-byte trailing seed `rho`.
-     - Parameter set lengths (ML-KEM-768 / ML-KEM-1024), `X25519MLKEM768` concatenation injectivity,
-       and all-zero X25519 shared secret rejection.
+     - Parameter set lengths and decapsulation guards (with a supplied digest),
+       `X25519MLKEM768` concatenation injectivity, and all-zero X25519 shared secret rejection.
   7. Constant-time FO implicit rejection (`diff-loop`, `ct-diff-mask`, `select-loop`, `ct-select-bytes`):
      - Exact 4-byte-word + 1-byte-tail models of `diff-loop` and `select-loop` (32-bit word accumulator).
      - `fxCtDiffMask a b = 0` iff `a = b`, else `-1`.
@@ -403,6 +406,15 @@ theorem montRed_cong (a : Int) : (montRed a * 65536) % Q = a % Q := by
 /-- Tight range bound: `montRed a in (-q, q)` for all `|a| < q * 2^15`. -/
 theorem montRed_bounds (a : Int) (hlo : -(Q * 32768) < a) (hhi : a < Q * 32768) :
     -Q < montRed a ∧ montRed a < Q := by
+  unfold montRed Q QINV at *
+  dsimp only
+  have hu0 : 0 ≤ (a * 62209) % 65536 := Int.emod_nonneg _ (by decide)
+  have hu1 : (a * 62209) % 65536 < 65536 := Int.emod_lt_of_pos _ (by decide)
+  split <;> omega
+
+/-- Tighter Montgomery bound for all forward twiddle and base-multiply products. -/
+private theorem montRed_small (a : Int) (hlo : -(1664 * (7 * Q)) ≤ a) (hhi : a ≤ 1664 * (7 * Q)) :
+    -2300 < montRed a ∧ montRed a < 2300 := by
   unfold montRed Q QINV at *
   dsimp only
   have hu0 : 0 ≤ (a * 62209) % 65536 := Int.emod_nonneg _ (by decide)
@@ -1000,10 +1012,10 @@ private theorem int_mul_bound (a b A B : Int) (hA : 0 ≤ A)
       have : (-a) * (-b) = a * b := Int.neg_mul_neg a b
       omega
 
-/-- Layer growth bound for one forward NTT layer: `|f i| < B` (with `B <= 7q`) implies `|nttLayer len f i| < B + q`. -/
+/-- Layer growth bound for one forward NTT layer: `|f i| < B` (with `B <= 7q`) implies `|nttLayer len f i| < B + 2300`. -/
 theorem nttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
     (hB : B ≤ 7 * Q) (hf : ∀ j < 256, -B < f j ∧ f j < B) (i : Nat) (hi : i < 256) :
-    -(B + Q) < nttLayer (2 ^ (s + 1)) f i ∧ nttLayer (2 ^ (s + 1)) f i < B + Q := by
+    -(B + 2300) < nttLayer (2 ^ (s + 1)) f i ∧ nttLayer (2 ^ (s + 1)) f i < B + 2300 := by
   let len := 2 ^ (s + 1)
   have hprops : 0 < len ∧ 2 * len ∣ 256 ∧ (128 / len) * (2 * len) = 256 ∧ 128 / len + 128 / len ≤ 128 := by
     have hcheck : checkTree (fun s' =>
@@ -1022,7 +1034,7 @@ theorem nttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
   have hbound := block_end_le_256 len i hprops.1 hi hprops.2.1
   have hdm : i = i / (2 * len) * (2 * len) + i % (2 * len) := by
     rw [Nat.mul_comm]; exact (Nat.div_add_mod i (2 * len)).symm
-  change -(B + Q) < nttLayer len f i ∧ nttLayer len f i < B + Q
+  change -(B + 2300) < nttLayer len f i ∧ nttLayer len f i < B + 2300
   unfold nttLayer
   dsimp only
   by_cases hoff : i % (2 * len) < len
@@ -1032,8 +1044,7 @@ theorem nttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
     have hfi2 := hf (i + len) hi2
     have hprod := int_mul_bound (zetaAt (128 / len + i / (2 * len))) (f (i + len)) 1664 (7 * Q)
       (by decide) hz.1 hz.2 (by omega) (by omega)
-    have hm := montRed_bounds (zetaAt (128 / len + i / (2 * len)) * f (i + len))
-      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+    have hm := montRed_small (zetaAt (128 / len + i / (2 * len)) * f (i + len)) hprod.1 hprod.2
     omega
   · simp only [hoff, ↓reduceIte]
     have hi2 : i - len < 256 := by omega
@@ -1041,54 +1052,56 @@ theorem nttLayer_bound (s : Nat) (hs : s < 7) (f : Nat → Int) (B : Int)
     have hfi2 := hf (i - len) hi2
     have hprod := int_mul_bound (zetaAt (128 / len + i / (2 * len))) (f i) 1664 (7 * Q)
       (by decide) hz.1 hz.2 (by omega) (by omega)
-    have hm := montRed_bounds (zetaAt (128 / len + i / (2 * len)) * f i)
-      (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
+    have hm := montRed_small (zetaAt (128 / len + i / (2 * len)) * f i) hprod.1 hprod.2
     omega
 
-/-- Full 7-layer forward NTT bound: inputs in `(-q, q)` grow by at most `+q` per layer (`< 7q` before layer 7,
-    `< 8q = 26,632 < 2^15` before Barrett reduction), and `nttPoly` outputs in `[-1664, 1664]`. -/
+/-- Inputs in `(-q, q)` grow by at most 2300 per layer, staying below `7q` in magnitude
+    through all seven layers. `nttPoly` then reduces to `[-1664, 1664]`. -/
 theorem nttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j < Q) (i : Nat) (hi : i < 256) :
-    -(8 * Q) < nttLayers f i ∧ nttLayers f i < 8 * Q ∧
+    -(7 * Q) < nttLayers f i ∧ nttLayers f i < 7 * Q ∧
     -1664 ≤ nttPoly f i ∧ nttPoly f i ≤ 1664 := by
-  have b6 : ∀ j < 256, -(2 * Q) < nttLayer 128 f j ∧ nttLayer 128 f j < 2 * Q := by
+  have b6 : ∀ j < 256, -(Q + 2300) < nttLayer 128 f j ∧ nttLayer 128 f j < Q + 2300 := by
     intro j hj
     have h := nttLayer_bound 6 (by decide) f Q (by unfold Q; omega) hf j hj
     have heq : 2 ^ (6 + 1) = 128 := by decide
     rw [heq] at h; omega
-  have b5 : ∀ j < 256, -(3 * Q) < nttLayer 64 (nttLayer 128 f) j ∧ nttLayer 64 (nttLayer 128 f) j < 3 * Q := by
+  have b5 : ∀ j < 256, -(Q + 4600) < nttLayer 64 (nttLayer 128 f) j ∧
+      nttLayer 64 (nttLayer 128 f) j < Q + 4600 := by
     intro j hj
-    have h := nttLayer_bound 5 (by decide) _ (2 * Q) (by unfold Q; omega) b6 j hj
+    have h := nttLayer_bound 5 (by decide) _ (Q + 2300) (by decide) b6 j hj
     have heq : 2 ^ (5 + 1) = 64 := by decide
     rw [heq] at h; omega
-  have b4 : ∀ j < 256, -(4 * Q) < nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j ∧
-      nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j < 4 * Q := by
+  have b4 : ∀ j < 256, -(Q + 6900) < nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j ∧
+      nttLayer 32 (nttLayer 64 (nttLayer 128 f)) j < Q + 6900 := by
     intro j hj
-    have h := nttLayer_bound 4 (by decide) _ (3 * Q) (by unfold Q; omega) b5 j hj
+    have h := nttLayer_bound 4 (by decide) _ (Q + 4600) (by decide) b5 j hj
     have heq : 2 ^ (4 + 1) = 32 := by decide
     rw [heq] at h; omega
-  have b3 : ∀ j < 256, -(5 * Q) < nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j ∧
-      nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j < 5 * Q := by
+  have b3 : ∀ j < 256, -(Q + 9200) < nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j ∧
+      nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))) j < Q + 9200 := by
     intro j hj
-    have h := nttLayer_bound 3 (by decide) _ (4 * Q) (by unfold Q; omega) b4 j hj
+    have h := nttLayer_bound 3 (by decide) _ (Q + 6900) (by decide) b4 j hj
     have heq : 2 ^ (3 + 1) = 16 := by decide
     rw [heq] at h; omega
-  have b2 : ∀ j < 256, -(6 * Q) < nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j ∧
-      nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j < 6 * Q := by
+  have b2 : ∀ j < 256, -(Q + 11500) < nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j ∧
+      nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f)))) j < Q + 11500 := by
     intro j hj
-    have h := nttLayer_bound 2 (by decide) _ (5 * Q) (by unfold Q; omega) b3 j hj
+    have h := nttLayer_bound 2 (by decide) _ (Q + 9200) (by decide) b3 j hj
     have heq : 2 ^ (2 + 1) = 8 := by decide
     rw [heq] at h; omega
-  have b1 : ∀ j < 256, -(7 * Q) < nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j ∧
-      nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j < 7 * Q := by
+  have b1 : ∀ j < 256, -(Q + 13800) < nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j ∧
+      nttLayer 4 (nttLayer 8 (nttLayer 16 (nttLayer 32 (nttLayer 64 (nttLayer 128 f))))) j < Q + 13800 := by
     intro j hj
-    have h := nttLayer_bound 1 (by decide) _ (6 * Q) (by unfold Q; omega) b2 j hj
+    have h := nttLayer_bound 1 (by decide) _ (Q + 11500) (by decide) b2 j hj
     have heq : 2 ^ (1 + 1) = 4 := by decide
     rw [heq] at h; omega
-  have b0 : -(8 * Q) < nttLayers f i ∧ nttLayers f i < 8 * Q := by
+  have b0 : -(7 * Q) < nttLayers f i ∧ nttLayers f i < 7 * Q := by
     unfold nttLayers
-    have h := nttLayer_bound 0 (by decide) _ (7 * Q) (by unfold Q; omega) b1 i hi
+    have h := nttLayer_bound 0 (by decide) _ (Q + 13800) (by decide) b1 i hi
     have heq : 2 ^ (0 + 1) = 2 := by decide
-    rw [heq] at h; omega
+    rw [heq] at h
+    unfold Q at h ⊢
+    omega
   have hbar := barrettRed_bounds (nttLayers f i) (by unfold Q at b0; omega) (by unfold Q at b0; omega)
   exact ⟨b0.1, b0.2, hbar.1, hbar.2⟩
 
@@ -1160,27 +1173,27 @@ theorem invnttPoly_bounds (f : Nat → Int) (hf : ∀ j < 256, -Q < f j ∧ f j 
     (by decide) (by unfold F_INVNTT; omega) (by unfold F_INVNTT; omega) (by omega) (by omega)
   exact montRed_bounds _ (by unfold Q at hprod ⊢; omega) (by unfold Q at hprod ⊢; omega)
 
-/-- `basemulPair` output lies strictly in `(-2q, 2q)` even for raw 12-bit inputs `|a|, |b| < 4096`
+/-- `basemulPair` output lies strictly in `(-4600, 4600)` even for raw 12-bit inputs `|a|, |b| < 4096`
     (covering both canonical/NTT polynomials in `(-q, q)` and unchecked 12-bit decapsulation secret keys
     `s-hat` in `[0, 4095]`). -/
 theorem basemulPair_bounds (a0 a1 b0 b1 z : Int)
     (ha0 : -4096 < a0 ∧ a0 < 4096) (ha1 : -4096 < a1 ∧ a1 < 4096)
     (hb0 : -4096 < b0 ∧ b0 < 4096) (hb1 : -4096 < b1 ∧ b1 < 4096)
     (hz : -1664 ≤ z ∧ z ≤ 1664) :
-    -(2 * Q) < (basemulPair a0 a1 b0 b1 z).1 ∧ (basemulPair a0 a1 b0 b1 z).1 < 2 * Q ∧
-    -(2 * Q) < (basemulPair a0 a1 b0 b1 z).2 ∧ (basemulPair a0 a1 b0 b1 z).2 < 2 * Q := by
+    -4600 < (basemulPair a0 a1 b0 b1 z).1 ∧ (basemulPair a0 a1 b0 b1 z).1 < 4600 ∧
+    -4600 < (basemulPair a0 a1 b0 b1 z).2 ∧ (basemulPair a0 a1 b0 b1 z).2 < 4600 := by
   dsimp only [basemulPair]
   have p11 := int_mul_bound a1 b1 4096 4096 (by decide) (by omega) (by omega) (by omega) (by omega)
   have m11 := montRed_bounds (a1 * b1) (by unfold Q; omega) (by unfold Q; omega)
   have pz := int_mul_bound (montRed (a1 * b1)) z Q 1664 (by unfold Q; omega)
       (by omega) (by omega) hz.1 hz.2
-  have mz := montRed_bounds (montRed (a1 * b1) * z) (by unfold Q at pz ⊢; omega) (by unfold Q at pz ⊢; omega)
+  have mz := montRed_small (montRed (a1 * b1) * z) (by unfold Q at pz ⊢; omega) (by unfold Q at pz ⊢; omega)
   have p00 := int_mul_bound a0 b0 4096 4096 (by decide) (by omega) (by omega) (by omega) (by omega)
-  have m00 := montRed_bounds (a0 * b0) (by unfold Q; omega) (by unfold Q; omega)
+  have m00 := montRed_small (a0 * b0) (by unfold Q; omega) (by unfold Q; omega)
   have p01 := int_mul_bound a0 b1 4096 4096 (by decide) (by omega) (by omega) (by omega) (by omega)
-  have m01 := montRed_bounds (a0 * b1) (by unfold Q; omega) (by unfold Q; omega)
+  have m01 := montRed_small (a0 * b1) (by unfold Q; omega) (by unfold Q; omega)
   have p10 := int_mul_bound a1 b0 4096 4096 (by decide) (by omega) (by omega) (by omega) (by omega)
-  have m10 := montRed_bounds (a1 * b0) (by unfold Q; omega) (by unfold Q; omega)
+  have m10 := montRed_small (a1 * b0) (by unfold Q; omega) (by unfold Q; omega)
   omega
 
 /-- Exact `k`-term accumulation of `bm-even` and `bm-odd` in `basemul-acc-at`. -/
@@ -1193,22 +1206,21 @@ def basemulAcc (k : Nat) (a0 a1 b0 b1 : Nat → Int) (z : Int) : Int × Int :=
     (acc0 + r0, acc1 + r1)
 
 /-- `basemul-acc-at` accumulation bound for any rank `k <= 4` (ML-KEM-768 `k = 3`, ML-KEM-1024 `k = 4`):
-    even with unchecked 12-bit secret keys (`[0, 4095]`), the accumulator stays strictly within
-    `(-2*k*q, 2*k*q) <= (-8q, 8q) = (-26632, 26632) < 2^15`, so `barrett-red` has zero overflow
-    and outputs in `[-1664, 1664]`. -/
+    even with unchecked 12-bit secret keys (`[0, 4095]`), the accumulator has magnitude at most `4600*k`,
+    hence strictly below `7q < 2^15`. `barrett-red` then has zero overflow and outputs in `[-1664, 1664]`. -/
 theorem basemulAcc_bounds (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (z : Int)
     (ha0 : ∀ j < k, -4096 < a0 j ∧ a0 j < 4096) (ha1 : ∀ j < k, -4096 < a1 j ∧ a1 j < 4096)
     (hb0 : ∀ j < k, -4096 < b0 j ∧ b0 j < 4096) (hb1 : ∀ j < k, -4096 < b1 j ∧ b1 j < 4096)
     (hz : -1664 ≤ z ∧ z ≤ 1664) :
-    -(8 * Q) < (basemulAcc k a0 a1 b0 b1 z).1 ∧ (basemulAcc k a0 a1 b0 b1 z).1 < 8 * Q ∧
-    -(8 * Q) < (basemulAcc k a0 a1 b0 b1 z).2 ∧ (basemulAcc k a0 a1 b0 b1 z).2 < 8 * Q ∧
+    -(7 * Q) < (basemulAcc k a0 a1 b0 b1 z).1 ∧ (basemulAcc k a0 a1 b0 b1 z).1 < 7 * Q ∧
+    -(7 * Q) < (basemulAcc k a0 a1 b0 b1 z).2 ∧ (basemulAcc k a0 a1 b0 b1 z).2 < 7 * Q ∧
     -1664 ≤ barrettRed (basemulAcc k a0 a1 b0 b1 z).1 ∧ barrettRed (basemulAcc k a0 a1 b0 b1 z).1 ≤ 1664 ∧
     -1664 ≤ barrettRed (basemulAcc k a0 a1 b0 b1 z).2 ∧ barrettRed (basemulAcc k a0 a1 b0 b1 z).2 ≤ 1664 := by
   have hgen : ∀ m, m ≤ k →
-      -(2 * (m : Int) * Q) ≤ (basemulAcc m a0 a1 b0 b1 z).1 ∧
-      (basemulAcc m a0 a1 b0 b1 z).1 ≤ 2 * (m : Int) * Q ∧
-      -(2 * (m : Int) * Q) ≤ (basemulAcc m a0 a1 b0 b1 z).2 ∧
-      (basemulAcc m a0 a1 b0 b1 z).2 ≤ 2 * (m : Int) * Q := by
+      -(4600 * (m : Int)) ≤ (basemulAcc m a0 a1 b0 b1 z).1 ∧
+      (basemulAcc m a0 a1 b0 b1 z).1 ≤ 4600 * (m : Int) ∧
+      -(4600 * (m : Int)) ≤ (basemulAcc m a0 a1 b0 b1 z).2 ∧
+      (basemulAcc m a0 a1 b0 b1 z).2 ≤ 4600 * (m : Int) := by
     intro m hm
     induction m with
     | zero => simp [basemulAcc]
@@ -1217,20 +1229,12 @@ theorem basemulAcc_bounds (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (
       have hp := basemulPair_bounds (a0 j) (a1 j) (b0 j) (b1 j) z
         (ha0 j (by omega)) (ha1 j (by omega)) (hb0 j (by omega)) (hb1 j (by omega)) hz
       simp only [basemulAcc]
-      unfold Q at ih' hp ⊢
       omega
   have hm := hgen k (Nat.le_refl k)
-  have hstrict : -(8 * Q) < (basemulAcc k a0 a1 b0 b1 z).1 ∧ (basemulAcc k a0 a1 b0 b1 z).1 < 8 * Q ∧
-      -(8 * Q) < (basemulAcc k a0 a1 b0 b1 z).2 ∧ (basemulAcc k a0 a1 b0 b1 z).2 < 8 * Q := by
-    cases k with
-    | zero => simp only [basemulAcc]; unfold Q; omega
-    | succ j =>
-      have ih' := hgen j (by omega)
-      have hp := basemulPair_bounds (a0 j) (a1 j) (b0 j) (b1 j) z
-        (ha0 j (by omega)) (ha1 j (by omega)) (hb0 j (by omega)) (hb1 j (by omega)) hz
-      simp only [basemulAcc]
-      unfold Q at ih' hp ⊢
-      omega
+  have hstrict : -(7 * Q) < (basemulAcc k a0 a1 b0 b1 z).1 ∧ (basemulAcc k a0 a1 b0 b1 z).1 < 7 * Q ∧
+      -(7 * Q) < (basemulAcc k a0 a1 b0 b1 z).2 ∧ (basemulAcc k a0 a1 b0 b1 z).2 < 7 * Q := by
+    unfold Q
+    omega
   have hb0' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).1
     (by unfold Q at hstrict; omega) (by unfold Q at hstrict; omega)
   have hb1' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).2
@@ -1467,7 +1471,7 @@ theorem fxIsGeQ_spec (x : Nat) (hx : x < 4096) :
   · have hshr : (3328 - (x : Int)) / (2 ^ 60 : Int) = 0 := by omega
     simp only [hshr, fxAnd_zero_left 1, hge, ↓reduceIte]
 
-/-- `count-ge-q` over a list of 12-bit decoded coefficients. -/
+/-- Mathematical count of 12-bit decoded coefficients at or above the modulus. -/
 def countGeQ : List Nat → Nat
   | [] => 0
   | c :: cs => (if c ≥ 3329 then 1 else 0) + countGeQ cs
@@ -1487,6 +1491,25 @@ theorem countGeQ_zero_iff (cs : List Nat) :
       have hc : c < 3329 := h c (Or.inl rfl)
       have hcs : countGeQ cs = 0 := ih.mpr (fun x hx => h x (Or.inr hx))
       split <;> omega
+
+/-- Tail accumulator for Alien's `ge-q-loop` on a decoded coefficient slice. -/
+def fxCountGeQLoop : List Nat → Int → Int
+  | [], acc => acc
+  | c :: cs, acc => fxCountGeQLoop cs (fxAdd acc (fxIsGeQ (c : Int)))
+
+/-- The accumulator cannot wrap if there is room to count every remaining coefficient. -/
+theorem fxCountGeQLoop_eq (cs : List Nat) (acc : Int) (hacc : 0 ≤ acc)
+    (hroom : acc + (cs.length : Int) < 2 ^ 60) (h12 : ∀ c ∈ cs, c < 4096) :
+    fxCountGeQLoop cs acc = acc + (countGeQ cs : Int) := by
+  induction cs generalizing acc with
+  | nil => simp [fxCountGeQLoop, countGeQ]
+  | cons c cs ih =>
+    simp only [List.length_cons, Int.natCast_add, Int.natCast_one] at hroom
+    have h12c := h12 c (by simp)
+    have h12cs : ∀ x ∈ cs, x < 4096 := fun x hx => h12 x (List.mem_cons_of_mem _ hx)
+    simp only [fxCountGeQLoop, countGeQ, fxIsGeQ_spec c h12c]
+    by_cases hc : c ≥ 3329 <;> simp only [hc, ↓reduceIte, Int.natCast_add, Int.natCast_one,
+      Int.natCast_zero] <;> rw [fxAdd_eq _ _ (by omega) (by omega), ih _ (by omega) (by omega) h12cs] <;> omega
 
 /-- `ByteDecode_12` closed-form specification: unpack 3 bytes into two 12-bit little-endian coefficients. -/
 def byteDecode12 : List Nat → List Nat
@@ -1807,10 +1830,10 @@ private theorem fxDecPair12 (b0 b1 b2 : Nat) (hb0 : b0 < 256) (hb1 : b1 < 256) (
   rw [fxDecLoopFuel_step]
   simp only [hn2, show ¬(12 < 12) by decide, ↓reduceIte, hc1, hshr1, hn3, show 12 - 12 = 0 by decide]
 
-private theorem fxDecLoopFuel12_eq_byteDecode12 (bs : List Nat) (m fuel : Nat)
+private theorem fxDecLoopFuel12_eq_byteDecode12 (bs suffix : List Nat) (m fuel : Nat)
     (hlen : bs.length = 3 * m) (hfuel : 5 * m + 1 ≤ fuel)
     (hbytes : ∀ b ∈ bs, b < 256) :
-    fxDecLoopFuel fuel bs (2 * m) 12 4095 0 0 = byteDecode12 bs := by
+    fxDecLoopFuel fuel (bs ++ suffix) (2 * m) 12 4095 0 0 = byteDecode12 bs := by
   match bs, m with
   | [], 0 =>
     cases fuel with
@@ -1824,8 +1847,9 @@ private theorem fxDecLoopFuel12_eq_byteDecode12 (bs : List Nat) (m fuel : Nat)
     have hb1 : b1 < 256 := hbytes b1 (by simp)
     have hb2 : b2 < 256 := hbytes b2 (by simp)
     have hrest : ∀ b ∈ rest, b < 256 := fun b hb => hbytes b (by simp [hb])
-    rw [fxDecPair12 b0 b1 b2 hb0 hb1 hb2 m' f' rest]
-    rw [fxDecLoopFuel12_eq_byteDecode12 rest m' f' hrestLen hf' hrest]
+    simp only [List.cons_append]
+    rw [fxDecPair12 b0 b1 b2 hb0 hb1 hb2 m' f' (rest ++ suffix)]
+    rw [fxDecLoopFuel12_eq_byteDecode12 rest suffix m' f' hrestLen hf' hrest]
     rfl
   | [], _ + 1 => simp at hlen
   | [_], _ => simp at hlen; omega
@@ -1837,7 +1861,17 @@ private theorem fxDecLoopFuel12_eq_byteDecode12 (bs : List Nat) (m fuel : Nat)
 theorem fxDecLoop12_eq_byteDecode12 (bs : List Nat) (m : Nat) (hlen : bs.length = 3 * m)
     (hbytes : ∀ b ∈ bs, b < 256) :
     fxDecLoop bs (2 * m) 12 4095 = byteDecode12 bs :=
-  fxDecLoopFuel12_eq_byteDecode12 bs m (2 * m + bs.length + 1) hlen (by omega) hbytes
+  by simpa only [List.append_nil, fxDecLoop] using
+    fxDecLoopFuel12_eq_byteDecode12 bs [] m (2 * m + bs.length + 1) hlen (by omega) hbytes
+
+/-- Decoding stops once the requested coefficients are produced, without reading the suffix. -/
+theorem fxDecLoop12_prefix (bs suffix : List Nat) (m : Nat) (hlen : bs.length = 3 * m)
+    (hbytes : ∀ b ∈ bs, b < 256) :
+    fxDecLoop (bs ++ suffix) (2 * m) 12 4095 = byteDecode12 bs := by
+  unfold fxDecLoop
+  apply fxDecLoopFuel12_eq_byteDecode12 bs suffix m _ hlen _ hbytes
+  rw [List.length_append]
+  omega
 
 theorem byteDecode12_range (bs : List Nat) :
     ∀ c ∈ byteDecode12 bs, c < 4096 := by
@@ -1917,30 +1951,59 @@ theorem ekValid_iff (ek : List Nat) (k : Nat) :
   unfold ekValid
   simp only [Bool.and_eq_true, decide_eq_true_eq, countGeQ_zero_iff]
 
-/-- Exact link between `ekValid` and Alien's bit-accumulator `fxDecLoop` (`dec-loop` with `d = 12`, `n = 256 * k`). -/
+private theorem ekDecode_prefix (ek : List Nat) (k : Nat) (hlen : 384 * k ≤ ek.length)
+    (hbytes : ∀ b ∈ ek, b < 256) :
+    fxDecLoop ek (256 * k) 12 4095 = byteDecode12 (ek.take (384 * k)) := by
+  have htlen : (ek.take (384 * k)).length = 3 * (128 * k) := by
+    rw [List.length_take]; omega
+  have htbytes : ∀ b ∈ ek.take (384 * k), b < 256 := fun b hb => hbytes b (List.mem_of_mem_take hb)
+  have heq := fxDecLoop12_prefix (ek.take (384 * k)) (ek.drop (384 * k)) (128 * k) htlen htbytes
+  rw [List.take_append_drop, show 2 * (128 * k) = 256 * k by omega] at heq
+  exact heq
+
+/-- As in Alien's `ek-valid`, pass the whole key to the decoder, including `rho`. -/
 theorem ekValid_fxDecLoop_iff (ek : List Nat) (k : Nat) (hbytes : ∀ b ∈ ek, b < 256) :
     ekValid ek k = true ↔
-      ek.length = 384 * k + 32 ∧ ∀ c ∈ fxDecLoop (ek.take (384 * k)) (256 * k) 12 4095, c < 3329 := by
+      ek.length = 384 * k + 32 ∧ ∀ c ∈ fxDecLoop ek (256 * k) 12 4095, c < 3329 := by
   rw [ekValid_iff]
-  constructor
-  · rintro ⟨hlen, hcoeff⟩
-    have htlen : (ek.take (384 * k)).length = 3 * (128 * k) := by
-      rw [List.length_take]; omega
-    have htbytes : ∀ b ∈ ek.take (384 * k), b < 256 := fun b hb => hbytes b (List.mem_of_mem_take hb)
-    have heq := fxDecLoop12_eq_byteDecode12 (ek.take (384 * k)) (128 * k) htlen htbytes
-    have h2m : 2 * (128 * k) = 256 * k := by omega
-    rw [h2m] at heq
-    rw [heq]
-    exact ⟨hlen, hcoeff⟩
-  · rintro ⟨hlen, hcoeff⟩
-    have htlen : (ek.take (384 * k)).length = 3 * (128 * k) := by
-      rw [List.length_take]; omega
-    have htbytes : ∀ b ∈ ek.take (384 * k), b < 256 := fun b hb => hbytes b (List.mem_of_mem_take hb)
-    have heq := fxDecLoop12_eq_byteDecode12 (ek.take (384 * k)) (128 * k) htlen htbytes
-    have h2m : 2 * (128 * k) = 256 * k := by omega
-    rw [h2m] at heq
-    rw [heq] at hcoeff
-    exact ⟨hlen, hcoeff⟩
+  by_cases hlen : ek.length = 384 * k + 32
+  · rw [ekDecode_prefix ek k (by omega) hbytes]
+  · simp [hlen]
+
+/-- For the supported ranks, the fixnum counter on the actual decoder's output
+    implements the S7.2 modulus check after the public length guard. -/
+theorem ekValid_fxCountGeQ_iff (ek : List Nat) (k : Nat) (hk : k ≤ 4)
+    (hbytes : ∀ b ∈ ek, b < 256) :
+    ekValid ek k = true ↔ ek.length = 384 * k + 32 ∧
+      fxCountGeQLoop (fxDecLoop ek (256 * k) 12 4095) 0 = 0 := by
+  rw [ekValid_iff]
+  by_cases hlen : ek.length = 384 * k + 32
+  · let bs := ek.take (384 * k)
+    have htlen : bs.length = 384 * k := by dsimp [bs]; rw [List.length_take]; omega
+    have hdecLen := byteDecode12_length bs (by omega)
+    rw [ekDecode_prefix ek k (by omega) hbytes]
+    change (_ ∧ ∀ c ∈ byteDecode12 bs, c < 3329) ↔ (_ ∧ fxCountGeQLoop (byteDecode12 bs) 0 = 0)
+    rw [fxCountGeQLoop_eq _ 0 (by decide) (by omega) (byteDecode12_range bs), Int.zero_add,
+      Int.natCast_eq_zero, countGeQ_zero_iff]
+  · simp [hlen]
+
+/-- For an accepted key, the modeled Alien loops reproduce the polynomial prefix byte for byte,
+    and appending the untouched 32-byte `rho` reproduces the whole key. -/
+theorem ekValid_reencode (ek : List Nat) (k : Nat) (hbytes : ∀ b ∈ ek, b < 256)
+    (hok : ekValid ek k = true) :
+    let decoded := fxDecLoop ek (256 * k) 12 4095
+    let rho := ek.drop (384 * k)
+    rho.length = 32 ∧ fxEncLoop (decoded.map (fun x : Nat => (x : Int))) 12 4095 ++ rho = ek := by
+  have ⟨hlen, hcoeff⟩ := (ekValid_iff ek k).mp hok
+  have htlen : (ek.take (384 * k)).length = 384 * k := by rw [List.length_take]; omega
+  have h3 : (ek.take (384 * k)).length % 3 = 0 := by omega
+  have hdecLen := byteDecode12_length (ek.take (384 * k)) h3
+  have htbytes : ∀ b ∈ ek.take (384 * k), b < 256 := fun b hb => hbytes b (List.mem_of_mem_take hb)
+  dsimp only
+  rw [ekDecode_prefix ek k (by omega) hbytes,
+    fxEncLoop12_canonical_eq_byteEncode12 _ (by omega) hcoeff,
+    byteEncode12_byteDecode12_eq _ h3 htbytes, List.take_append_drop, List.length_drop]
+  exact ⟨by omega, rfl⟩
 
 /-- `ekValid` is completely independent of the trailing 32-byte seed `rho`. -/
 theorem ekValid_rho_independent (ekPrefix rho1 rho2 : List Nat) (k : Nat)
@@ -2267,6 +2330,30 @@ theorem fxCtDiffMask_spec (as bs : List Nat) (ha : ∀ x ∈ as, x < 256) (hb : 
       have hnz : diffLoopW as bs 0 ≠ 0 := fun hz => heq ((diffLoopW_eq_zero_iff as bs 0 heqLen ha hb).mp hz).2
       omega
 
+/-- Model the S7.3 guards in `decaps-checked`. The caller supplies the digest of the
+    embedded encapsulation key; SHA3-256 itself is outside this model. -/
+def decapsGuards (dk ct digest : List Nat) (k du dv : Nat) : Bool :=
+  decide (ct.length = ctLen k du dv) && decide (dk.length = dkLen k) &&
+    decide (fxCtDiffMask digest ((dk.drop (768 * k + 32)).take 32) = 0)
+
+/-- Wrong public lengths or a mismatched stored hash cannot pass the decapsulation guards. -/
+theorem decapsGuards_spec (dk ct digest : List Nat) (k du dv : Nat)
+    (hdk : ∀ b ∈ dk, b < 256) (hdigest : ∀ b ∈ digest, b < 256) :
+    decapsGuards dk ct digest k du dv = true ↔
+      ct.length = ctLen k du dv ∧ dk.length = dkLen k ∧
+      digest = (dk.drop (768 * k + 32)).take 32 := by
+  have hstored : ∀ b ∈ (dk.drop (768 * k + 32)).take 32, b < 256 :=
+    fun b hb => hdk b (List.mem_of_mem_drop (List.mem_of_mem_take hb))
+  unfold decapsGuards
+  rw [fxCtDiffMask_spec _ _ hdigest hstored]
+  by_cases h : digest = (dk.drop (768 * k + 32)).take 32 <;> simp [h]
+
+/-- Regression: compare a high-byte word mismatch and a mismatch in the one-byte tail. -/
+theorem fxCtDiffMask_word_and_tail :
+    fxCtDiffMask [0, 0, 0, 255, 0] [0, 0, 0, 0, 0] = -1 ∧
+    fxCtDiffMask [0, 0, 0, 0, 1] [0, 0, 0, 0, 0] = -1 := by
+  decide +kernel
+
 /-- Single-word/byte branch-free select `wb ^ (mask & (wa ^ wb))` from `select-loop`. -/
 def fxSelectWord (mask : Int) (wa wb : Nat) : Int :=
   fxXor (wb : Int) (fxAnd mask (fxXor (wa : Int) (wb : Int)))
@@ -2430,9 +2517,10 @@ theorem fxSelectLoopW_neg1 (as bs : List Nat) (hlen : as.length = bs.length)
   unfold fxSelectLoopW
   rw [fxSelectLoopPairs_neg1 (as.zip bs) (mem_zip_lt ha hb), map_fst_zip as bs hlen]
 
-/-- Full constant-time Fujisaki-Okamoto implicit rejection theorem (`kem-decaps` in `lib/exp/crypto_mlkem.aln`):
-    `ct-select-bytes (ct-diff-mask ct ct') kbar kprime` returns `kprime` (`K'`) iff `ct = ct'`,
-    and `kbar` (`J(z || ct)`) otherwise, with zero secret-dependent branch. -/
+/-- Functional correctness of the masked Fujisaki-Okamoto selection modeled on `kem-decaps`.
+    The loop cases depend only on public lengths; the selection uses bitwise operations. The `if`
+    on the right is the specification, not a branch in the modeled algorithm. `kbar` and `kprime`
+    stand for the precomputed `J(z || ct)` and `K'`, respectively; they need not differ. -/
 theorem fo_implicit_rejection_exact (ct ct' kbar kprime : List Nat)
     (hct : ∀ x ∈ ct, x < 256) (hct' : ∀ x ∈ ct', x < 256)
     (hklen : kbar.length = kprime.length)
@@ -2446,11 +2534,27 @@ theorem fo_implicit_rejection_exact (ct ct' kbar kprime : List Nat)
   · simp only [heq, ↓reduceIte]
     exact fxSelectLoopW_neg1 kbar kprime hklen hkbar hkprime
 
-/-- RFC 7748 / TLS 1.3 `X25519MLKEM768` all-zero X25519 shared secret rejection gate
-    (matching `c/x25519` called by `x25519-mlkem768-server-encaps` and `x25519-mlkem768-client-decaps`):
-    returns `none` iff the 32-byte X25519 output equals 32 zero bytes, else `some out`. -/
+/-- `ct-eq` in `lib/exp/crypto.aln` uses the same word/byte scan, but tests the final
+    accumulator for zero directly and returns false on a length mismatch. -/
+def fxCtEq (as bs : List Nat) : Bool :=
+  if as.length ≠ bs.length then false else decide (fxDiffLoopW as bs 0 = 0)
+
+theorem fxCtEq_spec (as bs : List Nat) (ha : ∀ x ∈ as, x < 256) (hb : ∀ x ∈ bs, x < 256) :
+    fxCtEq as bs = true ↔ as = bs := by
+  unfold fxCtEq
+  by_cases hlen : as.length = bs.length
+  · rw [ite_eq_right (not_not_intro hlen), decide_eq_true_eq]
+    have hdiff := fxDiffLoopW_eq as bs 0 (by decide) ha hb
+    rw [Int.natCast_zero] at hdiff
+    rw [hdiff, Int.natCast_eq_zero, diffLoopW_eq_zero_iff as bs 0 hlen ha hb]
+    simp
+  · have hne : as ≠ bs := fun h => hlen (congrArg List.length h)
+    simp [hlen, hne]
+
+/-- Model the rejection gate in `c/x25519` after the raw X25519 computation.
+    `none` represents the error that the hybrid server and client propagate. -/
 def x25519RejectAllZero (out : List Nat) : Option (List Nat) :=
-  if fxCtDiffMask out (List.replicate 32 0) = 0 then none else some out
+  if fxCtEq out (List.replicate 32 0) then none else some out
 
 theorem x25519_all_zero_rejected (out : List Nat) (hlen : out.length = 32)
     (hbytes : ∀ b ∈ out, b < 256) :
@@ -2460,16 +2564,12 @@ theorem x25519_all_zero_rejected (out : List Nat) (hlen : out.length = 32)
     intro b hb
     rw [List.mem_replicate] at hb
     omega
-  rw [fxCtDiffMask_spec out (List.replicate 32 0) hbytes hzbytes]
-  by_cases heq : out = List.replicate 32 0
-  · simp only [heq, ↓reduceIte, true_iff]
-    intro b hb
-    rw [List.mem_replicate] at hb
-    exact hb.2
-  · simp only [heq, ↓reduceIte, show (-1 : Int) ≠ 0 by decide, reduceCtorEq, false_iff]
-    intro hall
-    apply heq
-    exact List.eq_replicate_iff.mpr ⟨hlen, hall⟩
+  have hct := fxCtEq_spec out (List.replicate 32 0) hbytes hzbytes
+  cases h : fxCtEq out (List.replicate 32 0) <;> simp only [h, Bool.false_eq_true,
+    ↓reduceIte, reduceCtorEq, false_iff, true_iff] at hct ⊢
+  · intro hall
+    exact hct (List.eq_replicate_iff.mpr ⟨hlen, hall⟩)
+  · exact (List.eq_replicate_iff.mp hct).2
 
 /-- `X25519MLKEM768` hybrid shared secret combiner (`ss_mlkem || ss_x25519`):
     rejects all-zero X25519 shared secrets (fail closed) and otherwise produces the 64-byte concatenation. -/
@@ -2582,15 +2682,19 @@ end MlKemProofs
 #print axioms MlKemProofs.compress_decompress_circular_dist
 #print axioms MlKemProofs.fxIsGeQ_spec
 #print axioms MlKemProofs.countGeQ_zero_iff
+#print axioms MlKemProofs.fxCountGeQLoop_eq
 #print axioms MlKemProofs.fxEncLoop12_eq_byteEncode12
 #print axioms MlKemProofs.fxEncLoop12_canonical_eq_byteEncode12
 #print axioms MlKemProofs.fxDecLoop12_eq_byteDecode12
+#print axioms MlKemProofs.fxDecLoop12_prefix
 #print axioms MlKemProofs.byteDecode12_range
 #print axioms MlKemProofs.byteDecode12_length
 #print axioms MlKemProofs.byteEncode12_byteDecode12_eq
 #print axioms MlKemProofs.byteDecode12_byteEncode12_eq
 #print axioms MlKemProofs.ekValid_iff
 #print axioms MlKemProofs.ekValid_fxDecLoop_iff
+#print axioms MlKemProofs.ekValid_fxCountGeQ_iff
+#print axioms MlKemProofs.ekValid_reencode
 #print axioms MlKemProofs.ekValid_rho_independent
 #print axioms MlKemProofs.fips203_param_lengths
 #print axioms MlKemProofs.hybrid_concat_injective
@@ -2602,10 +2706,13 @@ end MlKemProofs
 #print axioms MlKemProofs.fxDiffLoopW_eq
 #print axioms MlKemProofs.diffLoopW_eq_zero_iff
 #print axioms MlKemProofs.fxCtDiffMask_spec
+#print axioms MlKemProofs.decapsGuards_spec
+#print axioms MlKemProofs.fxCtDiffMask_word_and_tail
 #print axioms MlKemProofs.fxSelectWord_zero
 #print axioms MlKemProofs.fxSelectWord_neg1
 #print axioms MlKemProofs.fxSelectLoopW_zero
 #print axioms MlKemProofs.fxSelectLoopW_neg1
 #print axioms MlKemProofs.fo_implicit_rejection_exact
+#print axioms MlKemProofs.fxCtEq_spec
 #print axioms MlKemProofs.x25519_all_zero_rejected
 #print axioms MlKemProofs.x25519_mlkem768_hybrid_rejects_all_zero
