@@ -1,0 +1,454 @@
+;;; examples/alien_os/os_kernel.aln -- Pure --caps none AlienOS Layer-1 microkernel state machine
+;;; Models hardware-isolated domains, supervision trees, authoritative 64-bit ObjectTable epochs,
+;;; monotonically attenuated CapTable slots, zero-copy linear physical frame IPC with ERR_MOVED
+;;; tombstones, capability-gated RamFS, and automatic crash reclamation + supervisor restart.
+
+(module os_kernel
+  (export os-boot os-audit-push os-format-rights os-cap-check os-cap-derive
+          os-cap-revoke-obj os-cap-revoke-slot os-frame-alloc os-ipc-send-move
+          os-frame-read os-crash-domain os-fs-read os-fs-write os-tick
+          os-domain-has-cap-p os-vec-take-last os-as-i64 os-as-str)
+
+  (import exp.json :as json)
+
+  ;; Coerce a JSON-compatible map value to fixnum i64 with fallback `defv` (rejects floats and BigInts).
+  (def os-as-i64 ((v any) (defv i64)) -> i64
+    (if (and (numberp v) (not (f64p v)) (>= v -1000000000000) (<= v 1000000000000)) v defv))
+
+  ;; Coerce a JSON-compatible map value to str with fallback `defv`.
+  (def os-as-str ((v any) (defv str)) -> str
+    (if (stringp v) v defv))
+
+  ;; Return the last `lim` entries of vector `xs` as a new vector.
+  (def os-vec-take-last ((xs (vec any)) (lim i64)) -> (vec any)
+    (let ((n (len xs)))
+      (if (fx<= n lim)
+        xs
+        (os-vec-slice-loop xs (fx- n lim) n nil))))
+
+  ;; Copy slice `[i, n)` of `xs` into a list and build a vector.
+  (def- os-vec-slice-loop ((xs (vec any)) (i i64) (n i64) (acc (list any))) -> (vec any)
+    (if (fx>= i n) (apply vec (reverse acc)) (os-vec-slice-loop xs (fx+ i 1) n (cons (at xs i) acc))))
+
+  ;; Append one item `x` to vector `xs` and cap length at `lim`.
+  (def- os-vec-append-cap ((xs (vec any)) (x any) (lim i64)) -> (vec any)
+    (let* ((n (len xs))
+           (start (if (fx>= n lim) (fx+ (fx- n lim) 1) 0)))
+      (os-vec-append-loop xs start n x nil)))
+
+  ;; Copy `[i, n)` of `xs` plus trailing `x` into a fresh vector.
+  (def- os-vec-append-loop ((xs (vec any)) (i i64) (n i64) (x any) (acc (list any))) -> (vec any)
+    (if (fx>= i n)
+      (apply vec (reverse (cons x acc)))
+      (os-vec-append-loop xs (fx+ i 1) n x (cons (at xs i) acc))))
+
+  ;; Record a timestamped audit line in `st["audit"]` (bounded to 40 entries).
+  (def os-audit-push ((st (map str any)) (msg str)) -> (map str any)
+    (let* ((tk (os-as-i64 (get-or st "tick" 0) 0))
+           (cur (get-or st "audit" (vec)))
+           (line (cat "[t=" (str tk) "] " msg)))
+      (put st "audit" (os-vec-append-cap cur line 40))))
+
+  ;; Format a capability rights bitmask (`1=R, 2=W, 4=X, 8=SEND, 16=RECV, 32=GRANT, 64=REVOKE, 128=IRQ`).
+  (def os-format-rights ((m i64)) -> str
+    (let ((s (cat (if (not (fx= (fxand m 1) 0)) "R" "-")
+                  (if (not (fx= (fxand m 2) 0)) "W" "-")
+                  (if (not (fx= (fxand m 4) 0)) "X" "-")
+                  (if (not (fx= (fxand m 8) 0)) "S" "-")
+                  (if (not (fx= (fxand m 16) 0)) "V" "-")
+                  (if (not (fx= (fxand m 32) 0)) "G" "-")
+                  (if (not (fx= (fxand m 64) 0)) "K" "-")
+                  (if (not (fx= (fxand m 128) 0)) "I" "-"))))
+      (cat s " (" (str m) ")")))
+
+  ;; Build one domain descriptor map.
+  (def- mk-dom ((id i64) (name str) (role str) (sup str) (heap-kb i64)) -> (map str any)
+    (let* ((m (map))
+           (m (put m "id" id))
+           (m (put m "name" name))
+           (m (put m "role" role))
+           (m (put m "supervisor" sup))
+           (m (put m "status" "running"))
+           (m (put m "restarts" 0))
+           (m (put m "heap_kb" heap-kb)))
+      m))
+
+  ;; Build one authoritative kernel ObjectTable entry with 64-bit monotonic epoch.
+  (def- mk-obj ((oid str) (kind str) (name str) (owner str) (epoch i64)) -> (map str any)
+    (let* ((m (map))
+           (m (put m "id" oid))
+           (m (put m "kind" kind))
+           (m (put m "name" name))
+           (m (put m "owner" owner))
+           (m (put m "epoch" epoch))
+           (m (put m "active" (json/json-true))))
+      m))
+
+  ;; Build one CapTable slot entry pointing to an ObjectTable entry at `obj-epoch`.
+  (def- mk-cap ((cid str) (oid str) (obj-ep i64) (owner str) (rights i64) (slot-ep i64)) -> (map str any)
+    (let* ((m (map))
+           (m (put m "id" cid))
+           (m (put m "obj_id" oid))
+           (m (put m "obj_epoch" obj-ep))
+           (m (put m "owner" owner))
+           (m (put m "rights" rights))
+           (m (put m "slot_epoch" slot-ep))
+           (m (put m "active" (json/json-true))))
+      m))
+
+  ;; Build one 4 KiB physical frame metadata record with multi-hop `tombstones` vector.
+  (def- mk-frame ((fid str) (owner str) (label str) (data str)) -> (map str any)
+    (let* ((m (map))
+           (m (put m "id" fid))
+           (m (put m "owner" owner))
+           (m (put m "prev_owner" ""))
+           (m (put m "tombstones" (vec)))
+           (m (put m "state" "owned"))
+           (m (put m "moves" 0))
+           (m (put m "label" label))
+           (m (put m "data" data)))
+      m))
+
+  ;; Construct initial seeded hardware domains table.
+  (def- seed-domains () -> (map str any)
+    (let* ((d (map))
+           (d (put d "kernel" (mk-dom 0 "kernel" "microkernel" "none" 128)))
+           (d (put d "init" (mk-dom 1 "init" "supervisor" "kernel" 64)))
+           (d (put d "uart" (mk-dom 2 "uart" "driver" "init" 32)))
+           (d (put d "ramfs" (mk-dom 3 "ramfs" "service" "init" 256)))
+           (d (put d "nic" (mk-dom 4 "nic" "driver" "init" 96)))
+           (d (put d "shell" (mk-dom 5 "shell" "service" "init" 64)))
+           (d (put d "sandbox" (mk-dom 6 "sandbox" "untrusted" "init" 32))))
+      d))
+
+  ;; Construct initial authoritative ObjectTable.
+  (def- seed-objects () -> (map str any)
+    (let* ((o (map))
+           (o (put o "o1" (mk-obj "o1" "ramfs" "/ramfs" "ramfs" 1)))
+           (o (put o "o2" (mk-obj "o2" "ipc-chan" "nic->ramfs" "nic" 1)))
+           (o (put o "o3" (mk-obj "o3" "uart" "ttyS0" "uart" 1)))
+           (o (put o "o4" (mk-obj "o4" "irq" "nic-irq11" "nic" 1))))
+      o))
+
+  ;; Construct initial CapTable slots (root caps + attenuated sandbox read-only cap; o2 grants SEND+RECV).
+  (def- seed-caps () -> (map str any)
+    (let* ((c (map))
+           (c (put c "c1" (mk-cap "c1" "o1" 1 "shell" 99 1)))
+           (c (put c "c2" (mk-cap "c2" "o1" 1 "sandbox" 1 1)))
+           (c (put c "c3" (mk-cap "c3" "o2" 1 "nic" 56 1)))
+           (c (put c "c4" (mk-cap "c4" "o2" 1 "ramfs" 24 1)))
+           (c (put c "c5" (mk-cap "c5" "o3" 1 "shell" 3 1)))
+           (c (put c "c6" (mk-cap "c6" "o4" 1 "nic" 128 1)))
+           (c (put c "c7" (mk-cap "c7" "o2" 1 "shell" 56 1))))
+      c))
+
+  ;; Construct initial physical frames owned by kernel and driver/service domains.
+  (def- seed-frames () -> (map str any)
+    (let* ((f (map))
+           (f (put f "f0" (mk-frame "f0" "kernel" "page-table-l4" "PML4+IOMMU-root")))
+           (f (put f "f1" (mk-frame "f1" "nic" "dma-rx-ring0" "ETH:src=aa:bb dst=cc:dd payload=SYN")))
+           (f (put f "f2" (mk-frame "f2" "shell" "ipc-buf-tx" "hello-from-shell-linear-frame")))
+           (f (put f "f3" (mk-frame "f3" "ramfs" "block-0" "RamFS superblock v1")))
+           (f (put f "f4" (mk-frame "f4" "sandbox" "app-heap-0" "untrusted-app-scratch")))
+           (f (put f "f5" (mk-frame "f5" "uart" "tx-fifo" "AlienOS serial console ready")))
+           (f (put f "f6" (mk-frame "f6" "nic" "dma-tx-ring0" "ETH:idle-descriptor")))
+           (f (put f "f7" (mk-frame "f7" "init" "sup-state" "supervision-tree-v1"))))
+      f))
+
+  ;; Construct initial RamFS files.
+  (def- seed-fs () -> (map str any)
+    (let* ((fs (map))
+           (fs (put fs "/etc/motd" "Welcome to AlienOS (Layer-0 Alien-S + Layer-1 Capability/Actor Microkernel)"))
+           (fs (put fs "/etc/os-release" "NAME=AlienOS\nARCH=wasm32-web+x86_64+aarch64\nISOLATION=MMU+IOMMU+Capabilities"))
+           (fs (put fs "/docs/hello.aln" "(def main () -> i64 (+ 40 2))")))
+      fs))
+
+  ;; Boot a fresh AlienOS microkernel state with seeded domains, objects, caps, frames, and RamFS.
+  (def os-boot () -> (map str any)
+    (let* ((st (map))
+           (st (put st "tick" 1))
+           (st (put st "next_obj" 5))
+           (st (put st "next_cap" 8))
+           (st (put st "next_frame" 8))
+           (st (put st "next_ipc" 1))
+           (st (put st "domains" (seed-domains)))
+           (st (put st "objects" (seed-objects)))
+           (st (put st "caps" (seed-caps)))
+           (st (put st "frames" (seed-frames)))
+           (st (put st "fs" (seed-fs)))
+           (st (put st "ipc" (vec)))
+           (st (put st "audit" (vec)))
+           (st (os-audit-push st "BOOT: Layer-0 Alien-S microkernel initialized (MMU+IOMMU+ObjectTable)")))
+      (os-audit-push st "INIT: Spawned 6 supervised domains under init (uart, ramfs, nic, shell, sandbox)")))
+
+  ;; Validate capability `cid` against authoritative ObjectTable epoch and required rights `req`.
+  ;; Returns `(vec ok-bool reason-str)`.
+  (def os-cap-check ((st (map str any)) (cid str) (req i64)) -> (vec any)
+    (let ((caps (get-or st "caps" (map)))
+          (objs (get-or st "objects" (map))))
+      (if (not (has caps cid))
+        (vec nil (cat "ERR_CAP_UNKNOWN: no such cap " cid))
+        (let* ((c (get caps cid))
+               (cact (get-or c "active" (json/json-false)))
+               (oid (os-as-str (get-or c "obj_id" "") ""))
+               (cep (os-as-i64 (get-or c "obj_epoch" 0) 0))
+               (rights (os-as-i64 (get-or c "rights" 0) 0)))
+          (cond
+            ((not (json/json-true-p cact))
+             (vec nil (cat "ERR_CAP_REVOKED_SLOT: cap " cid " slot was revoked")))
+            ((not (has objs oid))
+             (vec nil (cat "ERR_OBJ_MISSING: object " oid " does not exist")))
+            (t
+             (let* ((o (get objs oid))
+                    (oact (get-or o "active" (json/json-false)))
+                    (oep (os-as-i64 (get-or o "epoch" 0) 0)))
+               (cond
+                 ((not (json/json-true-p oact))
+                  (vec nil (cat "ERR_OBJ_RETIRED: object " oid " is permanently retired")))
+                 ((not (fx= cep oep))
+                  (vec nil (cat "ERR_CAP_STALE_EPOCH: cap " cid " epoch " (str cep)
+                                " != authoritative object " oid " epoch " (str oep))))
+                 ((not (fx= (fxand rights req) req))
+                  (vec nil (cat "ERR_CAP_RIGHTS: cap " cid " lacks required mask " (str req)
+                                " (has " (str rights) ")")))
+                 (t (vec t "OK"))))))))))
+
+  ;; Check whether domain `dom` holds any currently valid capability on `oid` satisfying `req`.
+  (def- domain-cap-loop ((ks (list str)) (st (map str any)) (caps (map str any)) (dom str) (oid str) (req i64)) -> bool
+    (if (null ks)
+      nil
+      (let* ((cid (car ks))
+             (c (get caps cid)))
+        (if (and (equal (os-as-str (get-or c "owner" "") "") dom)
+                 (equal (os-as-str (get-or c "obj_id" "") "") oid)
+                 (at (os-cap-check st cid req) 0))
+          t
+          (domain-cap-loop (cdr ks) st caps dom oid req)))))
+
+  ;; Return true if `dom` holds at least one valid capability to `oid` with rights `req`.
+  (def os-domain-has-cap-p ((st (map str any)) (dom str) (oid str) (req i64)) -> bool
+    (let ((caps (get-or st "caps" (map))))
+      (domain-cap-loop (map-keys caps) st caps dom oid req)))
+
+  ;; Derive a child capability from `parent-cid` for `to-dom` with monotonically attenuated rights `parent & mask`.
+  ;; Returns `(vec new-state msg)`.
+  (def os-cap-derive ((st (map str any)) (parent-cid str) (to-dom str) (mask i64)) -> (vec any)
+    (let ((doms (get-or st "domains" (map)))
+          (chk (os-cap-check st parent-cid 32)))
+      (cond
+        ((not (has doms to-dom))
+         (vec (os-audit-push st (cat "DENY grant: unknown target domain " to-dom))
+              (cat "ERR_DOMAIN: unknown domain " to-dom)))
+        ((not (at chk 0))
+         (vec (os-audit-push st (cat "DENY grant from " parent-cid ": " (at chk 1)))
+              (cat "GRANT DENIED (requires GRANT bit 32): " (at chk 1))))
+        (t
+         (let* ((caps (get-or st "caps" (map)))
+                (pc (get caps parent-cid))
+                (pr (os-as-i64 (get-or pc "rights" 0) 0))
+                (cr (fxand pr mask))
+                (nid (os-as-i64 (get-or st "next_cap" 8) 8))
+                (ncid (cat "c" (str nid)))
+                (nc (mk-cap ncid (os-as-str (get-or pc "obj_id" "") "")
+                      (os-as-i64 (get-or pc "obj_epoch" 1) 1) to-dom cr 1))
+                (st1 (put (put st "caps" (put caps ncid nc)) "next_cap" (fx+ nid 1)))
+                (msg (cat "GRANT OK: minted " ncid " for " to-dom " on " (os-as-str (get-or pc "obj_id" "") "")
+                          " rights=" (os-format-rights cr) " (attenuated from " (str pr) " & " (str mask) ")")))
+           (vec (os-audit-push st1 msg) msg))))))
+
+  ;; O(1) per-object revoke-all: increments authoritative ObjectTable[oid].epoch, invalidating all caps to `oid`.
+  (def os-cap-revoke-obj ((st (map str any)) (oid str)) -> (vec any)
+    (let ((objs (get-or st "objects" (map))))
+      (if (not (has objs oid))
+        (vec st (cat "ERR_OBJ_MISSING: unknown object " oid))
+        (let* ((o (get objs oid))
+               (ep (os-as-i64 (get-or o "epoch" 1) 1))
+               (nep (fx+ ep 1))
+               (o1 (put o "epoch" nep))
+               (st1 (put st "objects" (put objs oid o1)))
+               (msg (cat "REVOKE-OBJ O(1): bumped " oid " epoch " (str ep) " -> " (str nep)
+                         " (all root & derived caps on " oid " now stale)")))
+          (vec (os-audit-push st1 msg) msg)))))
+
+  ;; O(1) single-slot revoke: deactivates `cid` and bumps its `slot_epoch` without affecting siblings.
+  (def os-cap-revoke-slot ((st (map str any)) (cid str)) -> (vec any)
+    (let ((caps (get-or st "caps" (map))))
+      (if (not (has caps cid))
+        (vec st (cat "ERR_CAP_UNKNOWN: unknown cap " cid))
+        (let* ((c (get caps cid))
+               (sep (os-as-i64 (get-or c "slot_epoch" 1) 1))
+               (c1 (put (put c "active" (json/json-false)) "slot_epoch" (fx+ sep 1)))
+               (st1 (put st "caps" (put caps cid c1)))
+               (msg (cat "REVOKE-SLOT O(1): revoked " cid " (slot_epoch=" (str (fx+ sep 1))
+                         ", sibling caps unaffected)")))
+          (vec (os-audit-push st1 msg) msg)))))
+
+  ;; Allocate a fresh 4 KiB physical frame owned by domain `dom`.
+  (def os-frame-alloc ((st (map str any)) (dom str) (label str) (payload str)) -> (vec any)
+    (let ((doms (get-or st "domains" (map))))
+      (if (not (has doms dom))
+        (vec st (cat "ERR_DOMAIN: unknown domain " dom))
+        (let* ((nf (os-as-i64 (get-or st "next_frame" 8) 8))
+               (fid (cat "f" (str nf)))
+               (fr (mk-frame fid dom label payload))
+               (frames (put (get-or st "frames" (map)) fid fr))
+               (st1 (put (put st "frames" frames) "next_frame" (fx+ nf 1)))
+               (msg (cat "ALLOC 4KiB: frame " fid " assigned to " dom " (" label ")")))
+          (vec (os-audit-push st1 msg) msg)))))
+
+  ;; Return true if string `dom` appears in frame tombstone vector `ts`.
+  (def- vec-has-str-p ((ts any) (dom str) (i i64)) -> bool
+    (cond
+      ((or (not (vecp ts)) (fx>= i (len ts))) nil)
+      ((equal (os-as-str (at ts i) "") dom) t)
+      (t (vec-has-str-p ts dom (fx+ i 1)))))
+
+  ;; Zero-copy linear IPC transfer of physical frame `fid` from `src` to `dst` with SEND+RECV cap checks,
+  ;; self-send rejection, multi-hop tombstones, and TLB/IOMMU quiescence audit.
+  (def os-ipc-send-move ((st (map str any)) (src str) (dst str) (fid str)) -> (vec any)
+    (let ((doms (get-or st "domains" (map)))
+          (frames (get-or st "frames" (map))))
+      (cond
+        ((or (not (has doms src)) (not (has doms dst)))
+         (vec st (cat "ERR_DOMAIN: invalid src/dst (" src " -> " dst ")")))
+        ((equal src dst)
+         (let ((msg (cat "ERR_SELF_SEND: domain " src " cannot linearly transfer frame " fid " to itself")))
+           (vec (os-audit-push st msg) msg)))
+        ((not (has frames fid))
+         (vec st (cat "ERR_FRAME: unknown frame " fid)))
+        ((not (os-domain-has-cap-p st src "o2" 8))
+         (let ((msg (cat "IPC DENIED: domain " src " lacks valid IPC_SEND (8) cap on o2")))
+           (vec (os-audit-push st msg) msg)))
+        ((not (os-domain-has-cap-p st dst "o2" 16))
+         (let ((msg (cat "IPC DENIED: destination domain " dst " lacks valid IPC_RECV (16) cap on o2")))
+           (vec (os-audit-push st msg) msg)))
+        (t
+         (let* ((fr (get frames fid))
+                (own (os-as-str (get-or fr "owner" "") ""))
+                (ts (get-or fr "tombstones" (vec)))
+                (prev (os-as-str (get-or fr "prev_owner" "") "")))
+           (cond
+             ((and (not (equal own src)) (or (equal prev src) (vec-has-str-p ts src 0)))
+              (let ((msg (cat "ERR_MOVED: domain " src " attempted second send of moved linear frame " fid)))
+                (vec (os-audit-push st msg) msg)))
+             ((not (equal own src))
+              (let ((msg (cat "ERR_PERM: domain " src " does not own frame " fid " (owned by " own ")")))
+                (vec (os-audit-push st msg) msg)))
+             (t
+              (let* ((mv (fx+ (os-as-i64 (get-or fr "moves" 0) 0) 1))
+                     (ts1 (if (vecp ts) (os-vec-append-cap ts src 16) (vec src)))
+                     (fr1 (put (put (put (put (put fr "owner" dst) "prev_owner" src) "tombstones" ts1)
+                                    "state" "moved") "moves" mv))
+                     (nid (os-as-i64 (get-or st "next_ipc" 1) 1))
+                     (rec (put (put (put (put (put (map) "seq" nid) "src" src) "dst" dst) "frame" fid)
+                               "bytes" 4096))
+                     (ipc1 (os-vec-append-cap (get-or st "ipc" (vec)) rec 20))
+                     (st1 (put (put (put st "frames" (put frames fid fr1)) "ipc" ipc1) "next_ipc" (fx+ nid 1)))
+                     (msg (cat "IPC MOVE #" (str nid) ": 0-copy transfer " fid " (" src " -> " dst
+                               ", unmapped+TLB/IOMMU shootdown, sender tombstone=ERR_MOVED)")))
+                (vec (os-audit-push st1 msg) msg)))))))))
+
+  ;; Read physical frame `fid` from domain `dom`, trapping ERR_MOVED for any prior owner across multi-hop transfers.
+  (def os-frame-read ((st (map str any)) (dom str) (fid str)) -> (vec any)
+    (let ((frames (get-or st "frames" (map))))
+      (if (not (has frames fid))
+        (vec st (cat "ERR_FRAME: unknown frame " fid))
+        (let* ((fr (get frames fid))
+               (own (os-as-str (get-or fr "owner" "") ""))
+               (prev (os-as-str (get-or fr "prev_owner" "") ""))
+               (ts (get-or fr "tombstones" (vec))))
+          (cond
+            ((equal own dom)
+             (vec st (cat "READ OK [" fid " owned by " dom "]: " (os-as-str (get-or fr "data" "") ""))))
+            ((or (equal prev dom) (vec-has-str-p ts dom 0))
+             (let ((msg (cat "TRAP ERR_MOVED: domain " dom " touched linear frame " fid
+                             " after zero-copy transfer to " own " (MMU tombstone fault)")))
+               (vec (os-audit-push st msg) msg)))
+            (t
+             (let ((msg (cat "TRAP ERR_PERM: domain " dom " denied access to frame " fid " (owner=" own ")")))
+               (vec (os-audit-push st msg) msg))))))))
+
+  ;; Reclaim all frames owned by crashed domain `dom`, resetting their ownership to `kernel` (free pool).
+  (def- reclaim-frames-loop ((ks (list str)) (frames (map str any)) (dom str) (cnt i64)) -> (vec any)
+    (if (null ks)
+      (vec frames cnt)
+      (let* ((fid (car ks))
+             (fr (get frames fid)))
+        (if (equal (os-as-str (get-or fr "owner" "") "") dom)
+          (let ((fr1 (put (put (put fr "owner" "kernel") "prev_owner" dom) "state" "reclaimed")))
+            (reclaim-frames-loop (cdr ks) (put frames fid fr1) dom (fx+ cnt 1)))
+          (reclaim-frames-loop (cdr ks) frames dom cnt)))))
+
+  ;; Rotate slot_epoch only on active capabilities owned by crashed domain `dom`.
+  (def- refresh-caps-loop ((ks (list str)) (caps (map str any)) (dom str) (cnt i64)) -> (vec any)
+    (if (null ks)
+      (vec caps cnt)
+      (let* ((cid (car ks))
+             (c (get caps cid)))
+        (if (and (equal (os-as-str (get-or c "owner" "") "") dom)
+                 (json/json-true-p (get-or c "active" (json/json-false))))
+          (let* ((sep (os-as-i64 (get-or c "slot_epoch" 1) 1))
+                 (c1 (put c "slot_epoch" (fx+ sep 1))))
+            (refresh-caps-loop (cdr ks) (put caps cid c1) dom (fx+ cnt 1)))
+          (refresh-caps-loop (cdr ks) caps dom cnt)))))
+
+  ;; Fault a driver/service domain, quiesce DMA + reclaim frames + refresh caps, and restart under `init`.
+  (def os-crash-domain ((st (map str any)) (dom str)) -> (vec any)
+    (let ((doms (get-or st "domains" (map))))
+      (cond
+        ((not (has doms dom)) (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
+        ((or (equal dom "kernel") (equal dom "init"))
+         (vec st (cat "REFUSED: cannot inject driver crash into protected domain " dom)))
+        (t
+         (let* ((d (get doms dom))
+                (restarts (fx+ (os-as-i64 (get-or d "restarts" 0) 0) 1))
+                (rf (reclaim-frames-loop (map-keys (get-or st "frames" (map))) (get-or st "frames" (map)) dom 0))
+                (rc (refresh-caps-loop (map-keys (get-or st "caps" (map))) (get-or st "caps" (map)) dom 0))
+                (nf (os-as-i64 (get-or st "next_frame" 8) 8))
+                (new-fid (cat "f" (str nf)))
+                (frames1 (put (at rf 0) new-fid (mk-frame new-fid dom (cat dom "-respawn-" (str restarts))
+                                                  (cat "clean state after supervisor restart #" (str restarts)))))
+                (d1 (put (put d "restarts" restarts) "status" "running"))
+                (st1 (put (put (put (put st "domains" (put doms dom d1)) "frames" frames1)
+                               "caps" (at rc 0)) "next_frame" (fx+ nf 1)))
+                (st2 (os-audit-push st1
+                       (cat "FAULT: domain " dom " crashed! Layer-0 halted threads + IOMMU DMA quiesced")))
+                (st3 (os-audit-push st2
+                       (cat "RECLAIM: reclaimed " (str (at rf 1)) " frames & rotated "
+                            (str (at rc 1)) " cap slots for " dom)))
+                (st4 (os-audit-push st3
+                       (cat "SUPERVISOR(init): restarted " dom " (restart #" (str restarts)
+                            ", fresh frame " new-fid "); sibling domains unaffected")))
+                (msg (cat "CRASH+RECOVERY OK: " dom " fault isolated (reclaimed " (str (at rf 1))
+                          " frames, rotated " (str (at rc 1)) " cap epochs, restarted #" (str restarts)
+                          " with " new-fid "; ramfs/uart/shell unaffected)")))
+           (vec st4 msg))))))
+
+  ;; Read RamFS file `path` as domain `dom`, checking valid READ (1) capability on `o1`.
+  (def os-fs-read ((st (map str any)) (dom str) (path str)) -> (vec any)
+    (let ((fs (get-or st "fs" (map))))
+      (cond
+        ((not (os-domain-has-cap-p st dom "o1" 1))
+         (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid READ (1) cap on ramfs (o1)")))
+           (vec (os-audit-push st msg) msg)))
+        ((not (has fs path)) (vec st (cat "ERR_ENOENT: " path)))
+        (t (vec st (os-as-str (get fs path) ""))))))
+
+  ;; Write RamFS file `path` as domain `dom`, checking valid WRITE (2) capability on `o1`.
+  (def os-fs-write ((st (map str any)) (dom str) (path str) (text str)) -> (vec any)
+    (if (not (os-domain-has-cap-p st dom "o1" 2))
+      (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid WRITE (2) cap on ramfs (o1)")))
+        (vec (os-audit-push st msg) msg))
+      (let* ((fs (put (get-or st "fs" (map)) path text))
+             (st1 (put st "fs" fs))
+             (msg (cat "RAMFS WRITE OK (" dom "): " path " (" (str (len text)) " bytes)")))
+        (vec (os-audit-push st1 msg) msg))))
+
+  ;; Advance the kernel tick counter by bounded `n` ticks (`1 <= n <= 1000000`, saturating safely).
+  (def os-tick ((st (map str any)) (n i64)) -> (vec any)
+    (let* ((d (cond ((fx< n 1) 1) ((fx> n 1000000) 1000000) (t n)))
+           (cur (os-as-i64 (get-or st "tick" 1) 1))
+           (nt (if (fx> cur 999999000000) 999999999999 (fx+ cur d)))
+           (st1 (put st "tick" nt)))
+      (vec (os-audit-push st1 (cat "TIMER: advanced +" (str d) " ticks -> t=" (str nt)))
+           (cat "tick=" (str nt))))))

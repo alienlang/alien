@@ -30,6 +30,7 @@ pub fn xav_print_help() -> Val {
     print("Usage: alien-ir-verify [options]");
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
+    print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)");
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
     print("  --ct-check <fn>:<i,j,...>");
     print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over");
@@ -113,11 +114,12 @@ pub fn xav_default_cfg() -> XaiCfgMap {
     let m_6 = map_put(m_5, "compiler", None);
     let m_7 = map_put(m_6, "jobs", 8);
     let m_8 = map_put(m_7, "verbose", None);
-    let m_9 = map_put(m_8, "help", None);
-    let m_10 = map_put(m_9, "ct-specs", None);
-    let m_11 = map_put(m_10, "ct-declass", None);
-    let m_12 = map_put(m_11, "ct-level", "both");
-    m_12
+    let m_9 = map_put(m_8, "strict-unpriv", None);
+    let m_10 = map_put(m_9, "help", None);
+    let m_11 = map_put(m_10, "ct-specs", None);
+    let m_12 = map_put(m_11, "ct-declass", None);
+    let m_13 = map_put(m_12, "ct-level", "both");
+    m_13
 }
 
 /// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -143,8 +145,12 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
         let rem = tail(args);
         if ((a == "--help") || (a == "-h")) {
             xav_parse_args_loop(rem, map_put(cfg, "help", true))
-        } else if ((a == "--verbose") || (a == "-v")) {
+        } else if (a == "--verbose") {
             xav_parse_args_loop(rem, map_put(cfg, "verbose", true))
+        } else if (a == "-v") {
+            xav_parse_args_loop(rem, map_put(cfg, "verbose", true))
+        } else if (a == "--strict-unpriv") {
+            xav_parse_args_loop(rem, map_put(cfg, "strict-unpriv", true))
         } else if (a == "--check-encoder") {
             xav_parse_args_loop(rem, map_put(cfg, "check-encoder", true))
         } else if (a == "--self-test") {
@@ -225,7 +231,7 @@ pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     if (!al_truthy(&(xav_file_exists_p(lp)))) {
         xav_finish(td, t0, None, concat("source file not found: ", lp))
     } else {
-        let rt_tbls = xav_make_rt_tables();
+        let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
         let (ok1, m1, af1, mf1, mi1) = xav_verify_lisp_air_rt(comp, lp, td, "file_air", None, rt_tbls);
         if ok1.is_none() {
             xav_finish(td, t0, None, concat(lp, " (AIR): ", m1))
@@ -295,7 +301,8 @@ pub fn xa_cli_main() -> Val {
             xav_run_ct_mode(cfg, t0)
         } else if (!cfg.get("air-file").is_none()) {
             let ap = cfg.get("air-file");
-            let (ok, msg, af, mf, mi) = xav_verify_air_file(ap);
+            let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+            let (ok, msg, af, mf, mi) = xav_verify_air_file_rt(ap, rt_tbls);
             if al_truthy(&(ok)) {
                 xav_finish(None, t0, true, concat("air-file=", ap, " air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string()))
             } else {

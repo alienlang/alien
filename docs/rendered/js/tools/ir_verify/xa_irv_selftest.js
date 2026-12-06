@@ -545,7 +545,8 @@ function xavAirMirPosGroup03() {
               [1n, 4n, 5n],
               [19n, 5n],
               [21n]
-            ]
+            ],
+            [["xjtbl_14", "xjta_14", "xjtd_14"]]
           ]
         ]
       ]
@@ -939,9 +940,12 @@ function xavAirNegExpectedGroup01() {
     cons("air-mir-neg-shape-bigint-meta-ngc", "xfn_aneg85"),
     cons(
       "air-mir-neg-jtbl-nometa-unnumbered-arm",
-      "R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg86@10: jump-table dispatch xjtbl_3 missing jump-table metadata"
     ),
-    cons("air-mir-neg-jtbl-nometa-cross-table", "R1 violation: raw/uninit value live in GC-root slot"),
+    cons(
+      "air-mir-neg-jtbl-nometa-cross-table",
+      "xfn_aneg87@10: jump-table dispatch xjtbl_3 missing jump-table metadata"
+    ),
     cons("air-mir-neg-jtbl-meta-unaccounted-arm", "xfn_aneg88"),
     cons("air-mir-neg-jtbl-meta-missing-table", "xfn_aneg89"),
     cons("air-mir-neg-jtbl-meta-unreached-table", "xfn_aneg90"),
@@ -1803,11 +1807,11 @@ function xavAirNegExpectedGroup03() {
     ),
     cons(
       "air-mir-neg-r48-h4-tcb-mv-count",
-      "xfn_r48_352@18: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+      "xfn_r48_352@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
     ),
     cons(
       "air-mir-neg-r48-h4-tcb-mv-xchg",
-      "xfn_r48_353@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+      "xfn_r48_353@20: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
     ),
     cons(
       "air-mir-neg-r48-h5-load-sb-rbp",
@@ -2354,7 +2358,7 @@ function xavAirNegExpectedGroup05() {
     ),
     cons(
       "air-mir-neg-r28-h4-clone-thread-local",
-      "xfn_r28_488@8: forbidden indirect transfer through rt_clone_thread to local code label in rdi"
+      "xfn_r28_488@8: forbidden branch/call to non-user-callable runtime routine: rt_clone_thread"
     ),
     cons(
       "air-mir-neg-r28-h4-lrip-clone-thread",
@@ -2362,7 +2366,7 @@ function xavAirNegExpectedGroup05() {
     ),
     cons(
       "air-mir-neg-r28-h4-jit-tramp-local",
-      "xfn_r28_490@7: forbidden indirect transfer through rt_jit_invoke_tramp to local code label in rdi"
+      "xfn_r28_490@7: forbidden branch/call to non-user-callable runtime routine: rt_jit_invoke_tramp"
     ),
     cons(
       "air-mir-neg-r28-entry-label-mismatch",
@@ -2454,15 +2458,15 @@ function xavAirNegExpectedGroup05() {
     ),
     cons(
       "air-mir-neg-r30-h5-pal-spawn-thread",
-      "xfn_r30_513@10: forbidden indirect transfer through rt_pal_spawn_thread to local code label in rdi"
+      "xfn_r30_513@10: forbidden branch/call to non-user-callable runtime routine: rt_pal_spawn_thread"
     ),
     cons(
       "air-mir-neg-r30-h5-pal-thread-spawn",
-      "xfn_r30_514@8: forbidden indirect transfer through rt_pal_thread_spawn to local code label in rdi"
+      "xfn_r30_514@8: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn"
     ),
     cons(
       "air-mir-neg-r30-h5-pal-thread-spawn-tc",
-      "xfn_r30_515@9: forbidden indirect transfer through rt_pal_thread_spawn_tc to local code label in rdi"
+      "xfn_r30_515@9: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc"
     ),
     cons(
       "air-mir-neg-r30-h5-lrip-pal-spawn-thread",
@@ -2898,11 +2902,11 @@ function xavAirNegExpectedGroup06() {
     ),
     cons(
       "air-mir-neg-o2r35-h2-spawn-tc-opts-local",
-      "xfn_o2r35_622@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_opts to local code label in rdi"
+      "xfn_o2r35_622@5: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_opts"
     ),
     cons(
       "air-mir-neg-o2r35-h2-spawn-tc-lib-local",
-      "xfn_o2r35_623@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_lib to local code label in rdi"
+      "xfn_o2r35_623@5: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_lib"
     ),
     cons(
       "air-mir-neg-o2r35-h2-lrip-spawn-tc-opts",
@@ -2910,7 +2914,7 @@ function xavAirNegExpectedGroup06() {
     ),
     cons(
       "air-mir-neg-o2r35-h2-jmp-spawn-tc-lib-local",
-      "xfn_o2r35_625@7: forbidden indirect transfer through rt_pal_thread_spawn_tc_lib to local code label in rdi"
+      "xfn_o2r35_625@7: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_lib"
     ),
     cons(
       "air-mir-neg-o2r35-h2-call-acr-node-conn-loop",
@@ -3034,7 +3038,7 @@ function xavAirNegExpectedGroup06() {
     ),
     cons(
       "air-mir-neg-o2r37-h1-std-xjtbl-spawn-tc-opts",
-      "xfn_o2r37_656@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_opts to local code label in rdi"
+      "xfn_o2r37_656@5: forbidden branch/call to non-user-callable runtime routine: rt_pal_thread_spawn_tc_opts"
     ),
     cons(
       "air-mir-neg-o2r37-h1-std-xjtbl-heap-store",
@@ -3304,7 +3308,7 @@ function xavStCrashRes(kind, msg) {
   }
 }
 
-/** Check malformed module boundaries without changing the numbered negative corpus or its manifest. */
+/** Check malformed module boundaries and Phase V1 MIR soundness policy suites without altering the numbered negative manifest. */
 // local
 /** @param {readonly unknown[]} rtTbls @returns {(string | null)} */
 function xavStShapeErrors(rtTbls) {
@@ -3332,10 +3336,13 @@ function xavStShapeErrors(rtTbls) {
   rtTbls
 );
   const [ok2, err2, _a2, _f2, _i2] = xavVerifyAirFormRt([sym("xa-air-mir-dump"), sym("air"), null, null, null], rtTbls);
+  const [okv, _vp, _vn, errv] = xavRunV1PolicyTests(rtTbls);
   if ((al_truthy(ok1) || (!(al_equal(err1, "duplicate AIR function name: same"))))) {
     return "duplicate AIR function was not rejected";
   } else if ((al_truthy(ok2) || (!(al_equal(err2, "empty xa-air-mir-dump (no AIR or MIR input)"))))) {
     return "empty AIR/MIR dump was not rejected";
+  } else if ((okv === null)) {
+    return errv;
   } else {
     return null;
   }

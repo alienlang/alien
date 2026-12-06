@@ -596,6 +596,8 @@
                                      (and (not (null mir-nhr)) (has mir-nhr tgt))))))))
             (values nil st (cat fn-name "@" (str idx) ": R4 violation: heap-register-clobbering call "
                                 (if (null tgt) "<indirect>" tgt) " while r12/r13 borrowed")))
+           ((and is-trap (not (equal (xav-amir-call-prov-err op tgt st fn-name idx) "")))
+            (values nil st (xav-amir-call-prov-err op tgt st fn-name idx)))
            (is-trap (values t st nil))
            ((and is-gc-call (not (and framed has-pushi)))
             (values nil st (cat fn-name "@" (str idx) ": R4 violation: GC-capable call "
@@ -619,6 +621,8 @@
                  (not (equal (xav-amir-fpm-uncounted-gc-err fpm 0 nslots meta-ngc gc-lo) "")))
             (values nil st (cat fn-name "@" (str idx) ": "
                                 (xav-amir-fpm-uncounted-gc-err fpm 0 nslots meta-ngc gc-lo))))
+           ((not (equal (xav-amir-call-prov-err op (if (fx= op 59) (nth 1 ins) tgt) st fn-name idx) ""))
+            (values nil st (xav-amir-call-prov-err op (if (fx= op 59) (nth 1 ins) tgt) st fn-name idx)))
            (t
             (bind (gset _gclr _xset _xclr) (xav-call-clobber-masks tgt rt-tbls (map))
               (let* ((is-alloc-call (or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow")))
@@ -642,9 +646,11 @@
                      ;; A callee need not overwrite a caller-saved GPR, so a local code label (fpm
                      ;; key 36) survives the call in every register but rax, which takes the return
                      ;; value (rt_tail_guard_chk returns rax unchanged and keeps its mark too).
-                     (nfpm (xav-amir-llbl-clr
-                             (xav-fpm-catch-changed (xav-fpm-del-mask fpm (fxor gset 1)))
-                             (if (equal tgt "rt_tail_guard_chk") 0 1)))
+                     (nfpm (xav-ubnd-del-mask-loop
+                             (xav-amir-llbl-clr
+                               (xav-fpm-catch-changed (xav-fpm-del-mask fpm (fxor gset 1)))
+                               (if (equal tgt "rt_tail_guard_chk") 0 1))
+                             (fxor gset 1) 0))
                      (nfl-call (let ((fc (xav-flag-clr f4 31232)))
                                  (if is-user-call (xav-flag-set fc 16384) fc))))
                 (values t (xav-amir-mk-st rsp nslots nfl-call nam nb1 vk1
@@ -690,6 +696,10 @@
                            (str (nth 2 ins)) " before declared r12/r13 save")))
       ((and (or (fx= op 5) (fx= op 6))
             (not (has l2b (xav-lbl-key (nth 2 ins))))
+            (not (equal (xav-amir-call-prov-err op (nth 2 ins) st fn-name idx) "")))
+       (values nil st (xav-amir-call-prov-err op (nth 2 ins) st fn-name idx)))
+      ((and (or (fx= op 5) (fx= op 6))
+            (not (has l2b (xav-lbl-key (nth 2 ins))))
             (not (xav-trap-label-p (nth 2 ins)))
             (or (not (fx= rsp 0)) framed rbp-saved (not (fx= (fxand f4 448) 0)) (xav-amir-nhr-dirty-p fpm1) (pairp (get-or fpm 35 nil))))
        (values nil st (cat fn-name "@" (str idx) ": R3 violation: conditional tail jcc to " (str (nth 2 ins))
@@ -722,6 +732,8 @@
             (values nil st (cat fn-name "@" (str idx) ": forbidden indirect transfer through " tgt
                                 " to local code label in "
                                 (xav-reg-name (xav-amir-tramp-target-reg tgt)))))
+           ((not (equal (xav-amir-call-prov-err op tgt st fn-name idx) ""))
+            (values nil st (xav-amir-call-prov-err op tgt st fn-name idx)))
            ((or (has l2b (xav-lbl-key tgt)) (xav-trap-label-p tgt))
             (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))
            ((not (fx= rsp 0))
@@ -741,6 +753,8 @@
           (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 vk rslots soffs1 aux1 nfx fpm1) nil))
          ((not (fx= (fxand (get-or fpm 36 0) (xav-bit (nth 1 ins))) 0))
           (values nil st (cat fn-name "@" (str idx) ": forbidden indirect jmp-r to local code label")))
+         ((not (equal (xav-amir-call-prov-err op (nth 1 ins) st fn-name idx) ""))
+          (values nil st (xav-amir-call-prov-err op (nth 1 ins) st fn-name idx)))
          ((not (fx= rsp 0))
           (values nil st (cat fn-name "@" (str idx) ": R3 violation: indirect tail jmp-r with rsp=" (str rsp))))
          ((or framed rbp-saved)
@@ -955,7 +969,8 @@
 ;; `next-tail-k` is the MV count (`2..8`) of the block's sole fallthrough `xav-amir-catch-ret-tail-p` successor (or `0`
 ;; when the successor is not an immediate catch-ret unwind tail, rejecting non-tail `xav-amir-catch-arena-unwind-p`).
 ;; `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
-(def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) meta-ngc (is-jtbl bool) (next-tail-k i64) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (lrip list))
+;; `jinfo` is `nil` or `(list load-idx tlbl span)` for verified jump-table blocks (enforcing `0 <= idx < span` pre-step).
+(def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) meta-ngc (is-jtbl bool) jinfo (next-tail-k i64) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (lrip list))
   (cond
     ((fx>= idx end)
      (values t st catch-edges nil))
@@ -992,7 +1007,7 @@
                      (nth 7 st)
                      (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 st) 16) 49160) 0)
                      (fxand (nth 9 st) 62398)
-                     (xav-fpm-catch-changed f4))))
+                     (xav-ubnd-del-mask-loop (xav-fpm-catch-changed f4) 4039 0))))
          (if (equal derr "")
            (values t nst catch-edges nil)
            (values nil st catch-edges (cat fn-name "@" (str idx) ": " derr))))))
@@ -1019,34 +1034,42 @@
             (is-last (fx= idx (fx- end 1)))
             (cur-vk (nth 5 st))
             (cur-aux (nth 8 st))
-            (cur-nfx (nth 9 st)))
-       (bind (ok nst0 err)
-         (xav-amir-step-inst ins (xav-amir-lrip-prev ins prev-ins lrip) prev-vk prev-aux prev-nfx st fn-name idx meta-ngc
-           (and is-last is-jtbl) l2b rt-tbls code-lbls)
-         (if (null ok)
-           (values nil st catch-edges err)
-           ;; A local code label or exact label address is never an Alien value (xav-amir-llbl-raw-st).
-           (let ((nst (xav-amir-llbl-raw-st nst0)))
-             (bind (tok ce1 terr) (xav-amir-throw-edge ins st nst nil l2b fn-name idx catch-edges)
-               (if (null tok)
-                 (values nil st catch-edges terr)
-                 ;; Registration edge: a non-entry local code label materialized by lea-rip is verified as a handler in
-                 ;; the state there too (records not yet pushed, no 'fx proofs), joined with every throw edge into it, so
-                 ;; no such label goes unverified even if no record ever names it. The entry block is never a handler
-                 ;; (xav-amir-hlbl-p), so a lea-rip of the function's own entry (a self call or guarded self tail call
-                 ;; through rt_tail_guard) adds no edge.
-                 (let ((ce2 (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins)))
-                                     (fx> (get l2b (xav-lbl-key (nth 2 ins))) 0))
-                              (cons (cons (get l2b (xav-lbl-key (nth 2 ins)))
-                                          (xav-amir-handler-st
-                                            (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (nth 2 nst) (nth 3 nst) (nth 4 nst)
-                                              (nth 5 nst) (xav-rslots-drop-fx (nth 6 nst)) (nth 7 nst) (nth 8 nst) (nth 9 nst)
-                                              (nth 10 nst))
-                                            (nth 0 st) (get-or (nth 10 st) 35 nil)))
-                                    ce1)
-                              ce1)))
-                   (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl next-tail-k l2b rt-tbls code-lbls ce2 ins
-                     cur-vk cur-aux cur-nfx (xav-amir-lrip-step ins lrip (nth 0 st)))))))))))))
+            (cur-nfx (nth 9 st))
+            (jberr (if (and (pairp jinfo) (fx= idx (nth 0 jinfo)))
+                     (xav-amir-jtbl-bounds-err ins st (nth 1 jinfo) (nth 2 jinfo) fn-name idx)
+                     "")))
+       (if (not (equal jberr ""))
+         (values nil st catch-edges jberr)
+         (bind (ok nst0 err)
+           (xav-amir-step-inst ins (xav-amir-lrip-prev ins prev-ins lrip) prev-vk prev-aux prev-nfx st fn-name idx meta-ngc
+             (and is-last is-jtbl) l2b rt-tbls code-lbls)
+           (if (null ok)
+             (values nil st catch-edges err)
+             ;; Advance per-GPR unsigned upper bounds (fpm keys 40..55) and force local/exact labels raw.
+             (let* ((nst1 (xav-amir-llbl-raw-st nst0))
+                    (nfpm-u (xav-ubnd-step-inst ins (nth 10 nst1)))
+                    (nst (xav-amir-mk-st (nth 0 nst1) (nth 1 nst1) (nth 2 nst1) (nth 3 nst1) (nth 4 nst1)
+                           (nth 5 nst1) (nth 6 nst1) (nth 7 nst1) (nth 8 nst1) (nth 9 nst1) nfpm-u)))
+               (bind (tok ce1 terr) (xav-amir-throw-edge ins st nst nil l2b fn-name idx catch-edges)
+                 (if (null tok)
+                   (values nil st catch-edges terr)
+                   ;; Registration edge: a non-entry local code label materialized by lea-rip is verified as a handler in
+                   ;; the state there too (records not yet pushed, no 'fx proofs), joined with every throw edge into it, so
+                   ;; no such label goes unverified even if no record ever names it. The entry block is never a handler
+                   ;; (xav-amir-hlbl-p), so a lea-rip of the function's own entry (a self call or guarded self tail call
+                   ;; through rt_tail_guard) adds no edge.
+                   (let ((ce2 (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins)))
+                                       (fx> (get l2b (xav-lbl-key (nth 2 ins))) 0))
+                                (cons (cons (get l2b (xav-lbl-key (nth 2 ins)))
+                                            (xav-amir-handler-st
+                                              (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (nth 2 nst) (nth 3 nst) (nth 4 nst)
+                                                (nth 5 nst) (xav-rslots-drop-fx (nth 6 nst)) (nth 7 nst) (nth 8 nst) (nth 9 nst)
+                                                (nth 10 nst))
+                                              (nth 0 st) (get-or (nth 10 st) 35 nil)))
+                                      ce1)
+                                ce1)))
+                     (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls ce2 ins
+                       cur-vk cur-aux cur-nfx (xav-amir-lrip-step ins lrip (nth 0 st))))))))))))))
 
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
 (def xav-amir-prop-edges ((edges xai-edge-list) (in-states xai-state-map) (wl xai-int-list) (fn-name str))
@@ -1180,10 +1203,8 @@
                  (if (null js)
                    (values nil nil (cat fn-name "@" (str last-idx) ": empty jump-table target list for " tlbl) nil)
                    (values js t nil tlbl))))
-             (let ((js (xav-amir-collect-xjta-loop llist l2b nil)))
-               (if (null js)
-                 (values nil nil nil nil)
-                 (values js t nil nil)))))
+             ;; Fail closed on missing jump-table metadata (5-element dump) so index bounds cannot be bypassed.
+             (values nil nil (cat fn-name "@" (str last-idx) ": jump-table dispatch " tlbl " missing jump-table metadata") nil)))
           ;; Not a recognized `xjtbl_*` dispatch: an indirect tail jump, never the legacy `.Lctbl_*` case-table
           ;; recognition of xav-block-succs (AIR MIR has no such tables, and a `.Lctbl_*` label is a local code
           ;; label, xav-amir-code-ref-p), so it gets every R3 and fpm key 36 check of xav-amir-step-inst.
@@ -1319,8 +1340,8 @@
                   ed)))
       (xav-amir-mark-facts (cdr edges) cb facts (cons ned acc)))))
 
-;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (seen-jtbls xai-str-set) (steps i64) (eq-m map))
+;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges.
+(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (jspan-map xai-str-int-map) (seen-jtbls xai-str-set) (steps i64) (eq-m map))
   (cond
     ((null wl)
      (if has-jtbl-meta
@@ -1339,6 +1360,15 @@
            (values nil fall-err)
            (let* ((seen2 (if (null disp-tlbl) seen-jtbls (put seen-jtbls disp-tlbl t)))
                   (nb1 (fx+ b 1))
+                  (jinfo
+                    (if is-jtbl
+                      (if (or (null disp-tlbl) (not (has jspan-map disp-tlbl)))
+                        'jtbl-err
+                        (bind (jlidx jtl) (xav-amir-jtbl-load-site imap s (fx- e 2) (nth 1 (at imap (fx- e 1))) 3)
+                          (if (and (fx>= jlidx 0) (equal jtl disp-tlbl))
+                            (list jlidx jtl (get jspan-map disp-tlbl))
+                            'jtbl-err)))
+                      nil))
                   (next-tail-k
                     (if (and (fx< nb1 nb) (equal succs (list nb1)))
                       (let* ((nbr (get bmap nb1))
@@ -1347,41 +1377,45 @@
                           (nth 2 (at imap ns))
                           0))
                       0)))
-             (bind (ok-b out-st cedges err-b)
-               (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl next-tail-k l2b rt-tbls code-lbls nil nil 0 0 0 nil)
-               (if (null ok-b)
-                 (values nil err-b)
-                 (bind (fx-blk fx-mask z-blk z-mask)
-                   (let ((pre (get eq-m b)))
-                     (bind (gb gm) (xav-fx-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (car pre) nil))
-                       (if (fx>= gb 0)
-                         (values gb gm -1 0)
-                         (bind (ib im) (xav-impl-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (cdr pre) nil))
-                           (bind (zb zm) (xav-zero-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (car pre) nil))
-                             (if (fx>= ib 0)
-                               (values ib im zb zm)
-                               (values zb zm -1 0)))))))
-                   (let* ((catch-fall-p (xav-amir-fallthrough-catch-ptr-p imap s e))
-                          (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
-                          (fx-slot (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e)))
-                          (ce-blk (xav-amir-cempty-blk imap s e l2b (fx+ b 1) out-st))
-                          (cn-blk (xav-amir-cnonempty-blk imap s e l2b (fx+ b 1) out-st))
-                          (cb-blk (xav-amir-cbound-blk imap s e l2b (fx+ b 1) out-st))
-                          (fx-edges (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask fx-slot z-blk z-mask
-                                      catch-fall-p mv-fall-p nil))
-                          (ce-edges0 (if (fx< ce-blk 0)
-                                       fx-edges
-                                       (xav-amir-mark-facts fx-edges ce-blk (list (cons 32 'cempty) (cons 34 'cbound)) nil)))
-                          (ce-edges (if (fx< cn-blk 0)
-                                      ce-edges0
-                                      (xav-amir-mark-facts ce-edges0 cn-blk (list (cons 32 'cnonempty)) nil)))
-                          (all-edges (xav-append-fast
-                                       (if (fx< cb-blk 0) ce-edges (xav-amir-mark-facts ce-edges cb-blk (list (cons 34 'cbound)) nil))
-                                       cedges)))
-                     (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
-                       (if (null ok-p)
-                         (values nil err-p)
-                         (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta jtbl-map seen2 (fx- steps 1) eq-m))))))))))))))
+             (if (eq jinfo 'jtbl-err)
+               (values nil (cat fn-name ": jump-table dispatch " (str disp-tlbl) " failed bounds-site match"))
+               (bind (ok-b out-st cedges err-b)
+                 (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls nil nil 0 0 0 nil)
+                 (if (null ok-b)
+                   (values nil err-b)
+                   (bind (fx-blk fx-mask z-blk z-mask)
+                     (let ((pre (get eq-m b)))
+                       (bind (gb gm) (xav-fx-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (car pre) nil))
+                         (if (fx>= gb 0)
+                           (values gb gm -1 0)
+                           (bind (ib im) (xav-impl-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (cdr pre) nil))
+                             (bind (zb zm) (xav-zero-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (car pre) nil))
+                               (if (fx>= ib 0)
+                                 (values ib im zb zm)
+                                 (values zb zm -1 0)))))))
+                     (bind (ub-blk ub-reg ub-lim) (xav-ubnd-branch-edge imap s e l2b (fx+ b 1))
+                       (let* ((catch-fall-p (xav-amir-fallthrough-catch-ptr-p imap s e))
+                              (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
+                              (fx-slot (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e)))
+                              (ce-blk (xav-amir-cempty-blk imap s e l2b (fx+ b 1) out-st))
+                              (cn-blk (xav-amir-cnonempty-blk imap s e l2b (fx+ b 1) out-st))
+                              (cb-blk (xav-amir-cbound-blk imap s e l2b (fx+ b 1) out-st))
+                              (fx-edges (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask fx-slot z-blk z-mask
+                                          catch-fall-p mv-fall-p nil))
+                              (ub-edges (if (fx< ub-blk 0) fx-edges (xav-ubnd-mark-edges fx-edges ub-blk ub-reg ub-lim nil)))
+                              (ce-edges0 (if (fx< ce-blk 0)
+                                           ub-edges
+                                           (xav-amir-mark-facts ub-edges ce-blk (list (cons 32 'cempty) (cons 34 'cbound)) nil)))
+                              (ce-edges (if (fx< cn-blk 0)
+                                          ce-edges0
+                                          (xav-amir-mark-facts ce-edges0 cn-blk (list (cons 32 'cnonempty)) nil)))
+                              (all-edges (xav-append-fast
+                                           (if (fx< cb-blk 0) ce-edges (xav-amir-mark-facts ce-edges cb-blk (list (cons 34 'cbound)) nil))
+                                           cedges)))
+                         (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
+                           (if (null ok-p)
+                             (values nil err-p)
+                             (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta jtbl-map jspan-map seen2 (fx- steps 1) eq-m))))))))))))))))
 
 ;; Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
 ;; or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
@@ -1438,7 +1472,8 @@
            (values nil (cat fn-name ": missing entry stack guard (gs:[504])") 0))
           (t
            (let* ((local-lbls (xav-collect-labels-loop insts (map)))
-                  (berr (xav-amir-check-bounds-loop insts 0 fn-name local-lbls fn-entries code-lbls)))
+                  (strict-p (xav-rt-strict-unpriv-p rt-tbls))
+                  (berr (xav-amir-check-bounds-loop insts 0 fn-name local-lbls fn-entries code-lbls strict-p)))
              (if (not (null berr))
                (values nil berr 0)
                (let* ((idx-res (xav-index-fn insts))
@@ -1457,15 +1492,16 @@
                    (bind (jok jerr jtbl-map claimed) (xav-amir-build-jtbl-map (nth 5 fent) l2b fn-name (map) (map))
                      (if (null jok)
                        (values nil jerr n)
-                       (let ((cerr (xav-amir-check-unclaimed-jtbl-lbls llist claimed fn-name)))
+                       (let ((cerr (xav-amir-check-unclaimed-jtbl-lbls llist claimed fn-name))
+                             (jspan-map (xav-amir-build-jspan-map (nth 5 fent) (map))))
                          (if (not (null cerr))
                            (values nil cerr n)
                            (bind (ok msg)
-                             (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map (map) 40000
+                             (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map jspan-map (map) 40000
                                (xav-amir-copy-eq n nb bmap imap llist l2b fn-name t jtbl-map))
                              (if ok (values t "OK" n) (values nil msg n)))))))
                    (bind (ok msg)
-                     (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) 40000
+                     (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) (map) 40000
                        (xav-amir-copy-eq n nb bmap imap llist l2b fn-name nil (map)))
                      (if ok (values t "OK" n) (values nil msg n)))))))))))))
 
@@ -1650,7 +1686,8 @@
                            (mir-nhr (if (or (null mir-fns) (not (null dup-err)))
                                       (map)
                                       (xav-amir-compute-nhr-set mir-fns (nth 0 rt-tbls))))
-                           (rt-tbls-nhr (append rt-tbls (list mir-nhr))))
+                           (rt-tbls-nhr (list (nth 0 rt-tbls) (nth 1 rt-tbls) (nth 2 rt-tbls) (nth 3 rt-tbls)
+                                              (nth 4 rt-tbls) mir-nhr (xav-rt-strict-unpriv-p rt-tbls))))
                       (bind (ok-m msg-m m-fns m-insts)
                         (cond
                           ((null mir-fns) (values t "OK" 0 0))
