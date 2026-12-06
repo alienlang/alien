@@ -210,15 +210,17 @@
                          ((equal tier "O2 uring pbuf=8") "8")
                          ((equal tier "O2 uring retire") "1")
                          (t nil)))
-         ;; t66 tiers: "O2 uring accept" (multishot ACCEPT required once a ring runs,
-         ;; the fixture itself reports [SKIP] when no ring is available, so this stays
-         ;; green on epoll-only and qemu hosts), "O2 uring accept-off" (Phase 1 parity),
-         ;; and "O2 epoll". The plain O1/O2 cells run with the default backend.
+         ;; t66 requires multishot ACCEPT with and without BATCH, or skips if no
+         ;; ring is available. Separate cells cover Phase 1 and epoll parity.
          (t66-tier (cond ((not (equal name "t66_acr_uring_p2")) nil)
                          ((equal tier "O2 uring accept") "accept")
+                         ((equal tier "O2 uring accept-default") "default")
                          ((equal tier "O2 uring accept-off") "off")
                          ((equal tier "O2 epoll") "epoll")
                          (t nil)))
+         (t66-default (equal t66-tier "default"))
+         (t66-batch (equal t66-tier "accept"))
+         (t66-mode (cond (t66-default nil) (t66-batch "1") (t "0")))
          (env (cond
                 (t56-p
                  (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
@@ -238,11 +240,11 @@
                                (cons "ALIEN_ACR_TC_CACHE" "2")) base-env))
                 (t66-tier
                  (append (list (cons "ALIEN_ACR_IO_URING" (if (equal t66-tier "epoll") "0" "1"))
-                               (cons "ALIEN_ACR_URING_ACCEPT" (if (equal t66-tier "accept") "1" "0"))
-                               (cons "ALIEN_ACR_URING_BATCH" (if (equal t66-tier "accept") "1" "0"))
-                               (cons "T66_REQUIRE_ACCEPT" (if (equal t66-tier "accept") "1" "0"))
-                               (cons "T66_STRESS_RETIRE" (if (equal t66-tier "accept") "1" "0"))
-                               (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if (equal t66-tier "accept") "1000000" "")))
+                               (cons "ALIEN_ACR_URING_ACCEPT" t66-mode)
+                               (cons "ALIEN_ACR_URING_BATCH" t66-mode)
+                               (cons "T66_REQUIRE_ACCEPT" (if (or t66-default t66-batch) "1" "0"))
+                               (cons "T66_STRESS_RETIRE" (if t66-batch "1" "0"))
+                               (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if t66-batch "1000000" "")))
                          base-env))
                 (t60-ring
                  (append (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_PBUF" t60-ring)
@@ -358,7 +360,9 @@
                      (e1 (run-acr-matrix-cell (car c4) name "O2 epoll" bin-o2 1 nil verbose (cdr c4))))
                 (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
              ((equal name "t66_acr_uring_p2")
-              (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring accept" bin-o2 1 nil verbose (cdr r)))
+              (let* ((d1 (run-acr-matrix-cell (car r) name "O2 uring accept-default" bin-o2 1 nil verbose (cdr r)))
+                     (d4 (run-acr-matrix-cell (car d1) name "O2 uring accept-default" bin-o2 4 nil verbose (cdr d1)))
+                     (u1 (run-acr-matrix-cell (car d4) name "O2 uring accept" bin-o2 1 nil verbose (cdr d4)))
                      (u4 (run-acr-matrix-cell (car u1) name "O2 uring accept" bin-o2 4 nil verbose (cdr u1)))
                      (o1 (run-acr-matrix-cell (car u4) name "O2 uring accept-off" bin-o2 1 nil verbose (cdr u4)))
                      (o4 (run-acr-matrix-cell (car o1) name "O2 uring accept-off" bin-o2 4 nil verbose (cdr o1)))
