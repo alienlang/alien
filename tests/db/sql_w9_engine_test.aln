@@ -1,0 +1,419 @@
+;;; tests/db/sql_w9_engine_test.aln -- Comprehensive Wave 9 Track 3 SQL Engine Test Suite
+;;; Verifies:
+;;;   1. Hash Join & Sort-Merge Join (INNER/LEFT/RIGHT, multi-key, NULLs, duplicates, 5k x 5k O(N+M) speedup).
+;;;   2. Cost-based planner (NestedLoopJoin / HashJoin / SortMergeJoin / CompositeIdxSeek / CompositeIdxRange) + EXPLAIN ANALYZE.
+;;;   3. Multi-column Composite B+Tree Indexes (prefix seek, equality+range, DML maintenance, UNIQUE, seq-scan parity).
+;;;   4. Materialized Views (CREATE / staleness / REFRESH atomic update / DROP [IF EXISTS]).
+;;;   5. Larger-than-RAM Paged SQL Tables (CREATE TABLE ... USING pager with 50,000 rows in 64-page pool + reopen).
+;;;   6. SQL Admin commands (ANALYZE stats caching, VACUUM, CHECKPOINT, BACKUP TO + path traversal rejection + PITR restore).
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.storage :as stor)
+(import exp.db.sql_compat :as sqlc)
+(import exp.db.sql_plan :as sp)
+(import exp.db.sql_w9_engine :as w9)
+(import exp.db.pg_w7_dispatch :as w7)
+(import exp.db.pitr :as pitr)
+(import exp.db.pager :as pg)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Print one line to stdout.
+(def- say ((s str)) -> bool !io (let ((_ (write-stdout (cat s "\n")))) t))
+
+;; Format one DbVal for canonical comparison.
+(def- fmt-v ((v dbt/DbVal)) -> str
+  (match v
+    (dbt/DbNull "NULL")
+    ((dbt/DbInt n) (str n))
+    ((dbt/DbReal r) (f64->str r))
+    ((dbt/DbText s) s)
+    ((dbt/DbBool b) (if b "true" "false"))
+    ((dbt/DbBytes s) s)))
+
+;; Format one row vector as pipe-separated string.
+(def- fmt-vec ((v (vec dbt/DbVal)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len v)) (string-join (reverse acc) "|")
+    (fmt-vec v (fx+ i 1) (cons (fmt-v (at v i)) acc))))
+
+;; Convert list of row vectors into a frequency map for order-independent multiset equality.
+(def- row-multiset ((rows (list (vec dbt/DbVal))) (acc (map str i64))) -> (map str i64)
+  (if (null rows) acc
+    (let* ((k (fmt-vec (car rows) 0 nil))
+           (cur (get acc k)))
+      (row-multiset (cdr rows) (put acc k (if (null cur) 1 (fx+ cur 1)))))))
+
+;; True when two row lists represent the exact same multiset of rows.
+(def- same-rows-p ((a (list (vec dbt/DbVal))) (b (list (vec dbt/DbVal)))) -> bool
+  (and (fx= (len a) (len b)) (equal (row-multiset a (map)) (row-multiset b (map)))))
+
+;; Unwrap Result Ok or raise with label.
+(def- (unwrap a e) ((r (res/Result a e)) (lbl str)) -> a
+  (match r ((res/Ok x) x) ((res/Err _) (error (cat "unwrap failed: " lbl)))))
+
+;; Unwrap Result Ok or raise with label and DbErr message.
+(def- (unwrap-db a) ((r (res/Result a dbt/DbErr)) (lbl str)) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error (cat "unwrap failed: " lbl ": " (dbt/db-err-msg e))))))
+
+;; Commit a staged DbTxn into a new DbSnap directly (pure in-memory test helper).
+(def- commit-tx ((tx st/DbTxn)) -> st/DbSnap
+  (st/dbtxn-staging-snap tx))
+
+;; Create a unique temporary directory via mktemp -d.
+(def- make-tmp-dir () -> str (!exec !io)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_w9_3_XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (n (len raw)))
+    (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+
+;; Remove a temporary directory cleanly via rm -rf --.
+(def- rm-tmp-dir ((dir str)) -> i64 (!exec !io)
+  (nth 0 (sys-exec (list "rm" "-rf" "--" dir) "")))
+
+;; ---------------------------------------------------------------------------
+;; 1. Hash Join & Sort-Merge Join Tests + 5k x 5k Speedup Benchmark
+;; ---------------------------------------------------------------------------
+
+;; Generate n synthetic rows (id, k1, k2, payload) for join stress & benchmark.
+(def- gen-join-rows ((i i64) (n i64) (modk i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx>= i n) (reverse acc)
+    (let ((k (fxmod (fx* i 37) modk)))
+      (gen-join-rows (fx+ i 1) n modk (cons (vec (dbt/DbInt i) (dbt/DbInt k) (dbt/DbInt (fx* i 3))) acc)))))
+
+;; Test Hash Join & Sort-Merge Join correctness (INNER/LEFT/RIGHT, multi-key, NULLs, duplicates) and 5k x 5k speedup.
+(def- test-joins () -> bool !io
+  (let* (;; Multi-key with duplicates, unmatched rows, and NULLs (NULL must NEVER match NULL!)
+         (left (list
+                 (vec (dbt/DbInt 1) (dbt/DbInt 10) (dbt/DbText "a") (dbt/DbInt 100))
+                 (vec (dbt/DbInt 2) (dbt/DbInt 10) (dbt/DbText "a") (dbt/DbInt 200))
+                 (vec (dbt/DbInt 3) (dbt/DbInt 20) (dbt/DbText "b") (dbt/DbInt 300))
+                 (vec (dbt/DbInt 4) (dbt/DbInt 30) (dbt/DbText "c") (dbt/DbInt 400))
+                 (vec (dbt/DbInt 5) (dbt/DbNull) (dbt/DbText "a") (dbt/DbInt 500))
+                 (vec (dbt/DbInt 6) (dbt/DbInt 10) (dbt/DbNull) (dbt/DbInt 600))))
+         (right (list
+                  (vec (dbt/DbInt 10) (dbt/DbText "a") (dbt/DbInt 1000))
+                  (vec (dbt/DbInt 10) (dbt/DbText "a") (dbt/DbInt 2000))
+                  (vec (dbt/DbInt 20) (dbt/DbText "b") (dbt/DbInt 3000))
+                  (vec (dbt/DbInt 40) (dbt/DbText "d") (dbt/DbInt 4000))
+                  (vec (dbt/DbNull) (dbt/DbText "a") (dbt/DbInt 5000))
+                  (vec (dbt/DbInt 10) (dbt/DbNull) (dbt/DbInt 6000))))
+         (lks (list 1 2))
+         (rks (list 0 1))
+         ;; Ground truth via Nested-Loop Join
+         (nlj-in (w9/w9-nested-loop-join (w9/JoinInner) left right lks rks 4 3))
+         (nlj-lf (w9/w9-nested-loop-join (w9/JoinLeft) left right lks rks 4 3))
+         (nlj-rt (w9/w9-nested-loop-join (w9/JoinRight) left right lks rks 4 3))
+         ;; Hash Join
+         (hj-in (w9/w9-hash-join (w9/JoinInner) left right lks rks 4 3))
+         (hj-lf (w9/w9-hash-join (w9/JoinLeft) left right lks rks 4 3))
+         (hj-rt (w9/w9-hash-join (w9/JoinRight) left right lks rks 4 3))
+         ;; Sort-Merge Join
+         (smj-in (w9/w9-sort-merge-join (w9/JoinInner) left right lks rks 4 3))
+         (smj-lf (w9/w9-sort-merge-join (w9/JoinLeft) left right lks rks 4 3))
+         (smj-rt (w9/w9-sort-merge-join (w9/JoinRight) left right lks rks 4 3))
+         ;; Expected row counts:
+         ;; INNER: (10,"a") has 2x2=4 + (20,"b") has 1x1=1 => 5 rows (NULLs never match!)
+         ;; LEFT: 5 matched + 3 unmatched left (id 4, 5, 6) => 8 rows
+         ;; RIGHT: 5 matched + 3 unmatched right (40/d, NULL/a, 10/NULL) => 8 rows
+         (ok-corr (and (fx= (len nlj-in) 5) (fx= (len nlj-lf) 8) (fx= (len nlj-rt) 8)
+                       (same-rows-p hj-in nlj-in) (same-rows-p hj-lf nlj-lf) (same-rows-p hj-rt nlj-rt)
+                       (same-rows-p smj-in nlj-in) (same-rows-p smj-lf nlj-lf) (same-rows-p smj-rt nlj-rt)))
+         ;; 5,000 x 5,000 Join Benchmark: Hash Join & Sort-Merge Join vs Nested-Loop Join
+         (big-l (gen-join-rows 0 5000 5000 nil))
+         (big-r (gen-join-rows 0 5000 5000 nil))
+         (t0 (sys-time-ns))
+         (big-hj (w9/w9-hash-join (w9/JoinInner) big-l big-r (list 1) (list 1) 3 3))
+         (hj-us (fx/ (fx- (sys-time-ns) t0) 1000))
+         (t1 (sys-time-ns))
+         (big-smj (w9/w9-sort-merge-join (w9/JoinInner) big-l big-r (list 1) (list 1) 3 3))
+         (smj-us (fx/ (fx- (sys-time-ns) t1) 1000))
+         ;; Measure 5k x 5k Nested-Loop Join (25M comparisons)
+         (t2 (sys-time-ns))
+         (big-nlj (w9/w9-nested-loop-join (w9/JoinInner) big-l big-r (list 1) (list 1) 3 3))
+         (nlj-us (fx/ (fx- (sys-time-ns) t2) 1000))
+         (speedup (fx/ nlj-us (if (fx< hj-us 1) 1 hj-us)))
+         (ok-bench (and (fx= (len big-hj) 5000) (fx= (len big-smj) 5000) (fx= (len big-nlj) 5000)
+                        (fx>= speedup 10)))
+         (ok (and ok-corr ok-bench)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "HashJoin & SortMergeJoin (INNER/LEFT/RIGHT/multi-key/NULLs/dups; 5k x 5k: HJ="
+              (str (fx/ hj-us 1000)) "ms, SMJ=" (str (fx/ smj-us 1000))
+              "ms, NLJ=" (str (fx/ nlj-us 1000)) "ms, speedup=" (str speedup) "x)"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 2. Composite B+Tree Indexes & Planner Cost Selection Tests
+;; ---------------------------------------------------------------------------
+
+;; Insert synthetic items (id, a, b, tag) into snap for composite index testing.
+(def- fill-items ((tx st/DbTxn) (tid i64) (i i64) (n i64)) -> st/DbTxn
+  (if (fx> i n) tx
+    (let* ((a (fxmod i 5))
+           (b (fx* (fxmod i 30) 2))
+           (row (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt a) (dbt/DbInt b) (dbt/DbText (cat "t" (str i))))))
+           (tx2 (unwrap (st/db-txn-put tx tid row) "put item")))
+      (fill-items tx2 tid (fx+ i 1) n))))
+
+;; Full sequential scan reference filter for a = ea AND b in [lo, hi].
+(def- seq-filter-items ((rows (list dbt/DbRow)) (ea i64) (lo i64) (hi i64) (use-rng bool)
+                        (acc (list i64))) -> (list i64)
+  (if (null rows) acc
+    (let* ((r (car rows)) (vs (dbt/dbrow-vals r))
+           (av (match (at vs 1) ((dbt/DbInt n) n) (_ -999)))
+           (bv (match (at vs 2) ((dbt/DbInt n) n) (_ -999)))
+           (ok (and (fx= av ea) (or (not use-rng) (and (fx>= bv lo) (fx<= bv hi))))))
+      (seq-filter-items (cdr rows) ea lo hi use-rng (if ok (cons (dbt/dbrow-pk r) acc) acc)))))
+
+;; Extract PK set from a list of DbRows.
+(def- pk-set ((rows (list dbt/DbRow)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null rows) acc (pk-set (cdr rows) (put acc (dbt/dbrow-pk (car rows)) t))))
+
+;; Build map from list of PKs.
+(def- pks->set ((pks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null pks) acc (pks->set (cdr pks) (put acc (car pks) t))))
+
+;; Test composite B+Tree index (a, b) creation, prefix seek, range scan, DML maintenance, and planner selection.
+(def- test-composite-indexes () -> bool !io
+  (let* ((s0 (st/db-empty-snap "w9-cidx-test"))
+         (sc (dbt/make-tableschema 1 "items" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "a" 'i64 nil "")
+                     (dbt/make-coldef "b" 'i64 nil "") (dbt/make-coldef "tag" 'str nil ""))
+               nil 'local))
+         (s1 (unwrap (st/db-create-table s0 sc) "create items"))
+         (tx0 (fill-items (st/db-txn-begin s1 0 0) 1 1 200))
+         (s2 (commit-tx tx0))
+         ;; Create composite index (a, b) via w9-stage-pure-ddl
+         (cpr (unwrap (w9/w9-stage-pure-ddl (st/db-txn-begin s2 0 0) "CREATE INDEX idx_items_ab ON items (a, b)") "create cidx"))
+         (s3 (commit-tx (car cpr)))
+         ;; 1. Leftmost-prefix equality seek: a = 1
+         (seek1 (unwrap (w9/w9-cidx-seek s3 "idx_items_ab" (list (dbt/DbInt 1))) "cidx seek"))
+         (ref1 (seq-filter-items (st/db-snap-all-rows s3 1) 1 0 0 nil nil))
+         (ok-seek (equal (pk-set seek1 (map)) (pks->set ref1 (map))))
+         ;; 2. Leftmost-prefix equality + range: a = 1 AND b >= 10 AND b <= 20
+         (rng1 (unwrap (w9/w9-cidx-range s3 "idx_items_ab" (list (dbt/DbInt 1)) (dbt/DbInt 10) t (dbt/DbInt 20) t) "cidx range"))
+         (ref2 (seq-filter-items (st/db-snap-all-rows s3 1) 1 10 20 t nil))
+         (ok-rng (and (fx> (len rng1) 0) (equal (pk-set rng1 (map)) (pks->set ref2 (map)))))
+         ;; 3. Incremental DML maintenance (INSERT + UPDATE + DELETE) via w7-validate / w9-maintain-cidxs
+         (tx-dml0 (st/db-txn-begin s3 0 0))
+         (tx-dml1 (unwrap (st/db-txn-put tx-dml0 1 (dbt/make-dbrow 999 (vec (dbt/DbInt 999) (dbt/DbInt 1) (dbt/DbInt 14) (dbt/DbText "new")))) "ins 999"))
+         (tx-dml2 (unwrap (st/db-txn-put tx-dml1 1 (dbt/make-dbrow 6 (vec (dbt/DbInt 6) (dbt/DbInt 1) (dbt/DbInt 16) (dbt/DbText "upd")))) "upd 6"))
+         (tx-dml3 (unwrap (st/db-txn-del tx-dml2 1 11) "del 11"))
+         (tx-dml4 (unwrap (w7/w7-validate tx-dml0 tx-dml3) "maintain cidx"))
+         (s4 (commit-tx tx-dml4))
+         (rng2 (unwrap (w9/w9-cidx-range s4 "idx_items_ab" (list (dbt/DbInt 1)) (dbt/DbInt 10) t (dbt/DbInt 20) t) "cidx range post-dml"))
+         (ref3 (seq-filter-items (st/db-snap-all-rows s4 1) 1 10 20 t nil))
+         (ok-dml (and (has (pk-set rng2 (map)) 999) (has (pk-set rng2 (map)) 6)
+                      (not (has (pk-set rng2 (map)) 11))
+                      (equal (pk-set rng2 (map)) (pks->set ref3 (map)))))
+         ;; 4. Planner selects CompositeIdxSeek and CompositeIdxRange + EXPLAIN ANALYZE
+         (p-seek (unwrap (sp/plan-sql-query s4 "SELECT id FROM items WHERE a = 1" nil) "plan cidx seek"))
+         (p-rng (unwrap (sp/plan-sql-query s4 "SELECT id FROM items WHERE a = 1 AND b >= 10 AND b <= 20" nil) "plan cidx rng"))
+         (ex-seek (sp/format-explain p-seek))
+         (ex-rng (sp/format-explain p-rng))
+         (ea (unwrap (sp/explain-analyze-sql s4 "SELECT id FROM items WHERE a = 1 AND b >= 10 AND b <= 20" nil 125) "explain analyze"))
+         (ok-plan (and (fx>= (string-find ex-seek "CompositeIdxSeek" 0) 0)
+                       (fx>= (string-find ex-rng "CompositeIdxRange" 0) 0)
+                       (fx>= (string-find (car ea) "CompositeIdxRange" 0) 0)
+                       (fx>= (string-find (car ea) "actual rows=" 0) 0)
+                       (fx>= (string-find (car ea) "ms," 0) 0)))
+         ;; 5. Planner chooses NestedLoopJoin for CROSS JOIN and SortMergeJoin for ordered-index equi-join
+         (p-nlj (sp/choose-join-node (sp/PlanSeqScan "a" "" 10 11.0) (sp/PlanSeqScan "b" "" 10 11.0) "a.x < b.y" nil nil))
+         (p-smj (sp/choose-join-node (sp/PlanBtreeRangeScan "a" "i1" "k" "k > 0" 100 50.0)
+                                     (sp/PlanBtreeRangeScan "b" "i2" "k" "k > 0" 100 50.0) "a.k = b.k" t nil))
+         (ok-jplan (and (fx>= (string-find (sp/format-explain p-nlj) "Nested Loop Join" 0) 0)
+                        (fx>= (string-find (sp/format-explain p-smj) "Sort-Merge Join" 0) 0)))
+         (ok (and ok-seek ok-rng ok-dml ok-plan ok-jplan)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "Composite B+Tree Index (a, b) prefix seek + range + DML maintenance + planner/EXPLAIN ANALYZE"
+              (if ok "" (cat " [seek=" (if ok-seek "1" "0") " rng=" (if ok-rng "1" "0")
+                             " dml=" (if ok-dml "1" "0") " plan=" (if ok-plan "1" "0")
+                             " jplan=" (if ok-jplan "1" "0") "]"))))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. Materialized Views (CREATE / staleness / REFRESH / DROP)
+;; ---------------------------------------------------------------------------
+
+;; Build a small emp snapshot for materialized views and admin tests.
+(def- build-emp-snap () -> st/DbSnap
+  (let* ((s0 (st/db-empty-snap "w9-mv-test-00001"))
+         (sc (dbt/make-tableschema 1 "emp" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "dept" 'str nil "")
+                     (dbt/make-coldef "salary" 'i64 nil ""))
+               nil 'local))
+         (s1 (unwrap (st/db-create-table s0 sc) "create emp"))
+         (tx0 (st/db-txn-begin s1 0 0))
+         (tx1 (unwrap (st/db-txn-put tx0 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "eng") (dbt/DbInt 100)))) "e1"))
+         (tx2 (unwrap (st/db-txn-put tx1 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "eng") (dbt/DbInt 150)))) "e2"))
+         (tx3 (unwrap (st/db-txn-put tx2 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "sales") (dbt/DbInt 80)))) "e3")))
+    (commit-tx tx3)))
+
+;; Test CREATE / staleness / REFRESH / DROP MATERIALIZED VIEW.
+(def- test-matviews () -> bool !io
+  (let* ((s0 (build-emp-snap))
+         ;; 1. CREATE MATERIALIZED VIEW
+         (cpr (unwrap (w9/w9-stage-pure-ddl (st/db-txn-begin s0 0 0)
+                        "CREATE MATERIALIZED VIEW dept_totals AS SELECT dept, SUM(salary) AS total FROM emp GROUP BY dept")
+                      "create matview"))
+         (s1 (commit-tx (car cpr)))
+         ;; Query materialized view directly
+         (q1 (unwrap (sqlc/db-sql-query s1 "SELECT dept, total FROM dept_totals ORDER BY dept" nil) "query mv 1"))
+         (r1 (sqlc/sqlcompatresult-rows q1))
+         (ok1 (and (fx= (len r1) 2)
+                   (equal (nth 1 (nth 0 r1)) (dbt/DbInt 250))
+                   (equal (nth 1 (nth 1 r1)) (dbt/DbInt 80))))
+         ;; 2. Mutate base table emp (+500 to eng); materialized view MUST stay stale (250) until REFRESH!
+         (tx-mut (unwrap (st/db-txn-put (st/db-txn-begin s1 0 0) 1
+                           (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbText "eng") (dbt/DbInt 500)))) "ins e4"))
+         (s2 (commit-tx tx-mut))
+         (q2 (unwrap (sqlc/db-sql-query s2 "SELECT dept, total FROM dept_totals ORDER BY dept" nil) "query mv stale"))
+         (ok-stale (equal (nth 1 (nth 0 (sqlc/sqlcompatresult-rows q2))) (dbt/DbInt 250)))
+         ;; 3. REFRESH MATERIALIZED VIEW atomically recomputes eng = 750
+         (rpr (unwrap (w9/w9-stage-pure-ddl (st/db-txn-begin s2 0 0) "REFRESH MATERIALIZED VIEW dept_totals") "refresh mv"))
+         (s3 (commit-tx (car rpr)))
+         (q3 (unwrap (sqlc/db-sql-query s3 "SELECT dept, total FROM dept_totals ORDER BY dept" nil) "query mv fresh"))
+         (ok-fresh (equal (nth 1 (nth 0 (sqlc/sqlcompatresult-rows q3))) (dbt/DbInt 750)))
+         ;; 4. DROP MATERIALIZED VIEW + DROP IF EXISTS idempotency
+         (dpr1 (unwrap (w9/w9-stage-pure-ddl (st/db-txn-begin s3 0 0) "DROP MATERIALIZED VIEW dept_totals") "drop mv"))
+         (s4 (commit-tx (car dpr1)))
+         (q4 (sqlc/db-sql-query s4 "SELECT * FROM dept_totals" nil))
+         (dpr2 (w9/w9-stage-pure-ddl (st/db-txn-begin s4 0 0) "DROP MATERIALIZED VIEW IF EXISTS dept_totals"))
+         (dpr3 (w9/w9-stage-pure-ddl (st/db-txn-begin s4 0 0) "DROP MATERIALIZED VIEW dept_totals"))
+         (ok-drop (and (res/err-p q4) (res/ok-p dpr2) (res/err-p dpr3)))
+         (ok (and ok1 ok-stale ok-fresh ok-drop)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "Materialized Views (CREATE / stale snapshot / atomic REFRESH / DROP [IF EXISTS])"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 4. Larger-than-RAM Paged SQL Tables (50,000 rows in tiny 64-page pool + reopen)
+;; ---------------------------------------------------------------------------
+
+;; Bulk-insert rows [i, n] with val = i * 2 into open pager handle.
+(def- pager-bulk-insert ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx> i n) st
+    (let (((st2 !i64-vec) (pg/pager-put st i (fx* i 2))))
+      (pager-bulk-insert st2 (fx+ i 1) n))))
+
+;; Test CREATE TABLE ... USING pager with 50,000 rows in a 64-page (256 KiB) buffer pool + reopen persistence.
+(def- test-paged-table () -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((tmp (make-tmp-dir))
+         (env0 (w9/w9-pager-env-new tmp 64 0))
+         ;; 1. CREATE TABLE big_kv (...) USING pager
+         (cpr (unwrap (w9/w9-pager-exec env0 "CREATE TABLE big_kv (id INTEGER PRIMARY KEY, val INTEGER) USING pager")
+                      "create paged"))
+         (env1 (car cpr))
+         (pt (get (w9/w9pagerenv-tables env1) "big_kv"))
+         ;; 2. Load 50,000 rows directly into 64-page buffer pool (forces CLOCK evictions!)
+         ((h0 !i64-vec) (w9/w9-paged-open pt))
+         ((h1 !i64-vec) (pager-bulk-insert h0 1 50000))
+         ((h2 !i64-vec) (w9/w9-paged-commit h1))
+         ((h3 !i64-vec) (w9/w9-paged-checkpoint h2))
+         (evicts (i64-vec-ref h3 (pg/pager-ix-evicts)))
+         (_ (w9/w9-paged-close h3))
+         ;; 3. COUNT(*) = 50000, SUM(val) = 2 * (50000 * 50001 / 2) = 2500050000
+         (qc (unwrap (w9/w9-pager-exec env1 "SELECT COUNT(*) FROM big_kv") "paged count"))
+         (qs (unwrap (w9/w9-pager-exec env1 "SELECT SUM(val) FROM big_kv") "paged sum"))
+         ;; 4. PK SELECT, UPDATE, DELETE, and BETWEEN range scan
+         (qp (unwrap (w9/w9-pager-exec env1 "SELECT * FROM big_kv WHERE id = 25000") "paged pk"))
+         (qu (unwrap (w9/w9-pager-exec env1 "UPDATE big_kv SET val = 999999 WHERE id = 25000") "paged upd"))
+         (qd (unwrap (w9/w9-pager-exec env1 "DELETE FROM big_kv WHERE id = 50000") "paged del"))
+         (qr (unwrap (w9/w9-pager-exec env1 "SELECT * FROM big_kv WHERE id BETWEEN 1000 AND 1099") "paged range"))
+         ;; 5. Reopen in a fresh W9PagerEnv pointing to the same directory (persistence check!)
+         (env-re0 (w9/w9-pager-env-new tmp 64 0))
+         (env-re1 (w9/make-w9pagerenv tmp 64 0 (put (map) "big_kv" pt)))
+         (qc2 (unwrap (w9/w9-pager-exec env-re1 "SELECT COUNT(*) FROM big_kv") "reopen count"))
+         (qp2 (unwrap (w9/w9-pager-exec env-re1 "SELECT * FROM big_kv WHERE id = 25000") "reopen pk"))
+         (qdel (unwrap (w9/w9-pager-exec env-re1 "SELECT * FROM big_kv WHERE id = 50000") "reopen deleted"))
+         (_ (rm-tmp-dir tmp))
+         (ok-cnt (equal (car (car (sqlc/sqlcompatresult-rows (cdr qc)))) (dbt/DbInt 50000)))
+         (ok-sum (equal (car (car (sqlc/sqlcompatresult-rows (cdr qs)))) (dbt/DbInt 2500050000)))
+         (ok-pk (equal (nth 1 (car (sqlc/sqlcompatresult-rows (cdr qp)))) (dbt/DbInt 50000)))
+         (ok-upd (fx= (sqlc/sqlcompatresult-changes (cdr qu)) 1))
+         (ok-del (fx= (sqlc/sqlcompatresult-changes (cdr qd)) 1))
+         (ok-rng (fx= (len (sqlc/sqlcompatresult-rows (cdr qr))) 100))
+         (ok-reopen (and (equal (car (car (sqlc/sqlcompatresult-rows (cdr qc2)))) (dbt/DbInt 49999))
+                         (equal (nth 1 (car (sqlc/sqlcompatresult-rows (cdr qp2)))) (dbt/DbInt 999999))
+                         (null (sqlc/sqlcompatresult-rows (cdr qdel)))))
+         (ok (and (fx> evicts 0) ok-cnt ok-sum ok-pk ok-upd ok-del ok-rng ok-reopen)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "Paged SQL Table (USING pager: 50,000 rows in 64-page pool, evicts=" (str evicts)
+              ", COUNT/SUM/PK/BETWEEN/UPDATE/DELETE + reopen persistence)"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 5. SQL Admin Commands (ANALYZE, VACUUM, CHECKPOINT, BACKUP TO + PITR restore)
+;; ---------------------------------------------------------------------------
+
+;; Test ANALYZE stats caching, BACKUP TO + path traversal rejection + PITR restore, VACUUM & CHECKPOINT.
+(def- test-admin-commands () -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((tmp (make-tmp-dir))
+         (db-dir (cat tmp "/diskdb"))
+         (bak-dir (cat tmp "/backup1"))
+         (s0 (build-emp-snap))
+         ;; 1. ANALYZE emp persists stats into __aliendb_w7_catalog and feeds sql_plan
+         (apr (unwrap (w9/w9-stage-pure-ddl (st/db-txn-begin s0 0 0) "ANALYZE emp") "analyze emp"))
+         (s1 (commit-tx (car apr)))
+         (cached (sp/load-cached-stats s1))
+         (emp-st (get cached "emp"))
+         (ok-an (and (not (null emp-st)) (fx= (car emp-st) 3) (fx= (len (cdr emp-st)) 3)))
+         ;; 2. BACKUP TO rejects empty path and path traversal '..' with SQLSTATE 22023
+         (b-empty (w9/w9-exec-admin s1 nil "BACKUP TO ''"))
+         (b-trav (w9/w9-exec-admin s1 nil "BACKUP TO '/tmp/../etc/evil'"))
+         (ok-rej (and (res/err-p b-empty) (res/err-p b-trav)
+                      (match b-trav ((res/Err e) (fx>= (string-find (dbt/db-err-msg e) "22023" 0) 0)) (_ nil))))
+         ;; 3. BACKUP TO valid dir -> verify backup -> pitr-restore exact snapshot parity!
+         (b-ok (unwrap-db (w9/w9-exec-admin s1 nil (cat "BACKUP TO '" bak-dir "'")) "backup to"))
+         (ver (pitr/pitr-verify-backup bak-dir))
+         (rest (unwrap (pitr/pitr-restore bak-dir "" (pitr/PitrTargetLatest)) "pitr restore"))
+         (ok-bak (and (res/ok-p ver)
+                      (fx= (st/db-snap-count rest 1) 3)
+                      (fx= (len (sqlc/sqlcompatresult-rows b-ok)) 1)))
+         ;; 4. VACUUM & CHECKPOINT on a real DiskDb
+         (ddb0 (unwrap (stor/disk-db-create db-dir "w9-admin-db-0001" (stor/DurableWalBuffered) 10000 1048576) "create diskdb"))
+         (sc (dbt/make-tableschema 1 "emp" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "dept" 'str nil "")
+                     (dbt/make-coldef "salary" 'i64 nil ""))
+               nil 'local))
+         (ddb1 (match (stor/disk-db-exec-txn-checked ddb0
+                        (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                          (match (st/db-txn-create-table tx sc)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok tx2)
+                             (match (st/db-txn-put tx2 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "eng") (dbt/DbInt 100))))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok tx3) (res/Ok (cons tx3 t))))))))
+                 ((stor/DiskTxnOk d _) d)
+                 ((stor/DiskTxnErr _ e) (error (cat "diskdb txn failed: " (dbt/db-err-msg e))))))
+         (v-bad (w9/w9-exec-admin (stor/diskdb-snap ddb1) ddb1 "VACUUM nonexistent_tbl"))
+         (v-ok (unwrap (w9/w9-exec-admin (stor/diskdb-snap ddb1) ddb1 "VACUUM emp") "vacuum emp"))
+         (ck-ok (unwrap (w9/w9-exec-admin (stor/diskdb-snap ddb1) ddb1 "CHECKPOINT") "checkpoint"))
+         (_ (stor/disk-db-close ddb1))
+         (_ (rm-tmp-dir tmp))
+         (ok-vac (and (res/err-p v-bad)
+                      (fx= (len (sqlc/sqlcompatresult-rows v-ok)) 1)
+                      (fx= (len (sqlc/sqlcompatresult-rows ck-ok)) 1)))
+         (ok (and ok-an ok-rej ok-bak ok-vac)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "SQL Admin (ANALYZE stats cache, BACKUP TO + path traversal reject + PITR restore, VACUUM, CHECKPOINT)"))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Main Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Run all Wave 9 Track 3 SQL Engine tests.
+(def main () -> str (!io !fs !fs-ro !try !exec)
+  (let* ((_ (say "=== AlienDB Wave 9 Track 3 Production SQL Engine Test Suite ==="))
+         (ok1 (test-joins))
+         (ok2 (test-composite-indexes))
+         (ok3 (test-matviews))
+         (ok4 (test-paged-table))
+         (ok5 (test-admin-commands)))
+    (if (and ok1 ok2 ok3 ok4 ok5)
+      "SQL_W9_ENGINE_ALL_PASS"
+      (error "Wave 9 Track 3 SQL engine test suite failed"))))
