@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge-review OM4(d): a list of untyped map literals must not infer a constrained generic type argument.
+(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))
+
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  ;; Head of a list, or nil when empty.
+  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs))))
+
+(type R (record (:a i64)))
+
+;; Reads :a from the head record of a sequence whose Elem is R.
+(def (h c :where (Seq c) (= (Elem c) R)) ((xs c)) -> i64
+  (let ((r (seq-head xs))) (if (null r) 0 (get r ':a))))
+
+;; Untyped map literal inside (list ...) leaves c undetermined.
+(def main () (h (list (map ':a 4))))
