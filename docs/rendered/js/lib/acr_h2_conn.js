@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 47 fns, 14 structs | 17 effectful]
+// [Alien pure view (js) | 56 fns, 15 structs | 17 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -59,7 +59,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h2_conn
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
 
 // import acr_net as net
 
@@ -72,6 +72,20 @@ class AcrH2Conn__H2PendingData {
     this.data = data;
     this.off = off;
     this.endStream = endStream;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Frames the writer encoded but has not yet handed to the transport (newest first), flushed as one
+ * write; evs holds coordinator events (-1 = control-reply ack, else sid*2+kind) released after it.
+ */
+class AcrH2Conn__H2OutBuf {
+  constructor(chunks, bytes, frames, evs) {
+    this.chunks = chunks;
+    this.bytes = bytes;
+    this.frames = frames;
+    this.evs = evs;
     Object.freeze(this);
   }
 }
@@ -623,6 +637,88 @@ function acr_h2_conn__writerAck(replyTo) {
     send(replyTo, AcrH2Conn__H2WDone(self()));
   }
   return true;
+}
+
+/** Fresh empty writer output batch. */
+/** @returns {AcrH2Conn__H2OutBuf} */
+function acr_h2_conn__outbufNew() {
+  return acr_h2_conn__makeH2outbuf(null, 0n, 0n, null);
+}
+
+/** Append one encoded frame to the batch, keeping wire order. */
+/** @param {AcrH2Conn__H2OutBuf} ob @param {string} wire @returns {AcrH2Conn__H2OutBuf} */
+function acr_h2_conn__outbufPush(ob, wire) {
+  return acr_h2_conn__makeH2outbuf(
+    cons(wire, acr_h2_conn__h2outbufChunks(ob)),
+    al_wrap((acr_h2_conn__h2outbufBytes(ob) + al_len(wire))),
+    al_wrap((acr_h2_conn__h2outbufFrames(ob) + 1n)),
+    acr_h2_conn__h2outbufEvs(ob)
+  );
+}
+
+/** Defer one coordinator event until the bytes buffered so far have been flushed. */
+/** @param {AcrH2Conn__H2OutBuf} ob @param {bigint} ev @returns {AcrH2Conn__H2OutBuf} */
+function acr_h2_conn__outbufDefer(ob, ev) {
+  return acr_h2_conn__h2outbufWithEvs(ob, cons(ev, acr_h2_conn__h2outbufEvs(ob)));
+}
+
+/** Drop the buffered bytes (the transport failed) while keeping the deferred events to deliver. */
+/** @param {AcrH2Conn__H2OutBuf} ob @returns {AcrH2Conn__H2OutBuf} */
+function acr_h2_conn__outbufDropBytes(ob) {
+  return acr_h2_conn__makeH2outbuf(null, 0n, 0n, acr_h2_conn__h2outbufEvs(ob));
+}
+
+/** Concatenate the batch into the single byte string handed to one transport write. */
+/** @param {AcrH2Conn__H2OutBuf} ob @returns {string} */
+function acr_h2_conn__outbufWire(ob) {
+  const cs = acr_h2_conn__h2outbufChunks(ob);
+  if (((!(cs === null)) && (tail(cs) === null))) {
+    return head(cs);
+  } else {
+    return bytesConcat(reverse(cs));
+  }
+}
+
+/** Return t when n more bytes still fit the batch cap (an empty batch always accepts a frame). */
+/** @param {AcrH2Conn__H2OutBuf} ob @param {bigint} n @param {bigint} cap @returns {boolean} */
+function acr_h2_conn__outbufFitsP(ob, n, cap) {
+  return (
+    al_bool((acr_h2_conn__h2outbufBytes(ob) === 0n)) ||
+    al_bool((al_wrap((acr_h2_conn__h2outbufBytes(ob) + n)) <= cap))
+  );
+}
+
+/** Return t when the batch reached its byte cap or 64 frames and must be flushed now. */
+/** @param {AcrH2Conn__H2OutBuf} ob @param {bigint} cap @returns {boolean} */
+function acr_h2_conn__outbufFullP(ob, cap) {
+  return (
+    al_bool((acr_h2_conn__h2outbufBytes(ob) >= cap)) ||
+    al_bool((acr_h2_conn__h2outbufFrames(ob) >= 64n))
+  );
+}
+
+/**
+ * Largest DATA payload to encode next: fill the rest of the batch when the remaining body fits or at
+ * least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
+ * otherwise size a fresh cap-sized frame that flushes the batch first.
+ */
+/** @param {AcrH2Conn__H2OutBuf} ob @param {bigint} cap @param {bigint} rem @returns {bigint} */
+function acr_h2_conn__outbufDataLimit(ob, cap, rem) {
+  const fill = al_wrap((al_wrap((cap - acr_h2_conn__h2outbufBytes(ob))) - 9n));
+  if (((fill >= rem) || (fill >= 1024n))) {
+    return fill;
+  } else {
+    return al_wrap((cap - 9n));
+  }
+}
+
+/** Return t when nothing is buffered and no event awaits a flush. */
+/** @param {AcrH2Conn__H2OutBuf} ob @returns {boolean} */
+function acr_h2_conn__outbufIdleP(ob) {
+  return (
+    al_bool((acr_h2_conn__h2outbufChunks(ob) === null)) &&
+    al_bool((acr_h2_conn__h2outbufEvs(ob) === null))
+  );
 }
 
 /**
