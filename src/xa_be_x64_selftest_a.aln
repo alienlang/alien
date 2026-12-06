@@ -1152,7 +1152,7 @@
              (xa-cmod-xcmstrord cmod0) (xa-cmod-xcmbigs cmod0) (xa-cmod-xcmbigord cmod0)
              (xa-cmod-xcmquos cmod0) (xa-cmod-xcmdata cmod0) (xa-cmod-xcminline cmod0)
              (xa-cmod-xcmlocals cmod0) (xa-cmod-xcmexports cmod0) (xa-cmod-xcmfixparams cmod0)
-             (xa-cmod-xcmprof cmod0) "_p2_" (xa-cmod-xcmpure cmod0) (xa-cmod-xcmo2 cmod0) (xa-cmod-xcmqlbls cmod0)))
+             (xa-cmod-xcmprof cmod0) "_p2_" (xa-cmod-xcmpure cmod0) (xa-cmod-xcmo2 cmod0) (xa-cmod-xcmqlbls cmod0) nil))
          (par-lbl-ok (equal (car (xa-be-x64-new-data-lbl "xjtbl_" (list nil nil par-cmod))) "_p2_xjtbl_1"))
          ;; Negative test: check-ir rejects missing stack guard
          (neg-chk (xa-be-x64-check-ir (list (list 0 "xfn_bad") (list 21)) t 2))

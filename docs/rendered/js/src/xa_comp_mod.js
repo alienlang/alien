@@ -18786,7 +18786,8 @@ function xaAirM4bWorkerCmod(mod, prof) {
     xaCmodXcmobjpfx(mod),
     xaCmodXcmpure(mod),
     xaCmodO2P(mod),
-    xaCmodXcmqlbls(mod)
+    xaCmodXcmqlbls(mod),
+    null
   );
 }
 
@@ -19851,13 +19852,7 @@ function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBas
   const sstf = ((topCres === null) ? sstf0 : xaAirAppendChunkCode(topCres, 4194304n, sstf0));
   const rtdata = xaAirM4bRtDataOpts(bcloRefs, jitSyms);
   const udata = xaAirM4bUserDataQs(modf, tail(iq));
-  return xaStreamFinishElfOpts(
-    sstf,
-    rtdata,
-    udata,
-    0n,
-    (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null)
-  );
+  return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
 }
 
 /**
@@ -19965,13 +19960,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
     );
     const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
     const udata = xaAirM4bUserDataQs(modf, tail(iq));
-    return xaStreamFinishElfOpts(
-      sstf,
-      rtdata,
-      udata,
-      0n,
-      (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null)
-    );
+    return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
   }
 }
 
@@ -20183,13 +20172,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
         );
         const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
         const udata = xaAirM4bUserDataQs(modf, tail(iq));
-        return xaStreamFinishElfOpts(
-          sstf,
-          rtdata,
-          udata,
-          0n,
-          (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null)
-        );
+        return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
       }
     }
   } else {
@@ -20247,13 +20230,7 @@ function xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod) {
   );
   const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
   const udata = xaBuildUserDataPooled(modf);
-  return xaStreamFinishElfOpts(
-    sstf,
-    rtdata,
-    udata,
-    0n,
-    (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null)
-  );
+  return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
 }
 
 /** Default-option M4b build (no profiling, contracts, or tracing). */
@@ -21607,7 +21584,7 @@ function xaObjCliParse(av, opts) {
     } else if (al_equal(a, "--aln-manifest")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "manifest", head(rest)));
     } else {
-      throw new Error(("xa-compile-air-obj-cli: unknown option: " + al_str(a)));
+      return xaDwarfObjCliOpt(a, rest, opts);
     }
   }
 }
@@ -21673,7 +21650,7 @@ function xaCompileAirObjCli() {
   const tcMode = opts.get("tc");
   const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), td);
   xaCompileAirObjOptsStash(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!(opts.get("eval-host") === null))));
-  return 0n;
+  return xaDwarfObjCliPost(opts, outObj);
 }
 
 /**

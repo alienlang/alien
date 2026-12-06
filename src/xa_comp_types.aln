@@ -4026,6 +4026,7 @@
     (cond
       ((or (xa-gtyp-open-uv-p da) (xa-gtyp-open-uv-p db)) t)
       ((xa-gtyp-gradual-union-ok-p da db subst) t)
+      ((xa-sym-union-widen-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
@@ -4041,6 +4042,7 @@
     (cond
       ((xa-gtyp-gradual-union-ok-p da db subst) t)
       ((and (pairp db) (equal (car db) "?")) (xa-gtyp-cov-arg-ok-p da (nth 1 db) subst))
+      ((xa-sym-union-widen-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))

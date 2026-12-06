@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 21 fns, 3 structs | 1 effectful]
+// [Alien pure view (js) | 23 fns, 3 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -125,6 +125,15 @@ function adt_core__scoreResult(opt) {
   return null;
 }
 
+/** Non-negative 61-bit integer refinement alias. */
+/** @typedef {bigint} NonNegI64 */
+
+/** Strictly positive 61-bit integer refinement alias. */
+/** @typedef {bigint} PosI64 */
+
+/** Closed singleton symbol union tagging the outcome of demo. */
+/** @typedef {("pure-ok" | "pure-degraded")} PureStatus */
+
 /** Optional integer score returning nil outside the supported tier range. */
 /** @typedef {(bigint | null)} OptScore */
 
@@ -146,7 +155,7 @@ function adt_core__scoreResult(opt) {
 /** Fixed 3-tuple packing magic tag, version number, and payload value. */
 /** @typedef {[string, bigint, bigint]} HeaderInfo */
 
-/** Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries. */
+/** Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries. */
 /** @typedef {[string, ArenaStats, AdtStats, SimdStats, HeaderInfo]} DemoResult */
 
 /** Generic polymorphic tuple swap demonstrating explicit function-level type parameters. */
@@ -184,12 +193,31 @@ function keepSeed(_f, x) {
 
 /** Caps a refined positive integer at 100 while preserving the >= 0 postcondition. */
 // local
-/** @param {bigint} x @requires (x > 0n) @ensures (result >= 0n) @returns {bigint} */
+/** @param {PosI64} x @returns {NonNegI64} */
 function clampPos(x) {
   if ((x > 100n)) {
     return 100n;
   } else {
     return x;
+  }
+}
+
+/** Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm). */
+// local
+/** @param {PureStatus} st @returns {bigint} */
+function statusCode(st) {
+  switch (st) {
+    case sym("pure-ok"):
+    {
+      return 1n;
+    }
+    case sym("pure-degraded"):
+    {
+      return 0n;
+    }
+    default: {
+      return null;
+    }
   }
 }
 
@@ -211,7 +239,7 @@ function computeAdtNone(fallback) {
 
 /** Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination. */
 // local
-/** @param {Int32Array} iv @param {bigint} rem @requires (rem >= 0n) @returns {Int32Array} */
+/** @param {Int32Array} iv @param {NonNegI64} rem @returns {Int32Array} */
 function bumpI32(iv, rem) {
   // decreases: rem
   if ((rem <= 0n)) {
@@ -224,6 +252,18 @@ function bumpI32(iv, rem) {
     } else {
       return iv;
     }
+  }
+}
+
+/** Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N. */
+// local
+/** @param {Int32Array} a @param {Int32Array} b @returns {NonNegI64} */
+function dotI32(a, b) {
+  const raw = i32VecDot(a, b);
+  if (((raw >= 0n) && (raw <= 1000000n))) {
+    return raw;
+  } else {
+    return 0n;
   }
 }
 
@@ -254,8 +294,7 @@ function makeTagsU8() {
 function simdSummary() {
   const w0 = makeWeightsI32();
   const iv1 = makeBumpedI32();
-  const idotRaw = ((al_len(w0) === al_len(iv1)) ? i32VecDot(w0, iv1) : 0n);
-  const idot = (((idotRaw >= 0n) && (idotRaw <= 1000000n)) ? idotRaw : 0n);
+  const idot = dotI32(w0, iv1);
   const isumRaw = iv1.reduce((a, b) => a + BigInt(b), 0n);
   const isum = (((isumRaw >= 0n) && (isumRaw <= 1000000n)) ? isumRaw : 0n);
   const uv1 = makeTagsU8();
@@ -345,8 +384,9 @@ function demo() {
   const arenaRes = runArenaPass(seedVal, fallback);
   const simd = simdSummary();
   const hdr = makeHeader("ALIEN", 2n, al_vec_ref(arenaRes, 2n));
+  const st = ((statusCode(sym("pure-ok")) === 1n) ? sym("pure-ok") : sym("pure-degraded"));
   return [
-    sym("pure-ok"),
+    st,
     [
       al_vec_ref(arenaRes, 0n),
       al_vec_ref(arenaRes, 1n),

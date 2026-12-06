@@ -2,6 +2,8 @@
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated
+from typing import Literal
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -32,8 +34,11 @@ def al_list_head_or(xs, d):  # head of list or default when empty
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
     return d if len(xs) == 0 else xs[0]
 
-# TCP port number used for local loopback actor node communication.
-type Port = int
+# Valid TCP port number (1..65535) used for local loopback actor node communication.
+type Port = Annotated[int, "refine p: (and (>= p 1) (<= p 65535))"]
+
+# Closed singleton reply tag carried by verified TcpOk messages.
+type TcpOkTag = Literal["tcp-actors-ok"]
 
 # Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = list[int]
@@ -55,7 +60,7 @@ class TcpReq:
 
 @dataclass(frozen=True)
 class TcpOk:
-    tag: str
+    tag: TcpOkTag
     doubled: int
     count: int
 

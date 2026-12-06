@@ -161,12 +161,14 @@
                     (read-head-chunks fd chunks1 ntail tot1 max-bytes dl-ns))))))))))
 
   ;; Fast-path header read: 1-read zero-copy when whole head arrives in 1 packet, O(N) chunked under 1 absolute deadline otherwise.
-  (def- read-head-fast ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64))
+  ;; since-ms > 0 is the previous dispatch time on this connection, which precedes this read, so anchoring the deadline there
+  ;; is never looser than a fresh clock sample and keeps the clock syscall off the keep-alive path.
+  (def- read-head-fast ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (since-ms i64))
     -> (res/Result (pair str i64) i64) !io
     (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
       (if (fx>= hit0 0)
         (if (fx> hit0 max-bytes) (res/Err 431) (res/Ok (cons buf hit0)))
-        (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
+        (let* ((dl-ns (fx+ (if (fx> since-ms 0) (fx* since-ms 1000000) (net/acr-monotonic-ns)) (fx* timeout-ms 1000000)))
                (chunk (net/acr-tcp-read-opt fd 4096 timeout-ms)))
           (if (or (null chunk) (fx= (len chunk) 0))
             (res/Err 0)
@@ -199,14 +201,41 @@
                (up-s (parse-dec-at up 0 (len up) 0)))
           (fx- (fx+ btime up-s) mono-s)))))
 
+  ;; Value of the entry key=digits (key includes the '=') in a NUL-separated environment block searched from i,
+  ;; or -1 when absent.
+  (def- environ-int ((env str) (key str) (i i64)) -> i64
+    (let ((p (string-find env key i)))
+      (cond
+        ((fx< p 0) -1)
+        ((or (fx= p 0) (fx= (byte env (fx- p 1)) 0)) (parse-dec-at env (fx+ p (len key)) (len env) 0))
+        (t (environ-int env key (fx+ p 1))))))
+
+  ;; Largest head + body joined into one write, computed once at startup: half the ACR actor nursery (16 KiB default,
+  ;; ALIEN_ACR_NURSERY_KB clamped to 16..256 like the runtime), since a larger copy is placed in the old generation
+  ;; and its collection churn costs more than a second write.
+  (def- web-join-max () -> i64 (!io !fs-ro)
+    (let* ((env (if (null (sys-stat "/proc/self/environ")) "" (read-file "/proc/self/environ")))
+           (kb (environ-int env "ALIEN_ACR_NURSERY_KB=" 0)))
+      (fx* 512 (cond ((fx< kb 16) 16) ((fx> kb 256) 256) (t kb)))))
+
   ;; Verify request target bytes s[i..end) are visible ASCII (33..126), rejecting CR, LF, NUL, spaces, and controls.
+  ;; Eight bytes per step as two little-endian u32 words: for each word, bit 7 of some byte lane is set iff a byte is
+  ;; > 126 ((w + 0x01010101) | w) or < 33 (the exact hasless(w, 0x21) borrow test), so the OR is zero iff all are valid.
   (def- valid-target-loop ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (if (and (fx>= b 33) (fx<= b 126))
-          (valid-target-loop s (fx+ i 1) end)
-          nil))))
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let ((w0 (bytes-u32-at s i))
+             (w1 (bytes-u32-at s (fx+ i 4))))
+         (if (fx= (fxand (fxor (fxor (fxor (fx+ w0 16843009) w0) (fxand (fx- w0 555819297) (fxxor w0 4294967295)))
+                               (fxor (fxor (fx+ w1 16843009) w1) (fxand (fx- w1 555819297) (fxxor w1 4294967295))))
+                         2155905152)
+                  0)
+           (valid-target-loop s (fx+ i 8) end)
+           nil)))
+      ((fx< i end)
+       (let ((b (byte s i)))
+         (if (and (fx>= b 33) (fx<= b 126)) (valid-target-loop s (fx+ i 1) end) nil)))
+      (t t)))
 
   ;; Read exact target-len bytes into chunks linearly (O(N) via bytes-concat) under absolute deadline-ns.
   (def- read-exact-body-chunks ((fd i64) (chunks (list str)) (tot i64) (target-len i64) (deadline-ns i64))
@@ -336,11 +365,20 @@
                         (cons (cons (wt/ascii-lower (sub buf pos colon)) (if (fx>= vs ve) "" (sub buf vs ve))) acc)
                         has-cl cl chunked host has-host conn-close conn-ka has-auth exp-100)))))))))))))
 
-  ;; Intern common HTTP methods without allocating a substring.
+  ;; First CRLF at or after i, or -1: a word-at-a-time CR scan, falling back to string-find past a bare CR.
+  (def- find-crlf ((s str) (i i64)) -> i64
+    (let ((cr (bytes-find-byte s i 13)))
+      (cond
+        ((fx< cr 0) -1)
+        ((and (fx< (fx+ cr 1) (len s)) (fx= (byte s (fx+ cr 1)) 10)) cr)
+        (t (string-find s "\r\n" (fx+ cr 1))))))
+
+  ;; Intern common HTTP methods without allocating a substring. "GET " is compared as one little-endian u32 word
+  ;; (sp1 = off + 3 guarantees the trailing space).
   (def- intern-method ((buf str) (off i64) (sp1 i64)) -> str
     (let ((n (fx- sp1 off)))
       (cond
-        ((and (fx= n 3) (string-eq-at buf off "GET")) "GET")
+        ((and (fx= n 3) (fx= (bytes-u32-at buf off) 542393671)) "GET")
         ((and (fx= n 4) (string-eq-at buf off "POST")) "POST")
         ((and (fx= n 3) (string-eq-at buf off "PUT")) "PUT")
         ((and (fx= n 4) (string-eq-at buf off "HEAD")) "HEAD")
@@ -353,12 +391,18 @@
 
   ;; Recognize precisely the complete Host-only or Host + keep-alive header block.
   ;; No unchecked fields or bytes can be skipped; every other shape uses the strict general parser.
+  ;; Word compares are the little-endian u32 encodings of "Host", "Conn", "ecti", "on: ", "keep" and "-ali".
   (def- minimal-h1-head ((buf str) (pos i64) (end i64) (method str) (path str) (query str)) -> (? H1Head)
-    (if (and (fx> (fx- end pos) 6) (string-eq-at buf pos "Host: "))
-      (let* ((eol (string-find buf "\r\n" (fx+ pos 6)))
+    (if (and (fx> (fx- end pos) 6) (fx= (bytes-u32-at buf pos) 1953722184)
+             (fx= (byte buf (fx+ pos 4)) 58) (fx= (byte buf (fx+ pos 5)) 32))
+      (let* ((eol (find-crlf buf (fx+ pos 6)))
+             (c (fx+ eol 2))
              (host-only (fx= eol end))
              (with-conn (and (fx>= eol pos) (fx= (fx- end eol) 24)
-                             (string-eq-at buf (fx+ eol 2) "Connection: keep-alive"))))
+                             (fx= (bytes-u32-at buf c) 1852731203) (fx= (bytes-u32-at buf (fx+ c 4)) 1769235301)
+                             (fx= (bytes-u32-at buf (fx+ c 8)) 540700271) (fx= (bytes-u32-at buf (fx+ c 12)) 1885693291)
+                             (fx= (bytes-u32-at buf (fx+ c 16)) 1768710445)
+                             (fx= (byte buf (fx+ c 20)) 118) (fx= (byte buf (fx+ c 21)) 101))))
         (if (or host-only with-conn)
           (let ((host (parse-host-value buf (fx+ pos 6) eol)))
             (if (null host)
@@ -371,24 +415,27 @@
 
   ;; Parse a head in place without copying bytes from preceding or following requests.
   (def- parse-h1-at ((buf str) (off i64) (hdr-end i64)) -> (res/Result H1Head i64)
-    (let ((line-end (string-find buf "\r\n" off)))
+    (let ((line-end (find-crlf buf off)))
       (cond
+        ((fx> hdr-end (len buf)) (res/Err 400))
         ((or (fx< line-end off) (fx> line-end hdr-end) (fx> (fx- line-end off) (wt/WEB-MAX-REQ-LINE))) (res/Err 414))
         (t
-         (let* ((sp1 (bytes-find-byte-in buf off line-end 32))
-                (sp2 (if (fx>= sp1 0) (bytes-find-byte-in buf (fx+ sp1 1) line-end 32) -1)))
+         (let* ((sp1 (bytes-find-byte buf off 32))
+                (sp2 (if (and (fx>= sp1 0) (fx< sp1 line-end)) (bytes-find-byte buf (fx+ sp1 1) 32) -1)))
            (if (or (fx<= sp1 off) (fx<= sp2 (fx+ sp1 1)) (fx>= sp2 line-end))
              (res/Err 400)
              (let* ((ver-len (fx- line-end (fx+ sp2 1)))
+                    (http-w (and (fx= ver-len 8) (fx= (bytes-u32-at buf (fx+ sp2 1)) 1347703880)))
+                    (minor-w (if http-w (bytes-u32-at buf (fx+ sp2 5)) 0))
                     (ver (cond
-                           ((and (fx= ver-len 8) (string-eq-at buf (fx+ sp2 1) "HTTP/1.1")) "HTTP/1.1")
-                           ((and (fx= ver-len 8) (string-eq-at buf (fx+ sp2 1) "HTTP/1.0")) "HTTP/1.0")
+                           ((fx= minor-w 825110831) "HTTP/1.1")
+                           ((fx= minor-w 808333615) "HTTP/1.0")
                            (t "")))
                     (method (intern-method buf off sp1)))
                (cond
                  ((fx= (len ver) 0) (res/Err 505))
                  ((fx= (len method) 0) (res/Err 400))
-                 ((equal method "TRACE") (res/Err 405))
+                 ((and (fx= (len method) 5) (equal method "TRACE")) (res/Err 405))
                  ((or (not (fx= (byte buf (fx+ sp1 1)) 47)) (not (valid-target-loop buf (fx+ sp1 1) sp2))) (res/Err 400))
                  (t
                   (let* ((tstart (fx+ sp1 1))
@@ -397,7 +444,7 @@
                          (path (sub buf tstart (if has-q qpos0 sp2)))
                          (raw-q (if has-q (sub buf (fx+ qpos0 1) sp2) ""))
                          (pos (fx+ line-end 2))
-                         (h11 (equal ver "HTTP/1.1"))
+                         (h11 (fx= minor-w 825110831))
                          (simple (if h11 (minimal-h1-head buf pos hdr-end method path raw-q) nil)))
                     (if (not (null simple))
                       (res/Ok simple)
@@ -468,12 +515,15 @@
           (t (check-resp-hdrs (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt)))))))
 
   ;; Enforce the Content-Type rules for the response body variant before emission.
+  ;; Non-final (1xx) and out-of-range statuses are rejected so they can never be framed as a final response.
   (def- check-response ((resp wt/WebResp)) -> (? str)
     (let ((hs (wt/webresp-headers resp)))
-      (match (wt/webresp-body resp)
-        ((wt/RespBytes b) (check-resp-hdrs hs (wt/webresp-raw-html-unsafe resp) (fx> (len b) 0) 0))
-        ((wt/RespAssetId _) (check-resp-hdrs hs nil nil 0))
-        (_ (check-resp-hdrs hs t nil 0)))))
+      (if (not (wt/resp-status-final-p (wt/webresp-status resp)))
+        "response status must be a final status (200..599)"
+        (match (wt/webresp-body resp)
+          ((wt/RespBytes b) (check-resp-hdrs hs (wt/webresp-raw-html-unsafe resp) (fx> (len b) 0) 0))
+          ((wt/RespAssetId _) (check-resp-hdrs hs nil nil 0))
+          (_ (check-resp-hdrs hs t nil 0))))))
 
   ;; Extract the representation bytes without copying; manifest assets use the separate sendfile path.
   (def- response-bytes ((resp wt/WebResp)) -> str
@@ -482,26 +532,76 @@
       ((wt/RespHtml doc) (html/safehtml-bytes doc))
       (_ "")))
 
-  ;; Append already validated headers and authoritative framing straight into the connection batch.
-  (def- append-response-head! ((resp wt/WebResp) (cl i64) (ka bool) (sb !strbuf)) -> !strbuf
-    (let* ((st (wt/webresp-status resp))
-           ((sb0 !strbuf) (if (fx= st 200)
-                            (strbuf-push-str! sb "HTTP/1.1 200 OK\r\n")
-                            (strbuf-push-str! sb (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n"))))
-           ((sb1 !strbuf) (emit-resp-hdrs! (wt/webresp-headers resp) sb0))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 "x-content-type-options: nosniff\r\n"))
-           ((sb3 !strbuf) (if (wt/resp-status-bodyless-p st)
-                            sb2
-                            (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb2 "content-length: ") cl) "\r\n"))))
-      (strbuf-push-str! sb3 (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))))
+  ;; Serialize the response head up to the framing values: status line, already validated caller headers (minus
+  ;; server-owned framing fields), canonical nosniff, and the "content-length: " name unless the status is bodyless.
+  (def- resp-head-prefix ((st i64) (hs (list (pair str str)))) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 (if (fx= st 200)
+                                                 "HTTP/1.1 200 OK\r\n"
+                                                 (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n"))))
+           ((sb2 !strbuf) (strbuf-push-str! (emit-resp-hdrs! hs sb1) "x-content-type-options: nosniff\r\n")))
+      (strbuf-to-str (if (wt/resp-status-bodyless-p st) sb2 (strbuf-push-str! sb2 "content-length: ")))))
+
+  ;; Content-Type check flags of a body variant, exactly as check-response derives them: active HTML media types are
+  ;; allowed except for plain RespBytes / manifest assets, and only a non-empty RespBytes needs an explicit type.
+  (def- body-allows-html-p ((body wt/RespBody) (raw-html bool)) -> bool
+    (match body
+      ((wt/RespBytes _) raw-html)
+      ((wt/RespAssetId _) nil)
+      (_ t)))
+
+  ;; Second check flag: true only for a non-empty RespBytes body.
+  (def- body-needs-ct-p ((body wt/RespBody)) -> bool
+    (match body
+      ((wt/RespBytes b) (fx> (len b) 0))
+      (_ nil)))
+
+  ;; Per-connection cache of the last validated response head prefix, keyed by status and header list identity,
+  ;; with the check flags it passed under. join-max is the connection's fixed largest body joined with its head into
+  ;; one write (see web-join-max).
+  (struct HdrCache
+    (hs (list (pair str str)))
+    (status i64)
+    (prefix str)
+    (join-max i64)
+    (allow-html bool)
+    (need-ct bool))
+
+  ;; Return the validated head prefix for resp as a (possibly reused) cache entry. check-resp-hdrs is monotone in its
+  ;; flags (disallowing HTML or requiring a Content-Type only adds failures), so an identical (eq) immutable list with
+  ;; the same status that passed under flags at least as strict is reused without revalidation or reserialization.
+  ;; Misses run the full check (final status plus headers), so only final statuses ever enter the cache; nil when
+  ;; resp is invalid.
+  (def- resp-hdr-cache ((resp wt/WebResp) (hc HdrCache)) -> (? HdrCache)
+    (match resp
+      ((wt/WebResp st hs _ body raw-html)
+       (match hc
+         ((HdrCache chs cst _ jmax c-html c-ct)
+          (let ((a (body-allows-html-p body raw-html))
+                (n (body-needs-ct-p body)))
+            (cond
+              ((and (pairp hs) (eq hs chs) (fx= st cst) (or (not c-html) a) (or c-ct (not n))) hc)
+              ((not (wt/resp-status-final-p st)) nil)
+              ((not (null (check-resp-hdrs hs a n 0))) nil)
+              (t (make-hdrcache hs st (resp-head-prefix st hs) jmax a n)))))))))
+
+  ;; Append a validated head prefix and the authoritative Content-Length / Connection framing to the batch.
+  (def- append-response-head! ((st i64) (prefix str) (cl i64) (ka bool) (sb !strbuf)) -> !strbuf
+    (let (((sb0 !strbuf) (strbuf-push-str! sb prefix)))
+      (if (wt/resp-status-bodyless-p st)
+        (strbuf-push-str! sb0 (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
+        (strbuf-push-str! (strbuf-push-i64! sb0 cl)
+          (if ka "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n")))))
 
   ;; Serialize a standalone, validated HTTP/1.1 response as a flat wire string.
   (def web-serialize-h1-response ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result str str)
     (let ((err (check-response resp)))
       (if (null err)
         (let* ((body (response-bytes resp))
-               ((sb !strbuf) (append-response-head! resp (len body) keep-alive (strbuf-new 256))))
-          (res/Ok (strbuf-to-str (if (or is-head (wt/resp-status-bodyless-p (wt/webresp-status resp)))
+               (st (wt/webresp-status resp))
+               ((sb !strbuf) (append-response-head! st (resp-head-prefix st (wt/webresp-headers resp))
+                               (len body) keep-alive (strbuf-new 256))))
+          (res/Ok (strbuf-to-str (if (or is-head (wt/resp-status-bodyless-p st))
                                   sb (strbuf-push-str! sb body)))))
         (res/Err err))))
 
@@ -553,103 +653,129 @@
     (if (and (flush-http fd (strbuf-to-str sb) tmo) (fx> st 0)) (write-err-close fd st (wt/http-status-reason st)) nil)
     nil)
 
-  ;; Write medium bodies with one concatenation and send; stream larger bodies without copying them.
-  (def- send-body-h1 ((fd i64) (head str) (body str) (tmo i64)) -> bool !io
-    (if (fx< (len body) 32768)
+  ;; Join a medium body with its head into one write while the joined copy stays a young allocation (below join-max);
+  ;; send larger bodies as a second write instead of copying them into an old-generation buffer.
+  (def- send-body-h1 ((fd i64) (head str) (body str) (tmo i64) (join-max i64)) -> bool !io
+    (if (fx< (fx+ (len head) (len body)) join-max)
       (flush-http fd (cat head body) tmo)
       (and (flush-http fd head tmo) (flush-http fd body tmo))))
 
   ;; Append a complete small response, using a separate path for medium/large bodies and sendfile assets.
+  ;; hc is the connection's validated head-prefix cache; the dispatch time is handed on to the next head read.
   (def- (respond-http !e) ((fd i64) (raw str) (next i64) (hd H1Head) (handled i64) (wall-off-s i64)
-                           (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf))
+                           (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
+                           (hc HdrCache))
     -> bool (!io !fs-ro !e)
-    (let* ((cl (h1head-content-len hd))
-           (method (h1head-method hd))
-           (ka (and (h1head-keep-alive hd) (fx< (fx+ handled 1) (webserveropts-max-ka-reqs opts))))
-           (req (wt/make-webreq (wt/ProtoH1) method (h1head-path hd) (h1head-raw-query hd) (h1head-authority hd)
-                  (h1head-headers hd) #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes (sub raw (h1head-body-start hd) next)))
-                  "" "" 0 ""))
-           (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
-           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
-           (head (equal method "HEAD"))
-           (tmo (webserveropts-body-timeout-ms opts))
-           (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
-      (match (wt/webresp-body resp)
-        ((wt/RespAssetId aid)
-         (if (flush-http fd (strbuf-to-str sb) tmo)
-           (let ((a (get (webserveropts-assets opts) aid)))
-             (cond
-               ((null a) (write-err-close fd 404 "Asset Not Found") nil)
-               ((send-asset-h1 fd resp a head ka tmo)
-                (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler (reset-http! sb)))
-               (t nil)))
-           nil))
-        (_
-         (if (not (null (check-response resp)))
-           (fail-http fd sb tmo 500)
-           (let* ((body (response-bytes resp))
-                  (blen (len body))
-                  (omit (or head (wt/resp-status-bodyless-p (wt/webresp-status resp))))
-                  ((hdr !strbuf) (append-response-head! resp blen ka sb)))
-             (if (and (not omit) (fx>= blen 4096))
-               (and (send-body-h1 fd (strbuf-to-str hdr) body tmo) ka
-                    (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler (reset-http! hdr)))
-               (let (((out !strbuf) (if (or omit (fx= blen 0)) hdr (strbuf-push-str! hdr body))))
-                 (if (or (not ka) (fx>= (strbuf-len out) 8192))
-                   (and (flush-http fd (strbuf-to-str out) tmo) ka
-                        (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler (reset-http! out)))
-                   (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler out))))))))))
+    (match hd
+      ((H1Head method path raw-q _ authority hdrs cl _ _ keep-alive _ body-start)
+       (let* ((ka (and keep-alive (fx< (fx+ handled 1) (webserveropts-max-ka-reqs opts))))
+              (req (wt/make-webreq (wt/ProtoH1) method path raw-q authority
+                     hdrs #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes (sub raw body-start next)))
+                     "" "" 0 ""))
+              (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
+              (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
+              (head (and (fx= (len method) 4) (equal method "HEAD")))
+              (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
+         (match resp
+           ((wt/WebResp _ _ _ (wt/RespAssetId aid) _)
+            (respond-asset fd raw next resp aid head ka handled wall-off-s opts handler sb hc mono-ms))
+           (_ (emit-http fd raw next resp head ka handled wall-off-s opts handler sb hc mono-ms)))))))
+
+  ;; Serve a manifest asset response after flushing earlier replies; unknown ids get 404 and close.
+  (def- (respond-asset !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (aid str) (head bool) (ka bool)
+                            (handled i64) (wall-off-s i64) (opts WebServerOpts)
+                            (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (hc HdrCache) (mono-ms i64))
+    -> bool (!io !fs-ro !e)
+    (let ((tmo (webserveropts-body-timeout-ms opts)))
+      (if (flush-http fd (strbuf-to-str sb) tmo)
+        (let ((a (get (webserveropts-assets opts) aid)))
+          (cond
+            ((null a) (write-err-close fd 404 "Asset Not Found") nil)
+            ((send-asset-h1 fd resp a head ka tmo)
+             (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler (reset-http! sb) hc mono-ms))
+            (t nil)))
+        nil)))
+
+  ;; Validate (or reuse the cached validation of) a non-asset response, then batch, flush or stream it.
+  (def- (emit-http !e) ((fd i64) (raw str) (next i64) (resp wt/WebResp) (head bool) (ka bool)
+                        (handled i64) (wall-off-s i64) (opts WebServerOpts)
+                        (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (hc HdrCache) (mono-ms i64))
+    -> bool (!io !fs-ro !e)
+    (let ((hc1 (resp-hdr-cache resp hc))
+          (tmo (webserveropts-body-timeout-ms opts))
+          (h1 (fx+ handled 1)))
+      (if (null hc1)
+        (fail-http fd sb tmo 500)
+        (let* ((body (response-bytes resp))
+               (blen (len body))
+               (st (hdrcache-status hc1))
+               (omit (or head (wt/resp-status-bodyless-p st)))
+               ((hdr !strbuf) (append-response-head! st (hdrcache-prefix hc1) blen ka sb)))
+          (if (and (not omit) (fx>= blen 4096))
+            (and (send-body-h1 fd (strbuf-to-str hdr) body tmo (hdrcache-join-max hc1)) ka
+                 (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! hdr) hc1 mono-ms))
+            (let (((out !strbuf) (if (or omit (fx= blen 0)) hdr (strbuf-push-str! hdr body))))
+              (if (or (not ka) (fx>= (strbuf-len out) 8192))
+                (and (flush-http fd (strbuf-to-str out) tmo) ka
+                     (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! out) hc1 mono-ms))
+                (conn-loop fd raw next h1 wall-off-s opts handler out hc1 mono-ms))))))))
 
   ;; Flush earlier replies before any blocking body read or handler invocation, which may raise an error.
   (def- (handle-http-head !e) ((fd i64) (raw str) (off i64) (hend i64) (handled i64) (wall-off-s i64)
-                               (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf))
+                               (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
+                               (hc HdrCache))
     -> bool (!io !fs-ro !e)
-    (let ((tmo (webserveropts-body-timeout-ms opts)))
-      (match (parse-h1-at raw off hend)
+    (match opts
+      ((WebServerOpts _ _ _ _ tmo max-body _ _)
+       (match (parse-h1-at raw off hend)
         ((res/Err st) (fail-http fd sb tmo st))
         ((res/Ok hd)
-         (let* ((cl (h1head-content-len hd))
-                (next (fx+ (h1head-body-start hd) cl)))
-           (cond
-             ((h1head-chunked hd) (fail-http fd sb tmo 411))
-             ((fx> cl (webserveropts-max-body-bytes opts)) (fail-http fd sb tmo 413))
-             ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
-             ((fx<= next (len raw)) (respond-http fd raw next hd handled wall-off-s opts handler (reset-http! sb)))
-             ((and (h1head-expect-100 hd) (not (write-all-loop fd "HTTP/1.1 100 Continue\r\n\r\n" 0 25 5000))) nil)
-             (t
-              (match (read-exact-body fd raw next (fx+ (net/acr-monotonic-ns) (fx* tmo 1000000)))
-                ((res/Err st) (write-err-close fd st (wt/http-status-reason st)) nil)
-                ((res/Ok full) (respond-http fd full next hd handled wall-off-s opts handler (reset-http! sb)))))))))))
+         (match hd
+           ((H1Head _ _ _ _ _ _ cl _ chunked _ exp100 body-start)
+            (let ((next (fx+ body-start cl)))
+              (cond
+                (chunked (fail-http fd sb tmo 411))
+                ((fx> cl max-body) (fail-http fd sb tmo 413))
+                ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
+                ((fx<= next (len raw)) (respond-http fd raw next hd handled wall-off-s opts handler (reset-http! sb) hc))
+                ((and exp100 (not (write-all-loop fd "HTTP/1.1 100 Continue\r\n\r\n" 0 25 5000))) nil)
+                (t
+                 (match (read-exact-body fd raw next (fx+ (net/acr-monotonic-ns) (fx* tmo 1000000)))
+                   ((res/Err st) (write-err-close fd st (wt/http-status-reason st)) nil)
+                   ((res/Ok full) (respond-http fd full next hd handled wall-off-s opts handler (reset-http! sb) hc)))))))))))))
 
-  ;; Drain complete heads by cursor; compact carry only when more input is needed.
+  ;; Drain complete heads by cursor; compact carry only when more input is needed. since-ms is the previous
+  ;; dispatch time (0 before the first request) and anchors the next head-read deadline.
   (def- (conn-loop !e) ((fd i64) (buf str) (off i64) (handled i64) (wall-off-s i64) (opts WebServerOpts)
-                        (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)) -> bool (!io !fs-ro !e)
+                        (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
+                        (hc HdrCache) (since-ms i64)) -> bool (!io !fs-ro !e)
     (let* ((n (len buf))
            (hit (if (fx< off n) (string-find buf "\r\n\r\n" off) -1))
-           (max-head (wt/WEB-MAX-HEADER-BYTES))
-           (tmo (webserveropts-body-timeout-ms opts)))
-      (cond
+           (max-head (wt/WEB-MAX-HEADER-BYTES)))
+      (match opts
+        ((WebServerOpts _ _ hdr-tmo idle-tmo tmo _ _ _)
+         (cond
         ((fx>= hit off)
          (if (fx> (fx- hit off) max-head)
            (fail-http fd sb tmo 431)
-           (handle-http-head fd buf off hit handled wall-off-s opts handler sb)))
+           (handle-http-head fd buf off hit handled wall-off-s opts handler sb hc)))
         ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
         (t
          (let ((carry (cond ((fx= off n) "") ((fx= off 0) buf) (t (sub buf off n))))
-               (rd-tmo (if (fx= handled 0) (webserveropts-header-timeout-ms opts) (webserveropts-idle-timeout-ms opts))))
-           (match (read-head-fast fd carry max-head rd-tmo)
+               (rd-tmo (if (fx= handled 0) hdr-tmo idle-tmo)))
+           (match (read-head-fast fd carry max-head rd-tmo since-ms)
              ((res/Err st) (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil) nil)
-             ((res/Ok hp) (handle-http-head fd (car hp) 0 (cdr hp) handled wall-off-s opts handler (reset-http! sb)))))))))
+             ((res/Ok hp) (handle-http-head fd (car hp) 0 (cdr hp) handled wall-off-s opts handler (reset-http! sb) hc))))))))))
 
-  ;; Drain pending connection DOWN notices non-blockingly, closing cfd as fallback if the connection actor crashed!
+  ;; The acceptor is the single closer of accepted sockets: close cfd once after its worker exits for any reason.
+  (def- reap-conn ((am (map (pid sym) i64)) (from (pid sym))) -> (map (pid sym) i64) !io
+    (let ((cfd (get am from)))
+      (if (null cfd) am (progn (net/acr-tcp-close cfd) (del am from)))))
+
+  ;; Drain pending connection DOWN notices non-blockingly, reclaiming each finished worker's socket.
   (def- drain-downs ((active-map (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
     (recv-match
-      ((list 'down from reason)
-       (let ((cfd (get active-map from)))
-         (if (and (not (null cfd)) (not (eq reason 'normal)))
-           (net/acr-tcp-close cfd)
-           nil)
-         (drain-downs (del active-map from))))
+      ((list 'down from _reason) (drain-downs (reap-conn active-map from)))
       ((:after 0) active-map)))
 
   ;; Terminate all active worker actors on shutdown and wait for their DOWN notices so no FDs are orphaned.
@@ -674,10 +800,7 @@
         (if (fx<= rem-ms 0)
           (close-remaining-fds (map-keys am) am)
           (recv-match
-            ((list 'down from reason)
-             (let ((cfd (get am from)))
-               (if (and (not (null cfd)) (not (eq reason 'normal))) (net/acr-tcp-close cfd) nil)
-               (shutdown-drain-workers (del am from) dl-ns)))
+            ((list 'down from _reason) (shutdown-drain-workers (reap-conn am from) dl-ns))
             ((:after rem-ms) (close-remaining-fds (map-keys am) am)))))))
 
   ;; Check non-blockingly whether a stop signal arrived at this acceptor actor.
@@ -687,7 +810,8 @@
       ((:after 0) nil)))
 
   ;; Acceptor loop enforcing per-acceptor SocketBudget slice, crash-safe FD close, and clean worker drain on stop.
-  (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (cap i64) (wall-off-s i64) (opts WebServerOpts)
+  (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (cap i64) (wall-off-s i64) (join-max i64)
+                            (opts WebServerOpts)
                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !actors !e)
     (let ((am1 (drain-downs active-map)))
       (if (stop-requested-p)
@@ -697,18 +821,17 @@
           (shutdown-drain-workers am1 (fx+ (net/acr-monotonic-ns) 1000000000)))
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (cond
-            ((null cfd) (acceptor-loop lfd am1 cap wall-off-s opts handler))
+            ((null cfd) (acceptor-loop lfd am1 cap wall-off-s join-max opts handler))
             ((fx>= (len (map-keys am1)) cap)
              (net/acr-tcp-close cfd)
-             (acceptor-loop lfd am1 cap wall-off-s opts handler))
+             (acceptor-loop lfd am1 cap wall-off-s join-max opts handler))
             (t
              (let (((p (pid sym))
                     (spawn (lambda ()
-                             (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512))
-                             (net/acr-tcp-close cfd))
+                             (conn-loop cfd "" 0 0 wall-off-s opts handler (strbuf-new 512) (make-hdrcache nil 0 "" join-max t nil) 0))
                            nil)))
                (monitor p)
-               (acceptor-loop lfd (put am1 p cfd) cap wall-off-s opts handler))))))))
+               (acceptor-loop lfd (put am1 p cfd) cap wall-off-s join-max opts handler))))))))
 
   ;; Close a list of unbound/rolled-back listener FDs cleanly (single-owner close before any acceptor spawns).
   (def- close-lfds ((lfds (list i64))) -> bool !io
@@ -726,14 +849,14 @@
           (bind-all-lfds port (fx+ i 1) n (cons (car lp) lfds) (if (fx= i 0) (cdr lp) bound-port))))))
 
   ;; Phase 2 startup: spawn one acceptor actor per already-bound listener FD.
-  (def- (spawn-bound-acceptors !e) ((lfds (list i64)) (per-cap i64) (wall-off-s i64) (opts WebServerOpts)
+  (def- (spawn-bound-acceptors !e) ((lfds (list i64)) (per-cap i64) (wall-off-s i64) (join-max i64) (opts WebServerOpts)
                                     (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
                                     (pids (list (pid sym)))) -> (list (pid sym)) (!io !fs-ro !actors !e)
     (if (null lfds)
       (reverse pids)
       (let* ((lfd (car lfds))
-             ((ap (pid sym)) (spawn (lambda () (acceptor-loop lfd (map) per-cap wall-off-s opts handler)) nil)))
-        (spawn-bound-acceptors (cdr lfds) per-cap wall-off-s opts handler (cons ap pids)))))
+             ((ap (pid sym)) (spawn (lambda () (acceptor-loop lfd (map) per-cap wall-off-s join-max opts handler)) nil)))
+        (spawn-bound-acceptors (cdr lfds) per-cap wall-off-s join-max opts handler (cons ap pids)))))
 
   ;; Start HTTP/1.1 with listener-aware SocketBudget and a hard body cap. Handlers run in wire order;
   ;; completed replies are flushed before invoking the next handler, even for pipelined requests.
@@ -762,7 +885,7 @@
               (let* ((bp (car bp-lfds))
                      (lfds (cdr bp-lfds))
                      (wall-off-s (web-wall-clock-offset-s))
-                     (pids (spawn-bound-acceptors lfds per-cap wall-off-s opts1 handler nil)))
+                     (pids (spawn-bound-acceptors lfds per-cap wall-off-s (web-join-max) opts1 handler nil)))
                 (res/Ok (make-webserver bp pids lfds))))))))))
 
   ;; Start an AlienWeb HTTP/1.1 server with default hardened options.

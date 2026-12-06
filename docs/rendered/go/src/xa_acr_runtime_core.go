@@ -1959,6 +1959,45 @@ func xaAcrRtCoreTcPoolGet() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_acr_pagesz",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("pg"),
+						alSym("i64"),
+						[]any{
+							alSym("load-acq"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_pgsz"}},
+							0,
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("pg"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("pg"), []any{alSym("call"), "rt_acr_probe_pagesz"}},
+						[]any{
+							alSym("store-rel"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_pgsz"}},
+							0,
+							[]any{alSym("if"), []any{alSym("=="), alSym("pg"), 0}, -1, alSym("pg")},
+						},
+					},
+				},
+				[]any{alSym("ret"), []any{alSym("if"), []any{alSym("<"), alSym("pg"), 0}, 0, alSym("pg")}},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_acr_madvise_inward",
 			[]any{[]any{alSym("lo"), alSym("i64")}, []any{alSym("hi"), alSym("i64")}},
 			alSym("->"),
@@ -1972,38 +2011,7 @@ func xaAcrRtCoreTcPoolGet() any {
 					[]any{alSym("apple"), []any{alSym("set!"), alSym("pg"), 16384}},
 					[]any{
 						alSym("portable"),
-						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("set!"),
-								alSym("pg"),
-								[]any{
-									alSym("load-acq"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_pgsz"}},
-									0,
-								},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("=="), alSym("pg"), 0},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("set!"), alSym("pg"), []any{alSym("call"), "rt_acr_probe_pagesz"}},
-									[]any{
-										alSym("if"),
-										[]any{alSym("!="), alSym("pg"), 0},
-										[]any{
-											alSym("store-rel"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_pgsz"}},
-											0,
-											alSym("pg"),
-										},
-									},
-								},
-							},
-						},
+						[]any{alSym("set!"), alSym("pg"), []any{alSym("call"), "rt_acr_pagesz"}},
 					},
 				},
 				[]any{alSym("call-void"), "rt_acr_madvise_pages", alSym("lo"), alSym("hi"), alSym("pg")},
@@ -2051,16 +2059,7 @@ func xaAcrRtCoreTcPoolGet() any {
 					[]any{alSym("apple"), []any{alSym("set!"), alSym("pg"), 16384}},
 					[]any{
 						alSym("portable"),
-						[]any{
-							alSym("set!"),
-							alSym("pg"),
-							[]any{
-								alSym("load-acq"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_pgsz"}},
-								0,
-							},
-						},
+						[]any{alSym("set!"), alSym("pg"), []any{alSym("call"), "rt_acr_pagesz"}},
 					},
 				},
 				[]any{alSym("if"), []any{alSym("=="), alSym("pg"), 0}, []any{alSym("ret")}},

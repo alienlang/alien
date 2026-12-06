@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 223 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3763,6 +3763,15 @@ export function xaRtBssBindLabels(labels: unknown, base: unknown, tbl: unknown):
  * `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
  */
 export function xaStreamFinishElfOpts(sst: unknown, rtdata: unknown, udata: unknown, bsssize: unknown, noteDesc: unknown): unknown {
+  return al_at(xaStreamFinishElfParts(sst, rtdata, udata, bsssize, noteDesc), 0n);
+}
+
+/**
+ * `xa-stream-finish-elf-opts` that also returns the final layout, `#(elf labels code-end data-off data-size
+ * data-memsize note-p)`: elf is the packed image and labels the final label -> address table, from which a `-g`
+ * build (src/xa_dwarf.aln) describes the unchanged image.
+ */
+export function xaStreamFinishElfParts(sst: unknown, rtdata: unknown, udata: unknown, bsssize: unknown, noteDesc: unknown): unknown {
   const vbase = 4194304n;
   const codeend = head(sst);
   const tbl1 = nth(1n, sst);
@@ -3796,7 +3805,7 @@ export function xaStreamFinishElfOpts(sst: unknown, rtdata: unknown, udata: unkn
   const h3 = (al_truthy(noteP) ? xaPushAirJitNoteRaw(vbase, noteDesc, h2) : h2);
   const chunks = xaRevPrepend(h3, bodychunks);
   const totbytes = (dataoff + datasz);
-  return cons(totbytes, chunks);
+  return [cons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, noteP];
 }
 
 /** Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses. */

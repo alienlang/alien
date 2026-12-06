@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 871 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 872 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -49,8 +49,8 @@ type XaCompAnaStrPair = tuple[str, str]
 # Generic list of `(a . b)` pairs for compiler-analysis association tables.
 type XaCompAnaPairList[A, B] = list[tuple[A, B]]
 
-# Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector).
-def make_xa_cmod(xcmcode, xcmcold, xcmid, xcmfuns, xcmfunord, xcmglobs, xcmglobord, xcmtops, xcmlams, xcmsyms, xcmsymord, xcmstrs, xcmstrord, xcmbigs, xcmbigord, xcmquos, xcmdata, xcminline, xcmlocals, xcmexports, xcmfixparams, xcmprof, xcmobjpfx, xcmpure, xcmo2, xcmqlbls):
+# Constructs the 27-field compiler module state (hot/cold code streams, label counter, and 24-slot metadata vector).
+def make_xa_cmod(xcmcode, xcmcold, xcmid, xcmfuns, xcmfunord, xcmglobs, xcmglobord, xcmtops, xcmlams, xcmsyms, xcmsymord, xcmstrs, xcmstrord, xcmbigs, xcmbigord, xcmquos, xcmdata, xcminline, xcmlocals, xcmexports, xcmfixparams, xcmprof, xcmobjpfx, xcmpure, xcmo2, xcmqlbls, xcmdbg):
     return cons(
         xcmcode,
         cons(
@@ -80,13 +80,14 @@ def make_xa_cmod(xcmcode, xcmcold, xcmid, xcmfuns, xcmfunord, xcmglobs, xcmglobo
                     xcmobjpfx,
                     xcmpure,
                     xcmo2,
-                    xcmqlbls
+                    xcmqlbls,
+                    xcmdbg
                 ]
             )
         )
     )
 
-# Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
+# Functionally replaces the 24-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 def xa_cmod_with_v(mod, nv):
     r1 = tail(mod)
     r2 = tail(r1)
@@ -515,7 +516,7 @@ def xa_upd_build_args(fields, mvar, kvmap, acc):
         expr = ([tail(f), mvar] if (hit is None) else tail(hit))
         return xa_upd_build_args(tail(fields), mvar, kvmap, cons(expr, acc))
 
-# Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`.
+# Canonical ordered keyword-to-accessor table for all 27 `xa-cmod` fields, driving `xa-cmod-upd`.
 def xa_cmod_fields_alist():
     return [
         cons(":code", sym("xa-cmod-xcmcode")),
@@ -543,7 +544,8 @@ def xa_cmod_fields_alist():
         cons(":objpfx", sym("xa-cmod-xcmobjpfx")),
         cons(":pure", sym("xa-cmod-xcmpure")),
         cons(":o2", sym("xa-cmod-xcmo2")),
-        cons(":qlbls", sym("xa-cmod-xcmqlbls"))
+        cons(":qlbls", sym("xa-cmod-xcmqlbls")),
+        cons(":dbg", sym("xa-cmod-xcmdbg"))
     ]
 
 # Canonical ordered keyword-to-accessor table for all 14 `xa-fnctx` fields, driving `xa-fnctx-upd`.
@@ -655,7 +657,7 @@ def xa_str_case(v, *clauses):
 
 # Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 def xa_cmod_new():
-    return make_xa_cmod(None, None, 1, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, "", True, None, None)
+    return make_xa_cmod(None, None, 1, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, "", True, None, None, None)
 
 # Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector.
 def xa_cmod_next_id(mod):
@@ -15716,6 +15718,10 @@ def xa_expand_macros(forms):
 # Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`.
 def xa_cmod_xcmqlbls(item):
     return al_at(tail(tail(tail(item))), 22)
+
+# Returns the `-g` debug-info request (nil, or t when the ELF finisher must hand back its layout for DWARF).
+def xa_cmod_xcmdbg(item):
+    return al_at(tail(tail(tail(item))), 23)
 
 # Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents).
 def xa_cmod_qlbl_find(ents, payload):

@@ -1225,6 +1225,8 @@
     (print "  --no-shake                Disable dead-code elimination")
     (print "  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)")
     (print "  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)")
+    (print "  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64 Linux ELF/objects); docs/DEBUG-INFO.md")
+    (print "  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
     (print "  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
     (print "  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
@@ -1664,6 +1666,7 @@
     ((equal a "--stats") "stats")
     ((or (equal a "-O2") (equal a "--O2")) "o2")
     ((equal a "--profile") "profile")
+    ((or (equal a "-g") (equal a "--debug-info")) "debug-info")
     (t nil)))
 
 ;; Map simple string-valued CLI flags to their options map key, or nil when not a simple string flag.
@@ -1740,6 +1743,7 @@
         ((equal a "--sdk-version") (xac-take-apple-ver a rest opts "sdk-version"))
         ((equal a "--link-lib") (xac-take-link-arg a rest opts "link-libs-rev"))
         ((equal a "--link-dir") (xac-take-link-arg a rest opts "link-dirs-rev"))
+        ((equal a "--debug-prefix-map") (xac-take-link-arg a rest opts "debug-prefix-map-rev"))
         ((equal a "--gc-size") (xac-take-gc-size a rest opts))
         ((or (equal a "--lean-out") (equal a "--out") (equal a "--render-out"))
          (xac-take-str a rest (put opts "lean-out-flag" a) "lean-out"))

@@ -49,8 +49,11 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 
-/** TCP port number used for local loopback actor node communication. */
-export type Port = bigint;
+/** Valid TCP port number (1..65535) used for local loopback actor node communication. */
+export type Port = bigint /* refine p: (and (>= p 1) (<= p 65535)) */;
+
+/** Closed singleton reply tag carried by verified TcpOk messages. */
+export type TcpOkTag = "tcp-actors-ok";
 
 /** Integer vector payload transmitted inside TCP actor request messages. */
 export type PayloadVec = readonly bigint[];
@@ -69,9 +72,9 @@ export type TcpReplyList = readonly (string | bigint)[];
  * The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
  * i64 guard, and therefore any closed union over i64, would reject.
  */
-export type TcpMsg = { _tag: "TcpReq"; n: bigint; values: PayloadVec } | { _tag: "TcpOk"; tag: string; doubled: bigint; count: bigint };
+export type TcpMsg = { _tag: "TcpReq"; n: bigint; values: PayloadVec } | { _tag: "TcpOk"; tag: TcpOkTag; doubled: bigint; count: bigint };
 export function TcpReq(n: bigint, values: PayloadVec): TcpMsg { return { _tag: "TcpReq", n, values }; }
-export function TcpOk(tag: string, doubled: bigint, count: bigint): TcpMsg { return { _tag: "TcpOk", tag, doubled, count }; }
+export function TcpOk(tag: TcpOkTag, doubled: bigint, count: bigint): TcpMsg { return { _tag: "TcpOk", tag, doubled, count }; }
 
 /** Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked. */
 export type TcpPid = Pid<TcpMsg>;

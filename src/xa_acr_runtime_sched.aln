@@ -1261,35 +1261,41 @@
           (sys-void close afd)
           (ret use_fsgs))))
 
-    ;; Page size for rt_acr_tc_drop_cold_pages: 4096 on x86-64, 16384 on Apple Silicon, and on Linux / Android AArch64
-    ;; (4, 16 or 64 KiB kernels) AT_PAGESZ (6) from /proc/self/auxv. An unreadable auxv yields 65536, since whole aligned
-    ;; 64 KiB blocks are whole pages at every AArch64 Linux page size; any other AT_PAGESZ yields 0 (drop nothing).
+    ;; Raw kernel page size for rt_acr_pagesz, which probes once and caches it: 16384 on Apple Silicon, 4096 on x86-64
+    ;; Linux, and AT_PAGESZ (rt_acr_auxv_pagesz) on Linux AArch64 (4, 16 or 64 KiB kernels) and on Android, whose x86-64
+    ;; kernels may emulate 16 KiB pages.
     (routine "rt_acr_probe_pagesz" () -> (i64)
       (attrs noguard)
       (impl
         (apple (ret 16384))
+        (android (tailcall "rt_acr_auxv_pagesz"))
         (portable
           (if (== (arch-id) 0) (ret 4096))
+          (tailcall "rt_acr_auxv_pagesz"))))
+
+    ;; AT_PAGESZ (6) from /proc/self/auxv when it is 4, 16 or 64 KiB; any other value (an explicit 0 too) is 0: drop and
+    ;; move nothing. An unreadable auxv or one without AT_PAGESZ yields 65536, since whole aligned 64 KiB blocks are
+    ;; whole pages at each of those sizes. Each read takes one 16-byte entry, so an auxv of any length is scanned.
+    (routine "rt_acr_auxv_pagesz" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple (ret 0))
+        (portable
           (let ((afd i64 (sys openat -100 (val->i64 (data "acr_d_auxv_path")) 524288 0)))
             (if (< afd 0) (ret 65536))
-            ;; The whole auxv (about 25 16-byte entries) fits in 1024 bytes.
-            (let ((abuf ptr (alloca 1024))
-                  (tot i64 0)
-                  (pg i64 0))
-              (while (< tot 1024)
-                (let ((nr i64 (sys read afd (+ (ptr->i64 abuf) tot) (- 1024 tot))))
+            (let ((ent ptr (alloca 16))
+                  (got i64 0)
+                  (pg i64 65536))
+              (while (< got 16)
+                (let ((nr i64 (sys read afd (+ (ptr->i64 ent) got) (- 16 got))))
                   (if (== nr -4) (continue))
                   (if (<= nr 0) (break))
-                  (set! tot (+ tot nr))))
+                  (set! got (+ got nr))
+                  (if (== got 16)
+                    (let ((at i64 (load i64 ent 0)))
+                      (if (== at 6) (set! pg (load i64 ent 8)))
+                      (if (and (!= at 0) (!= at 6)) (set! got 0))))))
               (sys-void close afd)
-              (let ((off i64 0))
-                (while (<= (+ off 16) tot)
-                  (let ((at i64 (load i64 abuf off)))
-                    (if (== at 0) (break))
-                    (if (== at 6)
-                      (progn (set! pg (load i64 abuf (+ off 8))) (break))))
-                  (set! off (+ off 16))))
-              (if (== pg 0) (ret 65536))
               (if (or (== pg 4096) (== pg 16384) (== pg 65536)) (ret pg))
               (ret 0))))))))
 
@@ -1485,10 +1491,10 @@
                ;; recv park detaches the TC into the actor's compact in-slot block (0 = always detach).
                (tc_cache i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_tc_cache")) 19 1024 0 1000000))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
-               (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0))
-               (tc_pgsz i64 (call "rt_acr_probe_pagesz")))
+               (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_use_fsgsbase")) 0 use_fsgs)
-          (store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 tc_pgsz)
+          ;; Probe and publish the page size (acr_tc_pgsz) before any worker runs.
+          (call "rt_acr_pagesz")
           (store-rel i64 (i64->ptr (sym-addr "acr_sim_seed")) 0 sim_seed)
           (store i64 (i64->ptr (sym-addr "acr_sim_rng")) 0 sim_seed)
           (store i64 (i64->ptr (sym-addr "acr_sim_started")) 0 0)

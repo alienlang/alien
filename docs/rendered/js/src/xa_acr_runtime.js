@@ -2335,11 +2335,15 @@ function xaAcrRtAbiMoveDetach() {
                   sym("x86-64"),
                   [
                     sym("if"),
-                    [sym("!="), [sym("call"), "rt_acr_mv_pin_ok", sym("pinned")], 0n],
+                    [sym("=="), [sym("call"), "rt_acr_pagesz"], 4096n],
                     [
-                      sym("set!"),
-                      sym("pg"),
-                      [sym("call"), "rt_acr_sys_mremap", sym("a"), sym("len"), sym("len"), 5n, 0n]
+                      sym("if"),
+                      [sym("!="), [sym("call"), "rt_acr_mv_pin_ok", sym("pinned")], 0n],
+                      [
+                        sym("set!"),
+                        sym("pg"),
+                        [sym("call"), "rt_acr_sys_mremap", sym("a"), sym("len"), sym("len"), 5n, 0n]
+                      ]
                     ]
                   ]
                 ],
@@ -2791,20 +2795,30 @@ function xaAcrRtAbiMoveAdopt() {
               ]
             ],
             [
-              sym("let"),
+              sym("let*"),
               [
+                [sym("psz"), sym("i64"), [sym("call"), "rt_acr_pagesz"]],
                 [
                   sym("rc"),
                   sym("i64"),
                   [
                     sym("if"),
                     [
-                      sym("=="),
-                      [sym("call"), "rt_acr_mv_pin_ok", [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1n]],
-                      0n
+                      sym("or"),
+                      [sym("=="), sym("psz"), 0n],
+                      [sym("!="), [sym("and"), [sym("or"), sym("dst"), sym("len")], [sym("-"), sym("psz"), 1n]], 0n]
                     ],
                     -22n,
-                    [sym("call"), "rt_acr_sys_mremap", sym("pg"), sym("len"), sym("len"), 3n, sym("dst")]
+                    [
+                      sym("if"),
+                      [
+                        sym("=="),
+                        [sym("call"), "rt_acr_mv_pin_ok", [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1n]],
+                        0n
+                      ],
+                      -22n,
+                      [sym("call"), "rt_acr_sys_mremap", sym("pg"), sym("len"), sym("len"), 3n, sym("dst")]
+                    ]
                   ]
                 ]
               ],
@@ -3890,6 +3904,7 @@ function xaAcrRtExpectedSigs() {
       ["rt_acr_tc_get", null, ["i64"]],
       ["rt_acr_tc_alloc", null, ["i64"]],
       ["rt_acr_madvise_pages", ["i64", "i64", "i64"], null],
+      ["rt_acr_pagesz", null, ["i64"]],
       ["rt_acr_madvise_inward", ["i64", "i64"], null],
       ["rt_acr_tc_drop_cold_pages", ["i64"], null],
       ["rt_acr_tc_put", ["i64"], null],
@@ -3962,6 +3977,7 @@ function xaAcrRtExpectedSigs() {
       ["rt_acr_wake_from_io", ["i64"], null],
       ["rt_acr_probe_fsgsbase", null, ["i64"]],
       ["rt_acr_probe_pagesz", null, ["i64"]],
+      ["rt_acr_auxv_pagesz", null, ["i64"]],
       ["rt_acr_ensure_sched", null, null],
       ["rt_acr_reclaim_heap_keep_rb", ["i64"], null],
       ["rt_acr_actor_catch", ["val"], null],

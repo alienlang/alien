@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -54,6 +54,12 @@ def xa_sym_disp(tp):
 # code breaks), and `sym` never flows back into a singleton without a flow-sensitive narrowing.
 def xa_sym_widen_ok_p(t1, t2):
     return (al_equal(t2, "sym") if al_truthy(xa_sym_lit_p(t1)) else None)
+
+# One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
+# covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
+# (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+def xa_sym_union_widen_ok_p(da, db):
+    return (al_equal(db, "sym") and al_bool((not (xa_sym_members_gen(da) is None))))
 
 # Container element, key and value types, and every type a fresh unification variable absorbs, infer the
 # widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so

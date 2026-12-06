@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 871 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 872 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,8 +68,8 @@ export type XaCompAnaStrPair = [string, string];
 /** Generic list of `(a . b)` pairs for compiler-analysis association tables. */
 export type XaCompAnaPairList<A, B> = readonly [A, B][];
 
-/** Constructs the 26-field compiler module state (hot/cold code streams, label counter, and 23-slot metadata vector). */
-export function makeXaCmod(xcmcode: unknown, xcmcold: unknown, xcmid: unknown, xcmfuns: unknown, xcmfunord: unknown, xcmglobs: unknown, xcmglobord: unknown, xcmtops: unknown, xcmlams: unknown, xcmsyms: unknown, xcmsymord: unknown, xcmstrs: unknown, xcmstrord: unknown, xcmbigs: unknown, xcmbigord: unknown, xcmquos: unknown, xcmdata: unknown, xcminline: unknown, xcmlocals: unknown, xcmexports: unknown, xcmfixparams: unknown, xcmprof: unknown, xcmobjpfx: unknown, xcmpure: unknown, xcmo2: unknown, xcmqlbls: unknown): unknown {
+/** Constructs the 27-field compiler module state (hot/cold code streams, label counter, and 24-slot metadata vector). */
+export function makeXaCmod(xcmcode: unknown, xcmcold: unknown, xcmid: unknown, xcmfuns: unknown, xcmfunord: unknown, xcmglobs: unknown, xcmglobord: unknown, xcmtops: unknown, xcmlams: unknown, xcmsyms: unknown, xcmsymord: unknown, xcmstrs: unknown, xcmstrord: unknown, xcmbigs: unknown, xcmbigord: unknown, xcmquos: unknown, xcmdata: unknown, xcminline: unknown, xcmlocals: unknown, xcmexports: unknown, xcmfixparams: unknown, xcmprof: unknown, xcmobjpfx: unknown, xcmpure: unknown, xcmo2: unknown, xcmqlbls: unknown, xcmdbg: unknown): unknown {
   return cons(
     xcmcode,
     cons(
@@ -99,14 +99,15 @@ export function makeXaCmod(xcmcode: unknown, xcmcold: unknown, xcmid: unknown, x
           xcmobjpfx,
           xcmpure,
           xcmo2,
-          xcmqlbls
+          xcmqlbls,
+          xcmdbg
         ]
       )
     )
   );
 }
 
-/** Functionally replaces the 23-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter. */
+/** Functionally replaces the 24-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter. */
 export function xaCmodWithV(mod: unknown, nv: unknown): unknown {
   const r1 = tail(mod);
   const r2 = tail(r1);
@@ -627,7 +628,7 @@ export function xaUpdBuildArgs(fields: unknown, mvar: unknown, kvmap: unknown, a
   }
 }
 
-/** Canonical ordered keyword-to-accessor table for all 26 `xa-cmod` fields, driving `xa-cmod-upd`. */
+/** Canonical ordered keyword-to-accessor table for all 27 `xa-cmod` fields, driving `xa-cmod-upd`. */
 export function xaCmodFieldsAlist(): unknown {
   return [
     cons(":code", sym("xa-cmod-xcmcode")),
@@ -655,7 +656,8 @@ export function xaCmodFieldsAlist(): unknown {
     cons(":objpfx", sym("xa-cmod-xcmobjpfx")),
     cons(":pure", sym("xa-cmod-xcmpure")),
     cons(":o2", sym("xa-cmod-xcmo2")),
-    cons(":qlbls", sym("xa-cmod-xcmqlbls"))
+    cons(":qlbls", sym("xa-cmod-xcmqlbls")),
+    cons(":dbg", sym("xa-cmod-xcmdbg"))
   ];
 }
 
@@ -786,7 +788,7 @@ export function xaStrCase(v: unknown, ...clauses: readonly unknown[]): unknown {
 
 /** Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables. */
 export function xaCmodNew(): unknown {
-  return makeXaCmod(null, null, 1n, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "", true, null, null);
+  return makeXaCmod(null, null, 1n, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "", true, null, null, null);
 }
 
 /** Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector. */
@@ -18590,6 +18592,11 @@ export function xaExpandMacros(forms: unknown): unknown {
 /** Returns the module's AIR quote-label table (metadata slot 22): `vec` data label -> list of `(payload . quote-id)`. */
 export function xaCmodXcmqlbls(item: unknown): unknown {
   return al_at(tail(tail(tail(item))), 22n);
+}
+
+/** Returns the `-g` debug-info request (nil, or t when the ELF finisher must hand back its layout for DWARF). */
+export function xaCmodXcmdbg(item: unknown): unknown {
+  return al_at(tail(tail(tail(item))), 23n);
 }
 
 /** Finds the quote id recorded for the data entry whose payload object is `payload` (identity, not contents). */

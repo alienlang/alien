@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 21 fns, 3 structs | 1 effectful]
+// [Alien pure view (go) | 23 fns, 3 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -257,6 +257,15 @@ func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) 
 	return result
 }
 
+// Non-negative 61-bit integer refinement alias.
+type NonNegI64 = int64 /* refine n: (>= n 0) */
+
+// Strictly positive 61-bit integer refinement alias.
+type PosI64 = int64 /* refine n: (> n 0) */
+
+// Closed singleton symbol union tagging the outcome of demo.
+type PureStatus = AlSym /* 'pure-ok | 'pure-degraded */
+
 // Optional integer score returning nil outside the supported tier range.
 type OptScore = *int64
 
@@ -278,7 +287,7 @@ type SimdStats = []any
 // Fixed 3-tuple packing magic tag, version number, and payload value.
 type HeaderInfo = []any
 
-// Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+// Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries.
 type DemoResult = []any
 
 // Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
@@ -313,17 +322,26 @@ func keepSeed[A any](_f func(A) A, x A) A {
 
 // Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 // local
-func clampPos(x int64) int64 {
-	alAssert((x > 0), "requires")
-	result := func() int64 {
-		if (x > 100) {
-			return 100
-		} else {
-			return x
-		}
-	}()
-	alAssert((result >= 0), "ensures")
-	return result
+func clampPos(x PosI64) NonNegI64 {
+	if (x > 100) {
+		return 100
+	} else {
+		return x
+	}
+}
+
+// Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm).
+// local
+func statusCode(st PureStatus) int64 {
+	__xar_case_k := st
+	switch __xar_case_k {
+	case alSym("pure-ok"):
+		return 1
+	case alSym("pure-degraded"):
+		return 0
+	default:
+		panic("non-exhaustive")
+	}
 }
 
 // Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
@@ -345,9 +363,8 @@ func computeAdtNone(fallback int64) int64 {
 
 // Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 // local
-func bumpI32(iv []int32 /* len=4 */, rem int64) []int32 /* len=4 */ {
+func bumpI32(iv []int32 /* len=4 */, rem NonNegI64) []int32 /* len=4 */ {
 	// decreases: rem
-	alAssert((rem >= 0), "requires")
 	if (rem <= 0) {
 		return iv
 	} else {
@@ -365,6 +382,17 @@ func bumpI32(iv []int32 /* len=4 */, rem int64) []int32 /* len=4 */ {
 		} else {
 			return iv
 		}
+	}
+}
+
+// Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N.
+// local
+func dotI32(a []int32 /* len=N */, b []int32 /* len=N */) NonNegI64 {
+	raw := i32VecDot(a, b)
+	if ((raw >= 0) && (raw <= 1000000)) {
+		return raw
+	} else {
+		return 0
 	}
 }
 
@@ -391,8 +419,7 @@ func makeTagsU8() []uint8 /* len=5 */ {
 func simdSummary() SimdStats {
 	w0 := makeWeightsI32()
 	iv1 := makeBumpedI32()
-	idotRaw := func() any { if (alLen(w0) == alLen(iv1)) { return i32VecDot(w0, iv1) }; return 0 }()
-	idot := func() any { if ((idotRaw >= 0) && (idotRaw <= 1000000)) { return idotRaw }; return 0 }()
+	idot := dotI32(w0, iv1)
 	isumRaw := alVecSum(iv1)
 	isum := func() any { if ((isumRaw >= 0) && (isumRaw <= 1000000)) { return isumRaw }; return 0 }()
 	uv1 := makeTagsU8()
@@ -471,8 +498,9 @@ func demo() DemoResult {
 	arenaRes := runArenaPass(seedVal, fallback)
 	simd := simdSummary()
 	hdr := makeHeader("ALIEN", 2, alVecRef(arenaRes, 2))
+	st := func() any { if (statusCode(alSym("pure-ok")) == 1) { return alSym("pure-ok") }; return alSym("pure-degraded") }()
 	return []any{
-		alSym("pure-ok"),
+		st,
 		[]any{
 			alVecRef(arenaRes, 0),
 			alVecRef(arenaRes, 1),

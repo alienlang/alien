@@ -525,4 +525,4 @@
 (test-ws-huge-timeout-no-overflow)
 (test-ws-poll-zero-ping-flood)
 (test-ws-ping-flood-peer-never-reads)
-(print "PASS: t_w8f_ws_hardening")
+(print "PASS t_w8f_ws_hardening")
