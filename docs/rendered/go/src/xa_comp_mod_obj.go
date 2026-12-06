@@ -492,11 +492,11 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 
 // Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
 // local
-func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, nogc any, acc any) any {
+func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, nogc any, nhrCtx any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
-		res := xaBeX64CompileFnTdNogc(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt, td, nogc)
+		res := xaBeX64CompileFnTdNhr(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt, td, nogc, nhrCtx)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -509,13 +509,14 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 				raTgt,
 				td,
 				nogc,
+				nhrCtx,
 				alCons(xaPeepholeForMod(nth(0, pl), nth(1, pl)), acc),
 			)
 		}
 	}
 }
 
-// Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+// Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, acc any) any {
 	return xaObjX64CompileFnsTdLoop(
 		funcs,
@@ -525,6 +526,7 @@ func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt 
 		raTgt,
 		td,
 		xaBeX64ComputeNogcFns(funcs),
+		xaBeX64MkNhrCtx(funcs, raTgt),
 		acc,
 	)
 }

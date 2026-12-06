@@ -2179,16 +2179,45 @@
       (equal rtn "rt_ffi_parse_i64_to") (equal rtn "rt_ffi_parse_f64_to")
       (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")))
 
+;; True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
+;; treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
+(def xa-air-opt-l-sbpos-op-is-fix-p (opnd ptype fix-v)
+  (and (eq (xa-air-v-op-tag opnd) 'var)
+       (has fix-v (xa-air-v-op-arg1 opnd))))
+
 ;; True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
-;; instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
-;; runtime routine proven to always return a tagged fixnum on normal return.
-(def xa-air-opt-l-sbpos-def-adds-fix-p (op ins)
-  (or (equal op "l.fix.word")
-      (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")
-      (and (equal op "call.rt")
-           (let ((a0 (car (xa-air-inst-args ins))))
-             (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym)
-                  (xa-air-opt-l-sbpos-rt-fix-ret-p (str (xa-air-v-op-arg1 a0))))))))
+;; instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
+;; or single-dst `call.rt` to a runtime routine proven to always return a tagged fixnum on normal return.
+(def xa-air-opt-l-sbpos-def-adds-fix-p (op ins fix-v)
+  (cond
+    ((equal op "l.fix.word") t)
+    ((xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix") t)
+    ((equal op "h.const")
+     (let ((dsts (xa-air-inst-dsts ins))
+           (args (xa-air-inst-args ins)))
+       (and (pairp dsts) (null (cdr dsts)) (pairp args) (null (cdr args))
+            (equal (str (xa-air-v-dst-type (car dsts))) "val")
+            (eq (xa-air-v-op-tag (car args)) 'imm-i)
+            (xa-air-l-fixnum-fits (xa-air-v-op-arg1 (car args))))))
+    ((or (equal op "h.refine") (equal op "h.copy") (equal op "l.copy"))
+     (let ((args (xa-air-inst-args ins)))
+       (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+            (has fix-v (xa-air-v-op-arg1 (car args))))))
+    ((equal op "l.select")
+     (let ((dsts (xa-air-inst-dsts ins))
+           (args (xa-air-inst-args ins)))
+       (and (pairp dsts) (null (cdr dsts))
+            (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
+            (let ((dty (xa-air-v-dst-type (car dsts))))
+              (and (equal (str dty) "val")
+                   (xa-air-opt-l-sbpos-op-is-fix-p (nth 1 args) dty fix-v)
+                   (xa-air-opt-l-sbpos-op-is-fix-p (nth 2 args) dty fix-v))))))
+    ((equal op "call.rt")
+     (let* ((args (xa-air-inst-args ins))
+            (a0 (if (pairp args) (car args) nil)))
+       (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym)
+            (xa-air-opt-l-sbpos-rt-fix-ret-p (str (xa-air-v-op-arg1 a0))))))
+    (t nil)))
 
 ;; Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
 ;; so closed-world guard-elided `i64`/fixnum params participate in the `(l.gt (l.val.bits p) 0)` fold.
@@ -2321,7 +2350,7 @@
            (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
            (args (xa-air-inst-args ins))
            (attrs (xa-air-inst-attrs ins))
-           (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins))
+           (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v))
                     (put fix-v d0 t) fix-v)))
       (cond
         ((and (not (null d0)) (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
@@ -2346,54 +2375,132 @@
         (t
          (xa-air-opt-l-sbpos-xfer-insts insts (fx+ i 1) n nil pos-m pos-v nz-v fix-v (map) (map) zero-m))))))
 
-;; Refines a predecessor's exit state along the branch edge `p -> dst-b` when `bt != bf`.
-(def xa-air-opt-l-sbpos-edge-state (out-pair term blkidx info dst-b)
+;; Removes all block-parameter names in `params` from `fix-v` (conservative fallback for unmatched/mismatched edges).
+(def xa-air-opt-l-sbpos-del-params (params fix-v)
+  (if (null params)
+    fix-v
+    (let ((pn (xa-air-v-param-name (car params))))
+      (xa-air-opt-l-sbpos-del-params (cdr params) (if (has fix-v pn) (del fix-v pn) fix-v)))))
+
+;; Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
+;; clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
+(def xa-air-opt-l-sbpos-bind-params-loop (params eargs old-fix cur-fix)
+  (if (null params)
+    cur-fix
+    (let* ((p (car params))
+           (pn (xa-air-v-param-name p))
+           (pt (xa-air-v-param-type p))
+           (ok (or (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
+                   (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-fix)))
+           (nf (if ok (put cur-fix pn t) (if (has cur-fix pn) (del cur-fix pn) cur-fix))))
+      (xa-air-opt-l-sbpos-bind-params-loop (cdr params) (cdr eargs) old-fix nf))))
+
+;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
+(def xa-air-opt-l-sbpos-with-edge-params (st bparams eargs)
+  (if (null bparams)
+    st
+    (let* ((old-fx (nth 4 st))
+           (new-fx (if (fx= (xa-list-len bparams) (xa-list-len eargs))
+                     (xa-air-opt-l-sbpos-bind-params-loop bparams eargs old-fx old-fx)
+                     (xa-air-opt-l-sbpos-del-params bparams old-fx))))
+      (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) new-fx))))
+
+;; Conservatively clears all `bparams` from `st`'s `fix-v` when no matching edge-argument list is available.
+(def xa-air-opt-l-sbpos-clear-edge-params (st bparams)
+  (if (null bparams)
+    st
+    (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (xa-air-opt-l-sbpos-del-params bparams (nth 4 st)))))
+
+;; Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`.
+(def xa-air-opt-l-sbpos-br-arm-state (out-pair c-op is-true-p bt bf info)
   (let ((st (car out-pair))
         (sb-eq2s (cdr out-pair)))
-    (if (or (null term) (not (equal (str (xa-air-term-op term)) "br")))
+    (if (or (not (eq (xa-air-v-op-tag c-op) 'var)) (null bt) (null bf) (fx= bt bf))
       st
-      (let* ((targs (xa-air-term-args term))
-             (c-op (if (pairp targs) (nth 0 targs) nil))
-             (bt-op (if (and (pairp targs) (pairp (cdr targs))) (nth 1 targs) nil))
-             (bf-op (if (and (pairp targs) (pairp (cdr targs)) (pairp (cdr (cdr targs)))) (nth 2 targs) nil))
-             (bt (if (eq (xa-air-v-op-tag bt-op) 'blk-ref) (get blkidx (xa-air-v-op-arg1 bt-op)) nil))
-             (bf (if (eq (xa-air-v-op-tag bf-op) 'blk-ref) (get blkidx (xa-air-v-op-arg1 bf-op)) nil)))
-        (if (or (not (eq (xa-air-v-op-tag c-op) 'var)) (null bt) (null bf) (fx= bt bf))
-          st
-          (let ((cn (xa-air-v-op-arg1 c-op))
-                (sb (nth 0 st))
-                (pos-m (nth 1 st))
-                (pos-v (nth 2 st))
-                (nz-v (nth 3 st))
-                (fix-v (nth 4 st))
-                (vb-m (nth 2 info))
-                (fix-m (nth 3 info))
-                (gt0-m (nth 5 info)))
-            (cond
-              ((fx= dst-b bf)
-               (if (has sb-eq2s cn) (list t pos-m pos-v nz-v fix-v) st))
-              ((fx= dst-b bt)
-               (let* ((gv (get gt0-m cn))
-                      (gp (if (null gv) nil (get vb-m gv)))
-                      (pos1 (if (null gv) pos-m (put pos-m gv t)))
-                      (pv1 (if (null gp) pos-v (put pos-v gp t)))
-                      (nz1 (if (null gp) nz-v (put nz-v gp t)))
-                      (fp (get fix-m cn))
-                      (fx1 (if (null fp) fix-v (put fix-v fp t))))
-                 (list sb pos1 pv1 nz1 fx1)))
-              (t st))))))))
+      (let ((cn (xa-air-v-op-arg1 c-op))
+            (sb (nth 0 st))
+            (pos-m (nth 1 st))
+            (pos-v (nth 2 st))
+            (nz-v (nth 3 st))
+            (fix-v (nth 4 st))
+            (vb-m (nth 2 info))
+            (fix-m (nth 3 info))
+            (gt0-m (nth 5 info)))
+        (if (not is-true-p)
+          (if (has sb-eq2s cn) (list t pos-m pos-v nz-v fix-v) st)
+          (let* ((gv (get gt0-m cn))
+                 (gp (if (null gv) nil (get vb-m gv)))
+                 (pos1 (if (null gv) pos-m (put pos-m gv t)))
+                 (pv1 (if (null gp) pos-v (put pos-v gp t)))
+                 (nz1 (if (null gp) nz-v (put nz-v gp t)))
+                 (fp (get fix-m cn))
+                 (fx1 (if (null fp) fix-v (put fix-v fp t))))
+            (list sb pos1 pv1 nz1 fx1)))))))
+
+;; Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
+(def xa-air-opt-l-sbpos-meet-sw-edges (sargs st blkidx dst-b bparams acc hit-p)
+  (if (null sargs)
+    (cons acc hit-p)
+    (let* ((a (car sargs))
+           (tag (xa-air-v-op-tag a))
+           (bref (cond ((eq tag 'blk-ref) a)
+                       ((eq tag 'sw-arm) (xa-air-v-op-arg2 a))
+                       (t nil))))
+      (if (and (not (null bref)) (eq (xa-air-v-op-tag bref) 'blk-ref)
+               (equal (get blkidx (xa-air-v-op-arg1 bref)) dst-b))
+        (xa-air-opt-l-sbpos-meet-sw-edges (cdr sargs) st blkidx dst-b bparams
+          (xa-air-opt-l-sbpos-meet acc
+            (xa-air-opt-l-sbpos-with-edge-params st bparams (xa-air-v-op-arg2 bref)))
+          t)
+        (xa-air-opt-l-sbpos-meet-sw-edges (cdr sargs) st blkidx dst-b bparams acc hit-p)))))
+
+;; Meets every outgoing CFG edge from one predecessor `term` targeting `dst-b`, refining branch guards before
+;; binding `bparams` from each edge's argument list (handling multi-edge `br`/`switch` joins soundly).
+(def xa-air-opt-l-sbpos-meet-pred-edges (out-pair term blkidx info dst-b bparams acc)
+  (let* ((st (car out-pair))
+         (top (if (null term) "" (str (xa-air-term-op term))))
+         (targs (if (null term) nil (xa-air-term-args term))))
+    (cond
+      ((and (equal top "jump") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'blk-ref)
+            (equal (get blkidx (xa-air-v-op-arg1 (car targs))) dst-b))
+       (xa-air-opt-l-sbpos-meet acc
+         (xa-air-opt-l-sbpos-with-edge-params st bparams (xa-air-v-op-arg2 (car targs)))))
+      ((and (equal top "br") (pairp targs) (pairp (cdr targs)) (pairp (cdr (cdr targs))))
+       (let* ((c-op (nth 0 targs))
+              (bt-op (nth 1 targs))
+              (bf-op (nth 2 targs))
+              (bt (if (eq (xa-air-v-op-tag bt-op) 'blk-ref) (get blkidx (xa-air-v-op-arg1 bt-op)) nil))
+              (bf (if (eq (xa-air-v-op-tag bf-op) 'blk-ref) (get blkidx (xa-air-v-op-arg1 bf-op)) nil))
+              (hit-t (equal bt dst-b))
+              (hit-f (equal bf dst-b))
+              (acc1 (if hit-t
+                      (xa-air-opt-l-sbpos-meet acc
+                        (xa-air-opt-l-sbpos-with-edge-params
+                          (xa-air-opt-l-sbpos-br-arm-state out-pair c-op t bt bf info)
+                          bparams (xa-air-v-op-arg2 bt-op)))
+                      acc))
+              (acc2 (if hit-f
+                      (xa-air-opt-l-sbpos-meet acc1
+                        (xa-air-opt-l-sbpos-with-edge-params
+                          (xa-air-opt-l-sbpos-br-arm-state out-pair c-op nil bt bf info)
+                          bparams (xa-air-v-op-arg2 bf-op)))
+                      acc1)))
+         (if (or hit-t hit-f) acc2 (xa-air-opt-l-sbpos-meet acc (xa-air-opt-l-sbpos-clear-edge-params st bparams)))))
+      ((and (equal top "switch") (pairp targs))
+       (let ((r (xa-air-opt-l-sbpos-meet-sw-edges (cdr targs) st blkidx dst-b bparams acc nil)))
+         (if (cdr r) (car r) (xa-air-opt-l-sbpos-meet acc (xa-air-opt-l-sbpos-clear-edge-params st bparams)))))
+      (t (xa-air-opt-l-sbpos-meet acc (xa-air-opt-l-sbpos-clear-edge-params st bparams))))))
 
 ;; Meets incoming edge states from predecessor list `ps` into accumulator `acc` (`'top` until a visited pred is seen).
-(def xa-air-opt-l-sbpos-meet-preds (ps dst-b blocks out-m blkidx info acc)
+(def xa-air-opt-l-sbpos-meet-preds (ps dst-b bparams blocks out-m blkidx info acc)
   (if (null ps)
     acc
     (let* ((p (car ps))
            (op (get out-m p)))
       (if (null op)
-        (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b blocks out-m blkidx info acc)
-        (let ((es (xa-air-opt-l-sbpos-edge-state op (xa-air-blk-term (vec-ref blocks p)) blkidx info dst-b)))
-          (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b blocks out-m blkidx info
-            (xa-air-opt-l-sbpos-meet acc es)))))))
+        (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b bparams blocks out-m blkidx info acc)
+        (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b bparams blocks out-m blkidx info
+          (xa-air-opt-l-sbpos-meet-pred-edges op (xa-air-blk-term (vec-ref blocks p)) blkidx info dst-b bparams acc))))))
 
 ;; Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 ;; immutable parameter facts hold on every reachable block including handlers.
@@ -2406,12 +2513,12 @@
     (list in-m out-m chg)
     (let* ((b (car rpo))
            (ps (get preds b))
+           (bparams (if (fx= b 0) nil (xa-air-blk-params (vec-ref blocks b))))
            (st-in0 (cond
                      ((or (fx= b 0) (eq ps 'handler) (null ps)) init-bot)
                      (t
-                      (let ((m (xa-air-opt-l-sbpos-meet-preds ps b blocks out-m blkidx info 'top)))
+                      (let ((m (xa-air-opt-l-sbpos-meet-preds ps b bparams blocks out-m blkidx info 'top)))
                         (if (eq m 'top) init-bot m)))))
-           (bparams (if (fx= b 0) nil (xa-air-blk-params (vec-ref blocks b))))
            (st-in (if (null bparams)
                     st-in0
                     (list (nth 0 st-in0) (nth 1 st-in0) (nth 2 st-in0) (nth 3 st-in0)
@@ -2429,7 +2536,7 @@
         (if bchg (put out-m b out-pair) out-m)
         (or chg bchg)))))
 
-;; Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
+;; Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
 (def xa-air-opt-l-sbpos-fixpoint (iter max-iter rpo blocks preds blkidx info init-bot in-m out-m)
   (if (fx>= iter max-iter)
     nil
@@ -2460,7 +2567,7 @@
            (attrs (xa-air-inst-attrs ins))
            (zero-m (nth 1 info))
            (vb-m (nth 2 info))
-           (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins))
+           (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins fix-v))
                     (put fix-v d0 t) fix-v)))
       (cond
         ((and (not (null d0)) sb (equal op "l.eq")
@@ -2555,7 +2662,7 @@
               (let* ((init-fix-v (xa-air-opt-l-sbpos-init-fix-v-params
                                    (xa-air-blk-params (vec-ref blocks 0)) (map)))
                      (init-bot (xa-air-opt-l-sbpos-bot-init init-fix-v))
-                     (in-m (xa-air-opt-l-sbpos-fixpoint 0 8 rpo blocks preds blkidx info init-bot (map) (map))))
+                     (in-m (xa-air-opt-l-sbpos-fixpoint 0 12 rpo blocks preds blkidx info init-bot (map) (map))))
                 (if (null in-m)
                   (cons blocks nil)
                   (let ((blks-m (xa-air-opt-l-sbpos-rw-rpo rpo blocks in-m info (map) (map))))

@@ -643,7 +643,7 @@
                            "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
                            "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
                            "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
-                           "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+                           "rt_b_error" "rt_fatal_str" "rt_restore_heap_regs" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                            "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
                            "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
                            "rt_alloc_clo"))
@@ -842,7 +842,7 @@
         "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
         "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
         "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
-        "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+        "rt_b_error" "rt_fatal_str" "rt_restore_heap_regs" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
         "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
         "rt_alloc_clo"))

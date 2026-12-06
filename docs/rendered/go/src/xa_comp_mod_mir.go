@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 71 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 72 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
@@ -229,13 +232,14 @@ func xaDumpAirLeanO2To(forms any, outPath any) any {
 	return "OK"
 }
 
-// Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
-func xaAirCompileFnsTgtLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, sst any, target any) any {
+// Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`.
+// local
+func xaAirCompileFnsTgtFactsLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, sst any, target any, nogcFns any, nhrCtx any) any {
 	if (funcs == nil) {
 		return alCons(cmod, sst)
 	} else {
 		afn := alHead(funcs)
-		res := xaBeX64CompileFnWithTgt(
+		res := xaBeX64CompileFnWithFactsNhr(
 			afn,
 			fnLblMap,
 			dataMap,
@@ -243,6 +247,9 @@ func xaAirCompileFnsTgtLoop(funcs any, fnLblMap any, dataMap any, cmod any, fast
 			fastRaP,
 			(!(xaCmodSandboxP(cmod) == nil)),
 			target,
+			nil,
+			nogcFns,
+			nhrCtx,
 		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
@@ -252,9 +259,34 @@ func xaAirCompileFnsTgtLoop(funcs any, fnLblMap any, dataMap any, cmod any, fast
 			newCmod := nth(1, payload)
 			opt := xaPeepholeForMod(irList, newCmod)
 			nsst := xaStreamAddFnIr(opt, 4194304, sst)
-			return xaAirCompileFnsTgtLoop(alTail(funcs), fnLblMap, dataMap, newCmod, fastRaP, nsst, target)
+			return xaAirCompileFnsTgtFactsLoop(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				newCmod,
+				fastRaP,
+				nsst,
+				target,
+				nogcFns,
+				nhrCtx,
+			)
 		}
 	}
+}
+
+// Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
+func xaAirCompileFnsTgtLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, sst any, target any) any {
+	return xaAirCompileFnsTgtFactsLoop(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		sst,
+		target,
+		xaBeX64ComputeNogcFns(funcs),
+		xaBeX64MkNhrCtx(funcs, target),
+	)
 }
 
 // Sequentially compile AIR-L functions using the default x86-64 RA target.
@@ -263,12 +295,12 @@ func xaAirCompileFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP
 }
 
 // Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list.
-func xaAirParCompileChunkLoop(funcs any, fnLblMap any, dataMap any, mod any, fastRaP any, sst any, sdefs any, target any) any {
+func xaAirParCompileChunkLoop(funcs any, fnLblMap any, dataMap any, mod any, fastRaP any, sst any, sdefs any, target any, nogcFns any, nhrCtx any) any {
 	if (funcs == nil) {
 		return []any{mod, sst, sdefs}
 	} else {
 		afn := alHead(funcs)
-		res := xaBeX64CompileFnWithTgt(
+		res := xaBeX64CompileFnWithFactsNhr(
 			afn,
 			fnLblMap,
 			dataMap,
@@ -276,6 +308,9 @@ func xaAirParCompileChunkLoop(funcs any, fnLblMap any, dataMap any, mod any, fas
 			fastRaP,
 			(!(xaCmodSandboxP(mod) == nil)),
 			target,
+			nil,
+			nogcFns,
+			nhrCtx,
 		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
@@ -296,6 +331,8 @@ func xaAirParCompileChunkLoop(funcs any, fnLblMap any, dataMap any, mod any, fas
 				nsst,
 				nsdefs,
 				target,
+				nogcFns,
+				nhrCtx,
 			)
 		}
 	}
@@ -309,6 +346,9 @@ func xaAirParCompileChunk(task any) any {
 	fnLblMap := nth(3, task)
 	dataMap := nth(4, task)
 	fastRaP := nth(5, task)
+	facts := nth(6, task)
+	nogcFns := func() any { if pairp(facts) { return alHead(facts) }; return nil }()
+	nhrCtx := func() any { if pairp(facts) { return alTail(facts) }; return alSym("local") }()
 	m0 := xaCmodUpd(
 		mod1b,
 		_code,
@@ -340,6 +380,8 @@ func xaAirParCompileChunk(task any) any {
 		xaStreamNew(0, nil),
 		nil,
 		target,
+		nogcFns,
+		nhrCtx,
 	)
 	mf := alHead(res)
 	csst := nth(1, res)
@@ -427,7 +469,9 @@ func xaAirParCompileFns(funcs any, modData any, fnLblMap any, dataMap any, cmod 
 		cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
 		nworkers := 8
 		id0 := xaCmodXcmid(cmodp)
-		tasks := xaAirSplitChunksRr(funcs, nworkers, id0, 10000000, cmodw, fnLblMap, dataMap, fastRaP, nil)
+		tgt0 := xaAirRaTargetX64()
+		facts := alCons(xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, tgt0))
+		tasks := xaAirSplitChunksRr(funcs, nworkers, id0, 10000000, cmodw, fnLblMap, dataMap, fastRaP, facts)
 		resVec := pmapVec(xaAirParCompileChunk, tasks)
 		pos0 := alHead(sst0)
 		pad0 := xaAlign16Pad(pos0)

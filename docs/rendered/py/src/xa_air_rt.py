@@ -476,8 +476,9 @@ def xa_air_rt_default_sigs():
     m_12 = xa_sb_put("rt_b_xa_try", ["val"], m_11)
     m_13 = xa_sb_put("rt_unwind_return", None, m_12)
     m_14 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_13)
-    m_15 = xa_sb_put("xa_init_program", None, m_14)
-    return m_15
+    m_15 = xa_sb_put("rt_restore_heap_regs", None, m_14)
+    m_16 = xa_sb_put("xa_init_program", None, m_15)
+    return m_16
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):

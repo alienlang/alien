@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_check_inst_bounds/6, xav_amir_check_bounds_loop/6, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/11, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/7, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/16, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_root_word_store_err/4]).
+-export([xav_amir_check_inst_bounds/6, xav_amir_check_bounds_loop/6, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/11, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_compute_nhr_set/2, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/7, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/16, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_root_word_store_err/4]).
 
 %% True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 %% `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
@@ -1329,6 +1329,277 @@ xav_amir_cs_dirty_bit(R) ->
         _ -> 0
     end.
 
+%% Expected negative rbp save offset for `r12` or `r13` declared by `fpm` key 38 (`nhr-meta`), or `0` when undeclared.
+% -spec xav_amir_nhr_exp_off(xai_fp_map(), integer()) -> integer().
+xav_amir_nhr_exp_off(Fpm, R) ->
+    Meta = al_map_get_or(Fpm, 38, 0),
+    Q = case (R =:= 12) of
+        true -> ((Meta bsr 4) band 15);
+        false -> case (R =:= 13) of
+            true -> (Meta band 15);
+            false -> 0
+        end
+    end,
+    case (Q =:= 0) of
+        true -> 0;
+        false -> al_wrap((0 - al_wrap((Q bsl 3))))
+    end.
+
+%% True when `r12` (`r=12`) or `r13` (`r=13`) has been saved into its declared no-heap-regs frame slot.
+% -spec xav_amir_nhr_saved_p(xai_fp_map(), integer()) -> boolean().
+xav_amir_nhr_saved_p(Fpm, R) ->
+    (not ((al_map_get_or(Fpm, 39, 0) band case (R =:= 12) of
+    true -> 1;
+    false -> 2
+end) =:= 0)).
+
+%% True when either `r12` or `r13` is currently dirty (written since save and not yet restored).
+% -spec xav_amir_nhr_dirty_p(xai_fp_map()) -> boolean().
+xav_amir_nhr_dirty_p(Fpm) ->
+    (not ((al_map_get_or(Fpm, 39, 0) band 12) =:= 0)).
+
+%% True when `r` (`12` or `13`) is currently dirty in `fpm` key 39.
+% -spec xav_amir_nhr_reg_dirty_p(xai_fp_map(), integer()) -> boolean().
+xav_amir_nhr_reg_dirty_p(Fpm, R) ->
+    (not ((al_map_get_or(Fpm, 39, 0) band case (R =:= 12) of
+    true -> 4;
+    false -> 8
+end) =:= 0)).
+
+%% True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
+% -spec xav_amir_nhr_unsaved_decl_p(xai_fp_map()) -> boolean().
+xav_amir_nhr_unsaved_decl_p(Fpm) ->
+    (maps:is_key(38, Fpm) andalso
+        (((not (xav_amir_nhr_exp_off(Fpm, 12) =:= 0)) andalso
+                (not al_truthy(xav_amir_nhr_saved_p(Fpm, 12)))) orelse
+            ((not (xav_amir_nhr_exp_off(Fpm, 13) =:= 0)) andalso
+                (not al_truthy(xav_amir_nhr_saved_p(Fpm, 13)))))).
+
+%% True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+% -spec xav_amir_rt_nhr_safe_p(string(), xai_str_set()) -> boolean().
+xav_amir_rt_nhr_safe_p(Tgt, StrictNoalloc) ->
+    case (al_len(Tgt) >= 3) of
+        true ->
+            case al_truthy(string_eq_at(Tgt, 0, "rt_")) of
+                true ->
+                    (maps:is_key(Tgt, StrictNoalloc) andalso
+                        (not (Tgt =:= "rt_rem_slot")) andalso
+                        (not (Tgt =:= "rt_w1d_in_nursery")) andalso
+                        (not (Tgt =:= "rt_w1d_vec_writable")) andalso
+                        (not al_truthy(string_eq_at(Tgt, 0, "rt_arena_"))));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Collect local label definitions `(0 lbl)` of one MIR function into a lookup map.
+% local
+% -spec xav_amir_nhr_local_lbls(list(), xai_str_set()) -> xai_str_set().
+xav_amir_nhr_local_lbls(Insts, M) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> M;
+        false ->
+            Ins = al_car(Insts),
+            xav_amir_nhr_local_lbls(
+                al_cdr(Insts),
+                case ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 0)) of
+                    true -> al_put(M, xav_lbl_key(al_nth(1, Ins)), true);
+                    false -> M
+                end
+            )
+    end.
+
+%% True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag.
+% local
+% -spec xav_amir_nhr_has_hdr_p(list()) -> boolean().
+xav_amir_nhr_has_hdr_p(Insts) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Insts)) andalso
+            (al_car(al_car(Insts)) =:= 20) andalso
+            is_number(al_nth(1, al_car(Insts))) andalso
+            (xav_amir_nhr_hdr_meta(al_nth(1, al_car(Insts))) > 0)) of
+            true -> true;
+            false -> xav_amir_nhr_has_hdr_p(al_cdr(Insts))
+        end
+    end.
+
+%% Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
+%% returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+% local
+% -spec xav_amir_nhr_scan_insts(list(), xai_str_set(), xai_str_set(), boolean(), boolean(), any()) -> any().
+xav_amir_nhr_scan_insts(Insts, L2b, StrictNoalloc, HasHdr, HasJtbl, Deps) ->
+    case ((Deps =:= nil orelse Deps =:= []) orelse (Insts =:= nil orelse Insts =:= [])) of
+        true -> Deps;
+        false ->
+            Ins = al_car(Insts),
+            Op = al_car(Ins),
+            {values, Rmask, Wmask, _Xrm, _Xwm} = xav_amir_rw_masks(Ins),
+            D1 = case ((Op =:= 53) orelse (Op =:= 59)) of
+                true -> nil;
+                false -> case ((Op =:= 60) andalso (not al_truthy(HasJtbl))) of
+                    true -> nil;
+                    false -> case ((Op =:= 20) andalso
+                        is_number(al_nth(1, Ins)) andalso
+                        (al_nth(1, Ins) > 0) andalso
+                        (al_nth(1, Ins) < 65536)) of
+                        true -> nil;
+                        false -> case ((not al_truthy(HasHdr)) andalso (not (((Rmask bor Wmask) band 12288) =:= 0))) of
+                            true -> nil;
+                            false -> case (((Op =:= 71) orelse (Op =:= 150)) andalso
+                                is_number(al_nth(1, Ins)) andalso
+                                ((al_nth(1, Ins) =:= 208) orelse (al_nth(1, Ins) =:= 70016) orelse (al_nth(1, Ins) =:= 70024))) of
+                                true -> nil;
+                                false -> case ((Op =:= 9) orelse (Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 5) orelse (Op =:= 6)) of
+                                    true -> Tgt = case ((Op =:= 5) orelse (Op =:= 6)) of
+                                        true -> al_nth(2, Ins);
+                                        false -> al_nth(1, Ins)
+                                    end,
+                                    case ((not (Op =:= 9)) andalso maps:is_key(xav_lbl_key(Tgt), L2b)) of
+                                        true -> Deps;
+                                        false -> case (is_list(Tgt) andalso al_truthy(xav_trap_label_p(Tgt))) of
+                                            true -> Deps;
+                                            false -> case (not is_list(Tgt)) of
+                                                true -> nil;
+                                                false -> case ((al_len(Tgt) >= 3) andalso al_truthy(string_eq_at(Tgt, 0, "rt_"))) of
+                                                    true -> case al_truthy(xav_amir_rt_nhr_safe_p(Tgt, StrictNoalloc)) of
+                                                        true -> Deps;
+                                                        false -> nil
+                                                    end;
+                                                    false -> al_cons(Tgt, case (Deps =:= true) of
+    true -> nil;
+    false -> Deps
+end)
+                                                end
+                                            end
+                                        end
+                                    end;
+                                    false -> Deps
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            xav_amir_nhr_scan_insts(al_cdr(Insts), L2b, StrictNoalloc, HasHdr, HasJtbl, D1)
+    end.
+
+%% Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`.
+% local
+% -spec xav_amir_nhr_init(list(), xai_str_set(), xai_str_set(), list()) -> any().
+xav_amir_nhr_init(Fents, StrictNoalloc, Cands, Edges) ->
+    case (Fents =:= nil orelse Fents =:= []) of
+        true -> al_cons(Cands, Edges);
+        false ->
+            Fe = al_car(Fents),
+            Flen = case (is_list(Fe) andalso Fe =/= []) of
+                true -> xav_list_len(Fe);
+                false -> -1
+            end,
+            Nm = case (Flen >= 5) of
+                true -> al_str(al_nth(0, Fe));
+                false -> nil
+            end,
+            Ngc = case (Flen >= 5) of
+                true -> al_nth(1, Fe);
+                false -> 1
+            end,
+            Insts = case (Flen >= 5) of
+                true -> al_nth(4, Fe);
+                false -> nil
+            end,
+            Deps = case ((Nm =:= nil orelse Nm =:= []) orelse (not (Ngc =:= 0))) of
+                true -> nil;
+                false ->
+                    xav_amir_nhr_scan_insts(
+                        Insts,
+                        xav_amir_nhr_local_lbls(Insts, #{}),
+                        StrictNoalloc,
+                        xav_amir_nhr_has_hdr_p(Insts),
+                        (Flen =:= 6),
+                        true
+                    )
+            end,
+            xav_amir_nhr_init(
+                al_cdr(Fents),
+                StrictNoalloc,
+                case al_truthy(Deps) of
+                    true -> al_put(Cands, Nm, true);
+                    false -> Cands
+                end,
+                case (is_list(Deps) andalso Deps =/= []) of
+                    true -> al_cons(al_cons(Nm, Deps), Edges);
+                    false -> Edges
+                end
+            )
+    end.
+
+%% True when every callee label in `ds` remains in `cands`.
+% local
+% -spec xav_amir_nhr_deps_ok_p(list(), xai_str_set()) -> boolean().
+xav_amir_nhr_deps_ok_p(Ds, Cands) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> true;
+        false -> case (not maps:is_key(al_car(Ds), Cands)) of
+            true -> nil;
+            false -> xav_amir_nhr_deps_ok_p(al_cdr(Ds), Cands)
+        end
+    end.
+
+%% One GFP pruning sweep over MIR no-heap-regs call-graph edges.
+% local
+% -spec xav_amir_nhr_prune_pass(list(), xai_str_set(), list(), boolean()) -> any().
+xav_amir_nhr_prune_pass(Edges, Cands, Keep, Chg) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> [Cands, Keep, Chg];
+        false ->
+            E = al_car(Edges),
+            Nm = al_car(E),
+            case (not maps:is_key(Nm, Cands)) of
+                true -> xav_amir_nhr_prune_pass(al_cdr(Edges), Cands, Keep, Chg);
+                false -> case al_truthy(xav_amir_nhr_deps_ok_p(al_cdr(E), Cands)) of
+                    true -> xav_amir_nhr_prune_pass(al_cdr(Edges), Cands, al_cons(E, Keep), Chg);
+                    false -> xav_amir_nhr_prune_pass(al_cdr(Edges), maps:remove(Nm, Cands), Keep, true)
+                end
+            end
+    end.
+
+%% Iterate MIR no-heap-regs GFP pruning to convergence.
+% local
+% -spec xav_amir_nhr_fix(list(), xai_str_set()) -> xai_str_set().
+xav_amir_nhr_fix(Edges, Cands) ->
+    Pr = xav_amir_nhr_prune_pass(Edges, Cands, nil, nil),
+    case al_truthy(al_nth(2, Pr)) of
+        true -> xav_amir_nhr_fix(al_nth(1, Pr), al_nth(0, Pr));
+        false -> al_nth(0, Pr)
+    end.
+
+%% Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use.
+% -spec xav_amir_compute_nhr_set(list(), xai_str_set()) -> xai_str_set().
+xav_amir_compute_nhr_set(Fents, StrictNoalloc) ->
+    Init = xav_amir_nhr_init(Fents, StrictNoalloc, #{}, nil),
+    case al_null(al_cdr(Init)) of
+        true -> al_car(Init);
+        false -> xav_amir_nhr_fix(al_cdr(Init), al_car(Init))
+    end.
+
+%% Drop frame-local no-heap-regs metadata on frame teardown while retaining any unrestored `r12`/`r13` dirty bits.
+% -spec xav_amir_nhr_teardown_fpm(xai_fp_map()) -> xai_fp_map().
+xav_amir_nhr_teardown_fpm(Fpm) ->
+    F1 = case maps:is_key(38, Fpm) of
+        true -> maps:remove(38, Fpm);
+        false -> Fpm
+    end,
+    Cs = (al_map_get_or(F1, 39, 0) band 12),
+    case (Cs =:= 0) of
+        true ->
+            case maps:is_key(39, F1) of
+                true -> maps:remove(39, F1);
+                false -> F1
+            end;
+        false -> al_put(F1, 39, Cs)
+    end.
+
 %% AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!)
 % -spec xav_amir_is_gc_slot_p(boolean(), boolean(), integer(), integer()) -> boolean().
 xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, Off) ->
@@ -1493,14 +1764,18 @@ xav_amir_st_merge(Old, New, FnName, Blk) ->
                     true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR saved-root slot offsets mismatch at merge")};
                     false -> case (not (al_map_get_or(al_nth(10, Old), 35, nil) =:= al_map_get_or(al_nth(10, New), 35, nil))) of
                         true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR catch record nesting mismatch at merge")};
-                        false -> StructFl = (Fl1 band 1087),
-                        DirtyFl = ((Fl1 bor Fl2) band 448),
-                        ProFl = ((Fl1 band Fl2) band 31232),
-                        Mfl = ((StructFl bor (DirtyFl bor ProFl)) bor al_wrap((case (xav_hi(Fl1) > xav_hi(Fl2)) of
+                        false -> case (not (al_map_get_or(al_nth(10, Old), 38, 0) =:= al_map_get_or(al_nth(10, New), 38, 0))) of
+                            true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR no-heap-regs frame header mismatch at merge")};
+                            false -> case (not ((al_map_get_or(al_nth(10, Old), 39, 0) band 3) =:= (al_map_get_or(al_nth(10, New), 39, 0) band 3))) of
+                                true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR no-heap-regs saved-reg state mismatch at merge")};
+                                false -> StructFl = (Fl1 band 1087),
+                                DirtyFl = ((Fl1 bor Fl2) band 448),
+                                ProFl = ((Fl1 band Fl2) band 31232),
+                                Mfl = ((StructFl bor (DirtyFl bor ProFl)) bor al_wrap((case (xav_hi(Fl1) > xav_hi(Fl2)) of
     true -> xav_hi(Fl1);
     false -> xav_hi(Fl2)
 end bsl 16))),
-                        {values, true, xav_amir_mk_st(
+                                {values, true, xav_amir_mk_st(
     Rsp1,
     case (Ns2 < Ns1) of
         true -> Ns2;
@@ -1516,6 +1791,8 @@ end bsl 16))),
     (al_nth(9, Old) bor al_nth(9, New)),
     xav_fpm_merge(al_nth(10, Old), al_nth(10, New))
 )}
+                            end
+                        end
                     end
                 end
             end

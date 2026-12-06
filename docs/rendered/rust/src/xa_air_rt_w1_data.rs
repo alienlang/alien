@@ -1079,6 +1079,7 @@ fn xa_air_rt_w1d_helper_part_01() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
             vec![
                 sym("let*"),
                 vec![

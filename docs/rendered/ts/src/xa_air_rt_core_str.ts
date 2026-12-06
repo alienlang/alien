@@ -4113,6 +4113,7 @@ function xaAirRtCoreVecIoPart4(): unknown {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
       [
         sym("let"),
         [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("i"), sym("i64"), 0n]],

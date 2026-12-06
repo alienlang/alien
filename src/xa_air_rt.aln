@@ -399,6 +399,7 @@
          (m (xa-sb-put "rt_b_xa_try" (list "val") m))
          (m (xa-sb-put "rt_unwind_return" nil m))
          (m (xa-sb-put "rt_lib_run_init_on_tc" (list "i64") m))
+         (m (xa-sb-put "rt_restore_heap_regs" nil m))
          (m (xa-sb-put "xa_init_program" nil m)))
     m))
 

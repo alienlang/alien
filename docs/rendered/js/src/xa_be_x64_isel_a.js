@@ -310,14 +310,15 @@ function xaBeX64EmitPrologueOpts(fnLbl, aliases, noguardP, fr, st) {
     const st5 = ((rawSub > 0n) ? xaBeX64Emit([12n, 4n, rawSub], st4) : st4);
     return xaBeX64EmitProfEntry(fr, st5);
   } else {
+    const sraw = xaBeX64FrSavedRawOffs(fr);
     const st2 = (() => {
       const __th_1 = st1;
       const __th_2 = xaBeX64Emit([18n, 5n], __th_1);
       const __th_3 = xaBeX64Emit([1n, 5n, 4n], __th_2);
-      return xaBeX64Emit([20n, 0n], __th_3);
+      return xaBeX64Emit([20n, xaBeX64NhrHdrTag(sraw)], __th_3);
     })();
     const __th_1 = ((rawSub > 0n) ? xaBeX64Emit([12n, 4n, rawSub], st2) : st2);
-    const __th_2 = xaBeX64SaveRawRoots(xaBeX64FrSavedRawOffs(fr), __th_1);
+    const __th_2 = xaBeX64SaveRawRoots(sraw, __th_1);
     return xaBeX64EmitProfEntry(fr, __th_2);
   }
 }

@@ -558,8 +558,9 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_12 = xa_sb_put("rt_b_xa_try", vec!["val"], m_11);
     let m_13 = xa_sb_put("rt_unwind_return", None, m_12);
     let m_14 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_13);
-    let m_15 = xa_sb_put("xa_init_program", None, m_14);
-    m_15
+    let m_15 = xa_sb_put("rt_restore_heap_regs", None, m_14);
+    let m_16 = xa_sb_put("xa_init_program", None, m_15);
+    m_16
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

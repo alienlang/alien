@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 87 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -964,7 +964,14 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_b_bytes_u16be_at",
         "rt_b_bytes_u32be_at",
         "rt_b_fxmulhi",
+        "rt_b_bytes_byte",
+        "rt_b_bytes_find_non_ascii",
+        "rt_b_bytes_find_byte_in",
+        "rt_b_bytes_find_json_special",
+        "rt_b_bytes_skip_json_ws",
         "rt_w1d_strbuf_writable",
+        "rt_w1d_in_nursery",
+        "rt_w1d_vec_writable",
         "rt_b_i32_vec_ref",
         "rt_b_u8_vec_ref",
         "rt_b_u8_vec_find",
@@ -972,17 +979,41 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_b_nth",
         "rt_b_assoc",
         "rt_b_member",
+        "rt_b_map_get",
+        "rt_b_map_has",
         "rt_b_map_get_raw",
         "rt_b_map_has_raw",
+        "rt_b_map_get_sym_raw",
         "rt_b_map_has_sym_raw",
         "rt_map_get_str_range",
         "rt_b_string_eq_at",
         "rt_b_string_find",
+        "rt_b_slice_ref",
         "rt_b_slice_eq",
         "rt_str_range_eq",
         "rt_b_f64_eq",
         "rt_b_f64_lt",
         "rt_b_f64_gt",
+        "rt_f64_unbox",
+        "rt_f64_both",
+        "rt_big_cmp_abs",
+        "rt_crc32c_hw",
+        "rt_el_core",
+        "rt_ryu_ent_mv",
+        "rt_slice_chk",
+        "rt_sha256_blocks_shani",
+        "rt_ffi_find_json_special",
+        "rt_ffi_skip_json_ws",
+        "rt_ffi_span_eq",
+        "rt_ffi_copy_at",
+        "rt_ffi_memcpy",
+        "rt_ffi_read_u8",
+        "rt_ffi_write_u8",
+        "rt_ffi_write_i64",
+        "rt_ffi_write_f64",
+        "rt_ffi_scan_copy_json_str",
+        "rt_ffi_parse_i64_to",
+        "rt_ffi_parse_f64_to",
         "rt_val_to_i64",
         "rt_val_to_raw_i64",
         "rt_rem_slot",
@@ -993,6 +1024,27 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth"
     ], HashMap::new())
+}
+
+/// Decode an uncounted no-heap-regs `[rbp - 8]` tag `0x5A5A5A00 | (q12 << 4) | q13` into its 8-bit `(q12<<4)|q13`
+/// payload (with `q12`/`q13` in `{0, 2..6}`, at least one non-zero and distinct), or `0` for any other immediate.
+pub fn xav_amir_nhr_hdr_meta(imm: i64) -> i64 {
+    if (!((imm >> 8) == 5921370)) {
+        0
+    } else {
+        let q12 = ((imm >> 4) & 15);
+        let q13 = (imm & 15);
+        let ok12 = ((q12 == 0) || ((q12 >= 2) && (q12 <= 6)));
+        let ok13 = ((q13 == 0) || ((q13 >= 2) && (q13 <= 6)));
+        if (al_truthy(&(ok12)) &&
+            al_truthy(&(ok13)) &&
+            ((q12 > 0) || (q13 > 0)) &&
+            ((q12 == 0) || (q13 == 0) || (!(q12 == q13)))) {
+            (imm & 255)
+        } else {
+            0
+        }
+    }
 }
 
 /// Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)

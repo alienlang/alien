@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -901,9 +901,32 @@ def xa_be_x64_rcs_ban_entry_live(cs_list, entry_in, interf):
             else interf
         ))
 
+# Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`.
+# local
+def xa_be_x64_rcs_kept_raw_offs(pairs, drop_off_m, acc):
+    if (pairs is None):
+        return reverse(acc)
+    else:
+        p = head(pairs)
+        return xa_be_x64_rcs_kept_raw_offs(tail(pairs), drop_off_m, (acc if (tail(p) in drop_off_m) else cons(p, acc)))
+
+# Replace the uncounted prologue's `(20 old-hdr)` immediately after `(18 5) (1 5 4)` with `(20 new-hdr)`.
+# local
+def xa_be_x64_rcs_patch_hdr(xs, old_hdr, new_hdr, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (al_equal(head(xs), [18, 5]) and
+        pairp(tail(xs)) and
+        al_equal(nth(1, xs), [1, 5, 4]) and
+        pairp(tail(tail(xs))) and
+        al_equal(nth(2, xs), [20, old_hdr])):
+        return xa_rev_prepend(cons([20, new_hdr], cons([1, 5, 4], cons([18, 5], acc))), tail(tail(tail(xs))))
+    else:
+        return xa_be_x64_rcs_patch_hdr(tail(xs), old_hdr, new_hdr, cons(head(xs), acc))
+
 # Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-# remap callee-saved `rbx`/`r14`/`r15` into free caller-saved GPRs, drops their saves/restores, and recovers a
-# 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses are eliminated.
+# remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
+# header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
 def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity_m):
     if ((ir is None) or
         al_truthy(xa_be_x64_fr_frameless_p(fr)) or
@@ -919,7 +942,8 @@ def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity
         else:
             return ir
     else:
-        sb = xa_be_x64_rcs_build_saved(xa_be_x64_fr_saved_raw_offs(fr), None, {}, 0)
+        sraw = xa_be_x64_fr_saved_raw_offs(fr)
+        sb = xa_be_x64_rcs_build_saved(sraw, None, {}, 0)
         cs_list = nth(0, sb)
         cs_off_m = nth(1, sb)
         cs_mask = nth(2, sb)
@@ -952,7 +976,18 @@ def xa_be_x64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_arity
                     if al_num_eq(al_len(remap_m), 0):
                         return ir
                     else:
-                        ir_rw = xa_be_x64_rcs_rewrite(ir, remap_m, drop_off_m, None)
+                        ir_rw0 = xa_be_x64_rcs_rewrite(ir, remap_m, drop_off_m, None)
+                        old_hdr = xa_be_x64_nhr_hdr_tag(sraw)
+                        new_hdr = (
+                            0
+                            if al_num_eq(old_hdr, 0)
+                            else xa_be_x64_nhr_hdr_tag(xa_be_x64_rcs_kept_raw_offs(sraw, drop_off_m, None))
+                        )
+                        ir_rw = (
+                            ir_rw0
+                            if al_num_eq(old_hdr, new_hdr)
+                            else xa_be_x64_rcs_patch_hdr(ir_rw0, old_hdr, new_hdr, None)
+                        )
                         if ((not al_truthy(has_call)) and
                             al_num_eq(al_len(drop_off_m), xa_list_len(cs_list)) and
                             al_truthy(xa_be_x64_rcs_can_strip_frame_p(ir_rw, None))):
@@ -1020,9 +1055,15 @@ def xa_be_x64_sw_pure_rw(ins, allow_gsi_p):
     else:
         return (head(pi) | tail(pi))
 
-# True when `r` is a callee-saved GPR (`rbx`=3, `r14`=14, `r15`=15) eligible for entry-copy sinking.
+# True when `r` is a callee-saved GPR (`rbx`=3, `r12`=12, `r13`=13, `r14`=14, `r15`=15) eligible for entry-copy sinking.
 def xa_be_x64_sw_cs_reg_p(r):
-    return (al_bool(al_num_eq(r, 3)) or (al_bool(al_num_eq(r, 14)) or al_bool(al_num_eq(r, 15))))
+    return (
+        al_bool(al_num_eq(r, 3)) or
+        (
+            al_bool(al_num_eq(r, 12)) or
+            (al_bool(al_num_eq(r, 13)) or (al_bool(al_num_eq(r, 14)) or al_bool(al_num_eq(r, 15))))
+        )
+    )
 
 # True when `r` is a caller-saved GPR (`rax,rcx,rdx,rsi,rdi,r8,r9,r10`, never `rsp`/`rbp`/`r11`/`r12`/`r13`) safe as
 # a sunk entry-copy source (none has low 3 bits == 4, so SIB substitution is always legal).
@@ -1044,13 +1085,19 @@ def xa_be_x64_sw_caller_src_p(r):
         )
     )
 
-# Verify every callee-saved GPR in `{3, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
+# Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
 def xa_be_x64_sw_cs_reads_ok_p(rmask, cs_copy_m):
     return (
         (al_bool(al_num_eq((rmask & 8), 0)) or al_bool((3 in cs_copy_m))) and
         (
-            (al_bool(al_num_eq((rmask & 16384), 0)) or al_bool((14 in cs_copy_m))) and
-            (al_bool(al_num_eq((rmask & 32768), 0)) or al_bool((15 in cs_copy_m)))
+            (al_bool(al_num_eq((rmask & 4096), 0)) or al_bool((12 in cs_copy_m))) and
+            (
+                (al_bool(al_num_eq((rmask & 8192), 0)) or al_bool((13 in cs_copy_m))) and
+                (
+                    (al_bool(al_num_eq((rmask & 16384), 0)) or al_bool((14 in cs_copy_m))) and
+                    (al_bool(al_num_eq((rmask & 32768), 0)) or al_bool((15 in cs_copy_m)))
+                )
+            )
         )
     )
 
@@ -1063,12 +1110,24 @@ def xa_be_x64_sw_cs_srcs_unclob_p(rmask, cs_copy_m, written):
         ) and
         (
             (
-                al_bool(al_num_eq((rmask & 16384), 0)) or
-                al_bool(al_num_eq((written & al_wrap((1 << (cs_copy_m.get(14) & 63)))), 0))
+                al_bool(al_num_eq((rmask & 4096), 0)) or
+                al_bool(al_num_eq((written & al_wrap((1 << (cs_copy_m.get(12) & 63)))), 0))
             ) and
             (
-                al_bool(al_num_eq((rmask & 32768), 0)) or
-                al_bool(al_num_eq((written & al_wrap((1 << (cs_copy_m.get(15) & 63)))), 0))
+                (
+                    al_bool(al_num_eq((rmask & 8192), 0)) or
+                    al_bool(al_num_eq((written & al_wrap((1 << (cs_copy_m.get(13) & 63)))), 0))
+                ) and
+                (
+                    (
+                        al_bool(al_num_eq((rmask & 16384), 0)) or
+                        al_bool(al_num_eq((written & al_wrap((1 << (cs_copy_m.get(14) & 63)))), 0))
+                    ) and
+                    (
+                        al_bool(al_num_eq((rmask & 32768), 0)) or
+                        al_bool(al_num_eq((written & al_wrap((1 << (cs_copy_m.get(15) & 63)))), 0))
+                    )
+                )
             )
         )
     )
@@ -1156,10 +1215,7 @@ def xa_be_x64_sw_split_pro(xs, phase, pre_acc, pro_acc, nsp, spill_m):
             if (al_num_eq(op, 3) and
                 al_num_eq(nth(1, ins), 5) and
                 (nth(2, ins) < -8) and
-                al_truthy((
-                    lambda r:
-                        (al_bool(al_num_eq(r, 3)) or (al_bool(al_num_eq(r, 14)) or al_bool(al_num_eq(r, 15))))
-                )(nth(3, ins)))):
+                al_truthy(xa_be_x64_sw_cs_reg_p(nth(3, ins)))):
                 return xa_be_x64_sw_split_pro(tail(xs), 4, pre_acc, cons(ins, pro_acc), nsp, spill_m)
             elif (al_num_eq(op, 142) and
                 al_num_eq(nth(1, ins), 5) and
@@ -1195,18 +1251,15 @@ def xa_be_x64_sw_split_pro(xs, phase, pre_acc, pro_acc, nsp, spill_m):
         else:
             return None
 
-# Parse a clean epilogue tail `[0..3 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
+# Parse a clean epilogue tail `[0..5 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
 def xa_be_x64_sw_parse_epi(xs, nrest):
     if (xs is None):
         return None
-    elif ((nrest < 3) and
+    elif ((nrest < 5) and
         al_num_eq(head(head(xs)), 2) and
         al_num_eq(nth(2, head(xs)), 5) and
         (nth(3, head(xs)) < 0) and
-        al_truthy((
-            lambda r:
-                (al_bool(al_num_eq(r, 3)) or (al_bool(al_num_eq(r, 14)) or al_bool(al_num_eq(r, 15))))
-        )(nth(1, head(xs))))):
+        al_truthy(xa_be_x64_sw_cs_reg_p(nth(1, head(xs))))):
         return xa_be_x64_sw_parse_epi(tail(xs), al_wrap((nrest + 1)))
     elif (al_equal(head(xs), [1, 4, 5]) and
         pairp(tail(xs)) and

@@ -382,23 +382,34 @@ pub fn xa_obj_pick_entry_lbl(fn_lbl_map: Val) -> Val {
 
 /// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
 // local
-fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, nogc: Val, acc: Val) -> Val {
+fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, nogc: Val, nhr_ctx: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(cmod, reverse(acc))
     } else {
-        let res = xa_be_x64_compile_fn_td_nogc(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td, nogc);
+        let res = xa_be_x64_compile_fn_td_nhr(
+            head(funcs),
+            fn_lbl_map,
+            data_map,
+            cmod,
+            None,
+            None,
+            ra_tgt,
+            td,
+            nogc,
+            nhr_ctx
+        );
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
             let pl = tail(res);
-            xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, nogc, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
+            xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, nogc, nhr_ctx, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
         }
     }
 }
 
-/// Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+/// Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 pub fn xa_obj_x64_compile_fns_td(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, acc: Val) -> Val {
-    xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, xa_be_x64_compute_nogc_fns(funcs), acc)
+    xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), acc)
 }
 
 /// Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 141 fns, 0 structs | 15 effectful]
+// [Alien pure view (ts) | 144 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -855,10 +855,82 @@ export function xaAirM4bDedupRefsLoop(xs: unknown, seen: unknown, acc: unknown):
 }
 
 /**
- * Fused M4b worker inner loop: H-opt -> H2L -> L-opt -> optional `--profile` fid tag (`pctx` = `(funs . top-fn)`)
- * -> x86-64 codegen -> peephole -> stream, collecting runtime-shaker refs, builtin-closure refs, and JIT use.
+ * Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
+ * collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
  */
-export function xaAirM4bParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown): unknown {
+// local
+function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, acc: unknown): unknown {
+  if ((hfuncs === null)) {
+    return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc];
+  } else {
+    const afn1 = xaAirOptHFn(head(hfuncs));
+    const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
+    const afn3 = xaAirOptLFn(afn2);
+    const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
+    const blks = xaAirFnBlocks(afn3);
+    const nb = xaAirVNblks(blks);
+    const fnRefs = (al_truthy(jitP) ? null : xaAirRtShakeScanBlks(blks, 0n, nb, null));
+    const br = (
+      al_truthy(jitP)
+        ? cons(bcloSeen, bcloAcc)
+        : xaAirRtCollectBlksBclos(blks, 0n, nb, bcloTbl, bcloSeen, bcloAcc)
+    );
+    const nbSeen = head(br);
+    const nbAcc = tail(br);
+    const jit1 = (
+      al_truthy(jitP)
+        ? jitP
+        : al_or(
+          xaAirRtJitFnNameP(xaAirFnName(afn3)),
+          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRuntimeRefP(nbAcc))
+        )
+    );
+    const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
+    return xaAirM4bParFusedLowerLoop(tail(hfuncs), dataKinds, bcloTbl, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, cons(afn4, acc));
+  }
+}
+
+/** Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts. */
+// local
+function xaAirM4bParFusedBeLoop(lfuncs: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, nogcFns: unknown, nhrCtx: unknown): unknown {
+  if ((lfuncs === null)) {
+    return [mod, sst, sdefs];
+  } else {
+    const res = xaBeX64CompileFnWithFactsNhr(
+      head(lfuncs),
+      fnLblMap,
+      dataMap,
+      mod,
+      null,
+      null,
+      target,
+      null,
+      nogcFns,
+      nhrCtx
+    );
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newMod = nth(1n, payload);
+      const opt0 = xaPeepholeO2(irList);
+      const qsl = xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, null);
+      const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
+      const streamed = xaParStreamFn(opt, sst, sdefs);
+      const nsst = head(streamed);
+      const nsdefs = tail(streamed);
+      return xaAirM4bParFusedBeLoop(tail(lfuncs), fnLblMap, dataMap, xaParResetCode(newMod), nsst, nsdefs, target, nogcFns, nhrCtx);
+    }
+  }
+}
+
+/**
+ * Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
+ * codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+ */
+// local
+function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, nhrCtx: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown): unknown {
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
@@ -885,7 +957,7 @@ export function xaAirM4bParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, f
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
-    const res = xaBeX64CompileFnWithTgt(afn4, fnLblMap, dataMap, mod, null, null, target);
+    const res = xaBeX64CompileFnWithFactsNhr(afn4, fnLblMap, dataMap, mod, null, null, target, null, null, nhrCtx);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -898,8 +970,25 @@ export function xaAirM4bParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, f
       const streamed = xaParStreamFn(opt, sst, sdefs);
       const nsst = head(streamed);
       const nsdefs = tail(streamed);
-      return xaAirM4bParFusedChunkLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx);
+      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx);
     }
+  }
+}
+
+/**
+ * Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
+ * 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
+ */
+export function xaAirM4bParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown): unknown {
+  if ((xaListLen(hfuncs) > 32n)) {
+    return xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, cons(sym("local"), xaAirRaTargetX64ForNhr(target)), jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx);
+  } else {
+    const lr = xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, null);
+    const lfuncs = nth(0n, lr);
+    const nogcFns = xaBeX64ComputeNogcFns(lfuncs);
+    const nhrCtx = xaBeX64MkNhrCtx(lfuncs, target);
+    const br = xaAirM4bParFusedBeLoop(lfuncs, fnLblMap, dataMap, mod, sst, sdefs, target, nogcFns, nhrCtx);
+    return [nth(0n, br), nth(1n, br), nth(2n, br), nth(1n, lr), nth(2n, lr), nth(3n, lr), nth(4n, lr)];
   }
 }
 
@@ -2945,7 +3034,7 @@ export function xaAirM4bO2InlineSinglePass(cmod: unknown, plan: unknown, chk: un
   );
   const finalCmod = head(picked);
   const finalFns = tail(picked);
-  if ((xaListLen(finalFns) >= 16n)) {
+  if ((xaListLen(finalFns) >= 128n)) {
     return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
   } else {
     const _c = xaAirRunDeferredChk(chk);

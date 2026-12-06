@@ -513,13 +513,17 @@
                (list 21))))
     (xa-append-fast a1 a2)))
 
-;; Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-(def xa-be-x64-compile-fn-td-nogc (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td nogc-fns)
+;; Compile one AIR-L function to x86-64 IR with explicit RA target, target descriptor td, nogc set, and no-heap-regs context.
+(def xa-be-x64-compile-fn-td-nhr (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td nogc-fns nhr-ctx)
   (let ((wide-site (xa-be-x64-wide-abi-site fn)))
     (if (null wide-site)
-      (xa-be-x64-compile-fn-ra-sv-td fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt nil td nogc-fns)
+      (xa-be-x64-compile-fn-ra-sv-td-nhr fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt nil td nogc-fns nhr-ctx)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name fn)))))))))
+
+;; Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+(def xa-be-x64-compile-fn-td-nogc (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td nogc-fns)
+  (xa-be-x64-compile-fn-td-nhr fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td nogc-fns 'local))
 
 ;; Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
 (def xa-be-x64-compile-fn-td (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td)

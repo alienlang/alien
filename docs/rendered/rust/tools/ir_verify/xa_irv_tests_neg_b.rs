@@ -8702,6 +8702,153 @@ fn xav_air_neg_group_38() -> Vec<Val> {
             vec![1, 0, 7],
             vec![182, 0, 33],
             vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w10-nhr-unsaved-r12",
+            "xfn_w10_677",
+            0,
+            true,
+            vec![0, "xfn_w10_677"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1515870755],
+            vec![12, 4, 24],
+            vec![4, 12, 42],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w10-nhr-wrong-slot",
+            "xfn_w10_678",
+            0,
+            true,
+            vec![0, "xfn_w10_678"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1515870800],
+            vec![12, 4, 40],
+            vec![3, 5, -16, 12],
+            vec![4, 12, 42],
+            vec![2, 12, 5, -16],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w10-nhr-dirty-r12-ret",
+            "xfn_w10_679",
+            0,
+            true,
+            vec![0, "xfn_w10_679"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1515870755],
+            vec![12, 4, 24],
+            vec![3, 5, -16, 12],
+            vec![4, 12, 42],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w10-nhr-dirty-r13-ret",
+            "xfn_w10_680",
+            0,
+            true,
+            vec![0, "xfn_w10_680"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1515870755],
+            vec![12, 4, 24],
+            vec![3, 5, -24, 13],
+            vec![4, 13, 99],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w10-nhr-alloc-call",
+            "xfn_w10_681",
+            0,
+            true,
+            vec![0, "xfn_w10_681"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1515870755],
+            vec![12, 4, 24],
+            vec![3, 5, -16, 12],
+            vec![3, 5, -24, 13],
+            vec![4, 12, 42],
+            vec![9, "rt_alloc"],
+            vec![2, 12, 5, -16],
+            vec![2, 13, 5, -24],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        cons(
+            "air-mir-neg-w10-nhr-user-call",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w10_682",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![0, "xfn_w10_682"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870755],
+                            vec![12, 4, 24],
+                            vec![3, 5, -16, 12],
+                            vec![3, 5, -24, 13],
+                            vec![4, 12, 42],
+                            vec![9, "xfn_w10_alloc"],
+                            vec![2, 12, 5, -16],
+                            vec![2, 13, 5, -24],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w10_alloc",
+                        1,
+                        32,
+                        true,
+                        vec![
+                            vec![0, "xfn_w10_alloc"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1],
+                            vec![20, 7],
+                            vec![4, 7, 24],
+                            vec![9, "rt_alloc"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w10-nhr-trap-before-save",
+            "xfn_w10_683",
+            0,
+            true,
+            vec![0, "xfn_w10_683"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1515870755],
+            vec![12, 4, 24],
+            vec![9, "rt_err_type"]
         )
     ]
 }

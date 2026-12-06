@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 71 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 72 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/7, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/5, xa_comp_tmpl_index_loop/6, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1]).
+-export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/7, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/5, xa_comp_tmpl_index_loop/6, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1]).
 
 %% Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
 %% the reversed list of per-function instruction chunks.
@@ -106,20 +106,24 @@ xa_dump_air_lean_o2_to(Forms, OutPath) ->
     _ = write_file(OutPath, Src),
     "OK".
 
-%% Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
-xa_air_compile_fns_tgt_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, Target) ->
+%% Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`.
+% local
+xa_air_compile_fns_tgt_facts_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, Target, NogcFns, NhrCtx) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(Cmod, Sst);
         false ->
             Afn = al_car(Funcs),
-            Res = xa_be_x64_compile_fn_with_tgt(
+            Res = xa_be_x64_compile_fn_with_facts_nhr(
                 Afn,
                 FnLblMap,
                 DataMap,
                 Cmod,
                 FastRaP,
                 (not al_null(xa_cmod_sandbox_p(Cmod))),
-                Target
+                Target,
+                nil,
+                NogcFns,
+                NhrCtx
             ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
@@ -129,28 +133,55 @@ xa_air_compile_fns_tgt_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, Target
                     NewCmod = al_nth(1, Payload),
                     Opt = xa_peephole_for_mod(IrList, NewCmod),
                     Nsst = xa_stream_add_fn_ir(Opt, 4194304, Sst),
-                    xa_air_compile_fns_tgt_loop(al_cdr(Funcs), FnLblMap, DataMap, NewCmod, FastRaP, Nsst, Target)
+                    xa_air_compile_fns_tgt_facts_loop(
+                        al_cdr(Funcs),
+                        FnLblMap,
+                        DataMap,
+                        NewCmod,
+                        FastRaP,
+                        Nsst,
+                        Target,
+                        NogcFns,
+                        NhrCtx
+                    )
             end
     end.
+
+%% Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
+xa_air_compile_fns_tgt_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, Target) ->
+    xa_air_compile_fns_tgt_facts_loop(
+        Funcs,
+        FnLblMap,
+        DataMap,
+        Cmod,
+        FastRaP,
+        Sst,
+        Target,
+        xa_be_x64_compute_nogc_fns(Funcs),
+        xa_be_x64_mk_nhr_ctx(Funcs, Target)
+    ).
 
 %% Sequentially compile AIR-L functions using the default x86-64 RA target.
 xa_air_compile_fns_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst) ->
     xa_air_compile_fns_tgt_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst, xa_air_ra_target_x64()).
 
 %% Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list.
-xa_air_par_compile_chunk_loop(Funcs, FnLblMap, DataMap, Mod, FastRaP, Sst, Sdefs, Target) ->
+xa_air_par_compile_chunk_loop(Funcs, FnLblMap, DataMap, Mod, FastRaP, Sst, Sdefs, Target, NogcFns, NhrCtx) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> [Mod, Sst, Sdefs];
         false ->
             Afn = al_car(Funcs),
-            Res = xa_be_x64_compile_fn_with_tgt(
+            Res = xa_be_x64_compile_fn_with_facts_nhr(
                 Afn,
                 FnLblMap,
                 DataMap,
                 Mod,
                 FastRaP,
                 (not al_null(xa_cmod_sandbox_p(Mod))),
-                Target
+                Target,
+                nil,
+                NogcFns,
+                NhrCtx
             ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
@@ -173,7 +204,9 @@ xa_air_par_compile_chunk_loop(Funcs, FnLblMap, DataMap, Mod, FastRaP, Sst, Sdefs
                         FastRaP,
                         Nsst,
                         Nsdefs,
-                        Target
+                        Target,
+                        NogcFns,
+                        NhrCtx
                     )
             end
     end.
@@ -186,6 +219,15 @@ xa_air_par_compile_chunk(Task) ->
     FnLblMap = al_nth(3, Task),
     DataMap = al_nth(4, Task),
     FastRaP = al_nth(5, Task),
+    Facts = al_nth(6, Task),
+    NogcFns = case (is_list(Facts) andalso Facts =/= []) of
+        true -> al_car(Facts);
+        false -> nil
+    end,
+    NhrCtx = case (is_list(Facts) andalso Facts =/= []) of
+        true -> al_cdr(Facts);
+        false -> local
+    end,
     M0 = xa_cmod_upd(
         Mod1b,
         ':code',
@@ -216,7 +258,9 @@ xa_air_par_compile_chunk(Task) ->
         FastRaP,
         xa_stream_new(0, nil),
         nil,
-        Target
+        Target,
+        NogcFns,
+        NhrCtx
     ),
     Mf = al_car(Res),
     Csst = al_nth(1, Res),
@@ -302,7 +346,9 @@ xa_air_par_compile_fns(Funcs, ModData, FnLblMap, DataMap, Cmod, FastRaP, Sst0) -
             Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
             Nworkers = 8,
             Id0 = xa_cmod_xcmid(Cmodp),
-            Tasks = xa_air_split_chunks_rr(Funcs, Nworkers, Id0, 10000000, Cmodw, FnLblMap, DataMap, FastRaP, nil),
+            Tgt0 = xa_air_ra_target_x64(),
+            Facts = al_cons(xa_be_x64_compute_nogc_fns(Funcs), xa_be_x64_mk_nhr_ctx(Funcs, Tgt0)),
+            Tasks = xa_air_split_chunks_rr(Funcs, Nworkers, Id0, 10000000, Cmodw, FnLblMap, DataMap, FastRaP, Facts),
             ResVec = pmap_vec(fun xa_air_par_compile_chunk/1, Tasks),
             Pos0 = al_car(Sst0),
             Pad0 = xa_align16_pad(Pos0),

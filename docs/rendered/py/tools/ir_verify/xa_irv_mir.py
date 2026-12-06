@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1186,6 +1186,183 @@ def xav_amir_cs_dirty_bit(r: int) -> int:
     else:
         return 0
 
+# Expected negative rbp save offset for `r12` or `r13` declared by `fpm` key 38 (`nhr-meta`), or `0` when undeclared.
+def xav_amir_nhr_exp_off(fpm: XaiFpMap, r: int) -> int:
+    meta = al_map_get_or(fpm, 38, 0)
+    q = (((meta >> 4) & 15) if al_num_eq(r, 12) else ((meta & 15) if al_num_eq(r, 13) else 0))
+    if al_num_eq(q, 0):
+        return 0
+    else:
+        return al_wrap((0 - al_wrap((q << 3))))
+
+# True when `r12` (`r=12`) or `r13` (`r=13`) has been saved into its declared no-heap-regs frame slot.
+def xav_amir_nhr_saved_p(fpm: XaiFpMap, r: int) -> bool:
+    return al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & (1 if al_num_eq(r, 12) else 2)), 0)))
+
+# True when either `r12` or `r13` is currently dirty (written since save and not yet restored).
+def xav_amir_nhr_dirty_p(fpm: XaiFpMap) -> bool:
+    return al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & 12), 0)))
+
+# True when `r` (`12` or `13`) is currently dirty in `fpm` key 39.
+def xav_amir_nhr_reg_dirty_p(fpm: XaiFpMap, r: int) -> bool:
+    return al_bool((not al_num_eq((al_map_get_or(fpm, 39, 0) & (4 if al_num_eq(r, 12) else 8)), 0)))
+
+# True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
+def xav_amir_nhr_unsaved_decl_p(fpm: XaiFpMap) -> bool:
+    return (
+        al_bool((38 in fpm)) and
+        (
+            (
+                al_bool((not al_num_eq(xav_amir_nhr_exp_off(fpm, 12), 0))) and
+                al_bool((not al_truthy(xav_amir_nhr_saved_p(fpm, 12))))
+            ) or
+            (
+                al_bool((not al_num_eq(xav_amir_nhr_exp_off(fpm, 13), 0))) and
+                al_bool((not al_truthy(xav_amir_nhr_saved_p(fpm, 13))))
+            )
+        )
+    )
+
+# True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes.
+def xav_amir_rt_nhr_safe_p(tgt: str, strict_noalloc: XaiStrSet) -> bool:
+    return (
+        (
+            (
+                al_bool((tgt in strict_noalloc)) and
+                (
+                    al_bool((not al_equal(tgt, "rt_rem_slot"))) and
+                    (
+                        al_bool((not al_equal(tgt, "rt_w1d_in_nursery"))) and
+                        (
+                            al_bool((not al_equal(tgt, "rt_w1d_vec_writable"))) and
+                            al_bool((not al_truthy(string_eq_at(tgt, 0, "rt_arena_"))))
+                        )
+                    )
+                )
+            )
+            if al_truthy(string_eq_at(tgt, 0, "rt_"))
+            else None
+        )
+        if (al_len(tgt) >= 3)
+        else None
+    )
+
+# Collect local label definitions `(0 lbl)` of one MIR function into a lookup map.
+# local
+def xav_amir_nhr_local_lbls(insts: list[Any], m: XaiStrSet) -> XaiStrSet:
+    if (insts is None):
+        return m
+    else:
+        ins = head(insts)
+        return xav_amir_nhr_local_lbls(tail(insts), (map_put(m, xav_lbl_key(nth(1, ins)), True) if (pairp(ins) and al_num_eq(head(ins), 0)) else m))
+
+# True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag.
+# local
+def xav_amir_nhr_has_hdr_p(insts: list[Any]) -> bool:
+    if (insts is None):
+        return None
+    elif (pairp(head(insts)) and
+        al_num_eq(head(head(insts)), 20) and
+        numberp(nth(1, head(insts))) and
+        (xav_amir_nhr_hdr_meta(nth(1, head(insts))) > 0)):
+        return True
+    else:
+        return xav_amir_nhr_has_hdr_p(tail(insts))
+
+# Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
+# returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+# local
+def xav_amir_nhr_scan_insts(insts: list[Any], l2b: XaiStrSet, strict_noalloc: XaiStrSet, has_hdr: bool, has_jtbl: bool, deps):
+    if ((deps is None) or (insts is None)):
+        return deps
+    else:
+        ins = head(insts)
+        op = head(ins)
+        rmask, wmask, _xrm, _xwm = xav_amir_rw_masks(ins)
+        d1 = (None if (al_num_eq(op, 53) or al_num_eq(op, 59)) else (None if (al_num_eq(op, 60) and (not al_truthy(has_jtbl))) else (None if (al_num_eq(op, 20) and numberp(nth(1, ins)) and (nth(1, ins) > 0) and (nth(1, ins) < 65536)) else (None if ((not al_truthy(has_hdr)) and (not al_num_eq(((rmask | wmask) & 12288), 0))) else (None if ((al_num_eq(op, 71) or al_num_eq(op, 150)) and
+            numberp(nth(1, ins)) and
+            (al_num_eq(nth(1, ins), 208) or al_num_eq(nth(1, ins), 70016) or al_num_eq(nth(1, ins), 70024))) else ((
+            lambda tgt:
+                (deps if ((not al_num_eq(op, 9)) and (xav_lbl_key(tgt) in l2b)) else (deps if (stringp(tgt) and al_truthy(xav_trap_label_p(tgt))) else (None if (not stringp(tgt)) else ((deps if al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc)) else None) if ((al_len(tgt) >= 3) and al_truthy(string_eq_at(tgt, 0, "rt_"))) else cons(tgt, (None if al_eq(deps, True) else deps))))))
+        )((nth(2, ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else nth(1, ins))) if (al_num_eq(op, 9) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6)) else deps))))))
+        return xav_amir_nhr_scan_insts(tail(insts), l2b, strict_noalloc, has_hdr, has_jtbl, d1)
+
+# Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`.
+# local
+def xav_amir_nhr_init(fents: list[Any], strict_noalloc: XaiStrSet, cands: XaiStrSet, edges: list[Any]):
+    if (fents is None):
+        return cons(cands, edges)
+    else:
+        fe = head(fents)
+        flen = (xav_list_len(fe) if pairp(fe) else -1)
+        nm = (str(nth(0, fe)) if (flen >= 5) else None)
+        ngc = (nth(1, fe) if (flen >= 5) else 1)
+        insts = (nth(4, fe) if (flen >= 5) else None)
+        deps = (
+            None
+            if ((nm is None) or (not al_num_eq(ngc, 0)))
+            else xav_amir_nhr_scan_insts(insts, xav_amir_nhr_local_lbls(insts, {}), strict_noalloc, xav_amir_nhr_has_hdr_p(insts), al_bool(al_num_eq(flen, 6)), True)
+        )
+        return xav_amir_nhr_init(tail(fents), strict_noalloc, (map_put(cands, nm, True) if al_truthy(deps) else cands), (cons(cons(nm, deps), edges) if pairp(deps) else edges))
+
+# True when every callee label in `ds` remains in `cands`.
+# local
+def xav_amir_nhr_deps_ok_p(ds: list[Any], cands: XaiStrSet) -> bool:
+    if (ds is None):
+        return True
+    elif (not (head(ds) in cands)):
+        return None
+    else:
+        return xav_amir_nhr_deps_ok_p(tail(ds), cands)
+
+# One GFP pruning sweep over MIR no-heap-regs call-graph edges.
+# local
+def xav_amir_nhr_prune_pass(edges: list[Any], cands: XaiStrSet, keep: list[Any], chg: bool):
+    if (edges is None):
+        return [cands, keep, chg]
+    else:
+        e = head(edges)
+        nm = head(e)
+        if (not (nm in cands)):
+            return xav_amir_nhr_prune_pass(tail(edges), cands, keep, chg)
+        elif al_truthy(xav_amir_nhr_deps_ok_p(tail(e), cands)):
+            return xav_amir_nhr_prune_pass(tail(edges), cands, cons(e, keep), chg)
+        else:
+            return xav_amir_nhr_prune_pass(tail(edges), map_del(cands, nm), keep, True)
+
+# Iterate MIR no-heap-regs GFP pruning to convergence.
+# local
+def xav_amir_nhr_fix(edges: list[Any], cands: XaiStrSet) -> XaiStrSet:
+    pr = xav_amir_nhr_prune_pass(edges, cands, None, None)
+    if al_truthy(nth(2, pr)):
+        return xav_amir_nhr_fix(nth(1, pr), nth(0, pr))
+    else:
+        return nth(0, pr)
+
+# Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use.
+def xav_amir_compute_nhr_set(fents: list[Any], strict_noalloc: XaiStrSet) -> XaiStrSet:
+    init = xav_amir_nhr_init(fents, strict_noalloc, {}, None)
+    if (tail(init) is None):
+        return head(init)
+    else:
+        return xav_amir_nhr_fix(tail(init), head(init))
+
+# Drop frame-local no-heap-regs metadata on frame teardown while retaining any unrestored `r12`/`r13` dirty bits.
+def xav_amir_nhr_teardown_fpm(fpm: XaiFpMap) -> XaiFpMap:
+    f1 = (map_del(fpm, 38) if (38 in fpm) else fpm)
+    cs = (al_map_get_or(f1, 39, 0) & 12)
+    if al_num_eq(cs, 0):
+        if (39 in f1):
+            return map_del(f1, 39)
+        else:
+            return f1
+    else:
+        return map_put(f1, 39, cs)
+
 # AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!)
 def xav_amir_is_gc_slot_p(framed: bool, has_pushi: bool, nslots: int, off: int) -> bool:
     return (
@@ -1324,6 +1501,10 @@ def xav_amir_st_merge(old: list[Any], new: list[Any], fn_name: str, blk: int) ->
         return (None, (fn_name + " blk#" + str(blk) + ": MIR saved-root slot offsets mismatch at merge"))
     elif (not al_equal(al_map_get_or(nth(10, old), 35, None), al_map_get_or(nth(10, new), 35, None))):
         return (None, (fn_name + " blk#" + str(blk) + ": MIR catch record nesting mismatch at merge"))
+    elif (not al_num_eq(al_map_get_or(nth(10, old), 38, 0), al_map_get_or(nth(10, new), 38, 0))):
+        return (None, (fn_name + " blk#" + str(blk) + ": MIR no-heap-regs frame header mismatch at merge"))
+    elif (not al_num_eq((al_map_get_or(nth(10, old), 39, 0) & 3), (al_map_get_or(nth(10, new), 39, 0) & 3))):
+        return (None, (fn_name + " blk#" + str(blk) + ": MIR no-heap-regs saved-reg state mismatch at merge"))
     else:
         struct_fl = (fl1 & 1087)
         dirty_fl = ((fl1 | fl2) & 448)

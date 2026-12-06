@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -56,6 +56,8 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1647,6 +1649,55 @@ func xaBeX64MapSavedRegs(regs XaBeX64StrList, basePos int64, acc XaBeX64RegOffLi
 	}
 }
 
+// Scan uncounted `(reg-name . rbp-off)` pairs to collect qword slot indices `q12`/`q13` (`(-off)/8` in 2..6).
+// local
+func xaBeX64NhrHdrScan(pairs any, q12 any, q13 any) any {
+	if (pairs == nil) {
+		if ((q12 == 0) && (q13 == 0)) {
+			return 0
+		} else {
+			return (1515870720 | (alWrap(alShl(q12, 4)) | q13))
+		}
+	} else {
+		p := alHead(pairs)
+		rn := alHead(p)
+		q := alShr(alWrap((0 - alTail(p))), 3)
+		if alEqual(rn, "r12") {
+			if ((q >= 2) && (q <= 6)) {
+				return xaBeX64NhrHdrScan(alTail(pairs), q, q13)
+			} else {
+				panic("x64: r12 save slot out of compact no-heap-regs range")
+			}
+		} else if alEqual(rn, "r13") {
+			if ((q >= 2) && (q <= 6)) {
+				return xaBeX64NhrHdrScan(alTail(pairs), q12, q)
+			} else {
+				panic("x64: r13 save slot out of compact no-heap-regs range")
+			}
+		} else {
+			return xaBeX64NhrHdrScan(alTail(pairs), q12, q13)
+		}
+	}
+}
+
+// Compute the uncounted `[rbp - 8]` header immediate: `0` normally, or `0x5A5A5A00 | (q12 << 4) | q13` when `r12`/`r13`
+// are saved (skipped by GC since `>= 65536`; walked and cleared by `rt_restore_heap_regs` on error traps).
+func xaBeX64NhrHdrTag(savedRawOffs any) any {
+	return xaBeX64NhrHdrScan(savedRawOffs, 0, 0)
+}
+
+// True when a register name list contains either nursery heap register (`r12` or `r13`).
+// local
+func xaBeX64HasHeapRegP(regs any) any {
+	if (regs == nil) {
+		return nil
+	} else if (alEqual(alHead(regs), "r12") || alEqual(alHead(regs), "r13")) {
+		return true
+	} else {
+		return xaBeX64HasHeapRegP(alTail(regs))
+	}
+}
+
 // Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
 func xaBeX64CountParamsKinds(params any, gcnt int64, fcnt int64) XaBeX64I64Pair {
 	if (params == nil) {
@@ -2224,6 +2275,7 @@ func xaBeX64BuildFrameOpts(airFn any, mfn any, raRes any, vrepM any, framelessMo
 	savedRoots := xaBeX64ExtractRootRegs(xaAirRaResSavedRoots(raRes), nil)
 	kRoots := xaListLen(savedRoots)
 	effCounted := alOr(raCounted, func() any { return (maxStage > 0) })
+	_nhrChk := func() any { if (alTruthy(effCounted) && alTruthy(xaBeX64HasHeapRegP(savedRoots))) { return func() any { panic("x64: r12/r13 cannot be allocated in a counted GC frame") }() }; return nil }()
 	effNgcRa := func() any { if alTruthy(effCounted) { return func() any { if alTruthy(raCounted) { return raNgc }; return kRoots }() }; return 0 }()
 	nTot := func() any { if alTruthy(effCounted) { return alWrap((effNgcRa + maxStage)) }; return 0 }()
 	stageStart := effNgcRa
@@ -2286,19 +2338,19 @@ func xaBeX64BuildFrameOpts(airFn any, mfn any, raRes any, vrepM any, framelessMo
 	topUsed := alWrap((8 * alWrap((1 + nTot))))
 	savedRawRegs := func() any { if alTruthy(effCounted) { return nil }; return savedRoots }()
 	nSavedRaw := xaListLen(savedRawRegs)
+	savedRawOffs := xaBeX64MapSavedRegs(savedRawRegs, topUsed, nil)
+	posAfterSaved := alWrap((topUsed + alWrap((8 * nSavedRaw))))
 	posAfter16 := func() any {
 		if (n16 > 0) {
-			first16 := xaBeX64AlignUp(topUsed, 16)
+			first16 := xaBeX64AlignUp(posAfterSaved, 16)
 			return alWrap((first16 + alWrap((16 * n16))))
 		} else {
-			return topUsed
+			return posAfterSaved
 		}
 	}()
-	rmap0 := func() any { if (n16 > 0) { return xaBeX64Map16bSlots(s16, xaBeX64AlignUp(topUsed, 16), map[any]any{}) }; return map[any]any{} }()
-	savedRawOffs := xaBeX64MapSavedRegs(savedRawRegs, posAfter16, nil)
-	posAfterSaved := alWrap((posAfter16 + alWrap((8 * nSavedRaw))))
-	rmap1 := xaBeX64Map8bSlots(s8, posAfterSaved, rmap0)
-	posAfter8 := alWrap((posAfterSaved + alWrap((8 * n8))))
+	rmap0 := func() any { if (n16 > 0) { return xaBeX64Map16bSlots(s16, xaBeX64AlignUp(posAfterSaved, 16), map[any]any{}) }; return map[any]any{} }()
+	rmap1 := xaBeX64Map8bSlots(s8, posAfter16, rmap0)
+	posAfter8 := alWrap((posAfter16 + alWrap((8 * n8))))
 	profOff := func() any { if (profFid == nil) { return 0 }; return alWrap((0 - alWrap((posAfter8 + 8)))) }()
 	posAfterProf := func() any { if (profFid == nil) { return posAfter8 }; return alWrap((posAfter8 + 8)) }()
 	tmpBase := xaBeX64AlignUp(posAfterProf, 16)

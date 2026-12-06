@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 183 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1203,6 +1203,71 @@ function xaAirRaTargetX64R15() {
 /** Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only). */
 function xaAirRaTargetWin64() {
   return xaAirRaMkTargetX64(["rbx", "r14"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r12", "r13", "r15", "rbp", "rsp"]);
+}
+
+/** Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`). */
+function xaAirRaTargetX64Nhr() {
+  return xaAirRaMkTargetX64(["rbx", "r14", "r15", "r12", "r13"], [
+    "xmm0",
+    "xmm1",
+    "xmm2",
+    "xmm3",
+    "xmm4",
+    "xmm5",
+    "xmm6",
+    "xmm7",
+    "xmm8",
+    "xmm9",
+    "xmm10",
+    "xmm11",
+    "xmm12",
+    "xmm13",
+    "xmm14",
+    "xmm15"
+  ], ["rbp", "rsp"]);
+}
+
+/** Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`). */
+function xaAirRaTargetX64R15Nhr() {
+  return xaAirRaMkTargetX64(["rbx", "r14", "r12", "r13"], [
+    "xmm0",
+    "xmm1",
+    "xmm2",
+    "xmm3",
+    "xmm4",
+    "xmm5",
+    "xmm6",
+    "xmm7",
+    "xmm8",
+    "xmm9",
+    "xmm10",
+    "xmm11",
+    "xmm12",
+    "xmm13",
+    "xmm14",
+    "xmm15"
+  ], ["r15", "rbp", "rsp"]);
+}
+
+/** Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`). */
+function xaAirRaTargetWin64Nhr() {
+  return xaAirRaMkTargetX64(["rbx", "r14", "r12", "r13"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r15", "rbp", "rsp"]);
+}
+
+/** Map an x86-64 RA target descriptor to its matching no-heap-regs twin (unlocking `r12`/`r13`), or unchanged if already unlocked/non-x64. */
+function xaAirRaTargetX64ForNhr(tgt) {
+  if (((tgt === null) || (!(al_equal(xaAirRaTgtName(tgt), "x86-64"))))) {
+    return tgt;
+  } else if (((!(al_truthy(xaAirRaTgtIsPinnedP(tgt, "r12")))) &&
+    (!(al_truthy(xaAirRaTgtIsPinnedP(tgt, "r13")))))) {
+    return tgt;
+  } else if ((xaListLen(xaAirRaTgtFp(tgt)) <= 6n)) {
+    return xaAirRaTargetWin64Nhr();
+  } else if (al_truthy(xaAirRaTgtIsPinnedP(tgt, "r15"))) {
+    return xaAirRaTargetX64R15Nhr();
+  } else {
+    return xaAirRaTargetX64Nhr();
+  }
 }
 
 /** Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux). */

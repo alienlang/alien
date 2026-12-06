@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 182 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1205,13 +1205,19 @@ function xaBeX64RtcMvClearP(ins) {
 function xaBeX64RtcEpi(xs, k, acc) {
   if ((xs === null)) {
     return null;
-  } else if (((k < 3n) &&
+  } else if (((k < 5n) &&
     (head(head(xs)) === 2n) &&
     (nth(2n, head(xs)) === 5n) &&
     (nth(3n, head(xs)) < 0n) &&
     al_truthy((() => {
       const r = nth(1n, head(xs));
-      return (al_bool((r === 3n)) || (al_bool((r === 14n)) || al_bool((r === 15n))));
+      return (
+        al_bool((r === 3n)) ||
+        (
+          al_bool((r === 12n)) ||
+          (al_bool((r === 13n)) || (al_bool((r === 14n)) || al_bool((r === 15n))))
+        )
+      );
     })()))) {
     return xaBeX64RtcEpi(tail(xs), al_wrap((k + 1n)), cons(head(xs), acc));
   } else if ((al_truthy(xaBeX64RtcIns3P(head(xs), 1n, 4n, 5n)) &&
@@ -2602,15 +2608,191 @@ function xaBeX64ComputeNogcFns(funcs) {
   return xaBeX64MapOrNil(xaBeX64SvFixpoint(tail(init), head(init)));
 }
 
-/** Compile one AIR-L function with optional module-wide single-value and GC facts. */
+/**
+ * Whitelist non-allocating runtime entries that never read/write `r12`/`r13` (neither inline nor out-of-line)
+ * and never require GC-rooted argv staging.
+ */
+function xaBeX64RtNhrP(callee) {
+  return (
+    al_truthy(xaBeX64RtNogcP(callee))
+      ? (
+        al_bool((!(al_truthy(stringEqAt(callee, 0n, "rt_arena_"))))) &&
+        (
+          al_bool((!al_truthy(xaBeX64RtVariadicP(callee)))) &&
+          (
+            al_bool((!(al_equal(callee, "rt_rem_slot")))) &&
+            (
+              al_bool((!(al_equal(callee, "rt_b_recv_stash_put")))) &&
+              (
+                al_bool((!(al_equal(callee, "rt_ffi_memset")))) &&
+                (
+                  al_bool((!(al_equal(callee, "rt_fatal_str")))) &&
+                  (
+                    al_bool((!(al_equal(callee, "rt_w1d_in_nursery")))) &&
+                    (
+                      al_bool((!(al_equal(callee, "rt_w1d_vec_writable")))) &&
+                      (
+                        al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                        (
+                          al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                          (
+                            al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
+                            (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
+ * and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
+ */
 // local
-function xaBeX64CompileFnWithFacts(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns) {
+function xaBeX64NhrCallDeps(op, args, attrs, deps) {
+  const callee = xaAirVCalleeName(args);
+  if (((callee === null) || al_truthy(xaAirVHasAttrP(attrs, "safepoint")))) {
+    return null;
+  } else if (al_truthy(xaAirVCallOpP(op))) {
+    return cons(callee, (al_eq(deps, true) ? null : deps));
+  } else if (al_truthy(xaBeX64RtNhrP(callee))) {
+    return deps;
+  } else {
+    return null;
+  }
+}
+
+/** Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get). */
+// local
+function xaBeX64NhrInstDeps(insts, i, n, deps) {
+  if (((deps === null) || (i >= n))) {
+    return deps;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const d1 = ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "call.rt")) ? xaBeX64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps) : ((al_equal(op, "h.const") || al_equal(op, "h.refine")) ? deps : (al_truthy(stringEqAt(op, 0n, "v.")) ? deps : ((al_truthy(stringEqAt(op, 0n, "l.")) &&
+      (!(al_equal(op, "l.alloc") ||
+        al_equal(op, "l.alloc.fill") ||
+        al_equal(op, "l.gc.poll") ||
+        al_equal(op, "l.sys") ||
+        al_equal(op, "l.store.wb") ||
+        al_equal(op, "l.fp.get") ||
+        al_equal(op, "l.hp.get") ||
+        al_equal(op, "l.hp.set") ||
+        al_equal(op, "l.hl.get") ||
+        al_equal(op, "l.hl.set")))) ? deps : null))));
+    return xaBeX64NhrInstDeps(insts, al_wrap((i + 1n)), n, d1);
+  }
+}
+
+/** Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls). */
+// local
+function xaBeX64NhrBlkDeps(blocks, i, n, deps) {
+  if (((deps === null) || (i >= n))) {
+    return deps;
+  } else {
+    const blk = xaAirVBlkAt(blocks, i);
+    const ins = xaAirBlkInsts(blk);
+    const tm = xaAirBlkTerm(blk);
+    const op = al_str(xaAirTermOp(tm));
+    const args = xaAirTermArgs(tm);
+    const d1 = (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ? null : ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "tailcall.rt")) ? xaBeX64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps) : ((al_equal(op, "ret") ||
+      al_equal(op, "jump") ||
+      al_equal(op, "br") ||
+      al_equal(op, "switch") ||
+      al_equal(op, "unreachable")) ? deps : ((al_equal(op, "trap") && (!(al_equal(al_str(xaAirVOpArg1(head(args))), "user")))) ? deps : null))));
+    return xaBeX64NhrBlkDeps(blocks, al_wrap((i + 1n)), n, xaBeX64NhrInstDeps(ins, 0n, xaAirVNinsts(ins), d1));
+  }
+}
+
+/** Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning. */
+// local
+function xaBeX64NhrInit(funcs, candidates, edges) {
+  if ((funcs === null)) {
+    return cons(candidates, edges);
+  } else {
+    const fn = head(funcs);
+    const nm = xaAirFnName(fn);
+    const blocks = xaAirFnBlocks(fn);
+    const deps = xaBeX64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true);
+    return xaBeX64NhrInit(tail(funcs), (al_truthy(deps) ? mapPut(candidates, nm, true) : candidates), (pairp(deps) ? cons(cons(nm, deps), edges) : edges));
+  }
+}
+
+/**
+ * Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
+ * directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
+ */
+function xaBeX64ComputeNhrFns(funcs) {
+  const init = xaBeX64NhrInit(funcs, new Map(), null);
+  return xaBeX64MapOrNil(xaBeX64SvFixpoint(tail(init), head(init)));
+}
+
+/** Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies). */
+function xaBeX64MkNhrCtx(funcs, target) {
+  if (((target === null) || (!(al_equal(xaAirRaTgtName(target), "x86-64"))))) {
+    return null;
+  } else {
+    const nhr = xaBeX64ComputeNhrFns(funcs);
+    if ((nhr === null)) {
+      return null;
+    } else {
+      return cons(nhr, xaAirRaTargetX64ForNhr(target));
+    }
+  }
+}
+
+/** True when every callee name in `deps` equals `self-nm` (for single-function self-only no-heap-regs checks). */
+// local
+function xaBeX64NhrAllSelfP(deps, selfNm) {
+  if ((deps === null)) {
+    return true;
+  } else if (al_equal(head(deps), selfNm)) {
+    return xaBeX64NhrAllSelfP(tail(deps), selfNm);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Single-function no-heap-regs check for callers without module-wide facts: succeeds on leaf, RT-nhr-only,
+ * or purely self-recursive functions.
+ */
+function xaBeX64FnLocalNhrP(airFn) {
+  const blocks = xaAirFnBlocks(airFn);
+  const deps = xaBeX64NhrBlkDeps(blocks, 0n, xaAirVNblks(blocks), true);
+  if ((deps === null)) {
+    return null;
+  } else if (al_eq(deps, true)) {
+    return true;
+  } else {
+    return xaBeX64NhrAllSelfP(deps, xaAirFnName(airFn));
+  }
+}
+
+/** Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts. */
+function xaBeX64CompileFnWithFactsNhr(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx) {
   const wideSite = xaBeX64WideAbiSite(airLFn);
   if ((wideSite === null)) {
-    return xaBeX64CompileFnRaSvTd(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null, nogcFns);
+    return xaBeX64CompileFnRaSvTdNhr(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null, nogcFns, nhrCtx);
   } else {
     return xaAirErr(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wideSite + (" in " + al_str(xaAirFnName(airLFn))))));
   }
+}
+
+/** Compile one AIR-L function with optional module-wide single-value and GC facts (using local no-heap-regs check). */
+// local
+function xaBeX64CompileFnWithFacts(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns) {
+  return xaBeX64CompileFnWithFactsNhr(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, sym("local"));
 }
 
 /**
@@ -2658,9 +2840,30 @@ function xaBeX64RaRemat(airFn0, fastRaP, checkP, target, nogcFns) {
   }
 }
 
-/** Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`. */
-function xaBeX64CompileFnRaSvTd(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, td, nogcFns) {
-  const rm = xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, nogcFns);
+/**
+ * Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
+ * `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
+ */
+function xaBeX64CompileFnRaSvTdNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target0, svM, td, nogcFns, nhrCtx) {
+  const fn0Name = xaAirFnName(airLFn0);
+  const nhrTag = (pairp(nhrCtx) ? head(nhrCtx) : nhrCtx);
+  const nhrTgt = (pairp(nhrCtx) ? tail(nhrCtx) : null);
+  const isNhr = (
+    (!al_truthy(fastRaP))
+      ? (
+        (!al_truthy(xaCmodSandboxP(cmod)))
+          ? (
+            al_equal(xaAirRaTgtName(target0), "x86-64")
+              ? (al_eq(nhrTag, sym("local")) ? xaBeX64FnLocalNhrP(airLFn0) : ((nhrTag === null) ? null : al_bool(nhrTag.has(fn0Name))))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const target = (al_truthy(isNhr) ? ((nhrTgt === null) ? xaAirRaTargetX64ForNhr(target0) : nhrTgt) : target0);
+  const effNogc = ((!al_truthy(isNhr)) ? nogcFns : ((nogcFns === null) ? mapPut(new Map(), fn0Name, true) : (nogcFns.has(fn0Name) ? nogcFns : mapPut(nogcFns, fn0Name, true))));
+  const rm = xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, effNogc);
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
@@ -2725,6 +2928,11 @@ function xaBeX64CompileFnRaSvTd(airLFn0, fnLblMap, dataMap, cmod, fastRaP, check
   }
 }
 
+/** Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`. */
+function xaBeX64CompileFnRaSvTd(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, td, nogcFns) {
+  return xaBeX64CompileFnRaSvTdNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, td, nogcFns, sym("local"));
+}
+
 /** Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`. */
 function xaBeX64CompileFnRaSv(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM) {
   return xaBeX64CompileFnRaSvTd(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null, null);
@@ -2777,25 +2985,25 @@ function xaBeX64DataQuote(kind, lbl, payload, cm) {
 
 /** Compile each function with the same module facts, while threading updated intern tables. */
 // local
-function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, acc) {
+function xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx, acc) {
   if ((funcs === null)) {
     return xaAirOk([reverse(acc), cmod]);
   } else {
-    const res = xaBeX64CompileFnWithFacts(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns);
+    const res = xaBeX64CompileFnWithFactsNhr(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nogcFns, nhrCtx);
     if (al_truthy(xaAirErrP(res))) {
       return res;
     } else {
       const payload = tail(res);
       const fnIr = nth(0n, payload);
       const cmod1 = nth(1n, payload);
-      return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, cons(fnIr, acc));
+      return xaBeX64CompileModLoopFacts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, svM, nogcFns, nhrCtx, cons(fnIr, acc));
     }
   }
 }
 
-/** Compute the GC facts once for all functions supplied to the module backend. */
+/** Compute the GC and no-heap-regs facts once for all functions supplied to the module backend. */
 function xaBeX64CompileModLoopTgtSv(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, acc) {
-  return xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), acc);
+  return xaBeX64CompileModLoopFacts(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, target), acc);
 }
 
 /** Compile every function in an AIR-L module sequentially using a hoisted target descriptor. */
@@ -3295,11 +3503,11 @@ function xaBeX64JitInitProgramIr(cmod, topFn, fnLblMap) {
  * Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
  * non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
  */
-function xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP, target, nogcFns, acc) {
+function xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP, target, nogcFns, nhrCtx, acc) {
   if ((funcs === null)) {
     return cons(reverse(acc), cmod);
   } else {
-    const res = xaBeX64CompileFnWithFacts(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, null, nogcFns);
+    const res = xaBeX64CompileFnWithFactsNhr(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, null, nogcFns, nhrCtx);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -3307,7 +3515,7 @@ function xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP
       const cmod1 = xaBeX64CmodResetHot(nth(1n, payload));
       const ir = nth(0n, payload);
       const opt = (al_truthy(o2PeepP) ? xaPeepholeO2(ir) : xaPeepholeForMod(ir, cmod1));
-      return xaBeX64JitCompileIrsSeq(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, o2PeepP, target, nogcFns, cons(opt, acc));
+      return xaBeX64JitCompileIrsSeq(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, o2PeepP, target, nogcFns, nhrCtx, cons(opt, acc));
     }
   }
 }
@@ -3344,7 +3552,7 @@ function xaBeX64JitParCmod(mod, baseId) {
  * what the chunk added (newest first).
  */
 function xaBeX64JitParChunk(task) {
-  const r = xaBeX64JitCompileIrsSeq(al_at(task, 1n), al_at(task, 3n), al_at(task, 4n), al_at(task, 2n), al_at(task, 5n), al_at(task, 6n), al_at(task, 7n), xaAirRaTargetX64(), al_at(task, 8n), null);
+  const r = xaBeX64JitCompileIrsSeq(al_at(task, 1n), al_at(task, 3n), al_at(task, 4n), al_at(task, 2n), al_at(task, 5n), al_at(task, 6n), al_at(task, 7n), xaAirRaTargetX64(), al_at(task, 8n), al_at(task, 9n), null);
   const cm = tail(r);
   return [
     head(r),
@@ -3360,12 +3568,12 @@ function xaBeX64JitParChunk(task) {
 }
 
 /** Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`. */
-function xaBeX64JitParTasks(chunks, k, id0, cmod, fnLblMap, dataMap, fastRaP, checkP, o2PeepP, nogcFns, acc) {
+function xaBeX64JitParTasks(chunks, k, id0, cmod, fnLblMap, dataMap, fastRaP, checkP, o2PeepP, nogcFns, nhrCtx, acc) {
   if ((chunks === null)) {
     return xaAirListToVec(reverse(acc));
   } else {
     const base = al_wrap((id0 + al_wrap((al_wrap((k + 1n)) * xaBeX64JitParSpan()))));
-    return xaBeX64JitParTasks(tail(chunks), al_wrap((k + 1n)), id0, cmod, fnLblMap, dataMap, fastRaP, checkP, o2PeepP, nogcFns, cons(
+    return xaBeX64JitParTasks(tail(chunks), al_wrap((k + 1n)), id0, cmod, fnLblMap, dataMap, fastRaP, checkP, o2PeepP, nogcFns, nhrCtx, cons(
       [
         base,
         head(chunks),
@@ -3375,7 +3583,8 @@ function xaBeX64JitParTasks(chunks, k, id0, cmod, fnLblMap, dataMap, fastRaP, ch
         fastRaP,
         checkP,
         o2PeepP,
-        nogcFns
+        nogcFns,
+        nhrCtx
       ],
       acc
     ));
@@ -3591,7 +3800,7 @@ function xaBeX64JitParCompileIrs(funcs, n, fnLblMap, dataMap, cmod0, fastRaP, ch
   const ws = xaBeX64JitFnWeights(funcs, null);
   const k = xaBeX64JitParNchunks(n);
   const chunks = xaBeX64JitParSplit(funcs, ws, k, xaBeX64JitSum(ws, 0n), 0n, 1n, null, null);
-  const tasks = xaBeX64JitParTasks(chunks, 0n, xaCmodXcmid(cmod), cmod, fnLblMap, dataMap, fastRaP, checkP, o2PeepP, xaBeX64ComputeNogcFns(funcs), null);
+  const tasks = xaBeX64JitParTasks(chunks, 0n, xaCmodXcmid(cmod), cmod, fnLblMap, dataMap, fastRaP, checkP, o2PeepP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, xaAirRaTargetX64()), null);
   const resVec = pmapVec(xaBeX64JitParChunk, tasks);
   return xaBeX64JitParMerge(resVec, 0n, cmod, xaCmodXcmsyms(cmod), xaCmodXcmsymord(cmod), xaCmodXcmstrs(cmod), xaCmodXcmstrord(cmod), xaCmodXcmbigs(cmod), xaCmodXcmbigord(cmod), xaCmodXcmquos(cmod), xaCmodXcmdata(cmod), xaCmodXcmcold(cmod), null);
 }
@@ -3618,7 +3827,7 @@ function xaBeX64JitCompileIrs(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o
   if ((n >= 24n)) {
     return xaBeX64JitParCompileIrs(funcs, n, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP);
   } else {
-    return xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP, target, xaBeX64ComputeNogcFns(funcs), acc);
+    return xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP, target, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, target), acc);
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 71 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 72 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -124,20 +124,24 @@ pub fn xa_dump_air_lean_o2_to(forms: Val, out_path: Val) -> Val {
     "OK"
 }
 
-/// Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
-pub fn xa_air_compile_fns_tgt_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, sst: Val, target: Val) -> Val {
+/// Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`.
+// local
+fn xa_air_compile_fns_tgt_facts_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, sst: Val, target: Val, nogc_fns: Val, nhr_ctx: Val) -> Val {
     if funcs.is_none() {
         cons(cmod, sst)
     } else {
         let afn = head(funcs);
-        let res = xa_be_x64_compile_fn_with_tgt(
+        let res = xa_be_x64_compile_fn_with_facts_nhr(
             afn,
             fn_lbl_map,
             data_map,
             cmod,
             fast_ra_p,
             (!xa_cmod_sandbox_p(cmod).is_none()),
-            target
+            target,
+            None,
+            nogc_fns,
+            nhr_ctx
         );
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
@@ -147,9 +151,14 @@ pub fn xa_air_compile_fns_tgt_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, c
             let new_cmod = nth(1, payload);
             let opt = xa_peephole_for_mod(ir_list, new_cmod);
             let nsst = xa_stream_add_fn_ir(opt, 4194304, sst);
-            xa_air_compile_fns_tgt_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, fast_ra_p, nsst, target)
+            xa_air_compile_fns_tgt_facts_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, fast_ra_p, nsst, target, nogc_fns, nhr_ctx)
         }
     }
+}
+
+/// Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
+pub fn xa_air_compile_fns_tgt_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, sst: Val, target: Val) -> Val {
+    xa_air_compile_fns_tgt_facts_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst, target, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, target))
 }
 
 /// Sequentially compile AIR-L functions using the default x86-64 RA target.
@@ -158,19 +167,22 @@ pub fn xa_air_compile_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod:
 }
 
 /// Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list.
-pub fn xa_air_par_compile_chunk_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, mod_: Val, fast_ra_p: Val, sst: Val, sdefs: Val, target: Val) -> Val {
+pub fn xa_air_par_compile_chunk_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, mod_: Val, fast_ra_p: Val, sst: Val, sdefs: Val, target: Val, nogc_fns: Val, nhr_ctx: Val) -> Val {
     if funcs.is_none() {
         vec![mod_, sst, sdefs]
     } else {
         let afn = head(funcs);
-        let res = xa_be_x64_compile_fn_with_tgt(
+        let res = xa_be_x64_compile_fn_with_facts_nhr(
             afn,
             fn_lbl_map,
             data_map,
             mod_,
             fast_ra_p,
             (!xa_cmod_sandbox_p(mod_).is_none()),
-            target
+            target,
+            None,
+            nogc_fns,
+            nhr_ctx
         );
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
@@ -186,7 +198,7 @@ pub fn xa_air_par_compile_chunk_loop(funcs: Val, fn_lbl_map: Val, data_map: Val,
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
-            xa_air_par_compile_chunk_loop(tail(funcs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), fast_ra_p, nsst, nsdefs, target)
+            xa_air_par_compile_chunk_loop(tail(funcs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), fast_ra_p, nsst, nsdefs, target, nogc_fns, nhr_ctx)
         }
     }
 }
@@ -199,6 +211,9 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
     let fn_lbl_map = nth(3, task);
     let data_map = nth(4, task);
     let fast_ra_p = nth(5, task);
+    let facts = nth(6, task);
+    let nogc_fns = (if pairp(facts) { head(facts) } else { None });
+    let nhr_ctx = (if pairp(facts) { tail(facts) } else { sym("local") });
     let m0 = xa_cmod_upd(
         mod1b,
         _code,
@@ -221,7 +236,7 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
         None
     );
     let target = xa_air_ra_target_x64();
-    let res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target);
+    let res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target, nogc_fns, nhr_ctx);
     let mf = head(res);
     let csst = nth(1, res);
     let sdefs = nth(2, res);
@@ -296,7 +311,9 @@ pub fn xa_air_par_compile_fns(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_m
         let cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
         let nworkers = 8;
         let id0 = xa_cmod_xcmid(cmodp);
-        let tasks = xa_air_split_chunks_rr(funcs, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, fast_ra_p, None);
+        let tgt0 = xa_air_ra_target_x64();
+        let facts = cons(xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, tgt0));
+        let tasks = xa_air_split_chunks_rr(funcs, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, fast_ra_p, facts);
         let res_vec = pmap_vec(xa_air_par_compile_chunk, tasks);
         let pos0 = head(sst0);
         let pad0 = xa_align16_pad(pos0);

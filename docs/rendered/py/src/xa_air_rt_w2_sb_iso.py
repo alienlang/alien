@@ -600,6 +600,7 @@ def xa_air_rt_w2s_guard_part_02():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
             [
                 sym("let"),
                 [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
@@ -708,6 +709,7 @@ def xa_air_rt_w2s_guard_part_03():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
             [
                 sym("let"),
                 [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],

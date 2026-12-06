@@ -375,14 +375,15 @@ func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st an
 		st5 := func() any { if (rawSub > 0) { return xaBeX64Emit([]any{12, 4, rawSub}, st4) }; return st4 }()
 		return xaBeX64EmitProfEntry(fr, st5)
 	} else {
+		sraw := xaBeX64FrSavedRawOffs(fr)
 		st2 := func() any {
 			__th_1 := st1
 			__th_2 := xaBeX64Emit([]any{18, 5}, __th_1)
 			__th_3 := xaBeX64Emit([]any{1, 5, 4}, __th_2)
-			return xaBeX64Emit([]any{20, 0}, __th_3)
+			return xaBeX64Emit([]any{20, xaBeX64NhrHdrTag(sraw)}, __th_3)
 		}()
 		__th_1 := func() any { if (rawSub > 0) { return xaBeX64Emit([]any{12, 4, rawSub}, st2) }; return st2 }()
-		__th_2 := xaBeX64SaveRawRoots(xaBeX64FrSavedRawOffs(fr), __th_1)
+		__th_2 := xaBeX64SaveRawRoots(sraw, __th_1)
 		return xaBeX64EmitProfEntry(fr, __th_2)
 	}
 }

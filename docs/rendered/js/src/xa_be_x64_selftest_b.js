@@ -1,7 +1,8 @@
-// [Alien pure view (js) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 40 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
@@ -622,14 +623,31 @@ function xaBeX64EmitX64CMain(entryFnLbl, nurseryBytes) {
   return xaAppendFast(a1, a2);
 }
 
-/** Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td. */
-function xaBeX64CompileFnTdNogc(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, td, nogcFns) {
+/** Compile one AIR-L function to x86-64 IR with explicit RA target, target descriptor td, nogc set, and no-heap-regs context. */
+function xaBeX64CompileFnTdNhr(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, td, nogcFns, nhrCtx) {
   const wideSite = xaBeX64WideAbiSite(fn);
   if ((wideSite === null)) {
-    return xaBeX64CompileFnRaSvTd(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, null, td, nogcFns);
+    return xaBeX64CompileFnRaSvTdNhr(
+      fn,
+      fnLblMap,
+      dataMap,
+      cmod,
+      fastRaP,
+      checkP,
+      raTgt,
+      null,
+      td,
+      nogcFns,
+      nhrCtx
+    );
   } else {
     return xaAirErr(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wideSite + (" in " + al_str(xaAirFnName(fn))))));
   }
+}
+
+/** Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td. */
+function xaBeX64CompileFnTdNogc(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, td, nogcFns) {
+  return xaBeX64CompileFnTdNhr(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, td, nogcFns, sym("local"));
 }
 
 /** Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td. */

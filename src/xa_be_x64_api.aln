@@ -623,8 +623,8 @@
 (def xa-be-x64-rtc-epi (xs k acc)
   (cond
     ((null xs) nil)
-    ((and (fx< k 3) (fx= (car (car xs)) 2) (fx= (nth 2 (car xs)) 5) (fx< (nth 3 (car xs)) 0)
-          (let ((r (nth 1 (car xs)))) (or (fx= r 3) (fx= r 14) (fx= r 15))))
+    ((and (fx< k 5) (fx= (car (car xs)) 2) (fx= (nth 2 (car xs)) 5) (fx< (nth 3 (car xs)) 0)
+          (let ((r (nth 1 (car xs)))) (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15))))
      (xa-be-x64-rtc-epi (cdr xs) (fx+ k 1) (cons (car xs) acc)))
     ((and (xa-be-x64-rtc-ins3-p (car xs) 1 4 5) (pairp (cdr xs))
           (fx= (car (nth 1 xs)) 19) (fx= (nth 1 (nth 1 xs)) 5)
@@ -1420,13 +1420,127 @@
   (let ((init (xa-be-x64-nogc-init funcs (map) nil)))
     (xa-be-x64-map-or-nil (xa-be-x64-sv-fixpoint (cdr init) (car init)))))
 
-;; Compile one AIR-L function with optional module-wide single-value and GC facts.
-(def- xa-be-x64-compile-fn-with-facts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns)
+;; Whitelist non-allocating runtime entries that never read/write `r12`/`r13` (neither inline nor out-of-line)
+;; and never require GC-rooted argv staging.
+(def xa-be-x64-rt-nhr-p (callee)
+  (and (xa-be-x64-rt-nogc-p callee)
+       (not (string-eq-at callee 0 "rt_arena_"))
+       (not (xa-be-x64-rt-variadic-p callee))
+       (not (equal callee "rt_rem_slot"))
+       (not (equal callee "rt_b_recv_stash_put"))
+       (not (equal callee "rt_ffi_memset"))
+       (not (equal callee "rt_fatal_str"))
+       (not (equal callee "rt_w1d_in_nursery"))
+       (not (equal callee "rt_w1d_vec_writable"))
+       (not (equal callee "rt_b_fx_add"))
+       (not (equal callee "rt_b_fx_sub"))
+       (not (equal callee "rt_b_fx_mul"))
+       (not (equal callee "rt_b_fx_div"))
+       (not (equal callee "rt_b_fx_mod"))))
+
+;; Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
+;; and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
+(def- xa-be-x64-nhr-call-deps (op args attrs deps)
+  (let ((callee (xa-air-v-callee-name args)))
+    (cond
+      ((or (null callee) (xa-air-v-has-attr-p attrs "safepoint")) nil)
+      ((xa-air-v-call-op-p op) (cons callee (if (eq deps t) nil deps)))
+      ((xa-be-x64-rt-nhr-p callee) deps)
+      (t nil))))
+
+;; Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
+(def- xa-be-x64-nhr-inst-deps (insts i n deps)
+  (if (or (null deps) (fx>= i n))
+    deps
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (d1 (cond
+                 ((or (xa-air-v-call-op-p op) (equal op "call.rt"))
+                  (xa-be-x64-nhr-call-deps op (xa-air-inst-args ins) (xa-air-inst-attrs ins) deps))
+                 ((or (equal op "h.const") (equal op "h.refine")) deps)
+                 ((string-eq-at op 0 "v.") deps)
+                 ((and (string-eq-at op 0 "l.")
+                       (not (or (equal op "l.alloc") (equal op "l.alloc.fill")
+                                (equal op "l.gc.poll") (equal op "l.sys")
+                                (equal op "l.store.wb") (equal op "l.fp.get")
+                                (equal op "l.hp.get") (equal op "l.hp.set")
+                                (equal op "l.hl.get") (equal op "l.hl.set")))) deps)
+                 (t nil))))
+      (xa-be-x64-nhr-inst-deps insts (fx+ i 1) n d1))))
+
+;; Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
+(def- xa-be-x64-nhr-blk-deps (blocks i n deps)
+  (if (or (null deps) (fx>= i n))
+    deps
+    (let* ((blk (xa-air-v-blk-at blocks i))
+           (ins (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk))
+           (op (str (xa-air-term-op tm)))
+           (args (xa-air-term-args tm))
+           (d1 (cond
+                 ((xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") nil)
+                 ((or (xa-air-v-call-op-p op) (equal op "tailcall.rt"))
+                  (xa-be-x64-nhr-call-deps op args (xa-air-term-attrs tm) deps))
+                 ((or (equal op "ret") (equal op "jump") (equal op "br")
+                      (equal op "switch") (equal op "unreachable")) deps)
+                 ((and (equal op "trap") (not (equal (str (xa-air-v-op-arg1 (car args))) "user"))) deps)
+                 (t nil))))
+      (xa-be-x64-nhr-blk-deps blocks (fx+ i 1) n
+        (xa-be-x64-nhr-inst-deps ins 0 (xa-air-v-ninsts ins) d1)))))
+
+;; Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
+(def- xa-be-x64-nhr-init (funcs candidates edges)
+  (if (null funcs)
+    (cons candidates edges)
+    (let* ((fn (car funcs))
+           (nm (xa-air-fn-name fn))
+           (blocks (xa-air-fn-blocks fn))
+           (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
+      (xa-be-x64-nhr-init (cdr funcs)
+        (if deps (put candidates nm t) candidates)
+        (if (pairp deps) (cons (cons nm deps) edges) edges)))))
+
+;; Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
+;; directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
+(def xa-be-x64-compute-nhr-fns (funcs)
+  (let ((init (xa-be-x64-nhr-init funcs (map) nil)))
+    (xa-be-x64-map-or-nil (xa-be-x64-sv-fixpoint (cdr init) (car init)))))
+
+;; Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies).
+(def xa-be-x64-mk-nhr-ctx (funcs target)
+  (if (or (null target) (not (equal (xa-air-ra-tgt-name target) "x86-64")))
+    nil
+    (let ((nhr (xa-be-x64-compute-nhr-fns funcs)))
+      (if (null nhr) nil (cons nhr (xa-air-ra-target-x64-for-nhr target))))))
+
+;; True when every callee name in `deps` equals `self-nm` (for single-function self-only no-heap-regs checks).
+(def- xa-be-x64-nhr-all-self-p (deps self-nm)
+  (cond
+    ((null deps) t)
+    ((equal (car deps) self-nm) (xa-be-x64-nhr-all-self-p (cdr deps) self-nm))
+    (t nil)))
+
+;; Single-function no-heap-regs check for callers without module-wide facts: succeeds on leaf, RT-nhr-only,
+;; or purely self-recursive functions.
+(def xa-be-x64-fn-local-nhr-p (air-fn)
+  (let* ((blocks (xa-air-fn-blocks air-fn))
+         (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
+    (cond
+      ((null deps) nil)
+      ((eq deps t) t)
+      (t (xa-be-x64-nhr-all-self-p deps (xa-air-fn-name air-fn))))))
+
+;; Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
+(def xa-be-x64-compile-fn-with-facts-nhr (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx)
   (let ((wide-site (xa-be-x64-wide-abi-site air-l-fn)))
     (if (null wide-site)
-      (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns)
+      (xa-be-x64-compile-fn-ra-sv-td-nhr air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns nhr-ctx)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name air-l-fn)))))))))
+
+;; Compile one AIR-L function with optional module-wide single-value and GC facts (using local no-heap-regs check).
+(def- xa-be-x64-compile-fn-with-facts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns)
+  (xa-be-x64-compile-fn-with-facts-nhr air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns 'local))
 
 ;; Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
 ;; a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
@@ -1454,9 +1568,28 @@
              (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 
-;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
-  (let* ((rm (xa-be-x64-ra-remat air-l-fn0 fast-ra-p check-p target nogc-fns))
+;; Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
+;; `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
+(def xa-be-x64-compile-fn-ra-sv-td-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx)
+  (let* ((fn0-name (xa-air-fn-name air-l-fn0))
+         (nhr-tag (if (pairp nhr-ctx) (car nhr-ctx) nhr-ctx))
+         (nhr-tgt (if (pairp nhr-ctx) (cdr nhr-ctx) nil))
+         (is-nhr (and (not fast-ra-p)
+                      (not (xa-cmod-sandbox-p cmod))
+                      (equal (xa-air-ra-tgt-name target0) "x86-64")
+                      (cond
+                        ((eq nhr-tag 'local) (xa-be-x64-fn-local-nhr-p air-l-fn0))
+                        ((null nhr-tag) nil)
+                        (t (has nhr-tag fn0-name)))))
+         (target (if is-nhr
+                   (if (null nhr-tgt) (xa-air-ra-target-x64-for-nhr target0) nhr-tgt)
+                   target0))
+         (eff-nogc (cond
+                     ((not is-nhr) nogc-fns)
+                     ((null nogc-fns) (put (map) fn0-name t))
+                     ((has nogc-fns fn0-name) nogc-fns)
+                     (t (put nogc-fns fn0-name t))))
+         (rm (xa-be-x64-ra-remat air-l-fn0 fast-ra-p check-p target eff-nogc))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
@@ -1517,6 +1650,10 @@
                   new-cmod
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
 
+;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
+(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
+  (xa-be-x64-compile-fn-ra-sv-td-nhr air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns 'local))
+
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 (def xa-be-x64-compile-fn-ra-sv (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
   (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nil))
@@ -1551,21 +1688,21 @@
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
 
 ;; Compile each function with the same module facts, while threading updated intern tables.
-(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns acc)
+(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
-    (let ((res (xa-be-x64-compile-fn-with-facts (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns)))
+    (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx)))
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
                (cmod1 (nth 1 payload)))
-          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns (cons fn-ir acc)))))))
+          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns nhr-ctx (cons fn-ir acc)))))))
 
-;; Compute the GC facts once for all functions supplied to the module backend.
+;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (xa-be-x64-compile-mod-loop-facts funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
-    (xa-be-x64-compute-nogc-fns funcs) acc))
+    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target) acc))
 
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
 (def xa-be-x64-compile-mod-loop-tgt (funcs fn-lbl-map data-map cmod fast-ra-p check-p target acc)
@@ -1918,10 +2055,10 @@
 
 ;; Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 ;; non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target nogc-fns acc)
+(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target nogc-fns nhr-ctx acc)
   (if (null funcs)
     (cons (reverse acc) cmod)
-    (let ((res (xa-be-x64-compile-fn-with-facts (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target nil nogc-fns)))
+    (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target nil nogc-fns nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -1929,7 +2066,7 @@
                (ir (nth 0 payload))
                (opt (if o2-peep-p (xa-peephole-o2 ir) (xa-peephole-for-mod ir cmod1))))
           (xa-be-x64-jit-compile-irs-seq (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
-            nogc-fns (cons opt acc)))))))
+            nogc-fns nhr-ctx (cons opt acc)))))))
 
 ;; Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
 ;; labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
@@ -1946,18 +2083,18 @@
 ;; what the chunk added (newest first).
 (def xa-be-x64-jit-par-chunk (task)
   (let* ((r (xa-be-x64-jit-compile-irs-seq (at task 1) (at task 3) (at task 4) (at task 2) (at task 5) (at task 6)
-              (at task 7) (xa-air-ra-target-x64) (at task 8) nil))
+              (at task 7) (xa-air-ra-target-x64) (at task 8) (at task 9) nil))
          (cm (cdr r)))
     (vec (car r) (xa-cmod-xcmsymord cm) (xa-cmod-xcmstrord cm) (xa-cmod-xcmbigord cm) (xa-cmod-xcmquos cm)
          (xa-cmod-xcmdata cm) (xa-cmod-xcmcold cm) (at task 0) (xa-cmod-xcmid cm))))
 
 ;; Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns acc)
+(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns nhr-ctx acc)
   (if (null chunks)
     (xa-air-list-to-vec (reverse acc))
     (let ((base (fx+ id0 (fx* (fx+ k 1) (xa-be-x64-jit-par-span)))))
-      (xa-be-x64-jit-par-tasks (cdr chunks) (fx+ k 1) id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns
-        (cons (vec base (car chunks) (xa-be-x64-jit-par-cmod cmod base) fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns)
+      (xa-be-x64-jit-par-tasks (cdr chunks) (fx+ k 1) id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns nhr-ctx
+        (cons (vec base (car chunks) (xa-be-x64-jit-par-cmod cmod base) fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns nhr-ctx)
               acc)))))
 
 ;; Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
@@ -2081,7 +2218,8 @@
          (k (xa-be-x64-jit-par-nchunks n))
          (chunks (xa-be-x64-jit-par-split funcs ws k (xa-be-x64-jit-sum ws 0) 0 1 nil nil))
          (tasks (xa-be-x64-jit-par-tasks chunks 0 (xa-cmod-xcmid cmod) cmod fn-lbl-map data-map fast-ra-p check-p
-                  o2-peep-p (xa-be-x64-compute-nogc-fns funcs) nil))
+                  o2-peep-p (xa-be-x64-compute-nogc-fns funcs)
+                  (xa-be-x64-mk-nhr-ctx funcs (xa-air-ra-target-x64)) nil))
          (res-vec (pmap-vec xa-be-x64-jit-par-chunk tasks)))
     (xa-be-x64-jit-par-merge res-vec 0 cmod (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod) (xa-cmod-xcmstrs cmod)
       (xa-cmod-xcmstrord cmod) (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod) (xa-cmod-xcmquos cmod)
@@ -2103,7 +2241,7 @@
     (if (fx>= n 24)
       (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
       (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target
-        (xa-be-x64-compute-nogc-fns funcs) acc))))
+        (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target) acc))))
 
 ;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 ;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past

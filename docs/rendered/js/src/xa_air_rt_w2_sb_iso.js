@@ -610,6 +610,7 @@ function xaAirRtW2sGuardPart02() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
       [
         sym("let"),
         [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
@@ -719,6 +720,7 @@ function xaAirRtW2sGuardPart03() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
       [
         sym("let"),
         [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
