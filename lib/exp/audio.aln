@@ -1,0 +1,402 @@
+;;; lib/exp/audio.aln -- Pure audio facade: format detection, unified decode/inspect, WAV <-> FLAC conversion,
+;;; peak/RMS dBFS meters, channel mixdown/split/merge, bit depth and float conversion, linear and windowed-sinc
+;;; resampling over exp.wav, exp.flac and exp.flac_enc
+;;; Usage:
+;;;   (import exp.audio :as audio)
+;;;   (audio/audio-decode bytes)            ; -> (res/Result pcm/Pcm str), WAV or FLAC by magic
+;;;   (audio/wav-to-flac wav-bytes 5)       ; -> (res/Result str str)
+;;;   (audio/peak-dbfs p)                   ; -> f64, -inf for digital silence
+;;;   (audio/resample-sinc p 48000)         ; -> (res/Result pcm/Pcm str)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`); every entry point returns a Result (or a plain value for meters)
+;;; and never raises on malformed input. dBFS values are relative to the integer full scale 2^(bits - 1) (1.0
+;;; for float PCM); RMS is the plain root mean square without the AES17 +3.01 dB sine offset. Resampled and
+;;; converted integer samples are rounded half away from zero and clipped to the bit depth.
+
+(module exp.audio
+  (export AudioInfo audioinfo-format audioinfo-rate audioinfo-channels audioinfo-bits audioinfo-frames audioinfo-float
+          audioinfo-duration-ms audioinfo-md5 audioinfo-comments
+          audio-detect audio-inspect audio-decode audio-decode-limits wav-to-flac wav-to-flac-opts flac-to-wav
+          peak-dbfs rms-dbfs channel-peak-dbfs channel-rms-dbfs mixdown split-channels merge-channels
+          to-float to-int convert-bits resample-linear resample-sinc)
+
+  (import result :as res)
+  (import exp.audio_pcm :as pcm)
+  (import exp.wav :as wav)
+  (import exp.flac_meta :as fm)
+  (import exp.flac :as flac)
+  (import exp.flac_enc :as fe)
+  (import exp.flac_crc :as fc)
+  (import exp.flac_lpc :as m)
+
+  ;; Header facts common to WAV and FLAC: format symbol ('wav or 'flac), rate, channels, bits, frames per channel,
+  ;; float flag, duration in milliseconds, FLAC MD5 hex ("" for WAV) and Vorbis comments.
+  (struct AudioInfo (format sym) (rate i64) (channels i64) (bits i64) (frames i64) (float bool) (duration-ms i64)
+                    (md5 str) (comments (list str)))
+
+  ;; 'wav, 'flac or 'unknown from the leading magic bytes.
+  (def audio-detect ((s str)) -> sym
+    (cond ((wav/wav-magic-p s) 'wav) ((fm/flac-magic-p s) 'flac) (t 'unknown)))
+
+  ;; Duration in milliseconds of frames at rate.
+  (def- duration ((frames i64) (rate i64)) -> i64
+    (if (fx< rate 1) 0 (fx+ (fx* (fx/ frames rate) 1000) (fx/ (fx* (fxmod frames rate) 1000) rate))))
+
+  ;; Header facts without decoding samples.
+  (def audio-inspect ((s str)) -> (res/Result AudioInfo str)
+    (case (audio-detect s)
+      ((wav) (match (wav/wav-inspect s)
+               ((res/Err e) (res/Err e))
+               ((res/Ok w) (res/Ok (make-audioinfo 'wav (wav/wavinfo-rate w) (wav/wavinfo-channels w) (wav/wavinfo-bits w)
+                                                   (wav/wavinfo-frames w) (fx= (wav/wavinfo-subformat w) 3)
+                                                   (duration (wav/wavinfo-frames w) (wav/wavinfo-rate w)) "" nil)))))
+      ((flac) (match (fm/parse-meta s)
+                ((res/Err e) (res/Err e))
+                ((res/Ok mt) (let ((si (fm/flacmeta-info mt)))
+                               (res/Ok (make-audioinfo 'flac (fm/streaminfo-rate si) (fm/streaminfo-channels si) (fm/streaminfo-bits si)
+                                                       (fm/streaminfo-total si) nil (duration (fm/streaminfo-total si) (fm/streaminfo-rate si))
+                                                       (fc/hex-of (fm/streaminfo-md5 si)) (fm/flacmeta-comments mt)))))))
+      (else (res/Err "audio: unrecognized format (expected RIFF/WAVE or fLaC)"))))
+
+  ;; Decodes WAV or FLAC under explicit limits (FLAC MD5 verified when stored).
+  (def audio-decode-limits ((s str) (lim pcm/AudioLimits)) -> (res/Result pcm/Pcm str)
+    (case (audio-detect s)
+      ((wav) (wav/wav-decode-limits s lim))
+      ((flac) (flac/flac-decode-opts s (flac/flac-opts lim t 1)))
+      (else (res/Err "audio: unrecognized format (expected RIFF/WAVE or fLaC)"))))
+
+  ;; Decodes WAV or FLAC with default limits.
+  (def audio-decode ((s str)) -> (res/Result pcm/Pcm str)
+    (audio-decode-limits s (pcm/default-limits)))
+
+  ;; Lowercase 0x-prefixed hex of a mask.
+  (def- mask-hex ((v i64)) -> str
+    (cat "0x" (hex-digits v (if (fx= v 0) "0" ""))))
+
+  ;; Hex digits of v (most significant first).
+  (def- hex-digits ((v i64) (acc str)) -> str
+    (if (fx= v 0) acc
+      (let ((d (fxand v 15))) (hex-digits (fxshr v 4) (cat (bytes-byte (if (fx< d 10) (fx+ d 48) (fx+ d 87))) acc)))))
+
+  ;; Converts a WAVE file to FLAC with explicit encoder options; a non-default channel mask is kept in a
+  ;; WAVEFORMATEXTENSIBLE_CHANNEL_MASK comment. Float WAV must be converted with to-int first.
+  (def wav-to-flac-opts ((s str) (o fe/FlacEncOpts)) -> (res/Result str str)
+    (match (wav/wav-decode s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* ((mask (pcm/pcm-mask p)) (ch (pcm/pcm-channels p))
+              (keep (and (not (fx= mask 0)) (not (fx= mask (pcm/default-channel-mask ch)))))
+              (o2 (if keep (fe/with-metadata o (fe/flacencopts-padding o)
+                                             (append (fe/flacencopts-comments o) (list (cat "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=" (mask-hex mask))))
+                                             (fe/flacencopts-seek-every o))
+                    o)))
+         (fe/flac-encode-opts p o2)))))
+
+  ;; Converts a WAVE file to FLAC at a compression level (0..8).
+  (def wav-to-flac ((s str) (level i64)) -> (res/Result str str)
+    (wav-to-flac-opts s (fe/enc-level level)))
+
+  ;; Converts FLAC to a WAVE file (EXTENSIBLE above 2 channels or 16 bits).
+  (def flac-to-wav ((s str)) -> (res/Result str str)
+    (match (flac/flac-decode s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (wav/wav-encode p))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Meters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Full-scale magnitude of a sample format.
+  (def- full-scale ((p pcm/Pcm)) -> f64
+    (if (pcm/pcm-float p) 1.0 (f64 (fxshl 1 (fx- (pcm/pcm-bits p) 1)))))
+
+  ;; |sample| at lane i as f64.
+  (def- mag-at ((p pcm/Pcm) (i i64)) -> f64
+    (if (pcm/pcm-float p)
+      (let ((v (f64-vec-ref (pcm/pcm-fsamples p) i))) (if (f64< v 0.0) (f64* v -1.0) v))
+      (let ((v (i64-vec-ref (pcm/pcm-samples p) i))) (f64 (if (fx< v 0) (fx- v) v)))))
+
+  ;; Peak magnitude over lanes [i, n) stepping by st; NaN as soon as any lane is NaN.
+  (def- scan-peak ((p pcm/Pcm) (i i64) (n i64) (st i64) (peak f64)) -> f64
+    (if (fx>= i n) peak
+      (let ((a (mag-at p i)))
+        (if (not (f64= a a)) a (scan-peak p (fx+ i st) n st (if (f64> a peak) a peak))))))
+
+  ;; Sum of (|x| / scale)^2 over lanes [i, n) stepping by st; scaling by the peak keeps huge finite floats from
+  ;; overflowing the squares.
+  (def- scan-sq ((p pcm/Pcm) (i i64) (n i64) (st i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n) acc (let ((a (f64/ (mag-at p i) scale))) (scan-sq p (fx+ i st) n st scale (f64+ acc (f64* a a))))))
+
+  ;; RMS magnitude of lanes [i, n) stepping by st over count samples, as peak * sqrt(sum((a / peak)^2) / count):
+  ;; NaN and +inf propagate, digital silence gives 0.
+  (def- rms-of ((p pcm/Pcm) (i i64) (n i64) (st i64) (count i64)) -> f64
+    (let ((pk (scan-peak p i n st 0.0)))
+      (cond ((not (f64= pk pk)) pk)
+            ((not (f64> pk 0.0)) 0.0)
+            ((not (f64< pk (f64 "inf"))) pk)
+            (t (f64* pk (f64sqrt (f64/ (scan-sq p i n st pk 0.0) (f64 count))))))))
+
+  ;; 20 log10(x / fs): NaN for NaN, +inf for +inf, -inf for zero.
+  (def- dbfs ((x f64) (fs f64)) -> f64
+    (cond ((not (f64= x x)) x)
+          ((not (f64> x 0.0)) (f64 "-inf"))
+          ((not (f64< x (f64 "inf"))) x)
+          (t (f64* 20.0 (m/f64-log10 (f64/ x fs))))))
+
+  ;; Peak level of all channels in dBFS (NaN when the Pcm is inconsistent or holds a NaN).
+  (def peak-dbfs ((p pcm/Pcm)) -> f64
+    (if (not (pcm/pcm-valid-p p)) (f64 "nan") (dbfs (scan-peak p 0 (pcm/pcm-count p) 1 0.0) (full-scale p))))
+
+  ;; RMS level of all channels in dBFS.
+  (def rms-dbfs ((p pcm/Pcm)) -> f64
+    (let ((n (pcm/pcm-count p)))
+      (cond ((not (pcm/pcm-valid-p p)) (f64 "nan"))
+            ((fx= n 0) (f64 "-inf"))
+            (t (dbfs (rms-of p 0 n 1 n) (full-scale p))))))
+
+  ;; Peak level of channel ch in dBFS (-inf when ch is out of range).
+  (def channel-peak-dbfs ((p pcm/Pcm) (ch i64)) -> f64
+    (cond ((not (pcm/pcm-valid-p p)) (f64 "nan"))
+          ((or (fx< ch 0) (fx>= ch (pcm/pcm-channels p))) (f64 "-inf"))
+          (t (dbfs (scan-peak p ch (pcm/pcm-count p) (pcm/pcm-channels p) 0.0) (full-scale p)))))
+
+  ;; RMS level of channel ch in dBFS.
+  (def channel-rms-dbfs ((p pcm/Pcm) (ch i64)) -> f64
+    (cond ((not (pcm/pcm-valid-p p)) (f64 "nan"))
+          ((or (fx< ch 0) (fx>= ch (pcm/pcm-channels p)) (fx= (pcm/pcm-frames p) 0)) (f64 "-inf"))
+          (t (dbfs (rms-of p ch (pcm/pcm-count p) (pcm/pcm-channels p) (pcm/pcm-frames p)) (full-scale p)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Channel operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fresh float PCM shell of the same rate.
+  (def- float-pcm ((p pcm/Pcm) (ch i64) (frames i64) (v f64-vec)) -> pcm/Pcm
+    (pcm/make-pcm (pcm/pcm-rate p) ch (pcm/pcm-bits p) (pcm/pcm-container p) frames t (pcm/empty-i64) v 0))
+
+  ;; Fresh integer PCM shell of the same rate and depth.
+  (def- int-pcm ((p pcm/Pcm) (ch i64) (frames i64) (v i64-vec)) -> pcm/Pcm
+    (pcm/make-pcm (pcm/pcm-rate p) ch (pcm/pcm-bits p) (pcm/pcm-container p) frames nil v (pcm/empty-f64) 0))
+
+  ;; Sum of the integer lanes of frame f.
+  (def- frame-sum ((v i64-vec) (base i64) (c i64) (ch i64) (acc i64)) -> i64
+    (if (fx>= c ch) acc (frame-sum v base (fx+ c 1) ch (fx+ acc (i64-vec-ref v (fx+ base c))))))
+
+  ;; Sum of the float lanes of frame f.
+  (def- frame-fsum ((v f64-vec) (base i64) (c i64) (ch i64) (acc f64)) -> f64
+    (if (fx>= c ch) acc (frame-fsum v base (fx+ c 1) ch (f64+ acc (f64-vec-ref v (fx+ base c))))))
+
+  ;; Integer mean of each frame, rounded half away from zero.
+  (def- mix-int ((v i64-vec) (out !i64-vec) (f i64) (n i64) (ch i64)) -> !i64-vec
+    (if (fx>= f n) out
+      (let* ((s (frame-sum v (fx* f ch) 0 ch 0)) (h (fxshr ch 1))
+             (q (if (fx< s 0) (fx- (fx/ (fx+ (fx- s) h) ch)) (fx/ (fx+ s h) ch))))
+        (mix-int v (i64-vec-set out f q) (fx+ f 1) n ch))))
+
+  ;; Float mean of each frame.
+  (def- mix-float ((v f64-vec) (out !f64-vec) (f i64) (n i64) (ch i64)) -> !f64-vec
+    (if (fx>= f n) out (mix-float v (f64-vec-set out f (f64/ (frame-fsum v (fx* f ch) 0 ch 0.0) (f64 ch))) (fx+ f 1) n ch)))
+
+  ;; Mono mixdown: the mean of all channels per frame (no frames for an inconsistent Pcm).
+  (def mixdown ((p pcm/Pcm)) -> pcm/Pcm
+    (let ((n (if (pcm/pcm-valid-p p) (pcm/pcm-frames p) 0)) (ch (pcm/pcm-channels p)))
+      (if (pcm/pcm-float p)
+        (float-pcm p 1 n (mix-float (pcm/pcm-fsamples p) (f64-vec-make n 0.0) 0 n ch))
+        (int-pcm p 1 n (mix-int (pcm/pcm-samples p) (i64-vec-make n 0) 0 n ch)))))
+
+  ;; Integer lanes of channel c.
+  (def- take-int ((v i64-vec) (out !i64-vec) (f i64) (n i64) (c i64) (ch i64)) -> !i64-vec
+    (if (fx>= f n) out (take-int v (i64-vec-set out f (i64-vec-ref v (fx+ (fx* f ch) c))) (fx+ f 1) n c ch)))
+
+  ;; Float lanes of channel c.
+  (def- take-float ((v f64-vec) (out !f64-vec) (f i64) (n i64) (c i64) (ch i64)) -> !f64-vec
+    (if (fx>= f n) out (take-float v (f64-vec-set out f (f64-vec-ref v (fx+ (fx* f ch) c))) (fx+ f 1) n c ch)))
+
+  ;; One mono Pcm per channel, in channel order (none for an inconsistent Pcm).
+  (def split-channels ((p pcm/Pcm)) -> (list pcm/Pcm)
+    (if (pcm/pcm-valid-p p) (split-loop p (fx- (pcm/pcm-channels p) 1) nil) nil))
+
+  ;; Builds the mono channels from c down to 0.
+  (def- split-loop ((p pcm/Pcm) (c i64) (acc (list pcm/Pcm))) -> (list pcm/Pcm)
+    (if (fx< c 0) acc
+      (let ((n (pcm/pcm-frames p)) (ch (pcm/pcm-channels p)))
+        (split-loop p (fx- c 1)
+                    (cons (if (pcm/pcm-float p)
+                            (float-pcm p 1 n (take-float (pcm/pcm-fsamples p) (f64-vec-make n 0.0) 0 n c ch))
+                            (int-pcm p 1 n (take-int (pcm/pcm-samples p) (i64-vec-make n 0) 0 n c ch)))
+                          acc)))))
+
+  ;; Writes mono channel q into lane c of every frame.
+  (def- put-int ((out !i64-vec) (v i64-vec) (f i64) (n i64) (c i64) (ch i64)) -> !i64-vec
+    (if (fx>= f n) out (put-int (i64-vec-set out (fx+ (fx* f ch) c) (i64-vec-ref v f)) v (fx+ f 1) n c ch)))
+
+  ;; Interleaves integer mono channels qs from lane c.
+  (def- merge-int ((out !i64-vec) (qs (list pcm/Pcm)) (c i64) (n i64) (ch i64)) -> !i64-vec
+    (if (null qs) out (merge-int (put-int out (pcm/pcm-samples (car qs)) 0 n c ch) (cdr qs) (fx+ c 1) n ch)))
+
+  ;; True when every Pcm is integer mono with the rate, depth and frame count of the first.
+  (def- same-shape ((qs (list pcm/Pcm)) (q0 pcm/Pcm)) -> bool
+    (cond ((null qs) t)
+          ((and (fx= (pcm/pcm-channels (car qs)) 1) (not (pcm/pcm-float (car qs))) (fx= (pcm/pcm-rate (car qs)) (pcm/pcm-rate q0))
+                (fx= (pcm/pcm-bits (car qs)) (pcm/pcm-bits q0)) (fx= (pcm/pcm-frames (car qs)) (pcm/pcm-frames q0)))
+           (same-shape (cdr qs) q0))
+          (t nil)))
+
+  ;; Interleaves integer mono channels of equal rate, depth and length into one Pcm.
+  (def merge-channels ((qs (list pcm/Pcm))) -> (res/Result pcm/Pcm str)
+    (cond ((null qs) (res/Err "audio: no channels to merge"))
+          ((not (same-shape qs (car qs))) (res/Err "audio: channels must be integer mono with equal rate, depth and length"))
+          ((not (all-valid qs)) (res/Err "audio: inconsistent Pcm"))
+          ((fx> (pcm/pcm-frames (car qs)) (fx/ (pcm/max-lanes) (len qs))) (res/Err "audio: merged audio exceeds the vector size limit"))
+          (t (let* ((q0 (car qs)) (n (pcm/pcm-frames q0)) (ch (len qs)))
+               (res/Ok (int-pcm q0 ch n (merge-int (i64-vec-make (fx* n ch) 0) qs 0 n ch)))))))
+
+  ;; True when every Pcm is internally consistent.
+  (def- all-valid ((qs (list pcm/Pcm))) -> bool
+    (cond ((null qs) t) ((pcm/pcm-valid-p (car qs)) (all-valid (cdr qs))) (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sample format conversion
+  ;; ---------------------------------------------------------------------------
+
+  ;; Integer lanes scaled to [-1, 1) floats.
+  (def- int-to-f ((v i64-vec) (out !f64-vec) (i i64) (n i64) (scale f64)) -> !f64-vec
+    (if (fx>= i n) out (int-to-f v (f64-vec-set out i (f64* (f64 (i64-vec-ref v i)) scale)) (fx+ i 1) n scale)))
+
+  ;; Integer PCM as float PCM (bits 32 or 64) scaled by 2^-(bits - 1); float input is relabelled.
+  (def to-float ((p pcm/Pcm) (bits i64)) -> (res/Result pcm/Pcm str)
+    (cond ((not (or (fx= bits 32) (fx= bits 64))) (res/Err "audio: float depth must be 32 or 64"))
+          ((not (pcm/pcm-valid-p p)) (res/Err "audio: inconsistent Pcm"))
+          ((pcm/pcm-float p) (res/Ok (pcm/make-pcm (pcm/pcm-rate p) (pcm/pcm-channels p) bits bits (pcm/pcm-frames p) t
+                                                   (pcm/empty-i64) (pcm/pcm-fsamples p) (pcm/pcm-mask p))))
+          (t (let ((n (pcm/pcm-count p)))
+               (res/Ok (pcm/make-pcm (pcm/pcm-rate p) (pcm/pcm-channels p) bits bits (pcm/pcm-frames p) t (pcm/empty-i64)
+                                     (int-to-f (pcm/pcm-samples p) (f64-vec-make n 0.0) 0 n
+                                               (f64/ 1.0 (f64 (fxshl 1 (fx- (pcm/pcm-bits p) 1)))))
+                                     (pcm/pcm-mask p)))))))
+
+  ;; x rounded half away from zero and clipped to [lo, hi]; NaN maps to 0.
+  (def- quant ((x f64) (lo i64) (hi i64)) -> i64
+    (cond ((not (f64= x x)) 0)
+          ((not (f64< x (f64 hi))) hi)
+          ((not (f64> x (f64 lo))) lo)
+          (t (m/f64-round-int x))))
+
+  ;; Float lanes scaled by 2^(bits - 1), rounded and clipped.
+  (def- f-to-int ((v f64-vec) (out !i64-vec) (i i64) (n i64) (scale f64) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx>= i n) out (f-to-int v (i64-vec-set out i (quant (f64* (f64-vec-ref v i) scale) lo hi)) (fx+ i 1) n scale lo hi)))
+
+  ;; Float PCM as integer PCM of bits (1..32), rounded and clipped; integer input goes through convert-bits.
+  (def to-int ((p pcm/Pcm) (bits i64)) -> (res/Result pcm/Pcm str)
+    (cond ((or (fx< bits 1) (fx> bits 32)) (res/Err "audio: integer depth must be 1..32"))
+          ((not (pcm/pcm-valid-p p)) (res/Err "audio: inconsistent Pcm"))
+          ((not (pcm/pcm-float p)) (convert-bits p bits))
+          (t (let* ((n (pcm/pcm-count p)) (hi (fx- (fxshl 1 (fx- bits 1)) 1)))
+               (res/Ok (pcm/make-pcm (pcm/pcm-rate p) (pcm/pcm-channels p) bits (pcm/container-of bits) (pcm/pcm-frames p) nil
+                                     (f-to-int (pcm/pcm-fsamples p) (i64-vec-make n 0) 0 n (f64 (fxshl 1 (fx- bits 1))) (fx- (fx- hi) 1) hi)
+                                     (pcm/empty-f64) (pcm/pcm-mask p)))))))
+
+  ;; Integer lanes shifted left by k (k >= 0) or right by -k, rounded half away from zero, and clipped.
+  (def- shift-lanes ((v i64-vec) (out !i64-vec) (i i64) (n i64) (k i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (let* ((x (i64-vec-ref v i))
+             (h (if (fx< k 0) (fxshl 1 (fx- (fx- k) 1)) 0))
+             (y (cond ((fx>= k 0) (fxshl x k)) ((fx< x 0) (fx- (fxshr (fx+ (fx- x) h) (fx- k)))) (t (fxshr (fx+ x h) (fx- k)))))
+             (z (cond ((fx> y hi) hi) ((fx< y lo) lo) (t y))))
+        (shift-lanes v (i64-vec-set out i z) (fx+ i 1) n k lo hi))))
+
+  ;; Integer PCM re-quantized to bits (1..32): left shift to widen, right shift rounded half away from zero to narrow.
+  (def convert-bits ((p pcm/Pcm) (bits i64)) -> (res/Result pcm/Pcm str)
+    (cond ((or (fx< bits 1) (fx> bits 32)) (res/Err "audio: integer depth must be 1..32"))
+          ((not (pcm/pcm-valid-p p)) (res/Err "audio: inconsistent Pcm"))
+          ((pcm/pcm-float p) (to-int p bits))
+          (t (let* ((n (pcm/pcm-count p)) (hi (fx- (fxshl 1 (fx- bits 1)) 1)))
+               (res/Ok (pcm/make-pcm (pcm/pcm-rate p) (pcm/pcm-channels p) bits (pcm/container-of bits) (pcm/pcm-frames p) nil
+                                     (shift-lanes (pcm/pcm-samples p) (i64-vec-make n 0) 0 n (fx- bits (pcm/pcm-bits p)) (fx- (fx- hi) 1) hi)
+                                     (pcm/empty-f64) (pcm/pcm-mask p)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Resampling
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sample of channel c at frame f as f64 (0.0 outside [0, frames)).
+  (def- at-f ((p pcm/Pcm) (f i64) (c i64)) -> f64
+    (if (or (fx< f 0) (fx>= f (pcm/pcm-frames p))) 0.0
+      (let ((k (fx+ (fx* f (pcm/pcm-channels p)) c)))
+        (if (pcm/pcm-float p) (f64-vec-ref (pcm/pcm-fsamples p) k) (f64 (i64-vec-ref (pcm/pcm-samples p) k))))))
+
+  ;; Output frames for a rate change: ceil(frames * out / in) (frames <= 2^25 and rates < 2^32, so no overflow).
+  (def- out-frames ((frames i64) (rin i64) (rout i64)) -> i64
+    (fx/ (fx+ (fx* frames rout) (fx- rin 1)) rin))
+
+  ;; Interpolated output lanes: interp gives the value of channel c at input position t.
+  (def- render ((p pcm/Pcm) (kern f64-vec) (taps i64) (step f64) (cut f64) (out !f64-vec) (j i64) (n i64) (ch i64) (lin bool)) -> !f64-vec
+    (if (fx>= j (fx* n ch)) out
+      (let* ((f (fx/ j ch)) (c (fxmod j ch)) (t0 (f64* (f64 f) step))
+             (v (if lin (lin-at p t0 c) (sinc-at p kern taps cut t0 c))))
+        (render p kern taps step cut (f64-vec-set out j v) (fx+ j 1) n ch lin))))
+
+  ;; Linear interpolation of channel c at position t.
+  (def- lin-at ((p pcm/Pcm) (t0 f64) (c i64)) -> f64
+    (let* ((i (m/f64-floor-int t0)) (fr (f64- t0 (f64 i))) (a (at-f p i c)) (b (at-f p (fx+ i 1) c)))
+      (f64+ a (f64* fr (f64- b a)))))
+
+  ;; Windowed-sinc kernel table: 512 entries per zero crossing over taps / 2 crossings (Blackman window).
+  (def- kernel ((taps i64)) -> f64-vec
+    (let ((n (fx+ (fx* 256 taps) 1))) (kern-fill (f64-vec-make n 0.0) 0 n (f64 (fx* 256 taps)))))
+
+  ;; Fills kernel entries i.. (x = i / 512 crossings).
+  (def- kern-fill ((k !f64-vec) (i i64) (n i64) (span f64)) -> !f64-vec
+    (if (fx>= i n) k
+      (let* ((x (f64/ (f64 i) 512.0)) (px (f64* 3.141592653589793 x))
+             (s (if (fx= i 0) 1.0 (f64/ (m/f64-sin px) px)))
+             (u (f64/ (f64 i) span))
+             (w (f64+ (f64+ 0.42 (f64* 0.5 (m/f64-cos (f64* 3.141592653589793 u)))) (f64* 0.08 (m/f64-cos (f64* 6.283185307179586 u))))))
+        (kern-fill (f64-vec-set k i (f64* s w)) (fx+ i 1) n span))))
+
+  ;; Kernel value at distance d crossings (0 outside the table), linearly interpolated.
+  (def- kern-at ((kern f64-vec) (d f64)) -> f64
+    (let* ((a (if (f64< d 0.0) (f64* d -1.0) d)) (x (f64* a 512.0)) (i (m/f64-floor-int x)))
+      (if (fx>= (fx+ i 1) (len kern)) 0.0
+        (let ((fr (f64- x (f64 i)))) (f64+ (f64-vec-ref kern i) (f64* fr (f64- (f64-vec-ref kern (fx+ i 1)) (f64-vec-ref kern i))))))))
+
+  ;; Windowed-sinc value of channel c at position t with cutoff cut (fraction of the input Nyquist).
+  (def- sinc-at ((p pcm/Pcm) (kern f64-vec) (taps i64) (cut f64) (t0 f64) (c i64)) -> f64
+    (let* ((half (fx/ taps 2)) (span (if (f64< cut 1.0) (fx+ (m/f64-floor-int (f64/ (f64 half) cut)) 1) half))
+           (i0 (m/f64-floor-int t0)))
+      (f64* cut (sinc-sum p kern cut t0 c (let ((a (fx- (fx+ i0 1) span))) (if (fx< a 0) 0 a))
+                          (let ((b (fx+ i0 span)) (lastf (fx- (pcm/pcm-frames p) 1))) (if (fx> b lastf) lastf b)) 0.0))))
+
+  ;; Sum over input frames [k, stop] of x[k] * kernel(cut * (t - k)); callers clamp [k, stop] to the input frames.
+  (def- sinc-sum ((p pcm/Pcm) (kern f64-vec) (cut f64) (t0 f64) (c i64) (k i64) (stop i64) (acc f64)) -> f64
+    (if (fx> k stop) acc
+      (sinc-sum p kern cut t0 c (fx+ k 1) stop (f64+ acc (f64* (at-f p k c) (kern-at kern (f64* cut (f64- t0 (f64 k)))))))))
+
+  ;; Shared resampler: float lanes rendered, then re-quantized for integer PCM.
+  (def- resample ((p pcm/Pcm) (rate i64) (lin bool) (taps i64)) -> (res/Result pcm/Pcm str)
+    (cond
+      ((or (fx< rate 1) (fx> rate 4294967295)) (res/Err "audio: invalid target rate"))
+      ((or (fx< (pcm/pcm-rate p) 1) (fx> (pcm/pcm-rate p) 4294967295)) (res/Err "audio: invalid source rate"))
+      ((not (pcm/pcm-valid-p p)) (res/Err "audio: inconsistent Pcm"))
+      ((fx= rate (pcm/pcm-rate p)) (res/Ok p))
+      ((fx> (out-frames (pcm/pcm-frames p) (pcm/pcm-rate p) rate) (fx/ (pcm/max-lanes) (pcm/pcm-channels p)))
+       (res/Err "audio: resampled audio exceeds the vector size limit"))
+      (t (let* ((rin (pcm/pcm-rate p)) (ch (pcm/pcm-channels p)) (n (out-frames (pcm/pcm-frames p) rin rate))
+                (step (f64/ (f64 rin) (f64 rate))) (cut (if (fx< rate rin) (f64* 0.97 (f64/ (f64 rate) (f64 rin))) 1.0))
+                (kern (if lin (f64-vec-from-list nil) (kernel taps)))
+                (fv (render p kern taps step cut (f64-vec-make (fx* n ch) 0.0) 0 n ch lin)))
+           (if (pcm/pcm-float p)
+             (res/Ok (pcm/make-pcm rate ch (pcm/pcm-bits p) (pcm/pcm-container p) n t (pcm/empty-i64) fv (pcm/pcm-mask p)))
+             (let ((hi (fx- (fxshl 1 (fx- (pcm/pcm-bits p) 1)) 1)))
+               (res/Ok (pcm/make-pcm rate ch (pcm/pcm-bits p) (pcm/pcm-container p) n nil
+                                     (f-to-int fv (i64-vec-make (fx* n ch) 0) 0 (fx* n ch) 1.0 (fx- (fx- hi) 1) hi)
+                                     (pcm/empty-f64) (pcm/pcm-mask p)))))))))
+
+  ;; Linear-interpolation resampling to rate.
+  (def resample-linear ((p pcm/Pcm) (rate i64)) -> (res/Result pcm/Pcm str)
+    (resample p rate t 0))
+
+  ;; Windowed-sinc resampling to rate (32 taps, Blackman window, anti-alias cutoff at 97% of the lower Nyquist).
+  (def resample-sinc ((p pcm/Pcm) (rate i64)) -> (res/Result pcm/Pcm str)
+    (resample p rate nil 32)))
