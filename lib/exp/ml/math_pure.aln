@@ -3,6 +3,8 @@
 ;;; 100% pure, --caps none compatible. Implements exp2, exp, log2, log, sin, cos,
 ;;; tanh, rsqrt, pow, erf, sigmoid, silu, gelu-exact, and gelu-tanh in f64 with
 ;;; <= 2 ULP error (|x| <= 2^20 for sin/cos, <= 4 ULP for pow) and <= 1 ULP after f32-round.
+;;; The closed Activation union selects one of them by symbol, with exhaustive dispatch
+;;; (activation-apply) and a length-preserving (f64-vec N) map (activation-apply-n).
 
 (module exp.ml.math_pure
   (import exp.ml.num :as num)
@@ -20,7 +22,10 @@
           sigmoid
           silu
           gelu-exact
-          gelu-tanh)
+          gelu-tanh
+          Activation
+          activation-apply
+          activation-apply-n)
 
   (type Dd (pair f64 f64))
   (type Decomp (pair f64 i64))
@@ -609,4 +614,39 @@
               (inner (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 x3)))))
          (if (f64< inner -1.0)
            (f64* x (sigmoid (f64* 2.0 inner)))
-           (f64* (f64* 0.5 x) (f64+ 1.0 (tanh inner)))))))))
+           (f64* (f64* 0.5 x) (f64+ 1.0 (tanh inner))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Activation selector (closed singleton union, exhaustive dispatch)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pointwise activations selectable by symbol; a typo or a missing arm is a compile error.
+  (type Activation (or 'identity 'relu 'sigmoid 'tanh 'silu 'gelu 'gelu-tanh))
+
+  ;; Computes ReLU max(x, 0), propagating NaN like PyTorch and returning +0.0 for non-positive x.
+  (def- relu ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64> x 0.0) x)
+      (t 0.0)))
+
+  ;; Applies the selected activation to one value; gelu is the exact erf form.
+  (def activation-apply ((act Activation) (x f64)) -> f64
+    (case act
+      ((identity) x)
+      ((relu) (relu x))
+      ((sigmoid) (sigmoid x))
+      ((tanh) (tanh x))
+      ((silu) (silu x))
+      ((gelu) (gelu-exact x))
+      ((gelu-tanh) (gelu-tanh x))))
+
+  ;; Overwrites lanes i..n-1 of a fresh unique copy in place (FBIP), keeping its length N.
+  (def- (activate-loop N) ((act Activation) (v (!f64-vec N)) (i i64) (n i64)) -> (!f64-vec N)
+    (if (fx>= i n)
+      v
+      (activate-loop act (f64-vec-set v i (activation-apply act (f64-vec-ref v i))) (fx+ i 1) n)))
+
+  ;; Maps the selected activation over every lane into a new vector of the input's length N.
+  (def (activation-apply-n N) ((act Activation) (xs (f64-vec N))) -> (f64-vec N)
+    (activate-loop act (f64-vec-scale xs 1.0) 0 (len xs))))
