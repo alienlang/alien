@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/crypto/hw_aead_v2_test.aln -- AES-128/256-GCM hardware leaves vs the portable path vs OpenSSL 3.x
 ;;;
 ;;;   build/alien --strict-types --lib-dir lib -O2 [--target aarch64-linux] \
