@@ -497,6 +497,10 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 160n:
     case 179n:
     case 181n:
+    case 192n:
+    case 193n:
+    case 194n:
+    case 195n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -1518,6 +1522,22 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 181n:
     {
       return xaEncXxRaw(102n, 100n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 192n:
+    {
+      return xaEncXxRaw(102n, 212n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 193n:
+    {
+      return xaEncXxRaw(102n, 251n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 194n:
+    {
+      return xaEncXxRaw(102n, 92n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 195n:
+    {
+      return xaEncXxRaw(102n, 219n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 184n:
     {

@@ -1468,7 +1468,7 @@ func xaBeX64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC an
 		__th_1 := s5
 		__th_2 := xaBeX64Emit([]any{97, t2, 4, 16}, __th_1)
 		__th_3 := xaBeX64Emit([]any{97, tx, 4, 0}, __th_2)
-		return xaBeX64Emit([]any{12, 4, -32}, __th_3)
+		return xaBeX64Emit([]any{11, 4, 32}, __th_3)
 	}()
 	dx := xaBeX64OpXmmId(d0Xloc)
 	if (dx >= 0) {
@@ -1478,7 +1478,7 @@ func xaBeX64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC an
 	}
 }
 
-// Lower v.add, v.mul, and v.cmpeq using native SSE2 (addpd, mulpd, pcmpeqb) when available, else lane emulation.
+// Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 func xaBeX64EmitVBinop(opstr any, d0Xloc any, args any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	opA := nth(0, args)
 	opB := nth(1, args)
@@ -1486,16 +1486,54 @@ func xaBeX64EmitVBinop(opstr any, d0Xloc any, args any, valtbl any, locMap any, 
 	vi := xaBeX64VecInfo(vty)
 	ety := nth(0, vi)
 	lanes := nth(1, vi)
-	if (alEqual(opstr, "v.add") && alEqual(ety, "f64") && (lanes == 2)) {
-		return xaBeX64EmitXmmBinopEx(99, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", nil, true)
-	} else if (alEqual(opstr, "v.mul") && alEqual(ety, "f64") && (lanes == 2)) {
-		return xaBeX64EmitXmmBinopEx(100, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", nil, true)
-	} else if (alEqual(opstr, "v.add") && alEqual(ety, "i8") && (lanes == 16)) {
-		return xaBeX64EmitXmmBinopEx(179, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", nil, true)
-	} else if (alEqual(opstr, "v.cmpeq") && alEqual(ety, "i8") && (lanes == 16)) {
-		return xaBeX64EmitXmmBinopEx(82, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", nil, true)
-	} else if (alEqual(opstr, "v.cmpgt") && alEqual(ety, "i8") && (lanes == 16)) {
-		return xaBeX64EmitXmmBinopEx(181, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", nil, true)
+	opc := func() any {
+		if (alEqual(ety, "f64") && (lanes == 2)) {
+			if alEqual(opstr, "v.add") {
+				return 99
+			} else if alEqual(opstr, "v.sub") {
+				return 194
+			} else if alEqual(opstr, "v.mul") {
+				return 100
+			} else {
+				return 0
+			}
+		} else if (alEqual(ety, "i64") && (lanes == 2)) {
+			if alEqual(opstr, "v.add") {
+				return 192
+			} else if alEqual(opstr, "v.sub") {
+				return 193
+			} else {
+				return 0
+			}
+		} else if (alEqual(ety, "i8") && (lanes == 16)) {
+			if alEqual(opstr, "v.add") {
+				return 179
+			} else if alEqual(opstr, "v.cmpeq") {
+				return 82
+			} else if alEqual(opstr, "v.cmpgt") {
+				return 181
+			} else {
+				return 0
+			}
+		} else {
+			return 0
+		}
+	}()
+	if (opc > 0) {
+		return xaBeX64EmitXmmBinopEx(
+			opc,
+			d0Xloc,
+			opA,
+			opB,
+			locMap,
+			vmap,
+			fr,
+			dataMap,
+			st,
+			func() any { if alEqual(ety, "f64") { return "f64" }; return "i64" }(),
+			nil,
+			true,
+		)
 	} else {
 		return xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
 	}
@@ -1967,7 +2005,7 @@ func xaBeX64EmitVReduce(d0Xloc any, args any, valtbl any, locMap any, vmap any, 
 		s5 := func() any {
 			__th_1 := s4
 			__th_2 := xaBeX64Emit([]any{97, t2, 4, 0}, __th_1)
-			__th_3 := xaBeX64Emit([]any{12, 4, -16}, __th_2)
+			__th_3 := xaBeX64Emit([]any{11, 4, 16}, __th_2)
 			return xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3)
 		}()
 		if (dx < 0) {
@@ -1986,7 +2024,7 @@ func xaBeX64EmitVReduce(d0Xloc any, args any, valtbl any, locMap any, vmap any, 
 			__th_4 := xaBeX64LoadOpXmm(srcOp, tx, locMap, vmap, fr, dataMap, __th_3)
 			__th_5 := xaBeX64Emit([]any{98, 5, tmp0, tx}, __th_4)
 			__th_6 := xaBeX64Emit([]any{97, tx, 4, 0}, __th_5)
-			return xaBeX64Emit([]any{12, 4, -16}, __th_6)
+			return xaBeX64Emit([]any{11, 4, 16}, __th_6)
 		}()
 		s2 := func() any {
 			if alEqual(ety, "i8") {
@@ -2356,8 +2394,18 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 				return 169
 			} else if alEqual(ety, "i32") {
 				return 154
+			} else if alEqual(ety, "i64") {
+				return 192
 			} else if alEqual(ety, "i8") {
 				return 179
+			} else {
+				return nil
+			}
+		} else if alEqual(opstr, "v.sub") {
+			if alEqual(ety, "f64") {
+				return 194
+			} else if alEqual(ety, "i64") {
+				return 193
 			} else {
 				return nil
 			}
@@ -2383,6 +2431,10 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 			}
 		} else if alEqual(opstr, "v.or") {
 			return 83
+		} else if alEqual(opstr, "v.and") {
+			return 195
+		} else if alEqual(opstr, "v.xor") {
+			return 168
 		} else {
 			return nil
 		}
@@ -2426,7 +2478,10 @@ func xaBeX64VFastBinop(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, lo
 		__th_1 := st
 		__th_2 := xaBeX64Emit([]any{152, dx, ax}, __th_1)
 		return xaBeX64Emit([]any{opc, dx, bx}, __th_2)
-	} else if (alEqual(opstr, "v.cmpgt") || (alTruthy(xaBeX64VFloatP(ety)) && (!(alEqual(opstr, "v.or"))))) {
+	} else if (alEqual(opstr, "v.cmpgt") ||
+		alEqual(opstr, "v.sub") ||
+		(alTruthy(xaBeX64VFloatP(ety)) &&
+			(!(alEqual(opstr, "v.or") || alEqual(opstr, "v.and") || alEqual(opstr, "v.xor"))))) {
 		return nil
 	} else {
 		return xaBeX64Emit([]any{opc, dx, ax}, st)
@@ -2636,10 +2691,13 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 			return xaBeX64Emit([]any{opc, nth(0, ad), nth(1, ad), sx}, nth(2, ad))
 		}
 	} else if (alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
-		alEqual(opstr, "v.or")) {
+		alEqual(opstr, "v.or") ||
+		alEqual(opstr, "v.and") ||
+		alEqual(opstr, "v.xor")) {
 		return xaBeX64VFastBinop(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, st)
 	} else if alEqual(opstr, "v.fma") {
 		return xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st)
@@ -2842,7 +2900,7 @@ func xaBeX64EmitVExtractMem(srcOp any, k any, d0Xloc any, d0Ty any, valtbl any, 
 	}()
 	__th_1 := s1
 	__th_2 := xaBeX64Emit([]any{97, tx, 4, 0}, __th_1)
-	return xaBeX64Emit([]any{12, 4, -16}, __th_2)
+	return xaBeX64Emit([]any{11, 4, 16}, __th_2)
 }
 
 // Memory-staged `v.widen` into a destination of at most 16 bytes (f32 lanes to f64, i32 lanes to i64, sign-extended)
@@ -2867,7 +2925,7 @@ func xaBeX64EmitVWidenMem(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any,
 	__th_3 := xaBeX64Emit([]any{97, tx, 5, tmp1}, __th_2)
 	__th_4 := xaBeX64StoreXmm(d0Xloc, tx, fr, __th_3)
 	__th_5 := xaBeX64Emit([]any{97, tx, 4, 0}, __th_4)
-	return xaBeX64Emit([]any{12, 4, -16}, __th_5)
+	return xaBeX64Emit([]any{11, 4, 16}, __th_5)
 }
 
 // Converts staged lanes k..lanes-1 of `xa-be-x64-emit-v-widen-mem` (4-byte sources in tmp0, 8-byte results in tmp1).
@@ -4899,6 +4957,7 @@ func xaBeX64LowerInstOpV(ins any, ipos any, airFn any, ctx any, st any, opstr an
 		vty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return xaAirVOpType(nth(2, rem), valtbl) }()
 		return xaBeX64EmitVStore(vty, rem, locMap, vmap, fr, dataMap, st)
 	} else if (alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt")) {
@@ -4915,9 +4974,17 @@ func xaBeX64LowerInstOpV(ins any, ipos any, airFn any, ctx any, st any, opstr an
 		return xaBeX64EmitVBroadcast(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "v.reduce") {
 		return xaBeX64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
-	} else if alEqual(opstr, "v.or") {
+	} else if (alEqual(opstr, "v.or") || alEqual(opstr, "v.and") || alEqual(opstr, "v.xor")) {
 		return xaBeX64EmitXmmBinopEx(
-			83,
+			func() any {
+				if alEqual(opstr, "v.or") {
+					return 83
+				} else if alEqual(opstr, "v.and") {
+					return 195
+				} else {
+					return 168
+				}
+			}(),
 			d0Xloc,
 			nth(0, args),
 			nth(1, args),

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -396,6 +396,31 @@ export function xaAirOptLoopEmit(ms: unknown, base: unknown, dty: unknown, op: u
 }
 
 /**
+ * Appends a two-destination instruction `(= (fresh1 dty1) (fresh2 dty2) (op args...))` to the state: returns
+ * (list op1 op2 state).
+ */
+export function xaAirOptLoopEmit2(ms: unknown, b1: unknown, t1: unknown, b2: unknown, t2: unknown, op: unknown, args: unknown, fx: unknown): unknown {
+  const n1 = xaAirOptLicmFresh(b1, "_lv", 0n, al_vec_ref(fx, 2n), al_vec_ref(ms, 1n));
+  const tk1 = mapPut(al_vec_ref(ms, 1n), n1, true);
+  const n2 = xaAirOptLicmFresh(b2, "_lv", 0n, al_vec_ref(fx, 2n), tk1);
+  return [
+    [sym("var"), n1],
+    [sym("var"), n2],
+    [
+      cons(xaAirMkInst([[n1, t1], [n2, t2]], op, args, null, null, null), al_vec_ref(ms, 0n)),
+      mapPut(tk1, n2, true),
+      al_vec_ref(ms, 2n)
+    ]
+  ];
+}
+
+/** True when `b` is a `b1` value and emits `(= (notb b1) (l.eq (l.zext i64 b) 0))`: returns (operand . state). */
+export function xaAirOptLoopNotB1(b: unknown, ms: unknown, fx: unknown): unknown {
+  const z = xaAirOptLoopEmit(ms, "lv_ovz", "i64", "l.zext", [[sym("imm-type"), "i64"], b], fx);
+  return xaAirOptLoopEmit(tail(z), "lv_no", "b1", "l.eq", [head(z), [sym("imm-i"), 0n]], fx);
+}
+
+/**
  * True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
  * (off 6) whose kind V's facts prove.
  */
@@ -428,6 +453,52 @@ export function xaAirOptLoopLenLoadP(op: unknown, args: unknown, fx: unknown): u
               )
               : null
           )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant. */
+export function xaAirOptLoopLenFactP(facts: unknown, lp: unknown, fx: unknown): unknown {
+  if ((facts === null)) {
+    return null;
+  } else if ((pairp(head(facts)) &&
+    al_equal(al_str(head(head(facts))), "len-of") &&
+    pairp(tail(head(facts))))) {
+    const vn = nth(1n, head(facts));
+    const vf = xaAirOptLicmFactsOf(vn, al_vec_ref(fx, 2n));
+    if (((al_truthy(xaAirOptLicmPvecKindP(vf)) || al_truthy(xaAirOptLoopKindP(vf, "string"))) &&
+      al_truthy(xaAirOptLoopInvP([sym("var"), vn], lp, fx)))) {
+      return true;
+    } else {
+      return xaAirOptLoopLenFactP(tail(facts), lp, fx);
+    }
+  } else {
+    return xaAirOptLoopLenFactP(tail(facts), lp, fx);
+  }
+}
+
+/**
+ * True when variable operand `n` is an immutable length word of a loop-invariant packed vector or string (either
+ * directly loaded or carrying a propagated `(len-of V)` fact).
+ */
+export function xaAirOptLoopLenP(n: unknown, lp: unknown, fx: unknown): unknown {
+  return (
+    al_truthy(xaAirOptLicmVarP(n))
+      ? (
+        al_truthy((() => {
+          const ni = xaAirOptLoopDef(nth(1n, n), fx);
+          return al_or(
+            (
+              (!(ni === null))
+                ? xaAirOptLoopLenLoadP(xaAirOptLicmOpstr(xaAirInstOp(ni)), xaAirInstArgs(ni), fx)
+                : null
+            ),
+            () => xaAirOptLoopLenFactP(xaAirOptLicmFactsOf(nth(1n, n), al_vec_ref(fx, 2n)), lp, fx)
+          );
+        })())
+          ? xaAirOptLoopInvP(n, lp, fx)
           : null
       )
       : null
@@ -1040,9 +1111,353 @@ export function xaAirOptLoopAnds(zs: unknown, acc: unknown, ms: unknown, fx: unk
   }
 }
 
+/** True when every latch block in `latches` passes `(var pname)` unchanged at parameter index `k` of header `hname`. */
+export function xaAirOptLoopAllLatchesInvP(latches: unknown, hname: unknown, pname: unknown, k: bigint, blocks: unknown): unknown {
+  if ((latches === null)) {
+    return true;
+  } else {
+    const al = xaAirOptLoopEdgeArgs(al_vec_ref(blocks, head(latches)), hname);
+    if (((!(al_eq(al, sym("no")))) && (k < xaListLen(al)) && al_equal(nth(k, al), [sym("var"), pname]))) {
+      return xaAirOptLoopAllLatchesInvP(tail(latches), hname, pname, k, blocks);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Common variable name passed at parameter index `k` by all outside predecessors `outs` into `hname`, or nil. */
+export function xaAirOptLoopOutsSameVar(outs: unknown, hname: unknown, k: bigint, blocks: unknown, cur: unknown): unknown {
+  if ((outs === null)) {
+    return cur;
+  } else {
+    const al = xaAirOptLoopEdgeArgs(al_vec_ref(blocks, head(outs)), hname);
+    const a = (((!(al_eq(al, sym("no")))) && (k < xaListLen(al))) ? nth(k, al) : null);
+    if ((al_truthy(xaAirOptLicmVarP(a)) && ((cur === null) || al_equal(cur, nth(1n, a))))) {
+      return xaAirOptLoopOutsSameVar(tail(outs), hname, k, blocks, nth(1n, a));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when fact `f` is already present in `facts`. */
+export function xaAirOptLoopFactMemP(f: unknown, facts: unknown): unknown {
+  if ((facts === null)) {
+    return null;
+  } else if (al_equal(head(facts), f)) {
+    return true;
+  } else {
+    return xaAirOptLoopFactMemP(f, tail(facts));
+  }
+}
+
+/** Merges propagatable facts (`fix`, `kind`, and dominating `len-of`) from `src-facts` into `dst-facts`. */
+export function xaAirOptLoopMergeFacts(srcFacts: unknown, dstFacts: unknown, pty: unknown, h: unknown, fx: unknown, changed: unknown): unknown {
+  if ((srcFacts === null)) {
+    return cons(dstFacts, changed);
+  } else {
+    const f = head(srcFacts);
+    const ok = (al_truthy(xaAirOptLoopFactMemP(f, dstFacts)) ? null : ((al_equal(pty, "val") && al_equal(al_str(f), "fix")) ? true : ((al_equal(pty, "val") && pairp(f) && al_equal(al_str(head(f)), "kind")) ? true : ((al_equal(pty, "i64") && pairp(f) && al_equal(al_str(head(f)), "len-of") && pairp(tail(f))) ? (() => {
+      const vb = xaAirOptLoopDblk(nth(1n, f), fx);
+      return (numberp(vb) ? xaAirVDomP(vb, h, al_vec_ref(fx, 5n)) : null);
+    })() : null))));
+    return xaAirOptLoopMergeFacts(tail(srcFacts), (al_truthy(ok) ? cons(f, dstFacts) : dstFacts), pty, h, fx, (al_truthy(changed) ? changed : ok));
+  }
+}
+
+/** Propagates invariant facts into the parameters of one loop header `h`: returns (new-params extra-fm changed-p). */
+export function xaAirOptLoopPropParams(ps: unknown, k: bigint, h: unknown, hname: unknown, latches: unknown, outs: unknown, fx: unknown, fm: unknown, acc: unknown, changed: unknown): unknown {
+  if ((ps === null)) {
+    return [reverse(acc), fm, changed];
+  } else {
+    const p = head(ps);
+    const pn = nth(0n, p);
+    const pty = nth(1n, p);
+    const pfs = (pairp(tail(tail(p))) ? nth(2n, p) : null);
+    const src = (
+      ((al_equal(pty, "val") || al_equal(pty, "i64")) &&
+        al_truthy(xaAirOptLoopAllLatchesInvP(latches, hname, pn, k, al_vec_ref(fx, 0n))))
+        ? xaAirOptLoopOutsSameVar(outs, hname, k, al_vec_ref(fx, 0n), null)
+        : null
+    );
+    const sfs = ((src === null) ? null : (fm.has(src) ? (fm.get(src) ?? null) : xaAirOptLicmFactsOf(src, al_vec_ref(fx, 2n))));
+    const mg = ((sfs === null) ? cons(pfs, null) : xaAirOptLoopMergeFacts(sfs, pfs, pty, h, fx, null));
+    const np = (al_truthy(tail(mg)) ? [pn, pty, head(mg)] : p);
+    const fm2 = (al_truthy(tail(mg)) ? mapPut(fm, pn, head(mg)) : fm);
+    return xaAirOptLoopPropParams(tail(ps), al_wrap((k + 1n)), h, hname, latches, outs, fx, fm2, cons(np, acc), (al_truthy(changed) ? changed : tail(mg)));
+  }
+}
+
+/** Walks RPO headers (outer before inner) propagating invariant `kind`, `fix` and `len-of` facts across nested loops. */
+export function xaAirOptLoopPropHdrs(rpo: unknown, fx: unknown, rm: unknown, fm: unknown, changed: unknown): unknown {
+  if ((rpo === null)) {
+    return cons(rm, changed);
+  } else {
+    const h = head(rpo);
+    if ((!(al_vec_ref(fx, 6n)).has(h))) {
+      return xaAirOptLoopPropHdrs(tail(rpo), fx, rm, fm, changed);
+    } else {
+      const blocks = al_vec_ref(fx, 0n);
+      const latches = ((al_vec_ref(fx, 6n)).get(h) ?? null);
+      const body = xaAirOptLicmBodyWl(latches, mapPut(new Map(), h, true), al_vec_ref(fx, 3n), al_vec_ref(fx, 7n));
+      const outs = xaAirOptLicmOutsidePreds(((al_vec_ref(fx, 3n)).get(h) ?? null), body, null);
+      const hblk = al_vec_ref(blocks, h);
+      const res = (
+        (outs === null)
+          ? null
+          : xaAirOptLoopPropParams(xaAirBlkParams(hblk), 0n, h, xaAirBlkName(hblk), latches, outs, fx, fm, null, null)
+      );
+      if (((!(res === null)) && al_truthy(nth(2n, res)))) {
+        const h2 = xaAirMkBlk(
+          h,
+          xaAirBlkName(hblk),
+          nth(0n, res),
+          xaAirBlkInsts(hblk),
+          xaAirBlkTerm(hblk),
+          xaAirBlkAttrs(hblk)
+        );
+        return xaAirOptLoopPropHdrs(tail(rpo), fx, mapPut(rm, h, h2), nth(1n, res), true);
+      } else {
+        return xaAirOptLoopPropHdrs(tail(rpo), fx, rm, ((res === null) ? fm : nth(1n, res)), changed);
+      }
+    }
+  }
+}
+
+/** Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across nested loop headers. */
+export function xaAirOptLoopPropFacts(fn: unknown): unknown {
+  const fx = xaAirOptLoopFcx(fn);
+  if ((fx === null)) {
+    return fn;
+  } else {
+    const r = xaAirOptLoopPropHdrs(al_vec_ref(fx, 4n), fx, new Map(), new Map(), null);
+    if ((!al_truthy(tail(r)))) {
+      return fn;
+    } else {
+      return xaAirOptRebuildFn(
+        fn,
+        xaAirListToVec(xaAirOptLoopBlkList(al_vec_ref(fx, 0n), 0n, al_len(al_vec_ref(fx, 0n)), head(r), null, null))
+      );
+    }
+  }
+}
+
+/** True when operand `a` is the untagged IV `u`: `(l.sar X 3)` for a tagged IV, `(var pn)` otherwise. */
+export function xaAirOptLoopUP(a: unknown, pn: unknown, pval: unknown, fx: unknown): unknown {
+  if (al_truthy(pval)) {
+    return (
+      al_equal(xaAirOptLoopDefOp(a, fx), "l.sar")
+        ? (
+          al_equal(nth(1n, xaAirOptLoopDefArgs(a, fx)), [sym("imm-i"), 3n])
+            ? xaAirOptLoopXP(nth(0n, xaAirOptLoopDefArgs(a, fx)), pn, true, fx)
+            : null
+        )
+        : null
+    );
+  } else {
+    return al_equal(a, [sym("var"), pn]);
+  }
+}
+
+/** True when operand `k` is a loop-invariant `i64` constant or variable. */
+export function xaAirOptLoopInvI64P(k: unknown, lp: unknown, fx: unknown): unknown {
+  return (
+    numberp(xaAirOptLoopImm(k))
+      ? true
+      : (
+        al_truthy(xaAirOptLicmVarP(k))
+          ? (
+            al_equal(xaAirOptLicmTypeOf(nth(1n, k), al_vec_ref(fx, 2n)), "i64")
+              ? xaAirOptLoopInvP(k, lp, fx)
+              : null
+          )
+          : null
+      )
+  );
+}
+
+/** Constant stride `s` in 2..16 of an untagged product `u * s` or `u << sh`, or nil. */
+export function xaAirOptLoopAffineMul(a: unknown, pn: unknown, pval: unknown, fx: unknown): unknown {
+  const op = xaAirOptLoopDefOp(a, fx);
+  const args = xaAirOptLoopDefArgs(a, fx);
+  if ((al_equal(op, "l.mul") && (xaListLen(args) === 2n))) {
+    const c0 = xaAirOptLoopImm(nth(1n, args));
+    const c1 = xaAirOptLoopImm(nth(0n, args));
+    if ((numberp(c0) &&
+      (c0 >= 2n) &&
+      (c0 <= 16n) &&
+      al_truthy(xaAirOptLoopUP(nth(0n, args), pn, pval, fx)))) {
+      return c0;
+    } else if ((numberp(c1) &&
+      (c1 >= 2n) &&
+      (c1 <= 16n) &&
+      al_truthy(xaAirOptLoopUP(nth(1n, args), pn, pval, fx)))) {
+      return c1;
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.shl") && (xaListLen(args) === 2n))) {
+    const sh = xaAirOptLoopImm(nth(1n, args));
+    if ((numberp(sh) &&
+      (sh >= 1n) &&
+      (sh <= 4n) &&
+      al_truthy(xaAirOptLoopUP(nth(0n, args), pn, pval, fx)))) {
+      return al_wrap((1n << (sh & 63n)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Constant stride `s` in 2..16 of a tagged product `X * s`, `u * (8*s)` or `X << sh`, or nil. */
+export function xaAirOptLoopAffineTmul(a: unknown, pn: unknown, fx: unknown): unknown {
+  const op = xaAirOptLoopDefOp(a, fx);
+  const args = xaAirOptLoopDefArgs(a, fx);
+  if ((al_equal(op, "l.mul") && (xaListLen(args) === 2n))) {
+    const c0 = xaAirOptLoopImm(nth(1n, args));
+    const c1 = xaAirOptLoopImm(nth(0n, args));
+    if ((numberp(c0) &&
+      (c0 >= 2n) &&
+      (c0 <= 16n) &&
+      al_truthy(xaAirOptLoopXP(nth(0n, args), pn, true, fx)))) {
+      return c0;
+    } else if ((numberp(c1) &&
+      (c1 >= 2n) &&
+      (c1 <= 16n) &&
+      al_truthy(xaAirOptLoopXP(nth(1n, args), pn, true, fx)))) {
+      return c1;
+    } else if ((numberp(c0) &&
+      (c0 >= 16n) &&
+      (c0 <= 128n) &&
+      ((c0 & 7n) === 0n) &&
+      al_truthy(xaAirOptLoopUP(nth(0n, args), pn, true, fx)))) {
+      return al_wrap(al_div(c0, 8n));
+    } else if ((numberp(c1) &&
+      (c1 >= 16n) &&
+      (c1 <= 128n) &&
+      ((c1 & 7n) === 0n) &&
+      al_truthy(xaAirOptLoopUP(nth(1n, args), pn, true, fx)))) {
+      return al_wrap(al_div(c1, 8n));
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.shl") && (xaListLen(args) === 2n))) {
+    const sh = xaAirOptLoopImm(nth(1n, args));
+    if ((numberp(sh) &&
+      (sh >= 1n) &&
+      (sh <= 4n) &&
+      al_truthy(xaAirOptLoopXP(nth(0n, args), pn, true, fx)))) {
+      return al_wrap((1n << (sh & 63n)));
+    } else if ((numberp(sh) &&
+      (sh >= 4n) &&
+      (sh <= 7n) &&
+      al_truthy(xaAirOptLoopUP(nth(0n, args), pn, true, fx)))) {
+      return al_wrap((1n << (al_wrap((sh - 3n)) & 63n)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Matches an untagged affine expression of `u`: `(tag stride k-opnd nil)`, or nil. */
+export function xaAirOptLoopAffineUntagged(i: unknown, lp: unknown, pn: unknown, pval: unknown, fx: unknown): unknown {
+  const op = xaAirOptLoopDefOp(i, fx);
+  const args = xaAirOptLoopDefArgs(i, fx);
+  if (al_truthy(xaAirOptLoopUP(i, pn, pval, fx))) {
+    return [sym("id"), 1n, [sym("imm-i"), 0n], null];
+  } else if ((al_equal(op, "l.add") && (xaListLen(args) === 2n))) {
+    const a = nth(0n, args);
+    const b = nth(1n, args);
+    if ((al_truthy(xaAirOptLoopUP(a, pn, pval, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("add"), 1n, b, null];
+    } else if ((al_truthy(xaAirOptLoopUP(b, pn, pval, fx)) && al_truthy(xaAirOptLoopInvI64P(a, lp, fx)))) {
+      return [sym("add"), 1n, a, null];
+    } else if ((numberp(xaAirOptLoopAffineMul(a, pn, pval, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("mul-add"), xaAirOptLoopAffineMul(a, pn, pval, fx), b, null];
+    } else if ((numberp(xaAirOptLoopAffineMul(b, pn, pval, fx)) && al_truthy(xaAirOptLoopInvI64P(a, lp, fx)))) {
+      return [sym("mul-add"), xaAirOptLoopAffineMul(b, pn, pval, fx), a, null];
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.sub") && (xaListLen(args) === 2n))) {
+    const a = nth(0n, args);
+    const b = nth(1n, args);
+    if ((al_truthy(xaAirOptLoopUP(a, pn, pval, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("sub"), 1n, b, null];
+    } else if ((al_truthy(xaAirOptLoopInvI64P(a, lp, fx)) && al_truthy(xaAirOptLoopUP(b, pn, pval, fx)))) {
+      return [sym("rsub"), 1n, a, null];
+    } else if ((numberp(xaAirOptLoopAffineMul(a, pn, pval, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("mul-sub"), xaAirOptLoopAffineMul(a, pn, pval, fx), b, null];
+    } else {
+      return null;
+    }
+  } else if (numberp(xaAirOptLoopAffineMul(i, pn, pval, fx))) {
+    return [sym("mul"), xaAirOptLoopAffineMul(i, pn, pval, fx), [sym("imm-i"), 0n], null];
+  } else {
+    return null;
+  }
+}
+
+/** Matches a tagged affine expression `W` inside `(l.sar W 3)`: `(tag stride k-opnd t)`, or nil. */
+export function xaAirOptLoopAffineTagged(w: unknown, lp: unknown, pn: unknown, fx: unknown): unknown {
+  const op = xaAirOptLoopDefOp(w, fx);
+  const args = xaAirOptLoopDefArgs(w, fx);
+  if ((al_equal(op, "l.add") && (xaListLen(args) === 2n))) {
+    const a = nth(0n, args);
+    const b = nth(1n, args);
+    if ((al_truthy(xaAirOptLoopXP(a, pn, true, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("add"), 1n, b, true];
+    } else if ((al_truthy(xaAirOptLoopXP(b, pn, true, fx)) && al_truthy(xaAirOptLoopInvI64P(a, lp, fx)))) {
+      return [sym("add"), 1n, a, true];
+    } else if ((numberp(xaAirOptLoopAffineTmul(a, pn, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("mul-add"), xaAirOptLoopAffineTmul(a, pn, fx), b, true];
+    } else if ((numberp(xaAirOptLoopAffineTmul(b, pn, fx)) && al_truthy(xaAirOptLoopInvI64P(a, lp, fx)))) {
+      return [sym("mul-add"), xaAirOptLoopAffineTmul(b, pn, fx), a, true];
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.sub") && (xaListLen(args) === 2n))) {
+    const a = nth(0n, args);
+    const b = nth(1n, args);
+    if ((al_truthy(xaAirOptLoopXP(a, pn, true, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("sub"), 1n, b, true];
+    } else if ((al_truthy(xaAirOptLoopInvI64P(a, lp, fx)) && al_truthy(xaAirOptLoopXP(b, pn, true, fx)))) {
+      return [sym("rsub"), 1n, a, true];
+    } else if ((numberp(xaAirOptLoopAffineTmul(a, pn, fx)) && al_truthy(xaAirOptLoopInvI64P(b, lp, fx)))) {
+      return [sym("mul-sub"), xaAirOptLoopAffineTmul(a, pn, fx), b, true];
+    } else {
+      return null;
+    }
+  } else if (numberp(xaAirOptLoopAffineTmul(w, pn, fx))) {
+    return [sym("mul"), xaAirOptLoopAffineTmul(w, pn, fx), [sym("imm-i"), 0n], true];
+  } else {
+    return null;
+  }
+}
+
+/** Classifies bounds-check index `i` as an affine function of the IV: `(tag stride k-opnd tagged-p)`, or nil. */
+export function xaAirOptLoopAffineIdx(i: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
+  const pn = al_vec_ref(iv, 1n);
+  const pval = al_vec_ref(iv, 2n);
+  const u0 = xaAirOptLoopAffineUntagged(i, lp, pn, pval, fx);
+  if ((!(u0 === null))) {
+    return u0;
+  } else if ((al_truthy(pval) &&
+    al_equal(xaAirOptLoopDefOp(i, fx), "l.sar") &&
+    al_equal(nth(1n, xaAirOptLoopDefArgs(i, fx)), [sym("imm-i"), 3n]))) {
+    return xaAirOptLoopAffineTagged(nth(0n, xaAirOptLoopDefArgs(i, fx)), lp, pn, fx);
+  } else {
+    return null;
+  }
+}
+
 /**
- * Bounds check (bid cname n-opnd) of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I the
- * untagged IV (`(l.sar X 3)` for a tagged IV, p itself for an `i64` IV) and N an invariant length word; else nil.
+ * Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
+ * affine expression of the IV and N an invariant length word; else nil.
  */
 export function xaAirOptLoopCheck(b: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
   const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fx, 0n), b));
@@ -1064,42 +1479,23 @@ export function xaAirOptLoopCheck(b: unknown, lp: unknown, iv: unknown, fx: unkn
   );
   const i = (pairp(ca) ? nth(0n, ca) : null);
   const n = (pairp(ca) ? nth(1n, ca) : null);
-  const pn = al_vec_ref(iv, 1n);
-  if ((pairp(ca) &&
-    al_truthy((
-      al_truthy(al_vec_ref(iv, 2n))
-        ? (
-          al_equal(xaAirOptLoopDefOp(i, fx), "l.sar")
-            ? (
-              al_equal(nth(1n, xaAirOptLoopDefArgs(i, fx)), [sym("imm-i"), 3n])
-                ? xaAirOptLoopXP(nth(0n, xaAirOptLoopDefArgs(i, fx)), pn, true, fx)
-                : null
-            )
-            : null
-        )
-        : al_equal(i, [sym("var"), pn])
-    )) &&
-    al_truthy(xaAirOptLicmVarP(n)) &&
-    al_truthy((() => {
-      const ni = xaAirOptLoopDef(nth(1n, n), fx);
-      return (
-        (!(ni === null))
-          ? xaAirOptLoopLenLoadP(xaAirOptLicmOpstr(xaAirInstOp(ni)), xaAirInstArgs(ni), fx)
-          : null
-      );
-    })()) &&
-    al_truthy(xaAirOptLoopInvP(n, lp, fx)))) {
-    return [b, nth(1n, c), n];
+  const sp = (pairp(ca) ? xaAirOptLoopAffineIdx(i, lp, iv, fx) : null);
+  if (((!(sp === null)) && al_truthy(xaAirOptLoopLenP(n, lp, fx)))) {
+    return [b, nth(1n, c), n, sp];
   } else {
     return null;
   }
 }
 
-/** Bounds checks of the non-header body blocks `bids` (at most 4). */
+/**
+ * Bounds checks of the non-header, non-cold body blocks `bids` (at most 8). Cold negative-index wraparound blocks
+ * (e.g. `i + len <u len`) are skipped so they never pollute the fast-path dispatch conjunction.
+ */
 export function xaAirOptLoopChecks(bids: unknown, lp: unknown, iv: unknown, fx: unknown, acc: unknown): unknown {
-  if (((bids === null) || (xaListLen(acc) >= 4n))) {
+  if (((bids === null) || (xaListLen(acc) >= 8n))) {
     return reverse(acc);
-  } else if ((head(bids) === al_vec_ref(lp, 0n))) {
+  } else if (((head(bids) === al_vec_ref(lp, 0n)) ||
+    al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(al_vec_ref(fx, 0n), head(bids))), "cold")))) {
     return xaAirOptLoopChecks(tail(bids), lp, iv, fx, acc);
   } else {
     const ck = xaAirOptLoopCheck(head(bids), lp, iv, fx);
@@ -1107,46 +1503,129 @@ export function xaAirOptLoopChecks(bids: unknown, lp: unknown, iv: unknown, fx: 
   }
 }
 
-/** Dispatch condition terms for the checks: `idx(L - 1) < len` per check, with idx the untagging of the IV value. */
-export function xaAirOptLoopCheckConds(cks: unknown, lp: unknown, iv: unknown, fx: unknown, am: unknown, ml: unknown, ms: unknown, acc: unknown): unknown {
+/** Emits `(l.sar v 3)` when `tagged-p` is true, else returns `v` unchanged: `(operand . state)`. */
+export function xaAirOptLoopUntagIf(v: unknown, taggedP: unknown, ms: unknown, fx: unknown): unknown {
+  if (al_truthy(taggedP)) {
+    return xaAirOptLoopEmit(ms, "lv_ix", "i64", "l.sar", [v, [sym("imm-i"), 3n]], fx);
+  } else {
+    return cons(v, ms);
+  }
+}
+
+/**
+ * Emits overflow-safe range check for `(op a1 b1)` and `(op a2 b2)` (op = `l.add.ovf`/`l.sub.ovf`) against `[0, mn)`:
+ * returns `(conds . state)`.
+ */
+export function xaAirOptLoopOvfBounds(op: unknown, a1: unknown, b1: unknown, a2: unknown, b2: unknown, taggedP: unknown, mn: unknown, ms: unknown, fx: unknown, acc: unknown): unknown {
+  const e1 = xaAirOptLoopEmit2(ms, "lv_lo", "i64", "lv_o1", "b1", op, [a1, b1], fx);
+  const e2 = xaAirOptLoopEmit2(nth(2n, e1), "lv_hi", "i64", "lv_o2", "b1", op, [a2, b2], fx);
+  const no1 = xaAirOptLoopNotB1(nth(1n, e1), nth(2n, e2), fx);
+  const no2 = xaAirOptLoopNotB1(nth(1n, e2), tail(no1), fx);
+  const ilo = xaAirOptLoopUntagIf(nth(0n, e1), taggedP, tail(no2), fx);
+  const ihi = xaAirOptLoopUntagIf(nth(0n, e2), taggedP, tail(ilo), fx);
+  const c_ge = xaAirOptLoopEmit(tail(ihi), "lv_ge", "b1", "l.ge", [head(ilo), [sym("imm-i"), 0n]], fx);
+  const c_lt = xaAirOptLoopEmit(tail(c_ge), "lv_lt", "b1", "l.lt", [head(ihi), mn], fx);
+  return cons(cons(head(no1), cons(head(no2), cons(head(c_ge), cons(head(c_lt), acc)))), tail(c_lt));
+}
+
+/**
+ * Emits dispatch condition terms for one affine check `(bid cname n-opnd spec)` given endpoints `#(b0 xhi ulo uhi)`:
+ * returns `(conds . state)` or nil.
+ */
+export function xaAirOptLoopOneCond(ck: unknown, lp: unknown, fx: unknown, am: unknown, ep: unknown, ms: unknown, acc: unknown): unknown {
+  const rn = xaAirOptLoopMat(nth(2n, ck), lp, fx, am, ms, 0n);
+  const sp = nth(3n, ck);
+  const tag = nth(0n, sp);
+  const s = nth(1n, sp);
+  const kop = nth(2n, sp);
+  const tp = nth(3n, sp);
+  const lo = (al_truthy(tp) ? al_vec_ref(ep, 0n) : al_vec_ref(ep, 2n));
+  const hi = (al_truthy(tp) ? al_vec_ref(ep, 1n) : al_vec_ref(ep, 3n));
+  if ((rn === null)) {
+    return null;
+  } else if (al_eq(tag, sym("id"))) {
+    const c_ge = xaAirOptLoopEmit(tail(rn), "lv_ge", "b1", "l.ge", [al_vec_ref(ep, 2n), [sym("imm-i"), 0n]], fx);
+    const c_lt = xaAirOptLoopEmit(tail(c_ge), "lv_ck", "b1", "l.lt", [al_vec_ref(ep, 3n), head(rn)], fx);
+    return cons(cons(head(c_ge), cons(head(c_lt), acc)), tail(c_lt));
+  } else if (al_eq(tag, sym("mul"))) {
+    const c_ge = xaAirOptLoopEmit(tail(rn), "lv_ge", "b1", "l.ge", [al_vec_ref(ep, 2n), [sym("imm-i"), 0n]], fx);
+    const c_sm = xaAirOptLoopEmit(tail(c_ge), "lv_sm", "b1", "l.lt", [al_vec_ref(ep, 3n), [sym("imm-i"), 36028797018963968n]], fx);
+    const phi = xaAirOptLoopEmit(tail(c_sm), "lv_ph", "i64", "l.mul", [al_vec_ref(ep, 3n), [sym("imm-i"), s]], fx);
+    const c_lt = xaAirOptLoopEmit(tail(phi), "lv_ck", "b1", "l.lt", [head(phi), head(rn)], fx);
+    return cons(cons(head(c_ge), cons(head(c_sm), cons(head(c_lt), acc))), tail(c_lt));
+  } else {
+    const rk = xaAirOptLoopMat(kop, lp, fx, am, tail(rn), 0n);
+    if ((rk === null)) {
+      return null;
+    } else if (al_eq(tag, sym("add"))) {
+      return xaAirOptLoopOvfBounds("l.add.ovf", lo, head(rk), hi, head(rk), tp, head(rn), tail(rk), fx, acc);
+    } else if (al_eq(tag, sym("sub"))) {
+      return xaAirOptLoopOvfBounds("l.sub.ovf", lo, head(rk), hi, head(rk), tp, head(rn), tail(rk), fx, acc);
+    } else if (al_eq(tag, sym("rsub"))) {
+      return xaAirOptLoopOvfBounds("l.sub.ovf", head(rk), hi, head(rk), lo, tp, head(rn), tail(rk), fx, acc);
+    } else {
+      const c_ge = xaAirOptLoopEmit(tail(rk), "lv_ge", "b1", "l.ge", [al_vec_ref(ep, 2n), [sym("imm-i"), 0n]], fx);
+      const c_sm = xaAirOptLoopEmit(tail(c_ge), "lv_sm", "b1", "l.lt", [al_vec_ref(ep, 3n), [sym("imm-i"), 36028797018963968n]], fx);
+      const ms0 = (al_truthy(tp) ? al_wrap((s * 8n)) : s);
+      const plo = xaAirOptLoopEmit(tail(c_sm), "lv_pl", "i64", "l.mul", [al_vec_ref(ep, 2n), [sym("imm-i"), ms0]], fx);
+      const phi = xaAirOptLoopEmit(tail(plo), "lv_ph", "i64", "l.mul", [al_vec_ref(ep, 3n), [sym("imm-i"), ms0]], fx);
+      const oop = (al_eq(tag, sym("mul-add")) ? "l.add.ovf" : "l.sub.ovf");
+      return xaAirOptLoopOvfBounds(oop, head(plo), head(rk), head(phi), head(rk), tp, head(rn), tail(phi), fx, cons(head(c_ge), cons(head(c_sm), acc)));
+    }
+  }
+}
+
+/** Dispatch condition terms for all affine checks: returns `(conds . state)` or nil. */
+export function xaAirOptLoopCheckConds(cks: unknown, lp: unknown, fx: unknown, am: unknown, ep: unknown, ms: unknown, acc: unknown): unknown {
   if ((cks === null)) {
     return cons(acc, ms);
   } else {
-    const rn = xaAirOptLoopMat(nth(2n, head(cks)), lp, fx, am, ms, 0n);
-    if ((rn === null)) {
+    const r = xaAirOptLoopOneCond(head(cks), lp, fx, am, ep, ms, acc);
+    if ((r === null)) {
       return null;
     } else {
-      const m1 = xaAirOptLoopEmit(tail(rn), "lv_lm1", "i64", "l.sub", [ml, [sym("imm-i"), 1n]], fx);
-      const ix = (
-        al_truthy(al_vec_ref(iv, 2n))
-          ? xaAirOptLoopEmit(tail(m1), "lv_ix", "i64", "l.sar", [head(m1), [sym("imm-i"), 3n]], fx)
-          : m1
-      );
-      const ck = xaAirOptLoopEmit(tail(ix), "lv_ck", "b1", "l.lt", [head(ix), head(rn)], fx);
-      return xaAirOptLoopCheckConds(tail(cks), lp, iv, fx, am, ml, tail(ck), cons(head(ck), acc));
+      return xaAirOptLoopCheckConds(tail(cks), lp, fx, am, ep, tail(r), head(r));
     }
   }
 }
 
 /**
- * Builds the BCE dispatch state: `B0 >= 0`, `L + c > L` and the per-check bounds, conjoined. Returns
+ * Builds the BCE dispatch state: `B0 < L`, `L + c > L` and the per-check affine endpoint bounds, conjoined. Returns
  * (cond-operand . state) or nil.
  */
 export function xaAirOptLoopBceCond(cks: unknown, lp: unknown, iv: unknown, fx: unknown, dk: unknown): unknown {
   const am = al_vec_ref(dk, 2n);
+  const pval = al_vec_ref(iv, 2n);
   const b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(al_vec_ref(dk, 3n)), fx);
-  const c1 = xaAirOptLoopEmit(tail(b0), "lv_nn", "b1", "l.ge", [head(b0), [sym("imm-i"), 0n]], fx);
-  const ml = xaAirOptLoopMat(al_vec_ref(iv, 4n), lp, fx, am, tail(c1), 0n);
+  const ml = xaAirOptLoopMat(al_vec_ref(iv, 4n), lp, fx, am, tail(b0), 0n);
   if ((ml === null)) {
     return null;
   } else {
-    const lc = xaAirOptLoopEmit(tail(ml), "lv_lc", "i64", "l.add", [head(ml), [sym("imm-i"), al_vec_ref(iv, 5n)]], fx);
-    const c2 = xaAirOptLoopEmit(tail(lc), "lv_nw", "b1", "l.gt", [head(lc), head(ml)], fx);
-    const cc = xaAirOptLoopCheckConds(cks, lp, iv, fx, am, head(ml), tail(c2), null);
+    const c_tr = xaAirOptLoopEmit(tail(ml), "lv_tr", "b1", "l.lt", [head(b0), head(ml)], fx);
+    const lc = xaAirOptLoopEmit(tail(c_tr), "lv_lc", "i64", "l.add", [head(ml), [sym("imm-i"), al_vec_ref(iv, 5n)]], fx);
+    const c_nw = xaAirOptLoopEmit(tail(lc), "lv_nw", "b1", "l.gt", [head(lc), head(ml)], fx);
+    const lm1 = xaAirOptLoopEmit(tail(c_nw), "lv_lm1", "i64", "l.sub", [head(ml), [sym("imm-i"), 1n]], fx);
+    const xhi = (
+      al_truthy(pval)
+        ? xaAirOptLoopEmit(tail(lm1), "lv_xh", "i64", "l.and", [head(lm1), [sym("imm-i"), -8n]], fx)
+        : lm1
+    );
+    const ulo = (
+      al_truthy(pval)
+        ? xaAirOptLoopEmit(tail(xhi), "lv_ul", "i64", "l.sar", [head(b0), [sym("imm-i"), 3n]], fx)
+        : cons(head(b0), tail(xhi))
+    );
+    const uhi = (
+      al_truthy(pval)
+        ? xaAirOptLoopEmit(tail(ulo), "lv_uh", "i64", "l.sar", [head(lm1), [sym("imm-i"), 3n]], fx)
+        : cons(head(lm1), tail(ulo))
+    );
+    const ep = [head(b0), head(xhi), head(ulo), head(uhi)];
+    const cc = xaAirOptLoopCheckConds(cks, lp, fx, am, ep, tail(uhi), null);
     if ((cc === null)) {
       return null;
     } else {
-      return xaAirOptLoopAll(cons(head(c1), cons(head(c2), head(cc))), tail(cc), fx);
+      return xaAirOptLoopAll(cons(head(c_tr), cons(head(c_nw), head(cc))), tail(cc), fx);
     }
   }
 }
@@ -2078,13 +2557,16 @@ export function xaAirOptLoopPhase(kind: unknown, fn: unknown, done: unknown, cnt
 }
 
 /**
- * Runs the BCE, strength-reduction and unrolling phases: returns (fn count). Versioned functions are cleaned
- * before the later phases see them, so a fast loop is sized after its dead checks and cold paths are gone.
+ * Runs nested fact propagation, BCE, 128-bit SIMD vectorization, strength-reduction and unrolling phases: returns
+ * (fn count). Versioned/vectorized functions are cleaned before later phases see them.
  */
 export function xaAirOptLoopPhases(fn: unknown): unknown {
-  const p1 = xaAirOptLoopPhase(sym("bce"), fn, new Map(), 0n, 6n);
+  const f0 = xaAirOptLoopPropFacts(fn);
+  const p1 = xaAirOptLoopPhase(sym("bce"), f0, new Map(), 0n, 6n);
   const f1 = ((nth(2n, p1) > 0n) ? xaAirOptLFnCore(nth(0n, p1)) : nth(0n, p1));
-  const p2 = xaAirOptLoopPhase(sym("lsr"), f1, nth(1n, p1), nth(2n, p1), 6n);
+  const pv = xaAirOptLoopVecPhase(f1, nth(1n, p1), nth(2n, p1), 4n);
+  const f2 = ((nth(2n, pv) > nth(2n, p1)) ? xaAirOptLFnCore(nth(0n, pv)) : nth(0n, pv));
+  const p2 = xaAirOptLoopPhase(sym("lsr"), f2, nth(1n, pv), nth(2n, pv), 6n);
   const p3 = xaAirOptLoopPhase(sym("unroll"), nth(0n, p2), nth(1n, p2), nth(2n, p2), 6n);
   return [nth(0n, p3), nth(2n, p3)];
 }
@@ -2206,12 +2688,17 @@ export function xaAirOptLoopStN(m: unknown, fname: unknown, op: unknown): unknow
   }
 }
 
+/** P9 loop-v2 fixtures: nested loop `kind`+`len-of` propagation, affine reverse scan `n-1-i`, and direct `f64-vec` sub map. */
+export function xaAirOptLoopStV2Src(): unknown {
+  return ("  (func lp_nested ((v val ((kind i64-vec))) (rows i64) (cols i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (rows i64) (cols i64))\n" + "      (= (ln0 i64) (l.load (type i64) v (i 3)) (facts (len-of v)))\n" + "      (jump (ohdr (i 0) (i 0) v ln0)))\n" + "    (block ohdr ((r i64) (acc i64) (ov val) (oln i64)) (attrs loop-header)\n" + "      (= (oc b1) (l.lt r rows))\n" + "      (br oc op_in odone))\n" + "    (block op_in ()\n" + "      (= (base i64) (l.mul r cols))\n" + "      (jump (ihdr (i 0) acc ov oln)))\n" + "    (block ihdr ((c i64) (iacc i64) (iv val) (iln i64)) (attrs loop-header)\n" + "      (= (ic b1) (l.lt c cols))\n" + "      (br ic ibody idon))\n" + "    (block ibody ()\n" + "      (= (idx i64) (l.add base c))\n" + "      (= (ok b1) (l.ult idx iln))\n" + "      (br ok ird ioob))\n" + "    (block ird ()\n" + "      (= (e i64) (l.loadx (type i64) iv idx (i 8) (i 11)))\n" + "      (= (ia2 i64) (l.add iacc e))\n" + "      (= (c2 i64) (l.add c (i 1)))\n" + "      (jump (ihdr c2 ia2 iv iln)))\n" + "    (block ioob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block idon ()\n" + "      (= (r2 i64) (l.add r (i 1)))\n" + "      (jump (ohdr r2 iacc ov oln)))\n" + "    (block odone ()\n" + "      (ret acc)))\n" + "  (func lp_rev ((v val ((kind i64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (n i64))\n" + "      (= (nm1 i64) (l.sub n (i 1)))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (ri i64) (l.sub nm1 i))\n" + "      (= (ln i64) (l.load (type i64) v (i 3)))\n" + "      (= (ok b1) (l.ult ri ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (e i64) (l.loadx (type i64) v ri (i 8) (i 11)))\n" + "      (= (a2 i64) (l.add acc e))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func lp_fsub ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (xb f64) (l.loadx (type f64) b i (i 8) (i 11)))\n" + "      (= (df f64) (l.fsub xa xb))\n" + "      (l.storex (type f64) d i (i 8) (i 11) df)\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret d)))\n");
+}
+
 /**
  * Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
  * parse error message.
  */
 export function xaAirOptLoopStMod(): unknown {
-  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + ")\n")));
+  const src = ("(air-module loop_st (attrs privileged)\n" + (xaAirOptLoopStBceSrc() + (xaAirOptLoopStSrSrc() + (xaAirOptLoopStV2Src() + ")\n"))));
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return tail(pr);
@@ -2262,9 +2749,10 @@ export function xaAirOptLoopSelftest(): unknown {
         xaAirOptLicmStCheck(nth(3n, r), "loop-out-verify"),
         xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_bce", "l.ult") === 1n)), "loop-bce-check-gone"),
         xaAirOptLicmStCheck(
-          al_bool((xaAirOptLoopStN(m, "lp_bce", sym("loop-header")) === 6n)),
+          al_bool((xaAirOptLoopStN(m, "lp_bce", sym("loop-header")) === 3n)),
           "loop-bce-versioned-unrolled"
         ),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_bce", "v.add") === 1n)), "loop-bce-vec-add"),
         xaAirOptLicmStCheck(
           al_bool((xaAirOptLoopStN(m, "lp_var", sym("loop-header")) === 1n)),
           "loop-bce-variant-vec"
@@ -2274,8 +2762,12 @@ export function xaAirOptLoopSelftest(): unknown {
           "loop-bce-exit-repair"
         ),
         xaAirOptLicmStCheck(
-          al_bool((xaAirOptLoopStN(m, "lp_exit", sym("loop-header")) === 6n)),
+          al_bool((xaAirOptLoopStN(m, "lp_exit", sym("loop-header")) === 3n)),
           "loop-bce-exit-versioned"
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_exit", "v.add") === 1n)),
+          "loop-bce-exit-vec-add"
         ),
         xaAirOptLicmStCheck(xaAirOptLoopStNoattr(m0), "loop-no-attr"),
         xaAirOptLicmStCheck(
@@ -2303,7 +2795,13 @@ export function xaAirOptLoopSelftest(): unknown {
         xaAirOptLicmStCheck(
           al_eq(xaAirOptLicmStFindFn(m, "lp_step0"), xaAirOptLicmStFindFn(m0, "lp_step0")),
           "loop-step0-untouched"
-        )
+        ),
+        xaAirOptLicmStCheck(
+          al_bool((xaAirOptLoopStN(m, "lp_nested", "l.ult") === 1n)),
+          "loop-nested-len-prop-bce"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_rev", "l.ult") === 1n)), "loop-affine-rev-bce"),
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 1n)), "loop-vec-fsub")
       ],
       null
     );

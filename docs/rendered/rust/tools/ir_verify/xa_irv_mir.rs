@@ -768,14 +768,14 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 191) ||
+            (op > 195) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182) ||
             (op == 184) ||
             (op == 185)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..191: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..195: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -937,7 +937,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid movdqu-mx operand in op 151")
                     }
                 }
-                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 => {
+                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 | 192 | 193 | 194 | 195 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {

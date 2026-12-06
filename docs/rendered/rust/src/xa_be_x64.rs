@@ -3689,10 +3689,13 @@ pub fn xa_be_x64_mir_v_tie_idx(opstr: Val, raw_args: Val, dsts: Val) -> Val {
             None
         }
     } else if ((opstr == "v.add") ||
+        (opstr == "v.sub") ||
         (opstr == "v.mul") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||
-        (opstr == "v.or")) {
+        (opstr == "v.or") ||
+        (opstr == "v.and") ||
+        (opstr == "v.xor")) {
         if (pairp(raw_args) &&
             al_eq(xa_air_v_op_tag(head(raw_args)), sym("var")) &&
             pairp(dsts) &&
