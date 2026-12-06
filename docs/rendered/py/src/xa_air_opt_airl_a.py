@@ -273,7 +273,7 @@ def xa_air_opt_l_b1_fold_inst(dsts, src, attrs, truth_p):
     )
     return xa_air_mk_inst(dsts, "l.eq", rhs, None, src, attrs)
 
-# Checks whether a val operand carries the "fix" fact, fast-pathing direct valtbl entries without map allocation.
+# Recognizes values that have a fixnum fact or are made by l.fix.word, which masks off the tag bits.
 def xa_air_opt_l_val_has_fix_p(opnd, valtbl, blocks):
     if (not al_eq(xa_air_v_op_tag(opnd), sym("var"))):
         return None
@@ -287,10 +287,15 @@ def xa_air_opt_l_val_has_fix_p(opnd, valtbl, blocks):
         else:
             op0 = nth(5, ent)
             op = (op0 if stringp(op0) else str(op0))
-            if (al_equal(op, "h.refine") or al_equal(op, "h.check")):
-                return xa_air_v_chain_has_fact_loop(vn, "fix", valtbl, blocks, {}, 0)
-            else:
-                return None
+            return (
+                True
+                if al_equal(op, "l.fix.word")
+                else (
+                    xa_air_v_chain_has_fact_loop(vn, "fix", valtbl, blocks, {}, 0)
+                    if (al_equal(op, "h.refine") or al_equal(op, "h.check"))
+                    else None
+                )
+            )
 
 # Predicate matching the AIR-L binary i64 arithmetic, bitwise, and shift opcodes handled by strength reduction.
 def xa_air_opt_l_bin_op_p(opstr):
@@ -1176,7 +1181,7 @@ def xa_air_opt_l_sr_val_bits(insts: list[Any], i: int, n: int, valtbl, blocks, t
             next = [nth(4, cr), alloc_m, fstore1]
             return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), next, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, True), True)
         else:
-            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, map_put(tag0_m, d0, True), ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, [sym("val-bits"), a0]), subst, ext1, tmp_id, acc_keep, nchg_keep)
     elif ((not (d is None)) and al_eq(head(d), sym("const-fix"))):
         w = (nth(1, d) * 8)
         nins = xa_air_mk_inst(dsts, "l.add", [[sym("imm-i"), w], [sym("imm-i"), 0]], facts, isrc, attrs)
@@ -1335,18 +1340,19 @@ def xa_air_opt_l_sr_binop_facts(insts: list[Any], i: int, n: int, valtbl, blocks
             else None
         ),
         lambda: xa_air_opt_l_op_tag0_p(a0, tag0_m)
-    ) if al_equal(opstr, "l.shl") else (al_or(xa_air_opt_l_op_tag0_p(a0, tag0_m), lambda: xa_air_opt_l_op_tag0_p(a1, tag0_m)) if al_equal(opstr, "l.mul") else ((
-        True
-        if ((not (ca is None)) and al_num_eq((tail(ca) % 8), 0))
-        else (
-            True
-            if ((not (cb is None)) and al_num_eq((tail(cb) % 8), 0))
-            else (xa_air_opt_l_op_tag0_p(a1, tag0_m) if al_truthy(xa_air_opt_l_op_tag0_p(a0, tag0_m)) else None)
+    ) if al_equal(opstr, "l.shl") else (al_or(
+        xa_air_opt_l_op_tag0_p(a0, tag0_m),
+        lambda: al_or(
+            xa_air_opt_l_op_tag0_p(a1, tag0_m),
+            lambda: (
+                (al_bool((not (ca is None))) and al_bool(al_num_eq((tail(ca) % 8), 0))) or
+                (al_bool((not (cb is None))) and al_bool(al_num_eq((tail(cb) % 8), 0)))
+            )
         )
-    ) if al_equal(opstr, "l.and") else ((xa_air_opt_l_op_tag0_p(a1, tag0_m) if al_truthy(xa_air_opt_l_op_tag0_p(a0, tag0_m)) else None) if (al_equal(opstr, "l.add") or
+    ) if (al_equal(opstr, "l.mul") or al_equal(opstr, "l.and")) else ((xa_air_opt_l_op_tag0_p(a1, tag0_m) if al_truthy(xa_air_opt_l_op_tag0_p(a0, tag0_m)) else None) if (al_equal(opstr, "l.add") or
         al_equal(opstr, "l.sub") or
         al_equal(opstr, "l.or") or
-        al_equal(opstr, "l.xor")) else None))))
+        al_equal(opstr, "l.xor")) else None)))
     ntag0 = (map_put(tag0_m, d0, True) if al_truthy(is_t0) else tag0_m)
     ndef = (map_put(def_m, d0, [sym("shl"), a0, (tail(cb) & 63)]) if (al_equal(opstr, "l.shl") and (not (cb is None)) and al_truthy(xa_air_l_fixnum_fits(tail(cb)))) else (map_put(def_m, d0, [sym("add-imm"), a0, tail(cb)]) if (al_equal(opstr, "l.add") and
         al_eq(xa_air_v_op_tag(a0), sym("var")) and

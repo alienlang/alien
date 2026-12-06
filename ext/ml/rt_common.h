@@ -9,7 +9,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <linux/futex.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -24,12 +23,9 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -37,6 +33,166 @@
 #include <unistd.h>
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
+#endif
+/* Linux-only kernel interfaces (futex, prctl, getrandom); Darwin gets the POSIX equivalents in
+ * the "Host portability" section below, so this header and alien_ml_rt.c build on both hosts. */
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/random.h> /* getentropy */
+#include <sys/sysctl.h>
+#endif
+
+/* -------------------------------------------------------------------------
+ * Host portability (Linux and Darwin)
+ * ------------------------------------------------------------------------- */
+
+/* Darwin has no MSG_NOSIGNAL on older SDKs: sockets get SO_NOSIGPIPE from rt_fd_cloexec_setup instead. */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef FUTEX_BITSET_MATCH_ANY
+#define FUTEX_BITSET_MATCH_ANY 0xffffffffu
+#endif
+
+/* Marks a new fd close-on-exec (and optionally non-blocking); sockets also get SO_NOSIGPIPE where the
+ * host has it. Returns fd, or -1 after closing it when fcntl fails. */
+static inline int rt_fd_cloexec_setup(int fd, bool nonblock, bool is_socket) {
+    if (fd < 0) return fd;
+    int fdf = fcntl(fd, F_GETFD);
+    int fl = nonblock ? fcntl(fd, F_GETFL) : 0;
+    if (fdf < 0 || fcntl(fd, F_SETFD, fdf | FD_CLOEXEC) != 0 || fl < 0 ||
+        (nonblock && fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0)) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+#if defined(SO_NOSIGPIPE)
+    if (is_socket) {
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#else
+    (void)is_socket;
+#endif
+    return fd;
+}
+
+/* socket() with SOCK_CLOEXEC (and SOCK_NONBLOCK when asked) on Linux, fcntl afterwards elsewhere. */
+static inline int rt_socket_cloexec(int domain, int type, bool nonblock) {
+#if defined(__linux__)
+    return socket(domain, type | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0), 0);
+#else
+    return rt_fd_cloexec_setup(socket(domain, type, 0), nonblock, true);
+#endif
+}
+
+/* accept4(SOCK_CLOEXEC) on Linux; accept + FD_CLOEXEC (+ SO_NOSIGPIPE) elsewhere. */
+static inline int rt_accept_cloexec(int fd) {
+#if defined(__linux__)
+    return accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+#else
+    return rt_fd_cloexec_setup(accept(fd, NULL, NULL), false, true);
+#endif
+}
+
+/* posix_fallocate on Linux. Darwin has no hole-filling preallocation for an existing range, so it reports
+ * EOPNOTSUPP, which callers treat like a filesystem without fallocate support. */
+static inline int rt_posix_fallocate(int fd, off_t off, off_t len) {
+#if defined(__linux__)
+    return posix_fallocate(fd, off, len);
+#else
+    (void)fd;
+    (void)off;
+    (void)len;
+    return EOPNOTSUPP;
+#endif
+}
+
+#if !defined(__linux__)
+/* Parent-death watchdog for hosts without PR_SET_PDEATHSIG: polls getppid() and sends SIGTERM to the
+ * thread that armed it (the accept loop) once the parent is gone. */
+typedef struct {
+    pid_t ppid;
+    pthread_t target;
+} RtPdeathWatch;
+
+static void *rt_pdeath_watch_main(void *arg) {
+    RtPdeathWatch w = *(RtPdeathWatch *)arg;
+    free(arg);
+    const struct timespec tick = { 0, 100L * 1000L * 1000L };
+    while (getppid() == w.ppid) (void)nanosleep(&tick, NULL);
+    (void)pthread_kill(w.target, SIGTERM);
+    return NULL;
+}
+#endif
+
+/* Delivers SIGTERM to the daemon when its parent (pid orig_ppid) exits: prctl on Linux, a detached
+ * getppid() watchdog thread elsewhere. */
+static inline void rt_set_parent_death_sigterm(pid_t orig_ppid) {
+#if defined(__linux__)
+    (void)orig_ppid;
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#else
+    RtPdeathWatch *w = (RtPdeathWatch *)malloc(sizeof(*w));
+    if (!w) return;
+    w->ppid = orig_ppid;
+    w->target = pthread_self();
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) != 0) {
+        free(w);
+        return;
+    }
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, rt_pdeath_watch_main, w) != 0) free(w);
+    (void)pthread_attr_destroy(&attr);
+#endif
+}
+
+#if !defined(__linux__)
+/* Process-private futex emulation: a striped mutex/condvar parking lot keyed by address. A waiter
+ * re-checks the word under its bucket lock before sleeping and a waker broadcasts under the same lock
+ * after its store, so no wakeup is lost; waking every waiter of a bucket (any bitset) is only a
+ * spurious wakeup, which every futex caller already tolerates by re-checking its condition. */
+#define RT_PARK_BUCKETS 64u
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} RtParkBucket;
+static RtParkBucket g_rt_park[RT_PARK_BUCKETS];
+static pthread_once_t g_rt_park_once = PTHREAD_ONCE_INIT;
+
+static void rt_park_init(void) {
+    for (unsigned i = 0; i < RT_PARK_BUCKETS; ++i) {
+        (void)pthread_mutex_init(&g_rt_park[i].mu, NULL);
+        (void)pthread_cond_init(&g_rt_park[i].cv, NULL);
+    }
+}
+
+static inline RtParkBucket *rt_park_bucket(const void *addr) {
+    (void)pthread_once(&g_rt_park_once, rt_park_init);
+    uint64_t h = (uint64_t)(uintptr_t)addr * UINT64_C(0x9E3779B97F4A7C15);
+    return &g_rt_park[(unsigned)(h >> 58) % RT_PARK_BUCKETS];
+}
+
+static inline void rt_park_wait(_Atomic uint32_t *uaddr, uint32_t expected) {
+    RtParkBucket *b = rt_park_bucket((const void *)uaddr);
+    pthread_mutex_lock(&b->mu);
+    if (atomic_load_explicit(uaddr, memory_order_seq_cst) == expected) pthread_cond_wait(&b->cv, &b->mu);
+    pthread_mutex_unlock(&b->mu);
+}
+
+static inline void rt_park_wake(_Atomic uint32_t *uaddr) {
+    RtParkBucket *b = rt_park_bucket((const void *)uaddr);
+    pthread_mutex_lock(&b->mu);
+    pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+}
 #endif
 
 /* GCC defines __SANITIZE_ADDRESS__ under -fsanitize=address; clang only exposes
@@ -655,6 +811,8 @@ typedef struct {
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
+    bool is_metal;         /* host_ptr is the CPU view of a shared MTLBuffer (rt_metal_dispatch.h) */
+    uint64_t metal_handle;
     /* Non-NULL once the buffer was exported as DLPack: while its dlpack_exports count is non-zero,
      * rt_free_slot_idx detaches the buffer instead of recycling it. NULL whenever the slot is free. */
     struct RtDlPin *dl_pin;
@@ -713,6 +871,8 @@ typedef struct {
 
 typedef struct {
     bool is_cuda;
+    bool is_metal;              /* --device metal session (rt_metal_dispatch.h) */
+    struct RtMetalCtx *metal;
     bool poisoned;
     /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
@@ -773,6 +933,7 @@ typedef struct {
     RtCompiledPlan *plans[RT_MAX_PLANS];
     RtPlanMmapCache plan_mmap[RT_MAX_PLANS];
     void *streams_state;
+    struct HtState *hybrid_tbe_state;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;
     size_t shm_size;
@@ -1502,6 +1663,7 @@ struct RtPoolCore {
 _Static_assert(_Alignof(RtPoolCore) == 64 && (sizeof(RtPoolCore) % 64u) == 0u,
                "RtPoolCore must be 64-byte aligned");
 
+#if defined(__linux__)
 static inline void rt_pool_futex_wait_bitset(_Atomic uint32_t *uaddr, uint32_t expected,
                                              uint32_t bitset) {
     (void)syscall(SYS_futex, (void *)uaddr, FUTEX_WAIT_BITSET_PRIVATE,
@@ -1521,6 +1683,30 @@ static inline void rt_pool_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected
 static inline void rt_pool_futex_wake(_Atomic uint32_t *uaddr, int count) {
     (void)syscall(SYS_futex, (void *)uaddr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
 }
+#else
+/* Darwin: the parking lot wakes every waiter of the word, a superset of any bitset or count. */
+static inline void rt_pool_futex_wait_bitset(_Atomic uint32_t *uaddr, uint32_t expected,
+                                             uint32_t bitset) {
+    (void)bitset;
+    rt_park_wait(uaddr, expected);
+}
+
+static inline void rt_pool_futex_wake_bitset(_Atomic uint32_t *uaddr, int count,
+                                             uint32_t bitset) {
+    (void)count;
+    (void)bitset;
+    rt_park_wake(uaddr);
+}
+
+static inline void rt_pool_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected) {
+    rt_park_wait(uaddr, expected);
+}
+
+static inline void rt_pool_futex_wake(_Atomic uint32_t *uaddr, int count) {
+    (void)count;
+    rt_park_wake(uaddr);
+}
+#endif
 
 static uint64_t rt_pool_spin_us(void) {
     const char *env = getenv("ALIEN_ML_POOL_SPIN_US");
