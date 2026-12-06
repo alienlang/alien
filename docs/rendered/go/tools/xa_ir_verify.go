@@ -198,6 +198,7 @@ func xavPrintHelp() any {
 	print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
 	print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
 	print(xavSelfTestUsage())
+	print("  --selftest          Alias for --self-test")
 	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")
@@ -324,7 +325,7 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			}
 		} else if alEqual(a, "--check-encoder") {
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
-		} else if alEqual(a, "--self-test") {
+		} else if (alEqual(a, "--self-test") || alEqual(a, "--selftest")) {
 			return xavParseArgsLoop(rem, alPut(cfg, "self-test", true))
 		} else if alEqual(a, "--jobs") {
 			if (rem == nil) {

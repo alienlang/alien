@@ -29,6 +29,7 @@ xav_print_help() ->
     print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)"),
     print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)"),
     print(xav_self_test_usage()),
+    print("  --selftest          Alias for --self-test"),
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
     print("  --verbose, -v       Print per-target verification details"),
@@ -154,7 +155,7 @@ xav_parse_args_loop(Args, Cfg) ->
                                     end;
                                     false -> case (A =:= "--check-encoder") of
                                         true -> xav_parse_args_loop(Rem, al_put(Cfg, "check-encoder", true));
-                                        false -> case (A =:= "--self-test") of
+                                        false -> case ((A =:= "--self-test") orelse (A =:= "--selftest")) of
                                             true -> xav_parse_args_loop(Rem, al_put(Cfg, "self-test", true));
                                             false -> case (A =:= "--jobs") of
                                                 true -> case (Rem =:= nil orelse Rem =:= []) of

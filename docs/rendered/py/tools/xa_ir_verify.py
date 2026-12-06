@@ -53,6 +53,7 @@ def xav_print_help():
     print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
     print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
     print(xav_self_test_usage())
+    print("  --selftest          Alias for --self-test")
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --verbose, -v       Print per-target verification details")
@@ -167,7 +168,7 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return cons(None, "invalid --target value (expected x86_64-linux or aarch64-linux)")
         elif al_equal(a, "--check-encoder"):
             return xav_parse_args_loop(rem, map_put(cfg, "check-encoder", True))
-        elif al_equal(a, "--self-test"):
+        elif (al_equal(a, "--self-test") or al_equal(a, "--selftest")):
             return xav_parse_args_loop(rem, map_put(cfg, "self-test", True))
         elif al_equal(a, "--jobs"):
             if (rem is None):

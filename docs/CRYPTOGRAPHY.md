@@ -248,7 +248,7 @@ Both levels reject secret branch conditions (`br`/`jcc` on secret `RFLAGS`, `b.c
 build/alien-ir-verify --file prog.aln --ct-check ed-reduce64-ct:0s --ct-check ct-select-bytes:0x,1s,2s
 build/alien-ir-verify --file prog.aln --ct-check bytes-ct-eq:0s,1s --ct-declassify bytes-ct-eq-loop
 build/alien-ir-verify --arch aarch64 --file prog.aln --ct-check ed-reduce64-ct:0s   # AArch64 Level B
-build/alien-run --lib-dir lib tests/crypto/ct_taint_test.aln   # 301 checks at -O1/-O2 on x86-64 and AArch64
+build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main   # 301 checks at -O1/-O2 on x86-64 and AArch64
 ```
 
 Live audits (both targets, both levels, `-O1` and `-O2`): `exp.crypto_scalar25519` (`ed-reduce64-ct`, `ed-scalar-muladd-ct`, `ed-scalar-lt-l-ct`), the ML-KEM Barrett/Montgomery/`fqmul`/`compress-d`/`decompress-d` arithmetic and full forward/inverse NTT, the ML-DSA Montgomery/`reduce32`/`caddq`/`freeze`/`high-bits`/`low-bits`/`make-hint`/`use-hint` arithmetic and NTT, the bitsliced AES S-box circuit and linear layers, and the P-256 `ct-sel`/`borrow52`/`mul52-lo`/`mul52-hi`/`ct-eq-mask` primitives pass. Pinned findings that still fail closed on both targets: ML-DSA `decompose` and the P-256 `Fe256` limb constructors allocate their struct results through the unaudited `rt_alloc` (unoptimized `make-parts` also dispatches on the tag of each secret field via `rt_val_to_raw_i64`); the bitsliced AES rounds pass their eight secret planes (11 arguments, 8 return values) through thread-control-block scratch slots; and Level A cannot prove the fixnum range of AES key-schedule words that `at` boxes. On x86-64 alone, the AES key schedule also passes a seventh (secret) argument through a thread-control-block slot.
