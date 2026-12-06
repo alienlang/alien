@@ -7,7 +7,7 @@
           emit-two-panel-badge emit-ml-panel-badge emit-track-bar emit-verbal-track-row
           exact-bar-width vis-select-window vis-in-window-p vis-partition-rows
           vis-verbal-note vis-panel-subtitle vis-short-label vis-pick-fitting
-          conc-legend-label emit-ml-paired-panel)
+          conc-legend-label emit-ml-paired-panel build-ml-p1-badge build-ml-p2-badge)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import bench_docs_common)
@@ -2188,7 +2188,7 @@
             (emit-ml-inf-paired-rows (cdr rows) (fx+ idx 1) px ry0 panel-w acc3))))))
 
   ;; Builds the factual dynamic badge (positive . text) for Panel 1 showing win count and 2-decimal speedup range.
-  (def- build-ml-p1-badge (pairs)
+  (def build-ml-p1-badge (pairs)
     (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))
@@ -2205,7 +2205,7 @@
         (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
 
   ;; Builds the factual badge (positive . text) for Panel 2, omitting percentages once all speedups exceed 99% (100x).
-  (def- build-ml-p2-badge (pairs)
+  (def build-ml-p2-badge (pairs)
     (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))

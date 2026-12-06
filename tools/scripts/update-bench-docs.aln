@@ -38,6 +38,7 @@
 
 (import bench_docs_svg :as bsvg)
 (import bench_docs_stack_svg :as bstack)
+(import bench_docs_resp_svg :as bresp)
 (import bench_docs_xml :as bxml)
 (import bench_docs_md :as bmd)
 
@@ -487,7 +488,9 @@
              (cons (sh/path-join assets-dir "bench-tokens.svg")
                    (bsvg/build-svg-tokens results))
              (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
-                   (bsvg/build-svg-code-and-binary results))))
+                   (bsvg/build-svg-code-and-binary results)))
+           )
+         (svg-outputs (append svg-outputs (bresp/build-responsive-svgs assets-dir results opt-maps)))
          (blocks
            (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
              "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
