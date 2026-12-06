@@ -75,6 +75,7 @@ public final class AlienInsetsTracker {
     private Env committed;
     private Env pending;
     private long nextGen = DEFAULT_MEASURE_ENV_GEN;
+    private boolean forceNextGenBump;
     private boolean hasFaultedEnv;
     private long faultedCodeEpoch;
     private long faultedEnvGen;
@@ -288,7 +289,7 @@ public final class AlienInsetsTracker {
                                         int safeTopQ4, int safeBottomQ4,
                                         int safeLeftQ4, int safeRightQ4,
                                         int keyboardBottomQ4) {
-        long candidateGen = (committed != null
+        long candidateGen = (!forceNextGenBump && committed != null
             && committed.scaleQ4 == scaleQ4
             && committed.wQ4 == wQ4 && committed.hQ4 == hQ4
             && committed.safeTopQ4 == safeTopQ4 && committed.safeBottomQ4 == safeBottomQ4
@@ -304,25 +305,51 @@ public final class AlienInsetsTracker {
         pending = candidate;
     }
 
-    /** Force a generation bump (e.g., on font-environment change) for the next commit. */
+    /** Force a generation bump (e.g., on font-environment change) for the next commit, even if geometry is unchanged. */
     public long bumpGenerationForFontChange() {
-        if (nextGen >= AmProtocol.AM_ROLLOVER_LIMIT) {
+        if (committed == null || forceNextGenBump) {
+            if (nextGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) {
+                throw new IllegalStateException("measure_env_gen rollover limit reached; restart instance");
+            }
+            nextGen++;
+        } else if (nextGen >= AmProtocol.AM_ROLLOVER_LIMIT) {
             throw new IllegalStateException("measure_env_gen rollover limit reached; restart instance");
         }
-        long g = nextGen++;
+        forceNextGenBump = true;
         if (pending != null) {
             pending = new Env(pending.scaleQ4, pending.wQ4, pending.hQ4,
                 pending.safeTopQ4, pending.safeBottomQ4,
                 pending.safeLeftQ4, pending.safeRightQ4,
                 pending.keyboardBottomQ4, nextGen);
         }
-        return g;
+        return nextGen;
+    }
+
+    /** Advance the minimum generation floor to match host-level measure_env_gen invalidations. */
+    public void syncMinimumGen(long minGen) {
+        if (minGen <= 0L) return;
+        if (minGen >= AmProtocol.AM_ROLLOVER_LIMIT) {
+            throw new IllegalStateException("measure_env_gen rollover limit reached; restart instance");
+        }
+        if (minGen > nextGen) {
+            nextGen = minGen;
+        }
+        if (committed != null && minGen > committed.measureEnvGen) {
+            forceNextGenBump = true;
+        }
+        if (pending != null && pending.measureEnvGen < nextGen) {
+            pending = new Env(pending.scaleQ4, pending.wQ4, pending.hQ4,
+                pending.safeTopQ4, pending.safeBottomQ4,
+                pending.safeLeftQ4, pending.safeRightQ4,
+                pending.keyboardBottomQ4, nextGen);
+        }
     }
 
     /**
      * Commit the pending sample. Identical retries reuse the committed
-     * generation; canonical geometry/scale changes advance strictly
-     * monotonically and fail closed before {@link AmProtocol#AM_ROLLOVER_LIMIT}.
+     * generation unless a font-environment bump is pending; canonical geometry,
+     * scale, or font changes advance strictly monotonically and fail closed
+     * before {@link AmProtocol#AM_ROLLOVER_LIMIT}.
      */
     public Env commitTuple() {
         if (pending == null) {
@@ -331,7 +358,7 @@ public final class AlienInsetsTracker {
             }
             return committed;
         }
-        if (committed != null && pending.geometryEquals(committed)) {
+        if (!forceNextGenBump && committed != null && pending.geometryEquals(committed)) {
             committed = new Env(committed.scaleQ4, committed.wQ4, committed.hQ4,
                 committed.safeTopQ4, committed.safeBottomQ4,
                 committed.safeLeftQ4, committed.safeRightQ4,
@@ -343,6 +370,7 @@ public final class AlienInsetsTracker {
             throw new IllegalStateException("measure_env_gen rollover limit reached; restart instance");
         }
         long g = nextGen++;
+        forceNextGenBump = false;
         committed = new Env(pending.scaleQ4, pending.wQ4, pending.hQ4,
             pending.safeTopQ4, pending.safeBottomQ4,
             pending.safeLeftQ4, pending.safeRightQ4,
