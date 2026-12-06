@@ -2473,7 +2473,10 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const t0 = xaAirM4bTrampCloIrOpts(null, true);
       const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
-      const trampIr = xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap));
+      const trampIr = xaRtFfiBmi2MaybeAppend(
+        xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap)),
+        rtMod
+      );
       const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
       const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP, exps, cbs);
