@@ -244,13 +244,13 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [full Wave 10 run](../bench/acr/conc_bench/README.md) on `9a9203902` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums. Alien led ping-pong (**62.01 ns/hop**), ring (**129.66 ns/hop**), 50,000-actor fan-out (**88.64 ms**, **1.57 KiB/actor**) and churn (**0.47 µs/actor**). Rust led both HTTP variants. Alien served **399,065.9 req/s** on keep-alive (below the earlier **633,015.4** measured on a different host) and **340,390.9 req/s** on unique-request-ID HTTP keep-alive.
+The [Wave 11 concurrency scorecard](../bench/acr/conc_bench/README.md) on `b429e9642` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums with no failures or skips. At matched actor counts, Alien led ping-pong (**61.42 ns/hop**), ring (**130.91 ns/hop**), 50,000-actor fan-out (**84.06 ms**, **1.59 KiB/actor**), and churn (**0.51 µs/actor**). Alien led repeated-request HTTP/1.1 throughput at **469,619.2 req/s** and reached **427,213.5 req/s** with unique request IDs, behind C `epoll`.
 
 ### Protocol and actor scale benchmark
 
-The [full protocol scorecard](../bench/acr/proto_bench/README.md) has **140 checksum-verified samples** across all implemented Alien, Go, Erlang, and Node.js arms with zero skips. The TLS-close fix restored HTTPS and gRPC over TLS. Against the historical scorecard, Alien's full-handshake HTTPS went from **355.80 to 2,563.85 req/s**, with server CPU dropping from **4,549.48 to 562.09 µs/request**. Keep-alive HTTPS reached **206,427.88 req/s**, gRPC TLS **49,934.96 calls/s**, gRPC h2c **61,001.20 calls/s**, and Raft **71,268.23 commits/s**. Alien reached the 500,000-actor barrier in **548.40 ms** at **1.65 KiB/actor**. The Alien-only HTTP/3 showcase measured **8,070.12 GETs/s** and **1,985.64 8 KiB echoes/s**.
+The [Wave 11 protocol scorecard](../bench/acr/proto_bench/README.md) on `b429e9642` has **140 checksum-verified samples** with no failures or skips. Alien reached **183,055.27 req/s** on keep-alive HTTPS, **1,682.19 req/s** with a full TLS 1.3 handshake per request (with the default client offering hybrid `X25519MLKEM768` + `X25519` key shares since `b3dbaf3d0`; negotiated group not recorded), **99,443.60 calls/s** on gRPC over TLS, **116,284.00 calls/s** on gRPC h2c, and **45,977.94 commits/s** on Raft. Alien reached the 500,000-actor barrier in **575.80 ms** at **1.59 KiB/actor**. The Alien-only loopback HTTP/3 showcase measured **9,343.59 GETs/s** and **3,379.40 8 KiB echoes/s**.
 
-The protocol runs used the default epoll backend and negotiated ChaCha20-Poly1305 for TLS. They do not measure PSK resumption or isolate the effect of any one Wave 10 change.
+Alien used the default epoll backend. The HTTPS probes and first gRPC connection recorded ChaCha20-Poly1305 for Alien and Go and AES-256-GCM for Node.js. The suite does not measure PSK resumption or isolate the effect of individual Wave 11 changes.
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 

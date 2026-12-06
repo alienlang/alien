@@ -27,9 +27,9 @@ All six implementations build and run with **zero external packages** (language 
    - Like the static `RESP_200_KA` wires of the C and Rust servers, the Alien handler returns one response map built at startup (every request still runs the router and the handler), and `bench_alien.aln` exports only `xa-cli-main`, so the tree shaker drops the unused HTTPS, TLS and client code of `lib/acr_http.aln` from the binary.
 4. **Honest OS-thread reporting on `fanout`**:
    - Alien ACR, Go, Erlang, and Node.js hold `N=50,000` simultaneously live actors/goroutines/processes/async tasks at a barrier, then sum `1..50000` (checksum `1250025000`).
-   - C pthreads and Rust `std::thread` run `N=1,000` (checksum `500500`) and are explicitly reported as OS-thread limit rather than faked.
+   - C pthreads and Rust `std::thread` run `N=1,000` (checksum `500500`). The OS-limit label identifies this smaller configured workload, not a measured maximum thread count.
 5. **Median run & kernel-measured RSS**:
-   - Each `(workload, language)` cell reports the median run by `elapsed_ns`. The default is 3 runs; the published run uses 5.
+   - Each `(workload, language)` cell reports the median run by `elapsed_ns`. The default is 3 runs; the published run uses 5. The runner checks every sample before selecting the median and saves only the median to JSON.
    - Actor workloads report peak RSS from `/usr/bin/time -f "__VMHWM_KB__=%M"`. HTTP sums `/proc/<pid>/status` `VmHWM` across the server tree (primary and workers for Node.js), excluding any timeout supervisor.
 
 ## Workloads & Verified Checksums
@@ -43,34 +43,34 @@ All six implementations build and run with **zero external packages** (language 
 | `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 | `http_ka_varied` | as `http_ka`, each request with a unique `X-Request-Id` | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 
-## Wave 11 results (median of 5, `W=4`, `9247f4b86`)
+## Wave 11 results (median of 5, `W=4`, `b429e9642`)
 
-Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window, load `< 25%` of host capacity). The standard runner used normal system scheduling, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. See [results.json](results.json) for the measured medians.
+Linux x86-64, AMD EPYC Genoa, 166 logical CPUs. The unmodified runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. See [results.json](results.json) for the measured medians.
 
 | Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` | ns/hop (wall ms) | **70.89 (14.17)** | 163.72 (32.74) | 372.46 (74.49) | 157.17 (31.43) | 6,763.33 (1,352.67) | 6,506.57 (1,301.31) |
-| `ring` | ns/hop (wall ms) | **132.72 (13.27)** | 192.46 (19.25) | 523.87 (52.39) | 241.99 (24.20) | 13,690.26 (1,369.03) | 14,173.18 (1,417.32) |
-| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **81.37 / 78,336 (1.57)** | 102.05 / 138,316 (2.77) | 252.91 / 205,968 (4.12) | 95.64 / 180,332 (3.61) | 39.50 / 3,072 (3.07), N=1k | 52.17 / 6,160 (6.16), N=1k |
-| `churn` | µs/actor (wall ms) | **0.46 (4.65)** | 0.96 (9.62) | 3.80 (38.00) | 0.86 (8.63) | 21.13 (211.27) | 22.50 (225.04) |
-| `http_ka` | req/s (p50 / p99 µs) | 472,136.7 (92.8 / 340.0) | 209,357.2 (227.5 / 1,159.4) | 235,666.5 (243.3 / 446.3) | 123,984.2 (346.2 / 2,092.2) | **577,273.0 (75.6 / 222.0)** | 391,190.9 (61.5 / 228.3) |
-| `http_ka_varied` | req/s (p50 / p99 µs) | 420,885.2 (100.1 / 331.9) | 192,608.4 (247.5 / 1,253.7) | 207,886.6 (215.3 / 611.4) | 128,638.1 (313.2 / 2,063.7) | **593,122.6 (75.7 / 252.6)** | 450,494.8 (63.5 / 236.7) |
+| `pingpong` | ns/hop (wall ms) | **61.42** (12.28) | 154.11 (30.82) | 222.35 (44.47) | 196.56 (39.31) | 8,539.55 (1,707.91) | 8,995.69 (1,799.14) |
+| `ring` | ns/hop (wall ms) | **130.91** (13.09) | 182.38 (18.24) | 351.60 (35.16) | 333.53 (33.35) | 16,780.43 (1,678.04) | 15,886.08 (1,588.61) |
+| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **84.06 / 79,680 (1.59)** | 103.77 / 139,580 (2.79) | 266.26 / 195,428 (3.91) | 111.30 / 182,648 (3.65) | 51.83 / 5,312 (5.31), N=1k | 61.79 / 8,020 (8.02), N=1k |
+| `churn` | µs/actor (wall ms) | **0.51** (5.10) | 1.10 (10.99) | 3.32 (33.16) | 0.65 (6.53) | 23.42 (234.21) | 37.83 (378.32) |
+| `http_ka` | req/s (p50 / p99 µs) | **469,619.2** (116.6 / 261.6) | 170,647.8 (286.5 / 1,426.8) | 189,979.3 (217.8 / 555.8) | 88,701.2 (440.1 / 2,899.2) | 351,644.0 (121.2 / 339.0) | 459,244.8 (81.8 / 252.3) |
+| `http_ka_varied` | req/s (p50 / p99 µs) | 427,213.5 (139.0 / 285.1) | 173,363.5 (282.8 / 1,380.4) | 166,520.3 (296.8 / 587.8) | 96,252.7 (417.3 / 2,731.5) | **451,741.5** (110.1 / 311.1) | 108,615.2 (102.8 / 388.1) |
 
-Alien led all four actor workloads at equal actor counts (and held the lowest memory per actor at `1.57 KiB/actor`), beat Rust (`1.21x`), Erlang (`2.00x`), Go (`2.26x`), and Node.js (`3.81x`) on `http_ka`, and beat Erlang (`2.02x`), Go (`2.19x`), and Node.js (`3.27x`) on `http_ka_varied`, trailing only C `epoll` (and Rust on `http_ka_varied`). C and Rust's fan-out timings are not directly comparable with the 50,000-actor arms.
+Alien led all four actor workloads at equal actor counts and had the lowest memory per actor in fan-out. It had the highest throughput on repeated-request HTTP keep-alive; C `epoll` led the unique-request-ID workload. The Rust median sample for `http_ka_varied` included a **109,635.3 µs** maximum request latency; its throughput here should not be read as a general capacity limit. C and Rust's fan-out timings are not directly comparable with the 50,000-actor arms.
 
 ### Before and after: Alien medians
 
-| Metric | Wave 10 (`9a9203902`) | Wave 11 (`9247f4b86`) | Change vs Wave 10 |
+| Metric | Wave 10 (`9a9203902`) | Wave 11 (`b429e9642`) | Change vs Wave 10 |
 | --- | ---: | ---: | ---: |
-| `pingpong` ns/hop | 62.01 | 70.89 | +14.32% |
-| `ring` ns/hop | 129.66 | 132.72 | +2.36% |
-| `fanout` ms (50k live) | 88.64 | 81.37 | -8.20% |
-| `fanout` KiB/actor | 1.57 | 1.57 | 0.00% |
-| `churn` µs/actor | 0.47 | 0.46 | -2.13% |
-| `http_ka` req/s | 399,065.9 | 472,136.7 | +18.31% |
-| `http_ka_varied` req/s | 340,390.9 | 420,885.2 | +23.65% |
+| `pingpong` ns/hop | 62.01 | 61.42 | -0.95% |
+| `ring` ns/hop | 129.66 | 130.91 | +0.96% |
+| `fanout` ms (50k live) | 88.64 | 84.06 | -5.17% |
+| `fanout` KiB/actor | 1.57 | 1.59 | +1.69% |
+| `churn` µs/actor | 0.47 | 0.51 | +8.25% |
+| `http_ka` req/s | 399,065.9 | 469,619.2 | +17.68% |
+| `http_ka_varied` req/s | 340,390.9 | 427,213.5 | +25.51% |
 
-These are cross-run comparisons against the previously committed Wave 10 scorecard (`9a9203902`). In a separate affinity check with the same server and client binaries, sharing four cores roughly halved `http_ka` throughput compared with either disjoint core sets or normal scheduling, so this scorecard uses normal scheduling across disjoint server/client cores.
+Wave 10 values come from the [published `9a9203902` scorecard](https://github.com/yariv/alien/blob/e64a4e0f3/bench/acr/conc_bench/results.json). Both runs used normal scheduling without fixed server/client affinity. These are cross-run differences, not isolated effects of HTTP connection homing or any other individual change. Percent changes use the underlying elapsed time or RSS where available, and the recorded `req_per_sec` for HTTP.
 
 ## How to Reproduce
 
@@ -79,7 +79,7 @@ These are cross-run comparisons against the previously committed Wave 10 scoreca
 ./bench/acr/conc_bench/run_conc_bench.sh
 
 # Use the published run count without updating tracked results or charts
-RUNS=5 WORKERS=4 UPDATE_BENCH_DOCS=0 OUT_JSON=/tmp/conc-results.json ./bench/acr/conc_bench/run_conc_bench.sh
+RUNS=5 WORKERS=4 UPDATE_BENCH_DOCS=0 OUT_JSON="$(mktemp)" ./bench/acr/conc_bench/run_conc_bench.sh
 
 # Syntax check Node.js and runner scripts, and format check the Alien benchmark source
 node --check bench/acr/conc_bench/bench_node.js
