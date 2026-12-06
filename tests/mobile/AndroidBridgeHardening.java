@@ -23,6 +23,12 @@ public final class AndroidBridgeHardening {
         throw new AssertionError("Expected " + type.getSimpleName());
     }
 
+    private static String repeatStr(String s, int count) {
+        StringBuilder sb = new StringBuilder(s.length() * count);
+        for (int i = 0; i < count; ++i) sb.append(s);
+        return sb.toString();
+    }
+
     private static byte[] viewport() {
         return AmProtocol.encodeSingleEvent(0, 0, 0, AmProtocol.EV_VIEWPORT, 0, 0, 0,
             16, 5120, 10240, 0, 0, 1, null);
@@ -35,9 +41,9 @@ public final class AndroidBridgeHardening {
             int cap = (tier == AlienJniBridge.SLAB_TIER_COMPACT) ? 128 * 1024 : 256 * 1024;
             check(AlienJniBridge.nativeLoadBytecode(h, new byte[cap + 1]) == AmProtocol.AM_ERR_VERIFY,
                 "AMBC tier limit");
-            check(AlienJniBridge.nativeRegisterAot(h, "a".repeat(128)) == AmProtocol.AM_ERR_INVALID,
+            check(AlienJniBridge.nativeRegisterAot(h, repeatStr("a", 128)) == AmProtocol.AM_ERR_INVALID,
                 "AOT name UTF-16 cap");
-            check(AlienJniBridge.nativeRegisterAot(h, "\u0800".repeat(43)) == AmProtocol.AM_ERR_INVALID,
+            check(AlienJniBridge.nativeRegisterAot(h, repeatStr("\u0800", 43)) == AmProtocol.AM_ERR_INVALID,
                 "AOT name modified UTF-8 cap");
             check(AlienJniBridge.nativeLoadBytecode(h, bytecode) == AmProtocol.AM_OK, "load after rejections");
             byte[] ev = viewport();

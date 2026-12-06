@@ -2110,7 +2110,7 @@
     ((get map-get) (values (xae-b-map-get arg-vals genv) genv))
     (put (values (xae-b-put arg-vals genv) genv))
     (map-put (values (xae-b-map-put arg-vals genv) genv))
-    (numberp (values (xae-b-numberp arg-vals genv) genv))
+    ((numberp integerp) (values (xae-b-numberp arg-vals genv) genv))
     (symbolp (values (xae-b-symbolp arg-vals genv) genv))
     (else
      (let ((g-sync (xae-sync-depth genv d)))
@@ -17408,7 +17408,7 @@
     (pairp (xae-b-pairp arg-vals genv))
     (symbolp (xae-b-symbolp arg-vals genv))
     (stringp (xae-b-stringp arg-vals genv))
-    (numberp (xae-b-numberp arg-vals genv))
+    ((numberp integerp) (xae-b-numberp arg-vals genv))
     (fixnump (xae-b-fixnump arg-vals genv))
     (functionp (xae-b-functionp arg-vals genv))
     (eq (xae-b-eq arg-vals genv))
@@ -17592,7 +17592,7 @@
   (let* ((m0 (map))
          (m1 (xae-reg-builtins m0
                '(cons car cdr cadr cddr caar cdar list null not
-                 pairp symbolp stringp numberp fixnump functionp eq equal
+                 pairp symbolp stringp numberp integerp fixnump functionp eq equal
                  append reverse length nth elt assoc member
                  + - * / mod < > <= >= =
                  string-length string-ref substring string-append string-downcase

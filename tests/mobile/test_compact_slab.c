@@ -314,11 +314,14 @@ static size_t run_pulse_trace(const char *ambc_path, const AmSlabConfig *cfg,
 }
 
 static void test_sizes(void) {
+    size_t widget  = am_app_required_bytes_for(&AM_SLAB_WIDGET);
     size_t compact = am_app_required_bytes_for(&AM_SLAB_COMPACT);
     size_t feed    = am_app_required_bytes_for(&AM_SLAB_FEED);
     size_t max     = am_app_required_bytes_for(&AM_SLAB_MAX);
     size_t legacy  = am_app_required_bytes();
 
+    printf("[INFO] AM_SLAB_WIDGET  = %zu bytes (%.1f KiB)\n", widget,
+           (double)widget / 1024.0);
     printf("[INFO] AM_SLAB_COMPACT = %zu bytes (%.2f MiB)\n", compact,
            (double)compact / (1024.0 * 1024.0));
     printf("[INFO] AM_SLAB_FEED    = %zu bytes (%.2f MiB)\n", feed,
@@ -326,14 +329,16 @@ static void test_sizes(void) {
     printf("[INFO] AM_SLAB_MAX     = %zu bytes (%.2f MiB)\n", max,
            (double)max / (1024.0 * 1024.0));
 
-    need(compact > 0 && compact < 4U * 1024U * 1024U, "COMPACT tier < 4 MiB");
-    need(feed    > 0 && feed    < 8U * 1024U * 1024U, "FEED tier < 8 MiB");
+    need(widget  > 0 && widget  <= 512U * 1024U,       "WIDGET tier <= 512 KiB");
+    need(compact > 0 && compact < 4U * 1024U * 1024U,  "COMPACT tier < 4 MiB");
+    need(feed    > 0 && feed    < 8U * 1024U * 1024U,  "FEED tier < 8 MiB");
     need(max == legacy,
          "MAX tier matches legacy am_app_required_bytes()");
-    puts("[PASS] AmSlabConfig size envelope (compact <4 MiB, feed <8 MiB, max = legacy)");
+    puts("[PASS] AmSlabConfig size envelope (widget <=512 KiB, compact <4 MiB, feed <8 MiB, max = legacy)");
 }
 
 static void test_validation(void) {
+    need(am_slab_config_valid(&AM_SLAB_WIDGET), "WIDGET valid");
     need(am_slab_config_valid(&AM_SLAB_COMPACT), "COMPACT valid");
     need(am_slab_config_valid(&AM_SLAB_FEED), "FEED valid");
     need(am_slab_config_valid(&AM_SLAB_MAX), "MAX valid");
@@ -529,33 +534,169 @@ static void test_custom_config_bounds(const char *counter_ambc) {
 }
 
 static void test_counter_parity(const char *ambc) {
-    PatchTrace compact, max;
+    PatchTrace widget, compact, max;
+    trace_init(&widget,  256U * 1024U);
     trace_init(&compact, 256U * 1024U);
     trace_init(&max,     256U * 1024U);
 
+    size_t widget_bytes  = run_counter_trace(ambc, &AM_SLAB_WIDGET,  12, &widget);
     size_t compact_bytes = run_counter_trace(ambc, &AM_SLAB_COMPACT, 12, &compact);
     size_t max_bytes     = run_counter_trace(ambc, &AM_SLAB_MAX,     12, &max);
+    trace_finish(&widget);
     trace_finish(&compact);
     trace_finish(&max);
 
-    char hc[65], hm[65];
+    char hw[65], hc[65], hm[65];
+    sha256_hex(widget.buf, widget.len, hw);
     sha256_hex(compact.buf, compact.len, hc);
     sha256_hex(max.buf, max.len, hm);
+    printf("[INFO] counter WIDGET  slab=%zu patch_bytes=%zu sha256=%s\n",
+           widget_bytes, widget.len, hw);
     printf("[INFO] counter COMPACT slab=%zu patch_bytes=%zu sha256=%s\n",
            compact_bytes, compact.len, hc);
     printf("[INFO] counter MAX     slab=%zu patch_bytes=%zu sha256=%s\n",
            max_bytes, max.len, hm);
+    need(widget_bytes <= 512U * 1024U,
+         "counter WIDGET slab <=512 KiB");
     need(compact_bytes < 4U * 1024U * 1024U,
          "counter COMPACT slab <4 MiB");
+    need(widget.len == max.len && memcmp(widget.buf, max.buf, max.len) == 0,
+         "counter AMBP bytes identical across WIDGET and MAX");
     need(compact.len == max.len,
          "counter AMBP byte count identical across tiers");
     need(memcmp(compact.buf, max.buf, compact.len) == 0,
          "counter AMBP bytes identical across tiers");
     need(memcmp(compact.digest, max.digest, 32) == 0,
          "counter AMBP SHA-256 identical across tiers");
+    trace_free(&widget);
     trace_free(&compact);
     trace_free(&max);
-    puts("[PASS] counter.ambc: COMPACT slab <4 MiB, byte-identical AMBP to MAX");
+    puts("[PASS] counter.ambc: WIDGET (<=512 KiB) & COMPACT (<4 MiB) byte-identical AMBP to MAX");
+}
+
+/* Run the AlienPic 10,000-photo fixture through fast scroll to #13, pinch-to-zoom
+ * (1.0x -> 2.4x), pan, and double-tap like heart burst, recording every committed
+ * AMBP payload into `trace`. Returns slab bytes used. */
+static size_t run_alienpic_trace(const char *ambc_path, const AmSlabConfig *cfg,
+                                 PatchTrace *trace) {
+    uint8_t bc[65536];
+    size_t nbc = read_file(ambc_path, bc, sizeof(bc));
+    size_t slab_bytes = am_app_required_bytes_for(cfg);
+    need(slab_bytes > 0, "required bytes (alienpic)");
+    void *slab = NULL;
+    need(posix_memalign(&slab, 64, slab_bytes) == 0, "posix_memalign (alienpic)");
+    memset(slab, 0, slab_bytes);
+    AmApp *app = am_app_init_with_config(0U, slab, slab_bytes, cfg);
+    need(app != NULL, "init_with_config (alienpic)");
+    need(am_app_load_bytecode(app, bc, nbc) == AM_OK, "alienpic load");
+
+    uint8_t *patch = (uint8_t *)malloc(cfg->patch_buf_bytes);
+    need(patch != NULL, "patch alloc (alienpic)");
+    uint32_t patch_len = 0;
+    uint8_t amev[256];
+
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_VIEWPORT;
+    r.arg0 = 48;
+    r.arg1 = 390 * 16;
+    r.arg2 = 844 * 16;
+    r.aux_seq = 1;
+    size_t alen = encode_single_event(amev, sizeof(amev), 0U, 0U, 0U, &r);
+    pump_turn(app, amev, alen, patch, &patch_len);
+    trace_append(trace, patch, patch_len);
+
+    uint8_t *tbuf = app->tree_buf[app->tree_active];
+    AmTreeHdr *th = am_tree_hdr(tbuf);
+    AmTNode *nodes = am_tree_nodes(tbuf);
+    uint32_t list_id = 0, scroll_gen = 0, total = 0;
+    for (uint32_t i = 0; i < th->node_count; ++i) {
+        if (nodes[i].kind == AM_VIEW_LAZY_LIST) {
+            list_id = nodes[i].node_id;
+            scroll_gen = nodes[i].scroll_gen;
+            total = nodes[i].total_items;
+        }
+    }
+    need(list_id != 0 && total == 10000U, "alienpic 10k list located");
+
+    /* Act 1: Scroll smoothly across 10,000 alien photos to Mars Crimson Arch #13 */
+    for (uint32_t i = 1; i <= 14; ++i) {
+        memset(&r, 0, sizeof(r));
+        r.kind = AM_EV_SCROLL;
+        r.target_node_id = list_id;
+        r.arg0 = (int64_t)i * 5440;
+        r.arg1 = app->committed_vp.h;
+        r.arg3 = (int32_t)app->committed_view_epoch;
+        r.arg3_u = app->committed_view_epoch;
+        r.arg4_u = scroll_gen;
+        r.aux_seq = i;
+        alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
+                                   app->committed_frame_seq, &r);
+        pump_turn(app, amev, alen, patch, &patch_len);
+        trace_append(trace, patch, patch_len);
+    }
+
+    /* Act 2: Pinch-to-zoom (100->240), pan (-56..+56), and double-tap heart burst */
+    static const int32_t zooms[5] = {135, 180, 240, 240, 240};
+    static const int32_t pans[5]  = {500, 500, 444, 556, 500};
+    for (int i = 0; i < 5; ++i) {
+        memset(&r, 0, sizeof(r));
+        r.kind = AM_EV_LONG_PRESS;
+        r.target_node_id = 1;
+        r.handler_id = 2;
+        r.arg0 = zooms[i];
+        r.arg1 = pans[i];
+        r.arg1_u = (uint32_t)pans[i];
+        r.arg2 = 0;
+        r.arg3 = (int32_t)app->committed_view_epoch;
+        r.arg3_u = app->committed_view_epoch;
+        r.arg4 = 0;
+        alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
+                                   app->committed_frame_seq, &r);
+        pump_turn(app, amev, alen, patch, &patch_len);
+        trace_append(trace, patch, patch_len);
+    }
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_TAP;
+    r.target_node_id = 1;
+    r.handler_id = 1;
+    r.arg0 = 255;
+    r.arg3 = (int32_t)app->committed_view_epoch;
+    r.arg3_u = app->committed_view_epoch;
+    alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
+                               app->committed_frame_seq, &r);
+    pump_turn(app, amev, alen, patch, &patch_len);
+    trace_append(trace, patch, patch_len);
+
+    free(patch);
+    am_app_destroy(app);
+    free(slab);
+    return slab_bytes;
+}
+
+static void test_alienpic_parity(const char *ambc) {
+    PatchTrace feed, max;
+    trace_init(&feed, 4U * 1024U * 1024U);
+    trace_init(&max,  4U * 1024U * 1024U);
+
+    size_t feed_bytes = run_alienpic_trace(ambc, &AM_SLAB_FEED, &feed);
+    size_t max_bytes  = run_alienpic_trace(ambc, &AM_SLAB_MAX,  &max);
+    trace_finish(&feed);
+    trace_finish(&max);
+
+    char hf[65], hm[65];
+    sha256_hex(feed.buf, feed.len, hf);
+    sha256_hex(max.buf, max.len, hm);
+    printf("[INFO] alienpic FEED slab=%zu patch_bytes=%zu sha256=%s\n",
+           feed_bytes, feed.len, hf);
+    printf("[INFO] alienpic MAX  slab=%zu patch_bytes=%zu sha256=%s\n",
+           max_bytes, max.len, hm);
+    need(feed_bytes < 8U * 1024U * 1024U, "alienpic FEED slab <8 MiB");
+    need(feed.len == max.len && memcmp(feed.buf, max.buf, max.len) == 0,
+         "alienpic AMBP bytes identical across FEED and MAX");
+    trace_free(&feed);
+    trace_free(&max);
+    puts("[PASS] alienpic.ambc: FEED slab <8 MiB, byte-identical AMBP to MAX across 10K scroll + pinch + pan + heart burst");
 }
 
 static void test_pulse_parity(const char *ambc) {
@@ -592,7 +733,11 @@ static void test_pulse_parity(const char *ambc) {
 static void test_create_with_config_free(void) {
     /* Allocator-backed path: am_app_create_with_config must free its own slab
      * on am_app_destroy (verified under Valgrind by the test runner). */
-    AmApp *app = am_app_create_with_config(0U, &AM_SLAB_COMPACT);
+    AmApp *app = am_app_create_with_config(0U, &AM_SLAB_WIDGET);
+    need(app != NULL, "create_with_config WIDGET");
+    need(app->owns_slab, "owns_slab set (WIDGET)");
+    am_app_destroy(app);
+    app = am_app_create_with_config(0U, &AM_SLAB_COMPACT);
     need(app != NULL, "create_with_config COMPACT");
     need(app->owns_slab, "owns_slab set");
     am_app_destroy(app);
@@ -612,8 +757,8 @@ static void test_create_with_config_free(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s counter.ambc pulse_feed.ambc\n", argv[0]);
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "usage: %s counter.ambc pulse_feed.ambc [alienpic.ambc]\n", argv[0]);
         return 2;
     }
     test_sizes();
@@ -621,6 +766,7 @@ int main(int argc, char **argv) {
     test_custom_config_bounds(argv[1]);
     test_counter_parity(argv[1]);
     test_pulse_parity(argv[2]);
+    if (argc == 4) test_alienpic_parity(argv[3]);
     test_create_with_config_free();
     puts("\n[PASS] feat-compact-slab verification suite");
     return 0;

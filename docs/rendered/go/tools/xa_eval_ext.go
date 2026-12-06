@@ -3427,7 +3427,7 @@ func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
 		return alValues(xaeBPut(argVals, genv), genv)
 	case alSym("map-put"):
 		return alValues(xaeBMapPut(argVals, genv), genv)
-	case alSym("numberp"):
+	case alSym("numberp"), alSym("integerp"):
 		return alValues(xaeBNumberp(argVals, genv), genv)
 	case alSym("symbolp"):
 		return alValues(xaeBSymbolp(argVals, genv), genv)
@@ -28028,7 +28028,7 @@ func xaeDispatchPure1(bname any, argVals any, genv any) any {
 		return xaeBSymbolp(argVals, genv)
 	case alSym("stringp"):
 		return xaeBStringp(argVals, genv)
-	case alSym("numberp"):
+	case alSym("numberp"), alSym("integerp"):
 		return xaeBNumberp(argVals, genv)
 	case alSym("fixnump"):
 		return xaeBFixnump(argVals, genv)
@@ -28381,6 +28381,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("symbolp"),
 			alSym("stringp"),
 			alSym("numberp"),
+			alSym("integerp"),
 			alSym("fixnump"),
 			alSym("functionp"),
 			alSym("eq"),

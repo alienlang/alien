@@ -1636,24 +1636,25 @@
              (base (list '__xa_trait_meta tlow (nth 0 v) (nth 1 v) (xa-tr-meta-methods (nth 2 v) nil))))
         (if (null sup) base (xa-append-fast base (list sup)))))))
 
-;; Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
-;; contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
-;; trait another unit declares still publishes its impl in its own isolated interface pass.
-(def xa-tr-impl-meta (f tlow tylow)
-  (let ((ms (if (null tylow) nil (xa-tr-impl-meta-methods (cdr (cdr f)) tlow tylow nil))))
-    (if (null ms) nil (list '__xa_impl_meta tlow tylow ms))))
+;; Metadata record of one impl the unit provides, naming each method it defines under the shared mangling contract,
+;; read from the impl block itself rather than the trait table. A parameterized impl passes its type-parameter list as `bp`: its record names the target CONSTRUCTOR, lists the `__xat_bimpl_` templates and carries a fifth constraint slot, so the linker rejects two units implementing one trait for one whole constructor.
+(def xa-tr-impl-meta (f tlow tylow bp)
+  (let ((ms (if (null tylow) nil (xa-tr-impl-meta-methods (if bp (cdr (cdr (cdr f))) (cdr (cdr f))) tlow tylow bp nil))))
+    (cond
+      ((null ms) nil)
+      (bp (list '__xa_impl_meta tlow tylow ms (xa-tr-bimpl-cons bp nil)))
+      (t (list '__xa_impl_meta tlow tylow ms)))))
 
 ;; Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
-(def xa-tr-impl-meta-methods (ds tlow tylow acc)
+(def xa-tr-impl-meta-methods (ds tlow tylow bp acc)
   (if (null (pairp ds))
     (reverse acc)
     (let* ((d (car ds))
            (nm (if (and (pairp d) (symbolp (car d)) (pairp (cdr d)) (symbolp (nth 1 d))
                      (xa-str-in (string-downcase (str (car d))) "def" "defun"))
-                 (xa-tr-base-name (string-downcase (str (nth 1 d))))
-                 nil)))
-      (xa-tr-impl-meta-methods (cdr ds) tlow tylow
-        (if (null nm) acc (cons (list nm (xa-tr-impl-name tlow tylow nm)) acc))))))
+                 (xa-tr-base-name (string-downcase (str (nth 1 d)))) nil)))
+      (xa-tr-impl-meta-methods (cdr ds) tlow tylow bp
+        (if (null nm) acc (cons (list nm (if bp (xa-tr-bimpl-name tlow (xa-tr-zenc tylow) nm) (xa-tr-impl-name tlow tylow nm))) acc))))))
 
 ;; Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
 ;; or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
@@ -1665,14 +1666,12 @@
       (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
         (let* ((hn (string-downcase (str (car f))))
                (hdr (nth 1 f))
-               (hok (and (pairp hdr) (symbolp (car hdr))))
-               (tlow (if hok (string-downcase (str (car hdr))) nil)))
+               (hok (and (pairp hdr) (symbolp (car hdr)))))
           (cond
             ((and (equal hn "trait") hok)
-             (xa-tr-metas-loop (cdr forms) ctx (xa-tr-cons-meta (xa-tr-trait-meta tlow ctx) acc)))
-            ((and (equal hn "impl") hok (pairp (cdr hdr)))
-             (xa-tr-metas-loop (cdr forms) ctx
-               (xa-tr-cons-meta (xa-tr-impl-meta f tlow (xa-tr-tyname (nth 1 hdr))) acc)))
+             (xa-tr-metas-loop (cdr forms) ctx (xa-tr-cons-meta (xa-tr-trait-meta (string-downcase (str (car hdr))) ctx) acc)))
+            ((equal hn "impl")
+             (xa-tr-metas-loop (cdr forms) ctx (xa-tr-cons-meta (xa-tr-impl-any-meta f hdr) acc)))
             (t (xa-tr-metas-loop (cdr forms) ctx acc))))
         (xa-tr-metas-loop (cdr forms) ctx acc)))))
 
@@ -1726,11 +1725,11 @@
                 (xa-tr-disp-idx ps tp 0) (xa-nth-safe 4 m))
           acc)))))
 
-;; Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
-;; name a plain type, so the mangled component is that name's own z-encoding.
+;; Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
+;; plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
 (def xa-tr-seed-impl (f ctx)
   (let ((trhit (xa-avl-get (cat "t:" (nth 1 f)) ctx)))
-    (if (null trhit)
+    (if (or (null trhit) (equal (xa-list-len f) 5))
       ctx
       (xa-tr-reg-impl-methods (nth 2 (cdr trhit)) (nth 1 f) (nth 2 f) (xa-tr-zenc (nth 2 f))
         (xa-avl-put (cat "i:" (cat (nth 1 f) (cat "|" (nth 2 f)))) (nth 2 f) ctx)))))
@@ -1817,9 +1816,10 @@
          (or (equal (xa-list-len m) 5)
            (and (xa-proper-list-p (nth 5 m)) (xa-tr-valid-supers-p (nth 5 m))))))
       ((equal h "__xa_impl_meta")
-       (and (xa-proper-list-p m) (equal (xa-list-len m) 4)
-         (xa-tr-meta-str-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
-         (pairp (nth 3 m)) (xa-proper-list-p (nth 3 m)) (xa-tr-valid-impl-methods-p (nth 3 m))))
+       (and (xa-proper-list-p m) (>= (xa-list-len m) 4) (<= (xa-list-len m) 5)
+         (xa-tr-meta-str-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m)) (pairp (nth 3 m)) (xa-proper-list-p (nth 3 m))
+         (xa-tr-valid-impl-methods-p (nth 3 m))
+         (or (equal (xa-list-len m) 4) (xa-tr-valid-impl-cons-p (nth 4 m)))))
       (t nil))))
 
 ;; Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit, stashing the

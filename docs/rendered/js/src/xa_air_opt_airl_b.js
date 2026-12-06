@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -136,10 +136,7 @@ function xaAirOptGvnNonbarrierFastP(op) {
               al_equal(op, "l.fmul") ||
               (
                 al_equal(op, "l.fdiv") ||
-                (
-                  al_equal(op, "l.fsqrt") ||
-                  (al_equal(op, "l.fma") || (al_equal(op, "l.fmsub") || al_equal(op, "l.fcmp")))
-                )
+                (al_equal(op, "l.fsqrt") || (al_equal(op, "l.fma") || al_equal(op, "l.fcmp")))
               )
             )
           )
@@ -585,6 +582,143 @@ function xaAirOptGvnPrefix(insts, i, end, acc) {
 }
 
 /**
+ * True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+ * `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+ * classified by their underlying expression key so complementary branch facts stay consistent.
+ */
+/** @param {string} key */
+function xaAirOptGvnKeyMemP(key) {
+  if ((!stringp(key))) {
+    return null;
+  } else {
+    const n = al_len(key);
+    const off = (((n > 0n) && (al_at(key, 0n) === 63n)) ? 1n : 0n);
+    return (
+      (n >= al_wrap((off + 7n)))
+        ? (
+          (al_at(key, off) === 108n)
+            ? (
+              (al_at(key, al_wrap((off + 1n))) === 46n)
+                ? al_or(
+                  (
+                    (al_at(key, al_wrap((off + 2n))) === 108n)
+                      ? (
+                        (al_at(key, al_wrap((off + 3n))) === 111n)
+                          ? (
+                            (al_at(key, al_wrap((off + 4n))) === 97n)
+                              ? (
+                                (al_at(key, al_wrap((off + 5n))) === 100n)
+                                  ? (() => {
+                                    const c6 = al_at(key, al_wrap((off + 6n)));
+                                    return (
+                                      al_bool((c6 === 58n)) ||
+                                      (
+                                        al_bool((c6 === 120n)) &&
+                                        (al_bool((n >= al_wrap((off + 8n)))) && al_bool((al_at(key, al_wrap((off + 7n))) === 58n)))
+                                      )
+                                    );
+                                  })()
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  ),
+                  () => (
+                    al_bool((n >= al_wrap((off + 10n)))) &&
+                    (
+                      al_bool((al_at(key, al_wrap((off + 2n))) === 116n)) &&
+                      (
+                        al_bool((al_at(key, al_wrap((off + 3n))) === 99n)) &&
+                        (
+                          al_bool((al_at(key, al_wrap((off + 4n))) === 46n)) &&
+                          (
+                            al_bool((al_at(key, al_wrap((off + 5n))) === 108n)) &&
+                            (
+                              al_bool((al_at(key, al_wrap((off + 6n))) === 111n)) &&
+                              (
+                                al_bool((al_at(key, al_wrap((off + 7n))) === 97n)) &&
+                                (
+                                  al_bool((al_at(key, al_wrap((off + 8n))) === 100n)) &&
+                                  al_bool((al_at(key, al_wrap((off + 9n))) === 58n))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+ * AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+ * are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+ * dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+ */
+function xaAirOptGvnEntrySafeAcrossCallP(ent) {
+  return (
+    pairp(ent)
+      ? (
+        pairp(tail(ent))
+          ? (() => {
+            const ty = nth(1n, ent);
+            return (al_equal(ty, "val") || al_equal(ty, "b1"));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+ * whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+ * are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+ */
+function xaAirOptGvnFilterKeys(keys, src, acc) {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const k = head(keys);
+    const h = xaSbGet(k, src);
+    const ent = ((h === null) ? null : tail(h));
+    const keep = (
+      (!(ent === null))
+        ? ((!al_truthy(xaAirOptGvnKeyMemP(k))) ? xaAirOptGvnEntrySafeAcrossCallP(ent) : null)
+        : null
+    );
+    return xaAirOptGvnFilterKeys(tail(keys), src, (al_truthy(keep) ? xaAirOptPmapPut(acc, k, ent) : acc));
+  }
+}
+
+/**
+ * Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+ * (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+ * survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+ * Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+ */
+function xaAirOptGvnFilterPure(pm) {
+  const m = al_vec_ref(pm, 0n);
+  if ((al_len(m) === 0n)) {
+    return pm;
+  } else {
+    return xaAirOptGvnFilterKeys(mapKeys(m), m, xaAirOptPmapEmpty());
+  }
+}
+
+/**
  * Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
  * invalidate it (including raw stores that may alias TC), and joins require a common definition.
  */
@@ -656,7 +790,7 @@ function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
     if ((key === null)) {
       const next = (
         (al_truthy(avNonempty) && al_truthy(xaAirOptGvnBarrierP(op, attrs)))
-          ? xaAirOptPmapEmpty()
+          ? xaAirOptGvnFilterPure(av)
           : av
       );
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 191 fns, 9 structs | 106 effectful]
+% [Alien pure view (erlang) | 189 fns, 9 structs | 102 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -1402,74 +1402,20 @@ read_until_eof_loop(Fd, MaxBody, TimeoutMs, Total, Chunks) ->
             end
     end.
 
-%% Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
+%% Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
 % local
-% !caps: !io
-% -spec tls_chunk_deadline(integer()) -> integer().
-tls_chunk_deadline(TimeoutMs) ->
-    case (TimeoutMs < 0) of
-        true -> -1;
+% -spec tls_header_split(acr_tls:tlsconnection(), string(), integer(), integer()) -> tlshdrres().
+tls_header_split(Conn, Buf, Idx, MaxBytes) ->
+    case (Idx > MaxBytes) of
+        true -> {tlshdrerr, Conn, 'too-large', "header too large"};
         false ->
-            al_wrap((sys_time_ns() + al_wrap((case (TimeoutMs > 86400000) of
-    true -> 86400000;
-    false -> TimeoutMs
-end * 1000000))))
+            After = al_wrap((Idx + 4)),
+            Blen = al_len(Buf),
+            {tlshdrok, Conn, al_sub(Buf, 0, Idx), case (After =:= Blen) of
+    true -> "";
+    false -> al_sub(Buf, After, Blen)
+end}
     end.
-
-%% Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
-% local
-% !caps: !io
-% -spec tls_chunk_ms_left(integer()) -> integer().
-tls_chunk_ms_left(DeadlineNs) ->
-    case (DeadlineNs < 0) of
-        true -> -1;
-        false ->
-            Left = al_wrap((DeadlineNs - sys_time_ns())),
-            case (Left =< 0) of
-                true -> 0;
-                false -> al_wrap((al_wrap(al_div(Left, 1000000)) + 1))
-            end
-    end.
-
-%% Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-%% inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-%% stream, so it must keep the reader going rather than close the request like an authenticated
-%% close_notify would.
-% local
-% !caps: !io
-% -spec tls_read_chunk_loop(acr_tls:tlsconnection(), integer(), integer()) -> a__p().
-tls_read_chunk_loop(Conn, DeadlineNs, RemEmpty) ->
-    Result_1 = begin
-        Rd = acr_tls:acr_tls_read(Conn, tls_chunk_ms_left(DeadlineNs)),
-        case (Rd =:= nil orelse Rd =:= []) of
-            true -> nil;
-            false -> case (al_cdr(Rd) =:= eof) of
-                true -> al_cons(al_car(Rd), "");
-                false -> case (not is_list(al_cdr(Rd))) of
-                    true -> nil;
-                    false -> case (al_len(al_cdr(Rd)) =:= 0) of
-                        true -> case (RemEmpty =< 0) of
-                            true -> nil;
-                            false -> tls_read_chunk_loop(al_car(Rd), DeadlineNs, al_wrap((RemEmpty - 1)))
-                        end;
-                        false -> al_cons(al_car(Rd), al_cdr(Rd))
-                    end
-                end
-            end
-        end
-    end,
-    al_assert(al_truthy(pair('tls/tlsconnection', str)), "ensures"),
-    Result_1.
-
-%% Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-%% means authenticated close_notify EOF (never an empty record).
-% local
-% !caps: !io
-% -spec tls_read_chunk(acr_tls:tlsconnection(), integer()) -> a__p().
-tls_read_chunk(Conn, TimeoutMs) ->
-    Result_1 = tls_read_chunk_loop(Conn, tls_chunk_deadline(TimeoutMs), 16),
-    al_assert(al_truthy(pair('tls/tlsconnection', str)), "ensures"),
-    Result_1.
 
 %% Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
 % local
@@ -1477,45 +1423,42 @@ tls_read_chunk(Conn, TimeoutMs) ->
 % -spec tls_read_header_block(acr_tls:tlsconnection(), string(), integer(), integer(), integer()) -> tlshdrres().
 tls_read_header_block(Conn, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
     Blen = al_len(Buf),
-    case (Blen =:= 0) of
-        true ->
-            Rd = tls_read_chunk(Conn, TimeoutMs),
-            case (Rd =:= nil orelse Rd =:= []) of
-                true -> {tlshdrerr, Conn, timeout, "header read timeout"};
-                false -> case (al_len(al_cdr(Rd)) =:= 0) of
-                    true -> {tlshdrerr, al_car(Rd), eof, "clean eof"};
-                    false -> tls_read_header_block(al_car(Rd), al_cdr(Rd), MaxBytes, TimeoutMs, 0)
-                end
-            end;
-        false ->
-            Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
-            case (Idx >= 0) of
-                true -> case (Idx > MaxBytes) of
-                    true -> {tlshdrerr, Conn, 'too-large', "header too large"};
-                    false ->
-                        After = al_wrap((Idx + 4)),
-                        {tlshdrok, Conn, al_sub(Buf, 0, Idx), case (After =:= Blen) of
-    true -> "";
-    false -> al_sub(Buf, After, Blen)
-end}
-                end;
-                false -> case (Blen >= al_wrap((MaxBytes + 4))) of
-                    true -> {tlshdrerr, Conn, 'too-large', "header too large"};
-                    false -> Rd_1 = tls_read_chunk(Conn, TimeoutMs),
-                    case (Rd_1 =:= nil orelse Rd_1 =:= []) of
-                        true -> {tlshdrerr, Conn, timeout, "header read timeout"};
-                        false -> case (al_len(al_cdr(Rd_1)) =:= 0) of
-                            true -> {tlshdrerr, al_car(Rd_1), 'eof-partial', "unexpected eof in headers"};
-                            false -> NextBuf = (Buf ++ al_cdr(Rd_1)),
-                            NextScan = case (Blen > 3) of
-                                true -> al_wrap((Blen - 3));
-                                false -> 0
-                            end,
-                            tls_read_header_block(al_car(Rd_1), NextBuf, MaxBytes, TimeoutMs, NextScan)
+    Idx = case (Blen =:= 0) of
+        true -> -1;
+        false -> string_find(Buf, "\r\n\r\n", ScanFrom)
+    end,
+    case (Idx >= 0) of
+        true -> tls_header_split(Conn, Buf, Idx, MaxBytes);
+        false -> case (Blen >= al_wrap((MaxBytes + 4))) of
+            true -> {tlshdrerr, Conn, 'too-large', "header too large"};
+            false -> G = tls_gather_delim(
+                Conn,
+                case (Blen =:= 0) of
+                    true -> nil;
+                    false -> [Buf]
+                end,
+                Blen,
+                tls_tail(Buf, 3),
+                "\r\n\r\n",
+                al_wrap((MaxBytes + 4)),
+                TimeoutMs
+            ),
+            Tag = al_at(G, 0),
+            C1 = al_at(G, 1),
+            case (Tag =:= ok) of
+                true -> tls_header_split(C1, al_at(G, 2), al_at(G, 3), MaxBytes);
+                false -> case (Tag =:= cap) of
+                    true -> {tlshdrerr, C1, 'too-large', "header too large"};
+                    false -> case (Tag =:= timeout) of
+                        true -> {tlshdrerr, C1, timeout, "header read timeout"};
+                        false -> case (al_at(G, 3) =:= 0) of
+                            true -> {tlshdrerr, C1, eof, "clean eof"};
+                            false -> {tlshdrerr, C1, 'eof-partial', "unexpected eof in headers"}
                         end
                     end
                 end
             end
+        end
     end.
 
 %% Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
@@ -1565,40 +1508,51 @@ tls_read_exact_body(Conn, Buf, Want, TimeoutMs) ->
         end
     end.
 
+%% Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+% local
+% -spec tls_line_split(acr_tls:tlsconnection(), string(), integer(), integer()) -> tlsbufres().
+tls_line_split(Conn, Buf, Idx, MaxLine) ->
+    case (Idx > MaxLine) of
+        true -> {tlsbuferr, Conn, "line too long"};
+        false -> {tlsbufok, Conn, al_sub(Buf, 0, Idx), al_sub(Buf, al_wrap((Idx + 2)), al_len(Buf))}
+    end.
+
 %% Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
 % local
 % !caps: !io
 % -spec tls_read_line_crlf(acr_tls:tlsconnection(), string(), integer(), integer(), integer()) -> tlsbufres().
 tls_read_line_crlf(Conn, Buf, MaxLine, TimeoutMs, ScanFrom) ->
     Idx = string_find(Buf, "\r\n", ScanFrom),
+    Blen = al_len(Buf),
     case (Idx >= 0) of
-        true ->
-            case (Idx > MaxLine) of
-                true -> {tlsbuferr, Conn, "line too long"};
-                false -> {tlsbufok, Conn, al_sub(Buf, 0, Idx), al_sub(Buf, al_wrap((Idx + 2)), al_len(Buf))}
-            end;
-        false ->
-            Blen = al_len(Buf),
-            case (Blen >= al_wrap((MaxLine + 2))) of
-                true -> {tlsbuferr, Conn, "line too long"};
-                false ->
-                    Rd = tls_read_chunk(Conn, TimeoutMs),
-                    case (Rd =:= nil orelse Rd =:= []) of
-                        true -> {tlsbuferr, Conn, "unexpected eof or timeout reading line"};
-                        false -> case (al_len(al_cdr(Rd)) =:= 0) of
-                            true -> {tlsbuferr, al_car(Rd), "unexpected eof reading line"};
-                            false -> NextBuf = case (Blen =:= 0) of
-                                true -> al_cdr(Rd);
-                                false -> (Buf ++ al_cdr(Rd))
-                            end,
-                            NextScan = case (Blen > 1) of
-                                true -> al_wrap((Blen - 1));
-                                false -> 0
-                            end,
-                            tls_read_line_crlf(al_car(Rd), NextBuf, MaxLine, TimeoutMs, NextScan)
-                        end
+        true -> tls_line_split(Conn, Buf, Idx, MaxLine);
+        false -> case (Blen >= al_wrap((MaxLine + 2))) of
+            true -> {tlsbuferr, Conn, "line too long"};
+            false -> G = tls_gather_delim(
+                Conn,
+                case (Blen =:= 0) of
+                    true -> nil;
+                    false -> [Buf]
+                end,
+                Blen,
+                tls_tail(Buf, 1),
+                "\r\n",
+                al_wrap((MaxLine + 2)),
+                TimeoutMs
+            ),
+            Tag = al_at(G, 0),
+            C1 = al_at(G, 1),
+            case (Tag =:= ok) of
+                true -> tls_line_split(C1, al_at(G, 2), al_at(G, 3), MaxLine);
+                false -> case (Tag =:= cap) of
+                    true -> {tlsbuferr, C1, "line too long"};
+                    false -> case (Tag =:= timeout) of
+                        true -> {tlsbuferr, C1, "unexpected eof or timeout reading line"};
+                        false -> {tlsbuferr, C1, "unexpected eof reading line"}
                     end
+                end
             end
+        end
     end.
 
 %% Consumes trailing chunked headers over TLS until an empty CRLF line.
