@@ -206,6 +206,7 @@ fn xa_air_rt_pal_lib_lifecycle_state() -> Val {
                     vec![sym("and"), vec![sym("!="), sym("rb"), 0], vec![sym(">"), sym("rcap"), 0]],
                     vec![sym("call-void"), "rt_pal_munmap_raw", sym("rb"), vec![sym("shl"), sym("rcap"), 3]]
                 ],
+                vec![sym("call-void"), "rt_w2p_poa_drop", vec![sym("+"), sym("sc"), 2672]],
                 vec![sym("if"), vec![sym("u>"), sym("nc"), 64], vec![sym("set!"), sym("nc"), 64]],
                 vec![
                     sym("let"),

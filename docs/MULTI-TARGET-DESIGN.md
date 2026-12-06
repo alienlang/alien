@@ -233,7 +233,7 @@ Every `rt_pal_*` routine returns `>= 0` on success and a **canonical negative er
 
 ### 5.1 Dedicated, Collision-Free FFI TC Slot Block (`src/xa_air.aln`)
 
-Audited against every raw numeric TC offset across all `src/xa_*.aln` modules (non-ACR ends at `TC+69944`; ACR starts at `TC+122880`). All FFI slots live in a newly reserved, non-scanned, 16-byte-aligned block **`TC+70016..70079` (inclusive, 8 qwords at offsets `70016..70072`)**, registered in `xa-air-tc-slot-info` and `docs/AIR.md` Appendix B (with a self-test asserting zero overlap with every other TC slot):
+Audited against every raw numeric TC offset across all `src/xa_*.aln` modules (non-ACR ends at `TC+69960`, the pool output arena words `TC+69952..69967`; ACR starts at `TC+122880`). All FFI slots live in a newly reserved, non-scanned, 16-byte-aligned block **`TC+70016..70079` (inclusive, 8 qwords at offsets `70016..70072`)**, registered in `xa-air-tc-slot-info` and `docs/AIR.md` Appendix B (with a self-test asserting zero overlap with every other TC slot):
 
 | Slot Name | Offset | Scanned? | Purpose |
 |---|---:|---|---|

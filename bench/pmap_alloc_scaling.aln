@@ -1,0 +1,47 @@
+;; Time pmap-vec scaling when every item allocates (and optionally returns) an f64 vector.
+
+;; Fill lanes [i, n) of v with a deterministic function of the item seed s.
+(def- fill ((v !f64-vec) (i i64) (n i64) (s f64)) -> !f64-vec
+  (if (fx>= i n) v (fill (f64-vec-set v i (f64* (f64 (fx+ i 1)) s)) (fx+ i 1) n s)))
+
+;; Sum the same lane function without allocating.
+(def- arith ((i i64) (n i64) (s f64) (acc f64)) -> f64
+  (if (fx>= i n) acc (arith (fx+ i 1) n s (f64+ acc (f64* (f64 (fx+ i 1)) s)))))
+
+;; Apply j rounds of whole-vector ops, each allocating fresh n-lane vectors.
+(def- chain ((v f64-vec) (j i64)) -> f64-vec
+  (if (fx= j 0) v (chain (f64-vec-add (f64-vec-scale v 0.5) v) (fx- j 1))))
+
+;; One item: mode 0 pure arithmetic, 1 a transient vector summed to a scalar, 2 the retained vector,
+;; 3 a transient 8-op chain summed to a scalar, 4 the retained 8-op chain.
+(def- item ((mode i64) (k i64) (n i64))
+  (cond
+    ((fx= mode 0) (f64->int (arith 0 n (f64 (fx+ k 1)) 0.0)))
+    ((fx= mode 1) (f64->int (f64-vec-sum (fill (f64-vec-make n 0.0) 0 n (f64 (fx+ k 1))))))
+    ((fx= mode 2) (fill (f64-vec-make n 0.0) 0 n (f64 (fx+ k 1))))
+    ((fx= mode 3) (f64->int (f64-vec-sum (chain (fill (f64-vec-make n 0.0) 0 n (f64 (fx+ k 1))) 8))))
+    (t (chain (fill (f64-vec-make n 0.0) 0 n (f64 (fx+ k 1))) 8))))
+
+;; Item indexes 0..i as a vector.
+(def- indexes ((i i64) (acc (list i64))) -> (vec i64)
+  (if (< i 0) (apply vec acc) (indexes (- i 1) (cons i acc))))
+
+;; Checksum of one round: the last lane of each retained vector, or each scalar.
+(def- csum ((mode i64) (out vec) (i i64) (acc i64)) -> i64
+  (if (fx= i (len out)) acc
+    (let ((x (at out i)))
+      (csum mode out (fx+ i 1)
+        (fx+ acc (if (or (fx= mode 2) (fx= mode 4)) (f64->int (f64-vec-ref x (fx- (len x) 1))) x))))))
+
+;; Run r timed rounds, then print the best and total round times in microseconds and the checksum.
+(def- rounds ((mode i64) (xs (vec i64)) (n i64) (r i64) (acc i64) (best i64) (tot i64)) -> i64 (!actors !io)
+  (if (fx= r 0)
+    (progn (print (list 'best-us (/ best 1000) 'total-us (/ tot 1000) 'csum acc)) acc)
+    (let* ((t0 (sys-time-ns))
+           (out (pmap-vec (lambda ((k i64)) (item mode k n)) xs))
+           (dt (- (sys-time-ns) t0)))
+      (rounds mode xs n (fx- r 1) (fx+ acc (csum mode out 0 0)) (if (< dt best) dt best) (fx+ tot dt)))))
+
+;; Numeric command line: mode, items, f64 lanes per item (2048 = 16 KiB), rounds.
+(def main ((mode i64) (items i64) (lanes i64) (nr i64)) -> i64 (!actors !io)
+  (rounds mode (indexes (- items 1) nil) lanes nr 0 1000000000000000000 0))

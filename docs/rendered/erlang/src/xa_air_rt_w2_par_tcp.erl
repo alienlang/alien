@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w2p_xfer_routines/0, xa_air_rt_w2p_tcp_routines/0, xa_air_rt_w2p_pool_grow_routines/0]).
 
@@ -1051,6 +1051,117 @@ xa_air_rt_w2p_xfer_part_04() ->
         ]
     ].
 
+%% Per-context pool output arenas: task result images bump-allocated from refcounted chunks of the block cache.
+% local
+xa_air_rt_w2p_xfer_poa_routines() ->
+    [
+        [
+            routine,
+            "rt_w2p_poa_state",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['!=', ['tc-load', 'non-main'], 2], [ret, 0]],
+            [
+                'let*',
+                [[tc, i64, ['tc-load', base]], [sb, i64, [load, i64, ['i64->ptr', ['+', tc, 69632]], 0]]],
+                ['if', ['==', sb, 0], [ret, ['+', tc, 69952]]],
+                ['if', ['!=', [load, i64, ['i64->ptr', sb], 2376], 0], [ret, 0]],
+                [ret, ['+', [load, i64, ['i64->ptr', sb], 200], 2672]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_poa_unref",
+            [[ch, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'if',
+                ['==', [xadd, i64, ['i64->ptr', ch], 0, -1], 1],
+                [tailcall, "rt_w2p_xf_blk_release", ch, [load, i64, ['i64->ptr', ch], 8]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_poa_drop",
+            [[st, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[ch, i64, [load, i64, ['i64->ptr', st], 0]]],
+                [store, i64, ['i64->ptr', st], 0, 0],
+                [store, i64, ['i64->ptr', st], 8, 0],
+                ['if', ['!=', ch, 0], [tailcall, "rt_w2p_poa_unref", ch]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_poa_alloc",
+            [[st, i64], [need, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[sz, i64, ['and', ['+', need, 63], -64]]],
+                ['if', ['or', ['==', st, 0], ['u>', sz, 1398080]], [ret, 0]],
+                [
+                    'let',
+                    [[ch, i64, [load, i64, ['i64->ptr', st], 0]], [top, i64, [load, i64, ['i64->ptr', st], 8]]],
+                    [
+                        'if',
+                        ['or', ['==', ch, 0], ['u>', ['+', top, sz], [load, i64, ['i64->ptr', ch], 8]]],
+                        [
+                            'let*',
+                            [
+                                [cb, i64, ['if', ['u<=', sz, 349504], 1048576, 4194304]],
+                                [c0, i64, [call, "rt_w2p_xf_blk_get", cb]],
+                                [c, i64, ['if', ['!=', c0, 0], c0, [sys, mmap, 0, cb, 3, 34, -1, 0]]]
+                            ],
+                            ['if', ['or', ['<=', c, 0], ['u>', c, -4096]], [ret, 0]],
+                            ['call-void', "rt_w2p_poa_drop", st],
+                            [store, i64, ['i64->ptr', c], 0, 1],
+                            [store, i64, ['i64->ptr', c], 8, cb],
+                            [store, i64, ['i64->ptr', st], 0, c],
+                            ['set!', ch, c],
+                            ['set!', top, 64]
+                        ]
+                    ],
+                    [xadd, i64, ['i64->ptr', ch], 0, 1],
+                    [store, i64, ['i64->ptr', st], 8, ['+', top, sz]],
+                    [
+                        'let',
+                        [[m, i64, ['+', ch, top]]],
+                        [store, i64, ['i64->ptr', m], 0, ch],
+                        [store, i64, ['i64->ptr', m], 8, 1],
+                        [store, i64, ['i64->ptr', m], 16, 0],
+                        [ret, m]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_small_msg",
+            [[poa, i64], [allow_small, i64], [plen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[am, i64, [call, "rt_w2p_poa_alloc", poa, ['+', 24, plen]]]],
+                ['if', ['!=', am, 0], [ret, am]]
+            ],
+            ['if', ['and', ['!=', allow_small, 0], ['u<=', plen, 232]], [tailcall, "rt_w2p_smsg_alloc"]],
+            [tailcall, "rt_w2p_msg_alloc", plen]
+        ]
+    ].
+
 %% Part 5 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_smsg_alloc (1 routine).
 % local
 xa_air_rt_w2p_xfer_part_05() ->
@@ -1155,10 +1266,28 @@ xa_air_rt_w2p_xfer_part_05() ->
         [
             routine,
             "rt_w2p_xf_pack_medium",
-            [[obj, i64], [tg, i64], [totb, i64]],
+            [[obj, i64], [tg, i64], [totb, i64], [poa, i64]],
             '->',
             [i64, i64],
             [attrs, noguard],
+            [
+                'let',
+                [[am, i64, [call, "rt_w2p_poa_alloc", poa, ['+', 48, totb]]]],
+                [
+                    'if',
+                    ['!=', am, 0],
+                    [
+                        'let',
+                        [[ap, ptr, ['i64->ptr', am]]],
+                        [store, i64, ap, 16, ['+', 24, totb]],
+                        [store, i64, ap, 24, ['or', tg, -9223372036854775808]],
+                        [store, i64, ap, 32, totb],
+                        [store, i64, ap, 40, 0],
+                        [memcpy, ['i64->ptr', ['+', am, 48]], ['i64->ptr', obj], totb],
+                        [ret, am, 0]
+                    ]
+                ]
+            ],
             [
                 'let*',
                 [
@@ -1195,19 +1324,17 @@ xa_air_rt_w2p_xfer_pack_opt_piece_1() ->
         [attrs, noguard],
         [
             'let*',
-            [[vw, i64, ['val->i64', v]], [vtg, i64, ['and', vw, 7]]],
+            [
+                [vw, i64, ['val->i64', v]],
+                [vtg, i64, ['and', vw, 7]],
+                [poa, i64, ['if', ['!=', allow_small, 0], [call, "rt_w2p_poa_state"], 0]]
+            ],
             [
                 'if',
                 ['or', ['==', vtg, 0], ['==', ['and', vtg, 3], 3]],
                 [
                     'let',
-                    [
-                        [
-                            msg0,
-                            i64,
-                            ['if', ['!=', allow_small, 0], [call, "rt_w2p_smsg_alloc"], [call, "rt_w2p_msg_alloc", 24]]
-                        ]
-                    ],
+                    [[msg0, i64, [call, "rt_w2p_xf_small_msg", poa, allow_small, 24]]],
                     ['if', ['==', msg0, 0], [ret, 0, 2]],
                     [
                         'let',
@@ -1250,18 +1377,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_1() ->
                     ],
                     [
                         'let',
-                        [
-                            [
-                                msg1,
-                                i64,
-                                [
-                                    'if',
-                                    ['and', ['!=', allow_small, 0], ['u<=', vtotb, 208]],
-                                    [call, "rt_w2p_smsg_alloc"],
-                                    [call, "rt_w2p_msg_alloc", ['+', 24, vtotb]]
-                                ]
-                            ]
-                        ],
+                        [[msg1, i64, [call, "rt_w2p_xf_small_msg", poa, allow_small, ['+', 24, vtotb]]]],
                         ['if', ['==', msg1, 0], [ret, 0, 2]],
                         [
                             'let',
@@ -1292,7 +1408,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_1() ->
                             ['==', vsub, 248]
                         ]
                     ],
-                    [tailcall, "rt_w2p_xf_pack_medium", vobj, vtg, vtotb]
+                    [tailcall, "rt_w2p_xf_pack_medium", vobj, vtg, vtotb, poa]
                 ],
                 [
                     'if',
@@ -1332,18 +1448,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_1() ->
                                     ['!=', all_imm, 0],
                                     [
                                         'let',
-                                        [
-                                            [
-                                                msg2,
-                                                i64,
-                                                [
-                                                    'if',
-                                                    ['and', ['!=', allow_small, 0], ['u<=', vtotb, 208]],
-                                                    [call, "rt_w2p_smsg_alloc"],
-                                                    [call, "rt_w2p_msg_alloc", ['+', 24, vtotb]]
-                                                ]
-                                            ]
-                                        ],
+                                        [[msg2, i64, [call, "rt_w2p_xf_small_msg", poa, allow_small, ['+', 24, vtotb]]]],
                                         ['if', ['==', msg2, 0], [ret, 0, 2]],
                                         [
                                             'let',
@@ -1477,59 +1582,84 @@ xa_air_rt_w2p_xfer_pack_opt_piece_2() ->
                     [nref, i64, [load, i64, ['i64->ptr', st], 88]],
                     [plen, i64, ['+', ['+', 24, used], [shl, nref, 3]]],
                     [need, i64, ['and', ['+', plen, 4119], -4096]],
-                    [msg, i64, 0]
+                    [
+                        msg,
+                        i64,
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['==', status, 0],
+                                ['==', nref, 0],
+                                ['!=', allow_small, 0],
+                                ['or', ['==', [load, i64, ['i64->ptr', st], 56], 0], ['u<=', plen, 262144]]
+                            ],
+                            [call, "rt_w2p_poa_alloc", [call, "rt_w2p_poa_state"], ['+', 24, plen]],
+                            0
+                        ]
+                    ]
                 ],
                 [
                     'if',
-                    ['and', ['==', status, 0], ['!=', [load, i64, ['i64->ptr', st], 56], 0]],
+                    ['!=', msg, 0],
                     [
-                        'let',
-                        [[cap, i64, [load, i64, ['i64->ptr', st], 8]]],
-                        ['set!', msg, [load, i64, ['i64->ptr', st], 0]],
-                        [store, i64, ['i64->ptr', st], 56, 0],
-                        [
-                            'let',
-                            [[keep, i64, ['if', ['==', ['arch-id'], 1], ['and', ['+', need, 16383], -16384], need]]],
-                            [
-                                'if',
-                                ['and', ['<', [call, "rt_w2p_xf_blk_cls", cap], 0], ['>=', ['-', cap, keep], 65536]],
-                                [progn, ['sys-void', munmap, ['+', msg, keep], ['-', cap, keep]], ['set!', cap, keep]]
-                            ]
-                        ],
-                        [store, i64, ['i64->ptr', msg], 0, 0],
-                        [store, i64, ['i64->ptr', msg], 8, cap]
+                        memcpy,
+                        ['i64->ptr', ['+', msg, 48]],
+                        ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
+                        used
                     ],
                     [
                         'if',
-                        ['==', status, 0],
+                        ['and', ['==', status, 0], ['!=', [load, i64, ['i64->ptr', st], 56], 0]],
                         [
-                            progn,
+                            'let',
+                            [[cap, i64, [load, i64, ['i64->ptr', st], 8]]],
+                            ['set!', msg, [load, i64, ['i64->ptr', st], 0]],
+                            [store, i64, ['i64->ptr', st], 56, 0],
                             [
-                                'set!',
-                                msg,
+                                'let',
+                                [[keep, i64, ['if', ['==', ['arch-id'], 1], ['and', ['+', need, 16383], -16384], need]]],
                                 [
                                     'if',
-                                    ['and', ['!=', allow_small, 0], ['u<=', plen, 232]],
-                                    [call, "rt_w2p_smsg_alloc"],
-                                    [call, "rt_w2p_msg_alloc", plen]
+                                    ['and', ['<', [call, "rt_w2p_xf_blk_cls", cap], 0], ['>=', ['-', cap, keep], 65536]],
+                                    [progn, ['sys-void', munmap, ['+', msg, keep], ['-', cap, keep]], ['set!', cap, keep]]
                                 ]
                             ],
+                            [store, i64, ['i64->ptr', msg], 0, 0],
+                            [store, i64, ['i64->ptr', msg], 8, cap]
+                        ],
+                        [
+                            'if',
+                            ['==', status, 0],
                             [
-                                'if',
-                                ['==', msg, 0],
-                                ['set!', status, 2],
+                                progn,
                                 [
-                                    progn,
+                                    'set!',
+                                    msg,
                                     [
                                         'if',
-                                        ['>', need, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
-                                        [progn, [store, i64, ['i64->ptr', msg], 0, 0], [store, i64, ['i64->ptr', msg], 8, need]]
-                                    ],
+                                        ['and', ['!=', allow_small, 0], ['u<=', plen, 232]],
+                                        [call, "rt_w2p_smsg_alloc"],
+                                        [call, "rt_w2p_msg_alloc", plen]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['==', msg, 0],
+                                    ['set!', status, 2],
                                     [
-                                        memcpy,
-                                        ['i64->ptr', ['+', msg, 48]],
-                                        ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
-                                        used
+                                        progn,
+                                        [
+                                            'if',
+                                            ['>', need, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                                            [progn, [store, i64, ['i64->ptr', msg], 0, 0], [store, i64, ['i64->ptr', msg], 8, need]]
+                                        ],
+                                        [
+                                            memcpy,
+                                            ['i64->ptr', ['+', msg, 48]],
+                                            ['i64->ptr', ['+', [load, i64, ['i64->ptr', st], 0], 48]],
+                                            used
+                                        ]
                                     ]
                                 ]
                             ]
@@ -2034,6 +2164,7 @@ xa_air_rt_w2p_xfer_routines() ->
             xa_air_rt_w2p_xfer_part_03(),
             xa_air_rt_w2p_xfer_fast_value(),
             xa_air_rt_w2p_xfer_part_04(),
+            xa_air_rt_w2p_xfer_poa_routines(),
             xa_air_rt_w2p_xfer_part_05(),
             [xa_air_rt_w2p_xfer_pack_opt_form()],
             xa_air_rt_w2p_xfer_part_06(),
@@ -4375,6 +4506,7 @@ xa_air_rt_w2p_grow_part_03() ->
                     ['and', ['!=', os, 0], ['u>', oe, os], ['>', olen, 0]],
                     ['if', ['!=', [sys, madvise, os, olen, 4], 0], [ret, -1]]
                 ],
+                ['call-void', "rt_w2p_poa_drop", ['+', ['tc-load', base], 69952]],
                 [ret, gen]
             ]
         ]
