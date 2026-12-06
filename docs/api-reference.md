@@ -21,19 +21,26 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
   - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
+  - [Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)](#zero-copy-ffi-simd-linear-algebra-ffi-2)
   - [IEEE-754 Bit Casts (`2`)](#ieee-754-bit-casts-2)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
+  - [`f32` Gather-Dot, Best-First Beam & Compact-Code Primitives (`12`)](#f32-gather-dot-best-first-beam--compact-code-primitives-12)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
   - [Packed 32-Wide AVX2 `u8-vec` (`9`)](#packed-32-wide-avx2-u8-vec-9)
-- [5. Byte Scanners & Immutable Binary Operations (`17`)](#5-byte-scanners--immutable-binary-operations-17)
+  - [Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)](#vectorized-analytics-filter-scatter--radix-kernels-15)
+- [5. Byte Scanners & Immutable Binary Operations](#5-byte-scanners--immutable-binary-operations)
+  - [CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)](#crc32c-jsonspan-scanners--packed-vector-byte-casts-12)
+  - [Float Loads (`3`)](#float-loads-3)
+  - [ASCII Case Maps (`2`)](#ascii-case-maps-2)
   - [Range Hashes (`3`)](#range-hashes-3)
+  - [Core String Builder (`strbuf-*`, `9`)](#core-string-builder-strbuf--9)
   - [String Builder Integer Appends (`4`)](#string-builder-integer-appends-4)
   - [String Builder Float Appends (`2`)](#string-builder-float-appends-2)
 - [6. Cryptography (`7`)](#6-cryptography-7)
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)](#7-unchecked-61-bit-fixnum--bitwise-operations-16)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
-- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-24--xa-write-elf-raw)
+- [10. Zero-Libc Linux Syscalls, File Descriptors, `io_uring`, `mmap-file` & IPC](#10-zero-libc-linux-syscalls-file-descriptors-io_uring-mmap-file--ipc)
 - [11. Standard Pure Macro Library (`lib/macros.aln`, `16` Macros)](#11-standard-pure-macro-library-libmacrosaln-16-macros)
 - [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
 - [13. Opt-in Package Tier (`lib/exp/`)](#13-opt-in-package-tier-libexp)
@@ -55,6 +62,7 @@ Functions in Alien are **pure by default**. Any builtin tagged with a capability
 | `!actors` | OS-thread actors, mailboxes, monitoring, and `pmap` (`--caps actors`) |
 | `!jit` | Live W^X JIT and sandboxes (`xa-jit-*`; requires embedded compiler / `--jit-aln`; never grantable inside a sandbox) |
 | `!try` | Nestable runtime error trapping (`xa-try`; independent of `!jit`; disallowed inside sandboxes with `"xa-try is not available inside a sandbox"`) |
+| `!ffi` | Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`, `sys-fd-*-ptr`; `--caps ffi`; never grantable inside a sandbox) |
 
 ---
 
@@ -89,7 +97,7 @@ Compile-time trait declarations, concrete implementations, and bounded generic f
   (if (fx> (cmp x y) 0) x y))
 ```
 
-Numeric type annotations: `i64` (alias `fixnum`) admits only 61-bit fixnums, `int` admits every exact integer including arbitrary-precision BigInts, and `num` (alias `number`) admits any number including `f64`. Every `i64` is an `int`, so widening is free; narrowing is not, and an integer literal outside the signed 64-bit range only ever infers `int`. Use [`fixnump`](#predicates--equality-9) to narrow an `int` or `num` to `i64`. An explicit user `(type Num i64)`, `(struct Num ...)`, `(data Num ...)` or `(trait (Num a) ...)` shadows the builtin name cleanly, while `num` and `number` stay rejected as trait or generic type parameter names. See [Language Guide: Exact Numeric Types](language-guide.md#exact-numeric-types-int-num).
+Numeric type annotations: `i64` (alias `fixnum`) admits only 61-bit fixnums, `int` admits every exact integer including arbitrary-precision BigInts, and `num` (alias `number`) admits any number including `f64`. Every `i64` is an `int`, so widening is free; narrowing is not, and an integer literal outside the signed 64-bit range only ever infers `int`. Use [`fixnump`](#predicates--equality) to narrow an `int` or `num` to `i64`. An explicit user `(type Num i64)`, `(struct Num ...)`, `(data Num ...)` or `(trait (Num a) ...)` shadows the builtin name cleanly, while `num` and `number` stay rejected as trait or generic type parameter names. See [Language Guide: Exact Numeric Types](language-guide.md#exact-numeric-types-int-num).
 
 ---
 
@@ -202,9 +210,9 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | [`number-to-string`](../src/xa_air_rt_core_str.aln#L845) | `(number-to-string n)` | `pure` | Decimal string representation of exact integer `n`. |
 | [`string-to-number`](../src/xa_air_rt_core_str.aln#L870) | `(string-to-number s)` | `pure` | Lenient decimal integer parse of string `s`. |
 
-### Predicates & Equality (`9`)
+### Predicates & Equality
 
-Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `fixnump`, `functionp`, plus `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes), `f64p`, `futurep`, packed vector predicates, and compiler-generated `<struct>-p`/`<data>-p`) drive **flow-sensitive type narrowing** on nullable `(? T)`, closed unions `(or T1 T2 ...)`, and `any` variables across `if`, `cond`, `and`, and `or` branches (see [Language Guide: Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](language-guide.md#nullable-types--t--flow-sensitive-narrowing) and [Closed Unions (`or`)](language-guide.md#closed-unions-or)). `pidp` tests actor handles (`pid` and `(pid M)`).
+Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `integerp`, `fixnump`, `functionp`, plus `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes), `f64p`, `futurep`, `strbufp`, packed vector predicates, and compiler-generated `<struct>-p`/`<data>-p`) drive **flow-sensitive type narrowing** on nullable `(? T)`, closed unions `(or T1 T2 ...)`, and `any` variables across `if`, `cond`, `and`, and `or` branches (see [Language Guide: Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](language-guide.md#nullable-types--t--flow-sensitive-narrowing) and [Closed Unions (`or`)](language-guide.md#closed-unions-or)). `pidp` tests actor handles (`pid` and `(pid M)`).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -214,6 +222,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 | [`symbolp`](../src/xa_air_rt_core.aln#L997) | `(symbolp x)` | `pure` | `t` iff `x` is an interned symbol (narrows `(? T)` / `any`). |
 | [`stringp`](../src/xa_air_rt_core.aln#L1001) | `(stringp x)` | `pure` | `t` iff `x` is a string (narrows `(? T)` / `any`). |
 | [`numberp`](../src/xa_air_rt_core.aln#L984) | `(numberp x)` | `pure` | `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case. |
+| `integerp` | `(integerp x)` | `pure` | Alias for `numberp`: `t` iff `x` is an exact integer (fixnum or BigInt; narrows `int`/`num` identically to `numberp`). |
 | `fixnump` | `(fixnump x)` | `pure` | `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-16) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing. |
 | [`functionp`](../src/xa_air_rt_core.aln#L1005) | `(functionp x)` | `pure` | `t` iff `x` is a closure/function value (narrows `(? T)` / `any`). |
 | [`eq`](../src/xa_air_rt_core.aln#L1016) | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
@@ -386,7 +395,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 | [`f64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L656) | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64` (no box when the result feeds `f64` arithmetic or an `f64-vec` lane). |
 | [`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L856) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). The result is always unique: a `!f64-vec` `y` is updated in place, and a shared `y` is never written (the result is a fresh vector), so the result can bind to a `!f64-vec`. |
 
-### Zero-Copy FFI SIMD Linear Algebra (`!ffi`, 2)
+### Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -397,7 +406,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 > - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
 > - `f64-vec` ops reject non-`f64-vec` inputs, and string ops reject `f64-vec` values.
 > - `f64-vec-dot` and `f64-vec-sum` can differ in the last bits between CPUs with AVX2+FMA3 vs. the SSE2 fallback due to lane summation order and FMA fusing (on CPUs with FMA, x86-64 and AArch64 results match bit-for-bit).
-> - `--lean` / `--verify` fails closed (`unmodeled op`) on `f64-vecp` and all `f64-vec-*` operations.
+> - `--lean` / `--verify` accepts `f64-vecp` (mapping to `aF64VecP` over `AVal.f64vec`), while all `f64-vec-*` operations fail closed (`forbidden impure form` / unmodeled op).
 
 ### IEEE-754 Bit Casts (`2`)
 
@@ -479,9 +488,31 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 | [`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L2130) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
 | [`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L2117) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
 
+### Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)
+
+Pure (`--caps none`) batch columnar analytics kernels powering selection-vector filtering, bitmask reductions, dense histograms, scatter-add aggregations, and radix partitioning over packed vectors:
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `f64-vec-dot-sel` | `(f64-vec-dot-sel a b sel)` | `pure` | Compute `SUM(a[sel[j]] * b[sel[j]])` as `f64` over `i32-vec` SelectionVector `sel`. |
+| `f64-vec-filter-sel` | `(f64-vec-filter-sel v sel op lo hi)` | `pure` | Filter `i32-vec` SelectionVector `sel` by `f64` predicate (`op=0`: `lo <= v[r] <= hi`, `op=1`: `v[r] < hi`, `op=2`: `v[r] > lo`), returning a new `i32-vec`. |
+| `f64-vec-mask-dot` | `(f64-vec-mask-dot a b mask lo)` | `pure` | Compute `SUM(a[lo+i] * b[lo+i])` for every set bit in `u8-vec` bitmask `mask` (skips zero 64-row words in O(1)). |
+| `f64-vec-mask-filter` | `(f64-vec-mask-filter v mask lo op mn mx)` | `pure` | Refine `u8-vec` bitmask `mask` against `v[lo..]` (`op=0/1/2`, 8-lane branchless + 64-row zero skip), returning a new `u8-vec`. |
+| `f64-vec-mul-add1` | `(f64-vec-mul-add1 a b alpha)` | `pure` | Compute `a[i] * (1.0 + alpha * b[i])` in a single AVX2 FMA pass, returning a new `f64-vec`. |
+| `f64-vec-scatter-add` | `(f64-vec-scatter-add idx vals lo hi nbins)` | `pure` | Sum `vals[i]` into dense bin `idx[i]` in `[0..nbins)` for `i` in `[lo..hi)`, returning an `f64-vec`. |
+| `f64-vec-scatter-add2` | `(f64-vec-scatter-add2 idx va vb lo hi nbins)` | `pure` | Sum `va` and `vb` into `nbins` bins by `idx[i]` over `[lo..hi)` in one pass, returning `(pair f64-vec f64-vec)`. |
+| `i32-vec-filter-range` | `(i32-vec-filter-range v lo hi min-v max-v)` | `pure` | Return an `i32-vec` of matching row indices `r` in `[lo..hi)` where `min-v <= v[r] <= max-v`. |
+| `i32-vec-filter-sel` | `(i32-vec-filter-sel v sel mn mx)` | `pure` | Branchless filter keeping `r` in `i32-vec` `sel` where `mn <= v[r] <= mx`, returning a new `i32-vec`. |
+| `i32-vec-hist` | `(i32-vec-hist idx lo hi nbins)` | `pure` | Dense histogram counts per bin in `[0..nbins)` over `idx[lo..hi)` (out-of-range indices ignored), returning an `i64-vec`. |
+| `i32-vec-mask-range` | `(i32-vec-mask-range v lo hi mn mx)` | `pure` | Return a `u8-vec` packed bitmask of length `((hi - lo + 7) >> 3)` where bit `r - lo` is set iff `mn <= v[r] <= mx`. |
+| `i32-vec-pack-cond` | `(i32-vec-pack-cond a b shift cond-v lo-b hi-b discard)` | `pure` | 4x branchless conditional pack: `out[i] = (lo-b <= cond-v[i] <= hi-b) ? ((a[i] << shift) \| b[i]) : discard`, returning an `i32-vec`. |
+| `i64-vec-count-distinct-sel` | `(i64-vec-count-distinct-sel keys sel)` | `pure` | Exact `COUNT(DISTINCT keys[sel[j]])` as a fixnum using a dynamic open-addressing flat hash set. |
+| `i64-vec-hash-sum` | `(i64-vec-hash-sum keys vals lo hi)` | `pure` | Compact grouped hash aggregation over `[lo..hi)`, returning `(pair i64-vec f64-vec)` = `(out-keys . out-sums)`. |
+| `i64-vec-radix-part8` | `(i64-vec-radix-part8 keys vals lo hi)` | `pure` | Partition `[lo..hi)` into 8 contiguous hash buckets using 64-bit multiplicative mix, returning `(cons offs[9] (cons pks pvs))`. |
+
 ---
 
-## 5. Byte Scanners & Immutable Binary Operations (`17`)
+## 5. Byte Scanners & Immutable Binary Operations
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. The integer word loads and appends (`bytes-u16-at` .. `bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends) and `fxmulhi` are modelled byte-exactly by `alien-lean` (the native `alien-verify` still rejects them); `bytes-find-non-ascii`, `u8-vec-copy-str`, `strbuf-push-backref!`, the float loads and the ASCII case maps (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `bytes-ascii-upcase`, `bytes-ascii-downcase`), and the range hashes and float appends (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`, `strbuf-push-f64!`, `strbuf-push-f32!`) are not currently modeled by the proof tools; verified code cannot rely on them (`alien-lean` and `alien-verify` reject them in call and in value position).
 
@@ -506,6 +537,25 @@ The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u1
 | [`bytes-concat`](../src/xa_air_rt_w1_data_bytes.aln#L89) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
 | [`bytes-patch-u32`](../src/xa_air_rt_w1_data_bytes.aln#L209) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
 | [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1550) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+
+### CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)
+
+Pure (`--caps none`) Castagnoli CRC32C checksums, bounded JSON/span scanners, and zero-element-loop packed typed-vector byte conversions:
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `bytes-crc32c` | `(bytes-crc32c src start len)` | `pure` | Castagnoli CRC32C over `str` or `u8-vec` slice `[start..start+len)` via slicing-by-8 table. |
+| `crc32c-str` | `(crc32c-str seed s off len)` | `pure` | Seeded Castagnoli CRC32C over `str` slice `[off..off+len)` returning `i64`. |
+| `crc32c-u8-vec` | `(crc32c-u8-vec seed buf off len)` | `pure` | Seeded Castagnoli CRC32C over `u8-vec` slice `[off..off+len)` returning `i64`. |
+| `bytes-find-byte-in` | `(bytes-find-byte-in s start end ch)` | `pure` | Locate byte `ch` (`0..255`) inside half-open `[start..end)` (inline `< 16 B` + SSE2 peel), returning index or `-1`. |
+| `bytes-find-json-special` | `(bytes-find-json-special s start end)` | `pure` | Locate the next control byte (`< 0x20`), `"`, `\`, or non-ASCII byte inside `[start..end)`, returning index or `end`. |
+| `bytes-skip-json-ws` | `(bytes-skip-json-ws s start end)` | `pure` | Skip ASCII JSON whitespace inside `[start..end)` without reading outside the range; returns first non-whitespace offset or `end`. |
+| `bytes-span-eq` | `(bytes-span-eq s off lit)` | `pure` | Byte comparison of `s[off..off+len(lit))` against `lit` (alias of `string-eq-at`). |
+| `bytes-from-tvec` | `(bytes-from-tvec v start cnt)` | `pure` | Bulk `memcpy` from any packed typed vector slice `[start..start+cnt)` into a fresh immutable byte `str`. |
+| `bytes-to-i64-vec` | `(bytes-to-i64-vec src boff cnt)` | `pure` | Bulk `memcpy` of `cnt` little-endian `i64` lanes from `str`/`u8-vec` `src` at byte offset `boff` into a fresh `i64-vec`. |
+| `bytes-to-f64-vec` | `(bytes-to-f64-vec src boff cnt)` | `pure` | Bulk `memcpy` of `cnt` little-endian IEEE-754 `f64` lanes from `src` at byte offset `boff` into a fresh `f64-vec`. |
+| `bytes-to-i32-vec` | `(bytes-to-i32-vec src boff cnt)` | `pure` | Bulk `memcpy` of `cnt` little-endian `i32` lanes from `src` at byte offset `boff` into a fresh `i32-vec`. |
+| `bytes-to-f32-vec` | `(bytes-to-f32-vec src boff cnt)` | `pure` | Bulk `memcpy` of `cnt` little-endian IEEE-754 `f32` lanes from `src` at byte offset `boff` into a fresh `f32-vec`. |
 
 ### Float Loads (`3`)
 
@@ -535,6 +585,22 @@ Upstream xxHash (v0.8) XXH32 and XXH64 of bytes `start` to `end - 1` of a string
 | [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2827) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
 | [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2832) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
 | [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2837) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
+
+### Core String Builder (`strbuf-*`, `9`)
+
+An immutable/affine byte-string builder with a `2^28`-byte cap. On a shared `strbuf`, updates preserve value semantics by allocating a fresh copy; on an affine `!strbuf`, updates append or clear in place without reallocating while capacity suffices.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `strbuf-new` | `(strbuf-new cap)` | `pure` | Allocate a fresh `!strbuf` with initial byte capacity `cap` (`0 <= cap <= 268435456`). |
+| `strbufp` | `(strbufp x)` | `pure` | `t` iff `x` is a string builder. |
+| `strbuf-len` | `(strbuf-len sb)` | `pure` | Current used byte count of `sb` (not its reserved capacity). |
+| `strbuf-clear!` | `(strbuf-clear! sb)` | `pure` | Reset `sb` to length `0` (in-place on `!strbuf`, empty copy of the same capacity if shared). |
+| `strbuf-push-byte!` | `(strbuf-push-byte! sb byte)` | `pure` | Append one byte (`0..255`) to `sb` (inlined in `-O1`/`-O2` for writable `!strbuf` with spare capacity). |
+| `strbuf-push-str!` | `(strbuf-push-str! sb s)` | `pure` | Append every byte of string `s` to `sb`. |
+| `strbuf-push-i64!` | `(strbuf-push-i64! sb x)` | `pure` | Append decimal ASCII digits of fixnum `x` to `sb`. |
+| `strbuf-push-slice!` | `(strbuf-push-slice! sb s start end)` | `pure` | Append byte range `[start..end)` of string `s` to `sb` without intermediate substring allocation. |
+| `strbuf-to-str` | `(strbuf-to-str sb)` | `pure` | Materialize an immutable `str` snapshot of `sb`'s used bytes. |
 
 ### String Builder Integer Appends (`4`)
 
@@ -664,7 +730,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 ---
 
-## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)
+## 10. Zero-Libc Linux Syscalls, File Descriptors, `io_uring`, `mmap-file` & IPC
 
 ### OS, Filesystem & Process Syscalls
 
@@ -672,6 +738,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 |---|---|---|---|
 | [`sys-argv`](../src/xa_air_rt_w1_sys_gc_b.aln#L2119) | `(sys-argv)` | `!io` | Raw process `argv` vector from the Linux kernel as a list of strings. |
 | [`sys-time-ns`](../src/xa_air_rt_core_str.aln#L1294) | `(sys-time-ns)` | `!io` | Current monotonic/system timestamp in nanoseconds. |
+| `sys-random-bytes` | `(sys-random-bytes n)` | `!fs-ro` | Return `n` (`0 <= n <= 256`) cryptographically secure random bytes from the OS CSPRNG (`getrandom` / `arc4random_buf` / `BCryptGenRandom`), retrying short reads/`EINTR` and failing closed on errors. |
 | [`sys-stat`](../src/xa_air_rt_w1_sys_io.aln#L1073) | `(sys-stat path)` | `!fs-ro` | `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos. |
 | [`sys-lstat`](../src/xa_air_rt_w1_sys_io.aln#L1104) | `(sys-lstat path)` | `!fs-ro` | `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos. |
 | [`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L1130) | `(sys-readlink path)` | `!fs-ro` | `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent. |
@@ -687,6 +754,59 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 | [`proc-wait`](../src/xa_air_rt_w1_sys.aln#L772) | `(proc-wait handle)` | `!exec` | Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled). |
 | [`mmap-file`](../src/xa_air_rt_w1_sys_io.aln#L719) | `(mmap-file path)` | `!fs-ro` | GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`. |
 | [`xa-write-elf-raw`](../src/xa_air_rt_w1_sys_io.aln#L1004) | `(xa-write-elf-raw path bytes)` | `!fs` | Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`). |
+
+### File-Descriptor & Read-Only `mmap` I/O (`24`)
+
+Low-level positional file-descriptor operations and generation-pinned read-only `mmap` handles for zero-copy storage engines (`exp.db.*`, `exp.dw.*`):
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `fd-open` | `(fd-open path flags mode)` | `!fs` | Open file at `path` with portable flags and mode; returns fd `>= 0` or `-errno`. |
+| `fd-close` | `(fd-close fd)` | `!fs` | Close open file descriptor `fd`; returns `0` or `-errno`. |
+| `fd-size` | `(fd-size fd)` | `!fs-ro` | Query `st_size` of open `fd` via `fstat(2)`; returns byte length or `-errno`. |
+| `fd-pread` | `(fd-pread fd len off)` | `!fs-ro` | Positional read of up to `len` bytes at `off` into an immutable `str`. |
+| `fd-pread-u8` | `(fd-pread-u8 fd len off)` | `!fs-ro` | Positional read of up to `len` bytes at `off` into a fresh `u8-vec`. |
+| `fd-pwrite` | `(fd-pwrite fd data off)` | `!fs` | Positional write of `str` `data` at offset `off`; returns bytes written or `-errno`. |
+| `fd-pwrite-u8` | `(fd-pwrite-u8 fd buf boff blen foff)` | `!fs` | Positional write of `blen` bytes from `u8-vec` `buf` at `boff` to file offset `foff`; returns bytes written or `-errno`. |
+| `fd-pwrite-u8-slice` | `(fd-pwrite-u8-slice fd buf boff blen foff)` | `!fs` | Alias of `fd-pwrite-u8` for explicit slice writes. |
+| `fd-write-append` | `(fd-write-append fd data)` | `!fs` | Append `str` `data` via `write(2)` on an `O_APPEND` fd; returns bytes written or `-errno`. |
+| `fd-fdatasync` | `(fd-fdatasync fd)` | `!fs` | Flush data via `fdatasync(2)` with `EINTR` retry; returns `0` or `-errno`. |
+| `fd-fsync-dir` | `(fd-fsync-dir path)` | `!fs` | Open directory (`O_RDONLY\|O_DIRECTORY\|O_CLOEXEC`), `fsync(2)`, and close; returns `0` or `-errno`. |
+| `fd-ftruncate` | `(fd-ftruncate fd size)` | `!fs` | Truncate or extend open `fd` to `size` bytes via `ftruncate(2)`; returns `0` or `-errno`. |
+| `fd-fallocate` | `(fd-fallocate fd off len)` | `!fs` | Reserve range `[off..off+len)` via `fallocate(2)` (mode `0`, extending file size); returns `0` or `-errno`. |
+| `fd-fallocate-keep-size` | `(fd-fallocate-keep-size fd off len)` | `!fs` | Reserve blocks via `fallocate(2)` with `FALLOC_FL_KEEP_SIZE` without moving EOF; returns `0` or `-errno`. |
+| `fd-flock` | `(fd-flock fd op)` | `!fs` | Advisory file lock (`1=LOCK_SH`, `2=LOCK_EX`, `4=LOCK_NB`, `8=LOCK_UN`); returns `0` or `-errno`. |
+| `fd-mmap-ro` | `(fd-mmap-ro fd len off)` | `!fs-ro` | `fstat`-guarded read-only `mmap` returning an opaque generation-tagged handle `(gen<<8\|slot)` or `-errno`. |
+| `fd-munmap` | `(fd-munmap handle)` | `!fs-ro` | Validate handle (requiring 0 active readers), bump generation, and `munmap`; returns `0` or `-errno`. |
+| `fd-mmap-len` | `(fd-mmap-len handle)` | `!fs-ro` | Return mapped byte length of `handle`, or `-EINVAL`. |
+| `fd-mmap-read-u8` | `(fd-mmap-read-u8 handle off len)` | `!fs-ro` | Bounds-checked copy of `[off..off+len)` from mapped region into a fresh `u8-vec`. |
+| `fd-mmap-read-i64` | `(fd-mmap-read-i64 handle boff)` | `!fs-ro` | Bounds-checked 8-byte little-endian `i64` load at `boff` returning exact `int`. |
+| `fd-mmap-read-i64-vec` | `(fd-mmap-read-i64-vec handle boff cnt)` | `!fs-ro` | Bulk copy `cnt` little-endian `i64`s from mapped region at `boff` into a fresh `i64-vec`. |
+| `fd-mmap-read-i32-vec` | `(fd-mmap-read-i32-vec handle boff cnt)` | `!fs-ro` | Bulk copy `cnt` little-endian `i32`s from mapped region at `boff` into a fresh `i32-vec`. |
+| `fd-mmap-read-f64-vec` | `(fd-mmap-read-f64-vec handle boff cnt)` | `!fs-ro` | Bulk copy `cnt` IEEE-754 `f64`s from mapped region at `boff` into a fresh `f64-vec`. |
+| `fd-mmap-read-f32-vec` | `(fd-mmap-read-f32-vec handle boff cnt)` | `!fs-ro` | Bulk copy `cnt` IEEE-754 `f32`s from mapped region at `boff` into a fresh `f32-vec`. |
+
+### Raw `io_uring`, `sys-fd-*` & POSIX SHM Rings (`15`)
+
+Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and cross-process POSIX shared-memory SPSC rings:
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `uring-probe` | `(uring-probe)` | `!fs-ro` | Test Linux `io_uring` availability via `io_uring_setup` and close. |
+| `uring-open` | `(uring-open entries)` | `!fs-ro` | Open a persistent mapped `io_uring` ring handle with `entries` submission slots. |
+| `uring-close` | `(uring-close handle)` | `!fs-ro` | Drain active operations, unmap, and close a persistent `io_uring` ring handle. |
+| `uring-ring-pread-u8` | `(uring-ring-pread-u8 rh fd lens offs)` | `!fs-ro` | Submit batch positional reads on persistent ring handle `rh`, returning a vector of `u8-vec`s. |
+| `uring-ring-pwrite-sync` | `(uring-ring-pwrite-sync rh fd bufs offs sync)` | `!fs` | Submit batch positional writes (with optional sync flag) on persistent ring handle `rh`. |
+| `uring-batch-pread-u8` | `(uring-batch-pread-u8 fd lens offs)` | `!fs-ro` | One-shot GC-safe batch `pread` via `io_uring` (with `pread64` fallback). |
+| `uring-batch-pwrite-sync` | `(uring-batch-pwrite-sync fd bufs offs sync)` | `!fs` | One-shot batch `pwrite` + optional sync via `io_uring` (with `pwrite64` fallback). |
+| `sys-fd-read-bytes` | `(sys-fd-read-bytes fd max-n)` | `!io !fs-ro` | Read up to `max-n` bytes from raw `fd` into a fresh `u8-vec` (`0`-length on EOF; Tier-1 requires `!io` for fds `0..2`, `!io !fs-ro` for inherited fds). |
+| `sys-fd-write-bytes` | `(sys-fd-write-bytes fd buf off len)` | `!io !fs` | Write `u8-vec` or `str` slice `buf[off..off+len)` to raw `fd`, looping on short writes/`EINTR`. |
+| `sys-fd-read-ptr` | `(sys-fd-read-ptr fd ptr n)` | `!io !ffi` | Single PAL `read(2)` retrying `EINTR` into foreign pointer `ptr`; returns bytes read, `0` on EOF, or `-errno`. |
+| `sys-fd-read-exact-ptr` | `(sys-fd-read-exact-ptr fd ptr n)` | `!io !ffi` | Loop PAL `read(2)` retrying `EINTR` until `n` bytes read; returns `n`, `0` on clean EOF, `-1` on truncated EOF, or `-errno`. |
+| `sys-fd-write-ptr` | `(sys-fd-write-ptr fd ptr n)` | `!io !ffi` | Loop PAL `write(2)` retrying `EINTR` until all `n` bytes written from foreign pointer `ptr`; returns `n` or `-errno`. |
+| `shm-ring-attach` | `(shm-ring-attach path)` | `!net` | Attach to a quiescent POSIX SHM SPSC ring at `path`; returns a generation-tagged handle or `nil` (Linux). |
+| `shm-ring-call` | `(shm-ring-call handle req timeout-ms)` | `!net` | Send `req` over an attached SHM ring with millisecond timeout and return the response string or `nil` (offloaded to dirty I/O under `--acr`). |
+| `shm-ring-close` | `(shm-ring-close handle)` | `!net` | Detach, unmap, and close an SHM ring handle; returns `t` or `nil`. |
 
 ### Generation-Pinned `AF_UNIX` Domain Sockets (`8`)
 
@@ -799,12 +919,24 @@ All 15 generic combinators and container lookups declare explicit function-level
 
 ## 13. Opt-in Package Tier ([`lib/exp/`](../lib/exp/README.md))
 
-The [`lib/exp/`](../lib/exp/README.md) directory provides **12 core opt-in modules** documented below (6 data/protocol/confinement modules: `exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`, and 6 scripting modules: `exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)), alongside the opt-in stack packages (`exp.db`, `exp.dw`, `exp.web`, `exp.mobile`, `exp.ml`).
+The [`lib/exp/`](../lib/exp/README.md) opt-in package tier contains **388 top-level `.aln` modules** plus 5 full-stack subdirectories (`exp.db.*`, `exp.dw.*`, `exp.web.*`, `exp.mobile.*`, `exp.ml.*`). See **[`lib/exp/README.md`](../lib/exp/README.md)** for the single canonical catalog of all packages and **[`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
+
+**Overview by domain** (all opt-in via `--lib-dir lib`):
+- **Data, text, parsing & formats**: JSON (`exp.json`, `exp.sjson`), JSONL (`exp.jsonl`), JSON-RPC 2.0 (`exp.jsonrpc`), SSE (`exp.sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
+- **Wire protocols & RPC**: HTTP/2, HPACK, WebSocket, Protobuf, CBOR, MessagePack, FlatBuffers, Thrift.
+- **Compression & archives**: bzip2, LZMA/XZ, Zstandard, LZ4, DEFLATE/zlib/gzip, TAR/ZIP.
+- **Audio, images, documents & 2D physics**: WAV, FLAC, PNG/BMP/JPEG/SVG/TrueType rasterizer, PDF, Excel OOXML (XLSX), 2D physics & GJK, geometry & R-tree.
+- **Search, time-series & sketches**: BM25, HNSW, FST/FM-index automata, TSDB/PromQL, HyperLogLog/CMS/DDSketch.
+- **Scientific computing, optimization & classical ML**: Kalman filters, timeseries, FFT, statistics, dense/sparse linear algebra, ODE/interpolation/quadrature, L-BFGS/CG/Nelder-Mead/LP simplex, MILP, SAT, flow/min-cost-flow, Hungarian assignment, GBDT/trees/k-means/KD-tree.
+- **Cryptography, PKI & distributed systems**: AEAD, Curve25519/Ed25519, ML-KEM/ML-DSA, PKI/X.509/OpenSSH, `SecretBuf`, CRDTs, Raft.
+- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`exp.prop`), profiling (`exp.prof`), sanitizer probing (`exp.san_probe`), and scripting (`exp.{str,sjson,cli,sh,bench,testkit}`).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
 - **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)` (auto-detected by `build/alien-run`). Unimported packages are never compiled into user binaries.
-- **Pure & static capabilities**: `exp.json`, `exp.path`, `exp.jsonl`, `exp.sse`, `exp.jsonrpc`, `exp.str`, `exp.sjson`, and `exp.cli` are `pure` (`--caps none` compatible). OS-facing modules (`exp.fs_safe`, `exp.sh`, `exp.bench`, `exp.testkit`) declare minimal per-function capabilities.
+- **Pure & static capabilities**: pure data/algorithm modules compile under `--caps none`; OS-facing modules (`exp.fs_safe`, `exp.sh`, `exp.bench`, `exp.testkit`, `exp.san_probe`) declare minimal per-function capabilities.
+
+Below are quick-reference tables for the foundational data/confinement/protocol and scripting modules:
 
 ```bash
 # Compile and run with opt-in lib/exp/ libraries enabled
@@ -813,7 +945,7 @@ build/alien --lib-dir lib --file app.aln --run main
 
 ### `exp.json` ([`lib/exp/json.aln`](../lib/exp/json.aln))
 
-Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, `parse` keeps the last decoded value; use `parse-unique` (or [`exp.sjson`](../lib/exp/SCRIPTING.md#experimental-scripting-modules-libexp)) to reject duplicates.
+Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, `parse` keeps the last decoded value; use `parse-unique` (or [`exp.sjson`](../lib/exp/SCRIPTING.md#opt-in-scripting-modules-libexp)) to reject duplicates.
 
 | Function / Form | Signature | Cap | Description |
 |---|---|---|---|
@@ -926,9 +1058,9 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
 | [`encode-error-data`](../lib/exp/jsonrpc.aln#L449) / [`try-encode-error-data`](../lib/exp/jsonrpc.aln#L370) | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`). |
 | [`encode-batch`](../lib/exp/jsonrpc.aln#L455) / [`try-encode-batch`](../lib/exp/jsonrpc.aln#L409) | `(encode-batch frames)` | `pure` | Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`). |
 
-### Scripting Extensions (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`)
+### Scripting Extensions
 
-See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide.
+See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`, `exp.san_probe`, `exp.prof`).
 
 | Module | File | Capabilities (max) | Key Exports & Role |
 |---|---|---|---|
@@ -939,5 +1071,6 @@ See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete API, capa
 | `exp.bench` | [`lib/exp/bench.aln`](../lib/exp/bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`). |
 | `exp.testkit` | [`lib/exp/testkit.aln`](../lib/exp/testkit.aln) | `pure` + `!io !fs-ro !exec !try` | Zero-fork assembly freshness checks (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`), structured test assertions (`expect-eq`, `expect-contains`, `expect-rc`), and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!` with its `[SKIP-SUITE]` sentinel, `fail-lines`, `has-skip-suite`, `has-output-line`). |
 | `exp.san_probe` | [`lib/exp/san_probe.aln`](../lib/exp/san_probe.aln) | `pure` + `!io !fs-ro !exec` (imports `exp.sh`) | Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/exp/SCRIPTING.md#safety-notes). |
+| `exp.prof` | [`lib/exp/prof.aln`](../lib/exp/prof.aln) | `pure` (`--caps none --strict-types`) | Profile parser (`parse-profile-json`, `parse-profile-text`, `parse-trace`, `parse-gc-stats`, `parse-folded`, `parse-perf`), static ELF64 `BTBL` symbolizer (`elf-symtab`), hotspot/diff reports, and self-contained SVG flamegraphs (`render-svg`, `render-diff-svg`) backing `tools/scripts/alien-flamegraph.aln`. |
 
 
