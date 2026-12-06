@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 41 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 42 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -288,23 +288,36 @@ pub fn xa_dwo_frame_rel(locs: Val, acc: Val) -> Val {
 
 /// The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
 /// `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
+/// Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
+pub fn xa_dwo_bytes(p: Val) -> Val {
+    let s = head(p);
+    if stringp(s) {
+        s
+    } else {
+        ""
+    }
+}
+
 pub fn xa_dwo_debug_sections(ufs: Val, usrcs: Val, rfs: Val, rsrcs: Val, comp_dir: Val, rt_comp_dir: Val) -> Val {
     let l1 = xa_dwo_line(ufs, usrcs, 0);
-    let l2 = xa_dwo_line(rfs, rsrcs, head(l1).len());
+    let l1b = xa_dwo_bytes(l1);
+    let l2 = xa_dwo_line(rfs, rsrcs, l1b.len());
     let u_runs = xa_dwo_rel_runs(ufs);
     let r_runs = xa_dwo_rel_runs(rfs);
     let rg1 = xa_dw_ranges(u_runs, None);
     let i1 = xa_dwo_cu_info(ufs, (if usrcs.is_none() { "<unknown>" } else { head(usrcs) }), comp_dir, 0, 0, 0);
-    let i2 = xa_dwo_cu_info(rfs, "<alien-runtime>", rt_comp_dir, rg1.len(), head(l1).len(), head(i1).len());
+    let i1b = xa_dwo_bytes(i1);
+    let i2 = xa_dwo_cu_info(rfs, "<alien-runtime>", rt_comp_dir, rg1.len(), l1b.len(), i1b.len());
     let a1 = xa_dwo_aranges(xa_dw_runs(ufs, 0, None, None), 0, 0);
-    let a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), head(i1).len(), head(a1).len());
+    let a1b = xa_dwo_bytes(a1);
+    let a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), i1b.len(), a1b.len());
     vec![
-        xa_dwo_zero(concat(head(i1), head(i2)), append(tail(i1), tail(i2))),
+        xa_dwo_zero(concat(i1b, xa_dwo_bytes(i2)), append(tail(i1), tail(i2))),
         append(tail(i1), tail(i2)),
-        xa_dwo_zero(concat(head(l1), head(l2)), append(tail(l1), tail(l2))),
+        xa_dwo_zero(concat(l1b, xa_dwo_bytes(l2)), append(tail(l1), tail(l2))),
         append(tail(l1), tail(l2)),
         concat(rg1, xa_dw_ranges(r_runs, None)),
-        xa_dwo_zero(concat(head(a1), head(a2)), append(tail(a1), tail(a2))),
+        xa_dwo_zero(concat(a1b, xa_dwo_bytes(a2)), append(tail(a1), tail(a2))),
         append(tail(a1), tail(a2))
     ]
 }
