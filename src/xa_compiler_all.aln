@@ -5239,11 +5239,11 @@
               (str fn))))
     (t t)))
 
-;; True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
-;; mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+;; True for an instruction the rsp-only (nofp) prologue collector would describe (or a Win64 stack probe preceding
+;; sub rsp): a push, probe (op 182), sub rsp by a multiple of 8, mov rbp, rsp, lea rbp, [rsp+d] or aligned xmm save.
 (def xa-obj-x64-unw-prolog-op-p (ins)
   (let ((op (car ins)))
-    (or (fx= op 18) (fx= op 20)
+    (or (fx= op 18) (fx= op 20) (fx= op 182)
         (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
         (and (fx= op 12) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
         (and (fx= op 14) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
