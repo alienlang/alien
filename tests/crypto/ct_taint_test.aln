@@ -283,6 +283,16 @@
     (list "a64-unaudited-rt-call" "(bl \"rt_b_str\") (ret)" "unaudited runtime helper rt_b_str")
     (list "a64-secret-tcb-store" "(str-x 0 28 40) (ret)" "secret store into the thread control block")
     (list "a64-public-tcb-roundtrip" "(str-x 31 28 224) (ldr-x 1 28 224) (cbz 1 1) (lbl 1) (ret)" "")
+    (list "a64-secret-tcb-indexed-store" "(movz 1 40 0) (str-rx 0 28 1 0) (ldr-x 2 28 40) (cbz 2 1) (lbl 1) (ret)"
+          "secret store into the thread control block")
+    (list "a64-secret-tcb-computed-store" "(add-r 9 28 1) (str-x 0 9 0) (ldr-x 2 28 40) (cbz 2 1) (lbl 1) (ret)"
+          "secret store into the thread control block")
+    (list "a64-secret-tcb-movk-store" "(mov-rr 9 28) (movk 9 0 3) (str-x 0 9 40) (ret)" "secret store into the thread control block")
+    (list "a64-secret-tcb-sbfm-store" "(sbfm 9 28 0 47) (str-x 0 9 40) (ret)" "secret store into the thread control block")
+    (list "a64-public-tcb-indexed-store" "(movz 1 40 0) (str-rx 31 28 1 0) (ldr-x 2 28 40) (cbz 2 1) (lbl 1) (ret)" "")
+    (list "a64-cmp-sp-xzr-undecided" "(cmp-sp 31 31) (bcond \"eq\" 1) (cbz 0 1) (lbl 1) (ret)" "cbz on secret register x0")
+    (list "a64-cmp-xzr-sp-copy-undecided" "(mov-rr 9 31) (cmp-r 31 9) (bcond \"eq\" 1) (cbz 0 1) (lbl 1) (ret)"
+          "cbz on secret register x0")
     (list "a64-secret-fp" "(fmov-dx 1 0) (fadd-d 2 1 1) (ret)" "secret operand to floating-point MIR opcode fadd-d")
     (list "a64-unmodeled-atomic" "(movz 1 0 0) (casal-x 2 0 1) (ret)" "unmodeled AArch64 MIR opcode casal-x")
     (list "a64-unmodeled-system" "(mrs-cntvct 1) (ret)" "unmodeled AArch64 MIR opcode mrs-cntvct")))
