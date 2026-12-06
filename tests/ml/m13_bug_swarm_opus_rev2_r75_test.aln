@@ -1,0 +1,82 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln -- BugSwarm Round 75 (Opus-Rev2) sanitizer-compiler regression.
+;;;
+;;; ed588b22 replaced the hard-coded internal clang path of the ML sanitizer gates with ALIEN_ML_SAN_CC, then clang
+;;; on PATH, but used whichever it found without checking that its sanitizer runtime links. A clang without
+;;; compiler-rt (the system clang on many hosts) or a stale ALIEN_ML_SAN_CC turned gates that used to [SKIP], fall
+;;; back to a plain build, or pass with the old clang into hard failures: m12_bh10 gate 5 ("'sanitizer/asan_interface.h'
+;;; file not found"), m10_infer_perf gate 9b, the m9_q4_bitident_r14 clang builds, the m8_bug_swarm_r1 [6/6] runtime
+;;; suites, the m10_shm_ipc TSan ring stress, m10_ml_pool_stress gates 2 and 3, the m9_c11cuda_r13 ASan/TSan daemons
+;;; and m7_mixed_prec gate M7-2b. exp.ml.runtime_build san-cc-for now probes each candidate (compile, link and run
+;;; with the gate's own flags) and those gates report [SKIP] or build plainly when no candidate works.
+;;;
+;;; Checks: a broken ALIEN_ML_SAN_CC is never selected; a working ALIEN_ML_SAN_CC is preferred over PATH clang; and
+;;; m12_bh10_cuda_plan_cublaslt_test.aln passes with a broken ALIEN_ML_SAN_CC (it failed gate 5 before the fix).
+;;; Run from the repo root (needs /bin/sh, cc and gcc):
+;;;   build/alien-run --lib-dir lib tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.ml.runtime_build :as rb)
+
+;; Raises a tagged failure unless ok holds.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "R75 sanitizer-cc: " label))))
+
+;; Writes an owner-only executable /bin/sh script and returns its path.
+(def- write-script! ((dir str) (name str) (body str)) -> str (!fs !exec)
+  (let* ((path (sh/path-join dir name))
+         (_w (write-file path (cat "#!/bin/sh\n" body)))
+         (ch (sh/exec-cmd (list "chmod" "700" path) "")))
+    (if (= (at ch 0) 0) path (error (cat "chmod failed for " path)))))
+
+;; Runs this file's probe mode with ALIEN_ML_SAN_CC set to cc and returns the compiler it selected.
+(def- child-probe ((cc str)) -> str !exec
+  (let ((r (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc))
+                        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln"
+                              "--" "probe")
+                        "")))
+    (if (= (at r 0) 0) (s/trim (at r 1)) (error (cat "probe child failed: " (at r 2))))))
+
+;; Probe mode: prints the ASan+UBSan compiler san-cc-for selects in a private scratch directory.
+(def- probe-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tmp (sh/mktemp-dir "r75-san-probe"))
+         (cc (rb/san-cc-for (list "-fsanitize=address,undefined") tmp)))
+    (sh/rm-rf tmp)
+    (print cc)
+    0))
+
+;; A broken candidate is skipped and a working one (a wrapper that drops sanitizer flags) wins over PATH clang.
+(def- test-selection! ((dir str)) -> bool (!io !fs !exec)
+  (let* ((broken (write-script! dir "broken-cc" "exit 1\n"))
+         (wrapper (write-script! dir "plain-cc"
+                    (cat "for a do\n  shift\n  case \"$a\" in -fsanitize=*|-fno-sanitize-recover=*) ;;\n"
+                         "    *) set -- \"$@\" \"$a\" ;;\n  esac\ndone\nexec cc \"$@\"\n"))))
+    (check "a broken ALIEN_ML_SAN_CC is never selected" (not (equal (child-probe broken) broken)))
+    (if (null (sh/which "cc"))
+      (print "[SKIP] R75 working ALIEN_ML_SAN_CC preference: cc not found")
+      (check "a working ALIEN_ML_SAN_CC is preferred" (equal (child-probe wrapper) wrapper)))
+    (print "  [OK] san-cc-for probes candidates: broken ALIEN_ML_SAN_CC skipped, working one preferred")
+    t))
+
+;; m12_bh10 gate 5 falls back instead of failing when ALIEN_ML_SAN_CC names a compiler that cannot build sanitizers.
+(def- test-m12-fallback! ((dir str)) -> bool (!io !fs !exec)
+  (let* ((broken (sh/path-join dir "broken-cc"))
+         (r (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" broken))
+                         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m12_bh10_cuda_plan_cublaslt_test.aln")
+                         "")))
+    (check (cat "m12_bh10 with a broken ALIEN_ML_SAN_CC: " (at r 1) (at r 2))
+           (and (= (at r 0) 0) (s/contains (at r 1) "M12_BH10_CUDA_PLAN_PASSED")))
+    (print "  [OK] m12_bh10 passes with a broken ALIEN_ML_SAN_CC (sanitizer build skipped or probed clang used)")
+    t))
+
+;; Runs both checks in a private scratch directory, or the probe mode for child runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (null (member "probe" (sys-argv))))
+    (probe-main)
+    (let* ((dir (sh/mktemp-dir "r75-san-cc"))
+           (res (xa-try (lambda () (test-selection! dir) (test-m12-fallback! dir)))))
+      (sh/rm-rf dir)
+      (if (eq (at res 0) 'ok)
+        (progn (print "M13_BUG_SWARM_OPUS_REV2_R75_PASSED") 0)
+        (error (cat "M13_BUG_SWARM_OPUS_REV2_R75 FAILED: " (str (at res 1))))))))

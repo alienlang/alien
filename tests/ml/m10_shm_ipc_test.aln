@@ -9,6 +9,7 @@
 (import exp.str :as strx)
 (import exp.sh :as sh)
 (import exp.ml.runtime :as rt)
+(import exp.ml.runtime_build :as rb)
 
 ;; Asserts cond-val is truthy or raises an error naming the failed check.
 (def assert-true ((name str) (cond-val any)) -> bool
@@ -350,14 +351,14 @@
 ;; Builds tests/ml/fixtures/m10_shm_ring_stress.c with ThreadSanitizer (ALIEN_ML_SAN_CC, else clang) and runs it:
 ;; the real daemon serve loop against a C model of the client protocol over one shared mapping, through spin-only
 ;; and tiny timeouts, late responses, embedded LF/NUL/CR, binary upload/download, SHUTDOWN and closes landing on a
-;; parked client. Any TSan report fails the run (halt_on_error); a host without clang reports [SKIP].
+;; parked client. Any TSan report fails the run (halt_on_error); a host whose clang has no working TSan runtime
+;; reports [SKIP].
 (def- test-ring-tsan-stress () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((san-env (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
-         (cc (if (and (fx> (len san-env) 0) (sh/file-p san-env)) san-env (sh/which "clang"))))
-    (if (null cc)
-      (progn (print "[SKIP] m10 SHM ring TSan stress: clang not found") t)
-      (let* ((tmp (sh/mktemp-dir "m10-shm-tsan"))
-             (bin (sh/path-join tmp "shm_ring_tsan"))
+  (let* ((tmp (sh/mktemp-dir "m10-shm-tsan"))
+         (cc (rb/san-cc-for (list "-fsanitize=thread") tmp)))
+    (if (fx= (len cc) 0)
+      (progn (sh/rm-rf tmp) (print "[SKIP] m10 SHM ring TSan stress: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
+      (let* ((bin (sh/path-join tmp "shm_ring_tsan"))
              (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread" "-Wall" "-Wextra" "-Werror"
                                    "-Iext/ml" "tests/ml/fixtures/m10_shm_ring_stress.c" "-o" bin
                                    "-pthread" "-ldl" "-lm")
