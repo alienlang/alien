@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 37 fns, 1 structs | 24 effectful]
+// [Alien pure view (rust) | 40 fns, 1 structs | 27 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -16,7 +16,17 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_supervisor {
-    // export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, acr-child-spec, start-supervisor-typed, start-supervisor-typed-opts, childspec, suppid, supnotice, supctl
+    // export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts, acr-child-spec, start-supervisor-typed, start-supervisor-typed-opts, childspec, suppid, supnotice, supctl, supstrategy
+
+    /// Closed set of restart strategies; sup-check-strategy narrows a caller's sym into it, so the
+    /// supervisor loop dispatches with an exhaustive case and an unknown strategy never reaches it.
+    pub type SupStrategy = Symbol /* 'one-for-one | 'one-for-all | 'rest-for-one */;
+
+    /// Validated restart budget: max-restarts in the intensity window is never negative.
+    pub type SupRestarts = i64 /* refine n: (>= n 0) */;
+
+    /// Validated intensity window length in seconds (or nanoseconds once scaled): always at least 1.
+    pub type SupWindow = i64 /* refine n: (>= n 1) */;
 
     /// Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
     /// (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
@@ -356,13 +366,16 @@ pub mod acr_supervisor {
         }
     }
 
-    /// Validate supervision restart strategy symbol, aborting on unsupported strategy names.
+    /// Narrow a caller-supplied strategy symbol into SupStrategy, aborting on unsupported strategy names.
     // local
-    fn sup_check_strategy(strategy: Symbol) -> Symbol {
-        if (al_eq(strategy, sym("one-for-one")) ||
-            al_eq(strategy, sym("one-for-all")) ||
-            al_eq(strategy, sym("rest-for-one"))) {
-            strategy
+    fn sup_check_strategy(strategy: Symbol) -> SupStrategy {
+        let __xar_case_k = strategy;
+        if __xar_case_k == sym("one-for-one") {
+            sym("one-for-one")
+        } else if __xar_case_k == sym("one-for-all") {
+            sym("one-for-all")
+        } else if __xar_case_k == sym("rest-for-one") {
+            sym("rest-for-one")
         } else {
             panic!("{}", concat("supervisor: unsupported strategy: ", strategy.to_string()));
         }
@@ -381,11 +394,44 @@ pub mod acr_supervisor {
         vec![sym("send"), parent, vec![sym("cons"), tag, cells(cells, reverse(fields), None)]]
     }
 
+    /// one-for-one: respawn only the crashed entry in place and report child-restarted to the parent.
+    // local
+    // !caps: (!actors !e)
+    fn sup_restart_one<I, R>(parent: Pid<SupNotice>, entry: ChildEntry<I, R>, prefix_rev: Vec<ChildEntry<I, R>>, suffix: Vec<ChildEntry<I, R>>, recent_count: i64) -> Vec<ChildEntry<I, R>> {
+        let spec = al_at(entry, 2);
+        let new_pid = sup_spawn_child(spec);
+        let next_children = sup_rev_append(prefix_rev, cons(vec![new_pid, al_at(entry, 1), spec], suffix));
+        sup_send_notice(parent, sym("child-restarted"), al_at(entry, 1), al_at(entry, 0), new_pid, recent_count);
+        next_children
+    }
+
+    /// one-for-all: kill every surviving sibling (newest first), respawn all children in spec order,
+    /// and report children-restarted with the fresh child summary.
+    // local
+    // !caps: (!actors !e)
+    fn sup_restart_all<I, R>(parent: Pid<SupNotice>, children: Vec<ChildEntry<I, R>>, entry: ChildEntry<I, R>, prefix_rev: Vec<ChildEntry<I, R>>, suffix: Vec<ChildEntry<I, R>>, recent_count: i64) -> Vec<ChildEntry<I, R>> {
+        sup_kill_all(sup_rev_append(suffix, prefix_rev));
+        let next_children = sup_respawn_all(children, None);
+        sup_send_notice(parent, sym("children-restarted"), sym("one-for-all"), al_at(entry, 1), al_at(entry, 0), sup_child_summary(next_children, None), recent_count);
+        next_children
+    }
+
+    /// rest-for-one: kill the siblings started after the crashed child (newest first), respawn the crashed
+    /// child and those siblings in spec order, and report children-restarted with the fresh child summary.
+    // local
+    // !caps: (!actors !e)
+    fn sup_restart_rest<I, R>(parent: Pid<SupNotice>, entry: ChildEntry<I, R>, prefix_rev: Vec<ChildEntry<I, R>>, suffix: Vec<ChildEntry<I, R>>, recent_count: i64) -> Vec<ChildEntry<I, R>> {
+        sup_kill_all(reverse(suffix));
+        let next_children = sup_rev_append(prefix_rev, sup_respawn_all(cons(entry, suffix), None));
+        sup_send_notice(parent, sym("children-restarted"), sym("rest-for-one"), al_at(entry, 1), al_at(entry, 0), sup_child_summary(next_children, None), recent_count);
+        next_children
+    }
+
     /// Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
     /// Parent notices are consed so every element checks against the typed SupNotice handle protocol.
     // local
     // !caps: (!io !actors !e)
-    fn sup_loop<I, R>(parent: Pid<SupNotice>, strategy: Symbol, children: Vec<ChildEntry<I, R>>, restart_ts: Vec<i64>, max_restarts: i64, window_ns: i64) -> Symbol {
+    fn sup_loop<I, R>(parent: Pid<SupNotice>, strategy: SupStrategy, children: Vec<ChildEntry<I, R>>, restart_ts: Vec<i64>, max_restarts: SupRestarts, window_ns: SupWindow) -> Symbol {
         let msg = recv();
         if al_eq(msg, sym("stop")) {
             sup_kill_all(reverse(children));
@@ -429,24 +475,19 @@ pub mod acr_supervisor {
                                 sup_kill_all(sup_rev_append(suffix, prefix_rev));
                                 sup_send_notice(parent, sym("sup-max-restarts"), cid, child_pid, al_wrap((recent_count - 1)));
                                 sym("max-restarts")
-                            } else if (al_eq(strategy, sym("one-for-all")) || al_eq(strategy, sym("rest-for-one"))) {
-                                let whole_p = al_eq(strategy, sym("one-for-all"));
-                                let victims = (if al_truthy(&(whole_p)) { sup_rev_append(suffix, prefix_rev) } else { reverse(suffix) });
-                                let _kill = sup_kill_all(victims);
-                                let next_children = if al_truthy(&(whole_p)) {
-                                    sup_respawn_all(children, None)
-                                } else {
-                                    sup_rev_append(prefix_rev, sup_respawn_all(cons(entry, suffix), None))
-                                };
-                                sup_send_notice(parent, sym("children-restarted"), strategy, cid, child_pid, sup_child_summary(next_children, None), recent_count);
-                                sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
                             } else {
-                                let spec = al_at(entry, 2);
-                                let new_pid = sup_spawn_child(spec);
-                                let new_entry = vec![new_pid, cid, spec];
-                                let next_children = sup_rev_append(prefix_rev, cons(new_entry, suffix));
-                                sup_send_notice(parent, sym("child-restarted"), cid, child_pid, new_pid, recent_count);
-                                sup_loop(parent, strategy, next_children, recent, max_restarts, window_ns)
+                                sup_loop(parent, strategy, {
+                                    let __xar_case_k = strategy;
+                                    if __xar_case_k == sym("one-for-one") {
+                                        sup_restart_one(parent, entry, prefix_rev, suffix, recent_count)
+                                    } else if __xar_case_k == sym("one-for-all") {
+                                        sup_restart_all(parent, children, entry, prefix_rev, suffix, recent_count)
+                                    } else if __xar_case_k == sym("rest-for-one") {
+                                        sup_restart_rest(parent, entry, prefix_rev, suffix, recent_count)
+                                    } else {
+                                        unreachable!("non-exhaustive case")
+                                    }
+                                }, recent, max_restarts, window_ns)
                             }
                         }
                     }
@@ -480,7 +521,7 @@ pub mod acr_supervisor {
     /// children, notifies parent, and loops.
     // local
     // !caps: (!io !actors !e)
-    fn sup_entry<I, R>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64, max_seconds: i64) -> Symbol {
+    fn sup_entry<I, R>(parent: Pid<SupNotice>, strategy: SupStrategy, child_specs: Vec<ChildSpec<I, R>>, max_restarts: SupRestarts, max_seconds: SupWindow) -> Symbol {
         trap_exit(true);
         let win_sec = (if (max_seconds < 1) { 1 } else { (if (max_seconds > 1000000000) { 1000000000 } else { max_seconds }) });
         let window_ns = al_wrap((win_sec * 1000000000));
@@ -492,7 +533,7 @@ pub mod acr_supervisor {
     /// Spawn the supervisor actor itself, which owns starting and restarting the given specs.
     // local
     // !caps: (!io !actors !e)
-    fn sup_start<I, R>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
+    fn sup_start<I, R>(parent: Pid<SupNotice>, strategy: SupStrategy, child_specs: Vec<ChildSpec<I, R>>, max_restarts: SupRestarts, max_seconds: SupWindow) -> Pid<SupCtl> {
         spawn(
             (|| {
                 sup_entry(parent, strategy, child_specs, max_restarts, max_seconds)
@@ -588,7 +629,7 @@ pub mod acr_supervisor {
     /// typed specs.
     // local
     // !caps: (!io !actors !dyn)
-    fn sup_start_legacy<E>(parent: Pid<SupNotice>, strategy: Symbol, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
+    fn sup_start_legacy<E>(parent: Pid<SupNotice>, strategy: SupStrategy, child_specs: Vec<E>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
         sup_check_intensity(max_restarts, max_seconds);
         sup_validate_specs(child_specs, None);
         sup_start(parent, strategy, legacy_child_specs(child_specs, None), max_restarts, max_seconds)

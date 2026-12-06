@@ -643,7 +643,7 @@ def acr_qos__qos_pick_lane[A, R](st: AcrQos__QosSt[A, R], now: int) -> tuple[str
     wn = acr_qos__qos_head_wait(acr_qos__qosst_nm(st), now)
     wl = acr_qos__qos_head_wait(acr_qos__qosst_lo(st), now)
     share = al_bool((acr_qos__qosst_streak(st) >= acr_qos__qosst_burst(st)))
-    lower = (sym(":low") if ((wl >= 0) and (wl >= wn)) else (sym(":normal") if (wn >= 0) else None))
+    lower: str | None = (sym(":low") if ((wl >= 0) and (wl >= wn)) else (sym(":normal") if (wn >= 0) else None))
     if (wh >= 0):
         if (al_truthy(share) and (not (lower is None))):
             return cons(lower, sym(":burst"))

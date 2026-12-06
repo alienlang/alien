@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 14 structs | 56 effectful]
+// [Alien pure view (go) | 115 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 package acr_raft
 
@@ -107,6 +107,8 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -141,7 +143,10 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_raft
 
-// export: raftcommand, raftlogentry, raftnodestate, raftcluster, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+// export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+
+// Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
+type RaftRole = AlSym /* 'follower | 'candidate | 'leader */
 
 // Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
 type RaftCommand = []any
@@ -162,7 +167,7 @@ func makeRaftlogentry(term int64, index int64, cmd RaftCommand) RaftLogEntry {
 type RaftNodeState struct {
 	Id int64
 	Term int64
-	Role AlSym
+	Role RaftRole
 	VotedFor *int64
 	Log map[int64]RaftLogEntry
 	LastIndex int64
@@ -178,7 +183,7 @@ type RaftNodeState struct {
 	Alive bool
 }
 
-func makeRaftnodestate(id int64, term int64, role AlSym, votedFor *int64, log map[int64]RaftLogEntry, lastIndex int64, lastTerm int64, commitIndex int64, lastApplied int64, snapshotIndex int64, snapshotTerm int64, snapshotKv map[string]string, kv map[string]string, nextIndex map[int64]int64, matchIndex map[int64]int64, alive bool) RaftNodeState {
+func makeRaftnodestate(id int64, term int64, role RaftRole, votedFor *int64, log map[int64]RaftLogEntry, lastIndex int64, lastTerm int64, commitIndex int64, lastApplied int64, snapshotIndex int64, snapshotTerm int64, snapshotKv map[string]string, kv map[string]string, nextIndex map[int64]int64, matchIndex map[int64]int64, alive bool) RaftNodeState {
 	return RaftNodeState{Id: id, Term: term, Role: role, VotedFor: votedFor, Log: log, LastIndex: lastIndex, LastTerm: lastTerm, CommitIndex: commitIndex, LastApplied: lastApplied, SnapshotIndex: snapshotIndex, SnapshotTerm: snapshotTerm, SnapshotKv: snapshotKv, Kv: kv, NextIndex: nextIndex, MatchIndex: matchIndex, Alive: alive}
 }
 
@@ -401,7 +406,7 @@ func (RouterRpc) isRaftRouterMsg() {}
 type RouterRole struct {
 	Id int64
 	Term int64
-	Role AlSym
+	Role RaftRole
 }
 
 func (RouterRole) isRaftRouterMsg() {}
@@ -552,7 +557,7 @@ type RaftRouterSt struct {
 	Groups map[int64]int64
 	Alive map[int64]bool
 	Terms map[int64]int64
-	Roles map[int64]AlSym
+	Roles map[int64]RaftRole
 	CachedLeader int64
 	NextRef int64
 	DropEvery int64
@@ -568,7 +573,7 @@ type RaftRouterSt struct {
 	StatReord int64
 }
 
-func makeRaftrouterst(n int64, nodes map[int64]AlPid[RaftNodeMsg], groups map[int64]int64, alive map[int64]bool, terms map[int64]int64, roles map[int64]AlSym, cachedLeader int64, nextRef int64, dropEvery int64, dupEvery int64, reorderEvery int64, counter int64, heldFrom int64, heldTo int64, held *RaftRpc, statFwd int64, statDrop int64, statDup int64, statReord int64) RaftRouterSt {
+func makeRaftrouterst(n int64, nodes map[int64]AlPid[RaftNodeMsg], groups map[int64]int64, alive map[int64]bool, terms map[int64]int64, roles map[int64]RaftRole, cachedLeader int64, nextRef int64, dropEvery int64, dupEvery int64, reorderEvery int64, counter int64, heldFrom int64, heldTo int64, held *RaftRpc, statFwd int64, statDrop int64, statDup int64, statReord int64) RaftRouterSt {
 	return RaftRouterSt{N: n, Nodes: nodes, Groups: groups, Alive: alive, Terms: terms, Roles: roles, CachedLeader: cachedLeader, NextRef: nextRef, DropEvery: dropEvery, DupEvery: dupEvery, ReorderEvery: reorderEvery, Counter: counter, HeldFrom: heldFrom, HeldTo: heldTo, Held: held, StatFwd: statFwd, StatDrop: statDrop, StatDup: statDup, StatReord: statReord}
 }
 
@@ -778,8 +783,26 @@ func listLastEntry(entries []RaftLogEntry) *RaftLogEntry {
 	}
 }
 
+// Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+// unknown role.
+func raftRoleOf(role AlSym) RaftRole {
+	__xar_case_k := role
+	switch __xar_case_k {
+	case alSym("follower"):
+		return alSym("follower")
+	case alSym("candidate"):
+		return alSym("candidate")
+	case alSym("leader"):
+		return alSym("leader")
+	default:
+		panic(alCat("raft: unknown role: ", alStr(role)))
+	}
+}
+
 // Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
-func raftMakeNode(id int64, term int64, role AlSym, votedFor *int64, entries []RaftLogEntry, commitIndex int64, snapIdx int64, snapTerm int64) RaftNodeState {
+// role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
+func raftMakeNode(id int64, term int64, role0 AlSym, votedFor *int64, entries []RaftLogEntry, commitIndex int64, snapIdx int64, snapTerm int64) RaftNodeState {
+	role := raftRoleOf(role0)
 	last := listLastEntry(entries)
 	lastIndex := func() any { if (last == nil) { return snapIdx }; return raftlogentryIndex(last) }()
 	lastTerm := func() any { if (last == nil) { return snapTerm }; return raftlogentryTerm(last) }()
@@ -1811,12 +1834,18 @@ func nodeRestart(rt RaftNodeRt) RaftNodeRt {
 func nodeTick(rt RaftNodeRt) RaftNodeRt {
 	st := raftnodertSt(rt)
 	idle := alWrap((raftnodertIdle(rt) + 1))
-	if alEq(raftnodestateRole(st), alSym("leader")) {
+	__xar_case_k := raftnodestateRole(st)
+	switch __xar_case_k {
+	case alSym("leader"):
 		return leaderRound(rt)
-	} else if (idle >= electionTicks(st, raftnodertN(rt))) {
-		return startElection(raftnodertWithIdle(rt, 0))
-	} else {
-		return raftnodertWithIdle(rt, idle)
+	case alSym("follower"), alSym("candidate"):
+		if (idle >= electionTicks(st, raftnodertN(rt))) {
+			return startElection(raftnodertWithIdle(rt, 0))
+		} else {
+			return raftnodertWithIdle(rt, idle)
+		}
+	default:
+		panic("non-exhaustive")
 	}
 }
 
