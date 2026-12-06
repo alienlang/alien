@@ -240,7 +240,17 @@
                                      (make-rafttimers 0 to 0 0 nil nil nil 0 (map) r2)
                                      (rl/raft-log-empty norm) 0 (map) (map) 1))))))))))
 
+  ;; True when slots [i, cnt) hold indices si+i+1.. with non-decreasing terms in [prev, term], prev >= 1.
+  (def- restart-log-valid-p ((pv (pvec rl/LogEntry)) (i i64) (cnt i64) (si i64) (prev i64) (term i64)) -> bool
+    (if (fx>= i cnt)
+      t
+      (let* ((e (pvec-ref pv i))
+             (tm (rl/logentry-term e)))
+        (and (fx= (rl/logentry-index e) (fx+ si (fx+ i 1))) (fx>= tm prev) (fx<= tm term)
+             (restart-log-valid-p pv (fx+ i 1) cnt si tm term)))))
+
   ;; Reconstruct a Follower node after crash from durable PersistentState, dropping all volatile state.
+  ;; The log is checked structurally (it may legitimately hold more than max-entries uncompacted entries).
   (def raft-restart ((st rl/PersistentState) (cfg RaftConfig) (seed i64)) -> (r/Result RaftNode str)
     (let* ((id (rl/persistentstate-node-id st))
            (term (rl/persistentstate-current-term st))
@@ -257,7 +267,9 @@
              (and (fx= term 0) (not (fx= vf 0)))
              (and (fx= si 0) (not (fx= stm 0))) (and (fx> si 0) (fx<= stm 0)) (fx> stm term)
              (fx>= term (rl/raft-max-term)) (fx>= stm (rl/raft-max-term)) (fx>= si (rl/raft-max-index))
-             (fx> cnt (rl/raftlimits-max-entries lim)) (fx>= (fx+ si cnt) (rl/raft-max-index)))
+             (fx>= (fx+ si cnt) (rl/raft-max-index)) (fx> cnt (pvec-len (rl/raftlog-entries lg)))
+             (not (rl/raft-peers-valid-p (rl/raftlog-snap-peers lg) max-p))
+             (not (restart-log-valid-p (rl/raftlog-entries lg) 0 cnt si (if (fx> stm 1) stm 1) term)))
          (r/Err "raft: invalid persistent state"))
         (t
          (match (rl/raft-log-recompute-peers lg (rl/raft-log-last-index lg) max-p)
