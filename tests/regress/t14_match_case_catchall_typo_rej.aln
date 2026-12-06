@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T14: like the accessor, a `match` binder of a declared closed-union field keeps the closed rule under a
+;; catch-all, so a misspelled key is rejected rather than silently dead.
+(type Verb (or 'get 'post))
+(data Res (Err (v Verb)))
+(def rc ((r Res)) -> i64 (match r ((Err v) (case v ((get) 1) ((geet) 2) (t 3)))))
+(def main () -> i64 (rc (Err 'post)))

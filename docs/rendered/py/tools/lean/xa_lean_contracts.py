@@ -255,11 +255,13 @@ def xal_contract_call_args(args, param_kinds, vt, tsigs, tenv, acc):
     elif ((args is None) or (param_kinds is None)):
         return cons(None, None)
     else:
-        r = xal_contract_term(head(args), vt, tsigs, tenv, head(param_kinds))
-        if ((r is None) or (not al_truthy(xal_kind_boundary_ok_p(head(r), head(param_kinds), True)))):
+        storage = head(param_kinds)
+        base = xal_t14_value_kind(storage)
+        r = xal_contract_term(head(args), vt, tsigs, tenv, base)
+        if ((r is None) or (not al_truthy(xal_kind_boundary_ok_p(head(r), base, True)))):
             return cons(None, None)
         else:
-            return xal_contract_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(tail(r), acc))
+            return xal_contract_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(xal_t14_pack(storage, tail(r)), acc))
 
 # Translates `let`/`let*` bindings inside contracts, handling shadowing of the special `result` postcondition symbol.
 def xal_contract_let_binds_in(binds, vt, tsigs, tenv, seq_p, bound_set, pnames, vstrs, vt_cur):
