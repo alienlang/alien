@@ -232,6 +232,18 @@
             fr
             (xal-t15-register (car (cdr pf)) (at fr 1) (at fr 2))))))))
 
+;; True when a canonical field type names a registered record shape any of whose fields (recursively) is refined.
+(def xal-t15-refined-rec-p (ty rc) -> bool
+  (let ((ri (if (and (symbolp ty) (not (null ty))) (get-or (at rc 1) (string-downcase (str ty)) nil) nil)))
+    (and (not (null ri)) (xal-t15-refined-fields-p (at ri 2) rc))))
+
+;; True when some field carries refinement predicates or is itself a refined nested record.
+(def- xal-t15-refined-fields-p (fs rc) -> bool
+  (cond ((null fs) nil)
+        ((not (null (at (car fs) 5))) t)
+        ((xal-t15-refined-rec-p (at (car fs) 2) rc) t)
+        (t (xal-t15-refined-fields-p (cdr fs) rc))))
+
 ;; Canonicalize each sorted field: nested records become their struct names, refined field types are reduced to
 ;; their base with the predicates kept, and fail-closed shapes are rejected. Returns `(vec ok fields-or-err rc)`.
 (def- xal-t15-canon-fields (fs rc (depth i64) (idx i64) acc)
@@ -247,6 +259,8 @@
          (vec nil (cat "Unmodelled record operation: record nested inside a container in field " (at f 0)) rc))
         ((xal-t15-nested-t12-p raw aliases t 0)
          (vec nil (cat "Unmodelled record operation: Wave-T12 type nested inside record field " (at f 0)) rc))
+        ((xal-t15-refined-rec-p (at rr 1) (at rr 2))
+         (vec nil (cat "Unmodelled record operation: record with refined fields nested in record field " (at f 0)) rc))
         (t
          (let* ((ref (xal-t15-field-refine raw (at rc 3) aliases 0))
                 (ty (if (null ref) (at rr 1) (car ref)))
@@ -356,6 +370,18 @@
          a
          (let ((d (xal-t15-rw-types (cdr e) (at a 2))))
            (if (null (at d 0)) d (vec t (cons (at a 1) (at d 1)) (at d 2)))))))))
+
+;; Every name a binding pattern introduces (quoted data excluded); keywords, `t` and `nil` bind nothing.
+(def xal-t15-pat-syms (p acc)
+  (cond
+    ((and (symbolp p) (not (null p)) (not (eq p t)) (not (xal-t15-kw-p p))) (cons p acc))
+    ((not (pairp p)) acc)
+    ((eq (car p) 'quote) acc)
+    (t (xal-t15-pat-syms (cdr p) (xal-t15-pat-syms (car p) acc)))))
+
+;; Shadow every listed name (bound to a non-record local).
+(def xal-t15-env-none (syms env)
+  (if (null syms) env (xal-t15-env-none (cdr syms) (put env (car syms) 'none))))
 
 ;; Split a def tail into `(prefix . rest)`: the `-> R` spec and capability form stay in the prefix.
 (def- xal-t15-split-tail (tail)
@@ -506,7 +532,14 @@
                  (body (xal-t15-trait-body (cddr f) (map) nil nil nil)))
       (let ((assocs (at body 0)) (methods (at body 1)) (supers (at body 2)))
         (xal-let-ok ((_m (xal-t15-chk-methods methods tps assocs nm))
-                     (_s (xal-t15-chk-supers supers tps nm)))
+                     (_s (xal-t15-chk-supers supers tps nm))
+                     (_c (let ((mc (xal-t15-name-clash (xal-t15-mnames methods nil) (at gt 1)))
+                               (ac (xal-t15-name-clash (map-keys assocs) (at gt 6))))
+                           (cond
+                             ((not (null mc)) (cons nil (cat "Trait error: method " mc " is declared by traits " (get (at gt 1) mc) " and " nm)))
+                             ((not (null ac)) (cons nil (cat "Trait error: associated type " ac " is declared by traits " (get (at gt 6) ac) " and " nm)))
+                             ((has (at gt 0) nm) (cons nil (cat "Trait error: duplicate trait " nm)))
+                             (t (cons t nil))))))
           (cons t (xal-t15-gt (put (at gt 0) nm (vec nm (xal-t15-strs tps) assocs methods supers))
                               (xal-t15-reg-methods methods nm (at gt 1))
                               (at gt 2) (at gt 3) (at gt 4) (at gt 5)
@@ -573,6 +606,13 @@
 ;; Register a trait's method names.
 (def- xal-t15-reg-methods (ms (tn str) mmap)
   (if (null ms) mmap (xal-t15-reg-methods (cdr ms) tn (put mmap (at (car ms) 0) tn))))
+
+;; First name already registered by another trait (methods and associated types share one namespace per kind).
+(def- xal-t15-name-clash (names (m (map str str)))
+  (cond ((null names) nil) ((has m (car names)) (car names)) (t (xal-t15-name-clash (cdr names) m))))
+
+;; Method names of a method record list.
+(def- xal-t15-mnames (ms acc) (if (null ms) (reverse acc) (xal-t15-mnames (cdr ms) (cons (at (car ms) 0) acc))))
 
 ;; Register a trait's associated type names.
 (def- xal-t15-reg-assocs (ks (tn str) amap)
@@ -828,11 +868,10 @@
 (def- xal-t15-has-all (trs ty gt) -> bool
   (cond ((null trs) t) ((xal-t15-has-impl1 (car trs) ty gt) (xal-t15-has-all (cdr trs) ty gt)) (t nil)))
 
-;; True when a type implements a single-parameter trait (legacy concrete or constructor impls, or a Wave-T15
-;; instance).
+;; True when a type implements a single-parameter trait: a legacy concrete impl or a Wave-T15 instance. A legacy
+;; parameterized impl never counts here (its element bounds are not re-checked), so such a bound fails closed.
 (def xal-t15-has-impl1 ((tn str) ty gt) -> bool
   (or (not (null (member (xal-t15-tkey ty) (get-or (at gt 5) tn nil))))
-      (and (pairp ty) (not (null (member (cat "ctor:" (string-downcase (str (car ty)))) (get-or (at gt 5) tn nil)))))
       (not (null (xal-t15-find-inst tn (list ty) gt)))))
 
 ;; Substitute impl variables in the parameter and return annotations of every member def.
@@ -1395,11 +1434,38 @@
     ((eq (car e) 'quote) (xal-t15-wok e (if (and (pairp (cdr e)) (symbolp (cadr e))) 'sym nil)))
     ((not (symbolp (car e))) (let ((r (xal-t15-tw-args e nil env gt nil nil))) (if (null (at r 0)) r (xal-t15-wok (at r 1) nil))))
     ((has env (car e)) (xal-t15-tw-plain e env gt))
-    ((member (car e) '(let let*)) (xal-t15-tw-let e env want gt))
+    ((member (car e) '(let let* par-let)) (xal-t15-tw-let e env want gt))
+    ((member (car e) '(bind mv-let match case)) (xal-t15-tw-scoped e env gt))
     ((eq (car e) 'lambda) (xal-t15-tw-lambda e env gt))
     ((member (car e) '(if progn when unless)) (xal-t15-tw-ctl e env want gt))
     ((eq (car e) 'cond) (xal-t15-tw-cond e env want gt))
     (t (xal-t15-tw-call e env want gt))))
+
+;; `bind` / `mv-let` / `match` / `case` for the trait walker: the producer or scrutinee keeps the outer scope,
+;; binder and pattern names shadow in the bodies, `case` datums and patterns are kept verbatim; the type is unknown.
+(def- xal-t15-tw-scoped (e env gt)
+  (if (not (and (pairp (cdr e)) (pairp (cddr e))))
+    (xal-t15-tw-plain e env gt)
+    (let* ((bind-p (member (car e) '(bind mv-let)))
+           (pr (xal-t15-tw (if bind-p (nth 2 e) (cadr e)) env nil gt)))
+      (cond
+        ((null (at pr 0)) pr)
+        (bind-p
+         (let ((r (xal-t15-tw-tails (cdr (cddr e)) (xal-t15-env-none (xal-t15-pat-syms (cadr e) nil) env) nil gt nil nil)))
+           (if (null (at r 0)) r (xal-t15-wok (cons (car e) (cons (cadr e) (cons (at pr 1) (at r 1)))) nil))))
+        (t
+         (let ((r (xal-t15-tw-arms (cddr e) env (eq (car e) 'match) gt nil)))
+           (if (null (at r 0)) r (xal-t15-wok (cons (car e) (cons (at pr 1) (at r 1))) nil))))))))
+
+;; Clauses of `match` / `case` for the trait walker.
+(def- xal-t15-tw-arms (cls env (pat bool) gt acc)
+  (if (not (pairp cls))
+    (vec t (reverse acc) nil nil)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xal-proper-list-p cl)))
+        (vec nil "Trait error: malformed match or case clause")
+        (let ((r (xal-t15-tw-tails (cdr cl) (if pat (xal-t15-env-none (xal-t15-pat-syms (car cl) nil) env) env) nil gt nil nil)))
+          (if (null (at r 0)) r (xal-t15-tw-arms (cdr cls) env pat gt (cons (cons (car cl) (at r 1)) acc))))))))
 
 ;; A call with no Wave-T15 meaning: rewrite its arguments; its type comes from the builtin tables.
 (def- xal-t15-tw-plain (e env gt)
@@ -1844,13 +1910,25 @@
 (def- xal-t15-chk-default-used (tns gt)
   (cond
     ((null tns) (cons t nil))
-    ((and (xal-t15-has-default (at (get (at gt 0) (car tns)) 3)) (null (get-or (at gt 2) (car tns) nil)))
-     (cons nil (cat "Verification target default methods of trait " (car tns) " have zero checked instances")))
+    ((not (null (xal-t15-unused-default (at (get (at gt 0) (car tns)) 3) (get-or (at gt 2) (car tns) nil))))
+     (cons nil (cat "Verification target default method " (xal-t15-unused-default (at (get (at gt 0) (car tns)) 3) (get-or (at gt 2) (car tns) nil))
+                    " of trait " (car tns) " has zero checked instances (every instance overrides it)")))
     (t (xal-t15-chk-default-used (cdr tns) gt))))
 
 ;; True when some method carries a default body.
 (def- xal-t15-has-default (ms) -> bool
   (cond ((null ms) nil) ((not (null (at (car ms) 4))) t) (t (xal-t15-has-default (cdr ms)))))
+
+;; First default method that no instance inherits (each instance overrides it, or there is none), or nil.
+(def- xal-t15-unused-default (ms is)
+  (cond
+    ((null ms) nil)
+    ((and (not (null (at (car ms) 4))) (not (xal-t15-inherits-p (at (car ms) 0) is))) (at (car ms) 0))
+    (t (xal-t15-unused-default (cdr ms) is))))
+
+;; True when some instance does not override method `m`.
+(def- xal-t15-inherits-p ((m str) is) -> bool
+  (cond ((null is) nil) ((not (has (at (car is) 2) m)) t) (t (xal-t15-inherits-p m (cdr is)))))
 
 ;; First parameterized impl no instance came from.
 (def- xal-t15-unused-pimpl (pis is)
@@ -1887,18 +1965,76 @@
   (if (null tns) (cons t nil)
     (xal-let-ok ((_c (xal-t15-chk-insts (get (at gt 2) (car tns)) gt))) (xal-t15-chk-all-insts (cdr tns) gt))))
 
+;; Lowercased names of top-level type aliases (`(type Name T)` and generic `(type (Name a) T)`).
+(def xal-t15-alias-names (forms acc)
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'type) (pairp (cdr (car forms))))
+     (let ((h (if (pairp (cadr (car forms))) (car (cadr (car forms))) (cadr (car forms)))))
+       (xal-t15-alias-names (cdr forms) (if (and (symbolp h) (not (null h))) (put acc (string-downcase (str h)) t) acc))))
+    (t (xal-t15-alias-names (cdr forms) acc))))
+
+;; Lowercased names of every declared trait (Wave-T15 and legacy).
+(def xal-t15-trait-names (forms acc)
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'trait) (pairp (cdr (car forms))))
+     (let ((h (if (pairp (cadr (car forms))) (car (cadr (car forms))) (cadr (car forms)))))
+       (xal-t15-trait-names (cdr forms) (if (and (symbolp h) (not (null h))) (put acc (string-downcase (str h)) t) acc))))
+    (t (xal-t15-trait-names (cdr forms) acc))))
+
+;; True when a type expression mentions a type alias name.
+(def xal-t15-mentions-alias-p (ty aliases) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (has aliases (string-downcase (str ty))))
+    ((pairp ty) (or (xal-t15-mentions-alias-p (car ty) aliases) (xal-t15-mentions-alias-p (cdr ty) aliases)))
+    (t nil)))
+
+;; Impl targets naming a type alias fail closed: coherence and instance matching compare spelled types, so an
+;; alias could hide an overlap.
+(def xal-t15-alias-targets (forms aliases tnames)
+  (cond
+    ((null forms) (cons t nil))
+    ((and (pairp (car forms)) (eq (car (car forms)) 'impl) (pairp (cdr (car forms))) (pairp (cadr (car forms))))
+     (let* ((f (car forms))
+            (concrete (and (symbolp (car (cadr f))) (has tnames (string-downcase (str (car (cadr f)))))))
+            (app
+              (cond
+                (concrete (cadr f))
+                ((pairp (cddr f)) (nth 2 f))
+                (t nil))))
+       (if (and (pairp app) (xal-t15-mentions-alias-p (cdr app) aliases))
+         (cons nil (cat "Unmodelled trait: impl target " (format-sexp app)
+                        " names a type alias; write the aliased type (coherence is checked on spelled types)"))
+         (xal-t15-alias-targets (cdr forms) aliases tnames))))
+    (t (xal-t15-alias-targets (cdr forms) aliases tnames))))
+
 ;; Wave-T15 trait pass: collect traits and impls, build the instance universe, monomorphize every method and
 ;; constrained generic, and rewrite every call site; programs without Wave-T15 trait forms pass through untouched.
 (def xal-t15-traits (forms)
   (if (not (xal-t15-traits-present-p forms))
     (cons t forms)
-    (xal-let-ok ((g1 (xal-t15-collect-traits forms (xal-t15-gt (map) (map) (map) (map) (map) (map) (map) (map)))))
+    (xal-let-ok ((_a (xal-t15-alias-targets forms (xal-t15-alias-names forms (map)) (xal-t15-trait-names forms (map))))
+                 (g1 (xal-t15-collect-traits forms (xal-t15-gt (map) (map) (map) (map) (map) (map) (map) (map)))))
       (let ((g2 (xal-t15-collect-legacy forms g1)))
         (xal-let-ok ((g3 (xal-t15-collect-impls forms g2)))
           (let* ((g4 (xal-t15-gt (at g3 0) (at g3 1) (at g3 2) (at g3 3) (at g3 4) (at g3 5) (at g3 6)
                                  (xal-t15-collect-psigs forms g3 (map))))
                  (g5 (xal-t15-instantiate (map-keys (at g4 3)) (xal-t15-demand forms nil) g4)))
             (xal-t15-rounds forms g5 0)))))))
+
+;; True for a generated record shape type name: `__xal_rec_` followed only by lowercase hex digits and `_`, so the
+;; Lean predicate name spliced from it can never carry other Lean text.
+(def xal-t15-rec-sym-ok-p ((s str)) -> bool
+  (and (fx> (len s) 10) (string-eq-at s 0 "__xal_rec_") (xal-t15-hexish-p s 10)))
+
+;; Loop of xal-t15-rec-sym-ok-p over the suffix bytes.
+(def- xal-t15-hexish-p ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((let ((c (at s i))) (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)) (fx= c 95)))
+     (xal-t15-hexish-p s (fx+ i 1)))
+    (t nil)))
 
 ;;; ============================================================================
 ;;; alien-lean shims (this tool's own copies of the small helpers the shared desugar reads)
@@ -2078,8 +2214,9 @@
   (if (null ps) (reverse acc)
     (let ((r (xal-t15-ref-lean (car ps) rd))) (if (eq r 'bad) 'bad (xal-t15-ref-list (cdr ps) rd (cons r acc))))))
 
-;; Boundary guard of a shape with refined fields: the shape predicate plus its field refinements (design 4.7
-;; binder contracts, checked where the record crosses a function boundary). Nil text when no field is refined.
+;; Refinement predicate of a shape with refined fields: the shape predicate plus its field refinements (the design
+;; 4.7 binder contract as a Lean Bool, for proofs about record values; never used as a runtime guard). Nil text
+;; when no field is refined.
 (def xal-t15-rec-ref-def (ri)
   (let ((rc (xal-t15-ref-conjs (at ri 2) nil))
         (h (sub (at ri 0) (len (xal-t15-rec-pfx)) (len (at ri 0)))))
@@ -2127,7 +2264,6 @@
 (def xal-t15-ty-rec (ty rc)
   (cond
     ((not (and (symbolp ty) (not (null ty)))) nil)
-    ((string-eq-at (str ty) 0 "__xal_recref_") (cat (xal-t15-rec-pfx) (sub (str ty) 13 (len (str ty)))))
     ((has (at rc 1) (string-downcase (str ty))) (string-downcase (str ty)))
     ((has (at rc 0) (string-downcase (str ty))) (get (at rc 0) (string-downcase (str ty))))
     (t nil)))
@@ -2189,11 +2325,24 @@
   (cond
     ((and (pairp e) (eq (car e) 'map)) (xal-t15-lchk-lit (cdr e) (get (at rc 1) nm) (map)))
     ((and (pairp e) (member (car e) '(funcall apply))) (cat "Unmodelled record operation: record obtained from a closure result"))
-    ((and binder (symbolp e) (not (equal (get-or vars e nil) nm)))
+    ((and binder (not (equal (xal-t15-lkind e vars rc) nm)))
      "Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter")
     (t nil)))
 
-;; Walk an expression checking every operation on a record-typed variable and every typed record binder.
+;; Record shape an expression statically has, or nil: a record-typed variable, `put` / `del` of a record (the shape
+;; is kept), a call to a def with a declared record return, or an `if` whose branches agree.
+(def xal-t15-lkind (e vars rc)
+  (cond
+    ((and (symbolp e) (not (null e))) (let ((k (get-or vars e nil))) (if (stringp k) k nil)))
+    ((not (and (pairp e) (xal-proper-list-p e) (symbolp (car e)) (not (null (car e))))) nil)
+    ((has vars (car e)) nil)
+    ((and (member (car e) '(put map-put del map-del)) (pairp (cdr e))) (xal-t15-lkind (cadr e) vars rc))
+    ((has (get-or vars " sigs" (map)) (string-downcase (str (car e)))) (get (get vars " sigs") (string-downcase (str (car e)))))
+    ((and (eq (car e) 'if) (fx= (xal-proper-list-len e) 4))
+     (let ((a (xal-t15-lkind (nth 2 e) vars rc))) (if (and (stringp a) (equal a (xal-t15-lkind (nth 3 e) vars rc))) a nil)))
+    (t nil)))
+
+;; Walk an expression checking every operation on a record-typed value and every typed record binder.
 (def xal-t15-lchk (e vars rc)
   (cond
     ((not (and (pairp e) (xal-proper-list-p e))) nil)
@@ -2202,9 +2351,9 @@
      (xal-t15-lchk-let (cadr e) (cddr e) vars vars rc (eq (car e) 'let*)))
     ((and (eq (car e) 'lambda) (pairp (cdr e)) (xal-proper-list-p (cadr e)))
      (xal-t15-lchk-list (cddr e) (xal-t15-lbind-params (cadr e) rc vars) rc))
-    ((and (symbolp (car e)) (pairp (cdr e)) (symbolp (cadr e)) (stringp (get-or vars (cadr e) nil))
+    ((and (symbolp (car e)) (not (has vars (car e))) (pairp (cdr e)) (stringp (xal-t15-lkind (cadr e) vars rc))
           (member (car e) '(get map-get get-or map-get-or has map-has put map-put del map-del len map-len map-keys map-vals map-merge)))
-     (let ((bad (xal-t15-lchk-op (car e) (get (at rc 1) (get vars (cadr e))) (cddr e))))
+     (let ((bad (xal-t15-lchk-op (car e) (get (at rc 1) (xal-t15-lkind (cadr e) vars rc)) (cddr e))))
        (if (null bad) (xal-t15-lchk-list (cdr e) vars rc) bad)))
     (t (xal-t15-lchk-list e vars rc))))
 
@@ -2244,42 +2393,77 @@
     (t (xal-t15-lbind-params (cdr ps) rc vars))))
 
 ;; Check one def's record operations (refinement facts ride on the shape guard, see xal-t15-rec-ref-def).
-(def- xal-t15-lrec-def (f rc)
+(def- xal-t15-lrec-def (f rc sigs)
   (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 4) (xal-proper-list-p (nth 2 f))))
     (cons t f)
     (let* ((ps (nth 2 f))
            (sp (xal-t15-split-tail (cdr (cddr f))))
            (rt (if (and (pairp (car sp)) (xal-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
            (rk (xal-t15-ty-rec rt rc))
-           (vars (xal-t15-lbind-params ps rc (map)))
+           (vars (xal-t15-lbind-params ps rc (put (map) " sigs" sigs)))
            (bad (xal-t15-lchk-list (cdr sp) vars rc))
            (tail (xal-t15-last-form (cdr sp)))
            (bad2 (if (and (null bad) (stringp rk)) (xal-t15-lchk-into tail rk vars rc nil) bad)))
-      (if (not (null bad2))
-        (cons nil bad2)
-        (cons t f)))))
+      (cond
+        ((not (null bad2)) (cons nil bad2))
+        ((not (null (xal-t15-refined-boundary ps rt rc)))
+         (cons nil (cat "Unmodelled record operation: refined record fields at the boundary of " (format-sexp (cadr f))
+                        " (alien-lean does not model record field refinements as contracts)")))
+        (t
+        (cons t f))))))
+
+;; First parameter or return type of a def that is a record shape with refined fields (recursively), or nil.
+(def- xal-t15-refined-boundary (ps rt rc)
+  (cond
+    ((and (stringp (xal-t15-ty-rec rt rc)) (xal-t15-refined-fields-p (at (get (at rc 1) (xal-t15-ty-rec rt rc)) 2) rc)) rt)
+    ((not (pairp ps)) nil)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (stringp (xal-t15-ty-rec (cadr (car ps)) rc))
+          (xal-t15-refined-fields-p (at (get (at rc 1) (xal-t15-ty-rec (cadr (car ps)) rc)) 2) rc))
+     (cadr (car ps)))
+    (t (xal-t15-refined-boundary (cdr ps) nil rc))))
+
+;; Record return shapes of every def (impl and trait members included), by lowercased name.
+(def- xal-t15-lsigs (forms rc acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (xal-t15-lsigs (cdr forms) rc
+        (cond
+          ((and (pairp f) (xal-t15c-def-head-p (car f))) (xal-t15-lsig-one f rc acc))
+          ((and (pairp f) (member (car f) '(impl trait)) (xal-proper-list-p f)) (xal-t15-lsigs (cdr f) rc acc))
+          (t acc))))))
+
+;; Record one def's return shape.
+(def- xal-t15-lsig-one (f rc acc)
+  (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 4)))
+    acc
+    (let* ((sp (xal-t15-split-tail (cdr (cddr f))))
+           (rt (if (and (pairp (car sp)) (xal-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
+           (rk (xal-t15-ty-rec rt rc))
+           (nm (if (pairp (cadr f)) (car (cadr f)) (cadr f))))
+      (if (and (stringp rk) (symbolp nm) (not (null nm))) (put acc (string-downcase (str nm)) rk) acc))))
 
 ;; Last form of a list.
 (def- xal-t15-last-form (xs) (cond ((not (pairp xs)) nil) ((null (cdr xs)) (car xs)) (t (xal-t15-last-form (cdr xs)))))
 
 ;; Check and annotate every def, impl member and trait default method.
-(def- xal-t15-lrec-forms (forms rc acc)
+(def- xal-t15-lrec-forms (forms rc sigs acc)
   (if (null forms)
     (cons t (reverse acc))
     (let ((f (car forms)))
       (cond
         ((and (pairp f) (xal-t15c-def-head-p (car f)))
-         (xal-let-ok ((nf (xal-t15-lrec-def f rc))) (xal-t15-lrec-forms (cdr forms) rc (cons nf acc))))
+         (xal-let-ok ((nf (xal-t15-lrec-def f rc sigs))) (xal-t15-lrec-forms (cdr forms) rc sigs (cons nf acc))))
         ((and (pairp f) (member (car f) '(impl trait)) (xal-proper-list-p f))
-         (xal-let-ok ((ms (xal-t15-lrec-members (cdr f) rc nil))) (xal-t15-lrec-forms (cdr forms) rc (cons (cons (car f) ms) acc))))
-        (t (xal-t15-lrec-forms (cdr forms) rc (cons f acc)))))))
+         (xal-let-ok ((ms (xal-t15-lrec-members (cdr f) rc sigs nil))) (xal-t15-lrec-forms (cdr forms) rc sigs (cons (cons (car f) ms) acc))))
+        (t (xal-t15-lrec-forms (cdr forms) rc sigs (cons f acc)))))))
 
 ;; Defs among impl or trait members.
-(def- xal-t15-lrec-members (ms rc acc)
+(def- xal-t15-lrec-members (ms rc sigs acc)
   (cond ((not (pairp ms)) (cons t (reverse acc)))
         ((and (pairp (car ms)) (xal-t15c-def-head-p (car (car ms))))
-         (xal-let-ok ((nf (xal-t15-lrec-def (car ms) rc))) (xal-t15-lrec-members (cdr ms) rc (cons nf acc))))
-        (t (xal-t15-lrec-members (cdr ms) rc (cons (car ms) acc)))))
+         (xal-let-ok ((nf (xal-t15-lrec-def (car ms) rc sigs))) (xal-t15-lrec-members (cdr ms) rc sigs (cons nf acc))))
+        (t (xal-t15-lrec-members (cdr ms) rc sigs (cons (car ms) acc)))))
 
 ;; Program-level presence test (quoted data excluded).
 (def- xal-t15-lrec-present-p (forms) -> bool (xal-t15-find-rec-form (xal-t15-lstrip forms)))
@@ -2315,32 +2499,20 @@
          (let ((tr (xal-t15-rw-types forms (at ra 2))))
            (if (null (at tr 0))
              (cons nil (at tr 1))
-             (xal-let-ok ((nf (xal-t15-lrec-forms (at tr 1) (at tr 2) nil))
+             (xal-let-ok ((nf (xal-t15-lrec-forms (at tr 1) (at tr 2) (xal-t15-lsigs (at tr 1) (at tr 2) (map)) nil))
                           (txt (xal-t15-rec-preds (at tr 2))))
-               (cons t (cons (xal-t15-ref-syms nf (at tr 2)) txt))))))))))
-
-;; Boundary annotations of shapes with refined fields name the refined guard `__xal_recref_<h>` (quoted data and
-;; the shapes' own field types keep the plain shape predicate).
-(def- xal-t15-ref-syms (e rc)
-  (cond
-    ((and (symbolp e) (not (null e)) (has (at rc 1) (str e)) (xal-t15-any-preds (at (get (at rc 1) (str e)) 2)))
-     (sym (cat "__xal_recref_" (sub (str e) (len (xal-t15-rec-pfx)) (len (str e))))))
-    ((not (pairp e)) e)
-    ((eq (car e) 'quote) e)
-    (t (cons (xal-t15-ref-syms (car e) rc) (xal-t15-ref-syms (cdr e) rc)))))
-
-;; True when some field carries refinement predicates.
-(def- xal-t15-any-preds (fs) -> bool
-  (cond ((null fs) nil) ((not (null (at (car fs) 5))) t) (t (xal-t15-any-preds (cdr fs)))))
+               (cons t (cons nf txt))))))))))
 
 ;; Wave-T15 desugar for alien-lean, run before the Wave-T9C pass: reserved-name checks, traits, then records.
 ;; Returns `(cons t (cons forms record-predicate-lean-text))`.
 (def xal-t15-desugar (forms)
   (let ((sp (xal-t15-space-decls forms))
-        (rs (xal-t15-find-sym (list forms) "__xt15_")))
+        (rs (xal-t15-find-sym (list forms) "__xt15_"))
+        (rr (xal-t15-find-sym (list forms) "__xal_rec")))
     (cond
       ((not (null sp)) (xal-t15-space-err sp))
       ((not (null rs)) (cons nil (cat "Trait error: symbol " (str rs) " uses the reserved __xt15_ namespace")))
+      ((not (null rr)) (cons nil (cat "Reserved extractor name is not allowed in source: " (str rr))))
       (t
        (xal-let-ok ((tf (xal-t15-traits forms)))
          (xal-t15-records tf))))))

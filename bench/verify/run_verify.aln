@@ -7366,6 +7366,9 @@
                                                                  (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
                                                                 ((not (eq (car (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap)) 'ok))
                                                                  (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap))
+                                                                ((not (fx>= (string-find st-out "[PASS] t15-traits-records-lean4" 0) 0))
+                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t15-traits-records-lean4 (live aIsRec_<h>"
+                                                                                 " predicates, eager aMapGetOr and their kernel-refuted negatives)")))
                                                                 ((not (fx= (at r-laws 1) 0))
                                                                  (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
                                                                 ((not (fx= (at r-ir1-p 1) 0))
