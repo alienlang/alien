@@ -3636,17 +3636,15 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
             end,
             CallP = case al_truthy(InNursP) of
                 true -> nil;
-                false ->
-                    case (C0 =:= 99) of
-                        true ->
-                            ((Opstr =:= "call") orelse
-                                (Opstr =:= "call.u") orelse
-                                (Opstr =:= "call.clo") orelse
-                                (Opstr =:= "call.rt") orelse
-                                (Opstr =:= "call.ext") orelse
-                                (Opstr =:= "call.ext.raw"));
-                        false -> (Opstr =:= "h.mv.call")
-                    end
+                false -> case (C0 =:= 99) of
+                    true -> ((Opstr =:= "call") orelse
+                        (Opstr =:= "call.u") orelse
+                        (Opstr =:= "call.clo") orelse
+                        (Opstr =:= "call.rt") orelse
+                        (Opstr =:= "call.ext") orelse
+                        (Opstr =:= "call.ext.raw"));
+                    false -> (Opstr =:= "h.mv.call")
+                end
             end,
             CloCallP = ((Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")),
             RtGcP = case (RtCallee =:= nil orelse RtCallee =:= []) of
