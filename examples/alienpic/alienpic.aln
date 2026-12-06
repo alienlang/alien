@@ -247,10 +247,16 @@
     (btn k (if on -518174465 (vec-get pl 5)) (if on -1 (vec-get pl 3))
          (str-cat (if on "♥ " "♡ ") (int->str (likes-of lk pid))) (+ 100000 pid))))
 
+(def sm-btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64))
+  (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 176) (make-prop 4 700)
+                   (make-prop 5 144) (make-prop 100 lbl))
+          (vec (make-bind 2 hid)) nil
+          (make-style -1 448 0 536870911 0 536870911 48 64 48 64 0 0 1 -1 1 1 255) nil))
+
 (def rx-btn ((k i64) (rx (list i64)) (pid i64) (r i64) (ico str) (pl (vec i64)))
   (let ((on (= (has-id rx (+ (* pid 8) r)) 1)))
-    (btn k (if on 343998719 (vec-get pl 5)) (if on -1 (vec-get pl 3))
-         (str-cat ico (int->str (rx-cnt rx pid r))) (+ 29 r))))
+    (sm-btn k (if on 343998719 (vec-get pl 5)) (if on -1 (vec-get pl 3))
+            (str-cat ico (int->str (rx-cnt rx pid r))) (+ 29 r))))
 
 (def pimg ((k i64) (idx i64) (x (vec i64)) (act bool) (h i64))
   (v-node 7 k
@@ -264,8 +270,8 @@
 
 (def chip ((fw i64) (pl (vec i64)) (w i64))
   (let ((a (= fw w)))
-    (btn (+ 4 w) (if a 9828095 (vec-get pl 5)) (if a -1 (vec-get pl 3))
-         (if (< w 0) "All" (w-name w)) (+ w 4))))
+    (sm-btn (+ 4 w) (if a 9828095 (vec-get pl 5)) (if a -1 (vec-get pl 3))
+            (if (< w 0) "All" (w-name w)) (+ w 4))))
 
 (def nav-tab ((k i64) (nm str) (act bool) (fg i64) (hid i64))
   (v-node 7 k (vec (make-prop 2 fg) (make-prop 102 nm)
@@ -299,14 +305,14 @@
       (vec
         (tx 1 fg 240 (str-cat "Comments (" (str-cat (int->str tot) ")")))
         (v-node 2 2 nil nil
-          (vec (v-node 6 1 (vec (make-prop 1 card) (make-prop 2 fg) (make-prop 3 224)
+          (vec (v-node 6 1 (vec (make-prop 1 card) (make-prop 2 fg) (make-prop 3 256)
                                 (make-prop 5 160) (make-prop 16 1)
                                 (make-prop 100 (State-dr s))
                                 (make-prop 101 "Add a comment..."))
                  (vec (make-bind 4 28)) nil
-                 (make-style -1 560 0 536870911 0 536870911 80 144 80 144 0 1 1 0 1 0 255) nil)
+                 (make-style -1 608 0 536870911 0 536870911 80 144 80 144 0 1 1 0 1 0 255) nil)
                (btn 2 343998719 -1 "Post" 29))
-          (rs 640 0) nil)
+          (rs 672 0) nil)
         (v-node 1 3 nil nil
           (cond
             ((and (not (str-eq u0 "")) (not (str-eq u1 "")))
@@ -353,7 +359,7 @@
                    (rx-btn 3 rx pid 2 "🔥 " pl)
                    (rx-btn 4 rx pid 3 "🚀 " pl)
                    (rx-btn 5 rx pid 4 "😂 " pl))
-              (rs 640 0) nil)
+              (make-style -1 608 0 536870911 0 536870911 0 0 0 0 64 0 1 -1 1 0 255) nil)
             (v-node 2 3 nil nil
               (vec (btn 1 343998719 -1 "Share" 21)
                    (btn 2 card fg "Copy Link" 22)
@@ -405,7 +411,7 @@
                (v-node 2 3 (vec (make-prop 1 (vec-get pl 0))) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
-                 (rs 640 96) nil)
+                 (make-style -1 608 0 536870911 0 536870911 64 80 64 80 64 0 1 -1 1 0 255) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
                  nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5600 1 4 0 (vec-get m 3)))

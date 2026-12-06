@@ -1022,7 +1022,7 @@ def xa_be_a64_merge_top_fused(top_res, mpl, new_id):
 # local
 def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs):
     if al_truthy(uses_jit_p):
-        return xa_air_rt_full_raw_and_lbl_map()
+        return xa_air_rt_full_raw_and_lbl_map_for("aarch64")
     else:
         extra_roots = xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, True)
         raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, sym("compact"), None)

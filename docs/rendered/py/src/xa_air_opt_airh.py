@@ -290,7 +290,7 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f64_sqrt") or
         al_equal(rtn, "rt_f64_box") or
         al_equal(rtn, "rt_b_f64_vec_ref") or
-        al_truthy(xa_word_rt_f64_p(rtn)) or
+        al_equal(xa_word_rt_kind(rtn), "f64") or
         al_equal(rtn, "rt_b_f32_vec_ref") or
         al_equal(rtn, "rt_b_f32_vec_sum") or
         al_equal(rtn, "rt_b_f32_vec_dot") or

@@ -483,13 +483,11 @@
   ;; ---------------------------------------------------------------------------
   ;; 6. TLS 1.3 ALPN h2 Transport Adapter (split sending / receiving TLS state)
   ;; ---------------------------------------------------------------------------
-  ;; Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
-  ;; cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
+  ;; Consume an h2 TLS state through the one-shot handoff. On ALPN mismatch, close only if it is still live.
   (def grpc-h2-tls-transport ((conn tls/TLSConnection)) -> (? h2/H2Transport) (!io !actors !try)
-    (if (and (equal (tls/acr-tls-alpn conn) "h2") (not (tls/acr-tls-update-owed conn)))
-      (car (gt/tls-split conn))
-      (match conn
-        ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) (net/acr-tcp-close fd) nil))))
+    (if (equal (tls/acr-tls-alpn conn) "h2")
+      (let ((sp (gt/tls-split conn))) (if (null sp) nil (car sp)))
+      (progn (tls/acr-tls-close conn) nil)))
 
   ;; Build a GrpcTlsLink from a handshaken connection, failing closed (closing the socket) unless the
   ;; negotiated ALPN protocol is exactly "h2".
@@ -501,8 +499,9 @@
        nil)
       (t
        (let ((sp (gt/tls-split conn)))
-         (make-grpctlslink (car sp) (cdr sp) (tls/acr-tls-cipher conn) (tls/acr-tls-alpn conn)
-           (tls/acr-tls-peer-cert conn))))))
+         (if (null sp) nil
+           (make-grpctlslink (car sp) (cdr sp) (tls/acr-tls-cipher conn) (tls/acr-tls-alpn conn)
+             (tls/acr-tls-peer-cert conn)))))))
 
   ;; Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
   ;; acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.

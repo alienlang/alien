@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -539,7 +539,19 @@ pub fn xa_air_rt_parse_routine_hdr(form: Val) -> Val {
 
 /// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
-    ((fnm == "rt_sha256_blocks_shani") || (fnm == "rt_crc32c_hw"))
+    (
+        (fnm == "rt_sha256_blocks_shani") ||
+        (
+            (fnm == "rt_crc32c_hw") ||
+            (
+                (fnm == "rt_aead_hw_probe") ||
+                (
+                    (fnm == "rt_aead_aes128_ecb_hw") ||
+                    ((fnm == "rt_aead_aes128_gcm_hw") || (fnm == "rt_aead_chacha20_avx2"))
+                )
+            )
+        )
+    )
 }
 
 /// Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
@@ -555,12 +567,16 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_9 = xa_sb_put("rt_sb_longjmp", None, m_8);
     let m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9);
     let m_11 = xa_sb_put("rt_crc32c_hw", vec!["i64"], m_10);
-    let m_12 = xa_sb_put("rt_b_xa_try", vec!["val"], m_11);
-    let m_13 = xa_sb_put("rt_unwind_return", None, m_12);
-    let m_14 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_13);
-    let m_15 = xa_sb_put("rt_restore_heap_regs", None, m_14);
-    let m_16 = xa_sb_put("xa_init_program", None, m_15);
-    m_16
+    let m_12 = xa_sb_put("rt_aead_hw_probe", vec!["i64"], m_11);
+    let m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_12);
+    let m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_13);
+    let m_15 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_14);
+    let m_16 = xa_sb_put("rt_b_xa_try", vec!["val"], m_15);
+    let m_17 = xa_sb_put("rt_unwind_return", None, m_16);
+    let m_18 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_17);
+    let m_19 = xa_sb_put("rt_restore_heap_regs", None, m_18);
+    let m_20 = xa_sb_put("xa_init_program", None, m_19);
+    m_20
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1351,7 +1367,7 @@ pub fn xa_air_rt_s_guard(opc: Val, a: Val, b: Val, err_ref: Val, st: Val) -> Val
     cons(head(nx), xa_air_rt_close_blk(br, tail(nx)))
 }
 
-/// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+/// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
 /// Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 pub fn xa_air_rt_s_guards_loop(specs: Val, tmp: Val, err_ref: Val, nxt: Val, st: Val) -> Val {
     if specs.is_none() {
@@ -1359,8 +1375,8 @@ pub fn xa_air_rt_s_guards_loop(specs: Val, tmp: Val, err_ref: Val, nxt: Val, st:
     } else {
         let st1 = (if nxt.is_none() { st } else { xa_air_rt_open_blk(nxt, None, None, st) });
         let sp = head(specs);
-        if (head(sp) == "sub8") {
-            let r = xa_air_rt_emit1("lm_", "i64", "l.sub", vec![nth(1, sp), vec![sym("imm-i"), 8]], st1);
+        if (head(sp) == "subk") {
+            let r = xa_air_rt_emit1("lm_", "i64", "l.sub", vec![nth(1, sp), vec![sym("imm-i"), nth(2, sp)]], st1);
             xa_air_rt_s_guards_loop(tail(specs), head(head(r)), err_ref, None, tail(r))
         } else {
             let g = xa_air_rt_s_guard(head(sp), nth(1, sp), (if al_eq(nth(2, sp), sym("tmp")) { tmp } else { nth(2, sp) }), err_ref, st1);
@@ -1380,24 +1396,24 @@ pub fn xa_air_rt_s_guarded(specs: Val, st: Val) -> Val {
     xa_air_rt_open_blk(head(r), None, None, __th_2)
 }
 
-/// Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-/// "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
-/// rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
-/// traps and then idx u> len - 8 rejects both negative and too-large idx.
-pub fn xa_air_rt_s_idx_specs(mode: Val, len_2: Val, idx: Val, w: Val) -> Val {
+/// Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+/// "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
+/// Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
+/// and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+pub fn xa_air_rt_s_idx_specs(mode: Val, len_2: Val, idx: Val, span: Val) -> Val {
     let neg = vec!["l.lt", idx, vec![sym("imm-i"), 0]];
     let has_end = ((mode == "both") || (mode == "end"));
     if (!(al_truthy(&(has_end)) || (mode == "neg") || (mode == "none"))) {
         panic!("{}", concat("xa-air-rt: unknown typed Alien-S check mode ", mode.to_string()));
-    } else if ((w == 8) && al_truthy(&(has_end))) {
+    } else if ((span > 1) && al_truthy(&(has_end))) {
         vec![
-            vec!["l.lt", len_2, vec![sym("imm-i"), 8]],
-            vec!["sub8", len_2],
+            vec!["l.lt", len_2, vec![sym("imm-i"), span]],
+            vec!["subk", len_2, span],
             vec!["l.ugt", idx, sym("tmp")]
         ]
     } else if (mode == "none") {
         None
-    } else if (w == 8) {
+    } else if (span > 1) {
         vec![neg]
     } else if (mode == "both") {
         vec![neg, vec!["l.ge", idx, len_2]]
@@ -1433,6 +1449,84 @@ pub fn xa_air_rt_s_byte_put(mode: Val, ptr: Val, len_2: Val, idx: Val, val: Val,
     xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval))
 }
 
+/// Maps typed Alien-S access byte width (1, 2, 4, or 8) to its AIR-L integer memory type string.
+pub fn xa_air_rt_s_width_ty(w: Val) -> Val {
+    if (w == 1) {
+        "i8"
+    } else if (w == 2) {
+        "i16"
+    } else if (w == 4) {
+        "i32"
+    } else if (w == 8) {
+        "i64"
+    } else {
+        panic!("{}", concat("xa-air-rt: unsupported Alien-S width ", w.to_string()));
+    }
+}
+
+/// Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+pub fn xa_air_rt_s_add_off(idx: Val, off: Val, st: Val) -> Val {
+    if (off == 0) {
+        cons(idx, st)
+    } else {
+        let r = xa_air_rt_emit1("fo_", "i64", "l.add", vec![idx, vec![sym("imm-i"), off]], st);
+        cons(head(head(r)), tail(r))
+    }
+}
+
+/// Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
+/// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
+/// and zero-extends sub-64-bit loads.
+pub fn xa_air_rt_s_load_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx: Val, st: Val) -> Val {
+    let ok_off = if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) {
+        true
+    } else {
+        panic!("{}", concat("xa-air-rt: invalid Alien-S field offset ", off.to_string()))
+    };
+    let specs = xa_air_rt_s_idx_specs(mode, len_2, idx, (off + w));
+    let st1 = (if specs.is_none() { st } else { xa_air_rt_s_guarded(specs, st) });
+    let aoff = xa_air_rt_s_add_off(idx, off, st1);
+    let mty = xa_air_rt_s_width_ty(w);
+    let ld = xa_air_rt_emit1("ld_", mty, "l.load", vec![vec![sym("imm-type"), mty], ptr, head(aoff)], tail(aoff));
+    if (w == 8) {
+        ld
+    } else {
+        xa_air_rt_emit1("cv_", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], head(head(ld))], tail(ld))
+    }
+}
+
+/// Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
+/// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx: Val, val: Val, st: Val) -> Val {
+    let ok_off = if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) {
+        true
+    } else {
+        panic!("{}", concat("xa-air-rt: invalid Alien-S field offset ", off.to_string()))
+    };
+    let ispecs = xa_air_rt_s_idx_specs(mode, len_2, idx, (off + w));
+    let vmax = (if (w == 1) { 255 } else { (if (w == 2) { 65535 } else { (if (w == 4) { 4294967295 } else { -1 }) }) });
+    let specs = if (vmax >= 0) {
+        xa_append_fast(ispecs, vec![vec!["l.ugt", val, vec![sym("imm-i"), vmax]]])
+    } else {
+        ispecs
+    };
+    let st1 = (if specs.is_none() { st } else { xa_air_rt_s_guarded(specs, st) });
+    let aoff = xa_air_rt_s_add_off(idx, off, st1);
+    let mty = xa_air_rt_s_width_ty(w);
+    if (w == 8) {
+        xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), "i64"], ptr, head(aoff), val], tail(aoff))
+    } else {
+        let tval = xa_air_rt_emit1("cv_", mty, "l.trunc", vec![vec![sym("imm-type"), mty], val], tail(aoff));
+        xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), mty], ptr, head(aoff), head(head(tval))], tail(tval))
+    }
+}
+
+/// Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
+pub fn xa_air_rt_s_call_leaf(fnm: Val, vals: Val, st: Val) -> Val {
+    let ops = xa_air_rt_collect_ops(vals, None);
+    xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons(vec![sym("imm-sym"), fnm], ops), vec![vec!["nogc", true], vec!["eff", 99]], st)
+}
+
 /// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> Val {
     if (kind == sym("unop")) {
@@ -1466,6 +1560,10 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("s-load-u64")) {
         xa_air_rt_s_load_u64(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
+    } else if (kind == sym("s-load-w")) {
+        xa_air_rt_s_load_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
+    } else if (kind == sym("s-call-leaf")) {
+        xa_air_rt_s_call_leaf(extra, vals, st)
     } else if (kind == sym("load")) {
         xa_air_rt_emit1("ld_", extra, "l.load", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
     } else if (kind == sym("load-acq")) {
@@ -1497,7 +1595,11 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
             panic!("{}", concat("xa-air-rt: void/unknown call in expr: ", fnm))
         };
         let ops = xa_air_rt_collect_ops(vals, None);
-        xa_air_rt_emit1("cr_", rty, "call", cons(vec![sym("imm-sym"), fnm], ops), st)
+        if al_truthy(&(xa_air_rt_nogc_ext_p(fnm))) {
+            xa_air_rt_emit1_attrs("cr_", rty, "call.rt", cons(vec![sym("imm-sym"), fnm], ops), vec![vec!["nogc", true], vec!["eff", 3]], st)
+        } else {
+            xa_air_rt_emit1("cr_", rty, "call", cons(vec![sym("imm-sym"), fnm], ops), st)
+        }
     } else if (kind == sym("call-clo-expr")) {
         let ops = xa_air_rt_collect_ops(vals, None);
         xa_air_rt_emit1("cc_", "val", "call.clo", ops, st)
@@ -1569,6 +1671,8 @@ pub fn xa_air_rt_collect_ops(vals: Val, acc: Val) -> Val {
 pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> Val {
     if (kind == sym("s-byte-put")) {
         xa_air_rt_s_byte_put(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
+    } else if (kind == sym("s-put-w")) {
+        xa_air_rt_s_put_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     } else if (kind == sym("store")) {
         xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("store-rel")) {
@@ -2333,6 +2437,10 @@ fn xa_air_rt_step_expr_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("s-byte-at"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), None, kstk, st)
     } else if (hd == "xa-s-load-u64") {
         xa_air_rt_eval_args(sym("s-load-u64"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+    } else if (hd == "xa-s-load-w") {
+        xa_air_rt_eval_args(sym("s-load-w"), vec![nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), None, kstk, st)
+    } else if (hd == "xa-s-call-leaf") {
+        xa_air_rt_eval_args(sym("s-call-leaf"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
     } else if (hd == "load") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         let fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form));
@@ -2619,6 +2727,8 @@ fn xa_air_rt_step_stmt_ctl(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("tailcall-clo"), None, tail(form), true, kstk, st)
     } else if (hd == "xa-s-byte-put") {
         xa_air_rt_eval_args(sym("s-byte-put"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), true, kstk, st)
+    } else if (hd == "xa-s-put-w") {
+        xa_air_rt_eval_args(sym("s-put-w"), vec![nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), true, kstk, st)
     } else {
         xa_air_rt_step_stmt_mem(hd, form, kstk, st)
     }

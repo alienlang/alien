@@ -1295,6 +1295,10 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"}
 	} else if alEqual(name, "ffi-free-buf") {
 		return []any{2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"}
+	} else if alEqual(name, "ffi-secret-alloc") {
+		return []any{1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"}
+	} else if alEqual(name, "ffi-zeroize!") {
+		return []any{2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"}
 	} else if alEqual(name, "ffi-read-u8") {
 		return []any{2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"}
 	} else if alEqual(name, "ffi-write-u8") {
@@ -3874,6 +3878,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"u8-vec-sum",
 			"strbuf-len",
 			"ffi-alloc-buf",
+			"ffi-secret-alloc",
 		)) {
 			return 1
 		} else {
@@ -3904,6 +3909,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"ffi-ptr-add",
 				"ffi-read-i64",
 				"ffi-read-u8",
+				"ffi-zeroize!",
 			))) {
 			return 1
 		} else {

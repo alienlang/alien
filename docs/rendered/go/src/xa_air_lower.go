@@ -3222,6 +3222,10 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{1, 1, "rt_ffi_alloc_buf", "ffi"}
 	} else if alEqual(hn, "ffi-free-buf") {
 		return []any{2, 2, "rt_ffi_free_buf", "ffi"}
+	} else if alEqual(hn, "ffi-secret-alloc") {
+		return []any{1, 1, "rt_ffi_secret_alloc", "ffi"}
+	} else if alEqual(hn, "ffi-zeroize!") {
+		return []any{2, 2, "rt_ffi_zeroize", "ffi"}
 	} else if alEqual(hn, "ffi-read-u8") {
 		return []any{2, 2, "rt_ffi_read_u8", "ffi"}
 	} else if alEqual(hn, "ffi-write-u8") {

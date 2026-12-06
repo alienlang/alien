@@ -59,13 +59,7 @@
 ;; plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
 ;; thread context or an arena, or returns abnormally except by a noreturn trap.
 (def xa-air-pwf-safe-op-p (op)
-  (xa-str-in op "h.const" "h.refine" "l.add" "l.sub" "l.mul" "l.and" "l.or" "l.xor" "l.shl" "l.shr" "l.sar" "l.neg"
-    "l.not" "l.add.ovf" "l.sub.ovf" "l.mul.ovf" "l.add.c" "l.sub.c" "l.mulh" "l.umulh" "l.sdiv" "l.srem" "l.udiv"
-    "l.urem" "l.eq" "l.ne" "l.lt" "l.le" "l.gt" "l.ge" "l.ult" "l.ule" "l.ugt" "l.uge" "l.select" "l.copy"
-    "l.load" "l.loadx" "l.load.imm" "l.tc.load" "l.store" "l.storex" "l.fix.word" "l.val.bits" "l.tag" "l.untag"
-    "l.i64.to.ptr" "l.ptr.to.i64" "l.ptr.add" "l.trunc" "l.zext" "l.sext" "l.fadd" "l.fsub" "l.fmul" "l.fdiv"
-    "l.fsqrt" "l.fma" "l.fmsub" "l.fcmp" "l.cvt.i64.f64" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32"
-    "l.bitcast" "l.bits.f64" "l.f64.bits" "l.clz" "l.ctz" "l.popcnt" "l.bswap" "l.rotr32" "l.nop"))
+  (or (equal op "h.const") (equal op "h.refine") (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.neg") (equal op "l.not") (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf") (equal op "l.add.c") (equal op "l.sub.c") (equal op "l.mulh") (equal op "l.umulh") (equal op "l.sdiv") (equal op "l.srem") (equal op "l.udiv") (equal op "l.urem") (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.select") (equal op "l.copy") (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm") (equal op "l.tc.load") (equal op "l.store") (equal op "l.storex") (equal op "l.fix.word") (equal op "l.val.bits") (equal op "l.tag") (equal op "l.untag") (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.ptr.add") (equal op "l.trunc") (equal op "l.zext") (equal op "l.sext") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fcmp") (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64") (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32") (equal op "l.bitcast") (equal op "l.bits.f64") (equal op "l.f64.bits") (equal op "l.clz") (equal op "l.ctz") (equal op "l.popcnt") (equal op "l.bswap") (equal op "l.rotr32") (equal op "l.nop")))
 
 ;; True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
 (def xa-air-pwf-safe-inst-p (ins)
@@ -244,8 +238,14 @@
 ;; Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
 (def xa-air-pwf-skip-op-p (ins)
   (let ((op (xa-air-pwf-op ins)))
-    (or (xa-str-in op "l.val.bits" "l.and" "l.eq" "l.ne" "l.load" "l.sub" "h.const")
-        (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_vec_writable")))))
+    (or (equal op "l.val.bits")
+      (equal op "l.and")
+      (equal op "l.eq")
+      (equal op "l.ne")
+      (equal op "l.load")
+      (equal op "l.sub")
+      (equal op "h.const")
+      (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_vec_writable")))))
 
 ;; True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only
 ;; inside the skipped blocks (`uses` counts the whole function, `lu` the skipped blocks).

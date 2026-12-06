@@ -800,7 +800,12 @@ export function xaAirM4bNonjitStubsIr(rtNames: unknown): unknown {
       ? xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret())
       : a2
   );
-  return reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
+  const base = reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
+  if (al_truthy(xaRtAeadNeededP(rtNames))) {
+    return xaAppendFast(base, xaRtAeadX64Ir());
+  } else {
+    return base;
+  }
 }
 
 /** Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries. */
@@ -812,31 +817,34 @@ export function xaAirM4bJitErrI64Stubs(i: unknown, acc: unknown): unknown {
   }
 }
 
-/** Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b. */
+/** Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) and AEAD HW leaves for M4b. */
 export function xaAirM4bJitCompatIr(): unknown {
-  return reverse(
-    xaAirM4bJitErrI64Stubs(0n, xaAsm(
-      null,
-      label("rt_bytes_notstr"),
-      jmp("rt_err_not_str"),
-      label("rt_f64_xmm0_to_int"),
-      movqRx(1n, 0n),
-      shrRi(1n, 52n),
-      andRi(1n, 2047n),
-      cmpRi(1n, 2047n),
-      jcc("e", "rt_err_type"),
-      cvttsd2siRx(7n, 0n),
-      movRi(1n, 1n),
-      shlRi(1n, 63n),
-      cmpRr(7n, 1n),
-      jcc("ne", "rt_i64_to_val"),
-      movqRx(1n, 0n),
-      movRi(2n, 50144n),
-      shlRi(2n, 48n),
-      cmpRr(1n, 2n),
-      jcc("ne", "rt_err_type"),
-      jmp("rt_i64_to_val")
-    ))
+  return xaAppendFast(
+    reverse(
+      xaAirM4bJitErrI64Stubs(0n, xaAsm(
+        null,
+        label("rt_bytes_notstr"),
+        jmp("rt_err_not_str"),
+        label("rt_f64_xmm0_to_int"),
+        movqRx(1n, 0n),
+        shrRi(1n, 52n),
+        andRi(1n, 2047n),
+        cmpRi(1n, 2047n),
+        jcc("e", "rt_err_type"),
+        cvttsd2siRx(7n, 0n),
+        movRi(1n, 1n),
+        shlRi(1n, 63n),
+        cmpRr(7n, 1n),
+        jcc("ne", "rt_i64_to_val"),
+        movqRx(1n, 0n),
+        movRi(2n, 50144n),
+        shlRi(2n, 48n),
+        cmpRr(1n, 2n),
+        jcc("ne", "rt_err_type"),
+        jmp("rt_i64_to_val")
+      ))
+    ),
+    xaRtAeadX64Ir()
   );
 }
 

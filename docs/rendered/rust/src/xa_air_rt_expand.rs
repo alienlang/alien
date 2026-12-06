@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -94,7 +94,7 @@ pub fn xa_air_rt_s_params(ps: Val, env: Val, abi_rev: Val, ptr_rev: Val) -> Val 
             let len_2 = string_to_symbol(concat("xa-s-len-", nm));
             let ptr = string_to_symbol(concat("xa-s-ptr-", nm));
             let mut_ = (ty == vec![sym("slice"), sym("u8"), sym("mut")]);
-            xa_air_rt_s_params(tail(ps), xa_sb_put(nm, vec![ptr, len_2, mut_], env), cons(vec![len_2, sym("i64")], cons(vec![base, sym("i64")], abi_rev)), cons(vec![ptr, sym("ptr"), vec![sym("i64->ptr"), base]], ptr_rev))
+            xa_air_rt_s_params(tail(ps), xa_sb_put(nm, vec![ptr, len_2, mut_, base], env), cons(vec![len_2, sym("i64")], cons(vec![base, sym("i64")], abi_rev)), cons(vec![ptr, sym("ptr"), vec![sym("i64->ptr"), base]], ptr_rev))
         } else {
             panic!("{}", "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter");
         }
@@ -472,7 +472,7 @@ pub fn xa_air_rt_s_syms(stk: Val, acc: Val) -> Val {
 }
 
 /// Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
-/// at, at-unchecked or load-u64 yield loaded data, so neither their slice nor their index symbols count.
+/// slice/field loads yield loaded data, so neither their slice nor their index symbols count.
 pub fn xa_air_rt_s_flow_syms(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
@@ -483,7 +483,17 @@ pub fn xa_air_rt_s_flow_syms(stk: Val, acc: Val) -> Val {
             cons(head(stk), acc)
         })
     } else if (pairp(head(stk)) &&
-        al_truthy(&(xa_air_rt_in_list_p(head(head(stk)), vec![sym("at"), sym("at-unchecked"), sym("load-u64")])))) {
+        al_truthy(&(xa_air_rt_in_list_p(
+            head(head(stk)),
+            vec![
+                sym("at"),
+                sym("at-unchecked"),
+                sym("load-u16"),
+                sym("load-u32"),
+                sym("load-u64"),
+                sym("field-get")
+            ]
+        )))) {
         xa_air_rt_s_flow_syms(tail(stk), acc)
     } else if pairp(head(stk)) {
         xa_air_rt_s_flow_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
@@ -561,9 +571,9 @@ pub fn xa_air_rt_s_rel_binds(bs: Val, rel: Val, changed: Val) -> Val {
     }
 }
 
-/// One relevance pass over a worklist of source forms: index operands of at/load-u64/put! are relevant; relevance
-/// flows both ways across assignments and bindings and to every symbol of a comparison that mentions a relevant
-/// one. Returns (changed . rel).
+/// One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
+/// relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
+/// relevant one. Returns (changed . rel).
 pub fn xa_air_rt_s_rel_pass(stk: Val, rel: Val, changed: Val) -> Val {
     if stk.is_none() {
         cons(changed, rel)
@@ -574,7 +584,20 @@ pub fn xa_air_rt_s_rel_pass(stk: Val, rel: Val, changed: Val) -> Val {
         } else {
             let op = head(f);
             let n = xa_list_len(f);
-            let r = (if ((al_eq(op, sym("at")) || al_eq(op, sym("load-u64")) || al_eq(op, sym("put!"))) && (n >= 3)) { xa_air_rt_s_rel_add(xa_air_rt_s_syms(vec![nth(2, f)], None), rel, changed) } else { (if (al_eq(op, sym("set!")) && (n == 3) && symbolp(nth(1, f))) { xa_air_rt_s_rel_flow(nth(1, f), nth(2, f), rel, changed) } else { (if ((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2)) { xa_air_rt_s_rel_binds(nth(1, f), rel, changed) } else { (if ((n == 3) &&
+            let r = (if (al_truthy(&(xa_air_rt_in_list_p(
+                    op,
+                    vec![
+                        sym("at"),
+                        sym("load-u16"),
+                        sym("load-u32"),
+                        sym("load-u64"),
+                        sym("put!"),
+                        sym("put-u16!"),
+                        sym("put-u32!"),
+                        sym("put-u64!")
+                    ]
+                ))) &&
+                (n >= 3)) { xa_air_rt_s_rel_add(xa_air_rt_s_syms(vec![nth(2, f)], None), rel, changed) } else { (if ((al_eq(op, sym("field-get")) || al_eq(op, sym("field-put!"))) && (n >= 5)) { xa_air_rt_s_rel_add(xa_air_rt_s_syms(vec![nth(4, f)], None), rel, changed) } else { (if (al_eq(op, sym("set!")) && (n == 3) && symbolp(nth(1, f))) { xa_air_rt_s_rel_flow(nth(1, f), nth(2, f), rel, changed) } else { (if ((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2)) { xa_air_rt_s_rel_binds(nth(1, f), rel, changed) } else { (if ((n == 3) &&
                 al_truthy(&(xa_air_rt_in_list_p(
                     op,
                     vec![
@@ -596,7 +619,7 @@ pub fn xa_air_rt_s_rel_pass(stk: Val, rel: Val, changed: Val) -> Val {
                 } else {
                     cons(changed, rel)
                 }
-            } } else { cons(changed, rel) }) }) }) });
+            } } else { cons(changed, rel) }) }) }) }) });
             xa_air_rt_s_rel_pass(xa_append_fast((if pairp(op) { f } else { tail(f) }), tail(stk)), tail(r), head(r))
         }
     }
@@ -669,10 +692,58 @@ pub fn xa_air_rt_s_small_lit(x: Val) -> Val {
     }
 }
 
-/// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal.
+/// Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil.
+pub fn xa_air_rt_s_const_form(x: Val, env: Val) -> Val {
+    let stbl = xa_sb_get_val("xa-s-structs", env);
+    if (stbl.is_none() || (!pairp(x))) {
+        None
+    } else if (al_truthy(&(xa_air_rt_s_form_p(x, 2))) && al_eq(head(x), sym("sizeof")) && symbolp(nth(1, x))) {
+        let se = xa_sb_get(symbol_to_string(nth(1, x)), stbl);
+        if se.is_none() {
+            None
+        } else {
+            nth(0, tail(se))
+        }
+    } else if (al_truthy(&(xa_air_rt_s_form_p(x, 3))) &&
+        al_eq(head(x), sym("offsetof")) &&
+        symbolp(nth(1, x)) &&
+        symbolp(nth(2, x))) {
+        let se = xa_sb_get(symbol_to_string(nth(1, x)), stbl);
+        if se.is_none() {
+            None
+        } else {
+            let fe = xa_sb_get(symbol_to_string(nth(2, x)), nth(2, tail(se)));
+            if fe.is_none() {
+                None
+            } else {
+                nth(0, tail(fe))
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil.
+pub fn xa_air_rt_s_small_lit_env(x: Val, env: Val) -> Val {
+    let k = xa_air_rt_s_small_lit(x);
+    if (!k.is_none()) {
+        k
+    } else {
+        let ck = xa_air_rt_s_const_form(x, env);
+        if ((!ck.is_none()) && al_truthy(&(xa_air_rt_s_small_p(ck)))) {
+            ck
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const.
 pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
-    if (!xa_air_rt_s_small_lit(x).is_none()) {
-        cons(xa_air_rt_s_zero(), x)
+    let k = xa_air_rt_s_small_lit_env(x, env);
+    if (!k.is_none()) {
+        cons(xa_air_rt_s_zero(), k)
     } else if symbolp(x) {
         let e = (if x.is_none() { None } else { xa_sb_get(symbol_to_string(x), env) });
         if ((!e.is_none()) && al_eq(tail(e), sym("i64"))) {
@@ -694,15 +765,15 @@ pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
 
 /// Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 /// Returns (innermost-term . constants innermost-first).
-pub fn xa_air_rt_s_lin_peel(x: Val, ks: Val) -> Val {
+pub fn xa_air_rt_s_lin_peel(x: Val, env: Val, ks: Val) -> Val {
     if (al_truthy(&(xa_air_rt_s_form_p(x, 3))) &&
         (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-")))) {
-        let kr = xa_air_rt_s_small_lit(nth(2, x));
-        let kl = (if al_eq(head(x), sym("+")) { xa_air_rt_s_small_lit(nth(1, x)) } else { None });
+        let kr = xa_air_rt_s_small_lit_env(nth(2, x), env);
+        let kl = (if al_eq(head(x), sym("+")) { xa_air_rt_s_small_lit_env(nth(1, x), env) } else { None });
         if (!kr.is_none()) {
-            xa_air_rt_s_lin_peel(nth(1, x), cons((if al_eq(head(x), sym("+")) { kr } else { (0 - kr) }), ks))
+            xa_air_rt_s_lin_peel(nth(1, x), env, cons((if al_eq(head(x), sym("+")) { kr } else { (0 - kr) }), ks))
         } else if (!kl.is_none()) {
-            xa_air_rt_s_lin_peel(nth(2, x), cons(kl, ks))
+            xa_air_rt_s_lin_peel(nth(2, x), env, cons(kl, ks))
         } else {
             cons(x, ks)
         }
@@ -727,7 +798,7 @@ pub fn xa_air_rt_s_lin_sum(fs: Val, p: Val, k: Val, ks: Val) -> Val {
 
 /// Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
 pub fn xa_air_rt_s_lin(x: Val, env: Val, fs: Val) -> Val {
-    let pk = xa_air_rt_s_lin_peel(x, None);
+    let pk = xa_air_rt_s_lin_peel(x, env, None);
     let base = xa_air_rt_s_lin_atom(head(pk), env);
     if base.is_none() {
         None
@@ -1037,8 +1108,30 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
                     vec![sym("xa-s-load-u64"), mode, head(sl), nth(1, sl), idx]
                 }
             )
-        } else if (al_eq(op, sym("ctz")) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
-            cons(sym("i64"), vec![sym("ctz"), xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs)])
+        } else if ((al_eq(op, sym("load-u16")) || al_eq(op, sym("load-u32"))) &&
+            al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
+            let w = (if al_eq(op, sym("load-u16")) { 2 } else { 4 });
+            let sl = xa_air_rt_s_slice(nth(1, x), env);
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs);
+            cons(sym("i64"), vec![sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx])
+        } else if (al_eq(op, sym("sizeof")) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
+            cons(sym("i64"), nth(0, xa_air_rt_s_lookup_struct(nth(1, x), env)))
+        } else if (al_eq(op, sym("offsetof")) && al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
+            cons(sym("i64"), nth(0, xa_air_rt_s_lookup_field(nth(1, x), nth(2, x), env)))
+        } else if (al_eq(op, sym("field-get")) && al_truthy(&(xa_air_rt_s_form_p(x, 5)))) {
+            let fld = xa_air_rt_s_lookup_field(nth(1, x), nth(2, x), env);
+            let off = nth(0, fld);
+            let w = nth(1, fld);
+            let sl = xa_air_rt_s_slice(nth(3, x), env);
+            let idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs);
+            cons(sym("i64"), vec![sym("xa-s-load-w"), w, off, mode, head(sl), nth(1, sl), idx])
+        } else if (al_eq(op, sym("call-leaf")) && (xa_list_len(x) >= 2)) {
+            cons(sym("i64"), xa_air_rt_s_expand_call_leaf(nth(1, x), tail(tail(x)), env, fs))
+        } else if (al_truthy(&(xa_air_rt_s_unop_p(op))) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
+            let e = xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs);
+            cons(sym("i64"), (if al_eq(op, sym("bit-not")) { vec![sym("xor"), e, -1] } else { vec![op, e] }))
         } else if (al_eq(op, sym("if")) && al_truthy(&(xa_air_rt_s_form_p(x, 4)))) {
             let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs);
             let a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), true, env, fs));
@@ -1051,7 +1144,16 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
         } else if (al_truthy(&(xa_air_rt_s_form_p(x, 3))) && al_truthy(&(xa_air_rt_s_binop_p(op)))) {
             let math = xa_air_rt_in_list_p(
                 op,
-                vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")]
+                vec![
+                    sym("+"),
+                    sym("-"),
+                    sym("*"),
+                    sym("umulh"),
+                    sym("mulh"),
+                    sym("bit-and"),
+                    sym("bit-or"),
+                    sym("bit-xor")
+                ]
             );
             let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs);
             let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
@@ -1071,6 +1173,14 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
     }
 }
 
+/// Returns true if op is a whitelisted total 64-bit unary ALU operator.
+pub fn xa_air_rt_s_unop_p(op: Val) -> Val {
+    xa_air_rt_in_list_p(
+        op,
+        vec![sym("ctz"), sym("clz"), sym("popcnt"), sym("bswap64"), sym("neg"), sym("bit-not")]
+    )
+}
+
 /// Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
 pub fn xa_air_rt_s_binop_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
@@ -1079,6 +1189,8 @@ pub fn xa_air_rt_s_binop_p(op: Val) -> Val {
             sym("+"),
             sym("-"),
             sym("*"),
+            sym("umulh"),
+            sym("mulh"),
             sym("bit-and"),
             sym("bit-or"),
             sym("bit-xor"),
@@ -1255,6 +1367,23 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
             let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs);
             vec![vec![sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
+        } else if ((al_eq(op, sym("put-u16!")) || al_eq(op, sym("put-u32!")) || al_eq(op, sym("put-u64!"))) &&
+            (n == 4)) {
+            let w = (if al_eq(op, sym("put-u16!")) { 2 } else { (if al_eq(op, sym("put-u32!")) { 4 } else { 8 }) });
+            let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs);
+            vec![vec![sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
+        } else if (al_eq(op, sym("field-put!")) && (n == 6)) {
+            let fld = xa_air_rt_s_lookup_field(nth(1, x), nth(2, x), env);
+            let off = nth(0, fld);
+            let w = nth(1, fld);
+            let sl = xa_air_rt_s_mut_slice(nth(3, x), env);
+            let idx = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs);
+            let val = xa_air_rt_s_expr(nth(5, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(4, x), sl, (off + w), env, fs);
+            vec![vec![sym("xa-s-put-w"), w, off, mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
         } else if (al_eq(op, sym("break")) && (n == 1)) {
             if al_eq(brk, sym("none")) {
                 panic!("{}", "Alien-S: break outside while");
@@ -1298,8 +1427,304 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
     }
 }
 
-/// Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
-pub fn xa_air_rt_s_expand(form: Val) -> Val {
+/// Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
+pub fn xa_air_rt_s_lookup_struct(sname: Val, env: Val) -> Val {
+    let nm = xa_air_rt_s_name(sname);
+    let stbl = xa_sb_get_val("xa-s-structs", env);
+    let e = (if stbl.is_none() { None } else { xa_sb_get(nm, stbl) });
+    if e.is_none() {
+        panic!("{}", concat("Alien-S: unknown struct-layout ", nm));
+    } else {
+        tail(e)
+    }
+}
+
+/// Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
+pub fn xa_air_rt_s_lookup_field(sname: Val, fname: Val, env: Val) -> Val {
+    let sd = xa_air_rt_s_lookup_struct(sname, env);
+    let fnm = xa_air_rt_s_name(fname);
+    let fe = xa_sb_get(fnm, nth(2, sd));
+    if fe.is_none() {
+        panic!("{}", concat("Alien-S: unknown field ", fnm, " in struct-layout ", xa_air_rt_s_name(sname)));
+    } else {
+        tail(fe)
+    }
+}
+
+/// Returns the byte width of a supported struct-layout field type (`u8`/`u16`/`u32`/`u64`/`i64`) or errors.
+pub fn xa_air_rt_s_field_width(ty: Val) -> Val {
+    if al_eq(ty, sym("u8")) {
+        1
+    } else if al_eq(ty, sym("u16")) {
+        2
+    } else if al_eq(ty, sym("u32")) {
+        4
+    } else if (al_eq(ty, sym("u64")) || al_eq(ty, sym("i64"))) {
+        8
+    } else {
+        panic!("{}", "Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64");
+    }
+}
+
+/// Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
+pub fn xa_air_rt_s_align_up(off: Val, align: Val) -> Val {
+    let rem = al_mod(off, align);
+    if (rem == 0) {
+        off
+    } else {
+        (off + (align - rem))
+    }
+}
+
+/// Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment.
+pub fn xa_air_rt_s_parse_fields(fs: Val, packed_p: Val, off: Val, maxa: Val, fmap: Val) -> Val {
+    if fs.is_none() {
+        let tot = (if al_truthy(&(packed_p)) { off } else { xa_air_rt_s_align_up(off, maxa) });
+        if (tot > 65536) {
+            panic!("{}", "Alien-S: struct-layout exceeds 65536-byte limit");
+        } else {
+            vec![tot, maxa, fmap]
+        }
+    } else {
+        let f = head(fs);
+        let ok = if al_truthy(&(xa_air_rt_s_form_p(f, 2))) {
+            true
+        } else {
+            panic!("{}", "Alien-S: expected (field type) in struct-layout")
+        };
+        let fnm = xa_air_rt_s_name(head(f));
+        let dup = if (xa_sb_get(fnm, fmap)).is_none() {
+            true
+        } else {
+            panic!("{}", concat("Alien-S: duplicate struct field ", fnm))
+        };
+        let w = xa_air_rt_s_field_width(nth(1, f));
+        let fa = (if al_truthy(&(packed_p)) { 1 } else { w });
+        let aoff = xa_air_rt_s_align_up(off, fa);
+        let nmaxa = (if (fa > maxa) { fa } else { maxa });
+        xa_air_rt_s_parse_fields(tail(fs), packed_p, (aoff + w), nmaxa, xa_sb_put(fnm, vec![aoff, w], fmap))
+    }
+}
+
+/// Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
+pub fn xa_air_rt_s_parse_struct(form: Val, stbl: Val) -> Val {
+    let rest = tail(form);
+    let packed_p = (pairp(rest) && (symbolp(head(rest)) && (symbol_to_string(head(rest)) == ":packed")));
+    let after = (if al_truthy(&(packed_p)) { tail(rest) } else { rest });
+    if (!(pairp(after) && pairp(tail(after)))) {
+        panic!("{}", "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)");
+    } else {
+        let snm = xa_air_rt_s_name(head(after));
+        let dup = if (xa_sb_get(snm, stbl)).is_none() {
+            true
+        } else {
+            panic!("{}", concat("Alien-S: duplicate struct-layout ", snm))
+        };
+        let desc = xa_air_rt_s_parse_fields(tail(after), packed_p, 0, 1, HashMap::new());
+        xa_sb_put(snm, desc, stbl)
+    }
+}
+
+/// Returns true if `s` starts with prefix `pfx`.
+pub fn xa_air_rt_s_pfx_p(s: Val, pfx: Val) -> Val {
+    let n = pfx.len();
+    (
+        (s.len() >= n) &&
+        ((&s[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
+    )
+}
+
+/// Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
+pub fn xa_air_rt_s_mod_fn_name(x: Val) -> Val {
+    let nm = xa_air_rt_s_name(x);
+    if (al_truthy(&(xa_air_rt_s_pfx_p(nm, "rt_"))) ||
+        al_truthy(&(xa_air_rt_s_pfx_p(nm, "_"))) ||
+        al_truthy(&(xa_air_rt_s_pfx_p(nm, "xa_"))) ||
+        al_truthy(&(xa_air_rt_s_pfx_p(nm, "m4b_"))) ||
+        al_truthy(&(xa_air_rt_s_pfx_p(nm, "acr_"))) ||
+        al_truthy(&(xa_air_rt_s_pfx_p(nm, "xfn_"))) ||
+        al_truthy(&(xa_air_rt_s_pfx_p(nm, "alien_"))) ||
+        (nm == "main")) {
+        panic!("{}", concat("Alien-S: reserved leaf name ", nm));
+    } else {
+        nm
+    }
+}
+
+/// Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
+pub fn xa_air_rt_s_param_kinds(ps: Val, kinds_rev: Val, nwords: Val) -> Val {
+    if ps.is_none() {
+        if (nwords > 6) {
+            panic!("{}", "Alien-S: leaf exceeds 6 flattened ABI parameter words");
+        } else {
+            reverse(kinds_rev)
+        }
+    } else {
+        let p = head(ps);
+        let ok = if al_truthy(&(xa_air_rt_s_form_p(p, 2))) {
+            true
+        } else {
+            panic!("{}", "Alien-S: expected (name type) parameter")
+        };
+        let ty = nth(1, p);
+        if al_eq(ty, sym("i64")) {
+            xa_air_rt_s_param_kinds(tail(ps), cons(sym("i64"), kinds_rev), al_wrap((nwords + 1)))
+        } else if (ty == vec![sym("slice"), sym("u8")]) {
+            xa_air_rt_s_param_kinds(tail(ps), cons(sym("slice-ro"), kinds_rev), al_wrap((nwords + 2)))
+        } else if (ty == vec![sym("slice"), sym("u8"), sym("mut")]) {
+            xa_air_rt_s_param_kinds(tail(ps), cons(sym("slice-mut"), kinds_rev), al_wrap((nwords + 2)))
+        } else {
+            panic!("{}", "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter");
+        }
+    }
+}
+
+/// Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
+pub fn xa_air_rt_s_call_args(args: Val, kinds: Val, env: Val, fs: Val, seen_sl: Val, acc: Val) -> Val {
+    if (args.is_none() && kinds.is_none()) {
+        reverse(acc)
+    } else if (args.is_none() || kinds.is_none()) {
+        panic!("{}", "Alien-S: call-leaf argument count mismatch");
+    } else {
+        let a = head(args);
+        let k = head(kinds);
+        if al_eq(k, sym("i64")) {
+            xa_air_rt_s_call_args(tail(args), tail(kinds), env, fs, seen_sl, cons(xa_air_rt_s_expr(a, sym("i64"), env, fs), acc))
+        } else if (al_eq(k, sym("slice-ro")) || al_eq(k, sym("slice-mut"))) {
+            let sl = if al_eq(k, sym("slice-mut")) {
+                xa_air_rt_s_mut_slice(a, env)
+            } else {
+                xa_air_rt_s_slice(a, env)
+            };
+            let snm = xa_air_rt_s_name(a);
+            let prev = xa_sb_get(snm, seen_sl);
+            let is_mut = al_eq(k, sym("slice-mut"));
+            let alias_ok = if ((!prev.is_none()) && (al_truthy(&(is_mut)) || al_truthy(&(tail(prev))))) {
+                panic!("{}", concat("Alien-S: call-leaf passes same slice twice with mutable access: ", snm))
+            } else {
+                true
+            };
+            let seen1 = xa_sb_put(
+                snm,
+                if al_truthy(&(is_mut)) {
+                    is_mut
+                } else {
+                    (if (!prev.is_none()) { tail(prev) } else { None })
+                },
+                seen_sl
+            );
+            xa_air_rt_s_call_args(tail(args), tail(kinds), env, fs, seen1, cons(nth(1, sl), cons(nth(3, sl), acc)))
+        } else {
+            panic!("{}", "Alien-S: internal invalid call-leaf parameter kind");
+        }
+    }
+}
+
+/// Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -> Val {
+    let cnm = xa_air_rt_s_name(callee);
+    let ftbl = xa_sb_get_val("xa-s-fns", env);
+    let e = (if ftbl.is_none() { None } else { xa_sb_get(cnm, ftbl) });
+    if e.is_none() {
+        panic!("{}", concat("Alien-S: unknown call-leaf callee ", cnm));
+    } else {
+        cons(
+            sym("xa-s-call-leaf"),
+            cons(cnm, xa_air_rt_s_call_args(args, tail(e), env, fs, HashMap::new(), None))
+        )
+    }
+}
+
+/// Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
+pub fn xa_air_rt_s_collect_calls(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if (!pairp(head(stk))) {
+        xa_air_rt_s_collect_calls(tail(stk), acc)
+    } else if (al_truthy(&(xa_air_proper_list_p(head(stk)))) &&
+        (xa_list_len(head(stk)) >= 2) &&
+        al_eq(head(head(stk)), sym("call-leaf")) &&
+        symbolp(nth(1, head(stk)))) {
+        let cnm = symbol_to_string(nth(1, head(stk)));
+        let acc1 = (if al_truthy(&(xa_air_rt_in_list_p(cnm, acc))) { acc } else { cons(cnm, acc) });
+        xa_air_rt_s_collect_calls(xa_append_fast(tail(tail(head(stk))), tail(stk)), acc1)
+    } else {
+        xa_air_rt_s_collect_calls(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+    }
+}
+
+/// Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+pub fn xa_air_rt_s_dag_dfs(stk: Val, edges: Val, state: Val) -> Val {
+    if stk.is_none() {
+        state
+    } else {
+        let top = head(stk);
+        let kind = head(top);
+        let nm = tail(top);
+        if al_eq(kind, sym("done")) {
+            xa_air_rt_s_dag_dfs(tail(stk), edges, xa_sb_put(nm, sym("black"), state))
+        } else if al_eq(xa_sb_get_val(nm, state), sym("gray")) {
+            panic!("{}", concat("Alien-S: recursive call-leaf cycle involving ", nm));
+        } else if al_eq(xa_sb_get_val(nm, state), sym("black")) {
+            xa_air_rt_s_dag_dfs(tail(stk), edges, state)
+        } else {
+            let callees = xa_sb_get_val(nm, edges);
+            xa_air_rt_s_dag_dfs(xa_air_rt_s_push_visits(callees, cons(cons(sym("done"), nm), tail(stk))), edges, xa_sb_put(nm, sym("gray"), state))
+        }
+    }
+}
+
+/// Pushes `(visit . callee)` entries onto the DFS worklist.
+pub fn xa_air_rt_s_push_visits(cs: Val, stk: Val) -> Val {
+    if cs.is_none() {
+        stk
+    } else {
+        xa_air_rt_s_push_visits(tail(cs), cons(cons(sym("visit"), head(cs)), stk))
+    }
+}
+
+/// Checks every leaf in `names` for acyclicity in `edges`.
+pub fn xa_air_rt_s_check_dag(names: Val, edges: Val, state: Val) -> Val {
+    if names.is_none() {
+        true
+    } else {
+        xa_air_rt_s_check_dag(tail(names), edges, xa_air_rt_s_dag_dfs(vec![cons(sym("visit"), head(names))], edges, state))
+    }
+}
+
+/// Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
+pub fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: Val, names: Val) -> Val {
+    if forms.is_none() {
+        vec![stbl, ftbl, edges, reverse(defs), reverse(names)]
+    } else {
+        let f = head(forms);
+        if (!(pairp(f) && al_truthy(&(xa_air_proper_list_p(f))))) {
+            panic!("{}", "Alien-S: expected (struct-layout ...) or (def ...) in module");
+        } else if al_eq(head(f), sym("struct-layout")) {
+            xa_air_rt_s_scan_mod(tail(forms), xa_air_rt_s_parse_struct(f, stbl), ftbl, edges, defs, names)
+        } else if (al_eq(head(f), sym("def")) &&
+            (xa_list_len(f) >= 6) &&
+            al_truthy(&(xa_air_proper_list_p(nth(2, f)))) &&
+            al_eq(nth(3, f), sym("->")) &&
+            al_eq(nth(4, f), sym("i64"))) {
+            let nm = xa_air_rt_s_mod_fn_name(nth(1, f));
+            let dup = if (xa_sb_get(nm, ftbl)).is_none() {
+                true
+            } else {
+                panic!("{}", concat("Alien-S: duplicate leaf def ", nm))
+            };
+            let kinds = xa_air_rt_s_param_kinds(nth(2, f), None, 0);
+            let src = tail(tail(tail(tail(tail(f)))));
+            let cs = xa_air_rt_s_collect_calls(src, None);
+            xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, kinds, ftbl), xa_sb_put(nm, cs, edges), cons(f, defs), cons(nm, names))
+        } else {
+            panic!("{}", "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
+        }
+    }
+}
+
+/// Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
+pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val) -> Val {
     if (!(pairp(form) &&
         al_truthy(&(xa_air_proper_list_p(form))) &&
         (xa_list_len(form) >= 6) &&
@@ -1312,11 +1737,13 @@ pub fn xa_air_rt_s_expand(form: Val) -> Val {
         let name = xa_air_rt_s_name(nth(1, form));
         let p = xa_air_rt_s_params(nth(2, form), HashMap::new(), None, None);
         let src = tail(tail(tail(tail(tail(form)))));
-        let env = xa_sb_put(
+        let env0 = xa_sb_put(
             "xa-s-rel",
             xa_air_rt_s_relevant(src, xa_air_rt_s_slice_syms(nth(2, form), None)),
             nth(0, p)
         );
+        let env1 = (if stbl.is_none() { env0 } else { xa_sb_put("xa-s-structs", stbl, env0) });
+        let env = (if ftbl.is_none() { env1 } else { xa_sb_put("xa-s-fns", ftbl, env1) });
         let body = nth(0, xa_air_rt_s_stmts(src, env, None, sym("none"), None, None));
         let ptrs = nth(2, p);
         let stmts = (if ptrs.is_none() { body } else { vec![cons(sym("let"), cons(ptrs, body))] });
@@ -1332,5 +1759,31 @@ pub fn xa_air_rt_s_expand(form: Val) -> Val {
             stmts
         )
     }
+}
+
+/// Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
+pub fn xa_air_rt_s_expand(form: Val) -> Val {
+    xa_air_rt_s_expand_in(form, None, None)
+}
+
+/// Expands all def forms in a scanned module into routine ASTs in declaration order.
+pub fn xa_air_rt_s_expand_defs(defs: Val, stbl: Val, ftbl: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_s_expand_defs(tail(defs), stbl, ftbl, cons(xa_air_rt_s_expand_in(head(defs), stbl, ftbl), acc))
+    }
+}
+
+/// Expands a typed Alien-S module containing `(struct-layout ...)` and `(def ...)` leaves into noguard routines.
+pub fn xa_air_rt_s_expand_mod(forms: Val) -> Val {
+    let sc = xa_air_rt_s_scan_mod(forms, HashMap::new(), HashMap::new(), HashMap::new(), None, None);
+    let stbl = nth(0, sc);
+    let ftbl = nth(1, sc);
+    let edges = nth(2, sc);
+    let defs = nth(3, sc);
+    let names = nth(4, sc);
+    let dag_ok = xa_air_rt_s_check_dag(names, edges, HashMap::new());
+    xa_air_rt_s_expand_defs(defs, stbl, ftbl, None)
 }
 

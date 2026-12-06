@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -294,6 +294,12 @@ export function xaAirRtW1nData(): unknown {
       "rt_d_msg_f64_int",
       "string",
       "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_msg_bits_f64",
+      "string",
+      "bits->f64 expects an integer from 0 to 18446744073709551615\n"
     ],
     [sym("data"), "rt_d_nan", "string", "nan"],
     [sym("data"), "rt_d_inf", "string", "inf"],
@@ -4872,12 +4878,168 @@ function xaAirRtW1nFltPart10(): unknown {
 }
 
 /**
+ * Wave 1 IEEE-754 bit casts, both pure: `f64->bits` returns the unsigned 64-bit pattern of an f64 exactly (a fixnum
+ * below 2^60, else a two-limb BigInt) and `bits->f64` takes any exact integer in [0, 2^64 - 1] back to the f64 with that
+ * pattern, so every pattern (signed zeros, subnormals, infinities, NaN payloads) round-trips bit for bit.
+ */
+// local
+function xaAirRtW1nBitsRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_b_f64_to_bits",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), sym("w"), 7n], 5n],
+          [sym("progn"), [sym("call-void"), "rt_err_not_f64", sym("w")], [sym("ret"), [null]]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
+            216n
+          ],
+          [sym("progn"), [sym("call-void"), "rt_err_not_f64", sym("w")], [sym("ret"), [null]]]
+        ],
+        [
+          sym("let"),
+          [[sym("u"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]]],
+          [
+            sym("if"),
+            [sym("=="), [sym("shr"), sym("u"), 60n], 0n],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("u"), 3n]]]
+          ],
+          [sym("tailcall"), "rt_w1d_alloc_big2", 1n, sym("u")]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bits_to_f64",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+          [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("tg"), 0n],
+          [
+            sym("progn"),
+            [sym("if"), [sym("<"), sym("w"), 0n], [sym("tailcall"), "rt_w1n_err_bits_f64"]],
+            [sym("tailcall"), "rt_f64_box", [sym("bits->f64"), [sym("sar"), sym("w"), 3n]]]
+          ]
+        ],
+        [sym("if"), [sym("=="), sym("tg"), 6n], [sym("tailcall"), "rt_w1n_bits_f64_big", sym("x")]],
+        [sym("call-void"), "rt_err_not_num"],
+        [sym("ret"), [null]]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1n_bits_f64_big",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("x")], 6n]],
+          [sym("sign"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]],
+          [sym("nl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 16n]],
+          [sym("lp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("obj"), 24n]]]
+        ],
+        [
+          sym("while"),
+          [sym(">"), sym("nl"), 0n],
+          [
+            sym("if"),
+            [
+              sym("!="),
+              [
+                sym("zext"),
+                sym("i64"),
+                [sym("load"), sym("i32"), sym("lp"), [sym("*"), [sym("-"), sym("nl"), 1n], 4n]]
+              ],
+              0n
+            ],
+            [sym("break")],
+            [sym("set!"), sym("nl"), [sym("-"), sym("nl"), 1n]]
+          ]
+        ],
+        [sym("if"), [sym(">"), sym("nl"), 2n], [sym("tailcall"), "rt_w1n_err_bits_f64"]],
+        [
+          sym("if"),
+          [sym("<"), sym("sign"), 0n],
+          [sym("if"), [sym(">"), sym("nl"), 0n], [sym("tailcall"), "rt_w1n_err_bits_f64"]]
+        ],
+        [
+          sym("let*"),
+          [
+            [
+              sym("lo"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym(">="), sym("nl"), 1n],
+                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("lp"), 0n]],
+                0n
+              ]
+            ],
+            [
+              sym("hi"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym(">="), sym("nl"), 2n],
+                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("lp"), 4n]],
+                0n
+              ]
+            ]
+          ],
+          [
+            sym("tailcall"),
+            "rt_f64_box",
+            [sym("bits->f64"), [sym("or"), sym("lo"), [sym("shl"), sym("hi"), 32n]]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1n_err_bits_f64",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_msg_bits_f64"]],
+      [sym("ret"), [null]]
+    ]
+  ];
+}
+
+/**
  * Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
- * the Eisel-Lemire and exact decimal parsers and raw struct field accessors, in their canonical runtime order.
+ * the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
+ * canonical runtime order.
  */
 // local
 function xaAirRtW1nFltRoutines(): unknown {
-  const __th_1 = xaAirRtW1nFltPart10();
+  const __th_1 = xaAppendFast(xaAirRtW1nFltPart10(), xaAirRtW1nBitsRoutines());
   const __th_2 = xaAppendFast(xaAirRtW1nFltPart9(), __th_1);
   const __th_3 = xaAppendFast(xaAirRtW1nFltPart8(), __th_2);
   const __th_4 = xaAppendFast(xaAirRtW1nFltPart7(), __th_3);

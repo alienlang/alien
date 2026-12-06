@@ -3152,6 +3152,10 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(2, strbufPushF32Bang)
 	case "rt_b_strbuf_clear", "rt_fbip_strbuf_clear":
 		return alCons(1, strbufClearBang)
+	case "rt_b_f64_to_bits":
+		return alCons(1, f64ToBits)
+	case "rt_b_bits_to_f64":
+		return alCons(1, bitsToF64)
 	default:
 		return nil
 	}
@@ -3285,10 +3289,16 @@ func xairePackedApply(rname string, f any, args XaaeAnyList, astk XaaeArenaStack
 				return "type"
 			}
 		}()
+		bitsOp := (alEqual(rname, "rt_b_f64_to_bits") || alEqual(rname, "rt_b_bits_to_f64"))
 		strbufOp := alOr(
-			stringEqAt(rname, 0, "rt_b_strbuf_"),
+			bitsOp,
 			func() any {
-				return stringEqAt(rname, 0, "rt_fbip_strbuf_")
+				return alOr(
+					stringEqAt(rname, 0, "rt_b_strbuf_"),
+					func() any {
+						return stringEqAt(rname, 0, "rt_fbip_strbuf_")
+					},
+				)
 			},
 		)
 		prefix := func() any {
@@ -3296,7 +3306,8 @@ func xairePackedApply(rname string, f any, args XaaeAnyList, astk XaaeArenaStack
 				return nil
 			} else if alTruthy(stringEqAt(msg, 0, "strbuf: expected builder, got ")) {
 				return "strbuf: expected builder, got "
-			} else if (alTruthy(stringEqAt(msg, 0, "expected an f64 value, got ")) && pairp(alTail(args))) {
+			} else if (alTruthy(stringEqAt(msg, 0, "expected an f64 value, got ")) &&
+				(alTruthy(bitsOp) || pairp(alTail(args)))) {
 				return "expected an f64 value, got "
 			} else if alTruthy(else_) {
 				return nil
@@ -3307,7 +3318,7 @@ func xairePackedApply(rname string, f any, args XaaeAnyList, astk XaaeArenaStack
 		virtualType := func() any {
 			if (prefix == nil) {
 				return nil
-			} else if alTruthy(stringEqAt(prefix, 0, "strbuf")) {
+			} else if (alTruthy(bitsOp) || alTruthy(stringEqAt(prefix, 0, "strbuf"))) {
 				return xaireVirtualTypeName(alHead(args), mem)
 			} else if alTruthy(else_) {
 				return xaireVirtualTypeName(alHead(alTail(args)), mem)

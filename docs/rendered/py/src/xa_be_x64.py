@@ -1036,9 +1036,10 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_f64_box_slow") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
             al_equal(rt_name, "rt_fbip_reverse") or
-            al_equal(rt_name, "rt_ffi_alloc_buf")):
+            al_equal(rt_name, "rt_ffi_alloc_buf") or
+            al_equal(rt_name, "rt_ffi_secret_alloc")):
             return 1
-        elif al_equal(rt_name, "rt_ffi_free_buf"):
+        elif (al_equal(rt_name, "rt_ffi_free_buf") or al_equal(rt_name, "rt_ffi_zeroize")):
             return 2
         elif (al_equal(rt_name, "rt_fbip_vec_set") or
             al_equal(rt_name, "rt_fbip_map_put") or

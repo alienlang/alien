@@ -2572,7 +2572,7 @@ pub fn xae_mac_exp_expr(expr: Val, mmap: Val, lex: Val, step: Val, mid: Val, tot
                     xae_raise("Macro expansion count limit exceeded")
                 } else {
                     let (ex, gm2) = xae_mac_apply(mmap.get(hn), args, mid, menv, tail(tot));
-                    xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
+                    xae_mac_exp_expr(xae_mres_out(ex, mmap.get(hn), lex), mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
                 }
             } else {
                 let (na, m1, t1) = xae_mac_exp_list(args, mmap, lex, mid, tot, menv, None);
@@ -2582,9 +2582,10 @@ pub fn xae_mac_exp_expr(expr: Val, mmap: Val, lex: Val, step: Val, mid: Val, tot
     }
 }
 
-/// Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits.
+/// Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+/// output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_exp_top_mac(f: Val, mmap: Val, step: Val, mid: Val, tot: Val, menv: Val) -> Val {
+pub fn xae_mac_exp_top_mac(f: Val, mmap: Val, step: Val, mid: Val, tot: Val, menv: Val, lex: Val) -> Val {
     if (pairp(f) && symbolp(head(f)) && mmap.contains_key(string_downcase(head(f).to_string()))) {
         let hn = string_downcase(head(f).to_string());
         if (!al_truthy(&(xae_proper_list_p(f)))) {
@@ -2595,7 +2596,7 @@ pub fn xae_mac_exp_top_mac(f: Val, mmap: Val, step: Val, mid: Val, tot: Val, men
             xae_raise("Macro expansion count limit exceeded")
         } else {
             let (ex, gm2) = xae_mac_apply(mmap.get(hn), tail(f), mid, menv, tail(tot));
-            xae_mac_exp_top_mac(ex, mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
+            xae_mac_exp_top_mac(xae_mres_out(ex, mmap.get(hn), lex), mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv, lex)
         }
     } else {
         (f, mid, tot)
@@ -2665,23 +2666,25 @@ pub fn xae_mac_ret_refinement_p(rawret: Val) -> bool {
 /// leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
 /// has lowered it to an ordinary definition.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_exp_impl_members(ms: Val, mmap: Val, mid: Val, tot: Val, menv: Val, acc: Val) -> Val {
+pub fn xae_mac_exp_impl_members(ms: Val, mmap: Val, mid: Val, tot: Val, menv: Val, acc: Val, own: Val, cmap: Val) -> Val {
     if (!pairp(ms)) {
         (reverse(acc), mid, tot)
     } else {
         let m = head(ms);
         if (pairp(m) && al_truthy(&(xae_impl_def_head_p(head(m))))) {
-            let (out, m1, t1) = xae_mac_exp_top_loop(vec![m], mmap, mid, tot, menv, None);
-            xae_mac_exp_impl_members(tail(ms), mmap, m1, t1, menv, xae_rev_append(out, acc))
+            let (out, m1, t1) = xae_mac_exp_top_loop(vec![m], mmap, mid, tot, menv, None, own, cmap);
+            xae_mac_exp_impl_members(tail(ms), mmap, m1, t1, menv, xae_rev_append(out, acc), own, cmap)
         } else {
-            xae_mac_exp_impl_members(tail(ms), mmap, mid, tot, menv, cons(m, acc))
+            xae_mac_exp_impl_members(tail(ms), mmap, mid, tot, menv, cons(m, acc), own, cmap)
         }
     }
 }
 
 /// Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
+/// `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+/// resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val, acc: Val) -> Val {
+pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val, acc: Val, own: Val, cmap: Val) -> Val {
     if todo.is_none() {
         (reverse(acc), mid, tot)
     } else {
@@ -2697,32 +2700,32 @@ pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val,
                 if (pairp(tail(f)) &&
                     symbolp(head(tail(f))) &&
                     mmap.contains_key(string_downcase(head(tail(f)).to_string()))) {
-                    xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, acc)
+                    xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, acc, own, cmap)
                 } else if (al_truthy(&(xae_mac_uses_any(vec![f], mmap))) && (xae_proper_list_len_loop(f, 0) >= 4)) {
                     let mlex = xae_mac_bind_ps(nth(2, f), HashMap::new());
                     let (nb, m1, t1) = xae_mac_exp_list(tail(tail(tail(f))), mmap, mlex, mid, tot, menv, None);
-                    xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), cons(nth(2, f), nb))), acc))
+                    xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), cons(nth(2, f), nb))), acc), own, cmap)
                 } else {
-                    xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+                    xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
                 }
             } else if mmap.contains_key(hn) {
-                let (ef, m1, t1) = xae_mac_exp_top_mac(f, mmap, 0, mid, tot, menv);
+                let (ef, m1, t1) = xae_mac_exp_top_mac(f, mmap, 0, mid, tot, menv, xae_mres_ctx(own, cmap));
                 if (pairp(ef) &&
                     symbolp(head(ef)) &&
                     (string_downcase(head(ef).to_string()) == "progn") &&
                     al_truthy(&(xae_proper_list_p(ef)))) {
-                    xae_mac_exp_top_loop(append(tail(ef), rem), mmap, m1, t1, menv, acc)
+                    xae_mac_exp_top_loop(append(tail(ef), rem), mmap, m1, t1, menv, acc, own, cmap)
                 } else {
-                    xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc)
+                    xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc, own, cmap)
                 }
             } else if ((hn == "progn") && al_truthy(&(xae_proper_list_p(f)))) {
-                xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc)
+                xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc, own, cmap)
             } else if (((hn == "impl") || (hn == "trait")) &&
                 al_truthy(&(xae_proper_list_p(f))) &&
                 pairp(tail(f)) &&
                 al_truthy(&(xae_mac_uses_any(vec![f], mmap)))) {
-                let (ms, m1, t1) = xae_mac_exp_impl_members(tail(tail(f)), mmap, mid, tot, menv, None);
-                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc))
+                let (ms, m1, t1) = xae_mac_exp_impl_members(tail(tail(f)), mmap, mid, tot, menv, None, own, cmap);
+                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc), own, cmap)
             } else if ((hn == "struct") ||
                 (hn == "defstruct") ||
                 (hn == "data") ||
@@ -2732,26 +2735,26 @@ pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val,
                 (hn == "export-c") ||
                 (hn == "trait") ||
                 (hn == "impl")) {
-                xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+                xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
             } else if (!(al_truthy(&(xae_mac_uses_any(vec![f], mmap))))) {
-                xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+                xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
             } else if ((hn == "__xa_mod_top") && (xae_proper_list_len_loop(f, 0) == 3)) {
-                let own = head(tail(f));
+                let own2 = head(tail(f));
                 let inn = nth(2, f);
-                let (eout, m1, t1) = xae_mac_exp_top_loop(vec![inn], mmap, mid, tot, menv, None);
-                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, xae_mac_wrap_mtop_onto(own, eout, acc))
+                let (eout, m1, t1) = xae_mac_exp_top_loop(vec![inn], mmap, mid, tot, menv, None, own2, cmap);
+                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, xae_mac_wrap_mtop_onto(own2, eout, acc), own, cmap)
             } else if (((hn == "law") || (hn == "bidi-law") || (hn == "verify-theorem")) &&
                 (xae_proper_list_len_loop(f, 0) == 5)) {
-                let lex = xae_mac_bind_ps(nth(2, f), HashMap::new());
+                let lex = xae_mac_bind_ps(nth(2, f), xae_mres_ctx(own, cmap));
                 let (e1, m1, t1) = xae_mac_exp_expr(nth(3, f), mmap, lex, 0, mid, tot, menv);
                 let (e2, m2, t2) = xae_mac_exp_expr(nth(4, f), mmap, lex, 0, m1, t1, menv);
-                xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons(vec![head(f), head(tail(f)), nth(2, f), e1, e2], acc))
+                xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons(vec![head(f), head(tail(f)), nth(2, f), e1, e2], acc), own, cmap)
             } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 pairp(tail(f)) &&
                 pairp(tail(tail(f))) &&
                 pairp(tail(tail(tail(f))))) {
                 let ps = nth(2, f);
-                let lex = xae_mac_bind_ps(ps, HashMap::new());
+                let lex = xae_mac_bind_ps(ps, xae_mres_ctx(xae_mres_def_mod(own, head(tail(f))), cmap));
                 let after = tail(tail(tail(f)));
                 let has_ret = (
                     pairp(after) &&
@@ -2783,13 +2786,13 @@ pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val,
                 let wcap = (if al_truthy(&(has_cap)) { cons(head(after1), nb) } else { nb });
                 let wret = (if al_truthy(&(has_ret)) { cons(head(after), cons(nret, wcap)) } else { wcap });
                 let nf = cons(head(f), cons(head(tail(f)), cons(nps, wret)));
-                xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons(nf, acc))
+                xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons(nf, acc), own, cmap)
             } else {
-                let (ef, m1, t1) = xae_mac_exp_expr(f, mmap, HashMap::new(), 0, mid, tot, menv);
-                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(ef, acc))
+                let (ef, m1, t1) = xae_mac_exp_expr(f, mmap, xae_mres_ctx(own, cmap), 0, mid, tot, menv);
+                xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(ef, acc), own, cmap)
             }
         } else {
-            xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+            xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
         }
     }
 }
@@ -2988,7 +2991,7 @@ pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs
         if (mmap.len() == 0) {
             xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         } else {
-            let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect(vec![forms], HashMap::new())), menv, None);
+            let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect(vec![forms], HashMap::new())), menv, None, None, xae_mres_cands(forms));
             xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual, privmap, hasauth, ac2)
         }
     }

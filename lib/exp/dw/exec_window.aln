@@ -528,7 +528,8 @@
          (let* ((m (fxshl 1 precision))
                 (hmask (fx- (fxshl 1 (fx+ precision 40)) 1))
                 (lut (build-rho8-lut 0 (u8-vec-make 256 0))))
-           (res/Ok (hll-fast-loop keys lo hi precision (fx+ precision 32) (fx- m 1) hmask seed lut (u8-vec-make m 0))))))))
+           (res/Ok (hll-fast-loop keys lo hi precision (fx+ precision 32) (fx- m 1) hmask seed lut
+                                  (u8-vec-make m 0))))))))
 
   ;; Validate all HLL register bytes are <= 41.
   (def- hll-regs-valid-lp ((regs u8-vec) (i i64) (m i64)) -> bool

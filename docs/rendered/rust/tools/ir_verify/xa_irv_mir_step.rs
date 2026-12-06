@@ -813,6 +813,8 @@ fn xav_amir_step_call(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
                 )
             }))) {
             (None, st, concat(fn_name, "@", idx.to_string(), ": R4 violation: heap-register-clobbering call ", (if tgt.is_none() { "<indirect>" } else { tgt }), " while r12/r13 borrowed"))
+        } else if (al_truthy(&(is_trap)) && (!(xav_amir_call_prov_err(op, tgt, st, fn_name, idx) == ""))) {
+            (None, st, xav_amir_call_prov_err(op, tgt, st, fn_name, idx))
         } else if al_truthy(&(is_trap)) {
             (true, st, None)
         } else if (al_truthy(&(is_gc_call)) && (!(al_truthy(&(framed)) && al_truthy(&(has_pushi))))) {
@@ -840,6 +842,8 @@ fn xav_amir_step_call(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
             (meta_ngc > 0) &&
             (!(xav_amir_fpm_uncounted_gc_err(fpm, 0, nslots, meta_ngc, gc_lo) == ""))) {
             (None, st, concat(fn_name, "@", idx.to_string(), ": ", xav_amir_fpm_uncounted_gc_err(fpm, 0, nslots, meta_ngc, gc_lo)))
+        } else if (!(xav_amir_call_prov_err(op, (if (op == 59) { nth(1, ins) } else { tgt }), st, fn_name, idx) == "")) {
+            (None, st, xav_amir_call_prov_err(op, (if (op == 59) { nth(1, ins) } else { tgt }), st, fn_name, idx))
         } else {
             let (gset, _gclr, _xset, _xclr) = xav_call_clobber_masks(tgt, rt_tbls, HashMap::new());
             let is_alloc_call = ((tgt == "rt_alloc") || (tgt == "rt_alloc_slow"));
@@ -876,9 +880,13 @@ fn xav_amir_step_call(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
             let naux = xav_amir_pack_aux(0, naux_fx, 0);
             let nnfx0 = (nfx & ((gset ^ 65535) & 65535));
             let nnfx = xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt));
-            let nfpm = xav_amir_llbl_clr(
-                xav_fpm_catch_changed(xav_fpm_del_mask(fpm, (gset | 1))),
-                (if (tgt == "rt_tail_guard_chk") { 0 } else { 1 })
+            let nfpm = xav_ubnd_del_mask_loop(
+                xav_amir_llbl_clr(
+                    xav_fpm_catch_changed(xav_fpm_del_mask(fpm, (gset | 1))),
+                    (if (tgt == "rt_tail_guard_chk") { 0 } else { 1 })
+                ),
+                (gset | 1),
+                0
             );
             let nfl_call = {
                 let fc = xav_flag_clr(f4, 31232);
@@ -946,6 +954,10 @@ fn xav_amir_step_ctl(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, 
         (None, st, concat(fn_name, "@", idx.to_string(), ": R4 violation: trap jump ", (nth(2, ins)).to_string(), " before declared r12/r13 save"))
     } else if (((op == 5) || (op == 6)) &&
         (!(l2b.contains_key(xav_lbl_key(nth(2, ins))))) &&
+        (!(xav_amir_call_prov_err(op, nth(2, ins), st, fn_name, idx) == ""))) {
+        (None, st, xav_amir_call_prov_err(op, nth(2, ins), st, fn_name, idx))
+    } else if (((op == 5) || (op == 6)) &&
+        (!(l2b.contains_key(xav_lbl_key(nth(2, ins))))) &&
         (!(al_truthy(&(xav_trap_label_p(nth(2, ins)))))) &&
         ((!(rsp == 0)) ||
             al_truthy(&(framed)) ||
@@ -974,6 +986,8 @@ fn xav_amir_step_ctl(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, 
             (None, st, concat(fn_name, "@", idx.to_string(), ": R4 violation: trap jump ", tgt.to_string(), " before declared r12/r13 save"))
         } else if al_truthy(&(xav_amir_llbl_reg_p(fpm, xav_amir_tramp_target_reg(tgt)))) {
             (None, st, concat(fn_name, "@", idx.to_string(), ": forbidden indirect transfer through ", tgt, " to local code label in ", xav_reg_name(xav_amir_tramp_target_reg(tgt))))
+        } else if (!(xav_amir_call_prov_err(op, tgt, st, fn_name, idx) == "")) {
+            (None, st, xav_amir_call_prov_err(op, tgt, st, fn_name, idx))
         } else if (l2b.contains_key(xav_lbl_key(tgt)) || al_truthy(&(xav_trap_label_p(tgt)))) {
             (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), None)
         } else if (!(rsp == 0)) {
@@ -992,6 +1006,8 @@ fn xav_amir_step_ctl(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, 
             (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), None)
         } else if (!((al_map_get_or(fpm, 36, 0) & xav_bit(nth(1, ins))) == 0)) {
             (None, st, concat(fn_name, "@", idx.to_string(), ": forbidden indirect jmp-r to local code label"))
+        } else if (!(xav_amir_call_prov_err(op, nth(1, ins), st, fn_name, idx) == "")) {
+            (None, st, xav_amir_call_prov_err(op, nth(1, ins), st, fn_name, idx))
         } else if (!(rsp == 0)) {
             (None, st, concat(fn_name, "@", idx.to_string(), ": R3 violation: indirect tail jmp-r with rsp=", rsp.to_string()))
         } else if (al_truthy(&(framed)) || al_truthy(&(rbp_saved))) {
@@ -1407,7 +1423,8 @@ fn xav_amir_skip_lbls(imap: XaiInstVec, idx: i64, end: i64) -> i64 {
 /// `next-tail-k` is the MV count (`2..8`) of the block's sole fallthrough `xav-amir-catch-ret-tail-p` successor (or `0`
 /// when the successor is not an immediate catch-ret unwind tail, rejecting non-tail `xav-amir-catch-arena-unwind-p`).
 /// `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
-pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: Vec<Val>, fn_name: String, meta_ngc: Val, is_jtbl: bool, next_tail_k: i64, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64, lrip: Vec<Val>) -> Val {
+/// `jinfo` is `nil` or `(list load-idx tlbl span)` for verified jump-table blocks (enforcing `0 <= idx < span` pre-step).
+pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: Vec<Val>, fn_name: String, meta_ngc: Val, is_jtbl: bool, jinfo: Val, next_tail_k: i64, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64, lrip: Vec<Val>) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else if (al_truthy(&(xav_amir_catch_arena_unwind_p(imap, idx, end))) &&
@@ -1459,7 +1476,7 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: Vec<Val>, fn_
                 nth(7, st),
                 xav_amir_pack_aux(0, ((nth(8, st) >> 16) & 49160), 0),
                 (nth(9, st) & 62398),
-                xav_fpm_catch_changed(f4)
+                xav_ubnd_del_mask_loop(xav_fpm_catch_changed(f4), 4039, 0)
             );
             if (derr == "") {
                 (true, nst, catch_edges, None)
@@ -1502,45 +1519,68 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: Vec<Val>, fn_
         let cur_vk = nth(5, st);
         let cur_aux = nth(8, st);
         let cur_nfx = nth(9, st);
-        let (ok, nst0, err) = xav_amir_step_inst(ins, xav_amir_lrip_prev(ins, prev_ins, lrip), prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (if al_truthy(&(is_last)) { is_jtbl } else { None }), l2b, rt_tbls, code_lbls);
-        if ok.is_none() {
-            (None, st, catch_edges, err)
+        let jberr = if (pairp(jinfo) && (idx == nth(0, jinfo))) {
+            xav_amir_jtbl_bounds_err(ins, st, nth(1, jinfo), nth(2, jinfo), fn_name, idx)
         } else {
-            let nst = xav_amir_llbl_raw_st(nst0);
-            let (tok, ce1, terr) = xav_amir_throw_edge(ins, st, nst, None, l2b, fn_name, idx, catch_edges);
-            if tok.is_none() {
-                (None, st, catch_edges, terr)
+            ""
+        };
+        if (!(jberr == "")) {
+            (None, st, catch_edges, jberr)
+        } else {
+            let (ok, nst0, err) = xav_amir_step_inst(ins, xav_amir_lrip_prev(ins, prev_ins, lrip), prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (if al_truthy(&(is_last)) { is_jtbl } else { None }), l2b, rt_tbls, code_lbls);
+            if ok.is_none() {
+                (None, st, catch_edges, err)
             } else {
-                let ce2 = if ((head(ins) == 15) &&
-                        l2b.contains_key(xav_lbl_key(nth(2, ins))) &&
-                        (l2b.get(xav_lbl_key(nth(2, ins))) > 0)) {
-                    cons(
-                        cons(
-                            l2b.get(xav_lbl_key(nth(2, ins))),
-                            xav_amir_handler_st(
-                                xav_amir_mk_st(
-                                    nth(0, nst),
-                                    nth(1, nst),
-                                    nth(2, nst),
-                                    nth(3, nst),
-                                    nth(4, nst),
-                                    nth(5, nst),
-                                    xav_rslots_drop_fx(nth(6, nst)),
-                                    nth(7, nst),
-                                    nth(8, nst),
-                                    nth(9, nst),
-                                    nth(10, nst)
-                                ),
-                                nth(0, st),
-                                al_map_get_or(nth(10, st), 35, None)
-                            )
-                        ),
-                        ce1
-                    )
+                let nst1 = xav_amir_llbl_raw_st(nst0);
+                let nfpm_u = xav_ubnd_step_inst(ins, nth(10, nst1));
+                let nst = xav_amir_mk_st(
+                    nth(0, nst1),
+                    nth(1, nst1),
+                    nth(2, nst1),
+                    nth(3, nst1),
+                    nth(4, nst1),
+                    nth(5, nst1),
+                    nth(6, nst1),
+                    nth(7, nst1),
+                    nth(8, nst1),
+                    nth(9, nst1),
+                    nfpm_u
+                );
+                let (tok, ce1, terr) = xav_amir_throw_edge(ins, st, nst, None, l2b, fn_name, idx, catch_edges);
+                if tok.is_none() {
+                    (None, st, catch_edges, terr)
                 } else {
-                    ce1
-                };
-                xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, next_tail_k, l2b, rt_tbls, code_lbls, ce2, ins, cur_vk, cur_aux, cur_nfx, xav_amir_lrip_step(ins, lrip, nth(0, st)))
+                    let ce2 = if ((head(ins) == 15) &&
+                            l2b.contains_key(xav_lbl_key(nth(2, ins))) &&
+                            (l2b.get(xav_lbl_key(nth(2, ins))) > 0)) {
+                        cons(
+                            cons(
+                                l2b.get(xav_lbl_key(nth(2, ins))),
+                                xav_amir_handler_st(
+                                    xav_amir_mk_st(
+                                        nth(0, nst),
+                                        nth(1, nst),
+                                        nth(2, nst),
+                                        nth(3, nst),
+                                        nth(4, nst),
+                                        nth(5, nst),
+                                        xav_rslots_drop_fx(nth(6, nst)),
+                                        nth(7, nst),
+                                        nth(8, nst),
+                                        nth(9, nst),
+                                        nth(10, nst)
+                                    ),
+                                    nth(0, st),
+                                    al_map_get_or(nth(10, st), 35, None)
+                                )
+                            ),
+                            ce1
+                        )
+                    } else {
+                        ce1
+                    };
+                    xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, jinfo, next_tail_k, l2b, rt_tbls, code_lbls, ce2, ins, cur_vk, cur_aux, cur_nfx, xav_amir_lrip_step(ins, lrip, nth(0, st)))
+                }
             }
         }
     }
@@ -1722,12 +1762,7 @@ pub fn xav_amir_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstV
                     }
                 }
             } else {
-                let js = xav_amir_collect_xjta_loop(llist, l2b, None);
-                if js.is_none() {
-                    (None, None, None, None)
-                } else {
-                    (js, true, None, None)
-                }
+                (None, None, concat(fn_name, "@", last_idx.to_string(), ": jump-table dispatch ", tlbl, " missing jump-table metadata"), None)
             }
         } else {
             (None, None, None, None)
@@ -1935,8 +1970,8 @@ pub fn xav_amir_mark_facts(edges: XaiEdgeList, cb: i64, facts: Vec<Val>, acc: Xa
     }
 }
 
-/// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: String, meta_ngc: Val, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, seen_jtbls: XaiStrSet, steps: i64, eq_m: HashMap<Val, Val>) -> Val {
+/// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges.
+pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: String, meta_ngc: Val, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, jspan_map: XaiStrIntMap, seen_jtbls: XaiStrSet, steps: i64, eq_m: HashMap<Val, Val>) -> Val {
     if wl.is_none() {
         if al_truthy(&(has_jtbl_meta)) {
             let uerr = xav_amir_check_unreached_jtbls(map_keys(jtbl_map), seen_jtbls, fn_name);
@@ -1962,6 +1997,22 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiI
         } else {
             let seen2 = (if disp_tlbl.is_none() { seen_jtbls } else { map_put(seen_jtbls, disp_tlbl, true) });
             let nb1 = al_wrap((b + 1));
+            let jinfo = if al_truthy(&(is_jtbl)) {
+                if (disp_tlbl.is_none() || (!jspan_map.contains_key(disp_tlbl))) {
+                    sym("jtbl-err")
+                } else {
+                    {
+                        let (jlidx, jtl) = xav_amir_jtbl_load_site(imap, s, al_wrap((e - 2)), nth(1, al_at(imap, al_wrap((e - 1)))), 3);
+                        if ((jlidx >= 0) && (jtl == disp_tlbl)) {
+                            vec![jlidx, jtl, jspan_map.get(disp_tlbl)]
+                        } else {
+                            sym("jtbl-err")
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let next_tail_k = if ((nb1 < nb) && (succs == vec![nb1])) {
                 {
                     let nbr = bmap.get(nb1);
@@ -1975,11 +2026,14 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiI
             } else {
                 0
             };
-            let (ok_b, out_st, cedges, err_b) = xav_amir_exec_blk(s, e, imap, in_states.get(b), fn_name, meta_ngc, is_jtbl, next_tail_k, l2b, rt_tbls, code_lbls, None, None, 0, 0, 0, None);
-            if ok_b.is_none() {
-                (None, err_b)
+            if al_eq(jinfo, sym("jtbl-err")) {
+                (None, concat(fn_name, ": jump-table dispatch ", disp_tlbl.to_string(), " failed bounds-site match"))
             } else {
-                let (fx_blk, fx_mask, z_blk, z_mask) = {
+                let (ok_b, out_st, cedges, err_b) = xav_amir_exec_blk(s, e, imap, in_states.get(b), fn_name, meta_ngc, is_jtbl, jinfo, next_tail_k, l2b, rt_tbls, code_lbls, None, None, 0, 0, 0, None);
+                if ok_b.is_none() {
+                    (None, err_b)
+                } else {
+                    let (fx_blk, fx_mask, z_blk, z_mask) = {
     let pre = eq_m.get(b);
     let (gb, gm) = xav_fx_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (if pairp(pre) { head(pre) } else { None }));
     if (gb >= 0) {
@@ -1994,36 +2048,43 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiI
         }
     }
 };
-                let catch_fall_p = xav_amir_fallthrough_catch_ptr_p(imap, s, e);
-                let mv_fall_p = xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, al_wrap((b + 1)));
-                let fx_slot = (if (fx_blk < 0) { None } else { xav_fx_guard_slot(imap, s, e) });
-                let ce_blk = xav_amir_cempty_blk(imap, s, e, l2b, al_wrap((b + 1)), out_st);
-                let cn_blk = xav_amir_cnonempty_blk(imap, s, e, l2b, al_wrap((b + 1)), out_st);
-                let cb_blk = xav_amir_cbound_blk(imap, s, e, l2b, al_wrap((b + 1)), out_st);
-                let fx_edges = xav_amir_make_edges_fx(succs, out_st, al_wrap((b + 1)), fx_blk, fx_mask, fx_slot, z_blk, z_mask, catch_fall_p, mv_fall_p, None);
-                let ce_edges0 = if (ce_blk < 0) {
-                    fx_edges
-                } else {
-                    xav_amir_mark_facts(fx_edges, ce_blk, vec![cons(32, sym("cempty")), cons(34, sym("cbound"))], None)
-                };
-                let ce_edges = if (cn_blk < 0) {
-                    ce_edges0
-                } else {
-                    xav_amir_mark_facts(ce_edges0, cn_blk, vec![cons(32, sym("cnonempty"))], None)
-                };
-                let all_edges = xav_append_fast(
-                    if (cb_blk < 0) {
-                        ce_edges
+                    let (ub_blk, ub_reg, ub_lim) = xav_ubnd_branch_edge(imap, s, e, l2b, al_wrap((b + 1)));
+                    let catch_fall_p = xav_amir_fallthrough_catch_ptr_p(imap, s, e);
+                    let mv_fall_p = xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, al_wrap((b + 1)));
+                    let fx_slot = (if (fx_blk < 0) { None } else { xav_fx_guard_slot(imap, s, e) });
+                    let ce_blk = xav_amir_cempty_blk(imap, s, e, l2b, al_wrap((b + 1)), out_st);
+                    let cn_blk = xav_amir_cnonempty_blk(imap, s, e, l2b, al_wrap((b + 1)), out_st);
+                    let cb_blk = xav_amir_cbound_blk(imap, s, e, l2b, al_wrap((b + 1)), out_st);
+                    let fx_edges = xav_amir_make_edges_fx(succs, out_st, al_wrap((b + 1)), fx_blk, fx_mask, fx_slot, z_blk, z_mask, catch_fall_p, mv_fall_p, None);
+                    let ub_edges = if (ub_blk < 0) {
+                        fx_edges
                     } else {
-                        xav_amir_mark_facts(ce_edges, cb_blk, vec![cons(34, sym("cbound"))], None)
-                    },
-                    cedges
-                );
-                let (ok_p, is2, wl2, err_p) = xav_amir_prop_edges(all_edges, in_states, rem, fn_name);
-                if ok_p.is_none() {
-                    (None, err_p)
-                } else {
-                    xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, code_lbls, has_jtbl_meta, jtbl_map, seen2, al_wrap((steps - 1)), eq_m)
+                        xav_ubnd_mark_edges(fx_edges, ub_blk, ub_reg, ub_lim, None)
+                    };
+                    let ce_edges0 = if (ce_blk < 0) {
+                        ub_edges
+                    } else {
+                        xav_amir_mark_facts(ub_edges, ce_blk, vec![cons(32, sym("cempty")), cons(34, sym("cbound"))], None)
+                    };
+                    let ce_edges = if (cn_blk < 0) {
+                        ce_edges0
+                    } else {
+                        xav_amir_mark_facts(ce_edges0, cn_blk, vec![cons(32, sym("cnonempty"))], None)
+                    };
+                    let all_edges = xav_append_fast(
+                        if (cb_blk < 0) {
+                            ce_edges
+                        } else {
+                            xav_amir_mark_facts(ce_edges, cb_blk, vec![cons(34, sym("cbound"))], None)
+                        },
+                        cedges
+                    );
+                    let (ok_p, is2, wl2, err_p) = xav_amir_prop_edges(all_edges, in_states, rem, fn_name);
+                    if ok_p.is_none() {
+                        (None, err_p)
+                    } else {
+                        xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, code_lbls, has_jtbl_meta, jtbl_map, jspan_map, seen2, al_wrap((steps - 1)), eq_m)
+                    }
                 }
             }
         }
@@ -2130,7 +2191,8 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, c
             (None, concat(fn_name, ": missing entry stack guard (gs:[504])"), 0)
         } else {
             let local_lbls = xav_collect_labels_loop(insts, HashMap::new());
-            let berr = xav_amir_check_bounds_loop(insts, 0, fn_name, local_lbls, fn_entries, code_lbls);
+            let strict_p = xav_rt_strict_unpriv_p(rt_tbls);
+            let berr = xav_amir_check_bounds_loop(insts, 0, fn_name, local_lbls, fn_entries, code_lbls, strict_p);
             if (!berr.is_none()) {
                 (None, berr, 0)
             } else {
@@ -2152,10 +2214,11 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, c
                         (None, jerr, n)
                     } else {
                         let cerr = xav_amir_check_unclaimed_jtbl_lbls(llist, claimed, fn_name);
+                        let jspan_map = xav_amir_build_jspan_map(nth(5, fent), HashMap::new());
                         if (!cerr.is_none()) {
                             (None, cerr, n)
                         } else {
-                            let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, true, jtbl_map, HashMap::new(), 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, true, jtbl_map));
+                            let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, true, jtbl_map, jspan_map, HashMap::new(), 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, true, jtbl_map));
                             if al_truthy(&(ok)) {
                                 (true, "OK", n)
                             } else {
@@ -2164,7 +2227,7 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, c
                         }
                     }
                 } else {
-                    let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, None, HashMap::new(), HashMap::new(), 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, None, HashMap::new()));
+                    let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, None, HashMap::new(), HashMap::new(), HashMap::new(), 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, None, HashMap::new()));
                     if al_truthy(&(ok)) {
                         (true, "OK", n)
                     } else {
@@ -2438,7 +2501,15 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
                     } else {
                         xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls))
                     };
-                    let rt_tbls_nhr = append(rt_tbls, vec![mir_nhr]);
+                    let rt_tbls_nhr = vec![
+                        nth(0, rt_tbls),
+                        nth(1, rt_tbls),
+                        nth(2, rt_tbls),
+                        nth(3, rt_tbls),
+                        nth(4, rt_tbls),
+                        mir_nhr,
+                        xav_rt_strict_unpriv_p(rt_tbls)
+                    ];
                     let (ok_m, msg_m, m_fns, m_insts) = (if mir_fns.is_none() { (true, "OK", 0, 0) } else { (if (!dup_err.is_none()) { (None, dup_err, 0, 0) } else { xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls_nhr, code_lbls, 0, 0) }) });
                     if ok_m.is_none() {
                         (None, concat("[", mode.to_string(), " MIR] ", msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)

@@ -744,6 +744,14 @@ func xavFpmMergeKeys(ks XaiIntList, a XaiFpMap, b XaiFpMap, acc XaiFpMap) XaiFpM
 					} else {
 						return alPut(acc, k, m)
 					}
+				} else if ((k >= 40) && (k <= 55)) {
+					if (alHas(a, k) && alHas(b, k)) {
+						va := alGet(a, k)
+						vb := alGet(b, k)
+						return alPut(acc, k, func() any { if (va > vb) { return va }; return vb }())
+					} else {
+						return acc
+					}
 				} else if alTruthy(same) {
 					return alPut(acc, k, alGet(a, k))
 				} else if (k >= 32) {

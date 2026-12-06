@@ -712,20 +712,20 @@ gs_norm_opts(O) ->
         clamp_opt(grpcserveropts_idle_ms(O), 15000, 1, 86400000)
     ).
 
-%% Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
-%% cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
+%% Consume an h2 TLS state through the one-shot handoff. On ALPN mismatch, close only if it is still live.
 % !caps: (!io !actors !try)
 % -spec grpc_h2_tls_transport(acr_tls:tlsconnection()) -> acr_h2:h2transport() | nil.
 grpc_h2_tls_transport(Conn) ->
-    case ((acr_tls:acr_tls_alpn(Conn) =:= "h2") andalso
-        (not al_truthy(acr_tls:acr_tls_update_owed(Conn)))) of
-        true -> al_car(acr_grpc_tls:tls_split(Conn));
+    case (acr_tls:acr_tls_alpn(Conn) =:= "h2") of
+        true ->
+            Sp = acr_grpc_tls:tls_split(Conn),
+            case (Sp =:= nil orelse Sp =:= []) of
+                true -> nil;
+                false -> al_car(Sp)
+            end;
         false ->
-            case Conn of
-                _ -> acr_net:acr_tcp_close(fd),
-                nil;
-                _ -> nil
-            end
+            acr_tls:acr_tls_close(Conn),
+            nil
     end.
 
 %% Build a GrpcTlsLink from a handshaken connection, failing closed (closing the socket) unless the
@@ -740,13 +740,17 @@ tls_link(Conn) ->
             true -> acr_tls:acr_tls_close(Conn),
             nil;
             false -> Sp = acr_grpc_tls:tls_split(Conn),
-            make_grpctlslink(
-                al_car(Sp),
-                al_cdr(Sp),
-                acr_tls:acr_tls_cipher(Conn),
-                acr_tls:acr_tls_alpn(Conn),
-                acr_tls:acr_tls_peer_cert(Conn)
-            )
+            case (Sp =:= nil orelse Sp =:= []) of
+                true -> nil;
+                false ->
+                    make_grpctlslink(
+                        al_car(Sp),
+                        al_cdr(Sp),
+                        acr_tls:acr_tls_cipher(Conn),
+                        acr_tls:acr_tls_alpn(Conn),
+                        acr_tls:acr_tls_peer_cert(Conn)
+                    )
+            end
         end
     end.
 

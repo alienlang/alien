@@ -1052,6 +1052,7 @@ xa_acr_reactor_net_sigs() ->
         ["rt_acr_tcp_read_core", ["val", "val", "val", "i64"], ["val"]],
         ["rt_acr_tcp_rbuf", nil, ["i64"]],
         ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
+        ["rt_acr_tcp_owner_cas", ["val", "val", "val", "val"], ["val"]],
         ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],
         ["rt_acr_xfer_live", ["i64", "i64"], ["i64"]],
         ["rt_acr_xfer_deadline", ["i64"], ["i64"]],

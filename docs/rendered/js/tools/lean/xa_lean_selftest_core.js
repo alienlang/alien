@@ -1749,8 +1749,9 @@ function xalStNativePrimReject() {
     "strbuf-push-f32!"
   ];
   const ops4 = ["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"];
-  const calls = xalStNativePrimSrcs(ops, true, "a b", xalStNativePrimSrcs(ops4, true, "s a b k", null));
-  const values = xalStNativePrimSrcs(ops, null, "", xalStNativePrimSrcs(ops4, null, "", null));
+  const ops1 = ["f64->bits", "bits->f64"];
+  const calls = xalStNativePrimSrcs(ops, true, "a b", xalStNativePrimSrcs(ops4, true, "s a b k", xalStNativePrimSrcs(ops1, true, "a", null)));
+  const values = xalStNativePrimSrcs(ops, null, "", xalStNativePrimSrcs(ops4, null, "", xalStNativePrimSrcs(ops1, null, "", null)));
   const alias = [
     "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
     "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1766,7 +1767,7 @@ function xalStNativePrimReject() {
     pass,
     (
       al_truthy(pass)
-        ? "13 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+        ? "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
         : ("calls=" + (al_truthy(callRej) ? "t" : "nil") + " values=" + (al_truthy(valRej) ? "t" : "nil") + " good=" + (al_truthy(goodOk) ? "t" : "nil"))
     )
   );

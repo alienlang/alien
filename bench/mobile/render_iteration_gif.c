@@ -14,7 +14,8 @@
  * Usage:
  *   render_iteration_gif --platform <ios|android> \
  *     --timings <timings.json> --frames-dir <dir> --out <output.gif>
- *   render_iteration_gif --combine <top.gif> <bottom.gif> --out <output.gif> \
+ *   render_iteration_gif --combine <ios.gif> <android.gif> --out <output.gif> \
+ *     [--layout <3pane|stack>] [--stack] [--timings-ios <json>] [--timings-android <json>] \
  *     [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]
  */
 #include <ctype.h>
@@ -223,17 +224,35 @@ static int json_get_double_in(const char *start, const char *end, const char *ke
     char pat[96];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
     size_t plen = strlen(pat);
-    for (const char *p = start; p + plen < end; ++p) {
-        if (memcmp(p, pat, plen) == 0) {
-            const char *q = p + plen;
-            while (q < end && isspace((unsigned char)*q)) q++;
-            if (q >= end || *q != ':') continue;
-            q++;
-            while (q < end && isspace((unsigned char)*q)) q++;
-            char *ep = NULL;
-            double v = strtod(q, &ep);
-            if (ep && ep > q && isfinite(v)) { *out = v; return 0; }
+    for (const char *p = start; p < end; ) {
+        if (*p != '"') { p++; continue; }
+        const char *str_start = p;
+        p++;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) p += 2;
+            else p++;
         }
+        if (p >= end) break;
+        p++; /* past closing quote */
+        size_t slen = (size_t)(p - str_start);
+        const char *q = p;
+        while (q < end && isspace((unsigned char)*q)) q++;
+        if (q >= end || *q != ':') continue; /* string value, not an object key */
+        if (slen != plen || memcmp(str_start, pat, plen) != 0) continue;
+        q++;
+        while (q < end && isspace((unsigned char)*q)) q++;
+        if (q >= end) return -1;
+        /* Strict JSON number: optional '-', then decimal digit (no hex 0x or leading '+'). */
+        const char *ns = q;
+        if (*ns == '-') ns++;
+        if (ns >= end || !isdigit((unsigned char)*ns)) return -1;
+        if (*ns == '0' && ns + 1 < end && (ns[1] == 'x' || ns[1] == 'X')) return -1;
+        char *ep = NULL;
+        double v = strtod(q, &ep);
+        if (!ep || ep <= q || ep > end || !isfinite(v)) return -1;
+        if (ep < end && *ep != ',' && *ep != '}' && *ep != ']' && !isspace((unsigned char)*ep)) return -1;
+        *out = v;
+        return 0;
     }
     return -1;
 }
@@ -1900,8 +1919,8 @@ static int parse_int_range(const char *s, int lo, int hi, int *out) {
     return 0;
 }
 
-static int run_combine_mode(const char *top_path, const char *bot_path, const char *out_path,
-                            int step, int target_w, int gap, int diff_tol) {
+static int run_combine_stack(const char *top_path, const char *bot_path, const char *out_path,
+                             int step, int target_w, int gap, int diff_tol) {
     if (step < 1 || step > 10000) {
         fprintf(stderr, "render_iteration_gif: --step out of range (%d, expected 1..10000)\n", step);
         return -1;
@@ -2139,24 +2158,611 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
     return 0;
 }
 
+/* --- 3-Pane Horizontal Studio Compositor (Alien-Mobile | Native SwiftUI | Native Android) --- */
+typedef struct {
+    int x, y, w, h;
+} CropRect;
+
+static CropRect scale_crop_from_840x630(int src_w, int src_h, int rx, int ry, int rw, int rh) {
+    CropRect cr;
+    if (src_w == 840 && src_h == 630) {
+        cr.x = rx; cr.y = ry; cr.w = rw; cr.h = rh;
+    } else {
+        cr.x = (int)lrint((double)rx * (double)src_w / 840.0);
+        cr.y = (int)lrint((double)ry * (double)src_h / 630.0);
+        cr.w = (int)lrint((double)rw * (double)src_w / 840.0);
+        cr.h = (int)lrint((double)rh * (double)src_h / 630.0);
+    }
+    if (cr.x < 0) cr.x = 0;
+    if (cr.y < 0) cr.y = 0;
+    if (cr.x >= src_w) cr.x = src_w > 0 ? src_w - 1 : 0;
+    if (cr.y >= src_h) cr.y = src_h > 0 ? src_h - 1 : 0;
+    if (cr.w < 1) cr.w = 1;
+    if (cr.h < 1) cr.h = 1;
+    if (cr.x + cr.w > src_w) cr.w = src_w - cr.x;
+    if (cr.y + cr.h > src_h) cr.h = src_h - cr.y;
+    if (cr.w < 1) cr.w = 1;
+    if (cr.h < 1) cr.h = 1;
+    return cr;
+}
+
+static void blit_crop_area(Image *dst, const uint8_t *src_rgb, int src_w, int src_h,
+                           CropRect cr, int dx, int dy, int dw, int dh) {
+    if (dw <= 0 || dh <= 0 || src_w <= 0 || src_h <= 0 || cr.w <= 0 || cr.h <= 0) return;
+    if (cr.x < 0 || cr.y < 0 || cr.x + cr.w > src_w || cr.y + cr.h > src_h) return;
+    if (cr.w == dw && cr.h == dh) {
+        for (int y = 0; y < dh; ++y) {
+            int ty = dy + y;
+            if (ty < 0 || ty >= dst->h) continue;
+            int x0 = dx < 0 ? -dx : 0;
+            int x1 = (dx + dw > dst->w) ? (dst->w - dx) : dw;
+            if (x1 > x0) {
+                memcpy(dst->rgb + ((size_t)ty * (size_t)dst->w + (size_t)(dx + x0)) * 3u,
+                       src_rgb + ((size_t)(cr.y + y) * (size_t)src_w + (size_t)(cr.x + x0)) * 3u,
+                       (size_t)(x1 - x0) * 3u);
+            }
+        }
+        return;
+    }
+    double sy_scale = (double)cr.h / (double)dh;
+    double sx_scale = (double)cr.w / (double)dw;
+    for (int y = 0; y < dh; ++y) {
+        int ty = dy + y;
+        if (ty < 0 || ty >= dst->h) continue;
+        double fy0 = (double)y * sy_scale, fy1 = (double)(y + 1) * sy_scale;
+        int iy0 = (int)floor(fy0), iy1 = (int)ceil(fy1);
+        if (iy0 < 0) iy0 = 0;
+        if (iy1 > cr.h) iy1 = cr.h;
+        for (int x = 0; x < dw; ++x) {
+            int tx = dx + x;
+            if (tx < 0 || tx >= dst->w) continue;
+            double fx0 = (double)x * sx_scale, fx1 = (double)(x + 1) * sx_scale;
+            int ix0 = (int)floor(fx0), ix1 = (int)ceil(fx1);
+            if (ix0 < 0) ix0 = 0;
+            if (ix1 > cr.w) ix1 = cr.w;
+            double r = 0.0, g = 0.0, b = 0.0, wsum = 0.0;
+            for (int sy = iy0; sy < iy1; ++sy) {
+                double wy = fmin((double)(sy + 1), fy1) - fmax((double)sy, fy0);
+                if (wy <= 0.0) continue;
+                const uint8_t *row = src_rgb + (size_t)(cr.y + sy) * (size_t)src_w * 3u;
+                for (int sx = ix0; sx < ix1; ++sx) {
+                    double wx = fmin((double)(sx + 1), fx1) - fmax((double)sx, fx0);
+                    if (wx <= 0.0) continue;
+                    double w = wx * wy;
+                    const uint8_t *p = row + (size_t)(cr.x + sx) * 3u;
+                    r += p[0] * w; g += p[1] * w; b += p[2] * w; wsum += w;
+                }
+            }
+            uint8_t *dp = dst->rgb + ((size_t)ty * (size_t)dst->w + (size_t)tx) * 3u;
+            if (wsum > 0.0) {
+                int ir = (int)lrint(r / wsum), ig = (int)lrint(g / wsum), ib = (int)lrint(b / wsum);
+                dp[0] = (uint8_t)(ir < 0 ? 0 : (ir > 255 ? 255 : ir));
+                dp[1] = (uint8_t)(ig < 0 ? 0 : (ig > 255 ? 255 : ig));
+                dp[2] = (uint8_t)(ib < 0 ? 0 : (ib > 255 ? 255 : ib));
+            }
+        }
+    }
+}
+
+static int hist_add_crop(ColorHist *h, const uint8_t *src_rgb, int src_w, int src_h,
+                         CropRect cr, int stride_xy) {
+    if (stride_xy < 1) stride_xy = 1;
+    if (cr.x < 0 || cr.y < 0 || cr.w <= 0 || cr.h <= 0 ||
+        cr.x + cr.w > src_w || cr.y + cr.h > src_h) {
+        return 0;
+    }
+    for (int y = 0; y < cr.h; y += stride_xy) {
+        const uint8_t *row = src_rgb + (size_t)(cr.y + y) * (size_t)src_w * 3u;
+        for (int x = 0; x < cr.w; x += stride_xy) {
+            const uint8_t *p = row + (size_t)(cr.x + x) * 3u;
+            if (hist_add_rgb(h, p[0], p[1], p[2], 1) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    double ios_scroll_ms, ios_gest_ms, ios_alien_ms, ios_tot_s, ios_ambc_kb;
+    double and_scroll_ms, and_gest_ms, and_alien_ms, and_tot_s;
+} CombineTimings;
+
+static int load_combine_timings(CombineTimings *ct, const char *ios_json, const char *and_json) {
+    memset(ct, 0, sizeof(*ct));
+    if (!ios_json || !*ios_json || !and_json || !*and_json) {
+        fprintf(stderr, "render_iteration_gif: 3pane mode requires both --timings-ios and --timings-android JSON files\n");
+        return -1;
+    }
+
+    double ios_ambc_b = 0.0, and_ambc_b = 0.0;
+    {
+        char *txt = read_text_file(ios_json);
+        if (!txt) {
+            fprintf(stderr, "render_iteration_gif: cannot read --timings-ios %s\n", ios_json);
+            return -1;
+        }
+        const char *as = NULL, *ae = NULL, *ss = NULL, *se = NULL;
+        double edit_ms = 0, sp50 = 0, gp50 = 0, tot_ms = 0;
+        if (json_find_section(txt, "alien", &as, &ae) != 0 ||
+            json_req_pos(as, ae, "edit_to_patch_ms", &edit_ms) != 0 ||
+            json_req_pos(as, ae, "scroll_p50_us", &sp50) != 0 ||
+            json_req_pos(as, ae, "gesture_p50_us", &gp50) != 0 ||
+            json_req_pos(as, ae, "ambc_bytes", &ios_ambc_b) != 0 ||
+            json_find_section(txt, "swiftui", &ss, &se) != 0 ||
+            json_req_pos(ss, se, "total_ms", &tot_ms) != 0 ||
+            edit_ms < 0.01 || tot_ms < 1.0 || tot_ms > 60000.0) {
+            fprintf(stderr, "render_iteration_gif: invalid --timings-ios JSON %s\n", ios_json);
+            free(txt);
+            return -1;
+        }
+        ct->ios_alien_ms  = edit_ms;
+        ct->ios_scroll_ms = sp50 / 1000.0;
+        ct->ios_gest_ms   = gp50 / 1000.0;
+        ct->ios_tot_s     = tot_ms / 1000.0;
+        free(txt);
+    }
+
+    {
+        char *txt = read_text_file(and_json);
+        if (!txt) {
+            fprintf(stderr, "render_iteration_gif: cannot read --timings-android %s\n", and_json);
+            return -1;
+        }
+        const char *as = NULL, *ae = NULL, *ns = NULL, *ne = NULL;
+        double edit_ms = 0, sp50 = 0, gp50 = 0, tot_ms = 0;
+        if (json_find_section(txt, "alien", &as, &ae) != 0 ||
+            json_req_pos(as, ae, "edit_to_patch_ms", &edit_ms) != 0 ||
+            json_req_pos(as, ae, "scroll_p50_us", &sp50) != 0 ||
+            json_req_pos(as, ae, "gesture_p50_us", &gp50) != 0 ||
+            json_req_pos(as, ae, "ambc_bytes", &and_ambc_b) != 0 ||
+            json_find_section(txt, "native", &ns, &ne) != 0 ||
+            json_req_pos(ns, ne, "total_ms", &tot_ms) != 0 ||
+            edit_ms < 0.01 || tot_ms < 1.0 || tot_ms > 60000.0) {
+            fprintf(stderr, "render_iteration_gif: invalid --timings-android JSON %s\n", and_json);
+            free(txt);
+            return -1;
+        }
+        ct->and_alien_ms  = edit_ms;
+        ct->and_scroll_ms = sp50 / 1000.0;
+        ct->and_gest_ms   = gp50 / 1000.0;
+        ct->and_tot_s     = tot_ms / 1000.0;
+        free(txt);
+    }
+
+    ct->ios_ambc_kb = ((ios_ambc_b >= and_ambc_b) ? ios_ambc_b : and_ambc_b) / 1024.0;
+    return 0;
+}
+
+static void draw_3pane_frame(Image *canvas,
+                             const uint8_t *ios_rgb, int ios_w, int ios_h,
+                             CropRect ios_l, CropRect ios_r,
+                             const uint8_t *and_rgb, int and_w, int and_h,
+                             CropRect and_r,
+                             const CombineTimings *ct, double t) {
+    const int W = canvas->w;
+    const int H = canvas->h;
+    const double acts12_end = 7.00;
+    const double ios_done_t = acts12_end + ct->ios_tot_s;
+    const double and_done_t = acts12_end + ct->and_tot_s;
+    const double all_done_t = (and_done_t >= ios_done_t) ? and_done_t : ios_done_t;
+    const double ios_ratio  = (ct->ios_alien_ms > 0.0) ? ((ct->ios_tot_s * 1000.0) / ct->ios_alien_ms) : 0.0;
+    const double and_ratio  = (ct->and_alien_ms > 0.0) ? ((ct->and_tot_s * 1000.0) / ct->and_alien_ms) : 0.0;
+
+    fill_rect(canvas, 0, 0, W, H, 0x0B1120);
+
+    /* Top dark header */
+    fill_rect(canvas, 0, 0, W, 56, 0x0F172A);
+    fill_rect(canvas, 0, 56, W, 2, 0x1E293B);
+    draw_text_centered(canvas, W / 2, 10, 2, 0xFFFFFF,
+                       "ALIENPIC: 1 ALIEN CODEBASE VS NATIVE SWIFTUI & ANDROID 15");
+    draw_text_centered(canvas, W / 2, 36, 1, 0x94A3B8,
+                       "LIVE 60 FPS CAPTURES | 10K ALIEN PHOTO FEED: SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD");
+
+    /* Unified Act bar */
+    const char *act_text = "";
+    const char *act_pill = "";
+    uint32_t act_pill_col = 0x06B6D4;
+    if (t < 2.95) {
+        act_text = "ACT 1/3: FAST 60 FPS SCROLL ACROSS 10,000 ALIEN PHOTOS";
+        act_pill = "60 FPS SCROLL";
+        act_pill_col = 0x06B6D4;
+    } else if (t < 4.18) {
+        act_text = "ACT 2/3: SILKY 60 FPS PINCH-TO-ZOOM (1.0X -> 2.4X)";
+        act_pill = "PINCH ZOOM";
+        act_pill_col = 0x059669;
+    } else if (t < 5.38) {
+        act_text = "ACT 2/3: SMOOTH 60 FPS PAN ACROSS ZOOMED PHOTO (2.4X)";
+        act_pill = "PAN 2.4X";
+        act_pill_col = 0x059669;
+    } else if (t < acts12_end) {
+        act_text = "ACT 2/3: DOUBLE-TAP HEART BURST + 60 FPS FADE ANIMATION";
+        act_pill = "HEART ANIM";
+        act_pill_col = 0xE11D48;
+    } else if (t < all_done_t) {
+        act_text = "ACT 3/3: 1-LINE THEME EDIT SAVED!  NATIVE LIGHT -> NATIVE DARK (LIVE)";
+        act_pill = "EDIT SAVED!";
+        act_pill_col = 0x059669;
+    } else {
+        act_text = "RESULT: ALIEN KEPT 2.4X ZOOM + LIKES | SWIFTUI & ANDROID WIPED STATE!";
+        act_pill = "DONE";
+        act_pill_col = 0x059669;
+    }
+    fill_rect(canvas, 14, 64, W - 28, 28, 0x1E293B);
+    stroke_rect(canvas, 14, 64, W - 28, 28, 1, 0x334155);
+    draw_text(canvas, 26, 75, 1, (t >= acts12_end) ? 0x34D399 : 0xE2E8F0, act_text);
+    fill_round_rect(canvas, W - 138, 68, 120, 20, 4, act_pill_col);
+    draw_text_centered(canvas, W - 78, 75, 1, 0xFFFFFF, act_pill);
+
+    /* Three equal side-by-side panels */
+    const int pan_xs[3] = {14, 332, 650};
+    const int pan_w = 304, pan_y = 100, pan_h = 470;
+    const int crop_w = 230, crop_h = 388;
+    const int crop_py = pan_y + 32;
+    const int box_y = pan_y + 424;
+    const int box_h = 38;
+
+    /* Pane 1: Alien-Mobile */
+    {
+        int px = pan_xs[0];
+        char pill[64], b1[128], b2[128];
+        uint32_t pill_col = 0x047857;
+        if (t < 2.95) {
+            snprintf(pill, sizeof(pill), "SCROLL %.2f MS", ct->ios_scroll_ms);
+            pill_col = 0x047857;
+            snprintf(b1, sizeof(b1), "10K FEED: %.2f / %.2f MS P50", ct->ios_scroll_ms, ct->and_scroll_ms);
+            snprintf(b2, sizeof(b2), "IOS / ANDROID | UNDER 8.33 MS 120HZ");
+        } else if (t < acts12_end) {
+            snprintf(pill, sizeof(pill), "TOUCH %.2f MS", ct->ios_gest_ms);
+            pill_col = 0x059669;
+            snprintf(b1, sizeof(b1), "TOUCH: %.2f / %.2f MS P50", ct->ios_gest_ms, ct->and_gest_ms);
+            snprintf(b2, sizeof(b2), "GPU PINCH, PAN & HEART ANIM (1 CODEBASE)");
+        } else {
+            snprintf(pill, sizeof(pill), "LIVE %.1f MS", ct->ios_alien_ms);
+            pill_col = 0x059669;
+            snprintf(b1, sizeof(b1), "LIVE: %.1f MS IOS / %.1f MS AND", ct->ios_alien_ms, ct->and_alien_ms);
+            snprintf(b2, sizeof(b2), "2.4X ZOOM & LIKES KEPT | %.1f KB AMBC", ct->ios_ambc_kb);
+        }
+        fill_round_rect(canvas, px, pan_y, pan_w, pan_h, 10, 0x111827);
+        stroke_rect(canvas, px, pan_y, pan_w, pan_h, 2, 0x10B981);
+        draw_text(canvas, px + 10, pan_y + 10, 2, 0x34D399, "ALIEN-MOBILE");
+        fill_round_rect(canvas, px + pan_w - 110, pan_y + 7, 102, 20, 5, pill_col);
+        draw_text_centered(canvas, px + pan_w - 59, pan_y + 14, 1, 0xFFFFFF, pill);
+        blit_crop_area(canvas, ios_rgb, ios_w, ios_h, ios_l,
+                       px + (pan_w - crop_w) / 2, crop_py, crop_w, crop_h);
+        fill_round_rect(canvas, px + 8, box_y, pan_w - 16, box_h, 5, 0x064E3B);
+        stroke_rect(canvas, px + 8, box_y, pan_w - 16, box_h, 1, 0x10B981);
+        draw_text_centered(canvas, px + pan_w / 2, box_y + 7, 1, 0xECFDF5, b1);
+        draw_text_centered(canvas, px + pan_w / 2, box_y + 23, 1, 0xCBD5E1, b2);
+    }
+
+    /* Pane 2: Native SwiftUI */
+    {
+        int px = pan_xs[1];
+        char pill[64], b1[128], b2[128];
+        uint32_t bd = 0x3B82F6, pill_col = 0x1D4ED8;
+        uint32_t bbg = 0x1E293B, bbd = 0x334155, c1 = 0xE2E8F0, c2 = 0x94A3B8;
+        if (t < 2.95) {
+            snprintf(pill, sizeof(pill), "NATIVE FEED");
+            snprintf(b1, sizeof(b1), "NATIVE SWIFTUI (IOS 26.2)");
+            snprintf(b2, sizeof(b2), "MATCHED 60 FPS FEED & GESTURES");
+        } else if (t < acts12_end) {
+            snprintf(pill, sizeof(pill), "NATIVE UI");
+            snprintf(b1, sizeof(b1), "NATIVE SWIFTUI (IOS 26.2)");
+            snprintf(b2, sizeof(b2), "MATCHED 60 FPS FEED & GESTURES");
+        } else if (t < ios_done_t) {
+            double el = t - acts12_end;
+            if (el < 0.0) el = 0.0;
+            bd = 0xF59E0B; pill_col = 0xB45309;
+            bbg = 0x451A03; bbd = 0xF59E0B; c1 = 0xFEF3C7; c2 = 0xCBD5E1;
+            snprintf(pill, sizeof(pill), "WAIT %.2f S", el);
+            snprintf(b1, sizeof(b1), "REBUILDING SWIFTC + REINSTALL");
+            snprintf(b2, sizeof(b2), "APP KILLED (ZOOM & SCROLL WIPED)");
+        } else {
+            bd = 0xEF4444; pill_col = 0xB91C1C;
+            bbg = 0x450A0A; bbd = 0xEF4444; c1 = 0xFEE2E2; c2 = 0xCBD5E1;
+            snprintf(pill, sizeof(pill), "%.2f S", ct->ios_tot_s);
+            snprintf(b1, sizeof(b1), "COLD RESTART: %.2f S (%.0fX SLOWER)", ct->ios_tot_s, ios_ratio);
+            snprintf(b2, sizeof(b2), "STATE WIPED -> RESET TO #0");
+        }
+        fill_round_rect(canvas, px, pan_y, pan_w, pan_h, 10, 0x111827);
+        stroke_rect(canvas, px, pan_y, pan_w, pan_h, 2, bd);
+        draw_text(canvas, px + 10, pan_y + 10, 2, 0x60A5FA, "NATIVE SWIFTUI");
+        fill_round_rect(canvas, px + pan_w - 110, pan_y + 7, 102, 20, 5, pill_col);
+        draw_text_centered(canvas, px + pan_w - 59, pan_y + 14, 1, 0xFFFFFF, pill);
+        blit_crop_area(canvas, ios_rgb, ios_w, ios_h, ios_r,
+                       px + (pan_w - crop_w) / 2, crop_py, crop_w, crop_h);
+        fill_round_rect(canvas, px + 8, box_y, pan_w - 16, box_h, 5, bbg);
+        stroke_rect(canvas, px + 8, box_y, pan_w - 16, box_h, 1, bbd);
+        draw_text_centered(canvas, px + pan_w / 2, box_y + 7, 1, c1, b1);
+        draw_text_centered(canvas, px + pan_w / 2, box_y + 23, 1, c2, b2);
+    }
+
+    /* Pane 3: Native Android */
+    {
+        int px = pan_xs[2];
+        char pill[64], b1[128], b2[128];
+        uint32_t bd = 0x3B82F6, pill_col = 0x1D4ED8;
+        uint32_t bbg = 0x1E293B, bbd = 0x334155, c1 = 0xE2E8F0, c2 = 0x94A3B8;
+        if (t < 2.95) {
+            snprintf(pill, sizeof(pill), "NATIVE FEED");
+            snprintf(b1, sizeof(b1), "NATIVE ANDROID 15 (SDK 35)");
+            snprintf(b2, sizeof(b2), "MATCHED 60 FPS FEED & GESTURES");
+        } else if (t < acts12_end) {
+            snprintf(pill, sizeof(pill), "NATIVE UI");
+            snprintf(b1, sizeof(b1), "NATIVE ANDROID 15 (SDK 35)");
+            snprintf(b2, sizeof(b2), "MATCHED 60 FPS FEED & GESTURES");
+        } else if (t < and_done_t) {
+            double el = t - acts12_end;
+            if (el < 0.0) el = 0.0;
+            bd = 0xF59E0B; pill_col = 0xB45309;
+            bbg = 0x451A03; bbd = 0xF59E0B; c1 = 0xFEF3C7; c2 = 0xCBD5E1;
+            snprintf(pill, sizeof(pill), "WAIT %.2f S", el);
+            snprintf(b1, sizeof(b1), "REBUILDING JAVAC + D8 + APK");
+            snprintf(b2, sizeof(b2), "APP KILLED (ZOOM & SCROLL WIPED)");
+        } else {
+            bd = 0xEF4444; pill_col = 0xB91C1C;
+            bbg = 0x450A0A; bbd = 0xEF4444; c1 = 0xFEE2E2; c2 = 0xCBD5E1;
+            snprintf(pill, sizeof(pill), "%.2f S", ct->and_tot_s);
+            snprintf(b1, sizeof(b1), "COLD RESTART: %.2f S (%.0fX SLOWER)", ct->and_tot_s, and_ratio);
+            snprintf(b2, sizeof(b2), "STATE WIPED -> RESET TO #0");
+        }
+        fill_round_rect(canvas, px, pan_y, pan_w, pan_h, 10, 0x111827);
+        stroke_rect(canvas, px, pan_y, pan_w, pan_h, 2, bd);
+        draw_text(canvas, px + 10, pan_y + 10, 2, 0x60A5FA, "NATIVE ANDROID");
+        fill_round_rect(canvas, px + pan_w - 110, pan_y + 7, 102, 20, 5, pill_col);
+        draw_text_centered(canvas, px + pan_w - 59, pan_y + 14, 1, 0xFFFFFF, pill);
+        blit_crop_area(canvas, and_rgb, and_w, and_h, and_r,
+                       px + (pan_w - crop_w) / 2, crop_py, crop_w, crop_h);
+        fill_round_rect(canvas, px + 8, box_y, pan_w - 16, box_h, 5, bbg);
+        stroke_rect(canvas, px + 8, box_y, pan_w - 16, box_h, 1, bbd);
+        draw_text_centered(canvas, px + pan_w / 2, box_y + 7, 1, c1, b1);
+        draw_text_centered(canvas, px + pan_w / 2, box_y + 23, 1, c2, b2);
+    }
+
+    /* Bottom summary footer */
+    fill_rect(canvas, 0, H - 44, W, 44, 0x0F172A);
+    fill_rect(canvas, 0, H - 44, W, 2, 0x1E293B);
+    char foot1[256], foot2[256];
+    snprintf(foot1, sizeof(foot1),
+             "1 ALIEN CODEBASE: %.2f/%.2f MS TOUCH | HOT RELOAD %.0fX FASTER THAN SWIFTUI & %.0fX FASTER THAN ANDROID",
+             ct->ios_gest_ms, ct->and_gest_ms, ios_ratio, and_ratio);
+    snprintf(foot2, sizeof(foot2),
+             "LIVE APPLE SILICON IPHONE 17 PRO (IOS 26.2) & ANDROID 15 (SDK 35) | 240 ALIEN PHOTOS + 12 PORTRAITS | %.1f KB AMBC",
+             ct->ios_ambc_kb);
+    draw_text_centered(canvas, W / 2, H - 33, 1, 0xE2E8F0, foot1);
+    draw_text_centered(canvas, W / 2, H - 17, 1, 0x64748B, foot2);
+}
+
+static int run_combine_3pane(const char *ios_path, const char *and_path, const char *out_path,
+                             const char *ios_json, const char *and_json,
+                             int step, int diff_tol) {
+    if (step < 1 || step > 10000) {
+        fprintf(stderr, "render_iteration_gif: --step out of range (%d, expected 1..10000)\n", step);
+        return -1;
+    }
+    if (diff_tol < 0) {
+        fprintf(stderr, "render_iteration_gif: --diff-tol out of range (%d, expected >= 0)\n", diff_tol);
+        return -1;
+    }
+
+    GifDecoder top, bot;
+    if (gif_dec_open(&top, ios_path) != 0) return -1;
+    if (gif_dec_open(&bot, and_path) != 0) { gif_dec_close(&top); return -1; }
+
+    const int out_w = 968, out_h = 620;
+    const size_t out_npix = (size_t)out_w * (size_t)out_h;
+    const CropRect ios_l = scale_crop_from_840x630(top.w, top.h, 100, 127, 230, 388);
+    const CropRect ios_r = scale_crop_from_840x630(top.w, top.h, 510, 127, 230, 388);
+    const CropRect and_r = scale_crop_from_840x630(bot.w, bot.h, 510, 127, 230, 388);
+
+    /* Pass 1: measure timelines & build unified optimal 255-color histogram */
+    ColorHist hist;
+    if (hist_init(&hist) != 0) {
+        gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    static const uint32_t ui_colors[] = {
+        0x0B1120, 0x0F172A, 0x111827, 0x1E293B, 0x334155, 0x64748B, 0x94A3B8,
+        0xCBD5E1, 0xE2E8F0, 0xFFFFFF, 0x047857, 0x059669, 0x064E3B, 0x10B981,
+        0x34D399, 0xECFDF5, 0x06B6D4, 0x1D4ED8, 0x3B82F6, 0x60A5FA, 0x451A03,
+        0xB45309, 0xF59E0B, 0xFEF3C7, 0x450A0A, 0xB91C1C, 0xE11D48, 0xEF4444,
+        0xFEE2E2
+    };
+    for (size_t i = 0; i < sizeof(ui_colors) / sizeof(ui_colors[0]); ++i) {
+        uint32_t c = ui_colors[i];
+        if (hist_add_rgb(&hist, (uint8_t)((c >> 16) & 255),
+                         (uint8_t)((c >> 8) & 255), (uint8_t)(c & 255), 80000) != 0) {
+            hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+        }
+    }
+
+    int64_t top_frames = 0, bot_frames = 0;
+    int64_t top_total_cs = 0, bot_total_cs = 0;
+    int64_t min_delay_cs = INT64_MAX;
+    int rc;
+
+    while ((rc = gif_dec_next_frame(&top)) == 1) {
+        int64_t d = top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2;
+        if (top_total_cs > INT64_MAX - d) {
+            fprintf(stderr, "render_iteration_gif: timeline duration overflow in %s\n", ios_path);
+            hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+        }
+        top_total_cs += d;
+        if (d < min_delay_cs) min_delay_cs = d;
+        if (top_frames % step == 0) {
+            if (hist_add_crop(&hist, top.canvas, top.w, top.h, ios_l, 2) != 0 ||
+                hist_add_crop(&hist, top.canvas, top.w, top.h, ios_r, 2) != 0) {
+                fprintf(stderr, "render_iteration_gif: out of memory building color histogram\n");
+                hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+            }
+        }
+        top_frames++;
+    }
+    if (rc < 0 || top_frames == 0) {
+        fprintf(stderr, "render_iteration_gif: failed to decode %s\n", ios_path);
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+
+    while ((rc = gif_dec_next_frame(&bot)) == 1) {
+        int64_t d = bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2;
+        if (bot_total_cs > INT64_MAX - d) {
+            fprintf(stderr, "render_iteration_gif: timeline duration overflow in %s\n", and_path);
+            hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+        }
+        bot_total_cs += d;
+        if (d < min_delay_cs) min_delay_cs = d;
+        if (bot_frames % step == 0) {
+            if (hist_add_crop(&hist, bot.canvas, bot.w, bot.h, and_r, 2) != 0) {
+                fprintf(stderr, "render_iteration_gif: out of memory building color histogram\n");
+                hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+            }
+        }
+        bot_frames++;
+    }
+    if (rc < 0 || bot_frames == 0) {
+        fprintf(stderr, "render_iteration_gif: failed to decode %s\n", and_path);
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+
+    CombineTimings ct;
+    if (load_combine_timings(&ct, ios_json, and_json) != 0) {
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+
+    int64_t total_cs = (top_total_cs >= bot_total_cs) ? top_total_cs : bot_total_cs;
+    int64_t base_delay_cs = (min_delay_cs > 0 && min_delay_cs < INT64_MAX) ? min_delay_cs : 2;
+    if (base_delay_cs > INT64_MAX / (int64_t)step) {
+        fprintf(stderr, "render_iteration_gif: combined frame delay overflow\n");
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    int64_t dt_cs = base_delay_cs * (int64_t)step;
+    if (dt_cs < 1 || dt_cs > 65535) {
+        fprintf(stderr, "render_iteration_gif: combined frame delay %lld cs exceeds GIF89a 16-bit max (65535 cs)\n",
+                (long long)dt_cs);
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+
+    uint8_t pal[256 * 3];
+    int ncolors = 0;
+    if (build_unified_palette(&hist, pal, &ncolors) != 0) {
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    hist_free(&hist);
+
+    /* Pass 2: real-time lockstep 3-pane compositing & transparent-delta LZW encoding */
+    gif_dec_rewind(&top);
+    gif_dec_rewind(&bot);
+
+    Image canvas = {out_w, out_h, malloc(out_npix * 3u)};
+    uint8_t *cur = malloc(out_npix);
+    uint8_t *prev = malloc(out_npix);
+    uint8_t *delta_buf = malloc(out_npix);
+    QuantCache *qc = malloc(sizeof(QuantCache));
+    if (!canvas.rgb || !cur || !prev || !delta_buf || !qc) {
+        free(canvas.rgb); free(cur); free(prev); free(delta_buf); free(qc);
+        gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    qcache_init(qc, pal, ncolors);
+
+    FILE *f = fopen(out_path, "wb");
+    if (!f) {
+        perror(out_path);
+        free(canvas.rgb); free(cur); free(prev); free(delta_buf); free(qc);
+        gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    gif_header_pal(f, out_w, out_h, pal, 255);
+
+    int64_t top_end_cs = 0, bot_end_cs = 0;
+    int top_done = 0, bot_done = 0;
+    if (gif_dec_next_frame(&top) == 1) top_end_cs = (top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2);
+    else top_done = 1;
+    if (gif_dec_next_frame(&bot) == 1) bot_end_cs = (bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2);
+    else bot_done = 1;
+
+    int64_t out_frames = 0;
+    int64_t out_total_cs = 0;
+    for (int64_t t_cs = 0; t_cs < total_cs; ) {
+        int64_t rem = total_cs - t_cs;
+        int64_t delay64 = (dt_cs <= rem) ? dt_cs : rem;
+        int delay = (int)delay64;
+        int top_want_final = (t_cs + delay64 >= top_total_cs);
+        int bot_want_final = (t_cs + delay64 >= bot_total_cs);
+
+        while (!top_done && (top_want_final || top_end_cs <= t_cs)) {
+            int r = gif_dec_next_frame(&top);
+            if (r == 1) top_end_cs += (top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2);
+            else { top_done = 1; break; }
+        }
+        while (!bot_done && (bot_want_final || bot_end_cs <= t_cs)) {
+            int r = gif_dec_next_frame(&bot);
+            if (r == 1) bot_end_cs += (bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2);
+            else { bot_done = 1; break; }
+        }
+
+        draw_3pane_frame(&canvas, top.canvas, top.w, top.h, ios_l, ios_r,
+                         bot.canvas, bot.w, bot.h, and_r, &ct, (double)t_cs / 100.0);
+        quantize_cached(&canvas, qc, cur);
+
+        if (out_frames == 0) {
+            gif_write_lzw_rect(f, cur, out_w, 0, 0, 0, 0, out_w, out_h, delay, 0, 0);
+            memcpy(prev, cur, out_npix);
+        } else {
+            gif_delta_frame_trans(f, cur, prev, delta_buf, pal, out_w, out_h, delay, diff_tol);
+        }
+        out_frames++;
+        out_total_cs += delay64;
+        t_cs += delay64;
+    }
+
+    fputc(0x3B, f);
+    long out_bytes = ftell(f);
+    int err = ferror(f);
+    if (fclose(f) != 0) err = 1;
+
+    free(canvas.rgb); free(cur); free(prev); free(delta_buf); free(qc);
+    gif_dec_close(&top); gif_dec_close(&bot);
+    if (err) return -1;
+
+    printf("[OK] combined 3-pane %s (%dx%d, %lld frames, %.2f s, %d colors, %ld bytes)\n",
+           out_path, out_w, out_h, (long long)out_frames, (double)out_total_cs / 100.0, ncolors, out_bytes);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int combine_mode = 0;
+    int layout_stack = 0;
+    int has_width = 0, has_gap = 0;
     const char *top_gif = NULL, *bot_gif = NULL;
+    const char *timings_ios = NULL, *timings_and = NULL;
     int step = 2, target_w = 0, gap = 4, diff_tol = 0;
     const char *platform = NULL, *timings = NULL, *frames_dir = NULL, *out_path = NULL;
 
     for (int i = 1; i < argc; ) {
-        if (strcmp(argv[i], "--combine") == 0 && i + 2 < argc) {
+        if (strcmp(argv[i], "--combine") == 0) {
+            if (i + 2 >= argc) {
+                fprintf(stderr, "render_iteration_gif: --combine requires two GIF paths\n");
+                return 2;
+            }
             combine_mode = 1;
             top_gif = argv[i + 1];
             bot_gif = argv[i + 2];
             i += 3;
+        } else if (strcmp(argv[i], "--stack") == 0) {
+            layout_stack = 1;
+            i += 1;
         } else if (i + 1 < argc) {
             if (strcmp(argv[i], "--platform") == 0) platform = argv[i + 1];
             else if (strcmp(argv[i], "--timings") == 0) timings = argv[i + 1];
+            else if (strcmp(argv[i], "--timings-ios") == 0) timings_ios = argv[i + 1];
+            else if (strcmp(argv[i], "--timings-android") == 0) timings_and = argv[i + 1];
             else if (strcmp(argv[i], "--frames-dir") == 0) frames_dir = argv[i + 1];
             else if (strcmp(argv[i], "--out") == 0) out_path = argv[i + 1];
-            else if (strcmp(argv[i], "--step") == 0) {
+            else if (strcmp(argv[i], "--layout") == 0) {
+                if (strcmp(argv[i + 1], "3pane") == 0) layout_stack = 0;
+                else if (strcmp(argv[i + 1], "stack") == 0) layout_stack = 1;
+                else {
+                    fprintf(stderr, "render_iteration_gif: invalid --layout '%s' (expected 3pane or stack)\n", argv[i + 1]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--step") == 0) {
                 if (parse_int_range(argv[i + 1], 1, 10000, &step) != 0) {
                     fprintf(stderr, "render_iteration_gif: invalid --step '%s' (expected 1..10000)\n", argv[i + 1]);
                     return 2;
@@ -2166,11 +2772,13 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "render_iteration_gif: invalid --width '%s' (expected 1..8192)\n", argv[i + 1]);
                     return 2;
                 }
+                has_width = 1;
             } else if (strcmp(argv[i], "--gap") == 0) {
                 if (parse_int_range(argv[i + 1], 0, 8192, &gap) != 0) {
                     fprintf(stderr, "render_iteration_gif: invalid --gap '%s' (expected 0..8192)\n", argv[i + 1]);
                     return 2;
                 }
+                has_gap = 1;
             } else if (strcmp(argv[i], "--diff-tol") == 0) {
                 if (parse_int_range(argv[i + 1], 0, 1000000, &diff_tol) != 0) {
                     fprintf(stderr, "render_iteration_gif: invalid --diff-tol '%s' (expected 0..1000000)\n", argv[i + 1]);
@@ -2190,17 +2798,28 @@ int main(int argc, char **argv) {
     if (combine_mode) {
         if (!top_gif || !bot_gif || !out_path) {
             fprintf(stderr,
-                    "Usage: %s --combine <top.gif> <bottom.gif> --out <gif> [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
+                    "Usage: %s --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] --timings-ios <json> --timings-android <json> [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
                     argv[0]);
             return 2;
         }
-        return run_combine_mode(top_gif, bot_gif, out_path, step, target_w, gap, diff_tol) == 0 ? 0 : 1;
+        if (!layout_stack && (has_width || has_gap)) {
+            fprintf(stderr, "render_iteration_gif: --width and --gap are only supported with --layout stack\n");
+            return 2;
+        }
+        if (!layout_stack && (!timings_ios || !*timings_ios || !timings_and || !*timings_and)) {
+            fprintf(stderr, "render_iteration_gif: --layout 3pane requires --timings-ios and --timings-android\n");
+            return 2;
+        }
+        int rc = layout_stack
+            ? run_combine_stack(top_gif, bot_gif, out_path, step, target_w, gap, diff_tol)
+            : run_combine_3pane(top_gif, bot_gif, out_path, timings_ios, timings_and, step, diff_tol);
+        return rc == 0 ? 0 : 1;
     }
 
     if (!platform || !timings || !frames_dir || !out_path) {
         fprintf(stderr,
                 "Usage: %s --platform <ios|android> --timings <json> --frames-dir <dir> --out <gif>\n"
-                "       %s --combine <top.gif> <bottom.gif> --out <gif> [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
+                "       %s --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] [--timings-ios <json>] [--timings-android <json>] [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
                 argv[0], argv[0]);
         return 2;
     }

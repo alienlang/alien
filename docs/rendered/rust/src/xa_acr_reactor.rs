@@ -1431,6 +1431,7 @@ fn xa_acr_reactor_net_sigs() -> Val {
         vec!["rt_acr_tcp_read_core", vec!["val", "val", "val", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_rbuf", None, vec!["i64"]],
         vec!["rt_acr_tcp_write", vec!["val", "val", "val"], vec!["val"]],
+        vec!["rt_acr_tcp_owner_cas", vec!["val", "val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_sendfile", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_xfer_live", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_xfer_deadline", vec!["i64"], vec!["i64"]],

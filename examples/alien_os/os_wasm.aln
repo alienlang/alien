@@ -1,0 +1,75 @@
+;;; examples/alien_os/os_wasm.aln -- Thin !ffi wasm32-web adapter for the zero-server AlienOS demo
+;;; Exposes idempotent snapshot transitions (`os_boot_json`, `os_step_json`) over pure --caps none
+;;; `os_kernel` + `os_shell`, so browser/Node buffer-resize retries are 100% side-effect free.
+;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --lib-dir examples/alien_os \
+;;;          --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm
+
+(import exp.json :as json)
+(import os_kernel :as k)
+(import os_shell :as sh)
+
+;; Maximum incoming JSON envelope size accepted from the Wasm host (2 MiB).
+(def- max-req-bytes () -> i64 2097152)
+
+;; Write byte string `s` into caller linear-memory output buffer; returns length or `-1 - len` if resize needed.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Boot a fresh AlienOS snapshot and return `{"ok":true,"output":"...","state":{...}}` JSON.
+(def os-boot-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((st (k/os-boot))
+         (resp (put (put (put (map) "ok" (json/json-true)) "output"
+                         "AlienOS booted in WebAssembly (zero server, pure Alien microkernel core). Type 'help' or click a scenario.")
+                    "state" st)))
+    (write-out (json/stringify resp) out-buf out-cap)))
+
+;; Return true when every value in map `m` is itself a map (guards untrusted caller snapshots).
+(def- all-map-vals-p ((ks (list str)) (m (map str any))) -> bool
+  (cond
+    ((null ks) t)
+    ((not (mapp (get m (car ks)))) nil)
+    (t (all-map-vals-p (cdr ks) m))))
+
+;; Validate top-level shape of an incoming JSON `OsState` snapshot so malformed input fails closed without trapping.
+(def- valid-state-p ((st any)) -> bool
+  (if (not (mapp st))
+    nil
+    (let ((doms (get-or st "domains" nil))
+          (objs (get-or st "objects" nil))
+          (caps (get-or st "caps" nil))
+          (frs (get-or st "frames" nil))
+          (fs (get-or st "fs" nil))
+          (ipc (get-or st "ipc" nil))
+          (aud (get-or st "audit" nil)))
+      (and (mapp doms) (mapp objs) (mapp caps) (mapp frs) (mapp fs) (vecp ipc) (vecp aud)
+           (all-map-vals-p (map-keys doms) doms)
+           (all-map-vals-p (map-keys objs) objs)
+           (all-map-vals-p (map-keys caps) caps)
+           (all-map-vals-p (map-keys frs) frs)))))
+
+;; Execute one shell command against a caller-supplied JSON state snapshot (pure & idempotent on resize retry).
+(def os-step-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-req-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (pr (json/parse-unique raw)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (write-out "{\"ok\":false,\"output\":\"ERR_JSON: invalid request envelope\"}" out-buf out-cap)
+        (let* ((req (cdr pr))
+               (cmd (json/get-str req "cmd" ""))
+               (st-in (get-or req "state" nil)))
+          (if (and (not (null st-in)) (not (json/json-null-p st-in)) (not (valid-state-p st-in)))
+            (write-out "{\"ok\":false,\"output\":\"ERR_STATE: malformed state snapshot\"}" out-buf out-cap)
+            (let* ((st0 (if (mapp st-in) st-in (k/os-boot)))
+                   (res (sh/os-exec-cmd st0 cmd))
+                   (resp (put (put (put (map) "ok" (json/json-true)) "output" (at res 1)) "state" (at res 0))))
+              (write-out (json/stringify resp) out-buf out-cap))))))))
+
+(export-c "os_boot_json" os-boot-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "os_step_json" os-step-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

@@ -39,9 +39,9 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 
 Android hosts (`ext/mobile/android/`: `AlienMobileHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/mobile/android/compose/AlienComposeBridge.kt`) can run the same `alienpic.ambc` by bundling `examples/alienpic/assets/photo_0..239.jpg` and `avatar_0..11.jpg` into `res/drawable/`.
 
-## 4. Zero-Server Full-Stack Web Playground & Live Code Editor
+## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 
-See [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **AlienPic Wasm + AlienWeb + AlienDB** with an integrated code editor and instant hot-reload (no backend server required):
+Launch the live GitHub Pages deployment at **[https://yariv.github.io/alien/playground/](https://yariv.github.io/alien/playground/)** or see [`playground/README.md`](./playground/README.md) to build the static in-browser IDE hosting **Alien-UI + AlienWeb + AlienDB + AlienDW + Alien-ML + AlienAI Mini-GPT** in WebAssembly with zero backend server:
 
 ```sh
 ./build/alien-run --lib-dir lib examples/alienpic/playground/build_playground.aln --out-dir dist/alienpic-playground

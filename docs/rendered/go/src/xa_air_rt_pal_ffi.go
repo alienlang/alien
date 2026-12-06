@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1734,6 +1734,151 @@ func xaAirRtPalFfiWideScalars() any {
 					[]any{alSym("store"), alSym("f64"), []any{alSym("i64->ptr"), alSym("addr")}, 0, alSym("x")},
 					[]any{alSym("ret"), []any{nil}},
 				},
+			},
+		},
+	}
+}
+
+// Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
+// dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
+// local
+func xaAirRtPalFfiSecretMemory() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_secret_alloc",
+			[]any{[]any{alSym("nv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("<="), alSym("n"), 0}, []any{alSym("u>"), alSym("n"), 268435456}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("sz"),
+							alSym("i64"),
+							[]any{alSym("and"), []any{alSym("+"), alSym("n"), 4095}, -4096},
+						},
+						[]any{alSym("m"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon", alSym("sz")}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
+						[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), []any{nil}}},
+					},
+					[]any{alSym("call"), "rt_pal_madvise", alSym("m"), alSym("sz"), 16},
+					[]any{alSym("call"), "rt_pal_madvise", alSym("m"), alSym("sz"), 18},
+					[]any{alSym("tailcall"), "rt_ffi_u64_to_val", alSym("m")},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_zeroize",
+			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("nv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("tailcall"), "rt_ffi_sb_cap_val"},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("d"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("d"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_null_ptr"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("<"), alSym("n"), 0}, []any{alSym("u>"), alSym("n"), 268435456}},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_ffi_trap_msg", []any{alSym("data"), "rt_d_ffi_oob"}},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("n"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("d"), alSym("n")},
+						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("i"), alSym("i64"), 0}},
+							[]any{
+								alSym("while"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("<"), alSym("i"), alSym("n")},
+									[]any{alSym("!="), []any{alSym("and"), []any{alSym("+"), alSym("d"), alSym("i")}, 7}, 0},
+								},
+								[]any{
+									alSym("store-rel"),
+									alSym("i8"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("d"), alSym("i")}},
+									0,
+									[]any{alSym("trunc"), alSym("i8"), 0},
+								},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+							},
+							[]any{
+								alSym("while"),
+								[]any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("n")},
+								[]any{
+									alSym("store-rel"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("d"), alSym("i")}},
+									0,
+									0,
+								},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 8}},
+							},
+							[]any{
+								alSym("while"),
+								[]any{alSym("<"), alSym("i"), alSym("n")},
+								[]any{
+									alSym("store-rel"),
+									alSym("i8"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("d"), alSym("i")}},
+									0,
+									[]any{alSym("trunc"), alSym("i8"), 0},
+								},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+							},
+						},
+						[]any{alSym("fence")},
+					},
+				},
+				[]any{alSym("tailcall"), "rt_ffi_i64_to_val", alSym("n")},
 			},
 		},
 	}
@@ -5513,11 +5658,12 @@ func xaAirRtPalFfiRoutines() any {
 	__th_7 := xaAppendFast(xaAirRtPalFfiI64Vectors(), __th_6)
 	__th_8 := xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_7)
 	__th_9 := xaAppendFast(xaAirRtPalFfiByteMemory(), __th_8)
-	__th_10 := xaAppendFast(xaAirRtPalFfiWideScalars(), __th_9)
-	__th_11 := xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_10)
-	__th_12 := xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_11)
-	__th_13 := xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_12)
-	return xaAppendFast(xaAirRtPalFfiScalars(), __th_13)
+	__th_10 := xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_9)
+	__th_11 := xaAppendFast(xaAirRtPalFfiWideScalars(), __th_10)
+	__th_12 := xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_11)
+	__th_13 := xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_12)
+	__th_14 := xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_13)
+	return xaAppendFast(xaAirRtPalFfiScalars(), __th_14)
 }
 
 // Scan the remaining JSON string with bounded word loads, then copy only after validation.

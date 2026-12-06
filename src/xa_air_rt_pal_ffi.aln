@@ -514,6 +514,57 @@
           (ret (nil)))))
    ))
 
+;; Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
+;; dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
+(def- xa-air-rt-pal-ffi-secret-memory ()
+  '(
+    ;; Builtin (ffi-secret-alloc n): anonymous private page-rounded mapping for key material (0 < n <= 256 MiB);
+    ;; best-effort MADV_DONTDUMP (16) and MADV_WIPEONFORK (18) on Linux (no-ops on Apple and Windows). Returns raw ptr.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
+    (routine "rt_ffi_secret_alloc" ((nv val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let ((n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (or (<= n 0) (u> n 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (let* ((sz i64 (and (+ n 4095) -4096))
+               (m i64 (call "rt_pal_mmap_anon" sz)))
+          (if (or (<= m 0) (u> m -4096))
+            (progn (call-void "rt_gc_oom") (ret (nil))))
+          (call "rt_pal_madvise" m sz 16)
+          (call "rt_pal_madvise" m sz 18)
+          (tailcall "rt_ffi_u64_to_val" m))))
+
+    ;; Builtin (ffi-zeroize! p n): wipe n bytes at p (0 <= n <= 256 MiB, null and wrap checked); returns n. Every
+    ;; store is release-ordered (l.store.rel, a sync op that no AIR pass merges, sinks or deletes, unlike l.store) and
+    ;; a trailing sc fence orders the wipe before any later munmap, so dead-store elimination cannot drop it.
+    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
+    (routine "rt_ffi_zeroize" ((pv val) (nv val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let* ((d i64 (call "rt_ffi_val_to_u64" pv))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (== d 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (or (< n 0) (u> n 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (if (> n 0)
+          (progn
+            (call "rt_ffi_ptr_add_raw" d n)
+            (let ((i i64 0))
+              (while (and (< i n) (!= (and (+ d i) 7) 0))
+                (store-rel i8 (i64->ptr (+ d i)) 0 (trunc i8 0))
+                (set! i (+ i 1)))
+              (while (<= (+ i 8) n)
+                (store-rel i64 (i64->ptr (+ d i)) 0 0)
+                (set! i (+ i 8)))
+              (while (< i n)
+                (store-rel i8 (i64->ptr (+ d i)) 0 (trunc i8 0))
+                (set! i (+ i 1))))
+            (fence)))
+        (tailcall "rt_ffi_i64_to_val" n)))
+   ))
+
 ;; Read and write foreign u8 values and provide byte copy and fill.
 (def- xa-air-rt-pal-ffi-byte-memory ()
   '(
@@ -1456,6 +1507,7 @@
     (xa-append-fast (xa-air-rt-pal-ffi-i64-vectors))
     (xa-append-fast (xa-air-rt-pal-ffi-f64-vectors))
     (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
     (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
     (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings))
     (xa-append-fast (xa-air-rt-pal-ffi-errors-and-pointers))

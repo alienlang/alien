@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -104,6 +104,20 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{2, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"}
 	} else if alEqual(name, "strbuf-push-f32!") {
 		return []any{2, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"}
+	} else if alEqual(name, "bytes-aes128-ecb-block") {
+		return []any{2, "rt_b_bytes_aes128_ecb_block", "rt_clo_bytes_aes128_ecb_block"}
+	} else if alEqual(name, "bytes-aes128-gcm-seal") {
+		return []any{4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"}
+	} else if alEqual(name, "bytes-aes128-gcm-open") {
+		return []any{4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"}
+	} else if alEqual(name, "bytes-chacha20-poly1305-seal") {
+		return []any{4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"}
+	} else if alEqual(name, "bytes-chacha20-poly1305-open") {
+		return []any{4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"}
+	} else if alEqual(name, "f64->bits") {
+		return []any{1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"}
+	} else if alEqual(name, "bits->f64") {
+		return []any{1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"}
 	} else {
 		return nil
 	}
@@ -149,8 +163,21 @@ func xaWordXxhP(hn any) any {
 	return xaStrIn(hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low")
 }
 
+// The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
+func xaWordAead4P(hn any) any {
+	return xaStrIn(
+		hn,
+		"bytes-aes128-gcm-seal",
+		"bytes-aes128-gcm-open",
+		"bytes-chacha20-poly1305-seal",
+		"bytes-chacha20-poly1305-open",
+	)
+}
+
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-// f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
+// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
+// f64 (`bits->f64`).
 func xaWordRetType(hn any, argc any) any {
 	if (alEqual(argc, 2) && alTruthy(xaWordF64loadP(hn))) {
 		return "f64"
@@ -158,6 +185,8 @@ func xaWordRetType(hn any, argc any) any {
 		return "f64-vec"
 	} else if (alEqual(argc, 2) && alEqual(hn, "vec-make")) {
 		return "vec"
+	} else if (alEqual(argc, 2) && alEqual(hn, "bytes-aes128-ecb-block")) {
+		return "str"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordCaseP(hn))) {
 		return "str"
 	} else if (alEqual(argc, 4) && alTruthy(xaWordXxhP(hn))) {
@@ -166,14 +195,22 @@ func xaWordRetType(hn any, argc any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 4) &&
+		alTruthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))) {
+		return "str"
+	} else if (alEqual(argc, 1) && alEqual(hn, "f64->bits")) {
+		return "int"
+	} else if (alEqual(argc, 1) && alEqual(hn, "bits->f64")) {
+		return "f64"
 	} else {
 		return 0
 	}
 }
 
 // Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-// offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
-// two fixnum bounds and an exact integer seed.
+// offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
+// and AEAD builtins take strings, the range hashes a string, two fixnum bounds and an exact integer seed, and
+// `bits->f64` an exact integer (`f64->bits` is typed with the other unary f64 builtins in xa_comp_types.aln).
 func xaWordArgType(hn any, argc any, idx any) any {
 	if (alEqual(argc, 2) && alTruthy(xaWordF64loadP(hn))) {
 		if alEqual(idx, 0) {
@@ -187,6 +224,8 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 0
 		}
+	} else if (alEqual(argc, 2) && alEqual(hn, "bytes-aes128-ecb-block")) {
+		return "str"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordCaseP(hn))) {
 		return "str"
 	} else if (alEqual(argc, 4) && alTruthy(xaWordXxhP(hn))) {
@@ -197,6 +236,10 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 4) && alTruthy(xaWordAead4P(hn))) {
+		return "str"
+	} else if (alEqual(argc, 1) && alEqual(hn, "bits->f64")) {
+		return "int"
 	} else {
 		return 0
 	}
@@ -207,16 +250,28 @@ func xaWordRtF64P(rtn any) any {
 	return xaStrIn(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at")
 }
 
+// Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
+func xaWordRtBitsP(rtn any) any {
+	return xaStrIn(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64")
+}
+
 // Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-// (XXH32 and the XXH64 low word always return a fixnum or raise).
+// (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
 func xaWordRtKind(rtn any) any {
-	if alTruthy(xaWordRtF64P(rtn)) {
+	if (alTruthy(xaWordRtF64P(rtn)) || alEqual(rtn, "rt_b_bits_to_f64")) {
 		return "f64"
 	} else if alEqual(rtn, "rt_b_f64_vec_make") {
 		return "f64-vec"
 	} else if alEqual(rtn, "rt_b_vec_make") {
 		return "vec"
-	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")) {
+	} else if alTruthy(xaStrIn(
+		rtn,
+		"rt_b_bytes_ascii_upcase",
+		"rt_b_bytes_ascii_downcase",
+		"rt_b_bytes_aes128_ecb_block",
+		"rt_b_bytes_aes128_gcm_seal",
+		"rt_b_bytes_chacha20_poly1305_seal",
+	)) {
 		return "string"
 	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) {
 		return "fix"
@@ -254,14 +309,26 @@ func xaWordRtFixresP(rtn any) any {
 	return alOr(xaWordRtFixP(rtn), func() any { return alEqual(xaWordRtKind(rtn), "fix") })
 }
 
-// Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
-// in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+// Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
+// in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 func xaWordRtNogcP(rtn any) any {
-	return alOr(xaWordRtFixP(rtn), func() any { return alEqual(rtn, "rt_w1d_strbuf_writable") })
+	return alOr(
+		xaWordRtFixP(rtn),
+		func() any {
+			return xaStrIn(
+				rtn,
+				"rt_w1d_strbuf_writable",
+				"rt_aead_hw_probe",
+				"rt_aead_aes128_ecb_hw",
+				"rt_aead_aes128_gcm_hw",
+				"rt_aead_chacha20_avx2",
+			)
+		},
+	)
 }
 
-// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-// all of fixed arity two (backend ABI descriptors).
+// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
+// AES-ECB, all of fixed arity two (backend ABI descriptors).
 func xaWordRtArity2P(rtn any) any {
 	return alOr(
 		xaWordRtFixP(rtn),
@@ -275,7 +342,7 @@ func xaWordRtArity2P(rtn any) any {
 							return alOr(
 								xaWordRtF64P(rtn),
 								func() any {
-									return (alEqual(rtn, "rt_b_f64_vec_make") || alEqual(rtn, "rt_b_vec_make"))
+									return xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
 								},
 							)
 						},
@@ -286,24 +353,41 @@ func xaWordRtArity2P(rtn any) any {
 	)
 }
 
-// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
-// FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
-// x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
+// casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
+// `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
 func xaWordRtArity1P(rtn any) any {
-	return xaStrIn(
-		rtn,
-		"rt_b_bytes_ascii_upcase",
-		"rt_b_bytes_ascii_downcase",
-		"rt_w1d_strbuf_writable",
-		"rt_w1d_vec_writable",
-		"rt_w1d_in_nursery",
+	return alOr(
+		xaWordRtBitsP(rtn),
+		func() any {
+			return xaStrIn(
+				rtn,
+				"rt_b_bytes_ascii_upcase",
+				"rt_b_bytes_ascii_downcase",
+				"rt_w1d_strbuf_writable",
+				"rt_w1d_vec_writable",
+				"rt_w1d_in_nursery",
+				"rt_aead_hw_probe",
+				"rt_aead_aes128_ecb_hw",
+				"rt_aead_aes128_gcm_hw",
+				"rt_aead_chacha20_avx2",
+			)
+		},
 	)
 }
 
-// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
-// keeps only the first four argument registers.
+// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 func xaWordRtArity4P(rtn any) any {
-	return xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64", "rt_b_bytes_xxh64_low")
+	return xaStrIn(
+		rtn,
+		"rt_b_bytes_xxh32",
+		"rt_b_bytes_xxh64",
+		"rt_b_bytes_xxh64_low",
+		"rt_b_bytes_aes128_gcm_seal",
+		"rt_b_bytes_aes128_gcm_open",
+		"rt_b_bytes_chacha20_poly1305_seal",
+		"rt_b_bytes_chacha20_poly1305_open",
+	)
 }
 
 // True when both backend kits give runtime label `rtn` the fixed arity `n`.
@@ -311,17 +395,19 @@ func xaWordAbiArityOkP(rtn any, n any) any {
 	return ((xaBeX64RtFixedArity1(rtn) == n) && (xaBeA64RtFixedArity1(rtn) == n))
 }
 
-// Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4 and the float
-// appends arity 2; raises on any mismatch.
+// Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
+// appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 func xaWordAbiSelftest() any {
 	if (alTruthy(xaWordAbiArityOkP("rt_b_bytes_xxh32", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_xxh64", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2)) &&
-		alTruthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2))) {
+		alTruthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_f64_to_bits", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bits_to_f64", 1))) {
 		return true
 	} else {
-		panic("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2)")
+		panic("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
 	}
 }
 
@@ -1297,5 +1383,217 @@ func xaAirH2lWordEmitF64(cname any, args any, origArgs any, ak1 any, ak2 any, km
 	fvr := xaAirH2lFreshVal(st9)
 	st10 := xaAirH2lOpenBlk(jblk, []any{[]any{alHead(fvr), "f64", nil}}, nil, alTail(fvr))
 	return alTail(xaAirH2lBoxF64To(alHead(fvr), dst, facts, attrs, st10))
+}
+
+// Selects the `rt_b_f64_to_bits` sites lowered inline (one tagged argument and a destination). The H-to-L
+// box-elision scan applies the same test, since such a site reads its operand from `f64-unbox-map` when the
+// producer's box was elided.
+func xaAirH2lWordF2bP(cname any, args any, valtbl any, dst any) any {
+	return (alEqual(cname, "rt_b_f64_to_bits") &&
+		(xaListLen(args) == 2) &&
+		(!(dst == nil)) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val"))
+}
+
+// Lowers `(f64->bits x)` inline: the unboxed f64 (an elided box's value, a proven f64's payload or a checked box),
+// its raw bits by `l.bitcast`, tagged in place when the top four bits are clear. Anything but an f64 (the runtime
+// raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
+// call, which re-boxes an elided operand.
+func xaAirH2lWordEmitF2b(xOp any, kf any, dst any, st any) any {
+	uv := xaAirH2lLookupUnboxedF64(xOp, st)
+	src := xaAirH2lStSrc(st)
+	brs := xaAirH2lFreshBlk(st)
+	sblk := alHead(brs)
+	brj := xaAirH2lFreshBlk(alTail(brs))
+	jblk := alHead(brj)
+	fr := xaAirH2lUnboxF64Chk(xOp, kf, sblk, src, alTail(brj))
+	br := xaAirH2lEmitFresh(
+		"i64",
+		"l.bitcast",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(fr)}},
+		alTail(fr),
+	)
+	st1 := xaAirH2lWordFixCheck("u64", alHead(br), nil, sblk, src, alTail(br))
+	shr := xaAirH2lEmitFresh(
+		"i64",
+		"l.shl",
+		[]any{[]any{alSym("var"), alHead(br)}, []any{alSym("imm-i"), 3}},
+		st1,
+	)
+	fwr := xaAirH2lEmitFreshAttrs(
+		"val",
+		"l.fix.word",
+		[]any{[]any{alSym("var"), alHead(shr)}},
+		[]any{[]any{"tag0", true}},
+		alTail(shr),
+	)
+	st2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr)}, src), alTail(fwr))
+	st3 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st2)
+	ar := func() any {
+		if (uv == nil) {
+			return alCons(xOp, st3)
+		} else {
+			bx := xaAirH2lBoxF64To(uv, nil, nil, nil, st3)
+			return alCons([]any{alSym("var"), alHead(bx)}, alTail(bx))
+		}
+	}()
+	cr := xaAirH2lEmitFresh(
+		"val",
+		"call.rt",
+		[]any{[]any{alSym("imm-sym"), "rt_b_f64_to_bits"}, alHead(ar)},
+		alTail(ar),
+	)
+	st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cr)}, src), alTail(cr))
+	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st4)
+}
+
+// Selects the `rt_b_bits_to_f64` sites lowered inline (one tagged argument). The H-to-L box-elision scan uses the
+// same test, since every such site joins an unboxed f64 under its (elidable) box.
+func xaAirH2lWordB2fP(cname any, args any, valtbl any) any {
+	return (alEqual(cname, "rt_b_bits_to_f64") &&
+		(xaListLen(args) == 2) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val"))
+}
+
+// The BigInt half of the inline `bits->f64`, from its own block: a two-limb BigInt with a non-negative sign (the
+// canonical form of every pattern from 2^60 up) is the pattern itself, one 64-bit load of its limbs; any other value
+// branches to `sblk`. Returns `(f64-var . state)`.
+func xaAirH2lWordB2fBig(xOp any, w any, sblk any, src any, st any) any {
+	tg := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 7}}, st)
+	st1 := xaAirH2lWordGuard(
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(tg)}, []any{alSym("imm-i"), 6}},
+		sblk,
+		src,
+		alTail(tg),
+	)
+	nl := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 10}},
+		st1,
+	)
+	st2 := xaAirH2lWordGuard(
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(nl)}, []any{alSym("imm-i"), 2}},
+		sblk,
+		src,
+		alTail(nl),
+	)
+	sg := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 2}},
+		st2,
+	)
+	sh := xaAirH2lEmitFresh(
+		"i64",
+		"l.shr",
+		[]any{[]any{alSym("var"), alHead(sg)}, []any{alSym("imm-i"), 63}},
+		alTail(sg),
+	)
+	st3 := xaAirH2lWordGuard(
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(sh)}, []any{alSym("imm-i"), 0}},
+		sblk,
+		src,
+		alTail(sh),
+	)
+	lr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 18}},
+		st3,
+	)
+	return xaAirH2lEmitFresh(
+		"f64",
+		"l.bitcast",
+		[]any{[]any{alSym("imm-type"), "f64"}, []any{alSym("var"), alHead(lr)}},
+		alTail(lr),
+	)
+}
+
+// Lowers `(bits->f64 u)` inline: a non-negative fixnum (one test of its tag and sign bits; the sign alone when `kf`
+// proves a fixnum) untags to the pattern, a canonical BigInt (xa-air-h2l-word-b2f-big) loads it, and either bitcasts
+// to the unboxed f64 its box wraps (elided for an f64 consumer). A negative, oversized or non-integer value joins from
+// the cold `rt_b_bits_to_f64` call, which owns the exact range check and the errors.
+func xaAirH2lWordEmitB2f(xOp any, kf any, dst any, facts any, attrs any, st any) any {
+	src := xaAirH2lStSrc(st)
+	brs := xaAirH2lFreshBlk(st)
+	sblk := alHead(brs)
+	brb := func() any { if alTruthy(kf) { return alCons(sblk, alTail(brs)) }; return xaAirH2lFreshBlk(alTail(brs)) }()
+	bblk := alHead(brb)
+	brj := xaAirH2lFreshBlk(alTail(brb))
+	jblk := alHead(brj)
+	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, alTail(brj))
+	sg := xaAirH2lEmitFresh(
+		"i64",
+		"l.shr",
+		[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 63}},
+		alTail(wr),
+	)
+	tr := func() any {
+		if alTruthy(kf) {
+			return alCons(alHead(sg), alTail(sg))
+		} else {
+			tg := xaAirH2lEmitFresh(
+				"i64",
+				"l.and",
+				[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}},
+				alTail(sg),
+			)
+			return xaAirH2lEmitFresh(
+				"i64",
+				"l.or",
+				[]any{[]any{alSym("var"), alHead(tg)}, []any{alSym("var"), alHead(sg)}},
+				alTail(tg),
+			)
+		}
+	}()
+	st1 := xaAirH2lWordGuard(
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 0}},
+		bblk,
+		src,
+		alTail(tr),
+	)
+	rr := xaAirH2lEmitFresh(
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 3}},
+		st1,
+	)
+	fr := xaAirH2lEmitFresh(
+		"f64",
+		"l.bitcast",
+		[]any{[]any{alSym("imm-type"), "f64"}, []any{alSym("var"), alHead(rr)}},
+		alTail(rr),
+	)
+	st2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fr)}, src), alTail(fr))
+	st3 := func() any {
+		if alTruthy(kf) {
+			return st2
+		} else {
+			gr := xaAirH2lWordB2fBig(xOp, alHead(wr), sblk, src, xaAirH2lOpenBlk(bblk, nil, nil, st2))
+			return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(gr)}, src), alTail(gr))
+		}
+	}()
+	st4 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st3)
+	svr := xaAirH2lEmitFresh(
+		"val",
+		"call.rt",
+		[]any{[]any{alSym("imm-sym"), "rt_b_bits_to_f64"}, xOp},
+		st4,
+	)
+	uvr := xaAirH2lEmitFresh(
+		"f64",
+		"call.rt",
+		[]any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, []any{alSym("var"), alHead(svr)}},
+		alTail(svr),
+	)
+	st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(uvr)}, src), alTail(uvr))
+	fvr := xaAirH2lFreshVal(st5)
+	st6 := xaAirH2lOpenBlk(jblk, []any{[]any{alHead(fvr), "f64", nil}}, nil, alTail(fvr))
+	return alTail(xaAirH2lBoxF64To(alHead(fvr), dst, facts, attrs, st6))
 }
 

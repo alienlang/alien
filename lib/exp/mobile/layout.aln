@@ -35,7 +35,7 @@
           layoutctx-measure-fn layoutctx-render-row-fn
           layoutctx-list-states layoutctx-scroll-states layoutctx-profile
           default-measure-text make-default-layout-ctx
-          layout-tree layout-admitted-tree view-admit-err view-layout-err vnode-profile-err pres-root-h-q4)
+          layout-tree layout-admitted-tree layout-admitted-tree-at view-admit-err view-layout-err vnode-profile-err pres-root-h-q4)
 
   ;; ---------------------------------------------------------------------------
   ;; Layout output and context structs
@@ -1288,7 +1288,7 @@
     -> (res/Result (list LayoutNode) i64)
     (if (null roots)
       (res/Ok (reverse acc))
-      (match (layout-root (defer-lists (at (car roots) 0)) (at (car roots) 1) (at (car roots) 2) ctx nil)
+      (match (layout-root-at (defer-lists (at (car roots) 0)) 0 0 (at (car roots) 1) (at (car roots) 2) ctx nil)
         ((res/Err e) (res/Err e))
         ((res/Ok ln) (defer-layout (cdr roots) ctx (cons ln acc))))))
 
@@ -1367,38 +1367,34 @@
       (p/am-clamp-i64 (- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
       vp-h-q4))
 
-  ;; Lay out root filling the host viewport at depth 1, as lay_build_roots passes each root to lay_fill (a tree deeper
-  ;; than AM_MAX_TREE_DEPTH levels is INVALID like on every host; explicit dimensions and constraints apply to
-  ;; children), after the ctx profile, scale and viewport checks (else INVALID) and, when admit, root's own view
-  ;; admission and a failed layout's error precedence (see layout-tree). Each lazy row is admitted and filled when
-  ;; it is rendered.
-  (def- layout-root ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx) (admit bool))
-    -> (res/Result LayoutNode i64)
+  ;; Lay out root at explicit origin (rx-q4, ry-q4) and offered size (vp-w-q4, vp-h-q4) at depth 1.
+  (def- layout-root-at ((root ui/VNode) (rx-q4 i64) (ry-q4 i64) (vp-w-q4 i64) (vp-h-q4 i64)
+                        (ctx LayoutCtx) (admit bool)) -> (res/Result LayoutNode i64)
     (let ((scale (layoutctx-display-scale-q4 ctx))
           (profile (layoutctx-profile ctx)))
       (if (or (not (p/am-profile-valid-p profile)) (< scale (p/AM-SCALE-Q4-MIN)) (> scale (p/AM-SCALE-Q4-MAX))
-              (< vp-w-q4 0) (< vp-h-q4 0))
+              (< rx-q4 0) (< ry-q4 0) (< vp-w-q4 0) (< vp-h-q4 0))
         (res/Err (p/AM-ERR-INVALID))
         (let ((e (if admit
                    (let ((e0 (tree-admit-err profile root))) (if (= e0 0) (car (fill-err root 1 nil 0)) e0))
                    0)))
           (cond
             ((not (= e 0)) (res/Err e))
-            (admit (match (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 1 nil)
+            (admit (match (layout-node root rx-q4 ry-q4 vp-w-q4 vp-h-q4 ctx 1 nil)
                      ((res/Err le) (res/Err (view-layout-err (list (vec root vp-w-q4 vp-h-q4)) ctx le)))
                      ((res/Ok ln) (res/Ok ln))))
-            (t (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 1 nil)))))))
+            (t (layout-node root rx-q4 ry-q4 vp-w-q4 vp-h-q4 ctx 1 nil)))))))
 
-  ;; Lay out one root as the main tree of a view of its own. The view builds the whole tree before am_layout_run
-  ;; sees it, so root's tree is first admitted under the ctx profile in that order (tree-admit-err), then filled
-  ;; (fill-err: depth, aggregate NATIVE_CONFIG): no layout error can mask a construction or fill error. A failed
-  ;; layout reports the C core's error (view-layout-err).
+  ;; Lay out one root as the main tree of a view of its own.
   (def layout-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
-    (layout-root root vp-w-q4 vp-h-q4 ctx t))
+    (layout-root-at root 0 0 vp-w-q4 vp-h-q4 ctx t))
 
-  ;; Lay out one root of a view that view-admit-err already accepted under the ctx profile (a main tree or a
-  ;; presentation screen), skipping that admission; the caller resolves a failure across all roots with
-  ;; view-layout-err.
+  ;; Lay out one admitted root at origin (0, 0).
   (def layout-admitted-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx))
     -> (res/Result LayoutNode i64)
-    (layout-root root vp-w-q4 vp-h-q4 ctx nil)))
+    (layout-root-at root 0 0 vp-w-q4 vp-h-q4 ctx nil))
+
+  ;; Lay out one admitted root at explicit offered rect (rx-q4, ry-q4, rw-q4, rh-q4) (Wave 3 §A.5.3).
+  (def layout-admitted-tree-at ((root ui/VNode) (rx-q4 i64) (ry-q4 i64) (rw-q4 i64) (rh-q4 i64)
+                                (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
+    (layout-root-at root rx-q4 ry-q4 rw-q4 rh-q4 ctx nil)))

@@ -9,13 +9,15 @@
   (import result :as res)
 
   ;; Four-byte fingerprints reduce collisions on long histories of structured text.
-  (def- hash4 ((s str) (p i64)) -> i64
-    (let* ((x (bytes-u32-at s p)) (m (fx* (fxxor x (fxshr x 17)) 252149039)))
-      (fxand (fxshr m 20) 65535)))
+  (defmacro hash4 (s p)
+    `(let* ((word (bytes-u32-at ,s ,p)) (mixed (fx* (fxxor word (fxshr word 17)) 252149039)))
+       (fxand (fxshr mixed 20) 65535)))
 
   ;; Extends an overlapping match without reading beyond either checked source span.
   (def- match-length ((s str) (p i64) (q i64) (n i64) (max i64)) -> i64
     (cond ((fx= n max) n)
+          ((and (fx<= (fx+ n 7) max) (fx= (bytes-u56-at s (fx+ p n)) (bytes-u56-at s (fx+ q n))))
+           (match-length s p q (fx+ n 7) max))
           ((and (fx<= (fx+ n 4) max) (fx= (bytes-u32-at s (fx+ p n)) (bytes-u32-at s (fx+ q n))))
            (match-length s p q (fx+ n 4) max))
           ((fx= (byte s (fx+ p n)) (byte s (fx+ q n))) (match-length s p q (fx+ n 1) max))

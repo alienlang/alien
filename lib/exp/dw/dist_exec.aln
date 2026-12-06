@@ -258,15 +258,24 @@
              (_s (send (pvec-ref reducers b) (ShuffleDense from-id (fx+ gbase lo) ss sb))))
         (mapper-send-dense-parts from-id sums seen gbase gspan reducers (fx+ b 1)))))
 
-  ;; Fast 4x-unrolled dense local pre-aggregation: omits `seen` when all amt > 0.0 (50% fewer L3 writes!).
-  (def- node-dense-preagg ((sh DwDistNodeShard) (base i64) (span i64) (pos-only bool)) -> (pair f64-vec u8-vec)
+  ;; Build compact i32-vec mirror of immutable shard uid[0..n) when all keys lie in [0..524287].
+  (def- uid-to-i32-lp ((uk i64-vec) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= i n) dst (uid-to-i32-lp uk (fx+ i 1) n (i32-vec-set dst i (i64-vec-ref uk i)))))
+
+  ;; Fast dense local pre-aggregation using sequential-order 4x-unrolled runtime `f64-vec-scatter-add` when eligible.
+  (def- node-dense-preagg ((sh DwDistNodeShard) (uid32 i32-vec) (base i64) (span i64) (pos-only bool)) -> (pair f64-vec u8-vec)
     (let* ((uk (dwdistnodeshard-uid sh))
            (av (dwdistnodeshard-amt sh))
            (n (i64-vec-len uk))
            (lim4 (fxand n -4)))
-      (if pos-only
-        (cons (local-dense-pos-4x uk av 0 lim4 n base span (s/dw-make-f64-vec-mut span 0.0)) (u8-vec-make 0 0))
-        (local-dense-acc-4x uk av 0 lim4 n base span (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))))
+      (cond
+        ((and pos-only (fx= base 0) (fx= (i32-vec-len uid32) n)
+              (fx< (dwdistnodeshard-max-uid sh) span) (fx<= span 1048576))
+         (cons (f64-vec-scatter-add uid32 av 0 n span) (u8-vec-make 0 0)))
+        (pos-only
+         (cons (local-dense-pos-4x uk av 0 lim4 n base span (s/dw-make-f64-vec-mut span 0.0)) (u8-vec-make 0 0)))
+        (t
+         (local-dense-acc-4x uk av 0 lim4 n base span (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))))))
 
   ;; Adaptive local pre-aggregation on one worker shard (used for sparse fallback).
   (def- node-local-preagg ((sh DwDistNodeShard)) -> (pair i64-vec f64-vec)
@@ -366,26 +375,26 @@
                          (i64-vec-set ts i g) (i64-vec-set uid i u) (i32-vec-set reg i r)
                          (f64-vec-set amt i a) (i32-vec-set qty i q) nmn nmx))))
 
-  ;; Main event loop of one persistent distributed worker node actor owning `sh` locally!
+  ;; Main event loop of one persistent distributed worker node actor owning `sh` + optional `uid32` locally!
   ;; Uses cluster-wide `pos-only` from coordinator so mappers and reducers NEVER disagree on `seen`!
-  (def- dist-worker-loop ((sh DwDistNodeShard)) -> i64 !actors
+  (def- dist-worker-loop ((sh DwDistNodeShard) (uid32 i32-vec)) -> i64 !actors
     (match (recv)
       ((WorkerRunQ1 tlo thi req mina rp)
        (let ((_s (send rp (dist-q1-one-node sh tlo thi req mina))))
-         (dist-worker-loop sh)))
+         (dist-worker-loop sh uid32)))
       ((WorkerRunShuffle reds use-dense pos-only gbase gspan rp)
        (if use-dense
-         (let* ((pr (node-dense-preagg sh gbase gspan pos-only))
+         (let* ((pr (node-dense-preagg sh uid32 gbase gspan pos-only))
                 (_ms (mapper-send-dense-parts (dwdistnodeshard-node-id sh) (car pr) (cdr pr) gbase gspan reds 0))
                 (_s (send rp 1)))
-           (dist-worker-loop sh))
+           (dist-worker-loop sh uid32))
          (let* ((pre (node-local-preagg sh))
                 (pk (car pre))
                 (pv (cdr pre))
                 (r8 (i64-vec-radix-part8 pk pv 0 (i64-vec-len pk)))
                 (_ms (mapper-send-parts (dwdistnodeshard-node-id sh) (car r8) (car (cdr r8)) (cdr (cdr r8)) reds 0))
                 (_s (send rp 1)))
-           (dist-worker-loop sh))))
+           (dist-worker-loop sh uid32))))
       ((WorkerRunLocalTopN top-n pos-only rp)
        (let* ((mn (dwdistnodeshard-min-uid sh))
               (mx (dwdistnodeshard-max-uid sh))
@@ -395,14 +404,14 @@
                              (fx<= (fx- mx mn) 524287)))
               (top (if dense-ok
                      (let* ((span (fx+ (fx- mx mn) 1))
-                            (pr (node-dense-preagg sh mn span pos-only)))
+                            (pr (node-dense-preagg sh uid32 mn span pos-only)))
                        (if pos-only
                          (dense-pos-topn-loop (car pr) 0 span mn top-n -1e308 0 nil)
                          (dense-topn-loop (car pr) (cdr pr) 0 span mn top-n -1e308 0 nil)))
                      (let ((pre (node-local-preagg sh)))
                        (pair-topn-loop (car pre) (cdr pre) 0 (i64-vec-len (car pre)) top-n -1e308 0 nil))))
               (_s (send rp top)))
-         (dist-worker-loop sh)))
+         (dist-worker-loop sh uid32)))
       ((WorkerStop rp)
        (let ((_s (send rp 1))) 0))))
 
@@ -423,10 +432,13 @@
                                    (mnu (vec-ref vs 5))
                                    (mxu (vec-ref vs 6))
                                    (pos-i (if (all-pos-f64-p (vec-ref vs 3) 0 n) 1 0))
+                                   (u32 (if (and (fx> n 0) (fx>= mnu 0) (fx<= mxu 524287))
+                                          (uid-to-i32-lp (vec-ref vs 1) 0 n (i32-vec-make n 0))
+                                          (i32-vec-make 0 0)))
                                    (sh (make-dwdistnodeshard nid (vec-ref vs 0) (vec-ref vs 1) (vec-ref vs 2)
                                          (vec-ref vs 3) (vec-ref vs 4) b (fx+ b (fx- n 1)) mnu mxu))
                                    (_r (send ready-pid (vec (if (fx> n 0) 1 0) mnu mxu pos-i))))
-                              (dist-worker-loop sh)))
+                              (dist-worker-loop sh u32)))
                           (list (vec w lo (fx- hi lo))))))
         (spawn-synth-workers (fx+ w 1) np tot ready-pid (pvec-push acc wpid)))))
 

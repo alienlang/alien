@@ -701,8 +701,8 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
 
 # Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
 # FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
-# `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
-def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet):
+# `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls); `strict-p` enables Tier B policy.
+def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
     else:
@@ -892,11 +892,11 @@ def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSe
             else:
                 return (fn_name + "@" + str(idx) + ": rotate immediate out of 0..63 in op 183")
         else:
-            return xav_amir_check_inst_labels(ins, fn_name, idx, local_lbls, fn_entries, code_lbls, op, alen)
+            return xav_amir_check_inst_labels(ins, fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, op, alen)
 
 # Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds; other shapes fall to xav-check-inst-bounds.
 # local
-def xav_amir_check_inst_labels(ins: list[Any], fn_name: str, idx: int, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet, op, alen: int):
+def xav_amir_check_inst_labels(ins: list[Any], fn_name: str, idx: int, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, op, alen: int):
     if (al_num_eq(op, 0) and al_num_eq(alen, 2) and al_truthy(xav_amir_rt_reserved_lbl_p(nth(1, ins)))):
         return (fn_name + "@" + str(idx) + ": forbidden label definition in a runtime-reserved namespace: " + str(nth(1, ins)))
     elif (al_num_eq(op, 0) and
@@ -923,6 +923,14 @@ def xav_amir_check_inst_labels(ins: list[Any], fn_name: str, idx: int, local_lbl
             return (fn_name + "@" + str(idx) + ": rip-relative reference to another function's internal code label: " + str(nth(2, ins)))
         elif (not al_truthy(xav_amir_lrip_lbl_ok_p(nth(2, ins), local_lbls, fn_entries, code_lbls))):
             return (fn_name + "@" + str(idx) + ": forbidden lea-rip of a label outside the user code and static data namespaces: " + str(nth(2, ins)))
+        elif (al_truthy(strict_p) and (not al_truthy(xav_amir_clo_strict_unpriv_p(nth(2, ins))))):
+            return (fn_name + "@" + str(idx) + ": forbidden lea-rip of effectful builtin closure under --strict-unpriv: " + str(nth(2, ins)))
+        elif (al_truthy(strict_p) and
+            stringp(nth(2, ins)) and
+            (al_truthy(xav_amir_user_ns_p(nth(2, ins), "xfn_")) or
+                al_truthy(xav_amir_user_ns_p(nth(2, ins), "xfn:"))) and
+            (not (xav_lbl_key(nth(2, ins)) in fn_entries))):
+            return (fn_name + "@" + str(idx) + ": forbidden cross-unit lea-rip under --strict-unpriv: " + str(nth(2, ins)))
         else:
             return None
     elif al_num_eq(op, 180):
@@ -959,7 +967,13 @@ def xav_amir_check_inst_labels(ins: list[Any], fn_name: str, idx: int, local_lbl
                     (al_bool((k in code_lbls)) and al_bool((not (k in fn_entries))))
             )(xav_lbl_key(nth(1, ins)))) or
             al_truthy(xav_amir_forbid_lrip_p(nth(1, ins), local_lbls)) or
-            (not al_truthy(xav_amir_lrip_lbl_ok_p(nth(1, ins), local_lbls, fn_entries, code_lbls))))):
+            (not al_truthy(xav_amir_lrip_lbl_ok_p(nth(1, ins), local_lbls, fn_entries, code_lbls))) or
+            (al_truthy(strict_p) and (not al_truthy(xav_amir_clo_strict_unpriv_p(nth(1, ins))))) or
+            (al_truthy(strict_p) and
+                stringp(nth(1, ins)) and
+                (al_truthy(xav_amir_user_ns_p(nth(1, ins), "xfn_")) or
+                    al_truthy(xav_amir_user_ns_p(nth(1, ins), "xfn:"))) and
+                (not (xav_lbl_key(nth(1, ins)) in fn_entries))))):
         return (fn_name + "@" + str(idx) + ": quad-label data word names a non-entry code label or forbidden runtime label: " + str(nth(1, ins)))
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
         al_num_eq(alen, 2) and
@@ -969,19 +983,58 @@ def xav_amir_check_inst_labels(ins: list[Any], fn_name: str, idx: int, local_lbl
         al_num_eq(alen, 2) and
         al_truthy(xav_amir_rt_data_lbl_p(nth(1, ins)))):
         return (fn_name + "@" + str(idx) + ": forbidden branch/call to a runtime data label: " + str(nth(1, ins)))
+    elif ((al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
+        al_num_eq(alen, 2) and
+        stringp(nth(1, ins)) and
+        al_truthy(xav_str_starts_with_p(nth(1, ins), "rt_")) and
+        (not al_truthy(xav_amir_rt_callable_p(nth(1, ins))))):
+        return (fn_name + "@" + str(idx) + ": forbidden branch/call to non-user-callable runtime routine: " + str(nth(1, ins)))
+    elif (al_truthy(strict_p) and
+        (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
+        al_num_eq(alen, 2) and
+        stringp(nth(1, ins)) and
+        al_truthy(xav_str_starts_with_p(nth(1, ins), "rt_")) and
+        (not al_truthy(xav_amir_rt_strict_unpriv_p(nth(1, ins))))):
+        return (fn_name + "@" + str(idx) + ": forbidden effectful runtime routine under --strict-unpriv: " + str(nth(1, ins)))
+    elif (al_truthy(strict_p) and
+        (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
+        al_num_eq(alen, 2) and
+        stringp(nth(1, ins)) and
+        (al_truthy(xav_amir_user_ns_p(nth(1, ins), "xfn_")) or
+            al_truthy(xav_amir_user_ns_p(nth(1, ins), "xfn:"))) and
+        (not (xav_lbl_key(nth(1, ins)) in fn_entries))):
+        return (fn_name + "@" + str(idx) + ": forbidden cross-unit call/jump under --strict-unpriv: " + str(nth(1, ins)))
+    elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
+        al_num_eq(alen, 3) and
+        stringp(nth(2, ins)) and
+        al_truthy(xav_str_starts_with_p(nth(2, ins), "rt_")) and
+        (not al_truthy((
+            xav_amir_rt_strict_unpriv_p(nth(2, ins))
+            if al_truthy(strict_p)
+            else xav_amir_rt_callable_p(nth(2, ins))
+        )))):
+        return (fn_name + "@" + str(idx) + ": forbidden conditional branch to non-user-callable runtime routine: " + str(nth(2, ins)))
+    elif (al_truthy(strict_p) and
+        (al_num_eq(op, 5) or al_num_eq(op, 6)) and
+        al_num_eq(alen, 3) and
+        stringp(nth(2, ins)) and
+        (al_truthy(xav_amir_user_ns_p(nth(2, ins), "xfn_")) or
+            al_truthy(xav_amir_user_ns_p(nth(2, ins), "xfn:"))) and
+        (not (xav_lbl_key(nth(2, ins)) in fn_entries))):
+        return (fn_name + "@" + str(idx) + ": forbidden cross-unit conditional branch under --strict-unpriv: " + str(nth(2, ins)))
     else:
         return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
 
 # Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-def xav_amir_check_bounds_loop(insts: list[Any], idx: int, fn_name: str, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet):
+def xav_amir_check_bounds_loop(insts: list[Any], idx: int, fn_name: str, local_lbls: XaiStrSet, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
     if (insts is None):
         return None
     else:
-        e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls)
+        e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p)
         if (not (e is None)):
             return e
         else:
-            return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls)
+            return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p)
 
 # RW masks extending xav-inst-rw-masks for R5 opcodes 140..150: setcc (140) writes only the low byte of its register
 # and keeps bits 8..63, so it reads that register as well (like movzx-rb 141).
@@ -3006,7 +3059,7 @@ def xav_amir_handler_st(s: list[Any], rsp_h: int, rest: list[Any]) -> list[Any]:
     f0 = map_put(fc, 36, (al_map_get_or(fc, 36, 0) | 2048))
     f1 = xav_fpm_tc_taint_mask(xav_fpm_del_mask(f0, 3585), 1536, 0)
     f2 = xav_fpm_tc_taint_mask(xav_fpm_taint_mask(f1, 49160, 0), 49160, 0)
-    f3 = (map_put(f2, 35, rest) if pairp(rest) else (map_del(f2, 35) if (35 in f2) else f2))
+    f3 = xav_ubnd_clear_all((map_put(f2, 35, rest) if pairp(rest) else (map_del(f2, 35) if (35 in f2) else f2)))
     return xav_amir_mk_st(rsp_h, nth(1, s), xav_flag_set(xav_flag_set(xav_flag_clr(nth(2, s), 14848), 16384), 448), 4096, 0, xav_vk_set(xav_vk_clobber_mask_loop(nth(5, s), 53198, 0), 0, 1), nth(6, s), nth(7, s), xav_amir_pack_aux(0, 0, 0), (nth(9, s) & 4096), f3)
 
 # Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key

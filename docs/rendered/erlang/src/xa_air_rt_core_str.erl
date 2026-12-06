@@ -2543,10 +2543,10 @@ xa_air_rt_core_vec_io_part_4() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
-            ['call-void', "rt_restore_heap_regs"],
             [
                 'let',
                 [[av, i64, ['ptr->i64', argv]], [i, i64, 0]],
+                ['call-void', "rt_restore_heap_regs"],
                 ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
                 ['if', ['<=', argc, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_msg_error"]]],
                 [

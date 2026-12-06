@@ -200,82 +200,79 @@ func xaAirPwfImmP(op any, k any) any {
 // plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
 // thread context or an arena, or returns abnormally except by a noreturn trap.
 func xaAirPwfSafeOpP(op any) any {
-	return xaStrIn(
-		op,
-		"h.const",
-		"h.refine",
-		"l.add",
-		"l.sub",
-		"l.mul",
-		"l.and",
-		"l.or",
-		"l.xor",
-		"l.shl",
-		"l.shr",
-		"l.sar",
-		"l.neg",
-		"l.not",
-		"l.add.ovf",
-		"l.sub.ovf",
-		"l.mul.ovf",
-		"l.add.c",
-		"l.sub.c",
-		"l.mulh",
-		"l.umulh",
-		"l.sdiv",
-		"l.srem",
-		"l.udiv",
-		"l.urem",
-		"l.eq",
-		"l.ne",
-		"l.lt",
-		"l.le",
-		"l.gt",
-		"l.ge",
-		"l.ult",
-		"l.ule",
-		"l.ugt",
-		"l.uge",
-		"l.select",
-		"l.copy",
-		"l.load",
-		"l.loadx",
-		"l.load.imm",
-		"l.tc.load",
-		"l.store",
-		"l.storex",
-		"l.fix.word",
-		"l.val.bits",
-		"l.tag",
-		"l.untag",
-		"l.i64.to.ptr",
-		"l.ptr.to.i64",
-		"l.ptr.add",
-		"l.trunc",
-		"l.zext",
-		"l.sext",
-		"l.fadd",
-		"l.fsub",
-		"l.fmul",
-		"l.fdiv",
-		"l.fsqrt",
-		"l.fma",
-		"l.fmsub",
-		"l.fcmp",
-		"l.cvt.i64.f64",
-		"l.cvt.f64.i64",
-		"l.cvt.f32.f64",
-		"l.cvt.f64.f32",
-		"l.bitcast",
-		"l.bits.f64",
-		"l.f64.bits",
-		"l.clz",
-		"l.ctz",
-		"l.popcnt",
-		"l.bswap",
-		"l.rotr32",
-		"l.nop",
-	)
+	return (alEqual(op, "h.const") ||
+		alEqual(op, "h.refine") ||
+		alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.mul") ||
+		alEqual(op, "l.and") ||
+		alEqual(op, "l.or") ||
+		alEqual(op, "l.xor") ||
+		alEqual(op, "l.shl") ||
+		alEqual(op, "l.shr") ||
+		alEqual(op, "l.sar") ||
+		alEqual(op, "l.neg") ||
+		alEqual(op, "l.not") ||
+		alEqual(op, "l.add.ovf") ||
+		alEqual(op, "l.sub.ovf") ||
+		alEqual(op, "l.mul.ovf") ||
+		alEqual(op, "l.add.c") ||
+		alEqual(op, "l.sub.c") ||
+		alEqual(op, "l.mulh") ||
+		alEqual(op, "l.umulh") ||
+		alEqual(op, "l.sdiv") ||
+		alEqual(op, "l.srem") ||
+		alEqual(op, "l.udiv") ||
+		alEqual(op, "l.urem") ||
+		alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge") ||
+		alEqual(op, "l.ult") ||
+		alEqual(op, "l.ule") ||
+		alEqual(op, "l.ugt") ||
+		alEqual(op, "l.uge") ||
+		alEqual(op, "l.select") ||
+		alEqual(op, "l.copy") ||
+		alEqual(op, "l.load") ||
+		alEqual(op, "l.loadx") ||
+		alEqual(op, "l.load.imm") ||
+		alEqual(op, "l.tc.load") ||
+		alEqual(op, "l.store") ||
+		alEqual(op, "l.storex") ||
+		alEqual(op, "l.fix.word") ||
+		alEqual(op, "l.val.bits") ||
+		alEqual(op, "l.tag") ||
+		alEqual(op, "l.untag") ||
+		alEqual(op, "l.i64.to.ptr") ||
+		alEqual(op, "l.ptr.to.i64") ||
+		alEqual(op, "l.ptr.add") ||
+		alEqual(op, "l.trunc") ||
+		alEqual(op, "l.zext") ||
+		alEqual(op, "l.sext") ||
+		alEqual(op, "l.fadd") ||
+		alEqual(op, "l.fsub") ||
+		alEqual(op, "l.fmul") ||
+		alEqual(op, "l.fdiv") ||
+		alEqual(op, "l.fsqrt") ||
+		alEqual(op, "l.fma") ||
+		alEqual(op, "l.fmsub") ||
+		alEqual(op, "l.fcmp") ||
+		alEqual(op, "l.cvt.i64.f64") ||
+		alEqual(op, "l.cvt.f64.i64") ||
+		alEqual(op, "l.cvt.f32.f64") ||
+		alEqual(op, "l.cvt.f64.f32") ||
+		alEqual(op, "l.bitcast") ||
+		alEqual(op, "l.bits.f64") ||
+		alEqual(op, "l.f64.bits") ||
+		alEqual(op, "l.clz") ||
+		alEqual(op, "l.ctz") ||
+		alEqual(op, "l.popcnt") ||
+		alEqual(op, "l.bswap") ||
+		alEqual(op, "l.rotr32") ||
+		alEqual(op, "l.nop"))
 }
 
 // True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
@@ -572,12 +569,14 @@ func xaAirPwfFailKind(insts any, i any, n any, v any) any {
 // Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
 func xaAirPwfSkipOpP(ins any) any {
 	op := xaAirPwfOp(ins)
-	return alOr(
-		xaStrIn(op, "l.val.bits", "l.and", "l.eq", "l.ne", "l.load", "l.sub", "h.const"),
-		func() any {
-			return (alEqual(op, "call.rt") && alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_vec_writable"))
-		},
-	)
+	return (alEqual(op, "l.val.bits") ||
+		alEqual(op, "l.and") ||
+		alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.load") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "h.const") ||
+		(alEqual(op, "call.rt") && alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_vec_writable")))
 }
 
 // True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only

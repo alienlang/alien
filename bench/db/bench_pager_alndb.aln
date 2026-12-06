@@ -1,27 +1,32 @@
 ;;; bench/db/bench_pager_alndb.aln -- exp.db.pager larger-than-pool OLTP benchmark (pairs with bench_pager_oss.cpp)
 ;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_pager_alndb.aln --run main
 ;;; 1,000,000 (i64 key, i64 value) rows loaded in a scattered key order through a fixed 4,096-frame (16 MiB) buffer
-;;; pool, so the ~70%-full leaf level outgrows the pool and every phase evicts. Phases (same keys, orders and
-;;; checksums as the C++ SQLite3 / LMDB / RocksDB baselines):
+;;; pool, so the leaf level outgrows the pool and every phase evicts. Phases (same keys, orders and checksums as the
+;;; C++ SQLite3 / LMDB / RocksDB baselines):
 ;;;   load   1,000,000 inserts, a WAL commit (one OS write) every 10,000
 ;;;   get    1,000,000 random point lookups
 ;;;   scan   10,000 range scans of 100 consecutive keys
 ;;;   update 200,000 random value updates, a WAL commit every 1,000
+;;; Larger-than-pool scaling (AlienDB only, same 16 MiB pool), reporting per-phase throughput, the dataset-to-pool
+;;; ratio and a file-descriptor (fd + io_uring ring) leak probe:
+;;;   build/alien -O2 --lib-dir lib --file bench/db/bench_pager_alndb.aln --run scale --args '(2000000)'
+;;; (--args '(5000000)' for 5,000,000 rows, 5.5x the pool: about 100 s, dominated by kernel writeback of the ~3M
+;;; dirty-page evictions).
 
 (import exp.db.pager :as pg)
 
-;; Rows in the table.
-(def- nrows () -> i64 1000000)
+;; Buffer-pool frames: 4,096 x 4 KiB = 16 MiB.
+(def- pool-frames () -> i64 4096)
 
-;; The i-th key of the scattered load order (a permutation of 0..N-1: 7919 is coprime with 10^6).
-(def- load-key ((i i64)) -> i64 (fxmod (fx* i 7919) (nrows)))
+;; The i-th key of the scattered load order over n rows (a permutation of 0..n-1: 7919 is a prime not dividing n).
+(def- load-key ((i i64) (n i64)) -> i64 (fxmod (fx* i 7919) n))
 
-;; The i-th pseudo-random probe key: two 32-bit LCG (69069) rounds with xorshift mixing reduced to 0..N-1, so probes
+;; The i-th pseudo-random probe key: two 32-bit LCG (69069) rounds with xorshift mixing reduced to 0..n-1, so probes
 ;; are not a stride (a Weyl stride would be a cyclic, LRU-hostile pattern). bench_pager_oss.cpp matches it bit for bit.
-(def- probe-key ((i i64)) -> i64
+(def- probe-key ((i i64) (n i64)) -> i64
   (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
          (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
-    (fxmod (fxxor h2 (fxshr h2 13)) (nrows))))
+    (fxmod (fxxor h2 (fxshr h2 13)) n)))
 
 ;; Initial value of key k.
 (def- val0 ((k i64)) -> i64 (fxmod (fx+ (fx* k 7919) 13) 100000))
@@ -33,73 +38,127 @@
          (frac (fxmod hun 100)))
     (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
 
-;; Load phase: insert every key in scattered order, committing every 10,000 puts.
+;; Operations per second of cnt operations taking ns nanoseconds.
+(def- ops-per-s ((cnt i64) (ns i64)) -> i64 (if (fx<= ns 0) 0 (fx/ (fx* cnt 1000000) (fx/ (fx+ ns 999) 1000))))
+
+;; Load phase: insert keys 0..n-1 in scattered order, committing every 10,000 puts.
 (def- load-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
   (if (fx>= i n)
     (pg/pager-commit st)
-    (let* ((k (load-key i))
+    (let* ((k (load-key i n))
            ((s1 !i64-vec) (pg/pager-put st k (val0 k))))
       (load-loop (if (fx= (fxmod i 10000) 9999) (pg/pager-commit s1) s1) (fx+ i 1) n))))
 
-;; Get phase: n random point lookups summing found values into the found-free scan-n register.
-(def- get-loop ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
-  (if (fx>= i n)
+;; Get phase: cnt random point lookups over 0..n-1 summing found values into the scan-n register.
+(def- get-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i cnt)
     (i64-vec-set st (pg/pager-ix-scan-n) acc)
-    (let* (((s1 !i64-vec) (pg/pager-get st (probe-key i)))
+    (let* (((s1 !i64-vec) (pg/pager-get st (probe-key i n)))
            (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) 0)))
-      (get-loop s1 (fx+ i 1) n (fx+ acc v)))))
+      (get-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
 
-;; Scan phase: n scans of 100 keys from a random start, summing every returned value.
-(def- scan-loop ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
-  (if (fx>= i n)
+;; Scan phase: cnt scans of 100 keys from a random start, summing every returned value.
+(def- scan-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i cnt)
     (i64-vec-set st (pg/pager-ix-scan-n) acc)
-    (let* ((lo (fxmod (probe-key i) (fx- (nrows) 100)))
+    (let* ((lo (fxmod (probe-key i n) (fx- n 100)))
            ((s1 !i64-vec) (pg/pager-scan-range st lo (fx+ lo 99) 100))
            (v (i64-vec-ref s1 (pg/pager-ix-val))))
-      (scan-loop s1 (fx+ i 1) n (fx+ acc v)))))
+      (scan-loop s1 (fx+ i 1) cnt n (fx+ acc v)))))
 
-;; Update phase: n random updates (value + 1), committing every 1,000.
-(def- update-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
-  (if (fx>= i n)
+;; Update phase: cnt random updates (value + 1), committing every 1,000.
+(def- update-loop ((st !i64-vec) (i i64) (cnt i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i cnt)
     (pg/pager-commit st)
-    (let* ((k (probe-key (fx+ i 5000000)))
+    (let* ((k (probe-key (fx+ i 5000000) n))
            ((s1 !i64-vec) (pg/pager-put st k (fx+ (val0 k) 1))))
-      (update-loop (if (fx= (fxmod i 1000) 999) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+      (update-loop (if (fx= (fxmod i 1000) 999) (pg/pager-commit s1) s1) (fx+ i 1) cnt n))))
 
-;; Print one phase line with the pool counters.
-(def- report ((tag str) (ms str) (chk i64) (st !i64-vec)) -> !i64-vec !io
-  (let ((_ (print (cat "  " tag "=" ms " ms (chk=" (str chk) ", reads=" (str (i64-vec-ref st (pg/pager-ix-reads)))
-                       ", writes=" (str (i64-vec-ref st (pg/pager-ix-writes))) ", evicts="
-                       (str (i64-vec-ref st (pg/pager-ix-evicts))) ")"))))
+;; Print one phase line with the pool counters (and the throughput when cnt > 0).
+(def- report ((tag str) (ns i64) (cnt i64) (chk i64) (st !i64-vec)) -> !i64-vec !io
+  (let ((_ (print (cat "  " tag "=" (fmt-ms ns) " ms (" (if (fx> cnt 0) (cat (str (ops-per-s cnt ns)) " ops/s, ") "")
+                       "chk=" (str chk) ", reads=" (str (i64-vec-ref st (pg/pager-ix-reads))) ", writes="
+                       (str (i64-vec-ref st (pg/pager-ix-writes))) ", evicts=" (str (i64-vec-ref st (pg/pager-ix-evicts)))
+                       ")"))))
     st))
 
-;; Run the four phases on a fresh database under /tmp and print latencies and checksums.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((dir (cat "/tmp/alndb_pager_bench_" (str (sys-time-ns))))
-         ((s0 !i64-vec) (pg/pager-open dir 4096 0))
+;; Create a unique mktemp -d scratch directory for the database, or "" on failure.
+(def- scratch-dir () -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_pager_bench.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (fx= (nth 0 mk) 0) trimmed "")))
+
+;; File descriptor number the next open would get (the lowest free one), probed with /dev/null.
+(def- next-fd () -> i64 (!fs)
+  (let* ((fd (fd-open "/dev/null" 0 0))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    fd))
+
+;; Phase timings (ns) and the state after running all four phases over n rows on the pager in dir.
+(struct Phases (load i64) (get i64) (scan i64) (update i64) (pages i64) (height i64) (err i64) (rc i64))
+
+;; Run load (n rows), gets (gets lookups), 10,000 scans and 200,000 updates on a fresh pager in dir, printing a line
+;; per phase, then close it.
+(def- run-phases ((dir str) (n i64) (gets i64)) -> Phases (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open dir (pool-frames) 0))
          (t0 (sys-time-ns))
-         ((s1 !i64-vec) (load-loop s0 0 (nrows)))
+         ((s1 !i64-vec) (load-loop s0 0 n))
          (t1 (sys-time-ns))
-         ((s1r !i64-vec) (report "load1M" (fmt-ms (fx- t1 t0)) (i64-vec-ref s1 (pg/pager-ix-rows)) s1))
+         ((s1r !i64-vec) (report "load" (fx- t1 t0) n (i64-vec-ref s1 (pg/pager-ix-rows)) s1))
          (t2 (sys-time-ns))
-         ((s2 !i64-vec) (get-loop s1r 0 1000000 0))
+         ((s2 !i64-vec) (get-loop s1r 0 gets n 0))
          (t3 (sys-time-ns))
-         ((s2r !i64-vec) (report "get1M" (fmt-ms (fx- t3 t2)) (i64-vec-ref s2 (pg/pager-ix-scan-n)) s2))
+         ((s2r !i64-vec) (report "get" (fx- t3 t2) gets (i64-vec-ref s2 (pg/pager-ix-scan-n)) s2))
          (t4 (sys-time-ns))
-         ((s3 !i64-vec) (scan-loop s2r 0 10000 0))
+         ((s3 !i64-vec) (scan-loop s2r 0 10000 n 0))
          (t5 (sys-time-ns))
-         ((s3r !i64-vec) (report "scan10kx100" (fmt-ms (fx- t5 t4)) (i64-vec-ref s3 (pg/pager-ix-scan-n)) s3))
+         ((s3r !i64-vec) (report "scan10kx100" (fx- t5 t4) 10000 (i64-vec-ref s3 (pg/pager-ix-scan-n)) s3))
          (t6 (sys-time-ns))
-         ((s4 !i64-vec) (update-loop s3r 0 200000))
+         ((s4 !i64-vec) (update-loop s3r 0 200000 n))
          (t7 (sys-time-ns))
-         ((s4r !i64-vec) (report "update200k" (fmt-ms (fx- t7 t6)) (i64-vec-ref s4 (pg/pager-ix-rows)) s4))
+         ((s4r !i64-vec) (report "update200k" (fx- t7 t6) 200000 (i64-vec-ref s4 (pg/pager-ix-rows)) s4))
          (pages (i64-vec-ref s4r (pg/pager-ix-npages)))
          (ht (i64-vec-ref s4r (pg/pager-ix-height)))
          (err (i64-vec-ref s4r (pg/pager-ix-err)))
-         (rc (pg/pager-close s4r))
+         (rc (pg/pager-close s4r)))
+    (make-phases (fx- t1 t0) (fx- t3 t2) (fx- t5 t4) (fx- t7 t6) pages ht err rc)))
+
+;; Run the four 1,000,000-row phases on a fresh database in a mktemp -d directory and print latencies and checksums.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (scratch-dir))
+         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") 1000000 1000000)))
          (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
     (progn
-      (print (cat "AlienDB Pager (-O2, 16 MiB pool) | load1M=" (fmt-ms (fx- t1 t0)) " ms | get1M=" (fmt-ms (fx- t3 t2))
-                  " ms | scan10kx100=" (fmt-ms (fx- t5 t4)) " ms | update200k=" (fmt-ms (fx- t7 t6)) " ms | pages="
-                  (str pages) " (" (str (fx/ (fx* pages 4) 1024)) " MiB) height=" (str ht) " err=" (str err)))
-      rc)))
+      (print (cat "AlienDB Pager (-O2, 16 MiB pool) | load1M=" (fmt-ms (phases-load p)) " ms | get1M="
+                  (fmt-ms (phases-get p)) " ms | scan10kx100=" (fmt-ms (phases-scan p)) " ms | update200k="
+                  (fmt-ms (phases-update p)) " ms | pages=" (str (phases-pages p)) " ("
+                  (str (fx/ (fx* (phases-pages p) 4) 1024)) " MiB) height=" (str (phases-height p)) " err="
+                  (str (phases-err p))))
+      (phases-rc p))))
+
+;; Larger-than-pool scaling run over n rows (default 2,000,000) in the same 16 MiB pool: per-phase throughput, the
+;; dataset / pool ratio, and a leak probe (the lowest free fd before the open and after the close must match, so no
+;; database fd, WAL fd or io_uring ring outlives the pager). Returns 0 when error-free and leak-free.
+(def scale ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((n (if (fx< n0 1000) 2000000 n0))
+         (dir (scratch-dir))
+         (fd0 (next-fd))
+         (_h (print (cat "AlienDB Pager scaling: " (str n) " rows, " (str (pool-frames)) "-frame (16 MiB) pool")))
+         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") n 1000000)))
+         (fd1 (next-fd))
+         (_rm (sys-exec (list "rm" "-rf" "--" dir) ""))
+         (pages (phases-pages p))
+         (ratio10 (fx/ (fx* pages 10) (pool-frames)))
+         (ok (and (fx= (phases-err p) 0) (fx= (phases-rc p) 0) (fx= fd0 fd1))))
+    (progn
+      (print (cat "AlienDB Pager scale " (str (fx/ n 1000)) "k rows (-O2, 16 MiB pool) | load=" (fmt-ms (phases-load p))
+                  " ms (" (str (ops-per-s n (phases-load p))) " puts/s) | get1M=" (fmt-ms (phases-get p)) " ms ("
+                  (str (ops-per-s 1000000 (phases-get p))) " gets/s) | scan10kx100=" (fmt-ms (phases-scan p))
+                  " ms | update200k=" (fmt-ms (phases-update p)) " ms (" (str (ops-per-s 200000 (phases-update p)))
+                  " puts/s) | data=" (str pages) " pages (" (str (fx/ (fx* pages 4) 1024)) " MiB) = "
+                  (str (fx/ ratio10 10)) "." (str (fxmod ratio10 10)) "x pool | height=" (str (phases-height p))
+                  " | fd " (str fd0) "->" (str fd1) (if (fx= fd0 fd1) " (no leak)" " (LEAK)") " | err="
+                  (str (phases-err p))))
+      (if ok 0 1))))

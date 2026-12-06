@@ -1179,6 +1179,10 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [1n, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
   } else if (al_equal(name, "ffi-free-buf")) {
     return [2n, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
+  } else if (al_equal(name, "ffi-secret-alloc")) {
+    return [1n, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"];
+  } else if (al_equal(name, "ffi-zeroize!")) {
+    return [2n, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"];
   } else if (al_equal(name, "ffi-read-u8")) {
     return [2n, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
   } else if (al_equal(name, "ffi-write-u8")) {
@@ -3641,14 +3645,14 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8", "ffi-zeroize!")))) {
       return 1n;
     } else {
       return 0n;

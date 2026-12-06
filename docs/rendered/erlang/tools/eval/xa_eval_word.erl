@@ -45,7 +45,9 @@ xae_word_reg_builtins(M) ->
             'bytes-xxh64',
             'bytes-xxh64-low',
             'strbuf-push-f64!',
-            'strbuf-push-f32!'
+            'strbuf-push-f32!',
+            'f64->bits',
+            'bits->f64'
         ]
     ).
 
@@ -73,6 +75,8 @@ xae_dispatch_word(Bname, ArgVals, Genv) ->
         'bytes-xxh64-low' -> xae_b_bytes_xxh(ArgVals, "bytes-xxh64-low", low);
         'strbuf-push-f64!' -> xae_b_strbuf_push_f64(ArgVals, Genv);
         'strbuf-push-f32!' -> xae_b_strbuf_push_f32(ArgVals, Genv);
+        'f64->bits' -> xae_b_f64_to_bits(ArgVals, Genv);
+        'bits->f64' -> xae_b_bits_to_f64(ArgVals, Genv);
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -94,7 +98,9 @@ al_toplevel() ->
     xae_def_b('xae-b-f64-vec-make', "f64-vec-make", 'f64-vec-make', any, any),
     xae_def_b('xae-b-vec-make', "vec-make", 'vec-make', any, any),
     xae_def_b('xae-b-bytes-ascii-upcase', "bytes-ascii-upcase", 'bytes-ascii-upcase', str),
-    xae_def_b('xae-b-bytes-ascii-downcase', "bytes-ascii-downcase", 'bytes-ascii-downcase', str).
+    xae_def_b('xae-b-bytes-ascii-downcase', "bytes-ascii-downcase", 'bytes-ascii-downcase', str),
+    xae_def_b('xae-b-f64-to-bits', "f64->bits", 'f64->bits', f64),
+    xae_def_b('xae-b-bits-to-f64', "bits->f64", 'bits->f64', any).
 
 %% Alien semantics helpers
 

@@ -1,4 +1,4 @@
-// Phase 1/3 reconciler, LazyList, animations, sheets, modal history.
+// Reconciler & modal history.
 import { AM, AmInvalid, isKindId, utf8Len, cssTransform } from "./am_web_codec.mjs";
 import { EMPTY_LEDGER, ledgerRetain } from "./am_web_gestures.mjs";
 import { fontCss, renderPlan } from "./am_web_measure.mjs";
@@ -151,6 +151,7 @@ export class Reconciler {
   constructor(o) {
     Object.assign(this, o, { els: new Map(), committed: emptyShadow(), vp: { wQ4: 0, hQ4: 0, safeTopQ4: 0 }, layers: [], gen: 0 });
     this.assetUrl ||= (id) => "./assets/" + id;
+    if (this.win?.getComputedStyle?.(o.mount)?.position === "static") o.mount.style.position = "relative";
     this.main = this.div(o.mount, { position: "absolute", inset: "0" });
   }
   div(parent, style) {
@@ -168,6 +169,7 @@ export class Reconciler {
     for (const id of touched) if (sh.nodes.has(id)) this.apply(sh.nodes.get(id), old.nodes.get(id), created.has(id));
     for (const o of scrolls) { const r = this.els.get(o.id); if (o.op === 15 || o.jump > r.list.jump) { r.list.jump = o.jump; this.setScroll(r, o.target); } }
     if (structural.has(0) || patch.reset) this.present(sh);
+    else this.layers.forEach((l, i) => this.sizeL(l, sh.stack[i], sh));
     this.committed = sh;
     this.cb.modalChanged(count, sh.stack.length);
   }
@@ -273,19 +275,25 @@ export class Reconciler {
     this.main.replaceChildren();
     this.committed = emptyShadow();
   }
+  sizeL(l, e, sh) {
+    const n = sh.nodes.get(e.root), s = e.pres === AM.AM_PRES_SHEET, kb = this.vp.kb | 0;
+    l.style.bottom = kb ? kb + "px" : "0";
+    if (s) l.style.height = sheetGeometry(this.vp, n.p[29] | 0).height + "px";
+    if (l.firstChild) l.firstChild.style.height = s && n?.f ? (n.f[1] + n.f[3]) / 16 + "px" : "100%";
+  }
   present(sh) {
     const m = this.els.get(sh.root)?.el;
     this.main.replaceChildren(...(m ? [m] : []));
     for (const l of this.layers) l.remove();
     this.layers = sh.stack.map((e, i) => {
-      const n = sh.nodes.get(e.root), sheet = e.pres === AM.AM_PRES_SHEET, g = sheetGeometry(this.vp, n.p[29] | 0);
-      const layer = this.div(this.mount, { position: "fixed", left: "0", right: "0", bottom: "0", zIndex: String(1000 + i), overflowY: "auto",
-        overscrollBehaviorY: "contain", ...(sheet ? { height: g.height + "px" } : { top: "0" }) });
-      layer.setAttribute("role", "dialog");
-      layer.setAttribute("aria-label", e.title);
-      layer.addEventListener("keydown", (ev) => ev.key === "Escape" && this.cb.navPop(() => {}));
-      this.div(layer, { position: "relative", width: "100%", height: n.f ? (n.f[1] + n.f[3]) / 16 + "px" : "" }).appendChild(this.els.get(e.root).el);
-      return layer;
+      const l = this.div(this.mount, { position: "absolute", left: "0", right: "0", zIndex: String(1000 + i),
+        overflowY: "auto", overscrollBehaviorY: "contain", ...(e.pres === AM.AM_PRES_SHEET ? {} : { top: "0" }) });
+      l.setAttribute("role", "dialog");
+      l.setAttribute("aria-label", e.title);
+      l.addEventListener("keydown", (ev) => ev.key === "Escape" && this.cb.navPop(() => {}));
+      this.div(l, { position: "relative", width: "100%" }).appendChild(this.els.get(e.root).el);
+      this.sizeL(l, e, sh);
+      return l;
     });
   }
   metrics(r) {
@@ -314,7 +322,7 @@ export class Reconciler {
     const L = r.list, top = r.el.scrollTop, t = this.cb.now(), e = L.exp;
     this.place(r);
     L.exp = null;
-    if (e && Math.abs(top - e.top) <= 1 && t <= e.until && L.gen === e.gen) return; // programmatic echo
+    if (e && Math.abs(top - e.top) <= 1 && t <= e.until && L.gen === e.gen) return;
     const log = this.toLog(r, top), vel = L.t ? Math.round(((log - L.log) * 1000) / Math.max(1, t - L.t)) : 0;
     Object.assign(L, { log, t, seq: L.seq + 1 });
     this.cb.emitContinuous({ kind: 6, target: id, handler: this.cb.bound(id, 6), arg0: log, arg1: r.el.clientHeight * 16,

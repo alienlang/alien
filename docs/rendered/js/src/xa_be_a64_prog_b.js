@@ -1054,7 +1054,7 @@ function xaBeA64MergeTopFused(topRes, mpl, newId) {
 // local
 function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs) {
   if (al_truthy(usesJitP)) {
-    return xaAirRtFullRawAndLblMap();
+    return xaAirRtFullRawAndLblMapFor("aarch64");
   } else {
     const extraRoots = xaAirM4bUnbackedJitRoots(refs, bcloRefs, roots, true);
     const raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, sym("compact"), null);

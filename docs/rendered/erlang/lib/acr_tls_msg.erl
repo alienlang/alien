@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 89 fns, 4 structs | 10 effectful]
+% [Alien pure view (erlang) | 111 fns, 4 structs | 11 effectful]
 -module(acr_tls_msg).
--export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello/4, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/2, tls_parse_server_hello/2, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
+-export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
 -export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
 
 %% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
@@ -8,8 +8,9 @@
 -record(tlsmeta, {update_owed, cipher, alpn, peer_cert}).
 
 %% Client handshake profile: SNI, optional Ed25519 pin, CA bundle and whether it is enforced, offered
-%% suites in preference order, offered ALPN protocols, and the optional mTLS chain and signing key.
--record(tlsclientcfg, {sni, pin, ca_pem, require_ca, ciphers, alpn, cert_chain, key, key_kind}).
+%% suites in preference order, offered ALPN protocols, the optional mTLS chain and signing key, the key
+%% exchange groups to offer shares for (preference order), and the explicit unauthenticated opt-in.
+-record(tlsclientcfg, {sni, pin, ca_pem, require_ca, ciphers, alpn, cert_chain, key, key_kind, groups, insecure}).
 
 %% Incremental HTTP message reader: reversed chunks, byte count, last three bytes, header end (-1 until
 %% seen) and message length (-1 unknown, -2 without Content-Length, else header end plus Content-Length).
@@ -18,9 +19,10 @@
 %% Record tuple preserves the exact transmitted header for AEAD additional data.
 -type tlsrecord() :: {integer(), string(), string()}.
 
-%% Parsed ClientHello: X25519 share ("" asks for a retry), legacy session ID, supported offered suites in
-%% client order, offered ALPN protocols, and the raw signature_algorithms extension.
--type tlshello() :: {string(), string(), list(integer()), list(string()), string()}.
+%% Parsed ClientHello: X25519 share ("" when absent), legacy session ID, supported offered suites in
+%% client order, offered ALPN protocols, the raw signature_algorithms extension, the X25519MLKEM768 share
+%% ("" when absent) and the supported_groups vector.
+-type tlshello() :: {string(), string(), list(integer()), list(string()), string(), string(), string()}.
 
 %% One reassembled handshake message, unconsumed data, and the next record sequence number.
 %% -type tlshandshake() :: {string(), string(), word64()}.
@@ -52,7 +54,7 @@ tlsmeta_with_alpn(Rec, Val) -> Rec#tlsmeta{alpn = Val}.
 tlsmeta_peer_cert(#tlsmeta{peer_cert = Val}) -> Val.
 tlsmeta_with_peer_cert(Rec, Val) -> Rec#tlsmeta{peer_cert = Val}.
 
-make_tlsclientcfg(Sni, Pin, CaPem, RequireCa, Ciphers, Alpn, CertChain, Key, KeyKind) -> #tlsclientcfg{sni = Sni, pin = Pin, ca_pem = CaPem, require_ca = RequireCa, ciphers = Ciphers, alpn = Alpn, cert_chain = CertChain, key = Key, key_kind = KeyKind}.
+make_tlsclientcfg(Sni, Pin, CaPem, RequireCa, Ciphers, Alpn, CertChain, Key, KeyKind, Groups, Insecure) -> #tlsclientcfg{sni = Sni, pin = Pin, ca_pem = CaPem, require_ca = RequireCa, ciphers = Ciphers, alpn = Alpn, cert_chain = CertChain, key = Key, key_kind = KeyKind, groups = Groups, insecure = Insecure}.
 tlsclientcfg_p(X) -> is_record(X, tlsclientcfg).
 tlsclientcfg_sni(#tlsclientcfg{sni = Val}) -> Val.
 tlsclientcfg_with_sni(Rec, Val) -> Rec#tlsclientcfg{sni = Val}.
@@ -72,6 +74,10 @@ tlsclientcfg_key(#tlsclientcfg{key = Val}) -> Val.
 tlsclientcfg_with_key(Rec, Val) -> Rec#tlsclientcfg{key = Val}.
 tlsclientcfg_key_kind(#tlsclientcfg{key_kind = Val}) -> Val.
 tlsclientcfg_with_key_kind(Rec, Val) -> Rec#tlsclientcfg{key_kind = Val}.
+tlsclientcfg_groups(#tlsclientcfg{groups = Val}) -> Val.
+tlsclientcfg_with_groups(Rec, Val) -> Rec#tlsclientcfg{groups = Val}.
+tlsclientcfg_insecure(#tlsclientcfg{insecure = Val}) -> Val.
+tlsclientcfg_with_insecure(Rec, Val) -> Rec#tlsclientcfg{insecure = Val}.
 
 %% Build one record header, shared by framing and AEAD.
 % -spec tls_header(integer(), integer()) -> string().
@@ -353,16 +359,41 @@ tls_alpn_select(Server, Client) ->
         end
     end.
 
-%% Build ClientHello offering ciphers in preference order and ALPN names, omitting RFC 6066 SNI for
+%% KeyShareEntry vector body for (group . key_exchange) shares in order.
+% local
+% -spec tls_share_entries(list({integer(), string()}), list(string())) -> string().
+tls_share_entries(Shares, Acc) ->
+    case (Shares =:= nil orelse Shares =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            E = al_car(Shares),
+            tls_share_entries(
+                al_cdr(Shares),
+                al_cons((bytes_u16_be(al_car(E)) ++ bytes_u16_be(al_len(al_cdr(E))) ++ al_cdr(E)), Acc)
+            )
+    end.
+
+%% Group identifiers of shares, in order.
+% local
+% -spec tls_share_groups(list({integer(), string()}), list(integer())) -> list(integer()).
+tls_share_groups(Shares, Acc) ->
+    case (Shares =:= nil orelse Shares =:= []) of
+        true -> lists:reverse(Acc);
+        false -> tls_share_groups(al_cdr(Shares), al_cons(al_car(al_car(Shares)), Acc))
+    end.
+
+%% Build ClientHello offering ciphers in preference order, one key share per offered group (supported_groups
+%% lists exactly those groups, so a server never needs a retry) and ALPN names, omitting RFC 6066 SNI for
 %% empty or IP-literal hosts.
-% -spec tls_build_client_hello(string(), string(), string(), list(integer()), list(string())) -> string().
-tls_build_client_hello(Random, PubKey, SniHost, CipherIds, Alpn) ->
+% -spec tls_build_client_hello(string(), list({integer(), string()}), string(), list(integer()), list(string())) -> string().
+tls_build_client_hello(Random, Shares, SniHost, CipherIds, Alpn) ->
     Ciphers = (bytes_u16_be(al_wrap((2 * al_len(CipherIds)))) ++ tls_u16_list(CipherIds, nil)),
     Comp = (bytes_byte(1) ++ bytes_byte(0)),
     ExtVer = (bytes_u16_be(43) ++ bytes_u16_be(3) ++ bytes_byte(2) ++ bytes_byte(3) ++ bytes_byte(4)),
-    ExtGrp = (bytes_u16_be(10) ++ bytes_u16_be(4) ++ bytes_u16_be(2) ++ bytes_u16_be(29)),
+    Gids = tls_u16_list(tls_share_groups(Shares, nil), nil),
+    ExtGrp = (bytes_u16_be(10) ++ bytes_u16_be(al_wrap((2 + al_len(Gids)))) ++ bytes_u16_be(al_len(Gids)) ++ Gids),
     ExtSig = (bytes_u16_be(13) ++ bytes_u16_be(8) ++ bytes_u16_be(6) ++ bytes_byte(8) ++ bytes_byte(7) ++ bytes_byte(4) ++ bytes_byte(3) ++ bytes_byte(8) ++ bytes_byte(4)),
-    Ke = (bytes_u16_be(29) ++ bytes_u16_be(32) ++ PubKey),
+    Ke = tls_share_entries(Shares, nil),
     ExtKs = (bytes_u16_be(51) ++ bytes_u16_be(al_wrap((2 + al_len(Ke)))) ++ bytes_u16_be(al_len(Ke)) ++ Ke),
     ExtSni = case ((al_len(SniHost) =:= 0) orelse al_truthy(hostname_ip_literal(SniHost))) of
         true -> "";
@@ -374,14 +405,23 @@ tls_build_client_hello(Random, PubKey, SniHost, CipherIds, Alpn) ->
     ChBody = (bytes_byte(3) ++ bytes_byte(3) ++ Random ++ bytes_byte(0) ++ Ciphers ++ Comp ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(1) ++ bytes_u24_be(al_len(ChBody)) ++ ChBody).
 
-%% Build ServerHello selecting cipher.
-% -spec tls_build_server_hello(string(), string(), string(), integer()) -> string().
-tls_build_server_hello(Random, PubKey, SessionId, Cipher) ->
+%% Build ServerHello selecting cipher, group/share and optional pre_shared_key index (psk-idx < 0 omits ext 41).
+% -spec tls_build_server_hello_psk(string(), integer(), string(), string(), integer(), integer()) -> string().
+tls_build_server_hello_psk(Random, Group, Share, SessionId, Cipher, PskIdx) ->
     ExtVer = (bytes_u16_be(43) ++ bytes_u16_be(2) ++ bytes_byte(3) ++ bytes_byte(4)),
-    ExtKs = (bytes_u16_be(51) ++ bytes_u16_be(36) ++ bytes_u16_be(29) ++ bytes_u16_be(32) ++ PubKey),
-    Exts = (ExtVer ++ ExtKs),
+    ExtKs = (bytes_u16_be(51) ++ bytes_u16_be(al_wrap((4 + al_len(Share)))) ++ bytes_u16_be(Group) ++ bytes_u16_be(al_len(Share)) ++ Share),
+    ExtPsk = case (PskIdx < 0) of
+        true -> "";
+        false -> (bytes_u16_be(41) ++ bytes_u16_be(2) ++ bytes_u16_be(PskIdx))
+    end,
+    Exts = (ExtVer ++ ExtKs ++ ExtPsk),
     ShBody = (bytes_byte(3) ++ bytes_byte(3) ++ Random ++ bytes_byte(al_len(SessionId)) ++ SessionId ++ bytes_u16_be(Cipher) ++ bytes_byte(0) ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(2) ++ bytes_u24_be(al_len(ShBody)) ++ ShBody).
+
+%% Build ServerHello selecting cipher and answering with this server's share for group (no PSK).
+% -spec tls_build_server_hello(string(), integer(), string(), string(), integer()) -> string().
+tls_build_server_hello(Random, Group, Share, SessionId, Cipher) ->
+    tls_build_server_hello_psk(Random, Group, Share, SessionId, Cipher, -1).
 
 %% Parse a vector of TLS extensions into a duplicate-free map of its raw contents.
 % local
@@ -445,15 +485,16 @@ tls_id_offered(Wire, Prefix, Id) ->
         false -> nil
     end.
 
-%% Select a correctly sized X25519 share only after validating the entire key_share vector.
-%% A well-formed vector without an X25519 entry yields "", which the server answers with HelloRetryRequest.
+%% Select correctly sized X25519 (32 B) and X25519MLKEM768 (1216 B) shares, as (x25519 . hybrid) with ""
+%% for an absent one, only after validating the entire key_share vector; a duplicate group, an empty entry
+%% or a wrongly sized known share rejects the hello. Missing shares lead to HelloRetryRequest.
 % local
-% -spec tls_ch_share(string(), integer(), string(), #{integer() => boolean()}) -> string() | nil.
-tls_ch_share(S, Off, Pub, Seen) ->
+% -spec tls_ch_share(string(), integer(), string(), string(), #{integer() => boolean()}) -> {string(), string()} | nil.
+tls_ch_share(S, Off, Xs, Hs, Seen) ->
     End = al_len(S),
     Start = al_wrap((Off + 4)),
     case (Off =:= End) of
-        true -> Pub;
+        true -> al_cons(Xs, Hs);
         false -> case (Start > End) of
             true -> nil;
             false -> Group = u16_be_at(S, Off),
@@ -462,7 +503,8 @@ tls_ch_share(S, Off, Pub, Seen) ->
             case ((Next > End) orelse
                 (N =:= 0) orelse
                 maps:is_key(Group, Seen) orelse
-                ((Group =:= 29) andalso (not (N =:= 32)))) of
+                ((Group =:= 29) andalso (not (N =:= 32))) orelse
+                ((Group =:= 4588) andalso (not (N =:= 1216)))) of
                 true -> nil;
                 false ->
                     tls_ch_share(
@@ -470,7 +512,11 @@ tls_ch_share(S, Off, Pub, Seen) ->
                         Next,
                         case (Group =:= 29) of
                             true -> al_sub(S, Start, Next);
-                            false -> Pub
+                            false -> Xs
+                        end,
+                        case (Group =:= 4588) of
+                            true -> al_sub(S, Start, Next);
+                            false -> Hs
                         end,
                         al_put(Seen, Group, true)
                     )
@@ -510,8 +556,8 @@ i64_member(X, Xs) ->
         false -> nil
     end.
 
-%% Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
-%% The share is "" when X25519 is offered in supported_groups without a key share (retry needed).
+%% Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID. supported_groups must
+%% list X25519 or X25519MLKEM768; a share is "" when its group has no key share (the server may retry).
 %% A present but malformed ALPN extension, or a signature_algorithms list that is not a well-formed
 %% vector, rejects the hello; the caller checks the offered schemes against its key.
 % -spec tls_parse_client_hello(string()) -> tlshello() | nil.
@@ -541,13 +587,15 @@ tls_parse_client_hello(Ch) ->
                             Ext = tls_ext_at(Ch, al_wrap((Cm + 2))),
                             case ((Ext =:= nil orelse Ext =:= []) orelse
                                 (not al_truthy(tls_id_offered(al_map_get_or(Ext, 43, ""), 1, 772))) orelse
-                                (not al_truthy(tls_id_offered(al_map_get_or(Ext, 10, ""), 2, 29))) orelse
-                                (not al_truthy(tls_sigalgs_ok(al_map_get_or(Ext, 13, ""))))) of
+                                (not (al_truthy(tls_id_offered(al_map_get_or(Ext, 10, ""), 2, 29)) orelse
+                                    al_truthy(tls_id_offered(al_map_get_or(Ext, 10, ""), 2, 4588)))) orelse
+                                (not al_truthy(tls_sigalgs_ok(al_map_get_or(Ext, 13, "")))) orelse
+                                (not al_truthy(tls_ch_psk_valid(Ch, Ext)))) of
                                 true -> nil;
                                 false ->
                                     Shares = al_map_get_or(Ext, 51, ""),
                                     Pub = case ((al_len(Shares) >= 2) andalso (u16_be_at(Shares, 0) =:= al_wrap((al_len(Shares) - 2)))) of
-                                        true -> tls_ch_share(Shares, 2, "", #{});
+                                        true -> tls_ch_share(Shares, 2, "", "", #{});
                                         false -> nil
                                     end,
                                     Alpn = case maps:is_key(16, Ext) of
@@ -557,7 +605,16 @@ tls_parse_client_hello(Ch) ->
                                     case ((Pub =:= nil orelse Pub =:= []) orelse
                                         (maps:is_key(16, Ext) andalso (Alpn =:= nil orelse Alpn =:= []))) of
                                         true -> nil;
-                                        false -> al_vec([Pub, al_sub(Ch, 39, Off), Suites, Alpn, maps:get(13, Ext, nil)])
+                                        false ->
+                                            al_vec([
+                                                al_car(Pub),
+                                                al_sub(Ch, 39, Off),
+                                                Suites,
+                                                Alpn,
+                                                maps:get(13, Ext, nil),
+                                                al_cdr(Pub),
+                                                maps:get(10, Ext, nil)
+                                            ])
                                     end
                             end
                     end
@@ -619,12 +676,12 @@ tls_hrr_random() ->
         ]
     ).
 
-%% Build a HelloRetryRequest (RFC 8446 4.1.4) that selects X25519 and echoes the legacy session ID.
+%% Build a HelloRetryRequest (RFC 8446 4.1.4) that selects group and echoes the legacy session ID.
 %% Its random is the fixed SHA-256("HelloRetryRequest") value that marks a retry.
 %% The suite is the one the ServerHello will repeat.
-% -spec tls_build_hrr(string(), integer()) -> string().
-tls_build_hrr(SessionId, Cipher) ->
-    Exts = (bytes_u16_be(43) ++ bytes_u16_be(2) ++ bytes_u16_be(772) ++ bytes_u16_be(51) ++ bytes_u16_be(2) ++ bytes_u16_be(29)),
+% -spec tls_build_hrr(string(), integer(), integer()) -> string().
+tls_build_hrr(SessionId, Cipher, Group) ->
+    Exts = (bytes_u16_be(43) ++ bytes_u16_be(2) ++ bytes_u16_be(772) ++ bytes_u16_be(51) ++ bytes_u16_be(2) ++ bytes_u16_be(Group)),
     Body = (bytes_u16_be(771) ++ tls_hrr_random() ++ bytes_byte(al_len(SessionId)) ++ SessionId ++ bytes_u16_be(Cipher) ++ bytes_byte(0) ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(2) ++ bytes_u24_be(al_len(Body)) ++ Body).
 
@@ -638,10 +695,76 @@ tls_sh_random_ok(Sh) ->
         (not (Tail8 =:= ("DOWNGRD" ++ bytes_byte(1)))) andalso
         (not (Tail8 =:= ("DOWNGRD" ++ bytes_byte(0))))).
 
-%% Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-%% an empty legacy session ID. Returns (cons suite server-share).
-% -spec tls_parse_server_hello(string(), list(integer())) -> {integer(), string()} | nil.
-tls_parse_server_hello(Sh, Offered) ->
+%% Reject malformed PSK offers even when resumption is disabled. A well-framed modes
+%% extension need not offer DHE; that only makes its PSKs ineligible for selection.
+% local
+% -spec tls_ch_psk_valid(string(), #{integer() => string()}) -> boolean().
+tls_ch_psk_valid(Ch, Ext) ->
+    case (not maps:is_key(41, Ext)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Modes = al_map_get_or(Ext, 45, ""),
+                N = al_len(Modes),
+                case (N >= 2) of
+                    true ->
+                        case (al_at(Modes, 0) =:= al_wrap((N - 1))) of
+                            true ->
+                                case al_truthy(tls_psk_check_last_ext(Ch)) of
+                                    true ->
+                                        (not al_null(tls_psk_parse_ch_ext(Ch, maps:get(41, Ext, nil))));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
+% local
+% -spec tls_kex_mode_dhe_loop(string(), integer(), integer()) -> boolean().
+tls_kex_mode_dhe_loop(S, I, End) ->
+    case (I < End) of
+        true ->
+            case (al_at(S, I) =:= 1) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    tls_kex_mode_dhe_loop(S, al_wrap((I + 1)), End)
+            end;
+        false -> nil
+    end.
+
+%% Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+% -spec tls_ch_psk_info(string()) -> {boolean(), string()}.
+tls_ch_psk_info(Ch) ->
+    SidLen = al_at(Ch, 38),
+    CsOff = al_wrap((39 + SidLen)),
+    CompOff = al_wrap((al_wrap((CsOff + 2)) + u16_be_at(Ch, CsOff))),
+    ExtOff = al_wrap((al_wrap((CompOff + 1)) + al_at(Ch, CompOff))),
+    Ext = tls_ext_at(Ch, ExtOff),
+    case ((Ext =:= nil orelse Ext =:= []) orelse (not maps:is_key(41, Ext))) of
+        true -> al_cons(nil, "");
+        false ->
+            Modes = al_map_get_or(Ext, 45, ""),
+            Mn = al_len(Modes),
+            DheOk = case (Mn >= 2) of
+                true ->
+                    case (al_at(Modes, 0) =:= al_wrap((Mn - 1))) of
+                        true ->
+                            tls_kex_mode_dhe_loop(Modes, 1, Mn);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            al_cons(DheOk, maps:get(41, Ext, nil))
+    end.
+
+%% Require the offered TLS version, one of the offered suites and groups, and valid random; when psk-offered is
+%% true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite group server-share psk-selected).
+% -spec tls_parse_server_hello_psk(string(), list(integer()), list(integer()), boolean()) -> {integer(), integer(), string(), boolean()} | nil.
+tls_parse_server_hello_psk(Sh, Offered, Groups, PskOffered) ->
     case ((al_len(Sh) < 44) orelse
         (not (u16_be_at(Sh, 4) =:= 771)) orelse
         (not (al_at(Sh, 38) =:= 0)) orelse
@@ -652,18 +775,50 @@ tls_parse_server_hello(Sh, Offered) ->
         false ->
             Ext = tls_ext_at(Sh, 42),
             case ((Ext =:= nil orelse Ext =:= []) orelse
-                (not (al_len(Ext) =:= 2)) orelse
                 (not (al_map_get_or(Ext, 43, "") =:= bytes_u16_be(772)))) of
                 true -> nil;
                 false ->
+                    N = al_len(Ext),
+                    HasPsk = maps:is_key(41, Ext),
+                    PskOk = case al_truthy(PskOffered) of
+                        true ->
+                            case al_truthy(HasPsk) of
+                                true ->
+                                    ((N =:= 3) andalso (maps:get(41, Ext, nil) =:= bytes_u16_be(0)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    FullOk = ((not al_truthy(HasPsk)) andalso (N =:= 2)),
                     Share = al_map_get_or(Ext, 51, ""),
-                    case ((al_len(Share) =:= 36) andalso
-                        (u16_be_at(Share, 0) =:= 29) andalso
-                        (u16_be_at(Share, 2) =:= 32)) of
-                        true -> al_cons(u16_be_at(Sh, 39), al_sub(Share, 4, 36));
+                    Sn = al_len(Share),
+                    Group = case (Sn >= 4) of
+                        true -> u16_be_at(Share, 0);
+                        false -> 0
+                    end,
+                    Want = case (Group =:= 29) of
+                        true -> 32;
+                        false -> 1120
+                    end,
+                    case ((al_truthy(PskOk) orelse al_truthy(FullOk)) andalso
+                        (Sn >= 4) andalso
+                        al_truthy(i64_member(Group, Groups)) andalso
+                        ((Group =:= 29) orelse (Group =:= 4588)) andalso
+                        (u16_be_at(Share, 2) =:= Want) andalso
+                        (Sn =:= al_wrap((4 + Want)))) of
+                        true -> al_vec([u16_be_at(Sh, 39), Group, al_sub(Share, 4, Sn), PskOk]);
                         false -> nil
                     end
             end
+    end.
+
+%% Require the offered TLS version, one of the offered suites and groups, and valid random (no PSK).
+% -spec tls_parse_server_hello(string(), list(integer()), list(integer())) -> {integer(), integer(), string()} | nil.
+tls_parse_server_hello(Sh, Offered, Groups) ->
+    R = tls_parse_server_hello_psk(Sh, Offered, Groups, nil),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> al_vec([al_at(R, 0), al_at(R, 1), al_at(R, 2)])
     end.
 
 %% Pack four big-endian 32-bit words, for fixed test vectors.
@@ -679,7 +834,7 @@ tls_negotiation_self_check() ->
     H2Body = al_sub(H2, 4, al_len(H2)),
     Two = tls_alpn_ext(["h2", "http/1.1"]),
     TwoBody = al_sub(Two, 4, al_len(Two)),
-    Sh = tls_build_server_hello(zero_bytes(32), zero_bytes(32), "", 4865),
+    Sh = tls_build_server_hello(zero_bytes(32), 29, zero_bytes(32), "", 4865),
     Cr = tls_build_cert_request(),
     case (tls_ee_alpn(#{}, nil) =:= "") of
         true ->
@@ -695,19 +850,23 @@ tls_negotiation_self_check() ->
                                                 true ->
                                                     case al_null(tls_ee_alpn(#{5 => ""}, nil)) of
                                                         true ->
-                                                            case (not al_null(tls_parse_server_hello(Sh, [4867, 4865]))) of
+                                                            case (not al_null(tls_parse_server_hello(Sh, [4867, 4865], [29]))) of
                                                                 true ->
-                                                                    case al_null(tls_parse_server_hello(Sh, [4867])) of
+                                                                    case al_null(tls_parse_server_hello(Sh, [4867], [29])) of
                                                                         true ->
-                                                                            case (tls_parse_cert_request(Cr) =:= al_sub(Cr, 11, al_len(Cr))) of
+                                                                            case al_null(tls_parse_server_hello(Sh, [4867, 4865], [4588])) of
                                                                                 true ->
-                                                                                    case al_null(tls_parse_cert_request((al_sub(Cr, 0, 4) ++ bytes_byte(1) ++ al_sub(Cr, 5, al_len(Cr))))) of
+                                                                                    case (tls_parse_cert_request(Cr) =:= al_sub(Cr, 11, al_len(Cr))) of
                                                                                         true ->
-                                                                                            case al_null(tls_parse_cert_request((bytes_byte(13) ++ bytes_u24_be(3) ++ bytes_byte(0) ++ bytes_u16_be(0)))) of
+                                                                                            case al_null(tls_parse_cert_request((al_sub(Cr, 0, 4) ++ bytes_byte(1) ++ al_sub(Cr, 5, al_len(Cr))))) of
                                                                                                 true ->
-                                                                                                    case al_truthy(tls_empty_cert_msg(tls_build_cert(nil))) of
+                                                                                                    case al_null(tls_parse_cert_request((bytes_byte(13) ++ bytes_u24_be(3) ++ bytes_byte(0) ++ bytes_u16_be(0)))) of
                                                                                                         true ->
-                                                                                                            (not al_truthy(tls_empty_cert_msg(tls_build_cert(["x"]))));
+                                                                                                            case al_truthy(tls_empty_cert_msg(tls_build_cert(nil))) of
+                                                                                                                true ->
+                                                                                                                    (not al_truthy(tls_empty_cert_msg(tls_build_cert(["x"]))));
+                                                                                                                false -> nil
+                                                                                                            end;
                                                                                                         false -> nil
                                                                                                     end;
                                                                                                 false -> nil
@@ -799,7 +958,7 @@ tls_build_finished(BaseKey, Th) ->
 %% Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
 % -spec tls_client_cfg(string(), string(), string(), boolean()) -> tlsclientcfg().
 tls_client_cfg(Sni, Pin, CaPem, RequireCa) ->
-    make_tlsclientcfg(Sni, Pin, CaPem, RequireCa, [4867, 4865], nil, nil, "", none).
+    make_tlsclientcfg(Sni, Pin, CaPem, RequireCa, [4867, 4865], nil, nil, "", none, [29], nil).
 
 %% Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
 % -spec tls_opt_ms(#{atom() => string()}, atom(), integer()) -> integer().
@@ -851,6 +1010,196 @@ tls_server_suite(S) ->
                 true -> 4867;
                 false -> -1
             end
+        end
+    end.
+
+%% TLS 1.3 NamedGroup x25519 (RFC 8446 4.2.7).
+% -spec tls_group_x25519() -> integer().
+tls_group_x25519() ->
+    29.
+
+%% TLS 1.3 NamedGroup X25519MLKEM768 (0x11EC, draft-ietf-tls-ecdhe-mlkem): ML-KEM-768 then X25519.
+% -spec tls_group_hybrid() -> integer().
+tls_group_hybrid() ->
+    4588.
+
+%% Parse one comma-separated group name list from off ("x25519", "x25519mlkem768", case-insensitive) into ids.
+% local
+% -spec tls_groups_csv(string(), integer(), list(integer())) -> list(integer()) | nil.
+tls_groups_csv(S, Off, Acc) ->
+    Comma = bytes_find_byte(S, Off, 44),
+    Stop = case (Comma < 0) of
+        true -> al_len(S);
+        false -> Comma
+    end,
+    Name = bytes_ascii_downcase(al_sub(S, Off, Stop)),
+    Id = case (Name =:= "x25519") of
+        true -> 29;
+        false -> case (Name =:= "x25519mlkem768") of
+            true -> 4588;
+            false -> 0
+        end
+    end,
+    case ((Id =:= 0) orelse al_truthy(i64_member(Id, Acc))) of
+        true -> nil;
+        false -> case (Comma < 0) of
+            true -> lists:reverse(al_cons(Id, Acc));
+            false -> tls_groups_csv(S, al_wrap((Comma + 1)), al_cons(Id, Acc))
+        end
+    end.
+
+%% Key exchange groups option in preference order: "" keeps default; nil for an unknown, empty or repeated name.
+% -spec tls_groups_opt(string(), list(integer())) -> list(integer()) | nil.
+tls_groups_opt(S, Default) ->
+    case (S =:= "") of
+        true -> Default;
+        false -> tls_groups_csv(S, 0, nil)
+    end.
+
+%% X25519MLKEM768 client share ek (1184 B) || X25519 public key (32 B) from a 64-byte ML-KEM seed and the X25519
+%% scalar; nil when either input is malformed.
+% -spec tls_kem_client_share(string(), string()) -> string() | nil.
+tls_kem_client_share(Seed, XSk) ->
+    case exp_crypto_mlkem:x25519_mlkem768_client_share(Seed, XSk) of
+        _ -> share;
+        _ -> nil;
+        _ -> nil
+    end.
+
+%% Server side of X25519MLKEM768: (ct (1088 B) || X25519 public key . ss_mlkem768 || ss_x25519), or nil for a
+%% malformed or non-canonical client ek or an all-zero X25519 secret.
+% -spec tls_kem_server_encaps(string(), string(), string()) -> {string(), string()} | nil.
+tls_kem_server_encaps(Share, M, XSk) ->
+    case exp_crypto_mlkem:x25519_mlkem768_server_encaps(Share, M, XSk) of
+        _ -> al_cons(exp_crypto_mlkem:kemenc_ct(enc), exp_crypto_mlkem:kemenc_ss(enc));
+        _ -> nil;
+        _ -> nil
+    end.
+
+%% Client side of X25519MLKEM768: the 64-byte combined secret from the 1120-byte server share, or nil for a
+%% wrongly sized share or an all-zero X25519 secret (a bad ciphertext yields FO implicit rejection instead).
+% -spec tls_kem_client_decaps(string(), string(), string()) -> string() | nil.
+tls_kem_client_decaps(Seed, XSk, Share) ->
+    case exp_crypto_mlkem:x25519_mlkem768_client_decaps(Seed, XSk, Share) of
+        _ -> ss;
+        _ -> nil;
+        _ -> nil
+    end.
+
+%% Saturate the 64-bit record count at the largest supported budget, avoiding fixnum overflow.
+% -spec tls_seq_count(word64()) -> integer().
+tls_seq_count(Seq) ->
+    case (word64_hi(Seq) >= 16) of
+        true -> 68719476736;
+        false -> al_wrap((al_wrap((word64_hi(Seq) * 4294967296)) + word64_lo(Seq)))
+    end.
+
+%% Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions.
+% -spec tls_record_limit(integer(), boolean()) -> integer().
+tls_record_limit(KeyLen, _Rx) ->
+    case (KeyLen =:= 16) of
+        true -> 8388608;
+        false -> 68719476736
+    end.
+
+%% Group option parsing, record budgets and one X25519MLKEM768 handshake share round trip with fixed seeds.
+% -spec tls_kex_self_check() -> boolean().
+tls_kex_self_check() ->
+    Seed = ("alien-kex-seed" ++ zero_bytes(50)),
+    Cx = (bytes_byte(7) ++ zero_bytes(31)),
+    Sx = (bytes_byte(9) ++ zero_bytes(31)),
+    M = (bytes_byte(3) ++ zero_bytes(31)),
+    Share = tls_kem_client_share(Seed, Cx),
+    Enc = case (Share =:= nil orelse Share =:= []) of
+        true -> nil;
+        false -> tls_kem_server_encaps(Share, M, Sx)
+    end,
+    Ss = case (Enc =:= nil orelse Enc =:= []) of
+        true -> nil;
+        false -> tls_kem_client_decaps(Seed, Cx, al_car(Enc))
+    end,
+    ((tls_groups_opt("", [29]) =:= [29]) andalso
+        (tls_groups_opt("X25519MLKEM768,x25519", nil) =:= [4588, 29]) andalso
+        al_null(tls_groups_opt("x25519,x25519", nil)) andalso
+        al_null(tls_groups_opt("x25519,", nil)) andalso
+        al_null(tls_groups_opt("secp256r1", nil)) andalso
+        (tls_record_limit(16, nil) =:= 8388608) andalso
+        (tls_record_limit(32, nil) =:= 68719476736) andalso
+        (tls_record_limit(16, true) =:= 8388608) andalso
+        (tls_record_limit(32, true) =:= 68719476736) andalso
+        (tls_seq_count(make_word64(4294967295, 4294967295)) =:= 68719476736) andalso
+        (tls_seq_count(make_word64(1, 5)) =:= 4294967301) andalso
+        (not (Share =:= nil orelse Share =:= [])) andalso
+        (al_len(Share) =:= 1216) andalso
+        (not (Enc =:= nil orelse Enc =:= [])) andalso
+        (al_len(al_car(Enc)) =:= 1120) andalso
+        (al_len(al_cdr(Enc)) =:= 64) andalso
+        (Ss =:= al_cdr(Enc)) andalso
+        al_null(tls_kem_server_encaps(al_sub(Share, 0, 1215), M, Sx)) andalso
+        al_null(tls_kem_client_decaps(Seed, Cx, al_sub(al_car(Enc), 0, 1119)))).
+
+%% Fail closed before connecting unless the server will be authenticated: a usable CA trust store with a valid
+%% identity (require-ca; the chain must then match it by RFC 6125 SAN DNS/IP rules), a 32-byte Ed25519 pin, or
+%% the explicit insecure opt-in of acr-tls-connect-insecure or 'insecure-skip-verify.
+% -spec tls_client_trust_ok(tlsclientcfg()) -> boolean().
+tls_client_trust_ok(Cfg) ->
+    case al_truthy(tlsclientcfg_require_ca(Cfg)) of
+        true ->
+            case al_truthy(https_wire_atom_p(tlsclientcfg_sni(Cfg))) of
+                true ->
+                    ((not (tlsclientcfg_ca_pem(Cfg) =:= "")) andalso
+                        (not al_null(x509_parse_roots(pem_parse_certs(tlsclientcfg_ca_pem(Cfg)), nil))));
+                false -> nil
+            end;
+        false ->
+            case (al_len(tlsclientcfg_pin(Cfg)) =:= 32) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    tlsclientcfg_insecure(Cfg)
+            end
+    end.
+
+%% System CA bundle text from the conventional Debian-style or Red Hat-style path, or "" when neither is readable.
+% !caps: !fs-ro
+% -spec tls_system_ca_pem() -> string().
+tls_system_ca_pem() ->
+    case (not al_null(sys_stat("/etc/ssl/certs/ca-certificates.crt"))) of
+        true -> read_file("/etc/ssl/certs/ca-certificates.crt");
+        false -> case (not al_null(sys_stat("/etc/pki/tls/certs/ca-bundle.crt"))) of
+            true -> read_file("/etc/pki/tls/certs/ca-bundle.crt");
+            false -> ""
+        end
+    end.
+
+%% The client's key share for group ("" when it sent none).
+% -spec tls_hello_share(tlshello(), integer()) -> string().
+tls_hello_share(Hello, Group) ->
+    case (Group =:= tls_group_hybrid()) of
+        true -> al_at(Hello, 5);
+        false -> al_at(Hello, 0)
+    end.
+
+%% First enabled group (server preference order) the client both lists in supported_groups and sent a share for,
+%% as (group . share); a share for an unlisted group is never used (RFC 8446 4.2.8).
+% -spec tls_group_with_share(tlshello(), list(integer())) -> {integer(), string()} | nil.
+tls_group_with_share(Hello, Groups) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> nil;
+        false -> case ((not (tls_hello_share(Hello, al_car(Groups)) =:= "")) andalso
+            al_truthy(tls_id_offered(al_at(Hello, 6), 2, al_car(Groups)))) of
+            true -> al_cons(al_car(Groups), tls_hello_share(Hello, al_car(Groups)));
+            false -> tls_group_with_share(Hello, al_cdr(Groups))
+        end
+    end.
+
+%% First enabled group listed in the client's supported_groups, as (group . "") asking for HelloRetryRequest.
+% -spec tls_group_supported(tlshello(), list(integer())) -> {integer(), string()} | nil.
+tls_group_supported(Hello, Groups) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> nil;
+        false -> case al_truthy(tls_id_offered(al_at(Hello, 6), 2, al_car(Groups))) of
+            true -> al_cons(al_car(Groups), "");
+            false -> tls_group_supported(Hello, al_cdr(Groups))
         end
     end.
 

@@ -392,7 +392,8 @@
                   (hasauth (nth 2 pm-info))
                   (authcounts (if hasauth (nth 3 pm-info) nil))
                   (pre-mset (if allow-pre (xa-xao-before-sep-macs forms nil) nil))
-                  (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil))
+                  (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil
+                        (xa-umac-mres-table forms ready pre-mset)))
                   (mac-fns (car cr-macs))
                   (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
                   (walker (xa-std-parse-lisp (xa-umac-walker-src)))
@@ -1859,7 +1860,8 @@
     (if (xa-air-err-p r) (error (cdr r)) (cdr r))))
 
 ;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
-;; jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+;; jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
+;; so `alien-ir-verify` derives exact table span from the slot manifest length.
 (def xa-dump-air-mir-extract-jtbls (cur stop-tail tgts tseen acc)
   (if (or (null cur) (eq cur stop-tail))
     acc
@@ -1868,9 +1870,7 @@
       (cond
         ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
          (let ((tgt (nth 1 it)))
-           (if (has tseen tgt)
-             (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail tgts tseen acc)
-             (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail (cons tgt tgts) (put tseen tgt t) acc))))
+           (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail (cons tgt tgts) tseen acc)))
         ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it))
               (let ((s (nth 1 it))) (and (fx>= (len s) 6) (equal (sub s 0 6) "xjtbl_"))))
          (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail nil (map) (cons (cons (nth 1 it) tgts) acc)))

@@ -2200,14 +2200,15 @@ def xae_mac_exp_expr(expr, mmap, lex, step, mid, tot, menv):
                     return xae_raise("Macro expansion count limit exceeded")
                 else:
                     ex, gm2 = xae_mac_apply(mmap.get(hn), args, mid, menv, tail(tot))
-                    return xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
+                    return xae_mac_exp_expr(xae_mres_out(ex, mmap.get(hn), lex), mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
             else:
                 na, m1, t1 = xae_mac_exp_list(args, mmap, lex, mid, tot, menv, None)
                 return (cons(hd, na), m1, t1)
 
-# Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits.
+# Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+# output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_exp_top_mac(f, mmap, step, mid, tot, menv):
+def xae_mac_exp_top_mac(f, mmap, step, mid, tot, menv, lex):
     if (pairp(f) and symbolp(head(f)) and (string_downcase(str(head(f))) in mmap)):
         hn = string_downcase(str(head(f)))
         if (not al_truthy(xae_proper_list_p(f))):
@@ -2218,7 +2219,7 @@ def xae_mac_exp_top_mac(f, mmap, step, mid, tot, menv):
             return xae_raise("Macro expansion count limit exceeded")
         else:
             ex, gm2 = xae_mac_apply(mmap.get(hn), tail(f), mid, menv, tail(tot))
-            return xae_mac_exp_top_mac(ex, mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
+            return xae_mac_exp_top_mac(xae_mres_out(ex, mmap.get(hn), lex), mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv, lex)
     else:
         return (f, mid, tot)
 
@@ -2278,20 +2279,22 @@ def xae_mac_ret_refinement_p(rawret) -> bool:
 # leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
 # has lowered it to an ordinary definition.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_exp_impl_members(ms, mmap, mid, tot, menv, acc):
+def xae_mac_exp_impl_members(ms, mmap, mid, tot, menv, acc, own, cmap):
     if (not pairp(ms)):
         return (reverse(acc), mid, tot)
     else:
         m = head(ms)
         if (pairp(m) and al_truthy(xae_impl_def_head_p(head(m)))):
-            out, m1, t1 = xae_mac_exp_top_loop([m], mmap, mid, tot, menv, None)
-            return xae_mac_exp_impl_members(tail(ms), mmap, m1, t1, menv, xae_rev_append(out, acc))
+            out, m1, t1 = xae_mac_exp_top_loop([m], mmap, mid, tot, menv, None, own, cmap)
+            return xae_mac_exp_impl_members(tail(ms), mmap, m1, t1, menv, xae_rev_append(out, acc), own, cmap)
         else:
-            return xae_mac_exp_impl_members(tail(ms), mmap, mid, tot, menv, cons(m, acc))
+            return xae_mac_exp_impl_members(tail(ms), mmap, mid, tot, menv, cons(m, acc), own, cmap)
 
 # Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
+# `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+# resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
+def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc, own, cmap):
     if (todo is None):
         return (reverse(acc), mid, tot)
     else:
@@ -2305,30 +2308,30 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                 return xae_raise("Macro expansion cannot emit (import ...) declarations")
             elif al_equal(hn, "defmacro"):
                 if (pairp(tail(f)) and symbolp(head(tail(f))) and (string_downcase(str(head(tail(f)))) in mmap)):
-                    return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, acc)
+                    return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, acc, own, cmap)
                 elif (al_truthy(xae_mac_uses_any([f], mmap)) and (xae_proper_list_len_loop(f, 0) >= 4)):
                     mlex = xae_mac_bind_ps(nth(2, f), {})
                     nb, m1, t1 = xae_mac_exp_list(tail(tail(tail(f))), mmap, mlex, mid, tot, menv, None)
-                    return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), cons(nth(2, f), nb))), acc))
+                    return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), cons(nth(2, f), nb))), acc), own, cmap)
                 else:
-                    return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+                    return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
             elif (hn in mmap):
-                ef, m1, t1 = xae_mac_exp_top_mac(f, mmap, 0, mid, tot, menv)
+                ef, m1, t1 = xae_mac_exp_top_mac(f, mmap, 0, mid, tot, menv, xae_mres_ctx(own, cmap))
                 if (pairp(ef) and
                     symbolp(head(ef)) and
                     al_equal(string_downcase(str(head(ef))), "progn") and
                     al_truthy(xae_proper_list_p(ef))):
-                    return xae_mac_exp_top_loop(append(tail(ef), rem), mmap, m1, t1, menv, acc)
+                    return xae_mac_exp_top_loop(append(tail(ef), rem), mmap, m1, t1, menv, acc, own, cmap)
                 else:
-                    return xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc)
+                    return xae_mac_exp_top_loop(cons(ef, rem), mmap, m1, t1, menv, acc, own, cmap)
             elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
-                return xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc)
+                return xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc, own, cmap)
             elif ((al_equal(hn, "impl") or al_equal(hn, "trait")) and
                 al_truthy(xae_proper_list_p(f)) and
                 pairp(tail(f)) and
                 al_truthy(xae_mac_uses_any([f], mmap))):
-                ms, m1, t1 = xae_mac_exp_impl_members(tail(tail(f)), mmap, mid, tot, menv, None)
-                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc))
+                ms, m1, t1 = xae_mac_exp_impl_members(tail(tail(f)), mmap, mid, tot, menv, None, own, cmap)
+                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc), own, cmap)
             elif (al_equal(hn, "struct") or
                 al_equal(hn, "defstruct") or
                 al_equal(hn, "data") or
@@ -2338,20 +2341,20 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                 al_equal(hn, "export-c") or
                 al_equal(hn, "trait") or
                 al_equal(hn, "impl")):
-                return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+                return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
             elif (not al_truthy(xae_mac_uses_any([f], mmap))):
-                return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+                return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
             elif (al_equal(hn, "__xa_mod_top") and al_num_eq(xae_proper_list_len_loop(f, 0), 3)):
-                own = head(tail(f))
+                own2 = head(tail(f))
                 inn = nth(2, f)
-                eout, m1, t1 = xae_mac_exp_top_loop([inn], mmap, mid, tot, menv, None)
-                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, xae_mac_wrap_mtop_onto(own, eout, acc))
+                eout, m1, t1 = xae_mac_exp_top_loop([inn], mmap, mid, tot, menv, None, own2, cmap)
+                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, xae_mac_wrap_mtop_onto(own2, eout, acc), own, cmap)
             elif ((al_equal(hn, "law") or al_equal(hn, "bidi-law") or al_equal(hn, "verify-theorem")) and
                 al_num_eq(xae_proper_list_len_loop(f, 0), 5)):
-                lex = xae_mac_bind_ps(nth(2, f), {})
+                lex = xae_mac_bind_ps(nth(2, f), xae_mres_ctx(own, cmap))
                 e1, m1, t1 = xae_mac_exp_expr(nth(3, f), mmap, lex, 0, mid, tot, menv)
                 e2, m2, t2 = xae_mac_exp_expr(nth(4, f), mmap, lex, 0, m1, t1, menv)
-                return xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons([head(f), head(tail(f)), nth(2, f), e1, e2], acc))
+                return xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons([head(f), head(tail(f)), nth(2, f), e1, e2], acc), own, cmap)
             elif ((al_equal(hn, "def") or
                     al_equal(hn, "defun") or
                     al_equal(hn, "def-") or
@@ -2360,7 +2363,7 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                 pairp(tail(tail(f))) and
                 pairp(tail(tail(tail(f))))):
                 ps = nth(2, f)
-                lex = xae_mac_bind_ps(ps, {})
+                lex = xae_mac_bind_ps(ps, xae_mres_ctx(xae_mres_def_mod(own, head(tail(f))), cmap))
                 after = tail(tail(tail(f)))
                 has_ret = (
                     pairp(after) and
@@ -2388,12 +2391,12 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
                 wcap = (cons(head(after1), nb) if al_truthy(has_cap) else nb)
                 wret = (cons(head(after), cons(nret, wcap)) if al_truthy(has_ret) else wcap)
                 nf = cons(head(f), cons(head(tail(f)), cons(nps, wret)))
-                return xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons(nf, acc))
+                return xae_mac_exp_top_loop(rem, mmap, m2, t2, menv, cons(nf, acc), own, cmap)
             else:
-                ef, m1, t1 = xae_mac_exp_expr(f, mmap, {}, 0, mid, tot, menv)
-                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(ef, acc))
+                ef, m1, t1 = xae_mac_exp_expr(f, mmap, xae_mres_ctx(own, cmap), 0, mid, tot, menv)
+                return xae_mac_exp_top_loop(rem, mmap, m1, t1, menv, cons(ef, acc), own, cmap)
         else:
-            return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
+            return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap)
 
 # Checks whether a def/defun carries a capability annotation so impure helpers are excluded from the macro env.
 def xae_mac_def_has_cap_p(f):
@@ -2563,7 +2566,7 @@ def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual, privmap,
         if al_num_eq(al_len(mmap), 0):
             return xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         else:
-            nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect([forms], {})), menv, None)
+            nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect([forms], {})), menv, None, None, xae_mres_cands(forms))
             return xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual, privmap, hasauth, ac2)
 
 # Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through

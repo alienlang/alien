@@ -1271,7 +1271,10 @@ int am_layout_run(AmApp *app) {
     if (t->vp.scale < AM_SCALE_Q4_MIN || t->vp.scale > AM_SCALE_Q4_MAX ||
         t->vp.w < 0 || t->vp.w > AM_Q4_COORD_MAX || t->vp.h < 0 || t->vp.h > AM_Q4_COORD_MAX ||
         t->vp.safe_top < 0 || t->vp.safe_top > AM_Q4_COORD_MAX ||
-        t->vp.safe_bot < 0 || t->vp.safe_bot > AM_Q4_COORD_MAX) {
+        t->vp.safe_bot < 0 || t->vp.safe_bot > AM_Q4_COORD_MAX ||
+        t->vp.safe_left < 0 || t->vp.safe_left > AM_Q4_COORD_MAX ||
+        t->vp.safe_right < 0 || t->vp.safe_right > AM_Q4_COORD_MAX ||
+        t->vp.keyboard_bot < 0 || t->vp.keyboard_bot > AM_Q4_COORD_MAX) {
         return AM_ERR_INVALID;
     }
     Lay L;
@@ -1303,6 +1306,22 @@ int am_layout_run(AmApp *app) {
     L.max_nodes = (tree_cap - 64U) / (uint32_t)sizeof(AmTNode);
     L.aux = (LAux *)am_arena_alloc_raw(&app->scratch, sizeof(LAux) * (size_t)L.max_nodes);
     if (L.aux == NULL) return AM_ERR_OOM;
+    /* §A.5.3: persist Wave 3 horizontal/IME insets in snapshot back storage
+     * (16 bytes, counted against tree_snapshot_bytes; 0 extra bytes in legacy). */
+    bool store_w3_env = (app->profile == AM_PROFILE_WAVE3_V1) ||
+                        (app->profile == AM_PROFILE_UI_V1 &&
+                         (t->vp.safe_left != 0 || t->vp.safe_right != 0 || t->vp.keyboard_bot != 0));
+    if (store_w3_env) {
+        uint32_t eoff = 0;
+        int erc = lay_alloc_back(&L, (uint32_t)sizeof(AmWave3EnvBlock), &eoff);
+        if (erc != AM_OK) return erc;
+        AmWave3EnvBlock *eb = (AmWave3EnvBlock *)(void *)(L.tb + eoff);
+        eb->safe_left = t->vp.safe_left;
+        eb->safe_right = t->vp.safe_right;
+        eb->keyboard_bot = t->vp.keyboard_bot;
+        eb->reserved = 0U;
+        L.th->env_off = eoff;
+    }
     L.ob = (t->has_old_tree) ? app->tree_buf[app->tree_active] : NULL;
     int rc = lay_index_old_lists(&L);
     if (rc != AM_OK) return rc;
@@ -1314,26 +1333,44 @@ int am_layout_run(AmApp *app) {
     LRoot roots[1U + AM_MAX_PRESENT_DEPTH];
     uint32_t nr = 0;
     /* Exact in int64 (each term is an int32), then clamped into the q4 size
-     * envelope, so no inset combination can overflow int32 here even if a
-     * future caller skips the admission checks above (R15 H-1). */
-    int64_t content_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top - (int64_t)t->vp.safe_bot;
+     * envelope. Wave 3 / UI_V1 with insets apply §A.5.3 offered root rect:
+     *   x = min(w, safe_left), y = min(h, safe_top),
+     *   W = max(0, w - x - safe_right), H = max(0, h - y - max(safe_bot, keyboard_bot)).
+     * Legacy keeps exact pre-Wave-3 root rect. */
+    int32_t root_x = 0, root_y = t->vp.safe_top, root_w = t->vp.w;
+    int64_t content_h64;
+    if (store_w3_env) {
+        int64_t x64 = (int64_t)t->vp.w < (int64_t)t->vp.safe_left
+                          ? (int64_t)t->vp.w : (int64_t)t->vp.safe_left;
+        int64_t y64 = (int64_t)t->vp.h < (int64_t)t->vp.safe_top
+                          ? (int64_t)t->vp.h : (int64_t)t->vp.safe_top;
+        int64_t bot64 = (int64_t)t->vp.safe_bot > (int64_t)t->vp.keyboard_bot
+                            ? (int64_t)t->vp.safe_bot : (int64_t)t->vp.keyboard_bot;
+        root_x = (int32_t)x64;
+        root_y = (int32_t)y64;
+        root_w = (int32_t)am_clamp_i64((int64_t)t->vp.w - x64 - (int64_t)t->vp.safe_right,
+                                       0, AM_Q4_COORD_MAX);
+        content_h64 = (int64_t)t->vp.h - y64 - bot64;
+    } else {
+        content_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top - (int64_t)t->vp.safe_bot;
+    }
     int32_t content_h = (int32_t)am_clamp_i64(content_h64, 0, AM_Q4_COORD_MAX);
     if (L.th->main_root != 0U) {
         roots[nr].idx = L.th->main_root - 1U;
-        roots[nr].x = 0;
-        roots[nr].y = t->vp.safe_top;
-        roots[nr].w = t->vp.w;
+        roots[nr].x = root_x;
+        roots[nr].y = root_y;
+        roots[nr].w = root_w;
         roots[nr].h = content_h;
         nr += 1U;
     }
     for (uint32_t i = 0; i < L.th->present_count; ++i) {
         AmTPresent *p = (AmTPresent *)(void *)(L.tb + L.th->present_off + 16U * i);
         roots[nr].idx = p->root - 1U;
-        roots[nr].x = 0;
-        roots[nr].y = t->vp.safe_top;
-        roots[nr].w = t->vp.w;
+        roots[nr].x = root_x;
+        roots[nr].y = root_y;
+        roots[nr].w = root_w;
         if (app->profile == AM_PROFILE_UI_V1 && p->pres_kind == AM_PRES_SHEET) {
-            int64_t sheet_h64 = (int64_t)t->vp.h - (int64_t)t->vp.safe_top -
+            int64_t sheet_h64 = (int64_t)t->vp.h - (int64_t)root_y -
                                 (int64_t)AM_SHEET_TOP_MARGIN_Q4;
             roots[nr].h = (int32_t)am_clamp_i64(sheet_h64, 0, AM_Q4_COORD_MAX);
         } else {

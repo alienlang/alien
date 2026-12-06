@@ -77,15 +77,30 @@
           ((fx= (at v (fx+ i 21)) k) (permutation v n (fx+ i 1) k (fx+ out 1) (i32-vec-set tab out i)))
           (t (permutation v n (fx+ i 1) k out tab))))
 
-  ;; Populates all table slots. A negative first lane is an error sentinel; otherwise it stores the cursor.
-  (def- tables ((s str) (p i64) (g i64) (base i64) (n i64) (tab !i32-vec)) -> i32-vec
+  ;; Replicates a short code across the unused bits of the eight-bit primary lookup.
+  (def- root-fill ((tab !i32-vec) (p i64) (end i64) (v i64)) -> !i32-vec
+    (if (fx= p end) tab (root-fill (i32-vec-set tab p v) (fx+ p 1) end v)))
+
+  ;; Fills short prefixes; longer and incomplete codes retain the checked canonical fallback.
+  (def- root ((lens i32-vec) (k i64) (code i64) (held i64) (seen i64) (base i64) (tab !i32-vec)) -> !i32-vec
+    (cond ((fx= k 9) tab)
+          ((fx= held (i32-vec-ref lens k)) (root lens (fx+ k 1) (fxshl code 1) 0 seen base tab))
+          (t (let* ((shift (fx- 8 k)) (p (fx+ (fx+ base 301) (fxshl code shift)))
+                    (sym (i32-vec-ref tab (fx+ (fx+ base 42) seen))))
+               (root lens k (fx+ code 1) (fx+ held 1) (fx+ seen 1) base
+                     (root-fill tab p (fx+ p (fxshl 1 shift)) (fxor (fxshl sym 5) k)))))))
+
+  ;; Populates each canonical table and its optional short-code lookup. The first lane is the cursor or -1.
+  (def- tables ((s str) (p i64) (g i64) (base i64) (n i64) (stride i64) (tab !i32-vec)) -> i32-vec
     (if (fx= g 0) (i32-vec-set tab 0 p)
       (let* ((v (lengths s (fx+ p 5) (bits/read-bits s p 5) 0 n (i32-vec-make (fx+ 21 n) 0)))
              (next (at v 0)))
         (if (fx< next 0) (i32-vec-set tab 0 -1)
           (let (((tab !i32-vec) (canonical v 1 0 0 0 base tab)))
             (if (fx< (at tab (fx+ base 300)) 0) (i32-vec-set tab 0 -1)
-              (tables s next (fx- g 1) (fx+ base 301) n (permutation v n 0 1 (fx+ base 42) tab))))))))
+              (let (((tab !i32-vec) (permutation v n 0 1 (fx+ base 42) tab)))
+                (tables s next (fx- g 1) (fx+ base stride) n stride
+                        (if (fx= stride 301) tab (root v 1 0 0 0 base tab))))))))))
 
   ;; Extends a canonical prefix until it identifies a symbol. Low nine bits encode the symbol.
   (def- huff-more ((s str) (p i64) (tab i32-vec) (base i64) (code i64) (k i64)) -> i64
@@ -98,10 +113,15 @@
           (t (let ((b (bits/read-bits s p 1)))
                (huff-more s (fx+ p 1) tab base (if (fx< b 0) -1 (fxor (fxshl code 1) b)) (fx+ k 1))))))
 
-  ;; Skips directly to the shortest length for this table.
-  (def- huff ((s str) (p i64) (tab i32-vec) (base i64)) -> i64
-    (let ((k (at tab (fx+ base 300))))
-      (huff-more s (fx+ p k) tab base (bits/read-bits s p k) k)))
+  ;; Uses the primary lookup when eight bounded bits are present and the code fits in it.
+  (def- huff ((s str) (p i64) (tab i32-vec) (base i64) (stride i64)) -> i64
+    (let* ((q (fxshr p 3)) (i (fxand p 7))
+           (fast (if (and (fx> stride 301) (fx< (fx+ q 1) (len s)))
+                   (i32-vec-ref tab (fx+ (fx+ base 301) (fxand (fxshr (bytes-u16be-at s q) (fx- 8 i)) 255))) 0)))
+      (if (fx= fast 0)
+        (let ((k (i32-vec-ref tab (fx+ base 300))))
+          (huff-more s (fx+ p k) tab base (bits/read-bits s p k) k))
+        (fxor (fxshl (fx+ p (fxand fast 31)) 9) (fxshr fast 5)))))
 
   ;; Copies the initial MTF alphabet into an affine byte array.
   (def- alphabet-mtf ((s str) (i i64) (v !u8-vec)) -> !u8-vec
@@ -115,22 +135,22 @@
 
   ;; A selector applies to exactly fifty encoded symbols, including runs and EOB.
   (def- payload ((s str) (p i64) (sel str) (which i64) (left i64) (base i64) (tab i32-vec)
-                 (mtf !u8-vec) (eob i64) (run i64) (step i64) (cap i64) (out !strbuf)) -> out/Emit
+                 (mtf !u8-vec) (eob i64) (run i64) (step i64) (cap i64) (out !strbuf) (stride i64)) -> out/Emit
     (if (fx= left 0)
       (if (fx= which (len sel)) (out/Invalid "bzip2: missing EOB")
-        (payload s p sel (fx+ which 1) 50 (fx+ 1 (fx* (byte sel which) 301)) tab mtf eob run step cap out))
-      (let* ((rc (huff s p tab base)) (v (fxand rc 511)) (q (fxshr rc 9))
+        (payload s p sel (fx+ which 1) 50 (fx+ 1 (fx* (byte sel which) stride)) tab mtf eob run step cap out stride))
+      (let* ((rc (huff s p tab base stride)) (v (fxand rc 511)) (q (fxshr rc 9))
              (room (fx- cap (strbuf-len out))))
         (cond ((or (fx< rc 0) (fx> v eob)) (out/Invalid "bzip2: invalid Huffman symbol"))
               ((fx< v 2)
                (let ((r (fx+ run (fxshl step v))))
                  (if (fx> r room) (out/Invalid "bzip2: BWT block exceeds limit")
-                   (payload s q sel which (fx- left 1) base tab mtf eob r (fxshl step 1) cap out))))
+                   (payload s q sel which (fx- left 1) base tab mtf eob r (fxshl step 1) cap out stride))))
               ((fx= v eob) (out/Decoded (strbuf-to-str (flush-run out (at mtf 0) run)) q))
               ((fx>= run room) (out/Invalid "bzip2: BWT block exceeds limit"))
               (t (let* ((j (fx- v 1)) (b (at mtf j)) ((out !strbuf) (flush-run out (at mtf 0) run)))
                    (payload s q sel which (fx- left 1) base tab (move-front mtf j b) eob 0 1 cap
-                            (strbuf-push-byte! out b))))))))
+                            (strbuf-push-byte! out b) stride)))))))
 
   ;; Builds group tables only once their selector list and symbol count are known to fit.
   (def- symbol-stream ((s str) (p i64) (alpha str) (cap i64)) -> out/Emit
@@ -141,10 +161,11 @@
             (t (match (selectors s q n g (alphabet-mtf (cat (bytes-u32 50462976) (bytes-byte 4) (bytes-byte 5)) 0 (u8-vec-make 6 0)) (strbuf-new n))
                  ((out/Invalid err) (out/Invalid err))
                  ((out/Decoded sel end)
-                  (let* ((tab (tables s end g 1 a (i32-vec-make (fx+ 1 (fx* g 301)) 0))) (k (at tab 0)))
+                  (let* ((stride (if (fx>= n 16) 557 301))
+                         (tab (tables s end g 1 a stride (i32-vec-make (fx+ 1 (fx* g stride)) 0))) (k (at tab 0)))
                     (if (fx< k 0) (out/Invalid "bzip2: invalid Huffman table")
                       (payload s k sel 0 0 0 tab (alphabet-mtf alpha 0 (u8-vec-make (len alpha) 0))
-                               (fx- a 1) 0 1 cap (strbuf-new 0))))))))))
+                               (fx- a 1) 0 1 cap (strbuf-new 0) stride)))))))))
 
   ;; Decodes the bytes following a block CRC and hands its checked cursor back to the stream parser.
   (def block ((s str) (p i64) (bwt-cap i64) (output-cap i64)) -> out/Emit

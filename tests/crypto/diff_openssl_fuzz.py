@@ -9,9 +9,11 @@ verifies 0 mismatches across -O1, -O2, --gc-size 65536, and aarch64-linux (qemu-
 import ctypes
 import hashlib
 import hmac
+import mmap
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -942,9 +944,9 @@ def compile_driver(opt_flag: str, target_args, out_bin: str):
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
 
-def run_driver(cmd_prefix, in_path: str, out_path: str):
+def run_driver(cmd_prefix, in_path: str, out_path: str, env=None):
     cmd = cmd_prefix + ["--call", "run-io", "--args", f'("{in_path}" "{out_path}")']
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, env=env)
     with open(out_path, "r", encoding="ascii") as f:
         return f.read().splitlines()
 
@@ -974,6 +976,117 @@ def verify_outputs(mode_name: str, lines, expected, got_lines):
                     if mismatches <= 10:
                         print(f"MISMATCH [{mode_name}] case #{idx} (ecdsa_p256_sign): OpenSSL rejected Alien sig {got[3:]}")
     return mismatches
+
+
+def runtime_aead_corpus():
+    """Cover the independent AAD and plaintext boundaries, plus vector-to-scalar tails."""
+    edges = (0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 129, 1024, 16384, 65536)
+    rng = random.Random(0x10B)
+    lines, expected = [], []
+
+    def add(op, args, result):
+        lines.append(" ".join([op, *args]))
+        expected.append(("EXACT", "ERR" if result is None else "OK " + hex_tok(result)))
+
+    for name, cipher, key_len in (
+        ("rt_aes", libcrypto.EVP_aes_128_gcm, 16),
+        ("rt_chacha", libcrypto.EVP_chacha20_poly1305, 32),
+    ):
+        pairs = [(a, p) for a in edges for p in edges]
+        pairs.extend((17, p) for p in (255, 256, 257, 511, 512, 513))
+        for a, p in pairs:
+            key, nonce, aad, pt = (rand_bytes(rng, n) for n in (key_len, 12, a, p))
+            ct = ossl_aead_seal(cipher, key, nonce, aad, pt)
+            prefix = [hex_tok(key), hex_tok(nonce), hex_tok(aad)]
+            add(name + "_seal", prefix + [hex_tok(pt)], ct)
+            add(name + "_open", prefix + [hex_tok(ct)], pt)
+            tampered = ct[:-1] + bytes([ct[-1] ^ 1])
+            assert ossl_aead_open(cipher, key, nonce, aad, tampered) is None
+            add(name + "_open", prefix + [hex_tok(tampered)], None)
+
+    # The public raw stream accepts an explicit counter; AEAD always starts at counter 1.
+    key, nonce = rand_bytes(rng, 32), rand_bytes(rng, 12)
+    for ctr in range(2**32 - 3, 2**32):
+        available = (2**32 - ctr) * 64
+        for n in (0, available - 1, available, available + 1, 256):
+            msg = rand_bytes(rng, n)
+            args = [hex_tok(key), str(ctr), hex_tok(nonce), hex_tok(msg)]
+            add("chacha20_xor", args, ossl_chacha20_xor(key, ctr, nonce, msg) if n <= available else None)
+    return lines, expected
+
+
+def verify_runtime_aead(tmpdir, modes, bin_o2):
+    lines, expected = runtime_aead_corpus()
+    manifest = os.path.join(tmpdir, "hw-aead-cases.txt")
+    out_path = os.path.join(tmpdir, "hw-aead-output.txt")
+    with open(manifest, "w", encoding="ascii") as f:
+        f.write("\n".join(lines) + "\n")
+    all_modes = [(*mode, dict(os.environ, ALIEN_NO_HW_AEAD="0")) for mode in modes]
+    all_modes.append(("-O2 forced portable", [bin_o2], dict(os.environ, ALIEN_NO_HW_AEAD="1")))
+    mismatches = 0
+    for name, cmd, env in all_modes:
+        got = run_driver(cmd, manifest, out_path, env=env)
+        mm = verify_outputs(name, lines, expected, got)
+        print(f"  [runtime AEAD: {name}] {len(lines)} cases, {mm} mismatches")
+        mismatches += mm
+    return mismatches
+
+
+def verify_avx2_counter_leaf(tmpdir):
+    """Call the emitted leaf itself so near-wrap checks don't require 256 GiB AEAD input."""
+    nm = shutil.which("nm")
+    if not nm:
+        print("[SKIP] direct AVX2 counter gate: nm not found")
+        return
+    if os.uname().machine != "x86_64" or not os.path.isfile("/proc/cpuinfo"):
+        print("[SKIP] direct AVX2 counter gate: requires native Linux x86-64")
+        return
+    with open("/proc/cpuinfo", encoding="ascii") as cpuinfo:
+        flags = [line.split()[2:] for line in cpuinfo if line.startswith("flags\t")]
+    if not flags or not all("avx2" in cpu and "avx" in cpu for cpu in flags):
+        print("[SKIP] direct AVX2 counter gate: AVX2 unavailable")
+        return
+
+    path = os.path.join(tmpdir, "driver-with-symbols")
+    compile_driver("-O2", ["-g"], path)
+    names = subprocess.check_output([nm, "--defined-only", path], text=True)
+    sym = next(int(line.split()[0], 16) for line in names.splitlines()
+               if line.endswith(" rt_aead_chacha20_avx2"))
+    with open(path, "rb") as f:
+        elf = f.read()
+    assert elf[:6] == b"\x7fELF\x02\x01"
+    phoff, = struct.unpack_from("<Q", elf, 32)
+    phsize, phnum = struct.unpack_from("<HH", elf, 54)
+    for index in range(phnum):
+        kind, perms, file_off, vaddr, _, size = struct.unpack_from("<IIQQQQ", elf, phoff + index * phsize)
+        if kind == 1 and perms & 1 and vaddr <= sym < vaddr + size:
+            break
+    else:
+        raise AssertionError("AVX2 leaf not in an executable LOAD segment")
+    # This leaf is self-contained, with RIP-relative constants in the same segment.
+    with mmap.mmap(-1, size, prot=mmap.PROT_READ | mmap.PROT_WRITE) as image:
+        image.write(elf[file_off:file_off + size])
+        base = ctypes.addressof(ctypes.c_char.from_buffer(image))
+        mprotect = ctypes.CDLL(None, use_errno=True).mprotect
+        mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        if mprotect(base, size, mmap.PROT_READ | mmap.PROT_EXEC):
+            raise OSError(ctypes.get_errno(), "mprotect of native test image failed")
+        fn = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))(base + sym - vaddr)
+        key, nonce = bytes(range(32)), bytes(range(12))
+        data = bytes(range(256)) * 2
+        kbuf, nbuf, ibuf = map(ctypes.create_string_buffer, (key, nonce, data))
+        for ctr, n, done in (
+            (2**32 - 5, 257, 256), (2**32 - 4, 256, 256), (2**32 - 4, 257, 0),
+            (2**32 - 3, 256, 0), (2**32 - 2, 256, 0), (2**32 - 1, 256, 0), (2**32, 256, 0),
+        ):
+            obuf = ctypes.create_string_buffer(b"\xa5" * len(data), len(data))
+            ctx = (ctypes.c_uint64 * 6)(ctypes.addressof(kbuf), ctypes.addressof(nbuf), ctr,
+                                       ctypes.addressof(ibuf), n, ctypes.addressof(obuf))
+            assert fn(ctx) == done, (ctr, n, done)
+            assert obuf.raw[done:] == b"\xa5" * (len(data) - done), (ctr, n, "output modified")
+            if done:
+                assert obuf.raw[:done] == ossl_chacha20_xor(key, ctr, nonce, data[:done]), (ctr, n)
+    print("  [direct AVX2 counter leaf] 7 cases, 0 mismatches")
 
 
 def main():
@@ -1035,6 +1148,9 @@ def main():
         if total_mismatches > 0:
             print(f"FAILED: {total_mismatches} total mismatches!")
             sys.exit(1)
+        if verify_runtime_aead(tmpdir, modes, bin_o2):
+            sys.exit(1)
+        verify_avx2_counter_leaf(tmpdir)
         print(f"ALL_DIFF_FUZZ_PASSED: {total} cases x {len(modes)} modes = {total * len(modes)} executions, 0 mismatches! ({time.monotonic() - t0:.2f}s)")
 
 

@@ -7,12 +7,10 @@ const mkEl = (d, t, c, tx) => { const e = d.createElement(t); if (c) e.className
 export function createWorldCardFactory(doc = document) {
   return {
     create(_k, ctx) {
-      const root = mkEl(doc, "div", "ap-wc"), top = mkEl(doc, "div", "ap-wc-top"), tt = mkEl(doc, "div");
+      const root = mkEl(doc, "div", "ap-wc"), top = mkEl(doc, "div", "ap-wc-top"), tt = mkEl(doc, "div"), pl = mkEl(doc, "div", "ap-wc-pills");
       const hT = mkEl(doc, "div", "ap-wc-title"), hS = mkEl(doc, "div", "ap-wc-sub"), sb = mkEl(doc, "button", "ap-wc-btn", "Save");
-      const pl = mkEl(doc, "div", "ap-wc-pills");
       sb.type = "button"; tt.append(hT, hS); top.append(tt, sb);
-      const mp = (l) => { const p = mkEl(doc, "div", "ap-wc-pill"), v = mkEl(doc, "span", "ap-wc-v"); p.append(mkEl(doc, "span", "ap-wc-k", l), v); pl.append(p); return v; };
-      const [vG, vA, vL] = ["Gravity", "Atmo", "Likes"].map(mp);
+      const [vG, vA, vL] = ["Gravity", "Atmo", "Likes"].map((l) => { const p = mkEl(doc, "div", "ap-wc-pill"), v = mkEl(doc, "span", "ap-wc-v"); p.append(mkEl(doc, "span", "ap-wc-k", l), v); pl.append(p); return v; });
       root.append(top, pl);
       let pid = 0, sv = false;
       sb.addEventListener("click", (ev) => ctx.emitEvent(1, pid, 0, JSON.stringify({ bookmarked: sv ? "0" : "1" }), ev), { signal: ctx.signal });
@@ -102,13 +100,20 @@ export async function bootAlienPic() {
   const doc = document, win = window, wu = meta("alienpic-wasm"), au = meta("alienpic-ambc"), as = meta("alienpic-assets");
   if (!wu || !au) return null;
   const [mod, bc] = await Promise.all([fetchBytes(wu).then((b) => WebAssembly.instantiate(b, {})), fetchBytes(au)]);
-  const mount = doc.getElementById("app");
+  const mount = doc.getElementById("app"), ac = new AbortController(), opt = { signal: ac.signal };
   let host = null;
-  installDeviceShell({ doc, win, mount, onSwitch: () => host?.viewport() });
+  const vp = () => host?.viewport();
+  installDeviceShell({ doc, win, mount, onSwitch: vp });
   host = createAlienPicHost({ wasm: mod.instance, mount, assetBase: as });
-  win.addEventListener("resize", () => host.viewport());
-  win.addEventListener("popstate", (e) => host.modal?.pop(e));
-  win.addEventListener("pageshow", (e) => e.persisted && host.modal?.resume());
+  win.addEventListener("resize", vp, opt);
+  win.visualViewport?.addEventListener("resize", vp, opt);
+  win.visualViewport?.addEventListener("scroll", vp, opt);
+  win.addEventListener("popstate", (e) => host.modal?.pop(e), opt);
+  win.addEventListener("pageshow", (e) => e.persisted && host.modal?.resume(), opt);
+  const ro = win.ResizeObserver && mount ? new win.ResizeObserver(vp) : null;
+  ro?.observe(mount);
+  const od = host.destroy.bind(host);
+  host.destroy = () => { ro?.disconnect(); ac.abort(); od(); };
   host.start(new Uint8Array(bc));
   if (doc.getElementById("aw-dev-cfg")) {
     if (/[?&]dev=1(&|$)/.test(location.search)) (await import("./am_web_dev_client.mjs")).connectDevClient({ host, win });

@@ -1156,6 +1156,10 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
     } else if (name == "ffi-free-buf") {
         vec![2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
+    } else if (name == "ffi-secret-alloc") {
+        vec![1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
+    } else if (name == "ffi-zeroize!") {
+        vec![2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"]
     } else if (name == "ffi-read-u8") {
         vec![2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
     } else if (name == "ffi-write-u8") {
@@ -3573,14 +3577,14 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 1) {
-        if al_truthy(&(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf"))) {
+        if al_truthy(&(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc"))) {
             1
         } else {
             0
         }
     } else if (argc == 2) {
         if (al_truthy(&(xa_word_pure2_p(hname))) ||
-            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8", "ffi-zeroize!")))) {
             1
         } else {
             0
