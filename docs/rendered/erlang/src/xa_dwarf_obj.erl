@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 41 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 42 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_dies/4, xa_dwo_cu_info/6, xa_dwo_line_rows/5, xa_dwo_line/3, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_debug_sections/6, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/2, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/7, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwarf_obj_add/2, xa_dwo_add_checked/3, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_cli_post/2]).
+-export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_dies/4, xa_dwo_cu_info/6, xa_dwo_line_rows/5, xa_dwo_line/3, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/6, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/2, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/7, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwarf_obj_add/2, xa_dwo_add_checked/3, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_cli_post/2]).
 
 %% Unsigned little-endian integer of `n` bytes at `off`.
 xa_dwo_rd(B, Off, N) ->
@@ -272,9 +272,18 @@ xa_dwo_frame_rel(Locs, Acc) ->
 
 %% The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
 %% `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
+%% Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
+xa_dwo_bytes(P) ->
+    S = al_car(P),
+    case is_list(S) of
+        true -> S;
+        false -> ""
+    end.
+
 xa_dwo_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
     L1 = xa_dwo_line(Ufs, Usrcs, 0),
-    L2 = xa_dwo_line(Rfs, Rsrcs, al_len(al_car(L1))),
+    L1b = xa_dwo_bytes(L1),
+    L2 = xa_dwo_line(Rfs, Rsrcs, al_len(L1b)),
     URuns = xa_dwo_rel_runs(Ufs),
     RRuns = xa_dwo_rel_runs(Rfs),
     Rg1 = xa_dw_ranges(URuns, nil),
@@ -289,23 +298,18 @@ xa_dwo_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
         0,
         0
     ),
-    I2 = xa_dwo_cu_info(
-        Rfs,
-        "<alien-runtime>",
-        RtCompDir,
-        al_len(Rg1),
-        al_len(al_car(L1)),
-        al_len(al_car(I1))
-    ),
+    I1b = xa_dwo_bytes(I1),
+    I2 = xa_dwo_cu_info(Rfs, "<alien-runtime>", RtCompDir, al_len(Rg1), al_len(L1b), al_len(I1b)),
     A1 = xa_dwo_aranges(xa_dw_runs(Ufs, 0, nil, nil), 0, 0),
-    A2 = xa_dwo_aranges(xa_dw_runs(Rfs, 0, nil, nil), al_len(al_car(I1)), al_len(al_car(A1))),
+    A1b = xa_dwo_bytes(A1),
+    A2 = xa_dwo_aranges(xa_dw_runs(Rfs, 0, nil, nil), al_len(I1b), al_len(A1b)),
     al_vec([
-        xa_dwo_zero((al_car(I1) ++ al_car(I2)), (al_cdr(I1) ++ al_cdr(I2))),
+        xa_dwo_zero((I1b ++ xa_dwo_bytes(I2)), (al_cdr(I1) ++ al_cdr(I2))),
         (al_cdr(I1) ++ al_cdr(I2)),
-        xa_dwo_zero((al_car(L1) ++ al_car(L2)), (al_cdr(L1) ++ al_cdr(L2))),
+        xa_dwo_zero((L1b ++ xa_dwo_bytes(L2)), (al_cdr(L1) ++ al_cdr(L2))),
         (al_cdr(L1) ++ al_cdr(L2)),
         (Rg1 ++ xa_dw_ranges(RRuns, nil)),
-        xa_dwo_zero((al_car(A1) ++ al_car(A2)), (al_cdr(A1) ++ al_cdr(A2))),
+        xa_dwo_zero((A1b ++ xa_dwo_bytes(A2)), (al_cdr(A1) ++ al_cdr(A2))),
         (al_cdr(A1) ++ al_cdr(A2))
     ]).
 

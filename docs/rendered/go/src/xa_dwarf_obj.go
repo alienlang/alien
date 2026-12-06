@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 41 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 42 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -402,9 +402,20 @@ func xaDwoFrameRel(locs any, acc any) any {
 
 // The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
 // `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
+// Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
+func xaDwoBytes(p any) any {
+	s := alHead(p)
+	if stringp(s) {
+		return s
+	} else {
+		return ""
+	}
+}
+
 func xaDwoDebugSections(ufs any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any) any {
 	l1 := xaDwoLine(ufs, usrcs, 0)
-	l2 := xaDwoLine(rfs, rsrcs, alLen(alHead(l1)))
+	l1b := xaDwoBytes(l1)
+	l2 := xaDwoLine(rfs, rsrcs, alLen(l1b))
 	uRuns := xaDwoRelRuns(ufs)
 	rRuns := xaDwoRelRuns(rfs)
 	rg1 := xaDwRanges(uRuns, nil)
@@ -416,16 +427,18 @@ func xaDwoDebugSections(ufs any, usrcs any, rfs any, rsrcs any, compDir any, rtC
 		0,
 		0,
 	)
-	i2 := xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(alHead(l1)), alLen(alHead(i1)))
+	i1b := xaDwoBytes(i1)
+	i2 := xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(l1b), alLen(i1b))
 	a1 := xaDwoAranges(xaDwRuns(ufs, 0, nil, nil), 0, 0)
-	a2 := xaDwoAranges(xaDwRuns(rfs, 0, nil, nil), alLen(alHead(i1)), alLen(alHead(a1)))
+	a1b := xaDwoBytes(a1)
+	a2 := xaDwoAranges(xaDwRuns(rfs, 0, nil, nil), alLen(i1b), alLen(a1b))
 	return []any{
-		xaDwoZero(alCat(alHead(i1), alHead(i2)), append(alTail(i1), alTail(i2))),
+		xaDwoZero(alCat(i1b, xaDwoBytes(i2)), append(alTail(i1), alTail(i2))),
 		append(alTail(i1), alTail(i2)),
-		xaDwoZero(alCat(alHead(l1), alHead(l2)), append(alTail(l1), alTail(l2))),
+		xaDwoZero(alCat(l1b, xaDwoBytes(l2)), append(alTail(l1), alTail(l2))),
 		append(alTail(l1), alTail(l2)),
 		alCat(rg1, xaDwRanges(rRuns, nil)),
-		xaDwoZero(alCat(alHead(a1), alHead(a2)), append(alTail(a1), alTail(a2))),
+		xaDwoZero(alCat(a1b, xaDwoBytes(a2)), append(alTail(a1), alTail(a2))),
 		append(alTail(a1), alTail(a2)),
 	}
 }
