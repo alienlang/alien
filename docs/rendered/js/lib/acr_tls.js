@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 166 fns, 3 structs | 54 effectful]
+// [Alien pure view (js) | 159 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -78,6 +78,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_tls_crypto
 
+// import exp.crypto_field25519
+
 // import acr_tls_asn1
 
 // import acr_tls_msg
@@ -100,381 +102,37 @@ function acr_tls__acrTlsLoadSystemCa() {
   return pemLoadSystemCa();
 }
 
+/** Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure. */
+// local
+/** @caps !fs-ro @returns {string} */
+function acr_tls__randomUuid() {
+  const u = readFile("/proc/sys/kernel/random/uuid");
+  if ((al_len(u) === 37n)) {
+    return u;
+  } else {
+    throw new Error("Could not read kernel random UUID");
+  }
+}
+
+/** Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits. */
+// local
+/** @caps !fs-ro @returns {string} */
+function acr_tls__random32() {
+  return sha256((acr_tls__randomUuid() + acr_tls__randomUuid() + acr_tls__randomUuid()));
+}
+
 /**
- * Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
- * of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
+ * Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+ * random32 seed, so a handshake reads the kernel UUID source three times instead of six.
  */
-// macro
-function acr_tls__fpReducePasses(n) {
-  const limb = ((i) => {
-    return stringToSymbol(("v" + al_str(i)));
-  });
-  const width = ((i) => {
-    if ((al_mod(i, 2n) === 0n)) {
-      return 26n;
-    } else {
-      return 25n;
-    }
-  });
-  const mask = ((i) => {
-    if ((al_mod(i, 2n) === 0n)) {
-      return 67108863n;
-    } else {
-      return 33554431n;
-    }
-  });
-  const addPass = ((self, i, acc) => {
-    if ((i >= 10n)) {
-      return cons([sym("v0"), [sym("fx+"), sym("v0"), [sym("fx*"), sym("c"), 19n]]], acc);
-    } else {
-      const v = limb(i);
-      const acc1 = ((i === 0n) ? acc : cons([v, [sym("fx+"), v, sym("c")]], acc));
-      const acc2 = cons([sym("c"), [sym("fxshr"), v, width(i)]], acc1);
-      const acc3 = cons([v, [sym("fxand"), v, mask(i)]], acc2);
-      return self(self, (i + 1n), acc3);
-    }
-  });
-  const passes = ((self, p, acc) => {
-    if ((p >= n)) {
-      return acc;
-    } else {
-      return self(self, (p + 1n), addPass(addPass, 0n, acc));
-    }
-  });
-  const tail_2 = [
-    [sym("v0"), [sym("fxand"), sym("v0"), 67108863n]],
-    [sym("v1"), [sym("fx+"), sym("v1"), [sym("fxshr"), sym("v0"), 26n]]]
-  ];
-  const limbs = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return acc;
-    } else {
-      return self(self, (i - 1n), cons(limb(i), acc));
-    }
-  });
-  const bnds = reverse(
-    cons(
-      [
-        [sym("r"), [sym("!i64-vec"), 10n]],
-        [sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 9n, null))]
-      ],
-      append(tail_2, passes(passes, 0n, null))
-    )
+// local
+/** @caps !fs-ro @returns {[string, string]} */
+function acr_tls__random32Pair() {
+  const seed = acr_tls__random32();
+  return cons(
+    hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
+    hkdfExpandLabelImpl(seed, "alien hello random", "", 32n)
   );
-  return [sym("let*"), bnds, sym("r")];
-}
-
-/** Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b. */
-// macro
-function acr_tls__fpBinopReduce(op, a, b) {
-  const go = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return cons(sym("fp-reduce"), acc);
-    } else {
-      return self(self, (i - 1n), cons([op, [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]], acc));
-    }
-  });
-  return go(go, 9n, null);
-}
-
-/**
- * Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
- * keep every intermediate limb nonnegative.
- */
-// macro
-function acr_tls__fpSubReduce(a, b) {
-  const go = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return cons(sym("fp-reduce"), acc);
-    } else {
-      return self(self, (i - 1n), cons(
-        [
-          sym("fx+"),
-          [sym("fx-"), [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]],
-          ((i === 0n) ? 268435380n : ((al_mod(i, 2n) === 0n) ? 268435452n : 134217724n))
-        ],
-        acc
-      ));
-    }
-  });
-  return go(go, 9n, null);
-}
-
-/** Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k. */
-// macro
-function acr_tls__fpScaleReduce(a, k) {
-  const go = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return cons(sym("fp-reduce"), acc);
-    } else {
-      return self(self, (i - 1n), cons([sym("fx*"), k, [sym("i64-vec-ref"), a, i]], acc));
-    }
-  });
-  return go(go, 9n, null);
-}
-
-/** Emit a 10-limb masked selection packed into a Field vector. */
-// macro
-function acr_tls__fpSelectLimbs(a, b, mask) {
-  const go = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return [sym("i64-vec-from-list"), cons(sym("list"), acc)];
-    } else {
-      return self(self, (i - 1n), cons([sym("fp-select-limb"), a, b, mask, i], acc));
-    }
-  });
-  return go(go, 9n, null);
-}
-
-/**
- * Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
- * i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
- * 19*b[j] and 2*a[i] are computed once.
- */
-// macro
-function acr_tls__fpMulBody(a, b) {
-  const lsym = ((pfx, i) => {
-    return stringToSymbol((pfx + al_str(i)));
-  });
-  const sumFold = ((self, acc, xs) => {
-    if ((xs === null)) {
-      return acc;
-    } else {
-      return self(self, [sym("fx+"), acc, head(xs)], tail(xs));
-    }
-  });
-  const sumList = ((xs) => {
-    return sumFold(sumFold, head(xs), tail(xs));
-  });
-  const term = ((i, j) => {
-    return [
-      sym("fx*"),
-      (((al_mod(i, 2n) === 1n) && (al_mod(j, 2n) === 1n)) ? lsym("a2_", i) : lsym("a", i)),
-      (((i + j) >= 10n) ? lsym("b19_", j) : lsym("b", j))
-    ];
-  });
-  const terms = ((self, k, i, acc) => {
-    if ((i > 9n)) {
-      return reverse(acc);
-    } else {
-      return self(self, k, (i + 1n), cons(term(i, al_mod(((k - i) + 10n), 10n)), acc));
-    }
-  });
-  const coeffs = ((self, k, acc) => {
-    if ((k < 0n)) {
-      return acc;
-    } else {
-      return self(self, (k - 1n), cons(sumList(terms(terms, k, 0n, null)), acc));
-    }
-  });
-  const loads = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return acc;
-    } else {
-      return self(self, (i - 1n), cons(
-        [lsym("a", i), [sym("i64-vec-ref"), a, i]],
-        cons([lsym("b", i), [sym("i64-vec-ref"), b, i]], acc)
-      ));
-    }
-  });
-  const scaled = ((self, i, acc) => {
-    if ((i > 9n)) {
-      return acc;
-    } else {
-      return self(self, (i + 1n), append(
-        acc,
-        cons(
-          [lsym("b19_", i), [sym("fx*"), 19n, lsym("b", i)]],
-          ((al_mod(i, 2n) === 1n) ? [[lsym("a2_", i), [sym("fx*"), 2n, lsym("a", i)]]] : null)
-        )
-      ));
-    }
-  });
-  const bnds = scaled(scaled, 1n, loads(loads, 9n, null));
-  return [sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 9n, null))];
-}
-
-/**
- * Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
- * i+j >= 10 fold by 19 (so 55 limb products instead of 100).
- */
-// macro
-function acr_tls__fpSquareBody(a) {
-  const asym = ((i) => {
-    return stringToSymbol(("a" + al_str(i)));
-  });
-  const sumFold = ((self, acc, xs) => {
-    if ((xs === null)) {
-      return acc;
-    } else {
-      return self(self, [sym("fx+"), acc, head(xs)], tail(xs));
-    }
-  });
-  const sumList = ((xs) => {
-    return sumFold(sumFold, head(xs), tail(xs));
-  });
-  const loads = ((self, i, acc) => {
-    if ((i < 0n)) {
-      return acc;
-    } else {
-      return self(self, (i - 1n), cons([asym(i), [sym("i64-vec-ref"), a, i]], acc));
-    }
-  });
-  const term = ((i, j) => {
-    const f = (((i < j) ? 2n : 1n) * (((al_mod(i, 2n) === 1n) && (al_mod(j, 2n) === 1n)) ? 2n : 1n) * (((i + j) >= 10n) ? 19n : 1n));
-    const prod = [sym("fx*"), asym(i), asym(j)];
-    if ((f === 1n)) {
-      return prod;
-    } else {
-      return [sym("fx*"), f, prod];
-    }
-  });
-  const pairs = ((self, k, i, acc) => {
-    if ((i > 9n)) {
-      return reverse(acc);
-    } else {
-      const j = al_mod(((k - i) + 10n), 10n);
-      return self(self, k, (i + 1n), ((i <= j) ? cons(term(i, j), acc) : acc));
-    }
-  });
-  const coeffs = ((self, k, acc) => {
-    if ((k < 0n)) {
-      return acc;
-    } else {
-      return self(self, (k - 1n), cons(sumList(pairs(pairs, k, 0n, null)), acc));
-    }
-  });
-  return [sym("let*"), loads(loads, 9n, null), cons(sym("fp-reduce"), coeffs(coeffs, 9n, null))];
-}
-
-/**
- * Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
- * limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
- * 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
- * signed 61-bit fixnum range.
- */
-// local
-/** @param {bigint} v0 @param {bigint} v1 @param {bigint} v2 @param {bigint} v3 @param {bigint} v4 @param {bigint} v5 @param {bigint} v6 @param {bigint} v7 @param {bigint} v8 @param {bigint} v9 @returns {Field} */
-function acr_tls__fpReduce(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9) {
-  return acr_tls__fpReducePasses(1n);
-}
-
-/** Add two field elements modulo p. */
-// local
-/** @param {Field} a @param {Field} b @returns {Field} */
-function acr_tls__fpAdd(a, b) {
-  return acr_tls__fpBinopReduce(fxPlus, a, b);
-}
-
-/** Subtract two field elements modulo p (adding 4p keeps every limb nonnegative). */
-// local
-/** @param {Field} a @param {Field} b @returns {Field} */
-function acr_tls__fpSub(a, b) {
-  return acr_tls__fpSubReduce(a, b);
-}
-
-/** Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound). */
-// local
-/** @param {Field} a @param {Field} b @returns {Field} */
-function acr_tls__fpMul(a, b) {
-  return acr_tls__fpMulBody(a, b);
-}
-
-/** Multiply by the public Montgomery coefficient without a full convolution. */
-// local
-/** @param {Field} a @param {bigint} k @returns {Field} */
-function acr_tls__fpScale(a, k) {
-  return acr_tls__fpScaleReduce(a, k);
-}
-
-/**
- * Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
- * an X25519 scalar bit.
- */
-// local
-/** @param {Field} a @param {Field} b @param {bigint} bit @returns {Field} */
-function acr_tls__fpSelect(a, b, bit) {
-  const mask = al_wrap((-bit));
-  const r = acr_tls__fpSelectLimbs(a, b, mask);
-  return r;
-}
-
-/** Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul. */
-// local
-/** @param {Field} a @returns {Field} */
-function acr_tls__fpSquare(a) {
-  return acr_tls__fpSquareBody(a);
-}
-
-/** Repeated squares over a fixed field exponent or addition-chain segment. */
-// local
-/** @param {Field} a @param {bigint} count @returns {Field} */
-function acr_tls__fpSquares(a, count) {
-  if ((count === 0n)) {
-    return a;
-  } else {
-    return acr_tls__fpSquares(acr_tls__fpSquare(a), al_wrap((count - 1n)));
-  }
-}
-
-/** Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root. */
-// local
-/** @param {Field} z @returns {[Field, Field]} */
-function acr_tls__fpChain250(z) {
-  const z2 = acr_tls__fpSquare(z);
-  const z8 = acr_tls__fpSquares(z2, 2n);
-  const z9 = acr_tls__fpMul(z, z8);
-  const z11 = acr_tls__fpMul(z2, z9);
-  const p5 = acr_tls__fpMul(acr_tls__fpSquare(z11), z9);
-  const p10 = acr_tls__fpMul(acr_tls__fpSquares(p5, 5n), p5);
-  const p20 = acr_tls__fpMul(acr_tls__fpSquares(p10, 10n), p10);
-  const p40 = acr_tls__fpMul(acr_tls__fpSquares(p20, 20n), p20);
-  const p50 = acr_tls__fpMul(acr_tls__fpSquares(p40, 10n), p10);
-  const p100 = acr_tls__fpMul(acr_tls__fpSquares(p50, 50n), p50);
-  const p200 = acr_tls__fpMul(acr_tls__fpSquares(p100, 100n), p100);
-  const p250 = acr_tls__fpMul(acr_tls__fpSquares(p200, 50n), p50);
-  return cons(p250, z11);
-}
-
-/** Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder. */
-// local
-/** @param {Field} z @returns {Field} */
-function acr_tls__fpInv(z) {
-  const chain = acr_tls__fpChain250(z);
-  return acr_tls__fpMul(acr_tls__fpSquares(head(chain), 5n), tail(chain));
-}
-
-/**
- * Advance the RFC 7748 Montgomery ladder in projective coordinates.
- * The ladder uses fixed-width field operations and masked swaps on every scalar bit.
- */
-// local
-/** @param {string} scalar @param {Field} u @param {bigint} i @param {Field} x2 @param {Field} z2 @param {Field} x3 @param {Field} z3 @param {bigint} swap @returns {string} */
-function acr_tls__x25519Ladder(scalar, u, i, x2, z2, x3, z3, swap) {
-  if ((i < 0n)) {
-    const x = acr_tls__fpSelect(x2, x3, swap);
-    const z = acr_tls__fpSelect(z2, z3, swap);
-    return fpToBytes(acr_tls__fpMul(x, acr_tls__fpInv(z)));
-  } else {
-    const bit = scalarBit(scalar, i);
-    const s = (swap ^ bit);
-    const nx2 = acr_tls__fpSelect(x2, x3, s);
-    const nz2 = acr_tls__fpSelect(z2, z3, s);
-    const nx3 = acr_tls__fpSelect(x3, x2, s);
-    const nz3 = acr_tls__fpSelect(z3, z2, s);
-    const a = acr_tls__fpAdd(nx2, nz2);
-    const aa = acr_tls__fpSquare(a);
-    const b = acr_tls__fpSub(nx2, nz2);
-    const bb = acr_tls__fpSquare(b);
-    const e = acr_tls__fpSub(aa, bb);
-    const c = acr_tls__fpAdd(nx3, nz3);
-    const d = acr_tls__fpSub(nx3, nz3);
-    const da = acr_tls__fpMul(d, a);
-    const cb = acr_tls__fpMul(c, b);
-    const sum_2 = acr_tls__fpAdd(da, cb);
-    const diff = acr_tls__fpSub(da, cb);
-    return acr_tls__x25519Ladder(scalar, u, al_wrap((i - 1n)), acr_tls__fpMul(aa, bb), acr_tls__fpMul(e, acr_tls__fpAdd(aa, acr_tls__fpScale(e, 121665n))), acr_tls__fpSquare(sum_2), acr_tls__fpMul(u, acr_tls__fpSquare(diff)), bit);
-  }
 }
 
 /** Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys. */
@@ -483,8 +141,7 @@ function acr_tls__x25519Scalarmult(k, u) {
   if (((!(al_len(k) === 32n)) || (!(al_len(u) === 32n)))) {
     throw new Error("X25519 requires 32-byte inputs");
   } else {
-    const coord = fpLoad(u);
-    return acr_tls__x25519Ladder(x25519ClampScalar(k), coord, 254n, fpSmall(1n), fpSmall(0n), coord, fpSmall(1n), 0n);
+    return x25519Raw(k, u);
   }
 }
 
@@ -500,7 +157,7 @@ function acr_tls__x25519Base(k) {
     const pt = acr_tls__edScalarmultBase(x25519ClampScalar(k));
     const y = nth(1n, pt);
     const z = nth(2n, pt);
-    return fpToBytes(acr_tls__fpMul(acr_tls__fpAdd(z, y), acr_tls__fpInv(acr_tls__fpSub(z, y))));
+    return fpToBytes(fpMul(fpAdd(z, y), fpInv(fpSub(z, y))));
   }
 }
 
@@ -585,20 +242,19 @@ function acr_tls__chacha20UnrolledXor64(key, ctr, nonce, data, off) {
   ];
   const outWords = ((self, i, ys, acc) => {
     if ((ys === null)) {
-      return cons(sym("cat"), reverse(acc));
+      return [sym("let*"), reverse(acc), [sym("strbuf-to-str"), sym("buf")]];
     } else {
       const pos = ((i === 0n) ? off : [sym("fx+"), off, (i * 4n)]);
-      return self(self, (i + 1n), tail(ys), cons(
-        [
-          sym("bytes-u32"),
-          [sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]]
-        ],
-        acc
-      ));
+      const word = [sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]];
+      return self(self, (i + 1n), tail(ys), cons([[sym("buf"), sym("!strbuf")], [sym("strbuf-push-u32!"), sym("buf"), word]], acc));
     }
   });
   const allBnds = reverse(rounds(rounds, 10n, reverse(initBnds)));
-  return [sym("let*"), allBnds, outWords(outWords, 0n, inits, null)];
+  return [
+    sym("let*"),
+    allBnds,
+    outWords(outWords, 0n, inits, [[[sym("buf"), sym("!strbuf")], [sym("strbuf-new"), 64n]]])
+  ];
 }
 
 /**
@@ -1425,14 +1081,14 @@ function acr_tls__sha512(msg) {
 // local
 /** @param {Field} v @returns {Field} */
 function acr_tls__edPow22523(v) {
-  return acr_tls__fpMul(acr_tls__fpSquares(head(acr_tls__fpChain250(v)), 2n), v);
+  return fpMul(fpSquares(head(fpChain250(v)), 2n), v);
 }
 
 /** Ed25519 base point in extended coordinates (x, y, z, t). */
 // local
 /** @returns {readonly Field[]} */
 function acr_tls__edB() {
-  return [edBx(), edBy(), fpSmall(1n), acr_tls__fpMul(edBx(), edBy())];
+  return [edBx(), edBy(), fpSmall(1n), fpMul(edBx(), edBy())];
 }
 
 /** Ed25519 extended point addition. */
@@ -1447,19 +1103,19 @@ function acr_tls__edPointAdd(p1, p2) {
   const y2 = nth(1n, p2);
   const z2 = nth(2n, p2);
   const t2 = nth(3n, p2);
-  const a = acr_tls__fpMul(acr_tls__fpSub(y1, x1), acr_tls__fpSub(y2, x2));
-  const b = acr_tls__fpMul(acr_tls__fpAdd(y1, x1), acr_tls__fpAdd(y2, x2));
-  const c = acr_tls__fpMul(edD2(), acr_tls__fpMul(t1, t2));
-  const zz = acr_tls__fpMul(z1, z2);
-  const dd = acr_tls__fpAdd(zz, zz);
-  const e = acr_tls__fpSub(b, a);
-  const f = acr_tls__fpSub(dd, c);
-  const g = acr_tls__fpAdd(dd, c);
-  const hv = acr_tls__fpAdd(b, a);
-  const x3 = acr_tls__fpMul(e, f);
-  const y3 = acr_tls__fpMul(g, hv);
-  const t3 = acr_tls__fpMul(e, hv);
-  const z3 = acr_tls__fpMul(f, g);
+  const a = fpMul(fpSub(y1, x1), fpSub(y2, x2));
+  const b = fpMul(fpAdd(y1, x1), fpAdd(y2, x2));
+  const c = fpMul(edD2(), fpMul(t1, t2));
+  const zz = fpMul(z1, z2);
+  const dd = fpAdd(zz, zz);
+  const e = fpSub(b, a);
+  const f = fpSub(dd, c);
+  const g = fpAdd(dd, c);
+  const hv = fpAdd(b, a);
+  const x3 = fpMul(e, f);
+  const y3 = fpMul(g, hv);
+  const t3 = fpMul(e, hv);
+  const z3 = fpMul(f, g);
   return [x3, y3, z3, t3];
 }
 
@@ -1470,16 +1126,16 @@ function acr_tls__edPointDouble(p) {
   const x = nth(0n, p);
   const y = nth(1n, p);
   const z = nth(2n, p);
-  const a = acr_tls__fpSquare(x);
-  const b = acr_tls__fpSquare(y);
-  const z2 = acr_tls__fpSquare(z);
-  const c = acr_tls__fpAdd(z2, z2);
-  const d = acr_tls__fpSub(fpSmall(0n), a);
-  const e = acr_tls__fpSub(acr_tls__fpSub(acr_tls__fpSquare(acr_tls__fpAdd(x, y)), a), b);
-  const g = acr_tls__fpAdd(d, b);
-  const f = acr_tls__fpSub(g, c);
-  const h = acr_tls__fpSub(d, b);
-  return [acr_tls__fpMul(e, f), acr_tls__fpMul(g, h), acr_tls__fpMul(f, g), acr_tls__fpMul(e, h)];
+  const a = fpSquare(x);
+  const b = fpSquare(y);
+  const z2 = fpSquare(z);
+  const c = fpAdd(z2, z2);
+  const d = fpSub(fpSmall(0n), a);
+  const e = fpSub(fpSub(fpSquare(fpAdd(x, y)), a), b);
+  const g = fpAdd(d, b);
+  const f = fpSub(g, c);
+  const h = fpSub(d, b);
+  return [fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)];
 }
 
 /** Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry. */
@@ -1490,17 +1146,17 @@ function acr_tls__edTableFill(tbl, p, prev, j) {
     return tbl;
   } else {
     const cur = ((j === 2n) ? acr_tls__edPointDouble(p) : acr_tls__edPointAdd(prev, p));
-    const tbl_2 = edTableStore(tbl, cur, al_wrap((j * 40n)), 0n);
+    const tbl_2 = edTableStore(tbl, cur, al_wrap((j * 20n)));
     return acr_tls__edTableFill(tbl_2, p, cur, al_wrap((j + 1n)));
   }
 }
 
-/** Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication. */
+/** Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication. */
 // local
 /** @param {readonly Field[]} p @returns {bigint[]} */
 function acr_tls__edTable(p) {
-  const tbl = edTableStore(new Array(al_idx(640n)).fill(0n), edIdentity(), 0n, 0n);
-  const tbl_2 = edTableStore(tbl, p, 40n, 0n);
+  const tbl = edTableStore(new Array(al_idx(320n)).fill(0n), edIdentity(), 0n);
+  const tbl_2 = edTableStore(tbl, p, 20n);
   return acr_tls__edTableFill(tbl_2, p, p, 2n);
 }
 
@@ -1536,21 +1192,21 @@ function acr_tls__edCombMadd(p, entry) {
   const ypx = nth(0n, n);
   const ymx = nth(1n, n);
   const t2d = nth(2n, n);
-  const qp = acr_tls__fpSelect(ypx, ymx, neg);
-  const qm = acr_tls__fpSelect(ymx, ypx, neg);
-  const qt = acr_tls__fpSelect(t2d, acr_tls__fpSub(fpSmall(0n), t2d), neg);
+  const qp = fpSelect(ypx, ymx, neg);
+  const qm = fpSelect(ymx, ypx, neg);
+  const qt = fpSelect(t2d, fpSub(fpSmall(0n), t2d), neg);
   const x1 = nth(0n, p);
   const y1 = nth(1n, p);
   const z1 = nth(2n, p);
-  const a = acr_tls__fpMul(acr_tls__fpSub(y1, x1), qm);
-  const b = acr_tls__fpMul(acr_tls__fpAdd(y1, x1), qp);
-  const c = acr_tls__fpMul(nth(3n, p), qt);
-  const dd = acr_tls__fpAdd(z1, z1);
-  const e = acr_tls__fpSub(b, a);
-  const f = acr_tls__fpSub(dd, c);
-  const g = acr_tls__fpAdd(dd, c);
-  const h = acr_tls__fpAdd(b, a);
-  return [acr_tls__fpMul(e, f), acr_tls__fpMul(g, h), acr_tls__fpMul(f, g), acr_tls__fpMul(e, h)];
+  const a = fpMul(fpSub(y1, x1), qm);
+  const b = fpMul(fpAdd(y1, x1), qp);
+  const c = fpMul(nth(3n, p), qt);
+  const dd = fpAdd(z1, z1);
+  const e = fpSub(b, a);
+  const f = fpSub(dd, c);
+  const g = fpAdd(dd, c);
+  const h = fpAdd(b, a);
+  return [fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)];
 }
 
 /** Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc. */
@@ -1624,15 +1280,18 @@ function acr_tls__edEncodePoint(pt) {
   const x = nth(0n, pt);
   const y = nth(1n, pt);
   const z = nth(2n, pt);
-  const zi = acr_tls__fpInv(z);
-  const xn = fpToBytes(acr_tls__fpMul(x, zi));
-  const yn = acr_tls__fpMul(y, zi);
+  const zi = fpInv(z);
+  const xn = fpToBytes(fpMul(x, zi));
+  const yn = fpMul(y, zi);
   const enc = fpToBytes(yn);
-  if (((al_at(xn, 0n) & 1n) === 1n)) {
-    return (al_sub(enc, 0n, 31n) + bytesByte((al_at(enc, 31n) | 128n)));
-  } else {
-    return enc;
-  }
+  return (al_sub(enc, 0n, 31n) + bytesByte((al_at(enc, 31n) | al_wrap(((al_at(xn, 0n) & 1n) << 7n)))));
+}
+
+/** Only public point validation uses this field equality helper. */
+// local
+/** @param {Field} a @param {Field} b @returns {boolean} */
+function acr_tls__fpEq(a, b) {
+  return al_equal(fpToBytes(a), fpToBytes(b));
 }
 
 /** Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding. */
@@ -1645,22 +1304,22 @@ function acr_tls__edDecodePoint(s) {
   if ((!(al_equal(rawY, fpToBytes(y))))) {
     return null;
   } else {
-    const y2 = acr_tls__fpMul(y, y);
-    const num = acr_tls__fpSub(y2, fpSmall(1n));
-    const den = acr_tls__fpAdd(acr_tls__fpMul(edD(), y2), fpSmall(1n));
-    const v2 = acr_tls__fpMul(den, den);
-    const v3 = acr_tls__fpMul(v2, den);
-    const v7 = acr_tls__fpMul(acr_tls__fpMul(v3, v3), den);
-    const x = acr_tls__fpMul(acr_tls__fpMul(num, v3), acr_tls__edPow22523(acr_tls__fpMul(num, v7)));
-    const check = acr_tls__fpMul(den, acr_tls__fpMul(x, x));
-    const x_2 = (al_truthy(fpEq(check, num)) ? x : (al_truthy(fpEq(check, acr_tls__fpSub(fpSmall(0n), num))) ? acr_tls__fpMul(x, edSqrtMinusOne()) : null));
+    const y2 = fpMul(y, y);
+    const num = fpSub(y2, fpSmall(1n));
+    const den = fpAdd(fpMul(edD(), y2), fpSmall(1n));
+    const v2 = fpMul(den, den);
+    const v3 = fpMul(v2, den);
+    const v7 = fpMul(fpMul(v3, v3), den);
+    const x = fpMul(fpMul(num, v3), acr_tls__edPow22523(fpMul(num, v7)));
+    const check = fpMul(den, fpMul(x, x));
+    const x_2 = (al_truthy(acr_tls__fpEq(check, num)) ? x : (al_truthy(acr_tls__fpEq(check, fpSub(fpSmall(0n), num))) ? fpMul(x, edSqrtMinusOne()) : null));
     if ((x_2 === null)) {
       return null;
-    } else if ((al_truthy(fpEq(x_2, fpSmall(0n))) && (!(xSign === 0n)))) {
+    } else if ((al_truthy(acr_tls__fpEq(x_2, fpSmall(0n))) && (!(xSign === 0n)))) {
       return null;
     } else {
-      const x_3 = ((((al_at(fpToBytes(x_2), 0n) & 1n) === 0n) && (!(xSign === 0n))) ? acr_tls__fpSub(fpSmall(0n), x_2) : ((((al_at(fpToBytes(x_2), 0n) & 1n) === 1n) && (xSign === 0n)) ? acr_tls__fpSub(fpSmall(0n), x_2) : x_2));
-      return [x_3, y, fpSmall(1n), acr_tls__fpMul(x_3, y)];
+      const x_3 = ((((al_at(fpToBytes(x_2), 0n) & 1n) === 0n) && (!(xSign === 0n))) ? fpSub(fpSmall(0n), x_2) : ((((al_at(fpToBytes(x_2), 0n) & 1n) === 1n) && (xSign === 0n)) ? fpSub(fpSmall(0n), x_2) : x_2));
+      return [x_3, y, fpSmall(1n), fpMul(x_3, y)];
     }
   }
 }
@@ -1712,7 +1371,11 @@ function acr_tls__edSmallOrder(p) {
   const q = acr_tls__edPointDouble(p);
   const q_2 = acr_tls__edPointDouble(q);
   const q_3 = acr_tls__edPointDouble(q_2);
-  return (al_truthy(fpEq(nth(0n, q_3), fpSmall(0n))) ? fpEq(nth(1n, q_3), nth(2n, q_3)) : null);
+  return (
+    al_truthy(acr_tls__fpEq(nth(0n, q_3), fpSmall(0n)))
+      ? acr_tls__fpEq(nth(1n, q_3), nth(2n, q_3))
+      : null
+  );
 }
 
 /** Compare two extended points projectively without computing two field inverses. */
@@ -1722,8 +1385,8 @@ function acr_tls__edPointEq(a, b) {
   const az = nth(2n, a);
   const bz = nth(2n, b);
   return (
-    al_truthy(fpEq(acr_tls__fpMul(nth(0n, a), bz), acr_tls__fpMul(nth(0n, b), az)))
-      ? fpEq(acr_tls__fpMul(nth(1n, a), bz), acr_tls__fpMul(nth(1n, b), az))
+    al_truthy(acr_tls__fpEq(fpMul(nth(0n, a), bz), fpMul(nth(0n, b), az)))
+      ? acr_tls__fpEq(fpMul(nth(1n, a), bz), fpMul(nth(1n, b), az))
       : null
   );
 }
@@ -1801,7 +1464,7 @@ function acr_tls__rsaPkcs1Sha256Verify(modulus, exponent, msg, signature) {
 /** Build self-signed Ed25519 X.509v3 cert. Returns (cons cert-der priv-seed). */
 /** @caps !fs-ro @returns {[string, string]} */
 function acr_tls__acrTlsSelfSignedCert() {
-  const seed = random32();
+  const seed = acr_tls__random32();
   const pub = acr_tls__ed25519Pubkey(seed);
   const version = derWrap(160n, derWrap(2n, bytesByte(2n)));
   const serial = derWrap(2n, bytesByte(1n));
@@ -2248,7 +1911,7 @@ function acr_tls__tlsConnectImpl(host, port, cfg, timeoutMs) {
     if ((fd === null)) {
       return null;
     } else {
-      const rnd = random32Pair();
+      const rnd = acr_tls__random32Pair();
       const priv = head(rnd);
       const pub = acr_tls__x25519Base(priv);
       const ch = tlsBuildClientHello(
@@ -2943,7 +2606,7 @@ function acr_tls__tlsServerRetry(fd, cfg, deadline, ch1, hello1, cipher) {
 // local
 /** @param {bigint} fd @param {AcrTls__TLSServerCfg} cfg @param {bigint} deadline @param {string} prefix @param {Tlshello} hello @param {bigint} cipher @param {boolean} ccsSent @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__tlsServerHello(fd, cfg, deadline, prefix, hello, cipher, ccsSent) {
-  const rnd = random32Pair();
+  const rnd = acr_tls__random32Pair();
   const priv = head(rnd);
   const shared = acr_tls__tlsSharedSecret(priv, al_at(hello, 0n));
   const sid = al_at(hello, 1n);
