@@ -559,7 +559,16 @@ The gate checks the file, runs Lean with warnings treated as errors, and audits 
 
 ## Test Suites
 
-Run each suite from the repository root. Pure suites build under `--caps none`; the others need `--acr`. Most headers also list `-O1`, `-O2` and `ALIEN_ACR_SIM_SEED` variants; keep `-O1` and `-O2` results identical.
+Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **25** suites by default / `--fast`, **28** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
+
+```bash
+make test-web                                            # 25 fast suites
+make test-web WEB_TEST_ARGS="--full -j 4"                # 28 full suites
+build/alien-runner web                                   # standalone no-make runner (25 fast)
+build/alien-runner web --full -j 4                       # standalone no-make runner (28 full)
+```
+
+Or run individual suites from the repository root. Pure suites build under `--caps none`; the others need `--acr`. Most headers also list `-O1`, `-O2` and `ALIEN_ACR_SIM_SEED` variants; keep `-O1` and `-O2` results identical.
 
 | Suite | Covers | Command |
 |---|---|---|
@@ -647,12 +656,17 @@ AlienWeb beats every managed-runtime and framework arm on every workload (on W1:
 
 Go emits different but equivalent HTML entities on W4 (as do Jinja2 and Ruby `CGI.escapeHTML`); each entity group is checked for run-to-run determinism. W8a exercises an in-memory KV lookup; W6 is the durable AlienDB plus lease-fence measurement. W2 overtook Go once pooled H2 handler workers replaced two spawns per stream. W5 at 5,000 subscribers still uses more memory than Go (160.5 vs. 88.5 MB). See the [remaining gaps](../bench/web/README.md#remaining-runtime-level-gaps).
 
+### TechEmpower-Style 5-Endpoint HTTP + AlienDB Benchmark & Starter API
+
+For a 5-endpoint HTTP/1.1 + database suite (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`) comparing AlienWeb + AlienDB against Go, Bun, Node.js, and Python + SQLite on matched `W=4` workers, see the [TechEmpower-style benchmark](../bench/web/techempower/README.md) and the [AlienWeb benchmark overview chart](assets/alienweb-benchmarks.svg). For a standalone strict-typed AlienWeb + AlienDB starter service with a built-in `--self-test`, see [`examples/web/starter_api.aln`](../examples/web/starter_api.aln).
+
 ```bash
 ./bench/web/run_web_bench.sh              # W1, W3, W4 (default and 64 KiB nursery), W8a
 ./bench/web/run_stacks_bench.sh           # 14 stacks: W1, W3, W4, W8a
 RUNS=3 ./bench/web/run_extended_bench.sh  # W2, W5, W6, W7
 ./build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_w2b_h3.aln --out-elf /tmp/w2b && /tmp/w2b  # W2b
 ./bench/web/profile_web.aln w1 w3 w4 w8a  # perf/strace profile of AlienWeb vs. C -O3
+./bench/web/techempower/run_te_bench.aln /tmp/te-results.json  # 5-endpoint TechEmpower-style HTTP+DB suite
 ```
 
 You need Go for the shared load generator and the W2, W5 and W6 baselines; every other stack is optional and a missing tool prints `[SKIP] <stack>: <tool> not found`. Compare throughput together with p50/p99 latency and peak memory, using the same worker and request budgets. Tune `ALIEN_ACR_WORKERS` for the standalone binary and measure `ALIEN_ACR_NURSERY_KB` on allocation-heavy pages rather than assuming a bigger nursery always wins (W4 gains 28% from 64 KiB; other workloads may not). For plain HTTP, set body, socket and timeout budgets through `WebServerOpts`; do not increase them solely to meet a throughput target. The TLS entry point does not expose those options. See [ACR runtime tuning](ACR.md) for the worker and nursery controls.
