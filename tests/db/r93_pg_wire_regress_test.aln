@@ -10,6 +10,9 @@
 ;;;     transaction that is re-evaluated after a write-write conflict (SQLSTATE 40001 once its retries run out).
 ;;; (3) A connection that ended (Terminate, disconnect, timeout, bad frame) inside BEGIN never released its SI
 ;;;     lease, whose deadline never expires, so the shard kept every later commit's conflict history forever.
+;;; (4) Round 95: "UPDATE ctr SET n = 1152921504606846976" (2^60, past 61 bits) raised an uncaught i64 guard trap
+;;;     in the actor evaluating the statement: the shard actor (every client's requests then timed out) or, with
+;;;     autocommit as an SI transaction, the connection actor, which died holding the lease it had just pinned.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -134,6 +137,42 @@
               (fx= after-abort 0))
          (chk "uncommitted update discarded" (fx= n2 0)))))
 
+;; Error message of a failed query, or "accepted" when it succeeded.
+(def- err-msg ((r (res/Result pg/PgQueryResult str))) -> str
+  (match r ((res/Err m) m) ((res/Ok _) "accepted")))
+
+;; True when r succeeded.
+(def- q-ok-p ((r (res/Result pg/PgQueryResult str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Section 4: a SQL integer past 61 bits fails only its statement: the shared shard actor, the connection and its
+;; explicit transaction all survive, and no SI lease is left pinned (the actor evaluating the statement used to die).
+(def- test-bigint-isolation ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
+  (match (pg/pg-connect "127.0.0.1" port "u" "pw" "db" 5000)
+    ((res/Err _) (chk "bigint client connected" nil))
+    ((res/Ok conn)
+     (let* ((n0 (shard-n shard 1))
+            (big (pg/pg-query conn "UPDATE ctr SET n = 1152921504606846976 WHERE id = 1"))
+            (leases (wait-leases-zero shard 100))
+            (next (pg/pg-query conn "UPDATE ctr SET n = n + 1 WHERE id = 1"))
+            (n1 (shard-n shard 1))
+            (sel (pg/pg-query conn "SELECT 1152921504606846976"))
+            (b (pg/pg-query conn "BEGIN"))
+            (in-tx (pg/pg-query conn "UPDATE ctr SET n = 1152921504606846976 WHERE id = 2"))
+            (rb (pg/pg-query conn "ROLLBACK"))
+            (after (pg/pg-query conn "SELECT n FROM ctr WHERE id = 1"))
+            (_c (pg/pg-close conn))
+            (leases2 (wait-leases-zero shard 100)))
+       (and (chk (cat "autocommit 2^60 rejected as a range error (" (err-msg big) ")")
+                 (fx>= (string-find (err-msg big) "61-bit" 0) 0))
+            (chk (cat "shard alive and the statement's lease released (lease count " (str leases) ")") (fx= leases 0))
+            (chk "the same connection keeps working" (and (q-ok-p next) (fx= n1 (fx+ n0 1))))
+            (chk (cat "SELECT 2^60 rejected (" (err-msg sel) ")") (fx>= (string-find (err-msg sel) "61-bit" 0) 0))
+            (chk "2^60 inside BEGIN fails the statement, ROLLBACK works"
+                 (and (q-ok-p b) (not (q-ok-p in-tx)) (q-ok-p rb)))
+            (chk "connection still answers after the aborted transaction" (q-ok-p after))
+            (chk (cat "no lease left behind (leases " (str leases2) ")") (fx= leases2 0)))))))
+
 ;; Starts a memory shard with a counter table and a password PG server, runs every section, returns 0 on success.
 (def main () -> i64 (!actors !io !fs !fs-ro !try)
   (match (sh/db-shard-start 0 (cat "/tmp/alndb_r93_pg_" (str (sys-time-ns))) "0123456789abcdef" (stor/DurableMemory) 100000 0)
@@ -150,9 +189,10 @@
                     (let* ((port (pgsrv/pgserverhandle-port srv))
                            (t2 (test-lost-updates shard port))
                            (t3 (test-lease-release shard port))
+                           (t4 (test-bigint-isolation shard port))
                            (_s (pgsrv/pg-srv-stop srv)))
-                      (and t2 t3)))))
+                      (and t2 t3 t4)))))
             (_st (sh/db-shard-stop shard)))
        (if (and t1 t23)
-         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease regressions ALL PASSED") 0)
+         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint regressions ALL PASSED") 0)
          (progn (print "[FAIL] AlienDB r93 PG wire regressions had failures") 1))))))

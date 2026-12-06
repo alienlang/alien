@@ -30,13 +30,14 @@
       ((dbt/DbBool b) (sql/sql-bool b))
       ((dbt/DbBytes bs) (sql/sql-text bs))))
 
-  ;; Convert an exp.sql SqlValue back into a range-checked AlienDB DbVal.
+  ;; Convert an exp.sql SqlValue back into a range-checked AlienDB DbVal (an exp.sql integer is 64-bit, so a value
+  ;; past 61 bits arrives as a BigInt and fails with DbErrRange).
   (def sqlval->dbval ((sv sql/SqlValue)) -> (res/Result dbt/DbVal dbt/DbErr)
     (match sv
       (sql/SqlNull (res/Ok (dbt/DbNull)))
       ((sql/SqlInt i64box)
        (let ((n (sql/int64-v i64box)))
-         (if (dbt/db-i61-valid-p n)
+         (if (fixnump n)
            (res/Ok (dbt/DbInt n))
            (res/Err (dbt/DbErrRange "SQL integer outside signed 61-bit AlienDB domain")))))
       ((sql/SqlReal r)
@@ -309,16 +310,6 @@
         ((dbt/DbBool _) (if (eq ty 'bool) (res/Ok v) (col-type-err cd "boolean")))
         ((dbt/DbBytes _) (if (eq ty 'bytes) (res/Ok v) (col-type-err cd "bytes"))))))
 
-  ;; Coerces every value of one SQL result row to the schema column types, failing closed on an arity mismatch.
-  (def- coerce-row-loop ((cols (list dbt/ColDef)) (vs (list dbt/DbVal)) (acc (list dbt/DbVal)))
-      -> (res/Result (vec dbt/DbVal) dbt/DbErr)
-    (cond
-      ((and (null cols) (null vs)) (res/Ok (apply vec (reverse acc))))
-      ((or (null cols) (null vs)) (res/Err (dbt/DbErrConstraint "SQL write row arity does not match table schema")))
-      (t (match (coerce-col-val (car cols) (car vs))
-           ((res/Err e) (res/Err e))
-           ((res/Ok v) (coerce-row-loop (cdr cols) (cdr vs) (cons v acc)))))))
-
   ;; Value of column name (matched case-insensitively) in row vs, or Err for an unknown column.
   (def- chk-col-ref ((name str) (cols (list dbt/ColDef)) (vs (vec dbt/DbVal)) (i i64)) -> (res/Result dbt/DbVal str)
     (cond
@@ -330,7 +321,7 @@
   (def- chk-num-p ((v dbt/DbVal)) -> bool
     (match v ((dbt/DbInt _) t) ((dbt/DbReal _) t) (_ nil)))
 
-  ;; Numeric DbVal as f64 for mixed integer/real CHECK arithmetic and comparisons.
+  ;; Numeric DbVal as f64 for mixed integer/real CHECK arithmetic.
   (def- chk-f64 ((v dbt/DbVal)) -> f64
     (match v ((dbt/DbInt n) (f64 n)) ((dbt/DbReal r) r) (_ 0.0)))
 
@@ -348,11 +339,13 @@
          (res/Ok (cond ((or (fx= ka 1) (fx= kb 1)) (dbt/DbBool t)) ((or (fx= ka 2) (fx= kb 2)) (dbt/DbNull))
                        (t (dbt/DbBool nil))))))))
 
-  ;; Real-valued + / - for numeric CHECK operands that are not both integers.
+  ;; Real-valued + / - for numeric CHECK operands that are not both integers; a result that is not finite (finite
+  ;; inputs overflowing, as (- (+ x y) (+ x y)) with x = y = 1e308 gives Inf - Inf = NaN) fails the write closed.
   (def- chk-real-arith ((op sym) (a dbt/DbVal) (b dbt/DbVal)) -> (res/Result dbt/DbVal str)
-    (let ((x (chk-f64 a))
-          (y (chk-f64 b)))
-      (res/Ok (dbt/DbReal (if (eq op '+) (f64+ x y) (f64- x y))))))
+    (let* ((x (chk-f64 a))
+           (y (chk-f64 b))
+           (r (if (eq op '+) (f64+ x y) (f64- x y))))
+      (if (dbt/db-f64-finite-p r) (res/Ok (dbt/DbReal r)) (res/Err "CHECK float arithmetic is not finite"))))
 
   ;; Checked + / - over two numeric operands (61-bit integer overflow fails the write like a SQL error).
   (def- chk-arith ((op sym) (a dbt/DbVal) (b dbt/DbVal)) -> (res/Result dbt/DbVal str)
@@ -366,31 +359,46 @@
          (_ (chk-real-arith op a b))))
       (_ (chk-real-arith op a b))))
 
-  ;; Three-way order of two f64 values.
+  ;; Three-way order of two f64 values, or 3 when either is NaN (unordered: only != holds, as in SQL and IEEE-754).
   (def- chk-f64-order ((x f64) (y f64)) -> i64
-    (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))
+    (cond ((f64< x y) -1) ((f64> x y) 1) ((f64= x y) 0) (t 3)))
 
-  ;; Three-way order of two CHECK operands (numbers numerically, other same-kind values by dbval-compare, so text
-  ;; bytewise and false < true), or 2 when their kinds cannot be compared.
-  (def- chk-order ((a dbt/DbVal) (b dbt/DbVal)) -> i64
+  ;; Exact three-way order of integer x and f64 r without rounding x to 53 bits (2^53 + 1 > 2^53 as a real), mirroring
+  ;; exp.sql's int-real-cmp: r outside the 61-bit range orders by sign, else x is compared with r's integer part
+  ;; and then r's fraction. 3 when r is NaN.
+  (def- chk-int-real-order ((x i64) (r f64)) -> i64
     (cond
-      ((and (chk-num-p a) (chk-num-p b))
-       (match a
-         ((dbt/DbInt x)
-          (match b
-            ((dbt/DbInt y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
-            (_ (chk-f64-order (chk-f64 a) (chk-f64 b)))))
-         (_ (chk-f64-order (chk-f64 a) (chk-f64 b)))))
-      ((fx= (dbt/dbval-type-tag a) (dbt/dbval-type-tag b)) (dbt/dbval-compare a b))
-      (t 2)))
+      ((not (f64= r r)) 3)
+      ((f64< r -1152921504606846976.0) 1)
+      ((not (f64< r 1152921504606846976.0)) -1)
+      (t (let ((y (f64->int r)))
+           (cond ((< x y) -1) ((> x y) 1) ((f64> r (f64 y)) -1) ((f64< r (f64 y)) 1) (t 0))))))
 
-  ;; Comparison operator op applied to two non-NULL CHECK operands as a DbBool.
+  ;; Three-way order of two CHECK operands (numbers numerically and exactly, other same-kind values by dbval-compare,
+  ;; so text bytewise and false < true): 2 when their kinds cannot be compared, 3 when unordered (a NaN operand).
+  (def- chk-order ((a dbt/DbVal) (b dbt/DbVal)) -> i64
+    (match a
+      ((dbt/DbInt x)
+       (match b
+         ((dbt/DbInt y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+         ((dbt/DbReal r) (chk-int-real-order x r))
+         (_ 2)))
+      ((dbt/DbReal r)
+       (match b
+         ((dbt/DbInt y) (let ((c (chk-int-real-order y r))) (if (fx= c 3) 3 (fx- 0 c))))
+         ((dbt/DbReal s) (chk-f64-order r s))
+         (_ 2)))
+      (_ (if (fx= (dbt/dbval-type-tag a) (dbt/dbval-type-tag b)) (dbt/dbval-compare a b) 2))))
+
+  ;; Comparison operator op applied to two non-NULL CHECK operands as a DbBool; an unordered (NaN) pair satisfies
+  ;; only !=, so = < <= > >= on NaN fail the CHECK.
   (def- chk-compare ((op sym) (a dbt/DbVal) (b dbt/DbVal)) -> (res/Result dbt/DbVal str)
     (let ((c (chk-order a b)))
       (cond
         ((fx= c 2) (res/Err "CHECK compares values of different types"))
-        ((eq op '=) (res/Ok (dbt/DbBool (fx= c 0))))
         ((eq op '!=) (res/Ok (dbt/DbBool (not (fx= c 0)))))
+        ((fx= c 3) (res/Ok (dbt/DbBool nil)))
+        ((eq op '=) (res/Ok (dbt/DbBool (fx= c 0))))
         ((eq op '<) (res/Ok (dbt/DbBool (fx< c 0))))
         ((eq op '<=) (res/Ok (dbt/DbBool (fx<= c 0))))
         ((eq op '>) (res/Ok (dbt/DbBool (fx> c 0))))
@@ -408,14 +416,13 @@
         (arith (if (and (chk-num-p a) (chk-num-p b)) (chk-arith op a b) (res/Err "CHECK arithmetic on non-number")))
         (t (chk-compare op a b)))))
 
-  ;; Evaluates the closed CHECK AST subset sql_render renders (integer literals, column refs, = != < <= > >= + -,
-  ;; and, or, not, plus string and f64 literals) over one row; DbNull is SQL unknown, Err names an unsupported form.
+  ;; Evaluates the closed CHECK AST subset sql_render renders (column refs, = != < <= > >= + -, and, or, not, and the
+  ;; literals sr/check-literal admits: 61-bit integers, finite f64s, strings, t and nil) over one row; DbNull is SQL
+  ;; unknown, Err names an unsupported form or literal (a BigInt is an Err, never an i64 guard trap).
   (def- chk-eval ((e any) (cols (list dbt/ColDef)) (vs (vec dbt/DbVal))) -> (res/Result dbt/DbVal str)
     (cond
-      ((numberp e) (if (dbt/db-i61-valid-p e) (res/Ok (dbt/DbInt e)) (res/Err "CHECK literal outside 61 bits")))
-      ((stringp e) (res/Ok (dbt/DbText e)))
-      ((f64p e) (res/Ok (dbt/DbReal e)))
-      ((symbolp e) (chk-col-ref (string-downcase (str e)) cols vs 0))
+      ((and (symbolp e) (not (eq e t))) (chk-col-ref (string-downcase (str e)) cols vs 0))
+      ((not (pairp e)) (sr/check-literal e))
       ((and (pairp e) (symbolp (car e)) (eq (car e) 'not) (pairp (cdr e)) (null (cdr (cdr e))))
        (match (chk-eval (car (cdr e)) cols vs)
          ((res/Err m) (res/Err m))
@@ -452,6 +459,10 @@
               ((res/Ok dbt/DbNull) (check-row-loop all-cols (cdr cs) vs))
               ((res/Ok _) (res/Err (dbt/DbErrConstraint (cat "CHECK on " cname " is not boolean: " chk))))))))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Post-Statement Reconciliation (exp.sql Rows -> DbTxn Ops)
+  ;; ---------------------------------------------------------------------------
+
   ;; Find the 0-based position of pk-col inside a schema's column list, returning -1 if missing.
   (def- find-pk-pos ((cols (list dbt/ColDef)) (pk-col str) (i i64)) -> i64
     (cond
@@ -459,49 +470,162 @@
       ((equal (dbt/coldef-name (car cols)) pk-col) i)
       (t (find-pk-pos (cdr cols) pk-col (fx+ i 1)))))
 
-  ;; True when two DbVal vectors contain element-wise identical values.
-  (def- row-vals-eq-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64) (n i64)) -> bool
+  ;; True when stored value v fits column cd. The projection keeps such a value unchanged (a bool as INTEGER 0/1);
+  ;; a schema-violating one (TEXT in an i64 column, an integer in a str column) is rewritten by column affinity.
+  (def- typed-val-p ((cd dbt/ColDef) (v dbt/DbVal)) -> bool
+    (let ((ty (dbt/coldef-type cd)))
+      (match v
+        (dbt/DbNull t)
+        ((dbt/DbInt _) (eq ty 'i64))
+        ((dbt/DbReal _) (eq ty 'f64))
+        ((dbt/DbText _) (eq ty 'str))
+        ((dbt/DbBool _) (eq ty 'bool))
+        ((dbt/DbBytes _) nil))))
+
+  ;; True when exp.sql value sv is the projected image of stored value v that fits its column (a bool as INTEGER 0/1,
+  ;; every other value unchanged, reals by f64=), so the statement left that column alone.
+  (def- typed-img-eq-p ((v dbt/DbVal) (sv sql/SqlValue)) -> bool
+    (match v
+      (dbt/DbNull (match sv (sql/SqlNull t) (_ nil)))
+      ((dbt/DbInt n) (match sv ((sql/SqlInt b) (= (sql/int64-v b) n)) (_ nil)))
+      ((dbt/DbBool x) (match sv ((sql/SqlInt b) (= (sql/int64-v b) (if x 1 0))) (_ nil)))
+      ((dbt/DbReal r) (match sv ((sql/SqlReal y) (f64= r y)) (_ nil)))
+      ((dbt/DbText s) (match sv ((sql/SqlText y) (equal s y)) (_ nil)))
+      ((dbt/DbBytes _) nil)))
+
+  ;; Exact equality of two exp.sql values: same storage class and payload, reals by f64=.
+  (def- sv-eq ((a sql/SqlValue) (b sql/SqlValue)) -> bool
+    (match a
+      (sql/SqlNull (match b (sql/SqlNull t) (_ nil)))
+      ((sql/SqlInt x) (match b ((sql/SqlInt y) (= (sql/int64-v x) (sql/int64-v y))) (_ nil)))
+      ((sql/SqlReal x) (match b ((sql/SqlReal y) (f64= x y)) (_ nil)))
+      ((sql/SqlText x) (match b ((sql/SqlText y) (equal x y)) (_ nil)))
+      ((sql/SqlBool x) (match b ((sql/SqlBool y) (eq x y)) (_ nil)))))
+
+  ;; True when some value of stored row vs does not fit its column, or the row's arity differs from the schema.
+  (def- vals-mistyped-p ((cols (list dbt/ColDef)) (vs (vec dbt/DbVal)) (i i64)) -> bool
     (cond
-      ((fx>= i n) t)
-      ((dbt/dbval-eq (at a i) (at b i)) (row-vals-eq-loop a b (fx+ i 1) n))
+      ((null cols) (not (fx= i (len vs))))
+      ((fx>= i (len vs)) t)
+      ((typed-val-p (car cols) (at vs i)) (vals-mistyped-p (cdr cols) vs (fx+ i 1)))
+      (t t)))
+
+  ;; True when some stored row of the table (keys pks) holds a value that does not fit its column.
+  (def- rows-mistyped-p ((cols (list dbt/ColDef)) (rows (map i64 dbt/DbRow)) (pks (list i64))) -> bool
+    (if (null pks)
+      nil
+      (let ((r (get rows (car pks))))
+        (if (and (not (null r)) (vals-mistyped-p cols (dbt/dbrow-vals r) 0))
+          t
+          (rows-mistyped-p cols rows (cdr pks))))))
+
+  ;; Every row of table tq in sdb as raw exp.sql values, in column order.
+  (def- select-raw ((sdb sql/SqlDb) (tq str)) -> (res/Result (list (vec sql/SqlValue)) dbt/DbErr)
+    (match (sql/sql-exec sdb (cat "SELECT * FROM " tq))
+      ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+      ((res/Ok run)
+       (let ((rl (sql/sqlrun-results run)))
+         (res/Ok (if (null rl) nil (sql/sqlresult-rows (car rl))))))))
+
+  ;; Primary key of one raw exp.sql row, failing closed on a non-integer key or one past 61 bits.
+  (def- raw-pk ((svs (vec sql/SqlValue)) (pk-pos i64)) -> (res/Result i64 dbt/DbErr)
+    (if (fx>= pk-pos (len svs))
+      (res/Err (dbt/DbErrConstraint "SQL write row arity does not match table schema"))
+      (match (at svs pk-pos)
+        ((sql/SqlInt b)
+         (let ((n (sql/int64-v b)))
+           (if (fixnump n)
+             (res/Ok n)
+             (res/Err (dbt/DbErrRange "SQL primary key outside signed 61-bit AlienDB domain")))))
+        (_ (res/Err (dbt/DbErrConstraint "SQL write produced non-integer primary key"))))))
+
+  ;; Pre-statement projected rows keyed by primary key (read back only for a table holding mistyped stored values).
+  (def- img-map-loop ((rows (list (vec sql/SqlValue))) (pk-pos i64) (acc (map i64 (vec sql/SqlValue))))
+      -> (map i64 (vec sql/SqlValue))
+    (if (null rows)
+      acc
+      (img-map-loop (cdr rows) pk-pos
+                    (match (raw-pk (car rows) pk-pos) ((res/Ok pk) (put acc pk (car rows))) ((res/Err _) acc)))))
+
+  ;; Per-table reconciliation inputs: the table, its key position and columns, the stored rows before the statement,
+  ;; and, when the table holds a mistyped stored value (read-back), every stored row's projected image by key.
+  (struct SyncCtx
+    (tid i64)
+    (pk-pos i64)
+    (cols (list dbt/ColDef))
+    (old-rows (map i64 dbt/DbRow))
+    (read-back bool)
+    (pre (map i64 (vec sql/SqlValue))))
+
+  ;; True when column i of a SQL-written row still holds the projected image of stored row old (empty when the key is
+  ;; new): typed-img-eq-p for a well-typed table, the exact image read back from the projection otherwise.
+  (def- col-unchanged-p ((sv sql/SqlValue) (old (vec dbt/DbVal)) (pre (vec sql/SqlValue)) (read-back bool) (i i64))
+      -> bool
+    (cond
+      ((fx>= i (len old)) nil)
+      (read-back (and (fx< i (len pre)) (sv-eq (at pre i) sv)))
+      (t (typed-img-eq-p (at old i) sv))))
+
+  ;; True when every column of SQL-written row svs still holds its pre-statement image, so it is a stored row the
+  ;; statement left untouched (checked without allocating, as most rows of a large table are untouched).
+  (def- row-untouched-p ((cols (list dbt/ColDef)) (svs (vec sql/SqlValue)) (old (vec dbt/DbVal))
+                         (pre (vec sql/SqlValue)) (read-back bool) (i i64)) -> bool
+    (cond
+      ((null cols) (fx= i (len svs)))
+      ((fx>= i (len svs)) nil)
+      ((col-unchanged-p (at svs i) old pre read-back i) (row-untouched-p (cdr cols) svs old pre read-back (fx+ i 1)))
       (t nil)))
 
-  ;; True when a SQL-written row equals the stored row for pk (so it is not rewritten to the WAL).
-  (def- row-unchanged-p ((old-rows (map i64 dbt/DbRow)) (pk i64) (vvec (vec dbt/DbVal))) -> bool
-    (let ((old (get old-rows pk)))
-      (if (null old)
-        nil
-        (let ((ov (dbt/dbrow-vals old)))
-          (and (fx= (len ov) (len vvec)) (row-vals-eq-loop ov vvec 0 (len vvec)))))))
+  ;; Native values of one inserted or changed SQL-written row: a column still holding its pre-statement image keeps
+  ;; the stored value (a bool, or a pre-existing value of another type, is never rewritten), a changed one is
+  ;; converted and coerced to the column type, failing closed.
+  (def- merge-row-loop ((cols (list dbt/ColDef)) (svs (vec sql/SqlValue)) (old (vec dbt/DbVal))
+                        (pre (vec sql/SqlValue)) (read-back bool) (i i64) (acc (list dbt/DbVal)))
+      -> (res/Result (vec dbt/DbVal) dbt/DbErr)
+    (cond
+      ((and (null cols) (fx= i (len svs))) (res/Ok (apply vec (reverse acc))))
+      ((or (null cols) (fx>= i (len svs)))
+       (res/Err (dbt/DbErrConstraint "SQL write row arity does not match table schema")))
+      ((col-unchanged-p (at svs i) old pre read-back i)
+       (merge-row-loop (cdr cols) svs old pre read-back (fx+ i 1) (cons (at old i) acc)))
+      (t
+       (match (sqlval->dbval (at svs i))
+         ((res/Err e) (res/Err e))
+         ((res/Ok v)
+          (match (coerce-col-val (car cols) v)
+            ((res/Err e) (res/Err e))
+            ((res/Ok cv) (merge-row-loop (cdr cols) svs old pre read-back (fx+ i 1) (cons cv acc)))))))))
 
-  ;; Stage puts ONLY for inserted or modified rows (avoids rewriting unchanged rows to the WAL), after coercing every
-  ;; row to the schema column types and enforcing the column CHECK constraints on each row that changed.
-  (def- sync-table-puts ((tx st/DbTxn) (tid i64) (pk-pos i64) (cols (list dbt/ColDef)) (old-rows (map i64 dbt/DbRow))
-                         (rows (list (list dbt/DbVal))) (seen (map i64 bool)))
+  ;; Stages the put for one SQL-written row with key pk unless it is a stored row the statement left untouched; an
+  ;; inserted or changed row must pass every column CHECK first.
+  (def- sync-row ((tx st/DbTxn) (ctx SyncCtx) (svs (vec sql/SqlValue)) (pk i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((cols (syncctx-cols ctx))
+           (rb (syncctx-read-back ctx))
+           (old-row (get (syncctx-old-rows ctx) pk))
+           (old (if (null old-row) (vec) (dbt/dbrow-vals old-row)))
+           (img (if rb (get (syncctx-pre ctx) pk) nil))
+           (pre (if (null img) (vec) img)))
+      (if (and (not (null old-row)) (row-untouched-p cols svs old pre rb 0))
+        (res/Ok tx)
+        (match (merge-row-loop cols svs old pre rb 0 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok vs)
+           (match (check-row-loop cols cols vs)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (st/db-txn-put tx (syncctx-tid ctx) (dbt/make-dbrow pk vs)))))))))
+
+  ;; Stage puts ONLY for inserted or modified rows (an untouched row, whose bools and pre-existing values exp.sql
+  ;; reads back in another type, is never rewritten to the WAL), recording every key the statement left in the table.
+  (def- sync-table-puts ((tx st/DbTxn) (ctx SyncCtx) (rows (list (vec sql/SqlValue))) (seen (map i64 bool)))
       -> (res/Result (pair st/DbTxn (map i64 bool)) dbt/DbErr)
     (if (null rows)
       (res/Ok (cons tx seen))
-      (match (coerce-row-loop cols (car rows) nil)
-        ((res/Err e)
-         ;; A row exp.sql returns verbatim is a pre-existing native row this statement did not touch: keep it as is.
-         (let ((raw (apply vec (car rows))))
-           (match (if (fx< pk-pos (len raw)) (at raw pk-pos) (dbt/DbNull))
-             ((dbt/DbInt pk) (if (row-unchanged-p old-rows pk raw)
-                               (sync-table-puts tx tid pk-pos cols old-rows (cdr rows) (put seen pk t))
-                               (res/Err e)))
-             (_ (res/Err e)))))
-        ((res/Ok vvec)
-         (match (at vvec pk-pos)
-           ((dbt/DbInt pk)
-            (if (row-unchanged-p old-rows pk vvec)
-              (sync-table-puts tx tid pk-pos cols old-rows (cdr rows) (put seen pk t))
-              (match (check-row-loop cols cols vvec)
-                ((res/Err e) (res/Err e))
-                ((res/Ok _)
-                 (match (st/db-txn-put tx tid (dbt/make-dbrow pk vvec))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok tx2) (sync-table-puts tx2 tid pk-pos cols old-rows (cdr rows) (put seen pk t))))))))
-           (_ (res/Err (dbt/DbErrConstraint "SQL write produced non-integer primary key"))))))))
+      (match (raw-pk (car rows) (syncctx-pk-pos ctx))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pk)
+         (match (sync-row tx ctx (car rows) pk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx2) (sync-table-puts tx2 ctx (cdr rows) (put seen pk t))))))))
 
   ;; Stage deletes for any PK that existed in base-snap but is absent after SQL DML execution.
   (def- sync-table-dels ((tx st/DbTxn) (tid i64) (old-pks (list i64)) (seen (map i64 bool)))
@@ -515,39 +639,42 @@
             ((res/Err e) (res/Err e))
             ((res/Ok tx2) (sync-table-dels tx2 tid (cdr old-pks) seen)))))))
 
-  ;; Reconcile one table's post-DML rows from sdb back into pure DbTxn staging ops.
-  (def- sync-one-table ((tx st/DbTxn) (sdb sql/SqlDb) (tid i64)) -> (res/Result st/DbTxn dbt/DbErr)
+  ;; Reconcile one table's rows after the statement (sdb) back into pure DbTxn staging ops; sdb-pre, the projection
+  ;; before the statement, is read back only when the table holds a mistyped stored value.
+  (def- sync-one-table ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (tid i64)) -> (res/Result st/DbTxn dbt/DbErr)
     (match (st/db-table-by-id (st/dbtxn-staging-snap tx) tid)
       ((res/Err e) (res/Err e))
       ((res/Ok td)
        (let* ((sc (st/tabledata-schema td))
-              (pk-pos (find-pk-pos (dbt/tableschema-cols sc) (dbt/tableschema-pk-col sc) 0)))
+              (cols (dbt/tableschema-cols sc))
+              (old-rows (st/tabledata-rows td))
+              (pk-pos (find-pk-pos cols (dbt/tableschema-pk-col sc) 0))
+              (old-pks (map-keys old-rows))
+              (read-back (rows-mistyped-p cols old-rows old-pks)))
          (if (fx< pk-pos 0)
            (res/Err (dbt/DbErrConstraint "table schema missing pk column"))
            (match (sr/sql-quote-ident (dbt/tableschema-name sc))
              ((res/Err e) (res/Err e))
              ((res/Ok tq)
-              (match (sql/sql-exec sdb (cat "SELECT * FROM " tq))
-                ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                ((res/Ok run)
-                 (let ((res-list (sql/sqlrun-results run)))
-                   (if (null res-list)
-                     (res/Ok tx)
-                     (match (convert-rows-loop (sql/sqlresult-rows (car res-list)) nil)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok drows)
-                        (match (sync-table-puts tx tid pk-pos (dbt/tableschema-cols sc) (st/tabledata-rows td) drows (map))
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok pr)
-                           (sync-table-dels (car pr) tid (map-keys (st/tabledata-rows td)) (cdr pr)))))))))))))))))
+              (match (if read-back (select-raw sdb-pre tq) (res/Ok nil))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pre-rows)
+                 (match (select-raw sdb tq)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok rows)
+                    (let ((ctx (make-syncctx tid pk-pos cols old-rows read-back (img-map-loop pre-rows pk-pos (map)))))
+                      (match (sync-table-puts tx ctx rows (map))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pr) (sync-table-dels (car pr) tid old-pks (cdr pr))))))))))))))))
 
   ;; Reconcile all tables from post-DML SqlDb back into pure DbTxn ops.
-  (def- sync-all-tables ((tx st/DbTxn) (sdb sql/SqlDb) (tids (list i64))) -> (res/Result st/DbTxn dbt/DbErr)
+  (def- sync-all-tables ((tx st/DbTxn) (sdb-pre sql/SqlDb) (sdb sql/SqlDb) (tids (list i64)))
+      -> (res/Result st/DbTxn dbt/DbErr)
     (if (null tids)
       (res/Ok tx)
-      (match (sync-one-table tx sdb (car tids))
+      (match (sync-one-table tx sdb-pre sdb (car tids))
         ((res/Err e) (res/Err e))
-        ((res/Ok tx2) (sync-all-tables tx2 sdb (cdr tids))))))
+        ((res/Ok tx2) (sync-all-tables tx2 sdb-pre sdb (cdr tids))))))
 
   ;; Stage one SQL statement in an existing transaction, preserving prior uncommitted mutations.
   (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
@@ -564,7 +691,7 @@
             (let* ((sdb2 (sql/sqlrun-db run))
                    (results (sql/sqlrun-results run))
                    (last-r (if (null results) nil (car (reverse results)))))
-              (match (sync-all-tables tx sdb2 tids)
+              (match (sync-all-tables tx sdb1 sdb2 tids)
                 ((res/Err e) (res/Err e))
                 ((res/Ok tx2)
                  (if (null last-r)
