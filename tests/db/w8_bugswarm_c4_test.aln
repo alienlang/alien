@@ -26,6 +26,7 @@
 (import exp.db.acr_cdc_durable :as cdc)
 (import exp.db.pager :as pg)
 (import exp.db.pg_w7_dispatch :as pgd)
+(import exp.db.pg_w8_ext :as pg8)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Assertion, PRNG, mutation & scratch helpers
@@ -935,7 +936,7 @@
   (recv-match ((:after 60000) t)))
 
 ;; Fuzz cases i..n-1 of mutated SQL through the W7 dispatcher entry points; returns the count of traps.
-(def- w7-fuzz ((snap st/DbSnap) (s pgd/W7Sess) (base (vec str)) (i i64) (n i64) (seed i64) (tr i64)) -> i64 (!io !try)
+(def- w7-fuzz ((snap st/DbSnap) (s pgd/W7Sess) (base (vec str)) (i i64) (n i64) (seed i64) (tr i64)) -> i64 (!io !try !actors)
   (if (fx>= i n) tr
     (let* ((m (mutate (vec-ref base (fxmod i (len base))) seed 16))
            (r (xa-try (lambda () -> bool
@@ -955,14 +956,16 @@
 (def- audit-w7 () -> bool (!io !try !actors)
   (let* ((s1 (vsql-snap (text-rows 0 12 nil)))
          (hub (spawn idle-hub nil))
-         (sess (pgd/w7-sess-new hub))
+         (w8hub (pg8/w8-hub-start))
+         (sess (pgd/w7-sess-new hub w8hub))
          (base (vec "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 3"
                     "SELECT id, emb <=> '[0.5, 1]' AS d FROM items WHERE cat = 1 ORDER BY emb <=> '[0.5, 1]' LIMIT 2"
                     "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY id) FROM items"
                     "EXPLAIN SELECT id FROM items WHERE id > 3"
                     "SELECT id FROM items WHERE id IN (SELECT id FROM items WHERE cat = 2)"
                     "SELECT '{\"a\": [1, 2]}'::jsonb -> 'a'"))
-         (tr (w7-fuzz s1 sess base 0 240 2468 0)))
+         (tr (w7-fuzz s1 sess base 0 240 2468 0))
+         (_ (pg8/w8-hub-stop w8hub)))
     (if (fx= tr 0) t
       (let ((_ (print (cat "  [AUDIT-FINDING] pg_w7_dispatch.aln (W8-2): " (str tr) " of 240 mutated statements trapped\n")))) t))))
 
