@@ -399,7 +399,7 @@
 
 ;; Check shared GNU/BSD shell behavior; alien-run names the otherwise implicit %i passthrough explicitly.
 (def mh-prelude-check ((st (list i64))) -> (list i64) (!io !fs-ro)
-  (let* ((a (mh-prelude-body (read-file "tools/xa_cli.aln") "xac-sh-portable-fns"))
+  (let* ((a (mh-prelude-body (read-file "tools/alien_cli/xa_cli_core.aln") "xac-sh-portable-fns"))
          (b (mh-prelude-body (read-file "tools/run/xa_run_core.aln") "xar-sh-portable-fns"))
          (c (mh-prelude-body (read-file "tools/xa_fmt.aln") "xaf-sh-portable-fns")))
     (mh-check st "MAC-LIVE-3: alien / alien-run / alien-fmt share one GNU+BSD shell prelude (st, cm_d, mv_t, cp_mode, os_lnk)"
