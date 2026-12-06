@@ -3237,7 +3237,7 @@ end of
                 end
             end
         end;
-        115 -> case (Opstr =:= "l.store") of
+        115 -> case ((Opstr =:= "l.store") orelse (Opstr =:= "l.store.vol")) of
             true -> xa_be_a64_emit_store(Args, nil, LocMap, Vmap, Fr, DataMap, St);
             false -> case (Opstr =:= "l.sub") of
                 true -> xa_be_a64_emit_alu_gpr(
@@ -4063,16 +4063,26 @@ end of
                                 false -> case (Opstr =:= "l.fcmp") of
                                     true -> xa_be_a64_emit_fcmp(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
                                     false -> case (Opstr =:= "l.fence") of
-                                        true -> Ord = begin
-                                            H = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "ord"),
-                                            case (H =:= nil orelse H =:= []) of
-                                                true -> "sc";
-                                                false -> al_str(al_cdr(H))
+                                        true -> IoOrd = xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins)),
+                                        case (IoOrd =:= "io-acq") of
+                                            true -> xa_be_a64_emit(['dmb-oshld'], St);
+                                            false -> case (IoOrd =:= "io-rel") of
+                                                true -> xa_be_a64_emit(['dmb-osh'], St);
+                                                false -> case (IoOrd =:= "io-seq") of
+                                                    true -> xa_be_a64_emit(['dsb-sy'], St);
+                                                    false -> Ord = begin
+                                                        H = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "ord"),
+                                                        case (H =:= nil orelse H =:= []) of
+                                                            true -> "sc";
+                                                            false -> al_str(al_cdr(H))
+                                                        end
+                                                    end,
+                                                    case ((Ord =:= "sc") orelse (Ord =:= "acqrel")) of
+                                                        true -> xa_be_a64_emit(['dmb-ish'], St);
+                                                        false -> St
+                                                    end
+                                                end
                                             end
-                                        end,
-                                        case ((Ord =:= "sc") orelse (Ord =:= "acqrel")) of
-                                            true -> xa_be_a64_emit(['dmb-ish'], St);
-                                            false -> St
                                         end;
                                         false -> error(("Unsupported AIR-L instruction in xa_be_a64: " ++ Opstr))
                                     end

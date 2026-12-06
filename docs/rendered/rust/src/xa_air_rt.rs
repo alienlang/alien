@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1595,10 +1595,65 @@ pub fn xa_air_rt_s_put_w(w: Val, off: Val, mode: Val, ptr: Val, len_2: Val, idx:
     }
 }
 
-/// Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
-pub fn xa_air_rt_s_call_leaf(fnm: Val, vals: Val, st: Val) -> Val {
+/// Checks both the mapping base and the byte offset for natural alignment, then bounds.
+/// Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
+pub fn xa_air_rt_s_mmio_checked(w: Val, len_2: Val, base: Val, idx: Val, val: Val, st: Val) -> Val {
+    let mask = (if (w == 4) { 3 } else { (if (w == 8) { 7 } else { panic!("{}", "xa-air-rt: invalid MMIO width") }) });
+    let native_p = if al_truthy(&(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))) {
+        panic!("{}", "Alien-S: MMIO is not supported on wasm32")
+    } else {
+        true
+    };
+    let bits = xa_air_rt_emit1("mo_", "i64", "l.or", vec![base, idx], st);
+    let low = xa_air_rt_emit1("ma_", "i64", "l.and", vec![head(head(bits)), vec![sym("imm-i"), mask]], tail(bits));
+    let checks = cons(
+        vec!["l.ne", head(head(low)), vec![sym("imm-i"), 0]],
+        xa_air_rt_s_idx_specs("both", len_2, idx, w)
+    );
+    let checks_2 = if (al_truthy(&(val)) && (w == 4)) {
+        xa_append_fast(checks, vec![vec!["l.ugt", val, vec![sym("imm-i"), 4294967295]]])
+    } else {
+        checks
+    };
+    xa_air_rt_s_guarded(checks_2, tail(low))
+}
+
+/// Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
+pub fn xa_air_rt_s_mmio_load(w: Val, vals: Val, st: Val) -> Val {
+    let ptr = head(nth(0, vals));
+    let idx = head(nth(3, vals));
+    let st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, None, st);
+    let ty = xa_air_rt_s_width_ty(w);
+    let ld = xa_air_rt_emit1("mv_", ty, "l.load.vol", vec![vec![sym("imm-type"), ty], ptr, idx], st1);
+    if (w == 8) {
+        ld
+    } else {
+        xa_air_rt_emit1("cv_", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], head(head(ld))], tail(ld))
+    }
+}
+
+/// Issues a single volatile register write (never a read/modify/write) after validation.
+pub fn xa_air_rt_s_mmio_put(w: Val, vals: Val, st: Val) -> Val {
+    let ptr = head(nth(0, vals));
+    let idx = head(nth(3, vals));
+    let val = head(nth(4, vals));
+    let st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, val, st);
+    let ty = xa_air_rt_s_width_ty(w);
+    let v = if (w == 8) {
+        cons(val, st1)
+    } else {
+        {
+            let tr = xa_air_rt_emit1("cv_", ty, "l.trunc", vec![vec![sym("imm-type"), ty], val], st1);
+            cons(head(head(tr)), tail(tr))
+        }
+    };
+    xa_air_rt_emit0("l.store.vol", vec![vec![sym("imm-type"), ty], ptr, idx, head(v)], tail(v))
+}
+
+/// Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
+pub fn xa_air_rt_s_call_leaf(callee: Val, vals: Val, st: Val) -> Val {
     let ops = xa_air_rt_collect_ops(vals, None);
-    xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons(vec![sym("imm-sym"), fnm], ops), vec![vec!["nogc", true], vec!["eff", 99]], st)
+    xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons(vec![sym("imm-sym"), head(callee)], ops), vec![vec!["nogc", true], vec!["eff", (if al_truthy(&(tail(callee))) { 227 } else { 99 })]], st)
 }
 
 /// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
@@ -1636,6 +1691,8 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_s_load_u64(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("s-load-w")) {
         xa_air_rt_s_load_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
+    } else if (kind == sym("s-mmio-load")) {
+        xa_air_rt_s_mmio_load(extra, vals, st)
     } else if (kind == sym("s-call-leaf")) {
         xa_air_rt_s_call_leaf(extra, vals, st)
     } else if (kind == sym("load")) {
@@ -1747,6 +1804,8 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_s_byte_put(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     } else if (kind == sym("s-put-w")) {
         xa_air_rt_s_put_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
+    } else if (kind == sym("s-mmio-put")) {
+        xa_air_rt_s_mmio_put(extra, vals, st)
     } else if (kind == sym("store")) {
         xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("store-rel")) {
@@ -2513,8 +2572,10 @@ fn xa_air_rt_step_expr_mem(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("s-load-u64"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), None, kstk, st)
     } else if (hd == "xa-s-load-w") {
         xa_air_rt_eval_args(sym("s-load-w"), vec![nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), None, kstk, st)
-    } else if (hd == "xa-s-call-leaf") {
-        xa_air_rt_eval_args(sym("s-call-leaf"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+    } else if (hd == "xa-s-mmio-load") {
+        xa_air_rt_eval_args(sym("s-mmio-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    } else if ((hd == "xa-s-call-leaf") || (hd == "xa-s-call-leaf-sync")) {
+        xa_air_rt_eval_args(sym("s-call-leaf"), cons(xa_air_rt_lbl_str(nth(1, form)), (hd == "xa-s-call-leaf-sync")), tail(tail(form)), None, kstk, st)
     } else if (hd == "load") {
         let mty = xa_air_rt_parse_ty(nth(1, form));
         let fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form));
@@ -2803,6 +2864,8 @@ fn xa_air_rt_step_stmt_ctl(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("s-byte-put"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), true, kstk, st)
     } else if (hd == "xa-s-put-w") {
         xa_air_rt_eval_args(sym("s-put-w"), vec![nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), true, kstk, st)
+    } else if (hd == "xa-s-mmio-put") {
+        xa_air_rt_eval_args(sym("s-mmio-put"), nth(1, form), tail(tail(form)), true, kstk, st)
     } else {
         xa_air_rt_step_stmt_mem(hd, form, kstk, st)
     }

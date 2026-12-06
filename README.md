@@ -8,7 +8,7 @@
 
 # The Alien Stack
 
-**One pure, native, formally verifiable language across systems, databases, web, mobile, ML, and analytics, with automatic rendering into TypeScript, Python, Swift, Kotlin, SQL, Rust, Go, C++20, and Erlang so humans never have to read Lisp.**
+**One pure, native, formally verifiable language across systems, databases, web, mobile, ML, analytics, and operating systems, with automatic rendering into TypeScript, Python, Swift, Kotlin, SQL, Rust, Go, C++20, and Erlang so humans never have to read Lisp.**
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
@@ -20,6 +20,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
 | **[4. Mobile (Alien-Mobile)](#4-mobile-alien-mobile)** | SwiftUI, Android SDK/Compose, React Native | 0.17 ms iOS / 0.33 ms Android frames; 108x faster iOS & 234x faster Android live edits with preserved state | [Mobile Guide](docs/EXP-MOBILE.md) · [Examples](examples/mobile/README.md) |
 | **[5. Machine Learning (Alien-ML)](#5-machine-learning-alien-ml)** | PyTorch, Triton, CUDA C++, NCCL glue | 53/7/0 (0 PyTorch wins) on A100-80GB 60-cell Llama-3 inference; 140/144 (97.2%) on 192-vCPU Genoa CPU; 1.05x-3.70x 4xA100 TP2/TP4 | [Alien-ML Guide](docs/ML-GUIDE.md) |
 | **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** | DuckDB, Polars, DataFusion, ETL glue | Beats DuckDB, Polars, DataFusion & SQLite on Q1-Q10 (0.16 ms Q1) & 22/22 TPC-H SF1; 60M-row A100 GPU OLAP 40.1x-65.7x DuckDB; 1B-row 8xA100 Q6 in 1.86 ms | [AlienDW Guide](docs/ALIEN-DW-GUIDE.md) |
+| **[7. Operating System (AlienOS)](#7-operating-system-alienos)** | C microkernels, Go/Node IPC glue, POSIX ambient authority | 140.4 ns IPC (2.64x Go), 10.32M req/s fan-out (1.49x Go), 3.61 us actor recovery; bare-metal `/dev/kvm` Ring-0 `cap_check` & `pte_map` beat C `-O3` by 10% | [AlienOS API](docs/ALIEN-OS-API.md) · [Design](docs/ALIEN-OS-DESIGN.md) |
 
 > **Try the Full Alien Stack Live in Your Browser (Zero Server):** Launch the **[AlienPic Full-Stack Wasm Playground](https://yariv.github.io/alien/playground/)**, running real **Alien-UI**, **AlienWeb**, **AlienDB** (MVCC + AlienGraph + WAL), **AlienDW** (columnar `ALNDW1` SQL analytics up to 50K events), **Alien-ML** (live in-browser `DCNv2` + 2-head Virality training & real-time feed re-ranking), and an on-demand quantized **Mini-GPT** agentic assistant 100% client-side in WebAssembly ([Playground README](examples/alienpic/playground/README.md) · [Design Doc](docs/ALIENPIC-PLAYGROUND-DESIGN.md)).
 
@@ -452,6 +453,14 @@ fun view(s: State): Any? {
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg">
+    <img src="docs/assets/alien-ml-icon.svg" alt="Alien-ML icon" width="40">
+  </picture>
+</p>
+
 ## 5. Machine Learning (Alien-ML)
 
 **Alien-ML (`lib/exp/ml/`, 134 modules; `ext/ml/`)** is a unified ML stack for pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM or compile-time CUDA SDK), Metal & Vulkan compute backends, distributed training, and quantized LLM serving in one language, adding zero bytes to core Alien.
@@ -574,6 +583,128 @@ ORDER BY region ASC
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg">
+    <img src="docs/assets/alien-os-icon.svg" alt="AlienOS icon" width="40">
+  </picture>
+</p>
+
+## 7. Operating System (AlienOS)
+
+**AlienOS (`lib/exp/os*.aln`, 8 modules; `examples/alien_os/`)** is a capability-injected, three-layer microkernel OS architecture and SDK: **Layer 0** freestanding Typed `Alien-S` kernel primitives (zero GC, zero safepoints, bounds-checked slices), **Layer 1** hardware MMU/IOMMU isolated ACR domains, and **Layer 2** statically verified Software-Isolated Processes (SIPs) backed by the capability-free MIR verifier (`alien-ir-verify --strict-unpriv`).
+
+- **Hardware Ring-0/Ring-3 & Scheduler Speed:** On AMD EPYC Genoa x86-64, Alien ACR beats Go channels on IPC ping-pong (**140.4 ns** vs `371.1 ns`, **2.64x faster**) and 4-CPU fan-out/fan-in (**10.32M** vs `6.92M` completed req/s, **1.49x faster**), with **3.61 us** supervised actor recovery ([results](bench/alien_os/results.json); real AArch64 ELFs also verified under QEMU 11.0.3). In real hardware `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET` benchmarks (`bench/alien_os/kvm_results.json`), compiled Typed Alien-S Layer-0 handlers beat bare-metal C (`gcc -O3`) on **`cap_check`** (`47.3` vs `52.5` cyc, **10% faster**), **`pte_map`** (`47.5` vs `52.7` cyc, **10% faster**), and **`ipc_send_recv`** (`94.0` vs `100.6` cyc, **7% faster**), and tie C on null `SYSCALL`/`SYSRET` (`52.3` vs `52.3` cyc, at the `47.0`-cyc hardware floor).
+- **Zero Ambient Authority by Construction:** Tier-1 user-space apps (`exp.os`) compile strictly under `--caps none`: they receive only explicit typed capabilities (`DirCap`, `FileCap`, `TxCap`/`RxCap`, `FrameCap`, `ClockCap`, `ConsoleCap`) in an `AppCtx` bag, attenuate rights (`os-attenuate-ro`), move linear IPC frames with kernel-enforced use-after-move trapping (`ERR_MOVED`), and run identically on the pure reference microkernel (`exp.os_ref`), the zero-import Wasm32 live browser kernel (`examples/alien_os/os_wasm_live.aln`), and the scoped POSIX host adapter (`exp.os_host`).
+- **Live Browser Kernel & Multi-Domain Isolation:** Compiles into a zero-import stateful Wasm32 kernel (`examples/alien_os/os_wasm_live.aln`, also embedded in the [AlienPic Playground](examples/alienpic/playground/README.md) to boot 10 isolated domains from a declarative JSON manifest) with 3 pure SDK apps (`app-cat`, `app-pipe`, `app-monitor`); the `/dev/kvm` harness additionally certifies 16/16 bounds/range trap probes (8 KVM Ring-0 + 8 host direct-call) and a 200k-step differential syscall fuzzer.
+
+**Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[Three-Layer Architecture Design](docs/ALIEN-OS-DESIGN.md)** · **[Runnable Prototype & Wasm32 Demo](examples/alien_os/README.md)**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-arch-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-arch.svg">
+    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="760">
+  </picture>
+</p>
+
+**Alien** (pure `--caps none` capability-injected app: attenuates `root` to read-only, prints `etc/motd`, and verifies the kernel rejects writes):
+
+```lisp
+(import exp.os :as os)
+
+;; Chain one kernel request, exiting with code 1 on capability denial.
+(def- step-ok ((req os/OsReq) (k (fn (any) os/OsProg))) -> os/OsProg
+  (os/os-do req (lambda ((r os/OsRes)) -> os/OsProg
+    (if (os/osres-ok r) (funcall k (os/osres-val r)) (os/os-exit 1 (os/osres-err r))))))
+
+;; Pure capability-injected AlienOS app (--caps none, zero ambient authority).
+(def read-motd ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root"))
+        (con  (os/os-bag-console ctx "console")))
+    (cond
+      ((null root) (os/os-exit 1 "missing root DirCap"))
+      ((null con)  (os/os-exit 1 "missing ConsoleCap"))
+      (t
+       (step-ok (os/os-attenuate-ro root) (lambda (ro)
+         (step-ok (os/os-open-at ro "etc/motd" 1) (lambda (f)
+           (step-ok (os/os-read f) (lambda (txt)
+             (step-ok (os/os-println con txt) (lambda (_p)
+               (os/os-do (os/os-write f "tamper") (lambda ((w os/OsRes)) -> os/OsProg
+                 (if (os/osres-ok w)
+                   (os/os-exit 2 "unexpected write on RO handle")
+                   (os/os-exit 0 (cat "RO write denied: " (os/osres-err w))))))))))))))))))
+```
+
+**Rendered Rust** (`build/alien-render --lang rust`, semantics helper prelude elided):
+
+```rust
+use exp::os as os;
+
+/// Chain one kernel request, exiting with code 1 on capability denial.
+// local
+fn step_ok(req: os::Osreq, k: impl Fn(Val) -> os::Osprog) -> os::Osprog {
+    os::os_do(
+        req,
+        (|r: os::Osres| -> os::Osprog {
+            if al_truthy(&(os::osres_ok(r))) {
+                k(os::osres_val(r))
+            } else {
+                os::os_exit(1, os::osres_err(r))
+            }
+        })
+    )
+}
+
+/// Pure capability-injected AlienOS app (--caps none, zero ambient authority).
+pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
+    let root = os::os_bag_dir(ctx, "root");
+    let con = os::os_bag_console(ctx, "console");
+    if root.is_none() {
+        os::os_exit(1, "missing root DirCap")
+    } else if con.is_none() {
+        os::os_exit(1, "missing ConsoleCap")
+    } else {
+        step_ok(os::os_attenuate_ro(root), (|ro| {
+            step_ok(os::os_open_at(ro, "etc/motd", 1), (|f| {
+                step_ok(os::os_read(f), (|txt| {
+                    step_ok(os::os_println(con, txt), (|_p| {
+                        os::os_do(
+                            os::os_write(f, "tamper"),
+                            (|w: os::Osres| -> os::Osprog {
+                                if al_truthy(&(os::osres_ok(w))) {
+                                    os::os_exit(2, "unexpected write on RO handle")
+                                } else {
+                                    os::os_exit(0, concat("RO write denied: ", os::osres_err(w)))
+                                }
+                            })
+                        )
+                    }))
+                }))
+            }))
+        }))
+    }
+}
+```
+
+![AlienOS benchmark: pinned IPC, fan-out, recovery, and primitive controls](docs/assets/bench-os.svg)
+
+| Bare-Metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET` (1M iters x 27 pooled rounds) | Alien-S (Ring 0) | Bare-Metal C `-O3` (Ring 0) | vs. C `-O3` | Host Linux Syscall Context\* |
+|---|---:|---:|---:|---:|
+| **Null `SYSCALL`/`SYSRET`** (`hw_floor`: `47.0` cyc) | **52.3 cyc** (`33.8 ns`) | 52.3 cyc (`33.8 ns`) | **1.00x** | `getpid`: 89.2 cyc |
+| **`cap_check`** (capability lookup & rights check) | **47.3 cyc** (`30.5 ns`) | 52.5 cyc (`33.9 ns`) | **10% faster** | `fcntl(F_GETFD)`: 100.8 cyc |
+| **`pte_map`** (64-bit page-table entry map) | **47.5 cyc** (`30.7 ns`) | 52.7 cyc (`34.1 ns`) | **10% faster** | `mprotect` 4 KiB: 1,104.1 cyc |
+| **`ipc_send_recv`** (bounded ring send + receive) | **94.0 cyc** (`60.8 ns`) | 100.6 cyc (`65.0 ns`) | **7% faster** | `eventfd` w+r: 246.2 cyc |
+| **`cap_mint_check_revoke`** | 148.0 cyc (`95.6 ns`) | **143.2 cyc** (`92.6 ns`) | 1.03x | — |
+| **`frame_alloc_free`** (bitmap frame allocator) | 116.8 cyc (`75.5 ns`) | **108.7 cyc** (`70.2 ns`) | 1.07x | `mmap`+`munmap`: 3,161.5 cyc |
+
+*\*Honest isolation-layer note: Alien-S and bare-metal C run identical Ring-0 handlers behind the exact same `SYSCALL`/`SYSRET` entry stub and bounds checks (`bench/alien_os/kvm/README.md`). Host Linux syscalls (`getpid`, `fcntl`, `mprotect`, `eventfd`, `mmap`/`munmap`) traverse a full general-purpose kernel and are shown for context rather than as equivalent minimal stubs; similarly, ACR actor heaps, Linux processes (`fork`/`waitpid`), and Node Workers represent distinct isolation boundaries.*
+
+**Deep links:** [AlienOS App API & SDK](docs/ALIEN-OS-API.md) · [Three-Layer Architecture](docs/ALIEN-OS-DESIGN.md#2-three-layer-alienos-architecture) · [Typed Alien-S Layer-0 Primitives](docs/ALIEN-S.md) · [Stateful Wasm32 Kernel](examples/alien_os/os_wasm_live.aln) · [IPC & Scheduler Benchmarks](bench/alien_os/README.md) · [Bare-Metal `/dev/kvm` Benchmarks](bench/alien_os/kvm/README.md)
+
+---
+
 ## Quickstart
 
 On a machine with a prebuilt `build/alien-compiler` (or run `make bootstrap` once on a fresh Linux x86-64 or macOS Apple Silicon host):
@@ -601,6 +732,7 @@ make check        # Full gate: test + examples + formal proof verification
 | **[Alien-Mobile Guide](docs/EXP-MOBILE.md)** | Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/mobile/`): checked frontend, `AMBC v1` hot-reload VM, freestanding AOT C11, and [`AlienPic`](examples/alienpic/README.md) |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP distributed training, quantized LLM serving, and 158 proofs |
 | **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)** | Columnar lakehouse (`lib/exp/dw/`, 37 modules): `ALNDW1`/Arrow/Parquet/Iceberg v2, full SQL-99 + PGWire v3.0, 1B-row multi-GPU PTX OLAP, multimodal BM25+HNSW+TSDB, and 60 Lean proofs |
+| **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** | Zero-ambient-authority capability OS SDK (`lib/exp/os*.aln`, `--caps none`), linear IPC, capability-gated VFS, stateful Wasm32 kernel, and [three-layer microkernel design](docs/ALIEN-OS-DESIGN.md) |
 | **[Verification & Security](docs/verification-and-security.md)** | Plain-English guide to formal verification, real bugs caught, `--verify-native`, Lean 4 extraction, E-graph `--opt`, capabilities, and W^X / `seccomp-bpf` sandboxes |
 | **[Cryptography](docs/CRYPTOGRAPHY.md)** | Zero-dependency crypto stack (`exp.crypto`, TLS 1.3, X.509, SCRAM-SHA-256), RFC enforcement, constant-time assurance matrix, and explicit security disclaimers |
 | **[Multi-Target & C-ABI](docs/MULTI-TARGET.md)** | All 10 native & WebAssembly targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and Android AARs |
@@ -620,6 +752,6 @@ make check        # Full gate: test + examples + formal proof verification
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and Alien-Mobile (`ext/mobile/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML examples (`examples/ml/`), 8 Alien-Mobile examples (`examples/mobile/`), AlienWeb examples (`examples/web/`), the AlienOS microkernel prototype (`examples/alien_os/`), and the [`AlienPic`](examples/alienpic/README.md) cross-platform app (`examples/alienpic/`).
 - [`docs/`](docs/): Stack user guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and auto-generated multi-language source views ([`docs/rendered/`](docs/rendered/)).
-- [`bench/`](bench/): 7-language Mini-Alien suite (`make bench`), 6-language ACR concurrency suite (`bench/acr/`), stack suites (`bench/db/`, `bench/web/`, `bench/mobile/`, `bench/ml/`, `bench/dw/`), and machine-checked proof suites (`bench/verify/`).
+- [`bench/`](bench/): 7-language Mini-Alien suite (`make bench`), 6-language ACR concurrency suite (`bench/acr/`), stack suites (`bench/db/`, `bench/web/`, `bench/mobile/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`), and machine-checked proof suites (`bench/verify/`).
 - [`tests/`](tests/): 24-phase compiler/runtime regression suite (`tests/regress/`) and per-pillar/subsystem test, fuzz, and chaos suites (`tests/{acr,compiler,crypto,db,web,mobile,ml,dw,multi_target}/`).
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.

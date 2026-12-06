@@ -2123,7 +2123,7 @@ xa_be_a64_store_to_mem(Ty, BaseReg, Disp, OpVal, AtomP, LocMap, Vmap, Fr, DataMa
         end
     end.
 
-%% Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
+%% Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 xa_be_a64_emit_store(Args, AtomP, LocMap, Vmap, Fr, DataMap, St) ->
     HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
     Rem = case al_truthy(HasTy) of

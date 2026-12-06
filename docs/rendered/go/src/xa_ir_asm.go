@@ -598,6 +598,12 @@ func xaOpId(op any) int64 {
 			} else {
 				return xaOpIdBad(op)
 			}
+		case 102:
+			if alEqual(op, "fence") {
+				return 186
+			} else {
+				return xaOpIdBad(op)
+			}
 		case 105:
 			if alEqual(op, "imul-rr") {
 				return 37
@@ -2502,6 +2508,7 @@ func xaPeepO2EmitOp2(prev any, op1 any, ins any, acc any, rem any) any {
 		(alHead(alTail(alTail(prev))) == alHead(alTail(alTail(alTail(ins)))))) {
 		return xaPeepO2FoldStoreload(alHead(alTail(alTail(alTail(prev)))), alHead(alTail(ins)), acc, rem)
 	} else if ((op1 == 2) &&
+		(alHead(alTail(alTail(ins))) == 5) &&
 		(alHead(alTail(prev)) == alHead(alTail(ins))) &&
 		(alHead(alTail(alTail(prev))) == alHead(alTail(alTail(ins)))) &&
 		(alHead(alTail(alTail(alTail(prev)))) == alHead(alTail(alTail(alTail(ins))))) &&
@@ -3254,7 +3261,7 @@ func xaGcdMemop(ins any) any {
 func xaGcdRegpos(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150:
+	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186:
 		return nil
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163:
 		return []any{1, 2}
@@ -4769,6 +4776,18 @@ func xaGasInstHigh(op any, ins any) any {
 		)
 	case 181:
 		return xaGasXx("  pcmpgtb ", nth(1, ins), nth(2, ins))
+	case 186:
+		__xar_case_k_2 := nth(1, ins)
+		switch __xar_case_k_2 {
+		case 0:
+			return "  lfence\n"
+		case 1:
+			return "  sfence\n"
+		case 2:
+			return "  mfence\n"
+		default:
+			panic(alCat("xa-gas-inst: invalid fence kind: ", alStr(nth(1, ins))))
+		}
 	default:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
 	}

@@ -248,10 +248,10 @@
       (list 9 "rt_b_cons")
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 25. R3 jump-table spoof: clobbering jmp-r target reg r11 between (44 11 ...) and (60 11)
-    (xav-amir-neg "air-mir-neg-jtbl-clobber-spoof" "xfn_aneg25" 1 t
+    (xav-amir-neg-jtbl "air-mir-neg-jtbl-clobber-spoof" "xfn_aneg25" 1 t '(("xjtbl_0" "xjta_0"))
       (list 0 "xfn_aneg25")
       (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 12 4 64)
-      (list 15 11 "xjtbl_0") (list 44 11 11 0) (list 4 11 12345) (list 60 11)
+      (list 4 0 0) (list 15 11 "xjtbl_0") (list 44 11 11 0) (list 4 11 12345) (list 60 11)
       (list 0 "xjta_0") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 26. R1 fixnum tag-guard spoof: jne targets the immediately following block (fall-blk == slow)
     (xav-amir-neg "air-mir-neg-fx-guard-self-fallthrough" "xfn_aneg26" 2 t
@@ -1154,7 +1154,7 @@
       (list 0 "xfn_aneg144")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 145. ... and an allocation-pointer (r12) copy
     (xav-amir-neg "air-mir-neg-fx-guard-alloc-copy" "xfn_aneg145" 2 t
       (list 0 "xfn_aneg145")
@@ -1167,7 +1167,7 @@
       (list 0 "xfn_aneg146")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -56 0) (list 2 1 5 -56) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 147. A guard on a reload of a raw slot proves the register, but leaves the raw slot itself raw
     (xav-amir-neg "air-mir-neg-fx-guard-slot-raw-slot" "xfn_aneg147" 2 t
       (list 0 "xfn_aneg147")
@@ -1219,7 +1219,7 @@
       (list 0 "xfn_aneg151")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 152. ... nor an allocation-pointer (r12) copy laundered through imul
     (xav-amir-neg "air-mir-neg-fx-guard-alloc-imul-launder" "xfn_aneg152" 2 t
       (list 0 "xfn_aneg152")
@@ -1231,7 +1231,7 @@
       (list 0 "xfn_aneg153")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -56 0) (list 2 1 5 -56) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 154. Zero-equality refinement applies only on the ZF=1 edge: a raw sete/movzx flag stays raw on the nonzero edge
     (xav-amir-neg "air-mir-neg-zero-guard-polarity" "xfn_aneg154" 2 t
       (list 0 "xfn_aneg154")
@@ -1244,7 +1244,7 @@
       (list 0 "xfn_aneg155")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 5) (list 28 0 0) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 155b. Fixnum-constant equality guard rejects non-tag-0 constants such as nil (7)
     (xav-amir-neg "air-mir-neg-fixconst-guard-nontag0" "xfn_aneg146" 2 t
       (list 0 "xfn_aneg146")

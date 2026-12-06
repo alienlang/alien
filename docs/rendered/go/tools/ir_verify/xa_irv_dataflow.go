@@ -927,7 +927,7 @@ func xavInstRwMasks(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 20, 21, 46, 47, 48, 49, 50, 51, 75, 105:
+	case 0, 5, 6, 7, 8, 20, 21, 46, 47, 48, 49, 50, 51, 75, 105, 186:
 		return alValues(0, 0, 0, 0)
 	case 1:
 		return alValues(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
@@ -1099,12 +1099,17 @@ func xavTaintGcLoop(slot int64, endSlot int64, rslots XaiRslotsMap) XaiRslotsMap
 	if (slot > endSlot) {
 		return rslots
 	} else {
-		return xavTaintGcLoop(alWrap((slot + 8)), endSlot, xavRsPut(rslots, slot, true))
+		return xavTaintGcLoop(
+			alWrap((slot + 8)),
+			endSlot,
+			func() any { if alEq(xavRsGet(rslots, slot), alSym("clob")) { return rslots }; return xavRsPut(rslots, slot, true) }(),
+		)
 	}
 }
 
 // Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+// call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
 func xavTaintStoreLoop(slot int64, endSlot int64, lo int64, hi int64, rslots XaiRslotsMap) XaiRslotsMap {
 	if (slot > endSlot) {
 		return rslots
@@ -1114,7 +1119,15 @@ func xavTaintStoreLoop(slot int64, endSlot int64, lo int64, hi int64, rslots Xai
 			endSlot,
 			lo,
 			hi,
-			func() any { if (((slot < lo) || (alWrap((slot + 8)) > hi)) && alEq(xavRsGet(rslots, slot), alSym("uninit"))) { return rslots }; return xavRsPut(rslots, slot, true) }(),
+			func() any {
+				tag := xavRsGet(rslots, slot)
+				if (alEq(tag, alSym("clob")) ||
+					(((slot < lo) || (alWrap((slot + 8)) > hi)) && alEq(tag, alSym("uninit")))) {
+					return rslots
+				} else {
+					return xavRsPut(rslots, slot, true)
+				}
+			}(),
 		)
 	}
 }
@@ -1131,7 +1144,7 @@ func xavTaintStoreRange(lo int64, hi int64, rslots XaiRslotsMap) XaiRslotsMap {
 }
 
 // Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-// slots already known to hold raw values stay raw.
+// slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
 func xavUninitRangeLoop(off any, end any, rslots any, keepRaw any) any {
 	if (off < end) {
 		return rslots
@@ -1139,7 +1152,14 @@ func xavUninitRangeLoop(off any, end any, rslots any, keepRaw any) any {
 		return xavUninitRangeLoop(
 			alWrap((off - 8)),
 			end,
-			func() any { if (alTruthy(keepRaw) && alEq(xavRsGet(rslots, off), true)) { return rslots }; return xavRsPut(rslots, off, alSym("uninit")) }(),
+			func() any {
+				tag := xavRsGet(rslots, off)
+				if (alEq(tag, alSym("clob")) || (alTruthy(keepRaw) && alEq(tag, true))) {
+					return rslots
+				} else {
+					return xavRsPut(rslots, off, alSym("uninit"))
+				}
+			}(),
 			keepRaw,
 		)
 	}
@@ -1935,7 +1955,7 @@ func xavGprWriteSuperset(ins []any) int64 {
 		return 16
 	case 19:
 		return (xavBitm(xavI1(ins)) | 16)
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 186:
 		return 0
 	default:
 		_r, wm, _xr, _xw := xavAmirRwMasks(ins)

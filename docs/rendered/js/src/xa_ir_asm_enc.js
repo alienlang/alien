@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 231 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -370,6 +370,7 @@ function xaInstSize(ins, pos) {
     }
     case 104n:
     case 105n:
+    case 186n:
     {
       return 3n;
     }
@@ -1497,10 +1498,38 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEncXxRaw(102n, 100n, nth(1n, ins), nth(2n, ins), acc);
     }
+    case 184n:
+    {
+      throw new Error("xa-enc-inst-raw: op 184 is reserved/unsupported");
+    }
+    case 185n:
+    {
+      throw new Error("xa-enc-inst-raw: op 185 is reserved/unsupported");
+    }
+    case 186n:
+    {
+      return xaEncFenceRaw(nth(1n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
     }
+  }
+}
+
+/**
+ * Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
+ * Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+ */
+function xaEncFenceRaw(k, acc) {
+  if ((k === 0n)) {
+    return cons(xaPk3(15n, 174n, 232n), acc);
+  } else if ((k === 1n)) {
+    return cons(xaPk3(15n, 174n, 248n), acc);
+  } else if ((k === 2n)) {
+    return cons(xaPk3(15n, 174n, 240n), acc);
+  } else {
+    throw new Error(("xa-enc-fence-raw: invalid fence kind (expected 0=lfence, 1=sfence, 2=mfence): " + al_str(k)));
   }
 }
 

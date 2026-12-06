@@ -554,6 +554,14 @@ function xaOpId(op) {
           return xaOpIdBad(op);
         }
       }
+      case 102n:
+      {
+        if (al_equal(op, "fence")) {
+          return 186n;
+        } else {
+          return xaOpIdBad(op);
+        }
+      }
       case 105n:
       {
         if (al_equal(op, "imul-rr")) {
@@ -2927,6 +2935,7 @@ function xaPeepO2EmitOp2(prev, op1, ins, acc, rem) {
     (head(tail(tail(prev))) === head(tail(tail(tail(ins))))))) {
     return xaPeepO2FoldStoreload(head(tail(tail(tail(prev)))), head(tail(ins)), acc, rem);
   } else if (((op1 === 2n) &&
+    (head(tail(tail(ins))) === 5n) &&
     (head(tail(prev)) === head(tail(ins))) &&
     (head(tail(tail(prev))) === head(tail(tail(ins)))) &&
     (head(tail(tail(tail(prev)))) === head(tail(tail(tail(ins))))) &&
@@ -3823,6 +3832,7 @@ function xaGcdRegpos(op) {
     case 105n:
     case 142n:
     case 150n:
+    case 186n:
     {
       return null;
     }
@@ -5730,6 +5740,27 @@ function xaGasInstHigh(op, ins) {
     case 181n:
     {
       return xaGasXx("  pcmpgtb ", nth(1n, ins), nth(2n, ins));
+    }
+    case 186n:
+    {
+      switch (nth(1n, ins)) {
+        case 0n:
+        {
+          return "  lfence\n";
+        }
+        case 1n:
+        {
+          return "  sfence\n";
+        }
+        case 2n:
+        {
+          return "  mfence\n";
+        }
+        default:
+        {
+          throw new Error(("xa-gas-inst: invalid fence kind: " + al_str(nth(1n, ins))));
+        }
+      }
     }
     default:
     {

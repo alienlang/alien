@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 22 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 23 effectful]
 -module(alien_mod).
 -export([xaire_res_ok_str/1, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3]).
 
@@ -1093,6 +1093,37 @@ xaire_tests_18(Acc) ->
         _Th4
     ).
 
+%% Runs self-test case `64.airl_vol_io_fences` covering l.load.vol, l.store.vol, and every
+%% compiler-verified attribute and positional symbol/string spelling of l.fence io-acq/io-rel/io-seq.
+% local
+% !caps: (!io !try)
+% -spec xaire_tests_19(xaae_st_list()) -> xaae_st_list().
+xaire_tests_19(Acc) ->
+    M64 = "(air-module m64\n             (attrs privileged)\n             (func xa_main () -> (i64 i64)\n               (attrs (effects read write sync))\n               (block entry ()\n                 (= (p ptr) (l.alloca (i 16)))\n                 (= (v32 i32) (l.trunc i32 (i 305419896)))\n                 (l.store.vol i32 p (i 0) v32)\n                 (l.fence (ord io-rel))\n                 (l.fence (ord \"io-rel\"))\n                 (l.fence (attr ordering \"io-rel\"))\n                 (l.fence (attr \"ordering\" \"io-rel\"))\n                 (l.fence io-rel)\n                 (l.fence \"io-rel\")\n                 (l.fence (sym io-rel))\n                 (l.fence (sym \"io-rel\"))\n                 (l.fence (str \"io-rel\"))\n                 (l.fence (ord io-rel) (src 1))\n                 (= (r32 i32) (l.load.vol i32 p (i 0)))\n                 (l.fence (ord io-acq))\n                 (l.fence (ord \"io-acq\"))\n                 (l.fence (attr ordering \"io-acq\"))\n                 (l.fence (attr \"ordering\" \"io-acq\"))\n                 (l.fence io-acq)\n                 (l.fence \"io-acq\")\n                 (l.fence (sym io-acq))\n                 (l.fence (sym \"io-acq\"))\n                 (l.fence (str \"io-acq\"))\n                 (l.fence (src 2) (ord io-acq))\n                 (l.store.vol i64 p (i 8) (i -1234567890123))\n                 (l.fence (ord io-seq))\n                 (l.fence (ord \"io-seq\"))\n                 (l.fence (attr ordering \"io-seq\"))\n                 (l.fence (attr \"ordering\" \"io-seq\"))\n                 (l.fence io-seq)\n                 (l.fence \"io-seq\")\n                 (l.fence (sym io-seq))\n                 (l.fence (sym \"io-seq\"))\n                 (l.fence (str \"io-seq\"))\n                 (l.fence \"io-seq\" (src 3))\n                 (\"l.fence\" (ord io-acq))\n                 (\"l.fence\" io-rel)\n                 (= (r64 i64) (l.load.vol i64 p (i 8)))\n                 (= (w32 i64) (l.zext i64 r32))\n                 (ret w32 r64))))",
+    _Th1 = Acc,
+    _Th2 = xaire_st_check(
+        "64a.airl_vol_io_fences",
+        M64,
+        "xa_main",
+        nil,
+        10000,
+        nil,
+        done,
+        "(values 305419896 -1234567890123)",
+        _Th1
+    ),
+    xaire_st_check(
+        "64b.airl_vol_io_fences_facts",
+        M64,
+        "xa_main",
+        nil,
+        10000,
+        true,
+        done,
+        "(values 305419896 -1234567890123)",
+        _Th2
+    ).
+
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 %% fact-check, and privileged-op regression suite.
 % !caps: (!io !try)
@@ -1117,7 +1148,8 @@ xaire_run_all_self_tests() ->
     _Th17 = xaire_tests_16(_Th16),
     _Th18 = xaire_tests_17(_Th17),
     _Th19 = xaire_tests_18(_Th18),
-    lists:reverse(_Th19).
+    _Th20 = xaire_tests_19(_Th19),
+    lists:reverse(_Th20).
 
 %% Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 % -spec xaire_repeat_wrap(integer(), string()) -> string().

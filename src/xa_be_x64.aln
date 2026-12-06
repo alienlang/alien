@@ -980,7 +980,7 @@
         (equal op "l.add.c") (equal op "l.sub.c")
         (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
         (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.loadx")
-        (equal op "l.store") (equal op "l.store.rel") (equal op "l.store.sc")
+        (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")
         (equal op "l.storex") (equal op "l.tc.load") (equal op "l.tc.store")
         (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
         (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.movemask")

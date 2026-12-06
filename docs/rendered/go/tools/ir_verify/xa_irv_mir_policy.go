@@ -1,13 +1,17 @@
-// [Alien pure view (go) | 36 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -306,7 +310,7 @@ func xavUbndStepInst(ins []any, ubnds XaiIntIntMap, um int64) (XaiIntIntMap, int
 	case 4:
 		d := xavI1(ins)
 		imm := xavI2(ins)
-		if (numberp(imm) && (imm >= 0) && (imm <= 2147483646)) {
+		if (alTruthy(fixnump(imm)) && (imm >= 0) && (imm <= 2147483646)) {
 			return alPut(ubnds, d, alWrap((imm + 1))), (um | xavBitm(d))
 		} else {
 			return xavUbndDelReg(ubnds, um, d)
@@ -329,7 +333,7 @@ func xavUbndStepInst(ins []any, ubnds XaiIntIntMap, um int64) (XaiIntIntMap, int
 	case 31:
 		d := xavI1(ins)
 		m := xavI2(ins)
-		if (numberp(m) && (m >= 0) && (m <= 2147483646)) {
+		if (alTruthy(fixnump(m)) && (m >= 0) && (m <= 2147483646)) {
 			return alPut(ubnds, d, alWrap((m + 1))), (um | xavBitm(d))
 		} else {
 			return xavUbndDelReg(ubnds, um, d)
@@ -337,7 +341,7 @@ func xavUbndStepInst(ins []any, ubnds XaiIntIntMap, um int64) (XaiIntIntMap, int
 	case 35:
 		d := xavI1(ins)
 		imm := xavI2(ins)
-		k := func() any { if numberp(imm) { return (imm & 63) }; return 0 }()
+		k := func() any { if alTruthy(fixnump(imm)) { return (imm & 63) }; return 0 }()
 		if ((k >= 33) && (k <= 63)) {
 			return alPut(ubnds, d, xavUbndPow2(alWrap((64 - k)))), (um | xavBitm(d))
 		} else {
@@ -371,10 +375,10 @@ func xavUbndBranchEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fall
 		op1 := alHead(ins1)
 		if (!((op1 == 10) &&
 			((op0 == 5) || (op0 == 6)) &&
-			numberp(xavI1(ins1)) &&
+			alTruthy(fixnump(xavI1(ins1))) &&
 			(xavI1(ins1) >= 0) &&
 			(xavI1(ins1) < 16) &&
-			numberp(xavI2(ins1)) &&
+			alTruthy(fixnump(xavI2(ins1))) &&
 			(xavI2(ins1) >= 0) &&
 			(xavI2(ins1) <= 2147483646))) {
 			return -1, -1, 0
@@ -432,6 +436,7 @@ func xavUbndMarkEdges(edges XaiEdgeList, tgtBlk int64, r int64, u int64, acc Xai
 					alAt(st, 10),
 					nub,
 					num,
+					alAt(st, 13),
 				)), acc),
 			)
 		} else {
@@ -489,7 +494,9 @@ func xavAmirJtblBoundsErr(ins []any, st XaiAmirSt, tlbl string, span int64, fnNa
 }
 
 // Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
-// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation.
+// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
+// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
+// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 // local
 func xavAmirRtCoreAllowP(lbl string) bool {
 	if (alLen(lbl) < 6) {
@@ -509,18 +516,13 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 				alEqual(lbl, "rt_add2") ||
 				alEqual(lbl, "rt_add2_fold"))
 		case 98:
-			return (alEqual(lbl, "rt_bad_ret") || alEqual(lbl, "rt_big_cmp_abs"))
+			return alEqual(lbl, "rt_bad_ret")
 		case 99:
-			return (alEqual(lbl, "rt_call_clo") ||
-				alEqual(lbl, "rt_call_clo_vec") ||
-				alEqual(lbl, "rt_cmp") ||
-				alEqual(lbl, "rt_cmp_i") ||
-				alEqual(lbl, "rt_cstr_to_num") ||
-				alEqual(lbl, "rt_crc32c_hw"))
+			return (alEqual(lbl, "rt_call_clo") || alEqual(lbl, "rt_cmp") || alEqual(lbl, "rt_cmp_i"))
 		case 100:
 			return (alEqual(lbl, "rt_div_zero") || alEqual(lbl, "rt_div2"))
 		case 101:
-			return (alEqual(lbl, "rt_error") || alEqual(lbl, "rt_equal_bool") || alEqual(lbl, "rt_el_core"))
+			return alEqual(lbl, "rt_equal_bool")
 		case 102:
 			return (alEqual(lbl, "rt_fx_ovf") ||
 				alEqual(lbl, "rt_fatal_str") ||
@@ -541,7 +543,7 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 		case 110:
 			return alEqual(lbl, "rt_neg")
 		case 114:
-			return (alEqual(lbl, "rt_ryu_ent_mv") || alEqual(lbl, "rt_rem_slot"))
+			return alEqual(lbl, "rt_rem_slot")
 		case 115:
 			return (alEqual(lbl, "rt_sandbox_fuel_err") ||
 				alEqual(lbl, "rt_sandbox_tick") ||
@@ -549,7 +551,6 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 				alEqual(lbl, "rt_sb_stack_err") ||
 				alEqual(lbl, "rt_sub2") ||
 				alEqual(lbl, "rt_sub2_fold") ||
-				alEqual(lbl, "rt_sha256_blocks_shani") ||
 				alEqual(lbl, "rt_slice_chk") ||
 				alEqual(lbl, "rt_str_append2") ||
 				alEqual(lbl, "rt_str_range_eq") ||
@@ -562,10 +563,7 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 		case 117:
 			return (alEqual(lbl, "rt_unwind_return") || alEqual(lbl, "rt_u64_to_val"))
 		case 118:
-			return (alEqual(lbl, "rt_val_to_i64") ||
-				alEqual(lbl, "rt_val_to_raw_i64") ||
-				alEqual(lbl, "rt_vref_f64s") ||
-				alEqual(lbl, "rt_vref_i64s"))
+			return (alEqual(lbl, "rt_val_to_i64") || alEqual(lbl, "rt_val_to_raw_i64"))
 		case 119:
 			return (alEqual(lbl, "rt_w1d_in_nursery") ||
 				alEqual(lbl, "rt_w1d_vec_writable") ||
@@ -576,8 +574,9 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 	}
 }
 
-// Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR
-// (excludes scheduler/slab/uring/reactor/ctx/tc/desc internals).
+// Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
+// node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
+// reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
 // local
 func xavAmirRtAcrAllowP(lbl string) bool {
 	if (alLen(lbl) < 10) {
@@ -598,7 +597,7 @@ func xavAmirRtAcrAllowP(lbl string) bool {
 		case 109:
 			return (alEqual(lbl, "rt_acr_monitor") || alEqual(lbl, "rt_acr_monotonic_ns"))
 		case 110:
-			return stringEqAt(lbl, 0, "rt_acr_node_")
+			return (alEqual(lbl, "rt_acr_node_connect") || alEqual(lbl, "rt_acr_node_listen"))
 		case 112:
 			return (alEqual(lbl, "rt_acr_poll") ||
 				alEqual(lbl, "rt_acr_pid_alive") ||
@@ -607,18 +606,131 @@ func xavAmirRtAcrAllowP(lbl string) bool {
 				alEqual(lbl, "rt_acr_pfold") ||
 				alEqual(lbl, "rt_acr_par_run"))
 		case 114:
-			return stringEqAt(lbl, 0, "rt_acr_recv")
+			return (alEqual(lbl, "rt_acr_recv") ||
+				alEqual(lbl, "rt_acr_recv_timeout") ||
+				alEqual(lbl, "rt_acr_recv_mbox_raw") ||
+				alEqual(lbl, "rt_acr_recv_f64_vec") ||
+				alEqual(lbl, "rt_acr_recv_i64_vec"))
 		case 115:
 			return (alEqual(lbl, "rt_acr_spawn") ||
 				alEqual(lbl, "rt_acr_send") ||
 				alEqual(lbl, "rt_acr_send_move") ||
 				alEqual(lbl, "rt_acr_self"))
 		case 116:
-			return (alTruthy(stringEqAt(lbl, 0, "rt_acr_tcp")) || alEqual(lbl, "rt_acr_trap_exit"))
+			return (alEqual(lbl, "rt_acr_trap_exit") || alTruthy(xavAmirRtAcrTcpAllowP(lbl)))
 		case 117:
 			return (alTruthy(stringEqAt(lbl, 0, "rt_acr_udp_")) ||
 				alTruthy(stringEqAt(lbl, 0, "rt_acr_unix_")) ||
 				alEqual(lbl, "rt_acr_unlink"))
+		default:
+			return nil
+		}
+	}
+}
+
+// Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
+// local
+func xavAmirRtAcrTcpAllowP(lbl string) bool {
+	return (alEqual(lbl, "rt_acr_tcp_accept") ||
+		alEqual(lbl, "rt_acr_tcp_close") ||
+		alEqual(lbl, "rt_acr_tcp_connect") ||
+		alEqual(lbl, "rt_acr_tcp_listen") ||
+		alEqual(lbl, "rt_acr_tcp_listen_reuseport") ||
+		alEqual(lbl, "rt_acr_tcp_owner_cas") ||
+		alEqual(lbl, "rt_acr_tcp_read") ||
+		alEqual(lbl, "rt_acr_tcp_sendfile") ||
+		alEqual(lbl, "rt_acr_tcp_write") ||
+		alEqual(lbl, "rt_acr_tcp6_connect") ||
+		alEqual(lbl, "rt_acr_tcp6_listen") ||
+		alEqual(lbl, "rt_acr_tcp6_listen_reuseport"))
+}
+
+// Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
+// src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
+// `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
+// local
+func xavAmirRtFfiAllowP(lbl string) bool {
+	if (alLen(lbl) < 9) {
+		return nil
+	} else {
+		__xar_case_k := alAt(lbl, 7)
+		switch __xar_case_k {
+		case 97:
+			return alEqual(lbl, "rt_ffi_alloc_buf")
+		case 98:
+			return (alEqual(lbl, "rt_ffi_bool_to_val") || alEqual(lbl, "rt_ffi_box_f64"))
+		case 99:
+			return (alEqual(lbl, "rt_ffi_cleanup_pop_one") ||
+				alEqual(lbl, "rt_ffi_cleanup_unwind") ||
+				alEqual(lbl, "rt_ffi_clear_last_err") ||
+				alEqual(lbl, "rt_ffi_copy_at") ||
+				alEqual(lbl, "rt_ffi_cstr_to_val"))
+		case 102:
+			return (alEqual(lbl, "rt_ffi_f64_dot_norm_ptr") ||
+				alEqual(lbl, "rt_ffi_f64_dot_ptr") ||
+				alEqual(lbl, "rt_ffi_find_json_special") ||
+				alEqual(lbl, "rt_ffi_free_buf"))
+		case 105:
+			return alEqual(lbl, "rt_ffi_i64_to_val")
+		case 109:
+			return (alEqual(lbl, "rt_ffi_memcpy") || alEqual(lbl, "rt_ffi_memeq") || alEqual(lbl, "rt_ffi_memset"))
+		case 110:
+			return alEqual(lbl, "rt_ffi_null_ptr")
+		case 112:
+			return (alEqual(lbl, "rt_ffi_parse_f64_to") ||
+				alEqual(lbl, "rt_ffi_parse_i64_to") ||
+				alEqual(lbl, "rt_ffi_ptr_add") ||
+				alEqual(lbl, "rt_ffi_ptr_null_p"))
+		case 114:
+			return (alEqual(lbl, "rt_ffi_read_bytes") ||
+				alEqual(lbl, "rt_ffi_read_cstr") ||
+				alEqual(lbl, "rt_ffi_read_f64") ||
+				alEqual(lbl, "rt_ffi_read_f64_vec") ||
+				alEqual(lbl, "rt_ffi_read_f64_vec_into") ||
+				alEqual(lbl, "rt_ffi_read_i32") ||
+				alEqual(lbl, "rt_ffi_read_i64") ||
+				alEqual(lbl, "rt_ffi_read_i64_fx") ||
+				alEqual(lbl, "rt_ffi_read_i64_vec") ||
+				alEqual(lbl, "rt_ffi_read_leb128_to") ||
+				alEqual(lbl, "rt_ffi_read_str") ||
+				alEqual(lbl, "rt_ffi_read_u32") ||
+				alEqual(lbl, "rt_ffi_read_u8") ||
+				alEqual(lbl, "rt_ffi_read_zigzag_array") ||
+				alEqual(lbl, "rt_ffi_read_zigzag_to"))
+		case 115:
+			return (alEqual(lbl, "rt_ffi_scan_copy_json_str") ||
+				alEqual(lbl, "rt_ffi_secret_alloc") ||
+				alEqual(lbl, "rt_ffi_set_last_err") ||
+				alEqual(lbl, "rt_ffi_set_last_err_val") ||
+				alEqual(lbl, "rt_ffi_skip_json_ws") ||
+				alEqual(lbl, "rt_ffi_span_eq") ||
+				alEqual(lbl, "rt_ffi_state_get") ||
+				alEqual(lbl, "rt_ffi_state_set"))
+		case 117:
+			return alEqual(lbl, "rt_ffi_u64_to_val")
+		case 118:
+			return (alEqual(lbl, "rt_ffi_val_to_bool") ||
+				alEqual(lbl, "rt_ffi_val_to_cstr_buf") ||
+				alEqual(lbl, "rt_ffi_val_to_f32") ||
+				alEqual(lbl, "rt_ffi_val_to_f64") ||
+				alEqual(lbl, "rt_ffi_val_to_i32") ||
+				alEqual(lbl, "rt_ffi_val_to_i64") ||
+				alEqual(lbl, "rt_ffi_val_to_u32") ||
+				alEqual(lbl, "rt_ffi_val_to_u64"))
+		case 119:
+			return (alEqual(lbl, "rt_ffi_write_bytes") ||
+				alEqual(lbl, "rt_ffi_write_f64") ||
+				alEqual(lbl, "rt_ffi_write_f64_vec") ||
+				alEqual(lbl, "rt_ffi_write_i32") ||
+				alEqual(lbl, "rt_ffi_write_i64") ||
+				alEqual(lbl, "rt_ffi_write_i64_vec") ||
+				alEqual(lbl, "rt_ffi_write_leb128") ||
+				alEqual(lbl, "rt_ffi_write_u8") ||
+				alEqual(lbl, "rt_ffi_write_zigzag") ||
+				alEqual(lbl, "rt_ffi_write_zigzag_array") ||
+				alEqual(lbl, "rt_ffi_write_zigzag_from"))
+		case 122:
+			return alEqual(lbl, "rt_ffi_zeroize")
 		default:
 			return nil
 		}
@@ -639,7 +751,7 @@ func xavAmirRtCallableFastP(lbl string) bool {
 	} else if alTruthy(stringEqAt(lbl, 0, "rt_fbip_")) {
 		return true
 	} else if alTruthy(stringEqAt(lbl, 0, "rt_ffi_")) {
-		return true
+		return xavAmirRtFfiAllowP(lbl)
 	} else if alTruthy(stringEqAt(lbl, 0, "rt_acr_")) {
 		return xavAmirRtAcrAllowP(lbl)
 	} else {
@@ -650,7 +762,7 @@ func xavAmirRtCallableFastP(lbl string) bool {
 // Tier A (default): true when `lbl` is an audited user-callable `rt_*` runtime entrypoint.
 // Rejects all `rt_pal_*`, `rt_gc_run`, `rt_old_alloc`, `rt_w1s_*`, `rt_w2s_*`, `rt_w2p_*`,
 // `rt_acr_reactor_*`, `rt_acr_slab_*`, `rt_acr_uring_*`, `rt_acr_ctx_*`, `rt_lib_*`, `rt_perm_*`,
-// `rt_clone_thread`, `rt_jit_invoke_tramp`, and any uncatalogued runtime symbol.
+// `rt_clone_thread`, `rt_jit_invoke_tramp`, raw internal FFI/ACR/crypto helpers, and any uncatalogued symbol.
 func xavAmirRtCallableP(lbl any) bool {
 	if (!stringp(lbl)) {
 		return nil
@@ -779,15 +891,52 @@ func xavAmirCloStrictUnprivP(lbl any) bool {
 	}
 }
 
+// Tier B (`--strict-unpriv`): true when `lbl` names an unverified cross-unit symbol: a label outside `rt_*` and
+// outside this dump's function entries that carries an XAO object prefix, a cross-unit `xfn_`/`xfn:` entry, or a
+// bare exported closure `xclo:<name>` whose `xfn:<name>` this dump does not define.
+func xavAmirStrictCrossUnitLblP(lbl any, fnEntries XaiStrSet) bool {
+	if (!stringp(lbl)) {
+		return nil
+	} else if alTruthy(stringEqAt(lbl, 0, "rt_")) {
+		return nil
+	} else if alHas(fnEntries, lbl) {
+		return nil
+	} else if (xavAmirObjpfxLen(lbl) > 0) {
+		return true
+	} else if (alTruthy(stringEqAt(lbl, 0, "xfn_")) || alTruthy(stringEqAt(lbl, 0, "xfn:"))) {
+		return true
+	} else if alTruthy(stringEqAt(lbl, 0, "xclo:")) {
+		return (!(alHas(fnEntries, alCat("xfn:", alSub(lbl, 5, alLen(lbl))))))
+	} else {
+		return nil
+	}
+}
+
 // Variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
 func xavAmirRtVariadicP(lbl string) bool {
 	return xavRtVariadicNameP(lbl)
 }
 
+// True when any 8-byte aligned frame slot in `[lo, hi)` is tagged raw, uninitialized, or a dead call-clobbered spill.
+// local
+func xavAmirStagedSlotsBadP(rslots XaiRslotsMap, lo int64, hi int64) bool {
+	if (lo >= hi) {
+		return nil
+	} else if alTruthy(func() any {
+		v := xavRsGet(rslots, lo)
+		return ((!(v == nil)) && (!(alEq(v, alSym("nfx")))) && (!(alEq(v, alSym("fx")))))
+	}()) {
+		return true
+	} else {
+		return xavAmirStagedSlotsBadP(rslots, alWrap((lo + 8)), hi)
+	}
+}
+
 // Check staged-argument frame window for `(count-reg, base-reg)`: fails closed unless `count-reg` has a proven
 // unsigned upper bound `N = ub - 1`. When `N == 0`, `base-reg` is never dereferenced; when `N > 0`, `base-reg`
-// MUST be a tracked frame pointer at an aligned offset inside the counted GC-slot window `[rbp - 8*(nslots+1) .. rbp - 8)`
-// whose entire non-wrapping footprint `[off .. off + 8*N)` stays strictly below `-8`.
+// MUST be a tracked frame pointer at an aligned offset inside both the allocated stack `[rsp+8 .. -8)` and the
+// counted GC-slot window `[rbp - 8*(nslots+1) .. rbp - 8)` whose entire footprint `[off .. off + 8*N)` holds
+// initialized tagged values and stays strictly below `-8`.
 // local
 func xavAmirStagedWindowErr(st XaiAmirSt, cntReg int64, baseReg int64, tgt string, fnName string, idx int64) string {
 	fpm := alAt(st, 10)
@@ -809,10 +958,15 @@ func xavAmirStagedWindowErr(st XaiAmirSt, cntReg int64, baseReg int64, tgt strin
 		} else {
 			rbpOff := alWrap((be + 8))
 			gcLo := alWrap((-8 * alWrap((nslots + 1))))
-			if ((rbpOff < gcLo) || (rbpOff >= -8) || (!((rbpOff & 7) == 0))) {
+			endOff := alWrap((rbpOff + alWrap((8 * maxCnt))))
+			if (rbpOff < alWrap((alAt(st, 0) + 8))) {
+				return alCat(fnName, "@", alStr(idx), ": staged-array base [rbp", alStr(rbpOff), "] below allocated stack rsp for ", tgt)
+			} else if ((rbpOff < gcLo) || (rbpOff >= -8) || (!((rbpOff & 7) == 0))) {
 				return alCat(fnName, "@", alStr(idx), ": staged-array base [rbp", alStr(rbpOff), "] outside counted GC window for ", tgt)
-			} else if (alWrap((rbpOff + alWrap((8 * maxCnt)))) > -8) {
+			} else if (endOff > -8) {
 				return alCat(fnName, "@", alStr(idx), ": staged-array footprint [rbp", alStr(rbpOff), " + ", alStr(alWrap((8 * maxCnt))), ") overlaps protected frame header for ", tgt)
+			} else if alTruthy(xavAmirStagedSlotsBadP(alAt(st, 6), rbpOff, endOff)) {
+				return alCat(fnName, "@", alStr(idx), ": staged-array footprint [rbp", alStr(rbpOff), "..", alStr(endOff), ") contains raw/uninit slot for ", tgt)
 			} else {
 				return ""
 			}
@@ -822,7 +976,7 @@ func xavAmirStagedWindowErr(st XaiAmirSt, cntReg int64, baseReg int64, tgt strin
 
 // Check one SysV/closure argument register `r` at a call/jmp to `tgt` (or indirect when `tgt` is nil).
 // local
-func xavAmirCheckArgReg(r int64, fpm XaiFpMap, tgt any, allowFrameR int64, allowElblR int64, allowTcR int64, fnName string, idx int64) string {
+func xavAmirCheckArgReg(r int64, fpm XaiFpMap, dm int64, tgt any, allowFrameR int64, allowElblR int64, allowTcR int64, fnName string, idx int64) string {
 	bit := xavBitm(r)
 	if ((!(r == allowTcR)) && alHas(fpm, alWrap((r + 16)))) {
 		return alCat(fnName, "@", alStr(idx), ": thread-context pointer passed in ", xavRegName(r), " to ", func() any { if (tgt == nil) { return "<indirect>" }; return alStr(tgt) }())
@@ -832,38 +986,97 @@ func xavAmirCheckArgReg(r int64, fpm XaiFpMap, tgt any, allowFrameR int64, allow
 		return alCat(fnName, "@", alStr(idx), ": rip-relative label address passed in ", xavRegName(r), " to ", func() any { if (tgt == nil) { return "<indirect>" }; return alStr(tgt) }())
 	} else if ((!(r == allowFrameR)) && alHas(fpm, r)) {
 		return alCat(fnName, "@", alStr(idx), ": frame pointer passed in ", xavRegName(r), " to ", func() any { if (tgt == nil) { return "<indirect>" }; return alStr(tgt) }())
+	} else if ((!((dm & bit) == 0)) && alTruthy(xavAmirClobArgCheckedP(tgt, r))) {
+		return alCat(fnName, "@", alStr(idx), ": call-clobbered register passed in ", xavRegName(r), " to ", alStr(tgt))
 	} else {
 		return ""
 	}
 }
 
+// True when a call-clobbered dead register (state slot 13) in `r` must be rejected at a transfer to `tgt`: every
+// direct target but an indirect one (`nil`, whose arity is unknown), the published multi-value return registers
+// (checked through the slot-13 publication bad flag instead), r10 of rt_call_clo (an output there) and the
+// forwarded argument registers of rt_tail_guard (checked against the tail callee, xav-amir-tg-clob-err).
+// local
+func xavAmirClobArgCheckedP(tgt any, r int64) bool {
+	if (tgt == nil) {
+		return nil
+	} else if alEqual(tgt, "<mv-return>") {
+		return nil
+	} else if alEqual(tgt, "rt_call_clo") {
+		return (!(r == 10))
+	} else if alEqual(tgt, "rt_tail_guard") {
+		return (r == 11)
+	} else {
+		return true
+	}
+}
+
+// Check every GPR set in `mask` (ascending register order) at a transfer to `tgt` with xav-amir-check-arg-reg.
+func xavAmirCheckMaskRegs(mask int64, r int64, fpm XaiFpMap, dm int64, tgt any, allowFrameR int64, allowElblR int64, allowTcR int64, fnName string, idx int64) string {
+	if ((mask == 0) || (r >= 16)) {
+		return ""
+	} else if ((mask & 1) == 0) {
+		return xavAmirCheckMaskRegs(
+			alShr(mask, 1),
+			alWrap((r + 1)),
+			fpm,
+			dm,
+			tgt,
+			allowFrameR,
+			allowElblR,
+			allowTcR,
+			fnName,
+			idx,
+		)
+	} else {
+		e := xavAmirCheckArgReg(r, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+		if (!(alEqual(e, ""))) {
+			return e
+		} else {
+			return xavAmirCheckMaskRegs(
+				alShr(mask, 1),
+				alWrap((r + 1)),
+				fpm,
+				dm,
+				tgt,
+				allowFrameR,
+				allowElblR,
+				allowTcR,
+				fnName,
+				idx,
+			)
+		}
+	}
+}
+
 // Check the first `n` SysV GPR argument registers (`rdi, rsi, rdx, rcx, r8, r9`) in exact order with zero list allocation.
 // local
-func xavAmirCheckSysvN(n int64, fpm XaiFpMap, tgt any, allowFrameR int64, allowElblR int64, allowTcR int64, fnName string, idx int64) string {
+func xavAmirCheckSysvN(n int64, fpm XaiFpMap, dm int64, tgt any, allowFrameR int64, allowElblR int64, allowTcR int64, fnName string, idx int64) string {
 	if (n <= 0) {
 		return ""
 	} else {
-		e1 := xavAmirCheckArgReg(7, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+		e1 := xavAmirCheckArgReg(7, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
 		if ((!(alEqual(e1, ""))) || (n <= 1)) {
 			return e1
 		} else {
-			e2 := xavAmirCheckArgReg(6, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+			e2 := xavAmirCheckArgReg(6, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
 			if ((!(alEqual(e2, ""))) || (n <= 2)) {
 				return e2
 			} else {
-				e3 := xavAmirCheckArgReg(2, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+				e3 := xavAmirCheckArgReg(2, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
 				if ((!(alEqual(e3, ""))) || (n <= 3)) {
 					return e3
 				} else {
-					e4 := xavAmirCheckArgReg(1, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+					e4 := xavAmirCheckArgReg(1, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
 					if ((!(alEqual(e4, ""))) || (n <= 4)) {
 						return e4
 					} else {
-						e5 := xavAmirCheckArgReg(8, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+						e5 := xavAmirCheckArgReg(8, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
 						if ((!(alEqual(e5, ""))) || (n <= 5)) {
 							return e5
 						} else {
-							return xavAmirCheckArgReg(9, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
+							return xavAmirCheckArgReg(9, fpm, dm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx)
 						}
 					}
 				}
@@ -874,31 +1087,31 @@ func xavAmirCheckSysvN(n int64, fpm XaiFpMap, tgt any, allowFrameR int64, allowE
 
 // Check closure-call argument registers `(7, 6, 2, 10)` in exact order with zero list allocation.
 // local
-func xavAmirCheckCloRegs(fpm XaiFpMap, tgt any, allowFrameR int64, fnName string, idx int64) string {
-	e := xavAmirCheckSysvN(3, fpm, tgt, allowFrameR, -1, -1, fnName, idx)
+func xavAmirCheckCloRegs(fpm XaiFpMap, dm int64, tgt any, allowFrameR int64, fnName string, idx int64) string {
+	e := xavAmirCheckSysvN(3, fpm, dm, tgt, allowFrameR, -1, -1, fnName, idx)
 	if (!(alEqual(e, ""))) {
 		return e
 	} else {
-		return xavAmirCheckArgReg(10, fpm, tgt, allowFrameR, -1, -1, fnName, idx)
+		return xavAmirCheckArgReg(10, fpm, dm, tgt, allowFrameR, -1, -1, fnName, idx)
 	}
 }
 
 // Check `rt_tail_guard` argument registers `(7, 6, 2, 1, 8, 9, 10, 0, 11)` in exact order with zero list allocation.
 // local
-func xavAmirCheckTgRegs(fpm XaiFpMap, tgt any, fnName string, idx int64) string {
-	e := xavAmirCheckSysvN(6, fpm, tgt, -1, 11, -1, fnName, idx)
+func xavAmirCheckTgRegs(fpm XaiFpMap, dm int64, tgt any, fnName string, idx int64) string {
+	e := xavAmirCheckSysvN(6, fpm, dm, tgt, -1, 11, -1, fnName, idx)
 	if (!(alEqual(e, ""))) {
 		return e
 	} else {
-		e7 := xavAmirCheckArgReg(10, fpm, tgt, -1, 11, -1, fnName, idx)
+		e7 := xavAmirCheckArgReg(10, fpm, dm, tgt, -1, 11, -1, fnName, idx)
 		if (!(alEqual(e7, ""))) {
 			return e7
 		} else {
-			e8 := xavAmirCheckArgReg(0, fpm, tgt, -1, 11, -1, fnName, idx)
+			e8 := xavAmirCheckArgReg(0, fpm, dm, tgt, -1, 11, -1, fnName, idx)
 			if (!(alEqual(e8, ""))) {
 				return e8
 			} else {
-				return xavAmirCheckArgReg(11, fpm, tgt, -1, 11, -1, fnName, idx)
+				return xavAmirCheckArgReg(11, fpm, dm, tgt, -1, 11, -1, fnName, idx)
 			}
 		}
 	}
@@ -924,7 +1137,9 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_u32") ||
 			alEqual(nm, "rt_b_bytes_u64") ||
 			alEqual(nm, "rt_b_bytes_concat") ||
-			alEqual(nm, "rt_b_bytes_crc32c")) {
+			alEqual(nm, "rt_b_bytes_crc32c") ||
+			alEqual(nm, "rt_b_bytes_ascii_upcase") ||
+			alEqual(nm, "rt_b_bytes_ascii_downcase")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
 			alEqual(nm, "rt_b_bytes_u64_at") ||
@@ -938,12 +1153,29 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_f64be_at") ||
 			alEqual(nm, "rt_b_bytes_skip_ws") ||
 			alEqual(nm, "rt_b_bytes_find_non_ascii") ||
-			alEqual(nm, "rt_b_bytes_scan_atom")) {
+			alEqual(nm, "rt_b_bytes_scan_atom") ||
+			alEqual(nm, "rt_b_bytes_aes128_ecb_block")) {
 			return 2
 		} else if (alEqual(nm, "rt_b_bytes_patch_u32") ||
 			alEqual(nm, "rt_b_bytes_write_file") ||
-			alEqual(nm, "rt_b_bytes_find_byte")) {
+			alEqual(nm, "rt_b_bytes_find_byte") ||
+			alEqual(nm, "rt_b_bytes_find_json_special") ||
+			alEqual(nm, "rt_b_bytes_skip_json_ws") ||
+			alEqual(nm, "rt_b_bytes_from_tvec") ||
+			alEqual(nm, "rt_b_bytes_to_i64_vec") ||
+			alEqual(nm, "rt_b_bytes_to_f64_vec") ||
+			alEqual(nm, "rt_b_bytes_to_i32_vec") ||
+			alEqual(nm, "rt_b_bytes_to_f32_vec")) {
 			return 3
+		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
+			alEqual(nm, "rt_b_bytes_xxh32") ||
+			alEqual(nm, "rt_b_bytes_xxh64") ||
+			alEqual(nm, "rt_b_bytes_xxh64_low") ||
+			alEqual(nm, "rt_b_bytes_aes128_gcm_seal") ||
+			alEqual(nm, "rt_b_bytes_aes128_gcm_open") ||
+			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
+			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open")) {
+			return 4
 		} else {
 			return -1
 		}
@@ -962,6 +1194,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_cdar") ||
 			alEqual(nm, "rt_b_char_code")) {
 			return 1
+		} else if (alEqual(nm, "rt_b_crc32c_str") || alEqual(nm, "rt_b_crc32c_u8_vec")) {
+			return 4
 		} else {
 			return -1
 		}
@@ -974,6 +1208,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 	case 102:
 		if (alEqual(nm, "rt_b_functionp") ||
 			alEqual(nm, "rt_b_futurep") ||
+			alEqual(nm, "rt_b_fixnump") ||
 			alEqual(nm, "rt_b_f64p") ||
 			alEqual(nm, "rt_b_f64_vecp") ||
 			alEqual(nm, "rt_b_f32_vecp") ||
@@ -988,6 +1223,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_f64_vec_from_list") ||
 			alEqual(nm, "rt_b_f64_vec_len") ||
 			alEqual(nm, "rt_b_f64_vec_sum") ||
+			alEqual(nm, "rt_b_f64_vec_sum_u") ||
 			alEqual(nm, "rt_b_f32_vec_from_list") ||
 			alEqual(nm, "rt_b_f32_vec_len") ||
 			alEqual(nm, "rt_b_f32_vec_sum")) {
@@ -1153,7 +1389,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_shm_ring_call") ||
 			alEqual(nm, "rt_b_sys_fd_read_ptr") ||
 			alEqual(nm, "rt_b_sys_fd_read_exact_ptr") ||
-			alEqual(nm, "rt_b_sys_fd_write_ptr")) {
+			alEqual(nm, "rt_b_sys_fd_write_ptr") ||
+			alEqual(nm, "rt_b_strbuf_push_backref")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_string_ref") ||
 			alEqual(nm, "rt_b_string_join") ||
@@ -1169,6 +1406,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 		} else if (alEqual(nm, "rt_b_symbolp") ||
 			alEqual(nm, "rt_b_stringp") ||
 			alEqual(nm, "rt_b_slicep") ||
+			alEqual(nm, "rt_b_strbufp") ||
 			alEqual(nm, "rt_b_string_length") ||
 			alEqual(nm, "rt_b_slice_len") ||
 			alEqual(nm, "rt_b_str") ||
@@ -1189,7 +1427,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_shm_ring_attach") ||
 			alEqual(nm, "rt_b_shm_ring_close") ||
 			alEqual(nm, "rt_b_strbuf_len") ||
-			alEqual(nm, "rt_b_strbuf_to_str")) {
+			alEqual(nm, "rt_b_strbuf_to_str") ||
+			alEqual(nm, "rt_b_strbuf_clear")) {
 			return 1
 		} else {
 			return -1
@@ -1198,7 +1437,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 		if (alEqual(nm, "rt_b_unix_read_line_bounded") ||
 			alEqual(nm, "rt_b_unix_write_bounded") ||
 			alEqual(nm, "rt_b_u8_vec_set") ||
-			alEqual(nm, "rt_b_u8_vec_find")) {
+			alEqual(nm, "rt_b_u8_vec_find") ||
+			alEqual(nm, "rt_b_u8_vec_copy_str")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_unix_write") ||
 			alEqual(nm, "rt_b_u8_vec_make") ||
@@ -1218,7 +1458,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return -1
 		}
 	case 118:
-		if alEqual(nm, "rt_b_vec_ref") {
+		if (alEqual(nm, "rt_b_vec_ref") || alEqual(nm, "rt_b_vec_make")) {
 			return 2
 		} else if alEqual(nm, "rt_b_vec_set") {
 			return 3
@@ -1262,8 +1502,20 @@ func xavAmirRtArity(tgt string) int64 {
 		} else {
 			return 6
 		}
+	} else if ((alLen(tgt) >= 9) && alTruthy(stringEqAt(tgt, 0, "rt_fbip_"))) {
+		bn := alCat("rt_b_", alSub(tgt, 8, alLen(tgt)))
+		c5 := alAt(bn, 5)
+		ar := func() any { if (c5 < 108) { return xavAmirRtArityBLo(bn, c5) }; return xavAmirRtArityBHi(bn, c5) }()
+		if (ar >= 0) {
+			return ar
+		} else {
+			return 6
+		}
 	} else if (alEqual(tgt, "rt_arena_enter") ||
 		alEqual(tgt, "rt_arena_exit_mv") ||
+		alEqual(tgt, "rt_f64_box") ||
+		alEqual(tgt, "rt_f64_box_slow") ||
+		alEqual(tgt, "rt_f64_to_str_raw") ||
 		alEqual(tgt, "rt_sandbox_tick") ||
 		alEqual(tgt, "rt_acr_poll") ||
 		alEqual(tgt, "rt_acr_self") ||
@@ -1273,16 +1525,13 @@ func xavAmirRtArity(tgt string) int64 {
 	} else if (alEqual(tgt, "rt_alloc") ||
 		alEqual(tgt, "rt_alloc_slow") ||
 		alEqual(tgt, "rt_arena_exit") ||
-		alEqual(tgt, "rt_tail_guard_chk") ||
 		alEqual(tgt, "rt_unwind_return") ||
 		alEqual(tgt, "rt_bad_ret") ||
+		alEqual(tgt, "rt_fatal_str") ||
 		alEqual(tgt, "rt_w1d_in_nursery") ||
 		alEqual(tgt, "rt_w1d_vec_writable") ||
 		alEqual(tgt, "rt_w1d_strbuf_writable") ||
-		alEqual(tgt, "rt_f64_box") ||
-		alEqual(tgt, "rt_f64_box_slow") ||
 		alEqual(tgt, "rt_f64_unbox") ||
-		alEqual(tgt, "rt_f64_to_str_raw") ||
 		alEqual(tgt, "rt_i64_to_val") ||
 		alEqual(tgt, "rt_u64_to_val") ||
 		alEqual(tgt, "rt_val_to_i64") ||
@@ -1306,16 +1555,11 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_rem_slot") ||
 		alEqual(tgt, "rt_f64_both") ||
 		alEqual(tgt, "rt_arena_unwind_to_depth") ||
-		alEqual(tgt, "rt_cstr_to_num") ||
 		alEqual(tgt, "rt_ffi_free_buf")) {
 		return 2
-	} else if (alEqual(tgt, "rt_fbip_map_put") ||
-		alEqual(tgt, "rt_fbip_vec_set") ||
-		alEqual(tgt, "rt_slice_chk") ||
+	} else if (alEqual(tgt, "rt_slice_chk") ||
 		alEqual(tgt, "rt_str_range_to_str") ||
-		alEqual(tgt, "rt_str_range_to_sym") ||
-		alEqual(tgt, "rt_sha256_blocks_shani") ||
-		alEqual(tgt, "rt_crc32c_hw")) {
+		alEqual(tgt, "rt_str_range_to_sym")) {
 		return 3
 	} else if (alEqual(tgt, "rt_map_get_str_range") || alEqual(tgt, "rt_str_range_eq")) {
 		return 4
@@ -1324,66 +1568,464 @@ func xavAmirRtArity(tgt string) int64 {
 	}
 }
 
-// Check indirect `call-r` / `jmp-r` target register `treg` for frame-pointer or TC-pointer targets
+// Check indirect `call-r` / `jmp-r` target register `treg` for frame-pointer, TC-pointer or call-clobbered dead targets
 // (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 // local
-func xavAmirCheckIndTgt(treg int64, fpm XaiFpMap, fnName string, idx int64) string {
-	if (alLen(fpm) == 0) {
+func xavAmirCheckIndTgt(treg int64, fpm XaiFpMap, dm int64, fnName string, idx int64) string {
+	if ((alLen(fpm) == 0) && (dm == 0)) {
 		return ""
 	} else if alHas(fpm, alWrap((treg + 16))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden indirect transfer to thread-context pointer in ", xavRegName(treg))
 	} else if alHas(fpm, treg) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden indirect transfer to frame pointer in ", xavRegName(treg))
+	} else if (!((dm & xavBitm(treg)) == 0)) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden indirect transfer to call-clobbered register ", xavRegName(treg))
 	} else {
 		return ""
 	}
 }
 
-// Intra-procedural argument provenance check for direct `rt_*` calls/jumps and indirect `call-r`/`jmp-r`.
-// Enforces TC, local-code-label, exact-label, and frame-pointer rules (with audited exceptions for
-// `rt_arena_unwind_to`, `rt_alloc_clo`, `rt_tail_guard`, `rt_call_clo`, and variadic staged arrays).
-func xavAmirCallProvErr(op int64, tgt any, st XaiAmirSt, fnName string, idx int64) string {
+// Proven `count - 1` bound of the staged-array count register `r` is positive (the base register may be read),
+// from the separate unsigned upper bounds `(ubnds, um)` of `st`.
+// local
+func xavAmirStagedCntPosP(st XaiAmirSt, r int64) bool {
+	return ((!((alAt(st, 12) & xavBitm(r)) == 0)) && (alGet(alAt(st, 11), r) > 1))
+}
+
+// Live-on-entry GPR mask of a direct user callee `tgt` from the inter-procedural `fn-amasks` table (rt-tbls slot 7):
+// a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
+// rsp/rbp/r12/r13 (53199, fail closed).
+// local
+func xavAmirUserCalleeMask(tgt any, rtTbls []any) int64 {
+	amap := func() any { if (xavListLen(rtTbls) >= 8) { return nth(7, rtTbls) }; return nil }()
+	if ((!(amap == nil)) && alHas(amap, tgt)) {
+		return alGet(amap, tgt)
+	} else {
+		return 53199
+	}
+}
+
+// Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
+// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
+// frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
+// `rt_call_clo` and variadic staged arrays, rt_b_error included: a trap label is exempt only after those).
+func xavAmirCallProvErr(op int64, tgt any, st XaiAmirSt, rtTbls []any, fnName string, idx int64) string {
 	fpm := alAt(st, 10)
+	dm := xavCdDead(alAt(st, 13))
+	clean := ((alLen(fpm) == 0) && (dm == 0))
 	if ((op == 59) || (op == 60)) {
-		if numberp(tgt) {
-			return xavAmirCheckIndTgt(tgt, fpm, fnName, idx)
-		} else {
+		if alTruthy(clean) {
 			return ""
+		} else if (!numberp(tgt)) {
+			return xavAmirCheckSysvN(6, fpm, dm, nil, -1, -1, -1, fnName, idx)
+		} else {
+			te := xavAmirCheckIndTgt(tgt, fpm, dm, fnName, idx)
+			if (!(alEqual(te, ""))) {
+				return te
+			} else {
+				return xavAmirCheckSysvN(6, fpm, dm, nil, -1, tgt, -1, fnName, idx)
+			}
 		}
-	} else if ((!stringp(tgt)) || (!(alTruthy(stringEqAt(tgt, 0, "rt_"))))) {
+	} else if (!stringp(tgt)) {
 		return ""
-	} else if alTruthy(xavTrapLabelP(tgt)) {
-		return ""
+	} else if (!(alTruthy(stringEqAt(tgt, 0, "rt_")))) {
+		if alTruthy(clean) {
+			return ""
+		} else {
+			return xavAmirCheckMaskRegs(
+				xavAmirUserCalleeMask(tgt, rtTbls),
+				0,
+				fpm,
+				dm,
+				tgt,
+				-1,
+				-1,
+				-1,
+				fnName,
+				idx,
+			)
+		}
 	} else if alEqual(tgt, "rt_arena_unwind_to") {
 		return alCat(fnName, "@", alStr(idx), ": forbidden standalone call to rt_arena_unwind_to outside verified catch-arena-unwind block")
 	} else if alEqual(tgt, "rt_call_clo") {
 		we := xavAmirStagedWindowErr(st, 6, 2, tgt, fnName, idx)
 		if (!(alEqual(we, ""))) {
 			return we
-		} else if (alLen(fpm) == 0) {
+		} else if alTruthy(clean) {
 			return ""
 		} else {
-			return xavAmirCheckCloRegs(fpm, tgt, 2, fnName, idx)
+			return xavAmirCheckCloRegs(
+				fpm,
+				dm,
+				tgt,
+				func() any { if alTruthy(xavAmirStagedCntPosP(st, 6)) { return 2 }; return -1 }(),
+				fnName,
+				idx,
+			)
 		}
 	} else if alTruthy(xavRtVariadicNameP(tgt)) {
 		we := xavAmirStagedWindowErr(st, 7, 6, tgt, fnName, idx)
 		if (!(alEqual(we, ""))) {
 			return we
-		} else if (alLen(fpm) == 0) {
+		} else if alTruthy(clean) {
 			return ""
 		} else {
-			return xavAmirCheckSysvN(2, fpm, tgt, 6, -1, -1, fnName, idx)
+			return xavAmirCheckSysvN(
+				2,
+				fpm,
+				dm,
+				tgt,
+				func() any { if alTruthy(xavAmirStagedCntPosP(st, 7)) { return 6 }; return -1 }(),
+				-1,
+				-1,
+				fnName,
+				idx,
+			)
 		}
-	} else if (alLen(fpm) == 0) {
+	} else if alTruthy(xavTrapLabelP(tgt)) {
+		return ""
+	} else if alTruthy(clean) {
 		return ""
 	} else if alEqual(tgt, "rt_alloc_clo") {
-		return xavAmirCheckSysvN(4, fpm, tgt, -1, 7, -1, fnName, idx)
+		return xavAmirCheckSysvN(4, fpm, dm, tgt, -1, 7, -1, fnName, idx)
 	} else if alEqual(tgt, "rt_tail_guard") {
-		return xavAmirCheckTgRegs(fpm, tgt, fnName, idx)
+		return xavAmirCheckTgRegs(fpm, dm, tgt, fnName, idx)
+	} else if alEqual(tgt, "rt_tail_guard_chk") {
+		e0 := xavAmirCheckArgReg(0, fpm, dm, tgt, -1, -1, -1, fnName, idx)
+		if (!(alEqual(e0, ""))) {
+			return e0
+		} else {
+			return xavAmirCheckArgReg(11, fpm, dm, tgt, -1, -1, -1, fnName, idx)
+		}
 	} else if alEqual(tgt, "rt_call_clo_vec") {
-		return xavAmirCheckCloRegs(fpm, tgt, -1, fnName, idx)
+		return xavAmirCheckCloRegs(fpm, dm, tgt, -1, fnName, idx)
 	} else {
-		return xavAmirCheckSysvN(xavAmirRtArity(tgt), fpm, tgt, -1, -1, -1, fnName, idx)
+		return xavAmirCheckSysvN(xavAmirRtArity(tgt), fpm, dm, tgt, -1, -1, -1, fnName, idx)
+	}
+}
+
+// Check return registers at `ret` (`op 21`) so a callee cannot launder TC, frame, code-label or dead call-clobbered
+// provenance back to its caller in `rax` (non-`$f64`) or in the multi-value registers published in state slot 13.
+func xavAmirRetProvErr(st XaiAmirSt, fnName string, idx int64) string {
+	fpm := alAt(st, 10)
+	cd := alAt(st, 13)
+	dm := xavCdDead(cd)
+	if ((alLen(fpm) == 0) && (cd == 0)) {
+		return ""
+	} else {
+		mvraw := xavCdMv(cd)
+		mvk := (mvraw & 7)
+		e0 := func() any { if alTruthy(xavStrEndsWithP(fnName, "$f64")) { return "" }; return xavAmirCheckArgReg(0, fpm, dm, "<return>", -1, -1, -1, fnName, idx) }()
+		if (!(alEqual(e0, ""))) {
+			return e0
+		} else if (!((mvraw & 8) == 0)) {
+			return alCat(fnName, "@", alStr(idx), ": call-clobbered register returned via published MV return")
+		} else if (mvk < 2) {
+			return ""
+		} else {
+			return xavAmirCheckMaskRegs(xavAmirMvNeedMask(mvk), 0, fpm, dm, "<mv-return>", -1, -1, -1, fnName, idx)
+		}
+	}
+}
+
+// GPR mask of the extra multi-value return registers a published count `k` makes the caller read: rdx for 2, rdx/rcx
+// for 3, rdx/rcx/r8 for 4 or more (the remaining values live in the GC-scanned mv-roots).
+func xavAmirMvNeedMask(k int64) int64 {
+	if (k >= 4) {
+		return 262
+	} else if (k == 3) {
+		return 6
+	} else if (k == 2) {
+		return 4
+	} else {
+		return 0
+	}
+}
+
+// Call-clobbered dead-register mask (state slot 13) after one non-call instruction: overwriting a register clears its
+// bit, a computation from a dead register propagates it, and a reload from a `'clob` frame spill sets it.
+// local
+func xavAmirClobDeadMask(ins []any, prevIns any, c0 int64, spill bool, rsp int64, framed bool, rslots XaiRslotsMap, fpm XaiFpMap, rmask int64, wmask int64) int64 {
+	op := alHead(ins)
+	notw := ((wmask ^ 65535) & 65535)
+	if ((op == 2) && (!alTruthy(spill))) {
+		return (c0 & notw)
+	} else if (op == 2) {
+		be := func() any { if alTruthy(framed) { return xavFpBaseEa(xavI2(ins), rsp, framed, fpm) }; return nil }()
+		roff := func() any { if numberp(be) { return alWrap((alWrap((be + xavI3(ins))) + 8)) }; return 1 }()
+		clobLd := (((roff & 7) == 0) && alEq(xavRsGet(rslots, roff), alSym("clob")))
+		if alTruthy(clobLd) {
+			return ((c0 & notw) | xavBitm(xavI1(ins)))
+		} else {
+			return (c0 & notw)
+		}
+	} else if (c0 == 0) {
+		return 0
+	} else if ((op == 9) || (op == 59) || (wmask == 0)) {
+		return c0
+	} else if ((op == 4) ||
+		(op == 15) ||
+		(op == 16) ||
+		(op == 70) ||
+		(op == 80) ||
+		(op == 93) ||
+		alTruthy(xavAmirSetccZextP(ins, prevIns)) ||
+		(((op == 24) || (op == 27) || (op == 163)) && alEqual(xavI1(ins), xavI2(ins)))) {
+		return (c0 & notw)
+	} else if (op == 1) {
+		if ((c0 & xavBitm(xavI2(ins))) == 0) {
+			return (c0 & notw)
+		} else {
+			return ((c0 & notw) | xavBitm(xavI1(ins)))
+		}
+	} else if (op == 76) {
+		if ((c0 & (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))) == 0) {
+			return c0
+		} else {
+			return (c0 | xavBitm(xavI2(ins)))
+		}
+	} else if (!((rmask & c0) == 0)) {
+		return ((c0 & notw) | wmask)
+	} else {
+		return (c0 & notw)
+	}
+}
+
+// Multi-value publication word (state slot 13, `count | 8*bad`) after one non-call instruction: `(71 216 r)` and
+// `(150 216 imm)` set the count (from r's proven bound, else 4), `(71 224 r)` with r the caller's post-return rsp
+// publishes it (bad when a needed register is dead, xav-amir-mv-need-mask), a later dead write into a needed register
+// marks it bad, and `syscall` or `(150 224 0)` withdraws it.
+// local
+func xavAmirMvPubWord(ins []any, mv0 int64, c1 int64, rsp int64, framed bool, fpm XaiFpMap, ubnds XaiIntIntMap, um int64, wmask int64) int64 {
+	op := alHead(ins)
+	mv0k := (mv0 & 7)
+	mv0bad := (mv0 & 8)
+	pubP := ((op == 71) &&
+		alEqual(xavI1(ins), 224) &&
+		alEqual(xavFpBaseEa(xavI2(ins), rsp, framed, fpm), 8))
+	chkK := func() any { if alTruthy(pubP) { return func() any { if (mv0k >= 2) { return mv0k }; return 4 }() }; return mv0k }()
+	need := xavAmirMvNeedMask(chkK)
+	badNow := func() any {
+		if ((need > 0) &&
+			((alTruthy(pubP) && (!((c1 & need) == 0))) || ((mv0k > 1) && (!((c1 & (wmask & need)) == 0))))) {
+			return 8
+		} else {
+			return 0
+		}
+	}()
+	if ((op == 71) && alEqual(xavI1(ins), 216)) {
+		r := xavI2(ins)
+		ub := func() any { if (alTruthy(fixnump(r)) && (r >= 0) && (r < 16) && (!((um & xavBitm(r)) == 0))) { return alGet(ubnds, r) }; return 0 }()
+		return (func() any {
+			if (ub <= 0) {
+				return 4
+			} else if (alWrap((ub - 1)) > 4) {
+				return 4
+			} else {
+				return alWrap((ub - 1))
+			}
+		}() | mv0bad)
+	} else if ((op == 150) && alEqual(xavI1(ins), 216)) {
+		iv := xavI2(ins)
+		return (func() any {
+			if (!alTruthy(fixnump(iv))) {
+				return 4
+			} else if (iv <= 1) {
+				return 0
+			} else if (iv > 4) {
+				return 4
+			} else {
+				return iv
+			}
+		}() | mv0bad)
+	} else if alTruthy(pubP) {
+		return (chkK | (mv0bad | badNow))
+	} else if ((op == 53) || ((op == 150) && alEqual(xavI1(ins), 224) && alEqual(xavI2(ins), 0))) {
+		return 0
+	} else {
+		return (mv0k | (mv0bad | badNow))
+	}
+}
+
+// True when `ins` spills a call-clobbered dead register (mask `c0`) into an aligned frame slot at or below rbp-16,
+// the store xav-amir-update-vkind tags `'clob` in rslots (and xav-amir-clob-dead-err allows).
+func xavAmirClobSpillP(ins []any, c0 int64, rsp int64, framed bool, fpm XaiFpMap) bool {
+	return ((alHead(ins) == 3) &&
+		alTruthy(framed) &&
+		(!(c0 == 0)) &&
+		(!((c0 & xavBitm(xavI3(ins))) == 0)) &&
+		alTruthy(func() any {
+			be := xavFpBaseEa(xavI1(ins), rsp, framed, fpm)
+			return alAnd(
+				numberp(be),
+				func() any {
+					return func() any {
+						roff := alWrap((alWrap((be + xavI2(ins))) + 8))
+						return (((roff & 7) == 0) && (roff <= -16))
+					}()
+				},
+			)
+		}()))
+}
+
+// Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
+// `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+func xavAmirClobDeadStep(ins []any, prevIns any, rsp int64, framed bool, rslots XaiRslotsMap, fpm XaiFpMap, cd int64, ubnds XaiIntIntMap, um int64, rmask int64, wmask int64) int64 {
+	op := alHead(ins)
+	if ((cd == 0) && (!((op == 71) || (op == 150)))) {
+		return cd
+	} else {
+		c0 := xavCdDead(cd)
+		spill := (!((cd & 1048576) == 0))
+		c1 := func() any { if ((c0 == 0) && (!(alTruthy(spill) && (op == 2)))) { return 0 }; return xavAmirClobDeadMask(ins, prevIns, c0, spill, rsp, framed, rslots, fpm, rmask, wmask) }()
+		mv0 := xavCdMv(cd)
+		mv1 := func() any { if ((mv0 == 0) && (!((op == 71) || (op == 150)))) { return 0 }; return xavAmirMvPubWord(ins, mv0, c1, rsp, framed, fpm, ubnds, um, wmask) }()
+		sp1 := func() any { if (alTruthy(spill) || ((!(c0 == 0)) && alTruthy(xavAmirClobSpillP(ins, c0, rsp, framed, fpm)))) { return 1048576 }; return 0 }()
+		if ((c1 == c0) && (mv1 == mv0) && (sp1 == (cd & 1048576))) {
+			return cd
+		} else {
+			return xavCdPack(c1, mv1, sp1)
+		}
+	}
+}
+
+// True when some 8-byte frame slot from `slot` (8-aligned) below the rbp-relative end `hi` is a `'clob` spill.
+// local
+func xavAmirClobSlotsP(rslots XaiRslotsMap, slot int64, hi int64) bool {
+	if (slot >= hi) {
+		return nil
+	} else if alEq(xavRsGet(rslots, slot), alSym("clob")) {
+		return true
+	} else {
+		return xavAmirClobSlotsP(rslots, alWrap((slot + 8)), hi)
+	}
+}
+
+// True when some 8-byte frame slot overlapping the rbp-relative byte range `[roff, roff + w)` is a `'clob` spill.
+// local
+func xavAmirClobRangeP(rslots XaiRslotsMap, roff int64, w int64) bool {
+	return xavAmirClobSlotsP(rslots, (roff & -8), alWrap((roff + w)))
+}
+
+// While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
+// reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
+// or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+func xavAmirClobSlotErr(ins []any, mkind int64, base int64, disp int64, width int64, rsp int64, framed bool, fpm XaiFpMap, rslots XaiRslotsMap) string {
+	op := alHead(ins)
+	if (!alTruthy(framed)) {
+		return ""
+	} else if ((mkind == 6) || (mkind == 7)) {
+		if (xavFpBaseEa(base, rsp, framed, fpm) == nil) {
+			return ""
+		} else {
+			return "SIB access through a frame address while a call-clobbered spill is live"
+		}
+	} else if ((op == 54) || (op == 55)) {
+		if ((xavFpBaseEa(6, rsp, framed, fpm) == nil) && (xavFpBaseEa(7, rsp, framed, fpm) == nil)) {
+			return ""
+		} else {
+			return "rep movs over the frame while a call-clobbered spill is live"
+		}
+	} else if (op == 19) {
+		if alTruthy(xavAmirClobRangeP(rslots, alWrap((rsp + 8)), 8)) {
+			return "pop of a call-clobbered spill slot"
+		} else {
+			return ""
+		}
+	} else if ((mkind >= 1) && (mkind <= 5)) {
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if alEq(be, alSym("raw")) {
+			return "frame access of unknown offset while a call-clobbered spill is live"
+		} else if (!numberp(be)) {
+			return ""
+		} else {
+			roff := alWrap((alWrap((be + disp)) + 8))
+			if (!(alTruthy(xavAmirClobRangeP(rslots, roff, width)))) {
+				return ""
+			} else if (((op == 2) || (op == 3) || (op == 142)) && (width == 8) && ((roff & 7) == 0)) {
+				return ""
+			} else {
+				return "partial, vector or atomic access to a call-clobbered spill slot"
+			}
+		}
+	} else {
+		return ""
+	}
+}
+
+// Reject a dangerous use of a call-clobbered dead register (mask `c0`, state slot 13): a memory access through it, an escape
+// store (an aligned qword frame spill is allowed and tracked as `'clob`), an indirect branch, `rep movs` or `syscall`.
+func xavAmirClobDeadErr(ins []any, mkind int64, base int64, rsp int64, framed bool, fpm XaiFpMap, c0 int64) string {
+	if (c0 == 0) {
+		return ""
+	} else {
+		op := alHead(ins)
+		esc := xavAmirEscapeSrc(ins)
+		frameSpillP := alAnd(
+			(op == 3),
+			func() any {
+				return alAnd(
+					framed,
+					func() any {
+						return func() any {
+							be := xavFpBaseEa(xavI1(ins), rsp, framed, fpm)
+							return alAnd(
+								numberp(be),
+								func() any {
+									return func() any {
+										roff := alWrap((alWrap((be + xavI2(ins))) + 8))
+										return (((roff & 7) == 0) && (roff <= -16))
+									}()
+								},
+							)
+						}()
+					},
+				)
+			},
+		)
+		if ((mkind >= 1) && (mkind <= 5) && (!((c0 & xavBitm(base)) == 0))) {
+			return alCat("memory access through call-clobbered register ", xavRegName(base))
+		} else if ((mkind == 6) && ((!((c0 & xavBitm(xavI2(ins))) == 0)) || (!((c0 & xavBitm(xavI3(ins))) == 0)))) {
+			return "SIB load through call-clobbered register"
+		} else if ((mkind == 7) && ((!((c0 & xavBitm(xavI1(ins))) == 0)) || (!((c0 & xavBitm(xavI2(ins))) == 0)))) {
+			return "SIB store through call-clobbered register"
+		} else if ((esc >= 0) && (!alTruthy(frameSpillP)) && (!((c0 & xavBitm(esc)) == 0))) {
+			return alCat("call-clobbered register ", xavRegName(esc), " escapes register file")
+		} else if (((op == 54) || (op == 55)) && (!((c0 & 194) == 0))) {
+			return "rep movs through call-clobbered rcx/rsi/rdi"
+		} else if ((op == 53) && (!((c0 & 1989) == 0))) {
+			return "call-clobbered register passed to syscall"
+		} else {
+			return ""
+		}
+	}
+}
+
+// Check a rt_tail_guard transfer at `idx` of `imap`: every register its guarded tail callee may read on entry (the
+// callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
+// and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
+// six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
+func xavAmirTgClobErr(st XaiAmirSt, imap XaiInstVec, rtTbls []any, fnName string, idx int64) string {
+	c0 := xavCdDead(alAt(st, 13))
+	if (c0 == 0) {
+		return ""
+	} else {
+		tgLbl := xavAmirTgTarget(imap, alWrap((idx - 1)), 12)
+		m := func() any {
+			if (alEqual(tgLbl, "rt_b_apply") || alEqual(tgLbl, "rt_b_funcall")) {
+				return 193
+			} else if (stringp(tgLbl) && (!(alTruthy(stringEqAt(tgLbl, 0, "rt_"))))) {
+				return (1 | xavAmirUserCalleeMask(tgLbl, rtTbls))
+			} else {
+				return (1025 | xavAmirCloArityMask(imap, alWrap((idx - 1)), 11))
+			}
+		}()
+		bad := (c0 & (m & 63487))
+		if (bad == 0) {
+			return ""
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": call-clobbered register ", xavRegName(xavFirstBitLoop(bad, 0)), " forwarded through rt_tail_guard to ", func() any { if stringp(tgLbl) { return tgLbl }; return "<dynamic>" }())
+		}
 	}
 }
 

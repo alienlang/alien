@@ -2247,7 +2247,7 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 				return alCons(xaBeWasmSet(d0, 126, fx, alCons(131, xaObjWasmI64Const(-8, alHead(r)))), alTail(r))
 			}(),
 		),
-		("l.load"("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
+		("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
 		("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStore(ins, fx, mc, acc)),
 		"l.loadx"(xaBeWasmEmitLoadx(ins, fx, mc, acc)),
 		"l.storex"(xaBeWasmEmitStorex(ins, fx, mc, acc)),
@@ -2310,7 +2310,8 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"l.rotr32"(xaBeWasmEmitRotr32(ins, fx, mc, acc)),
 		"l.cycles"(xaBeWasmEmitNullaryCall(ins, "rt_wasm_clock_ns", xaObjWasmI64Const(1, nil), fx, mc, acc)),
 		"l.cpu.has"(alCons(xaBeWasmSet(d0, 126, fx, xaObjWasmI64Const(0, acc)), mc)),
-		("l.fence"("l.spin-hint", "l.icache.flush", "v.zeroupper"))(alCons(acc, mc)),
+		"l.fence"(func() any { if alTruthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins))) { return func() any { panic("unsupported on wasm32: native hardware I/O fence") }() }; return alCons(acc, mc) }()),
+		("l.spin-hint"("l.icache.flush", "v.zeroupper"))(alCons(acc, mc)),
 		"l.sys"(xaBeWasmEmitSys(ins, bi, ii, fx, mc, acc)),
 		("call"("call.u", "call.rt"))(xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc)),
 		"call.clo"("h.mv.call")(xaBeWasmEmitCallClo(ins, bi, ii, fx, mc, acc)),
@@ -2947,7 +2948,9 @@ func xaBeWasmOpSupportedP(op any) any {
 		((alLen(op) >= 2) &&
 			alEqual(alSub(op, 0, 2), "l.") &&
 			(!(xaAirOpInfo(op) == nil)) &&
-			(!(alEqual(op, "l.alloca.dyn")))))
+			(!(alEqual(op, "l.alloca.dyn"))) &&
+			(!(alEqual(op, "l.load.vol"))) &&
+			(!(alEqual(op, "l.store.vol")))))
 }
 
 // Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
@@ -2997,6 +3000,8 @@ func xaBeWasmUnsupInsts(insts any, i any, n any, mc any) any {
 		m := func() any {
 			if (!alTruthy(xaBeWasmOpSupportedP(op))) {
 				return alCat("AIR-L op ", op)
+			} else if (alEqual(op, "l.fence") && alTruthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) {
+				return "native hardware I/O fence"
 			} else if alEqual(op, "call.ext.raw") {
 				return alCat("native-only call.ext.raw ", alStr(xaAirVOpArg1(alHead(args))))
 			} else if alEqual(op, "call.ext") {

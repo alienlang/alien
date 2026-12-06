@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -957,7 +957,7 @@ export function xavAirCheckBlkDomInsts(insts: readonly unknown[], bid: bigint, i
     return null;
   } else {
     const ins = head(insts);
-    const uvs = xavAirOpndsVarsLoop(nth(2n, ins), null);
+    const uvs = (al_equal(nth(1n, ins), "l.fence") ? null : xavAirOpndsVarsLoop(nth(2n, ins), null));
     const e1 = xavAirCheckUsesList(uvs, bid, idx, domB, defBlk, defPos, fnName, bname);
     if ((!(e1 === null))) {
       return e1;
@@ -1516,6 +1516,7 @@ export function xavAirOpRows(): readonly unknown[] {
     ["l.store.wb", 3n, 4n, null],
     ["l.store.rel", 4n, 4n, null],
     ["l.store.sc", 4n, 4n, null],
+    ["l.store.vol", 4n, 4n, null],
     ["l.sub", 2n, 2n, null],
     ["l.sub.ovf", 2n, 2n, null],
     ["l.sub.c", 2n, 2n, null],
@@ -2328,24 +2329,27 @@ export function xavAirType0OpP(op: string): boolean {
       (
         al_equal(op, "l.load.vol") ||
         (
-          al_equal(op, "l.store") ||
+          al_equal(op, "l.loadx") ||
           (
-            al_equal(op, "l.loadx") ||
+            al_equal(op, "l.store") ||
             (
-              al_equal(op, "l.storex") ||
+              al_equal(op, "l.store.vol") ||
               (
-                al_equal(op, "l.load.acq") ||
+                al_equal(op, "l.storex") ||
                 (
-                  al_equal(op, "l.load.sc") ||
+                  al_equal(op, "l.load.acq") ||
                   (
-                    al_equal(op, "l.store.rel") ||
+                    al_equal(op, "l.load.sc") ||
                     (
-                      al_equal(op, "l.store.sc") ||
+                      al_equal(op, "l.store.rel") ||
                       (
-                        al_equal(op, "l.cas") ||
+                        al_equal(op, "l.store.sc") ||
                         (
-                          al_equal(op, "l.xchg") ||
-                          (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
+                          al_equal(op, "l.cas") ||
+                          (
+                            al_equal(op, "l.xchg") ||
+                            (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
+                          )
                         )
                       )
                     )
@@ -2384,16 +2388,19 @@ export function xavAirMemBaseOpP(op: string): boolean {
     () => (
       al_equal(op, "l.store") ||
       (
-        al_equal(op, "l.storex") ||
+        al_equal(op, "l.store.vol") ||
         (
-          al_equal(op, "l.store.wb") ||
+          al_equal(op, "l.storex") ||
           (
-            al_equal(op, "l.store.rel") ||
+            al_equal(op, "l.store.wb") ||
             (
-              al_equal(op, "l.store.sc") ||
+              al_equal(op, "l.store.rel") ||
               (
-                al_equal(op, "l.cas") ||
-                (al_equal(op, "l.xadd") || (al_equal(op, "l.xchg") || al_equal(op, "v.store")))
+                al_equal(op, "l.store.sc") ||
+                (
+                  al_equal(op, "l.cas") ||
+                  (al_equal(op, "l.xadd") || (al_equal(op, "l.xchg") || al_equal(op, "v.store")))
+                )
               )
             )
           )
@@ -2659,7 +2666,10 @@ export function xavAirMemValueErr(dsts: XaiStrPairList, op: string, mty: string,
     } else {
       return null;
     }
-  } else if ((al_equal(op, "l.store") || al_equal(op, "l.store.rel") || al_equal(op, "l.store.sc"))) {
+  } else if ((al_equal(op, "l.store") ||
+    al_equal(op, "l.store.vol") ||
+    al_equal(op, "l.store.rel") ||
+    al_equal(op, "l.store.sc"))) {
     return al_or(
       xavAirNoDstErr(dsts, op),
       () => xavAirOpndInErr(xavAirNthOpnd(rem, 2n), mty, valTy, (op + " stored value"))
@@ -3510,13 +3520,20 @@ export function xavAirCheckInstTypes(ins: unknown, env: readonly unknown[], pfx:
   const e = ((info === null) ? ("unknown AIR op '" + op + "'") : (al_truthy(xavAirTermOpP(op)) ? ("terminator '" + op + "' used as an instruction") : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR op '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : ((al_truthy(al_at(info, 2n)) && (!al_truthy(ffiI2pP))) ? ("privileged AIR op '" + op + "' requires a privileged module") : (al_truthy(xavAirHasPtrTypeArgP(args)) ? (op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") : al_or(
     xavAirDstsValidErr(dsts, op),
     () => al_or(
-      xavAirOpTypingErr(dsts, op, args, valTy, al_at(env, 1n), al_at(env, 6n)),
+      (
+        (pairp(cls) || al_equal(op, "l.fence"))
+          ? xavAirFenceOrderErr(op, args, xavAirOrderClauses(cls, null))
+          : null
+      ),
       () => al_or(
-        xavAirPtrOpndsErr(op, args, args, valTy, 0n),
-        () => (
-          (al_truthy(xavAirHasPtrDstP(dsts)) && (!(al_truthy(xavAirPtrDstOkP(op, ffiI2pP)))))
-            ? (op + " cannot define a ptr destination")
-            : null
+        xavAirOpTypingErr(dsts, op, args, valTy, al_at(env, 1n), al_at(env, 6n)),
+        () => al_or(
+          xavAirPtrOpndsErr(op, args, args, valTy, 0n),
+          () => (
+            (al_truthy(xavAirHasPtrDstP(dsts)) && (!(al_truthy(xavAirPtrDstOkP(op, ffiI2pP)))))
+              ? (op + " cannot define a ptr destination")
+              : null
+          )
         )
       )
     )
@@ -3643,6 +3660,63 @@ export function xavAirClauseAttr(cls: unknown, key: string): [boolean, unknown] 
   }
 }
 
+/** Collect explicit order clauses, preserving missing values so malformed input cannot hide duplicates. */
+// local
+function xavAirOrderClauses(cls: unknown, acc: unknown): readonly unknown[] {
+  if ((!pairp(cls))) {
+    return acc;
+  } else {
+    const c = head(cls);
+    const hd = (pairp(c) ? xavAirId(head(c)) : null);
+    const k = ((al_equal(hd, "attr") && pairp(tail(c))) ? xavAirId(nth(1n, c)) : null);
+    if ((al_equal(hd, "ord") && pairp(tail(c)) && (tail(tail(c)) === null))) {
+      return xavAirOrderClauses(tail(cls), cons(nth(1n, c), acc));
+    } else if (((al_equal(k, "ord") || al_equal(k, "ordering")) &&
+      pairp(tail(tail(c))) &&
+      (tail(tail(tail(c))) === null))) {
+      return xavAirOrderClauses(tail(cls), cons(nth(2n, c), acc));
+    } else if ((al_equal(hd, "ord") || al_equal(k, "ord") || al_equal(k, "ordering"))) {
+      return xavAirOrderClauses(tail(cls), cons(null, acc));
+    } else {
+      return xavAirOrderClauses(tail(cls), acc);
+    }
+  }
+}
+
+/** Validate fence syntax and reserve I/O order names for fences, not atomics or plain ops. */
+// local
+function xavAirFenceOrderErr(op: string, args: unknown, orders: readonly unknown[]): string | null {
+  const fenceP = al_equal(op, "l.fence");
+  const raw = (pairp(orders) ? head(orders) : ((al_truthy(fenceP) && pairp(args)) ? head(args) : null));
+  const ord = (
+    (al_truthy(fenceP) &&
+      (orders === null) &&
+      pairp(raw) &&
+      pairp(tail(raw)) &&
+      (tail(tail(raw)) === null) &&
+      al_truthy(member(xavAirId(head(raw)), ["sym", "str"])))
+      ? xavAirId(nth(1n, raw))
+      : xavAirId(raw)
+  );
+  const ioP = member(ord, ["io-acq", "io-rel", "io-seq"]);
+  if ((pairp(orders) && (pairp(tail(orders)) || (al_truthy(fenceP) && pairp(args))))) {
+    return "multiple ordering clauses";
+  } else if (al_truthy(fenceP)) {
+    if ((al_truthy(ioP) || al_truthy(member(ord, ["acq", "rel", "acqrel", "sc"])))) {
+      return null;
+    } else {
+      return "invalid or missing l.fence ordering";
+    }
+  } else if (al_truthy(ioP)) {
+    return "I/O ordering is only valid on l.fence";
+  } else if ((pairp(orders) &&
+    (!(al_truthy(member(op, ["l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd"])))))) {
+    return "ordering attributes are only valid on atomic ops and l.fence";
+  } else {
+    return null;
+  }
+}
+
 /**
  * Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
  * function, rt_call_clo(_vec), or an rt_b_* builtin.
@@ -3721,10 +3795,10 @@ export function xavAirCheckTermTypes(term: unknown, env: readonly unknown[], pfx
   const valTy = al_at(env, 2n);
   const info = al_map_get_or(al_at(env, 0n), op, null);
   const nargs = xavListLen(args);
-  const e = ((info === null) ? ("unknown AIR terminator '" + op + "'") : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR terminator '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : (al_equal(op, "br") ? xavAirOpndInErr(xavAirNthOpnd(args, 0n), "b1", valTy, "br condition") : (al_equal(op, "switch") ? xavAirOpndInErr(xavAirNthOpnd(args, 0n), "val-or-raw-int", valTy, "switch scrutinee") : (al_equal(op, "h.catch-ret") ? xavAirOpndsInErr(args, "val", valTy, op, 0n) : (al_equal(op, "ret") ? xavAirOpndsMatchErr(args, al_at(env, 4n), valTy, "ret", 0n, al_at(env, 5n)) : ((al_equal(op, "tailcall") ||
+  const e = ((info === null) ? ("unknown AIR terminator '" + op + "'") : ((pairp(nth(3n, term)) && pairp(xavAirOrderClauses(nth(3n, term), null))) ? "ordering attributes are not valid on terminators" : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR terminator '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : (al_equal(op, "br") ? xavAirOpndInErr(xavAirNthOpnd(args, 0n), "b1", valTy, "br condition") : (al_equal(op, "switch") ? xavAirOpndInErr(xavAirNthOpnd(args, 0n), "val-or-raw-int", valTy, "switch scrutinee") : (al_equal(op, "h.catch-ret") ? xavAirOpndsInErr(args, "val", valTy, op, 0n) : (al_equal(op, "ret") ? xavAirOpndsMatchErr(args, al_at(env, 4n), valTy, "ret", 0n, al_at(env, 5n)) : ((al_equal(op, "tailcall") ||
     al_equal(op, "tailcall.u") ||
     al_equal(op, "tailcall.clo") ||
-    al_equal(op, "tailcall.rt")) ? xavAirTailcallTypesErr(op, args, nth(3n, term), env) : (al_equal(op, "jump") ? null : xavAirPtrOpndsErr(op, args, args, valTy, 0n)))))))));
+    al_equal(op, "tailcall.rt")) ? xavAirTailcallTypesErr(op, args, nth(3n, term), env) : (al_equal(op, "jump") ? null : xavAirPtrOpndsErr(op, args, args, valTy, 0n))))))))));
   if ((!(e === null))) {
     return (pfx + e);
   } else {

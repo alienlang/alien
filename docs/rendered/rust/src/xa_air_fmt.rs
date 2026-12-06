@@ -610,20 +610,23 @@ pub fn xa_air_op_takes_type0_p(op: Val) -> Val {
                 (
                     (op == "l.store") ||
                     (
-                        (op == "l.loadx") ||
+                        (op == "l.store.vol") ||
                         (
-                            (op == "l.storex") ||
+                            (op == "l.loadx") ||
                             (
-                                (op == "l.load.acq") ||
+                                (op == "l.storex") ||
                                 (
-                                    (op == "l.load.sc") ||
+                                    (op == "l.load.acq") ||
                                     (
-                                        (op == "l.store.rel") ||
+                                        (op == "l.load.sc") ||
                                         (
-                                            (op == "l.store.sc") ||
+                                            (op == "l.store.rel") ||
                                             (
-                                                (op == "l.cas") ||
-                                                ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store"))))
+                                                (op == "l.store.sc") ||
+                                                (
+                                                    (op == "l.cas") ||
+                                                    ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store"))))
+                                                )
                                             )
                                         )
                                     )

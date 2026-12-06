@@ -1170,11 +1170,12 @@
           (t nil))))))
 
 ;; Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
-(def- xa-be-a64-peep-pair-at (xs)
+;; When `fp-only` is true (functions with volatile ops), pair only `x29` frame accesses so MMIO ops never merge.
+(def- xa-be-a64-peep-pair-at (xs fp-only)
   (let* ((i0 (car xs))
          (m0 (xa-be-a64-peep-mem-info i0))
          (r1 (cdr xs)))
-    (if (or (null m0) (null r1))
+    (if (or (null m0) (null r1) (and fp-only (not (fx= (nth 3 m0) 29))))
       nil
       (let* ((i1 (car r1))
              (r2 (cdr r1))
@@ -1188,24 +1189,28 @@
           (t nil))))))
 
 ;; Scan for the first pair so pair-free functions can retain their original list.
-(def- xa-be-a64-peep-has-pair-p (xs)
+(def- xa-be-a64-peep-has-pair-p (xs fp-only)
   (and (pairp xs) (pairp (cdr xs))
-       (or (xa-be-a64-peep-pair-at xs) (xa-be-a64-peep-has-pair-p (cdr xs)))))
+       (or (xa-be-a64-peep-pair-at xs fp-only) (xa-be-a64-peep-has-pair-p (cdr xs) fp-only))))
+
+;; Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true).
+(def xa-be-a64-peep-pair-ldst-ex (xs acc fp-only)
+  (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs fp-only)))
+    xs
+    (xa-be-a64-peep-pair-ldst-loop xs acc fp-only)))
 
 ;; Linear post-peephole X/D/Q pairing across up to two pure register ops.
 (def xa-be-a64-peep-pair-ldst (xs acc)
-  (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs)))
-    xs
-    (xa-be-a64-peep-pair-ldst-loop xs acc)))
+  (xa-be-a64-peep-pair-ldst-ex xs acc nil))
 
 ;; Emit each replacement in order and advance past its consumed instructions.
-(def- xa-be-a64-peep-pair-ldst-loop (xs acc)
+(def- xa-be-a64-peep-pair-ldst-loop (xs acc fp-only)
   (if (null xs)
     (reverse acc)
-    (let ((paired (xa-be-a64-peep-pair-at xs)))
+    (let ((paired (xa-be-a64-peep-pair-at xs fp-only)))
       (if (null paired)
-        (xa-be-a64-peep-pair-ldst-loop (cdr xs) (cons (car xs) acc))
-        (xa-be-a64-peep-pair-ldst-loop (car paired) (xa-rev-prepend (cdr paired) acc))))))
+        (xa-be-a64-peep-pair-ldst-loop (cdr xs) (cons (car xs) acc) fp-only)
+        (xa-be-a64-peep-pair-ldst-loop (car paired) (xa-rev-prepend (cdr paired) acc) fp-only)))))
 
 ;; Return true when opcode `op` defines a single GPR in operand slot 1.
 (def xa-be-a64-peep-single-gpr-def-p (op)
@@ -1424,7 +1429,7 @@
         stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb str-rd str-rs str-rq
         stp-off stp-pre stp-d-off stp-q-off
         bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far nop
-        dmb-ish dsb-ish isb yield clrex dc-cvau ic-ivau msr-tpidr
+        dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex dc-cvau ic-ivau msr-tpidr
         cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx scvtf-dx
@@ -1545,7 +1550,7 @@
           ldp-off ldp-post bl blr svc
           str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
           bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far nop
-          dmb-ish dsb-ish isb yield clrex dc-cvau ic-ivau
+          dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex dc-cvau ic-ivau
           cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
           tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
