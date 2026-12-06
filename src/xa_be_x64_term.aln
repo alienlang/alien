@@ -2073,6 +2073,38 @@
                   (let ((mul-op (if (equal (if fwd-p op1 op0) "l.umulh") 63 64)))
                     (xa-be-x64-emit-mul-wide mul-op x0 y0 lo-xloc hi-xloc loc-map vmap fr data-map st)))))))))))
 
+;; Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store (type T) base off (var t))` (non-volatile only) when `t` has
+;; 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by `emit-store` address materialization).
+(def- xa-be-x64-try-trunc-store (ins ins1 ctx st)
+  (let* ((op0 (str (xa-air-inst-op ins)))
+         (op1 (str (xa-air-inst-op ins1))))
+    (if (not (and (equal op0 "l.trunc") (equal op1 "l.store")))
+      nil
+      (let* ((d0s (xa-air-inst-dsts ins))
+             (a0 (xa-air-inst-args ins))
+             (a1 (xa-air-inst-args ins1)))
+        (if (not (and (pairp d0s) (null (cdr d0s)) (pairp a0) (pairp (cdr a0))
+                      (eq (xa-air-v-op-tag (car a0)) 'imm-type)
+                      (pairp a1) (pairp (cdr a1)) (pairp (cddr a1)) (pairp (cdr (cddr a1)))
+                      (eq (xa-air-v-op-tag (car a1)) 'imm-type)))
+          nil
+          (let* ((tn (xa-air-v-dst-name (car d0s)))
+                 (tty (str (xa-air-v-op-arg1 (car a0))))
+                 (src (nth 1 a0))
+                 (sty (str (xa-air-v-op-arg1 (car a1))))
+                 (base (nth 1 a1)) (off (nth 2 a1)) (val (nth 3 a1))
+                 (uc (xa-be-x64-use-cnt (at ctx 8) tn))
+                 (sg (if (eq (xa-air-v-op-tag src) 'var)
+                       (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 src) (at ctx 2) (at ctx 3) (at ctx 4)))
+                       -1)))
+            (if (and (equal tty sty) (or (equal tty "i8") (equal tty "i16") (equal tty "i32"))
+                     (fx>= sg 0) (not (fx= sg 11)) (fx= uc 1)
+                     (eq (xa-air-v-op-tag val) 'var) (equal (xa-air-v-op-arg1 val) tn)
+                     (not (and (eq (xa-air-v-op-tag base) 'var) (equal (xa-air-v-op-arg1 base) tn)))
+                     (not (and (eq (xa-air-v-op-tag off) 'var) (equal (xa-air-v-op-arg1 off) tn))))
+              (xa-be-x64-emit-store (list (car a1) base off src) nil (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
+              nil)))))))
+
 ;; Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 ;; Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
 (def xa-be-x64-lower-blk-insts (insts i n bstart air-fn ctx st0)
@@ -2091,12 +2123,14 @@
            (ins1 (if has-next (xa-air-v-inst-at insts (fx+ i 1)) nil))
            (vfused (if (and has-next (fx= c0 118)) (xa-be-x64-try-vload-widen ins ins1 ctx st) nil))
            (rot (if (and has-next (fx= c0 108) (fx= c2 115)) (xa-be-x64-try-rotate insts i n air-fn ctx st) nil))
-           (lek (if (and has-next (fx= c0 108) (fx= c2 108)) (xa-be-x64-fusible-load-ext-kind ins ins1 (at ctx 8)) nil)))
+           (lek (if (and has-next (fx= c0 108) (fx= c2 108)) (xa-be-x64-fusible-load-ext-kind ins ins1 (at ctx 8)) nil))
+           (ts-st (if (and has-next (fx= c0 108) (fx= c2 116)) (xa-be-x64-try-trunc-store ins ins1 ctx st) nil)))
       (cond
         ((eq rmw 'skip) (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx st))
         ((not (null rmw)) (xa-be-x64-lower-blk-insts insts (fx+ i 1) n bstart air-fn ctx (xa-be-x64-emit-rmw rmw ctx st)))
         ((not (null rot)) (xa-be-x64-lower-blk-insts insts (fx+ i 3) n bstart air-fn ctx rot))
         ((not (null vfused)) (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx vfused))
+        ((not (null ts-st)) (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx ts-st))
         ((not (null lek))
          (let* ((zd0 (car (xa-air-inst-dsts ins1)))
                 (zext-p (eq lek 'zext))
@@ -2363,20 +2397,104 @@
                   (t (xa-be-x64-lower-term bid term next-bid air-fn ctx st2)))))
       (xa-be-x64-lower-blks-loop (cdr ord) air-fn ctx st3))))
 
-;; Partition the RA block order so non-entry `cold` blocks are deferred after hot blocks to improve I-cache locality.
+;; True when `blk` is a pure negative-error-code stub (`ret -k` or `jump target(-k)` with `k < 0`, either direct
+;; or via a single constant-form `l.add -k 0`), which should be deferred after hot blocks so happy paths fall through.
+(def- xa-be-x64-neg-err-stub-p (blk)
+  (let* ((attrs (xa-air-blk-attrs blk))
+         (tm (xa-air-blk-term blk))
+         (insts (xa-air-blk-insts blk))
+         (ni (xa-air-v-ninsts insts)))
+    (if (or (null tm) (pairp (xa-air-blk-params blk)) (fx> ni 1)
+            (and (pairp attrs) (or (xa-air-v-has-attr-p attrs "handler") (xa-air-v-has-attr-p attrs "loop-header"))))
+      nil
+      (let* ((cvar (if (fx= ni 0)
+                     nil
+                     (let* ((ins (xa-air-v-inst-at insts 0)) (ds (xa-air-inst-dsts ins)) (ia (xa-air-inst-args ins)))
+                       (if (and (equal (str (xa-air-inst-op ins)) "l.add") (pairp ds) (null (cdr ds))
+                                (pairp ia) (pairp (cdr ia)) (null (cddr ia))
+                                (eq (xa-air-v-op-tag (car ia)) 'imm-i) (equal (nth 1 ia) '(imm-i 0))
+                                (numberp (xa-air-v-op-arg1 (car ia))) (not (f64p (xa-air-v-op-arg1 (car ia))))
+                                (< (xa-air-v-op-arg1 (car ia)) 0))
+                         (xa-air-v-dst-name (car ds))
+                         'bad))))
+             (top (str (xa-air-term-op tm))) (args (xa-air-term-args tm)))
+        (if (eq cvar 'bad)
+          nil
+          (let ((opnd (cond
+                        ((and (equal top "ret") (pairp args) (null (cdr args))) (car args))
+                        ((and (equal top "jump") (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'blk-ref)
+                              (pairp (xa-air-v-op-arg2 (car args))) (null (cdr (xa-air-v-op-arg2 (car args)))))
+                         (car (xa-air-v-op-arg2 (car args))))
+                        (t nil))))
+            (cond
+              ((null opnd) nil)
+              ((fx= ni 0)
+               (and (eq (xa-air-v-op-tag opnd) 'imm-i)
+                    (let ((k (xa-air-v-op-arg1 opnd))) (and (numberp k) (not (f64p k)) (< k 0)))))
+              (t (and (eq (xa-air-v-op-tag opnd) 'var) (equal (xa-air-v-op-arg1 opnd) cvar))))))))))
+
+;; True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
+(def- xa-be-x64-base-cold-p (bid blk bjoin-m)
+  (and (not (fx= bid 0))
+       (or (and (pairp (xa-air-blk-attrs blk)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
+           (and (not (null bjoin-m)) (has bjoin-m (xa-air-blk-name blk)))
+           (xa-be-x64-neg-err-stub-p blk))))
+
+;; Builds a `blk-name -> t` set of cold blocks: base cold blocks plus small non-loop blocks whose every outgoing
+;; edge targets an already-cold block (2-step fixpoint catches collapsed `len < 0` trap/error-only slow paths).
+(def- xa-be-x64-cold-ord-set (blks (n i64) bjoin-m)
+  (let* ((m0 (xa-be-x64-cold-ord-seed blks 0 n bjoin-m (map)))
+         (m1 (xa-be-x64-cold-ord-grow blks 0 n m0 m0)))
+    (xa-be-x64-cold-ord-grow blks 0 n m1 m1)))
+
+;; Seeds base cold block names into map `m`.
+(def- xa-be-x64-cold-ord-seed (blks (i i64) (n i64) bjoin-m m)
+  (if (fx>= i n)
+    m
+    (let ((blk (xa-air-v-blk-at blks i)))
+      (xa-be-x64-cold-ord-seed blks (fx+ i 1) n bjoin-m
+        (if (xa-be-x64-base-cold-p i blk bjoin-m) (put m (xa-air-blk-name blk) t) m)))))
+
+;; True when every `blk-ref` target of terminator `tm` (`jump` or `br`) is already in cold map `cm`.
+(def- xa-be-x64-term-all-cold-p (tm cm)
+  (if (null tm)
+    nil
+    (let ((top (str (xa-air-term-op tm))) (args (xa-air-term-args tm)))
+      (cond
+        ((and (equal top "jump") (pairp args) (eq (xa-air-v-op-tag (car args)) 'blk-ref))
+         (has cm (xa-air-v-op-arg1 (car args))))
+        ((and (equal top "br") (pairp args) (pairp (cdr args)) (pairp (cddr args))
+              (eq (xa-air-v-op-tag (nth 1 args)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 args)) 'blk-ref))
+         (and (has cm (xa-air-v-op-arg1 (nth 1 args))) (has cm (xa-air-v-op-arg1 (nth 2 args)))))
+        (t nil)))))
+
+;; Propagates coldness backward by one step to small non-loop blocks (`<= 4` insts) whose successors are all cold.
+(def- xa-be-x64-cold-ord-grow (blks (i i64) (n i64) cm out)
+  (if (fx>= i n)
+    out
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (bn (xa-air-blk-name blk))
+           (attrs (xa-air-blk-attrs blk))
+           (add (and (fx> i 0) (not (has out bn)) (null (xa-air-blk-params blk))
+                     (fx<= (xa-air-v-ninsts (xa-air-blk-insts blk)) 4)
+                     (not (and (pairp attrs) (or (xa-air-v-has-attr-p attrs "handler")
+                                                 (xa-air-v-has-attr-p attrs "loop-header"))))
+                     (xa-be-x64-term-all-cold-p (xa-air-blk-term blk) cm))))
+      (xa-be-x64-cold-ord-grow blks (fx+ i 1) n cm (if add (put out bn t) out)))))
+
+;; Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 (def xa-be-x64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
+  (xa-be-x64-partition-cold-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc))
+
+;; Linear split of `ord` against precomputed cold block-name set `cm`.
+(def- xa-be-x64-partition-cold-loop (ord blks cm hot-acc cold-acc)
   (if (null ord)
     (xa-append-fast (reverse hot-acc) (reverse cold-acc))
     (let* ((bid (car ord))
-           (blk (xa-air-v-blk-at blks bid))
-           (cold-p (and (not (fx= bid 0))
-                        (or (and (pairp (xa-air-blk-attrs blk))
-                                 (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
-                            (and (not (null bjoin-m))
-                                 (has bjoin-m (xa-air-blk-name blk)))))))
-      (if cold-p
-        (xa-be-x64-partition-cold-order-ex (cdr ord) blks bjoin-m hot-acc (cons bid cold-acc))
-        (xa-be-x64-partition-cold-order-ex (cdr ord) blks bjoin-m (cons bid hot-acc) cold-acc)))))
+           (blk (xa-air-v-blk-at blks bid)))
+      (if (has cm (xa-air-blk-name blk))
+        (xa-be-x64-partition-cold-loop (cdr ord) blks cm hot-acc (cons bid cold-acc))
+        (xa-be-x64-partition-cold-loop (cdr ord) blks cm (cons bid hot-acc) cold-acc)))))
 
 ;; Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 (def xa-be-x64-partition-cold-order (ord blks hot-acc cold-acc)

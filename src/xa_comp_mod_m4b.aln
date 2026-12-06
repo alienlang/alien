@@ -2474,10 +2474,10 @@
   (let ((tc-mode (cond ((xa-cli-no-typecheck-p) t) ((xa-cli-strict-types-p) 'strict) (t nil))))
     (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-core forms "all" t nil t nil nil nil t tc-mode nil t nil) nil)))
 
-;; Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
+;; Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
 (def xa-compile-air-m4b-elf (forms) (!jit !io !try)
   (let ((packed (xa-compile-air-m4b-elf-packed forms)))
-    (xa-chunks-to-hex-loop (cdr packed) nil)))
+    (xa-chunks-to-hex-safe (cdr packed))))
 
 ;; Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
 ;; no prebuilt runtime prefix, so the cached per-daemon prefix is nil.

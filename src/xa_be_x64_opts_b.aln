@@ -2071,14 +2071,17 @@
         (xa-be-x64-crf-match-epi (cdr xs) (cdr saves))
         nil))))
 
-;; True when any integer register operand of `ins` touches `rsp` (4) or `rbp` (5), or the op is stack/indirect/syscall.
+;; True when any integer register operand of `ins` touches `rsp` (4) or `rbp` (5), or the op is stack/indirect/syscall
+;; or an unlisted 0-operand instruction (e.g. `cpuid` 103, `rep movs` 54/55).
 (def- xa-be-x64-crf-bad-ins-p (ins)
   (let ((op (car ins)))
     (cond
       ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 50) (fx= op 51)
            (fx= op 52) (fx= op 75) (fx= op 186) (fx= op 191))
        nil)
-      ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 59) (fx= op 60)) t)
+      ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 60)
+           (fx= op 103) (null (cdr ins)))
+       t)
       (t (xa-be-x64-crf-any-spbp-p (cdr ins) op 1)))))
 
 ;; True when any GPR-typed operand position of `ins` (starting at 1-based position `p`) is 4 (`rsp`) or 5 (`rbp`).
@@ -2110,43 +2113,86 @@
     ((fx= (car (car xs)) 0) (xa-be-x64-crf-lbls (cdr xs) (put m (nth 1 (car xs)) t)))
     (t (xa-be-x64-crf-lbls (cdr xs) m))))
 
-;; Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls & trap jumps.
-;; Returns `(list saves has-ret-call has-trap-call has-trap-jmp)` or nil when ineligible.
-(def- xa-be-x64-crf-scan (xs lbls pro-saves has-ret-call has-trap-call has-trap-jmp)
+;; Bitmask of callee-saved GPRs (`rbx=3, r12..r15`) referenced by `ins`, or all 5 (`61448`) for unlisted ops
+;; (including any unlisted 0-operand op such as `103` `cpuid`, which implicitly clobbers `rbx`).
+(def- xa-be-x64-crf-ins-cs-mask (ins)
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 50) (fx= op 51)
+           (fx= op 52) (fx= op 75) (fx= op 186) (fx= op 191))
+       0)
+      ((null (cdr ins)) 61448)
+      (t (xa-be-x64-crf-args-cs-mask (cdr ins) op 1 0)))))
+
+;; Accumulates callee-saved GPR bits across known GPR operand positions of `op`; returns `61448` if `op` is unlisted.
+(def- xa-be-x64-crf-args-cs-mask (args op p mask)
+  (if (null args)
+    mask
+    (let* ((a (car args))
+           (kind (case op
+                   ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 139 189 163) (if (or (fx= p 1) (fx= p 2)) 1 0))
+                   ((2 14 38 135 143) (if (or (fx= p 1) (fx= p 2)) 1 0))
+                   ((3 39 136 144 72 73 74) (if (or (fx= p 1) (fx= p 3)) 1 0))
+                   ((4 10 11 12 13 31 32 33 34 35 36 57 58 61 62 63 64 65 66 67 137 138 141 142 183) (if (fx= p 1) 1 0))
+                   ((15 16 17) (if (if (fx= op 17) (fx= p 2) (fx= p 1)) 1 0))
+                   ((40 42 44 120 148 187 190) (if (or (fx= p 1) (fx= p 2) (fx= p 3)) 1 0))
+                   ((41 43 45 188) (if (or (fx= p 1) (fx= p 2) (fx= p 3)) 1 0))
+                   ((76 145) (if (or (fx= p 2) (fx= p 3)) 1 0))
+                   ((77) (if (or (fx= p 1) (fx= p 2)) 1 0))
+                   ((140) (if (fx= p 2) 1 0))
+                   (else 2))))
+      (cond
+        ((fx= kind 2) 61448)
+        ((and (fx= kind 1) (numberp a) (xa-be-x64-crf-cs-p a))
+         (xa-be-x64-crf-args-cs-mask (cdr args) op (fx+ p 1) (fxor mask (fxshl 1 a))))
+        (t (xa-be-x64-crf-args-cs-mask (cdr args) op (fx+ p 1) mask))))))
+
+;; Keeps only callee-saved entries `(off . r)` from `saves` whose bit `r` is set in `used-cs`.
+(def- xa-be-x64-crf-filter-saves (saves used-cs acc)
+  (if (null saves)
+    (reverse acc)
+    (let ((sv (car saves)))
+      (xa-be-x64-crf-filter-saves (cdr saves) used-cs
+        (if (not (fx= (fxand used-cs (fxshl 1 (cdr sv))) 0)) (cons sv acc) acc)))))
+
+;; Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
+;; and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
+(def- xa-be-x64-crf-scan (xs lbls pro-saves has-ret-call has-trap-call has-trap-jmp used-cs)
   (if (null xs)
-    (if (null pro-saves) nil (list (car pro-saves) has-ret-call has-trap-call has-trap-jmp))
+    (if (null pro-saves) nil (list (car pro-saves) has-ret-call has-trap-call has-trap-jmp used-cs))
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (null pro-saves) (equal ins '(18 5)))
          (let ((pm (xa-be-x64-crf-match-pro xs)))
            (if (null pm)
              nil
-             (xa-be-x64-crf-scan (cdr pm) lbls (list (car pm)) has-ret-call has-trap-call has-trap-jmp))))
+             (xa-be-x64-crf-scan (cdr pm) lbls (list (car pm)) has-ret-call has-trap-call has-trap-jmp used-cs))))
         ((and (not (null pro-saves))
               (let ((em (xa-be-x64-crf-match-epi xs (car pro-saves))))
                 (not (null em))))
          (xa-be-x64-crf-scan (cdr (xa-be-x64-crf-match-epi xs (car pro-saves))) lbls pro-saves
-           has-ret-call has-trap-call has-trap-jmp))
+           has-ret-call has-trap-call has-trap-jmp used-cs))
         ((fx= op 9)
          (if (xa-be-x64-noreturn-rt-p (nth 1 ins))
-           (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call t has-trap-jmp)
-           (xa-be-x64-crf-scan (cdr xs) lbls pro-saves t has-trap-call has-trap-jmp)))
+           (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call t has-trap-jmp used-cs)
+           (xa-be-x64-crf-scan (cdr xs) lbls pro-saves t has-trap-call has-trap-jmp used-cs)))
         ((or (fx= op 5) (fx= op 6))
          (let ((tgt (nth 2 ins)))
            (cond
-             ((has lbls tgt) (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call has-trap-jmp))
+             ((has lbls tgt) (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call has-trap-jmp used-cs))
              ((xa-be-x64-noreturn-rt-p tgt)
-              (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call t))
+              (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call t used-cs))
              (t nil))))
         ((or (fx= op 7) (fx= op 8))
          (let ((tgt (nth 1 ins)))
            (cond
-             ((has lbls tgt) (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call has-trap-jmp))
+             ((has lbls tgt) (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call has-trap-jmp used-cs))
              ((xa-be-x64-noreturn-rt-p tgt)
-              (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call t))
+              (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call t used-cs))
              (t nil))))
         ((xa-be-x64-crf-bad-ins-p ins) nil)
-        (t (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call has-trap-jmp))))))
+        (t (xa-be-x64-crf-scan (cdr xs) lbls pro-saves has-ret-call has-trap-call has-trap-jmp
+             (fxor used-cs (xa-be-x64-crf-ins-cs-mask ins))))))))
 
 ;; Build reversed push prologue / pop epilogue lists for `saves` and 8-byte alignment pad `pad8`.
 (def- xa-be-x64-crf-push-rev (saves pad8 acc)
@@ -2257,15 +2303,35 @@
                (cons (list 148 (cadr ins) b ix (nth 4 ins) (nth 5 ins)) acc)))))
         (t nil)))))
 
+;; True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
+(def- xa-be-x64-pp-lbl-overwrites-p (a lbl lt-m)
+  (xa-be-x64-pp-first-ow-p a (get lt-m lbl) 4))
+
+;; Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
+;; Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
+(def- xa-be-x64-pp-first-ow-p (a xs (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 51) (fx= op 191)) (xa-be-x64-pp-first-ow-p a (cdr xs) (fx- fuel 1)))
+        ((and (fx= op 4) (fx= (cadr ins) a)) t)
+        ((and (or (fx= op 27) (fx= op 163)) (fx= (cadr ins) a) (fx= (nth 2 ins) a)) t)
+        ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 135))
+              (fx= (cadr ins) a) (not (fx= (nth 2 ins) a))) t)
+        ((and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120) (fx= op 148) (fx= op 187))
+              (fx= (cadr ins) a) (not (fx= (nth 2 ins) a)) (not (fx= (nth 3 ins) a))) t)
+        (t nil)))))
+
 ;; True when `xs` overwrites GPR `a` without reading it (within `fuel` ops, checking branch targets via `lt-m`).
+;; At `ret` (op `21`) only scratch regs `r10`/`r11` count as dead (never SysV arg or multi-return regs).
 (def- xa-be-x64-pp-overwrites-soon-p (a xs lt-m (fuel i64))
   (if (or (null xs) (fx<= fuel 0))
     nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((fx= op 21)
-         (and (not (fx= a 0)) (not (fx= a 3)) (not (fx= a 4)) (not (fx= a 5))
-              (not (fx= a 12)) (not (fx= a 13)) (not (fx= a 14)) (not (fx= a 15))))
+        ((fx= op 0) (xa-be-x64-pp-overwrites-soon-p a (cdr xs) lt-m (fx- fuel 1)))
+        ((fx= op 21) (or (fx= a 10) (fx= a 11)))
         ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins))) (xa-be-x64-pp-non-arg-p a))
         ((and (fx= op 1) (fx= (cadr ins) a) (not (fx= (nth 2 ins) a))) t)
         ((and (fx= op 2) (fx= (cadr ins) a) (not (fx= (nth 2 ins) a))) t)
@@ -2289,7 +2355,9 @@
          (xa-be-x64-pp-overwrites-soon-p a (cdr xs) lt-m (fx- fuel 1)))
         ((and (fx= op 77) (not (fx= (cadr ins) a)) (not (fx= (nth 2 ins) a)))
          (xa-be-x64-pp-overwrites-soon-p a (cdr xs) lt-m (fx- fuel 1)))
-        ((and (or (fx= op 5) (fx= op 6)) (xa-be-x64-pp-dead-at-lbl-p a (nth 2 ins) lt-m))
+        ((and (or (fx= op 5) (fx= op 6))
+              (or (xa-be-x64-pp-dead-at-lbl-p a (nth 2 ins) lt-m)
+                  (xa-be-x64-pp-lbl-overwrites-p a (nth 2 ins) lt-m)))
          (xa-be-x64-pp-overwrites-soon-p a (cdr xs) lt-m (fx- fuel 1)))
         (t nil)))))
 
@@ -2371,6 +2439,17 @@
               (not (fx= (nth 2 (car r1)) (cadr ins))) (not (fx= (nth 2 (car r1)) 4)) (not (fx= (nth 2 (car r1)) 5))
               (pairp (cdr r1)) (fx= (car (cadr r1)) 21))
          (xa-be-x64-pp-raw-loop (cdr r1) lt-m (cons (list 148 (cadr ins) (nth 2 (car r1)) (cadr ins) (nth 2 ins) 0) acc)))
+        ;; (6) Fold `(1 r 11) (33 r -1) (190 b i r d aop)` -> `(33 11 -1) (190 b i 11 d aop)` when `r` dies right after.
+        ((and (fx= op 1) (fx= (nth 2 ins) 11) (not (fx= (cadr ins) 11)) (not (fx= (cadr ins) 4)) (not (fx= (cadr ins) 5))
+              (pairp r1) (fx= (car (car r1)) 33) (fx= (cadr (car r1)) (cadr ins)) (equal (nth 2 (car r1)) -1)
+              (pairp (cdr r1)) (fx= (car (cadr r1)) 190) (fx= (nth 3 (cadr r1)) (cadr ins))
+              (not (fx= (nth 1 (cadr r1)) (cadr ins))) (not (fx= (nth 2 (cadr r1)) (cadr ins)))
+              (not (fx= (nth 1 (cadr r1)) 11)) (not (fx= (nth 2 (cadr r1)) 11))
+              (xa-be-x64-pp-overwrites-soon-p (cadr ins) (cdr (cdr r1)) lt-m 8)
+              (xa-be-x64-pp-overwrites-soon-p 11 (cdr (cdr r1)) lt-m 8))
+         (let ((rmw (cadr r1)))
+           (xa-be-x64-pp-raw-loop (cdr (cdr r1)) lt-m
+             (cons (list 190 (nth 1 rmw) (nth 2 rmw) 11 (nth 4 rmw) (nth 5 rmw)) (cons '(33 11 -1) acc)))))
         (t (xa-be-x64-pp-raw-loop r1 lt-m (cons ins acc)))))))
 
 ;; Run post-liveness micro-peepholes (cmp+jcc+sub fusion, tzcnt coalescing, sub+cmp scratch fold).
@@ -2405,22 +2484,24 @@
             (xa-be-x64-fr-counted-p fr) (xa-be-x64-fr-frameless-p fr)
             (not no-tc-p))
       ir1
-      (let ((sc (xa-be-x64-crf-scan ir1 (xa-be-x64-crf-lbls ir1 (map)) nil nil nil nil)))
+      (let ((sc (xa-be-x64-crf-scan ir1 (xa-be-x64-crf-lbls ir1 (map)) nil nil nil nil 0)))
         (if (null sc)
           ir1
           (let* ((saves (nth 0 sc))
                  (has-ret-call (nth 1 sc))
                  (has-trap-call (nth 2 sc))
                  (has-trap-jmp (nth 3 sc))
-                 (k (xa-list-len saves))
+                 (used-cs (nth 4 sc))
+                 (kept (xa-be-x64-crf-filter-saves saves used-cs nil))
+                 (k (xa-list-len kept))
                  (even-k (fx= (fxand k 1) 0))
                  (pad8 (and has-ret-call even-k))
                  (pad-traps (and (not has-ret-call) has-trap-call even-k)))
             ;; Tail jmp/jcc to a noreturn trap requires rsp == 8 mod 16 (even push count and no prologue sub rsp, 8).
             (if (and has-trap-jmp (or (not even-k) pad8))
               ir1
-              (let ((pro-rev (xa-be-x64-crf-push-rev saves pad8 nil))
-                    (epi-rev (xa-be-x64-crf-pop-rev saves pad8)))
+              (let ((pro-rev (xa-be-x64-crf-push-rev kept pad8 nil))
+                    (epi-rev (xa-be-x64-crf-pop-rev kept pad8)))
                 (xa-be-x64-crf-rewrite ir1 saves pro-rev epi-rev pad-traps nil nil)))))))))
 
 ;; Branch-site edge-stub hoisting: `cmp/test; (5 cc Ls)` whose taken arm is an out-of-line edge-copy stub

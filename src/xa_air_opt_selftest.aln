@@ -1156,8 +1156,8 @@
              "      (= (c b1) (l.eq x (i 7)))\n"
              "      (br c pa j))\n"
              "    (block pa ()\n"
-             "      (= (y i64) (l.add z (i 1)))\n"
-             "      (= (e b1) (l.eq y (i 9)))\n"
+             "      (= (y i64) (l.add x (i 1)))\n"
+             "      (= (e b1) (l.eq z (i 9)))\n"
              "      (br e out j))\n"
              "    (block out () (ret y))\n"
              "    (block j ()\n"
@@ -1999,7 +1999,7 @@
          (e2e-checks (xa-air-opt-st-e2e-checks e2e-hv e2e-lv eff-results))
          (checks (append h-checks (append l-checks (append inline-checks (append numeric-checks
                    (append edge-checks (append cfg-checks (append e2e-checks (xa-air-opt-st-ffi-mv-checks)))))))))
-         (fails (append (xa-air-opt-st-collect-fails (append checks (xa-air-opt-st-loop-rp8c3-checks)) nil) (append (xa-air-opt-licm-selftest) (append (xa-air-opt-kb-selftest) (append (xa-air-opt-loop-selftest) (xa-air-sroa-selftest)))))))
+         (fails (append (xa-air-opt-st-collect-fails (append checks (append (xa-air-opt-st-loop-rp8c3-checks) (xa-air-opt-st-w6c-checks))) nil) (append (xa-air-opt-licm-selftest) (append (xa-air-opt-kb-selftest) (append (xa-air-opt-loop-selftest) (xa-air-sroa-selftest)))))))
     (if (null fails)
       (list t "xa-air-opt-selftest" (fx+ (xa-list-len checks) 2))
       (list nil "xa-air-opt-selftest" fails))))
@@ -2426,3 +2426,87 @@
           (xa-air-opt-st-check (and fl (not (null (xa-air-opt-st-blk-named-like fl "_lf")))
                                     (xa-air-opt-st-param-lenof-ok-p fl))
             "loop-lenof-versioned-no-dangling"))))
+
+;; Returns the target block name of arm `arm-i` (1=true, 2=false) of a `br` terminator in `bname`, or nil.
+(def- xa-air-opt-st-br-arm-target (fn bname (arm-i i64))
+  (let ((b (get (xa-air-fn-blkidx fn) bname)))
+    (if (null b)
+      nil
+      (let ((term (xa-air-blk-term (vec-ref (xa-air-fn-blocks fn) b))))
+        (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")
+                 (eq (xa-air-v-op-tag (nth arm-i (xa-air-term-args term))) 'blk-ref))
+          (xa-air-v-op-arg1 (nth arm-i (xa-air-term-args term)))
+          nil)))))
+
+;; Regression tests for W6-C soundness fixes: signed-negative unsigned-cmp edge bounds and AIR-L jump-threading
+;; purity (`l.load.vol`, `l.store`, `l.sdiv`) and join-parameter dominance checks.
+(def- xa-air-opt-st-w6c-checks ()
+  (let* ((src (cat "(air-module w6c_sound (attrs privileged)\n"
+                "  (func l_dp_ult_neg_no ((a i64) (b i64)) -> (i64)\n"
+                "    (block entry ((a i64) (b i64))\n"
+                "      (= (c1 b1) (l.ge b (i -5)))\n"
+                "      (br c1 chk_hi bad))\n"
+                "    (block chk_hi () (= (c2 b1) (l.le b (i 10))) (br c2 chk_u bad))\n"
+                "    (block chk_u () (= (cu b1) (l.ult a b)) (br cu inner bad))\n"
+                "    (block inner () (= (ca b1) (l.lt a (i 10))) (br ca ok bad))\n"
+                "    (block ok () (ret (i 1))) (block bad () (ret (i 0))))\n"
+                "  (func l_jt_vol_no ((p ptr) (x i64) (f2 b1)) -> (i64)\n"
+                "    (attrs (effects read sync))\n"
+                "    (block entry ((p ptr) (x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n"
+                "    (block pa () (br f2 out1 (j (i 0))))\n"
+                "    (block pb () (br f2 out2 (j (i -1))))\n"
+                "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n"
+                "    (block j ((r i64)) (= (v i64) (l.load.vol (type i64) p (i 0))) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n"
+                "    (block neg () (ret (i -1))) (block pos () (ret (i 1))))\n"
+                "  (func l_jt_store_no ((p ptr) (x i64) (f2 b1)) -> (i64)\n"
+                "    (attrs (effects write))\n"
+                "    (block entry ((p ptr) (x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n"
+                "    (block pa () (br f2 out1 (j (i 0))))\n"
+                "    (block pb () (br f2 out2 (j (i -1))))\n"
+                "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n"
+                "    (block j ((r i64)) (l.store (type i64) p (i 0) (i 9)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n"
+                "    (block neg () (ret (i -1))) (block pos () (ret (i 1))))\n"
+                "  (func l_jt_trap_no ((x i64) (f2 b1)) -> (i64)\n"
+                "    (attrs (effects trap))\n"
+                "    (block entry ((x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n"
+                "    (block pa () (br f2 out1 (j (i 0))))\n"
+                "    (block pb () (br f2 out2 (j (i -1))))\n"
+                "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n"
+                "    (block j ((r i64)) (= (q i64) (l.sdiv x r)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n"
+                "    (block neg () (ret (i -1))) (block pos () (ret (i 1))))\n"
+                "  (func l_jt_param_use_no ((x i64) (f2 b1)) -> (i64)\n"
+                "    (block entry ((x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n"
+                "    (block pa () (br f2 out1 (j (i 0))))\n"
+                "    (block pb () (br f2 out2 (j x)))\n"
+                "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n"
+                "    (block j ((r i64)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n"
+                "    (block neg () (ret (i -1))) (block pos () (ret r)))\n"
+                "  (func l_jt_param_ok ((p ptr) (x i64) (f2 b1)) -> (i64)\n"
+                "    (attrs (effects write))\n"
+                "    (block entry ((p ptr) (x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n"
+                "    (block pa () (br f2 out1 (j (i 0))))\n"
+                "    (block pb () (br f2 out2 (j x)))\n"
+                "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n"
+                "    (block j ((r i64)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n"
+                "    (block neg () (ret (i -1))) (block pos () (l.store (type i64) p (i 0) (i 7)) (ret (i 7)))))\n"))
+         (pr (xa-air-parse-str src))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (r (if (null m0) nil (xa-air-opt-l-mod m0)))
+         (m (if (or (null r) (xa-air-err-p r)) nil (cdr r)))
+         (fn-ult (if (null m) nil (xa-air-opt-st-find-fn m "l_dp_ult_neg_no")))
+         (fn-vol (if (null m) nil (xa-air-opt-st-find-fn m "l_jt_vol_no")))
+         (fn-st (if (null m) nil (xa-air-opt-st-find-fn m "l_jt_store_no")))
+         (fn-tr (if (null m) nil (xa-air-opt-st-find-fn m "l_jt_trap_no")))
+         (fn-pu (if (null m) nil (xa-air-opt-st-find-fn m "l_jt_param_use_no")))
+         (fn-ok (if (null m) nil (xa-air-opt-st-find-fn m "l_jt_param_ok"))))
+    (list (xa-air-opt-st-check (and m (car (xa-air-verify-mod-opts m t))) "w6c-sound-verify")
+          (xa-air-opt-st-check (and fn-ult (fx= (xa-air-opt-st-count-op fn-ult "l.lt") 1)) "w6c-dp-ult-neg-no-fold")
+          (xa-air-opt-st-check (and fn-vol (fx= (xa-air-opt-st-count-op fn-vol "l.load.vol") 1)
+                                    (equal (xa-air-opt-st-br-arm-target fn-vol "pa" 2) "j")) "w6c-jt-vol-no-bypass")
+          (xa-air-opt-st-check (and fn-st (fx= (xa-air-opt-st-count-op fn-st "l.store") 1)
+                                    (equal (xa-air-opt-st-br-arm-target fn-st "pa" 2) "j")) "w6c-jt-store-no-bypass")
+          (xa-air-opt-st-check (and fn-tr (fx= (xa-air-opt-st-count-op fn-tr "l.sdiv") 1)
+                                    (equal (xa-air-opt-st-br-arm-target fn-tr "pa" 2) "j")) "w6c-jt-trap-no-bypass")
+          (xa-air-opt-st-check (and fn-pu (equal (xa-air-opt-st-br-arm-target fn-pu "pa" 2) "j")) "w6c-jt-param-use-no-bypass")
+          (xa-air-opt-st-check (and fn-ok (equal (xa-air-opt-st-br-arm-target fn-ok "pa" 2) "pos"))
+            "w6c-jt-param-ok-threaded"))))

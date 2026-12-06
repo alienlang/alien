@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -1831,9 +1832,15 @@ func xaAirRtSLoadW(w any, off any, mode any, ptr any, len_2 any, idx any, st any
 
 // True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
 func xaAirRtSImmFitsP(val any, vmax any) any {
-	return (alEq(xaAirVOpTag(val), alSym("imm-i")) &&
-		(xaAirVOpArg1(val) >= 0) &&
-		(xaAirVOpArg1(val) <= vmax))
+	return alAnd(
+		alEq(xaAirVOpTag(val), alSym("imm-i")),
+		func() any {
+			return func() any {
+				k := xaAirVOpArg1(val)
+				return (numberp(k) && (!f64p(k)) && (k >= 0) && (k <= vmax))
+			}()
+		},
+	)
 }
 
 // Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
@@ -1879,9 +1886,10 @@ func xaAirRtSPutW(w any, off any, mode any, ptr any, len_2 any, idx any, val any
 	}
 }
 
-// Checks both the mapping base and the byte offset for natural alignment, then bounds.
-// Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
-func xaAirRtSMmioChecked(w any, len_2 any, base any, idx any, val any, st any) any {
+// Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
+// Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
+// offset only needs to test `base & mask`.
+func xaAirRtSMmioChecked(w any, mode any, len_2 any, base any, idx any, val any, st any) any {
 	mask := func() any {
 		if (w == 4) {
 			return 3
@@ -1892,24 +1900,33 @@ func xaAirRtSMmioChecked(w any, len_2 any, base any, idx any, val any, st any) a
 		}
 	}()
 	nativeP := func() any { if alTruthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) { return func() any { panic("Alien-S: MMIO is not supported on wasm32") }() }; return true }()
-	bits := xaAirRtEmit1("mo_", "i64", "l.or", []any{base, idx}, st)
-	low := xaAirRtEmit1(
-		"ma_",
-		"i64",
-		"l.and",
-		[]any{alHead(alHead(bits)), []any{alSym("imm-i"), mask}},
-		alTail(bits),
-	)
-	checks := alCons([]any{"l.ne", alHead(alHead(low)), []any{alSym("imm-i"), 0}}, xaAirRtSIdxSpecs("both", len_2, idx, w))
-	checks_2 := func() any { if (alTruthy(val) && (w == 4)) { return xaAppendFast(checks, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), 4294967295}}}) }; return checks }()
+	idxAl := (alEq(xaAirVOpTag(idx), alSym("imm-i")) && (alMod(xaAirVOpArg1(idx), w) == 0))
+	low := func() any {
+		if alTruthy(idxAl) {
+			return xaAirRtEmit1("ma_", "i64", "l.and", []any{base, []any{alSym("imm-i"), mask}}, st)
+		} else {
+			bits := xaAirRtEmit1("mo_", "i64", "l.or", []any{base, idx}, st)
+			return xaAirRtEmit1(
+				"ma_",
+				"i64",
+				"l.and",
+				[]any{alHead(alHead(bits)), []any{alSym("imm-i"), mask}},
+				alTail(bits),
+			)
+		}
+	}()
+	checks := alCons([]any{"l.ne", alHead(alHead(low)), []any{alSym("imm-i"), 0}}, xaAirRtSIdxSpecs(mode, len_2, idx, w))
+	checks_2 := func() any { if (alTruthy(val) && (w == 4) && (!(alTruthy(xaAirRtSImmFitsP(val, 4294967295))))) { return xaAppendFast(checks, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), 4294967295}}}) }; return checks }()
 	return xaAirRtSGuarded(checks_2, alTail(low))
 }
 
 // Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
-func xaAirRtSMmioLoad(w any, vals any, st any) any {
+func xaAirRtSMmioLoad(extra any, vals any, st any) any {
+	w := func() any { if pairp(extra) { return alHead(extra) }; return extra }()
+	mode := func() any { if pairp(extra) { return xaAirRtKwStr(alTail(extra)) }; return "both" }()
 	ptr := alHead(nth(0, vals))
 	idx := alHead(nth(3, vals))
-	st1 := xaAirRtSMmioChecked(w, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, nil, st)
+	st1 := xaAirRtSMmioChecked(w, mode, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, nil, st)
 	ty := xaAirRtSWidthTy(w)
 	ld := xaAirRtEmit1("mv_", ty, "l.load.vol", []any{[]any{alSym("imm-type"), ty}, ptr, idx}, st1)
 	if (w == 8) {
@@ -1926,11 +1943,13 @@ func xaAirRtSMmioLoad(w any, vals any, st any) any {
 }
 
 // Issues a single volatile register write (never a read/modify/write) after validation.
-func xaAirRtSMmioPut(w any, vals any, st any) any {
+func xaAirRtSMmioPut(extra any, vals any, st any) any {
+	w := func() any { if pairp(extra) { return alHead(extra) }; return extra }()
+	mode := func() any { if pairp(extra) { return xaAirRtKwStr(alTail(extra)) }; return "both" }()
 	ptr := alHead(nth(0, vals))
 	idx := alHead(nth(3, vals))
 	val := alHead(nth(4, vals))
-	st1 := xaAirRtSMmioChecked(w, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, val, st)
+	st1 := xaAirRtSMmioChecked(w, mode, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, val, st)
 	ty := xaAirRtSWidthTy(w)
 	v := func() any {
 		if (w == 8) {

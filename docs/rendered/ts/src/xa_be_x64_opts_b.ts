@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4172,7 +4172,10 @@ function xaBeX64CrfMatchEpi(xs: unknown, saves: unknown): unknown {
   }
 }
 
-/** True when any integer register operand of `ins` touches `rsp` (4) or `rbp` (5), or the op is stack/indirect/syscall. */
+/**
+ * True when any integer register operand of `ins` touches `rsp` (4) or `rbp` (5), or the op is stack/indirect/syscall
+ * or an unlisted 0-operand instruction (e.g. `cpuid` 103, `rep movs` 54/55).
+ */
 // local
 function xaBeX64CrfBadInsP(ins: unknown): unknown {
   const op = head(ins);
@@ -4190,7 +4193,16 @@ function xaBeX64CrfBadInsP(ins: unknown): unknown {
     (op === 186n) ||
     (op === 191n))) {
     return null;
-  } else if (((op === 18n) || (op === 19n) || (op === 20n) || (op === 53n) || (op === 59n) || (op === 60n))) {
+  } else if (((op === 18n) ||
+    (op === 19n) ||
+    (op === 20n) ||
+    (op === 53n) ||
+    (op === 54n) ||
+    (op === 55n) ||
+    (op === 59n) ||
+    (op === 60n) ||
+    (op === 103n) ||
+    (tail(ins) === null))) {
     return true;
   } else {
     return xaBeX64CrfAnySpbpP(tail(ins), op, 1n);
@@ -4343,16 +4355,222 @@ function xaBeX64CrfLbls(xs: unknown, m: unknown): unknown {
 }
 
 /**
- * Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls & trap jumps.
- * Returns `(list saves has-ret-call has-trap-call has-trap-jmp)` or nil when ineligible.
+ * Bitmask of callee-saved GPRs (`rbx=3, r12..r15`) referenced by `ins`, or all 5 (`61448`) for unlisted ops
+ * (including any unlisted 0-operand op such as `103` `cpuid`, which implicitly clobbers `rbx`).
  */
 // local
-function xaBeX64CrfScan(xs: unknown, lbls: unknown, proSaves: unknown, hasRetCall: unknown, hasTrapCall: unknown, hasTrapJmp: unknown): unknown {
+function xaBeX64CrfInsCsMask(ins: unknown): unknown {
+  const op = head(ins);
+  if (((op === 0n) ||
+    (op === 5n) ||
+    (op === 6n) ||
+    (op === 7n) ||
+    (op === 8n) ||
+    (op === 9n) ||
+    (op === 21n) ||
+    (op === 50n) ||
+    (op === 51n) ||
+    (op === 52n) ||
+    (op === 75n) ||
+    (op === 186n) ||
+    (op === 191n))) {
+    return 0n;
+  } else if ((tail(ins) === null)) {
+    return 61448n;
+  } else {
+    return xaBeX64CrfArgsCsMask(tail(ins), op, 1n, 0n);
+  }
+}
+
+/** Accumulates callee-saved GPR bits across known GPR operand positions of `op`; returns `61448` if `op` is unlisted. */
+// local
+function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unknown): unknown {
+  if ((args === null)) {
+    return mask;
+  } else {
+    const a = head(args);
+    const kind = (() => {
+      switch (op) {
+        case 1n:
+        case 22n:
+        case 23n:
+        case 24n:
+        case 25n:
+        case 26n:
+        case 27n:
+        case 28n:
+        case 29n:
+        case 30n:
+        case 37n:
+        case 56n:
+        case 69n:
+        case 78n:
+        case 139n:
+        case 189n:
+        case 163n:
+        {
+          if (((p === 1n) || (p === 2n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 2n:
+        case 14n:
+        case 38n:
+        case 135n:
+        case 143n:
+        {
+          if (((p === 1n) || (p === 2n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 3n:
+        case 39n:
+        case 136n:
+        case 144n:
+        case 72n:
+        case 73n:
+        case 74n:
+        {
+          if (((p === 1n) || (p === 3n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 4n:
+        case 10n:
+        case 11n:
+        case 12n:
+        case 13n:
+        case 31n:
+        case 32n:
+        case 33n:
+        case 34n:
+        case 35n:
+        case 36n:
+        case 57n:
+        case 58n:
+        case 61n:
+        case 62n:
+        case 63n:
+        case 64n:
+        case 65n:
+        case 66n:
+        case 67n:
+        case 137n:
+        case 138n:
+        case 141n:
+        case 142n:
+        case 183n:
+        {
+          if ((p === 1n)) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 15n:
+        case 16n:
+        case 17n:
+        {
+          if (al_truthy(((op === 17n) ? al_bool((p === 2n)) : al_bool((p === 1n))))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 40n:
+        case 42n:
+        case 44n:
+        case 120n:
+        case 148n:
+        case 187n:
+        case 190n:
+        {
+          if (((p === 1n) || (p === 2n) || (p === 3n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 41n:
+        case 43n:
+        case 45n:
+        case 188n:
+        {
+          if (((p === 1n) || (p === 2n) || (p === 3n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 76n:
+        case 145n:
+        {
+          if (((p === 2n) || (p === 3n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 77n:
+        {
+          if (((p === 1n) || (p === 2n))) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        case 140n:
+        {
+          if ((p === 2n)) {
+            return 1n;
+          } else {
+            return 0n;
+          }
+        }
+        default:
+        {
+          return 2n;
+        }
+      }
+    })();
+    if ((kind === 2n)) {
+      return 61448n;
+    } else if (((kind === 1n) && numberp(a) && al_truthy(xaBeX64CrfCsP(a)))) {
+      return xaBeX64CrfArgsCsMask(tail(args), op, al_wrap((p + 1n)), (mask | al_wrap((1n << (a & 63n)))));
+    } else {
+      return xaBeX64CrfArgsCsMask(tail(args), op, al_wrap((p + 1n)), mask);
+    }
+  }
+}
+
+/** Keeps only callee-saved entries `(off . r)` from `saves` whose bit `r` is set in `used-cs`. */
+// local
+function xaBeX64CrfFilterSaves(saves: unknown, usedCs: unknown, acc: unknown): unknown {
+  if ((saves === null)) {
+    return reverse(acc);
+  } else {
+    const sv = head(saves);
+    return xaBeX64CrfFilterSaves(tail(saves), usedCs, ((!((usedCs & al_wrap((1n << (tail(sv) & 63n)))) === 0n)) ? cons(sv, acc) : acc));
+  }
+}
+
+/**
+ * Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
+ * and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
+ */
+// local
+function xaBeX64CrfScan(xs: unknown, lbls: unknown, proSaves: unknown, hasRetCall: unknown, hasTrapCall: unknown, hasTrapJmp: unknown, usedCs: unknown): unknown {
   if ((xs === null)) {
     if ((proSaves === null)) {
       return null;
     } else {
-      return [head(proSaves), hasRetCall, hasTrapCall, hasTrapJmp];
+      return [head(proSaves), hasRetCall, hasTrapCall, hasTrapJmp, usedCs];
     }
   } else {
     const ins = head(xs);
@@ -4362,42 +4580,42 @@ function xaBeX64CrfScan(xs: unknown, lbls: unknown, proSaves: unknown, hasRetCal
       if ((pm === null)) {
         return null;
       } else {
-        return xaBeX64CrfScan(tail(pm), lbls, [head(pm)], hasRetCall, hasTrapCall, hasTrapJmp);
+        return xaBeX64CrfScan(tail(pm), lbls, [head(pm)], hasRetCall, hasTrapCall, hasTrapJmp, usedCs);
       }
     } else if (((!(proSaves === null)) &&
       al_truthy((() => {
         const em = xaBeX64CrfMatchEpi(xs, head(proSaves));
         return al_bool((!(em === null)));
       })()))) {
-      return xaBeX64CrfScan(tail(xaBeX64CrfMatchEpi(xs, head(proSaves))), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp);
+      return xaBeX64CrfScan(tail(xaBeX64CrfMatchEpi(xs, head(proSaves))), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, usedCs);
     } else if ((op === 9n)) {
       if (al_truthy(xaBeX64NoreturnRtP(nth(1n, ins)))) {
-        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, true, hasTrapJmp);
+        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, true, hasTrapJmp, usedCs);
       } else {
-        return xaBeX64CrfScan(tail(xs), lbls, proSaves, true, hasTrapCall, hasTrapJmp);
+        return xaBeX64CrfScan(tail(xs), lbls, proSaves, true, hasTrapCall, hasTrapJmp, usedCs);
       }
     } else if (((op === 5n) || (op === 6n))) {
       const tgt = nth(2n, ins);
       if (lbls.has(tgt)) {
-        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp);
+        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, usedCs);
       } else if (al_truthy(xaBeX64NoreturnRtP(tgt))) {
-        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, true);
+        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, true, usedCs);
       } else {
         return null;
       }
     } else if (((op === 7n) || (op === 8n))) {
       const tgt = nth(1n, ins);
       if (lbls.has(tgt)) {
-        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp);
+        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, usedCs);
       } else if (al_truthy(xaBeX64NoreturnRtP(tgt))) {
-        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, true);
+        return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, true, usedCs);
       } else {
         return null;
       }
     } else if (al_truthy(xaBeX64CrfBadInsP(ins))) {
       return null;
     } else {
-      return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp);
+      return xaBeX64CrfScan(tail(xs), lbls, proSaves, hasRetCall, hasTrapCall, hasTrapJmp, (usedCs | xaBeX64CrfInsCsMask(ins)));
     }
   }
 }
@@ -4591,7 +4809,53 @@ function xaBeX64PpTzcntCoal(d: unknown, s: unknown, r: unknown, rest: unknown, f
   }
 }
 
-/** True when `xs` overwrites GPR `a` without reading it (within `fuel` ops, checking branch targets via `lt-m`). */
+/** True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it. */
+// local
+function xaBeX64PpLblOverwritesP(a: unknown, lbl: unknown, ltM: unknown): unknown {
+  return xaBeX64PpFirstOwP(a, (ltM.get(lbl) ?? null), 4n);
+}
+
+/**
+ * Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
+ * Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
+ */
+// local
+function xaBeX64PpFirstOwP(a: unknown, xs: unknown, fuel: bigint): unknown {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) || (op === 51n) || (op === 191n))) {
+      return xaBeX64PpFirstOwP(a, tail(xs), al_wrap((fuel - 1n)));
+    } else if (((op === 4n) && (head(tail(ins)) === a))) {
+      return true;
+    } else if ((((op === 27n) || (op === 163n)) && (head(tail(ins)) === a) && (nth(2n, ins) === a))) {
+      return true;
+    } else if ((((op === 1n) || (op === 2n) || (op === 14n) || (op === 135n)) &&
+      (head(tail(ins)) === a) &&
+      (!(nth(2n, ins) === a)))) {
+      return true;
+    } else if ((((op === 40n) ||
+        (op === 42n) ||
+        (op === 44n) ||
+        (op === 120n) ||
+        (op === 148n) ||
+        (op === 187n)) &&
+      (head(tail(ins)) === a) &&
+      (!(nth(2n, ins) === a)) &&
+      (!(nth(3n, ins) === a)))) {
+      return true;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when `xs` overwrites GPR `a` without reading it (within `fuel` ops, checking branch targets via `lt-m`).
+ * At `ret` (op `21`) only scratch regs `r10`/`r11` count as dead (never SysV arg or multi-return regs).
+ */
 // local
 function xaBeX64PpOverwritesSoonP(a: unknown, xs: unknown, ltM: unknown, fuel: bigint): unknown {
   if (((xs === null) || (fuel <= 0n))) {
@@ -4599,23 +4863,10 @@ function xaBeX64PpOverwritesSoonP(a: unknown, xs: unknown, ltM: unknown, fuel: b
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if ((op === 21n)) {
-      return (
-        al_bool((!(a === 0n))) &&
-        (
-          al_bool((!(a === 3n))) &&
-          (
-            al_bool((!(a === 4n))) &&
-            (
-              al_bool((!(a === 5n))) &&
-              (
-                al_bool((!(a === 12n))) &&
-                (al_bool((!(a === 13n))) && (al_bool((!(a === 14n))) && al_bool((!(a === 15n)))))
-              )
-            )
-          )
-        )
-      );
+    if ((op === 0n)) {
+      return xaBeX64PpOverwritesSoonP(a, tail(xs), ltM, al_wrap((fuel - 1n)));
+    } else if ((op === 21n)) {
+      return (al_bool((a === 10n)) || al_bool((a === 11n)));
     } else if ((((op === 7n) || (op === 9n)) && al_truthy(xaBeX64NoreturnRtP(nth(1n, ins))))) {
       return xaBeX64PpNonArgP(a);
     } else if (((op === 1n) && (head(tail(ins)) === a) && (!(nth(2n, ins) === a)))) {
@@ -4656,7 +4907,9 @@ function xaBeX64PpOverwritesSoonP(a: unknown, xs: unknown, ltM: unknown, fuel: b
       return xaBeX64PpOverwritesSoonP(a, tail(xs), ltM, al_wrap((fuel - 1n)));
     } else if (((op === 77n) && (!(head(tail(ins)) === a)) && (!(nth(2n, ins) === a)))) {
       return xaBeX64PpOverwritesSoonP(a, tail(xs), ltM, al_wrap((fuel - 1n)));
-    } else if ((((op === 5n) || (op === 6n)) && al_truthy(xaBeX64PpDeadAtLblP(a, nth(2n, ins), ltM)))) {
+    } else if ((((op === 5n) || (op === 6n)) &&
+      (al_truthy(xaBeX64PpDeadAtLblP(a, nth(2n, ins), ltM)) ||
+        al_truthy(xaBeX64PpLblOverwritesP(a, nth(2n, ins), ltM))))) {
       return xaBeX64PpOverwritesSoonP(a, tail(xs), ltM, al_wrap((fuel - 1n)));
     } else {
       return null;
@@ -4851,6 +5104,29 @@ function xaBeX64PpRawLoop(xs: unknown, ltM: unknown, acc: unknown): unknown {
       pairp(tail(r1)) &&
       (head(head(tail(r1))) === 21n))) {
       return xaBeX64PpRawLoop(tail(r1), ltM, cons([148n, head(tail(ins)), nth(2n, head(r1)), head(tail(ins)), nth(2n, ins), 0n], acc));
+    } else if (((op === 1n) &&
+      (nth(2n, ins) === 11n) &&
+      (!(head(tail(ins)) === 11n)) &&
+      (!(head(tail(ins)) === 4n)) &&
+      (!(head(tail(ins)) === 5n)) &&
+      pairp(r1) &&
+      (head(head(r1)) === 33n) &&
+      (head(tail(head(r1))) === head(tail(ins))) &&
+      al_equal(nth(2n, head(r1)), -1n) &&
+      pairp(tail(r1)) &&
+      (head(head(tail(r1))) === 190n) &&
+      (nth(3n, head(tail(r1))) === head(tail(ins))) &&
+      (!(nth(1n, head(tail(r1))) === head(tail(ins)))) &&
+      (!(nth(2n, head(tail(r1))) === head(tail(ins)))) &&
+      (!(nth(1n, head(tail(r1))) === 11n)) &&
+      (!(nth(2n, head(tail(r1))) === 11n)) &&
+      al_truthy(xaBeX64PpOverwritesSoonP(head(tail(ins)), tail(tail(r1)), ltM, 8n)) &&
+      al_truthy(xaBeX64PpOverwritesSoonP(11n, tail(tail(r1)), ltM, 8n)))) {
+      const rmw = head(tail(r1));
+      return xaBeX64PpRawLoop(tail(tail(r1)), ltM, cons(
+        [190n, nth(1n, rmw), nth(2n, rmw), 11n, nth(4n, rmw), nth(5n, rmw)],
+        cons([33n, 11n, -1n], acc)
+      ));
     } else {
       return xaBeX64PpRawLoop(r1, ltM, cons(ins, acc));
     }
@@ -4916,7 +5192,7 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
     (!al_truthy(noTcP)))) {
     return ir1;
   } else {
-    const sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, new Map()), null, null, null, null);
+    const sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, new Map()), null, null, null, null, 0n);
     if ((sc === null)) {
       return ir1;
     } else {
@@ -4924,15 +5200,17 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
       const hasRetCall = nth(1n, sc);
       const hasTrapCall = nth(2n, sc);
       const hasTrapJmp = nth(3n, sc);
-      const k = xaListLen(saves);
+      const usedCs = nth(4n, sc);
+      const kept = xaBeX64CrfFilterSaves(saves, usedCs, null);
+      const k = xaListLen(kept);
       const evenK = al_bool(((k & 1n) === 0n));
       const pad8 = (al_truthy(hasRetCall) ? evenK : null);
       const padTraps = ((!al_truthy(hasRetCall)) ? (al_truthy(hasTrapCall) ? evenK : null) : null);
       if ((al_truthy(hasTrapJmp) && ((!al_truthy(evenK)) || al_truthy(pad8)))) {
         return ir1;
       } else {
-        const proRev = xaBeX64CrfPushRev(saves, pad8, null);
-        const epiRev = xaBeX64CrfPopRev(saves, pad8);
+        const proRev = xaBeX64CrfPushRev(kept, pad8, null);
+        const epiRev = xaBeX64CrfPopRev(kept, pad8);
         return xaBeX64CrfRewrite(ir1, saves, proRev, epiRev, padTraps, null, null);
       }
     }
