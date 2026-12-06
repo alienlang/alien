@@ -1744,7 +1744,8 @@
                          "bench/pdf/pdf_report.aln" "bench/pdf/run_pdf_bench.aln"
                          "bench/linalg_fft/alien_arm.aln"
                          "bench/linalg_fft/run_bench.aln"
-                         "bench/audio/run.aln" "bench/audio/bench_audio.aln"))
+                         "bench/audio/run.aln" "bench/audio/bench_audio.aln"
+                         "bench/tsdb/run.aln" "bench/tsdb/driver.aln" "bench/tsdb/fixtures.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1797,7 +1798,8 @@
                         "tests/exp_fft_test.aln" "tests/exp_linalg_test.aln" "tests/exp_linalg_fft_oracle_test.aln"
                         "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
-                        "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln")))
+                        "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln"
+                        "tests/exp_tsdb_test.aln" "tests/exp_tsdb_hostile_test.aln" "tests/exp_tsdb_regress_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1986,7 +1988,8 @@
     (xrt-cmd-job "exp-binfmt-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "binfmt")) env-s wd nil)
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)
-    (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)))
+    (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)
+    (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
