@@ -40,7 +40,7 @@ Alien is a pure-by-default, zero-libc native language compiling pure S-expressio
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** concurrency benchmarks across 6 languages (**71.0 ns/hop** ping-pong, **633.0k req/s** HTTP/1.1 keep-alive, **50,000** live actors at **1.54 KB/actor**), unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#1-language)).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
-- **Machine-Checked Safety, 10 Targets & Deterministic Self-Hosting**: Zero static verification hazards (vs 146 in Rust and 968 in C11) with built-in `--verify-native` and automatic mathematical proofs with zero unproven gaps ([real bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)), compiling to [10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a self-hosted 159-module compiler certified at a byte-identical [Stage-2 == Stage-3 deterministic build](docs/language-intro.md#quickstart).
+- **Machine-Checked Safety, 10 Targets & Deterministic Self-Hosting**: Zero static verification hazards (vs 146 in Rust and 968 in C11) with built-in `--verify-native` and automatic mathematical proofs with zero unproven gaps ([real bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)), compiling to [10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a self-hosted 167-module compiler certified at a byte-identical [Stage-2 == Stage-3 deterministic build](docs/language-intro.md#quickstart).
 
 **Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
 
@@ -600,7 +600,7 @@ make check        # Full gate: test + examples + formal proof verification
 | **[Concurrency & ACR](docs/concurrency-guide.md)** | Pure fork-join (`par-let`, `pmap`, `pfold`), stock OS-thread actors, and `--acr` M:N green actors ([ACR Reference](docs/ACR.md)) |
 | **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint charts & tables |
 | **[CLI & Tooling](docs/cli-and-tooling.md)** | All `alien` CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, flamegraph profiler, and property tester |
-| **[Compiler Internals](docs/internals.md)** | 159-module compiler layout, AIR pipeline ([AIR Spec](docs/AIR.md)), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues |
+| **[Compiler Internals](docs/internals.md)** | 167-module compiler layout, AIR pipeline ([AIR Spec](docs/AIR.md)), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues |
 
 ---
 
