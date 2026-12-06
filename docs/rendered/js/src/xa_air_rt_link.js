@@ -1304,6 +1304,18 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
       } else if ((al_equal(hd, "xa-s-byte-at") || al_equal(hd, "xa-s-load-u64") || al_equal(hd, "xa-s-byte-put"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc));
+      } else if ((al_equal(hd, "xa-s-load-w") || al_equal(hd, "xa-s-put-w"))) {
+        const mode = xaAirRtKwStr(nth(3n, form));
+        const w = nth(1n, form);
+        const argsRem = tail(tail(tail(tail(form))));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(argsRem, rem), target, bcloTbl, (
+          (al_equal(mode, "none") && (al_equal(hd, "xa-s-load-w") || (w === 8n)))
+            ? acc
+            : cons("rt_prim_oob", acc)
+        ));
+      } else if (al_equal(hd, "xa-s-call-leaf")) {
+        const nm = xaAirRtLblStr(nth(1n, form));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc));

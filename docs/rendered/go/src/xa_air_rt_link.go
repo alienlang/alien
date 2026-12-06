@@ -1423,6 +1423,24 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					bcloTbl,
 					alCons("rt_prim_oob", acc),
 				)
+			} else if (alEqual(hd, "xa-s-load-w") || alEqual(hd, "xa-s-put-w")) {
+				mode := xaAirRtKwStr(nth(3, form))
+				w := nth(1, form)
+				argsRem := alTail(alTail(alTail(alTail(form))))
+				return xaAirRtRawScanBody(
+					xaAirRtRawPushList(argsRem, rem),
+					target,
+					bcloTbl,
+					func() any { if (alEqual(mode, "none") && (alEqual(hd, "xa-s-load-w") || (w == 8))) { return acc }; return alCons("rt_prim_oob", acc) }(),
+				)
+			} else if alEqual(hd, "xa-s-call-leaf") {
+				nm := xaAirRtLblStr(nth(1, form))
+				return xaAirRtRawScanBody(
+					xaAirRtRawPushList(alTail(alTail(form)), rem),
+					target,
+					bcloTbl,
+					func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }(),
+				)
 			} else if alEqual(hd, "trap") {
 				kind := xaAirRtKwStr(nth(1, form))
 				return xaAirRtRawScanBody(
