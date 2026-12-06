@@ -66,7 +66,8 @@
 
   ;; A writer with Flate compression on (level 6), the given limits, 72 pt margins and Helvetica 12.
   (def new-writer-with ((lim po/Limits)) -> Writer
-    (make-writer t 6 lim (list (cons "Producer" "Alien exp.pdf")) nil 612.0 792.0 nil nil nil nil nil nil nil 4 12.0 (all-widths) 0 ""
+    (make-writer t 6 lim (list (cons "Producer" "Alien exp.pdf")) nil 612.0 792.0 nil nil nil nil nil nil nil 4 12.0 (all-widths)
+                 (info-size "Producer" "Alien exp.pdf") ""
                  72.0 72.0 72.0 72.0 720.0 14.4 0 0))
 
   ;; A writer with the default limits.
@@ -99,9 +100,37 @@
   ;; Records the first error; later builders become no-ops.
   (def fail ((msg str) (w Writer)) -> Writer (if (fx> (len (writer-err w)) 0) w (writer-with-err w msg)))
 
-  ;; The output cap in effect: the limit, but never above the 64 MiB a single string can hold, so a caller-raised limit
-  ;; ends in the sticky error instead of a raise when the page content or the document is joined.
-  (def- out-cap ((w Writer)) -> i64 (let ((m (po/limits-max-output (writer-lim w)))) (if (fx< m 67108864) m 67108864)))
+  ;; The output cap in effect: the limit, but never above the 64 MiB a single string can hold minus 64 KiB, so a
+  ;; caller-raised limit ends in the sticky error instead of a raise. Every large part of the output (page content,
+  ;; image data, Info, bookmark and link strings) is counted in the running size as it is added, so no object built
+  ;; from them (stream framing, a Flate-compressed copy, escaped text) can reach the string limit.
+  (def- out-cap ((w Writer)) -> i64 (let ((m (po/limits-max-output (writer-lim w)))) (if (fx< m 67043328) m 67043328)))
+
+  ;; Adds n bytes to the running output size, or records the output limit error when they do not fit.
+  (def- reserve ((n i64) (w Writer)) -> Writer
+    (if (fx> (fx+ (writer-total w) n) (out-cap w)) (fail "pdf: output exceeds limit" w) (writer-with-total w (fx+ (writer-total w) n))))
+
+  ;; Exact length of (po/escape-literal (pe/encode-text-string s)), computed without building either string.
+  (def- text-lit-len ((s str)) -> i64
+    (if (pe/text-string-utf16? s) (u16-lit-len s 0 (fx+ 2 (unit-len 65279))) (doc-lit-len s 0 2)))
+
+  ;; Sums the escaped PDFDocEncoding bytes of s from i.
+  (def- doc-lit-len ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (bind ((cp i64) (j i64)) (pe/utf8-next s i) (doc-lit-len s j (fx+ acc (po/literal-byte-len (pe/pdfdoc-of-cp cp)))))))
+
+  ;; Sums the escaped UTF-16BE bytes of s from i (a surrogate pair above U+FFFF).
+  (def- u16-lit-len ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (bind ((cp i64) (j i64)) (pe/utf8-next s i)
+        (u16-lit-len s j (fx+ acc (if (fx>= cp 65536)
+                                    (let ((v (fx- cp 65536))) (fx+ (unit-len (fx+ 55296 (fxshr v 10))) (unit-len (fx+ 56320 (fxand v 1023)))))
+                                    (unit-len cp)))))))
+
+  ;; Escaped length of the two bytes of one UTF-16 code unit.
+  (def- unit-len ((u i64)) -> i64 (fx+ (po/literal-byte-len (fxshr u 8)) (po/literal-byte-len (fxand u 255))))
+
+  ;; Output bytes one Info entry adds: " /Key (value)", the name counted at its longest escaped form.
+  (def- info-size ((key str) (val str)) -> i64 (fx+ (fx+ 3 (fx* 3 (len key))) (text-lit-len val)))
 
   ;; True when the writer can accept more content.
   (def- ok? ((w Writer)) -> bool (fx= (len (writer-err w)) 0))
@@ -114,9 +143,17 @@
   (def set-compress ((on bool) (level i64) (w Writer)) -> Writer
     (writer-with-level (writer-with-compress w on) (if (fx< level 0) 0 (if (fx> level 9) 9 level))))
 
-  ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text.
+  ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text;
+  ;; an entry that would not fit the output limit records the limit error.
   (def set-info ((key str) (val str) (w Writer)) -> Writer
-    (writer-with-info w (cons (cons key val) (info-del (writer-info w) key nil))))
+    (if (not (ok? w)) w
+      (let* ((old (info-find (writer-info w) key)) (freed (if (null old) 0 (info-size key old)))
+             (w1 (reserve (info-size key val) (writer-with-total w (fx- (writer-total w) freed)))))
+        (if (ok? w1) (writer-with-info w1 (cons (cons key val) (info-del (writer-info w) key nil))) (fail (writer-err w1) w)))))
+
+  ;; The value of an Info key, or nil.
+  (def- info-find ((xs (list (pair str str))) (key str)) -> (? str)
+    (cond ((null xs) nil) ((equal (car (car xs)) key) (cdr (car xs))) (t (info-find (cdr xs) key))))
 
   ;; Removes an Info key.
   (def- info-del ((xs (list (pair str str))) (key str) (acc (list (pair str str)))) -> (list (pair str str))
@@ -134,14 +171,17 @@
   ;; Pages
   ;; ---------------------------------------------------------------------------
 
-  ;; Finishes the open page (content joined, Flate-compressed when enabled).
+  ;; Finishes the open page (content joined, Flate-compressed when enabled); the content counts at its encoded size
+  ;; plus 200 bytes of page framing, and a compressed copy that grew past the output limit records the limit error.
   (def end-page ((w Writer)) -> Writer
     (if (not (writer-open w)) w
       (let* ((raw (bytes-concat (reverse (writer-ops w))))
              (enc (if (writer-compress w) (pf/flate-encode raw (writer-level w)) raw))
-             (pg (make-pageout (writer-pw w) (writer-ph w) enc (writer-compress w) (reverse (writer-annots w)))))
-        (writer-with-total (writer-with-annots (writer-with-ops (writer-with-open (writer-with-npages (writer-with-pages w (cons pg (writer-pages w))) (fx+ (writer-npages w) 1)) nil) nil) nil)
-                           (fx+ (fx- (writer-total w) (len raw)) (fx+ (len enc) 200))))))
+             (pg (make-pageout (writer-pw w) (writer-ph w) enc (writer-compress w) (reverse (writer-annots w))))
+             (total (fx+ (fx- (writer-total w) (len raw)) (fx+ (len enc) 200)))
+             (w2 (writer-with-total (writer-with-annots (writer-with-ops (writer-with-open (writer-with-npages (writer-with-pages w (cons pg (writer-pages w))) (fx+ (writer-npages w) 1)) nil) nil) nil)
+                                    total)))
+        (if (fx> total (out-cap w)) (fail "pdf: output exceeds limit" w2) w2))))
 
   ;; Opens a new page of the given size (points), finishing the open one; the layout cursor moves to the top margin.
   (def add-page ((pw f64) (ph f64) (w Writer)) -> Writer
@@ -385,6 +425,7 @@
         ((or (fx< iw 1) (fx< ih 1) (fx> iw 65535) (fx> ih 65535)) (values nm (fail "pdf: invalid image size" w)))
         ((not (fx= (len data) (fx* (fx* iw ih) comps))) (values nm (fail "pdf: image data length does not match its size" w)))
         ((and (fx> (len alpha) 0) (not (fx= (len alpha) (fx* iw ih)))) (values nm (fail "pdf: alpha plane length does not match the image" w)))
+        ((fx> (fx+ (writer-total w) (fx+ (fx+ (len data) (len alpha)) 300)) (out-cap w)) (values nm (fail "pdf: output exceeds limit" w)))
         (t (values nm (add-img (make-img nm iw ih cs 8 (if (writer-compress w) "FlateDecode" "") (enc-samples data w)
                                          (if (fx> (len alpha) 0) (enc-samples alpha w) "") "")
                                w))))))
@@ -463,18 +504,21 @@
     (let ((w1 (if (writer-open w) w (add-page (writer-pw w) (writer-ph w) w))))
       (cond ((not (ok? w1)) w1)
             ((fx= (len uri) 0) (fail "pdf: empty link URI" w1))
-            (t (writer-with-annots w1 (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (writer-annots w1)))))))
+            (t (let ((w2 (reserve (fx+ (po/literal-len uri) 200) w1)))
+                 (if (ok? w2) (writer-with-annots w2 (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (writer-annots w2))) w2))))))
 
   ;; Adds an internal link to a page index (top coordinate top) over the rectangle on the open page.
   (def link-page ((x f64) (y f64) (lw f64) (lh f64) (page i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (if (writer-open w) w (add-page (writer-pw w) (writer-ph w) w))))
-      (if (not (ok? w1)) w1 (writer-with-annots w1 (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (writer-annots w1))))))
+      (if (not (ok? w1)) w1
+        (let ((w2 (reserve 200 w1))) (if (ok? w2) (writer-with-annots w2 (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (writer-annots w2))) w2)))))
 
   ;; Adds an outline (bookmark) entry at a nesting level pointing at the open page's top coordinate top.
   (def bookmark ((title str) (level i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (if (writer-open w) w (add-page (writer-pw w) (writer-ph w) w))))
       (if (not (ok? w1)) w1
-        (writer-with-marks w1 (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w1) 1) top) (writer-marks w1))))))
+        (let ((w2 (reserve (fx+ (text-lit-len title) 200) w1)))
+          (if (ok? w2) (writer-with-marks w2 (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top) (writer-marks w2))) w2)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Assembly
