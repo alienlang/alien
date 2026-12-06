@@ -1,8 +1,8 @@
 ;;; lib/exp/web/data.aln -- Hardened MVCC LeaseAuthority (caller-verified reads, safe force-kill, inline TTL sweep)
 ;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
 ;;; Hardening guarantees:
-;;;   - Raw LeaseCmd, LeaseReply, and make-dbreadcap/make-dbwritecap are UNEXPORTED; typed reply variants
-;;;     prevent cross-message mix-ups in caller mailboxes.
+;;;   - Raw LeaseCmd, LeaseReply, make-dbreadcap/make-dbwritecap, make-amortizedlease, amortizedlease-owner,
+;;;     and amortizedlease-cap are UNEXPORTED; typed reply variants prevent cross-message mix-ups.
 ;;;   - lease-release(cap, force-kill=t) removes caller from readers FIRST so owner NEVER self-kills!
 ;;;   - lease-check-read verifies caller is a REGISTERED reader on the lease (authority can fence it!).
 ;;;   - Monotonic next-sweep-ms runs TTL expiry INLINE on every message even under continuous mailbox load
@@ -11,6 +11,15 @@
 ;;;     before exiting (zero un-fenced pin abandonment even if a reader is temporarily in dirty I/O).
 ;;;   - lease-refresh advances or replaces a lease in ONE authority turn; a refusal, or a request its caller
 ;;;     already stopped waiting for, never mutates the old lease nor registers the caller on a new one.
+;;;   - AmortizedLease reads the authoritative monotonic clock itself (no caller-spoofable timestamp), enforces
+;;;     owner-only access and monotonic snap-tx locally in 0 hops, clears cap/owner on authority/owner errors so
+;;;     stale caps cannot hit the fast path, and returns (cleared-al . Result) from release. Because the owning
+;;;     actor is a registered reader on LeaseAuthority and fast-path hits do not extend TTL, an idle owner MUST
+;;;     set refresh-margin-ms > 0 and run an :after tick strictly shorter than refresh-margin-ms (minus scheduling
+;;;     slack) — or release before ttl-ms — so a tick always lands in [deadline - margin, deadline] before TTL
+;;;     eviction, and MUST thread the returned AmortizedLease while discarding prior copies after error or release.
+;;;     (If LeaseAuthority stalls >5 s and times out, a late acquire/refresh may leave an unregistered local pin
+;;;     until TTL expiry.)
 
 (module exp.web.data
   (export
@@ -20,6 +29,9 @@
     lease-authority-start lease-acquire lease-add-reader lease-done-reader lease-check-read
     lease-renew lease-advance lease-advance-async lease-refresh lease-cap-valid-local-p
     lease-release lease-expire-ttl lease-pinned-count lease-stop
+    AmortizedLease amortizedlease-ttl-ms amortizedlease-refresh-margin-ms
+    amortizedlease-refreshes amortizedlease-local-hits
+    amortized-lease-new amortized-lease-ensure amortized-lease-release
     MvccStore mvcc-new mvcc-put mvcc-get-at mvcc-current-tx)
 
   (import result :as res)
@@ -561,4 +573,118 @@
 
   ;; Read key at immutable MVCC snapshot snap-tx.
   (def mvcc-get-at ((st MvccStore) (key str) (snap-tx i64)) -> (? str)
-    (find-ver-at (get-or (mvccstore-versions st) key nil) snap-tx)))
+    (find-ver-at (get-or (mvccstore-versions st) key nil) snap-tx))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Reusable Local Amortized MVCC Read Lease (for Reader Actors & W6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-actor amortized MVCC read-lease cache holding the owner's active DbReadCap.
+  ;; SECURITY & LIVENESS INVARIANTS:
+  ;;   1. An AmortizedLease value MUST stay strictly local to its single owner actor loop; non-owner
+  ;;      calls fail closed locally in 0 hops without touching LeaseAuthority.
+  ;;   2. Callers MUST thread the AmortizedLease returned from amortized-lease-ensure (in BOTH Ok and
+  ;;      Err pairs) and amortized-lease-release, discarding all prior copies after error or release.
+  ;;   3. The owning actor is a registered reader on LeaseAuthority. Because fast-path ensure hits do not
+  ;;      extend TTL on the authority, an idle owner MUST configure refresh-margin-ms > 0 and call ensure on
+  ;;      an :after tick strictly shorter than refresh-margin-ms (minus scheduling slack) — or call
+  ;;      amortized-lease-release before ttl-ms elapses — so a tick always lands in [deadline - margin, deadline].
+  ;;      (Note: if LeaseAuthority stalls >5 s and times out, clearing the local cap means a late authority
+  ;;      commit can only be cleaned up by TTL expiry.)
+  ;;   4. make-amortizedlease, amortizedlease-cap, and amortizedlease-owner are intentionally unexported.
+  (struct AmortizedLease
+    (auth (pid LeaseCmd))
+    (tenant str)
+    (principal str)
+    (ttl-ms i64)
+    (refresh-margin-ms i64)
+    (cap (? DbReadCap))
+    (refreshes i64)
+    (local-hits i64)
+    (owner (? (pid sym))))
+
+  ;; Return a copy of al with cap and owner cleared to nil while preserving config and counters.
+  (def- al-clear ((al AmortizedLease)) -> AmortizedLease
+    (make-amortizedlease (amortizedlease-auth al) (amortizedlease-tenant al) (amortizedlease-principal al)
+      (amortizedlease-ttl-ms al) (amortizedlease-refresh-margin-ms al)
+      nil (amortizedlease-refreshes al) (amortizedlease-local-hits al) nil))
+
+  ;; Construct an unacquired AmortizedLease with clamped bounds (50 <= ttl-ms <= 86400000 and
+  ;; 0 <= refresh-margin-ms < ttl-ms; idle owners MUST use refresh-margin-ms > 0 with an :after tick
+  ;; shorter than refresh-margin-ms). Ownership binds to (self) on first acquire in the owner loop.
+  (def amortized-lease-new ((auth (pid LeaseCmd)) (tenant str) (principal str)
+                            (ttl-ms i64) (refresh-margin-ms i64)) -> AmortizedLease
+    (let* ((ttl (cond
+                  ((fx< ttl-ms 50) 50)
+                  ((fx> ttl-ms 86400000) 86400000)
+                  (t ttl-ms)))
+           (max-m (fx- ttl 1))
+           (margin (cond
+                     ((fx< refresh-margin-ms 0) 0)
+                     ((fx> refresh-margin-ms max-m) max-m)
+                     (t refresh-margin-ms))))
+      (make-amortizedlease auth tenant principal ttl margin nil 0 0 nil)))
+
+  ;; Ensure the calling owner actor holds a valid DbReadCap at snap-tx using the authoritative monotonic clock.
+  ;; Returns (res/Ok (al1 . cap)) or (res/Err (al1 . err)); callers MUST thread al1 and discard prior copies:
+  ;;   - Fast path (0 hops): owner == (self), snap-tx == cap.snap-tx, and issued-ms <= now-ms <= dl - margin.
+  ;;   - Backward snap-tx (< cap.snap-tx): rejected locally in 0 hops, returning (res/Err (al . err)) with
+  ;;     the live lease preserved so a stale request never orphans the pin.
+  ;;   - Acquire / single-turn lease-refresh: acquires when cap is nil, or calls lease-refresh on snap-tx
+  ;;     advance or margin expiry. Per lease-refresh semantics, if the old lease entry is still tracked on
+  ;;     the authority (revoked with active helpers or expired before sweep), lease-refresh atomically
+  ;;     mints a fresh valid lease for snap-tx; if the lease was already purged or the authority stopped or
+  ;;     timed out, lease-refresh returns Err. Callers needing strict revocation detection without re-mint
+  ;;     can verify with lease-check-read.
+  ;;   - Fail-closed clearing: non-owner, acquire, and refresh errors clear cap/owner in the returned al1 so
+  ;;     a subsequent same-tx ensure on al1 cannot hit any stale local fast path.
+  (def amortized-lease-ensure ((al AmortizedLease) (snap-tx i64))
+    -> (res/Result (pair AmortizedLease DbReadCap) (pair AmortizedLease str)) (!io !actors)
+    (let* ((auth (amortizedlease-auth al))
+           (tenant (amortizedlease-tenant al))
+           (princ (amortizedlease-principal al))
+           (ttl (amortizedlease-ttl-ms al))
+           (margin (amortizedlease-refresh-margin-ms al))
+           (cap (amortizedlease-cap al))
+           (refs (amortizedlease-refreshes al))
+           (hits (amortizedlease-local-hits al))
+           (owner (amortizedlease-owner al))
+           ((me (pid sym)) (self)))
+      (cond
+        ((null cap)
+         (match (lease-acquire auth tenant princ snap-tx ttl)
+           ((res/Err e) (res/Err (cons (al-clear al) e)))
+           ((res/Ok new-cap)
+            (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin new-cap (fx+ refs 1) hits me) new-cap)))))
+        ((or (null owner) (not (equal owner me)))
+         (res/Err (cons (al-clear al) "lease: unauthorized update")))
+        ((fx< snap-tx (dbreadcap-snap-tx cap))
+         (res/Err (cons al "lease: snap-tx must advance monotonically")))
+        ((and (fx= (dbreadcap-snap-tx cap) snap-tx)
+              (let ((now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
+                (and (fx>= now-ms (fx- (dbreadcap-deadline-ms cap) ttl))
+                     (lease-cap-valid-local-p cap snap-tx now-ms margin))))
+         (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin cap refs (fx+ hits 1) me) cap)))
+        (t
+         (match (lease-refresh auth cap snap-tx ttl)
+           ((res/Err e) (res/Err (cons (al-clear al) e)))
+           ((res/Ok new-cap)
+            (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin new-cap (fx+ refs 1) hits me)
+                          new-cap))))))))
+
+  ;; Release the held DbReadCap (if any) without self-killing the owner, returning (cleared-al . release-result).
+  ;; Callers MUST inspect release-result (Err means the authority may still hold the lease/reader registration)
+  ;; and discard earlier copies of al. Non-owner callers never touch the authority and receive Err.
+  (def amortized-lease-release ((al AmortizedLease)) -> (pair AmortizedLease (res/Result bool str)) (!io !actors)
+    (let* ((auth (amortizedlease-auth al))
+           (cap (amortizedlease-cap al))
+           (owner (amortizedlease-owner al))
+           ((me (pid sym)) (self))
+           (cleared (al-clear al))
+           (rel-res
+            (cond
+              ((null cap) (res/Ok t))
+              ((and (not (null owner)) (equal owner me))
+               (lease-release auth cap nil))
+              (t (res/Err "lease: unauthorized release")))))
+      (cons cleared rel-res))))
