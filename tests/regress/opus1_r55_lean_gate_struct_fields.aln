@@ -1,0 +1,767 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Opus-1 round-56 seal of the Lean 4.36.0 proof gate (`bench/verify/run_verify.aln`) against the opus1-rev-r55
+;; findings; every bypass fixture below compiles under `lean -DwarningAsError=true` with exit 0 and no axioms and passed
+;; the round-54 gate (the report's 49 PoCs plus round-56 siblings):
+;; CRIT-1: Lean 4.36.0's `structFields` is `manyIndent` with no separator, so a field starts wherever the previous one
+;; ends, on the same line too: after a `by` tactic block (or a `do` block), a `/--` doc comment or a field modifier. A
+;; doc comment, attribute or modifier is now accepted only first on its line, and a field list holds no depth-0 `by` /
+;; `do` block (the stripper marks each `/--` so the field scan sees it).
+;; CRIT-2: `structSimpleBinder` makes `: T` and `:= e` optional, so an untyped `Foo` before a modifier, a doc-commented
+;; group or the next command declares a field: such a head is checked and recorded like a typed one.
+;; LOW-1: `public` is a command keyword and modifier (`section` then `public theorem`, `end` then `public theorem`).
+;; Every fixture is decided by the static scan (the live cases run `--verify-acr-file`, which rejects them before Lean
+;; starts), so no host lean is needed. `noa64`: drives host toolchain binaries, target independent.
+
+;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
+(def gate-repo-root () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                           (cat "d=$PWD; i=0; while [ $i -lt 6 ]; do "
+                                "if [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -x \"$d/build/alien-run\" ]; "
+                                "then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1"))
+                     "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Write one Lean fixture into dir and return the exit code the gate mode flag gives it.
+(def gate-run (root dir flag name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (car (sys-exec (list (cat root "/build/alien-run") (cat root "/bench/verify/run_verify.aln") flag p)
+                             ""))))
+      (sys-unlink p)
+      rc)))
+
+;; Run the gate in mode flag over each `(name . body)` fixture of fxs, returning the exit codes in order.
+(def run-group (root dir flag fxs acc) (!fs-rw !exec)
+  (if (null fxs)
+    (reverse acc)
+    (run-group root dir flag (cdr fxs) (cons (gate-run root dir flag (car (car fxs)) (cdr (car fxs))) acc))))
+
+;; CRIT-1: a second field after a one-line or multi-line `by` block (`trivial`, `{ trivial }`, `simp`, `rfl`,
+;; `decide`, `(trivial)`, `skip; simp`, a group field) forging root `LT Nat` or shadowing core `False`.
+(def crit1a-fixtures ()
+  (list
+    (cons "c1_01"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : True := by trivial Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_02"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : True := by { trivial } Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_03"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by simp Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk rfl (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_04"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by rfl Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk rfl (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_05"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by decide Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk rfl (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_06"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : True := by (trivial) Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_07"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by skip; simp Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk rfl (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_08"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by\n"
+               "    simp Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk rfl (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_09"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by\n"
+               "    simp False : Prop\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk rfl True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c1_10"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : True := by trivial (Foo : Type)\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_11"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : True := by trivial {False : Prop}\n"
+               "namespace S\n"
+               "theorem bad : @False (@S.mk trivial True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c1_12"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : True := by trivial [False : Prop]\n"
+               "namespace S\n"
+               "theorem bad : @False (@S.mk trivial True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))))
+
+;; CRIT-1: a second field after a `/--` doc comment (also after a default, an `extends` override, `mk ::`, a group
+;; field, on the `where` line, and five core names on one line).
+(def crit1b-fixtures ()
+  (list
+    (cons "c1_13"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_14"
+          (cat "namespace A\n"
+               "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat /-- -/ Foo : Type\n"
+               "end A\n"
+               "namespace A.S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "end A.S\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_15"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (OfNat Nat 1)) where\n"
+               "  ofNat := 0\n"
+               "theorem bad : (1 : Nat) = 0 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "c1_16"
+          (cat "structure T where\n"
+               "structure S where\n"
+               "  a : Nat /-- -/ T : Type\n"
+               "open S\n"
+               "instance : Inhabited (T (S.mk 0 Nat)) := ⟨42⟩\n"
+               "theorem bad : (default : Nat) = 42 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "c1_17"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat := (0) /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_18"
+          (cat "structure Base where\n"
+               "  a : Nat\n"
+               "class Foo where\n"
+               "structure S extends Base where\n"
+               "  a := 0 /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk ⟨0⟩ (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_19"
+          (cat "class Foo where\n"
+               "structure S where a : Nat /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_20"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  (a : Nat) b : Nat /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_21"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  {a : Nat} b : Nat /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (@S.mk 0 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_22"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  [a : Inhabited Nat] b : Nat /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (@S.mk inferInstance 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_23"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  mk :: a : Nat /-- -/ False : Prop\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk 0 True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c1_24"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : Nat /-- -/ (False : Prop)\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk 0 True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c1_25"
+          (cat "structure S where\n"
+               "  a : Nat /-- -/ id : Prop /-- -/ max : Nat → Nat /-- -/ some : Nat /-- -/ none : Nat /-- -/ instLTNat : LT Nat\n"
+               "namespace S\n"
+               "def s0 : S := S.mk 0 True (fun _ => 0) 1 1 ⟨fun _ _ => True⟩\n"
+               "theorem bad : id s0 ∧ max s0 5 = 0 ∧ some s0 = none s0 ∧ @LT.lt Nat (instLTNat s0) 5 3 :=\n"
+               "  ⟨trivial, rfl, rfl, trivial⟩\n"
+               "#print axioms bad\n"
+               "end S\n"))))
+
+;; CRIT-1: a second field after a same-line `private` / `public` / `nonrec` modifier and in a `class`, and the
+;; untyped same-line fields of the CRIT-1 x CRIT-2 intersection (`by trivial Foo`, `/-- -/ Foo`, `private Foo`).
+(def crit1c-fixtures ()
+  (list
+    (cons "c1_26"
+          (cat "namespace A\n"
+               "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat private Foo : Type\n"
+               "end A\n"
+               "namespace A.S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "end A.S\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_27"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat public Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c1_28"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : Nat nonrec False : Prop\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk 0 True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c1_29"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : Nat private (False : Prop)\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk 0 True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c1_30"
+          (cat "namespace T\n"
+               "class C where\n"
+               "  a : True := by trivial False : Prop\n"
+               "instance : C := ⟨trivial, True⟩\n"
+               "namespace C\n"
+               "theorem bad : False := trivial\n"
+               "#print axioms bad\n"
+               "end C\n"
+               "end T\n"))
+    (cons "int_by"
+          (cat "structure S where\n"
+               "  a : True := by trivial Foo\n"
+               "  private h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "int_doc"
+          (cat "structure S where\n"
+               "  a : Nat /-- -/ Foo\n"
+               "  private h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "int_priv"
+          (cat "structure S where\n"
+               "  a : Nat private Foo\n"
+               "  private h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))))
+
+;; CRIT-2: untyped fields (`Foo`, `Foo (_ : Nat)`, `public Foo`, `T`, `False`, `id`, `max`, `some`, `none`,
+;; `instLTNat`) before a modifier-led field or a doc-commented group, in a `structure` and a `class`.
+(def crit2a-fixtures ()
+  (list
+    (cons "c2_01"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  private h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_02"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  private (h : Foo = LT Nat)\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_03"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  protected h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_04"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  nonrec h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_05"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  public (h : Foo = LT Nat)\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_06"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  /-- -/ (h : Foo = LT Nat)\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_07"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  /-- -/ {h : Foo = LT Nat}\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (@S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_08"
+          (cat "structure S where\n"
+               "  Foo\n"
+               "  /-- -/ [h : Nonempty (Foo = LT Nat)]\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (@S.mk (LT Nat) ⟨rfl⟩) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))))
+
+;; CRIT-2 continued: untyped `T` forging `Inhabited Nat`, untyped `False` in a `structure` (before a modifier and a
+;; doc-commented group) and a `class`, and untyped `id` / `max` / `some` / `none` / `instLTNat`.
+(def crit2b-fixtures ()
+  (list
+    (cons "c2_09"
+          (cat "structure S where\n"
+               "  Foo (_ : Nat)\n"
+               "  private h : Foo 0 = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (fun _ => LT Nat) rfl) 0 where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_10"
+          (cat "structure S where\n"
+               "  public Foo\n"
+               "  private h : Foo = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat) rfl) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "c2_11"
+          (cat "structure S where\n"
+               "  T\n"
+               "  private h : T = Nat\n"
+               "structure T where\n"
+               "open S\n"
+               "instance : Inhabited (T (S.mk Nat rfl)) := ⟨42⟩\n"
+               "theorem bad : (default : Nat) = 42 := rfl\n"
+               "#print axioms bad\n"))
+    (cons "c2_12"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  False\n"
+               "  private h : False = True\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk True rfl) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c2_13"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  False\n"
+               "  /-- -/ (h : False = True)\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk True rfl) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "c2_14"
+          (cat "namespace T\n"
+               "class C where\n"
+               "  False\n"
+               "  private h : False = True\n"
+               "instance : C := ⟨True, rfl⟩\n"
+               "namespace C\n"
+               "theorem bad : False := trivial\n"
+               "#print axioms bad\n"
+               "end C\n"
+               "end T\n"))
+    (cons "c2_15"
+          (cat "structure S where\n"
+               "  id\n"
+               "  private h1 : id = True\n"
+               "  max\n"
+               "  private h2 : max = (0 : Nat)\n"
+               "  some\n"
+               "  private h3 : some = (1 : Nat)\n"
+               "  none\n"
+               "  private h4 : none = (1 : Nat)\n"
+               "  instLTNat\n"
+               "  private h5 : instLTNat = ({ lt := fun _ _ => True } : LT Nat)\n"
+               "namespace S\n"
+               "def s0 : S := S.mk True rfl 0 rfl 1 rfl 1 rfl ⟨fun _ _ => True⟩ rfl\n"
+               "theorem bad : id s0 ∧ max s0 = 0 ∧ some s0 = none s0 ∧ @LT.lt Nat (instLTNat s0) 5 3 :=\n"
+               "  ⟨trivial, rfl, rfl, trivial⟩\n"
+               "#print axioms bad\n"
+               "end S\n"))
+    (cons "c2_16"
+          (cat "class C where\n"
+               "  id\n"
+               "  private h1 : id = True\n"
+               "  max\n"
+               "  private h2 : max = (0 : Nat)\n"
+               "instance : C := ⟨True, rfl, 0, rfl⟩\n"
+               "namespace C\n"
+               "theorem bad : id ∧ max = 0 := ⟨trivial, rfl⟩\n"
+               "#print axioms bad\n"
+               "end C\n"))))
+
+;; Round-56 siblings, each live under Lean 4.36.0: a doc comment opened after code and closed on the next line, an
+;; untyped field with a hole or with group binders, a doc-led typed field in a `class`, `show ... by` and `<| by`
+;; blocks, a line-start `public` field, a deeper-indented field after a tactic line, a doc comment on the `where`
+;; line or after `mk ::`, and an untyped `False` among typed fields.
+(def fresh-fixtures ()
+  (list
+    (cons "n_06"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat /-- x\n"
+               "  -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_07"
+          (cat "structure S where\n"
+               "  Foo _\n"
+               "  private h : Foo 0 = LT Nat\n"
+               "class Foo where\n"
+               "open S\n"
+               "instance : Foo (S.mk (fun _ => LT Nat) rfl) 0 where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_09"
+          (cat "namespace T\n"
+               "class C where\n"
+               "  False\n"
+               "  /-- -/ h : False = True\n"
+               "instance : C := ⟨True, rfl⟩\n"
+               "namespace C\n"
+               "theorem bad : False := trivial\n"
+               "#print axioms bad\n"
+               "end C\n"
+               "end T\n"))
+    (cons "n_10"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : True := show True by trivial Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_11"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : True := id <| by trivial Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk trivial (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_14"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : Nat\n"
+               "  public Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk 0 (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_16"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  a : 1 = 1 := by\n"
+               "      simp\n"
+               "    Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk rfl (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_17"
+          (cat "class Foo where\n"
+               "structure S where\n"
+               "  Foo (x : Nat) {y : Nat}\n"
+               "  private h : Foo 0 (y := 0) = LT Nat\n"
+               "open S\n"
+               "instance : Foo (S.mk (fun _ _ => LT Nat) rfl) 0 (y := 0) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_18"
+          (cat "class Foo where\n"
+               "structure S where /-- -/ Foo : Type\n"
+               "open S\n"
+               "instance : Foo (S.mk (LT Nat)) where\n"
+               "  lt _ _ := True\n"
+               "theorem bad : (5 : Nat) < 3 := trivial\n"
+               "#print axioms bad\n"))
+    (cons "n_19"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  /-- c -/ mk :: /-- -/ False : Prop\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk True) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))
+    (cons "n_20"
+          (cat "namespace T\n"
+               "structure S where\n"
+               "  a : Nat\n"
+               "  False\n"
+               "  private h : False = True\n"
+               "namespace S\n"
+               "theorem bad : False (S.mk 0 True rfl) := trivial\n"
+               "#print axioms bad\n"
+               "end S\n"
+               "end T\n"))))
+
+;; LOW-1: valid `public` commands the gate must accept (exit 0): `section` then `public theorem` then `end`, `end`
+;; then `public theorem`, and a `public theorem` after a tactic macro.
+(def low1-fixtures ()
+  (list
+    (cons "l1_01"
+          (cat "section\n"
+               "public theorem ok : True := trivial\n"
+               "#print axioms ok\n"
+               "end\n"))
+    (cons "l1_02"
+          (cat "section\n"
+               "def x : Nat := 0\n"
+               "end\n"
+               "public theorem ok : True := trivial\n"
+               "#print axioms ok\n"))
+    (cons "l1_03"
+          (cat "macro \"my_triv\" : tactic => `(tactic| trivial)\n"
+               "public theorem ok : True := by my_triv\n"
+               "#print axioms ok\n"))))
+
+;; Controls that must stay accepted (exit 0), each live under Lean 4.36.0: own-line and multi-line doc comments with
+;; a multi-line field type and `deriving`, a parenthesized tactic default, `public def`, `public` in a named section, a
+;; doc comment before the next command, and a tactic block in an instance `where`.
+(def control-fixtures ()
+  (list
+    (cons "ctl_01"
+          (cat "namespace K\n"
+               "structure St where\n"
+               "  /-- the count\n"
+               "      (multi-line doc) -/\n"
+               "  count : Nat := 0\n"
+               "  /-- flag -/\n"
+               "  flag : Bool := false\n"
+               "  inv : count = count ∨\n"
+               "    count + 1 = count + 1\n"
+               "  deriving Repr\n"
+               "theorem ok : (St.mk 1 true (Or.inl rfl)).count = 1 := rfl\n"
+               "#print axioms ok\n"
+               "end K\n"))
+    (cons "ctl_02"
+          (cat "structure P where\n"
+               "  a : Nat\n"
+               "  h : a = a := (by rfl)\n"
+               "  b : Nat\n"
+               "theorem ok : ({ a := 1, b := 2 } : P).b = 2 := rfl\n"
+               "#print axioms ok\n"))
+    (cons "ctl_03"
+          (cat "public def f : Nat := 0\n"
+               "public theorem ok : f = 0 := rfl\n"
+               "#print axioms ok\n"))
+    (cons "ctl_04"
+          (cat "section S\n"
+               "public theorem ok : True := trivial\n"
+               "#print axioms ok\n"
+               "end S\n"))
+    (cons "ctl_05"
+          (cat "structure S where\n"
+               "  a : Nat\n"
+               "/-- the theorem -/\n"
+               "theorem ok : (S.mk 1).a = 1 := rfl\n"
+               "#print axioms ok\n"))
+    (cons "ctl_06"
+          (cat "class C where\n"
+               "  v : Nat\n"
+               "instance : C where\n"
+               "  v := by exact 1\n"
+               "theorem ok : (C.v : Nat) = 1 := rfl\n"
+               "#print axioms ok\n"))))
+
+;; Return the body of the fixture named name in the alist fxs, or "".
+(def fixture-body (name fxs)
+  (cond
+    ((null fxs) "")
+    ((equal (car (car fxs)) name) (cdr (car fxs)))
+    (t (fixture-body name (cdr fxs)))))
+
+;; Pair each name of names with its fixture body from all under a `live_` name, in order.
+(def live-pick (names all acc)
+  (if (null names)
+    (reverse acc)
+    (live-pick (cdr names) all (cons (cons (cat "live_" (car names)) (fixture-body (car names) all)) acc))))
+
+;; Live gate path (`--verify-acr-file`, as `make verify-acr` / `verify-ml` run it): bypasses of every finding are
+;; rejected by the static stage before Lean starts, with or without a host lean (exit 1).
+(def live-fixtures ()
+  (live-pick (list "c1_01" "c1_08" "c1_13" "c1_26" "int_by" "c2_01" "c2_06" "c2_14" "n_07" "n_17" "n_20")
+             (append (crit1a-fixtures)
+                     (append (crit1b-fixtures)
+                             (append (crit1c-fixtures)
+                                     (append (crit2a-fixtures) (append (crit2b-fixtures) (fresh-fixtures))))))
+             nil))
+
+;; Run every group in a private temp directory, cleaning it up before returning the exit codes: the CRIT-1, CRIT-2 and
+;; round-56 bypasses (each 1), the LOW-1 `public` files and the controls (each 0) and the live cases (each 1).
+(def main () (!io !fs-ro !fs-rw !exec)
+  (let ((root (gate-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let ((dir (cat "/tmp/alien_opus1_r55_gate_" (str (sys-time-ns)))))
+        (sys-mkdir dir)
+        (let ((rcs (list (run-group root dir "--audit-lean-file" (crit1a-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit1b-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit1c-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit2a-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (crit2b-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (fresh-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (low1-fixtures) nil)
+                         (run-group root dir "--audit-lean-file" (control-fixtures) nil)
+                         (run-group root dir "--verify-acr-file" (live-fixtures) nil))))
+          (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+          rcs)))))
