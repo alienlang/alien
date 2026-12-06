@@ -8,7 +8,15 @@
 
 # The Alien Stack
 
-**One pure, native, formally verifiable language across systems, databases, web, mobile, ML, analytics, and operating systems, with automatic rendering into TypeScript, Python, Swift, Kotlin, SQL, Rust, Go, C++20, and Erlang so humans never have to read Lisp.**
+**One pure, native, formally verifiable language across systems, databases, web, mobile, browser, ML, analytics, and operating systems, with automatic rendering into TypeScript, Python, Swift, Kotlin, SQL, Rust, Go, C++20, and Erlang so humans never have to read Lisp.**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-stack-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-stack-light.svg">
+    <img src="docs/assets/alien-stack-light.svg" alt="The Alien Stack: AlienTouch, AlienBrowser, AlienWeb, AlienDB, AlienDW, Alien-ML, AlienOS, and Alien Language" width="680">
+  </picture>
+</p>
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
@@ -631,7 +639,7 @@ ORDER BY region ASC
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-arch-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-arch.svg">
-    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="760">
+    <img src="docs/assets/alien-os-arch.svg" alt="AlienOS three-layer capability microkernel architecture" width="680">
   </picture>
 </p>
 

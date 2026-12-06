@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/alien-browser-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/alien-browser-icon.svg">
+    <img src="../../docs/assets/alien-browser-icon.svg" alt="AlienBrowser icon" width="44">
+  </picture>
+</p>
+
 # AlienBrowser Examples
 
 Pure-Alien demonstrations of **AlienBrowser on AlienOS** (`docs/ALIEN-BROWSER-DESIGN.md`):

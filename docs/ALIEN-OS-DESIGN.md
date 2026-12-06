@@ -57,7 +57,7 @@ Building a POSIX-style monolithic kernel in high-level Alien would fight the lan
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-arch-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-arch.svg">
-    <img src="assets/alien-os-arch.svg" alt="AlienOS Three-Layer Capability-Actor Microkernel Architecture" width="820">
+    <img src="assets/alien-os-arch.svg" alt="AlienOS Three-Layer Capability-Actor Microkernel Architecture" width="680">
   </picture>
 </p>
 
