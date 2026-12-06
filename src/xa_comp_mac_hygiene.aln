@@ -755,9 +755,9 @@
         (xa-mod-rw-type-cont (reverse ndone) tpset env rem)
         (xa-mod-rw-type-eval (car todo) tpset env (cons (list 0 ndone (cdr todo)) rem))))))
 
-;; Entry point qualifying module-scoped type references in a surface type annotation.
+;; Entry point qualifying module-scoped type references in a surface type annotation (refinement specs too).
 (def xa-mod-rw-type (texpr tpset env)
-  (xa-mod-rw-type-eval texpr tpset env nil))
+  (if (xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env) (xa-mod-rw-type-eval texpr tpset env nil)))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
