@@ -112,6 +112,8 @@
               (eval-list (if (null ci) args (list (car args)))))
          (xa-air-l-eval-args eval-list env 'raw-i64-ref
            (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
+    ((and (fx= c0 95) (equal hn "__xa_self_hdr") (fx= argc 1))
+     (xa-air-l-s1-open (car args) env in-tail want-mv kstk st))
     ((and (fx= c0 95) (equal hn "__xa_lam_ret"))
      (let ((nr (xa-air-l-emit-nil st)))
        (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
@@ -501,6 +503,21 @@
       ((and (not (null um)) (xa-sb-has-p (xa-air-l-uniq-key nm v) um))
        (xa-air-l-st-set-fbip-at st 3 (del um (xa-air-l-uniq-key nm v))))
       (t st))))
+
+;; Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+;; branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+;; so a guarded record parameter refined to kind `map` still updates in place.
+(def xa-air-l-refine-own-copy (sym v nv st)
+  (let* ((fb (xa-air-l-st-fbip st))
+         (rm (xa-air-l-nth-or-nil fb 0))
+         (mm (xa-air-l-nth-or-nil fb 1))
+         (um (xa-air-l-nth-or-nil fb 3))
+         (uk (xa-air-l-uniq-key sym v))
+         (st1 (if (and (not (null rm)) (xa-sb-has-p v rm)) (xa-air-l-st-set-fbip-at st 0 (xa-sb-put nv t rm)) st))
+         (st2 (if (and (not (null mm)) (xa-sb-has-p v mm)) (xa-air-l-st-set-fbip-at st1 1 (xa-sb-put nv t mm)) st1)))
+    (if (and (not (null um)) (xa-sb-has-p uk um))
+      (xa-air-l-st-set-fbip-at st2 3 (xa-sb-put (xa-air-l-uniq-key sym nv) (xa-sb-get-val uk um) um))
+      st2)))
 
 ;; Container kind owned by the immutable variable `e` names in `env`, when it was created at the current arena depth.
 (def xa-air-l-uniq-sym-base (e env st)
@@ -2120,6 +2137,7 @@
               (use-body0 (or has-pguards raw-p (xa-air-l-params-have-facts-p params)))
               (self-tgt (if use-body0 "body_0" "entry"))
               (sq (xa-air-l-scan-setq-names body))
+              (s1 (xa-air-l-s1-plan fname body params raw-pnames ptys sq is-main))
               (eu0 (xa-air-l-seed-param-env params (map) (map)))
               (used0 (cdr eu0))
               (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
@@ -2156,12 +2174,13 @@
                                 (um (if (null kst) nil (xa-air-l-uniq-param-map kst env0 (map)))))
                            (xa-air-l-st-set-fbip (cdr prep)
                              (list rm mm km um nil (xa-air-l-nth-or-nil fbip-pnames 2))))))
-              (res (xa-air-l-eval-seq body (car prep) t (xa-air-l-retcnt-capacity retcnt) nil st-body))
+              (res (xa-air-l-eval-seq (if (null s1) body (car s1)) (car prep) t (xa-air-l-retcnt-capacity retcnt) nil
+                     (if (null s1) st-body (xa-air-l-st-set-self1 st-body (cdr s1)))))
               (vres (car res))
               (st2 (cdr res)))
          (if (eq (car vres) 'err)
            (cons (xa-air-err (nth 1 vres)) st2)
-           (let* ((raw-blks (reverse (xa-air-l-st-fblks st2)))
+           (let* ((raw-blks (xa-air-l-s1-mark-hdr (reverse (xa-air-l-st-fblks st2)) (xa-air-l-st-self1 st2)))
                   (bi (xa-air-l-build-blks-loop raw-blks 0 (xa-air-l-st-loophdr st2) self-tgt nil (map) nil 0 (map)))
                   (rets (if (and (not (null rcc)) (equal (cdr rcc) "f64"))
                           (list "f64")
@@ -2194,6 +2213,219 @@
       (if (xa-air-err-p fres)
         fres
         (xa-air-l-lower-defs-loop (cdr defs) st1 (cons (cdr fres) acc))))))
+
+;;; ----------------------------------------------------------------------------
+;;; 5b. Wave-T17 Self-Tail Guard Bypass (xa-air-l-s1-*)
+;;; ----------------------------------------------------------------------------
+;;; A typed definition's struct, record and length-indexed vector parameter guards wrap its whole body as nested
+;;; `(if G body (__xa_b_error "Runtime type error\n"))` forms, so every self tail call into `body_0` re-runs all of them.
+;;; When the guarded body makes a self call, lowering opens a second loop header `s1_*` right after the innermost guard:
+;;; its block parameters are only the parameters no guard mentions, and the guarded ones stay the flow-refined SSA values
+;;; that passed the guards. A self tail call passing exactly those SSA values at every guarded position (the parameter
+;;; forwarded verbatim: kind, header subtag, vector length, struct tag and record contents are immutable or owned
+;;; affinely, so every guard would give the same answer) jumps there; any other self call re-enters `body_0` and all its
+;;; guards. The first call still runs every guard, so traps are unchanged and the loop keeps constant stack.
+
+;; True for the failure arm every synthesized parameter guard ends in.
+(def xa-air-l-s1-err-p (e)
+  (equal e (list '__xa_b_error "Runtime type error\n")))
+
+;; Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
+(def xa-air-l-s1-push-binds (bs stk)
+  (cond
+    ((not (pairp bs)) stk)
+    ((and (pairp (car bs)) (pairp (cdr (car bs)))) (xa-air-l-s1-push-binds (cdr bs) (cons (nth 1 (car bs)) stk)))
+    (t (xa-air-l-s1-push-binds (cdr bs) stk))))
+
+;; True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+;; `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+;; guards are pure tests of their operands that may be skipped for unchanged operands.
+(def xa-air-l-s1-pure-p (stk)
+  (cond
+    ((null stk) t)
+    ((not (pairp (car stk))) (xa-air-l-s1-pure-p (cdr stk)))
+    (t
+     (let* ((e (car stk))
+            (hd (car e))
+            (hn (if (and (symbolp hd) (not (null hd))) (symbol-to-string hd) "")))
+       (cond
+         ((not (xa-air-proper-list-p e)) nil)
+         ((equal hn "quote") (xa-air-l-s1-pure-p (cdr stk)))
+         ((equal hn "let")
+          (if (pairp (cdr e))
+            (xa-air-l-s1-pure-p (xa-air-l-s1-push-binds (nth 1 e) (xa-append-fast (cdr (cdr e)) (cdr stk))))
+            nil))
+         ((or (equal hn "") (equal hn "__xa_b_error")) nil)
+         ((or (xa-air-l-cmod-in-str-list-p hn (xa-air-l-cmod-guard-reserved-names))
+              (and (fx> (len hn) 10) (equal (sub hn 0 10) "__xa_recg_")))
+          (xa-air-l-s1-pure-p (xa-append-fast (cdr e) (cdr stk))))
+         (t nil))))))
+
+;; True when symbol `sym` occurs anywhere in the trees of worklist `stk`.
+(def xa-air-l-s1-mentions-p (stk sym)
+  (cond
+    ((null stk) nil)
+    ((eq (car stk) sym) t)
+    ((pairp (car stk)) (xa-air-l-s1-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) sym))
+    (t (xa-air-l-s1-mentions-p (cdr stk) sym))))
+
+;; Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
+(def xa-air-l-s1-peel (e acc)
+  (if (and (pairp e) (xa-air-proper-list-p e) (fx= (xa-list-len e) 4) (eq (car e) 'if) (xa-air-l-s1-err-p (nth 3 e)))
+    (xa-air-l-s1-peel (nth 2 e) (cons (nth 1 e) acc))
+    (cons (reverse acc) e)))
+
+;; Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
+(def xa-air-l-s1-wrap (rgs core)
+  (if (null rgs)
+    core
+    (xa-air-l-s1-wrap (cdr rgs) (list 'if (car rgs) core (list '__xa_b_error "Runtime type error\n")))))
+
+;; Per-parameter flags: the parameter's name occurs in some guard.
+(def xa-air-l-s1-mask (names gs acc)
+  (if (null names)
+    (reverse acc)
+    (xa-air-l-s1-mask (cdr names) gs (cons (xa-air-l-s1-mentions-p gs (string-to-symbol (car names))) acc))))
+
+;; Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
+(def xa-air-l-s1-pick (xs mask acc)
+  (cond
+    ((null mask) (reverse acc))
+    ((car mask) (xa-air-l-s1-pick (if (pairp xs) (cdr xs) nil) (cdr mask) acc))
+    (t (xa-air-l-s1-pick (if (pairp xs) (cdr xs) nil) (cdr mask) (cons (if (pairp xs) (car xs) nil) acc)))))
+
+;; Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
+(def xa-air-l-s1-names (params raw-pnames)
+  (if (and (pairp raw-pnames) (fx= (xa-list-len raw-pnames) (xa-list-len params)))
+    raw-pnames
+    (xa-air-l-s1-col params 0 nil)))
+
+;; Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
+(def xa-air-l-s1-col (ps i acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-air-l-s1-col (cdr ps) i (cons (xa-air-l-nth-or-nil (car ps) i) acc))))
+
+;; Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+;; `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+;; guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+;; definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+(def xa-air-l-s1-plan (fname body params raw-pnames ptys sq is-main)
+  (if (or is-main (not (or (null sq) (fx= (map-len sq) 0))) (not (pairp body)) (not (null (cdr body))))
+    nil
+    (let* ((pc (xa-air-l-s1-peel (car body) nil))
+           (gs (car pc))
+           (names (xa-air-l-s1-names params raw-pnames))
+           (gmask (if (null gs) nil (xa-air-l-s1-mask names gs nil))))
+      (if (or (null gs) (not (xa-air-l-has-nonnil-p gmask)) (not (xa-air-l-s1-pure-p gs))
+              (not (xa-air-l-s1-mentions-p (list (cdr pc)) (string-to-symbol fname))))
+        nil
+        (cons (list (xa-air-l-s1-wrap (reverse gs) (list '__xa_self_hdr (cdr pc))))
+              (list 'self1 gmask names ptys (xa-air-l-s1-col params 2 nil) nil nil nil))))))
+
+;; SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
+(def xa-air-l-s1-env-vals (names env acc)
+  (if (null names)
+    (reverse acc)
+    (let ((v (xa-sb-get-val (car names) env)))
+      (if (stringp v) (xa-air-l-s1-env-vals (cdr names) env (cons v acc)) 'bad))))
+
+;; `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
+(def xa-air-l-s1-specs (names ptys facts acc)
+  (if (null names)
+    (reverse acc)
+    (xa-air-l-s1-specs (cdr names) (if (pairp ptys) (cdr ptys) nil) (if (pairp facts) (cdr facts) nil)
+      (cons (if (and (pairp ptys) (equal (car ptys) "f64"))
+              (list (car names) "f64" nil)
+              (list (car names) "val" (if (pairp facts) (car facts) nil)))
+        acc))))
+
+;; Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`.
+(def xa-air-l-s1-km-copy (v nv st)
+  (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+         (hit (if (null km) nil (xa-sb-get-val v km))))
+    (xa-air-l-sacc-copy v nv (if (null hit) st (xa-air-l-st-set-fbip-at st 2 (xa-sb-put nv hit km))))))
+
+;; Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+;; the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+(def xa-air-l-s1-own-copy (names olds news st)
+  (if (or (null names) (null olds) (null news))
+    st
+    (xa-air-l-s1-own-copy (cdr names) (cdr olds) (cdr news)
+      (xa-air-l-s1-km-copy (car olds) (car news) (xa-air-l-refine-own-copy (car names) (car olds) (car news) st)))))
+
+;; Environment with each name rebound to its new SSA value.
+(def xa-air-l-s1-rebind (names news env)
+  (if (or (null names) (null news))
+    env
+    (xa-air-l-s1-rebind (cdr names) (cdr news) (xa-sb-put (car names) (car news) env))))
+
+;; Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+;; unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+;; in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+;; `core` lowers in place.
+(def xa-air-l-s1-open (x env in-tail want-mv kstk st)
+  (let* ((plan (xa-air-l-st-self1 st))
+         (vals (if (null plan) 'bad (xa-air-l-s1-env-vals (nth 2 plan) env nil))))
+    (if (or (eq vals 'bad) (not in-tail) (fx> (xa-air-l-st-adepth st) 0) (not (null (xa-air-l-st-cstack st)))
+            (not (null (nth 5 plan))))
+      (xa-air-l-eval x env in-tail want-mv kstk st)
+      (let* ((gm (nth 1 plan))
+             (ngv (xa-air-l-s1-pick vals gm nil))
+             (ngt (xa-air-l-s1-pick (nth 3 plan) gm nil))
+             (ngn (xa-air-l-s1-pick (nth 2 plan) gm nil))
+             (cr (xa-air-l-rcc-conv-args ngv ngt st nil))
+             (br (xa-air-l-fresh-blk "s1_" (cdr cr)))
+             (st1 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car br) (car cr))) nil nil) (cdr br)))
+             (pr (xa-air-l-fresh-vals-loop "s1p_" (xa-list-len ngv) st1 nil))
+             (bxr (xa-air-l-rcc-box-names (car pr) ngt (cdr pr) nil))
+             (st2 (xa-air-l-open-blk (car br) (xa-air-l-s1-specs (car pr) ngt (xa-air-l-s1-pick (nth 4 plan) gm nil) nil)
+                    nil (cdr bxr)))
+             (st3 (xa-air-l-s1-own-copy ngn ngv (car bxr) (xa-air-l-rcc-emit-boxes (car pr) (car bxr) ngt st2)))
+             (gvals (xa-air-l-s1-pick-set vals gm nil)))
+        (xa-air-l-eval x (xa-air-l-s1-rebind ngn (car bxr) env) in-tail want-mv kstk
+          (xa-air-l-st-set-self1 st3 (list 'self1 gm (nth 2 plan) (nth 3 plan) (nth 4 plan) (car br) gvals nil)))))))
+
+;; Elements of `xs` at the positions `mask` sets, nil at the others.
+(def xa-air-l-s1-pick-set (xs mask acc)
+  (if (null mask)
+    (reverse acc)
+    (xa-air-l-s1-pick-set (if (pairp xs) (cdr xs) nil) (cdr mask) (cons (if (and (car mask) (pairp xs)) (car xs) nil) acc))))
+
+;; True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
+(def xa-air-l-s1-verbatim-p (vnames gvals mask)
+  (cond
+    ((null mask) t)
+    ((not (pairp vnames)) nil)
+    ((and (car mask) (not (and (stringp (car vnames)) (equal (car vnames) (car gvals))))) nil)
+    (t (xa-air-l-s1-verbatim-p (cdr vnames) (if (pairp gvals) (cdr gvals) nil) (cdr mask)))))
+
+;; Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+;; guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+(def xa-air-l-s1-self-jump (vnames cvargs self-tgt st)
+  (let ((plan (xa-air-l-st-self1 st)))
+    (if (and (not (null plan)) (stringp (nth 5 plan)) (xa-air-l-s1-verbatim-p vnames (nth 6 plan) (nth 1 plan)))
+      (xa-air-l-close-blk
+        (xa-air-mk-term "jump" (list (list 'blk-ref (nth 5 plan) (xa-air-l-s1-pick cvargs (nth 1 plan) nil))) nil nil)
+        (xa-air-l-st-set-self1 st (xa-append-fast (xa-air-l-cw-first-n plan 7 nil) (list t))))
+      (xa-air-l-close-blk
+        (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil)
+        (xa-air-l-st-set-loophdr st)))))
+
+;; Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
+(def xa-air-l-s1-mark-hdr (raw-blks plan)
+  (if (or (null plan) (not (nth 7 plan)))
+    raw-blks
+    (xa-air-l-s1-mark-loop raw-blks (nth 5 plan) nil)))
+
+;; Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
+(def xa-air-l-s1-mark-loop (bs nm acc)
+  (if (null bs)
+    (reverse acc)
+    (let ((b (car bs)))
+      (xa-air-l-s1-mark-loop (cdr bs) nm
+        (cons (if (equal (nth 0 b) nm) (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 3 b) (cons "loop-header" (nth 4 b))) b)
+          acc)))))
 
 ;;; ============================================================================
 ;;; 6. Interprocedural Effect Summary Fixpoint
