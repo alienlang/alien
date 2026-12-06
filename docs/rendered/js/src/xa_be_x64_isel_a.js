@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1441,10 +1441,10 @@ function xaBeX64StoreToMem(ty, baseReg, disp, opVal, scP, locMap, vmap, fr, data
         const t0 = xaBeX64PickXmmTemp(null);
         const tmp1 = xaBeX64FrTmp1(fr);
         const __th_1 = st;
-        const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp1, t0), __th_1);
+        const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp1, t0, __th_1);
         const __th_3 = xaBeX64LoadOpXmm(opVal, t0, locMap, vmap, fr, dataMap, __th_2);
         const __th_4 = xaBeX64Emit([96n, baseReg, disp, t0], __th_3);
-        return xaBeX64Emit(xaBeX64XmmRestIns(fr, t0, 5n, tmp1), __th_4);
+        return xaBeX64EmitXmmTmpRest(fr, t0, 5n, tmp1, __th_4);
       })()
   ) : (al_equal(ty, "f32") ? (() => {
     const needCvt = (al_bool((!al_truthy(vVarP))) && al_bool((!(al_eq(xaAirVOpTag(opVal), sym("imm-i"))))));
@@ -1453,12 +1453,12 @@ function xaBeX64StoreToMem(ty, baseReg, disp, opVal, scP, locMap, vmap, fr, data
     } else {
       const t0 = xaBeX64PickXmmTemp(null);
       const tmp1 = xaBeX64FrTmp1(fr);
-      const s0 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp1, t0), st);
+      const s0 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp1, t0, st);
       const s1 = xaBeX64LoadOpXmm(opVal, t0, locMap, vmap, fr, dataMap, s0);
       const s2 = (al_truthy(needCvt) ? xaBeX64Emit([117n, t0, t0], s1) : s1);
       const __th_1 = s2;
       const __th_2 = xaBeX64Emit([115n, baseReg, disp, t0], __th_1);
-      return xaBeX64Emit(xaBeX64XmmRestIns(fr, t0, 5n, tmp1), __th_2);
+      return xaBeX64EmitXmmTmpRest(fr, t0, 5n, tmp1, __th_2);
     }
   })() : (al_equal(ty, "b1") ? (
     (!(baseReg === 11n))
@@ -2059,17 +2059,7 @@ function xaBeX64PlanMaxRaw(plan, mx) {
  * preserve into its save slot (GPRs by mov, FP values by movsd).
  */
 function xaBeX64EmitCspSavesCold(saves, fr, st) {
-  if ((saves === null)) {
-    return st;
-  } else {
-    const sv = head(saves);
-    const rx = xaBeX64ResolveLoc(nth(0n, sv), fr);
-    const sx = xaBeX64ResolveLoc(nth(1n, sv), fr);
-    return xaBeX64EmitCspSavesCold(tail(saves), fr, xaBeX64EmitCold(
-      (al_eq(head(rx), sym("xmm")) ? [96n, 5n, tail(sx), tail(rx)] : [3n, 5n, tail(sx), tail(rx)]),
-      st
-    ));
-  }
+  return xaBeX64EmitCspSavesIn(true, saves, fr, st);
 }
 
 /**
@@ -2077,18 +2067,72 @@ function xaBeX64EmitCspSavesCold(saves, fr, st) {
  * reset to nil so no stale root outlives the call.
  */
 function xaBeX64EmitCspRestoresCold(saves, fr, st) {
+  return xaBeX64EmitCspRestoresIn(true, saves, fr, st);
+}
+
+/** Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline. */
+function xaBeX64EmitIn(coldP, ins, st) {
+  if (al_truthy(coldP)) {
+    return xaBeX64EmitCold(ins, st);
+  } else {
+    return xaBeX64Emit(ins, st);
+  }
+}
+
+/**
+ * Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
+ * the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
+ */
+function xaBeX64EmitCspSavesIn(coldP, saves, fr, st) {
   if ((saves === null)) {
     return st;
   } else {
     const sv = head(saves);
     const rx = xaBeX64ResolveLoc(nth(0n, sv), fr);
     const sx = xaBeX64ResolveLoc(nth(1n, sv), fr);
-    const st1 = xaBeX64EmitCold(
-      (al_eq(head(rx), sym("xmm")) ? [95n, tail(rx), 5n, tail(sx)] : [2n, tail(rx), 5n, tail(sx)]),
-      st
-    );
-    return xaBeX64EmitCspRestoresCold(tail(saves), fr, (al_truthy(xaAirRaGcSlotP(nth(1n, sv))) ? xaBeX64EmitCold([142n, 5n, tail(sx), 7n], st1) : st1));
+    return xaBeX64EmitCspSavesIn(coldP, tail(saves), fr, xaBeX64EmitIn(coldP, (al_eq(head(rx), sym("xmm")) ? [96n, 5n, tail(sx), tail(rx)] : [3n, 5n, tail(sx), tail(rx)]), st));
   }
+}
+
+/**
+ * Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
+ * stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+ */
+function xaBeX64EmitCspRestoresIn(coldP, saves, fr, st) {
+  if ((saves === null)) {
+    return st;
+  } else {
+    const sv = head(saves);
+    const rx = xaBeX64ResolveLoc(nth(0n, sv), fr);
+    const sx = xaBeX64ResolveLoc(nth(1n, sv), fr);
+    const st1 = xaBeX64EmitIn(coldP, (al_eq(head(rx), sym("xmm")) ? [95n, tail(rx), 5n, tail(sx)] : [2n, tail(rx), 5n, tail(sx)]), st);
+    return xaBeX64EmitCspRestoresIn(coldP, tail(saves), fr, (
+      al_truthy(xaAirRaGcSlotP(nth(1n, sv)))
+        ? xaBeX64EmitIn(coldP, [142n, 5n, tail(sx), 7n], st1)
+        : st1
+    ));
+  }
+}
+
+/**
+ * Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
+ * (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
+ */
+function xaBeX64LowerInstOpC(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, dsts, dataMap, locMap, vmap, fr, valtbl, hasD0, d0, d0Ty, d0Xloc) {
+  const saves = xaBeX64CspSaves(ctx, ipos);
+  return xaBeX64EmitCspRestoresIn(null, saves, fr, xaBeX64LowerCallOp(
+    ins,
+    ctx,
+    xaBeX64EmitCspSavesIn(null, saves, fr, st),
+    opstr,
+    args,
+    dsts,
+    dataMap,
+    locMap,
+    vmap,
+    fr,
+    valtbl
+  ));
 }
 
 /** Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32. */

@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Unboxed f64 joins and loop parameters must box one value at most once per path, so `eq` keeps the identity every
+;; tier agrees on (`alien-eval` included): a join fed by another join, a value feeding two joins or two loop
+;; parameters, joins sharing an ancestor, a box made in one exit block and another in a later one, and a loop exit that
+;; passes the accumulator to a callback before returning it.
+(def- join-pair ((a f64) (b f64) (c1 bool) (c2 bool)) -> (pair f64 f64)
+  (let* ((x (f64+ a b))
+         (p (if c1 x 2.0))
+         (q (if c2 p 3.0)))
+    (cons p q)))
+
+;; The same joins returned as two values.
+(def- join-vals ((a f64) (b f64) (c1 bool) (c2 bool)) -> (values f64 f64)
+  (let* ((x (f64+ a b))
+         (p (if c1 x 2.0))
+         (q (if c2 p 3.0)))
+    (values p q)))
+
+;; One elided value feeding two joins.
+(def- two-joins ((a f64) (b f64) (c1 bool) (c2 bool)) -> (pair f64 f64)
+  (let* ((x (f64+ a b))
+         (p (if c1 x 2.0))
+         (q (if c2 x 3.0)))
+    (cons p q)))
+
+;; One elided value passed to two loop parameters.
+(def- two-loop-params ((n i64) (i i64) (p1 f64) (p2 f64)) -> (pair f64 f64)
+  (if (fx>= i n)
+    (cons p1 p2)
+    (let ((x (f64+ p1 1.0)))
+      (two-loop-params n (fx+ i 1) x x))))
+
+;; The first join is boxed in one exit block and compared with the second in a later one.
+(def- cross-blk-eq ((a f64) (b f64) (c1 bool) (c2 bool) (flag bool)) -> bool
+  (let* ((x (f64+ a b))
+         (p (if c1 x 2.0))
+         (q (if c2 p 3.0))
+         (r (cons p nil)))
+    (if flag (eq (car r) q) nil)))
+
+;; Two joins fed by a third one.
+(def- anc-share ((a f64) (b f64) (c0 bool) (c1 bool) (c2 bool)) -> (pair f64 f64)
+  (let* ((x (f64+ a b))
+         (r (if c0 x 1.0))
+         (p (if c1 r 2.0))
+         (q (if c2 r 3.0)))
+    (cons p q)))
+
+;; Running min and max that both take the first lane: one value reaches both loop parameters through two joins.
+(def- minmax-pair ((v f64-vec) (i i64) (lo f64) (hi f64)) -> (pair f64 f64)
+  (if (fx>= i (f64-vec-len v))
+    (cons lo hi)
+    (let ((x (f64-vec-ref v i)))
+      (minmax-pair v (fx+ i 1) (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))
+
+;; The exit block boxes the accumulator for the callback and a later block returns it.
+(def- work-cb ((v f64-vec) (i i64) (acc f64) (flag bool) (cb (fn (f64) i64))) -> f64
+  (if (fx>= i (f64-vec-len v))
+    (progn (funcall cb acc) (if flag acc 0.0))
+    (work-cb v (fx+ i 1) (f64+ acc (f64-vec-ref v i)) flag cb)))
+
+;; The exit block boxes the accumulator into a cell and a later join boxes it again.
+(def- cell-join ((v f64-vec) (i i64) (acc f64) (flag bool) (cb (fn (pair) i64))) -> pair
+  (if (fx>= i (f64-vec-len v))
+    (let* ((c (cons acc nil))
+           (q (if flag (progn (funcall cb c) acc) 0.0)))
+      (cons c q))
+    (cell-join v (fx+ i 1) (f64+ acc (f64-vec-ref v i)) flag cb)))
+
+;; An exit arm boxes the accumulator for the callback and passes that box on through the join.
+(def- rebox-pass ((v f64-vec) (i i64) (acc f64) (flag bool) (cb (fn (pair) i64))) -> pair
+  (if (fx>= i (f64-vec-len v))
+    (let ((q (if flag (progn (funcall cb (cons acc nil)) acc) 0.0)))
+      (cons q (f64* q 2.0)))
+    (rebox-pass v (fx+ i 1) (f64+ acc (f64-vec-ref v i)) flag cb)))
+
+(def main ()
+  (let* ((r1 (join-pair 1.5 2.5 t t))
+         (r2 (two-joins 1.5 2.5 t t))
+         (r3 (two-loop-params 3 0 0.0 0.0))
+         (r4 (anc-share 1.5 2.5 t t t))
+         (r5 (minmax-pair (f64-vec-make 1 2.5) 0 1.0e300 -1.0e300))
+         (v3 (f64-vec-make 3 1.25))
+         (w (work-cb v3 0 0.0 t (lambda ((z f64)) -> i64 (if (f64= z 3.75) 1 0))))
+         (r6 (cell-join v3 0 0.0 t (lambda ((c pair)) -> i64 (if (pairp c) 1 0))))
+         (r7 (rebox-pass v3 0 0.0 t (lambda ((c pair)) -> i64 (if (pairp c) 1 0)))))
+    (bind (u1 u2) (join-vals 1.5 2.5 t t)
+      (list (eq (car r1) (cdr r1)) (eq u1 u2) (eq (car r2) (cdr r2)) (eq (car r3) (cdr r3))
+            (cross-blk-eq 1.5 2.5 t t t) (eq (car r4) (cdr r4)) (eq (car r5) (cdr r5)) (eq (car (car r6)) (cdr r6))
+            r1 u2 r2 r3 r4 r5 w (cdr r6) r7 (cdr (join-pair 1.5 2.5 nil t)) (cdr (anc-share 1.5 2.5 t nil t))
+            (cdr (rebox-pass v3 0 0.0 nil (lambda ((c pair)) -> i64 0)))))))
