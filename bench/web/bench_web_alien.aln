@@ -68,38 +68,50 @@
     "missing"))
 
 ;; Unified routed handler serving W1 (JSON API), W4 (auto-escaped 100-row SSR HTML), and W8a (in-mem KV).
+;; The request and the route match are destructured once instead of through repeated accessor calls.
 (def- bench-http-handler ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))
                           (hh (list (pair str str))) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-  (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
-    ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
-    ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
-    ((wr/RouteHit m)
-     (let* ((rid (wr/routematch-id m))
-            (ps (wr/routematch-params m)))
-       (cond
-         ((fx= rid 1)
-          (let* ((uid (cdr (at ps 0)))
-                 (slug (cdr (at ps 1)))
-                 (fmt0 (wt/req-query-get req "fmt"))
-                 (fmt (if (null fmt0) "full" fmt0))
-                 (body (cat "{\"id\":" uid ",\"slug\":\"" slug "\",\"fmt\":\"" fmt "\",\"ok\":true}")))
-            (wt/make-webresp 200 w1h nil (wt/RespBytes body) nil)))
-         ((fx= rid 2)
-          (let* ((pg0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
-                 (pg (if (null pg0) 0 pg0))
-                 (base (fx* pg 100))
-                 (doc (wh/html-render-table-page-safe (cat "Page " (str pg)) base 100
-                        (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
-                        (lambda ((uid i64)) -> str
-                          (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
-                        "profile")))
-            (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
-         (t
-          (let* ((id-s (cdr (at ps 0)))
-                 (id0 (wt/parse-nonneg-i64-strict id-s))
-                 (id (if (null id0) 0 id0))
-                 (body (cat "{\"k\":" id-s ",\"v\":\"" (kv-get kv id) "\"}")))
-            (wt/make-webresp 200 jh nil (wt/RespBytes body) nil))))))))
+  (match req
+    ((wt/WebReq _ method path _ _ _ _ _ _ _ _ _)
+     (match (wr/router-match-with-head r method path)
+       ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+       ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+       ((wr/RouteHit m)
+        (match m
+          ((wr/RouteMatch rid ps)
+           (cond
+             ((fx= rid 1) (w1-json-resp w1h req ps))
+             ((fx= rid 2) (w4-page-resp hh ps))
+             (t (w8-kv-resp kv jh ps))))
+          (_ (wt/resp-text 500 "Internal Server Error"))))))
+    (_ (wt/resp-text 500 "Internal Server Error"))))
+
+;; W1: dynamic JSON from the two typed path captures and the fmt query parameter.
+(def- w1-json-resp ((w1h (list (pair str str))) (req wt/WebReq) (ps (vec (pair str str)))) -> wt/WebResp
+  (let* ((fmt0 (wt/req-query-get req "fmt"))
+         (fmt (if (null fmt0) "full" fmt0)))
+    (wt/make-webresp 200 w1h nil
+      (wt/RespBytes (cat "{\"id\":" (cdr (at ps 0)) ",\"slug\":\"" (cdr (at ps 1)) "\",\"fmt\":\"" fmt "\",\"ok\":true}"))
+      nil)))
+
+;; W4: auto-escaped 100-row table page for the :page capture.
+(def- w4-page-resp ((hh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
+  (let* ((pg0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
+         (pg (if (null pg0) 0 pg0))
+         (base (fx* pg 100))
+         (doc (wh/html-render-table-page-safe (cat "Page " (str pg)) base 100
+                (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+                (lambda ((uid i64)) -> str
+                  (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+                "profile")))
+    (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
+
+;; W8a: JSON lookup of the :id capture in the flat KV table.
+(def- w8-kv-resp ((kv str) (jh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
+  (let* ((id-s (cdr (at ps 0)))
+         (id0 (wt/parse-nonneg-i64-strict id-s))
+         (id (if (null id0) 0 id0)))
+    (wt/make-webresp 200 jh nil (wt/RespBytes (cat "{\"k\":" id-s ",\"v\":\"" (kv-get kv id) "\"}")) nil)))
 
 ;; Typed ALNR v1 binary RPC handler for W3: decodes 61-bit i64 x and returns x*3 + 7 as 8-byte LE.
 (def- w3-rpc-handler ((payload str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
