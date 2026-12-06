@@ -2891,13 +2891,12 @@ pub fn xae_mres_form_names(hn: Val, f: Val, nm: Val) -> Val {
     }
 }
 
-/// Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+/// Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`).
 pub fn xae_mres_put_all(names: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
-    } else if (((head(names).len() >= 8) &&
-            ((&head(names)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_mh_")) ||
-        (string_find(head(names), "\n", 0) >= 0)) {
+    } else if ((head(names).len() >= 8) &&
+        ((&head(names)[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_mh_")) {
         xae_mres_put_all(tail(names), acc)
     } else {
         xae_mres_put_all(tail(names), map_put(acc, head(names), true))

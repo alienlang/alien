@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 217 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2406,7 +2406,10 @@ def xa_prep_rename_sub_loop(txt, pat, rep, pos, acc):
 
 # Returns parsed embedded-stdlib forms, reparsing with `__xa_b_` aliases only when user code shadows a builtin.
 def xa_prep_std_forms(expanded):
-    names = xa_prep_shadow_names(expanded, None)
+    return xa_prep_std_forms_sn(xa_prep_shadow_names(expanded, None))
+
+# Embedded-stdlib forms (xa-prep-std-forms) for the builtin names `names` user code shadows (xa-prep-shadow-names).
+def xa_prep_std_forms_sn(names):
     std0 = (
         xa_std_embedded_forms()
         if (names is None)

@@ -1632,7 +1632,8 @@ func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 
 // Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
 // Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64); the defmacro
-// expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`).
+// expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`) and
+// calls shadowed builtins from its generated code by their `__xa_b_` aliases (`xa-umac-shield-forms`).
 // !caps: !io
 func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	forms := xaNormVecLits(forms0)
@@ -1647,15 +1648,17 @@ func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	expanded := xaExpandMacrosLim(mforms, func() any { if alTruthy(mscratch) { return 0 }; return 20000 }())
 	_dchk2 := func() any { if alTruthy(mscratch) { return true }; return xaSbxCheckDepth(expanded) }()
 	_nstd := xaSbCheckNoStdRedef(expanded)
-	stdforms := xaPrepStdForms(expanded)
-	pforms := xaAppendFast(stdforms, expanded)
+	snames := xaPrepShadowNames(expanded, nil)
+	uforms := func() any { if (alTruthy(mscratch) && (!(snames == nil))) { return xaUmacShieldForms(expanded, snames) }; return expanded }()
+	stdforms := xaPrepStdFormsSn(snames)
+	pforms := xaAppendFast(stdforms, uforms)
 	cspec := xaSandboxCapsSpec(caps)
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
 	mod0 := xaCmodUpd(mod0a, _pure, true, _o2, []any{nil, nil, nil, cf})
 	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
-	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, expanded, stdforms) }; return xaShakeMod(mod1u, nil) }()
+	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, uforms, stdforms) }; return xaShakeMod(mod1u, nil) }()
 	mod1c := xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true))
 	mod1f := xaInferFixparams(mod1c)
 	mod1ty := xaInferTypesMod(mod1f)
