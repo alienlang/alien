@@ -220,11 +220,11 @@ xav_tc_catch_stack_overlap_p(Off, W) ->
 %% holds a stack address, a TC pointer or a pointer to runtime memory holding either (docs/internals.md lists the
 %% audit of the whole 128 KiB TC block): nursery-start gs:[16] (a GC heap address), nursery-size gs:[32], extra-argc
 %% gs:[200], mv-count gs:[216], the GC-scanned value slots mv-roots gs:[232..264), root-stash gs:[65480] and the reader
-%% cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-depth gs:[65496]
-%% and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch chain and both
-%% catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox unwind record, stack
-%% limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything outside the block)
-%% fails closed: its load is a frame address and a TC pointer of unknown offset.
+%% cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-base/depth
+%% gs:[65488..65504) and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch
+%% chain and both catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox
+%% unwind record, stack limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything
+%% outside the block) fails closed: its load is a frame address and a TC pointer of unknown offset.
 % -spec xav_tc_clean_p(integer(), integer()) -> boolean().
 xav_tc_clean_p(Off, W) ->
     End = al_wrap((Off + W)),
@@ -235,8 +235,7 @@ xav_tc_clean_p(Off, W) ->
         ((Off >= 232) andalso (End =< 264)) orelse
         ((Off >= 320) andalso (End =< 336)) orelse
         ((Off >= 512) andalso (End =< 8704)) orelse
-        ((Off >= 65480) andalso (End =< 65488)) orelse
-        ((Off >= 65496) andalso (End =< 65504)) orelse
+        ((Off >= 65480) andalso (End =< 65504)) orelse
         ((Off >= 69744) andalso (End =< 69800)) orelse
         ((Off >= 70016) andalso (End =< 70032))).
 

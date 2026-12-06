@@ -1148,6 +1148,7 @@ func xatCompilerModules() any {
 		"xa_air_verify",
 		"xa_air_selftest",
 		"xa_air_lower",
+		"xa_air_lower_tvec",
 		"xa_ffi_abi",
 		"xa_air_rt",
 		"xa_air_rt_expand",
