@@ -274,8 +274,10 @@
 ;; Controls that must stay accepted (exit 0): allowlisted instance forms, `||` / `<|` / `|>` inside an inductive (the
 ;; round-48 gate rejected `Tag (true || false)`), mutual blocks (one followed by a member `A.id` after its `end`),
 ;; `public` and untyped fields, a multiline helper head, tactic, dangling `:=` and `fun ... =>` bodies before the next
-;; entry, a parenthesized default continuation and a header binder default `(n : Nat := 0 |> id)` and a
-;; constructor named `open`.
+;; entry (a tactic block whose first line is a core name such as `rfl` before the next entry now fails closed, since a
+;; trailing `by` may hold an empty tactic sequence: opus1-rev-r53 CRIT-3, so the tactic controls start with `simp`), a
+;; parenthesized default continuation and a header binder default `(n : Nat := 0 |> id)` and a constructor named
+;; `open`.
 (def control-fixtures ()
   (list
     (cons "ctl_inst_forms"
@@ -306,10 +308,10 @@
           (cat "namespace S\ndef f : Nat := g 1 2\nwhere\n  g\n    a b : Nat := a + b\ntheorem ok : f = 3 := rfl\n"
                "#print axioms ok\nend S\n"))
     (cons "ctl_where_tac"
-          (cat "def f : Nat := 0\nwhere\n  g : 1 = 1 := by\n    rfl\n  h : Nat := 1\ntheorem ok : f = 0 := rfl\n"
+          (cat "def f : Nat := 0\nwhere\n  g : 1 = 1 := by\n    simp\n  h : Nat := 1\ntheorem ok : f = 0 := rfl\n"
                "#print axioms ok\n"))
     (cons "ctl_struct_tac"
-          (cat "structure P where\n  a : Nat\n  h : a = a := by\n    rfl\n  b : Nat\n"
+          (cat "structure P where\n  a : Nat\n  h : a = a := by\n    simp\n  b : Nat\n"
                "theorem ok : ({ a := 1, b := 2 } : P).b = 2 := rfl\n#print axioms ok\n"))
     (cons "ctl_where_dangle"
           (cat "def g : Nat := 0\nwhere\n  h : Nat → Nat → Nat :=\n    max\n  k : Nat := 1\n"
