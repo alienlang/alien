@@ -94,14 +94,38 @@
       (core/fits? 2 p (f64-vec-len x)) (fx<= (fx+ (f64-vec-len x) h) (core/tslimits-max-work lim))
       (num/finite? z) (not (f64< z 0.0)) (core/series? x lim)))
 
-  ;; Fits a nonseasonal model, with or without an initial trend from the first two values.
+  ;; Scales every lane of v by r.
+  (def- scale-vec ((v f64-vec) (r f64)) -> f64-vec (f64-vec-scale v r))
+
+  ;; Runs fit on x itself, or, when the magnitude of x lies outside [2^-400, 2^480], on an exactly rescaled copy whose
+  ;; forecasts, bounds and innovation scale are scaled back (additive models are scale-equivariant, so the result
+  ;; matches the unscaled arithmetic while squared innovations neither underflow to zero nor overflow). The copy
+  ;; counts n lanes against the workspace already checked for p + 3h.
+  (def- scaled-fit ((x f64-vec) (p i64) (h i64) (lim core/TsLimits) (fit (fn (f64-vec) (res/Result Forecast str))))
+      -> (res/Result Forecast str)
+    (let ((sc (core/data-scale x nil)))
+      (cond
+        ((f64= sc 1.0) (fit x))
+        ((fx> (f64-vec-len x) (fx- (core/tslimits-max-elems lim) (fx+ p (fx* 3 h)))) (res/Err "smoothing: workspace exceeded"))
+        (t (match (fit (scale-vec x sc))
+             ((res/Err e) (res/Err e))
+             ((res/Ok f) (let* ((r (f64/ 1.0 sc)) (lo (scale-vec (forecast-lower f) r)) (hi (scale-vec (forecast-upper f) r)))
+                           (if (and (num/finite-vector? lo) (num/finite-vector? hi))
+                             (res/Ok (make-forecast (scale-vec (forecast-mean f) r) lo hi (f64* (forecast-sigma f) r)))
+                             (res/Err "smoothing: non-finite interval or nonpositive multiplicative forecast")))))))))
+
+  ;; Fits a nonseasonal model on validated x, with or without an initial trend from the first two values.
+  (def- nonseasonal-fit ((x f64-vec) (g Gains) (h i64) (z f64) (trend? bool)) -> (res/Result Forecast str)
+    (let* ((n (f64-vec-len x)) (first (f64-vec-ref x 0)) (slope (if trend? (f64- (f64-vec-ref x 1) first) 0.0)))
+      (if (not (num/finite? slope)) (res/Err "holt: initial slope overflow")
+        (match (update x g 1 0 first slope 0.0 0 (f64-vec-make 0 0.0))
+          ((res/Err e) (res/Err e)) ((res/Ok fit) (forecast fit g n h z))))))
+
+  ;; Validates, then fits a nonseasonal model (rescaled for extreme magnitudes, see scaled-fit).
   (def- nonseasonal ((x f64-vec) (a f64) (b f64) (h i64) (z f64) (trend? bool) (lim core/TsLimits)) -> (res/Result Forecast str)
     (let ((g (make-gains a b 0.0 nil)) (n (f64-vec-len x)))
       (if (and (fx>= n (if trend? 2 1)) (valid? x h z g 0 lim))
-        (let* ((first (f64-vec-ref x 0)) (slope (if trend? (f64- (f64-vec-ref x 1) first) 0.0)))
-          (if (not (num/finite? slope)) (res/Err "holt: initial slope overflow")
-            (match (update x g 1 0 first slope 0.0 0 (f64-vec-make 0 0.0))
-              ((res/Err e) (res/Err e)) ((res/Ok fit) (forecast fit g n h z)))))
+        (scaled-fit x 0 h lim (lambda ((y f64-vec)) (nonseasonal-fit y g h z trend?)))
         (res/Err "smoothing: invalid series, gains, horizon, or workspace"))))
 
   ;; Produces simple exponential-smoothing forecasts and normal intervals of radius z standard deviations.
@@ -154,6 +178,9 @@
   (def ts-holt-winters ((x f64-vec) (p i64) (mode sym) (a f64) (b f64) (gamma f64) (h i64) (z f64)
                         (lim core/TsLimits)) -> (res/Result Forecast str)
     (let* ((mult (eq mode 'multiplicative)) (g (make-gains a b gamma mult)))
-      (if (and (fx>= p 2) (fx<= p (fx/ (f64-vec-len x) 2)) (or mult (eq mode 'additive))
-               (valid? x h z g p lim) (or (not mult) (positive? x 0)))
-        (seasonal x g p h z) (res/Err "holt-winters: invalid period, mode, sample, gains, or workspace")))))
+      (cond
+        ((not (and (fx>= p 2) (fx<= p (fx/ (f64-vec-len x) 2)) (or mult (eq mode 'additive))
+                   (valid? x h z g p lim) (or (not mult) (positive? x 0))))
+         (res/Err "holt-winters: invalid period, mode, sample, gains, or workspace"))
+        (mult (seasonal x g p h z))
+        (t (scaled-fit x p h lim (lambda ((y f64-vec)) (seasonal y g p h z))))))))

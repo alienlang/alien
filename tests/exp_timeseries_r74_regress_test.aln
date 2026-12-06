@@ -1,0 +1,100 @@
+;;; Round-74 scale regressions: ACF, PACF, AR, rolling standard deviation and exponential-smoothing intervals must not
+;;; depend on the magnitude of the data. Scales are exact powers of two, so every statistic must equal the unscaled one
+;;; times the factor (ratios unchanged) bit for bit; before the fix squares underflowed or overflowed instead.
+(import result :as res)
+(import exp.timeseries :as ts)
+
+;; Deterministic non-constant series of magnitude about 20 times s (exact for a power-of-two s).
+(def- series ((s f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len out)) out
+    (let ((v (f64* s (f64+ 10.0 (f64+ (f64 (fxmod (fx* i 37) 11)) (f64* 0.25 (f64 (fxmod i 4))))))))
+      (series s (fx+ i 1) (f64-vec-set out i v)))))
+
+;; The 48-lane test series at scale s.
+(def- xs ((s f64)) -> f64-vec (series s 0 (f64-vec-make 48 0.0)))
+
+;; True when lanes i.. of a equal k times lanes of b exactly.
+(def- scaled-eq? ((a f64-vec) (b f64-vec) (k f64) (i i64)) -> bool
+  (cond ((fx>= i (f64-vec-len b)) (fx= (f64-vec-len a) (f64-vec-len b)))
+        ((f64= (f64-vec-ref a i) (f64* k (f64-vec-ref b i))) (scaled-eq? a b k (fx+ i 1)))
+        (t nil)))
+
+;; True when two vector results are both Ok and the first is k times the second.
+(def- res-eq? ((a (res/Result f64-vec str)) (b (res/Result f64-vec str)) (k f64)) -> bool
+  (match a
+    ((res/Err _) nil)
+    ((res/Ok va) (match b ((res/Err _) nil) ((res/Ok vb) (scaled-eq? va vb k 0))))))
+
+;; ACF and PACF (ratios) are identical at scale s; before the fix 2^-664 and 2^531 failed as "constant series or
+;; numerical overflow" and 2^-531 lost six digits to subnormal products.
+(def- acf-ok? ((s f64)) -> bool
+  (let ((lim (ts/ts-default-limits)))
+    (and (res-eq? (ts/ts-acf (xs s) 6 lim) (ts/ts-acf (xs 1.0) 6 lim) 1.0)
+         (res-eq? (ts/ts-pacf (xs s) 6 lim) (ts/ts-pacf (xs 1.0) 6 lim) 1.0))))
+
+;; AR(2) coefficients are identical at scale s (the large scales are left to the PACF check: their innovation variance
+;; overflows, so ts-ar-fit rightly fails there).
+(def- ar-phi-ok? ((s f64)) -> bool
+  (let ((lim (ts/ts-default-limits)))
+    (match (ts/ts-ar-fit (xs s) 2 lim)
+      ((res/Err _) nil)
+      ((res/Ok a) (match (ts/ts-ar-fit (xs 1.0) 2 lim)
+                    ((res/Err _) nil)
+                    ((res/Ok b) (scaled-eq? (ts/arfit-phi a) (ts/arfit-phi b) 1.0 0)))))))
+
+;; AR variances scale by s^2 when representable (2^-498), and an overflowing one is an Err, not inf (2^531).
+(def- ar-var-ok? () -> bool
+  (let* ((lim (ts/ts-default-limits)) (s 1.221974545399842e-150))
+    (and (match (ts/ts-ar-fit (xs s) 2 lim)
+           ((res/Err _) nil)
+           ((res/Ok a) (match (ts/ts-ar-fit (xs 1.0) 2 lim)
+                         ((res/Err _) nil)
+                         ((res/Ok b) (f64= (ts/arfit-variance a) (f64* (f64* s s) (ts/arfit-variance b)))))))
+         (res/err-p (ts/ts-ar-fit (xs 7.029552803973744e+159) 2 lim))
+         (match (ts/ts-ar-fit (xs 1.3064201766302604e-200) 0 lim) ((res/Ok a) (f64= (ts/arfit-variance a) 0.0)) (_ nil)))))
+
+;; Rolling standard deviations scale by s; before the fix 2^-664 returned all zeros and 2^531 overflowed.
+(def- rstd-ok? ((s f64)) -> bool
+  (let ((lim (ts/ts-default-limits)))
+    (res-eq? (ts/ts-rolling-std (xs s) 5 1 lim) (ts/ts-rolling-std (xs 1.0) 5 1 lim) s)))
+
+;; Forecast sigma and interval half-width of SES, Holt and additive Holt-Winters scale by s; before the fix the
+;; interval collapsed onto the mean (sigma 0) at 2^-664 and 2^531 failed with "smoothing: numerical overflow".
+(def- ets-ok? ((s f64)) -> bool
+  (let* ((lim (ts/ts-default-limits))
+         (pairs (list (cons (ts/ts-ses (xs s) 0.3 3 1.96 lim) (ts/ts-ses (xs 1.0) 0.3 3 1.96 lim))
+                      (cons (ts/ts-holt (xs s) 0.3 0.1 3 1.96 lim) (ts/ts-holt (xs 1.0) 0.3 0.1 3 1.96 lim))
+                      (cons (ts/ts-holt-winters (xs s) 4 'additive 0.3 0.1 0.2 3 1.96 lim)
+                            (ts/ts-holt-winters (xs 1.0) 4 'additive 0.3 0.1 0.2 3 1.96 lim)))))
+    (ets-loop pairs s)))
+
+;; Checks every (scaled . unscaled) forecast pair.
+(def- ets-loop ((ps (list (pair (res/Result ts/Forecast str) (res/Result ts/Forecast str)))) (s f64)) -> bool
+  (if (null ps) t
+    (match (car (car ps))
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (match (cdr (car ps))
+         ((res/Err _) nil)
+         ((res/Ok b)
+          (and (f64= (ts/forecast-sigma a) (f64* s (ts/forecast-sigma b)))
+               (scaled-eq? (ts/forecast-mean a) (ts/forecast-mean b) s 0)
+               (scaled-eq? (ts/forecast-lower a) (ts/forecast-lower b) s 0)
+               (f64< (f64-vec-ref (ts/forecast-lower a) 0) (f64-vec-ref (ts/forecast-mean a) 0))
+               (ets-loop (cdr ps) s))))))))
+
+;; Exact power-of-two scales near 1e-300, 1e-200, 1e-160, 1e160 and 1e200.
+(def- scales () -> (list f64)
+  (list 7.466108948025751e-301 1.3064201766302604e-200 1.4225655996704496e-160 7.029552803973744e+159 7.654505172902098e+199))
+
+;; True when pred holds at every scale.
+(def- all-scales? ((pred (fn (f64) bool)) (ss (list f64))) -> bool
+  (or (null ss) (and (pred (car ss)) (all-scales? pred (cdr ss)))))
+
+;; Emits the marker only when every scale case holds.
+(def main () -> str
+  (let ((r (list (all-scales? acf-ok? (scales)) (all-scales? ar-phi-ok? (list 7.466108948025751e-301 1.3064201766302604e-200 1.4225655996704496e-160)) (ar-var-ok?)
+                 (all-scales? rstd-ok? (scales)) (all-scales? ets-ok? (scales)))))
+    (if (equal r (list t t t t t))
+      "TIMESERIES_R74_OK scale ACF PACF AR RSTD ETS ALL_TESTS_PASSED"
+      (error (cat "time-series scale regression " (format-sexp r))))))
