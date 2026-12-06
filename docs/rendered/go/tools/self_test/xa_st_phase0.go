@@ -2219,7 +2219,7 @@ func xatPhase0InitPrefix(comp any) any {
 		if ((!(alHead(res) == 0)) || (ab < 0)) {
 			return alCat("probe `", comp, " --gc-stats --call xa-qs-min-cells` failed (rc ", alStr(alHead(res)), "): ", xatTrunc(xatTrim(nth(2, res)), 200))
 		} else if (ab > xatPhase0InitPrefixBudget()) {
-			return alCat("compiler init prefix ", alStr(ab), " B exceeds the ", alStr(xatPhase0InitPrefixBudget()), " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)")
+			return alCat("compiler init prefix ", alStr(ab), " B exceeds the ", alStr(xatPhase0InitPrefixBudget()), " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)")
 		} else {
 			return ab
 		}

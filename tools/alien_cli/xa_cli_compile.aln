@@ -268,7 +268,7 @@
     (t (xac-str-lt-p a b (fx+ i 1)))))
 
 ;; Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-;; shards, plus `xa_comp_mod.aln` (trampolines).
+;; shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
 (def xac-debug-rt-names ((names any) (acc xac-StrList)) -> xac-StrList
   (if (null names)
     acc
@@ -277,6 +277,7 @@
         (if (and (stringp n)
                  (xac-str-ends-with-p n ".aln")
                  (or (equal n "xa_comp_mod.aln")
+                     (xac-starts-with-p n "xa_comp_mod_")
                      (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0))))
           (xac-str-insert n acc)
           acc)))))

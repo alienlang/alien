@@ -1,0 +1,3103 @@
+% [Alien pure view (erlang) | 164 fns, 0 structs | 28 effectful]
+% effects: sys-exec=2, xa-jit-call=1, io=5
+-module(alien_mod).
+-export([xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/7, xa_compile_xao_air_x64_core/5, xa_compile_xao7_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_trm_hdr_tp/1, xa_trm_hdr_bare_tail/2, xa_trm_hdr_bare/1, xa_trm_def_head_p/1, xa_trm_trait_form_p/1, xa_trm_impl_form_p/1, xa_trm_impl_constrained_p/1, xa_trm_impl_hdr_form/1, xa_trm_impl_method_forms/1, xa_trm_super_kw_p/1, xa_trm_trait_members/2, xa_trm_trait_super_names/2, xa_trm_trait_member_name/1, xa_trm_impl_fn_name/3, xa_trm_impl_fn_p/1, xa_trm_impl_head/1, xa_trm_lower_method/3, xa_trm_lower_impl_methods/4, xa_trm_lower_impls/2, xa_trm_trait_method_names/2, xa_trm_trait_method_names_loop/2, xa_trm_form_triggers/2, xa_trm_impl_roots/2, xa_trm_keep_impls/1, xa_trm_pub_impl_roots/1, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_rest_marker_p/1, xa_xif_param_count/2, xa_xif_params_typed_p/1, xa_xif_lenvec_head_p/1, xa_xif_len_index_p/1, xa_xif_strip_ret_ref/2, xa_xif_union_type_arg_p/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_raw_has_fn_eff_p/1, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_last_form/1, xa_xif_mk_anys/2, xa_xif_body_mv_count_stk/1, xa_xif_body_mv_count/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_def_shape_ok_p/1, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xao_iface_with/2, xa_xif_expand_mod_forms/3, xa_xif_collect_type_syms/2, xa_xif_udefs_sig_types/2, xa_xao_iface_core/5, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_dbase_pin_item_p/1, xa_xif_pick_dbase_pins/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_chk_known_type/4, xa_xif_sanitize_params/5, xa_xif_apply_sig_if/4, xa_xif_record_rest/3, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_stub_raw_types/1, xa_xif_param_raw_types/2, xa_xif_sigs_need_gen_p/3, xa_xif_pre_mark_gen/3, xa_xif_scan_unit/6, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_read_compile_req/2, xa_uxd_handle_compile_air/2, xa_uxd_err_text/1, xa_uxd_err_line/1, xa_uxd_compile_air_reply/2, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_tc_mode/1, xa_uxd_handle_eval/2, xa_uxd_prep_compile/2, xa_uxd_dispatch_control/3, xa_uxd_dispatch_air/3, xa_uxd_shutdown/2, xa_uxd_loop_air/3, xa_uxd_self_fingerprint/0, xa_unix_daemon_serve_air/1, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1]).
+
+%% Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
+%% when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
+xa_xao_opt_hooks_air_x64(LocalSet, Force) ->
+    case (not (al_truthy(Force) orelse (not al_null(xa_sb_get("xa-std-parse-lisp", LocalSet))))) of
+        true -> nil;
+        false ->
+            lists:reverse(xa_asm(
+    nil,
+    label("xfn___xa_parse_lisp"),
+    jmp("xfn:xa-std-parse-lisp"),
+    label("xfn___xa_format_sexp"),
+    jmp("xfn:xa-std-format-sexp"),
+    label("xfn___xa_format_program"),
+    jmp("xfn:xa-std-format-program"),
+    label("xfn___xa_sort_keys"),
+    jmp("xfn:xa-std-sort-keys"),
+    label("xfn___xa_f64_parse"),
+    jmp("xfn:xa-std-f64-parse")
+))
+    end.
+
+%% Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
+xa_air_xao_x64_flatten_irs(Irs, Mod, Acc) ->
+    case (Irs =:= nil orelse Irs =:= []) of
+        true -> Acc;
+        false ->
+            Opt = xa_peephole_for_mod(al_car(Irs), Mod),
+            xa_air_xao_x64_flatten_irs(al_cdr(Irs), Mod, xa_rev_prepend(Opt, Acc))
+    end.
+
+%% Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
+%% accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
+xa_air_xao_x64_quotes_buf(Wquos, Qenv, Acc) ->
+    case (Wquos =:= nil orelse Wquos =:= []) of
+        true -> Acc;
+        false ->
+            Ent = al_cdr(al_car(Wquos)),
+            Qlbl = xa_init_qenv_lbl("xq_", al_car(Ent), al_at(Qenv, 3)),
+            A1 = xa_init_emit_qval_buf(al_cdr(Ent), 0, Qenv, Acc),
+            xa_air_xao_x64_quotes_buf(al_cdr(Wquos), Qenv, xa_asm(A1, mov_ripr(Qlbl, 0)))
+    end.
+
+%% Build an XAO unit's `initlbl` routine (symbol/bignum interning and quoted data) and, when top-level forms exist,
+%% a separate `xa_top_<objpfx>` routine calling the synthetic top-level function (skipped under `--sandbox-worker`), so
+%% the linker runs every unit's init, then `rt_freeze_const_globals`, then every `xa_top_*` (constants freeze before
+%% any top-level form runs). Returns `(cmod . ir)` as one peepholed IR list; slot counts stay odd so calls are
+%% 16-byte aligned. Sandboxed units keep the top-level call inside `initlbl`.
+xa_air_xao_x64_init_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
+    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
+    Pi = xa_init_preintern_quotes(lists:reverse(xa_cmod_xcmquos(Qmod0)), 0, 0, 0, nil, Qmod0),
+    Smod2 = al_nth(3, Pi),
+    Objpfx = xa_cmod_xcmobjpfx(Smod2),
+    Qenv = al_vec([xa_cmod_xcmsyms(Smod2), xa_cmod_xcmstrs(Smod2), xa_cmod_xcmbigs(Smod2), Objpfx]),
+    Nslots0 = (3 + al_nth(0, Pi)),
+    Nslots = case ((Nslots0 band 1) =:= 0) of
+        true -> al_wrap((Nslots0 + 1));
+        false -> Nslots0
+    end,
+    Buf = xa_asm(nil, label(Initlbl)),
+    Buf_1 = xa_rt_pro_with(Nslots, 0, Buf),
+    Buf_2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2)), Objpfx, Buf_1),
+    Buf_3 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Buf_2),
+    Buf_4 = xa_air_xao_x64_quotes_buf(al_nth(2, Pi), Qenv, Buf_3),
+    HasTop = case (not al_null(xa_cmod_xcmtops(Smod2))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_sb_has_p(TopFn, FnLblMap)
+    end,
+    Topcode = case al_truthy(HasTop) of
+        true -> xa_asm(nil, call(xa_be_x64_fn_lbl(TopFn, FnLblMap)));
+        false -> nil
+    end,
+    SplitP = case al_truthy(Allowskip) of true -> al_null(xa_cmod_sandbox_p(Smod2)); false -> nil end,
+    Tpr = case (not al_truthy(SplitP)) of
+        true -> xa_emit_init_topcode(Topcode, Allowskip, Smod2, Buf_4);
+        false -> case (Topcode =:= nil orelse Topcode =:= []) of
+            true -> al_cons(Buf_4, Smod2);
+            false -> xa_emit_init_topcode(
+                Topcode,
+                true,
+                Smod2,
+                xa_rt_pro_with(Nslots, 0, xa_asm(xa_rt_epi_onto(Buf_4), label(("xa_top_" ++ Objpfx))))
+            )
+        end
+    end,
+    Smod2b = al_cdr(Tpr),
+    Buf_5 = xa_rt_epi_onto(al_car(Tpr)),
+    Opt = xa_peephole_for_mod(lists:reverse(Buf_5), Smod2b),
+    Smod3 = xa_cmod_upd(Smod2b, ':code', nil),
+    al_cons(Smod3, Opt).
+
+%% Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
+%% the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
+xa_air_xao_x64_par_chunk(Task) ->
+    BaseId = al_nth(0, Task),
+    ChunkFuncs = al_nth(1, Task),
+    Cmod = al_nth(2, Task),
+    FnLblMap = al_nth(3, Task),
+    DataMap = al_nth(4, Task),
+    M0 = xa_cmod_upd(
+        Cmod,
+        ':code',
+        nil,
+        ':cold',
+        nil,
+        ':id',
+        BaseId,
+        ':lams',
+        nil,
+        ':symord',
+        nil,
+        ':strord',
+        nil,
+        ':bigord',
+        nil,
+        ':quos',
+        nil,
+        ':data',
+        nil
+    ),
+    xa_be_x64_compile_mod_loop_opts(ChunkFuncs, FnLblMap, DataMap, M0, nil, nil, nil).
+
+%% Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
+%% symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
+xa_air_xao_x64_par_merge(ResVec, Idx, Nchunks, Cmod, NewId, IrsRev, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data) ->
+    case (Idx >= Nchunks) of
+        true ->
+            xa_air_ok(
+                [
+                    lists:reverse(IrsRev),
+                    xa_cmod_upd(
+                        Cmod,
+                        ':code',
+                        nil,
+                        ':cold',
+                        nil,
+                        ':id',
+                        NewId,
+                        ':syms',
+                        Syms,
+                        ':symord',
+                        Symord,
+                        ':strs',
+                        Strs,
+                        ':strord',
+                        Strord,
+                        ':bigs',
+                        Bigs,
+                        ':bigord',
+                        Bigord,
+                        ':quos',
+                        Quos,
+                        ':data',
+                        Data
+                    )
+                ]
+            );
+        false ->
+            Cr = al_at(ResVec, Idx),
+            case al_truthy(xa_air_err_p(Cr)) of
+                true -> Cr;
+                false ->
+                    Pl = al_cdr(Cr),
+                    Cirs = al_nth(0, Pl),
+                    Cm = al_nth(1, Pl),
+                    Csymord = xa_cmod_xcmsymord(Cm),
+                    Cstrord = xa_cmod_xcmstrord(Cm),
+                    Cbigord = xa_cmod_xcmbigord(Cm),
+                    xa_air_xao_x64_par_merge(
+                        ResVec,
+                        al_wrap((Idx + 1)),
+                        Nchunks,
+                        Cmod,
+                        NewId,
+                        xa_rev_prepend(Cirs, IrsRev),
+                        xa_par_merge_intern_map(Csymord, Syms),
+                        xa_append_fast(Csymord, Symord),
+                        xa_par_merge_intern_map(Cstrord, Strs),
+                        xa_append_fast(Cstrord, Strord),
+                        xa_par_merge_intern_map(Cbigord, Bigs),
+                        xa_append_fast(Cbigord, Bigord),
+                        xa_append_fast(xa_cmod_xcmquos(Cm), Quos),
+                        xa_append_fast(xa_cmod_xcmdata(Cm), Data)
+                    )
+            end
+    end.
+
+%% Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
+%% else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
+xa_air_xao_x64_compile_par(Funcs, ModData, FnLblMap, DataMap, Cmod) ->
+    Nfuncs = xa_list_len(Funcs),
+    case (Nfuncs < 32) of
+        true -> xa_be_x64_compile_mod_loop_opts(Funcs, FnLblMap, DataMap, Cmod, nil, nil, nil);
+        false ->
+            Cmodp = case (ModData =:= nil orelse ModData =:= []) of
+                true -> Cmod;
+                false -> xa_air_preintern_data_loop(ModData, Cmod)
+            end,
+            Nworkers = 8,
+            Q = al_div(Nfuncs, Nworkers),
+            R = al_mod(Nfuncs, Nworkers),
+            Id0 = xa_cmod_xcmid(Cmodp),
+            Tasks = xa_air_split_chunks_loop(
+                Funcs,
+                0,
+                Nworkers,
+                Q,
+                R,
+                Id0,
+                10000000,
+                Cmodp,
+                FnLblMap,
+                DataMap,
+                nil,
+                nil,
+                nil
+            ),
+            ResVec = pmap_vec(fun xa_air_xao_x64_par_chunk/1, Tasks),
+            NewId = (Id0 + ((Nworkers + 1) * 10000000)),
+            xa_air_xao_x64_par_merge(
+                ResVec,
+                0,
+                Nworkers,
+                Cmodp,
+                NewId,
+                nil,
+                xa_cmod_xcmsyms(Cmodp),
+                xa_cmod_xcmsymord(Cmodp),
+                xa_cmod_xcmstrs(Cmodp),
+                xa_cmod_xcmstrord(Cmodp),
+                xa_cmod_xcmbigs(Cmodp),
+                xa_cmod_xcmbigord(Cmodp),
+                xa_cmod_xcmquos(Cmodp),
+                xa_cmod_xcmdata(Cmodp)
+            )
+    end.
+
+%% Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
+%% x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
+% !caps: (!jit !io !try)
+xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P, XmeP) ->
+    Ifm = xa_xif_pick_item_metas(Ifitems, nil),
+    Unit = case al_truthy(XmeP) of
+        true -> xa_mod_xao_privmeta(Forms0);
+        false -> [Forms0]
+    end,
+    Mforms = xa_expand_program_if(al_car(Unit), Ifm),
+    Privmap = xa_mod_unit_privmap(al_car(Unit), Ifm, al_cdr(Unit)),
+    _Pchk = xa_check_pure_syntax(Mforms),
+    NoTc = xa_cli_no_typecheck_p(),
+    StrictTc = case (Objid =:= "std_") of
+        true -> nil;
+        false -> xa_cli_strict_types_p()
+    end,
+    Mod0a = xa_cmod_new(),
+    Mod0b = case (al_truthy(NoTc) orelse al_truthy(StrictTc)) of
+        true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
+        false -> Mod0a
+    end,
+    Mod0 = xa_cmod_upd(Mod0b, ':objpfx', Objid),
+    Mod0e = xa_xao_seed_externs(Extalist, Mod0),
+    Mod1a = xa_xif_scan_unit(Mforms, Objid, Ifitems, Ifm, Privmap, Mod0e),
+    Mod1 = xa_rstl_lower_cmod(
+        case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
+            true -> Mod1a;
+            false -> xa_xao_seed_externs([al_cons("xa-std-proper-list-p", 1)], Mod1a)
+        end
+    ),
+    Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)),
+    Mod1s0 = xa_shake_mod(xa_trm_keep_impls(Mod1u), nil),
+    Mod1s = case (xa_cmod_xcmfunord(Mod1s0) =:= xa_cmod_xcmfunord(Mod1u)) of
+        true -> Mod1s0;
+        false -> xa_check_fn_caps_mod(Mod1s0, nil)
+    end,
+    Mod1f = xa_infer_fixparams(Mod1s),
+    Mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(Mod1f)),
+    LocalSet = xa_build_name_set(xa_cmod_xcmfunord(Mod1ty), nil),
+    Extalist1 = case (not al_null(xa_sb_get("xa-std-proper-list-p", LocalSet))) of
+        true -> Extalist;
+        false -> al_cons(al_cons("xa-std-proper-list-p", 1), Extalist)
+    end,
+    AliasMetas = xa_append_fast(Ifm, xa_ta_own_metas(Mforms, Ifm)),
+    MvRetMap = xa_xao_a64_mv_ret_map(Ifitems, AliasMetas, #{}),
+    ExtSigs = xa_xao_a64_ext_sigs_loop(Extalist1, LocalSet, MvRetMap, #{}),
+    FnLblMapExt = xa_xao_a64_ext_lbls_loop(Extalist1, LocalSet, #{}),
+    TopFn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(Mod1ty), FnLblMapExt, ("xa_top_" ++ Objid), 0),
+    Lr = xa_air_l_lower_mod_cmod_opts(Mod1ty, TopFn, [("xao_" ++ Objid), true, ExtSigs]),
+    Hmod = case al_truthy(xa_air_err_p(Lr)) of
+        true -> error(al_cdr(Lr));
+        false -> al_cdr(Lr)
+    end,
+    Hfuncs0 = xa_air_mod_funcs(Hmod),
+    ModData = xa_air_mod_data(Hmod),
+    FnLblMapLoc = xa_air_build_fn_lbl_map(Mod1ty, TopFn),
+    FnLblMap0 = xa_xao_a64_overlay_map(maps:keys(FnLblMapLoc), FnLblMapLoc, FnLblMapExt),
+    FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs0, FnLblMap0, Objid, 0),
+    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Mod1ty),
+    DataMap = xa_air_build_data_map_loop(ModData, #{}),
+    Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+    Lfuncs = xa_air_mod_funcs(Lmod),
+    FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
+    URes = xa_air_xao_x64_compile_par(al_car(FSp), ModData, FnLblMap, DataMap, Cmod0b),
+    UPl = case al_truthy(xa_air_err_p(URes)) of
+        true -> error(al_cdr(URes));
+        false -> al_cdr(URes)
+    end,
+    UIrs = al_nth(0, UPl),
+    Cmod0c1 = xa_cmod_upd(al_nth(1, UPl), ':code', nil),
+    TRes = case al_null(al_cdr(FSp)) of
+        true -> xa_air_ok([nil, Cmod0c1]);
+        false -> xa_air_xao_x64_compile_par(al_cdr(FSp), ModData, FnLblMap, DataMap, Cmod0c1)
+    end,
+    TPl = case al_truthy(xa_air_err_p(TRes)) of
+        true -> error(al_cdr(TRes));
+        false -> al_cdr(TRes)
+    end,
+    TIrs = al_nth(0, TPl),
+    Cmod0c = xa_cmod_upd(al_nth(1, TPl), ':code', nil),
+    HookIr = xa_xao_opt_hooks_air_x64(LocalSet, Forcehooks),
+    Initlbl = ("xa_init_" ++ Objid),
+    Ipr = xa_air_xao_x64_init_ir_as(Initlbl, true, Cmod0c, TopFn, FnLblMap),
+    Mod5 = al_car(Ipr),
+    InitIr = al_cdr(Ipr),
+    BtEndLbl = (Objid ++ "xbt_end"),
+    CodeForms = lists:reverse(xa_rev_prepend(
+    InitIr,
+    xa_rev_prepend(
+        HookIr,
+        xa_air_xao_x64_flatten_irs(
+            TIrs,
+            Mod5,
+            xa_asm(xa_air_xao_x64_flatten_irs(UIrs, Mod5, nil), label(BtEndLbl))
+        )
+    )
+)),
+    Tres0 = case al_truthy(Xao7P) of
+        true -> xa_xao_enc_text_bin(CodeForms);
+        false -> xa_xao_enc_text(CodeForms)
+    end,
+    UtePr = xa_xao_extract_user_text_end(al_nth(2, Tres0), BtEndLbl, nil),
+    UserTextEnd = al_car(UtePr),
+    Tres = [al_nth(0, Tres0), al_nth(1, Tres0), al_cdr(UtePr), al_nth(3, Tres0)],
+    G2 = xa_emit_data_bigslots(lists:reverse(xa_cmod_xcmbigord(Mod5)), Mod5, nil),
+    G3 = xa_emit_data_quoslots(lists:reverse(xa_cmod_xcmquos(Mod5)), Mod5, G2),
+    G4 = xa_emit_data_symslots(lists:reverse(xa_cmod_xcmsymord(Mod5)), Mod5, G3),
+    Gres = case al_truthy(Xao7P) of
+        true -> xa_xao_enc_data_bin(lists:reverse(G4));
+        false -> xa_xao_enc_data(lists:reverse(G4))
+    end,
+    M1 = xa_emit_data_globs(lists:reverse(xa_cmod_xcmglobord(Mod5)), Mod5, nil),
+    Mres = case al_truthy(Xao7P) of
+        true -> xa_xao_enc_data_bin(lists:reverse(M1));
+        false -> xa_xao_enc_data(lists:reverse(M1))
+    end,
+    C1 = xa_emit_data_symstrs(lists:reverse(xa_cmod_xcmsymord(Mod5)), Mod5, nil),
+    C2 = xa_emit_data_bigstrs(lists:reverse(xa_cmod_xcmbigord(Mod5)), Mod5, C1),
+    C3 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Mod5)), Mod5, C2),
+    C4 = xa_rev_prepend(lists:reverse(xa_cmod_xcmdata(Mod5)), C3),
+    C5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(Mod5), Mod5, C4),
+    Cres = case al_truthy(Xao7P) of
+        true -> xa_xao_enc_data_bin(lists:reverse(C5));
+        false -> xa_xao_enc_data(lists:reverse(C5))
+    end,
+    Expnames = xa_export_names_for(Mod5),
+    case al_truthy(Xao7P) of
+        true -> xa_xao7_format(Objid, Initlbl, nil, Tres, Gres, Mres, Cres, Expnames, Mod5, nil, UserTextEnd);
+        false -> xa_xao_format(Objid, Initlbl, Tres, Gres, Mres, Cres, Expnames, Mod5, UserTextEnd)
+    end.
+
+%% Compile one x86-64 AIR module into text-format `XAO1`.
+% !caps: (!jit !io !try)
+xa_compile_xao_air_x64_core(Forms0, Objid, Extalist, Forcehooks, Ifitems) ->
+    xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, nil, nil).
+
+%% Compile one x86-64 AIR module into binary `XAO7`.
+% !caps: (!jit !io !try)
+xa_compile_xao7_air_x64_core(Forms0, Objid, Extalist, Forcehooks, Ifitems) ->
+    xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, true, nil).
+
+%% Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
+%% a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+xa_compile_rt_xao_air_x64_fmt(Xao7P) ->
+    RtPr = xa_air_rt_full_mod_and_lbl_map("x86-64"),
+    RtMod = al_car(RtPr),
+    RtFnLblMap = al_cdr(RtPr),
+    Cmod0 = xa_cmod_upd(xa_cmod_new(), ':objpfx', "_rt_"),
+    RtDm = xa_be_x64_build_data_map_loop(xa_air_mod_data(RtMod), #{}),
+    RtRes = xa_air_xao_x64_compile_par(xa_air_mod_funcs(RtMod), xa_air_mod_data(RtMod), RtFnLblMap, RtDm, Cmod0),
+    RtPl = case al_truthy(xa_air_err_p(RtRes)) of
+        true -> error(al_cdr(RtRes));
+        false -> al_cdr(RtRes)
+    end,
+    RtIrs = al_nth(0, RtPl),
+    Cmod1 = xa_cmod_upd(al_nth(1, RtPl), ':code', nil),
+    NeedInit = ((not al_null(xa_cmod_xcmquos(Cmod1))) orelse
+        (not al_null(xa_cmod_xcmsymord(Cmod1))) orelse
+        (not al_null(xa_cmod_xcmbigord(Cmod1)))),
+    Ipr = case al_truthy(NeedInit) of
+        true -> xa_air_xao_x64_init_ir_as("xa_init__rt_", nil, Cmod1, "", #{});
+        false -> [Cmod1]
+    end,
+    Cmod2 = al_car(Ipr),
+    InitIr = al_cdr(Ipr),
+    TrampCode = xa_append_fast(xa_air_m4b_trampoline_ir(), xa_air_m4b_jit_compat_ir()),
+    RtCode0 = xa_air_xao_x64_flatten_irs(RtIrs, Cmod2, xa_rev_prepend(TrampCode, nil)),
+    RtCode = lists:reverse(case al_truthy(NeedInit) of
+    true -> xa_rev_prepend(InitIr, RtCode0);
+    false -> RtCode0
+end),
+    BcloRefs = maps:keys(xa_air_rt_bclo_table()),
+    G2 = xa_emit_data_bigslots(lists:reverse(xa_cmod_xcmbigord(Cmod2)), Cmod2, nil),
+    G3 = xa_emit_data_quoslots(lists:reverse(xa_cmod_xcmquos(Cmod2)), Cmod2, G2),
+    G4 = xa_emit_data_symslots(lists:reverse(xa_cmod_xcmsymord(Cmod2)), Cmod2, G3),
+    Ec1 = xa_emit_data_symstrs(lists:reverse(xa_cmod_xcmsymord(Cmod2)), Cmod2, nil),
+    Ec2 = xa_emit_data_bigstrs(lists:reverse(xa_cmod_xcmbigord(Cmod2)), Cmod2, Ec1),
+    Ec3 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Cmod2)), Cmod2, Ec2),
+    ExtraC = lists:reverse(xa_rev_prepend(lists:reverse(xa_cmod_xcmdata(Cmod2)), Ec3)),
+    RtData0 = xa_append_fast(xa_air_m4b_rt_data_opts(BcloRefs, nil), ExtraC),
+    DefLbls = xa_air_m4b_collect_data_lbls(
+        RtCode,
+        xa_air_m4b_collect_data_lbls(RtData0, xa_lbl_put("xa_bss_base", true, nil))
+    ),
+    JitSyms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(RtFnLblMap), DefLbls, nil),
+    RtData = xa_append_fast(xa_air_m4b_rt_data_opts(BcloRefs, JitSyms), ExtraC),
+    Tres = case al_truthy(Xao7P) of
+        true -> xa_xao_enc_text_bin(RtCode);
+        false -> xa_xao_enc_text(RtCode)
+    end,
+    Gres = case (G4 =:= nil orelse G4 =:= []) of
+        true -> [0, "", nil, nil];
+        false -> case al_truthy(Xao7P) of
+            true -> xa_xao_enc_data_bin(lists:reverse(G4));
+            false -> xa_xao_enc_data(lists:reverse(G4))
+        end
+    end,
+    Mres = [0, "", nil, nil],
+    Cres = case al_truthy(Xao7P) of
+        true -> xa_xao_enc_data_bin(RtData);
+        false -> xa_xao_enc_data(RtData)
+    end,
+    case al_truthy(Xao7P) of
+        true ->
+            xa_xao7_format(
+                "_runtime",
+                case al_truthy(NeedInit) of
+                    true -> "xa_init__rt_";
+                    false -> nil
+                end,
+                true,
+                Tres,
+                Gres,
+                Mres,
+                Cres,
+                nil,
+                xa_cmod_new(),
+                nil,
+                0
+            );
+        false ->
+            xa_xao_format(
+                "_runtime",
+                case al_truthy(NeedInit) of
+                    true -> "xa_init__rt_";
+                    false -> "NONE"
+                end,
+                Tres,
+                Gres,
+                Mres,
+                Cres,
+                nil,
+                xa_cmod_new(),
+                0
+            )
+    end.
+
+%% Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
+xa_compile_rt_xao_air_x64() ->
+    xa_compile_rt_xao_air_x64_fmt(nil).
+
+%% Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
+xa_compile_rt_xao7_air_x64() ->
+    xa_compile_rt_xao_air_x64_fmt(true).
+
+%% Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled.
+% !caps: (!jit !io !try)
+xa_compile_stdlib_xao_air_x64() ->
+    xa_compile_xao_air_x64_core(xa_std_embedded_forms(), "std_", nil, true, nil).
+
+%% Compile the embedded standard library into an x86-64 AIR `std_` `XAO7` object with stdlib hooks enabled.
+% !caps: (!jit !io !try)
+xa_compile_stdlib_xao7_air_x64() ->
+    xa_compile_xao7_air_x64_core(xa_std_embedded_forms(), "std_", nil, true, nil).
+
+%% Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO1`.
+% !caps: (!jit !io !try)
+xa_compile_xao_air_x64(Forms, Objid, Extforms) ->
+    U = xa_xao_unpack_extforms(Extforms),
+    xa_compile_xao_air_x64_core(Forms, Objid, al_car(U), nil, al_cdr(U)).
+
+%% Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO7`.
+% !caps: (!jit !io !try)
+xa_compile_xao7_air_x64(Forms, Objid, Extforms) ->
+    U = xa_xao_unpack_extforms(Extforms),
+    xa_compile_xao7_air_x64_core(Forms, Objid, al_car(U), nil, al_cdr(U)).
+
+%% Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
+%% `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
+xa_trm_hdr_tp(P) ->
+    case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P)) andalso (not al_null(al_car(P)))) of
+        true -> al_car(P);
+        false -> P
+    end.
+
+%% Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
+xa_trm_hdr_bare_tail(Ps, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_trm_hdr_bare_tail(al_cdr(Ps), al_cons(xa_trm_hdr_tp(al_car(Ps)), Acc))
+    end.
+
+%% Rebuild a `def` header without its trait constraints, so a walker that only needs `(name a b !e)` reads the
+%% same shape whether or not the source constrained the parameters.
+xa_trm_hdr_bare(Hdr) ->
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        is_atom(al_car(Hdr)) andalso
+        al_truthy(xa_proper_list_p(Hdr))) of
+        true -> al_cons(al_car(Hdr), xa_trm_hdr_bare_tail(al_cdr(Hdr), nil));
+        false -> Hdr
+    end.
+
+%% Test whether a top-level form head names a function definition that can appear as an impl method.
+xa_trm_def_head_p(Hn) ->
+    ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")).
+
+%% Test whether a top-level form is a `(trait ...)` declaration.
+xa_trm_trait_form_p(F) ->
+    ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (string:lowercase(al_str(al_car(F))) =:= "trait")).
+
+%% Test whether a top-level form is an `(impl ...)` block.
+xa_trm_impl_form_p(F) ->
+    ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (string:lowercase(al_str(al_car(F))) =:= "impl")).
+
+%% Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+%% whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
+%% itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
+xa_trm_impl_constrained_p(F) ->
+    ((is_list(F) andalso F =/= []) andalso
+        al_pairp(al_cdr(F)) andalso
+        al_pairp(al_nth(1, F)) andalso
+        al_pairp(al_car(al_nth(1, F)))).
+
+%% The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
+%% when the block carries none.
+xa_trm_impl_hdr_form(F) ->
+    case al_truthy(xa_trm_impl_constrained_p(F)) of
+        true -> case al_pairp(al_cdr(al_cdr(F))) of
+            true -> al_nth(2, F);
+            false -> nil
+        end;
+        false -> case al_pairp(al_cdr(F)) of
+            true -> al_nth(1, F);
+            false -> nil
+        end
+    end.
+
+%% The method forms of an `(impl ...)` block, skipping its header and any Wave-T11 leading constraint list, so a
+%% parameterized impl lowers exactly the same methods an unparameterized one does.
+xa_trm_impl_method_forms(F) ->
+    case al_truthy(xa_trm_impl_constrained_p(F)) of
+        true -> case al_pairp(al_cdr(al_cdr(F))) of
+            true -> al_cdr(al_cdr(al_cdr(F)));
+            false -> nil
+        end;
+        false -> case al_pairp(al_cdr(F)) of
+            true -> al_cdr(al_cdr(F));
+            false -> nil
+        end
+    end.
+
+%% Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+xa_trm_super_kw_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (string:lowercase(al_str(X)) =:= ":super")).
+
+%% Trait body entries with every `:super <spec>` pair removed, so method collection never reads a supertrait
+%% specification as a method signature.
+xa_trm_trait_members(Ms, Acc) ->
+    case al_null((is_list(Ms) andalso Ms =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_trm_super_kw_p(al_car(Ms))) of
+            true -> xa_trm_trait_members(
+                case al_pairp(al_cdr(Ms)) of
+                    true -> al_cdr(al_cdr(Ms));
+                    false -> nil
+                end,
+                Acc
+            );
+            false -> xa_trm_trait_members(al_cdr(Ms), al_cons(al_car(Ms), Acc))
+        end
+    end.
+
+%% Supertrait names declared by the `:super <spec>` entries of a trait body (`(Eq a)` contributes `eq`), which a
+%% sibling unit using the trait needs the interface of just as much as the trait's own name.
+xa_trm_trait_super_names(Ms, Acc) ->
+    case al_null((is_list(Ms) andalso Ms =/= [])) of
+        true -> Acc;
+        false -> case al_truthy(xa_trm_super_kw_p(al_car(Ms))) of
+            true -> Sp = case al_pairp(al_cdr(Ms)) of
+                true -> al_nth(1, Ms);
+                false -> nil
+            end,
+            Sn = case (is_atom(Sp) andalso (not (Sp =:= nil orelse Sp =:= []))) of
+                true -> Sp;
+                false -> case ((is_list(Sp) andalso Sp =/= []) andalso is_atom(al_car(Sp)) andalso (not al_null(al_car(Sp)))) of
+                    true -> al_car(Sp);
+                    false -> nil
+                end
+            end,
+            xa_trm_trait_super_names(
+                case al_pairp(al_cdr(Ms)) of
+                    true -> al_cdr(al_cdr(Ms));
+                    false -> nil
+                end,
+                case (Sn =:= nil orelse Sn =:= []) of
+                    true -> Acc;
+                    false -> al_cons(string:lowercase(al_str(Sn)), Acc)
+                end
+            );
+            false -> xa_trm_trait_super_names(al_cdr(Ms), Acc)
+        end
+    end.
+
+%% The method name one trait body entry introduces: a bare signature `(cmp ((x a)) -> i64)` or generic
+%% `((cmp b) ...)` names it directly, and a Wave-T11 default method `(def lt ((x a)) -> bool ...)` names it
+%% through its definition header, never through the `def` keyword itself. A trait body may not use the private
+%% `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
+%% here either: the trait validator rejects the whole declaration.
+xa_trm_trait_member_name(M) ->
+    case al_null((is_list(M) andalso M =/= [])) of
+        true -> nil;
+        false -> case al_null(is_atom(al_car(M))) of
+            true -> case (al_pairp(al_car(M)) andalso
+                is_atom(al_car(al_car(M))) andalso
+                (not al_null(al_car(al_car(M))))) of
+                true -> al_car(al_car(M));
+                false -> nil
+            end;
+            false -> case al_null(al_car(M)) of
+                true -> nil;
+                false -> case (al_truthy(xa_tr_trait_def_head_p(string:lowercase(al_str(al_car(M))))) andalso
+                    al_pairp(al_cdr(M))) of
+                    true -> H = al_nth(1, M),
+                    case (is_atom(H) andalso (not (H =:= nil orelse H =:= []))) of
+                        true -> H;
+                        false -> case ((is_list(H) andalso H =/= []) andalso is_atom(al_car(H)) andalso (not al_null(al_car(H)))) of
+                            true -> al_car(H);
+                            false -> nil
+                        end
+                    end;
+                    false -> al_car(M)
+                end
+            end
+        end
+    end.
+
+%% Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+%% gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+%% is the very symbol the unit defines and the `__xa_impl_meta` record names.
+xa_trm_impl_fn_name(Trait, Type, Method) ->
+    xa_tr_impl_name(Trait, Type, Method).
+
+%% Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
+%% generics and trait calls even when only a dispatch site names it.
+xa_trm_impl_fn_p(Nm) ->
+    (is_list(Nm) andalso (al_len(Nm) >= 11) andalso (al_sub(Nm, 0, 11) =:= "__xat_impl_")).
+
+%% Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
+%% a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it,
+%% and a Wave-T11 leading constraint list `((a Ord))` is skipped before the header is read.
+xa_trm_impl_head(F) ->
+    H = xa_trm_impl_hdr_form(F),
+    case ((is_list(H) andalso H =/= []) andalso al_pairp(al_cdr(H))) of
+        true ->
+            Tr = al_car(H),
+            Ty0 = al_nth(1, H),
+            Ty = case (is_list(Ty0) andalso Ty0 =/= []) of
+                true -> al_car(Ty0);
+                false -> Ty0
+            end,
+            case (is_atom(Tr) andalso
+                (not (Tr =:= nil orelse Tr =:= [])) andalso
+                is_atom(Ty) andalso
+                (not (Ty =:= nil orelse Ty =:= []))) of
+                true -> al_cons(string:lowercase(al_str(Tr)), string:lowercase(al_str(Ty)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
+%% (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
+%% body; a malformed method yields nil so the unit's own compile diagnoses it.
+xa_trm_lower_method(M, Trait, Type) ->
+    case ((is_list(M) andalso M =/= []) andalso
+        is_atom(al_car(M)) andalso
+        al_truthy(xa_proper_list_p(M)) andalso
+        al_pairp(al_cdr(M)) andalso
+        al_pairp(al_cdr(al_cdr(M))) andalso
+        al_truthy(xa_trm_def_head_p(string:lowercase(al_str(al_car(M)))))) of
+        true ->
+            Hdr = al_nth(1, M),
+            Nm = xa_def_hdr_name(Hdr),
+            case (Nm =:= nil orelse Nm =:= []) of
+                true -> nil;
+                false ->
+                    Lname = al_sym(xa_trm_impl_fn_name(Trait, Type, string:lowercase(al_str(Nm)))),
+                    Nhdr = case (is_list(Hdr) andalso Hdr =/= []) of
+                        true -> al_cons(Lname, al_cdr(Hdr));
+                        false -> Lname
+                    end,
+                    [al_car(M) | al_cons(Nhdr, al_cdr(al_cdr(M)))]
+            end;
+        false -> nil
+    end.
+
+%% Lower every method of one `(impl ...)` block.
+xa_trm_lower_impl_methods(Ms, Trait, Type, Acc) ->
+    case al_null((is_list(Ms) andalso Ms =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            Lw = xa_trm_lower_method(al_car(Ms), Trait, Type),
+            xa_trm_lower_impl_methods(
+                al_cdr(Ms),
+                Trait,
+                Type,
+                case (Lw =:= nil orelse Lw =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Lw, Acc)
+                end
+            )
+    end.
+
+%% Lower every `(impl ...)` block of a top-level form list to its `def` methods, in source order.
+xa_trm_lower_impls(Forms, Acc) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            xa_trm_lower_impls(
+                al_cdr(Forms),
+                case al_truthy(xa_trm_impl_form_p(F)) of
+                    true ->
+                        Hd = xa_trm_impl_head(F),
+                        case (Hd =:= nil orelse Hd =:= []) of
+                            true -> Acc;
+                            false ->
+                                xa_rev_prepend(
+                                    xa_trm_lower_impl_methods(xa_trm_impl_method_forms(F), al_car(Hd), al_cdr(Hd), nil),
+                                    Acc
+                                )
+                        end;
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
+%% `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
+xa_trm_trait_method_names(Ms, Acc) ->
+    Mems = xa_trm_trait_members(Ms, nil),
+    xa_trm_trait_method_names_loop(Mems, Acc).
+
+%% Fold the method names of already `:super`-filtered trait body entries onto `acc`.
+xa_trm_trait_method_names_loop(Ms, Acc) ->
+    case al_null((is_list(Ms) andalso Ms =/= [])) of
+        true -> Acc;
+        false ->
+            Nm = xa_trm_trait_member_name(al_car(Ms)),
+            xa_trm_trait_method_names_loop(
+                al_cdr(Ms),
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> Acc;
+                    false -> al_cons(string:lowercase(al_str(Nm)), Acc)
+                end
+            )
+    end.
+
+%% Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each
+%% Wave-T11 `:super` supertrait name, each trait method name (default methods included) and each impl's trait
+%% and type name, so a sibling unit that mentions any of them pulls this module's interface and its lowered
+%% impl signatures.
+xa_trm_form_triggers(Forms, Acc) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            case al_truthy(xa_trm_trait_form_p(F)) of
+                true -> Hdr = case al_pairp(al_cdr(F)) of
+                    true -> al_nth(1, F);
+                    false -> nil
+                end,
+                Tn = case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= []))) of
+                    true -> Hdr;
+                    false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                        is_atom(al_car(Hdr)) andalso
+                        (not al_null(al_car(Hdr)))) of
+                        true -> al_car(Hdr);
+                        false -> nil
+                    end
+                end,
+                Acc1 = case (Tn =:= nil orelse Tn =:= []) of
+                    true -> Acc;
+                    false -> al_cons(string:lowercase(al_str(Tn)), Acc)
+                end,
+                Acc2 = xa_trm_trait_super_names(al_cdr(al_cdr(F)), Acc1),
+                xa_trm_form_triggers(al_cdr(Forms), xa_trm_trait_method_names(al_cdr(al_cdr(F)), Acc2));
+                false -> case al_truthy(xa_trm_impl_form_p(F)) of
+                    true -> Hd = xa_trm_impl_head(F),
+                    xa_trm_form_triggers(
+                        al_cdr(Forms),
+                        case (Hd =:= nil orelse Hd =:= []) of
+                            true -> Acc;
+                            false -> [al_car(Hd) | al_cons(al_cdr(Hd), Acc)]
+                        end
+                    );
+                    false -> xa_trm_form_triggers(al_cdr(Forms), Acc)
+                end
+            end
+    end.
+
+%% Keep only the lowered impl methods of a name list, the tree-shaking roots a trait call or constrained generic
+%% can reach through a dispatch site no reachability scan can name.
+xa_trm_impl_roots(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_trm_impl_roots(
+                al_cdr(Names),
+                case al_truthy(xa_trm_impl_fn_p(al_car(Names))) of
+                    true -> al_cons(al_car(Names), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Extend a module's explicit `(export ...)` roots with its lowered impl methods, so `--shake` with an export list
+%% never drops an impl a constrained generic or trait call still selects. A module without an explicit export list
+%% is left alone: its roots are computed from the public (or user) functions, which already cover the impls.
+xa_trm_keep_impls(Mod) ->
+    Exps = xa_cmod_xcmexports(Mod),
+    case (Exps =:= nil orelse Exps =:= []) of
+        true -> Mod;
+        false ->
+            Impls = xa_trm_impl_roots(xa_cmod_xcmfunord(Mod), nil),
+            case (Impls =:= nil orelse Impls =:= []) of
+                true -> Mod;
+                false -> xa_cmod_with_v(Mod, al_put(al_cdr(al_cdr(al_cdr(Mod))), 16, xa_append_fast(Exps, Impls)))
+            end
+    end.
+
+%% Public shake roots of a module plus every lowered impl method it defines, private (`def-`) impls included.
+xa_trm_pub_impl_roots(Mod) ->
+    xa_append_fast(
+        xa_shake_collect_pub(xa_cmod_xcmfunord(Mod), xa_cmod_xcmlocals(Mod), nil),
+        xa_trm_impl_roots(xa_cmod_xcmfunord(Mod), nil)
+    ).
+
+%% Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
+xa_xif_head_in_p(F, Names) ->
+    case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+        true ->
+            Hn = string:lowercase(al_str(al_car(F))),
+            xa_xif_name_in_p(Hn, Names);
+        false -> nil
+    end.
+
+%% Linear membership test for a lowercased string in a list of head names.
+xa_xif_name_in_p(Hn, Names) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false -> case (Hn =:= al_car(Names)) of
+            true -> true;
+            false -> xa_xif_name_in_p(Hn, al_cdr(Names))
+        end
+    end.
+
+%% Filter a list of top-level forms down to those whose head symbol appears in `names`.
+xa_xif_pick(Forms, Names, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_xif_pick(
+                al_cdr(Forms),
+                Names,
+                case al_truthy(xa_xif_head_in_p(al_car(Forms), Names)) of
+                    true -> al_cons(al_car(Forms), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Strip refinement predicates from typed parameter specs, keeping only `(param type)` or bare param names for XIF stubs.
+xa_xif_strip_params(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            xa_xif_strip_params(
+                al_cdr(Ps),
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P), al_nth(1, P)];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+%% it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+xa_xif_rest_marker_p(P) ->
+    (is_atom(P) andalso
+        (not (P =:= nil orelse P =:= [])) andalso
+        (string:lowercase(al_str(P)) =:= "&rest")).
+
+%% Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+%% is counted once, as the definition itself binds it.
+xa_xif_param_count(Ps, N) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> N;
+        false -> case al_truthy(xa_xif_rest_marker_p(al_car(Ps))) of
+            true -> xa_xif_param_count(al_cdr(Ps), N);
+            false -> xa_xif_param_count(al_cdr(Ps), (N + 1))
+        end
+    end.
+
+%% Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
+xa_xif_params_typed_p(Ps) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> nil;
+        false -> case al_pairp(al_car(Ps)) of
+            true -> true;
+            false -> xa_xif_params_typed_p(al_cdr(Ps))
+        end
+    end.
+
+%% True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+%% its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
+%% a parameterized container.
+xa_xif_lenvec_head_p(Hs) ->
+    ((Hs =:= "f64-vec") orelse
+        (Hs =:= "i64-vec") orelse
+        (Hs =:= "f32-vec") orelse
+        (Hs =:= "i32-vec") orelse
+        (Hs =:= "u8-vec") orelse
+        (Hs =:= "!f64-vec") orelse
+        (Hs =:= "!i64-vec") orelse
+        (Hs =:= "!f32-vec") orelse
+        (Hs =:= "!i32-vec") orelse
+        (Hs =:= "!u8-vec")).
+
+%% True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
+%% predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+xa_xif_len_index_p(X) ->
+    (is_number(X) andalso al_null(is_float(X)) andalso (X >= 0)).
+
+%% Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+%% `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+%% round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+%% a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+%% (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+%% predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
+%% type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
+%% genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+xa_xif_strip_ret_ref(Rawret, Fntpset) ->
+    case ((is_list(Rawret) andalso Rawret =/= []) andalso
+        al_truthy(xa_proper_list_p(Rawret)) andalso
+        al_pairp(al_cdr(Rawret)) andalso
+        al_null(al_cdr(al_cdr(Rawret))) andalso
+        al_pairp(al_nth(1, Rawret)) andalso
+        al_null(xa_xif_len_index_p(al_nth(1, Rawret)))) of
+        true ->
+            T0 = al_car(Rawret),
+            P0 = al_nth(1, Rawret),
+            ResIsTp = ((not (Fntpset =:= nil orelse Fntpset =:= [])) andalso
+                (not al_null(xa_sb_has_p("result", Fntpset)))),
+            MentRes = case (ResIsTp =:= nil orelse ResIsTp =:= []) of
+                true ->
+                    xa_ret_mentions_result_p(P0);
+                false -> nil
+            end,
+            case (is_atom(T0) andalso
+                ((string:lowercase(al_str(T0)) =:= "values") orelse
+                    (string:lowercase(al_str(T0)) =:= "fn") orelse
+                    (string:lowercase(al_str(T0)) =:= "struct") orelse
+                    (string:lowercase(al_str(T0)) =:= "?") orelse
+                    (string:lowercase(al_str(T0)) =:= "or") orelse
+                    (string:lowercase(al_str(T0)) =:= "tuple") orelse
+                    (string:lowercase(al_str(T0)) =:= "future"))) of
+                true -> Rawret;
+                false -> case al_truthy(xa_xif_union_type_arg_p(P0, MentRes)) of
+                    true -> Rawret;
+                    false -> case (al_truthy(MentRes) orelse al_truthy(xa_ret_pred_head_p(P0))) of
+                        true -> T0;
+                        false -> Rawret
+                    end
+                end
+            end;
+        false -> Rawret
+    end.
+
+%% True when the second item of a 2-element return spec is a closed union type argument rather than a
+%% refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+xa_xif_union_type_arg_p(P0, MentRes) ->
+    ((MentRes =:= nil orelse MentRes =:= []) andalso
+        (is_list(P0) andalso P0 =/= []) andalso
+        is_atom(al_car(P0)) andalso
+        (string:lowercase(al_str(al_car(P0))) =:= "or")).
+
+%% Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
+%% vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
+xa_xif_hdr_tpset(Ps, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> Acc;
+        false ->
+            P = xa_trm_hdr_tp(al_car(Ps)),
+            case (is_atom(P) andalso al_null(xa_sym_bang_p(P))) of
+                true -> xa_xif_hdr_tpset(al_cdr(Ps), xa_avl_put(string:lowercase(al_str(P)), true, Acc));
+                false -> xa_xif_hdr_tpset(al_cdr(Ps), Acc)
+            end
+    end.
+
+%% Test whether a generic function header tail declares any `!e` effect variable (a constrained `(a Ord)` pair
+%% never is one: effect parameters carry no trait constraints).
+xa_xif_hdr_has_effvar_p(Ps) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_sym_bang_p(xa_trm_hdr_tp(al_car(Ps)))) of
+            true -> true;
+            false -> xa_xif_hdr_has_effvar_p(al_cdr(Ps))
+        end
+    end.
+
+%% Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+xa_xif_raw_has_fn_eff_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case ((is_list(X) andalso X =/= []) andalso
+                is_atom(al_car(X)) andalso
+                (string:lowercase(al_str(al_car(X))) =:= "fn") andalso
+                al_pairp(al_cdr(X)) andalso
+                al_pairp(al_cdr(al_cdr(X))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(X)))) andalso
+                al_truthy(begin
+                    Ef = al_nth(3, X),
+                    case xa_sym_bang_p(Ef) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (is_list(Ef) andalso Ef =/= []) of true -> xa_sym_bang_p(al_car(Ef)); false -> nil end
+                    end
+                end)) of
+                true -> true;
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xa_xif_raw_has_fn_eff_p([al_car(X) | al_cons(al_cdr(X), Rem)]);
+                    false -> xa_xif_raw_has_fn_eff_p(Rem)
+                end
+            end
+    end.
+
+%% Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
+xa_xif_esc_line_rep(C) ->
+    case (C =:= 92) of
+        true -> "\\\\";
+        false -> case (C =:= 10) of
+            true -> "\\n";
+            false -> case (C =:= 13) of
+                true -> "\\r";
+                false -> nil
+            end
+        end
+    end.
+
+%% Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
+xa_xif_esc_line_loop(S, I, N, Start, Acc) ->
+    case (I >= N) of
+        true -> xa_join_rev(al_cons(al_sub(S, Start, N), Acc));
+        false ->
+            R = xa_xif_esc_line_rep(al_at(S, I)),
+            case (R =:= nil orelse R =:= []) of
+                true -> xa_xif_esc_line_loop(S, (I + 1), N, Start, Acc);
+                false -> xa_xif_esc_line_loop(S, (I + 1), N, (I + 1), [R | al_cons(al_sub(S, Start, I), Acc)])
+            end
+    end.
+
+%% Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
+xa_xif_esc_line(S) ->
+    xa_xif_esc_line_loop(S, 0, al_len(S), 0, nil).
+
+%% Return the last element of a non-empty list, or `nil` if empty.
+xa_xif_last_form(Xs) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case al_null(al_cdr(Xs)) of
+            true -> al_car(Xs);
+            false -> xa_xif_last_form(al_cdr(Xs))
+        end
+    end.
+
+%% Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
+xa_xif_mk_anys(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_xif_mk_anys((N - 1), al_cons(any, Acc))
+    end.
+
+%% Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
+xa_xif_body_mv_count_stk(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> 1;
+        false ->
+            E = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(E))),
+                    Args = al_cdr(E),
+                    case (Hn =:= "values") of
+                        true -> N = xa_list_len(Args),
+                        case (N > 1) of
+                            true -> N;
+                            false -> xa_xif_body_mv_count_stk(Rem)
+                        end;
+                        false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
+                            true -> Laste = xa_xif_last_form(Args),
+                            xa_xif_body_mv_count_stk(
+                                case (Laste =:= nil orelse Laste =:= []) of
+                                    true -> Rem;
+                                    false -> al_cons(Laste, Rem)
+                                end
+                            );
+                            false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                                true -> Laste_1 = case al_pairp(al_cdr(Args)) of
+                                    true -> xa_xif_last_form(al_cdr(Args));
+                                    false -> nil
+                                end,
+                                xa_xif_body_mv_count_stk(
+                                    case (Laste_1 =:= nil orelse Laste_1 =:= []) of
+                                        true -> Rem;
+                                        false -> al_cons(Laste_1, Rem)
+                                    end
+                                );
+                                false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                                    true -> Laste_2 = case (al_pairp(al_cdr(Args)) andalso al_pairp(al_cdr(al_cdr(Args)))) of
+                                        true -> xa_xif_last_form(al_cdr(al_cdr(Args)));
+                                        false -> nil
+                                    end,
+                                    xa_xif_body_mv_count_stk(
+                                        case (Laste_2 =:= nil orelse Laste_2 =:= []) of
+                                            true -> Rem;
+                                            false -> al_cons(Laste_2, Rem)
+                                        end
+                                    );
+                                    false -> case (Hn =:= "if") of
+                                        true -> S1 = case al_pairp(al_cdr(al_cdr(Args))) of
+                                            true -> al_cons(al_nth(2, Args), Rem);
+                                            false -> Rem
+                                        end,
+                                        S2 = case al_pairp(al_cdr(Args)) of
+                                            true -> al_cons(al_nth(1, Args), S1);
+                                            false -> S1
+                                        end,
+                                        xa_xif_body_mv_count_stk(S2);
+                                        false -> xa_xif_body_mv_count_stk(Rem)
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                false -> xa_xif_body_mv_count_stk(Rem)
+            end
+    end.
+
+%% Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
+xa_xif_body_mv_count(Body) ->
+    E = xa_xif_last_form(Body),
+    case (E =:= nil orelse E =:= []) of
+        true -> 1;
+        false -> xa_xif_body_mv_count_stk([E])
+    end.
+
+%% Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+%% without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+%% A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+%% has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
+%% A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
+%% stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
+%% generic is defined, and the interface stays the plain symbol-tail header the linker validates.
+xa_xif_sig_line(F, Stypes, Isgen) ->
+    Hdr = al_nth(1, F),
+    Isgenfn = (is_list(Hdr) andalso Hdr =/= []),
+    Hdn = xa_def_hdr_name(Hdr),
+    Sthdr = xa_trm_hdr_bare(Hdr),
+    Fname = case is_atom(Hdn) of
+        true -> string:lowercase(al_str(Hdn));
+        false -> string:lowercase(al_str(Hdr))
+    end,
+    Fntpset = case al_truthy(Isgenfn) of
+        true -> xa_xif_hdr_tpset(al_cdr(Hdr), nil);
+        false -> nil
+    end,
+    Params = al_nth(2, F),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    Hasret = al_car(Sig),
+    Rawret = case al_truthy(Hasret) of
+        true -> xa_xif_strip_ret_ref(al_nth(1, Sig), Fntpset);
+        false -> nil
+    end,
+    Hascap = al_nth(2, Sig),
+    Rawcap = al_nth(3, Sig),
+    MvCnt = case al_truthy(Hasret) of
+        true -> 1;
+        false -> xa_xif_body_mv_count(al_nth(4, Sig))
+    end,
+    case (al_truthy(Isgen) orelse
+        al_truthy(Isgenfn) orelse
+        al_truthy(Hasret) orelse
+        al_truthy(xa_xif_params_typed_p(Params)) orelse
+        (xa_rest_marker_idx(Params, 0) >= 0)) of
+        true -> Sp = xa_xif_strip_params(Params, nil),
+        Pts = xa_xif_param_raw_types(Sp, nil),
+        Rawtypes = case al_truthy(Hasret) of
+            true -> al_cons(Rawret, Pts);
+            false -> Pts
+        end,
+        KeepCap = case al_truthy(Hascap) of
+            true ->
+                case case al_truthy(Isgenfn) of true -> xa_xif_hdr_has_effvar_p(al_cdr(Hdr)); false -> nil end of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_xif_raw_has_fn_eff_p(Rawtypes)
+                end;
+            false -> nil
+        end,
+        Stub = case (al_truthy(Hasret) andalso al_truthy(KeepCap)) of
+            true -> [def, Sthdr, Sp, '->', Rawret, Rawcap, nil];
+            false -> case al_truthy(Hasret) of
+                true -> [def, Sthdr, Sp, '->', Rawret, nil];
+                false -> case ((MvCnt > 1) andalso al_truthy(KeepCap)) of
+                    true -> [def, Sthdr, Sp, '->', al_cons(values, xa_xif_mk_anys(MvCnt, nil)), Rawcap, nil];
+                    false -> case (MvCnt > 1) of
+                        true -> [def, Sthdr, Sp, '->', al_cons(values, xa_xif_mk_anys(MvCnt, nil)), nil];
+                        false -> case al_truthy(KeepCap) of
+                            true -> [def, Sthdr, Sp, Rawcap, nil];
+                            false -> [def, Sthdr, Sp, nil]
+                        end
+                    end
+                end
+            end
+        end,
+        xa_cat5(
+            "S ",
+            xa_xao_esc(Fname),
+            " ",
+            al_str(xa_xif_param_count(Params, 0)),
+            (" " ++ xa_xif_esc_line(xa_std_format_sexp(Stub)) ++ "\n")
+        );
+        false -> case (MvCnt > 1) of
+            true -> Sp_1 = xa_xif_strip_params(Params, nil),
+            Stub_1 = [def, Sthdr, Sp_1, '->', al_cons(values, xa_xif_mk_anys(MvCnt, nil)), nil],
+            xa_cat5(
+                "S ",
+                xa_xao_esc(Fname),
+                " ",
+                al_str(xa_xif_param_count(Params, 0)),
+                (" " ++ xa_xif_esc_line(xa_std_format_sexp(Stub_1)) ++ "\n")
+            );
+            false -> nil
+        end
+    end.
+
+%% Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
+%% seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
+%% definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
+xa_xif_sig_lines(Defs, Stypes, Isgen, Seen, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> al_cons(Acc, Seen);
+        false -> case al_null(xa_xif_def_shape_ok_p(al_car(Defs))) of
+            true -> xa_xif_sig_lines(al_cdr(Defs), Stypes, Isgen, Seen, Acc);
+            false -> F = al_car(Defs),
+            Nm = string:lowercase(al_str(xa_def_hdr_name(al_nth(1, F)))),
+            case al_truthy(xa_sb_get(Nm, Seen)) of
+                true -> xa_xif_sig_lines(al_cdr(Defs), Stypes, Isgen, Seen, Acc);
+                false ->
+                    Ln = xa_xif_sig_line(F, Stypes, Isgen),
+                    Seen1 = xa_sb_put(Nm, true, Seen),
+                    case (Ln =:= nil orelse Ln =:= []) of
+                        true -> xa_xif_sig_lines(al_cdr(Defs), Stypes, Isgen, Seen1, Acc);
+                        false -> xa_xif_sig_lines(al_cdr(Defs), Stypes, Isgen, Seen1, al_cons(Ln, Acc))
+                    end
+            end
+        end
+    end.
+
+%% Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
+%% tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
+xa_xif_def_shape_ok_p(F) ->
+    case al_truthy(xa_proper_list_p(F)) of
+        true ->
+            case al_pairp(al_cdr(F)) of
+                true ->
+                    case al_pairp(al_cdr(al_cdr(F))) of true -> xa_proper_list_p(al_nth(2, F)); false -> nil end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
+xa_xif_variant_names(Vmeta, Acc) ->
+    case (Vmeta =:= nil orelse Vmeta =:= []) of
+        true -> Acc;
+        false -> xa_xif_variant_names(al_cdr(Vmeta), al_cons(string:lowercase(al_str(al_car(al_car(Vmeta)))), Acc))
+    end.
+
+%% Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
+xa_xif_meta_triggers(Metas, Acc) ->
+    case (Metas =:= nil orelse Metas =:= []) of
+        true -> Acc;
+        false ->
+            M = al_car(Metas),
+            case ((al_car(M) =:= '__xa_mod_meta') orelse (al_car(M) =:= '__xa_data_base')) of
+                true -> xa_xif_meta_triggers(al_cdr(Metas), Acc);
+                false -> case (al_car(M) =:= '__xa_data_meta') of
+                    true -> xa_xif_meta_triggers(
+                        al_cdr(Metas),
+                        xa_xif_variant_names(al_nth(3, M), al_cons(string:lowercase(al_str(al_nth(1, M))), Acc))
+                    );
+                    false -> xa_xif_meta_triggers(al_cdr(Metas), al_cons(string:lowercase(al_str(al_nth(1, M))), Acc))
+                end
+            end
+    end.
+
+%% Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
+xa_xif_def_triggers(Defs, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Acc;
+        false ->
+            xa_xif_def_triggers(
+                al_cdr(Defs),
+                al_cons(string:lowercase(al_str(xa_def_hdr_name(al_nth(1, al_car(Defs))))), Acc)
+            )
+    end.
+
+%% Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
+xa_xif_mod_triggers(Forms, Seen, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_cons(Seen, Acc);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "module") andalso
+                al_pairp(al_cdr(F))) of
+                true ->
+                    Mp = string:lowercase(al_str(al_nth(1, F))),
+                    case al_null(xa_avl_get(Mp, Seen)) of
+                        true -> xa_xif_mod_triggers(al_cdr(Forms), xa_avl_put(Mp, true, Seen), al_cons(("mod:" ++ Mp), Acc));
+                        false -> xa_xif_mod_triggers(al_cdr(Forms), Seen, Acc)
+                    end;
+                false -> xa_xif_mod_triggers(al_cdr(Forms), Seen, Acc)
+            end
+    end.
+
+%% Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened.
+xa_xif_slash_mod_triggers(Names, Seen, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(Names),
+            Sl = string_find(Nm, "/", 0),
+            case ((Sl > 0) andalso al_null(xa_avl_get(al_sub(Nm, 0, Sl), Seen))) of
+                true ->
+                    Mp = al_sub(Nm, 0, Sl),
+                    xa_xif_slash_mod_triggers(al_cdr(Names), xa_avl_put(Mp, true, Seen), al_cons(("mod:" ++ Mp), Acc));
+                false -> xa_xif_slash_mod_triggers(al_cdr(Names), Seen, Acc)
+            end
+    end.
+
+%% Format expanded struct/data metadata forms as `M <meta>` XIF1 lines.
+xa_xif_meta_lines(Metas, Acc) ->
+    case (Metas =:= nil orelse Metas =:= []) of
+        true -> Acc;
+        false ->
+            xa_xif_meta_lines(
+                al_cdr(Metas),
+                al_cons(("M " ++ xa_xif_esc_line(xa_std_format_sexp(al_car(Metas))) ++ "\n"), Acc)
+            )
+    end.
+
+%% Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
+% -spec xa_xif_join_names(xa_comp_str_list(), xa_comp_str_list()) -> xa_comp_str_list().
+xa_xif_join_names(Ns, Acc) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> Acc;
+        false -> xa_xif_join_names(al_cdr(Ns), al_cons((" " ++ xa_xao_esc(al_car(Ns))), Acc))
+    end.
+
+%% Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
+%% a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
+xa_xif_strip_forms(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Forms) andalso Forms =/= [])) of
+            true -> xa_rev_prepend(Acc, Forms);
+            false -> xa_xif_strip_forms(al_cdr(Forms), al_cons(xa_xif_strip_def(al_car(Forms)), Acc))
+        end
+    end.
+
+%% Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
+xa_xif_strip_def(F) ->
+    case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+        true ->
+            Hn = string:lowercase(al_str(al_car(F))),
+            case ((Hn =:= "def") orelse (Hn =:= "defun")) of
+                true -> case (al_pairp(al_cdr(F)) andalso
+                    al_pairp(al_cdr(al_cdr(F))) andalso
+                    al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
+                    true ->
+                        Tail = al_cdr(al_cdr(al_cdr(F))),
+                        Sig = xa_split_defun_sig(Tail),
+                        case (al_truthy(al_car(Sig)) andalso al_truthy(al_nth(2, Sig))) of
+                            true -> [al_car(F), al_nth(1, F), al_nth(2, F), '->', al_nth(1, Sig), al_nth(3, Sig), nil];
+                            false -> case al_truthy(al_car(Sig)) of
+                                true -> [al_car(F), al_nth(1, F), al_nth(2, F), '->', al_nth(1, Sig), nil];
+                                false -> case al_truthy(al_nth(2, Sig)) of
+                                    true -> [al_car(F), al_nth(1, F), al_nth(2, F), al_nth(3, Sig), nil];
+                                    false -> [al_car(F), al_nth(1, F), al_nth(2, F), nil]
+                                end
+                            end
+                        end;
+                    false -> F
+                end;
+                false -> case ((Hn =:= "module") andalso al_pairp(al_cdr(F))) of
+                    true -> [al_car(F) | al_cons(al_nth(1, F), xa_xif_strip_forms(al_cdr(al_cdr(F)), nil))];
+                    false -> case ((Hn =:= "impl") andalso al_pairp(al_cdr(F))) of
+                        true -> [al_car(F) | al_cons(al_nth(1, F), xa_xif_strip_forms(al_cdr(al_cdr(F)), nil))];
+                        false -> F
+                    end
+                end
+            end;
+        false -> F
+    end.
+
+%% Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
+% !caps: !jit
+xa_xao_iface(Forms0) ->
+    xa_xao_iface_core(Forms0, nil, nil, true, nil).
+
+%% Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+%% unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
+%% tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
+% !caps: !jit
+xa_xao_iface_with(Forms0, Extforms) ->
+    _Shape = case ((Extforms =:= nil orelse Extforms =:= []) orelse
+        ((is_list(Extforms) andalso Extforms =/= []) andalso al_null(al_cdr(Extforms)))) of
+        true -> true;
+        false -> error("Malformed XAO extforms")
+    end,
+    Items = case (is_list(Extforms) andalso Extforms =/= []) of
+        true -> al_car(Extforms);
+        false -> nil
+    end,
+    _Ok = xa_xao_chk_ifitems(Items),
+    Ifm = xa_xif_pick_item_metas(Items, nil),
+    xa_xao_iface_core(
+        Forms0,
+        Ifm,
+        xa_xif_pick_dbase_pins(Items, nil),
+        (Ifm =:= nil orelse Ifm =:= []),
+        nil
+    ).
+
+%% Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
+%% (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
+%% diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+xa_xif_expand_mod_forms(Forms0, Ifm, Partial) ->
+    _Fe = xa_fe_scan_forms_opts(Forms0, nil),
+    xa_expand_modules_if_opt(xa_xif_strip_forms(Forms0, nil), Ifm, Partial).
+
+%% Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
+xa_xif_collect_type_syms(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_atom(X) of
+                true -> xa_xif_collect_type_syms(
+                    Rem,
+                    case (X =:= nil orelse X =:= []) of
+                        true -> Acc;
+                        false -> xa_avl_put(string:lowercase(al_str(X)), true, Acc)
+                    end
+                );
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xa_xif_collect_type_syms([al_car(X) | al_cons(al_cdr(X), Rem)], Acc);
+                    false -> xa_xif_collect_type_syms(Rem, Acc)
+                end
+            end
+    end.
+
+%% Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
+xa_xif_udefs_sig_types(Defs, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Defs),
+            case al_truthy(xa_xif_def_shape_ok_p(F)) of
+                true -> xa_xif_udefs_sig_types(al_cdr(Defs), xa_xif_collect_type_syms(xa_xif_stub_raw_types(F), Acc));
+                false -> xa_xif_udefs_sig_types(al_cdr(Defs), Acc)
+            end
+    end.
+
+%% Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
+%% and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
+% !caps: !jit
+xa_xao_iface_core(Forms0, Ifm, Pins, Partial, XmeP) ->
+    Tp0 = case al_truthy(XmeP) of
+        true -> xa_mod_xao_privmeta(Forms0);
+        false -> [Forms0]
+    end,
+    Forms0b = al_car(Tp0),
+    _Pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(Forms0b, nil, nil)),
+    HasMac = xa_umac_has_defmacro_p(Forms0b),
+    HasMod = case al_truthy(HasMac) of
+        true -> nil;
+        false -> xa_mod_has_forms_p(Forms0b)
+    end,
+    Mforms0 = case al_truthy(HasMac) of
+        true -> xa_expand_program_if(Forms0b, Ifm);
+        false -> case al_truthy(HasMod) of
+            true -> xa_xif_expand_mod_forms(Forms0b, Ifm, Partial);
+            false -> Forms0b
+        end
+    end,
+    Uif = case al_truthy(xa_mod_has_forms_p(Forms0b)) of
+        true -> xa_mod_unit_iface(Forms0b, Ifm);
+        false -> [nil]
+    end,
+    ModMetas = al_car(Uif),
+    Privmap = case al_null(al_cdr(Tp0)) of
+        true -> al_cdr(Uif);
+        false -> xa_mod_priv_union(xa_avl_keys_stk([al_cdr(Tp0)], nil), al_cdr(Tp0), al_cdr(Uif))
+    end,
+    Tares = xa_ta_xif_expand_if(Mforms0, Ifm),
+    Mforms = al_car(Tares),
+    Tmetas = al_cdr(Tares),
+    Sd0 = xa_xif_pick(Mforms, ["struct", "defstruct", "data"], nil),
+    Sd = case al_truthy(HasMac) of
+        true -> Sd0;
+        false -> xa_norm_vec_lits(Sd0)
+    end,
+    Init = case al_truthy(Partial) of
+        true -> xa_avl_put("__xif_partial_fields", true, nil);
+        false -> nil
+    end,
+    Seed = xa_mac_seed_metas(xa_append_fast(Ifm, Pins), Init, nil),
+    Alltp = al_cdr(xa_avl_get("__all_tparams", Seed)),
+    Stbl = xa_mac_collect_bodies(Sd, xa_mac_collect_hdrs(Sd, Seed, Alltp)),
+    Exp = xa_mac_expand_top_loop(Sd, Stbl, [1], nil),
+    Sdmetas = xa_xif_pick(Exp, ["__xa_struct_meta", "__xa_data_meta"], nil),
+    Mod1 = xa_scan_pre_metas(Sdmetas, xa_cmod_new()),
+    Tt = xa_cmod_typtbl(Mod1),
+    Stypes = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt))
+    end,
+    Gdefs0 = xa_xif_pick(Exp, ["defun"], nil),
+    _Rsv = xa_xao_chk_reserved_defs(xa_append_fast(Mforms, Gdefs0)),
+    Gpub = xa_mod_filter_pub_defs(Gdefs0, Privmap, nil, nil),
+    Gdefs = al_car(Gpub),
+    GpubSet = al_cdr(Gpub),
+    GpubKeys = case (Privmap =:= nil orelse Privmap =:= []) of
+        true -> nil;
+        false -> xa_avl_keys_stk([GpubSet], nil)
+    end,
+    Udefs0 = xa_xif_pick(Mforms, ["def", "defun"], nil),
+    ImplDefs0 = xa_xif_pick(xa_trm_lower_impls(Mforms, nil), ["def", "defun"], nil),
+    ImplDefs = case (Privmap =:= nil orelse Privmap =:= []) of
+        true -> ImplDefs0;
+        false -> al_car(xa_mod_filter_pub_defs(ImplDefs0, Privmap, nil, nil))
+    end,
+    Udefs = case (ImplDefs =:= nil orelse ImplDefs =:= []) of
+        true -> Udefs0;
+        false -> xa_append_fast(Udefs0, ImplDefs)
+    end,
+    SigTypes = case (Privmap =:= nil orelse Privmap =:= []) of
+        true -> nil;
+        false -> xa_xif_udefs_sig_types(Udefs, nil)
+    end,
+    PubMetas = xa_mod_filter_pub_metas(xa_append_fast(Tmetas, Sdmetas), Privmap, GpubSet, GpubKeys, SigTypes, nil),
+    Metas = xa_append_fast(
+        ModMetas,
+        xa_append_fast(PubMetas, xa_xif_pub_trait_metas(xa_tr_metas(Mforms), Privmap, SigTypes, nil))
+    ),
+    R1 = xa_xif_sig_lines(lists:reverse(Udefs), Stypes, nil, nil, nil),
+    R2 = xa_xif_sig_lines(lists:reverse(Gdefs), Stypes, true, al_cdr(R1), al_car(R1)),
+    Trigs0 = xa_trm_form_triggers(Mforms, xa_xif_def_triggers(Gdefs, xa_xif_meta_triggers(PubMetas, nil))),
+    Mtrig = xa_xif_mod_triggers(Forms0b, nil, Trigs0),
+    Trigs = xa_xif_slash_mod_triggers(Trigs0, al_car(Mtrig), al_cdr(Mtrig)),
+    Tline = xa_join_rev(al_cons("\n", xa_xif_join_names(Trigs, ["T"]))),
+    Mlines = xa_xif_meta_lines(Metas, nil),
+    xa_join_rev(xa_rev_prepend(lists:reverse(al_car(R2)), xa_rev_prepend(lists:reverse(Mlines), [Tline, "XIF1\n"]))).
+
+%% Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
+%% Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
+xa_xif_item_kind_p(It, Kind) ->
+    ((is_list(It) andalso It =/= []) andalso
+        is_atom(al_car(It)) andalso
+        (string:lowercase(al_str(al_car(It))) =:= Kind)).
+
+%% Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
+%% linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
+xa_xif_pick_item_metas(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            It = al_car(Items),
+            xa_xif_pick_item_metas(
+                al_cdr(Items),
+                case (al_truthy(xa_xif_item_kind_p(It, "xif-meta")) andalso
+                    (not al_truthy(xa_xif_dbase_pin_item_p(It)))) of
+                    true -> al_cons(al_nth(1, It), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Check whether an interface item is a linker `(xif-meta (__xa_data_base ...))` ADT tag-base pin.
+xa_xif_dbase_pin_item_p(It) ->
+    M = al_nth(1, It),
+    ((is_list(M) andalso M =/= []) andalso
+        is_atom(al_car(M)) andalso
+        (string:lowercase(al_str(al_car(M))) =:= "__xa_data_base")).
+
+%% Extract the `(__xa_data_base "name" base)` pins the linker computed so this unit's own `data` declarations take the
+%% same tag bases as in a whole-program build of the manifest.
+xa_xif_pick_dbase_pins(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            It = al_car(Items),
+            xa_xif_pick_dbase_pins(
+                al_cdr(Items),
+                case (al_truthy(xa_xif_item_kind_p(It, "xif-meta")) andalso al_truthy(xa_xif_dbase_pin_item_p(It))) of
+                    true -> al_cons(al_nth(1, It), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
+xa_xif_record_xu(Name, Pu, Mod) ->
+    Umask = xa_xao_pu_mask(Pu, 0, 0),
+    case (Umask > 0) of
+        true ->
+            K = (" ?xu " ++ string:lowercase(Name)),
+            Nglobs = xa_sb_put(K, Umask, xa_cmod_xcmglobs(Mod)),
+            xa_cmod_upd(Mod, ':globs', Nglobs);
+        false -> Mod
+    end.
+
+%% Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
+%% A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
+%% its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
+%% `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+xa_xif_raw_has_param_p(Stk, Stypes) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso al_pairp(al_cdr(X))) of
+                true -> Hs = string:lowercase(al_str(al_car(X))),
+                case ((Hs =:= "vec") orelse
+                    (Hs =:= "!vec") orelse
+                    (Hs =:= "list") orelse
+                    (Hs =:= "pvec") orelse
+                    (Hs =:= "map") orelse
+                    (Hs =:= "!map") orelse
+                    (Hs =:= "pair") orelse
+                    (Hs =:= "slice") orelse
+                    (Hs =:= "fn") orelse
+                    (Hs =:= "?") orelse
+                    (Hs =:= "tuple") orelse
+                    (Hs =:= "future") orelse
+                    (Hs =:= "values")) of
+                    true -> true;
+                    false -> case al_truthy(xa_xif_lenvec_head_p(Hs)) of
+                        true -> true;
+                        false -> case (Hs =:= "struct") of
+                            true -> xa_xif_raw_has_param_p(Rem, Stypes);
+                            false -> Tm = case (Stypes =:= nil orelse Stypes =:= []) of
+                                true -> nil;
+                                false -> xa_sb_get_val((" ?typmeta:" ++ Hs), Stypes)
+                            end,
+                            case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_nth(0, Tm) > 0)) of
+                                true -> true;
+                                false -> xa_xif_raw_has_param_p(xa_rev_prepend(al_cdr(X), Rem), Stypes)
+                            end
+                        end
+                    end
+                end;
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xa_xif_raw_has_param_p([al_car(X) | al_cons(al_cdr(X), Rem)], Stypes);
+                    false -> xa_xif_raw_has_param_p(Rem, Stypes)
+                end
+            end
+    end.
+
+%% Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
+xa_xif_record_gfn(Fname, Rawptypes, Rawret, Hasret, Fntps, NeedGen, Mod) ->
+    Tt = xa_cmod_typtbl(Mod),
+    Ft = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(Tt)
+    end,
+    St0 = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt))
+    end,
+    St1 = case ((al_truthy(NeedGen) orelse (not (Fntps =:= nil orelse Fntps =:= []))) andalso
+        ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_sb_get(" ?has_gen", St0)))) of
+        true -> xa_sb_put(" ?has_gen", true, St0);
+        false -> St0
+    end,
+    case ((St1 =:= nil orelse St1 =:= []) orelse al_null(xa_sb_get(" ?has_gen", St1))) of
+        true -> Mod;
+        false ->
+            St2 = xa_sb_put(
+                (" ?gfn:" ++ Fname),
+                al_cons(Rawptypes, case al_truthy(Hasret) of
+                    true -> Rawret;
+                    false -> nil
+                end),
+                St1
+            ),
+            St3 = case (Fntps =:= nil orelse Fntps =:= []) of
+                true -> St2;
+                false -> xa_sb_put((" ?gfntp:" ++ Fname), Fntps, St2)
+            end,
+            xa_cmod_set_typtbl(Mod, [Ft, St3])
+    end.
+
+%% Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+%% (strictly: an unknown bare name is not assumed to be a struct).
+xa_xif_type_known_p(Rawt, Stypes, Fntpset) ->
+    xa_is_type_expr_loop([[Rawt]], Stypes, true, Fntpset, true, true).
+
+%% Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+%% struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+%% an alias name as a struct.
+xa_xif_chk_known_type(Rawt, Stypes, Fntpset, Name) ->
+    case al_truthy(xa_xif_type_known_p(Rawt, Stypes, Fntpset)) of
+        true -> true;
+        false -> error(("Link error: interface of " ++ (Name ++ (" references unknown type " ++ xa_std_format_sexp(Rawt)))))
+    end.
+
+%% Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
+%% (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+xa_xif_sanitize_params(Ps, Stypes, Fntpset, Name, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            case al_null(((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P)))) of
+                true -> xa_xif_sanitize_params(al_cdr(Ps), Stypes, Fntpset, Name, al_cons(P, Acc));
+                false -> case is_list(al_nth(1, P)) of
+                    true -> xa_xif_sanitize_params(al_cdr(Ps), Stypes, Fntpset, Name, al_cons(al_car(P), Acc));
+                    false -> _Ok = xa_xif_chk_known_type(al_nth(1, P), Stypes, Fntpset, Name),
+                    xa_xif_sanitize_params(al_cdr(Ps), Stypes, Fntpset, Name, al_cons(P, Acc))
+                end
+            end
+    end.
+
+%% Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
+xa_xif_apply_sig_if(Name, Stub0, Ifm, Mod) ->
+    Stub = case (Ifm =:= nil orelse Ifm =:= []) of
+        true -> Stub0;
+        false ->
+            Ex = xa_expand_type_aliases_if([Stub0], Ifm),
+            case (is_list(Ex) andalso Ex =/= []) of
+                true -> al_car(Ex);
+                false -> Stub0
+            end
+    end,
+    Tt0 = xa_cmod_typtbl(Mod),
+    Stypes = case (Tt0 =:= nil orelse Tt0 =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt0))
+    end,
+    Hdr = case al_pairp(al_cdr(Stub)) of
+        true -> al_nth(1, Stub);
+        false -> nil
+    end,
+    Isgenfn = (is_list(Hdr) andalso Hdr =/= []),
+    Hinfo = case al_truthy(Isgenfn) of
+        true -> xa_parse_fn_hdr(Hdr, "Function error");
+        false -> nil
+    end,
+    Fntps = case al_truthy(Isgenfn) of
+        true -> al_nth(2, Hinfo);
+        false -> nil
+    end,
+    Fneff = case al_truthy(Isgenfn) of
+        true -> al_nth(3, Hinfo);
+        false -> nil
+    end,
+    Fntpset = case (Fntps =:= nil orelse Fntps =:= []) of
+        true -> nil;
+        false -> xa_str_list_to_avl(Fntps, nil)
+    end,
+    Effset = case (Fneff =:= nil orelse Fneff =:= []) of
+        true -> nil;
+        false -> xa_str_list_to_avl(Fneff, nil)
+    end,
+    Rawparams = al_nth(2, Stub),
+    Pu = xa_parse_param_uniques(Rawparams, nil, nil),
+    Params = xa_xif_sanitize_params(Rawparams, Stypes, Fntpset, Name, nil),
+    Pr = xa_parse_typed_params_tp(Params, Stypes, Fntpset, nil, nil, nil, nil, nil),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Stub)))),
+    Rawret0 = case al_truthy(al_car(Sig)) of
+        true -> al_car(xa_split_ret_refinement_tp(al_nth(1, Sig), Stypes, true, Fntpset));
+        false -> nil
+    end,
+    RetOk = case al_truthy(al_car(Sig)) of
+        true ->
+            case (not is_list(Rawret0)) of
+                true ->
+                    xa_xif_chk_known_type(Rawret0, Stypes, Fntpset, Name);
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Rawret = case al_truthy(RetOk) of
+        true -> Rawret0;
+        false -> nil
+    end,
+    Rtype = case al_truthy(RetOk) of
+        true -> xa_norm_type_val_in(Rawret, Stypes, true, Fntpset, true);
+        false -> 0
+    end,
+    Runiq = case (al_truthy(al_car(Sig)) andalso al_truthy(xa_type_is_unique_p(Rawret0))) of
+        true -> xa_type_unique_base(Rawret0);
+        false -> nil
+    end,
+    Sname = case al_truthy(Isgenfn) of
+        true -> al_str(al_car(Hdr));
+        false -> case is_atom(Hdr) of
+            true -> al_str(Hdr);
+            false -> Name
+        end
+    end,
+    Rawptypes = al_nth(4, Pr),
+    _Effok = xa_validate_fn_type_effs(
+        case al_truthy(RetOk) of
+            true -> al_cons(Rawret, Rawptypes);
+            false -> Rawptypes
+        end,
+        Effset
+    ),
+    Cres = case al_truthy(al_nth(2, Sig)) of
+        true -> xa_parse_fn_cap_spec_in(al_nth(3, Sig), Effset);
+        false -> nil
+    end,
+    Fneffdecl = case (Cres =:= nil orelse Cres =:= []) of
+        true -> nil;
+        false -> al_nth(1, Cres)
+    end,
+    NeedGen = case Isgenfn of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not (Fneff =:= nil orelse Fneff =:= [])) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (not (Fneffdecl =:= nil orelse Fneffdecl =:= [])) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xa_xif_raw_has_param_p(
+                                case al_truthy(RetOk) of
+                                    true -> al_cons(Rawret, Rawptypes);
+                                    false -> Rawptypes
+                                end,
+                                Stypes
+                            )
+                    end
+            end
+    end,
+    Mod1 = xa_xif_record_xu(
+        Name,
+        al_car(Pu),
+        xa_scan_record_fnmeta(Sname, al_cons(al_cdr(Pu), al_car(Pu)), Runiq, nil, Mod)
+    ),
+    Mod2 = xa_xif_put_extft(Name, al_nth(1, Pr), Rtype, al_nth(2, Pr), Mod1),
+    Mod3 = case (Sname =:= Name) of
+        true -> Mod2;
+        false -> xa_xif_put_extft(Sname, al_nth(1, Pr), Rtype, al_nth(2, Pr), Mod2)
+    end,
+    Mod4 = xa_xif_record_gfn(Name, Rawptypes, Rawret, RetOk, Fntps, NeedGen, Mod3),
+    Mod5 = case (Sname =:= Name) of
+        true -> Mod4;
+        false -> xa_xif_record_gfn(Sname, Rawptypes, Rawret, RetOk, Fntps, NeedGen, Mod4)
+    end,
+    Mod6 = xa_scan_record_fneff(Name, Fneff, Fneffdecl, Mod5),
+    Ridx = xa_rest_marker_idx(Rawparams, 0),
+    Mod7 = case (Ridx < 0) of
+        true -> Mod6;
+        false -> xa_xif_record_rest(Name, Ridx, Mod6)
+    end,
+    case (Sname =:= Name) of
+        true -> Mod7;
+        false ->
+            Mod8 = xa_scan_record_fneff(Sname, Fneff, Fneffdecl, Mod7),
+            case (Ridx < 0) of
+                true -> Mod8;
+                false -> xa_xif_record_rest(Sname, Ridx, Mod8)
+            end
+    end.
+
+%% Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+%% the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+xa_xif_record_rest(Name, Ridx, Mod) ->
+    Tt = xa_cmod_typtbl(Mod),
+    Ft = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(Tt)
+    end,
+    St = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt))
+    end,
+    St1 = xa_sb_put((" ?rest:" ++ Name), Ridx, St),
+    xa_cmod_set_typtbl(
+        Mod,
+        [Ft, xa_sb_put(" ?rest_ext", al_cons(Name, xa_sb_get_val(" ?rest_ext", St1)), St1)]
+    ).
+
+%% Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
+xa_xif_put_extft(Name, Ptypes, Rtype, Hastyp, Mod) ->
+    case (al_truthy(Hastyp) orelse (not (Rtype =:= 0))) of
+        true ->
+            Tt = xa_cmod_typtbl(Mod),
+            Ft = case (Tt =:= nil orelse Tt =:= []) of
+                true -> nil;
+                false -> al_car(Tt)
+            end,
+            St = case (Tt =:= nil orelse Tt =:= []) of
+                true -> nil;
+                false -> al_car(al_cdr(Tt))
+            end,
+            Old = begin
+                H = xa_sb_get(" ?extft", St),
+                case (H =:= nil orelse H =:= []) of
+                    true -> nil;
+                    false -> al_cdr(H)
+                end
+            end,
+            xa_cmod_set_typtbl(
+                Mod,
+                [Ft, xa_sb_put(" ?extft", al_cons([Name | al_cons(Ptypes, Rtype)], Old), St)]
+            );
+        false -> Mod
+    end.
+
+%% Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
+%% `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
+xa_xif_apply_sigs_loop(Items, Ifm, Mod) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Mod;
+        false ->
+            It = al_car(Items),
+            case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
+                true -> xa_xif_apply_sigs_loop(
+                    al_cdr(Items),
+                    Ifm,
+                    xa_xif_apply_sig_if(al_nth(1, It), al_nth(3, It), Ifm, Mod)
+                );
+                false -> case al_truthy(xa_xif_item_kind_p(It, "xif-ustd")) of
+                    true -> xa_xif_apply_sigs_loop(al_cdr(Items), Ifm, xa_scan_pre_mark_user_std(al_nth(1, It), Mod));
+                    false -> xa_xif_apply_sigs_loop(al_cdr(Items), Ifm, Mod)
+                end
+            end
+    end.
+
+%% Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
+xa_xif_stub_raw_types(Stub) ->
+    Ps = case al_pairp(al_cdr(al_cdr(Stub))) of
+        true -> al_nth(2, Stub);
+        false -> nil
+    end,
+    Sig = xa_split_defun_sig(
+        case al_pairp(al_cdr(al_cdr(Stub))) of
+            true -> al_cdr(al_cdr(al_cdr(Stub)));
+            false -> nil
+        end
+    ),
+    Pts = xa_xif_param_raw_types(Ps, nil),
+    case (al_truthy(al_car(Sig)) andalso (not is_list(al_nth(1, Sig)))) of
+        true -> al_cons(al_nth(1, Sig), Pts);
+        false -> Pts
+    end.
+
+%% Collects the declared raw types of a stub parameter list (non-string annotations only).
+xa_xif_param_raw_types(Ps, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Ps)) andalso
+            al_pairp(al_cdr(al_car(Ps))) andalso
+            (not is_list(al_nth(1, al_car(Ps))))) of
+            true -> xa_xif_param_raw_types(al_cdr(Ps), al_cons(al_nth(1, al_car(Ps)), Acc));
+            false -> xa_xif_param_raw_types(al_cdr(Ps), Acc)
+        end
+    end.
+
+%% Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+%% whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+xa_xif_sigs_need_gen_p(Items, Ifm, Stypes) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> nil;
+        false ->
+            It = al_car(Items),
+            case al_truthy(xa_xif_item_kind_p(It, "xif-sig")) of
+                true ->
+                    Stub0 = al_nth(3, It),
+                    Stub = case (Ifm =:= nil orelse Ifm =:= []) of
+                        true -> Stub0;
+                        false ->
+                            Ex = xa_expand_type_aliases_if([Stub0], Ifm),
+                            case (is_list(Ex) andalso Ex =/= []) of
+                                true -> al_car(Ex);
+                                false -> Stub0
+                            end
+                    end,
+                    Hdr = case al_pairp(al_cdr(Stub)) of
+                        true -> al_nth(1, Stub);
+                        false -> nil
+                    end,
+                    case ((is_list(Hdr) andalso Hdr =/= []) orelse
+                        al_truthy(xa_xif_raw_has_param_p(xa_xif_stub_raw_types(Stub), Stypes))) of
+                        true -> true;
+                        false -> xa_xif_sigs_need_gen_p(al_cdr(Items), Ifm, Stypes)
+                    end;
+                false -> xa_xif_sigs_need_gen_p(al_cdr(Items), Ifm, Stypes)
+            end
+    end.
+
+%% Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+%% BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+xa_xif_pre_mark_gen(Items, Ifm, Mod) ->
+    Tt = xa_cmod_typtbl(Mod),
+    St = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt))
+    end,
+    case ((not (St =:= nil orelse St =:= [])) andalso al_truthy(xa_sb_has_p(" ?has_gen", St))) of
+        true -> Mod;
+        false -> case al_truthy(xa_xif_sigs_need_gen_p(Items, Ifm, St)) of
+            true -> xa_scan_pre_mark_gen(Mod);
+            false -> Mod
+        end
+    end.
+
+%% Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
+%% localize module-private generated struct/data helpers, enforce reserved stdlib names on expanded defs (unless
+%% compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+xa_xif_scan_unit(Forms, Objid, Items, Ifm, Privmap, Mod) ->
+    _Pchk = xa_check_pure_syntax(Forms),
+    _Nchk = xa_mod_chk_nested_modimp(Forms),
+    Mforms = case al_truthy(xa_mod_has_forms_p(Forms)) of
+        true -> xa_expand_modules_if(Forms, Ifm);
+        false -> Forms
+    end,
+    Xforms0 = xa_expand_macros_seeded(Mforms, xa_append_fast(Ifm, xa_xif_pick_dbase_pins(Items, nil))),
+    Xforms = xa_mod_localize_priv_defs(Xforms0, Privmap, nil),
+    _Rsv = case (Objid =:= "std_") of
+        true -> true;
+        false -> xa_xao_chk_reserved_defs(Xforms)
+    end,
+    AliasMetas = xa_append_fast(Ifm, xa_ta_own_metas(Mforms, Ifm)),
+    _Th1 = Mod,
+    _Th2 = xa_scan_pre_metas(Ifm, _Th1),
+    _Th3 = xa_xif_pre_mark_gen(Items, AliasMetas, _Th2),
+    _Th4 = xa_scan_pre_metas(Xforms, _Th3),
+    _Th5 = xa_scan_top_raw(Xforms, _Th4),
+    xa_xif_apply_sigs_loop(Items, AliasMetas, _Th5).
+
+%% Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
+% -spec xa_uxd_ws_p(integer()) -> boolean().
+xa_uxd_ws_p(Ch) ->
+    ((Ch =:= 32) orelse (Ch =:= 9) orelse (Ch =:= 13)).
+
+%% Advance an index past leading horizontal whitespace in a daemon manifest line.
+% -spec xa_uxd_skip_ws_l(string(), integer(), integer()) -> integer().
+xa_uxd_skip_ws_l(S, I, End) ->
+    case (I >= End) of
+        true -> I;
+        false -> case al_truthy(xa_uxd_ws_p(al_at(S, I))) of
+            true -> xa_uxd_skip_ws_l(S, (I + 1), End);
+            false -> I
+        end
+    end.
+
+%% Trim trailing horizontal whitespace from a daemon manifest line.
+% -spec xa_uxd_trim_ws_r(string(), integer(), integer()) -> integer().
+xa_uxd_trim_ws_r(S, L0, I) ->
+    case (I =< L0) of
+        true -> I;
+        false -> case al_truthy(xa_uxd_ws_p(al_at(S, (I - 1)))) of
+            true -> xa_uxd_trim_ws_r(S, L0, (I - 1));
+            false -> I
+        end
+    end.
+
+%% Join a base directory and relative file path for daemon manifest resolution.
+% -spec xa_uxd_join_path(string(), string()) -> string().
+xa_uxd_join_path(Dir, Rel) ->
+    case (Dir =:= ".") of
+        true -> Rel;
+        false -> case (Dir =:= "/") of
+            true -> ("/" ++ Rel);
+            false -> (Dir ++ ("/" ++ Rel))
+        end
+    end.
+
+%% Check via `sys-stat` whether a path exists and is a regular non-directory file.
+% !caps: !fs-ro
+xa_uxd_regfile_p(P) ->
+    St = sys_stat(P),
+    case (St =:= nil orelse St =:= []) of
+        true -> nil;
+        false -> al_null(al_nth(3, St))
+    end.
+
+%% Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
+% !caps: !fs-ro
+xa_uxd_man_loop(Text, Pos, N, Mdir, Acc) ->
+    case (Pos >= N) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            Nl = string_find(Text, "\n", Pos),
+            RawEnd = case (Nl < 0) of
+                true -> N;
+                false -> Nl
+            end,
+            Nxt = case (Nl < 0) of
+                true -> N;
+                false -> (Nl + 1)
+            end,
+            L0 = xa_uxd_skip_ws_l(Text, Pos, RawEnd),
+            L1 = xa_uxd_trim_ws_r(Text, L0, RawEnd),
+            case ((L0 >= L1) orelse (al_at(Text, L0) =:= 35)) of
+                true -> xa_uxd_man_loop(Text, Nxt, N, Mdir, Acc);
+                false ->
+                    Entry = al_sub(Text, L0, L1),
+                    Fpath = case (al_at(Entry, 0) =:= 47) of
+                        true -> Entry;
+                        false -> xa_uxd_join_path(Mdir, Entry)
+                    end,
+                    case al_null(xa_uxd_regfile_p(Fpath)) of
+                        true -> al_cons(nil, ("manifest entry not found: " ++ Entry));
+                        false ->
+                            Pforms = xa_std_parse_lisp(read_file(Fpath)),
+                            xa_uxd_man_loop(Text, Nxt, N, Mdir, xa_rev_prepend(Pforms, Acc))
+                    end
+            end
+    end.
+
+%% Load and parse all source files listed in a compiler-daemon manifest file.
+% !caps: !fs-ro
+xa_uxd_read_manifest(Mpath, Cwd) ->
+    case al_null(xa_uxd_regfile_p(Mpath)) of
+        true -> al_cons(nil, ("manifest file not found: " ++ Mpath));
+        false ->
+            Text = read_file(Mpath),
+            xa_uxd_man_loop(Text, 0, al_len(Text), Cwd, nil)
+    end.
+
+%% Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
+% -spec xa_uxd_one_line_loop(string(), integer(), integer(), xa_comp_str_list()) -> string().
+xa_uxd_one_line_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_join_rev(Acc);
+        false ->
+            C = al_at(S, I),
+            P = case ((C =:= 10) orelse (C =:= 13)) of
+                true -> " ";
+                false -> al_sub(S, I, (I + 1))
+            end,
+            xa_uxd_one_line_loop(S, (I + 1), N, al_cons(P, Acc))
+    end.
+
+%% Sanitize an arbitrary message string into a single-line daemon response.
+% -spec xa_uxd_one_line(string()) -> string().
+xa_uxd_one_line(S) ->
+    xa_uxd_one_line_loop(S, 0, al_len(S), nil).
+
+%% Write a bounded-timeout reply to a client Unix socket fd and close it.
+% !caps: !net
+xa_uxd_reply_close(Cfd, Msg) ->
+    _ = unix_write_bounded(Cfd, Msg, 2000),
+    unix_close(Cfd).
+
+%% Verify a single capability token requested for daemon eval is empty or `none`.
+% -spec xa_uxd_eval_cap_safe_p(string()) -> boolean().
+xa_uxd_eval_cap_safe_p(C) ->
+    ((C =:= "") orelse (C =:= "none")).
+
+%% Verify every comma-separated capability token in a daemon eval request is safe (`none`).
+% -spec xa_uxd_eval_caps_list_ok_p(xa_comp_str_list()) -> boolean().
+xa_uxd_eval_caps_list_ok_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_uxd_eval_cap_safe_p(al_car(Xs))) of
+            true -> xa_uxd_eval_caps_list_ok_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
+xa_uxd_eval_caps_ok_p(Caps) ->
+    case (Caps =:= nil orelse Caps =:= []) of
+        true -> true;
+        false -> case is_list(Caps) of
+            true -> case ((Caps =:= "") orelse (Caps =:= "none")) of
+                true -> true;
+                false -> xa_uxd_eval_caps_list_ok_p(xa_split_comma(Caps))
+            end;
+            false -> nil
+        end
+    end.
+
+%% Check that a daemon compile request path is a non-empty absolute path starting with `/`.
+xa_uxd_absolute_path_p(Path) ->
+    (is_list(Path) andalso (al_len(Path) > 0) andalso (al_at(Path, 0) =:= 47)).
+
+%% Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
+%% read/parse its source or manifest.
+% !caps: !fs
+xa_uxd_read_compile_req(Req, Fingerprint) ->
+    Rlen = xa_list_len(Req),
+    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14))) orelse
+        (not (al_nth(11, Req) =:= Fingerprint))) of
+        true -> al_cons(nil, "bad compile request or compiler identity mismatch");
+        false -> SrcPath = al_nth(1, Req),
+        OutPath = al_nth(2, Req),
+        IsMan = al_nth(9, Req),
+        case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse
+            al_null(xa_uxd_absolute_path_p(OutPath)) orelse
+            al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
+            true -> al_cons(nil, "bad compile paths");
+            false -> case al_truthy(IsMan) of
+                true -> xa_uxd_read_manifest(SrcPath, al_nth(12, Req));
+                false -> case al_null(xa_uxd_regfile_p(SrcPath)) of
+                    true -> al_cons(nil, "file not found");
+                    false -> al_cons(true, xa_std_parse_lisp(read_file(SrcPath)))
+                end
+            end
+        end
+    end.
+
+%% Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
+%% x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
+%% `alien` build) and write the ELF.
+% !caps: (!jit !try !fs)
+xa_uxd_handle_compile_air(Fpm, Req) ->
+    Caps = al_nth(3, Req),
+    TraceFn = al_nth(8, Req),
+    Tfn = case (is_list(TraceFn) andalso (al_len(TraceFn) > 0)) of
+        true -> TraceFn;
+        false -> nil
+    end,
+    TcRaw = xa_nth_safe(13, Req),
+    TcMode = case (TcRaw =:= strict) of
+        true -> strict;
+        false -> case (not (TcRaw =:= nil orelse TcRaw =:= [])) of
+            true -> true;
+            false -> nil
+        end
+    end,
+    Cmod = xa_air_prep_cmod_tc(
+        al_car(Fpm),
+        case (Caps =:= nil orelse Caps =:= []) of
+            true -> "all";
+            false -> Caps
+        end,
+        al_nth(4, Req),
+        al_nth(10, Req),
+        al_nth(5, Req),
+        al_nth(6, Req),
+        al_nth(7, Req),
+        Tfn,
+        true,
+        TcMode,
+        case al_null(al_cdr(Fpm)) of
+            true -> true;
+            false -> al_cdr(Fpm)
+        end
+    ),
+    Packed = xa_compile_air_m4b_cmod_elf(Cmod, al_nth(10, Req)),
+    _ = xa_write_elf_raw(al_nth(2, Req), Packed),
+    ("OK " ++ (al_str(al_car(Packed)) ++ "\n")).
+
+%% Error payload of a failed `xa-try` (or an error message) as text.
+xa_uxd_err_text(V) ->
+    case is_list(V) of
+        true -> V;
+        false -> format_sexp(V)
+    end.
+
+%% Single-line `ERR <msg>` daemon reply for an error payload.
+xa_uxd_err_line(V) ->
+    ("ERR " ++ (xa_uxd_one_line(xa_uxd_err_text(V)) ++ "\n")).
+
+%% Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+% !caps: (!jit !try !fs)
+xa_uxd_compile_air_reply(Req, Fpm) ->
+    Res = al_try(fun() -> xa_uxd_handle_compile_air(Fpm, Req) end),
+    case (al_at(Res, 0) =:= ok) of
+        true -> al_at(Res, 1);
+        false -> xa_uxd_err_line(al_at(Res, 1))
+    end.
+
+%% Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
+xa_uxd_eval_parse(Req) ->
+    Rlen = xa_list_len(Req),
+    case ((not (Rlen =:= 7)) andalso (not (Rlen =:= 8))) of
+        true -> al_cons(nil, "bad eval request");
+        false ->
+            FormsRaw = al_nth(1, Req),
+            FnName = al_nth(2, Req),
+            ArgsRaw = al_nth(3, Req),
+            Caps = al_nth(4, Req),
+            MbRaw = al_nth(5, Req),
+            MsRaw = al_nth(6, Req),
+            TcRaw = xa_nth_safe(7, Req),
+            TcMode = case (TcRaw =:= strict) of
+                true -> strict;
+                false -> case (not (TcRaw =:= nil orelse TcRaw =:= [])) of
+                    true -> true;
+                    false -> nil
+                end
+            end,
+            case al_null(is_list(FnName)) of
+                true -> al_cons(nil, "bad eval fn name");
+                false -> case al_null(xa_uxd_eval_caps_ok_p(Caps)) of
+                    true -> al_cons(nil, "eval daemon forbids requested capability");
+                    false -> MaxBytes = case (is_number(MbRaw) andalso (MbRaw > 0)) of
+                        true ->
+                            case (MbRaw > 67108864) of
+                                true -> 67108864;
+                                false -> MbRaw
+                            end;
+                        false -> 1048576
+                    end,
+                    MaxSteps = case (is_number(MsRaw) andalso (MsRaw > 0)) of
+                        true ->
+                            case (MsRaw > 10000000) of
+                                true -> 10000000;
+                                false -> MsRaw
+                            end;
+                        false -> 1000000
+                    end,
+                    Forms = case is_list(FormsRaw) of
+                        true -> xa_std_parse_lisp(FormsRaw);
+                        false -> FormsRaw
+                    end,
+                    Args = case is_list(ArgsRaw) of
+                        true ->
+                            case ((ArgsRaw =:= "") orelse (ArgsRaw =:= "()")) of
+                                true -> nil;
+                                false ->
+                                    Ap = xa_std_parse_lisp(ArgsRaw),
+                                    case (Ap =:= nil orelse Ap =:= []) of
+                                        true -> nil;
+                                        false -> al_car(Ap)
+                                    end
+                            end;
+                        false -> ArgsRaw
+                    end,
+                    [true | [
+    Forms,
+    FnName,
+    Args,
+    case (Caps =:= nil orelse Caps =:= []) of
+        true -> "none";
+        false -> Caps
+    end,
+    MaxBytes,
+    MaxSteps,
+    TcMode
+]]
+                end
+            end
+    end.
+
+%% Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
+% !caps: !jit
+xa_uxd_run_eval(Line) ->
+    Parsed = xa_std_parse_lisp(Line),
+    case (al_null(al_pairp(al_car(Parsed))) orelse
+        al_truthy(al_cdr(Parsed)) orelse
+        (not (al_car(al_car(Parsed)) =:= eval))) of
+        true -> "ERR bad eval request";
+        false ->
+            P = xa_uxd_eval_parse(al_car(Parsed)),
+            case al_null(al_car(P)) of
+                true -> ("ERR " ++ al_cdr(P));
+                false ->
+                    Spec = al_cdr(P),
+                    Res = xa_jit_sandbox(
+                        al_nth(0, Spec),
+                        al_nth(1, Spec),
+                        al_nth(2, Spec),
+                        al_nth(3, Spec),
+                        al_nth(4, Spec),
+                        al_nth(5, Spec)
+                    ),
+                    case (al_at(Res, 0) =:= ok) of
+                        true -> ("OK " ++ xa_uxd_one_line(format_sexp(al_at(Res, 1))));
+                        false ->
+                            Value = al_at(Res, 1),
+                            ("ERR " ++ xa_uxd_one_line(
+    case is_list(Value) of
+        true -> Value;
+        false -> format_sexp(Value)
+    end
+))
+                    end
+            end
+    end.
+
+%% Entry point invoked in an isolated `prlimit`/`timeout` subprocess (`--call xa-uxd-eval-worker`) to run one eval line from stdin.
+% !caps: (!io !jit)
+xa_uxd_eval_worker() ->
+    xa_uxd_run_eval(read_line()).
+
+%% Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+% -spec xa_uxd_eval_tc_mode(string()) -> any().
+xa_uxd_eval_tc_mode(Line) ->
+    Pres = xa_std_parse_lisp_try(Line),
+    case (not (al_at(Pres, 0) =:= ok)) of
+        true -> nil;
+        false ->
+            Parsed = al_at(Pres, 1),
+            case (al_pairp(al_car(Parsed)) andalso
+                al_null(al_cdr(Parsed)) andalso
+                (al_car(al_car(Parsed)) =:= eval)) of
+                true ->
+                    V = xa_nth_safe(7, al_car(Parsed)),
+                    case (V =:= strict) of
+                        true -> strict;
+                        false -> case (not (V =:= nil orelse V =:= [])) of
+                            true -> true;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
+% !caps: (!exec !net)
+% -spec xa_uxd_handle_eval(any(), string()) -> any().
+xa_uxd_handle_eval(Cfd, Line) ->
+    Tcm = xa_uxd_eval_tc_mode(Line),
+    Cmd = case (Tcm =:= strict) of
+        true -> "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker";
+        false -> case (not (Tcm =:= nil orelse Tcm =:= [])) of
+            true -> "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker";
+            false -> "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"
+        end
+    end,
+    Res = sys_exec(["/bin/sh", "-c", Cmd], (Line ++ "\n")),
+    Out = al_car(al_cdr(Res)),
+    case ((al_car(Res) =:= 0) andalso (al_len(Out) > 0) andalso (al_len(Out) =< 262144)) of
+        true -> xa_uxd_reply_close(Cfd, (xa_uxd_one_line(Out) ++ "\n"));
+        false -> xa_uxd_reply_close(Cfd, "ERR eval worker failed or exceeded a resource limit\n")
+    end.
+
+%% Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
+%% and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
+% !caps: (!try !fs !jit)
+% -spec xa_uxd_prep_compile(string(), any()) -> any().
+xa_uxd_prep_compile(Line, Fingerprint) ->
+    Pres = xa_std_parse_lisp_try(Line),
+    case (not (al_at(Pres, 0) =:= ok)) of
+        true -> al_cons(nil, "parse error");
+        false ->
+            Parsed = al_at(Pres, 1),
+            case (not (al_pairp(al_car(Parsed)) andalso
+                al_null(al_cdr(Parsed)) andalso
+                (al_car(al_car(Parsed)) =:= 'compile-v2'))) of
+                true -> al_cons(nil, "bad compile request");
+                false ->
+                    Req = al_car(Parsed),
+                    Rres = al_try(fun() -> xa_uxd_read_compile_req(Req, Fingerprint) end),
+                    case (not (al_at(Rres, 0) =:= ok)) of
+                        true -> al_cons(nil, xa_uxd_err_text(al_at(Rres, 1)));
+                        false -> case al_null(al_car(al_at(Rres, 1))) of
+                            true -> al_cons(nil, al_cdr(al_at(Rres, 1)));
+                            false -> Ures = xa_expand_user_macros_try(al_cdr(al_at(Rres, 1))),
+                            case al_null(al_car(Ures)) of
+                                true -> Ures;
+                                false -> [true | al_cons(Req, al_cdr(Ures))]
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
+%% requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+% !caps: (!exec !net)
+xa_uxd_dispatch_control(Cfd, Line, Fingerprint) ->
+    case (Line =:= "(ping)") of
+        true -> _ = xa_uxd_reply_close(Cfd, "PONG\n"),
+        true;
+        false -> case (Line =:= "(identity)") of
+            true -> _ = xa_uxd_reply_close(Cfd, ("PONG " ++ (Fingerprint ++ "\n"))),
+            true;
+            false -> case (Line =:= "(quit)") of
+                true -> _ = xa_uxd_reply_close(Cfd, "BYE\n"),
+                nil;
+                false -> case (al_len(Line) > 65535) of
+                    true -> _ = xa_uxd_reply_close(Cfd, "ERR daemon request too large\n"),
+                    true;
+                    false -> case al_truthy(string_eq_at(Line, 0, "(eval ")) of
+                        true -> _ = xa_uxd_handle_eval(Cfd, Line),
+                        true;
+                        false -> case al_truthy(string_eq_at(Line, 0, "(compile-v2 ")) of
+                            true -> compile;
+                            false -> _ = xa_uxd_reply_close(Cfd, "ERR unknown command\n"),
+                            true
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
+% !caps: (!exec !net !try !fs !jit)
+xa_uxd_dispatch_air(Cfd, Line, Fingerprint) ->
+    Ctl = xa_uxd_dispatch_control(Cfd, Line, Fingerprint),
+    case (not (Ctl =:= compile)) of
+        true -> Ctl;
+        false ->
+            Pr = xa_uxd_prep_compile(Line, Fingerprint),
+            _ = xa_uxd_reply_close(
+                Cfd,
+                case al_truthy(al_car(Pr)) of
+                    true -> xa_uxd_compile_air_reply(al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)));
+                    false -> xa_uxd_err_line(al_cdr(Pr))
+                end
+            ),
+            true
+    end.
+
+%% Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+% !caps: (!net !fs)
+xa_uxd_shutdown(Lfd, SockPath) ->
+    _ = unix_close(Lfd),
+    _2 = sys_unlink(SockPath),
+    0.
+
+%% Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
+% !caps: (!exec !net !try !fs !jit)
+xa_uxd_loop_air(Lfd, SockPath, Fingerprint) ->
+    Cfd = unix_accept(Lfd),
+    case (Cfd =:= nil orelse Cfd =:= []) of
+        true -> xa_uxd_shutdown(Lfd, SockPath);
+        false ->
+            Line = unix_read_line_bounded(Cfd, 65535, 2000),
+            case ((Line =:= nil orelse Line =:= []) orelse (al_len(Line) =:= 0)) of
+                true -> _ = unix_close(Cfd),
+                xa_uxd_loop_air(Lfd, SockPath, Fingerprint);
+                false -> case al_truthy(xa_uxd_dispatch_air(Cfd, Line, Fingerprint)) of
+                    true -> xa_uxd_loop_air(Lfd, SockPath, Fingerprint);
+                    false -> xa_uxd_shutdown(Lfd, SockPath)
+                end
+            end
+    end.
+
+%% Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
+% !caps: !exec
+xa_uxd_self_fingerprint() ->
+    Identity = sys_exec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""], ""),
+    case (not (al_car(Identity) =:= 0)) of
+        true -> error("could not fingerprint running compiler");
+        false ->
+            Fp = al_car(al_cdr(Identity)),
+            al_sub(Fp, 0, (al_len(Fp) - 1))
+    end.
+
+%% Warm compiler daemon (`alien --daemon-start`): listens on `sock-path` and serves AIR x86-64 compiles, evals and
+%% control requests.
+% !caps: (!exec !net !try !fs !jit)
+xa_unix_daemon_serve_air(SockPath) ->
+    Fingerprint = xa_uxd_self_fingerprint(),
+    Lfd = unix_listen(SockPath),
+    case (Lfd =:= nil orelse Lfd =:= []) of
+        true -> error(("unix-listen failed: " ++ SockPath));
+        false -> xa_uxd_loop_air(Lfd, SockPath, Fingerprint)
+    end.
+
+%% Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
+xa_lean_nat(N) ->
+    case (is_number(N) andalso (N >= 0)) of
+        true -> al_str(N);
+        false -> "999"
+    end.
+
+%% Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
+xa_lean_int(N) ->
+    case al_null(is_number(N)) of
+        true -> "18446744073709551616";
+        false -> case (N < 0) of
+            true -> xa_cat3("(", al_str(N), ")");
+            false -> al_str(N)
+        end
+    end.
+
+%% Emit a `.invalidOp` Lean 4 `RawEncCheck` record so unrecognized/unresolved IR opcodes fail verification closed.
+xa_lean_push_invalid(Op, Acc) ->
+    al_cons((".invalidOp " ++ xa_lean_nat(Op)), Acc).
+
+%% Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
+xa_lean_push_br(Op, Lbl, Nextva, Tbl, Acc) ->
+    Dst = xa_sb_get_val(Lbl, Tbl),
+    case (Dst =:= nil orelse Dst =:= []) of
+        true -> xa_lean_push_invalid(Op, Acc);
+        false ->
+            Rel = (Dst - Nextva),
+            al_cons(xa_cat4(".branchRel ", xa_lean_nat(Op), " ", xa_lean_int(Rel)), Acc)
+    end.
+
+%% Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement.
+xa_lean_push_br8(Op, Lbl, Nextva, Tbl, Acc) ->
+    Dst = xa_sb_get_val(Lbl, Tbl),
+    case (Dst =:= nil orelse Dst =:= []) of
+        true -> xa_lean_push_invalid(Op, Acc);
+        false ->
+            Rel = (Dst - Nextva),
+            al_cons(xa_cat4(".branchRel8 ", xa_lean_nat(Op), " ", xa_lean_int(Rel)), Acc)
+    end.
+
+%% Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
+xa_lean_push_regreg(Op, Dst, Src, Acc) ->
+    al_cons(xa_cat5(".regReg ", xa_lean_nat(Op), " ", xa_lean_nat(Dst), (" " ++ xa_lean_nat(Src))), Acc).
+
+%% Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
+xa_lean_push_regmem(Op, Reg, Base, Disp, Acc) ->
+    P1 = xa_cat5(".regMem ", xa_lean_nat(Op), " ", xa_lean_nat(Reg), " "),
+    al_cons(xa_cat4(P1, xa_lean_nat(Base), " ", xa_lean_int(Disp)), Acc).
+
+%% Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
+%% `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
+xa_lean_push_memimm(Op, Base, Disp, Imm, Acc) ->
+    P1 = xa_cat5(".memImm32 ", xa_lean_nat(Op), " ", xa_lean_nat(Base), " "),
+    al_cons(xa_cat4(P1, xa_lean_int(Disp), " ", xa_lean_int(Imm)), Acc).
+
+%% Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
+xa_lean_push_sib(Op, Reg, Base, Idx, Scale, Disp, Acc) ->
+    P1 = xa_cat5(".sibOp ", xa_lean_nat(Op), " ", xa_lean_nat(Reg), " "),
+    P2 = xa_cat5(xa_lean_nat(Base), " ", xa_lean_nat(Idx), " ", xa_lean_nat(Scale)),
+    al_cons(xa_cat4(P1, P2, " ", xa_lean_int(Disp)), Acc).
+
+%% Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices.
+xa_lean_push_vex(Op, Dst, Src1, Src2, Acc) ->
+    P1 = xa_cat5(".vexOp ", xa_lean_nat(Op), " ", xa_lean_nat(Dst), " "),
+    al_cons(xa_cat4(P1, xa_lean_nat(Src1), " ", xa_lean_nat(Src2)), Acc).
+
+%% Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate.
+xa_lean_push_veximm(Op, Dst, Src, Imm8, Acc) ->
+    P1 = xa_cat5(".vexImm ", xa_lean_nat(Op), " ", xa_lean_nat(Dst), " "),
+    al_cons(xa_cat4(P1, xa_lean_nat(Src), " ", xa_lean_nat(Imm8)), Acc).
+
+%% Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction.
+xa_lean_push_aluimm(Op, Dst, Imm, Acc) ->
+    P1 = xa_cat5(".aluImm32 ", xa_lean_nat(Op), " ", xa_lean_nat(Dst), " "),
+    al_cons((P1 ++ xa_lean_int(Imm)), Acc).
+
+%% Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction.
+xa_lean_push_shiftimm(Op, Dst, Imm, Acc) ->
+    P1 = xa_cat5(".shiftImm ", xa_lean_nat(Op), " ", xa_lean_nat(Dst), " "),
+    al_cons((P1 ++ xa_lean_int(Imm)), Acc).
+
+%% Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
+xa_lean_push_movimm(Dst, Imm, Acc) ->
+    al_cons(xa_cat4(".movImm64 ", xa_lean_nat(Dst), " ", xa_lean_int(Imm)), Acc).
+
+%% Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
+%% (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
+%% `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
+xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105 -> Acc;
+        47 -> case (not al_truthy(xa_sb_has_p(al_nth(1, Ins), Tbl))) of
+            true -> xa_lean_push_invalid(47, Acc);
+            false -> Acc
+        end;
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 79; AlCase_2 =:= 80; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 84; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 91; AlCase_2 =:= 92; AlCase_2 =:= 93; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 132; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 156; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 163; AlCase_2 =:= 168 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        AlCase_3 when AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 81; AlCase_3 =:= 95; AlCase_3 =:= 97; AlCase_3 =:= 106; AlCase_3 =:= 111; AlCase_3 =:= 114; AlCase_3 =:= 121; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 134; AlCase_3 =:= 135; AlCase_3 =:= 143 -> xa_lean_push_regmem(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        AlCase_4 when AlCase_4 =:= 3; AlCase_4 =:= 39; AlCase_4 =:= 72; AlCase_4 =:= 73; AlCase_4 =:= 74; AlCase_4 =:= 96; AlCase_4 =:= 98; AlCase_4 =:= 107; AlCase_4 =:= 115; AlCase_4 =:= 122; AlCase_4 =:= 128; AlCase_4 =:= 136; AlCase_4 =:= 144; AlCase_4 =:= 151 -> xa_lean_push_regmem(Op, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
+        4 -> xa_lean_push_movimm(al_nth(1, Ins), al_nth(2, Ins), Acc);
+        142 -> xa_lean_push_memimm(142, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        5 -> xa_lean_push_br(5, al_nth(2, Ins), (Va + 6), Tbl, Acc);
+        6 -> xa_lean_push_br8(6, al_nth(2, Ins), (Va + 2), Tbl, Acc);
+        7 -> xa_lean_push_br(7, al_nth(1, Ins), (Va + 5), Tbl, Acc);
+        8 -> xa_lean_push_br8(8, al_nth(1, Ins), (Va + 2), Tbl, Acc);
+        9 -> xa_lean_push_br(9, al_nth(1, Ins), (Va + 5), Tbl, Acc);
+        AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 13; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33; AlCase_5 =:= 70 -> xa_lean_push_aluimm(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        AlCase_6 when AlCase_6 =:= 15; AlCase_6 =:= 16 -> A1 = xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(1, Ins), Acc),
+        xa_lean_push_br(Op, al_nth(2, Ins), (Va + 7), Tbl, A1);
+        17 -> A1_1 = xa_lean_push_regreg(17, al_nth(2, Ins), al_nth(2, Ins), Acc),
+        xa_lean_push_br(17, al_nth(1, Ins), (Va + 7), Tbl, A1_1);
+        AlCase_7 when AlCase_7 =:= 18; AlCase_7 =:= 19; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 59; AlCase_7 =:= 60; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 63; AlCase_7 =:= 64; AlCase_7 =:= 65; AlCase_7 =:= 66; AlCase_7 =:= 67; AlCase_7 =:= 138 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(1, Ins), Acc);
+        20 -> xa_lean_push_aluimm(20, 0, al_nth(1, Ins), Acc);
+        AlCase_8 when AlCase_8 =:= 34; AlCase_8 =:= 35; AlCase_8 =:= 36; AlCase_8 =:= 137 -> xa_lean_push_shiftimm(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        40 -> xa_lean_push_sib(40, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 0, xa_idx_disp(Ins), Acc);
+        41 -> xa_lean_push_sib(41, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 0, xa_idx_disp(Ins), Acc);
+        42 -> xa_lean_push_sib(42, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 2, xa_idx_disp(Ins), Acc);
+        120 -> xa_lean_push_sib(120, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 2, xa_idx_disp(Ins), Acc);
+        43 -> xa_lean_push_sib(43, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 2, xa_idx_disp(Ins), Acc);
+        44 -> xa_lean_push_sib(44, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 3, xa_idx_disp(Ins), Acc);
+        45 -> xa_lean_push_sib(45, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 3, xa_idx_disp(Ins), Acc);
+        71 -> xa_lean_push_aluimm(71, al_nth(2, Ins), al_nth(1, Ins), Acc);
+        AlCase_9 when AlCase_9 =:= 76; AlCase_9 =:= 145 -> xa_lean_push_regreg(Op, al_nth(2, Ins), al_nth(3, Ins), Acc);
+        148 -> xa_lean_push_sib(
+            148,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            al_nth(4, Ins),
+            al_nth(5, Ins),
+            Acc
+        );
+        77 -> A1_2 = xa_lean_push_regreg(77, al_nth(1, Ins), al_nth(2, Ins), Acc),
+        xa_lean_push_aluimm(77, al_nth(1, Ins), al_nth(3, Ins), A1_2);
+        AlCase_10 when AlCase_10 =:= 108; AlCase_10 =:= 109; AlCase_10 =:= 110; AlCase_10 =:= 113; AlCase_10 =:= 123; AlCase_10 =:= 124; AlCase_10 =:= 125; AlCase_10 =:= 129; AlCase_10 =:= 130; AlCase_10 =:= 131; AlCase_10 =:= 161; AlCase_10 =:= 162 -> xa_lean_push_vex(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        AlCase_11 when AlCase_11 =:= 112; AlCase_11 =:= 155; AlCase_11 =:= 157 -> xa_lean_push_veximm(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        164 -> xa_lean_push_vex(164, al_nth(1, Ins), al_nth(2, Ins), al_nth(2, Ins), Acc);
+        140 -> xa_lean_push_regreg(140, al_nth(2, Ins), al_nth(2, Ins), Acc);
+        141 -> xa_lean_push_regreg(141, al_nth(1, Ins), al_nth(1, Ins), Acc);
+        150 -> xa_lean_push_memimm(150, 0, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        _ -> xa_lean_push_invalid(Op, Acc)
+    end.
+
+%% Walk relaxed IR instructions tracking byte offsets to accumulate Lean 4 `RawEncCheck` items.
+xa_lean_collect_ir_raw(Insts, Pos, Vbase, Tbl, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            Sz = xa_inst_size(Ins, Pos),
+            Va = al_wrap((Vbase + Pos)),
+            Nacc = xa_lean_inst_checks(Ins, Va, Tbl, Acc),
+            xa_lean_collect_ir_raw(al_cdr(Insts), al_wrap((Pos + Sz)), Vbase, Tbl, Nacc)
+    end.
+
+%% Collect Lean 4 `RawEncCheck` items for VEX/SIMD, SHA-NI, SIB, and extended runtime instructions emitted by the shared runtime.
+xa_lean_collect_rt_vex_loop(Insts, Pos, Vbase, Tbl, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            Sz = xa_inst_size(Ins, Pos),
+            Op = al_car(Ins),
+            case (((Op >= 106) andalso (Op =< 135)) orelse
+                (Op =:= 142) orelse
+                ((Op >= 151) andalso (Op =< 163)) orelse
+                ((Op >= 40) andalso (Op =< 45))) of
+                true ->
+                    Va = al_wrap((Vbase + Pos)),
+                    Nacc = xa_lean_inst_checks(Ins, Va, Tbl, Acc),
+                    xa_lean_collect_rt_vex_loop(al_cdr(Insts), al_wrap((Pos + Sz)), Vbase, Tbl, Nacc);
+                false -> xa_lean_collect_rt_vex_loop(al_cdr(Insts), al_wrap((Pos + Sz)), Vbase, Tbl, Acc)
+            end
+    end.
+
+%% Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal.
+xa_lean_fmt_items_loop(Items, First, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> xa_join_rev(al_cons("  ]\n", Acc));
+        false ->
+            Pfx = case al_truthy(First) of
+                true -> "  [ ";
+                false -> "  , "
+            end,
+            xa_lean_fmt_items_loop(al_cdr(Items), nil, al_cons(xa_cat3(Pfx, al_car(Items), "\n"), Acc))
+    end.
+
+%% Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
+xa_lean_fmt_checks(Items) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> "  []\n";
+        false -> xa_lean_fmt_items_loop(Items, true, nil)
+    end.
+
+%% Wrap collected `RawEncCheck` items into a complete Lean 4 file proving `verifyRawIRStream` and `allRawEncBoundsOK`.
+xa_lean_format_live_ir(Items) ->
+    Hdr = "import alien_compiler_proofs\nopen AlienCompilerProofs\n\nnamespace AlienLiveIR\n\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\n\ndef liveIRChecks : List RawEncCheck :=\n",
+    Body = xa_lean_fmt_checks(Items),
+    Ftr = "\ntheorem live_ir_encoding_valid :\n    verifyRawIRStream liveIRChecks = true /\\\n    allRawEncBoundsOK liveIRChecks := by\n  have h : verifyRawIRStream liveIRChecks = true := by decide\n  exact And.intro h (verifyRawIRStream_sound liveIRChecks h)\n\n#print axioms live_ir_encoding_valid\n\nend AlienLiveIR\n",
+    xa_cat3(Hdr, Body, Ftr).
+
+%% Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
+xa_ir_sexp_esc_loop(S, I, Start, N, Acc) ->
+    case (I >= N) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> xa_cat3("\"", S, "\"");
+                false ->
+                    Tail = case (Start < N) of
+                        true -> al_cons(al_sub(S, Start, N), Acc);
+                        false -> Acc
+                    end,
+                    xa_join_rev(al_cons("\"", Tail))
+            end;
+        false ->
+            C = al_at(S, I),
+            Esc = case C of
+                92 -> "\\\\";
+                34 -> "\\\"";
+                10 -> "\\n";
+                13 -> "\\r";
+                9 -> "\\t";
+                _ -> nil
+            end,
+            case (Esc =:= nil orelse Esc =:= []) of
+                true -> xa_ir_sexp_esc_loop(S, al_wrap((I + 1)), Start, N, Acc);
+                false ->
+                    A1 = case (Acc =:= nil orelse Acc =:= []) of
+                        true -> al_cons("\"", Acc);
+                        false -> Acc
+                    end,
+                    A2 = case (Start < I) of
+                        true -> al_cons(al_sub(S, Start, I), A1);
+                        false -> A1
+                    end,
+                    xa_ir_sexp_esc_loop(S, al_wrap((I + 1)), al_wrap((I + 1)), N, al_cons(Esc, A2))
+            end
+    end.
+
+%% Serialize a string as a double-quoted escaped S-expression literal.
+xa_ir_sexp_esc(S) ->
+    xa_ir_sexp_esc_loop(S, 0, 0, al_len(S), nil).
+
+%% Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
+xa_ir_sexp_arg(V) ->
+    case is_number(V) of
+        true -> al_str(V);
+        false -> case is_list(V) of
+            true -> xa_ir_sexp_esc(V);
+            false -> case (V =:= nil orelse V =:= []) of
+                true -> "nil";
+                false -> case (V =:= true) of
+                    true -> "t";
+                    false -> case is_atom(V) of
+                        true -> al_str(V);
+                        false -> xa_ir_sexp_esc(al_str(V))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Format remaining operands of an instruction with 4+ arguments into an S-expression line.
+xa_ir_sexp_args_loop(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> xa_join_rev(al_cons(")\n", Acc));
+        false -> xa_ir_sexp_args_loop(al_cdr(Args), [xa_ir_sexp_arg(al_car(Args)) | al_cons(" ", Acc)])
+    end.
+
+%% Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length).
+xa_ir_sexp_inst(Ins) ->
+    Op = al_car(Ins),
+    case (Op =:= 48) of
+        true ->
+            Arg = al_nth(1, Ins),
+            N = case is_list(Arg) of
+                true -> al_len(Arg);
+                false -> case is_number(Arg) of
+                    true -> Arg;
+                    false -> 0
+                end
+            end,
+            xa_cat3("(48 ", al_str(N), ")\n");
+        false ->
+            Args = al_cdr(Ins),
+            case (Args =:= nil orelse Args =:= []) of
+                true -> xa_cat3("(", al_str(Op), ")\n");
+                false ->
+                    A0 = xa_ir_sexp_arg(al_car(Args)),
+                    R1 = al_cdr(Args),
+                    case (R1 =:= nil orelse R1 =:= []) of
+                        true -> xa_cat5("(", al_str(Op), " ", A0, ")\n");
+                        false ->
+                            A1 = xa_ir_sexp_arg(al_car(R1)),
+                            R2 = al_cdr(R1),
+                            case (R2 =:= nil orelse R2 =:= []) of
+                                true -> xa_cat4(xa_cat4("(", al_str(Op), " ", A0), " ", A1, ")\n");
+                                false ->
+                                    A2 = xa_ir_sexp_arg(al_car(R2)),
+                                    R3 = al_cdr(R2),
+                                    case (R3 =:= nil orelse R3 =:= []) of
+                                        true -> xa_cat4(xa_cat4("(", al_str(Op), " ", A0), xa_cat3(" ", A1, " "), A2, ")\n");
+                                        false -> xa_ir_sexp_args_loop(Args, [al_str(Op) | ["("]])
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Serialize a list of IR instructions into an S-expression list body.
+xa_ir_sexp_list_loop(Insts, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> xa_join_rev(al_cons(")", Acc));
+        false -> xa_ir_sexp_list_loop(al_cdr(Insts), al_cons(xa_ir_sexp_inst(al_car(Insts)), Acc))
+    end.
+
+%% Serialize an IR instruction sequence as a parenthesized S-expression list.
+xa_ir_sexp_list(Insts) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> "()";
+        false -> xa_ir_sexp_list_loop(Insts, ["(\n"])
+    end.
+
+%% Assemble a raw code-IR instruction list directly into a minimal packed ELF64 binary (used by encoder/oracle tests).
+xa_assemble_raw_ir_elf(Codeinsts) ->
+    xa_emit_elf_packed(Codeinsts, nil, 0).
+
+%% Emit GNU assembler (`.s`) text for a raw code-IR instruction list to `out-path`.
+% !caps: !fs-rw
+xa_emit_raw_ir_gas_to(Codeinsts, OutPath) ->
+    Txt = xa_emit_gas(Codeinsts, nil, 0),
+    _ = write_file(OutPath, Txt),
+    "OK".
+
+%% Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
+xa_enc_chunk_len(Ch) ->
+    case is_list(Ch) of
+        true -> al_len(Ch);
+        false -> case (Ch < 0) of
+            true -> (0 - Ch);
+            false -> (Ch bsr 56)
+        end
+    end.
+
+%% Sum the encoded byte lengths of all chunks produced for a single IR instruction.
+xa_enc_chunks_len(Chs, Acc) ->
+    case (Chs =:= nil orelse Chs =:= []) of
+        true -> Acc;
+        false -> xa_enc_chunks_len(al_cdr(Chs), (Acc + xa_enc_chunk_len(al_car(Chs))))
+    end.
+
+%% Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
+xa_check_enc_sizes_loop(Insts, Pos, Codeend, Tbl, Idx) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true ->
+            case (not (Pos =:= Codeend)) of
+                true -> error(xa_cat4("enc-size total mismatch: pos=", al_str(Pos), " codeend=", al_str(Codeend)));
+                false -> ("OK:" ++ al_str(Idx))
+            end;
+        false ->
+            Ins = al_car(Insts),
+            Sz = xa_inst_size(Ins, Pos),
+            Va = (4194304 + Pos),
+            Chs = xa_enc_inst_raw(Ins, Va, Tbl, nil),
+            Actual = xa_enc_chunks_len(Chs, 0),
+            case (not (Actual =:= Sz)) of
+                true ->
+                    error(xa_cat5(
+    xa_cat4("enc-size mismatch at idx=", al_str(Idx), " op=", al_str(al_car(Ins))),
+    " expected=",
+    al_str(Sz),
+    " actual=",
+    al_str(Actual)
+));
+                false -> xa_check_enc_sizes_loop(al_cdr(Insts), (Pos + Sz), Codeend, Tbl, (Idx + 1))
+            end
+    end.
+
+%% Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
+xa_check_enc_sizes(Codeinsts) ->
+    Ninsts = xa_norm_insts(Codeinsts),
+    Rel = xa_relax_code_chunk(Ninsts, 176, 4194304, nil),
+    Codeend = al_car(Rel),
+    Tbl1 = al_nth(1, Rel),
+    Rcode = al_nth(2, Rel),
+    xa_check_enc_sizes_loop(Rcode, 176, Codeend, Tbl1, 0).
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

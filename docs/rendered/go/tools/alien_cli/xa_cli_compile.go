@@ -521,7 +521,7 @@ func xacStrLtP(a string, b string, i int64) bool {
 }
 
 // Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-// shards, plus `xa_comp_mod.aln` (trampolines).
+// shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
 func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
 	if (names == nil) {
 		return acc
@@ -533,6 +533,7 @@ func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
 				if (stringp(n) &&
 					alTruthy(xacStrEndsWithP(n, ".aln")) &&
 					(alEqual(n, "xa_comp_mod.aln") ||
+						alTruthy(xacStartsWithP(n, "xa_comp_mod_")) ||
 						(alTruthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0) < 0)))) {
 					return xacStrInsert(n, acc)
 				} else {

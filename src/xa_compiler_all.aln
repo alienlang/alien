@@ -226824,6 +226824,8 @@ zE U2 ^ !zE0 #AA
 
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+;;; Split across xa_comp_mod_{xao,iface,macro,mprelude,mir,tramp,m4b,obj}.aln (Wave R4a); this core shard keeps the
+;;; module/ctx flags, shared codegen helpers, JIT compile entrypoints and the x86-64 JIT link helpers.
 
 ;; List of strings used across compiler-driver symbol, export, and path tables.
 (type xa-comp-str-list (list str))
@@ -228617,6 +228619,305 @@ zE U2 ^ !zE0 #AA
     (air-x64 (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
     (else (error "xa-jit-compile-sandbox: the JIT host runtime carries no architecture marker"))))
 
+;;; ============================================================================
+;;; x86-64 JIT Link Helpers & Overlapped Demand Compile (xa-jit-compile, xa-jit-compile-demand)
+;;; ============================================================================
+
+;; The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
+;; and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string
+;; comparison or hashing) that walks the ~1,170-entry runtime alist in registers; it takes `(car (car cell))` of every
+;; cell it passes, so a malformed alist raises exactly where a name-comparing walk would.
+(def- xa-jit-sym-skip (symalist lmask)
+  (if (null symalist)
+    nil
+    (let ((nm (car (car symalist))))
+      (if (and (stringp nm)
+               (let ((n (string-length nm)))
+                 (or (fx>= n 60) (not (fx= (fxand lmask (fxshl 1 n)) 0)))))
+        symalist
+        (xa-jit-sym-skip (cdr symalist) lmask)))))
+
+;; Bit `n` of the result is set for every name length `n` < 60 in `names`; -1 (every bit) once a name is 60 bytes or
+;; longer, so `xa-jit-sym-skip` can rule out an alist entry by its length alone without missing a needed name.
+(def- xa-jit-sym-len-mask (names mask)
+  (cond
+    ((null names) mask)
+    ((fx< mask 0) mask)
+    (t
+     (let ((n (string-length (car names))))
+       (xa-jit-sym-len-mask (cdr names) (if (fx< n 60) (fxor mask (fxshl 1 n)) -1))))))
+
+;; Bind the host symbols in `need` to their `rt_jit_symtab` addresses in one walk over `symalist`, inserting exactly
+;; what `xa-be-x64-jit-ext-need` inserts in the same order (only names in `need`; a later duplicate wins), so the
+;; external table and the linked bytes are identical. `xa-jit-sym-skip` passes over every entry whose name length bit
+;; is clear in `lmask` (`xa-jit-sym-len-mask` of the needed names) without hashing its name: a unit typically needs a
+;; handful of the ~1,170 host symbols, so only the few same-length names reach the string-keyed `need` probe.
+(def- xa-jit-ext-bind (symalist need lmask tbl)
+  (let ((c (xa-jit-sym-skip symalist lmask)))
+    (if (null c)
+      tbl
+      (let* ((ent (car c))
+             (nm (car ent)))
+        (xa-jit-ext-bind (cdr c) need lmask (if (has need nm) (put tbl nm (cdr ent)) tbl))))))
+
+;; The external table of a unit needing the host symbols in `need` (empty when it needs none).
+(def xa-jit-ext-table (symalist need)
+  (if (fx= (map-len need) 0)
+    (map)
+    (xa-jit-ext-bind symalist need (xa-jit-sym-len-mask (map-keys need) 0) (map))))
+
+;; `xa-be-x64-emit-jit` (keep the two in step) with the host-symbol table bound by `xa-jit-ext-table`: links user, init
+;; and top-level IR plus data into a W^X JIT package at `jitvbase` (user functions precede `xa_init_program`, top-level
+;; code and far veneers follow it). The table holds only the externals the unit references (per call, nothing shared
+;; or stale across threads or units) and doubles as the assembler seed, so the package is byte-identical to the
+;; backend entry's (`xa-compile-air-x64-to-jit`).
+(def xa-jit-x64-emit (u-irs init-ir top-irs udata symalist jitvbase)
+  (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
+         (init-n (xa-norm-insts init-ir))
+         (top-n (xa-be-x64-jit-norm-irs top-irs nil))
+         (udata-n (xa-norm-insts udata))
+         (local-lbls (->> (map)
+                       (xa-be-x64-jit-collect-irs-lbls u-n)
+                       (xa-be-x64-jit-collect-lbls init-n)
+                       (xa-be-x64-jit-collect-irs-lbls top-n)
+                       (xa-be-x64-jit-collect-lbls udata-n)))
+         (need (->> (map)
+                 (xa-be-x64-jit-need-irs u-n local-lbls)
+                 (xa-be-x64-jit-need-lbls init-n local-lbls)
+                 (xa-be-x64-jit-need-irs top-n local-lbls)
+                 (xa-be-x64-jit-need-lbls udata-n local-lbls)))
+         (ext-tbl (xa-jit-ext-table symalist need))
+         (jc (list local-lbls ext-tbl jitvbase))
+         (sst0 (xa-stream-new 0 ext-tbl))
+         (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))
+         (r2 (xa-be-x64-jit-stream-irs (list init-n) jc (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 0 r1)))
+         (r3 (xa-be-x64-jit-stream-irs top-n jc (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 0 r2)))
+         (ven-rev (nth 3 r3))
+         (sst4 (if (null ven-rev) (nth 0 r3) (xa-stream-add-ir (reverse ven-rev) jitvbase (nth 0 r3)))))
+    (xa-stream-finish-jit sst4 (xa-be-x64-jit-rewrite-data udata-n local-lbls ext-tbl nil) jitvbase)))
+
+;; `xa-be-x64-compile-jit-from-cmod` (keep the two in step) linked by `xa-jit-x64-emit`: lowers a prepared cmod through
+;; AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for sandboxes) to x86-64 and links a W^X
+;; JIT package; the top-level function and its lifted lambdas are split past `xa_init_program` like the AOT layout.
+(def xa-jit-x64-from-cmod (cmod0 symalist jitvbase)
+  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
+         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hfuncs0 (xa-air-mod-funcs hmod))
+         (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
+         (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
+         (data-map (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)))
+         (sb (not (null (xa-cmod-sandbox-p cmod0b))))
+         (lmod (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod nil hmod)))
+         (target (xa-air-ra-target-x64))
+         (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+         (upr (xa-be-x64-jit-compile-irs (car f-sp) fn-lbl-map data-map cmod0b sb sb (not sb) target nil))
+         (tpr (xa-be-x64-jit-compile-irs (cdr f-sp) fn-lbl-map data-map (cdr upr) sb sb nil target nil))
+         (ipr (xa-be-x64-jit-init-program-ir (cdr tpr) top-fn fn-lbl-map)))
+    (xa-jit-x64-emit (car upr) (cdr ipr) (car tpr) (xa-build-user-data (car ipr)) symalist jitvbase)))
+
+;; x86-64 W^X JIT compile of raw forms (the backend's whole-program JIT front end, then `xa-jit-x64-from-cmod`).
+(def xa-jit-x64-compile (forms symalist jitvbase) (!jit !io !try)
+  (xa-jit-x64-from-cmod (car (xa-be-x64-jit-frontend forms)) symalist jitvbase))
+
+;; Front end of the overlapped demand compile from the prepared forms `mforms` through the function-caps check: scan,
+;; `&rest` lowering, export uniqueness and function caps, the steps `xa-be-x64-jit-frontend` runs between its stdlib
+;; prelude and its uniqueness check (keep the two in step; the canonical fallback calls that front end itself).
+(def xa-jit-aln-fe-mod (mforms) (!jit !io !try)
+  (let* ((no-tc (xa-cli-no-typecheck-p))
+         (strict-tc (xa-cli-strict-types-p))
+         (mod0a (xa-cmod-new))
+         (mod0 (if (or no-tc strict-tc) (xa-cmod-set-o2 mod0a (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre mforms mod0))))
+    (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)))
+
+;; `xa-prep-forms-with` of the user-macro-expanded forms for the overlapped compile, returning `(forms . rchk)`. With
+;; the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
+;; in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
+;; hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
+(def xa-jit-aln-prep-fast (uforms embed pm)
+  (if embed
+    (cons (xa-mod-localize-gen-privs (xa-prep-forms-with uforms t) pm) nil)
+    (let* ((flags (xa-fe-scan-forms-opts uforms nil))
+           (forms (if (not (equal (fxand flags 1) 0)) (xa-nvl-forms uforms) uforms))
+           (hasmod (not (equal (fxand flags 2) 0)))
+           (modded (if hasmod (xa-expand-modules forms) forms))
+           (expanded0
+             (cond
+               (hasmod (xa-expand-macros modded))
+               ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
+               ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
+               (t modded)))
+           (expanded (xa-mod-localize-gen-privs expanded0 pm)))
+      (cons expanded (list uforms expanded pm)))))
+
+;; Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
+;; check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
+;; raises and sends the compile down the canonical order; returns t.
+(def xa-jit-aln-chk-prep (rchk)
+  (cond
+    ((null rchk) t)
+    ((equal (xa-mod-localize-gen-privs (xa-prep-forms-with (nth 0 rchk) nil) (nth 2 rchk)) (nth 1 rchk)) t)
+    (t (error "xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with"))))
+
+;; Canonical demand compile of a checked module: the whole program `full` goes through the same AIR lowering call the
+;; whole-program compile makes when the shake drops anything, so every lowering diagnostic fires in code that never
+;; runs. A unit with FFI declarations, or whose lowered module `xa-jit-aln-whole-p` flags (codegen, link or init
+;; failures the shaken compile would skip), takes the whole-program compile; otherwise only the functions that `entry`
+;; and the top-level forms reach are lowered for codegen, optimized, register-allocated and JIT-compiled.
+(def xa-jit-aln-canon (full uforms symalist jitvbase entry)
+  (let ((kept (xa-jit-aln-demand-shake full uforms entry)))
+    (cond
+      ((fx= (xa-list-len (xa-cmod-xcmfunord kept)) (xa-list-len (xa-cmod-xcmfunord full)))
+       (xa-jit-x64-from-cmod kept symalist jitvbase))
+      ((xa-jit-aln-ffi-p full) (xa-jit-x64-from-cmod full symalist jitvbase))
+      ((eq (xa-jit-aln-diag full symalist) 'whole) (xa-jit-x64-from-cmod full symalist jitvbase))
+      (t (xa-jit-x64-from-cmod kept symalist jitvbase)))))
+
+;; Diagnostics half of a demand compile: lower the whole checked module with the whole-program compile's AIR lowering
+;; call (raising the same lowering diagnostics) and report `whole` when `xa-jit-aln-whole-p` finds a codegen, link or
+;; init failure the shaken compile would skip, else `kept`.
+(def xa-jit-aln-diag (full symalist)
+  (let* ((lr (xa-air-l-lower-mod-cmod-opts full (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0) (list "jit" t nil)))
+         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+    (if (xa-jit-aln-whole-p hmod symalist) 'whole 'kept)))
+
+;; `xa-jit-aln-whole-p` evidence of one slice of a module's scanned definitions, lowered exactly as
+;; `xa-air-l-lower-mod-cmod-opts` lowers them (the module's resolved signatures `fn-sigs`, FFI callback table `cbt`
+;; and options, fresh lowering state) and raising its first lowering error: the slice's `call.rt` target set (nil on
+;; an FFI call) consed with whether every data item it produced builds at JIT init.
+(def xa-jit-aln-diag-chunk (defs fn-sigs cbt pure-clo top-fn)
+  (if (null defs)
+    (cons (map) t)
+    (let* ((st0 (xa-air-l-mk-st fn-sigs cbt nil 0))
+           (st0a (xa-air-l-st-set-opts st0 pure-clo nil nil top-fn))
+           (lr (xa-air-l-lower-defs-loop defs st0a nil)))
+      (if (xa-air-err-p lr)
+        (error (cdr lr))
+        (cons (xa-jit-aln-scan-fns (car (cdr lr)) (map)) (xa-jit-aln-data-ok-p (cdr (cdr lr))))))))
+
+;; Add every key of the `call.rt` target set `m` to `acc`.
+(def xa-jit-aln-need-union (ks m acc)
+  (if (null ks) acc (xa-jit-aln-need-union (cdr ks) m (put acc (car ks) t))))
+
+;; `xa-jit-aln-whole-p` over the per-slice evidence `rs` of `xa-jit-aln-diag-chunk`: t on an FFI call, on data the init
+;; could reject, or when the slices' `call.rt` targets are not all bound in `symalist`.
+(def xa-jit-aln-diag-whole-p (rs symalist need)
+  (cond
+    ((null rs)
+     (if (fx= (map-len need) 0) nil (not (fx= (map-len (xa-jit-ext-table symalist need)) (map-len need)))))
+    ((null (car (car rs))) t)
+    ((not (cdr (car rs))) t)
+    (t (xa-jit-aln-diag-whole-p (cdr rs) symalist (xa-jit-aln-need-union (map-keys (car (car rs))) (car (car rs)) need)))))
+
+;; Parallel `xa-jit-aln-diag` of the overlapped demand compile: the whole-program AIR scan of `full` (closed-world
+;; analysis and resolved signatures, raising its diagnostics), then its definitions lowered as four LPT-balanced slices
+;; in one nested `par-let`, each returning only the small `xa-jit-aln-whole-p` evidence (no lowered CFG crosses
+;; threads). Lowering a definition depends only on the scan result, so a slice raises exactly the errors the
+;; sequential lowering raises for its definitions (the AOT build lowers whole programs the same way); the effect
+;; fixpoint that follows lowering only rewrites effect masks, which no part of the verdict reads.
+(def xa-jit-aln-diag-par (full symalist)
+  (let* ((op (xa-air-l-cmod-parse-opts (list "jit" t nil)))
+         (pure-clo (xa-air-l-cmod-pure-clo-p full (nth 1 op)))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0))
+         (sr (xa-air-l-scan-cmod full top-fn (nth 2 op))))
+    (if (xa-air-err-p sr)
+      (error (cdr sr))
+      (let* ((fn-sigs (nth 0 (cdr sr)))
+             (cbt (xa-air-l-cb-data-tbl (xa-ffi-collect-callback-map full)))
+             (ch (xa-air-lpt-partition (xa-air-weight-defs-loop (nth 1 (cdr sr)) nil) 4))
+             (rs (par-let ((r0 (xa-jit-aln-diag-chunk (nth 0 ch) fn-sigs cbt pure-clo top-fn))
+                           (r1 (xa-jit-aln-diag-chunk (nth 1 ch) fn-sigs cbt pure-clo top-fn))
+                           (r2 (xa-jit-aln-diag-chunk (nth 2 ch) fn-sigs cbt pure-clo top-fn))
+                           (r3 (xa-jit-aln-diag-chunk (nth 3 ch) fn-sigs cbt pure-clo top-fn)))
+                   (list r0 r1 r2 r3))))
+        (if (xa-jit-aln-diag-whole-p rs symalist (map)) 'whole 'kept)))))
+
+;; Deferred uniqueness check of the overlapped demand compile: `xa-check-unique-mod` validates and hands back its
+;; module unchanged, which this re-verifies (a check that rewrote its module raises here, so the compile falls back
+;; to the canonical order); returns t.
+(def xa-jit-aln-chk-unique (mod)
+  (if (eq (xa-check-unique-mod mod) mod) t (error "xa-jit-aln: the uniqueness check changed its module")))
+
+;; `xa-jit-x64-from-cmod` of `mod` overlapped with the deferred prelude, uniqueness and generic type checks:
+;; inside one `par-let` when `mod` compiles sequentially anyway, else after them on the calling thread (see
+;; `xa-jit-aln-par-min`).
+(def xa-jit-aln-checked-compile (rchk mod1c gchk mod symalist jitvbase)
+  (if (fx>= (xa-list-len (xa-cmod-xcmfunord mod)) (xa-jit-aln-par-min))
+    (let ((_c (par-let ((cr (xa-jit-aln-chk-prep rchk))
+                        (cu (xa-jit-aln-chk-unique mod1c))
+                        (cg (xa-air-run-deferred-chk gchk)))
+                (and cr cu cg))))
+      (xa-jit-x64-from-cmod mod symalist jitvbase))
+    (par-let ((cr (xa-jit-aln-chk-prep rchk))
+              (cu (xa-jit-aln-chk-unique mod1c))
+              (cg (xa-air-run-deferred-chk gchk))
+              (p (xa-jit-x64-from-cmod mod symalist jitvbase)))
+      p)))
+
+;; Unquoted AST weight of the functions `names` of a module (`funs` records, see `xa-air-expr-weight-loop`), added to
+;; `acc` and capped near `lim`.
+(def xa-jit-aln-mod-weight (names funs acc lim)
+  (if (or (null names) (fx>= acc lim))
+    acc
+    (let ((hit (xa-sb-get (car names) funs)))
+      (xa-jit-aln-mod-weight (cdr names) funs
+        (if (null hit) acc (xa-air-expr-weight-loop (list (nth 3 (cdr hit))) acc lim))
+        lim))))
+
+;; True when a checked demand module is large enough for the overlapped wave to pay for entering the worker pool
+;; (thread start-up, the shared-heap publication GC): 8192 weight units of whole-program diagnostics lowering, or 2048
+;; when the generic type checker (`gchk`, typically the embedded stdlib's typed helpers) rides along. Smaller units
+;; stay single-threaded.
+(def xa-jit-aln-overlap-worth-p (full gchk)
+  (let ((w (xa-jit-aln-mod-weight (xa-cmod-xcmfunord full) (xa-cmod-xcmfuns full) 0 8192)))
+    (or (fx>= w 8192) (and (not (null gchk)) (fx>= w 2048)))))
+
+;; Overlapped demand compile from the user-macro-expanded forms: the same front end and decisions as the canonical
+;; order (`xa-be-x64-jit-frontend`, `xa-jit-aln-canon`) on the same module, with the validation-only checks (the
+;; prelude's reserved-name check, uniqueness, and the generic type checker handed back by
+;; `xa-infer-types-mod-core`) deferred into one `par-let` wave together with the parallel whole-program diagnostics
+;; lowering and the speculative compile of the kept functions; a compile that turns out to need the whole program
+;; recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
+;; package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
+(def xa-jit-aln-overlap (uforms embed symalist jitvbase entry pm) (!jit !io !try)
+  (let* ((pr (xa-jit-aln-prep-fast uforms embed pm))
+         (rchk (cdr pr))
+         (mod1c (xa-jit-aln-fe-mod (car pr)))
+         (tr (xa-infer-types-mod-core (xa-infer-fixparams (xa-shake-mod mod1c nil)) t t t))
+         (full (car tr))
+         (gchk (cdr tr))
+         (kept (xa-jit-aln-demand-shake full uforms entry))
+         (nk (xa-list-len (xa-cmod-xcmfunord kept))))
+    (cond
+      ((not (xa-jit-aln-overlap-worth-p full gchk))
+       (let* ((_r (xa-jit-aln-chk-prep rchk))
+              (_u (xa-jit-aln-chk-unique mod1c))
+              (_g (xa-air-run-deferred-chk gchk)))
+         (xa-jit-aln-canon full uforms symalist jitvbase entry)))
+      ((fx= nk (xa-list-len (xa-cmod-xcmfunord full))) (xa-jit-aln-checked-compile rchk mod1c gchk kept symalist jitvbase))
+      ((xa-jit-aln-ffi-p full) (xa-jit-aln-checked-compile rchk mod1c gchk full symalist jitvbase))
+      ((fx>= nk (xa-jit-aln-par-min))
+       (let ((d (par-let ((cr (xa-jit-aln-chk-prep rchk))
+                          (cu (xa-jit-aln-chk-unique mod1c))
+                          (cg (xa-air-run-deferred-chk gchk))
+                          (w (xa-jit-aln-diag-par full symalist)))
+                  w)))
+         (xa-jit-x64-from-cmod (if (eq d 'whole) full kept) symalist jitvbase)))
+      (t
+       (let ((r (par-let ((cr (xa-jit-aln-chk-prep rchk))
+                          (cu (xa-jit-aln-chk-unique mod1c))
+                          (cg (xa-air-run-deferred-chk gchk))
+                          (w (xa-jit-aln-diag-par full symalist))
+                          (p (xa-jit-x64-from-cmod kept symalist jitvbase)))
+                  (cons w p))))
+         (if (eq (car r) 'whole) (xa-jit-x64-from-cmod full symalist jitvbase) (cdr r)))))))
+
+;;; xa_comp_mod_xao.aln -- XAO1/XAO6/XAO7 object text/data encoding, record formatting,
+;;; eta wrappers and AArch64 XAO compile (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;; Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 (def xa-xao-text-rel5 (opc lbl pos rem tbl chs defs rels)
   (if (not (xa-sb-has-p lbl tbl))
@@ -230294,6 +230595,10 @@ zE U2 ^ !zE0 #AA
 (def xa-compile-xao7-a64 (forms objid extforms) (!jit !io !try)
   (let ((u (xa-xao-unpack-extforms extforms)))
     (xa-compile-xao7-a64-core forms objid (car u) nil (cdr u))))
+
+;;; xa_comp_mod_iface.aln -- x86-64 AIR XAO1/XAO7 compilation, Wave-T9C trait/impl headers, XIF1 cross-module interface,
+;;; live compiler IR exporter for Lean 4 and IR dump/raw assembler exports (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ---------------------------------------------------------------------------
 ;;; x86-64 AIR XAO1 / XAO7 compilation (portable runtime + AIR x86-64 backend)
@@ -232191,6 +232496,10 @@ zE U2 ^ !zE0 #AA
          (rcode (nth 2 rel)))
     (xa-check-enc-sizes-loop rcode 176 codeend tbl1 0)))
 
+;;; xa_comp_mod_macro.aln -- Pure native multi-step defmacro expander (zero VM, --caps none xa-jit-sandbox)
+;;; (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;;; ============================================================================
 ;;; Pure Native Multi-Step defmacro Expander (Zero VM, --caps none xa-jit-sandbox)
 ;;; ============================================================================
@@ -234034,6 +234343,10 @@ zE U2 ^ !zE0 #AA
       (if (null nxt)
         (xa-fmt-src-prog-loop nxt (cons fstr acc) lp rp)
         (xa-fmt-src-prog-loop nxt (cons "\n\n" (cons fstr acc)) lp rp)))))
+
+;;; xa_comp_mod_mprelude.aln -- Cross-file .xao / manifest macro prelude and per-unit macro expansion
+;;; (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
 ;;; Cross-File .xao / Manifest Macro Prelude & Per-Unit Expansion
@@ -236009,6 +236322,10 @@ zE U2 ^ !zE0 #AA
          (_ (write-file out-path src)))
     "OK"))
 
+;;; xa_comp_mod_mir.aln -- AIR x86-64 MIR exporter for Lean 4, parallel AIR compile and
+;;; template link, AArch64 ELF drivers and M4b runtime data tables (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;;; --- Live AIR x86-64 MIR Exporter for the Lean 4 Encoding Validator ---
 
 ;; Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
@@ -237017,8 +237334,10 @@ zE U2 ^ !zE0 #AA
       (zero-bytes 2048)
       (label "rt_hs_slots")
       (zero-bytes 256)
-      (label "rt_unix_fd_tab") (zero-bytes 32768)
-      (label "rt_shm_tab") (zero-bytes 2048)
+      (label "rt_unix_fd_tab")
+      (zero-bytes 32768)
+      (label "rt_shm_tab")
+      (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
       (align8)
       (label "m4b_shani_shuf")
@@ -237060,8 +237379,18 @@ zE U2 ^ !zE0 #AA
     (xa-append-fast (xa-air-m4b-rt-data-pal) (reverse (xa-air-m4b-data-z "rt_pal_futex_table" 8192 (xa-asm nil (align8)))))
     (xa-air-m4b-rt-data-pal)))
 
+;;; xa_comp_mod_tramp.aln -- M4b x86-64 startup, CLI, closure, try/unwind, concurrency/sandbox and SHA-NI
+;;; trampoline IR builders (split from src/xa_comp_mod.aln, Wave R4a; `alien -g` maps these frames here)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;; Set up the native thread/heap and find xa-cli-main in the finished export table.
 (def xa-air-m4b-tramp-start-prefix-ir (acc)
+  (->> acc
+    xa-air-m4b-tramp-start-prefix-ir-a
+    xa-air-m4b-tramp-start-prefix-ir-b))
+
+;; Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`.
+(def xa-air-m4b-tramp-start-prefix-ir-a (acc)
   (xa-asm acc
     (label "_start")
     (mov-rm 7 4 0)
@@ -237157,7 +237486,11 @@ zE U2 ^ !zE0 #AA
     (label ".Lm4b_pre_nx")
     (add-ri 15 1)
     (jmp ".Lm4b_pre_lp")
-    (label ".Lm4b_pre_dn")
+    (label ".Lm4b_pre_dn")))
+
+;; Segment B of `xa-air-m4b-tramp-start-prefix-ir`: continues `_start` (`.Lm4b_env_nogc` .. `.Lm4b_chk_climain`).
+(def xa-air-m4b-tramp-start-prefix-ir-b (acc)
+  (xa-asm acc
     ;; Alloc 131072B TC via mmap + arch_prctl(ARCH_SET_GS=4097, tc)
     (mov-ri 7 0)
     (mov-ri 6 131072)
@@ -237303,8 +237636,15 @@ zE U2 ^ !zE0 #AA
 
 ;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 (def xa-air-m4b-tramp-cli-helpers-ir (acc)
+  (->> acc
+    xa-air-m4b-tramp-cli-helpers-ir-a
+    xa-air-m4b-tramp-cli-helpers-ir-b
+    xa-air-m4b-tramp-cli-helpers-ir-c))
+
+;; Segment A of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_detect_cpu_features`, `m4b_cstr_eq`.
+(def xa-air-m4b-tramp-cli-helpers-ir-a (acc)
   (xa-asm acc
-    ;; m4b_detect_cpu_features(): sets rt_has_sse42 (m4b_detect_sse42), rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
+    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
     (label "m4b_detect_cpu_features")
     (call "m4b_detect_sse42")
     (push 3)
@@ -237395,7 +237735,11 @@ zE U2 ^ !zE0 #AA
     (ret)
     (label ".Lm4b_ce_no")
     (mov-ri 0 0)
-    (ret)
+    (ret)))
+
+;; Segment B of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_cstr_len`, `m4b_write_u64`, `m4b_print_gc_stats`.
+(def xa-air-m4b-tramp-cli-helpers-ir-b (acc)
+  (xa-asm acc
     ;; m4b_cstr_len(rdi=s) -> rax
     (label "m4b_cstr_len")
     (mov-ri 0 0)
@@ -237497,7 +237841,11 @@ zE U2 ^ !zE0 #AA
     (add-ri 6 2)
     (call "rt_write_cstr")
     (pop 5)
-    (ret)
+    (ret)))
+
+;; Segment C of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_parse_cli_dashdash`.
+(def xa-air-m4b-tramp-cli-helpers-ir-c (acc)
+  (xa-asm acc
     ;; m4b_parse_cli_dashdash(): build rt_user_cli_list from args after "--"
     (label "m4b_parse_cli_dashdash")
     (push 5)
@@ -237555,6 +237903,17 @@ zE U2 ^ !zE0 #AA
 
 ;; Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 (def xa-air-m4b-tramp-cli-call-ir (acc)
+  (->> acc
+    xa-air-m4b-tramp-cli-call-ir-a
+    xa-air-m4b-tramp-cli-call-ir-b
+    xa-air-m4b-tramp-cli-call-ir-c
+    xa-air-m4b-tramp-cli-call-ir-d
+    xa-air-m4b-tramp-cli-call-ir-e
+    xa-air-m4b-tramp-cli-call-ir-f
+    xa-air-m4b-tramp-cli-call-ir-g))
+
+;; Segment A of `xa-air-m4b-tramp-cli-call-ir`: emits `m4b_run_cli_call`.
+(def xa-air-m4b-tramp-cli-call-ir-a (acc)
   (xa-asm acc
     ;; m4b_run_cli_call(): parse --call / --arg / --int-arg / --args / --bench / --gc-stats / --raw & invoke
     (label "m4b_run_cli_call")
@@ -237643,7 +238002,11 @@ zE U2 ^ !zE0 #AA
     (mov-rm 6 5 -16)
     (call "rt_b_cons")
     (mov-mr 5 -16 0)
-    (jmp ".Lm4b_cf_nx")
+    (jmp ".Lm4b_cf_nx")))
+
+;; Segment B of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_args` .. `.Lm4b_cf_raw`).
+(def xa-air-m4b-tramp-cli-call-ir-b (acc)
+  (xa-asm acc
     (label ".Lm4b_cf_args")
     (mov-rm 1 5 -40)
     (mov-rrip 9 "rt_cli_argv")
@@ -237738,7 +238101,11 @@ zE U2 ^ !zE0 #AA
     (jcc "e" ".Lm4b_cf_skipgc")
     (mov-ri 0 1)
     (mov-ripr "m4b_opt_raw" 0)
-    (jmp ".Lm4b_cf_nx")
+    (jmp ".Lm4b_cf_nx")))
+
+;; Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skipgc` .. `.Lm4b_cf_out`).
+(def xa-air-m4b-tramp-cli-call-ir-c (acc)
+  (xa-asm acc
     (label ".Lm4b_cf_skipgc")
     (mov-rm 1 5 -40)
     (mov-rrip 9 "rt_cli_argv")
@@ -237830,7 +238197,11 @@ zE U2 ^ !zE0 #AA
     (mov-rrip 9 "rt_cli_argv")
     (mov-rx64 0 9 1)
     (mov-ripr "m4b_opt_out_cstr" 0)
-    (jmp ".Lm4b_cf_nx")
+    (jmp ".Lm4b_cf_nx")))
+
+;; Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_outelf` .. `.Lm4b_cf_fmtp`).
+(def xa-air-m4b-tramp-cli-call-ir-d (acc)
+  (xa-asm acc
     (label ".Lm4b_cf_outelf")
     (mov-rm 1 5 -40)
     (mov-rrip 9 "rt_cli_argv")
@@ -237918,7 +238289,11 @@ zE U2 ^ !zE0 #AA
     (jcc "e" ".Lm4b_cf_compd")
     (mov-ri 0 1)
     (mov-ripr "m4b_opt_fmtprog" 0)
-    (jmp ".Lm4b_cf_nx")
+    (jmp ".Lm4b_cf_nx")))
+
+;; Segment E of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_compd` .. `.Lm4b_cf_sfile`).
+(def xa-air-m4b-tramp-cli-call-ir-e (acc)
+  (xa-asm acc
     (label ".Lm4b_cf_compd")
     (mov-rm 1 5 -40)
     (mov-rrip 9 "rt_cli_argv")
@@ -238019,7 +238394,11 @@ zE U2 ^ !zE0 #AA
     (mov-rrip 9 "rt_cli_argv")
     (mov-rx64 0 9 1)
     (mov-ripr "m4b_opt_sfile" 0)
-    (jmp ".Lm4b_cf_nx")
+    (jmp ".Lm4b_cf_nx")))
+
+;; Segment F of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
+(def xa-air-m4b-tramp-cli-call-ir-f (acc)
+  (xa-asm acc
     (label ".Lm4b_cf_skgc2")
     (mov-rm 1 5 -40)
     (mov-rrip 9 "rt_cli_argv")
@@ -238104,7 +238483,11 @@ zE U2 ^ !zE0 #AA
     (mov-rrip 1 "m4b_opt_bench")
     (cmp-ri 1 0)
     (jcc "g" ".Lm4b_rc_hi")
-    (mov-ri 1 1)
+    (mov-ri 1 1)))
+
+;; Segment G of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
+(def xa-air-m4b-tramp-cli-call-ir-g (acc)
+  (xa-asm acc
     (label ".Lm4b_rc_hi")
     (mov-mr 5 -48 1)
     (mov-mr 5 -56 1)
@@ -238232,7 +238615,13 @@ zE U2 ^ !zE0 #AA
                   (mov-rr 4 5)
                   (pop 5)
                   (ret)))))
-    (xa-asm acc1
+    (->> acc1
+      xa-air-m4b-tramp-clo-ir-opts-a
+      xa-air-m4b-tramp-clo-ir-opts-b)))
+
+;; Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo`.
+(def xa-air-m4b-tramp-clo-ir-opts-a (acc)
+  (xa-asm acc
     ;; rt_call_clo(rdi=clo, rsi=argc, rdx=argv)
     (label "rt_call_clo")
     (mov-rr 0 7)
@@ -238295,7 +238684,11 @@ zE U2 ^ !zE0 #AA
     (mov-rm 1 0 24)
     (label ".Lm4b_cclo_go")
     (jmp-r 11)
-    xa-air-rt-emit-tail-guard-x64-onto
+    xa-air-rt-emit-tail-guard-x64-onto))
+
+;; Segment B of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo_vec`.
+(def xa-air-m4b-tramp-clo-ir-opts-b (acc)
+  (xa-asm acc
     ;; rt_call_clo_vec(rdi=clo, rsi=args_vec)
     (label "rt_call_clo_vec")
     (mov-rr 0 7)
@@ -238369,7 +238762,7 @@ zE U2 ^ !zE0 #AA
     (label ".Lm4b_ccv_nomv")
     (mov-rr 4 5)
     (pop 5)
-    (ret))))
+    (ret)))
 
 ;; Emit default SysV M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` trampolines.
 (def xa-air-m4b-tramp-clo-ir (acc)
@@ -238837,6 +239230,13 @@ zE U2 ^ !zE0 #AA
 
 ;; Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 (def xa-air-m4b-tramp-par-sb-ir (acc)
+  (->> acc
+    xa-air-m4b-tramp-par-sb-ir-a
+    xa-air-m4b-tramp-par-sb-ir-b
+    xa-air-m4b-tramp-par-sb-ir-c))
+
+;; Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_clone_thread`, `rt_sb_longjmp`, `rt_jit_invoke_tramp`.
+(def xa-air-m4b-tramp-par-sb-ir-a (acc)
   (xa-asm acc
     ;; rt_clone_thread(rdi=entry, rsi=arg, rdx=child_stack_top, rcx=tc_ptr) -> rax=tid
     (label "rt_clone_thread")
@@ -238936,7 +239336,11 @@ zE U2 ^ !zE0 #AA
     (mov-mr 5 -112 11)
     (mov-rgs 11 344)
     (mov-mr 5 -120 11)
-    (mov-rgs 11 352)
+    (mov-rgs 11 352)))
+
+;; Segment B of `xa-air-m4b-tramp-par-sb-ir`: continues `rt_jit_invoke_tramp` (`.Lm4b_jit_stk` .. `.Lm4b_jit_invoke`).
+(def xa-air-m4b-tramp-par-sb-ir-b (acc)
+  (xa-asm acc
     (mov-mr 5 -128 11)
     (mov-rgs 11 360)
     (mov-mr 5 -136 11)
@@ -239029,7 +239433,11 @@ zE U2 ^ !zE0 #AA
     (mov-rgs 0 368)
     (cmp-ri 0 0)
     (jcc "e" ".Lm4b_jit_rst")
-    (mov-rr 13 0)
+    (mov-rr 13 0)))
+
+;; Segment C of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
+(def xa-air-m4b-tramp-par-sb-ir-c (acc)
+  (xa-asm acc
     (label ".Lm4b_jit_rst")
     (mov-rm 8 5 -112)
     (mov-gsr 320 8)
@@ -239135,7 +239543,7 @@ zE U2 ^ !zE0 #AA
     (pop 5)
     (ret)))
 
-;; Emit the SSE4.2 `rt_crc32c_hw` leaf, then the M4b x86-64 SHA-NI multi-block SHA-256 trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 ;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
 (def xa-air-m4b-tramp-shani-ir (acc)
   (xa-asm (xa-rt-crc32c-hw-onto acc)
@@ -239187,6 +239595,10 @@ zE U2 ^ !zE0 #AA
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()
   (xa-air-m4b-trampoline-ir-opts nil))
+
+;;; xa_comp_mod_m4b.aln -- Lazily fixed static quote images, startup init builder and M4b x86-64 ELF compilation drivers
+;;; (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
 ;;; Lazily fixed static quote images (M4b x86-64 par-fused builds)
@@ -241278,6 +241690,10 @@ zE U2 ^ !zE0 #AA
 (def xa-daemon-compile (forms _pfx) (!jit !io !try)
   (xa-compile-air-m4b-elf-packed forms))
 
+;;; xa_comp_mod_obj.aln -- Multi-target .o object compiler driver, defmacro scratch-sandbox demand shake and
+;;; module-preserving private-macro expansion (split from src/xa_comp_mod.aln, Wave R4a)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;;; ============================================================================
 ;;; Multi-Target Object (.o) Compiler Driver (x86-64/AArch64 ELF64 & Apple Mach-O)
 ;;; ============================================================================
@@ -242249,301 +242665,6 @@ zE U2 ^ !zE0 #AA
     (xa-dwarf-obj-cli-post opts out-obj)))
 
 ;;; ============================================================================
-;;; x86-64 JIT Link Helpers & Overlapped Demand Compile (xa-jit-compile, xa-jit-compile-demand)
-;;; ============================================================================
-
-;; The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
-;; and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string
-;; comparison or hashing) that walks the ~1,170-entry runtime alist in registers; it takes `(car (car cell))` of every
-;; cell it passes, so a malformed alist raises exactly where a name-comparing walk would.
-(def- xa-jit-sym-skip (symalist lmask)
-  (if (null symalist)
-    nil
-    (let ((nm (car (car symalist))))
-      (if (and (stringp nm)
-               (let ((n (string-length nm)))
-                 (or (fx>= n 60) (not (fx= (fxand lmask (fxshl 1 n)) 0)))))
-        symalist
-        (xa-jit-sym-skip (cdr symalist) lmask)))))
-
-;; Bit `n` of the result is set for every name length `n` < 60 in `names`; -1 (every bit) once a name is 60 bytes or
-;; longer, so `xa-jit-sym-skip` can rule out an alist entry by its length alone without missing a needed name.
-(def- xa-jit-sym-len-mask (names mask)
-  (cond
-    ((null names) mask)
-    ((fx< mask 0) mask)
-    (t
-     (let ((n (string-length (car names))))
-       (xa-jit-sym-len-mask (cdr names) (if (fx< n 60) (fxor mask (fxshl 1 n)) -1))))))
-
-;; Bind the host symbols in `need` to their `rt_jit_symtab` addresses in one walk over `symalist`, inserting exactly
-;; what `xa-be-x64-jit-ext-need` inserts in the same order (only names in `need`; a later duplicate wins), so the
-;; external table and the linked bytes are identical. `xa-jit-sym-skip` passes over every entry whose name length bit
-;; is clear in `lmask` (`xa-jit-sym-len-mask` of the needed names) without hashing its name: a unit typically needs a
-;; handful of the ~1,170 host symbols, so only the few same-length names reach the string-keyed `need` probe.
-(def- xa-jit-ext-bind (symalist need lmask tbl)
-  (let ((c (xa-jit-sym-skip symalist lmask)))
-    (if (null c)
-      tbl
-      (let* ((ent (car c))
-             (nm (car ent)))
-        (xa-jit-ext-bind (cdr c) need lmask (if (has need nm) (put tbl nm (cdr ent)) tbl))))))
-
-;; The external table of a unit needing the host symbols in `need` (empty when it needs none).
-(def xa-jit-ext-table (symalist need)
-  (if (fx= (map-len need) 0)
-    (map)
-    (xa-jit-ext-bind symalist need (xa-jit-sym-len-mask (map-keys need) 0) (map))))
-
-;; `xa-be-x64-emit-jit` (keep the two in step) with the host-symbol table bound by `xa-jit-ext-table`: links user, init
-;; and top-level IR plus data into a W^X JIT package at `jitvbase` (user functions precede `xa_init_program`, top-level
-;; code and far veneers follow it). The table holds only the externals the unit references (per call, nothing shared
-;; or stale across threads or units) and doubles as the assembler seed, so the package is byte-identical to the
-;; backend entry's (`xa-compile-air-x64-to-jit`).
-(def xa-jit-x64-emit (u-irs init-ir top-irs udata symalist jitvbase)
-  (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
-         (init-n (xa-norm-insts init-ir))
-         (top-n (xa-be-x64-jit-norm-irs top-irs nil))
-         (udata-n (xa-norm-insts udata))
-         (local-lbls (->> (map)
-                       (xa-be-x64-jit-collect-irs-lbls u-n)
-                       (xa-be-x64-jit-collect-lbls init-n)
-                       (xa-be-x64-jit-collect-irs-lbls top-n)
-                       (xa-be-x64-jit-collect-lbls udata-n)))
-         (need (->> (map)
-                 (xa-be-x64-jit-need-irs u-n local-lbls)
-                 (xa-be-x64-jit-need-lbls init-n local-lbls)
-                 (xa-be-x64-jit-need-irs top-n local-lbls)
-                 (xa-be-x64-jit-need-lbls udata-n local-lbls)))
-         (ext-tbl (xa-jit-ext-table symalist need))
-         (jc (list local-lbls ext-tbl jitvbase))
-         (sst0 (xa-stream-new 0 ext-tbl))
-         (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))
-         (r2 (xa-be-x64-jit-stream-irs (list init-n) jc (nth 1 r1) (nth 2 r1) (nth 3 r1) (nth 0 r1)))
-         (r3 (xa-be-x64-jit-stream-irs top-n jc (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 0 r2)))
-         (ven-rev (nth 3 r3))
-         (sst4 (if (null ven-rev) (nth 0 r3) (xa-stream-add-ir (reverse ven-rev) jitvbase (nth 0 r3)))))
-    (xa-stream-finish-jit sst4 (xa-be-x64-jit-rewrite-data udata-n local-lbls ext-tbl nil) jitvbase)))
-
-;; `xa-be-x64-compile-jit-from-cmod` (keep the two in step) linked by `xa-jit-x64-emit`: lowers a prepared cmod through
-;; AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for sandboxes) to x86-64 and links a W^X
-;; JIT package; the top-level function and its lifted lambdas are split past `xa_init_program` like the AOT layout.
-(def xa-jit-x64-from-cmod (cmod0 symalist jitvbase)
-  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
-         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
-         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
-         (hfuncs0 (xa-air-mod-funcs hmod))
-         (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
-         (data-map (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)))
-         (sb (not (null (xa-cmod-sandbox-p cmod0b))))
-         (lmod (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod nil hmod)))
-         (target (xa-air-ra-target-x64))
-         (f-sp (xa-air-split-top-fn (xa-air-mod-funcs lmod) top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
-         (upr (xa-be-x64-jit-compile-irs (car f-sp) fn-lbl-map data-map cmod0b sb sb (not sb) target nil))
-         (tpr (xa-be-x64-jit-compile-irs (cdr f-sp) fn-lbl-map data-map (cdr upr) sb sb nil target nil))
-         (ipr (xa-be-x64-jit-init-program-ir (cdr tpr) top-fn fn-lbl-map)))
-    (xa-jit-x64-emit (car upr) (cdr ipr) (car tpr) (xa-build-user-data (car ipr)) symalist jitvbase)))
-
-;; x86-64 W^X JIT compile of raw forms (the backend's whole-program JIT front end, then `xa-jit-x64-from-cmod`).
-(def xa-jit-x64-compile (forms symalist jitvbase) (!jit !io !try)
-  (xa-jit-x64-from-cmod (car (xa-be-x64-jit-frontend forms)) symalist jitvbase))
-
-;; Front end of the overlapped demand compile from the prepared forms `mforms` through the function-caps check: scan,
-;; `&rest` lowering, export uniqueness and function caps, the steps `xa-be-x64-jit-frontend` runs between its stdlib
-;; prelude and its uniqueness check (keep the two in step; the canonical fallback calls that front end itself).
-(def xa-jit-aln-fe-mod (mforms) (!jit !io !try)
-  (let* ((no-tc (xa-cli-no-typecheck-p))
-         (strict-tc (xa-cli-strict-types-p))
-         (mod0a (xa-cmod-new))
-         (mod0 (if (or no-tc strict-tc) (xa-cmod-set-o2 mod0a (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre mforms mod0))))
-    (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)))
-
-;; `xa-prep-forms-with` of the user-macro-expanded forms for the overlapped compile, returning `(forms . rchk)`. With
-;; the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
-;; in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
-;; hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
-(def xa-jit-aln-prep-fast (uforms embed pm)
-  (if embed
-    (cons (xa-mod-localize-gen-privs (xa-prep-forms-with uforms t) pm) nil)
-    (let* ((flags (xa-fe-scan-forms-opts uforms nil))
-           (forms (if (not (equal (fxand flags 1) 0)) (xa-nvl-forms uforms) uforms))
-           (hasmod (not (equal (fxand flags 2) 0)))
-           (modded (if hasmod (xa-expand-modules forms) forms))
-           (expanded0
-             (cond
-               (hasmod (xa-expand-macros modded))
-               ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
-               ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
-               (t modded)))
-           (expanded (xa-mod-localize-gen-privs expanded0 pm)))
-      (cons expanded (list uforms expanded pm)))))
-
-;; Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
-;; check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
-;; raises and sends the compile down the canonical order; returns t.
-(def xa-jit-aln-chk-prep (rchk)
-  (cond
-    ((null rchk) t)
-    ((equal (xa-mod-localize-gen-privs (xa-prep-forms-with (nth 0 rchk) nil) (nth 2 rchk)) (nth 1 rchk)) t)
-    (t (error "xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with"))))
-
-;; Canonical demand compile of a checked module: the whole program `full` goes through the same AIR lowering call the
-;; whole-program compile makes when the shake drops anything, so every lowering diagnostic fires in code that never
-;; runs. A unit with FFI declarations, or whose lowered module `xa-jit-aln-whole-p` flags (codegen, link or init
-;; failures the shaken compile would skip), takes the whole-program compile; otherwise only the functions that `entry`
-;; and the top-level forms reach are lowered for codegen, optimized, register-allocated and JIT-compiled.
-(def xa-jit-aln-canon (full uforms symalist jitvbase entry)
-  (let ((kept (xa-jit-aln-demand-shake full uforms entry)))
-    (cond
-      ((fx= (xa-list-len (xa-cmod-xcmfunord kept)) (xa-list-len (xa-cmod-xcmfunord full)))
-       (xa-jit-x64-from-cmod kept symalist jitvbase))
-      ((xa-jit-aln-ffi-p full) (xa-jit-x64-from-cmod full symalist jitvbase))
-      ((eq (xa-jit-aln-diag full symalist) 'whole) (xa-jit-x64-from-cmod full symalist jitvbase))
-      (t (xa-jit-x64-from-cmod kept symalist jitvbase)))))
-
-;; Diagnostics half of a demand compile: lower the whole checked module with the whole-program compile's AIR lowering
-;; call (raising the same lowering diagnostics) and report `whole` when `xa-jit-aln-whole-p` finds a codegen, link or
-;; init failure the shaken compile would skip, else `kept`.
-(def xa-jit-aln-diag (full symalist)
-  (let* ((lr (xa-air-l-lower-mod-cmod-opts full (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0) (list "jit" t nil)))
-         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
-    (if (xa-jit-aln-whole-p hmod symalist) 'whole 'kept)))
-
-;; `xa-jit-aln-whole-p` evidence of one slice of a module's scanned definitions, lowered exactly as
-;; `xa-air-l-lower-mod-cmod-opts` lowers them (the module's resolved signatures `fn-sigs`, FFI callback table `cbt`
-;; and options, fresh lowering state) and raising its first lowering error: the slice's `call.rt` target set (nil on
-;; an FFI call) consed with whether every data item it produced builds at JIT init.
-(def xa-jit-aln-diag-chunk (defs fn-sigs cbt pure-clo top-fn)
-  (if (null defs)
-    (cons (map) t)
-    (let* ((st0 (xa-air-l-mk-st fn-sigs cbt nil 0))
-           (st0a (xa-air-l-st-set-opts st0 pure-clo nil nil top-fn))
-           (lr (xa-air-l-lower-defs-loop defs st0a nil)))
-      (if (xa-air-err-p lr)
-        (error (cdr lr))
-        (cons (xa-jit-aln-scan-fns (car (cdr lr)) (map)) (xa-jit-aln-data-ok-p (cdr (cdr lr))))))))
-
-;; Add every key of the `call.rt` target set `m` to `acc`.
-(def xa-jit-aln-need-union (ks m acc)
-  (if (null ks) acc (xa-jit-aln-need-union (cdr ks) m (put acc (car ks) t))))
-
-;; `xa-jit-aln-whole-p` over the per-slice evidence `rs` of `xa-jit-aln-diag-chunk`: t on an FFI call, on data the init
-;; could reject, or when the slices' `call.rt` targets are not all bound in `symalist`.
-(def xa-jit-aln-diag-whole-p (rs symalist need)
-  (cond
-    ((null rs)
-     (if (fx= (map-len need) 0) nil (not (fx= (map-len (xa-jit-ext-table symalist need)) (map-len need)))))
-    ((null (car (car rs))) t)
-    ((not (cdr (car rs))) t)
-    (t (xa-jit-aln-diag-whole-p (cdr rs) symalist (xa-jit-aln-need-union (map-keys (car (car rs))) (car (car rs)) need)))))
-
-;; Parallel `xa-jit-aln-diag` of the overlapped demand compile: the whole-program AIR scan of `full` (closed-world
-;; analysis and resolved signatures, raising its diagnostics), then its definitions lowered as four LPT-balanced slices
-;; in one nested `par-let`, each returning only the small `xa-jit-aln-whole-p` evidence (no lowered CFG crosses
-;; threads). Lowering a definition depends only on the scan result, so a slice raises exactly the errors the
-;; sequential lowering raises for its definitions (the AOT build lowers whole programs the same way); the effect
-;; fixpoint that follows lowering only rewrites effect masks, which no part of the verdict reads.
-(def xa-jit-aln-diag-par (full symalist)
-  (let* ((op (xa-air-l-cmod-parse-opts (list "jit" t nil)))
-         (pure-clo (xa-air-l-cmod-pure-clo-p full (nth 1 op)))
-         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0))
-         (sr (xa-air-l-scan-cmod full top-fn (nth 2 op))))
-    (if (xa-air-err-p sr)
-      (error (cdr sr))
-      (let* ((fn-sigs (nth 0 (cdr sr)))
-             (cbt (xa-air-l-cb-data-tbl (xa-ffi-collect-callback-map full)))
-             (ch (xa-air-lpt-partition (xa-air-weight-defs-loop (nth 1 (cdr sr)) nil) 4))
-             (rs (par-let ((r0 (xa-jit-aln-diag-chunk (nth 0 ch) fn-sigs cbt pure-clo top-fn))
-                           (r1 (xa-jit-aln-diag-chunk (nth 1 ch) fn-sigs cbt pure-clo top-fn))
-                           (r2 (xa-jit-aln-diag-chunk (nth 2 ch) fn-sigs cbt pure-clo top-fn))
-                           (r3 (xa-jit-aln-diag-chunk (nth 3 ch) fn-sigs cbt pure-clo top-fn)))
-                   (list r0 r1 r2 r3))))
-        (if (xa-jit-aln-diag-whole-p rs symalist (map)) 'whole 'kept)))))
-
-;; Deferred uniqueness check of the overlapped demand compile: `xa-check-unique-mod` validates and hands back its
-;; module unchanged, which this re-verifies (a check that rewrote its module raises here, so the compile falls back
-;; to the canonical order); returns t.
-(def xa-jit-aln-chk-unique (mod)
-  (if (eq (xa-check-unique-mod mod) mod) t (error "xa-jit-aln: the uniqueness check changed its module")))
-
-;; `xa-jit-x64-from-cmod` of `mod` overlapped with the deferred prelude, uniqueness and generic type checks:
-;; inside one `par-let` when `mod` compiles sequentially anyway, else after them on the calling thread (see
-;; `xa-jit-aln-par-min`).
-(def xa-jit-aln-checked-compile (rchk mod1c gchk mod symalist jitvbase)
-  (if (fx>= (xa-list-len (xa-cmod-xcmfunord mod)) (xa-jit-aln-par-min))
-    (let ((_c (par-let ((cr (xa-jit-aln-chk-prep rchk))
-                        (cu (xa-jit-aln-chk-unique mod1c))
-                        (cg (xa-air-run-deferred-chk gchk)))
-                (and cr cu cg))))
-      (xa-jit-x64-from-cmod mod symalist jitvbase))
-    (par-let ((cr (xa-jit-aln-chk-prep rchk))
-              (cu (xa-jit-aln-chk-unique mod1c))
-              (cg (xa-air-run-deferred-chk gchk))
-              (p (xa-jit-x64-from-cmod mod symalist jitvbase)))
-      p)))
-
-;; Unquoted AST weight of the functions `names` of a module (`funs` records, see `xa-air-expr-weight-loop`), added to
-;; `acc` and capped near `lim`.
-(def xa-jit-aln-mod-weight (names funs acc lim)
-  (if (or (null names) (fx>= acc lim))
-    acc
-    (let ((hit (xa-sb-get (car names) funs)))
-      (xa-jit-aln-mod-weight (cdr names) funs
-        (if (null hit) acc (xa-air-expr-weight-loop (list (nth 3 (cdr hit))) acc lim))
-        lim))))
-
-;; True when a checked demand module is large enough for the overlapped wave to pay for entering the worker pool
-;; (thread start-up, the shared-heap publication GC): 8192 weight units of whole-program diagnostics lowering, or 2048
-;; when the generic type checker (`gchk`, typically the embedded stdlib's typed helpers) rides along. Smaller units
-;; stay single-threaded.
-(def xa-jit-aln-overlap-worth-p (full gchk)
-  (let ((w (xa-jit-aln-mod-weight (xa-cmod-xcmfunord full) (xa-cmod-xcmfuns full) 0 8192)))
-    (or (fx>= w 8192) (and (not (null gchk)) (fx>= w 2048)))))
-
-;; Overlapped demand compile from the user-macro-expanded forms: the same front end and decisions as the canonical
-;; order (`xa-be-x64-jit-frontend`, `xa-jit-aln-canon`) on the same module, with the validation-only checks (the
-;; prelude's reserved-name check, uniqueness, and the generic type checker handed back by
-;; `xa-infer-types-mod-core`) deferred into one `par-let` wave together with the parallel whole-program diagnostics
-;; lowering and the speculative compile of the kept functions; a compile that turns out to need the whole program
-;; recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
-;; package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
-(def xa-jit-aln-overlap (uforms embed symalist jitvbase entry pm) (!jit !io !try)
-  (let* ((pr (xa-jit-aln-prep-fast uforms embed pm))
-         (rchk (cdr pr))
-         (mod1c (xa-jit-aln-fe-mod (car pr)))
-         (tr (xa-infer-types-mod-core (xa-infer-fixparams (xa-shake-mod mod1c nil)) t t t))
-         (full (car tr))
-         (gchk (cdr tr))
-         (kept (xa-jit-aln-demand-shake full uforms entry))
-         (nk (xa-list-len (xa-cmod-xcmfunord kept))))
-    (cond
-      ((not (xa-jit-aln-overlap-worth-p full gchk))
-       (let* ((_r (xa-jit-aln-chk-prep rchk))
-              (_u (xa-jit-aln-chk-unique mod1c))
-              (_g (xa-air-run-deferred-chk gchk)))
-         (xa-jit-aln-canon full uforms symalist jitvbase entry)))
-      ((fx= nk (xa-list-len (xa-cmod-xcmfunord full))) (xa-jit-aln-checked-compile rchk mod1c gchk kept symalist jitvbase))
-      ((xa-jit-aln-ffi-p full) (xa-jit-aln-checked-compile rchk mod1c gchk full symalist jitvbase))
-      ((fx>= nk (xa-jit-aln-par-min))
-       (let ((d (par-let ((cr (xa-jit-aln-chk-prep rchk))
-                          (cu (xa-jit-aln-chk-unique mod1c))
-                          (cg (xa-air-run-deferred-chk gchk))
-                          (w (xa-jit-aln-diag-par full symalist)))
-                  w)))
-         (xa-jit-x64-from-cmod (if (eq d 'whole) full kept) symalist jitvbase)))
-      (t
-       (let ((r (par-let ((cr (xa-jit-aln-chk-prep rchk))
-                          (cu (xa-jit-aln-chk-unique mod1c))
-                          (cg (xa-air-run-deferred-chk gchk))
-                          (w (xa-jit-aln-diag-par full symalist))
-                          (p (xa-jit-x64-from-cmod kept symalist jitvbase)))
-                  (cons w p))))
-         (if (eq (car r) 'whole) (xa-jit-x64-from-cmod full symalist jitvbase) (cdr r)))))))
-
-;;; ============================================================================
 ;;; Defmacro Scratch-Sandbox Demand Shake
 ;;; ============================================================================
 
@@ -242917,7 +243038,6 @@ zE U2 ^ !zE0 #AA
            (if (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits chk))
              txt
              (xa-mpm-reject "module-preserving expansion differs from the flattened reference expansion"))))))))
-
 
 ;;; xa_comp_modscope.aln -- Module-scope trait-capture checks and the printed module privacy record.
 ;;; Split out of src/xa_comp_mod.aln (Wave R0 size ratchet): the call-head scanner that decides which names a

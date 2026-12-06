@@ -1,0 +1,3623 @@
+// [Alien pure view (go) | 141 fns, 0 structs | 15 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+
+// Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
+func xaQsMinCells() any {
+	return 128
+}
+
+// Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+func xaQsPrefaultP(imgs any, n any) any {
+	if (imgs == nil) {
+		return (n >= 65536)
+	} else {
+		return xaQsPrefaultP(alTail(imgs), alWrap((n + nth(2, alHead(imgs)))))
+	}
+}
+
+// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+func xaQsMarkerP(hd any) any {
+	return alAnd(
+		symbolp(hd),
+		func() any {
+			return alAnd(
+				(!(hd == nil)),
+				func() any {
+					return func() any {
+						s := alStr(hd)
+						return (alEqual(s, "__xa_vec_lit") || alEqual(s, "__xa_map_lit"))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
+// numbers, strings, symbols); -1 at the first vector or map literal or other value.
+func xaQsCellsLoop(stk any, n any) any {
+	if (stk == nil) {
+		return n
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaQsCellsLoop(rem, n)
+		} else if pairp(x) {
+			if alTruthy(xaQsMarkerP(alHead(x))) {
+				return -1
+			} else {
+				return xaQsCellsLoop(alCons(alHead(x), alCons(alTail(x), rem)), alWrap((n + 1)))
+			}
+		} else if (numberp(x) || f64p(x) || stringp(x) || symbolp(x)) {
+			return xaQsCellsLoop(rem, n)
+		} else {
+			return -1
+		}
+	}
+}
+
+// True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+// `xa-qs-min-cells` cells.
+func xaQsStaticP(qv any) any {
+	return (pairp(qv) && (xaQsCellsLoop([]any{qv}, 0) >= xaQsMinCells()))
+}
+
+// `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
+// (its entries in front of the pre-compile list `old`).
+func xaQsNewLbls(qs any, old any, mod any, acc any) any {
+	if ((qs == nil) || alEq(qs, old)) {
+		return acc
+	} else {
+		ent := alHead(qs)
+		return xaQsNewLbls(
+			alTail(qs),
+			old,
+			mod,
+			func() any { if alTruthy(xaQsStaticP(alTail(ent))) { return alCons(alCons(xaObjSym("xq_", alHead(ent), mod), xaObjSym("xqd_", alHead(ent), mod)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Descriptor label paired with static quote slot label `s` in `lbls`, else nil.
+func xaQsLblDesc(s any, lbls any) any {
+	if (lbls == nil) {
+		return nil
+	} else if alEqual(s, alHead(alHead(lbls))) {
+		return alTail(alHead(lbls))
+	} else {
+		return xaQsLblDesc(s, alTail(lbls))
+	}
+}
+
+// Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil.
+func xaQsInsDesc(ops any, lbls any) any {
+	if (!pairp(ops)) {
+		return nil
+	} else if stringp(alHead(ops)) {
+		d := xaQsLblDesc(alHead(ops), lbls)
+		if (d == nil) {
+			return xaQsInsDesc(alTail(ops), lbls)
+		} else {
+			return d
+		}
+	} else {
+		return xaQsInsDesc(alTail(ops), lbls)
+	}
+}
+
+// Rewrite one function's final IR so every instruction touching a static quote slot first runs
+// `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+func xaQsRewriteIr(ir any, lbls any, acc any) any {
+	if (ir == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(ir)
+		d := func() any { if pairp(ins) { return xaQsInsDesc(alTail(ins), lbls) }; return nil }()
+		return xaQsRewriteIr(
+			alTail(ir),
+			lbls,
+			alCons(ins, func() any { if (d == nil) { return acc }; return alCons([]any{19, 7}, alCons([]any{9, "xa_qs_chk"}, alCons([]any{15, 7, d}, alCons([]any{18, 7}, acc)))) }()),
+		)
+	}
+}
+
+// Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
+// `st` is #(mod src-map src-rev nsrc header-word).
+func xaQsSrcWord(lbl any, tag any, nidx any, back any, st any) any {
+	hit := xaSbGetVal(lbl, alAt(st, 1))
+	if (hit == nil) {
+		idx := alAt(st, 3)
+		return []any{
+			(alWrap(alShl(idx, 3)) | tag),
+			nidx,
+			back,
+			[]any{
+				alAt(st, 0),
+				xaSbPut(lbl, idx, alAt(st, 1)),
+				alCons(lbl, alAt(st, 2)),
+				alWrap((idx + 1)),
+				alAt(st, 4),
+			},
+		}
+	} else {
+		return []any{(alWrap(alShl(hit, 3)) | tag), nidx, back, st}
+	}
+}
+
+// Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
+// and other atoms become source placeholders (interning symbols, strings and bignums exactly like
+// `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
+func xaQsEnc(x any, nidx any, back any, st any) any {
+	if (x == nil) {
+		return []any{7, nidx, back, st}
+	} else if pairp(x) {
+		return []any{alWrap((alWrap((nidx * 24)) + 1)), alWrap((nidx + 1)), alCons(x, back), st}
+	} else if f64p(x) {
+		pr := xaCmodAddQuote(x, alAt(st, 0))
+		return xaQsSrcWord(xaObjSym("xq_", alHead(pr), alTail(pr)), 2, nidx, back, alPut(st, 0, alTail(pr)))
+	} else if numberp(x) {
+		if alTruthy(xaFixnumFits(x)) {
+			return []any{(x * 8), nidx, back, st}
+		} else {
+			pr := xaCmodInternBig(alStr(x), alAt(st, 0))
+			return xaQsSrcWord(xaObjSym("xbig_", alHead(pr), alTail(pr)), 2, nidx, back, alPut(st, 0, alTail(pr)))
+		}
+	} else if stringp(x) {
+		if (alLen(x) == 0) {
+			return xaQsSrcWord("rt_val_empty_str", 2, nidx, back, st)
+		} else {
+			pr := xaCmodInternStr(x, alAt(st, 0))
+			return xaQsSrcWord(xaObjSym("xstr_", alHead(pr), alTail(pr)), 4, nidx, back, alPut(st, 0, alTail(pr)))
+		}
+	} else {
+		low := stringDowncase(alStr(x))
+		if alEqual(low, "t") {
+			return xaQsSrcWord("rt_val_t", 2, nidx, back, st)
+		} else {
+			pr := xaCmodInternSym(low, alAt(st, 0))
+			return xaQsSrcWord(xaObjSym("xsym_", alHead(pr), alTail(pr)), 2, nidx, back, alPut(st, 0, alTail(pr)))
+		}
+	}
+}
+
+// Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
+// split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+func xaQsWordBytes(w any) any {
+	if ((w >= -1152921504606846976) && (w <= 1152921504606846975)) {
+		return bytesU64(w)
+	} else {
+		lo := alMod(w, 4294967296)
+		hi := alMod(alDiv((w - lo), 4294967296), 4294967296)
+		return bytesConcat([]any{bytesU32(lo), bytesU32(hi)})
+	}
+}
+
+// Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
+// #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
+func xaQsImgLoop(front any, back any, nidx any, acc any, st any) any {
+	if pairp(front) {
+		p := alHead(front)
+		rc := xaQsEnc(alHead(p), nidx, back, st)
+		rd := xaQsEnc(alTail(p), alAt(rc, 1), alAt(rc, 2), alAt(rc, 3))
+		st2 := alAt(rd, 3)
+		return xaQsImgLoop(
+			alTail(front),
+			alAt(rd, 2),
+			alAt(rd, 1),
+			alCons(xaQsWordBytes(alAt(rd, 0)), alCons(xaQsWordBytes(alAt(rc, 0)), alCons(alAt(st2, 4), acc))),
+			st2,
+		)
+	} else if pairp(back) {
+		return xaQsImgLoop(reverse(back), nil, nidx, acc, st)
+	} else {
+		return []any{acc, nidx, st}
+	}
+}
+
+// Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
+// #(image-records st) with forward `(qid bytes ncells)` records.
+func xaQsImagesLoop(sq any, acc any, st any) any {
+	if (sq == nil) {
+		return []any{reverse(acc), st}
+	} else {
+		ent := alHead(sq)
+		r := xaQsImgLoop([]any{alTail(ent)}, nil, 1, nil, st)
+		return xaQsImagesLoop(
+			alTail(sq),
+			alCons([]any{alHead(ent), bytesConcat(reverse(alAt(r, 0))), alAt(r, 1)}, acc),
+			alAt(r, 2),
+		)
+	}
+}
+
+// Static quote entries of the emission-ordered quote list `rquos`, kept in order.
+func xaQsStaticQuos(rquos any, acc any) any {
+	if (rquos == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaQsStaticP(alTail(alHead(rquos)))) {
+		return xaQsStaticQuos(alTail(rquos), alCons(alHead(rquos), acc))
+	} else {
+		return xaQsStaticQuos(alTail(rquos), acc)
+	}
+}
+
+// True when quote id `qid` belongs to one of the static entries `sq`.
+func xaQsQidInP(qid any, sq any) any {
+	if (sq == nil) {
+		return nil
+	} else if alEqual(qid, alHead(alHead(sq))) {
+		return true
+	} else {
+		return xaQsQidInP(qid, alTail(sq))
+	}
+}
+
+// The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds.
+func xaQsEagerQuos(rquos any, sq any, acc any) any {
+	if (rquos == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaQsQidInP(alHead(alHead(rquos)), sq)) {
+		return xaQsEagerQuos(alTail(rquos), sq, acc)
+	} else {
+		return xaQsEagerQuos(alTail(rquos), sq, alCons(alHead(rquos), acc))
+	}
+}
+
+// Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`.
+func xaQsImgItems(imgs any, mod any, acc any) any {
+	if (imgs == nil) {
+		return acc
+	} else {
+		im := alHead(imgs)
+		return xaQsImgItems(
+			alTail(imgs),
+			mod,
+			alCons([]any{48, nth(1, im)}, alCons([]any{0, xaObjSym("xqi_", alHead(im), mod)}, alCons([]any{50}, acc))),
+		)
+	}
+}
+
+// Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address).
+func xaQsDescItems(imgs any, mod any, acc any) any {
+	if (imgs == nil) {
+		return acc
+	} else {
+		qid := alHead(alHead(imgs))
+		return xaQsDescItems(
+			alTail(imgs),
+			mod,
+			func() any {
+				__th_1 := acc
+				__th_2 := alCons([]any{0, xaObjSym("xqd_", qid, mod)}, __th_1)
+				__th_3 := alCons([]any{46, 0}, __th_2)
+				__th_4 := alCons([]any{46, 0}, __th_3)
+				__th_5 := alCons([]any{47, xaObjSym("xqi_", qid, mod)}, __th_4)
+				__th_6 := alCons([]any{46, nth(2, alHead(imgs))}, __th_5)
+				return alCons([]any{47, xaObjSym("xq_", qid, mod)}, __th_6)
+			}(),
+		)
+	}
+}
+
+// Prepend the source table entries (labels in index order) onto `acc`.
+func xaQsSrcItems(lbls any, acc any) any {
+	if (lbls == nil) {
+		return acc
+	} else {
+		return xaQsSrcItems(alTail(lbls), alCons([]any{47, alHead(lbls)}, acc))
+	}
+}
+
+// User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
+// range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
+func xaQsData(imgs any, srcs any, mod any) any {
+	return reverse(
+		func() any {
+			__th_1 := []any{[]any{0, "xa_qs_lo"}, []any{50}}
+			__th_2 := xaQsImgItems(imgs, mod, __th_1)
+			__th_3 := alCons([]any{50}, __th_2)
+			__th_4 := xaQsDescItems(imgs, mod, __th_3)
+			__th_5 := alCons([]any{0, "xa_qs_src"}, __th_4)
+			__th_6 := xaQsSrcItems(srcs, __th_5)
+			__th_7 := alCons([]any{0, "xa_qs_hi"}, __th_6)
+			__th_8 := alCons([]any{50}, __th_7)
+			__th_9 := alCons([]any{0, "xa_qs_pf"}, __th_8)
+			return alCons([]any{46, 0}, __th_9)
+		}(),
+	)
+}
+
+// Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
+// relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
+func xaQsFixFieldIr(off any, sfx any, acc any) any {
+	la := alCat(".Lxa_qs_fa", sfx)
+	lb := alCat(".Lxa_qs_fb", sfx)
+	le := alCat(".Lxa_qs_fe", sfx)
+	return xaAsm(
+		acc,
+		movRm(0, 2, off),
+		movRr(9, 0),
+		andRi(9, 7),
+		cmpRi(9, 1),
+		jcc("ne", la),
+		addRr(0, 6),
+		movMr(2, off, 0),
+		jmp(le),
+		label(la),
+		cmpRi(9, 2),
+		jcc("ne", lb),
+		shrRi(0, 3),
+		movRx64(0, 8, 0),
+		movRm(0, 0, 0),
+		movMr(2, off, 0),
+		jmp(le),
+		label(lb),
+		cmpRi(9, 4),
+		jcc("ne", le),
+		shrRi(0, 3),
+		movRx64(0, 8, 0),
+		addRi(0, 2),
+		movMr(2, off, 0),
+		label(le),
+	)
+}
+
+// Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
+// descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
+// already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
+// the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
+// thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
+// then stores the tagged root (image + 1) into the quote slot.
+func xaQsRoutinesIr() any {
+	pushfq := bytesByte(156)
+	popfq := bytesByte(157)
+	a0 := xaAsm(
+		nil,
+		label("xa_qs_chk"),
+		ascii(pushfq),
+		push(0),
+		movRm(0, 7, 0),
+		testRr(0, 0),
+		jcc("e", ".Lxa_qs_slow"),
+		pop(0),
+		ascii(popfq),
+		ret(),
+		label(".Lxa_qs_slow"),
+		push(1),
+		push(2),
+		push(6),
+		push(8),
+		push(9),
+		push(10),
+		push(11),
+		movRrip(0, "xa_qs_pf"),
+		cmpRi(0, 1),
+		jcc("ne", ".Lxa_qs_retry"),
+		push(7),
+		movRgs(0, 224),
+		push(0),
+		leaRip(7, "xa_qs_pf"),
+		leaRip(6, "xa_qs_lo"),
+		leaRip(2, "xa_qs_hi"),
+		call("rt_w2s_qs_pf_kick"),
+		pop(0),
+		movGsr(224, 0),
+		pop(7),
+		label(".Lxa_qs_retry"),
+		movRm(0, 7, 0),
+		testRr(0, 0),
+		jcc("ne", ".Lxa_qs_out"),
+		movRi(0, 0),
+		movRi(1, 1),
+		lockCmpxchgMr(7, 8, 1),
+		jcc("ne", ".Lxa_qs_spin"),
+		movRm(0, 7, 0),
+		testRr(0, 0),
+		jcc("ne", ".Lxa_qs_unlock"),
+		call("xa_qs_fix"),
+		movRi(0, 1),
+		movMr(7, 0, 0),
+		label(".Lxa_qs_unlock"),
+		movRi(0, 0),
+		movMr(7, 8, 0),
+		jmp(".Lxa_qs_out"),
+		label(".Lxa_qs_spin"),
+		pause(),
+		jmp(".Lxa_qs_retry"),
+		label(".Lxa_qs_out"),
+		pop(11),
+		pop(10),
+		pop(9),
+		pop(8),
+		pop(6),
+		pop(2),
+		pop(1),
+		pop(0),
+		ascii(popfq),
+		ret(),
+		label("xa_qs_fix"),
+		movRm(6, 7, 16),
+		movRm(1, 7, 24),
+		leaRm(2, 6, 8),
+		leaRip(8, "xa_qs_src"),
+		label(".Lxa_qs_cell"),
+		testRr(1, 1),
+		jcc("e", ".Lxa_qs_done"),
+	)
+	a1 := xaQsFixFieldIr(8, "d", xaQsFixFieldIr(0, "a", a0))
+	return reverse(
+		xaAsm(
+			a1,
+			addRi(2, 24),
+			subRi(1, 1),
+			jmp(".Lxa_qs_cell"),
+			label(".Lxa_qs_done"),
+			movRm(0, 7, 32),
+			leaRm(9, 6, 1),
+			movMr(0, 0, 9),
+			ret(),
+		),
+	)
+}
+
+// Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
+// rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
+// pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
+// sandbox workers nor under ALIEN_NO_PREFAULT=1.
+func xaQsPrefaultIr() any {
+	return reverse(
+		xaAsm(
+			nil,
+			leaRip(7, "xa_qs_pf"),
+			leaRip(6, "xa_qs_lo"),
+			leaRip(2, "xa_qs_hi"),
+			call("rt_w2s_qs_prefault"),
+		),
+	)
+}
+
+// `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
+// (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
+// atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
+// added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
+// exactly the plain init program with nil data.
+func xaAirM4bCompileInitProgramQs(cmod any, topFn any, sst any) any {
+	qmod0 := xaCmodUpd(cmod, _code, nil, _cold, nil)
+	sq := xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), nil)
+	if (sq == nil) {
+		return alCons(xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, nil), nil)
+	} else {
+		st0 := []any{qmod0, map[any]any{}, nil, 0, bytesU64(6152)}
+		ir := xaQsImagesLoop(sq, nil, st0)
+		st1 := alAt(ir, 1)
+		qmod1 := alAt(st1, 0)
+		preIr := func() any { if alTruthy(xaQsPrefaultP(alAt(ir, 0), 0)) { return xaQsPrefaultIr() }; return nil }()
+		eager := xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, nil)
+		ipr := xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr)
+		sst2 := xaStreamAddIr(xaQsRoutinesIr(), 4194304, alTail(ipr))
+		return alCons(alCons(alHead(ipr), sst2), xaQsData(alAt(ir, 0), reverse(alAt(st1, 2)), qmod1))
+	}
+}
+
+// Build pooled AOT data, then append the separately laid-out static quote images when present.
+func xaAirM4bUserDataQs(mod any, qsd any) any {
+	data := xaBuildUserDataPooled(mod)
+	if (qsd == nil) {
+		return data
+	} else {
+		return xaAppendFast(data, qsd)
+	}
+}
+
+// Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
+func xaAirM4bCompileInitProgram(cmod any, topFn any, sst any) any {
+	qmod0 := xaCmodUpd(cmod, _code, nil, _cold, nil)
+	return xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, nil)
+}
+
+// Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
+// IR `pre-ir` runs right after the prologue, before symbol interning.
+func xaAirM4bInitProgramCore(qmod0 any, rquos any, topFn any, sst any, preIr any) any {
+	initregs := []any{3, 14, 15}
+	ctx0 := makeXaFnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, initregs, 0, nil)
+	if (xaListLen(rquos) >= 16) {
+		pi := xaInitPreinternQuotes(rquos, 0, 0, 0, nil, qmod0)
+		maxs := nth(0, pi)
+		totw := nth(1, pi)
+		wquos := nth(2, pi)
+		smod2 := nth(3, pi)
+		nslots0 := (3 + maxs)
+		nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
+		objpfx := xaCmodXcmobjpfx(smod2)
+		pbuf0 := xaAsm(nil, label("xa_init_program"))
+		pbuf1 := xaRtProWith(nslots, 0, pbuf0)
+		pbuf2 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, xaRevPrepend(preIr, pbuf1))
+		pbuf3 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf2)
+		sst1 := xaStreamAddIr(xaPeepholeForMod(reverse(pbuf3), smod2), 4194304, sst)
+		sst2 := xaInitStreamParQuotes(wquos, rquos, totw, 0, xaCmodO2P(smod2), smod2, 4194304, sst1)
+		fbuf := xaAsm(nil, call("rt_freeze_const_globals"))
+		topcode := func() any { if (xaCmodXcmtops(smod2) == nil) { return nil }; return xaAsm(nil, call(alCat("xfn_", topFn))) }()
+		tpr := xaEmitInitTopcode(topcode, true, smod2, fbuf)
+		smod2b := alTail(tpr)
+		tbuf := xaRtEpiOnto(alHead(tpr))
+		sst3 := xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), 4194304, sst2)
+		smod3 := xaCmodUpd(smod2b, _code, nil)
+		return alCons(smod3, sst3)
+	} else {
+		rq := xaInitQuotesLoop(rquos, ctx0, qmod0)
+		ctx2 := alHead(rq)
+		qmod1 := alTail(rq)
+		quocode := reverse(xaCmodXcmcode(qmod1))
+		smod2 := xaCmodUpd(qmod1, _code, nil)
+		objpfx := xaCmodXcmobjpfx(smod2)
+		nslots0 := (3 + xaFnctxXfcmaxslot(ctx2))
+		nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
+		buf := xaAsm(nil, label("xa_init_program"))
+		buf_2 := xaRtProWith(nslots, 0, buf)
+		buf_3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, xaRevPrepend(preIr, buf_2))
+		buf_4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3)
+		buf_5 := xaRevPrepend(quocode, buf_4)
+		buf_6 := xaAsm(buf_5, call("rt_freeze_const_globals"))
+		topcode := func() any { if (xaCmodXcmtops(smod2) == nil) { return nil }; return xaAsm(nil, call(alCat("xfn_", topFn))) }()
+		tpr := xaEmitInitTopcode(topcode, true, smod2, buf_6)
+		smod2b := alTail(tpr)
+		buf_7 := xaRtEpiOnto(alHead(tpr))
+		opt := xaPeepholeForMod(reverse(buf_7), smod2b)
+		sst2 := xaStreamAddIr(opt, 4194304, sst)
+		smod3 := xaCmodUpd(smod2b, _code, nil)
+		return alCons(smod3, sst2)
+	}
+}
+
+// Resolve referenced builtin closure labels (`rt_clo_*`) to their underlying runtime function names as tree-shaking roots.
+func xaAirM4bBcloTargetFns(refs any, tbl any, acc any) any {
+	if (refs == nil) {
+		return acc
+	} else {
+		hit := xaSbGet(alHead(refs), tbl)
+		if (hit == nil) {
+			return xaAirM4bBcloTargetFns(alTail(refs), tbl, acc)
+		} else {
+			return xaAirM4bBcloTargetFns(alTail(refs), tbl, alCons(nth(0, alTail(hit)), acc))
+		}
+	}
+}
+
+// Deduplicate a concatenated list of builtin closure label names while preserving first-seen order.
+func xaAirM4bMergeBclosLoop(xs any, seen any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		x := alHead(xs)
+		if (xaSbGet(x, seen) == nil) {
+			return xaAirM4bMergeBclosLoop(alTail(xs), xaSbPut(x, true, seen), alCons(x, acc))
+		} else {
+			return xaAirM4bMergeBclosLoop(alTail(xs), seen, acc)
+		}
+	}
+}
+
+// Merge two builtin-closure reference lists without duplicates.
+func xaAirM4bMergeBclos(a any, b any) any {
+	return xaAirM4bMergeBclosLoop(xaAppendFast(a, b), map[any]any{}, nil)
+}
+
+// Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+// (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+func xaAirM4bStaticRtRoots() any {
+	return []any{
+		"rt_gc_run",
+		"rt_intern_buf",
+		"rt_err_notfn",
+		"rt_err_arity",
+		"rt_err_arity_clo",
+		"rt_err_type",
+		"rt_err_i64_val",
+		"rt_err_catch_depth",
+		"rt_fatal_str",
+		"rt_b_vec",
+		"rt_arena_unwind_to",
+		"rt_arena_unwind_to_depth",
+		"rt_sigaction_ign_pipe",
+		"rt_init_main_stk",
+		"rt_w1s_init_heap",
+		"rt_freeze_const_globals",
+		"rt_find_export",
+		"rt_write_cstr",
+		"rt_write_all",
+		"rt_w1s_str_from_cstr",
+		"rt_b_cons",
+		"rt_b_reverse",
+		"rt_cstr_to_num",
+		"rt_b_f64",
+		"rt_prim_oob",
+		"rt_sb_stack_err",
+		"rt_alloc",
+		"rt_alloc_slow",
+		"rt_rem_slot",
+		"rt_w2p_alloc_vec_nil",
+		"rt_cli_env_telemetry",
+		"rt_print_profile",
+	}
+}
+
+// Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
+func xaAirM4bGenericCliRoots() any {
+	return []any{
+		"rt_b_format_sexp",
+		"rt_b_string_to_number",
+		"rt_b_number_to_string",
+		"rt_b_parse_lisp",
+		"rt_cli_args_list",
+		"rt_b_car",
+		"rt_apply_list",
+		"rt_w2s_cstr_len",
+		"rt_cli_file_arg",
+		"rt_cli_aln_file_arg",
+		"rt_cli_aln_manifest",
+		"rt_cli_validate_flags",
+		"rt_cli_run_repl",
+		"rt_cli_run_comp_daemon",
+		"rt_cli_emit_result",
+	}
+}
+
+// Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
+func xaAirM4bMainExportP(cmod any) any {
+	nm := "xa-cli-main"
+	return alAnd(
+		xaSbHasP(nm, xaCmodXcmfuns(cmod)),
+		func() any {
+			return alAnd(
+				xaStrInListP(nm, xaCmodXcmfunord(cmod)),
+				func() any {
+					return func() any {
+						exps := xaCmodXcmexports(cmod)
+						if (exps == nil) {
+							return (xaSbGetVal(nm, xaCmodXcmlocals(cmod)) == nil)
+						} else {
+							return xaStrInListP(nm, exps)
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
+func xaAirM4bExtraRootsOpts(cmod any, bcloRefs any, bcloTbl any, usesJitP any) any {
+	base := xaAirM4bStaticRtRoots()
+	r0a := func() any { if alTruthy(xaAirM4bMainExportP(cmod)) { return base }; return xaRevPrepend(xaAirM4bGenericCliRoots(), base) }()
+	r0 := func() any { if alTruthy(usesJitP) { return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", r0a))) }; return r0a }()
+	r1 := func() any { if (xaCmodXcmbigord(cmod) == nil) { return r0 }; return alCons("rt_cstr_to_num", r0) }()
+	r2 := func() any { if (xaCmodXcmquos(cmod) == nil) { return r1 }; return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", r1)))) }()
+	return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, r2)
+}
+
+// Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
+// `rt-names` is the name -> t membership map of the kept runtime routines.
+func xaAirM4bNonjitStubsIr(rtNames any) any {
+	a0 := nil
+	a1 := func() any { if (xaSbHasP("rt_sandbox_worker_main", rtNames) == nil) { return xaAsm(a0, label("rt_sandbox_worker_main"), movRi(7, 1), movRi(0, 231), syscall()) }; return a0 }()
+	a2 := func() any {
+		if (!(alTruthy(xaSbHasP("rt_w2s_jit_cli_exec", rtNames)) ||
+			alTruthy(xaSbHasP("rt_aot_jit_cli_exec", rtNames)))) {
+			return xaAsm(a1, label("rt_w2s_jit_cli_exec"), movRi(7, 1), movRi(0, 231), syscall())
+		} else {
+			return a1
+		}
+	}()
+	a3 := func() any { if (xaSbHasP("rt_w2s_jit_cli_cleanup", rtNames) == nil) { return xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) }; return a2 }()
+	return reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3))
+}
+
+// Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
+func xaAirM4bJitErrI64Stubs(i any, acc any) any {
+	if (i > 15) {
+		return acc
+	} else {
+		return xaAirM4bJitErrI64Stubs(
+			(i + 1),
+			xaAsm(acc, label(alCat("rt_err_i64_r", alStr(i))), jmp("rt_err_not_num")),
+		)
+	}
+}
+
+// Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
+func xaAirM4bJitCompatIr() any {
+	return reverse(
+		xaAirM4bJitErrI64Stubs(
+			0,
+			xaAsm(
+				nil,
+				label("rt_bytes_notstr"),
+				jmp("rt_err_not_str"),
+				label("rt_f64_xmm0_to_int"),
+				movqRx(1, 0),
+				shrRi(1, 52),
+				andRi(1, 2047),
+				cmpRi(1, 2047),
+				jcc("e", "rt_err_type"),
+				cvttsd2siRx(7, 0),
+				movRi(1, 1),
+				shlRi(1, 63),
+				cmpRr(7, 1),
+				jcc("ne", "rt_i64_to_val"),
+				movqRx(1, 0),
+				movRi(2, 50144),
+				shlRi(2, 48),
+				cmpRr(1, 2),
+				jcc("ne", "rt_err_type"),
+				jmp("rt_i64_to_val"),
+			),
+		),
+	)
+}
+
+// Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
+func xaAirM4bDedupRefsLoop(xs any, seen any, acc any) any {
+	if (xs == nil) {
+		return alCons(seen, acc)
+	} else {
+		x := alHead(xs)
+		if (stringp(x) && (xaSbGet(x, seen) == nil)) {
+			return xaAirM4bDedupRefsLoop(alTail(xs), xaSbPut(x, true, seen), alCons(x, acc))
+		} else {
+			return xaAirM4bDedupRefsLoop(alTail(xs), seen, acc)
+		}
+	}
+}
+
+// Fused M4b worker inner loop: H-opt -> H2L -> L-opt -> optional `--profile` fid tag (`pctx` = `(funs . top-fn)`)
+// -> x86-64 codegen -> peephole -> stream, collecting runtime-shaker refs, builtin-closure refs, and JIT use.
+func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any) any {
+	if (hfuncs == nil) {
+		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
+	} else {
+		afn1 := xaAirOptHFn(alHead(hfuncs))
+		afn2 := xaAirH2lFnWithData(afn1, dataKinds)
+		afn3 := xaAirOptLFn(afn2)
+		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
+		blks := xaAirFnBlocks(afn3)
+		nb := xaAirVNblks(blks)
+		fnRefs := func() any { if alTruthy(jitP) { return nil }; return xaAirRtShakeScanBlks(blks, 0, nb, nil) }()
+		br := func() any { if alTruthy(jitP) { return alCons(bcloSeen, bcloAcc) }; return xaAirRtCollectBlksBclos(blks, 0, nb, bcloTbl, bcloSeen, bcloAcc) }()
+		nbSeen := alHead(br)
+		nbAcc := alTail(br)
+		jit1 := alOr(
+			jitP,
+			func() any {
+				return alOr(
+					xaAirRtJitFnNameP(xaAirFnName(afn3)),
+					func() any {
+						return alOr(
+							xaAirM4bAnyFullRuntimeRefP(fnRefs),
+							func() any {
+								return xaAirM4bAnyFullRuntimeRefP(nbAcc)
+							},
+						)
+					},
+				)
+			},
+		)
+		rr := func() any { if alTruthy(jit1) { return alCons(rtSeen, rtAcc) }; return xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc) }()
+		res := xaBeX64CompileFnWithTgt(afn4, fnLblMap, dataMap, mod, nil, nil, target)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			irList := nth(0, payload)
+			newMod := nth(1, payload)
+			opt0 := xaPeepholeO2(irList)
+			qsl := xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, nil)
+			opt := func() any { if (qsl == nil) { return opt0 }; return xaQsRewriteIr(opt0, qsl, nil) }()
+			streamed := xaParStreamFn(opt, sst, sdefs)
+			nsst := alHead(streamed)
+			nsdefs := alTail(streamed)
+			return xaAirM4bParFusedChunkLoop(
+				alTail(hfuncs),
+				dataKinds,
+				fnLblMap,
+				dataMap,
+				bcloTbl,
+				xaParResetCode(newMod),
+				nsst,
+				nsdefs,
+				target,
+				jit1,
+				nbSeen,
+				nbAcc,
+				alHead(rr),
+				alTail(rr),
+				pctx,
+			)
+		}
+	}
+}
+
+// Whether source-level instrumentation requires preserving M4b calls as written.
+func xaAirM4bNoInlineP(cmod any, prof any) any {
+	return alOr(
+		prof,
+		func() any {
+			return alOr(xaCmodTraceFn(cmod), func() any { return xaCmodContractsP(cmod) })
+		},
+	)
+}
+
+// Find private inlinees using the -O2 inliner's 95-node AST screen, without admitting a self-recursive peel.
+func xaAirM4bInlineCandidates(names any, funs any, counts any, utbl any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		name := alHead(names)
+		count := xaO2CcGet(name, counts)
+		rec := xaSbGetVal(name, funs)
+		body := nth(3, rec)
+		uniq := alTail(xaUqUtblGet(name, utbl))
+		cost := func() any {
+			if ((count > 0) &&
+				(count <= 3) &&
+				(nth(1, rec) <= 6) &&
+				pairp(body) &&
+				(alTail(body) == nil) &&
+				(uniq == nil)) {
+				return xaO2InlineAstLoop(body, name, funs, 0, 0, 0)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirM4bInlineCandidates(
+			alTail(names),
+			funs,
+			counts,
+			utbl,
+			func() any { if (alTruthy(cost) && (nth(1, cost) == 0) && ((count == 1) || (alHead(cost) <= 35))) { return alPut(acc, name, count) }; return acc }(),
+		)
+	}
+}
+
+// Reuse the -O2 inliner's call-site cost estimate. Dead-definition removal separately proves there are no references.
+func xaAirM4bInlinePlan(cmod any) any {
+	locals := xaCmodXcmlocals(cmod)
+	names := xaCmodXcmfunord(cmod)
+	exports := xaBuildNameSet(xaCmodXcmexports(cmod), nil)
+	private := xaAirM4bInlinePrivate(names, locals, exports, nil)
+	if (private == nil) {
+		return map[any]any{}
+	} else {
+		funs := xaCmodXcmfuns(cmod)
+		counts := xaO2CcDefuns(names, funs, xaO2CcScan(xaCmodXcmtops(cmod), "", funs, map[any]any{}))
+		return xaAirM4bInlineCandidates(private, funs, counts, xaCmodUtbl(cmod), map[any]any{})
+	}
+}
+
+// Collect only private definitions which are not named in an explicit export list.
+func xaAirM4bInlinePrivate(names any, locals any, exports any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		name := alHead(names)
+		return xaAirM4bInlinePrivate(
+			alTail(names),
+			locals,
+			exports,
+			func() any { if (alTruthy(xaSbGetVal(name, locals)) && (!(alTruthy(xaSbHasP(name, exports))))) { return alCons(name, acc) }; return acc }(),
+		)
+	}
+}
+
+// Reject context-sensitive ops and ownership facts before reusing the AIR-H instruction cloner.
+func xaAirM4bInlineSafeInsts(insts any, i any, n any, vt any, kinds any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := alAt(insts, i)
+		op := xaAirInstOp(ins)
+		return alAnd(
+			(!(alEqual(op, "h.catch.enter") ||
+				alEqual(op, "h.catch.exit") ||
+				alEqual(op, "h.arena.enter") ||
+				alEqual(op, "h.arena.exit") ||
+				alEqual(op, "h.clo.new") ||
+				alEqual(op, "h.case") ||
+				alEqual(op, "call.clo") ||
+				alEqual(op, "h.mv.call") ||
+				(alEqual(op, "call.rt") && alTruthy(xaAirVFbipRtP(xaAirVCalleeName(xaAirInstArgs(ins))))))),
+			func() any {
+				return alAnd(
+					(!alTruthy(xaAirVIsConsumingP(ins))),
+					func() any {
+						return alAnd(
+							(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))),
+							func() any {
+								return alAnd(
+									(!(alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt)))),
+									func() any {
+										return alAnd(
+											xaAirOptHInlineDataOkP(xaAirInstArgs(ins), kinds),
+											func() any {
+												return xaAirM4bInlineSafeInsts(insts, alWrap((i + 1)), n, vt, kinds)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation.
+func xaAirM4bInlineReturningBlock(blk any, sigs any, nrets any, rets any, used any, next any) any {
+	term := xaAirBlkTerm(blk)
+	args := xaAirTermArgs(term)
+	op := xaAirTermOp(term)
+	sig := func() any { if alEqual(op, "tailcall") { return xaSbGetVal(xaAirVCalleeName(args), sigs) }; return nil }()
+	tret := func() any { if (alTruthy(sig) && (xaListLen(sig) > 5) && pairp(nth(5, sig))) { return alTail(nth(5, sig)) }; return "val" }()
+	if (!alTruthy(xaAirVTailcallOpP(op))) {
+		return alCons(blk, next)
+	} else if (alTruthy(sig) &&
+		(xaAirTermAttrs(term) == nil) &&
+		(nth(1, sig) == nrets) &&
+		(((nrets == 1) && alEqual(tret, alHead(rets))) || ((nrets > 1) && alTruthy(nth(4, sig))))) {
+		fr := xaAirM4bInlineResults(rets, used, next, nil)
+		dsts := alHead(fr)
+		c := xaAirMkInst(
+			dsts,
+			"call",
+			args,
+			nil,
+			xaAirTermSrc(term),
+			func() any { if (nrets > 1) { return []any{[]any{"mv-exact", true}} }; return nil }(),
+		)
+		insts := xaAirBlkInsts(blk)
+		ni := xaAirListToVec(reverse(alCons(c, xaAirOptVecToRevList(insts, 0, alLen(insts), nil))))
+		ret := xaAirMkTerm("ret", xaAirM4bInlineResultOps(dsts, nil), xaAirTermSrc(term), nil)
+		return alCons(xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ni, ret, xaAirBlkAttrs(blk)), alTail(fr))
+	} else {
+		return nil
+	}
+}
+
+// Make collision-free AIR destinations preserving exact return types for a fixed-width tail call.
+func xaAirM4bInlineResults(rets any, used any, next any, acc any) any {
+	if (rets == nil) {
+		return alCons(reverse(acc), next)
+	} else {
+		fr := xaAirOptFreshVar("inlret", next, used)
+		return xaAirM4bInlineResults(
+			alTail(rets),
+			used,
+			alTail(fr),
+			alCons([]any{alHead(fr), alHead(rets)}, acc),
+		)
+	}
+}
+
+// Project SSA variables from a fixed-width result list.
+func xaAirM4bInlineResultOps(dsts any, acc any) any {
+	if (dsts == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirM4bInlineResultOps(alTail(dsts), alCons([]any{alSym("var"), alHead(alHead(dsts))}, acc))
+	}
+}
+
+// Validate an acyclic lowered body and normalize its fixed-width exits for the existing AIR cloner.
+func xaAirM4bInlineCalleeBlocks(blocks any, i any, n any, vt any, kinds any, sigs any, nrets any, rets any, next any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		blk := alAt(blocks, i)
+		ins := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		op := xaAirTermOp(term)
+		if ((!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+			alTruthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), vt)) &&
+			alTruthy(xaAirM4bInlineSafeInsts(ins, 0, alLen(ins), vt, kinds)) &&
+			alTruthy(func() any {
+				if alEqual(op, "ret") {
+					return ((xaAirTermAttrs(term) == nil) && (xaListLen(xaAirTermArgs(term)) == nrets))
+				} else {
+					return alOr(
+						alEqual(op, "jump"),
+						func() any {
+							return alOr(
+								alEqual(op, "br"),
+								func() any {
+									return alOr(
+										alEqual(op, "switch"),
+										func() any {
+											return alOr(alEqual(op, "trap"), func() any { return xaAirVTailcallOpP(op) })
+										},
+									)
+								},
+							)
+						},
+					)
+				}
+			}())) {
+			r := xaAirM4bInlineReturningBlock(blk, sigs, nrets, rets, vt, next)
+			if alTruthy(r) {
+				return xaAirM4bInlineCalleeBlocks(
+					blocks,
+					alWrap((i + 1)),
+					n,
+					vt,
+					kinds,
+					sigs,
+					nrets,
+					rets,
+					alTail(r),
+					alCons(alHead(r), acc),
+				)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
+func xaAirM4bInlineAirCandidates(fns any, plan any, sigs any, kinds any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		name := xaAirFnName(fn)
+		sig := func() any { if alHas(plan, name) { return xaSbGetVal(name, sigs) }; return nil }()
+		blocks := xaAirFnBlocks(fn)
+		nb := alLen(blocks)
+		rets := xaAirFnRets(fn)
+		nrets := func() any { if alTruthy(sig) { return nth(1, sig) }; return 0 }()
+		new_2 := func() any {
+			if (alTruthy(sig) &&
+				(nrets > 0) &&
+				(xaListLen(rets) == nrets) &&
+				((nrets == 1) || alTruthy(nth(4, sig))) &&
+				(nb <= 16) &&
+				(xaAirFnCaps(fn) == 0) &&
+				(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
+				alTruthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn)))) {
+				return xaAirM4bInlineCalleeBlocks(blocks, 0, nb, xaAirFnValtbl(fn), kinds, sigs, nrets, rets, 0, nil)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirM4bInlineAirCandidates(
+			alTail(fns),
+			plan,
+			sigs,
+			kinds,
+			func() any { if alTruthy(new_2) { return alPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_2))) }; return acc }(),
+		)
+	}
+}
+
+// Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
+func xaAirM4bInlineCallCandidate(ins any, caller any, candidates any) any {
+	args := xaAirInstArgs(ins)
+	name := func() any { if alEqual(xaAirInstOp(ins), "call") { return xaAirVCalleeName(args) }; return nil }()
+	cand := func() any { if (alTruthy(name) && (!(alEqual(name, xaAirFnName(caller))))) { return alGet(candidates, name) }; return nil }()
+	attrs := xaAirInstAttrs(ins)
+	dsts := xaAirInstDsts(ins)
+	vt := xaAirFnValtbl(caller)
+	if (alTruthy(cand) &&
+		((attrs == nil) || alEqual(attrs, []any{[]any{"mv-exact", true}})) &&
+		(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
+		(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, vt)))) &&
+		alTruthy(xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(cand))) &&
+		alTruthy(xaAirOptHInlineArgsMatchP(alTail(args), xaAirFnParams(cand), vt))) {
+		return cand
+	} else {
+		return nil
+	}
+}
+
+// Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
+func xaAirM4bInlineBlock(ins any, i any, n any, curName any, params any, attrs any, term any, caller any, candidates any, acc any, ctx any) any {
+	if (i >= n) {
+		return []any{
+			alCons(xaAirMkBlk(0, curName, params, xaAirListToVec(reverse(acc)), term, attrs), nth(4, ctx)),
+			nth(0, ctx),
+			nth(1, ctx),
+			nth(2, ctx),
+			nth(3, ctx),
+			nth(5, ctx),
+		}
+	} else {
+		site := alAt(ins, i)
+		cand := func() any { if (nth(5, ctx) < 3) { return xaAirM4bInlineCallCandidate(site, caller, candidates) }; return nil }()
+		if (cand == nil) {
+			return xaAirM4bInlineBlock(
+				ins,
+				alWrap((i + 1)),
+				n,
+				curName,
+				params,
+				attrs,
+				term,
+				caller,
+				candidates,
+				alCons(site, acc),
+				ctx,
+			)
+		} else {
+			blocks := xaAirFnBlocks(cand)
+			src := xaAirInstSrc(site)
+			abn := xaAirOptHInlineAllocBnames(blocks, 0, alLen(blocks), nth(2, ctx), nth(3, ctx), map[any]any{})
+			bmap := nth(2, abn)
+			post := xaAirOptFreshVar("inljoin", nth(1, abn), nth(0, abn))
+			entry := alGet(bmap, xaAirBlkName(alAt(blocks, 0)))
+			args := alTail(xaAirInstArgs(site))
+			bp := xaAirOptHInlineBindParams(
+				xaAirFnParams(cand),
+				args,
+				src,
+				nth(0, ctx),
+				xaAirFnValtbl(caller),
+				nth(1, ctx),
+				map[any]any{},
+				acc,
+				0,
+			)
+			jmp := xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), entry, nil}}, src, nil)
+			pre := xaAirMkBlk(0, curName, params, xaAirListToVec(reverse(nth(4, bp))), jmp, attrs)
+			crpo := alHead(xaAirOptBlksRpo(blocks, xaAirFnBlkidx(cand)))
+			cl := xaAirOptHInlineCloneBlksRpo(
+				crpo,
+				blocks,
+				bmap,
+				alHead(post),
+				src,
+				nth(0, bp),
+				nth(1, bp),
+				nth(2, bp),
+				nth(3, bp),
+				0,
+				map[any]any{},
+			)
+			out := xaAirM4bInlineClones(nth(5, cl), 0, nth(4, cl), alCons(pre, nth(4, ctx)))
+			postParams := xaAirM4bInlinePostParams(xaAirInstDsts(site), xaAirInstFacts(site), nil)
+			next := []any{
+				nth(0, cl),
+				nth(2, cl),
+				alPut(nth(0, abn), alHead(post), true),
+				alTail(post),
+				out,
+				alWrap((nth(5, ctx) + 1)),
+			}
+			return xaAirM4bInlineBlock(
+				ins,
+				alWrap((i + 1)),
+				n,
+				alHead(post),
+				postParams,
+				nil,
+				term,
+				caller,
+				candidates,
+				nil,
+				next,
+			)
+		}
+	}
+}
+
+// Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs.
+func xaAirM4bInlineClones(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirM4bInlineClones(blks, alWrap((i + 1)), n, alCons(alGet(blks, i), acc))
+	}
+}
+
+// Bind the original call result names, including all MV slots, on the continuation block.
+func xaAirM4bInlinePostParams(dsts any, facts any, acc any) any {
+	if (dsts == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(dsts)
+		return xaAirM4bInlinePostParams(
+			alTail(dsts),
+			facts,
+			alCons([]any{xaAirVDstName(d), xaAirVDstType(d), facts}, acc),
+		)
+	}
+}
+
+// Walk only original blocks and preserve the original function when no call was changed.
+func xaAirM4bInlineBlocks(blocks any, i any, n any, caller any, candidates any, ctx any) any {
+	if (i >= n) {
+		if (nth(5, ctx) == 0) {
+			return caller
+		} else {
+			return xaAirOptRebuildFn(caller, xaAirListToVec(reverse(nth(4, ctx))))
+		}
+	} else {
+		blk := alAt(blocks, i)
+		ins := xaAirBlkInsts(blk)
+		r := xaAirM4bInlineBlock(
+			ins,
+			0,
+			alLen(ins),
+			xaAirBlkName(blk),
+			xaAirBlkParams(blk),
+			xaAirBlkAttrs(blk),
+			xaAirBlkTerm(blk),
+			caller,
+			candidates,
+			nil,
+			ctx,
+		)
+		return xaAirM4bInlineBlocks(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			caller,
+			candidates,
+			[]any{nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(0, r), nth(5, r)},
+		)
+	}
+}
+
+// Rewrite callers with a small per-function expansion budget, retaining original exported definitions.
+func xaAirM4bInlineAirFns(fns any, candidates any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		blocks := xaAirFnBlocks(fn)
+		nb := alLen(blocks)
+		nf := xaAirM4bInlineBlocks(
+			blocks,
+			0,
+			nb,
+			fn,
+			candidates,
+			[]any{xaAirFnValtbl(fn), 0, xaAirOptHInlineSeedBnames(blocks, 0, nb, map[any]any{}), 0, nil, 0},
+		)
+		return xaAirM4bInlineAirFns(alTail(fns), candidates, alCons(nf, acc))
+	}
+}
+
+// Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
+func xaAirExprWeightLoop(stk any, w any, lim any) any {
+	if ((stk == nil) || (w >= lim)) {
+		return w
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if pairp(x) {
+			hd := alHead(x)
+			if alEq(hd, alSym("quote")) {
+				return xaAirExprWeightLoop(rem, alWrap((w + 2)), lim)
+			} else {
+				return xaAirExprWeightLoop(alCons(hd, alCons(alTail(x), rem)), alWrap((w + 1)), lim)
+			}
+		} else {
+			return xaAirExprWeightLoop(rem, w, lim)
+		}
+	}
+}
+
+// Compute unquoted AST compilation weight for a scanned definition record `(fname params retcnt caps body ...)`.
+func xaAirDefWeight(d any) any {
+	return xaAirExprWeightLoop([]any{nth(4, d)}, 1, 2500)
+}
+
+// Sum AIR block instruction counts across a function's block vector to weight parallel compilation chunks.
+func xaAirHfnBlksWeight(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirHfnBlksWeight(
+			blks,
+			alWrap((i + 1)),
+			n,
+			alWrap((acc + alWrap((2 + alLen(xaAirBlkInsts(alAt(blks, i))))))),
+		)
+	}
+}
+
+// Compute total AIR instruction weight for an already-lowered AIR-H function.
+func xaAirHfnWeight(afn any) any {
+	blks := xaAirFnBlocks(afn)
+	return xaAirHfnBlksWeight(blks, 0, alLen(blks), 1)
+}
+
+// Sum total AIR-H instruction counts across a list of lowered functions for O(n) inline size guarding.
+func xaAirM4bCountFnsInsts(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		return xaAirM4bCountFnsInsts(alTail(fns), alWrap((acc + xaAirHfnWeight(alHead(fns)))))
+	}
+}
+
+// Stable descending merge of two `(weight . item)` lists sorted by non-increasing fixnum weight.
+func xaAirWmergeDesc(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xaRevPrepend(acc, a)
+	} else if (alHead(alHead(a)) >= alHead(alHead(b))) {
+		return xaAirWmergeDesc(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaAirWmergeDesc(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Merge adjacent pairs of descending sorted runs into a single pass of bottom-up merge sort.
+func xaAirWmergePassDesc(runs any, acc any) any {
+	if (runs == nil) {
+		return reverse(acc)
+	} else if (alTail(runs) == nil) {
+		return reverse(alCons(alHead(runs), acc))
+	} else {
+		return xaAirWmergePassDesc(
+			alTail(alTail(runs)),
+			alCons(xaAirWmergeDesc(alHead(runs), nth(1, runs), nil), acc),
+		)
+	}
+}
+
+// Split `(weight . item)` pairs into maximal non-increasing runs for bottom-up natural merge sort.
+func xaAirWrunsDesc(xs any, curRev any, runs any) any {
+	if (xs == nil) {
+		return reverse(func() any { if (curRev == nil) { return runs }; return alCons(reverse(curRev), runs) }())
+	} else if ((curRev == nil) || (alHead(alHead(curRev)) >= alHead(alHead(xs)))) {
+		return xaAirWrunsDesc(alTail(xs), alCons(alHead(xs), curRev), runs)
+	} else {
+		return xaAirWrunsDesc(alTail(xs), []any{alHead(xs)}, alCons(reverse(curRev), runs))
+	}
+}
+
+// Repeatedly merge descending run lists until a single globally sorted list remains.
+func xaAirWmsortRunsDesc(runs any) any {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaAirWmsortRunsDesc(xaAirWmergePassDesc(runs, nil))
+	}
+}
+
+// Deterministically sort `(weight . item)` pairs by non-increasing fixnum weight (preserving input order on ties).
+func xaAirWsortDesc(xs any) any {
+	return xaAirWmsortRunsDesc(xaAirWrunsDesc(xs, nil, nil))
+}
+
+// Attach unquoted AST weights to scanned defs in module order.
+func xaAirWeightDefsLoop(defs any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(defs)
+		return xaAirWeightDefsLoop(alTail(defs), alCons(alCons(xaAirDefWeight(d), d), acc))
+	}
+}
+
+// Attach AIR instruction weights to lowered AIR-H functions in module order.
+func xaAirWeightHfnsLoop(hfns any, acc any) any {
+	if (hfns == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(hfns)
+		return xaAirWeightHfnsLoop(alTail(hfns), alCons(alCons(xaAirHfnWeight(f), f), acc))
+	}
+}
+
+// Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
+func xaAirLptMinIdx(loads any, i any, k any, bestI any, bestV any) any {
+	if (i >= k) {
+		return bestI
+	} else {
+		v := alVecRef(loads, i)
+		if (v < bestV) {
+			return xaAirLptMinIdx(loads, alWrap((i + 1)), k, i, v)
+		} else {
+			return xaAirLptMinIdx(loads, alWrap((i + 1)), k, bestI, bestV)
+		}
+	}
+}
+
+// Greedily assign descending weighted items to the lightest of `k` buckets (deterministic LPT scheduling).
+func xaAirLptAssign(witems any, loads any, bmap any, k any) any {
+	if (witems == nil) {
+		return alCons(loads, bmap)
+	} else {
+		wi := alHead(witems)
+		w := alHead(wi)
+		it := alTail(wi)
+		bi := xaAirLptMinIdx(loads, 1, k, 0, alVecRef(loads, 0))
+		nloads := i64VecSet(loads, bi, alWrap((alVecRef(loads, bi) + w)))
+		cur := xaSbGetVal(bi, bmap)
+		nbmap := xaSbPut(bi, alCons(it, cur), bmap)
+		return xaAirLptAssign(alTail(witems), nloads, nbmap, k)
+	}
+}
+
+// Collect non-empty LPT buckets as `(load . forward-items)` pairs for heaviest-first work-stealing ordering.
+func xaAirLptCollect(loads any, bmap any, i any, k any, acc any) any {
+	if (i >= k) {
+		return reverse(acc)
+	} else {
+		rev := xaSbGetVal(i, bmap)
+		if (rev == nil) {
+			return xaAirLptCollect(loads, bmap, alWrap((i + 1)), k, acc)
+		} else {
+			return xaAirLptCollect(
+				loads,
+				bmap,
+				alWrap((i + 1)),
+				k,
+				alCons(alCons(alVecRef(loads, i), reverse(rev)), acc),
+			)
+		}
+	}
+}
+
+// Strip total-load keys from sorted LPT buckets to produce the final chunk list (heaviest chunk first).
+func xaAirLptStripLoads(wbuckets any, acc any) any {
+	if (wbuckets == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLptStripLoads(alTail(wbuckets), alCons(alTail(alHead(wbuckets)), acc))
+	}
+}
+
+// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+func xaAirLptPartition(witems any, nchunks any) any {
+	if (witems == nil) {
+		return nil
+	} else {
+		n := xaListLen(witems)
+		k := func() any { if (n < nchunks) { return n }; return nchunks }()
+		sorted := xaAirWsortDesc(witems)
+		res := xaAirLptAssign(sorted, i64VecMake(k, 0), map[any]any{}, k)
+		rawB := xaAirLptCollect(alHead(res), alTail(res), 0, k, nil)
+		return xaAirLptStripLoads(xaAirWsortDesc(rawB), nil)
+	}
+}
+
+// Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery.
+func xaAirChooseNchunks(n any, unifiedJitP any) any {
+	if (n >= 256) {
+		return 16
+	} else if (n >= 48) {
+		if alTruthy(unifiedJitP) {
+			return 11
+		} else {
+			return 12
+		}
+	} else if alTruthy(unifiedJitP) {
+		return 7
+	} else {
+		return 8
+	}
+}
+
+// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+func xaAirM4bLowerDefsPar(defs any, sigs any, topFn any, pureClo any) any {
+	n := xaListLen(defs)
+	if (n >= 160) {
+		k := 16
+		chunks := xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), k)
+		tasks := xaAirMkLowerTasks(chunks, 0, sigs, topFn, pureClo, nil)
+		return xaAirMergeLowerChunks(pmapVec(xaAirParLowerChunk, tasks), 0, nil, nil)
+	} else {
+		r := xaAirParLowerChunk([]any{0, defs, sigs, topFn, pureClo})
+		if alTruthy(xaAirErrP(r)) {
+			panic(alTail(r))
+		} else {
+			return alTail(r)
+		}
+	}
+}
+
+// Pack LPT def chunks into a vector of `xa-air-par-lower-chunk` tasks with disjoint data-label base IDs.
+func xaAirMkLowerTasks(chunks any, idx any, sigs any, topFn any, pureClo any, acc any) any {
+	if (chunks == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirMkLowerTasks(
+			alTail(chunks),
+			alWrap((idx + 1)),
+			sigs,
+			topFn,
+			pureClo,
+			alCons([]any{(alWrap((idx + 1)) * 1000000), alHead(chunks), sigs, topFn, pureClo}, acc),
+		)
+	}
+}
+
+// Prove a private definition has no remaining direct call, tail call, or closure reference.
+func xaAirM4bInlineLiveName(op any, args any, candidates any, live any) any {
+	if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "h.clo.new")) {
+		name := xaAirVCalleeName(args)
+		if alHas(candidates, name) {
+			return alPut(live, name, true)
+		} else {
+			return live
+		}
+	} else {
+		return live
+	}
+}
+
+// Accumulate candidate references in one lowered instruction vector.
+func xaAirM4bInlineLiveInsts(ins any, i any, n any, candidates any, live any) any {
+	if (i >= n) {
+		return live
+	} else {
+		in := alAt(ins, i)
+		return xaAirM4bInlineLiveInsts(
+			ins,
+			alWrap((i + 1)),
+			n,
+			candidates,
+			xaAirM4bInlineLiveName(xaAirInstOp(in), xaAirInstArgs(in), candidates, live),
+		)
+	}
+}
+
+// Include terminators so a surviving tail call keeps its target and closure metadata.
+func xaAirM4bInlineLiveBlocks(blocks any, i any, n any, candidates any, live any) any {
+	if (i >= n) {
+		return live
+	} else {
+		b := alAt(blocks, i)
+		ins := xaAirBlkInsts(b)
+		term := xaAirBlkTerm(b)
+		next := xaAirM4bInlineLiveName(xaAirTermOp(term), xaAirTermArgs(term), candidates, live)
+		return xaAirM4bInlineLiveBlocks(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			candidates,
+			xaAirM4bInlineLiveInsts(ins, 0, alLen(ins), candidates, next),
+		)
+	}
+}
+
+// Scan all rewritten functions, including top-level and lifted closures, before filtering any definitions.
+func xaAirM4bInlineLiveFns(fns any, candidates any, live any) any {
+	if (fns == nil) {
+		return live
+	} else {
+		blocks := xaAirFnBlocks(alHead(fns))
+		return xaAirM4bInlineLiveFns(
+			alTail(fns),
+			candidates,
+			xaAirM4bInlineLiveBlocks(blocks, 0, alLen(blocks), candidates, live),
+		)
+	}
+}
+
+// Keep emitted code in order; retain runtime hooks even when they have no source-level callers.
+func xaAirM4bInlineShakeFns(fns any, candidates any, live any, dead any, kept any) any {
+	if (fns == nil) {
+		return alCons(reverse(kept), dead)
+	} else {
+		fn := alHead(fns)
+		name := xaAirFnName(fn)
+		if (alHas(candidates, name) &&
+			(!(alHas(live, name))) &&
+			(!alTruthy(xaFpStdHookP(name))) &&
+			(!alTruthy(xaAirRtJitFnNameP(name)))) {
+			return xaAirM4bInlineShakeFns(alTail(fns), candidates, live, alPut(dead, name, true), kept)
+		} else {
+			return xaAirM4bInlineShakeFns(alTail(fns), candidates, live, dead, alCons(fn, kept))
+		}
+	}
+}
+
+// Drop closure and backtrace data for the private definitions removed from codegen.
+func xaAirM4bInlineKeepOrd(names any, dead any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirM4bInlineKeepOrd(
+			alTail(names),
+			dead,
+			func() any { if alHas(dead, alHead(names)) { return acc }; return alCons(alHead(names), acc) }(),
+		)
+	}
+}
+
+// Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
+func xaAirM4bWorkerCmod(mod any, prof any) any {
+	return makeXaCmod(
+		nil,
+		nil,
+		xaCmodXcmid(mod),
+		func() any { if alTruthy(prof) { return xaCmodXcmfuns(mod) }; return nil }(),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		xaCmodXcmsyms(mod),
+		nil,
+		xaCmodXcmstrs(mod),
+		nil,
+		xaCmodXcmbigs(mod),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		xaCmodXcmprof(mod),
+		xaCmodXcmobjpfx(mod),
+		xaCmodXcmpure(mod),
+		xaCmodO2P(mod),
+		xaCmodXcmqlbls(mod),
+		xaCmodXcmdbg(mod),
+	)
+}
+
+// Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
+// registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
+func xaAirM4bParFusedChunk(task any) any {
+	k := nth(0, task)
+	baseId := nth(1, task)
+	baseDid := nth(2, task)
+	chunkDefs := nth(3, task)
+	cmodp := nth(4, task)
+	fnSigs := nth(5, task)
+	fnLblMap0 := nth(6, task)
+	topFn := nth(7, task)
+	wopts := nth(8, task)
+	initJitP := nth(0, wopts)
+	prof := nth(1, wopts)
+	inlineP := nth(2, wopts)
+	pureClo := nth(3, wopts)
+	st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, baseDid)
+	st0a := xaAirLStSetOpts(st0, pureClo, nil, nil, topFn)
+	lr := xaAirLLowerDefsLoop(chunkDefs, st0a, nil)
+	if alTruthy(xaAirErrP(lr)) {
+		panic(alTail(lr))
+	} else {
+		hfuncs := alHead(alTail(lr))
+		chunkData := alTail(alTail(lr))
+		dataMap := xaAirBuildDataMapLoop(chunkData, map[any]any{})
+		dataKinds := xaAirH2lBuildDataKinds(chunkData, map[any]any{})
+		hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHKnownCloLocal(hfuncs) }; return hfuncs }()
+		objpfx := xaCat3("_c", alStr(k), "_")
+		fnLblMap := xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0)
+		m0a := xaCmodUpd(
+			cmodp,
+			_code,
+			nil,
+			_cold,
+			nil,
+			_id,
+			baseId,
+			_lams,
+			nil,
+			_symord,
+			nil,
+			_strord,
+			nil,
+			_bigord,
+			nil,
+			_quos,
+			nil,
+			_data,
+			nil,
+		)
+		m0 := xaCmodUpd(
+			m0a,
+			_data,
+			xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)),
+		)
+		bcloTbl := func() any { if alTruthy(initJitP) { return map[any]any{} }; return xaAirRtBcloTable() }()
+		target := xaAirRaTargetX64()
+		pctx := func() any { if (prof == nil) { return nil }; return alCons(xaCmodXcmfuns(m0), topFn) }()
+		res := xaAirM4bParFusedChunkLoop(
+			hfuncs1,
+			dataKinds,
+			fnLblMap,
+			dataMap,
+			bcloTbl,
+			m0,
+			xaStreamNew(0, nil),
+			nil,
+			target,
+			initJitP,
+			map[any]any{},
+			nil,
+			map[any]any{},
+			nil,
+			pctx,
+		)
+		mf := nth(0, res)
+		csst := nth(1, res)
+		sdefs := nth(2, res)
+		jit0 := nth(3, res)
+		bseen0 := nth(4, res)
+		bacc0 := nth(5, res)
+		rtRefs := nth(6, res)
+		b1 := func() any { if alTruthy(jit0) { return alCons(bseen0, bacc0) }; return xaAirRtScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0) }()
+		b2 := func() any { if alTruthy(jit0) { return b1 }; return xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, alHead(b1), alTail(b1)) }()
+		b3 := func() any { if alTruthy(jit0) { return b2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, alHead(b2), alTail(b2)) }()
+		bclos := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
+		jitF := alOr(jit0, func() any { return xaAirM4bAnyFullRuntimeRefP(bclos) })
+		cpos0 := alHead(csst)
+		cpad := xaAlign16Pad(cpos0)
+		cpos := alWrap((cpos0 + cpad))
+		cacc := xaPushNops(cpad, nth(2, csst))
+		packed := xaParPackCacc(cacc, 0, nil, nil)
+		pchunk := []any{
+			cpos,
+			nth(0, packed),
+			nth(1, packed),
+			nth(2, packed),
+			sdefs,
+			xaCmodXcmcold(mf),
+			xaCmodXcmsymord(mf),
+			xaCmodXcmstrord(mf),
+			xaCmodXcmbigord(mf),
+			xaCmodXcmquos(mf),
+			xaCmodXcmdata(mf),
+		}
+		return []any{pchunk, jitF, bclos, func() any { if alTruthy(jitF) { return nil }; return rtRefs }()}
+	}
+}
+
+// Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
+func xaAirM4bUnpackFusedLoop(rawVec any, idx any, n any, chunksRev any, jitP any, bseen any, bacc any, rseen any, racc any, hasQuosP any) any {
+	if (idx >= n) {
+		return []any{xaAirListToVec(reverse(chunksRev)), jitP, reverse(bacc), racc, hasQuosP}
+	} else {
+		it := alAt(rawVec, idx)
+		pch := nth(0, it)
+		cjit := nth(1, it)
+		cbclos := nth(2, it)
+		crefs := nth(3, it)
+		njit := alOr(jitP, func() any { return cjit })
+		nhq := alOr(hasQuosP, func() any { return (!(nth(9, pch) == nil)) })
+		br := func() any { if alTruthy(njit) { return alCons(bseen, bacc) }; return xaAirM4bDedupRefsLoop(cbclos, bseen, bacc) }()
+		rr := func() any { if alTruthy(njit) { return alCons(rseen, racc) }; return xaAirM4bDedupRefsLoop(crefs, rseen, racc) }()
+		return xaAirM4bUnpackFusedLoop(
+			rawVec,
+			alWrap((idx + 1)),
+			n,
+			alCons(pch, chunksRev),
+			njit,
+			alHead(br),
+			alTail(br),
+			alHead(rr),
+			alTail(rr),
+			nhq,
+		)
+	}
+}
+
+// Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
+// runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
+func xaAirM4bSelectRtRaw(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, bcloTbl any) any {
+	return xaAirM4bSelectRtRawIndexed(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, nil)
+}
+
+// Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+// With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
+// selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
+func xaAirM4bSelectRtRawIndexed(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, bcloTbl any, index any) any {
+	return xaAirM4bSelectRtRawPrep(
+		uRefs,
+		cmod0b,
+		usesJitP,
+		bcloRefs0,
+		hasQuosP,
+		bcloTbl,
+		index,
+		nil,
+		(!alTruthy(xaCmodO2P(cmod0b))),
+	)
+}
+
+// Select the runtime using the fused wave's preparation `prep` when available.
+func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, bcloTbl any, index any, prep any, compactP any) any {
+	if alTruthy(usesJitP) {
+		if alTruthy(xaAirM4bTmplHaveP()) {
+			return xaCompRtFullFast()
+		} else {
+			return xaAirRtFullRawAndLblMap()
+		}
+	} else {
+		linkMode := func() any { if alTruthy(compactP) { return alSym("compact") }; return true }()
+		er0 := xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil)
+		extraRoots := func() any { if alTruthy(hasQuosP) { return alCons("rt_w2s_qs_prefault", alCons("rt_w2s_qs_pf_kick", alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))))) }; return er0 }()
+		roots := func() any { if alTruthy(xaAirM4bMainExportP(cmod0b)) { return extraRoots }; return xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots, compactP) }()
+		fast := func() any { if ((index == nil) || alTruthy(xaCmodSandboxP(cmod0b))) { return nil }; return xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP) }()
+		if (!(fast == nil)) {
+			return fast
+		} else {
+			r1 := xaAirRtShakenRawFromRefsOpts("x86-64", uRefs, roots, linkMode, index)
+			nm1 := xaAirRtRformNamesMap(nth(1, r1), map[any]any{})
+			if (alTruthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", nm1)) &&
+				(!(alTruthy(xaSbHasP("rt_sandbox_worker_main", nm1))))) {
+				r2 := xaAirRtShakenRawFromRefsOpts(
+					"x86-64",
+					uRefs,
+					alCons("rt_sandbox_worker_main", roots),
+					linkMode,
+					index,
+				)
+				return xaAppendFast(r2, []any{xaAirRtRformNamesMap(nth(1, r2), map[any]any{})})
+			} else {
+				return xaAppendFast(r1, []any{nm1})
+			}
+		}
+	}
+}
+
+// Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
+// by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
+// lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
+// (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
+// and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
+// its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
+// wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
+// holds (per-record-closure-lists) for the closure merge.
+func xaAirM4bSelectRtTmpl(index any, uRefs any, roots any, bcloTbl any, prep any, compactP any) any {
+	li := xaAirM4bTmplStandaloneLinkInfo(index, compactP)
+	if (li == nil) {
+		return nil
+	} else {
+		rnames := alHead(li)
+		recs := nth(2, li)
+		wl0 := xaAirM4bTmplErrRoots(rnames, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(roots, uRefs)))
+		v0 := xaAirM4bTmplReach(
+			wl0,
+			func() any { if ((prep == nil) || (alAt(prep, 4) == nil) || (!(alEq(compactP, alAt(prep, 7))))) { return map[any]any{} }; return alAt(prep, 4) }(),
+			recs,
+			alHead(alTail(li)),
+			bcloTbl,
+			index,
+		)
+		v1 := func() any {
+			if ((!(v0 == nil)) &&
+				alTruthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", v0)) &&
+				(!(alTruthy(xaSbHasP("rt_sandbox_worker_main", v0))))) {
+				return xaAirM4bTmplReach([]any{"rt_sandbox_worker_main"}, v0, recs, alHead(alTail(li)), bcloTbl, index)
+			} else {
+				return v0
+			}
+		}()
+		kept := func() any { if (v1 == nil) { return nil }; return xaAirM4bTmplKept(rnames, v1, recs, nil) }()
+		if (xaListLen(kept) < 48) {
+			return nil
+		} else if (prep == nil) {
+			pal := xaAirRtPalData()
+			return []any{
+				xaAirRtLiveDataForms(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), v1, nil),
+				kept,
+				nil,
+				nil,
+				v1,
+			}
+		} else {
+			live := xaAirRtLiveDataItems(alAt(prep, 1), v1, nil, nil)
+			return []any{alHead(live), kept, nil, nil, v1, []any{alTail(live)}}
+		}
+	}
+}
+
+// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, jitNoteP any, compactP any) any {
+	return xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, nil, compactP)
+}
+
+// Link the selected runtime, reusing the fused wave's prepared index, trampolines, roots and data when available.
+// A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
+func xaAirM4bStage2RtPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, jitNoteP any, prep any, compactP any) any {
+	bcloTbl := xaAirRtBcloTable()
+	index := func() any { if (prep == nil) { return xaCompTmplIndex(xaAirM4bTmplTexts()) }; return alAt(prep, 5) }()
+	raw := xaAirM4bSelectRtRawPrep(
+		uRefs,
+		cmod0b,
+		usesJitP,
+		bcloRefs0,
+		hasQuosP,
+		bcloTbl,
+		index,
+		prep,
+		compactP,
+	)
+	rtData := nth(0, raw)
+	rtRforms := nth(1, raw)
+	rtFnLblMap := nth(3, raw)
+	cliMainP := alAnd((!alTruthy(usesJitP)), func() any { return xaAirM4bMainExportP(cmod0b) })
+	sst1a := func() any {
+		if ((!(prep == nil)) && (!alTruthy(jitNoteP)) && alEqual(cliMainP, alAt(prep, 6))) {
+			return alAt(prep, 0)
+		} else {
+			return xaStreamAddIr(
+				xaAirM4bTrampolineIrOpts(cliMainP),
+				4194304,
+				xaStreamNew(
+					func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }(),
+					nil,
+				),
+			)
+		}
+	}()
+	sst1 := func() any {
+		if alTruthy(usesJitP) {
+			return xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304, sst1a)
+		} else {
+			stubs := xaAirM4bNonjitStubsIr(nth(4, raw))
+			if (stubs == nil) {
+				return sst1a
+			} else {
+				return xaStreamAddIr(stubs, 4194304, sst1a)
+			}
+		}
+	}()
+	rpr := xaAirParLowerCompileRt(
+		rtRforms,
+		"x86-64",
+		nth(2, raw),
+		func() any { if alTruthy(usesJitP) { return nil }; return bcloTbl }(),
+		rtData,
+		rtFnLblMap,
+		nil,
+		cmod0b,
+		sst1,
+		index,
+	)
+	cmod0d := nth(0, rpr)
+	sst2 := nth(1, rpr)
+	bcloRefs := func() any {
+		if alTruthy(usesJitP) {
+			return mapKeys(bcloTbl)
+		} else if pairp(nth(5, raw)) {
+			return xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromLists(nth(2, rpr), alHead(nth(5, raw))))
+		} else {
+			return xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2, rpr), rtData, nil, bcloTbl))
+		}
+	}()
+	jitSyms := func() any {
+		if alTruthy(usesJitP) {
+			rtData0 := xaAirM4bRtDataOpts(bcloRefs, nil)
+			defLbls := xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1, sst2)))
+			return xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, nil)
+		} else {
+			return nil
+		}
+	}()
+	return []any{cmod0d, sst2, bcloRefs, jitSyms}
+}
+
+// Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1.
+func xaAirM4bParVhlChunk(task any) any {
+	baseDid := nth(0, task)
+	chunkDefs := nth(1, task)
+	fnSigs := nth(2, task)
+	topFn := nth(3, task)
+	pureClo := nth(4, task)
+	st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, baseDid)
+	st0a := xaAirLStSetOpts(st0, pureClo, nil, nil, topFn)
+	lr := xaAirLLowerDefsLoop(chunkDefs, st0a, nil)
+	if alTruthy(xaAirErrP(lr)) {
+		return lr
+	} else {
+		hfuncs := alHead(alTail(lr))
+		chunkData := alTail(alTail(lr))
+		dataKinds := xaAirH2lBuildDataKinds(chunkData, map[any]any{})
+		lfuncs := xaAirParVhlList(hfuncs, dataKinds, nil, nil)
+		return xaAirOk(alCons(lfuncs, chunkData))
+	}
+}
+
+// M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
+// !caps: (!jit !io !try)
+func xaAirM4bStage1User(forms any, capsStr any, shk any, pure any, o2 any) any {
+	return xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, nil)
+}
+
+// `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
+// !caps: (!jit !io !try)
+func xaAirM4bStage1UserMt(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any) any {
+	cmod0 := func() any {
+		if (mtOpts == nil) {
+			return xaAirPrepCmodOpts(forms, capsStr, shk, nil, pure, o2, nil, nil, true)
+		} else {
+			return xaAirPrepCmodCore(
+				forms,
+				capsStr,
+				shk,
+				nil,
+				pure,
+				o2,
+				nil,
+				nil,
+				true,
+				xaAirCliTcMode(),
+				nil,
+				nil,
+				mtOpts,
+			)
+		}
+	}()
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	sb := xaCmodSandboxP(cmod0)
+	verifyP := alOr(sb, func() any { return (!(xaCmodCaps(cmod0) == nil)) })
+	parP := ((sb == nil) && (verifyP == nil) && (nF0 >= 160))
+	resPr := func() any {
+		if alTruthy(parP) {
+			sr := xaAirLScanCmod(cmod0, topFn, nil)
+			if alTruthy(xaAirErrP(sr)) {
+				panic(alTail(sr))
+			} else {
+				fnSigs := nth(0, alTail(sr))
+				defs := nth(1, alTail(sr))
+				pureClo := xaAirLCmodPureCloP(cmod0, true)
+				nDefs := xaListLen(defs)
+				nworkers := 8
+				qd := alDiv(nDefs, nworkers)
+				rd := alMod(nDefs, nworkers)
+				tasks := xaAirSplitChunksLoop(
+					defs,
+					0,
+					nworkers,
+					qd,
+					rd,
+					0,
+					1000000,
+					fnSigs,
+					topFn,
+					pureClo,
+					nil,
+					nil,
+					nil,
+				)
+				resVec := pmapVec(xaAirM4bParVhlChunk, tasks)
+				mpr := xaAirMergeLowerChunks(resVec, 0, nil, nil)
+				lfuncs := alHead(mpr)
+				modData := alTail(mpr)
+				fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
+				cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
+				dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+				lmod := xaAirMkMod("module", modData, lfuncs, []any{"target-independent"})
+				return []any{fnLblMap, cmod0b, dataMap, lmod}
+			}
+		} else {
+			lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+			hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+			hfuncs0 := xaAirModFuncs(hmod)
+			modData := xaAirModData(hmod)
+			fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+			cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+			dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+			lmod := xaAirOptCompileHmod(nil, hmod)
+			return []any{fnLblMap, cmod0b, dataMap, lmod}
+		}
+	}()
+	fnLblMap := nth(0, resPr)
+	cmod0b := nth(1, resPr)
+	dataMap := nth(2, resPr)
+	lmod := nth(3, resPr)
+	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
+	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
+	return []any{topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0}
+}
+
+// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+// compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+func xaAirM4bStage2RtOpts(lmod any, cmod0b any, usesJitP any, bcloRefs0 any, jitNoteP any) any {
+	uRefs := func() any { if (alTruthy(usesJitP) || (lmod == nil)) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
+	return xaAirM4bStage2RtFromRefs(
+		uRefs,
+		cmod0b,
+		usesJitP,
+		bcloRefs0,
+		nil,
+		jitNoteP,
+		(!alTruthy(xaCmodO2P(cmod0b))),
+	)
+}
+
+// True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+// so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
+// Get the named export's membership without rebuilding the full ordered exports list.
+func xaAirM4bJitNoteP(usesJitP any, cmod any) any {
+	return alAnd(
+		usesJitP,
+		func() any {
+			return alAnd(
+				xaSbHasP("xa-jit-compile", xaCmodXcmfuns(cmod)),
+				func() any {
+					return alAnd(
+						xaStrInListP("xa-jit-compile", xaCmodXcmfunord(cmod)),
+						func() any {
+							return func() any {
+								exports := xaCmodXcmexports(cmod)
+								if (exports == nil) {
+									return (xaSbGetVal("xa-jit-compile", xaCmodXcmlocals(cmod)) == nil)
+								} else {
+									return xaStrInListP("xa-jit-compile", exports)
+								}
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
+func xaAirM4bStage3Compile(lfuncs any, fnLblMap any, dataMap any, cmod0d any, topFn any, sst2 any) any {
+	fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0d), nil, nil)
+	fpr := xaAirParCompileFns(alHead(fSp), nil, fnLblMap, dataMap, cmod0d, nil, sst2)
+	cmod1 := xaCmodUpd(alHead(fpr), _code, nil)
+	sst3 := alTail(fpr)
+	tpr := xaAirCompileTopIrs(alTail(fSp), fnLblMap, dataMap, cmod1, nil, nil)
+	ipr := xaAirM4bCompileInitProgram(alHead(tpr), topFn, sst3)
+	modf := alHead(ipr)
+	sstf := xaAirStreamIrs(alTail(tpr), alTail(ipr))
+	return alCons(modf, sstf)
+}
+
+// Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
+// `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
+// It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
+// pipeline runs instead, outside the trap, so every error (and which error wins) is exactly the canonical one.
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
+	hd := xaAirPrepCmodHead(
+		forms,
+		capsStr,
+		shk,
+		prof,
+		pure,
+		o2,
+		contracts,
+		traceFn,
+		true,
+		xaAirCliTcMode(),
+		nil,
+		nil,
+		nil,
+	)
+	mod1c := alAt(hd, 0)
+	mres0 := alAt(hd, 1)
+	r := xaTry(
+		func() any {
+			return xaAirM4bOverlapElf(mod1c, mres0, o2, prof)
+		},
+	)
+	if alEqual(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
+	}
+}
+
+// Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
+// precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
+// more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
+// byte-identical to the canonical one; on any raise the caller falls back to the canonical pipeline.
+// !caps: (!jit !try)
+func xaAirM4bOverlapElf(mod1c any, mres0 any, o2 any, prof any) any {
+	chk0 := func() any { if (alTruthy(o2) && alTruthy(xaO2PrecheckAppliesP(mod1c))) { return []any{alSym("o2pre"), mod1c, mres0} }; return nil }()
+	tl := xaAirPrepCmodTail(mod1c, mres0, o2, (!(chk0 == nil)), (chk0 == nil))
+	chk := func() any { if (chk0 == nil) { return alTail(tl) }; return chk0 }()
+	return xaCompileAirM4bCmodElfChk(alHead(tl), prof, chk)
+}
+
+// Test whether a lowercased symbol name is one of the four JIT/sandbox builtins requiring the full runtime.
+func xaAirM4bJitBiNameP(nm any) any {
+	return (alEqual(nm, "xa-jit-call") ||
+		alEqual(nm, "xa-jit-sandbox") ||
+		alEqual(nm, "xa-jit-sandbox-stats") ||
+		alEqual(nm, "xa-jit-sandbox-isolated"))
+}
+
+// Check whether any symbol inside an S-expression binder/pattern tree matches a JIT builtin name.
+func xaAirM4bSexpHasJitBiP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			if alTruthy(xaAirM4bJitBiNameP(alStr(x))) {
+				return true
+			} else {
+				return xaAirM4bSexpHasJitBiP(rem)
+			}
+		} else if pairp(x) {
+			return xaAirM4bSexpHasJitBiP(alCons(alHead(x), alCons(alTail(x), rem)))
+		} else {
+			return xaAirM4bSexpHasJitBiP(rem)
+		}
+	}
+}
+
+// Push each element of a proper or dotted expression list onto the scan worklist `stk`.
+func xaAirM4bPushElems(xs any, stk any) any {
+	if pairp(xs) {
+		return xaAirM4bPushElems(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return stk
+	}
+}
+
+// Check whether any binder LHS in a `let`/`let*`/`par-let` binding list shadows a JIT builtin name, pushing RHS expressions onto `stk`.
+func xaAirM4bScanLetBnds(bnds any, stk any) any {
+	if (pairp(bnds) == nil) {
+		return alCons(nil, stk)
+	} else if pairp(alHead(bnds)) {
+		b := alHead(bnds)
+		if alTruthy(xaAirM4bSexpHasJitBiP([]any{alHead(b)})) {
+			return alCons(true, nil)
+		} else {
+			return xaAirM4bScanLetBnds(alTail(bnds), xaAirM4bPushElems(alTail(b), stk))
+		}
+	} else {
+		return xaAirM4bScanLetBnds(alTail(bnds), stk)
+	}
+}
+
+// Check whether any `match` arm pattern shadows a JIT builtin name, pushing arm body expressions onto `stk`.
+func xaAirM4bScanMatchArms(arms any, stk any) any {
+	if (pairp(arms) == nil) {
+		return alCons(nil, stk)
+	} else if pairp(alHead(arms)) {
+		arm := alHead(arms)
+		if alTruthy(xaAirM4bSexpHasJitBiP([]any{alHead(arm)})) {
+			return alCons(true, nil)
+		} else {
+			return xaAirM4bScanMatchArms(alTail(arms), xaAirM4bPushElems(alTail(arm), stk))
+		}
+	} else {
+		return xaAirM4bScanMatchArms(alTail(arms), stk)
+	}
+}
+
+// Push test and body expressions of every `cond` clause onto `stk` without treating clauses as call forms.
+func xaAirM4bPushCondCls(cls any, stk any) any {
+	if (pairp(cls) == nil) {
+		return stk
+	} else if pairp(alHead(cls)) {
+		return xaAirM4bPushCondCls(alTail(cls), xaAirM4bPushElems(alHead(cls), stk))
+	} else {
+		return xaAirM4bPushCondCls(alTail(cls), stk)
+	}
+}
+
+// Push body expressions of every `case` clause onto `stk`, skipping quoted datum key heads.
+func xaAirM4bPushCaseCls(cls any, stk any) any {
+	if (pairp(cls) == nil) {
+		return stk
+	} else if pairp(alHead(cls)) {
+		return xaAirM4bPushCaseCls(alTail(cls), xaAirM4bPushElems(alTail(alHead(cls)), stk))
+	} else {
+		return xaAirM4bPushCaseCls(alTail(cls), stk)
+	}
+}
+
+// Scan an unquoted expression worklist for unshadowed `(xa-jit-call ...)` / `(xa-jit-sandbox* ...)` calls.
+func xaAirM4bExprJitScan(stk any, found any) any {
+	if (stk == nil) {
+		return found
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(x)) {
+			return xaAirM4bExprJitScan(rem, found)
+		} else {
+			hd := alHead(x)
+			tl := alTail(x)
+			if (!symbolp(hd)) {
+				return xaAirM4bExprJitScan(alCons(hd, xaAirM4bPushElems(tl, rem)), found)
+			} else if alEq(hd, alSym("quote")) {
+				return xaAirM4bExprJitScan(rem, found)
+			} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("let*")) || alEq(hd, alSym("par-let"))) && pairp(tl)) {
+				br := xaAirM4bScanLetBnds(alHead(tl), xaAirM4bPushElems(alTail(tl), rem))
+				if alTruthy(alHead(br)) {
+					return nil
+				} else {
+					return xaAirM4bExprJitScan(alTail(br), found)
+				}
+			} else if ((alEq(hd, alSym("lambda")) || alEq(hd, alSym("mv-let")) || alEq(hd, alSym("bind"))) &&
+				pairp(tl)) {
+				if alTruthy(xaAirM4bSexpHasJitBiP([]any{alHead(tl)})) {
+					return nil
+				} else {
+					return xaAirM4bExprJitScan(xaAirM4bPushElems(alTail(tl), rem), found)
+				}
+			} else if (alEq(hd, alSym("match")) && pairp(tl)) {
+				mr := xaAirM4bScanMatchArms(alTail(tl), alCons(alHead(tl), rem))
+				if alTruthy(alHead(mr)) {
+					return nil
+				} else {
+					return xaAirM4bExprJitScan(alTail(mr), found)
+				}
+			} else if alEq(hd, alSym("cond")) {
+				return xaAirM4bExprJitScan(xaAirM4bPushCondCls(tl, rem), found)
+			} else if (alEq(hd, alSym("case")) && pairp(tl)) {
+				return xaAirM4bExprJitScan(xaAirM4bPushCaseCls(alTail(tl), alCons(alHead(tl), rem)), found)
+			} else {
+				hn := alStr(hd)
+				if alEqual(hn, "__xa_vec_lit") {
+					return xaAirM4bExprJitScan(rem, found)
+				} else if ((!(alEqual(hn, "xa-jit-call"))) && alTruthy(xaAirM4bJitBiNameP(hn))) {
+					return xaAirM4bExprJitScan(xaAirM4bPushElems(tl, rem), true)
+				} else {
+					return xaAirM4bExprJitScan(xaAirM4bPushElems(tl, rem), found)
+				}
+			}
+		}
+	}
+}
+
+// Scan reachable module functions for any unshadowed call to a JIT builtin so full RT linking can overlap user codegen.
+func xaAirM4bDefunsJitCallP(names any, funs any) any {
+	if (names == nil) {
+		return nil
+	} else {
+		frec := alTail(xaSbGet(alHead(names), funs))
+		pnames := xaParamNamesList(nth(2, frec), nil)
+		if ((!alTruthy(xaAirM4bSexpHasJitBiP(pnames))) && alTruthy(xaAirM4bExprJitScan(nth(3, frec), nil))) {
+			return true
+		} else {
+			return xaAirM4bDefunsJitCallP(alTail(names), funs)
+		}
+	}
+}
+
+// Conservative zero-false-positive pre-JIT check on `cmod0`: true if a JIT host entrypoint is defined or an unshadowed JIT builtin call exists.
+func xaAirM4bPreJitP(cmod0 any) any {
+	funs0 := xaCmodXcmfuns(cmod0)
+	if ((!(xaSbGet("xa-jit-compile", funs0) == nil)) ||
+		(!(xaSbGet("xa-jit-compile-sandbox", funs0) == nil)) ||
+		(!(xaSbGet("xa_jit_compile", funs0) == nil)) ||
+		(!(xaSbGet("xa_jit_compile_sandbox", funs0) == nil))) {
+		return true
+	} else if ((!(xaSbGet("xa-jit-call", funs0) == nil)) ||
+		(!(xaSbGet("xa-jit-sandbox", funs0) == nil)) ||
+		(!(xaSbGet("xa-jit-sandbox-stats", funs0) == nil)) ||
+		(!(xaSbGet("xa-jit-sandbox-isolated", funs0) == nil))) {
+		return nil
+	} else if alTruthy(xaAirM4bExprJitScan(xaCmodXcmtops(cmod0), nil)) {
+		return true
+	} else {
+		return xaAirM4bDefunsJitCallP(xaCmodXcmfunord(cmod0), funs0)
+	}
+}
+
+// Check whether an AIR operand list contains an `imm-sym` referencing any JIT/sandbox runtime routine or closure.
+func xaAirM4bOpsJitP(ops any) any {
+	if (ops == nil) {
+		return nil
+	} else {
+		o := alHead(ops)
+		if (pairp(o) &&
+			alEq(alHead(o), alSym("imm-sym")) &&
+			alTruthy(xaAirM4bFullRuntimeRefP(alStr(nth(1, o))))) {
+			return true
+		} else {
+			return xaAirM4bOpsJitP(alTail(ops))
+		}
+	}
+}
+
+// Check whether any instruction in a block instruction vector references a JIT runtime symbol.
+func xaAirM4bInstsJitP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirM4bOpsJitP(xaAirInstArgs(alAt(insts, i)))) {
+		return true
+	} else {
+		return xaAirM4bInstsJitP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// Check whether any block of a lowered AIR function references a JIT runtime symbol.
+func xaAirM4bBlksJitP(blks any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		b := alAt(blks, i)
+		ins := xaAirBlkInsts(b)
+		if (alTruthy(xaAirM4bInstsJitP(ins, 0, alLen(ins))) ||
+			alTruthy(xaAirM4bOpsJitP(xaAirTermArgs(xaAirBlkTerm(b))))) {
+			return true
+		} else {
+			return xaAirM4bBlksJitP(blks, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Exact JIT-requirement check over already-lowered AIR-H functions (exits on first JIT reference).
+func xaAirM4bHfuncsJitP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		if (alTruthy(xaAirRtJitFnNameP(xaAirFnName(fn))) ||
+			alTruthy(xaAirM4bBlksJitP(blks, 0, alLen(blks)))) {
+			return true
+		} else {
+			return xaAirM4bHfuncsJitP(alTail(fns))
+		}
+	}
+}
+
+// Parallel fused worker compiling a slice of already-lowered AIR-H functions (H-opt -> H2L -> L-opt -> BE -> stream).
+func xaAirM4bParFusedHfuncChunk(task any) any {
+	baseId := nth(0, task)
+	chunkHfuncs := nth(1, task)
+	cmodw := nth(2, task)
+	dataKinds := nth(3, task)
+	fnLblMap := nth(4, task)
+	dataMap := nth(5, task)
+	topFn := nth(6, task)
+	wopts := nth(7, task)
+	initJitP := nth(0, wopts)
+	prof := nth(1, wopts)
+	m0 := xaCmodUpd(
+		cmodw,
+		_code,
+		nil,
+		_cold,
+		nil,
+		_id,
+		baseId,
+		_lams,
+		nil,
+		_symord,
+		nil,
+		_strord,
+		nil,
+		_bigord,
+		nil,
+		_quos,
+		nil,
+		_data,
+		nil,
+	)
+	bcloTbl := func() any { if alTruthy(initJitP) { return map[any]any{} }; return xaAirRtBcloTable() }()
+	target := xaAirRaTargetX64()
+	pctx := func() any { if (prof == nil) { return nil }; return alCons(xaCmodXcmfuns(m0), topFn) }()
+	res := xaAirM4bParFusedChunkLoop(
+		chunkHfuncs,
+		dataKinds,
+		fnLblMap,
+		dataMap,
+		bcloTbl,
+		m0,
+		xaStreamNew(0, nil),
+		nil,
+		target,
+		initJitP,
+		map[any]any{},
+		nil,
+		map[any]any{},
+		nil,
+		pctx,
+	)
+	mf := nth(0, res)
+	csst := nth(1, res)
+	sdefs := nth(2, res)
+	jit0 := nth(3, res)
+	bseen0 := nth(4, res)
+	bacc0 := nth(5, res)
+	rtRefs := nth(6, res)
+	b2 := func() any { if alTruthy(jit0) { return alCons(bseen0, bacc0) }; return xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, bseen0, bacc0) }()
+	b3 := func() any { if alTruthy(jit0) { return b2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, alHead(b2), alTail(b2)) }()
+	bclos := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
+	jitF := alOr(jit0, func() any { return xaAirM4bAnyFullRuntimeRefP(bclos) })
+	cpos0 := alHead(csst)
+	cpad := xaAlign16Pad(cpos0)
+	cpos := alWrap((cpos0 + cpad))
+	cacc := xaPushNops(cpad, nth(2, csst))
+	packed := xaParPackCacc(cacc, 0, nil, nil)
+	pchunk := []any{
+		cpos,
+		nth(0, packed),
+		nth(1, packed),
+		nth(2, packed),
+		sdefs,
+		xaCmodXcmcold(mf),
+		xaCmodXcmsymord(mf),
+		xaCmodXcmstrord(mf),
+		xaCmodXcmbigord(mf),
+		xaCmodXcmquos(mf),
+		xaCmodXcmdata(mf),
+	}
+	return []any{pchunk, jitF, bclos, func() any { if alTruthy(jitF) { return nil }; return rtRefs }()}
+}
+
+// Single-worker full-JIT RT compiler running inside the unified `pmap-vec` wave: loads raw RT forms, pre-interns
+// RT data, parses the template table, links all routines (with live fallback), packs bytes, and builds JIT sym candidates.
+func xaCompRtParFullWorker(task any) any {
+	baseId := nth(0, task)
+	mod1b := nth(1, task)
+	rtFast := xaCompRtFullFast()
+	rtData := nth(0, rtFast)
+	rtRforms := nth(1, rtFast)
+	rtFnLblMap := nth(3, rtFast)
+	m0a := xaCmodUpd(
+		mod1b,
+		_code,
+		nil,
+		_cold,
+		nil,
+		_id,
+		baseId,
+		_lams,
+		nil,
+		_symord,
+		nil,
+		_strord,
+		nil,
+		_bigord,
+		nil,
+		_quos,
+		nil,
+		_data,
+		nil,
+	)
+	m0 := xaAirPreinternDataLoop(rtData, m0a)
+	tmpl := xaCompTmplIndex(xaAirM4bTmplTexts())
+	starts := xaCompRtTmplStarts(rtRforms, tmpl, m0, nil)
+	res := func() any {
+		if (!(starts == nil)) {
+			return xaCompRtTmplChunkLoop(starts, xaCmodXcmid(m0), m0, 0, nil, nil, nil, nil, tmpl)
+		} else {
+			fullForms := xaAirRtFullMergedForms()
+			sigs := xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs())
+			fullLblMap := xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, map[any]any{}))
+			rtDm := xaBeX64BuildDataMapLoop(rtData, map[any]any{})
+			target := xaAirRaTargetX64()
+			return xaAirParRtLowerCompileLoop(
+				rtRforms,
+				"x86-64",
+				sigs,
+				nil,
+				fullLblMap,
+				rtDm,
+				m0,
+				xaStreamNew(0, nil),
+				nil,
+				target,
+				nil,
+				tmpl,
+			)
+		}
+	}()
+	mf := nth(0, res)
+	csst := nth(1, res)
+	cpos0 := alHead(csst)
+	cpad := xaAlign16Pad(cpos0)
+	cpos := alWrap((cpos0 + cpad))
+	cacc := xaPushNops(cpad, nth(2, csst))
+	packed := xaParPackCacc(cacc, 0, nil, nil)
+	return []any{
+		cpos,
+		nth(0, packed),
+		nth(1, packed),
+		nth(2, packed),
+		nth(2, res),
+		xaCmodXcmcold(mf),
+		xaCmodXcmsymord(mf),
+		xaCmodXcmstrord(mf),
+		xaCmodXcmbigord(mf),
+		xaCmodXcmquos(mf),
+		xaCmodXcmdata(mf),
+		xaAirRtJitSymsFrom(rtFnLblMap),
+	}
+}
+
+// Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
+// frontend type check (`tychk`, see `xa-air-run-deferred-chk`) in one `pmap-vec`.
+func xaAirM4bUnifiedWorker(task any) any {
+	tag := alHead(task)
+	if alEq(tag, alSym("tychk")) {
+		return xaAirRunDeferredChk(alTail(task))
+	} else if alEq(tag, alSym("rt-full")) {
+		return xaCompRtParFullWorker(alTail(task))
+	} else if alEq(tag, alSym("rt")) {
+		return xaCompRtParTmplChunk(alTail(task))
+	} else if alEq(tag, alSym("hfn")) {
+		return alHead(xaAirM4bParFusedHfuncChunk(alTail(task)))
+	} else {
+		return alHead(xaAirM4bParFusedChunk(alTail(task)))
+	}
+}
+
+// Pack LPT def chunks into a list of `xa-air-m4b-par-fused-chunk` tasks (tagged with `tag` when non-nil).
+func xaAirM4bMkDefTasks(chunks any, k any, id0 any, cmodw any, fnSigs any, fnLblMap0 any, topFn any, wopts any, tag any, acc any) any {
+	if (chunks == nil) {
+		return reverse(acc)
+	} else {
+		raw := []any{
+			k,
+			(id0 + ((k + 1) * 10000000)),
+			((k + 1) * 1000000),
+			alHead(chunks),
+			cmodw,
+			fnSigs,
+			fnLblMap0,
+			topFn,
+			wopts,
+		}
+		item := func() any { if (tag == nil) { return raw }; return alCons(tag, raw) }()
+		return xaAirM4bMkDefTasks(
+			alTail(chunks),
+			alWrap((k + 1)),
+			id0,
+			cmodw,
+			fnSigs,
+			fnLblMap0,
+			topFn,
+			wopts,
+			tag,
+			alCons(item, acc),
+		)
+	}
+}
+
+// Pack LPT AIR-H function chunks into a list of `xa-air-m4b-par-fused-hfunc-chunk` tasks (tagged with `tag` when non-nil).
+func xaAirM4bMkHfnTasks(chunks any, k any, id0 any, cmodw any, dataKinds any, fnLblMap any, dataMap any, topFn any, wopts any, tag any, acc any) any {
+	if (chunks == nil) {
+		return reverse(acc)
+	} else {
+		raw := []any{
+			(id0 + ((k + 1) * 10000000)),
+			alHead(chunks),
+			cmodw,
+			dataKinds,
+			fnLblMap,
+			dataMap,
+			topFn,
+			wopts,
+		}
+		item := func() any { if (tag == nil) { return raw }; return alCons(tag, raw) }()
+		return xaAirM4bMkHfnTasks(
+			alTail(chunks),
+			alWrap((k + 1)),
+			id0,
+			cmodw,
+			dataKinds,
+			fnLblMap,
+			dataMap,
+			topFn,
+			wopts,
+			tag,
+			alCons(item, acc),
+		)
+	}
+}
+
+// `pmap-vec` worker for a non-JIT fused wave: `(tychk . chk)` runs a deferred type check, `(rtprep . task)` the runtime
+// preparation (`xa-air-m4b-rt-prep`), and `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk
+// results.
+func xaAirM4bChkWaveWorker(task any) any {
+	tag := alHead(task)
+	if alEq(tag, alSym("tychk")) {
+		return xaAirRunDeferredChk(alTail(task))
+	} else if alEq(tag, alSym("rtprep")) {
+		return xaAirM4bRtPrep(alTail(task))
+	} else if alEq(tag, alSym("hfn")) {
+		return xaAirM4bParFusedHfuncChunk(alTail(task))
+	} else {
+		return xaAirM4bParFusedChunk(alTail(task))
+	}
+}
+
+// Runtime work a shaken static M4b compile needs from no user runtime reference, run as one more task of the fused user
+// wave (a worker that finished its chunks takes it while the slowest chunk finishes) instead of on the critical path
+// after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
+// builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
+// template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
+// them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p o2-p).
+// Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p compact-p).
+func xaAirM4bRtPrep(task any) any {
+	return xaAirM4bRtPrepIndex(task, xaCompTmplIndex(xaAirM4bTmplTexts()))
+}
+
+// `xa-air-m4b-rt-prep` over a given template index (the template generator checks freshly built tables with it).
+func xaAirM4bRtPrepIndex(task any, index any) any {
+	cmodp := nth(0, task)
+	md := nth(1, task)
+	cliMainP := nth(2, task)
+	bcloTbl := xaAirRtBcloTable()
+	pal := xaAirRtPalData()
+	compactP := (!(alTruthy(nth(3, task))))
+	li := xaAirM4bTmplStandaloneLinkInfo(index, compactP)
+	return []any{
+		xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304, xaStreamNew(176, nil)),
+		xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, nil),
+		func() any { if (cmodp == nil) { return nil }; return xaAirRtCollectBcloRefs(nil, cmodp) }(),
+		func() any { if (md == nil) { return nil }; return reverse(alTail(xaAirRtScanSexpBclos(md, bcloTbl, map[any]any{}, nil))) }(),
+		func() any {
+			if (li == nil) {
+				return nil
+			} else {
+				return xaAirM4bTmplReach(
+					xaAirM4bTmplErrRoots(alHead(li), xaRevPrepend(xaAirRtShakeCoreRoots(), xaAirM4bStaticRtRoots())),
+					map[any]any{},
+					nth(2, li),
+					alHead(alTail(li)),
+					bcloTbl,
+					index,
+				)
+			}
+		}(),
+		index,
+		cliMainP,
+		compactP,
+	}
+}
+
+// The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
+func xaAirM4bStaticPalLabels(pal any) any {
+	if alTruthy(xaAirRtStaticTargetP("x86-64")) {
+		return xaAirRtPalNonffiLabelSet(pal, map[any]any{})
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
+func xaAirVecFromLoop(v any, i any, k any, acc any) any {
+	if (k <= i) {
+		return xaAirListToVec(acc)
+	} else {
+		return xaAirVecFromLoop(v, i, alWrap((k - 1)), alCons(alAt(v, alWrap((k - 1))), acc))
+	}
+}
+
+// Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus the runtime preparation task `prep`
+// ((cmodp ir-data), see `xa-air-m4b-rt-prep`) queued after the chunks. A pending deferred type check `chk` runs as the
+// last task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
+// `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
+// Returns (chunk-results . preparation).
+func xaAirM4bPmapFused(tasks any, tag any, chk any, prep any) any {
+	n := alLen(tasks)
+	tail := alCons(alCons(alSym("rtprep"), prep), func() any { if (chk == nil) { return nil }; return []any{alCons(alSym("tychk"), chk)} }())
+	rv := pmapVec(
+		xaAirM4bChkWaveWorker,
+		xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, alWrap((n - 1)), tail)),
+	)
+	return alCons(xaAirVecFromLoop(rv, 0, n, nil), alAt(rv, n))
+}
+
+// Tag every task of `tasks[0..i]` with `tag`, preserving order.
+func xaAirM4bTagTasksLoop(tasks any, tag any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		return xaAirM4bTagTasksLoop(tasks, tag, alWrap((i - 1)), alCons(alCons(tag, alAt(tasks, i)), acc))
+	}
+}
+
+// Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
+// hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
+// A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, kUser any, idBase any, chk any) any {
+	hasTop := (!(topTask == nil))
+	rtOff := func() any { if alTruthy(hasTop) { return alWrap((kUser + 1)) }; return kUser }()
+	cmodwRt := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
+	idRt := (idBase + ((rtOff + 3) * 10000000))
+	rtTask := alCons(alSym("rt-full"), []any{idRt, cmodwRt})
+	tailTasks := func() any { if alTruthy(hasTop) { return []any{topTask, rtTask} }; return []any{rtTask} }()
+	allList := xaAppendFast(userTasks, tailTasks)
+	resVec := func() any {
+		if (chk == nil) {
+			return pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(allList))
+		} else {
+			rv := pmapVec(
+				xaAirM4bUnifiedWorker,
+				xaAirListToVec(xaAppendFast(allList, []any{alCons(alSym("tychk"), chk)})),
+			)
+			return xaAirVecFromLoop(rv, 0, alWrap((alLen(rv) - 1)), nil)
+		}
+	}()
+	jitNoteP := xaAirM4bJitNoteP(true, cmodp)
+	sst0 := xaStreamNew(
+		func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }(),
+		nil,
+	)
+	sst1a := xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304, sst0)
+	sst1 := xaStreamAddIr(xaAirM4bJitCompatIr(), 4194304, sst1a)
+	rpos0 := alHead(sst1)
+	rpad0 := xaAlign16Pad(rpos0)
+	rpr := xaParMergeChunksRange(
+		resVec,
+		rtOff,
+		alWrap((rtOff + 1)),
+		cmodp,
+		4194304,
+		alWrap((rpos0 + rpad0)),
+		nth(1, sst1),
+		xaPushNops(rpad0, nth(2, sst1)),
+		xaCmodXcmcold(cmodp),
+		xaCmodXcmsyms(cmodp),
+		xaCmodXcmsymord(cmodp),
+		xaCmodXcmstrs(cmodp),
+		xaCmodXcmstrord(cmodp),
+		xaCmodXcmbigs(cmodp),
+		xaCmodXcmbigord(cmodp),
+		xaCmodXcmquos(cmodp),
+		xaCmodXcmdata(cmodp),
+		true,
+	)
+	cmod0d := alHead(rpr)
+	sst2 := alTail(rpr)
+	rtJitCands := nth(11, alAt(resVec, rtOff))
+	bcloRefs := mapKeys(xaAirRtBcloTable())
+	rtData0 := xaAirM4bRtDataOpts(bcloRefs, nil)
+	defLbls := xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1, sst2)))
+	jitSyms := xaAirRtFilterDefinedSyms(rtJitCands, defLbls, nil)
+	upos0 := alHead(sst2)
+	upad0 := xaAlign16Pad(upos0)
+	fpr := xaParMergeChunksRange(
+		resVec,
+		0,
+		kUser,
+		cmod0d,
+		4194304,
+		alWrap((upos0 + upad0)),
+		nth(1, sst2),
+		xaPushNops(upad0, nth(2, sst2)),
+		xaCmodXcmcold(cmod0d),
+		xaCmodXcmsyms(cmod0d),
+		xaCmodXcmsymord(cmod0d),
+		xaCmodXcmstrs(cmod0d),
+		xaCmodXcmstrord(cmod0d),
+		xaCmodXcmbigs(cmod0d),
+		xaCmodXcmbigord(cmod0d),
+		xaCmodXcmquos(cmod0d),
+		xaCmodXcmdata(cmod0d),
+		true,
+	)
+	topCres := func() any { if alTruthy(hasTop) { return alAt(resVec, kUser) }; return nil }()
+	cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
+	cmod1b := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
+	cmod1 := xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5) * 10000000)))
+	sst3 := alTail(fpr)
+	iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
+	ipr := alHead(iq)
+	modf := alHead(ipr)
+	sstf0 := alTail(ipr)
+	sstf := func() any { if (topCres == nil) { return sstf0 }; return xaAirAppendChunkCode(topCres, 4194304, sstf0) }()
+	rtdata := xaAirM4bRtDataOpts(bcloRefs, jitSyms)
+	udata := xaAirM4bUserDataQs(modf, alTail(iq))
+	return xaDwarfFinishElf(
+		modf,
+		sstf,
+		rtdata,
+		udata,
+		func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
+	)
+}
+
+// Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
+// running a pending deferred type check `chk` inside the codegen wave.
+func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData any, chk any) any {
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0)
+	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+	dataKinds := xaAirH2lBuildDataKinds(modData, map[any]any{})
+	cmodp := xaAirPreinternDataLoop(modData, cmod0b)
+	fSp := xaAirSplitTopFn(hfuncs, topFn, xaCmodXcmfuns(cmodp), nil, nil)
+	uHfns := alHead(fSp)
+	topHfns := alTail(fSp)
+	hjit := xaAirM4bHfuncsJitP(hfuncs)
+	cmodBclos0 := func() any { if alTruthy(hjit) { return nil }; return xaAirRtCollectBcloRefs(nil, cmodp) }()
+	preJitP := alOr(hjit, func() any { return xaAirM4bAnyFullRuntimeRefP(cmodBclos0) })
+	cmodw := xaAirM4bWorkerCmod(cmodp, prof)
+	id0 := xaCmodXcmid(cmodp)
+	nU := xaListLen(uHfns)
+	nchunks := xaAirChooseNchunks(nU, preJitP)
+	uChunks := xaAirLptPartition(xaAirWeightHfnsLoop(uHfns, nil), nchunks)
+	kUser := xaListLen(uChunks)
+	wopts := []any{preJitP, prof}
+	if alTruthy(preJitP) {
+		uTasks := xaAirM4bMkHfnTasks(
+			uChunks,
+			0,
+			id0,
+			cmodw,
+			dataKinds,
+			fnLblMap,
+			dataMap,
+			topFn,
+			wopts,
+			alSym("hfn"),
+			nil,
+		)
+		topTask := func() any {
+			if (topHfns == nil) {
+				return nil
+			} else {
+				return alCons(alSym("hfn"), []any{
+					(id0 + ((kUser + 1) * 10000000)),
+					topHfns,
+					cmodw,
+					dataKinds,
+					fnLblMap,
+					dataMap,
+					topFn,
+					wopts,
+				})
+			}
+		}()
+		return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk)
+	} else {
+		uTasks := xaAirM4bMkHfnTasks(uChunks, 0, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, nil, nil)
+		hasTop := (!(topHfns == nil))
+		allTasks := xaAirListToVec(
+			func() any {
+				if alTruthy(hasTop) {
+					return xaAppendFast(
+						uTasks,
+						[]any{
+							[]any{
+								(id0 + ((kUser + 1) * 10000000)),
+								topHfns,
+								cmodw,
+								dataKinds,
+								fnLblMap,
+								dataMap,
+								topFn,
+								wopts,
+							},
+						},
+					)
+				} else {
+					return uTasks
+				}
+			}(),
+		)
+		wave := xaAirM4bPmapFused(
+			allTasks,
+			alSym("hfn"),
+			chk,
+			[]any{nil, modData, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)},
+		)
+		rawVec := alHead(wave)
+		prep := alTail(wave)
+		topRaw := func() any { if alTruthy(hasTop) { return alAt(rawVec, kUser) }; return nil }()
+		unp0 := xaAirM4bUnpackFusedLoop(
+			rawVec,
+			0,
+			kUser,
+			nil,
+			preJitP,
+			map[any]any{},
+			nil,
+			map[any]any{},
+			nil,
+			nil,
+		)
+		unp := func() any {
+			if (topRaw == nil) {
+				return unp0
+			} else {
+				tUnp := xaAirM4bUnpackFusedLoop(
+					[]any{topRaw},
+					0,
+					1,
+					nil,
+					nth(1, unp0),
+					map[any]any{},
+					nil,
+					map[any]any{},
+					nil,
+					nth(4, unp0),
+				)
+				tj := nth(1, tUnp)
+				tb := func() any { if alTruthy(tj) { return nil }; return xaAirM4bMergeBclos(nth(2, tUnp), nth(2, unp0)) }()
+				tr := func() any { if alTruthy(tj) { return nil }; return xaAppendFast(nth(3, tUnp), nth(3, unp0)) }()
+				return []any{nth(0, unp0), tj, tb, tr, nth(4, tUnp)}
+			}
+		}()
+		userResVec := nth(0, unp)
+		topCres := func() any { if (topRaw == nil) { return nil }; return nth(0, topRaw) }()
+		jitChunks := nth(1, unp)
+		chunkBclos := nth(2, unp)
+		uRefs := nth(3, unp)
+		hasQuosP := nth(4, unp)
+		mdBclos := func() any { if alTruthy(jitChunks) { return nil }; return alAt(prep, 3) }()
+		cmodBclos := func() any { if alTruthy(jitChunks) { return nil }; return cmodBclos0 }()
+		bcloRefs0 := func() any { if alTruthy(jitChunks) { return nil }; return xaAirM4bMergeBclos(chunkBclos, xaAirM4bMergeBclos(mdBclos, cmodBclos)) }()
+		usesJitP := alOr(jitChunks, func() any { return xaAirM4bAnyFullRuntimeRefP(bcloRefs0) })
+		jitNoteP := xaAirM4bJitNoteP(usesJitP, cmodp)
+		cmodRt0 := xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3) * 10000000)))
+		s2 := xaAirM4bStage2RtPrep(
+			uRefs,
+			cmodRt0,
+			usesJitP,
+			bcloRefs0,
+			hasQuosP,
+			jitNoteP,
+			prep,
+			(!alTruthy(xaCmodO2P(cmodRt0))),
+		)
+		cmod0d := nth(0, s2)
+		sst2 := nth(1, s2)
+		bcloRefs := nth(2, s2)
+		jitSyms := nth(3, s2)
+		pos0 := alHead(sst2)
+		pad0 := xaAlign16Pad(pos0)
+		pos0a := alWrap((pos0 + pad0))
+		acc0a := xaPushNops(pad0, nth(2, sst2))
+		fpr := xaParMergeChunksOpts(
+			userResVec,
+			0,
+			cmod0d,
+			4194304,
+			pos0a,
+			nth(1, sst2),
+			acc0a,
+			xaCmodXcmcold(cmod0d),
+			xaCmodXcmsyms(cmod0d),
+			xaCmodXcmsymord(cmod0d),
+			xaCmodXcmstrs(cmod0d),
+			xaCmodXcmstrord(cmod0d),
+			xaCmodXcmbigs(cmod0d),
+			xaCmodXcmbigord(cmod0d),
+			xaCmodXcmquos(cmod0d),
+			xaCmodXcmdata(cmod0d),
+			true,
+		)
+		cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
+		cmod1 := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
+		sst3 := alTail(fpr)
+		iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
+		ipr := alHead(iq)
+		modf := alHead(ipr)
+		sstf0 := alTail(ipr)
+		sstf := func() any { if (topCres == nil) { return sstf0 }; return xaAirAppendChunkCode(topCres, 4194304, sstf0) }()
+		bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
+		rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
+		udata := xaAirM4bUserDataQs(modf, alTail(iq))
+		return xaDwarfFinishElf(
+			modf,
+			sstf,
+			rtdata,
+			udata,
+			func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
+		)
+	}
+}
+
+// Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
+// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+func xaAirM4bO2InlineSinglePass(cmod any, plan any, chk any) any {
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	sr := xaAirLScanCmod(cmod, topFn, nil)
+	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
+	defs := nth(1, alTail(sr))
+	pureClo := xaAirLCmodPureCloP(cmod, true)
+	hd := xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo)
+	fns := alHead(hd)
+	data := alTail(hd)
+	kinds := xaAirOptHInlineBuildDataKinds(data, map[any]any{})
+	cands := xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, map[any]any{})
+	picked := func() any {
+		if (alLen(cands) == 0) {
+			return alCons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
+		} else {
+			origInsts := xaAirM4bCountFnsInsts(fns, 0)
+			rw := xaAirM4bInlineAirFns(fns, cands, nil)
+			live := xaAirM4bInlineLiveFns(rw, cands, map[any]any{})
+			shaken := xaAirM4bInlineShakeFns(rw, cands, live, map[any]any{}, nil)
+			hfuncsInl := xaAirOptHInlineM4bFns(alHead(shaken), kinds)
+			inlInsts := xaAirM4bCountFnsInsts(hfuncsInl, 0)
+			delta := alWrap((inlInsts - origInsts))
+			rtEst := func() any { if alTruthy(xaAirM4bHfuncsJitP(fns)) { return 18000 }; return 6000 }()
+			if ((delta <= 0) || ((delta * 100) <= alWrap((origInsts + rtEst)))) {
+				ord := xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), alTail(shaken), nil)
+				return alCons(xaCmodUpd(cmod, _funord, ord), hfuncsInl)
+			} else {
+				return alCons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
+			}
+		}
+	}()
+	finalCmod := alHead(picked)
+	finalFns := alTail(picked)
+	if (xaListLen(finalFns) >= 16) {
+		return xaAirM4bFinishHmodPar(finalCmod, topFn, nil, finalFns, data, chk)
+	} else {
+		_c := xaAirRunDeferredChk(chk)
+		return xaAirM4bFinishHmod(
+			finalCmod,
+			topFn,
+			nil,
+			nil,
+			true,
+			xaAirMkMod("module", data, finalFns, []any{"target-independent"}),
+		)
+	}
+}
+
+// Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+// it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+// Uses single-pass AIR-H inlining + parallel fused codegen at `-O2` when private inline candidates exist.
+// !caps: (!jit !try)
+func xaCompileAirM4bCmodElf(cmod any, prof any) any {
+	return xaCompileAirM4bCmodElfChk(cmod, prof, nil)
+}
+
+// `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
+// the parallel codegen wave, or before codegen on the sequential paths.
+// !caps: (!jit !try)
+func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
+	verifyP := alOr(xaCmodSandboxP(cmod), func() any { return (!(xaCmodCaps(cmod) == nil)) })
+	enabled := alAnd(
+		xaCmodO2P(cmod),
+		func() any {
+			return ((!alTruthy(verifyP)) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
+		},
+	)
+	plan := func() any { if alTruthy(enabled) { return xaAirM4bInlinePlan(cmod) }; return map[any]any{} }()
+	if (alLen(plan) > 0) {
+		return xaAirM4bO2InlineSinglePass(cmod, plan, chk)
+	} else {
+		return xaCompileAirM4bCmodElfPlan(cmod, prof, chk)
+	}
+}
+
+// Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
+// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen.
+// !caps: (!jit !try)
+func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
+	sb := xaCmodSandboxP(cmod0)
+	verifyP := alOr(sb, func() any { return (!(xaCmodCaps(cmod0) == nil)) })
+	noInl := xaAirM4bNoInlineP(cmod0, prof)
+	inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (verifyP == nil)) })
+	parFusedP := ((sb == nil) && (verifyP == nil) && (nF0 >= 64))
+	if alTruthy(parFusedP) {
+		fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+		sr := xaAirLScanCmod(cmod0, topFn, nil)
+		if alTruthy(xaAirErrP(sr)) {
+			panic(alTail(sr))
+		} else {
+			fnSigs := nth(0, alTail(sr))
+			dSp := xaAirSplitTopDefs(nth(1, alTail(sr)), topFn, nil, nil)
+			defs := alHead(dSp)
+			topDefs := alTail(dSp)
+			preJitP := xaAirM4bPreJitP(cmod0)
+			cmodp := xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0))
+			cmodw := xaAirM4bWorkerCmod(cmodp, prof)
+			id0 := xaCmodXcmid(cmodp)
+			wopts := []any{preJitP, prof, inlineP, xaAirLCmodPureCloP(cmod0, true)}
+			nchunks := xaAirChooseNchunks(xaListLen(defs), preJitP)
+			uChunks := xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), nchunks)
+			kUser := xaListLen(uChunks)
+			if alTruthy(preJitP) {
+				uTasks := xaAirM4bMkDefTasks(uChunks, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, alSym("def"), nil)
+				topTask := func() any {
+					if (topDefs == nil) {
+						return nil
+					} else {
+						return alCons(alSym("def"), []any{
+							kUser,
+							(id0 + ((kUser + 1) * 10000000)),
+							((kUser + 1) * 1000000),
+							topDefs,
+							cmodw,
+							fnSigs,
+							fnLblMap0,
+							topFn,
+							wopts,
+						})
+					}
+				}()
+				return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk)
+			} else {
+				uTasks := xaAirM4bMkDefTasks(uChunks, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil, nil)
+				hasTop := (!(topDefs == nil))
+				allTasks := xaAirListToVec(
+					func() any {
+						if alTruthy(hasTop) {
+							return xaAppendFast(
+								uTasks,
+								[]any{
+									[]any{
+										kUser,
+										(id0 + ((kUser + 1) * 10000000)),
+										((kUser + 1) * 1000000),
+										topDefs,
+										cmodw,
+										fnSigs,
+										fnLblMap0,
+										topFn,
+										wopts,
+									},
+								},
+							)
+						} else {
+							return uTasks
+						}
+					}(),
+				)
+				wave := xaAirM4bPmapFused(
+					allTasks,
+					alSym("def"),
+					chk,
+					[]any{cmodp, nil, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)},
+				)
+				rawVec := alHead(wave)
+				prep := alTail(wave)
+				topRaw := func() any { if alTruthy(hasTop) { return alAt(rawVec, kUser) }; return nil }()
+				unp0 := xaAirM4bUnpackFusedLoop(
+					rawVec,
+					0,
+					kUser,
+					nil,
+					preJitP,
+					map[any]any{},
+					nil,
+					map[any]any{},
+					nil,
+					nil,
+				)
+				unp := func() any {
+					if (topRaw == nil) {
+						return unp0
+					} else {
+						tUnp := xaAirM4bUnpackFusedLoop(
+							[]any{topRaw},
+							0,
+							1,
+							nil,
+							nth(1, unp0),
+							map[any]any{},
+							nil,
+							map[any]any{},
+							nil,
+							nth(4, unp0),
+						)
+						tj := nth(1, tUnp)
+						tb := func() any { if alTruthy(tj) { return nil }; return xaAirM4bMergeBclos(nth(2, tUnp), nth(2, unp0)) }()
+						tr := func() any { if alTruthy(tj) { return nil }; return xaAppendFast(nth(3, tUnp), nth(3, unp0)) }()
+						return []any{nth(0, unp0), tj, tb, tr, nth(4, tUnp)}
+					}
+				}()
+				userResVec := nth(0, unp)
+				topCres := func() any { if (topRaw == nil) { return nil }; return nth(0, topRaw) }()
+				jitChunks := nth(1, unp)
+				chunkBclos := nth(2, unp)
+				uRefs := nth(3, unp)
+				hasQuosP := nth(4, unp)
+				cmodBclos := func() any { if alTruthy(jitChunks) { return nil }; return alAt(prep, 2) }()
+				bcloRefs0 := func() any { if alTruthy(jitChunks) { return nil }; return xaAirM4bMergeBclos(chunkBclos, cmodBclos) }()
+				usesJitP := alOr(jitChunks, func() any { return xaAirM4bAnyFullRuntimeRefP(bcloRefs0) })
+				jitNoteP := xaAirM4bJitNoteP(usesJitP, cmodp)
+				cmodRt0 := xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3) * 10000000)))
+				s2 := xaAirM4bStage2RtPrep(
+					uRefs,
+					cmodRt0,
+					usesJitP,
+					bcloRefs0,
+					hasQuosP,
+					jitNoteP,
+					prep,
+					(!alTruthy(xaCmodO2P(cmodRt0))),
+				)
+				cmod0d := nth(0, s2)
+				sst2 := nth(1, s2)
+				bcloRefs := nth(2, s2)
+				jitSyms := nth(3, s2)
+				pos0 := alHead(sst2)
+				pad0 := xaAlign16Pad(pos0)
+				pos0a := alWrap((pos0 + pad0))
+				acc0a := xaPushNops(pad0, nth(2, sst2))
+				fpr := xaParMergeChunksOpts(
+					userResVec,
+					0,
+					cmod0d,
+					4194304,
+					pos0a,
+					nth(1, sst2),
+					acc0a,
+					xaCmodXcmcold(cmod0d),
+					xaCmodXcmsyms(cmod0d),
+					xaCmodXcmsymord(cmod0d),
+					xaCmodXcmstrs(cmod0d),
+					xaCmodXcmstrord(cmod0d),
+					xaCmodXcmbigs(cmod0d),
+					xaCmodXcmbigord(cmod0d),
+					xaCmodXcmquos(cmod0d),
+					xaCmodXcmdata(cmod0d),
+					true,
+				)
+				cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
+				cmod1 := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
+				sst3 := alTail(fpr)
+				iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
+				ipr := alHead(iq)
+				modf := alHead(ipr)
+				sstf0 := alTail(ipr)
+				sstf := func() any { if (topCres == nil) { return sstf0 }; return xaAirAppendChunkCode(topCres, 4194304, sstf0) }()
+				bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
+				rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
+				udata := xaAirM4bUserDataQs(modf, alTail(iq))
+				return xaDwarfFinishElf(
+					modf,
+					sstf,
+					rtdata,
+					udata,
+					func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
+				)
+			}
+		}
+	} else {
+		_c := xaAirRunDeferredChk(chk)
+		lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+		return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod)
+	}
+}
+
+// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
+func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, hmod any) any {
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	hfuncs0 := xaAirModFuncs(hmod)
+	modData := xaAirModData(hmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+	hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, map[any]any{})) }; return hfuncs0 }()
+	hmod1 := func() any { if alTruthy(inlineP) { return xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod)) }; return hmod }()
+	lmod0 := xaAirOptCompileHmodOpts(nil, hmod1, alOr(inlineP, func() any { return noInl }))
+	lmod := func() any {
+		if (prof == nil) {
+			return lmod0
+		} else {
+			return xaAirMkMod(
+				xaAirModName(lmod0),
+				xaAirModData(lmod0),
+				xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, nil),
+				xaAirModAttrs(lmod0),
+			)
+		}
+	}()
+	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
+	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
+	jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
+	s2 := xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP)
+	cmod0d := nth(0, s2)
+	sst2 := nth(1, s2)
+	bcloRefs := nth(2, s2)
+	jitSyms := nth(3, s2)
+	ipr := xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2)
+	modf := alHead(ipr)
+	sstf := alTail(ipr)
+	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
+	rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
+	udata := xaBuildUserDataPooled(modf)
+	return xaDwarfFinishElf(
+		modf,
+		sstf,
+		rtdata,
+		udata,
+		func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
+	)
+}
+
+// Default-option M4b build (no profiling, contracts, or tracing).
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfFull(forms any, capsStr any, shk any, pure any, o2 any) any {
+	return xaCompileAirM4bElfFullProf(forms, capsStr, shk, nil, pure, o2, nil, nil)
+}
+
+// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfPacked(forms any) any {
+	return xaCompileAirM4bElfFull(forms, "all", true, true, nil)
+}
+
+// Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfO2(forms any) any {
+	return xaCompileAirM4bElfFull(forms, "all", true, true, true)
+}
+
+// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfContracts(forms any) any {
+	return xaCompileAirM4bElfFullProf(forms, "all", true, nil, true, nil, true, nil)
+}
+
+// `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfContractsO2(forms any) any {
+	return xaCompileAirM4bElfFullProf(forms, "all", true, nil, true, true, true, nil)
+}
+
+// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
+// (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElfEval(forms any) any {
+	tcMode := func() any {
+		if alTruthy(xaCliNoTypecheckP()) {
+			return true
+		} else if alTruthy(xaCliStrictTypesP()) {
+			return alSym("strict")
+		} else {
+			return nil
+		}
+	}()
+	return xaCompileAirM4bCmodElf(
+		xaAirPrepCmodCore(forms, "all", true, nil, true, nil, nil, nil, true, tcMode, nil, true, nil),
+		nil,
+	)
+}
+
+// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
+// !caps: (!jit !io !try)
+func xaCompileAirM4bElf(forms any) any {
+	packed := xaCompileAirM4bElfPacked(forms)
+	return xaChunksToHexLoop(alTail(packed), nil)
+}
+
+// Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
+// no prebuilt runtime prefix, so the cached per-daemon prefix is nil.
+func xaDaemonPrefix() any {
+	return nil
+}
+
+// Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
+// prefix is unused).
+// !caps: (!jit !io !try)
+func xaDaemonCompile(forms any, _pfx any) any {
+	return xaCompileAirM4bElfPacked(forms)
+}
+
