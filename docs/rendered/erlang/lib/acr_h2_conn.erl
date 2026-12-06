@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 56 fns, 15 structs | 17 effectful]
+% [Alien pure view (erlang) | 69 fns, 15 structs | 24 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/3, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/2, srv_stop_workers/1]).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
@@ -17,7 +17,10 @@
 %% the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
 %% control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
 %% received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
--record(h2srvstate, {writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed}).
+%% workers maps each live monitored handler worker to its state (0 idle, sid > 0 running stream sid,
+%% -sid still running stream sid after the client reset it, srv-retired-tag stopping), idle lists
+%% the pooled idle workers, and wsid maps a running stream to its worker.
+-record(h2srvstate, {writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed, workers, idle, wsid}).
 
 %% Validated RFC 9113 header block: err is "" when well-formed, status is -1 when absent,
 %% and clen is the declared content-length or -1.
@@ -32,15 +35,17 @@
 %% Synchronous completion acknowledgement from the writer actor on shutdown.
 %% -type h2writerack() :: {h2wdone, pid()}.
 
-%% Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
-%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvhandlerdone, integer()} | {h2srvstopconn}.
+%% Messages to a pooled per-connection handler worker: run one complete request of stream sid, the
+%% coordinator's verdict on a finished job (pooled for reuse), or exit.
+%% -type h2workermsg() :: {h2wkrun, integer(), string(), string(), string(), string(), #{string() => string()}, #{string() => string()}, string()} | {h2wkpooled} | {h2wkstop}.
+
+%% Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
+%% H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
+%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvworkerdone, integer(), pid()} | {h2srvworkeridleexit, pid()} | {h2srvstopconn}.
 
 %% Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
 %% so a flood cannot grow the coordinator mailbox without limit.
 %% -type h2readermsg() :: {h2rdcredit, integer()} | {h2rdstop}.
-
-%% Signal from a handler actor to its watcher that the response was handed to the writer.
-%% -type h2handlerwatchmsg() :: {h2handlerfin}.
 
 %% Messages handled by the server manager / connection tracker actor.
 %% -type h2srvmgrmsg() :: {h2mgraccept, integer()} | {h2mgraccepterdone} | {h2mgrconndone, pid()} | {h2mgrstop, pid()}.
@@ -101,7 +106,7 @@ h2srvstream_with_recv_win(Rec, Val) -> Rec#h2srvstream{recv_win = Val}.
 h2srvstream_recv_consumed(#h2srvstream{recv_consumed = Val}) -> Val.
 h2srvstream_with_recv_consumed(Rec, Val) -> Rec#h2srvstream{recv_consumed = Val}.
 
-make_h2srvstate(Writer, Reader, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams, Buffered, BufMax, CtlPending, CtlRecv, RdConsumed) -> #h2srvstate{writer = Writer, reader = Reader, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams, buffered = Buffered, buf_max = BufMax, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed}.
+make_h2srvstate(Writer, Reader, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams, Buffered, BufMax, CtlPending, CtlRecv, RdConsumed, Workers, Idle, Wsid) -> #h2srvstate{writer = Writer, reader = Reader, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams, buffered = Buffered, buf_max = BufMax, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed, workers = Workers, idle = Idle, wsid = Wsid}.
 h2srvstate_p(X) -> is_record(X, h2srvstate).
 h2srvstate_writer(#h2srvstate{writer = Val}) -> Val.
 h2srvstate_with_writer(Rec, Val) -> Rec#h2srvstate{writer = Val}.
@@ -147,6 +152,12 @@ h2srvstate_ctl_recv(#h2srvstate{ctl_recv = Val}) -> Val.
 h2srvstate_with_ctl_recv(Rec, Val) -> Rec#h2srvstate{ctl_recv = Val}.
 h2srvstate_rd_consumed(#h2srvstate{rd_consumed = Val}) -> Val.
 h2srvstate_with_rd_consumed(Rec, Val) -> Rec#h2srvstate{rd_consumed = Val}.
+h2srvstate_workers(#h2srvstate{workers = Val}) -> Val.
+h2srvstate_with_workers(Rec, Val) -> Rec#h2srvstate{workers = Val}.
+h2srvstate_idle(#h2srvstate{idle = Val}) -> Val.
+h2srvstate_with_idle(Rec, Val) -> Rec#h2srvstate{idle = Val}.
+h2srvstate_wsid(#h2srvstate{wsid = Val}) -> Val.
+h2srvstate_with_wsid(Rec, Val) -> Rec#h2srvstate{wsid = Val}.
 
 make_h2parsedheaders(Err, Method, Path, Scheme, Authority, Status, Headers, Clen) -> #h2parsedheaders{err = Err, method = Method, path = Path, scheme = Scheme, authority = Authority, status = Status, headers = Headers, clen = Clen}.
 h2parsedheaders_p(X) -> is_record(X, h2parsedheaders).
@@ -819,7 +830,12 @@ srv_await_slot(Ss, Ms) ->
         false ->
             receive
                 {h2srvwriterev, Sid, Kind} -> srv_await_slot(srv_apply_writer_ev(Ss, Sid, Kind), Ms);
-                {h2srvhandlerdone, Sid_1} -> srv_await_slot(h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid_1, 2)), Ms)
+                {h2srvworkerdone, Sid_1, W} -> srv_await_slot(srv_worker_done(Ss, Sid_1, W), Ms);
+                [down, P, _] ->
+                    case maps:is_key(P, h2srvstate_workers(Ss)) of
+                        true -> srv_await_slot(srv_worker_down(Ss, P), Ms);
+                        false -> error(invalid_message)
+                    end
             after Ms ->
                 Ss
             end
@@ -909,6 +925,179 @@ h2_accept_loop(Lfd, Mgr) ->
         end,
         h2_accept_loop(Lfd, Mgr)
     end.
+
+%% Worker state of a worker told to stop (pool full or idle retirement) whose down notice is pending.
+% local
+% -spec srv_retired_tag() -> integer().
+srv_retired_tag() ->
+    -1152921504606846976.
+
+%% Idle workers a connection keeps for reuse: at most 32 and never more than max-streams.
+% -spec srv_pool_cap(h2srvstate()) -> integer().
+srv_pool_cap(Ss) ->
+    fx_min(32, h2srvstate_max_streams(Ss)).
+
+%% Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one).
+% -spec srv_worker_take(h2srvstate()) -> pid() | nil.
+srv_worker_take(Ss) ->
+    Idle = h2srvstate_idle(Ss),
+    case (Idle =:= nil orelse Idle =:= []) of
+        true -> nil;
+        false -> al_car(Idle)
+    end.
+
+%% Record worker w (the pooled head or a freshly spawned one) as running stream sid.
+% -spec srv_worker_assign(h2srvstate(), pid(), integer()) -> h2srvstate().
+srv_worker_assign(Ss, W, Sid) ->
+    Idle = h2srvstate_idle(Ss),
+    h2srvstate_with_wsid(
+        h2srvstate_with_workers(
+            h2srvstate_with_idle(
+                Ss,
+                case ((not (Idle =:= nil orelse Idle =:= [])) andalso (al_car(Idle) =:= W)) of
+                    true -> al_cdr(Idle);
+                    false -> Idle
+                end
+            ),
+            al_put(h2srvstate_workers(Ss), W, Sid)
+        ),
+        al_put(h2srvstate_wsid(Ss), Sid, W)
+    ).
+
+%% After a client reset of stream sid, mark its running worker cancelled. As before pooling, the handler
+%% runs to completion and keeps its slot (the writer drops its response), but the worker is never reused.
+% -spec srv_worker_cancel(h2srvstate(), integer()) -> h2srvstate().
+srv_worker_cancel(Ss, Sid) ->
+    M = h2srvstate_wsid(Ss),
+    case (not maps:is_key(Sid, M)) of
+        true -> Ss;
+        false ->
+            h2srvstate_with_wsid(
+                h2srvstate_with_workers(
+                    Ss,
+                    al_put(h2srvstate_workers(Ss), maps:get(Sid, M, nil), al_wrap((0 - Sid)))
+                ),
+                maps:remove(Sid, M)
+            )
+    end.
+
+%% Tell worker w to exit, keeping it tracked until its down notice arrives.
+% local
+% !caps: !actors
+% -spec srv_retire_worker(h2srvstate(), pid()) -> h2srvstate().
+srv_retire_worker(Ss, W) ->
+    (W ! {h2wkstop}),
+    h2srvstate_with_workers(Ss, al_put(h2srvstate_workers(Ss), W, srv_retired_tag())).
+
+%% Remove pid p from a worker list.
+% local
+% -spec remove_pid(list(pid()), pid(), list(pid())) -> list(pid()).
+remove_pid(Xs, P, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Xs) =:= P) of
+            true -> remove_pid(al_cdr(Xs), P, Acc);
+            false -> remove_pid(al_cdr(Xs), P, al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% A worker finished stream sid cleanly (its response is already queued on the writer): release the
+%% handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+% !caps: !actors
+% -spec srv_worker_done(h2srvstate(), integer(), pid()) -> h2srvstate().
+srv_worker_done(Ss, Sid, W) ->
+    Workers = h2srvstate_workers(Ss),
+    St = al_map_get_or(Workers, W, 0),
+    case (not ((St =:= Sid) orelse (St =:= al_wrap((0 - Sid))))) of
+        true -> Ss;
+        false ->
+            Ss1 = h2srvstate_with_wsid(
+                h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid, 2)),
+                maps:remove(Sid, h2srvstate_wsid(Ss))
+            ),
+            case ((St =:= Sid) andalso (al_len(h2srvstate_idle(Ss1)) < srv_pool_cap(Ss1))) of
+                true ->
+                    (W ! {h2wkpooled}),
+                    h2srvstate_with_idle(
+                        h2srvstate_with_workers(Ss1, al_put(Workers, W, 0)),
+                        al_cons(W, h2srvstate_idle(Ss1))
+                    );
+                false -> srv_retire_worker(Ss1, W)
+            end
+    end.
+
+%% A monitored worker exited. One still running a stream crashed, so that stream is reset with INTERNAL_ERROR
+%% (when still open) and both its open and handler bits are cleared (the writer reports no end for a reset);
+%% a cancelled one releases the handler slot of its reset stream; an idle one leaves the pool.
+% !caps: !actors
+% -spec srv_worker_down(h2srvstate(), pid()) -> h2srvstate().
+srv_worker_down(Ss, P) ->
+    St = maps:get(P, h2srvstate_workers(Ss), nil),
+    Ss1 = h2srvstate_with_workers(Ss, maps:remove(P, h2srvstate_workers(Ss))),
+    case (St =:= srv_retired_tag()) of
+        true -> Ss1;
+        false -> case (St =:= 0) of
+            true -> h2srvstate_with_idle(Ss1, remove_pid(h2srvstate_idle(Ss1), P, nil));
+            false -> case (St > 0) of
+                true -> (h2srvstate_writer(Ss1) ! {h2wresetifopen, St, 2}),
+                h2srvstate_with_wsid(
+                    h2srvstate_with_active(Ss1, active_clear(h2srvstate_active(Ss1), St, 3)),
+                    maps:remove(St, h2srvstate_wsid(Ss1))
+                );
+                false -> h2srvstate_with_active(Ss1, active_clear(h2srvstate_active(Ss1), al_wrap((0 - St)), 2))
+            end
+        end
+    end.
+
+%% An idle worker asked to retire after a long idle spell: stop it while it is still idle (a job
+%% already sent to it wins, and the worker serves that job instead).
+% !caps: !actors
+% -spec srv_worker_idle_exit(h2srvstate(), pid()) -> h2srvstate().
+srv_worker_idle_exit(Ss, W) ->
+    Workers = h2srvstate_workers(Ss),
+    case (maps:is_key(W, Workers) andalso (maps:get(W, Workers, nil) =:= 0)) of
+        true -> srv_retire_worker(h2srvstate_with_idle(Ss, remove_pid(h2srvstate_idle(Ss), W, nil)), W);
+        false -> Ss
+    end.
+
+%% After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
+%% stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
+%% swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+% !caps: (!io !actors)
+% -spec srv_worker_verdict(pid(), integer()) -> boolean().
+srv_worker_verdict(Coord, DeadlineNs) ->
+    Rem = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
+    case (Rem =< 0) of
+        true -> nil;
+        false ->
+            receive
+                {h2wkpooled} -> true;
+                {h2wkstop} -> nil;
+                [down, P, _] when (P =:= Coord) -> nil;
+                _ -> srv_worker_verdict(Coord, DeadlineNs)
+            after Rem ->
+                nil
+            end
+    end.
+
+%% Send a stop to each worker in ws.
+% local
+% !caps: !actors
+% -spec stop_worker_list(list(pid())) -> boolean().
+stop_worker_list(Ws) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> true;
+        false ->
+            (al_car(Ws) ! {h2wkstop}),
+            stop_worker_list(al_cdr(Ws))
+    end.
+
+%% Tell every live worker to exit as the connection ends: idle ones exit at once and running ones as soon
+%% as their handler returns (the closed writer drops their responses).
+% !caps: !actors
+% -spec srv_stop_workers(h2srvstate()) -> boolean().
+srv_stop_workers(Ss) ->
+    stop_worker_list(maps:keys(h2srvstate_workers(Ss))).
 
 %% Alien semantics helpers
 

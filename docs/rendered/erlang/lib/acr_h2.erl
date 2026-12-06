@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 143 fns, 19 structs | 82 effectful]
-% effects: spawn=12
+% [Alien pure view (erlang) | 145 fns, 19 structs | 84 effectful]
+% effects: spawn=11
 -module(acr_h2).
 -export([make_h2frame/4, h2frame_ftype/1, h2frame_flags/1, h2frame_stream_id/1, h2frame_payload/1, hpackctx_entries/1, hpackctx_size/1, hpackctx_max_size/1, acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_int_decode/3, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_request_async_within/6, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_cancel_stream/2, acr_h2_ping/3, acr_h2_close/1]).
 
@@ -1210,37 +1210,79 @@ h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
             end
     end.
 
-%% Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
-%% crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
+%% Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
+%% worker is free, so a stream's handler slot is released only once its response is queued.
 % local
 % !caps: (!io !actors !e)
-% -spec spawn_srv_handler(integer(), h2reqmap(), fun((h2reqmap()) -> h2respmap()), pid(), pid()) -> boolean().
-spawn_srv_handler(Sid, Req, Handler, Writer, Coord) ->
-    spawn(fun() -> al_apply(fun() -> Wme = self(),
-    Hp = spawn(fun() -> al_apply(fun() -> Resp = Handler(Req),
-    Status = acr_h2_resp_status(Resp),
-    Hdrs = acr_h2_resp_headers(Resp),
-    Body = acr_h2_resp_body(Resp),
-    (Writer ! h2wsendresp(Sid, Status, Hdrs, Body)),
-    (Wme ! h2handlerfin()),
-    done end, nil) end),
-    erlang:monitor(process, Hp),
-    receive
-        _ -> nil;
-        [down, P, _] when (P =:= Hp) -> (Writer ! h2wresetifopen(Sid, 2))
-    end,
-    (Coord ! h2srvhandlerdone(Sid)),
-    watched end, nil) end),
+% -spec srv_worker_run(fun((h2reqmap()) -> h2respmap()), pid(), pid(), integer(), h2reqmap()) -> boolean().
+srv_worker_run(Handler, Writer, Coord, Sid, Req) ->
+    Resp = Handler(Req),
+    (Writer ! h2wsendresp(Sid, acr_h2_resp_status(Resp), acr_h2_resp_headers(Resp), acr_h2_resp_body(Resp))),
+    (Coord ! h2srvworkerdone(Sid, self())),
     true.
 
-%% Dispatch a complete request on sid to a watched handler and mark the handler live.
+%% Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
+%% only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
+%% or a minute idle (asking first, so a job already sent is still served); stray messages are dropped while idle.
+% local
+% !caps: (!io !actors !e)
+% -spec h2_srv_worker_loop(fun((h2reqmap()) -> h2respmap()), pid(), pid(), boolean()) -> atom().
+h2_srv_worker_loop(Handler, Writer, Coord, Retiring) ->
+    receive
+        _ -> srv_worker_run(
+            Handler,
+            Writer,
+            Coord,
+            sid,
+            make_req_map(method, path, scheme, authority, headers, trailers, body)
+        ),
+        case al_truthy(srv_worker_verdict(Coord, al_wrap((sys_time_ns() + 10000000000)))) of
+            true -> h2_srv_worker_loop(Handler, Writer, Coord, nil);
+            false -> stopped
+        end;
+        _ -> stopped;
+        [down, P, _] when (P =:= Coord) -> orphaned;
+        _ -> h2_srv_worker_loop(Handler, Writer, Coord, Retiring)
+    after case al_truthy(Retiring) of
+    true -> 5000;
+    false -> 60000
+end ->
+        case al_truthy(Retiring) of
+            true -> retired;
+            false ->
+                (Coord ! h2srvworkeridleexit(self())),
+                h2_srv_worker_loop(Handler, Writer, Coord, true)
+        end
+    end.
+
+%% Spawn a pooled worker, each side monitoring the other; the handler closure is copied once per worker
+%% rather than once per stream.
+% local
+% !caps: (!io !actors !e)
+% -spec spawn_srv_worker(fun((h2reqmap()) -> h2respmap()), pid()) -> pid().
+spawn_srv_worker(Handler, Writer) ->
+    Coord = self(),
+    W = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Coord),
+    h2_srv_worker_loop(Handler, Writer, Coord, nil) end, nil) end),
+    erlang:monitor(process, W),
+    W.
+
+%% Dispatch a complete request on sid to an idle pooled worker (spawning one only when none is idle) and
+%% mark the handler live.
 % local
 % !caps: (!io !actors !e)
 % -spec srv_dispatch(h2srvstate(), integer(), string(), string(), string(), string(), #{string() => string()}, #{string() => string()}, string(), fun((h2reqmap()) -> h2respmap())) -> h2srvstate().
 srv_dispatch(Ss, Sid, Method, Path, Scheme, Authority, Headers, Trailers, Body, Handler) ->
-    Req = make_req_map(Method, Path, Scheme, Authority, Headers, Trailers, Body),
-    spawn_srv_handler(Sid, Req, Handler, h2srvstate_writer(Ss), self()),
-    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_set(h2srvstate_active(Ss), Sid, 2)).
+    Pooled = srv_worker_take(Ss),
+    W = case (Pooled =:= nil orelse Pooled =:= []) of
+        true -> spawn_srv_worker(Handler, h2srvstate_writer(Ss));
+        false -> Pooled
+    end,
+    (W ! h2wkrun(Sid, Method, Path, Scheme, Authority, Headers, Trailers, Body)),
+    h2srvstate_with_active(
+        srv_drop_stream(srv_worker_assign(Ss, W, Sid), Sid),
+        active_set(h2srvstate_active(Ss), Sid, 2)
+    ).
 
 %% Open a new client stream: refuse past max-streams (counting reset streams whose handlers still
 %% run), reject malformed headers, and dispatch at once when the request carries no body.
@@ -1544,7 +1586,10 @@ srv_on_frame(Ss, Frame, Handler) ->
                                 true -> case al_truthy(srv_idle_p(Ss, Sid)) of
                                     true -> srv_goaway(Ss, 1, "RST_STREAM on idle stream");
                                     false -> (Writer ! h2wcancelstream(Sid)),
-                                    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1))
+                                    srv_worker_cancel(
+                                        h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1)),
+                                        Sid
+                                    )
                                 end;
                                 false -> case (Ftype =:= 7) of
                                     true -> (Writer ! h2wstop(nil)),
@@ -1577,22 +1622,33 @@ h2_srv_coord_loop(Ss, Handler) ->
     receive
         _ -> (h2srvstate_writer(Ss) ! h2wgoawayandclose(h2srvstate_last_sid(Ss), 0, "server stopping", nil)),
         srv_wake_reader(Ss),
+        srv_stop_workers(Ss),
         stopped;
         _ -> (h2srvstate_writer(Ss) ! h2wstop(nil)),
         srv_wake_reader(Ss),
+        srv_stop_workers(Ss),
         eof;
         _ -> (h2srvstate_writer(Ss) ! h2wgoawayandclose(h2srvstate_last_sid(Ss), code, detail, nil)),
         srv_wake_reader(Ss),
+        srv_stop_workers(Ss),
         'proto-err';
         _ -> h2_srv_coord_loop(srv_apply_writer_ev(Ss, sid, kind), Handler);
         _ -> h2_srv_coord_loop(
             h2srvstate_with_ctl_pending(Ss, acr_h2_hpack:fx_max(0, al_wrap((h2srvstate_ctl_pending(Ss) - 1)))),
             Handler
         );
-        _ -> h2_srv_coord_loop(h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), sid, 2)), Handler);
+        _ -> h2_srv_coord_loop(srv_worker_done(Ss, sid, w), Handler);
+        [down, P, _] ->
+            case maps:is_key(P, h2srvstate_workers(Ss)) of
+                true -> h2_srv_coord_loop(srv_worker_down(Ss, P), Handler);
+                false -> error(invalid_message)
+            end;
+        _ -> h2_srv_coord_loop(srv_worker_idle_exit(Ss, w), Handler);
         _ -> R = srv_on_frame(Ss, frame, Handler),
         case (R =:= nil orelse R =:= []) of
-            true -> closed;
+            true ->
+                srv_stop_workers(Ss),
+                closed;
             false -> h2_srv_coord_loop(srv_grant_credit(R), Handler)
         end
     end.
@@ -1658,7 +1714,10 @@ acr_h2_serve_transport_opts(Tr, Handler, MaxBody, MaxStreams) ->
                                 acr_h2_hpack:fx_max(acr_h2_max_conn_buffer(), MaxBody),
                                 0,
                                 0,
-                                0
+                                0,
+                                #{},
+                                nil,
+                                #{}
                             ),
                             Handler
                         )
