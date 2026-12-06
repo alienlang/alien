@@ -1497,6 +1497,30 @@
       (check-eq "write-atomic trailing slash rejects up front without mutating parent dir" mt1 mt0)
       (check-eq "write-atomic trailing slash leaves no temp files" leftover ""))))
 
+;; Builds n (prefix-i . value-i) env pairs, or (prefix-i . nil) unsets when vpfx is nil, for i = n down to 1.
+(def r85-env-pairs (pfx vpfx n acc)
+  (if (fx= n 0)
+    acc
+    (r85-env-pairs pfx vpfx (fx- n 1) (cons (cons (cat pfx (str n)) (if (null vpfx) nil (cat vpfx (str n)))) acc))))
+
+;; Builds the words "w1" .. "wn".
+(def r85-words (n acc)
+  (if (fx= n 0) acc (r85-words (fx- n 1) (cons (cat "w" (str n)) acc))))
+
+;; Opus-Rev1 R85: exec-cmd argv and exec-env pairs (each pair becomes a /usr/bin/env argument) past 255 entries raised
+;; "Index out of bounds" from sys-exec's fixed 257-slot argv array; every word and variable must now arrive.
+(def test-sh-argv-over-256 (acc) (!io !exec)
+  (let* ((words (r85-words 300 nil))
+         (r-cmd (sh/exec-cmd (cons "/bin/echo" words) nil))
+         (sh-cmd (list "/bin/sh" "-c" "printf '%s|%s|%s' \"$ALIEN_R85_V1\" \"$ALIEN_R85_V300\" \"${ALIEN_R85_U7-unset}\""))
+         (r-env (sh/exec-env (append (r85-env-pairs "ALIEN_R85_V" "v" 300 nil) (r85-env-pairs "ALIEN_R85_U" nil 300 nil))
+                             sh-cmd "")))
+    (->> acc
+      (check-rc "exec-cmd with 300 arguments exits 0" r-cmd 0)
+      (check-eq "exec-cmd with 300 arguments delivers every word" (at r-cmd 1) (cat (string-join words " ") "\n"))
+      (check-rc "exec-env with 600 env pairs exits 0" r-env 0)
+      (check-eq "exec-env with 600 env pairs applies every set and unset" (at r-env 1) "v1|v300|unset"))))
+
 ;; Run every exp.sh, exp.bench, and exp.testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -1513,8 +1537,9 @@
          (a11 (test-sh-equals-env a10))
          (a12 (test-sh-mktemp-hardening a11))
          (a13 (test-sh-env-precedence a12))
-         (passed (car a13))
-         (failed (cdr a13)))
+         (a14 (test-sh-argv-over-256 a13))
+         (passed (car a14))
+         (failed (cdr a14)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))
