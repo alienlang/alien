@@ -298,21 +298,45 @@
      (cancel-and-drain coord rid)
      (list (bytes-concat (reverse acc)) 'timeout ctoks))))
 
+;; Structural record types for acr_http server and client boundaries.
+(type HttpReq
+  (record (:method str) (:path str) (:body str) (:headers :opt (? (map str any))) &open))
+(type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))
+(type HttpStreamResp (record (:streamed bool) (:keep-alive bool) (:ok bool)))
+(type HttpHandlerResp (or HttpResp HttpStreamResp))
+(type HttpClientResp (record (:status i64) (:body str) &open))
+(type ServerOpts (record (:read-timeout-ms i64)))
+
+;; Finalizes a chunked stream and wraps the acr_http marker as a closed HttpStreamResp record.
+(def- stream-end-resp ((st map)) -> HttpStreamResp (!io !actors)
+  (let ((m (http/acr-http-stream-end st)))
+    (map ':streamed (not (null (get m ':streamed)))
+         ':keep-alive (not (null (get m ':keep-alive)))
+         ':ok (not (null (get m ':ok))))))
+
+;; Builds a JSON HTTP response record with Content-Type: application/json; charset=utf-8.
+(def- json-resp ((status i64) (body str)) -> HttpResp
+  (map ':status status ':headers (map "content-type" "application/json; charset=utf-8") ':body body))
+
+;; Builds a plain-text HTTP response record with Content-Type: text/plain; charset=utf-8.
+(def- text-resp ((status i64) (body str)) -> HttpResp
+  (map ':status status ':headers (map "content-type" "text/plain; charset=utf-8") ':body body))
+
 ;; Writes the remaining SSE frames, stopping at the first failed write and handing the server a
 ;; close-only marker, so a broken or partially written stream is never terminated or kept alive.
-(def- send-sse! ((st map) (frames (list str))) -> map (!io !actors)
+(def- send-sse! ((st map) (frames (list str))) -> HttpStreamResp (!io !actors)
   (cond
-    ((null frames) (http/acr-http-stream-end st))
+    ((null frames) (stream-end-resp st))
     ((http/acr-http-stream-chunk st (car frames)) (send-sse! st (cdr frames)))
-    (t (http/acr-http-stream-end (put st ':ok nil)))))
+    (t (stream-end-resp (put st ':ok nil)))))
 
 ;; Formats a structured OpenAI error response.
-(def- error-resp ((status i64) (msg str) (etype str) (code str)) -> map
-  (http/acr-http-json status (oai/format-error-json msg etype code)))
+(def- error-resp ((status i64) (msg str) (etype str) (code str)) -> HttpResp
+  (json-resp status (oai/format-error-json msg etype code)))
 
 ;; Validates the served model, adapter pin, and response format before any inference or SSE
 ;; headers, returning nil or the error response to send (the byte generator cannot honor JSON mode).
-(def- check-model-adapter ((oai-req oai/OpenAiReq) (model-name str)) -> (? map)
+(def- check-model-adapter ((oai-req oai/OpenAiReq) (model-name str)) -> (? HttpResp)
   (cond
     ((not (equal (oai/openaireq-model oai-req) model-name))
      (error-resp 404 (cat "model '" (oai/openaireq-model oai-req) "' does not exist")
@@ -325,8 +349,8 @@
     (t nil)))
 
 ;; Serves one validated chat or completions request through the coordinator (stream or not).
-(def- serve-completion ((req map) (coord pid) (model-name str) (kind sym) (oai-req oai/OpenAiReq)
-                        (prompt-str str)) -> map (!io !actors)
+(def- serve-completion ((req HttpReq) (coord pid) (model-name str) (kind sym) (oai-req oai/OpenAiReq)
+                        (prompt-str str)) -> HttpHandlerResp (!io !actors)
   (let* ((max-new (oai/openaireq-max-tokens oai-req))
          (seed (samp/samplingconfig-seed (oai/openaireq-sampling-cfg oai-req)))
          (sub (submit-job coord seed max-new)))
@@ -354,7 +378,7 @@
                   (reason (car (cdr res))))
              (if (eq reason 'disconnect)
                ;; A failed (possibly partial) write: close without a chunk terminator.
-               (http/acr-http-stream-end (put st ':ok nil))
+               (stream-end-resp (put st ':ok nil))
                (let* ((fr (oai/finish-reason-to-str reason))
                       (done (list (oai/format-sse-done)))
                       (tail (if (oai/openaireq-include-usage oai-req)
@@ -372,7 +396,7 @@
                   (ctoks (car (cdr (cdr res)))))
              (if (eq (car (cdr res)) 'timeout)
                (error-resp 504 "generation timed out" "server_error" "timeout")
-               (http/acr-http-json 200
+               (json-resp 200
                  (if (eq kind 'chat)
                    (oai/format-chat-response-json rid-str 0 model-name text fr ptoks ctoks)
                    (oai/format-completions-response-json rid-str 0 model-name text fr ptoks ctoks)))))))))))
@@ -382,19 +406,19 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Handles GET /health with live coordinator counters (simulated KV blocks are decode slots).
-(def- handle-health ((coord pid)) -> map (!actors)
+(def- handle-health ((coord pid)) -> HttpResp (!actors)
   (let ((s (coord-stats coord)))
     (if (null s)
       (error-resp 503 "coordinator unavailable" "server_error" "unavailable")
-      (http/acr-http-json 200 (oai/format-health-json "ok" 1 (nth 0 s) (nth 1 s)
-                                                      (fx- (nth 5 s) (nth 0 s)) (nth 5 s))))))
+      (json-resp 200 (oai/format-health-json "ok" 1 (nth 0 s) (nth 1 s)
+                                             (fx- (nth 5 s) (nth 0 s)) (nth 5 s))))))
 
 ;; Handles GET /v1/models returning the model list.
-(def- handle-models ((model-name str)) -> map
-  (http/acr-http-json 200 (oai/format-models-json (list model-name) 0)))
+(def- handle-models ((model-name str)) -> HttpResp
+  (json-resp 200 (oai/format-models-json (list model-name) 0)))
 
 ;; Handles POST /v1/chat/completions (non-streaming and streaming).
-(def- handle-chat ((req map) (coord pid) (model-name str) (eos-ids (list i64))) -> map (!io !actors)
+(def- handle-chat ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
   (let ((rp (oai/parse-chat-request (get req ':body) model-name eos-ids)))
     (if (not (and (pairp rp) (eq (car rp) 'ok)))
       (error-resp 400 (str (cdr rp)) "invalid_request_error" "")
@@ -404,7 +428,7 @@
                             (oai/format-chat-template 'chatml (oai/openaireq-messages (cdr rp)))))))))
 
 ;; Handles POST /v1/completions (non-streaming and streaming).
-(def- handle-completions ((req map) (coord pid) (model-name str) (eos-ids (list i64))) -> map (!io !actors)
+(def- handle-completions ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
   (let ((rp (oai/parse-completions-request (get req ':body) model-name eos-ids)))
     (if (not (and (pairp rp) (eq (car rp) 'ok)))
       (error-resp 400 (str (cdr rp)) "invalid_request_error" "")
@@ -416,21 +440,25 @@
 ;; Server setup
 ;; ---------------------------------------------------------------------------
 
+;; Dispatches one validated HTTP request record to the matching OpenAI-subset endpoint.
+(def- route-req ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
+  (let* ((method (get req ':method))
+         (path (get req ':path)))
+    (cond
+      ((and (equal method "GET") (equal path "/health"))
+       (handle-health coord))
+      ((and (equal method "GET") (equal path "/v1/models"))
+       (handle-models model-name))
+      ((and (equal method "POST") (equal path "/v1/chat/completions"))
+       (handle-chat req coord model-name eos-ids))
+      ((and (equal method "POST") (equal path "/v1/completions"))
+       (handle-completions req coord model-name eos-ids))
+      (t (text-resp 404 "Not Found")))))
+
 ;; Builds the HTTP router dispatching all endpoints to the shared coordinator.
 (def- make-handler ((coord pid) (model-name str) (eos-ids (list i64))) (!io !actors !dyn)
-  (lambda ((req map)) -> map
-    (let* ((method (get req ':method))
-           (path (get req ':path)))
-      (cond
-        ((and (equal method "GET") (equal path "/health"))
-         (handle-health coord))
-        ((and (equal method "GET") (equal path "/v1/models"))
-         (handle-models model-name))
-        ((and (equal method "POST") (equal path "/v1/chat/completions"))
-         (handle-chat req coord model-name eos-ids))
-        ((and (equal method "POST") (equal path "/v1/completions"))
-         (handle-completions req coord model-name eos-ids))
-        (t (http/acr-http-text 404 "Not Found"))))))
+  (lambda ((req map)) -> HttpHandlerResp
+    (route-req req coord model-name eos-ids)))
 
 ;; ---------------------------------------------------------------------------
 ;; Self-test mode
@@ -440,13 +468,21 @@
 (def- assert-st ((name str) (cond-val bool)) -> bool
   (if cond-val t (error (cat "SELF-TEST FAILED: " name))))
 
-;; POSTs body to path, returning the response map or nil.
-(def- post-json ((port i64) (path str) (body str)) -> any !io
+;; GETs path, returning a validated client response record or nil.
+(def- get-http ((port i64) (path str)) -> (? HttpClientResp) !io
+  (http/acr-http-get "127.0.0.1" port path))
+
+;; POSTs body to path, returning a validated client response record or nil.
+(def- post-json ((port i64) (path str) (body str)) -> (? HttpClientResp) !io
   (http/acr-http-post "127.0.0.1" port path (map "Content-Type" "application/json") body))
 
-;; Returns the HTTP status of a response map, or -1 when the request failed.
-(def- status-of ((r any)) -> i64
-  (if (mapp r) (get r ':status) -1))
+;; Returns the HTTP status of a client response record, or -1 when the request failed.
+(def- status-of ((r (? HttpClientResp))) -> i64
+  (if (null r) -1 (get r ':status)))
+
+;; Returns the body of a client response record, or "" when the request failed.
+(def- body-of ((r (? HttpClientResp))) -> str
+  (if (null r) "" (get r ':body)))
 
 ;; Reads a nested JSON field path from a raw JSON body (nil on any mismatch).
 (def- json-path ((body str) (path (list any))) -> any
@@ -478,7 +514,7 @@
 ;; Client actor: POSTs body and reports (list 'client-done status body) to parent.
 (def- client-actor ((parent pid) (port i64) (path str) (body str)) -> bool (!io !actors)
   (let ((r (post-json port path body)))
-    (send parent (list 'client-done (status-of r) (if (mapp r) (get r ':body) "")))
+    (send parent (list 'client-done (status-of r) (body-of r)))
     t))
 
 ;; Collects n client results as a list of (status . body).
@@ -548,41 +584,42 @@
          (max-waiting 2)
          (coord (start-coordinator max-active max-waiting vocab eos-ids))
          (handler (make-handler coord model-name eos-ids))
-         (srv (http/acr-http-start 0 handler (map ':read-timeout-ms 5000)))
+         ((opts ServerOpts) (map ':read-timeout-ms 5000))
+         (srv (http/acr-http-start 0 handler opts))
          (port (http/acr-http-port srv)))
     (print (cat "  listening on port " (str port)))
     ;; /health (200 JSON with live counters)
-    (let ((r1 (http/acr-http-get "127.0.0.1" port "/health")))
+    (let ((r1 (get-http port "/health")))
       (assert-st "health 200" (fx= (status-of r1) 200))
-      (assert-st "health has free_kv_blocks" (strx/contains (get r1 ':body) "free_kv_blocks"))
+      (assert-st "health has free_kv_blocks" (strx/contains (body-of r1) "free_kv_blocks"))
       (print "  [OK] /health"))
     ;; /v1/models
-    (let ((r2 (http/acr-http-get "127.0.0.1" port "/v1/models")))
-      (assert-st "models 200" (and (fx= (status-of r2) 200) (strx/contains (get r2 ':body) "test-model")))
+    (let ((r2 (get-http port "/v1/models")))
+      (assert-st "models 200" (and (fx= (status-of r2) 200) (strx/contains (body-of r2) "test-model")))
       (print "  [OK] /v1/models"))
     ;; /v1/completions byte-matches the deterministic reference
     (let* ((r3 (post-json port "/v1/completions"
                  "{\"model\":\"test-model\",\"prompt\":\"hello world\",\"max_tokens\":24,\"seed\":42}"))
-           (txt (json-path (get r3 ':body) (list "choices" 0 "text"))))
+           (txt (json-path (body-of r3) (list "choices" 0 "text"))))
       (assert-st "completions 200" (fx= (status-of r3) 200))
       (assert-st "completions text == reference" (equal txt (reference-text 42 24 vocab eos-ids nil)))
-      (assert-st "completions usage" (fx= (json-path (get r3 ':body) (list "usage" "completion_tokens")) 24))
+      (assert-st "completions usage" (fx= (json-path (body-of r3) (list "usage" "completion_tokens")) 24))
       (print "  [OK] /v1/completions (non-streaming, reference byte-match)"))
     ;; chat non-streaming vs streaming byte-match over raw byte tokens (UTF-8 never split)
     (let* ((chat-body "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":40,\"seed\":7}")
            (stream-body "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":40,\"seed\":7,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
            (r4 (post-json port "/v1/chat/completions" chat-body))
            (r5 (post-json port "/v1/chat/completions" stream-body))
-           (ns-text (json-path (get r4 ':body) (list "choices" 0 "message" "content")))
-           (rsse (sse/parse-openai-stream (get r5 ':body))))
+           (ns-text (json-path (body-of r4) (list "choices" 0 "message" "content")))
+           (rsse (sse/parse-openai-stream (body-of r5))))
       (assert-st "chat 200" (fx= (status-of r4) 200))
       (assert-st "stream 200" (fx= (status-of r5) 200))
       (assert-st "SSE parse ok ([DONE] seen)" (car rsse))
       (assert-st "SSE content byte-matches non-streaming" (equal (car (cdr rsse)) ns-text))
       (assert-st "chat text == reference" (equal ns-text (reference-text 7 40 vocab eos-ids nil)))
-      (assert-st "SSE usage chunk" (strx/contains (get r5 ':body) "\"completion_tokens\":40"))
-      (assert-st "unique ids" (not (equal (json-path (get r4 ':body) (list "id"))
-                                          (json-path (get r5 ':body) (list "id")))))
+      (assert-st "SSE usage chunk" (strx/contains (body-of r5) "\"completion_tokens\":40"))
+      (assert-st "unique ids" (not (equal (json-path (body-of r4) (list "id"))
+                                          (json-path (body-of r5) (list "id")))))
       (print "  [OK] /v1/chat/completions (streaming SSE byte-match + usage, unique ids)"))
     ;; stop strings are honored (stripped, finish_reason stop) in both modes
     (let* ((raw (byte-detokenize (car (generate-tokens 11 vocab eos-ids 64 0 nil))))
@@ -597,13 +634,13 @@
            (r6 (post-json port "/v1/completions" (cat cbody "}")))
            (r7 (post-json port "/v1/completions" (cat cbody ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}")))
            (r8 (post-json port "/v1/chat/completions" (cat hbody ",\"stream\":true}")))
-           (s8 (sse/parse-openai-stream (get r8 ':body))))
+           (s8 (sse/parse-openai-stream (body-of r8))))
       (assert-st "stop 200" (and (fx= (status-of r6) 200) (fx= (status-of r7) 200) (fx= (status-of r8) 200)))
-      (assert-st "stop text stripped" (equal (json-path (get r6 ':body) (list "choices" 0 "text")) expect))
-      (assert-st "stop finish_reason" (equal (json-path (get r6 ':body) (list "choices" 0 "finish_reason")) "stop"))
-      (assert-st "completions stop stream byte-match" (equal (completions-sse-text (get r7 ':body)) expect))
-      (assert-st "completions stop stream finish_reason" (strx/contains (get r7 ':body) "\"finish_reason\":\"stop\""))
-      (assert-st "completions stop stream usage" (strx/contains (get r7 ':body) (cat "\"completion_tokens\":" (str stop-toks))))
+      (assert-st "stop text stripped" (equal (json-path (body-of r6) (list "choices" 0 "text")) expect))
+      (assert-st "stop finish_reason" (equal (json-path (body-of r6) (list "choices" 0 "finish_reason")) "stop"))
+      (assert-st "completions stop stream byte-match" (equal (completions-sse-text (body-of r7)) expect))
+      (assert-st "completions stop stream finish_reason" (strx/contains (body-of r7) "\"finish_reason\":\"stop\""))
+      (assert-st "completions stop stream usage" (strx/contains (body-of r7) (cat "\"completion_tokens\":" (str stop-toks))))
       (assert-st "chat stop stream parse" (car s8))
       (assert-st "chat stop stream byte-match" (equal (car (cdr s8)) expect))
       (print "  [OK] stop strings stripped with finish_reason stop and usage (streaming + non-streaming)"))
@@ -648,10 +685,10 @@
                                                  (fx>= (nth 3 s2) (fx+ (nth 3 stats0) 1))))
       (print "  [OK] client disconnect mid-stream -> :cancel, active_reqs back to 0"))
     ;; /health reports live counters back at zero
-    (let* ((rh (http/acr-http-get "127.0.0.1" port "/health")))
+    (let* ((rh (get-http port "/health")))
       (assert-st "post-test health 200" (fx= (status-of rh) 200))
-      (assert-st "active_reqs == 0" (fx= (json-path (get rh ':body) (list "active_requests")) 0))
-      (assert-st "waiting == 0" (fx= (json-path (get rh ':body) (list "waiting_requests")) 0))
+      (assert-st "active_reqs == 0" (fx= (json-path (body-of rh) (list "active_requests")) 0))
+      (assert-st "waiting == 0" (fx= (json-path (body-of rh) (list "waiting_requests")) 0))
       (print "  [OK] /health reports active_requests == 0, waiting_requests == 0"))
     ;; a handler actor killed mid-request (server stop) is cleaned up via its monitor
     (let* ((_p2 (assert-st "pause2" (coord-ctl coord 'pause)))

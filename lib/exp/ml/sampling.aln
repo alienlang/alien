@@ -348,7 +348,7 @@
                              (filter-top-p-loop (cdr after-minp) top-p (cdr hd) (list hd))))
                          after-minp))
            (z (sum-cands-loop after-topp 0.0))
-           ((out !f64-vec) (f64-vec-from-list (build-onehot-loop (fx- vocab-size 1) -1 nil))))
+           ((out !f64-vec) (f64-vec-make vocab-size 0.0)))
       (dense-probs-to-list (scatter-probs after-topp z out) (fx- vocab-size 1) nil)))
 
   ;; Scale before non-greedy ranking, preserving ties introduced by floating-point rounding.
