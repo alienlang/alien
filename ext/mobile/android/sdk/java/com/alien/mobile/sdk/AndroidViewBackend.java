@@ -1,6 +1,12 @@
 package com.alien.mobile.sdk;
 
+import android.animation.ValueAnimator;
+import android.app.Dialog;
 import android.content.Context;
+import android.content.DialogInterface;
+import android.view.KeyEvent;
+import android.widget.ScrollView;
+import com.alien.mobile.AlienNativeRegistries;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -270,11 +276,50 @@ public final class AndroidViewBackend implements AlienViewBackend {
         long dismissHandlerId;
         long dismissViewEpoch = 1L;
         boolean hasSyntheticChild;
+        int scaleQ8 = 256;
+        int translateXQ4 = 0;
+        int translateYQ4 = 0;
+        int rotateQ4 = 0;
+        int animDurationMs = 0;
+        int animCurve = 0;
+        int sheetDetent = 0;
+        boolean hasInitialFrame = false;
+        String nativeKind;
+        String nativeConfig = "";
+        View nativeHostedView;
+        boolean nativeMounted;
+        long mountGen;
+        long bindGen;
 
         NodeRecord(View view, int kind) {
             this.view = view;
             this.kind = kind;
         }
+    }
+
+    private final AlienNativeRegistries.ViewRegistry<View> nativeViewRegistry =
+        new AlienNativeRegistries.ViewRegistry<View>();
+    private final AlienNativeRegistries.EffectRegistry nativeEffectRegistry =
+        new AlienNativeRegistries.EffectRegistry();
+    private final java.util.List<Dialog> activeSheetDialogs = new java.util.ArrayList<Dialog>();
+    private long nextMountGen = 1L;
+    private NativeEventListener nativeEventListener;
+
+    public interface NativeEventListener {
+        void onNativeEvent(long nodeId, long handlerId, int eventCode, int arg1U, int arg2,
+                           String payload, long viewEpoch);
+    }
+
+    public AlienNativeRegistries.ViewRegistry<View> getNativeViewRegistry() {
+        return nativeViewRegistry;
+    }
+
+    public AlienNativeRegistries.EffectRegistry getNativeEffectRegistry() {
+        return nativeEffectRegistry;
+    }
+
+    public void setNativeEventListener(NativeEventListener listener) {
+        this.nativeEventListener = listener;
     }
 
     private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
@@ -547,6 +592,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
         tv.setBackground(null);
         tv.setAlpha(1.0f);
         tv.setZ(0f);
+        tv.setTranslationX(0f);
+        tv.setTranslationY(0f);
+        tv.setRotation(0f);
+        tv.setScaleX(1.0f);
+        tv.setScaleY(1.0f);
+        tv.setPivotX(0f);
+        tv.setPivotY(0f);
         tv.setEnabled(true);
         tv.setContentDescription(null);
         tv.setTag(null);
@@ -572,6 +624,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
         vg.setBackground(null);
         vg.setAlpha(1.0f);
         vg.setZ(0f);
+        vg.setTranslationX(0f);
+        vg.setTranslationY(0f);
+        vg.setRotation(0f);
+        vg.setScaleX(1.0f);
+        vg.setScaleY(1.0f);
+        vg.setPivotX(0f);
+        vg.setPivotY(0f);
         vg.setEnabled(true);
         vg.setContentDescription(null);
         vg.setTag(null);
@@ -696,6 +755,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 v = new View(context);
                 break;
             }
+            case AmProtocol.VIEW_NATIVE: {
+                FrameLayout host = new FrameLayout(context);
+                host.setClipChildren(true);
+                v = host;
+                break;
+            }
             case AmProtocol.VIEW_BOX:
             case AmProtocol.VIEW_VSTACK:
             case AmProtocol.VIEW_HSTACK:
@@ -719,6 +784,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         NodeRecord rec = nodes.remove(id);
         if (rec == null) {
             return;
+        }
+        if (rec.kind == AmProtocol.VIEW_NATIVE) {
+            destroyNativeHostedView(rec);
         }
         if (rec.scrollView != null) {
             rec.scrollView.cancelFlingForDestroy();
@@ -769,6 +837,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 ((ViewGroup) child).removeAllViews();
             }
         }
+        for (Dialog dlg : activeSheetDialogs) {
+            try { dlg.dismiss(); } catch (RuntimeException ignored) {}
+        }
+        activeSheetDialogs.clear();
         modalLayer.removeAllViews();
     }
 
@@ -805,6 +877,61 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
             });
             NodeRecord screenRec = nodes.get(entry.rootNodeId);
+            if (entry.presKind == AmProtocol.PRES_SHEET && screenRec != null) {
+                /* Pure-View bottom-sheet Dialog (zero Material dep, ALIEN-UI-DESIGN §2.2.G):
+                 * wraps sheet root in ScrollView for 100% reachability at medium & large detents
+                 * and intercepts Back/scrim without pre-dismissing. */
+                final View screenRoot = screenRec.view;
+                if (screenRoot.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) screenRoot.getParent()).removeView(screenRoot);
+                }
+                final Dialog dlg = new Dialog(context, android.R.style.Theme_Translucent_NoTitleBar);
+                FrameLayout sheetScrim = new FrameLayout(context);
+                sheetScrim.setBackgroundColor(0x66000000);
+                sheetScrim.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View view) {
+                        if (dismissModalListener != null) {
+                            NodeRecord rec = nodes.get(entry.rootNodeId);
+                            long h = (rec != null) ? rec.dismissHandlerId : 0L;
+                            long ep = (rec != null) ? rec.dismissViewEpoch : 1L;
+                            dismissModalListener.onDismissModal(entry.rootNodeId, h, resultingDepth, ep);
+                        }
+                    }
+                });
+                ScrollView sheetScroll = new ScrollView(context);
+                sheetScroll.setBackgroundColor(Color.WHITE);
+                sheetScroll.addView(screenRoot);
+                int sheetH = (screenRec.sheetDetent == AmProtocol.SHEET_DETENT_MEDIUM)
+                    ? Math.max(1, (int) (rootContainer.getHeight() * 0.5f))
+                    : ViewGroup.LayoutParams.MATCH_PARENT;
+                FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, sheetH, Gravity.BOTTOM);
+                if (screenRec.sheetDetent == AmProtocol.SHEET_DETENT_LARGE) {
+                    slp.topMargin = q4ToPx(AmProtocol.AM_SHEET_TOP_MARGIN_Q4);
+                }
+                sheetScrim.addView(sheetScroll, slp);
+                dlg.setContentView(sheetScrim);
+                dlg.setCancelable(false);
+                dlg.setOnKeyListener(new DialogInterface.OnKeyListener() {
+                    @Override
+                    public boolean onKey(DialogInterface di, int keyCode, KeyEvent event) {
+                        if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                            if (dismissModalListener != null) {
+                                NodeRecord rec = nodes.get(entry.rootNodeId);
+                                long h = (rec != null) ? rec.dismissHandlerId : 0L;
+                                long ep = (rec != null) ? rec.dismissViewEpoch : 1L;
+                                dismissModalListener.onDismissModal(entry.rootNodeId, h, resultingDepth, ep);
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+                dlg.show();
+                activeSheetDialogs.add(dlg);
+                continue;
+            }
             if (screenRec != null) {
                 View screenRoot = screenRec.view;
                 if (screenRoot.getParent() instanceof ViewGroup) {
@@ -873,6 +1000,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int yPx = q4ToPx(yQ4);
         int wPx = Math.max(0, q4ToPx(wQ4));
         int hPx = Math.max(0, q4ToPx(hQ4));
+        /* Normative ALIEN-UI-DESIGN §2.2.B: recompute transform pivot on every SET_FRAME. */
+        v.setPivotX(wPx * 0.5f);
+        v.setPivotY(hPx * 0.5f);
+        rec.hasInitialFrame = true;
 
         AlienScrollView sv = rec.scrollView;
         if (sv != null) {
@@ -1116,6 +1247,99 @@ public final class AndroidViewBackend implements AlienViewBackend {
         applyEditTextValueSuppressed(et, st, incomingText);
     }
 
+    private void destroyNativeHostedView(NodeRecord rec) {
+        rec.mountGen = ++nextMountGen;
+        rec.bindGen += 1L;
+        if (rec.nativeHostedView != null) {
+            AlienNativeRegistries.NativeViewFactory<View> f = nativeViewRegistry.get(rec.nativeKind);
+            View hv = rec.nativeHostedView;
+            rec.nativeHostedView = null;
+            rec.nativeMounted = false;
+            if (f != null) {
+                try { f.destroy(hv); } catch (RuntimeException ignored) {}
+            }
+            if (rec.view instanceof ViewGroup) {
+                ((ViewGroup) rec.view).removeView(hv);
+            }
+        }
+    }
+
+    private void mountNativeHostedViewIfReady(final long id, final NodeRecord rec) {
+        if (rec.kind != AmProtocol.VIEW_NATIVE || rec.nativeMounted || rec.nativeKind == null) {
+            return;
+        }
+        rec.nativeMounted = true;
+        final AlienNativeRegistries.NativeViewFactory<View> f = nativeViewRegistry.get(rec.nativeKind);
+        if (f == null) return; /* Unregistered kind mounts inert empty FrameLayout placeholder. */
+        final long capturedMountGen = rec.mountGen;
+        AlienNativeRegistries.NativeEventEmitter emitter = new AlienNativeRegistries.NativeEventEmitter() {
+            @Override
+            public void emit(int eventCode, long arg1U, int arg2, String payload) {
+                NodeRecord cur = nodes.get(id);
+                if (cur == null || cur.mountGen != capturedMountGen) return;
+                if (nativeEventListener != null && cur.dismissHandlerId != 0L) {
+                    nativeEventListener.onNativeEvent(id, cur.dismissHandlerId, eventCode,
+                        (int) arg1U, arg2, (payload != null) ? payload : "", cur.dismissViewEpoch);
+                }
+            }
+        };
+        try {
+            View hv = f.create(rec.nativeKind, rec.nativeConfig, emitter);
+            if (hv != null && rec.view instanceof ViewGroup) {
+                ((ViewGroup) rec.view).addView(hv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                rec.nativeHostedView = hv;
+            }
+        } catch (RuntimeException ignored) {
+            destroyNativeHostedView(rec);
+        }
+    }
+
+    private void applyCompositorTransform(final NodeRecord rec) {
+        final View v = rec.view;
+        final float targetTx = (rec.translateXQ4 / 16.0f) * density;
+        final float targetTy = (rec.translateYQ4 / 16.0f) * density;
+        final float targetRot = rec.rotateQ4 / 16.0f;
+        final float targetScale = rec.scaleQ8 / 256.0f;
+        boolean reduced = !ValueAnimator.areAnimatorsEnabled();
+        if (!rec.hasInitialFrame || rec.animDurationMs <= 0 || reduced) {
+            v.setTranslationX(targetTx);
+            v.setTranslationY(targetTy);
+            v.setRotation(targetRot);
+            v.setScaleX(targetScale);
+            v.setScaleY(targetScale);
+            return;
+        }
+        final float sTx = v.getTranslationX(), sTy = v.getTranslationY();
+        final float sRot = v.getRotation(), sSc = v.getScaleX();
+        final int curve = rec.animCurve;
+        ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
+        va.setDuration(rec.animDurationMs);
+        va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator anim) {
+                float u = ((Float) anim.getAnimatedValue()).floatValue();
+                float e = u;
+                if (curve == AmProtocol.ANIM_CURVE_SPRING_SNAPPY || curve == AmProtocol.ANIM_CURVE_SPRING_BOUNCY) {
+                    double zeta = (curve == AmProtocol.ANIM_CURVE_SPRING_BOUNCY) ? 0.62 : 0.86;
+                    double wn = 2.0 * Math.PI;
+                    double wd = wn * Math.sqrt(Math.max(0.01, 1.0 - zeta * zeta));
+                    e = (float) (1.0 - Math.exp(-zeta * wn * u) *
+                        (Math.cos(wd * u) + (zeta / Math.sqrt(Math.max(0.01, 1.0 - zeta * zeta))) * Math.sin(wd * u)));
+                } else if (curve == AmProtocol.ANIM_CURVE_EASE_IN_OUT) {
+                    e = u * u * (3f - 2f * u);
+                }
+                v.setTranslationX(sTx + (targetTx - sTx) * e);
+                v.setTranslationY(sTy + (targetTy - sTy) * e);
+                v.setRotation(sRot + (targetRot - sRot) * e);
+                float sc = sSc + (targetScale - sSc) * e;
+                v.setScaleX(sc);
+                v.setScaleY(sc);
+            }
+        });
+        va.start();
+    }
+
     @Override
     public void setPropInt(long id, int propId, int value) {
         checkUiThread();
@@ -1160,9 +1384,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 rec.borderColor = rgbaToArgb(value);
                 applyBackground(rec);
                 break;
-            case AmProtocol.PROP_OPACITY_Q8:
-                v.setAlpha(Math.max(0f, Math.min(1f, value / 255.0f)));
+            case AmProtocol.PROP_OPACITY_Q8: {
+                final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
+                int durMs = rec.animDurationMs;
+                if (!ValueAnimator.areAnimatorsEnabled() && durMs > 150) durMs = 150;
+                if (!rec.hasInitialFrame || durMs <= 0) {
+                    v.setAlpha(targetA);
+                } else {
+                    v.animate().alpha(targetA).setDuration(durMs).start();
+                }
                 break;
+            }
             case AmProtocol.PROP_Z_INDEX:
                 v.setZ(value);
                 break;
@@ -1231,6 +1463,31 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             }
+            case AmProtocol.PROP_SCALE_Q8:
+                rec.scaleQ8 = value;
+                applyCompositorTransform(rec);
+                break;
+            case AmProtocol.PROP_TRANSLATE_X_Q4:
+                rec.translateXQ4 = value;
+                applyCompositorTransform(rec);
+                break;
+            case AmProtocol.PROP_TRANSLATE_Y_Q4:
+                rec.translateYQ4 = value;
+                applyCompositorTransform(rec);
+                break;
+            case AmProtocol.PROP_ROTATE_Q4:
+                rec.rotateQ4 = value;
+                applyCompositorTransform(rec);
+                break;
+            case AmProtocol.PROP_ANIM_DURATION_MS:
+                rec.animDurationMs = value;
+                break;
+            case AmProtocol.PROP_ANIM_CURVE:
+                rec.animCurve = value;
+                break;
+            case AmProtocol.PROP_SHEET_DETENT:
+                rec.sheetDetent = value;
+                break;
             default:
                 break;
         }
@@ -1298,6 +1555,25 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_TEST_ID:
                 v.setTag(text);
+                break;
+            case AmProtocol.PROP_NATIVE_KIND:
+                if (rec.kind == AmProtocol.VIEW_NATIVE) {
+                    rec.nativeKind = text;
+                    rec.mountGen = ++nextMountGen;
+                    mountNativeHostedViewIfReady(id, rec);
+                }
+                break;
+            case AmProtocol.PROP_NATIVE_CONFIG:
+                if (rec.kind == AmProtocol.VIEW_NATIVE) {
+                    rec.nativeConfig = text;
+                    if (rec.nativeMounted && rec.nativeHostedView != null) {
+                        AlienNativeRegistries.NativeViewFactory<View> f = nativeViewRegistry.get(rec.nativeKind);
+                        if (f != null) {
+                            try { f.updateConfig(rec.nativeHostedView, text); }
+                            catch (RuntimeException ignored) { destroyNativeHostedView(rec); }
+                        }
+                    }
+                }
                 break;
             default:
                 break;
