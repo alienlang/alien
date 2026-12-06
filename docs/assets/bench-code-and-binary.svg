@@ -61,10 +61,10 @@
   <rect x="432.0" y="205.5" width="352.0" height="9.5" rx="3" fill="#14b8a6"/>
   <text x="432.0" y="228.0" font-size="10.3" font-weight="600" fill="#57606a">Go (go1.27.3, dynamic, 1 lib)</text>
   <text x="784.0" y="228.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#1f2328">5.65 MB</text>
-  <text x="432.0" y="241.0" font-size="8.8" font-style="italic" fill="#6e7781">149x larger than Erlang · gap too large for a linear chart</text>
+  <text x="432.0" y="241.0" font-size="8.8" font-style="italic" fill="#6e7781">15x larger than Alien -O2 · too large to show on this linear chart</text>
   <text x="432.0" y="256.0" font-size="10.3" font-weight="600" fill="#57606a">Rust -O (dynamic, 2 libs)</text>
   <text x="784.0" y="256.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#1f2328">10.78 MB</text>
-  <text x="432.0" y="269.0" font-size="8.8" font-style="italic" fill="#6e7781">283x larger than Erlang · gap too large for a linear chart</text>
+  <text x="432.0" y="269.0" font-size="8.8" font-style="italic" fill="#6e7781">29x larger than Alien -O2 · too large to show on this linear chart</text>
   <text x="432.0" y="284.0" font-size="10.3" font-weight="600" fill="#57606a">Node.js (v24)</text>
   <text x="784.0" y="284.0" text-anchor="end" font-size="10.3" font-weight="700" fill="#1f2328">interpreted (n/a)</text>
   <rect x="432.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
