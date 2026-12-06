@@ -142,21 +142,30 @@
   (def- checked-scalar ((x f64)) -> (r/Result f64 str)
     (if (e/spde-finite? x) (r/Ok x) (r/Err "spectral PDE: diagnostic overflow")))
 
-  ;; Compute the periodic L2 norm, not the mean-square value.
+  ;; A finite weight or product at or above the smallest normal double, so plain rounding stays relative.
+  (def- normal? ((x f64)) -> bool (and (e/spde-finite? x) (not (f64< x 2.2250738585072014e-308))))
+
+  ;; Compute the periodic L2 norm, not the mean-square value. Extreme magnitudes use exact-scale sums.
   (def spde-l2-norm ((u f64-vec) (length f64) (lim SpectralPdeLimits)) -> (r/Result f64 str)
     (if (not (valid1? u length lim)) (r/Err "spectral PDE: invalid L2 grid, domain, or field")
-      (checked-scalar (f64sqrt (f64* (f64/ length (f64 (len u))) (f64-vec-dot u u))))))
+      (let* ((n (f64 (len u))) (w (f64/ length n)) (s (f64-vec-dot u u)) (p (f64* w s)))
+        (checked-scalar
+          (if (and (normal? w) (e/spde-plain-sum? s) (normal? p)) (f64sqrt p)
+            (f64* (e/spde-scaled-rms (e/spde-sumsq u (f64-vec-make 0 0.0)) n) (f64sqrt length)))))))
 
   ;; Check both complex lanes, including records constructed outside the solver.
   (def- valid-complex? ((v Cv) (length f64) (lim SpectralPdeLimits)) -> bool
     (let ((a (fft/complexvec-re v)) (b (fft/complexvec-im v)))
       (and (fx= (len a) (len b)) (valid1? a length lim) (e/spde-finite-vector? b))))
 
-  ;; Return integrated |psi|^2 using the periodic trapezoidal quadrature.
+  ;; Return integrated |psi|^2 using the periodic trapezoidal quadrature (exact-scale sums at extremes).
   (def spde-nls-mass ((u Cv) (length f64) (lim SpectralPdeLimits)) -> (r/Result f64 str)
     (if (not (valid-complex? u length lim)) (r/Err "spectral PDE: invalid NLS diagnostic input")
-      (let ((a (fft/complexvec-re u)) (b (fft/complexvec-im u)))
-        (checked-scalar (f64* (f64/ length (f64 (len a))) (f64+ (f64-vec-dot a a) (f64-vec-dot b b)))))))
+      (let* ((a (fft/complexvec-re u)) (b (fft/complexvec-im u)) (n (f64 (len a))) (w (f64/ length n))
+             (s (f64+ (f64-vec-dot a a) (f64-vec-dot b b))) (p (f64* w s)))
+        (checked-scalar
+          (if (and (normal? w) (e/spde-plain-sum? s) (normal? p)) p
+            (let ((r (e/spde-scaled-rms (e/spde-sumsq a b) n))) (f64* (f64* r length) r)))))))
 
   ;; Parseval evaluates the dispersive energy without finite-difference truncation error.
   (def- kinetic ((v Cv) (base f64) (scale f64) (i i64) (n i64) (sum f64)) -> f64
