@@ -310918,18 +310918,24 @@ oF U2 ^ !oF0 xA8w
                     ((not (null hit)) (cons (list (cdr hit)) nil))
                     ((xa-acr-a64-known-trap-p targ) (cons nil nil))
                     (t (cons nil targ)))))
+               ;; Exact .data targets when jtbl-map is supplied (a table missing from it fails closed, as on x86-64),
+               ;; else the local xjta_..xjtd_ fallback of the map-free selftests.
                ((eq tkind 'jtbl)
                 (let ((jhit (if (null jtbl-map) nil (xa-sb-get targ jtbl-map))))
-                  (if (not (null jhit))
-                    (let ((ts (xa-acr-a64-resolve-jtbl-lbls (cdr jhit) lbl-map fn-name nil nil)))
-                      (if (null ts)
-                        (error (cat "acr-cfg-a64: empty jump table in " fn-name))
-                        (cons ts nil)))
-                    (let* ((t1 (xa-acr-a64-scan-local-jtbl raw-vec (fx+ i 1) nb nil))
-                           (ts (if (null t1) (xa-acr-a64-all-jtbl-targets raw-vec 0 nb nil) t1)))
-                      (if (null ts)
-                        (error (cat "acr-cfg-a64: unresolved jump table in " fn-name))
-                        (cons ts nil))))))
+                  (cond
+                    ((not (null jhit))
+                     (let ((ts (xa-acr-a64-resolve-jtbl-lbls (cdr jhit) lbl-map fn-name nil nil)))
+                       (if (null ts)
+                         (error (cat "acr-cfg-a64: empty jump table in " fn-name))
+                         (cons ts nil))))
+                    ((not (null jtbl-map))
+                     (error (xa-cat4 "acr-cfg-a64: jump table " (str targ) " missing from .data metadata in " fn-name)))
+                    (t
+                     (let* ((t1 (xa-acr-a64-scan-local-jtbl raw-vec (fx+ i 1) nb nil))
+                            (ts (if (null t1) (xa-acr-a64-all-jtbl-targets raw-vec 0 nb nil) t1)))
+                       (if (null ts)
+                         (error (cat "acr-cfg-a64: unresolved jump table in " fn-name))
+                         (cons ts nil)))))))
                ((eq tkind 'br-ind)
                 (cons nil "indirect:br"))
                (t (error (cat "acr-cfg-a64: unexpected terminator in " fn-name))))))
@@ -311355,6 +311361,13 @@ oF U2 ^ !oF0 xA8w
       (error (cat "acr-a64-selftest: expected CFG reject for " label ", but passed"))
       t)))
 
+;; Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm.
+(def- xa-acr-a64-st-expect-cfg-err-jt (label fn-name ir jm) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-a64-opts fn-name ir jm)))))
+    (if (eq (at r 0) 'ok)
+      (error (cat "acr-a64-selftest: expected CFG reject for " label ", but passed"))
+      t)))
+
 ;; Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
 (def- xa-acr-a64-lower-and-verify-opt (man opt-data opt-rforms merged-sigs td)
   (let* ((opt-fns0 (xa-air-rt-lower-routines opt-rforms td merged-sigs))
@@ -311690,6 +311703,15 @@ oF U2 ^ !oF0 xA8w
          (_m4 (xa-acr-a64-st-expect-cfg-err "polled-edge-into-pad" "f_polled_pad"
                 (list (list 'lbl "f_polled_pad") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll")
                       (list 'b 90000002) (list 'lbl 90000002) (list 'b "other_fn"))))
+         ;; Mutant 5: with the exact .data tables supplied, a dispatch whose table is missing from them fails closed
+         ;; instead of falling back to the local xjta_/xjtd_ scan, which never sees an xjtb_ direct target (here the
+         ;; poll-free cycle through xjtb_2).
+         (_m5 (xa-acr-a64-st-expect-cfg-err-jt "jtbl-missing-table" "f_jt_missing"
+                (list (list 'lbl "f_jt_missing") (list 'bl "rt_acr_poll")
+                      (list 'lbl ".Ldisp") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjta_1") (list 'ret)
+                      (list 'lbl "xjtb_2") (list 'b ".Ldisp"))
+                (xa-sb-put "xjtbl_1" (list "xjtb_2") (map))))
          ;; Positive: an unreferenced local trampoline label is dead code, not an entry root.
          (dt-ok (xa-acr-verify-post-ra-cfg-a64 "f_dead_tramp"
                   (list (list 'lbl "f_dead_tramp") (list 'bl "rt_acr_poll") (list 'subs-i 0 0 7)
