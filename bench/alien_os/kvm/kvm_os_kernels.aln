@@ -1,0 +1,56 @@
+;;; AlienOS KVM benchmark kernel: Typed Alien-S syscall handlers over the S1 Layer-0 leaves.
+;;; Appended after src/xa_compiler_all.aln and tests/alien_s_os_selftest.aln by bench/alien_os/run_kvm_bench.aln.
+;;; Every handler has the uniform syscall ABI (a0, a1, slice1, slice2): the shared Ring-0 entry stub
+;;; passes the two user arguments plus the kernel objects bound to the syscall number.
+
+;; Ring-0 syscall handlers dispatched by number 0..8; each forwards to the checked S1 leaves unchanged.
+(def xa-os-kvm-handlers ()
+  '((def sys_null ((a0 i64) (a1 i64) (s1 (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return 0))
+    (def sys_cap_check ((a0 i64) (a1 i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (return (call-leaf cap_check caps objs (bit-and a0 7) 3)))
+    (def sys_frame_alloc ((a0 i64) (a1 i64) (bm (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf phys_alloc_frame bm)))
+    (def sys_frame_free ((a0 i64) (a1 i64) (bm (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf phys_free_frame bm a0)))
+    (def sys_pte_map ((a0 i64) (a1 i64) (pt (slice u8 mut)) (s2 (slice u8))) -> i64
+      (let* ((off i64 (* (bit-and a0 255) 8))
+             (prev i64 (* (bit-and (- a0 1) 255) 8))
+             (pte i64 (call-leaf pte_encode (shl a1 12) 3 (bit-and a0 2))))
+        (put-u64! pt off pte)
+        (let* ((walked i64 (load-u64 pt prev))
+               (phys i64 (call-leaf pte_phys walked))
+               (ok i64 (call-leaf pte_check walked (bit-and a0 1))))
+          (return (+ (shr phys 12) ok)))))
+    (def sys_ipc_send ((a0 i64) (a1 i64) (ring (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_push ring a0 1 2 4096)))
+    (def sys_ipc_recv ((a0 i64) (a1 i64) (ring (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf ipc_ring_pop ring)))
+    (def sys_cap_mint ((a0 i64) (a1 i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (let ((slot i64 (bit-and a0 7)))
+        (return (call-leaf cap_mint caps objs (bit-or (shl slot 32) slot) 39))))
+    (def sys_cap_revoke ((a0 i64) (a1 i64) (caps (slice u8 mut)) (s2 (slice u8))) -> i64
+      (return (call-leaf cap_revoke_slot caps (bit-and a0 7))))))
+
+;; Records file offsets of every routine so the VMM can bind syscall numbers to handler addresses.
+(def xa-os-kvm-offsets (routines tbl acc)
+  (if (null routines)
+    (cat acc "end " (str (- (xa-lbl-get-val "rt_prim_oob" tbl) 4194304)) "\n")
+    (let ((name (car (xa-air-rt-parse-routine-hdr (car routines)))))
+      (xa-os-kvm-offsets (cdr routines) tbl
+        (cat acc name " " (str (- (xa-lbl-get-val name tbl) 4194304)) "\n")))))
+
+;; Emits position-independent x86-64 text; a bounds trap re-enters the Ring-0 stub as syscall 60 (fatal).
+(def xa-os-kvm-emit (out offsets) !fs-rw
+  (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kvm-handlers)))
+         (routines (xa-air-rt-s-expand-mod src))
+         (m (xa-os-s-lower-and-verify routines "x86-64"))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-s-flatten (nth 0 (cdr res)) nil)))
+         (entry (reverse (xa-asm nil (label "_start") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+         (core (xa-emit-elf-core (append entry ir trap) nil 0)))
+    (xa-write-elf-raw out (cons (nth 1 core) (car core)))
+    (write-file offsets (xa-os-kvm-offsets routines (nth 4 core) ""))
+    "ok"))
