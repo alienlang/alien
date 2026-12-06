@@ -165,6 +165,30 @@ int am_ios_host_send_effect_result(AmIosHost *host, uint32_t effect_id, int32_t 
                                    const uint8_t *detail_utf8, uint16_t detail_len,
                                    uint32_t timestamp_ms);
 
+/* Wave 3 (§A.5.1, §A.5.2, §A.5.3, §A.5.4) event senders & validators. */
+int am_ios_host_send_viewport_insets(AmIosHost *host, int32_t w_q4, int32_t h_q4,
+                                     int32_t safe_top_q4, int32_t safe_bottom_q4,
+                                     int32_t safe_left_q4, int32_t safe_right_q4,
+                                     int32_t keyboard_bottom_q4, int32_t scale_q4,
+                                     bool request_reset, uint32_t timestamp_ms);
+int am_ios_host_send_long_press(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                                uint32_t origin_view_epoch, uint32_t timestamp_ms);
+int am_ios_host_send_swipe(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                           uint32_t origin_view_epoch, int32_t dx_q4, uint32_t direction,
+                           int32_t dy_q4, uint32_t elapsed_ms, uint32_t timestamp_ms);
+int am_ios_host_send_refresh(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                             uint32_t origin_view_epoch, int64_t pull_q4,
+                             uint32_t timestamp_ms);
+int am_ios_host_send_deep_link(AmIosHost *host, const uint8_t *route_utf8,
+                               uint16_t route_len, uint32_t timestamp_ms);
+/* Bounded 16-entry drop-newest deep-link FIFO (§A.5.4). */
+int am_ios_host_enqueue_deep_link(AmIosHost *host, const uint8_t *route_utf8,
+                                  uint16_t route_len);
+int am_ios_host_drain_deep_link(AmIosHost *host, uint32_t timestamp_ms);
+uint32_t am_ios_host_pending_deep_links(const AmIosHost *host);
+bool am_ios_valid_image_uri(const uint8_t *uri, size_t len);
+bool am_ios_valid_deep_link_route(const uint8_t *route, size_t len);
+
 int am_ios_host_step_raw(AmIosHost *host, const uint8_t *amev, size_t amev_len);
 int am_ios_host_apply_patch(AmIosHost *host, const AmPatchEnvelope *env,
                             bool *out_need_host_reset);
