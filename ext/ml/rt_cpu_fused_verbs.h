@@ -417,151 +417,12 @@ static inline void rt_cfo_axpy_f32(float *y, float alpha, const float *x, int64_
 #endif
 }
 
-#if !defined(__AVX512F__) && defined(__AVX2__) && defined(__clang__)
-/* Out-of-line AVX2 row max for n >= 16 on Clang (kept noinline so short rows stay compact). */
-static __attribute__((noinline)) float rt_cfo_rowmax_f32_avx2(const float *x, int64_t n, bool *has_nan) {
-    const __m256i v7fff = _mm256_set1_epi32(0x7fffffff);
-    const __m256i vinf = _mm256_set1_epi32(0x7f800000);
-    __m256 vm0 = _mm256_set1_ps(-INFINITY), vm1 = vm0;
-    int64_t j = 0;
-    if (n <= 16) {
-        __m256 v0 = _mm256_loadu_ps(x);
-        __m256 v1 = _mm256_loadu_ps(x + n - 8);
-        __m256i am = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), v7fff),
-                                      _mm256_and_si256(_mm256_castps_si256(v1), v7fff));
-        if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(am, vinf)) != 0, 0)) {
-            *has_nan = true;
-            return (float)NAN;
-        }
-        __asm__("" : "+x"(v0), "+x"(v1));
-        vm0 = _mm256_max_ps(v0, v1);
-    } else {
-        for (; j + 16 <= n; j += 16) {
-            __m256 v0 = _mm256_loadu_ps(x + j);
-            __m256 v1 = _mm256_loadu_ps(x + j + 8);
-            __m256i am = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), v7fff),
-                                          _mm256_and_si256(_mm256_castps_si256(v1), v7fff));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(am, vinf)) != 0, 0)) {
-                *has_nan = true;
-                return (float)NAN;
-            }
-            __asm__("" : "+x"(v0), "+x"(v1));
-            vm0 = _mm256_max_ps(vm0, v0);
-            vm1 = _mm256_max_ps(vm1, v1);
-        }
-        if (j < n) {
-            __m256 v0 = _mm256_loadu_ps(x + n - 8);
-            __m256 v1 = (n - j > 8) ? _mm256_loadu_ps(x + j) : v0;
-            __m256i am = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), v7fff),
-                                          _mm256_and_si256(_mm256_castps_si256(v1), v7fff));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(am, vinf)) != 0, 0)) {
-                *has_nan = true;
-                return (float)NAN;
-            }
-            __asm__("" : "+x"(v0), "+x"(v1));
-            vm0 = _mm256_max_ps(vm0, v0);
-            vm1 = _mm256_max_ps(vm1, v1);
-        }
-        vm0 = _mm256_max_ps(vm0, vm1);
-    }
-    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vm0), _mm256_extractf128_ps(vm0, 1));
-    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
-    *has_nan = false;
-    return _mm_cvtss_f32(m4);
-}
-#elif !defined(__AVX512F__) && defined(__SSE2__)
-/* Out-of-line 4x-unrolled 128-bit row max for n >= 16 (no vzeroupper, so GCC IPA-RA never spills callers). */
-static __attribute__((noinline)) float rt_cfo_rowmax_f32_sse2(const float *x, int64_t n, bool *has_nan) {
-    const __m128i v7fff = _mm_set1_epi32(0x7fffffff);
-    const __m128i vinf = _mm_set1_epi32(0x7f800000);
-    __m128 vm0 = _mm_set1_ps(-INFINITY), vm1 = vm0, vm2 = vm0, vm3 = vm0;
-    int64_t j = 0;
-    for (; j + 16 <= n; j += 16) {
-        __m128 v0 = _mm_loadu_ps(x + j);
-        __m128 v1 = _mm_loadu_ps(x + j + 4);
-        __m128 v2 = _mm_loadu_ps(x + j + 8);
-        __m128 v3 = _mm_loadu_ps(x + j + 12);
-        __m128i a0 = _mm_and_si128(_mm_castps_si128(v0), v7fff);
-        __m128i a1 = _mm_and_si128(_mm_castps_si128(v1), v7fff);
-        __m128i a2 = _mm_and_si128(_mm_castps_si128(v2), v7fff);
-        __m128i a3 = _mm_and_si128(_mm_castps_si128(v3), v7fff);
-#if defined(__SSE4_1__)
-        __m128i nm = _mm_cmpgt_epi32(_mm_max_epi32(_mm_max_epi32(a0, a1), _mm_max_epi32(a2, a3)), vinf);
-#else
-        __m128i nm = _mm_or_si128(_mm_or_si128(_mm_cmpgt_epi32(a0, vinf), _mm_cmpgt_epi32(a1, vinf)),
-                                  _mm_or_si128(_mm_cmpgt_epi32(a2, vinf), _mm_cmpgt_epi32(a3, vinf)));
-#endif
-        if (__builtin_expect(_mm_movemask_epi8(nm) != 0, 0)) {
-            *has_nan = true;
-            return (float)NAN;
-        }
-        __asm__("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3));
-        vm0 = _mm_max_ps(vm0, v0);
-        vm1 = _mm_max_ps(vm1, v1);
-        vm2 = _mm_max_ps(vm2, v2);
-        vm3 = _mm_max_ps(vm3, v3);
-    }
-    if (j < n) {
-        int64_t rem = n - j;
-        __m128 v0 = _mm_loadu_ps(x + n - 4);
-        __m128 v1 = (rem > 4) ? _mm_loadu_ps(x + j) : v0;
-        __m128 v2 = (rem > 8) ? _mm_loadu_ps(x + j + 4) : v0;
-        __m128 v3 = (rem > 12) ? _mm_loadu_ps(x + j + 8) : v0;
-        __m128i a0 = _mm_and_si128(_mm_castps_si128(v0), v7fff);
-        __m128i a1 = _mm_and_si128(_mm_castps_si128(v1), v7fff);
-        __m128i a2 = _mm_and_si128(_mm_castps_si128(v2), v7fff);
-        __m128i a3 = _mm_and_si128(_mm_castps_si128(v3), v7fff);
-#if defined(__SSE4_1__)
-        __m128i nm = _mm_cmpgt_epi32(_mm_max_epi32(_mm_max_epi32(a0, a1), _mm_max_epi32(a2, a3)), vinf);
-#else
-        __m128i nm = _mm_or_si128(_mm_or_si128(_mm_cmpgt_epi32(a0, vinf), _mm_cmpgt_epi32(a1, vinf)),
-                                  _mm_or_si128(_mm_cmpgt_epi32(a2, vinf), _mm_cmpgt_epi32(a3, vinf)));
-#endif
-        if (__builtin_expect(_mm_movemask_epi8(nm) != 0, 0)) {
-            *has_nan = true;
-            return (float)NAN;
-        }
-        __asm__("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3));
-        vm0 = _mm_max_ps(vm0, v0);
-        vm1 = _mm_max_ps(vm1, v1);
-        vm2 = _mm_max_ps(vm2, v2);
-        vm3 = _mm_max_ps(vm3, v3);
-    }
-    vm0 = _mm_max_ps(_mm_max_ps(vm0, vm1), _mm_max_ps(vm2, vm3));
-    vm0 = _mm_max_ps(vm0, _mm_movehl_ps(vm0, vm0));
-    vm0 = _mm_max_ss(vm0, _mm_shuffle_ps(vm0, vm0, 1));
-    *has_nan = false;
-    return _mm_cvtss_f32(vm0);
-}
-#endif
-
-/* Row max that also reports whether any element is NaN (trap-free on qNaN/sNaN across
- * every compiler/ISA; early-exits on NaN before unmasked SIMD vmaxps, using vfpclassps
- * on AVX-512DQ and pure integer bit-screen otherwise). */
-static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) {
-    if (n <= 0) {
-        *has_nan = false;
-        return -INFINITY;
-    }
 #if defined(__AVX512F__)
+/* Out-of-line AVX-512F row max for n > 32 so the inline n <= 32 fast path stays compact in callers. */
+static __attribute__((noinline)) float rt_cfo_rowmax_f32_avx512_long(const float *x, int64_t n, bool *has_nan) {
     const __m512 ninf = _mm512_set1_ps(-INFINITY);
     const __m512i vabs = _mm512_set1_epi32(0x7fffffff);
     const __m512i vinf = _mm512_set1_epi32(0x7f800000);
-    if (n <= 16) {
-        __m512 v0 = (n == 16) ? _mm512_loadu_ps(x) : _mm512_mask_loadu_ps(ninf, rt_cfo_m16(n), x);
-        if (__builtin_expect(rt_cfo_nan_mask_ps(v0, vabs, vinf) != 0, 0)) { *has_nan = true; return (float)NAN; }
-        *has_nan = false;
-        return _mm512_reduce_max_ps(v0);
-    }
-    if (n <= 32) {
-        __m512 v0 = _mm512_loadu_ps(x);
-        __m512 v1 = (n == 32) ? _mm512_loadu_ps(x + 16) : _mm512_loadu_ps(x + n - 16);
-        __mmask16 nm = (__mmask16)(rt_cfo_nan_mask_ps(v0, vabs, vinf) | rt_cfo_nan_mask_ps(v1, vabs, vinf));
-        if (__builtin_expect(nm != 0, 0)) { *has_nan = true; return (float)NAN; }
-        *has_nan = false;
-        return _mm512_reduce_max_ps(_mm512_max_ps(v0, v1));
-    }
     if (n <= 48) {
         __m512 v0 = _mm512_loadu_ps(x);
         __m512 v1 = _mm512_loadu_ps(x + 16);
@@ -650,6 +511,208 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
     }
     *has_nan = false;
     return _mm512_reduce_max_ps(_mm512_max_ps(vm0, vm1));
+}
+#elif defined(__AVX2__) && defined(__clang__)
+/* Out-of-line AVX2 row max for n > 8 on Clang (kept noinline so short rows stay compact). */
+static __attribute__((noinline)) float rt_cfo_rowmax_f32_avx2(const float *x, int64_t n, bool *has_nan) {
+    const __m256i v7fff = _mm256_set1_epi32(0x7fffffff);
+    const __m256i vinf = _mm256_set1_epi32(0x7f800000);
+    __m256 vm0 = _mm256_set1_ps(-INFINITY), vm1 = vm0;
+    int64_t j = 0;
+    if (n <= 16) {
+        __m256 v0 = _mm256_loadu_ps(x);
+        __m256 v1 = _mm256_loadu_ps(x + n - 8);
+        __m256i am = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), v7fff),
+                                      _mm256_and_si256(_mm256_castps_si256(v1), v7fff));
+        if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(am, vinf)) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        __asm__("" : "+x"(v0), "+x"(v1));
+        vm0 = _mm256_max_ps(v0, v1);
+    } else {
+        for (; j + 16 <= n; j += 16) {
+            __m256 v0 = _mm256_loadu_ps(x + j);
+            __m256 v1 = _mm256_loadu_ps(x + j + 8);
+            __m256i am = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), v7fff),
+                                          _mm256_and_si256(_mm256_castps_si256(v1), v7fff));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(am, vinf)) != 0, 0)) {
+                *has_nan = true;
+                return (float)NAN;
+            }
+            __asm__("" : "+x"(v0), "+x"(v1));
+            vm0 = _mm256_max_ps(vm0, v0);
+            vm1 = _mm256_max_ps(vm1, v1);
+        }
+        if (j < n) {
+            __m256 v0 = _mm256_loadu_ps(x + n - 8);
+            __m256 v1 = (n - j > 8) ? _mm256_loadu_ps(x + j) : v0;
+            __m256i am = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), v7fff),
+                                          _mm256_and_si256(_mm256_castps_si256(v1), v7fff));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(am, vinf)) != 0, 0)) {
+                *has_nan = true;
+                return (float)NAN;
+            }
+            __asm__("" : "+x"(v0), "+x"(v1));
+            vm0 = _mm256_max_ps(vm0, v0);
+            vm1 = _mm256_max_ps(vm1, v1);
+        }
+        vm0 = _mm256_max_ps(vm0, vm1);
+    }
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vm0), _mm256_extractf128_ps(vm0, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    *has_nan = false;
+    return _mm_cvtss_f32(m4);
+}
+#elif defined(__SSE2__)
+/* Out-of-line 4x-unrolled 128-bit row max for n >= 16 (no vzeroupper, so GCC IPA-RA never spills callers). */
+static __attribute__((noinline)) float rt_cfo_rowmax_f32_sse2(const float *x, int64_t n, bool *has_nan) {
+    const __m128i v7fff = _mm_set1_epi32(0x7fffffff);
+    const __m128i vinf = _mm_set1_epi32(0x7f800000);
+    __m128 vm0 = _mm_set1_ps(-INFINITY), vm1 = vm0, vm2 = vm0, vm3 = vm0;
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        __m128 v0 = _mm_loadu_ps(x + j);
+        __m128 v1 = _mm_loadu_ps(x + j + 4);
+        __m128 v2 = _mm_loadu_ps(x + j + 8);
+        __m128 v3 = _mm_loadu_ps(x + j + 12);
+        __m128i a0 = _mm_and_si128(_mm_castps_si128(v0), v7fff);
+        __m128i a1 = _mm_and_si128(_mm_castps_si128(v1), v7fff);
+        __m128i a2 = _mm_and_si128(_mm_castps_si128(v2), v7fff);
+        __m128i a3 = _mm_and_si128(_mm_castps_si128(v3), v7fff);
+#if defined(__SSE4_1__)
+        __m128i nm = _mm_cmpgt_epi32(_mm_max_epi32(_mm_max_epi32(a0, a1), _mm_max_epi32(a2, a3)), vinf);
+#else
+        __m128i nm = _mm_or_si128(_mm_or_si128(_mm_cmpgt_epi32(a0, vinf), _mm_cmpgt_epi32(a1, vinf)),
+                                  _mm_or_si128(_mm_cmpgt_epi32(a2, vinf), _mm_cmpgt_epi32(a3, vinf)));
+#endif
+        if (__builtin_expect(_mm_movemask_epi8(nm) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        __asm__("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3));
+        vm0 = _mm_max_ps(vm0, v0);
+        vm1 = _mm_max_ps(vm1, v1);
+        vm2 = _mm_max_ps(vm2, v2);
+        vm3 = _mm_max_ps(vm3, v3);
+    }
+    if (j < n) {
+        int64_t rem = n - j;
+        __m128 v0 = _mm_loadu_ps(x + n - 4);
+        __m128 v1 = (rem > 4) ? _mm_loadu_ps(x + j) : v0;
+        __m128 v2 = (rem > 8) ? _mm_loadu_ps(x + j + 4) : v0;
+        __m128 v3 = (rem > 12) ? _mm_loadu_ps(x + j + 8) : v0;
+        __m128i a0 = _mm_and_si128(_mm_castps_si128(v0), v7fff);
+        __m128i a1 = _mm_and_si128(_mm_castps_si128(v1), v7fff);
+        __m128i a2 = _mm_and_si128(_mm_castps_si128(v2), v7fff);
+        __m128i a3 = _mm_and_si128(_mm_castps_si128(v3), v7fff);
+#if defined(__SSE4_1__)
+        __m128i nm = _mm_cmpgt_epi32(_mm_max_epi32(_mm_max_epi32(a0, a1), _mm_max_epi32(a2, a3)), vinf);
+#else
+        __m128i nm = _mm_or_si128(_mm_or_si128(_mm_cmpgt_epi32(a0, vinf), _mm_cmpgt_epi32(a1, vinf)),
+                                  _mm_or_si128(_mm_cmpgt_epi32(a2, vinf), _mm_cmpgt_epi32(a3, vinf)));
+#endif
+        if (__builtin_expect(_mm_movemask_epi8(nm) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        __asm__("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3));
+        vm0 = _mm_max_ps(vm0, v0);
+        vm1 = _mm_max_ps(vm1, v1);
+        vm2 = _mm_max_ps(vm2, v2);
+        vm3 = _mm_max_ps(vm3, v3);
+    }
+    vm0 = _mm_max_ps(_mm_max_ps(vm0, vm1), _mm_max_ps(vm2, vm3));
+    vm0 = _mm_max_ps(vm0, _mm_movehl_ps(vm0, vm0));
+    vm0 = _mm_max_ss(vm0, _mm_shuffle_ps(vm0, vm0, 1));
+    *has_nan = false;
+    return _mm_cvtss_f32(vm0);
+}
+#else
+/* Out-of-line portable row max for long rows so short rows stay compact and inline cleanly in callers. */
+static __attribute__((noinline)) float rt_cfo_rowmax_f32_port_long(const float *x, int64_t n, bool *has_nan) {
+#if defined(__GNUC__) || defined(__clang__)
+    float m = -INFINITY;
+    for (int64_t j0 = 0; j0 < n; ) {
+        int64_t chunk = (n - j0 > 256) ? 256 : (n - j0);
+        uint32_t bad = 0;
+        for (int64_t k = 0; k < chunk; ++k) {
+            uint32_t u;
+            memcpy(&u, x + j0 + k, sizeof u);
+            bad |= (uint32_t)((u & 0x7fffffffu) > 0x7f800000u);
+        }
+        if (__builtin_expect(bad != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        const float * __restrict__ px = x + j0;
+        __asm__("" : "+r"(px));
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        int64_t k = 0;
+        for (; k + 4 <= chunk; k += 4) {
+            float v0 = px[k], v1 = px[k + 1], v2 = px[k + 2], v3 = px[k + 3];
+            if (v0 > m0) m0 = v0;
+            if (v1 > m1) m1 = v1;
+            if (v2 > m2) m2 = v2;
+            if (v3 > m3) m3 = v3;
+        }
+        if (m1 > m0) m0 = m1;
+        if (m3 > m2) m2 = m3;
+        if (m2 > m0) m0 = m2;
+        for (; k < chunk; ++k) {
+            float v = px[k];
+            if (v > m0) m0 = v;
+        }
+        if (j0 == 0 || m0 > m) m = m0;
+        j0 += chunk;
+    }
+    *has_nan = false;
+    return m;
+#else
+    int32_t kmax = (int32_t)0x807fffffu, kmin = 0x7f800000;
+    for (int64_t j = 0; j < n; ++j) {
+        int32_t k = rt_f32_ord_key(rt_f32_bits(x[j]));
+        if (k > kmax) kmax = k;
+        if (k < kmin) kmin = k;
+    }
+    if (__builtin_expect(kmax > 0x7f800000 || kmin < (int32_t)0x807fffffu, 0)) {
+        *has_nan = true;
+        return (float)NAN;
+    }
+    *has_nan = false;
+    return rt_f32_from_bits(rt_f32_unkey(kmax));
+#endif
+}
+#endif
+
+/* Row max that also reports whether any element is NaN (trap-free on qNaN/sNaN across
+ * every compiler/ISA; early-exits on NaN before unmasked SIMD vmaxps, using vfpclassps
+ * on AVX-512DQ and pure integer bit-screen otherwise). */
+static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) {
+    if (n <= 0) {
+        *has_nan = false;
+        return -INFINITY;
+    }
+#if defined(__AVX512F__)
+    const __m512 ninf = _mm512_set1_ps(-INFINITY);
+    const __m512i vabs = _mm512_set1_epi32(0x7fffffff);
+    const __m512i vinf = _mm512_set1_epi32(0x7f800000);
+    if (n <= 16) {
+        __m512 v0 = (n == 16) ? _mm512_loadu_ps(x) : _mm512_mask_loadu_ps(ninf, rt_cfo_m16(n), x);
+        if (__builtin_expect(rt_cfo_nan_mask_ps(v0, vabs, vinf) != 0, 0)) { *has_nan = true; return (float)NAN; }
+        *has_nan = false;
+        return _mm512_reduce_max_ps(v0);
+    }
+    if (n <= 32) {
+        __m512 v0 = _mm512_loadu_ps(x);
+        __m512 v1 = (n == 32) ? _mm512_loadu_ps(x + 16) : _mm512_loadu_ps(x + n - 16);
+        __mmask16 nm = (__mmask16)(rt_cfo_nan_mask_ps(v0, vabs, vinf) | rt_cfo_nan_mask_ps(v1, vabs, vinf));
+        if (__builtin_expect(nm != 0, 0)) { *has_nan = true; return (float)NAN; }
+        *has_nan = false;
+        return _mm512_reduce_max_ps(_mm512_max_ps(v0, v1));
+    }
+    return rt_cfo_rowmax_f32_avx512_long(x, n, has_nan);
 #else
     if (n == 1) {
         uint32_t u;
@@ -698,7 +761,7 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
         __m128 vm;
         if (n <= 8) {
             __m128 v0 = _mm_loadu_ps(x);
-            __m128 v1 = (n == 4) ? v0 : _mm_loadu_ps(x + n - 4);
+            __m128 v1 = _mm_loadu_ps(x + n - 4);
 #if defined(__SSE4_1__)
             __m128i nm = _mm_cmpgt_epi32(_mm_max_epi32(_mm_and_si128(_mm_castps_si128(v0), v7fff),
                                                        _mm_and_si128(_mm_castps_si128(v1), v7fff)), vinf);
@@ -742,7 +805,11 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
     return rt_cfo_rowmax_f32_sse2(x, n, has_nan);
 #endif
 #else
+#if defined(__clang__)
     if (n < 8) {
+#else
+    if (n < 24) {
+#endif
         uint32_t u0;
         memcpy(&u0, x, sizeof u0);
         if (__builtin_expect((u0 & 0x7fffffffu) > 0x7f800000u, 0)) {
@@ -760,6 +827,8 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
             float v = x[j];
 #if defined(__aarch64__)
             __asm__("" : "+w"(v));
+#elif defined(__x86_64__) || defined(__SSE__)
+            __asm__("" : "+x"(v));
 #elif defined(__GNUC__) || defined(__clang__)
             __asm__("" : "+g"(v));
 #endif
@@ -768,18 +837,7 @@ static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) 
         *has_nan = false;
         return m;
     }
-    int32_t kmax = (int32_t)0x807fffffu, kmin = 0x7f800000;
-    for (int64_t j = 0; j < n; ++j) {
-        int32_t k = rt_f32_ord_key(rt_f32_bits(x[j]));
-        if (k > kmax) kmax = k;
-        if (k < kmin) kmin = k;
-    }
-    if (__builtin_expect(kmax > 0x7f800000 || kmin < (int32_t)0x807fffffu, 0)) {
-        *has_nan = true;
-        return (float)NAN;
-    }
-    *has_nan = false;
-    return rt_f32_from_bits(rt_f32_unkey(kmax));
+    return rt_cfo_rowmax_f32_port_long(x, n, has_nan);
 #endif
 #endif
 }
@@ -1249,16 +1307,19 @@ static void rt_cfo_ln_bwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1)
 static void rt_cfo_softmax_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     (void)tid;
     int64_t C = a->cols;
-    for (int64_t r = r0; r < r1; ++r) {
-        bool nn = false;
-        if (a->dt == DT_F32) {
+    if (a->dt == DT_F32) {
+        for (int64_t r = r0; r < r1; ++r) {
+            bool nn = false;
             const float *x = (const float *)a->x + r * C;
             float *y = (float *)a->out + r * C;
             float m = rt_cfo_rowmax_f32(x, C, &nn);
             if (nn || isinf(m)) { rt_cfo_fill_f32(y, C, (float)NAN); continue; }
             double s = rt_cfo_exp_sub_f32(x, y, C, m);
             rt_cfo_scale_f32(y, (float)(1.0 / s), C);
-        } else {
+        }
+    } else {
+        for (int64_t r = r0; r < r1; ++r) {
+            bool nn = false;
             const double *x = (const double *)a->x + r * C;
             double *y = (double *)a->out + r * C;
             double m = rt_cfo_rowmax_f64(x, C, &nn);
@@ -2868,17 +2929,22 @@ static inline int64_t rt_cfo_target(const RtCfoArgs *a, int64_t i) {
 static void rt_cfo_ce_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     (void)tid;
     int64_t V = a->cols;
-    for (int64_t r = r0; r < r1; ++r) {
-        int64_t t = rt_cfo_target(a, r);
-        if (t == a->ignore) { a->lpart[r] = 0.0L; continue; }
-        bool nn = false;
-        if (a->dt == DT_F32) {
+    if (a->dt == DT_F32) {
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t t = rt_cfo_target(a, r);
+            if (t == a->ignore) { a->lpart[r] = 0.0L; continue; }
+            bool nn = false;
             const float *x = (const float *)a->x + r * V;
             float m = rt_cfo_rowmax_f32(x, V, &nn);
             if (nn || isinf(m)) { a->lpart[r] = (long double)NAN; continue; }
             double s = rt_cfo_exp_sub_f32(x, NULL, V, m);
             a->lpart[r] = (long double)(((double)m - (double)x[t]) + log(s));
-        } else {
+        }
+    } else {
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t t = rt_cfo_target(a, r);
+            if (t == a->ignore) { a->lpart[r] = 0.0L; continue; }
+            bool nn = false;
             const double *x = (const double *)a->x + r * V;
             double m = rt_cfo_rowmax_f64(x, V, &nn);
             if (nn || isinf(m)) { a->lpart[r] = (long double)NAN; continue; }
@@ -2894,10 +2960,10 @@ static void rt_cfo_ce_bwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1)
     (void)tid;
     int64_t V = a->cols;
     double g = a->f0;
-    for (int64_t r = r0; r < r1; ++r) {
-        int64_t t = rt_cfo_target(a, r);
-        bool nn = false;
-        if (a->dt == DT_F32) {
+    if (a->dt == DT_F32) {
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t t = rt_cfo_target(a, r);
+            bool nn = false;
             const float *x = (const float *)a->x + r * V;
             float *o = (float *)a->out + r * V;
             if (t == a->ignore) { rt_cfo_fill_f32(o, V, 0.0f); continue; }
@@ -2907,7 +2973,11 @@ static void rt_cfo_ce_bwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1)
             double et = (double)o[t];
             rt_cfo_scale_f32(o, (float)(g / s), V);
             o[t] = (float)((et / s - 1.0) * g);
-        } else {
+        }
+    } else {
+        for (int64_t r = r0; r < r1; ++r) {
+            int64_t t = rt_cfo_target(a, r);
+            bool nn = false;
             const double *x = (const double *)a->x + r * V;
             double *o = (double *)a->out + r * V;
             if (t == a->ignore) { rt_cfo_fill_f64(o, V, 0.0); continue; }

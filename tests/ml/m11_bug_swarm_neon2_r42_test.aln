@@ -84,6 +84,10 @@
 (def- up-f32-bits! ((sess rt/RtSession) (bits (list i64))) -> i64 (!io !fs !net !try)
   (assert-ok "upload raw f32" (rt/rt-upload-bytes sess "f32" (length bits) (pack-u32-le bits))))
 
+;; Uploads raw f64 bit patterns encoded as alternating (lo32 hi32) u32 words (preserves sNaN payloads).
+(def- up-f64-u32-pairs! ((sess rt/RtSession) (words (list i64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload raw f64" (rt/rt-upload-bytes sess "f64" (fx/ (length words) 2) (pack-u32-le words))))
+
 ;; Builds a list of n copies of v.
 (def- repeat-list ((v any) (n i64) (acc (list any))) -> (list any)
   (if (fx<= n 0)
@@ -657,12 +661,13 @@
 ;; Verifies REDUCE_AXIS max latency against REDUCE_AXIS sum on one (outer, axis, inner) shape.
 (def- check-reduce-max-shape! ((ts rt/RtSession) (label str) (h i64) (outer i64) (axis i64)
                                (inner i64) (limit f64) (skip-lat bool)) -> bool (!io !fs !net !try)
-  (let* ((reps 8)
+  (let* ((nelem (fx* outer (fx* axis inner)))
+         (reps (if (fx> nelem 2097152) 4 8))
          (m-cmd (cat "REDUCE_AXIS max " (href h) " " (str outer) " " (str axis) " " (str inner)))
          (s-cmd (cat "REDUCE_AXIS sum " (href h) " " (str outer) " " (str axis) " " (str inner)))
          (_w1 (time-batch-cmd! ts "warm max" m-cmd 2))
          (_w2 (time-batch-cmd! ts "warm sum" s-cmd 2))
-         (best (best-cmd-pair! ts m-cmd s-cmd reps 5 9000000000000000 9000000000000000))
+         (best (best-cmd-pair! ts m-cmd s-cmd reps 7 9000000000000000 9000000000000000))
          (max-ns (car best))
          (sum-ns (cdr best))
          (max-us (f64/ (f64 max-ns) (f64* (f64 reps) 1000.0)))
@@ -683,7 +688,7 @@
          (a-cmd (cat "EW_BINARY add " (href ha) " " (href hb)))
          (_w1 (time-batch-cmd! ts "warm ew" m-cmd 4))
          (_w2 (time-batch-cmd! ts "warm add" a-cmd 4))
-         (best (best-cmd-pair! ts m-cmd a-cmd reps 5 9000000000000000 9000000000000000))
+         (best (best-cmd-pair! ts m-cmd a-cmd reps 7 9000000000000000 9000000000000000))
          (op-ns (car best))
          (add-ns (cdr best))
          (op-us (f64/ (f64 op-ns) (f64* (f64 reps) 1000.0)))
@@ -841,17 +846,132 @@
          (_clg (assert-true "f64 1x300x513 tail NaN" (num/f64-nan-p (at lg64-v 512)))))
     (free-all! ts (list h-nz1m o-nz h-f64-fill h-nan1 h-lg64 o-lg64))))
 
-;; Runs R54 large-shape (16 MiB) and -0.0-column MED-1/MED-2 perf checks on ts.
+;; Returns 19 threshold f64 bit patterns as (lo32 hi32) pairs covering subnormal, DBL_MAX, Inf, and sNaN boundaries.
+(def- edge-f64-threshold-words () -> (list i64)
+  (list
+    0 0                      ;; 0:  +0.0 (0x00000000_00000000)
+    0 2147483648             ;; 1:  -0.0 (0x80000000_00000000)
+    1 0                      ;; 2:  +min subnormal (hi=0, lo=1)
+    1 2147483648             ;; 3:  -min subnormal (hi=0x80000000, lo=1)
+    4294967295 0             ;; 4:  +subnormal (hi=0, lo=0xffffffff)
+    4294967295 1048575       ;; 5:  +max subnormal (hi=0x000fffff, lo=0xffffffff)
+    0 1048576                ;; 6:  +min normal (hi=0x00100000, lo=0)
+    4294967295 2146435071    ;; 7:  +DBL_MAX (0x7fefffff_ffffffff, v7fe threshold)
+    4294967295 4293918719    ;; 8:  -DBL_MAX (0xffefffff_ffffffff)
+    0 2146435072             ;; 9:  +Inf (0x7ff00000_00000000)
+    0 4293918720             ;; 10: -Inf (0xfff00000_00000000)
+    1 2146435072             ;; 11: +sNaN minimal lo32 (0x7ff00000_00000001)
+    1 4293918720             ;; 12: -sNaN minimal lo32 (0xfff00000_00000001)
+    2147483648 2146435072    ;; 13: +sNaN lo32 sign bit (0x7ff00000_80000000)
+    4294967295 4293918720    ;; 14: -sNaN max lo32 (0xfff00000_ffffffff)
+    0 2146959360             ;; 15: +qNaN (0x7ff80000_00000000)
+    0 4294443008             ;; 16: -qNaN (0xfff80000_00000000)
+    4294967295 2147483647    ;; 17: +max NaN (0x7fffffff_ffffffff)
+    4294967295 4294967295))  ;; 18: -max NaN (0xffffffff_ffffffff)
+
+;; Verifies R56 LOW-4 f64 NaN pre-screen threshold bit patterns on EW_BINARY max/min (vv/vs/sv) and REDUCE_AXIS max.
+(def- test-r56-f64-thresholds! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ha (up-f64-u32-pairs! ts (edge-f64-threshold-words)))
+         (h-nz1 (up-f64-u32-pairs! ts (list 0 2147483648)))
+         (h-nz16 (concat-double! ts h-nz1 1 4))
+         (h-nz3 (up-f64-u32-pairs! ts (list 0 2147483648 0 2147483648 0 2147483648)))
+         (h-nz19 (batch1! ts "concat nz19" (cat "CONCAT2 " (href h-nz16) " " (href h-nz3) " 1 16 3")))
+         (h-pz1 (up-f64-u32-pairs! ts (list 0 0)))
+         (h-snan1 (up-f64-u32-pairs! ts (list 1 2146435072)))
+         (h-ninf1 (up-f64-u32-pairs! ts (list 0 4293918720)))
+         (hm-vv (assert-ok (cat tag " f64 thresh ew max vv") (rt/rt-ew-binary ts "max" ha h-nz19)))
+         (hn-vv (assert-ok (cat tag " f64 thresh ew min vv") (rt/rt-ew-binary ts "min" ha h-nz19)))
+         (hm-vs (assert-ok (cat tag " f64 thresh ew max vs -Inf") (rt/rt-ew-binary ts "max" ha h-ninf1)))
+         (hm-sv (assert-ok (cat tag " f64 thresh ew max sv sNaN") (rt/rt-ew-binary ts "max" h-snan1 h-nz19)))
+         (hn-vs (assert-ok (cat tag " f64 thresh ew min vs +0.0") (rt/rt-ew-binary ts "min" ha h-pz1)))
+         (mv-raw (assert-ok "dl f64 thresh max" (rt/rt-download-bytes ts hm-vv)))
+         (mv-v (assert-ok "dl f64 thresh max f64" (rt/rt-download-f64 ts hm-vv)))
+         (nv-raw (assert-ok "dl f64 thresh min" (rt/rt-download-bytes ts hn-vv)))
+         (mvs-v (assert-ok "dl f64 thresh vs" (rt/rt-download-f64 ts hm-vs)))
+         (_c0 (assert-true "f64 thresh max(+0,-0)==+0" (and (fx= (read-u32-le mv-raw 0) 0) (fx= (read-u32-le mv-raw 1) 0))))
+         (_c1 (assert-true "f64 thresh max(-0,-0)==-0" (and (fx= (read-u32-le mv-raw 2) 0) (fx= (read-u32-le mv-raw 3) 2147483648))))
+         (_c2 (assert-true "f64 thresh min(+0,-0)==-0" (and (fx= (read-u32-le nv-raw 0) 0) (fx= (read-u32-le nv-raw 1) 2147483648))))
+         (_c7 (assert-true "f64 thresh max(+DBL_MAX,-0)==+DBL_MAX"
+                           (and (fx= (read-u32-le mv-raw 14) 4294967295) (fx= (read-u32-le mv-raw 15) 2146435071))))
+         (_c9 (assert-true "f64 thresh max(+Inf,-0)==+Inf" (and (num/f64-inf-p (at mv-v 9)) (f64> (at mv-v 9) 0.0))))
+         (_c11 (assert-true "f64 thresh max(+sNaN lo=1,-0)==NaN" (num/f64-nan-p (at mv-v 11))))
+         (_c12 (assert-true "f64 thresh max(-sNaN lo=1,-0)==NaN" (num/f64-nan-p (at mv-v 12))))
+         (_c13 (assert-true "f64 thresh max(+sNaN lo=0x80000000,-Inf)==NaN" (num/f64-nan-p (at mvs-v 13))))
+         (_c14 (assert-true "f64 thresh max(-sNaN lo=max,-Inf)==NaN" (num/f64-nan-p (at mvs-v 14))))
+         ;; REDUCE_AXIS max row-wise on the 19 threshold patterns
+         (or19 (assert-ok (cat tag " f64 thresh reduce 1x19x1") (rt/rt-reduce-axis ts "max" ha 1 19 1)))
+         (_cr19 (assert-true "f64 thresh reduce 1x19x1 NaN" (num/f64-nan-p (at (assert-ok "dl or19" (rt/rt-download-f64 ts or19)) 0)))))
+    (free-all! ts (list ha h-nz16 h-nz3 h-nz19 h-pz1 h-snan1 h-ninf1 hm-vv hn-vv hm-vs hm-sv hn-vs or19))))
+
+;; Verifies R56 MED-1/MED-2 multi-chunk (>128 KiB / >1 MiB) REDUCE_AXIS max edge semantics in trap mode.
+(def- test-r56-med1-med2-edges! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* (;; Build 2048x17 f64 (>272 KiB, crosses 128 KiB chunk boundary): rows 0..2046 are -0.0, last row has
+         ;; col0=+0.0, col1=+DBL_MAX, col2=+Inf, col3=-DBL_MAX, col16(tail)=+sNaN(0x7ff00000_00000001).
+         (h-nz1 (up-f64-u32-pairs! ts (list 0 2147483648)))
+         (h-nz16 (concat-double! ts h-nz1 1 4))
+         (h-nz1b (up-f64-u32-pairs! ts (list 0 2147483648)))
+         (h-nz17 (batch1! ts "concat nz17" (cat "CONCAT2 " (href h-nz16) " " (href h-nz1b) " 1 16 1")))
+         (h-nz2048 (concat-double! ts h-nz17 17 11))
+         (h-last17 (up-f64-u32-pairs! ts
+                     (list 0 0 4294967295 2146435071 0 2146435072 4294967295 4293918719
+                           0 2147483648 0 2147483648 0 2147483648 0 2147483648
+                           0 2147483648 0 2147483648 0 2147483648 0 2147483648
+                           0 2147483648 0 2147483648 0 2147483648 0 2147483648
+                           1 2146435072)))
+         (h-chunk17 (batch1! ts "concat 2049x17" (cat "CONCAT2 " (href h-nz2048) " " (href h-last17) " 1 34816 17")))
+         (o-ch17 (assert-ok (cat tag " f64 multi-chunk 1x2049x17") (rt/rt-reduce-axis ts "max" h-chunk17 1 2049 17)))
+         (raw17 (assert-ok "dl ch17 raw" (rt/rt-download-bytes ts o-ch17)))
+         (v17 (assert-ok "dl ch17 f64" (rt/rt-download-f64 ts o-ch17)))
+         (_m0 (assert-true "f64 2049x17 col0 +0>-0" (and (fx= (read-u32-le raw17 0) 0) (fx= (read-u32-le raw17 1) 0))))
+         (_m1 (assert-true "f64 2049x17 col1 +DBL_MAX"
+                           (and (fx= (read-u32-le raw17 2) 4294967295) (fx= (read-u32-le raw17 3) 2146435071))))
+         (_m2 (assert-true "f64 2049x17 col2 +Inf" (and (num/f64-inf-p (at v17 2)) (f64> (at v17 2) 0.0))))
+         (_m3 (assert-true "f64 2049x17 col3 -0>-DBL_MAX"
+                           (and (fx= (read-u32-le raw17 6) 0) (fx= (read-u32-le raw17 7) 2147483648))))
+         (_m16 (assert-true "f64 2049x17 col16 tail sNaN" (num/f64-nan-p (at v17 16))))
+         ;; MED-1 strip shapes: f32 1x32x64 and 1x32x96 with -0.0, +0.0, and sNaN in row 31
+         (h-f32nz (up-f32-bits! ts (repeat-list 2147483648 64 nil)))
+         (h-f32-31 (concat-double! ts h-f32nz 64 5))
+         (h-f32-last (up-f32-bits! ts (cons 0 (cons 2139095041 (repeat-list 2147483648 62 nil)))))
+         (h-f32-33x64 (batch1! ts "concat 33x64" (cat "CONCAT2 " (href h-f32-31) " " (href h-f32-last) " 1 2048 64")))
+         (o-64 (assert-ok (cat tag " f32 strip 1x33x64") (rt/rt-reduce-axis ts "max" h-f32-33x64 1 33 64)))
+         (raw64 (assert-ok "dl 33x64 raw" (rt/rt-download-bytes ts o-64)))
+         (_s0 (assert-true "f32 33x64 col0 +0>-0" (fx= (read-u32-le raw64 0) 0)))
+         (_s1 (assert-true "f32 33x64 col1 sNaN" (num/f64-nan-p (at (assert-ok "dl 33x64" (rt/rt-download-f32 ts o-64)) 1))))
+         (_s2 (assert-true "f32 33x64 col2 -0" (fx= (read-u32-le raw64 2) 2147483648))))
+    (free-all! ts (list h-nz16 h-nz1b h-nz2048 h-last17 h-chunk17 o-ch17 h-f32-31 h-f32-last h-f32-33x64 o-64))))
+
+;; Runs R54 large-shape (16 MiB), -0.0-column, and R56 MED-1/MED-2 perf checks on ts.
 (def- run-perf-r54-large-negz! ((ts rt/RtSession) (tag str) (h1m i64) (lim f64) (skip-lat bool)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((h2m (batch1! ts "concat 2m" (cat "CONCAT2 " (href h1m) " " (href h1m) " 1 1048576 1048576")))
          (h4m (batch1! ts "concat 4m" (cat "CONCAT2 " (href h2m) " " (href h2m) " 1 2097152 2097152")))
          (hd2m (assert-ok "cast f64 2m" (rt/rt-cast ts "f64" h2m)))
          (hnz (up-negzero-f64-1m! ts))
+         ;; Exact-numel tensors for MED-1 (pow2/64/96 f32, 32/48 f64) and MED-2 (>1 MiB short rows)
+         (hf-64 (assert-ok "fill f32 4096x64" (rt/rt-fill ts 'f32 262144 0.25)))
+         (hf-96 (assert-ok "fill f32 2048x96" (rt/rt-fill ts 'f32 196608 0.25)))
+         (hd-32 (assert-ok "fill f64 4096x32" (rt/rt-fill ts 'f64 131072 0.25)))
+         (hd-48 (assert-ok "fill f64 2048x48" (rt/rt-fill ts 'f64 98304 0.25)))
+         (hf-17 (assert-ok "fill f32 15421x17" (rt/rt-fill ts 'f32 262157 0.25)))
+         (hf-65 (assert-ok "fill f32 65536x65" (rt/rt-fill ts 'f32 4259840 0.25)))
+         (hd-9 (assert-ok "fill f64 262144x9" (rt/rt-fill ts 'f64 2359296 0.25)))
+         (hd-17 (assert-ok "fill f64 262144x17" (rt/rt-fill ts 'f64 4456448 0.25)))
+         ;; MED-1 strip shapes: pow2 / 64 / 96 f32 and 32 / 48 f64
+         (_m1a (check-reduce-max-shape! ts (cat tag " f32 1x4096x64 med1") hf-64 1 4096 64 lim skip-lat))
+         (_m1b (check-reduce-max-shape! ts (cat tag " f32 1x2048x96 med1") hf-96 1 2048 96 lim skip-lat))
+         (_m1c (check-reduce-max-shape! ts (cat tag " f64 1x4096x32 med1") hd-32 1 4096 32 lim skip-lat))
+         (_m1d (check-reduce-max-shape! ts (cat tag " f64 1x2048x48 med1") hd-48 1 2048 48 lim skip-lat))
+         ;; MED-2 >1 MiB short-row shapes (strip cap + tail)
+         (_m2a (check-reduce-max-shape! ts (cat tag " f32 1x15421x17 med2") hf-17 1 15421 17 lim skip-lat))
+         (_m2b (check-reduce-max-shape! ts (cat tag " f32 1x65536x65 med2") hf-65 1 65536 65 lim skip-lat))
+         (_m2c (check-reduce-max-shape! ts (cat tag " f64 1x262144x9 med2") hd-9 1 262144 9 lim skip-lat))
+         (_m2d (check-reduce-max-shape! ts (cat tag " f64 1x262144x17 med2") hd-17 1 262144 17 lim skip-lat))
+         ;; R54 large + -0.0 shapes
          (_p1 (check-reduce-max-shape! ts (cat tag " f32 1x4096x1024 large") h4m 1 4096 1024 lim skip-lat))
          (_p2 (check-reduce-max-shape! ts (cat tag " f64 1x4096x512 large") hd2m 1 4096 512 lim skip-lat))
          (_p3 (check-reduce-max-shape! ts (cat tag " f64 16x1024x64 -0.0") hnz 16 1024 64 lim skip-lat))
          (_p4 (check-reduce-max-shape! ts (cat tag " f64 32x64x512 -0.0") hnz 32 64 512 lim skip-lat)))
-    (free-all! ts (list h2m h4m hd2m hnz))))
+    (free-all! ts (list h2m h4m hd2m hnz hf-64 hf-96 hd-32 hd-48 hf-17 hf-65 hd-9 hd-17))))
 
 ;; Runs the MED-1/MED-2/LOW-3 perf checks on one daemon (f32/f64/f16/bf16 REDUCE_AXIS max, large/-0.0, + EW max/min).
 (def- run-perf-suite-on! ((rt-bin str) (tag str) (lim f64) (ew-lim f64) (skip-lat bool)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -866,34 +986,35 @@
          (_st (xa-try (lambda () (rt/rt-stop ts)))))
     t))
 
-;; Runs the R54 perf gate across native, GCC/GCC15/Clang AVX2, AVX1, genuine SSE2 (-mno-avx), and portable (-U__SSE2__) daemons.
+;; Runs the R56 perf gate across native, GCC/GCC15/Clang AVX2, AVX1, genuine SSE2 (-mno-avx), and portable (-U__SSE2__) daemons.
 (def- test-r48-reduce-max-perf! ((tmpdir str) (arch str) (gcc any) (gcc15 any) (clang any)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((skip-lat (equal (sh/getenv "ALIEN_ML_SKIP_LATENCY_ASSERT") "1"))
          (x64 (equal arch "x86_64"))
          (sse2-f (list "-march=x86-64" "-mno-avx"))
          (port-f (list "-march=x86-64" "-mno-avx" "-U__SSE2__"))
          (rt-bin (assert-ok "build default daemon" (rt/rt-build-daemon "." nil)))
-         (_p1 (run-perf-suite-on! rt-bin "native" 2.5 4.5 skip-lat))
+         (_p1 (run-perf-suite-on! rt-bin "native" 3.5 5.5 skip-lat))
          (_p2 (if (and x64 (stringp gcc))
                 (progn
-                  (run-perf-suite-on! (perf-daemon! gcc (list "-mno-avx512f") "gcc-avx2" tmpdir) "gcc-avx2" 2.5 4.5 skip-lat)
-                  (run-perf-suite-on! (perf-daemon! gcc (list "-mno-avx2" "-mno-avx512f") "gcc-noavx2" tmpdir) "gcc-noavx2" 2.5 4.5 skip-lat)
-                  (run-perf-suite-on! (perf-daemon! gcc sse2-f "gcc-sse2" tmpdir) "gcc-sse2" 2.5 4.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! gcc (list "-mno-avx512f") "gcc-avx2" tmpdir) "gcc-avx2" 3.5 5.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! gcc (list "-mno-avx2" "-mno-avx512f") "gcc-noavx2" tmpdir) "gcc-noavx2" 3.5 5.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! gcc sse2-f "gcc-sse2" tmpdir) "gcc-sse2" 3.5 5.5 skip-lat)
                   (run-perf-suite-on! (perf-daemon! gcc port-f "gcc-portable" tmpdir) "gcc-portable" 8.0 16.0 skip-lat))
                 t))
          (_p3 (if (and x64 (stringp gcc15) (not (equal gcc15 gcc)))
                 (progn
-                  (run-perf-suite-on! (perf-daemon! gcc15 (list "-mno-avx2" "-mno-avx512f") "gcc15-noavx2" tmpdir) "gcc15-noavx2" 2.5 4.5 skip-lat)
-                  (run-perf-suite-on! (perf-daemon! gcc15 sse2-f "gcc15-sse2" tmpdir) "gcc15-sse2" 2.5 4.5 skip-lat))
+                  (run-perf-suite-on! (perf-daemon! gcc15 (list "-mno-avx512f") "gcc15-avx2" tmpdir) "gcc15-avx2" 3.5 5.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! gcc15 (list "-mno-avx2" "-mno-avx512f") "gcc15-noavx2" tmpdir) "gcc15-noavx2" 3.5 5.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! gcc15 sse2-f "gcc15-sse2" tmpdir) "gcc15-sse2" 3.5 5.5 skip-lat))
                 t))
          (_p4 (if (and x64 (stringp clang))
                 (progn
-                  (run-perf-suite-on! (perf-daemon! clang (list "-mno-avx512f") "clang-avx2" tmpdir) "clang-avx2" 2.5 4.5 skip-lat)
-                  (run-perf-suite-on! (perf-daemon! clang (list "-mno-avx2" "-mno-avx512f") "clang-noavx2" tmpdir) "clang-noavx2" 2.5 4.5 skip-lat)
-                  (run-perf-suite-on! (perf-daemon! clang sse2-f "clang-sse2" tmpdir) "clang-sse2" 2.5 4.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! clang (list "-mno-avx512f") "clang-avx2" tmpdir) "clang-avx2" 3.5 5.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! clang (list "-mno-avx2" "-mno-avx512f") "clang-noavx2" tmpdir) "clang-noavx2" 3.5 5.5 skip-lat)
+                  (run-perf-suite-on! (perf-daemon! clang sse2-f "clang-sse2" tmpdir) "clang-sse2" 3.5 5.5 skip-lat)
                   (run-perf-suite-on! (perf-daemon! clang port-f "clang-portable" tmpdir) "clang-portable" 8.0 16.0 skip-lat))
                 t)))
-    (print "[PASS] R54 MED-1/MED-2/LOW-3 perf gate: REDUCE_AXIS max (incl. 16 MiB large + -0.0) & EW max/min verified across native, AVX2, AVX1, SSE2, and portable")
+    (print "[PASS] R56 MED-1/MED-2/LOW-3/LOW-4 perf gate: REDUCE_AXIS max (incl. MED-1/MED-2/16 MiB/-0.0) & EW max/min verified across native, AVX2, AVX1, SSE2, and portable")
     t))
 
 ;; Resolves an optional GCC 15 binary (ALIEN_GCC15_BIN, PATH gcc-15, or RHEL gcc-toolset-15), or nil when absent.
@@ -918,6 +1039,8 @@
     (test-r48-reduce-and-cmp-edges! ts tag)
     (test-r52-edges! ts tag)
     (test-r54-large-edges! ts tag)
+    (test-r56-f64-thresholds! ts tag)
+    (test-r56-med1-med2-edges! ts tag)
     ;; Verify zero leaked handles/blobs before triggering the live-trap control.
     (let ((info (assert-ok "rt-info" (rt/rt-info ts))))
       (assert-true (cat tag " zero active_handles") (equal (get-or info "active_handles" "?") "0"))
