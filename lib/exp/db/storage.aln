@@ -438,13 +438,13 @@
         ((res/Err e) (DiskTxnErr ddb e))
         ((res/Ok tup) (batch-mem-loop ddb (vec-ref tup 0) (cdr bs) (cons (vec-ref tup 1) acc))))))
 
-  ;; Encode all txn frames, collect in list, then join + write + sync once.
+  ;; Encode all txn frames, collect in list, then join into chunks, write them and sync once.
   (def- batch-encode-loop ((ddb DiskDb) (eng st/DbEngine) (snap st/DbSnap)
                            (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
                            (acc (list bool)) (frames (list str)))
       -> (DiskTxnOut (list bool)) (!fs !try)
     (if (null bs)
-      (batch-flush ddb eng acc (apply cat (reverse frames)))
+      (batch-flush ddb eng acc (batch-chunks (reverse frames) nil 0 nil))
       (let* ((lsn (fx+ (st/dbsnap-lsn snap) 1))
              (txid (fx+ (st/dbsnap-tx-id snap) 1)))
         (match (encode-one-txn ddb eng lsn txid (car bs))
@@ -453,25 +453,50 @@
            (batch-encode-loop ddb (vec-ref tup 0) (st/dbengine-snap (vec-ref tup 0))
                               (cdr bs) (cons (vec-ref tup 1) acc) (cons (vec-ref tup 2) frames)))))))
 
-  ;; Flush the concatenated WAL buffer with one write + one fdatasync.
-  (def- batch-flush ((ddb DiskDb) (eng st/DbEngine) (acc (list bool)) (buf str))
+  ;; Largest string cat or bytes-concat can build; a batch's WAL bytes are written in chunks no larger than this.
+  (def- BATCH-CHUNK-BYTES () -> i64 67108864)
+
+  ;; Join WAL frame strings (oldest first) into write chunks of at most BATCH-CHUNK-BYTES each. One transaction's
+  ;; frames never exceed that cap, so a batch of any total size commits instead of raising the string length limit.
+  (def- batch-chunks ((frames (list str)) (cur (list str)) (cur-len i64) (acc (list str))) -> (list str)
+    (cond
+      ((null frames) (reverse (if (null cur) acc (cons (apply cat (reverse cur)) acc))))
+      ((and (not (null cur)) (fx> (fx+ cur-len (len (car frames))) (BATCH-CHUNK-BYTES)))
+       (batch-chunks frames nil 0 (cons (apply cat (reverse cur)) acc)))
+      (t (batch-chunks (cdr frames) (cons (car frames) cur) (fx+ cur-len (len (car frames))) acc))))
+
+  ;; Total byte length of a batch's WAL chunks.
+  (def- chunks-len ((cs (list str)) (n i64)) -> i64
+    (if (null cs) n (chunks-len (cdr cs) (fx+ n (len (car cs))))))
+
+  ;; Append each chunk through the persistent WAL fd, or append-file on Tier 1 without one; Tier 2 requires the fd.
+  (def- batch-append ((ddb DiskDb) (chunks (list str))) -> (res/Result bool dbt/DbErr) (!fs !try)
+    (cond
+      ((null chunks) (res/Ok t))
+      ((>= (diskdb-wal-fd ddb) 0)
+       (match (fd-safe-append (diskdb-wal-fd ddb) (car chunks))
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (batch-append ddb (cdr chunks)))))
+      ((tier2-p (diskdb-mode ddb)) (res/Err (dbt/DbErrIo "Tier 2 requires open WAL fd")))
+      (t (match (safe-append (wal-path (diskdb-dir ddb) (diskdb-epoch ddb)) (car chunks))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (batch-append ddb (cdr chunks)))))))
+
+  ;; Flush the batch's WAL chunks with one write each and, in Tier 2, a single fdatasync for the whole group.
+  (def- batch-flush ((ddb DiskDb) (eng st/DbEngine) (acc (list bool)) (chunks (list str)))
       -> (DiskTxnOut (list bool)) (!fs !try)
-    (let ((wr-res (if (>= (diskdb-wal-fd ddb) 0)
-                    (match (fd-safe-append (diskdb-wal-fd ddb) buf)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok _)
-                       (match (diskdb-mode ddb)
-                         (DurableTier2Sync (fd-safe-sync (diskdb-wal-fd ddb)))
-                         (_ (res/Ok t)))))
-                    (match (diskdb-mode ddb)
-                      (DurableTier2Sync (res/Err (dbt/DbErrIo "Tier 2 requires open WAL fd")))
-                      (_ (safe-append (wal-path (diskdb-dir ddb) (diskdb-epoch ddb)) buf))))))
+    (let ((wr-res (match (batch-append ddb chunks)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (match (diskdb-mode ddb)
+                       (DurableTier2Sync (fd-safe-sync (diskdb-wal-fd ddb)))
+                       (_ (res/Ok t)))))))
       (match wr-res
         ((res/Err e)
          (DiskTxnErr (ddb-with ddb (fence-engine (diskdb-engine ddb))
                                (diskdb-epoch ddb) (diskdb-wal-bytes ddb) (diskdb-wal-fd ddb)) e))
         ((res/Ok _)
-         (let* ((wlen (fx+ (diskdb-wal-bytes ddb) (len buf)))
+         (let* ((wlen (fx+ (diskdb-wal-bytes ddb) (chunks-len chunks 0)))
                 (ddb1 (ddb-with ddb eng (diskdb-epoch ddb) wlen (diskdb-wal-fd ddb))))
            (if (and (fx> (diskdb-ckpt-thresh ddb) 0) (fx>= wlen (diskdb-ckpt-thresh ddb)))
              (match (disk-db-checkpoint ddb1)
