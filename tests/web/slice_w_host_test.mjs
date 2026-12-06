@@ -1015,6 +1015,23 @@ test("gestures: unbinding the last PAN event resets touch-action to pan-y", asyn
   r.host.enqueue({ kind: 8 }); await tick();
   deq(r.host.rec.committed.nodes.get(2).b, {}, "empty binding map"); eq(el.style.touchAction, "pan-y");
 });
+test("gestures: TEXT_CHANGE amRev is always non-zero even, heals odd values, and rolls over cleanly at uint32 max", async () => {
+  const r = await booted({
+    tree: ambp(1, 1, 1, [OP.create(1, 0), OP.create(4, 6), OP.root(1), OP.insert(1, 4, 0),
+      OP.bind(4, 4, 88), OP.frame(1, 0, 0, 6400, 12800), OP.frame(4, 0, 2400, 3200, 640)]),
+  });
+  const el = r.host.rec.els.get(4).el;
+  const from = r.core.batches.length;
+  const fire = (val) => { el.value = val; el.dispatch("input", {}); };
+  fire("a"); fire("ab"); fire("abc");
+  el.amRev = 3; fire("odd-healed");
+  el.amRev = 0xfffffffe; fire("roll-even");
+  el.amRev = 0xffffffff; fire("roll-odd");
+  await tick();
+  const evs = recsOf(r, from).flat().filter((x) => x.kind === 4 && x.target === 4 && x.handler === 88);
+  deq(evs.map((x) => [x.arg1, x.str]), [[2, "a"], [4, "ab"], [6, "abc"], [4, "odd-healed"], [2, "roll-even"], [2, "roll-odd"]]);
+  ok(evs.every((x) => x.arg1 > 0 && (x.arg1 & 1) === 0), "every TEXT_CHANGE revision must be non-zero even");
+});
 test("host: FULL_RESET from a standalone rAF turn drains its cancels right after Phase 4", async () => {
   const r = await booted({ tree: pinchTree(1) });
   r.host.gesture(2, 15, true);
