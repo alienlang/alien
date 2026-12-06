@@ -331,8 +331,10 @@ xaire_tests_05(Acc) ->
         "(values 3 15 2)",
         Acc_2
     ),
+    M33b = "(air-module m33b\n                  (func xa_main () -> (i64 i64 i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 0) (i 9223372036854775807))\n                      (l.store i64 p (i 8) (i -1))\n                      (= (w (v i8 16)) (v.load (type (v i8 16)) p (i 0)))\n                      (= (v32 (v i8 16)) (v.broadcast (type (v i8 16)) (i 32)))\n                      (= (g (v i8 16)) (v.cmpgt v32 w))\n                      (= (mb i64) (v.movemask (type (v i8 16)) g))\n                      (= (fa (v f64 2)) (v.broadcast (type (v f64 2)) (f 3.5)))\n                      (= (fb (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.5)))\n                      (= (fg (v f64 2)) (v.cmpgt fa fb))\n                      (= (mf i64) (v.movemask fg))\n                      (= (fg2 (v f64 2)) (v.cmpgt fb fa))\n                      (= (mf2 i64) (v.movemask fg2))\n                      (ret mb mf mf2))))",
+    Acc_4 = xaire_st_check("33b.simd_cmpgt", M33b, "xa_main", nil, 1000, nil, done, "(values 65407 3 0)", Acc_3),
     M33a = "(air-module m33a\n                  (func xa_main () -> (i64 i64 i64 i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 0) (i 34359738363))\n                      (l.store i64 p (i 8) (i 47244640265))\n                      (= (a (v i32 4)) (v.load (type (v i32 4)) p (i 0)))\n                      (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 16)))\n                      (= (o (v i32 4)) (v.or a b))\n                      (= (o0 i32) (v.extract (type i32) o (i 0)))\n                      (= (o1 i32) (v.extract (type i32) o (i 1)))\n                      (= (w (v i64 2)) (v.widen (type (v i64 2)) o))\n                      (= (w0 i64) (v.extract (type i64) w (i 0)))\n                      (= (fv (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))\n                      (= (fw (v f64 2)) (v.widen (type (v f64 2)) fv))\n                      (= (fr f64) (v.reduce add fw))\n                      (= (fri i64) (l.cvt.i64.f64 fr))\n                      (v.zeroupper)\n                      (= (o0w i64) (l.sext i64 o0))\n                      (= (o1w i64) (l.sext i64 o1))\n                      (ret o0w o1w w0 fri))))",
-    Acc_4 = xaire_st_check(
+    Acc_5 = xaire_st_check(
         "33a.simd_or_widen_extract",
         M33a,
         "xa_main",
@@ -341,13 +343,13 @@ xaire_tests_05(Acc) ->
         nil,
         done,
         "(values -5 23 -5 3)",
-        Acc_3
+        Acc_4
     ),
-    M33b = "(air-module m33b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 0) (i 10))\n                      (l.store i64 p (i 8) (i 3))\n                      (= (v (v i64 2)) (v.load (type (v i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce \"MIN\" v))\n                      (ret r))))",
-    Acc_5 = xaire_st_check("33b.vreduce_upper_min", M33b, "xa_main", nil, 1000, nil, done, "3", Acc_4),
+    M33b_1 = "(air-module m33b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 8)))\n                      (l.store i64 p (i 0) (i 10))\n                      (l.store i64 p (i 8) (i 3))\n                      (= (v (v i64 2)) (v.load (type (v i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce \"MIN\" v))\n                      (ret r))))",
+    Acc_6 = xaire_st_check("33b.vreduce_upper_min", M33b_1, "xa_main", nil, 1000, nil, done, "3", Acc_5),
     M33c = "(air-module m33c\n                  (func xa_main () -> (f64)\n                    (block entry ()\n                      (= (vf (v f64 2)) (v.broadcast (type (v f64 2)) (f 2.5)))\n                      (= (r f64) (v.reduce (sym and) vf))\n                      (ret r))))",
-    Acc_6 = xaire_st_check("33c.vreduce_float_and_trap", M33c, "xa_main", nil, 1000, nil, trap, "type", Acc_5),
-    Acc_6.
+    Acc_7 = xaire_st_check("33c.vreduce_float_and_trap", M33c, "xa_main", nil, 1000, nil, trap, "type", Acc_6),
+    Acc_7.
 
 %% Runs self-test cases `33d.vreduce_bogus_op_trap` to `36d.facts_backedge_len_of` (15 checks), prepending each result to `acc`.
 % local

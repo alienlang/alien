@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 50 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 50 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1492,6 +1492,8 @@ def xac_print_help() -> int:
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+    print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
+    print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
     print("                            default: temp file cleaned up after run)")
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
@@ -1661,6 +1663,10 @@ def xac_target_name(opts: XacOpts) -> str:
 # Check whether the parsed CLI options target aarch64-linux.
 def xac_a64_target_p(opts: XacOpts) -> bool:
     return al_equal(opts.get("target"), "aarch64-linux")
+
+# Check whether the parsed CLI options target any AArch64 platform (Linux, Android, Darwin, iOS, or iOS Simulator).
+def xac_any_a64_target_p(opts: XacOpts) -> bool:
+    return xac_starts_with_p(xac_target_name(opts), "aarch64-")
 
 # Check whether the parsed CLI options target aarch64-apple-darwin.
 def xac_darwin_target_p(opts: XacOpts) -> bool:
@@ -2280,6 +2286,10 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_set_acr_workers(al_sub(a, 14, al_len(a)), rest, opts)
         elif al_equal(a, "--target"):
             return xac_take_target(rest, opts)
+        elif al_equal(a, "--a64-lse"):
+            return xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
+        elif al_equal(a, "--no-a64-lse"):
+            return xac_parse_args_loop(rest, map_put(opts, "a64-lse", "off"))
         elif al_equal(a, "--lib-prefix"):
             return xac_take_lib_prefix(rest, opts)
         elif al_equal(a, "--android-api"):

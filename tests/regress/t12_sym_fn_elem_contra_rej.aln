@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 soundness: the deep widening of an inferred container element type stops at every contravariant
+;; and invariant position. A `(fn ('get) i64)` element of a list keeps its exact parameter type, so handing
+;; it to a `(fn (sym) i64)` consumer is still a static error instead of a runtime trap inside `only-get`.
+(def only-get ((x 'get)) -> i64 (case x ((get) 42)))
+(def call-any-sym ((f (fn (sym) i64))) -> i64 (funcall f 'post))
+(def main () -> i64 (let ((fs (list only-get))) (call-any-sym (car fs))))

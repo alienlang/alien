@@ -864,7 +864,15 @@ def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
     ty = xar_canon_or_nil_ty(ty0)
     eff_tp = xar_eff_tpset(tpset, stbl)
     box_set = (None if (stbl is None) else stbl.get("__cpp_box_types"))
-    if symbolp(ty):
+    if al_truthy(xar_t12_sym_lit_p(ty)):
+        return xar_t12_sym_union_alsym([xar_t12_sym_lit_name(ty)])
+    elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
+        return xar_t12_refine_decorate(
+            xar_cpp_render_type_tp(xar_t12_refine_base(ty), kw, env, stbl, tpset),
+            xar_t12_refine_note(ty),
+            "cpp"
+        )
+    elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
         if ((not (eff_tp is None)) and (nm in eff_tp)):
@@ -945,13 +953,22 @@ def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
         elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "pvec")):
             elem = (xar_cpp_render_type_tp(head(args), kw, env, stbl_nobox, tpset) if pairp(args) else "AlVal")
             vlen = (-1 if al_equal(hn, "list") else xar_vec_tail_len(args))
-            if (vlen < 0):
+            slen = xar_t12_len_ident(
+                ("" if al_equal(hn, "list") else xar_t12_vec_tail_len_sym(args, stbl, eff_tp)),
+                kw
+            )
+            if (al_len(slen) > 0):
+                return ("std::vector<" + elem + ">" + xar_t12_len_cmt_s(slen))
+            elif (vlen < 0):
                 return ("std::vector<" + elem + ">")
             else:
                 return ("std::vector<" + elem + ">" + xar_len_cmt(vlen))
         elif al_truthy(xar_prim_vec_head_p(hn)):
             vlen = xar_prim_vec_len(args)
-            if (vlen < 0):
+            slen = xar_t12_len_ident(xar_t12_prim_vec_len_sym(args, stbl, eff_tp), kw)
+            if (al_len(slen) > 0):
+                return ("std::vector<" + xar_cpp_prim_vec_elem(hn) + ">" + xar_t12_len_cmt_s(slen))
+            elif (vlen < 0):
                 return xar_cpp_render_type_tp(head(ty), kw, env, stbl, tpset)
             else:
                 return ("std::vector<" + xar_cpp_prim_vec_elem(hn) + ">" + xar_len_cmt(vlen))
@@ -997,18 +1014,22 @@ def xar_cpp_render_type_tp(ty0, kw, env, stbl, tpset):
             else:
                 return "AlVal"
         elif al_equal(hn, "or"):
-            ts = xar_dedup_strs(
-                xar_strip_blk_cmts_list(
-                    xar_cpp_render_type_list(xar_flatten_or_args(args), kw, env, stbl, tpset, None),
-                    None
-                )
-            )
-            if (ts is None):
-                return "AlVal"
-            elif (tail(ts) is None):
-                return head(ts)
+            sn = xar_t12_sym_union_names(xar_flatten_or_args(args))
+            if (not (sn is None)):
+                return xar_t12_sym_union_alsym(sn)
             else:
-                return ("AlVal /* " + string_join(ts, " | ") + " */")
+                ts = xar_dedup_strs(
+                    xar_strip_blk_cmts_list(
+                        xar_cpp_render_type_list(xar_flatten_or_args(args), kw, env, stbl, tpset, None),
+                        None
+                    )
+                )
+                if (ts is None):
+                    return "AlVal"
+                elif (tail(ts) is None):
+                    return head(ts)
+                else:
+                    return ("AlVal /* " + string_join(ts, " | ") + " */")
         elif al_equal(hn, "pid"):
             if pairp(args):
                 return ("AlPid<" + xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) + ">")

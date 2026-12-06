@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: a struct field may be a closed singleton symbol union.
+(struct Req (method (or 'get 'post)) (n i64))
+(def verb ((r Req)) -> i64 (case (Req-method r) ((get) 1) ((post) 2)))
+(def main () -> i64 (+ (* 10 (verb (make-Req 'get 1))) (verb (make-Req 'post 2))))

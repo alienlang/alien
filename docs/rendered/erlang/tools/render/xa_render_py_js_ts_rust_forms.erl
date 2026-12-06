@@ -705,8 +705,8 @@ xar_render_case_if(Kvar, Clauses, Mode, Lvl, Env, Stbl, Lang, First, Acc) ->
                         bytes_concat(lists:reverse(al_cons(Tail, Acc)));
                     false ->
                         Tail_1 = case al_truthy(First) of
-                            true -> xar_emit_ret_str(xar_lit_nil(Lang), Mode, Lvl, Lang);
-                            false -> (Pad ++ "} else {\n" ++ xar_emit_ret_str(xar_lit_nil(Lang), Mode, al_wrap((Lvl + 1)), Lang) ++ Pad ++ "}\n")
+                            true -> xar_emit_ret_str(xar_t12_case_fallback(Lang), Mode, Lvl, Lang);
+                            false -> (Pad ++ "} else {\n" ++ xar_emit_ret_str(xar_t12_case_fallback(Lang), Mode, al_wrap((Lvl + 1)), Lang) ++ Pad ++ "}\n")
                         end,
                         bytes_concat(lists:reverse(al_cons(Tail_1, Acc)))
                 end;
@@ -1914,7 +1914,9 @@ xar_outer_tpset(Otps, Onames, Kw, Tpset) ->
 %% scopes and bounds those enclosing type parameters without declaring them on this definition.
 xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
     {values, _FnSym, FnRaw, Tparams0} = xar_split_fn_hdr(al_car(al_cdr(Form))),
-    {values, Tparams, Evars} = xar_partition_tparams(Tparams0),
+    {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
+    Lenvs = xar_t12_len_tparams(Form, TparamsAll),
+    Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
     Params = al_car(al_cdr(al_cdr(Form))),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_env_kw(Env0),
@@ -1941,7 +1943,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
         true -> nil;
         false -> maps:get("__outer_tp_names", Stbl, nil)
     end,
-    Tpset = xar_outer_tpset(Otps, Onames, Kw, Tpset0),
+    Tpset = xar_t12_tpset_with_lens(xar_outer_tpset(Otps, Onames, Kw, Tpset0), Lenvs),
     StblIn = case (Outer =:= nil orelse Outer =:= []) of
         true -> Stbl;
         false -> maps:remove("__outer_tp_names", maps:remove("__outer_tparams", Stbl))

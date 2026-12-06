@@ -1,0 +1,51 @@
+;; regress: modes=o1,noa64
+;; Wave-T12 feature 6 live gate for the static side: a program built entirely out of refinement aliases and
+;; refined struct fields must still pass `--strict-types` and `--caps none`, and a refinement predicate that
+;; calls an effectful builtin must fail closed instead of smuggling an effect into a synthesized contract.
+
+;; A fully annotated refined program: every alias, field and signature is explicit and pure.
+(def- t12s-pure-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(type NonEmptyStr (str s (> (len s) 0)))"
+      "(struct Endpoint (host NonEmptyStr) (port Port))"
+      "(def mk ((h NonEmptyStr) (p Port)) -> Endpoint (make-endpoint h p))"
+      "(def main () -> i64 (endpoint-port (mk \"host\" 80)))")
+    "\n"))
+
+;; The same shape with an impure predicate: `sys-time-ns` may not run inside a pure function's contract.
+(def- t12s-impure-src () -> str
+  (string-join
+    (list
+      "(type Stamp (i64 p (> p (sys-time-ns))))"
+      "(def use-stamp ((x Stamp)) -> i64 x)"
+      "(def main () -> i64 (use-stamp 5))")
+    "\n"))
+
+;; stdout plus stderr of one `./build/alien --file <path> <extra...> --run main` build and run.
+(def- t12s-run ((path str) (extra (list str))) -> str (!io !fs !exec)
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--run" "main"))) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- t12s-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Checks the pure program under strict typing and zero capabilities, with and without contract checking, and
+;; that the impure predicate is rejected by the capability checker in both builds.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((tag (str (sys-time-ns)))
+         (pure (cat "/tmp/alien_t12_ref_pure_" (cat tag ".aln")))
+         (imp (cat "/tmp/alien_t12_ref_impure_" (cat tag ".aln")))
+         (_w1 (write-file pure (t12s-pure-src)))
+         (_w2 (write-file imp (t12s-impure-src)))
+         (strict (list "--strict-types" "--caps" "none"))
+         (res (list (t12s-has (t12s-run pure strict) "80")
+                (t12s-has (t12s-run pure (append strict (list "--check-contracts"))) "80")
+                (t12s-has (t12s-run pure (append strict (list "--check-contracts" "-O2"))) "80")
+                (t12s-has (t12s-run imp (list "--caps" "none" "--check-contracts")) "Capability error")
+                (t12s-has (t12s-run imp (list "--check-contracts")) "Capability error")))
+         (_r1 (xa-try (lambda () (sys-unlink pure))))
+         (_r2 (xa-try (lambda () (sys-unlink imp)))))
+    res))

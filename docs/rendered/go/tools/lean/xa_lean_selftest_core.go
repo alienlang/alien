@@ -1548,6 +1548,9 @@ func xalStAnyContainsP(hay any, needles any) any {
 }
 
 // Ensures a Lean error is a genuine proof refutation rather than a vacuous parse, name, or type-elaboration failure.
+// A failed `_h_reqN` auto-parameter counts: Lean only reports it after the whole `first | ...` tactic block failed
+// to discharge a real precondition at a call site, and its companion diagnostic is the losing tactic's own
+// "could not prove the goal". Neither can be produced by an unknown name, a parse error or an ill-typed statement.
 func xalStRefutationKindP(chunk any) any {
 	return alAnd(
 		(!(alTruthy(xalStAnyContainsP(
@@ -1577,6 +1580,8 @@ func xalStRefutationKindP(chunk any) any {
 					"rfl' failed",
 					"decide` failed",
 					"failed to reduce",
+					"could not synthesize default value for parameter",
+					"could not prove the goal",
 				},
 			)
 		},

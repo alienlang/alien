@@ -8885,6 +8885,7 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-span-eq") ||
 				alEqual(nm, "ffi-scan-copy-json-str") ||
 				alEqual(nm, "ffi-parse-i64-to") ||
+				alEqual(nm, "ffi-parse-f64-to") ||
 				alEqual(nm, "ffi-read-f64-vec") ||
 				alEqual(nm, "ffi-read-f64-vec-into!") ||
 				alEqual(nm, "ffi-write-f64-vec") ||

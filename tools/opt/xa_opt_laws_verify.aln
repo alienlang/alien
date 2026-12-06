@@ -1137,7 +1137,7 @@
     (let* ((v (car vars))
            (ps (xao-param-sym v))
            (pt (xao-param-type v))
-           (dk (xao-declared-type-kind pt))
+           (dk (xao-declared-type-kind-al pt (xao-tctx-aliases tctx)))
            (has-val (pairp vals))
            (tk (if has-val (xao-expr-taint-kind (car vals) shadow eval-iv) nil))
            (nvals (if has-val (cdr vals) nil)))
@@ -1155,28 +1155,28 @@
 
 ;; Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
 ;; with declared `int` and `num` binders keeping their own fail-closed kind.
-(def xao-bind-mv-single-loop (vars (rhs-ni bool) rhs-tk target-iv)
+(def xao-bind-mv-single-loop (vars (rhs-ni bool) rhs-tk target-iv aliases)
   (if (null vars)
     target-iv
     (let* ((v (car vars))
            (ps (xao-param-sym v))
            (pt (xao-param-type v))
-           (dk (xao-declared-type-kind pt)))
+           (dk (xao-declared-type-kind-al pt aliases)))
       (if (null ps)
-        (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk target-iv)
+        (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk target-iv aliases)
         (let ((iv1 (cond
                      ((not (null dk)) (put target-iv ps dk))
                      ((not (null rhs-tk)) (put target-iv ps rhs-tk))
                      ((or rhs-ni (xao-non-int-type-p pt)) (put target-iv ps 'non-int))
                      (t (del target-iv ps)))))
-          (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk iv1))))))
+          (xao-bind-mv-single-loop (cdr vars) rhs-ni rhs-tk iv1 aliases))))))
 
 ;; Update `target-iv` for `bind`/`mv-let` binders, propagating union/pid/non-int status precisely from `(values ...)` or single-expr RHS.
 (def xao-bind-update-mv-intvars (vars rhs shadow eval-iv target-iv tctx)
   (if (and (pairp rhs) (xao-proper-list-p rhs) (eq (car rhs) 'values) (not (has shadow 'values)))
     (xao-bind-mv-values-loop vars (cdr rhs) shadow eval-iv target-iv tctx)
     (xao-bind-mv-single-loop vars (xao-expr-may-be-non-int-ctx-p rhs shadow eval-iv tctx)
-                             (xao-expr-taint-kind rhs shadow eval-iv) target-iv)))
+                             (xao-expr-taint-kind rhs shadow eval-iv) target-iv (xao-tctx-aliases tctx))))
 
 ;; Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
 (def xao-expr-may-be-non-int-loop-ctx (stk tctx) -> bool
@@ -1394,7 +1394,7 @@
       target-iv
       (let* ((has-rhs (and (pairp b) (xao-list-len-eq b 2)))
              (bt (xao-bind-var-type b))
-             (dk (xao-declared-type-kind bt))
+             (dk (xao-declared-type-kind-al bt (xao-tctx-aliases tctx)))
              (tk (if has-rhs (xao-expr-taint-kind (cadr b) shadow eval-iv) nil)))
         (cond
           ((not (null dk)) (put target-iv vs dk))
@@ -1627,7 +1627,7 @@
           nil
           (let* ((psh (xao-shadow-add-params ps1 shadow))
                  (muts (xao-collect-setq-vars-list body1 nil))
-                 (piv (xao-intvars-del-mut-syms muts (xao-intvars-update-binder-params ps1 int-vars)))
+                 (piv (xao-intvars-del-mut-syms muts (xao-intvars-update-binder-params-al ps1 int-vars (xao-tctx-aliases tctx))))
                  (d (xao-find-single-diff-prefix body1 body2 piv nil)))
             (and (not (null d))
                  (let ((rec (cdr d)))

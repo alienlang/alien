@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -199,6 +199,42 @@ def xa_be_x64_load_op_xmm_typed(op, ety, xreg, loc_map, vmap, fr, data_map, st):
     else:
         return st1
 
+# Encode SSE2 `pcmpgtb xmm_dst, xmm_src` (`66 [REX] 0F 64 ModRM`) padded to 8 bytes with a recommended
+# 3- or 4-byte NOP (`0F 1F 00` / `0F 1F 40 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
+# Using opcode 46 pushes packed integers onto `cacc` (compatible with parallel chunk packing) and keeps ELF == GAS.
+# local
+def xa_be_x64_pcmpgtb_q64(dst, src):
+    modrm = (192 | (al_wrap(((dst & 7) << 3)) | (src & 7)))
+    if ((dst >= 8) or (src >= 8)):
+        rex = (64 | ((4 if (dst >= 8) else 0) | (1 if (src >= 8) else 0)))
+        lo = (102 | (al_wrap((rex << 8)) | (al_wrap((15 << 16)) | al_wrap((100 << 24)))))
+        hi = (modrm | 2035456)
+        return (lo | al_wrap((hi << 32)))
+    else:
+        lo = (6557542 | al_wrap((modrm << 24)))
+        return (lo | al_wrap((4202255 << 32)))
+
+# Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
+# (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
+# local
+def xa_be_x64_vpcmpgtb_q64(dst, src1, src2):
+    rb = (0 if (dst >= 8) else 1)
+    bb = (0 if (src2 >= 8) else 1)
+    b1 = (al_wrap((rb << 7)) | (64 | (al_wrap((bb << 5)) | 1)))
+    b2 = (al_wrap((al_wrap((15 - src1)) << 3)) | 5)
+    modrm = (192 | (al_wrap(((dst & 7) << 3)) | (src2 & 7)))
+    lo = (196 | (al_wrap((b1 << 8)) | (al_wrap((b2 << 16)) | al_wrap((100 << 24)))))
+    hi = (modrm | 2035456)
+    return (lo | al_wrap((hi << 32)))
+
+# Emit a 2-address SSE XMM binop, routing `'pcmpgtb` through opcode 46 so parallel workers and ELF == GAS work.
+# local
+def xa_be_x64_emit_xx_op(xx_op, r_d, r_s, st):
+    if al_eq(xx_op, sym("pcmpgtb")):
+        return xa_be_x64_emit([46, xa_be_x64_pcmpgtb_q64(r_d, r_s)], st)
+    else:
+        return xa_be_x64_emit([xx_op, r_d, r_s], st)
+
 # Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
 def xa_be_x64_emit_xmm_binop_ex(xx_op, dst_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, ety, f32_cvt_p, simd16_p):
     dx = xa_be_x64_op_xmm_id(dst_xloc)
@@ -242,12 +278,12 @@ def xa_be_x64_emit_xmm_binop_ex(xx_op, dst_xloc, op_a, op_b, loc_map, vmap, fr, 
                                     (
                                         lambda __th_4:
                                             xa_be_x64_emit([117, r_d, r_d], __th_4)
-                                    )(xa_be_x64_emit([xx_op, r_d, t1], __th_3))
+                                    )(xa_be_x64_emit_xx_op(xx_op, r_d, t1, __th_3))
                             )(xa_be_x64_emit([116, t1, t1], __th_2))
                     )(xa_be_x64_emit([116, r_d, r_d], __th_1))
             )(s1)
             if al_truthy(f32_cvt_p)
-            else xa_be_x64_emit([xx_op, r_d, t1], s1)
+            else xa_be_x64_emit_xx_op(xx_op, r_d, t1, s1)
         )
         s3 = (
             lambda __th_1:
@@ -263,7 +299,7 @@ def xa_be_x64_emit_xmm_binop_ex(xx_op, dst_xloc, op_a, op_b, loc_map, vmap, fr, 
     else:
         st1 = xa_be_x64_load_op_xmm_typed(op_a, ety, r_d, loc_map, vmap, fr, data_map, st0)
         st2 = (
-            xa_be_x64_emit([xx_op, r_d, bx], st1)
+            xa_be_x64_emit_xx_op(xx_op, r_d, bx, st1)
             if (bx >= 0)
             else (
                 lambda t1:
@@ -276,7 +312,7 @@ def xa_be_x64_emit_xmm_binop_ex(xx_op, dst_xloc, op_a, op_b, loc_map, vmap, fr, 
                                             (
                                                 lambda __th_4:
                                                     xa_be_x64_emit([ld_op, t1, 5, tmp1], __th_4)
-                                            )(xa_be_x64_emit([xx_op, r_d, t1], __th_3))
+                                            )(xa_be_x64_emit_xx_op(xx_op, r_d, t1, __th_3))
                                     )(xa_be_x64_load_op_xmm_typed(op_b, ety, t1, loc_map, vmap, fr, data_map, __th_2))
                             )(xa_be_x64_emit([st_op, 5, tmp1, t1], __th_1))
                     )(st1)
@@ -1003,6 +1039,27 @@ def xa_be_x64_const_bcast_rep64(ety, imm):
     else:
         return None
 
+# Emit a 16-byte static data constant and load it into `tx` via RIP-relative `lea r11` + `movdqu`,
+# avoiding 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq` on constant integer `v.broadcast`.
+# local
+def xa_be_x64_emit_const_v16_load(rep64, tx, st):
+    lp = xa_be_x64_new_data_lbl("xbx_vb16_", st)
+    lbl = head(lp)
+    st1 = tail(lp)
+    cm1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (lambda __th_4: xa_cmod_emit_data([46, rep64], __th_4))(xa_cmod_emit_data([46, rep64], __th_3))
+                    )(xa_cmod_emit_data([0, lbl], __th_2))
+            )(xa_cmod_emit_data([50], __th_1))
+    )(nth(2, st1))
+    __th_1 = [nth(0, st1), nth(1, st1), cm1]
+    __th_2 = xa_be_x64_emit([15, 11, lbl], __th_1)
+    return xa_be_x64_emit([81, tx, 11, 0], __th_2)
+
 # Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st):
     vi = xa_be_x64_vec_info(d0_ty)
@@ -1059,13 +1116,7 @@ def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_m
     )(xa_be_x64_pick_gpr_temp(None)) if al_equal(ety, "f32") else ((
         xa_be_x64_emit([168, tx, tx], s0)
         if al_num_eq(const_rep, 0)
-        else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (lambda __th_3: xa_be_x64_emit([85, tx, tx], __th_3))(xa_be_x64_emit([79, tx, 11], __th_2))
-                )(xa_be_x64_emit([4, 11, const_rep], __th_1))
-        )(s0)
+        else xa_be_x64_emit_const_v16_load(const_rep, tx, s0)
     ) if (not (const_rep is None)) else ((
         lambda __th_1:
             (
@@ -1130,6 +1181,30 @@ def xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_m
     else:
         return s2
 
+# Sign-extend rax (0) and r11 (11) to lane width `ety` and compute signed `rax > r11` as -1 / 0 in rax.
+# local
+def xa_be_x64_simd_int_cmpgt(ety, st):
+    sh = (56 if al_equal(ety, "i8") else (48 if al_equal(ety, "i16") else (32 if al_equal(ety, "i32") else 0)))
+    s0 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (lambda __th_4: xa_be_x64_emit([36, 11, sh], __th_4))(xa_be_x64_emit([34, 11, sh], __th_3))
+                        )(xa_be_x64_emit([36, 0, sh], __th_2))
+                )(xa_be_x64_emit([34, 0, sh], __th_1))
+        )(st)
+        if (sh > 0)
+        else st
+    )
+    __th_1 = s0
+    __th_2 = xa_be_x64_emit([22, 0, 11], __th_1)
+    __th_3 = xa_be_x64_emit([4, 0, 0], __th_2)
+    __th_4 = xa_be_x64_emit([4, 11, -1], __th_3)
+    return xa_be_x64_emit([76, "g", 0, 11], __th_4)
+
 # Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
 def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
     d_a = al_wrap((tmp0 + off))
@@ -1167,20 +1242,34 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
             lf = head(lf_r)
             ldn_r = xa_be_x64_new_lbl(".Lvf32cd_", tail(lf_r))
             ldn = head(ldn_r)
-            __th_1 = tail(ldn_r)
-            __th_2 = xa_be_x64_emit([114, tx, 5, d_a], __th_1)
-            __th_3 = xa_be_x64_emit([114, t2, 5, d_b], __th_2)
-            __th_4 = xa_be_x64_emit([116, tx, tx], __th_3)
-            __th_5 = xa_be_x64_emit([116, t2, t2], __th_4)
-            __th_6 = xa_be_x64_emit([91, tx, t2], __th_5)
-            __th_7 = xa_be_x64_emit([5, "b", lf], __th_6)
-            __th_8 = xa_be_x64_emit([5, "ne", lf], __th_7)
-            __th_9 = xa_be_x64_emit([4, 11, -1], __th_8)
-            __th_10 = xa_be_x64_emit([7, ldn], __th_9)
-            __th_11 = xa_be_x64_emit([0, lf], __th_10)
-            __th_12 = xa_be_x64_emit([4, 11, 0], __th_11)
-            __th_13 = xa_be_x64_emit([0, ldn], __th_12)
-            return xa_be_x64_emit([136, 5, d_a, 11], __th_13)
+            s0 = (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (lambda __th_5: xa_be_x64_emit([91, tx, t2], __th_5))(xa_be_x64_emit([116, t2, t2], __th_4))
+                                    )(xa_be_x64_emit([116, tx, tx], __th_3))
+                            )(xa_be_x64_emit([114, t2, 5, d_b], __th_2))
+                    )(xa_be_x64_emit([114, tx, 5, d_a], __th_1))
+            )(tail(ldn_r))
+            s1 = (
+                xa_be_x64_emit([5, "be", lf], s0)
+                if al_equal(opstr, "v.cmpgt")
+                else (
+                    lambda __th_1:
+                        (lambda __th_2: xa_be_x64_emit([5, "ne", lf], __th_2))(xa_be_x64_emit([5, "b", lf], __th_1))
+                )(s0)
+            )
+            __th_1 = s1
+            __th_2 = xa_be_x64_emit([4, 11, -1], __th_1)
+            __th_3 = xa_be_x64_emit([7, ldn], __th_2)
+            __th_4 = xa_be_x64_emit([0, lf], __th_3)
+            __th_5 = xa_be_x64_emit([4, 11, 0], __th_4)
+            __th_6 = xa_be_x64_emit([0, ldn], __th_5)
+            return xa_be_x64_emit([136, 5, d_a, 11], __th_6)
     else:
         ld_ins = (38 if al_equal(ety, "i8") else (135 if al_equal(ety, "i32") else 2))
         s1 = (
@@ -1242,7 +1331,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
                             )(xa_be_x64_emit([ld_ins, 11, 5, d_c], __th_1))
                     )(s3a)
                 )
-        )(xa_be_x64_emit([37, 0, 11], s2)) if al_equal(opstr, "v.fma") else (
+        )(xa_be_x64_emit([37, 0, 11], s2)) if al_equal(opstr, "v.fma") else (xa_be_x64_simd_int_cmpgt(ety, s2) if al_equal(opstr, "v.cmpgt") else (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -1251,7 +1340,7 @@ def xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st):
                                 (lambda __th_4: xa_be_x64_emit([76, "e", 0, 11], __th_4))(xa_be_x64_emit([4, 11, -1], __th_3))
                         )(xa_be_x64_emit([4, 0, 0], __th_2))
                 )(xa_be_x64_emit([22, 0, 11], __th_1))
-        )(s2))))
+        )(s2)))))
         if al_equal(ety, "i8"):
             return xa_be_x64_emit([39, 5, d_a, 0], s3)
         elif al_equal(ety, "i16"):
@@ -1280,44 +1369,51 @@ def xa_be_x64_simd_lane_loop(opstr, ety, idx, lanes, eb, tmp0, tmp1, tmp2, tx, t
                                     (
                                         lambda ldn:
                                             (
-                                                lambda __th_1:
+                                                lambda s0:
                                                     (
-                                                        lambda __th_2:
+                                                        lambda s1:
                                                             (
-                                                                lambda __th_3:
+                                                                lambda __th_1:
                                                                     (
-                                                                        lambda __th_4:
+                                                                        lambda __th_2:
                                                                             (
-                                                                                lambda __th_5:
+                                                                                lambda __th_3:
                                                                                     (
-                                                                                        lambda __th_6:
+                                                                                        lambda __th_4:
                                                                                             (
-                                                                                                lambda __th_7:
+                                                                                                lambda __th_5:
                                                                                                     (
-                                                                                                        lambda __th_8:
-                                                                                                            (
-                                                                                                                lambda __th_9:
-                                                                                                                    (
-                                                                                                                        lambda __th_10:
-                                                                                                                            (
-                                                                                                                                lambda __th_11:
-                                                                                                                                    xa_be_x64_emit([3, 5, al_wrap((tmp0 + off)), 11], __th_11)
-                                                                                                                            )(xa_be_x64_emit([0, ldn], __th_10))
-                                                                                                                    )(xa_be_x64_emit([4, 11, 0], __th_9))
-                                                                                                            )(xa_be_x64_emit([0, lf], __th_8))
-                                                                                                    )(xa_be_x64_emit([7, ldn], __th_7))
-                                                                                            )(xa_be_x64_emit([4, 11, -1], __th_6))
-                                                                                    )(xa_be_x64_emit([5, "ne", lf], __th_5))
-                                                                            )(xa_be_x64_emit([5, "b", lf], __th_4))
-                                                                    )(xa_be_x64_emit([91, tx, t2], __th_3))
-                                                            )(xa_be_x64_emit([95, t2, 5, al_wrap((tmp1 + off))], __th_2))
-                                                    )(xa_be_x64_emit([95, tx, 5, al_wrap((tmp0 + off))], __th_1))
-                                            )(tail(ldn_r))
+                                                                                                        lambda __th_6:
+                                                                                                            xa_be_x64_emit([3, 5, al_wrap((tmp0 + off)), 11], __th_6)
+                                                                                                    )(xa_be_x64_emit([0, ldn], __th_5))
+                                                                                            )(xa_be_x64_emit([4, 11, 0], __th_4))
+                                                                                    )(xa_be_x64_emit([0, lf], __th_3))
+                                                                            )(xa_be_x64_emit([7, ldn], __th_2))
+                                                                    )(xa_be_x64_emit([4, 11, -1], __th_1))
+                                                            )(s1)
+                                                    )((
+                                                            xa_be_x64_emit([5, "be", lf], s0)
+                                                            if al_equal(opstr, "v.cmpgt")
+                                                            else (
+                                                                lambda __th_1:
+                                                                    (lambda __th_2: xa_be_x64_emit([5, "ne", lf], __th_2))(xa_be_x64_emit([5, "b", lf], __th_1))
+                                                            )(s0)
+                                                        ))
+                                            )((
+                                                    lambda __th_1:
+                                                        (
+                                                            lambda __th_2:
+                                                                (
+                                                                    lambda __th_3:
+                                                                        xa_be_x64_emit([91, tx, t2], __th_3)
+                                                                )(xa_be_x64_emit([95, t2, 5, al_wrap((tmp1 + off))], __th_2))
+                                                        )(xa_be_x64_emit([95, tx, 5, al_wrap((tmp0 + off))], __th_1))
+                                                )(tail(ldn_r)))
                                     )(head(ldn_r))
                             )(xa_be_x64_new_lbl(".Lvf64cd_", tail(lf_r)))
                     )(head(lf_r))
             )(xa_be_x64_new_lbl(".Lvf64cf_", st))
-            if (al_equal(ety, "f64") and al_equal(opstr, "v.cmpeq"))
+            if (al_equal(ety, "f64") and (al_equal(opstr, "v.cmpeq") or al_equal(opstr, "v.cmpgt")))
             else xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st)
         )
         return xa_be_x64_simd_lane_loop(opstr, ety, al_wrap((idx + 1)), lanes, eb, tmp0, tmp1, tmp2, tx, t2, st1)
@@ -1407,6 +1503,8 @@ def xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data
         return xa_be_x64_emit_xmm_binop_ex(179, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, True)
     elif (al_equal(opstr, "v.cmpeq") and al_equal(ety, "i8") and al_num_eq(lanes, 16)):
         return xa_be_x64_emit_xmm_binop_ex(82, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, True)
+    elif (al_equal(opstr, "v.cmpgt") and al_equal(ety, "i8") and al_num_eq(lanes, 16)):
+        return xa_be_x64_emit_xmm_binop_ex(sym("pcmpgtb"), d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, True)
     else:
         return xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
 
@@ -1417,9 +1515,10 @@ def xa_be_x64_op_xmm_reg(op, loc_map, vmap, fr):
     else:
         return -1
 
-# Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
-def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+# Emit the SSE2 fallback for `l.fma` (`neg-b-p = nil`, `c + a*b`) or `l.fmsub` (`neg-b-p = t`, `c - a*b`).
+def xa_be_x64_emit_soft_fma_ex(simd16_p, neg_b_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     f32_p = al_equal(ety, "f32")
+    add_op = (87 if al_truthy(neg_b_p) else 86)
     dx = xa_be_x64_op_xmm_id(d0_xloc)
     r_d = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(None))
     bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr)
@@ -1456,14 +1555,17 @@ def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, v
                                 lambda __th_4:
                                     (
                                         lambda __th_5:
-                                            (lambda __th_6: xa_be_x64_emit([117, r_d, r_d], __th_6))(xa_be_x64_emit([86, r_d, t1], __th_5))
+                                            (
+                                                lambda __th_6:
+                                                    xa_be_x64_emit([117, r_d, r_d], __th_6)
+                                            )(xa_be_x64_emit([add_op, r_d, t1], __th_5))
                                     )(xa_be_x64_emit([88, t1, t2], __th_4))
                             )(xa_be_x64_emit([116, r_d, r_d], __th_3))
                     )(xa_be_x64_emit([116, t2, t2], __th_2))
             )(xa_be_x64_emit([116, t1, t1], __th_1))
     )(s1) if al_truthy(f32_p) else ((
         lambda __th_1:
-            (lambda __th_2: xa_be_x64_emit([86, r_d, t1], __th_2))(xa_be_x64_emit([88, t1, t2], __th_1))
+            (lambda __th_2: xa_be_x64_emit([add_op, r_d, t1], __th_2))(xa_be_x64_emit([88, t1, t2], __th_1))
     )(s1) if (not al_truthy(simd16_p)) else (
         lambda __th_1:
             (lambda __th_2: xa_be_x64_emit([99, r_d, t1], __th_2))(xa_be_x64_emit([100, t1, t2], __th_1))
@@ -1483,9 +1585,23 @@ def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, v
     else:
         return s3
 
-# Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
-# Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
-def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+# Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
+def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_soft_fma_ex(simd16_p, None, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+
+# Flip the IEEE-754 sign bit of scalar XMM `rb` (bit 31 for f32, bit 63 for f64) using r11 and saved r10.
+def xa_be_x64_neg_xmm_sign(rb, ety, tmp3, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([3, 5, tmp3, 10], __th_1)
+    __th_3 = xa_be_x64_emit([80, 11, rb], __th_2)
+    __th_4 = xa_be_x64_emit([4, 10, 1], __th_3)
+    __th_5 = xa_be_x64_emit([34, 10, (31 if al_equal(ety, "f32") else 63)], __th_4)
+    __th_6 = xa_be_x64_emit([27, 11, 10], __th_5)
+    __th_7 = xa_be_x64_emit([79, rb, 11], __th_6)
+    return xa_be_x64_emit([2, 10, 5, tmp3], __th_7)
+
+# Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for `l.fma` (`neg-b-p = nil`) or `l.fmsub` (`neg-b-p = t`).
+def xa_be_x64_emit_hw_fma_ex(packed_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     dx = xa_be_x64_op_xmm_id(dst)
     ax = xa_be_x64_op_xmm_reg(op_a, loc_map, vmap, fr)
     bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr)
@@ -1494,15 +1610,20 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
     forbid = [rd, ax, bx, cx]
     save_a = (al_bool((ax < 0)) or (al_bool(al_num_eq(ax, rd)) and al_bool((not al_num_eq(cx, rd)))))
     ra = (xa_be_x64_pick_xmm_temp(forbid) if al_truthy(save_a) else ax)
-    same_ab = (al_equal(op_a, op_b) if al_truthy(save_a) else None)
+    same_ab = ((al_equal(op_a, op_b) if al_truthy(save_a) else None) if (not al_truthy(neg_b_p)) else None)
     save_b = (
-        al_bool((not al_truthy(same_ab))) and
-        (al_bool((bx < 0)) or (al_bool(al_num_eq(bx, rd)) and al_bool((not al_num_eq(cx, rd)))))
+        neg_b_p
+        if al_truthy(neg_b_p)
+        else (
+            al_bool((not al_truthy(same_ab))) and
+            (al_bool((bx < 0)) or (al_bool(al_num_eq(bx, rd)) and al_bool((not al_num_eq(cx, rd)))))
+        )
     )
     rb = (ra if al_truthy(same_ab) else (xa_be_x64_pick_xmm_temp(cons(ra, forbid)) if al_truthy(save_b) else bx))
     tmp0 = xa_be_x64_fr_tmp0(fr)
     tmp1 = xa_be_x64_fr_tmp1(fr)
     tmp2 = xa_be_x64_fr_tmp2(fr)
+    tmp3 = xa_be_x64_fr_tmp3(fr)
     s0 = (xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp0, rd), st) if (dx < 0) else st)
     s1 = (
         (
@@ -1526,6 +1647,7 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
         if al_truthy(save_b)
         else s1
     )
+    s2b = (xa_be_x64_neg_xmm_sign(rb, ety, tmp3, s2) if al_truthy(neg_b_p) else s2)
     opc = ((125 if al_equal(ety, "f32") else 110) if al_truthy(packed_p) else (162 if al_equal(ety, "f32") else 161))
     s3 = (
         lambda __th_1:
@@ -1533,7 +1655,7 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
                 lambda __th_2:
                     xa_be_x64_emit([opc, rd, ra, rb], __th_2)
             )(xa_be_x64_load_op_xmm_typed(op_c, ety, rd, loc_map, vmap, fr, data_map, __th_1))
-    )(s2)
+    )(s2b)
     s3a = (xa_be_x64_emit([105], s3) if al_truthy(packed_p) else s3)
     s4 = (xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, rb, 5, tmp2), s3a) if al_truthy(save_b) else s3a)
     s5 = (xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, ra, 5, tmp1), s4) if al_truthy(save_a) else s4)
@@ -1543,8 +1665,12 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
     else:
         return s6
 
-# Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
-def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+# Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
+def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_hw_fma_ex(packed_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+
+# Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path (`neg-b-p` for `l.fmsub`).
+def xa_be_x64_emit_hw_fma_core_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     ls = xa_be_x64_new_lbl(".Lfmasf_", st)
     ld = xa_be_x64_new_lbl(".Lfmadn_", tail(ls))
     s0 = (
@@ -1558,7 +1684,7 @@ def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vm
                                     (
                                         lambda __th_5:
                                             xa_be_x64_emit([0, head(ld)], __th_5)
-                                    )(xa_be_x64_emit_hw_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4))
+                                    )(xa_be_x64_emit_hw_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4))
                             )(xa_be_x64_emit([5, "e", head(ls)], __th_3))
                     )(xa_be_x64_emit([28, 11, 11], __th_2))
             )(xa_be_x64_emit([16, 11, "rt_has_avx2_fma"], __th_1))
@@ -1567,9 +1693,13 @@ def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vm
     s2 = (
         xa_be_x64_emit_v_lane_op("v.fma", dst, [sym("vec"), sym("f32"), 4], op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
         if (al_truthy(simd16_p) and al_equal(ety, "f32"))
-        else xa_be_x64_emit_soft_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
+        else xa_be_x64_emit_soft_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
     )
     return [nth(0, s0), xa_append_fast(cons([7, head(ld)], nth(0, s2)), nth(1, s0)), nth(2, s2)]
+
+# Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
+def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_hw_fma_core_ex(simd16_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 
 # Lower v.fma using runtime-checked FMA3 for (vec f64 2) and (vec f32 4), or lane emulation for other vector types.
 def xa_be_x64_emit_v_fma(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st):
@@ -2118,6 +2248,11 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return 131
             else:
                 return None
+        elif al_equal(opstr, "v.cmpgt"):
+            if al_equal(ety, "i8"):
+                return sym("vpcmpgtb")
+            else:
+                return None
         elif al_equal(opstr, "v.or"):
             return 174
         else:
@@ -2146,6 +2281,11 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return 82
             else:
                 return None
+        elif al_equal(opstr, "v.cmpgt"):
+            if al_equal(ety, "i8"):
+                return sym("pcmpgtb")
+            else:
+                return None
         elif al_equal(opstr, "v.or"):
             return 83
         else:
@@ -2171,17 +2311,21 @@ def xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, f
     if ((opc is None) or (dx < 0) or (ax < 0) or (bx < 0)):
         return None
     elif al_num_eq(tb, 32):
-        return xa_be_x64_emit([opc, dx, ax, bx], st)
+        if al_eq(opc, sym("vpcmpgtb")):
+            return xa_be_x64_emit([46, xa_be_x64_vpcmpgtb_q64(dx, ax, bx)], st)
+        else:
+            return xa_be_x64_emit([opc, dx, ax, bx], st)
     elif al_num_eq(dx, ax):
-        return xa_be_x64_emit([opc, dx, bx], st)
+        return xa_be_x64_emit_xx_op(opc, dx, bx, st)
     elif (not al_num_eq(dx, bx)):
         __th_1 = st
         __th_2 = xa_be_x64_emit([152, dx, ax], __th_1)
-        return xa_be_x64_emit([opc, dx, bx], __th_2)
-    elif (al_truthy(xa_be_x64_v_float_p(ety)) and (not al_equal(opstr, "v.or"))):
+        return xa_be_x64_emit_xx_op(opc, dx, bx, __th_2)
+    elif (al_equal(opstr, "v.cmpgt") or
+        (al_truthy(xa_be_x64_v_float_p(ety)) and (not al_equal(opstr, "v.or")))):
         return None
     else:
-        return xa_be_x64_emit([opc, dx, ax], st)
+        return xa_be_x64_emit_xx_op(opc, dx, ax, st)
 
 # Whether a vector lane element type is floating point.
 def xa_be_x64_v_float_p(ety):
@@ -2325,6 +2469,7 @@ def xa_be_x64_emit_v_fast(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr
     elif (al_equal(opstr, "v.add") or
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.cmpeq") or
+        al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.or")):
         return xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr, st)
     elif al_equal(opstr, "v.fma"):
@@ -3048,6 +3193,11 @@ def xa_be_x64_emit_fma(dst_xloc, d0_ty, op_a, op_b, op_c, loc_map, vmap, fr, dat
     ety = ("f32" if al_equal(str(d0_ty), "f32") else "f64")
     return xa_be_x64_emit_hw_fma_core(None, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 
+# Exact hardware fused multiply-subtract (`c - a*b` via sign-flipped `b` + FMA3) + clean scalar SSE2 fallback.
+def xa_be_x64_emit_fmsub(dst_xloc, d0_ty, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    ety = ("f32" if al_equal(str(d0_ty), "f32") else "f64")
+    return xa_be_x64_emit_hw_fma_core_ex(None, True, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+
 # `l.r*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 def xa_be_x64_lower_inst_op_lr(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, dsts, data_map, loc_map, vmap, fr, valtbl, has_d0, d0, d0_ty, d0_xloc):
     if al_equal(opstr, "l.rotr32"):
@@ -3407,8 +3557,11 @@ def xa_be_x64_lower_inst_op_lf(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             return xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, tx, 5, tmp0), s5)
         else:
             return s5
-    elif al_equal(opstr, "l.fma"):
-        return xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+    elif (al_equal(opstr, "l.fma") or al_equal(opstr, "l.fmsub")):
+        if al_equal(opstr, "l.fmsub"):
+            return xa_be_x64_emit_fmsub(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+        else:
+            return xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "l.fcmp"):
         return xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "l.fence"):
@@ -4087,7 +4240,10 @@ def xa_be_x64_lower_inst_op_v(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
         rem = (tail(args) if al_truthy(has_ty) else args)
         vty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else xa_air_v_op_type(nth(2, rem), valtbl))
         return xa_be_x64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st)
-    elif (al_equal(opstr, "v.add") or al_equal(opstr, "v.mul") or al_equal(opstr, "v.cmpeq")):
+    elif (al_equal(opstr, "v.add") or
+        al_equal(opstr, "v.mul") or
+        al_equal(opstr, "v.cmpeq") or
+        al_equal(opstr, "v.cmpgt")):
         return xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "v.fma"):
         return xa_be_x64_emit_v_fma(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)

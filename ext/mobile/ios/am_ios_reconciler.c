@@ -28,7 +28,8 @@ extern void free(void *);
 #define ios_free(p) free((p))
 #endif
 
-#define IOS_EVENT_SLOTS (AM_EV_KIND_MAX + 1U)
+#define IOS_EVENT_SLOTS (AM_EV_KIND_MAX_UI + 1U)
+#define IOS_NODE_EMPTY  ((uint8_t)AM_VIEW_KIND_COUNT_UI)
 
 typedef struct {
   uint8_t *bytes;
@@ -59,7 +60,7 @@ typedef struct {
   uint32_t last_create, last_frame;
   const uint8_t *text;
   uint16_t text_len;
-  bool has_frame, owns_children, reparented;
+  bool has_frame, owns_children, reparented, has_native_kind;
   bool saw_text, saw_text_rev, saw_list_window, saw_scroll_to, scroll_restore;
   AmIosListWindow list;
 } ShadowNode;
@@ -95,6 +96,7 @@ typedef struct ShadowTree {
 
 struct AmIosHost {
   AmApp *app;
+  uint32_t profile;
   AMUIKitOps ops;
   void *ops_ctx;
   ShadowTree live, stage;
@@ -255,7 +257,7 @@ static const ShadowNode *node_find_c(const ShadowTree *t, uint32_t id) {
   uint32_t slot = index_get(&t->ids, id);
   if (slot) {
     const ShadowNode *n = &t->nodes[slot - 1U];
-    return n->kind == AM_VIEW_KIND_COUNT ? NULL : n;
+    return n->kind == IOS_NODE_EMPTY ? NULL : n;
   }
   return t->base ? node_find_c(t->base, id) : NULL;
 }
@@ -291,7 +293,7 @@ static ShadowNode *node_append(ShadowTree *t, uint32_t id) {
 static ShadowNode *node_stage(ShadowTree *t, uint32_t id) {
   ShadowNode *n = node_local(t, id);
   if (n)
-    return n->kind == AM_VIEW_KIND_COUNT ? NULL : n;
+    return n->kind == IOS_NODE_EMPTY ? NULL : n;
   const ShadowNode *old = t->base ? node_find_c(t->base, id) : NULL;
   if (!old || !(n = node_append(t, id)))
     return NULL;
@@ -308,7 +310,7 @@ static int tree_create(ShadowTree *t, uint32_t id, uint8_t kind, uint32_t op) {
   if (t->base && node_find_c(t->base, id))
     return AM_ERR_INVALID;
   ShadowNode *n = node_local(t, id);
-  if (n && n->kind != AM_VIEW_KIND_COUNT)
+  if (n && n->kind != IOS_NODE_EMPTY)
     return AM_ERR_INVALID;
   if (!n && !(n = node_append(t, id)))
     return AM_ERR_OOM;
@@ -382,7 +384,7 @@ static int tree_destroy(ShadowTree *t, uint32_t id) {
     ios_free(n->children);
   n->children = NULL;
   n->owns_children = false;
-  n->kind = AM_VIEW_KIND_COUNT;
+  n->kind = IOS_NODE_EMPTY;
   return AM_OK;
 }
 
@@ -694,7 +696,7 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
   size_t pos = AM_AMBP_HDR_SIZE;
   for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
     AmBpOp op;
-    rc = am_ambp_next_op(buf, len, &pos, &op);
+    rc = am_ambp_next_op_profile(host->profile, buf, len, &pos, &op);
     if (rc != AM_OK)
       break;
     ShadowNode *n;
@@ -733,7 +735,8 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
       break;
     case AM_BP_SET_PROP_I32: {
       const ShadowNode *view = node_find_c(cand, op.node_id);
-      if (!view || !am_prop_i32_valid(op.prop_id, op.i32)) {
+      if (!view || !am_profile_prop_i32_admitted(host->profile, op.prop_id) ||
+          !am_prop_i32_valid(op.prop_id, op.i32)) {
         rc = AM_ERR_INVALID;
         break;
       }
@@ -775,12 +778,30 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
           n->text = op.str;
           n->text_len = (uint16_t)op.str_len;
         }
+      } else if (op.prop_id == AM_PROP_NATIVE_KIND) {
+        if (view->kind != AM_VIEW_NATIVE ||
+            !am_ascii_id_valid(op.str, op.str_len, AM_NATIVE_KIND_MAX_BYTES)) {
+          rc = AM_ERR_INVALID;
+          break;
+        }
+        n = node_stage(cand, op.node_id);
+        if (n)
+          n->has_native_kind = true;
+      } else if (op.prop_id == AM_PROP_NATIVE_CONFIG) {
+        if (view->kind != AM_VIEW_NATIVE || op.str_len > AM_NATIVE_CONFIG_MAX_BYTES ||
+            am_bytes_have_nul(op.str, op.str_len)) {
+          rc = AM_ERR_INVALID;
+          break;
+        }
       }
       break;
     }
     case AM_BP_UNSET_PROP: {
       const ShadowNode *view = node_find_c(cand, op.node_id);
-      if (!view || (!am_prop_is_i32(op.prop_id) && !am_prop_is_str(op.prop_id)) ||
+      if (!view ||
+          (!am_profile_prop_i32_admitted(host->profile, op.prop_id) &&
+           !am_profile_prop_str_admitted(host->profile, op.prop_id)) ||
+          (view->kind == AM_VIEW_NATIVE && op.prop_id == AM_PROP_NATIVE_KIND) ||
           (view->kind == AM_VIEW_TEXT_FIELD &&
            (op.prop_id == AM_PROP_TEXT || op.prop_id == AM_PROP_TEXT_REV ||
             op.prop_id == AM_PROP_FIELD_ID))) {
@@ -796,7 +817,7 @@ static int pass1(const AmIosHost *host, const uint8_t *buf, size_t len,
     }
     case AM_BP_BIND_EVENT:
       n = node_stage(cand, op.node_id);
-      if (!n || op.a == 0U || op.a > AM_EV_KIND_MAX) {
+      if (!n || !am_profile_event_bindable(host->profile, n->kind, op.a)) {
         rc = AM_ERR_INVALID;
         break;
       }
@@ -941,8 +962,12 @@ static int pass2_deferred(AmIosHost *host, const ShadowTree *cand) {
   int rc = AM_OK;
   for (uint32_t i = 0; i < cand->count && rc == AM_OK; ++i) {
     const ShadowNode *n = &cand->nodes[i];
-    if (n->kind == AM_VIEW_KIND_COUNT)
+    if (n->kind == IOS_NODE_EMPTY)
       continue;
+    if (n->kind == AM_VIEW_NATIVE && (n->child_count != 0U || !n->has_native_kind)) {
+      rc = AM_ERR_INVALID;
+      break;
+    }
     if (n->saw_text) {
       rc = callback_result(host, host->ops.set_prop_str(
           host->ops_ctx, n->node_id, AM_PROP_TEXT, n->text, n->text_len));
@@ -988,7 +1013,7 @@ static int pass2(AmIosHost *host, const PatchHeader *h, const ShadowTree *cand,
   size_t pos = AM_AMBP_HDR_SIZE;
   for (uint32_t i = 0; i < h->count && rc == AM_OK; ++i) {
     AmBpOp op;
-    if (am_ambp_next_op(buf, len, &pos, &op) != AM_OK) {
+    if (am_ambp_next_op_profile(host->profile, buf, len, &pos, &op) != AM_OK) {
       rc = AM_IOS_ERR_HOST_APPLY;
       break;
     }
@@ -1161,21 +1186,28 @@ static bool ops_ok(const AMUIKitOps *o) {
 }
 
 AmIosHost *am_ios_host_create(uint32_t mask, const AMUIKitOps *ops, void *ctx) {
-  return am_ios_host_create_with_config(mask, ops, ctx, &AM_SLAB_MAX);
+  return am_ios_host_create_with_config_profile(AM_PROFILE_LEGACY_V1, mask, ops, ctx, &AM_SLAB_MAX);
 }
 
 AmIosHost *am_ios_host_create_with_config(uint32_t mask, const AMUIKitOps *ops,
                                            void *ctx, const AmSlabConfig *cfg) {
-  if (!ops_ok(ops) || !am_slab_config_valid(cfg))
+  return am_ios_host_create_with_config_profile(AM_PROFILE_LEGACY_V1, mask, ops, ctx, cfg);
+}
+
+AmIosHost *am_ios_host_create_with_config_profile(uint32_t profile, uint32_t mask,
+                                                   const AMUIKitOps *ops, void *ctx,
+                                                   const AmSlabConfig *cfg) {
+  if (!am_profile_valid(profile) || !ops_ok(ops) || !am_slab_config_valid(cfg))
     return NULL;
   AmIosHost *h = (AmIosHost *)ios_calloc(1, sizeof(*h));
   if (!h)
     return NULL;
-  h->app = am_app_create_with_config(mask, cfg);
+  h->app = am_app_create_with_config_profile(profile, mask, cfg);
   if (!h->app) {
     ios_free(h);
     return NULL;
   }
+  h->profile = profile;
   h->ops = *ops;
   h->ops_ctx = ctx;
 #ifdef IOS_HAS_OWNER_THREAD
@@ -1184,6 +1216,10 @@ AmIosHost *am_ios_host_create_with_config(uint32_t mask, const AMUIKitOps *ops,
   h->measure_env_gen = 1;
   h->display_scale_q4 = AM_SCALE_Q4_MIN;
   return h;
+}
+
+uint32_t am_ios_host_profile(const AmIosHost *h) {
+  return on_owner_thread(h) ? h->profile : 0U;
 }
 void am_ios_host_destroy(AmIosHost *h) {
   if (!h || !on_owner_thread(h))
@@ -1229,7 +1265,7 @@ static bool stage_reserve_publish(ShadowTree *live, const ShadowTree *stage) {
   uint64_t count = live->count;
   for (uint32_t i = 0; i < stage->count; ++i) {
     const ShadowNode *n = &stage->nodes[i];
-    if (n->kind == AM_VIEW_KIND_COUNT)
+    if (n->kind == IOS_NODE_EMPTY)
       count -= node_find_c(live, n->node_id) != NULL;
     else
       count += n->last_create != 0U;
@@ -1242,7 +1278,7 @@ static bool stage_reserve_publish(ShadowTree *live, const ShadowTree *stage) {
 static void stage_publish(ShadowTree *live, ShadowTree *stage) {
   if (!stage->base) {
     for (uint32_t i = 0; i < stage->count;) {
-      if (stage->nodes[i].kind == AM_VIEW_KIND_COUNT)
+      if (stage->nodes[i].kind == IOS_NODE_EMPTY)
         tree_remove_slot(stage, &stage->nodes[i]);
       else
         node_publish(&stage->nodes[i++]);
@@ -1253,7 +1289,7 @@ static void stage_publish(ShadowTree *live, ShadowTree *stage) {
   } else {
     for (uint32_t i = 0; i < stage->count; ++i) {
       ShadowNode *n = &stage->nodes[i];
-      if (n->kind == AM_VIEW_KIND_COUNT) {
+      if (n->kind == IOS_NODE_EMPTY) {
         ShadowNode *old = node_local(live, n->node_id);
         if (old)
           tree_erase(live, old);
@@ -1261,7 +1297,7 @@ static void stage_publish(ShadowTree *live, ShadowTree *stage) {
     }
     for (uint32_t i = 0; i < stage->count; ++i) {
       ShadowNode *n = &stage->nodes[i];
-      if (n->kind == AM_VIEW_KIND_COUNT)
+      if (n->kind == IOS_NODE_EMPTY)
         continue;
       ShadowNode *dst;
       if (n->last_create) {
@@ -1529,7 +1565,8 @@ static int send_event(AmIosHost *h, uint8_t kind, uint32_t node,
 }
 static const ShadowNode *event_node(AmIosHost *h, uint32_t id, uint8_t ev,
                                     uint32_t handler, uint32_t epoch) {
-  if (!h || epoch != h->committed_view_epoch || ev > AM_EV_KIND_MAX)
+  if (!h || epoch != h->committed_view_epoch ||
+      !am_profile_event_admitted(h->profile, ev))
     return NULL;
   const ShadowNode *n = node_find_c(&h->live, id);
   return n && n->handlers[ev] == handler ? n : NULL;
@@ -1725,6 +1762,81 @@ int am_ios_host_send_dismiss_modal(AmIosHost *h, uint32_t ep, uint32_t depth,
     return AM_IOS_ERR_STALE_EVENT;
   return send_event(h, AM_EV_NAV_POP, 0, 0, ts, 0, (int32_t)depth, 0,
                     (int32_t)ep, 0, 0, NULL, 0);
+}
+int am_ios_host_send_pinch(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep,
+                           int32_t scale_q8, int32_t focal_x_q4,
+                           int32_t focal_y_q4, uint32_t phase, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_PINCH, hd, ep);
+  if (!n)
+    return AM_IOS_ERR_STALE_EVENT;
+  return send_event(h, AM_EV_PINCH, id, hd, ts, (int64_t)scale_q8, focal_x_q4,
+                    focal_y_q4, am_u32_to_i32(ep), am_u32_to_i32(phase), 0,
+                    NULL, 0);
+}
+int am_ios_host_send_pan(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep,
+                         int32_t dx_q4, int32_t dy_q4, int16_t vx_pt_s,
+                         int16_t vy_pt_s, uint32_t phase, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_PAN, hd, ep);
+  if (!n)
+    return AM_IOS_ERR_STALE_EVENT;
+  uint32_t vel_packed = (phase == AM_GEST_PHASE_BEGIN || phase == AM_GEST_PHASE_CANCEL)
+                            ? 0U
+                            : (((uint32_t)(uint16_t)vx_pt_s << 16) |
+                               (uint32_t)(uint16_t)vy_pt_s);
+  return send_event(h, AM_EV_PAN, id, hd, ts, (int64_t)dx_q4,
+                    am_u32_to_i32(vel_packed), dy_q4, am_u32_to_i32(ep),
+                    am_u32_to_i32(phase), 0, NULL, 0);
+}
+int am_ios_host_send_double_tap(AmIosHost *h, uint32_t id, uint32_t hd,
+                                uint32_t ep, int32_t x_q4, int32_t y_q4,
+                                uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_DOUBLE_TAP, hd, ep);
+  if (!n)
+    return AM_IOS_ERR_STALE_EVENT;
+  return send_event(h, AM_EV_DOUBLE_TAP, id, hd, ts, (int64_t)x_q4, 0, y_q4,
+                    am_u32_to_i32(ep), 0, 0, NULL, 0);
+}
+int am_ios_host_send_native_event(AmIosHost *h, uint32_t id, uint32_t hd,
+                                  uint32_t ep, int32_t event_code,
+                                  uint32_t arg1_u, int32_t arg2,
+                                  const uint8_t *utf8, uint16_t len,
+                                  uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_NATIVE_EVENT, hd, ep);
+  if (!n || n->kind != AM_VIEW_NATIVE)
+    return AM_IOS_ERR_STALE_EVENT;
+  if ((utf8 == NULL && len != 0U) || len > AM_NATIVE_EVENT_STR_MAX ||
+      am_bytes_have_nul(utf8, len) || !am_utf8_valid(utf8, len))
+    return AM_ERR_INVALID;
+  return send_event(h, AM_EV_NATIVE_EVENT, id, hd, ts, (int64_t)event_code,
+                    am_u32_to_i32(arg1_u), arg2, am_u32_to_i32(ep), 0, 0,
+                    utf8, len);
+}
+int am_ios_host_send_effect_result(AmIosHost *h, uint32_t effect_id,
+                                   int32_t status, uint32_t origin_code_epoch,
+                                   const uint8_t *detail_utf8,
+                                   uint16_t detail_len, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if ((detail_utf8 == NULL && detail_len != 0U) ||
+      !am_utf8_valid(detail_utf8, detail_len))
+    return AM_ERR_INVALID;
+  return send_event(h, AM_EV_EFFECT_RESULT, 0, 0, ts, 0,
+                    am_u32_to_i32(effect_id), status,
+                    am_u32_to_i32(origin_code_epoch), 0, 0, detail_utf8,
+                    detail_len);
 }
 int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) {
   int guard = owner_status(h);

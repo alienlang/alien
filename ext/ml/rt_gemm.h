@@ -524,7 +524,8 @@ static void rt_gemm2_f32_batched(RtState *st, const float *A, const float *B, co
  *     inference engines that bind them, and a caller that rewrites a weight in place (no
  *     dense GEMM operand verb does) must free and rebuild its pack.
  *   - Formats: f32 (exact: every output is the same ascending-K FMA chain from +0 as the
- *     GEMM engine above, so packed and unpacked products are bit-identical), bf16 (an
+ *     GEMM engine above, so packed and unpacked products are bit-identical; single-row products
+ *     keep the unpacked GEMV), bf16 (an
  *     explicit reduced-precision binding: weights rounded to bf16 once, activations
  *     rounded to bf16 per call, fp32 vdpbf16ps accumulation, like PyTorch bf16 Linear),
  *     q8_vnni, q4_g32 and q8_0 (see rt_cpu_fused_ops.h).
@@ -764,14 +765,14 @@ static void rt_wp_f32_task(void *ctx, int tid, int nt) {
     }
 }
 
-/* Workers for a packed product: decode-sized products are bandwidth bound and use every worker
- * that gets at least one panel; tiny products stay on the calling thread. */
+/* Workers for a packed product: one per panel up to the pool width, capped for decode-sized
+ * products by rt_wp_decode_cap; tiny products stay on the calling thread. */
 static inline int rt_wp_threads(RtState *st, int64_t m, int64_t n, int64_t k) {
     double work = (double)m * (double)n * (double)k;
     if (work < 262144.0) return 1;
     int nt = rt_gemm2_threads(st);
     int64_t np = rt_wpack_panels(n);
-    return np < nt ? (int)np : nt;
+    return rt_wp_decode_cap(np < nt ? (int)np : nt, m, 4.0 * (double)n * (double)k);
 }
 
 /* C[M, N] = A[M, K] @ W^T over an f32 pack. */
@@ -812,6 +813,10 @@ static bool rt_wpack_gemm_try(RtState *st, const RtSlot *a, const RtSlot *b,
     int fmt = 0;
     const uint8_t *wp = rt_wpack_lookup(st, b, 0, N, K, NULL, &fmt);
     if (!wp || (fmt != RT_WPACK_F32 && fmt != RT_WPACK_BF16)) return false;
+    /* A single f32 row keeps rt_ops.h's column-sharded GEMV: it streams the row-major weight as
+     * fast as the panel layout does and adapts its worker count to the pool, and decode output
+     * then matches the unpacked engine bit for bit. Packs serve f32 products from 2 rows up. */
+    if (fmt == RT_WPACK_F32 && M == 1) return false;
     int slot = rt_alloc_slot_ex(st, DT_F32, mn, false, out_h, errbuf, errsz);
     if (slot < 0) {
         *ok = rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");

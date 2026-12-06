@@ -1015,7 +1015,11 @@ function xarErlTvarName(tp) {
 function xarErlRenderType(ty0, env, stbl, tpset) {
   const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
-  if (symbolp(ty)) {
+  if (al_truthy(xarT12SymLitP(ty))) {
+    return xarT12SymUnionErl([xarT12SymLitName(ty)], xarErlEnvKw(env), null);
+  } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
+    return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset);
+  } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
     if (((!(effTp === null)) && effTp.has(nm))) {
@@ -1119,11 +1123,16 @@ function xarErlRenderType(ty0, env, stbl, tpset) {
         return "any()";
       }
     } else if (al_equal(hn, "or")) {
-      const ts = xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, null));
-      if ((ts === null)) {
-        return "any()";
+      const sn = xarT12SymUnionNames(xarFlattenOrArgs(args));
+      if ((!(sn === null))) {
+        return xarT12SymUnionErl(sn, xarErlEnvKw(env), null);
       } else {
-        return stringJoin(ts, " | ");
+        const ts = xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, null));
+        if ((ts === null)) {
+          return "any()";
+        } else {
+          return stringJoin(ts, " | ");
+        }
       }
     } else if (al_equal(hn, "pid")) {
       return "pid()";

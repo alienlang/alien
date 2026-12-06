@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: refined struct fields (through an alias and inline) leave the struct layout untouched,
+;; so the generated constructor, updater and accessors behave exactly as before on valid data.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type NonEmptyStr (str s (> (len s) 0)))
+(struct Endpoint (host NonEmptyStr) (port Port))
+(struct Interval (lo i64) (hi (i64 h (>= h 0))))
+(def main () -> (list any)
+  (let* ((e (make-endpoint "host" 80))
+         (e2 (endpoint-with-port e 443))
+         (iv (make-interval -5 9)))
+    (list (endpoint-host e2) (endpoint-port e2) (interval-lo iv) (interval-hi iv))))

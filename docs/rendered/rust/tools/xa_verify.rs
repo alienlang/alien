@@ -13,10 +13,11 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
-/// Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+/// Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 /// or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 /// fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
-/// T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
+/// T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
+/// T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
 // !caps: (!io !try)
 pub fn xan_run_self_test() -> Val {
     let t0 = sys_time_ns();
@@ -46,6 +47,7 @@ pub fn xan_run_self_test() -> Val {
     let p24 = xan_st_t9b_eff_data_and_len_vecs();
     let p25 = xan_st_t9c_traits_constrained_generics();
     let p26 = xan_st_t11_int_num_modtraits_v2();
+    let p27 = xan_st_t12_sym_polyvec_refine();
     let ok = if al_truthy(&(p1)) {
         if al_truthy(&(p2)) {
             if al_truthy(&(p3)) {
@@ -69,7 +71,11 @@ pub fn xan_run_self_test() -> Val {
                                                                                     if al_truthy(&(p21)) {
                                                                                         if al_truthy(&(p22)) {
                                                                                             if al_truthy(&(p23)) {
-                                                                                                (if al_truthy(&(p24)) { (if al_truthy(&(p25)) { p26 } else { None }) } else { None })
+                                                                                                if al_truthy(&(p24)) {
+                                                                                                    (if al_truthy(&(p25)) { (if al_truthy(&(p26)) { p27 } else { None }) } else { None })
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
                                                                                             } else {
                                                                                                 None
                                                                                             }
