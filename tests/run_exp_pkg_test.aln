@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema] ...
 ;;;   (default: all)
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
@@ -312,6 +312,17 @@
 ;;;         0 raises, 0 sanitizer non-fixpoints, bounded time and RSS), the adversarial-review regressions
 ;;;         (tests/exp_html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), and the bench/html5 C baseline
 ;;;         under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
+
+;;;   jsonschema exp.jsonschema (Draft 2020-12 / Draft-07 validator), exp.jsonpatch (RFC 6901 / 6902 / 7396) and
+;;;         exp.jmespath: zero-caps strict compile checks of their seven modules, the compliance and property suite
+;;;         (tests/exp_jsonschema_test.aln: every validation keyword, RFC 6902/7396 vectors, 500 randomized diff and
+;;;         merge round trips, JMESPath grammar and functions in both semantics modes; one SHA-256 digest pinned) and the
+;;;         review regressions (tests/exp_jsonschema_regress_test.aln: non-finite floor/sum, JMESPath projections,
+;;;         ordering and function names, huge option integers, Unicode pattern classes, Draft-07 $id anchors, invalid
+;;;         numbers, merge-diff depth, email lengths) in every mode and AArch64 -O2 under qemu-aarch64, and the hostile
+;;;         suite (tests/exp_jsonschema_hostile_test.aln: $ref cycles, copy bombs,
+;;;         5,000-deep queries and 65,000 mutated schemas, patches and queries, 0 raises, < 250 ms each, RSS < 1 GiB) at
+;;;         -O2 and -O2 GC64K plus its 6,000-mutant quick form on AArch64.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -3720,6 +3731,38 @@
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_quant_regress" "tests/exp_quant_regress_test.aln" "QUANT_REGRESS_OK checks=23")
     (run-peak-live-modes repo-dir alien "exp_quant_hostile 0 raises" "tests/exp_quant_hostile_test.aln"
       (list "--strict-types" "--caps" "none") "QUANT_HOSTILE_OK" 67108864 (list 'o2 'o2gc))))
+;; Builds tests/exp_jsonschema_hostile_test.aln for aarch64-linux -O2 and runs main-quick (the crafted attacks with
+;; emulation-scaled time limits plus 6,000 mutants) under qemu-aarch64 ([SKIP] when it is absent).
+(def- run-jsonschema-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_jsonschema_hostile aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_jsonschema_hostile_a64"))
+             (t1 (run-marker-check repo-dir "exp_jsonschema_hostile build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" "lib"
+                         "--file" "tests/exp_jsonschema_hostile_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_jsonschema_hostile crafted + 6,000 mutants aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "main-quick") nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section jsonschema: zero-caps strict compiles of the JSON Schema, JSON Patch and JMESPath modules, the compliance
+;; and property suite and the review regressions in every mode and on AArch64, and the hostile suite at -O2 and GC64K
+;; plus its quick AArch64 form.
+(def run-jsonschema ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "jmespath_parse" "jmespath"))
+    (run-modes repo-dir alien "exp_jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
+      "tests/exp_jsonschema_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_jsonschema" "tests/exp_jsonschema_test.aln")
+    (run-modes repo-dir alien "exp_jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
+      "tests/exp_jsonschema_regress_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_jsonschema_regress" "tests/exp_jsonschema_regress_test.aln")
+    (run-modes repo-dir alien "exp_jsonschema_hostile crafted attacks + 65,000 mutants (0 raises, < 250 ms each)"
+      "tests/exp_jsonschema_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (list 'o2 'o2gc))
+    (run-jsonschema-hostile-a64 repo-dir alien tmp-dir)))
 
 ;; Runs the 60,000-mutant HTML5 document and selector fuzz suite in one mode (-O2 or -O2 GC64K).
 (def- run-html5-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3875,8 +3918,9 @@
          (t83 (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82) t82))
          (t84 (if (or all-p (equal section "fem")) (run-fem repo-dir alien tmp-dir t83) t83))
          (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir t84) t84))
-         (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir t85) t85)))
-    (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86)))
+         (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir t85) t85))
+         (t87 (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86)))
+    (if (or all-p (equal section "jsonschema")) (run-jsonschema repo-dir alien tmp-dir t87) t87)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4192,7 +4236,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -4264,7 +4308,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

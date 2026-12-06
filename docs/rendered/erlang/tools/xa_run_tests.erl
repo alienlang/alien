@@ -2795,7 +2795,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/quant/alien_arm.aln",
         "bench/quant/run.aln",
         "bench/html5/alien_arm.aln",
-        "bench/html5/run.aln"
+        "bench/html5/run.aln",
+        "bench/jsonschema/run.aln",
+        "bench/jsonschema/alien_arm.aln",
+        "bench/jsonschema/fixtures.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -3030,7 +3033,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_quant_regress_test.aln",
         "tests/exp_html5_test.aln",
         "tests/exp_html5_hostile_test.aln",
-        "tests/exp_html5_regress_test.aln"
+        "tests/exp_html5_regress_test.aln",
+        "tests/exp_jsonschema_test.aln",
+        "tests/exp_jsonschema_hostile_test.aln",
+        "tests/exp_jsonschema_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3956,6 +3962,30 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-html5-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["html5"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-prob-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prob"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-quant-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["quant"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-jsonschema-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]),
             EnvS,
             Wd,
             nil
