@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 HIGH-3 (Opus R16): the same `'strict` pid position in the other direction. Widening `(pid HO)` to
+;; `(pid any)` drops the protocol's negative claim, so the holder may send the actor a value that breaks the
+;; `!pure` contract the actor's own code relies on.
+(def cast-wide ((p (pid (fn ((fn (i64) i64 !pure)) i64 !dyn)))) -> (pid any) p)
+
+(def main () -> i64 0)
