@@ -3684,7 +3684,7 @@ def xa_acr_reactor_uring_entry_routines():
                                     [
                                         sym("let*"),
                                         [
-                                            [sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]],
+                                            [sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]],
                                             [sym("sample"), sym("i64"), [sym("if"), [sym("<"), sym("now"), 0], 9223372036854775807, sym("now")]]
                                         ],
                                         [
@@ -3784,7 +3784,7 @@ def xa_acr_reactor_uring_entry_routines():
                                     [sym("and"), [sym("!="), sym("minc"), 0], [sym("!="), sym("next"), 0]],
                                     [
                                         sym("let"),
-                                        [[sym("ns"), sym("i64"), [sym("-"), sym("next"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                        [[sym("ns"), sym("i64"), [sym("-"), sym("next"), [sym("call"), "rt_acr_now_ns"]]]],
                                         [
                                             sym("if"),
                                             [sym("<="), sym("ns"), 0],
@@ -4177,7 +4177,7 @@ def xa_acr_reactor_close_routines():
                         [sym(">="), sym("i"), 64],
                         [
                             sym("progn"),
-                            [sym("set!"), sym("now"), [sym("call"), "rt_w1s_now_ns"]],
+                            [sym("set!"), sym("now"), [sym("call"), "rt_acr_now_ns"]],
                             [sym("if"), [sym("=="), sym("t0"), 0], [sym("set!"), sym("t0"), sym("now")]]
                         ]
                     ],

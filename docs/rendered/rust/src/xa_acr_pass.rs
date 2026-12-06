@@ -332,7 +332,7 @@ fn xa_acr_p_forbidden_sym_p(nm: Val) -> Val {
     }
 }
 
-/// Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+/// Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 // local
 fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
     if (nm == "rt_b_self") {
@@ -345,6 +345,8 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_recv"
     } else if (nm == "rt_b_recv_timeout") {
         "rt_acr_recv_timeout"
+    } else if (nm == "rt_b_recv_deadline") {
+        "rt_acr_recv_deadline"
     } else if (nm == "rt_b_recv_mbox_raw") {
         "rt_acr_recv_mbox_raw"
     } else if (nm == "rt_b_monitor") {
@@ -419,6 +421,8 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_node_connect"
     } else if (nm == "rt_b_shm_ring_call") {
         "rt_acr_io_shm_ring_call"
+    } else if (nm == "rt_b_sys_time_ns") {
+        "rt_acr_sys_time_ns"
     } else {
         None
     }

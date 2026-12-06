@@ -3765,7 +3765,7 @@ function xaAcrReactorUringEntryRoutines(): unknown {
                   [
                     sym("let*"),
                     [
-                      [sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]],
+                      [sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]],
                       [
                         sym("sample"),
                         sym("i64"),
@@ -3869,7 +3869,7 @@ function xaAcrReactorUringEntryRoutines(): unknown {
                   [sym("and"), [sym("!="), sym("minc"), 0n], [sym("!="), sym("next"), 0n]],
                   [
                     sym("let"),
-                    [[sym("ns"), sym("i64"), [sym("-"), sym("next"), [sym("call"), "rt_w1s_now_ns"]]]],
+                    [[sym("ns"), sym("i64"), [sym("-"), sym("next"), [sym("call"), "rt_acr_now_ns"]]]],
                     [
                       sym("if"),
                       [sym("<="), sym("ns"), 0n],
@@ -4271,7 +4271,7 @@ export function xaAcrReactorCloseRoutines(): unknown {
             [sym(">="), sym("i"), 64n],
             [
               sym("progn"),
-              [sym("set!"), sym("now"), [sym("call"), "rt_w1s_now_ns"]],
+              [sym("set!"), sym("now"), [sym("call"), "rt_acr_now_ns"]],
               [sym("if"), [sym("=="), sym("t0"), 0n], [sym("set!"), sym("t0"), sym("now")]]
             ]
           ],
