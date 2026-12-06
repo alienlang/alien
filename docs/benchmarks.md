@@ -1,6 +1,6 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **7 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, **Alien-ML vs. PyTorch & Quantized Inference**, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
+Head-to-head benchmark charts and auto-updated tables comparing **7 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, **Alien-ML (CPU, NVIDIA A100-80GB, 4xA100 Multi-GPU & Quantized Inference)**, stack suites for **AlienDB**, **AlienWeb** (including TechEmpower-style HTTP+DB), **AlienDW**, and **Alien-Mobile**, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
 
 > **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [Alien-ML Guide](ML-GUIDE.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
@@ -11,6 +11,10 @@ Head-to-head benchmark charts and auto-updated tables comparing **7 languages** 
 3. [Runtime Comparison](#3-runtime-comparison)
 4. [Concurrency Comparison (`--acr`, 6 Languages)](#4-concurrency-comparison---acr-6-languages)
 5. [Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)](#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
+   - [5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard](#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard)
+   - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
+   - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
+   - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
 6. [Workload 5: Lean 4 Formal Verifiability](#6-workload-5-lean-4-formal-verifiability)
 7. [Token Efficiency, Code & Binary Footprint](#7-token-efficiency-code--binary-footprint)
    - [7.1 Agent Token Efficiency & Code Compactness](#71-agent-token-efficiency--code-compactness)
@@ -225,7 +229,7 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
 
-- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-157-0-spill-ptx-kernels)):
+- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-372-0-spill-ptx-kernels)):
 
 ![Alien-ML vs. PyTorch on NVIDIA A100-80GB](assets/bench-ml-a100.svg)
 
@@ -240,6 +244,9 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
 
 ![AlienDW vs. DuckDB, Polars, DataFusion & SQLite](assets/bench-dw.svg)
+
+- **Alien-Mobile Live iOS 26.2 & Android 15 Iteration Suite**: 60 FPS live captures comparing 1-line hot reload (`25.9 ms` iOS / `25.6 ms` Android vs `2.79 s` `swiftc` / `5.98 s` Android SDK), 10K scroll, and touch-to-frame latency in [`iteration_timings_ios.json`](../bench/mobile/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/mobile/iteration_timings_android.json), the [combined side-by-side capture GIF](assets/mobile-iteration-combined.gif), and [Alien-Mobile §10](EXP-MOBILE.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
+- **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**: `/json`, `/db`, `/queries?queries=20`, `/fortunes`, and `/updates?queries=20` across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite in [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
 
 ---
 
