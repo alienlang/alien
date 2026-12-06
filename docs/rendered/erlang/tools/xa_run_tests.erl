@@ -2742,7 +2742,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/search/bm25_alien.aln",
         "bench/search/hnsw_alien.aln",
         "bench/raster/scene.aln",
-        "bench/raster/run.aln"
+        "bench/raster/run.aln",
+        "bench/gif_webp/run.aln",
+        "bench/gif_webp/alien_arm.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2911,7 +2913,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_x509_test.aln",
         "tests/exp_x509_hostile_test.aln",
         "tests/exp_x509_oracle_test.aln",
-        "tests/exp_x509_regress_test.aln"
+        "tests/exp_x509_regress_test.aln",
+        "tests/exp_gif_webp_test.aln",
+        "tests/exp_gif_webp_hostile_test.aln",
+        "tests/exp_gif_oracle_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3617,6 +3622,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-x509-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["x509"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-gif-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["gif"]),
             EnvS,
             Wd,
             nil

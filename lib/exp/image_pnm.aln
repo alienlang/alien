@@ -83,7 +83,47 @@
                (read-ascii-samples s p1 n (ops/write-sample dst doff depth (scale-sample v maxval target))
                                    (fx+ doff bps) (fx- rem 1) depth maxval)))))))
 
-  ;; Parses P2/P3/P5/P6 image bytes enforcing (max-w, max-h, max-px, max-bytes); returns (tuple w h ch depth cs bytes).
+  ;; Reads a plain bitmap, allowing adjacent bits and interspersed whitespace/comments.
+  (def- read-pbm ((s str) (pos i64) (n i64) (i i64) (pixels i64) (out !u8-vec)) -> (res/Result u8-vec str)
+    (let ((p (skip-ws s pos n)))
+      (cond
+        ((fx= i pixels) (if (fx= p n) (res/Ok out) (res/Err "pnm: trailing PBM samples")))
+        ((fx= p n) (res/Err "pnm: truncated PBM raster"))
+        (t (let ((b (byte s p)))
+             (if (or (fx= b 48) (fx= b 49))
+               (read-pbm s (fx+ p 1) n (fx+ i 1) pixels (u8-vec-set out i (if (fx= b 48) 255 0)))
+               (res/Err "pnm: invalid PBM bit")))))))
+
+  ;; Expands packed PBM rows MSB-first, ignoring only the right-hand padding bits.
+  (def- unpack-pbm ((s str) (p i64) (w i64) (stride i64) (x i64) (i i64) (pixels i64) (out !u8-vec)) -> u8-vec
+    (cond ((fx= i pixels) out)
+          ((fx= x w) (unpack-pbm s (fx+ p stride) w stride 0 i pixels out))
+          (t (let ((v (fxand (fxshr (byte s (fx+ p (fxshr x 3))) (fx- 7 (fxand x 7))) 1)))
+               (unpack-pbm s p w stride (fx+ x 1) (fx+ i 1) pixels (u8-vec-set out i (if (fx= v 0) 255 0)))))))
+
+  ;; Resolves the single binary delimiter without consuming payload bytes that look like whitespace or '#'.
+  (def- raster-start ((data str) (p i64) (n i64) (size i64)) -> i64
+    (if (fx>= p n) -1
+      (let* ((c (byte data p))
+             (q (cond ((pnm-ws? c) (fx+ p 1)) ((fx= c 35) (skip-comment data (fx+ p 1) n)) (t -1))))
+        (cond ((fx< q 0) -1)
+              ((and (fx< q n) (fx= (fx- n q) (fx+ size 1)) (fx= (byte data (fx- q 1)) 13) (fx= (byte data q) 10)) (fx+ q 1))
+              (t q)))))
+
+  ;; Decodes bounded ASCII or packed PBM. Both return conventional grayscale bytes (black=0).
+  (def- parse-pbm ((data str) (n i64) (p i64) (w i64) (h i64) (plain bool) (max-bytes i64))
+                   -> (res/Result (tuple i64 i64 i64 i64 sym u8-vec) str)
+    (let* ((px (fx* w h)) (stride (fxshr (fx+ w 7) 3)) (size (fx* stride h)) (start (if plain p (raster-start data p n size))))
+      (cond
+        ((or (fx> px max-bytes) (fx> px (ops/max-u8-vec-bytes))) (res/Err "pnm: PBM bytes exceed limit"))
+        (plain (if (fx< (fx- n p) px) (res/Err "pnm: truncated PBM raster")
+                 (match (read-pbm data p n 0 px (u8-vec-make px 0))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok bv) (res/Ok (vec w h 1 8 'gray bv))))))
+        ((or (fx< start 0) (not (fx= (fx- n start) size))) (res/Err "pnm: invalid PBM raster span"))
+        (t (res/Ok (vec w h 1 8 'gray (unpack-pbm data start w stride 0 0 px (u8-vec-make px 0))))))))
+
+  ;; Parses P1-P6, enforcing width, height, pixel and byte budgets before allocating image storage.
   (def pnm-parse-raw ((data str) (max-w i64) (max-h i64) (max-px i64)
                       (max-bytes i64)) -> (res/Result (tuple i64 i64 i64 i64 sym u8-vec) str)
     (let ((n (len data)))
@@ -91,14 +131,14 @@
         (res/Err "pnm: invalid magic header")
         (let ((kind (byte data 1))
               (sep (byte data 2)))
-          (if (not (and (or (fx= kind 50) (fx= kind 51) (fx= kind 53) (fx= kind 54))
-                        (or (pnm-ws? sep) (fx= sep 35))))
-            (res/Err "pnm: unsupported format (expected P2, P3, P5, or P6)")
+          (if (not (and (fx>= kind 49) (fx<= kind 54) (or (pnm-ws? sep) (fx= sep 35))))
+            (res/Err "pnm: unsupported format (expected P1 through P6)")
             (let* ((tw (read-uint data 2 n))
                    (w (car tw))
                    (th (if (fx> w 0) (read-uint data (cdr tw) n) (cons -1 0)))
                    (h (car th))
-                   (tm (if (fx> h 0) (read-uint data (cdr th) n) (cons -1 0)))
+                   (pbm (or (fx= kind 49) (fx= kind 52)))
+                   (tm (if (and (fx> h 0) (not pbm)) (read-uint data (cdr th) n) (cons 1 (cdr th))))
                    (mv (car tm))
                    (p-end (cdr tm))
                    (ch (if (or (fx= kind 50) (fx= kind 53)) 1 3))
@@ -109,6 +149,7 @@
                 ((or (fx<= mv 0) (fx> mv 65535)) (res/Err "pnm: invalid maxval"))
                 ((or (fx> w max-w) (fx> h max-h)) (res/Err "pnm: dimensions exceed limit"))
                 ((fx> w (fx/ max-px h)) (res/Err "pnm: pixel count exceeds limit"))
+                (pbm (parse-pbm data n p-end w h (fx= kind 49) max-bytes))
                 (t (let* ((depth (if (fx<= mv 255) 8 16))
                           (bps (fxshr depth 3))
                           (px (fx* w h))
@@ -123,10 +164,9 @@
                           (match (read-ascii-samples data p-end n (u8-vec-make tot 0) 0 nsamp depth mv)
                             ((res/Err e) (res/Err e))
                             ((res/Ok bv) (res/Ok (vec w h ch depth cs bv))))))
-                       ((or (fx>= p-end n) (not (pnm-ws? (byte data p-end))))
-                        (res/Err "pnm: missing whitespace separator before binary data"))
-                       (t (let ((dstart (fx+ p-end 1)))
+                       (t (let ((dstart (raster-start data p-end n tot)))
                             (cond
+                              ((fx< dstart 0) (res/Err "pnm: missing whitespace separator before binary data"))
                               ((fx< (fx- n dstart) tot) (res/Err "pnm: truncated binary pixel data"))
                               ((fx> (fx- n dstart) tot) (res/Err "pnm: trailing bytes after binary pixel data"))
                               ((or (and (fx= depth 8) (fx= mv 255)) (and (fx= depth 16) (fx= mv 65535)))
