@@ -155,13 +155,13 @@
 (def- http-checks ((path str) (content str)) -> i64 (!io !actors !dyn !fs-ro !try)
   (let* ((router (http/acr-http-router
                    (list (list "GET" "/file"
-                           (lambda ((req (map sym str))) -> (map sym str)
+                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 (map "content-type" "application/octet-stream") path)))
                          (list "HEAD" "/file"
-                           (lambda ((req (map sym str))) -> (map sym str)
+                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 (map "content-type" "application/octet-stream") path)))
                          (list "GET" "/missing"
-                           (lambda ((req (map sym str))) -> (map sym str)
+                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 nil (cat path ".missing")))))))
          (srv (http/acr-http-start 0 router (map)))
          (port (http/acr-http-port srv))
@@ -317,13 +317,13 @@
                         "x-t43" "1"))
          (router (http/acr-http-router
                    (list (list "GET" "/fifo"
-                           (lambda ((req (map sym str))) -> (map sym str)
+                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 nil fifo-p)))
                          (list "GET" "/locked"
-                           (lambda ((req (map sym str))) -> (map sym str)
+                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 nil locked-p)))
                          (list "GET" "/conflict"
-                           (lambda ((req (map sym str))) -> (map sym str)
+                           (lambda ((req http/HttpReq)) -> http/HttpHandlerOut
                              (http/acr-http-send-file req 200 conflict path))))))
          (srv (http/acr-http-start 0 router (map)))
          (port (http/acr-http-port srv))
@@ -359,7 +359,7 @@
                (map "Connection" "keep-alive" "connection" "close") path))
          (h3 (get f3 ':headers))
          (ok6 (and (equal (get-or h3 "connection" "") "close") (not (has h3 "Connection"))))
-         (f4 (if (null locked) (map ':status 404) (http/acr-http-send-file (map ':method "GET") 200 nil locked-p)))
+         (f4 (if (null locked) (http/acr-http-text 404 "Not Found") (http/acr-http-send-file (map ':method "GET") 200 nil locked-p)))
          (ok7 (fx= (get f4 ':status) 404))
          (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
     (if (not ok1) (fail "http FIFO over TCP is not 404") nil)
