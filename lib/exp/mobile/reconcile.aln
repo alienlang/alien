@@ -27,7 +27,7 @@
           reconcileoutput-used-full-reset reconcileoutput-next-view-epoch
           compute-lis-indices plan-child-moves
           reconcile-trees emit-recovery-reset-patch
-          reconcile-trees-profile emit-recovery-reset-patch-profile)
+          reconcile-trees-profile reconcile-admitted-trees-profile emit-recovery-reset-patch-profile)
 
   ;; ---------------------------------------------------------------------------
   ;; Committed tree snapshot and reconciler output structs
@@ -506,99 +506,19 @@
   ;; Profile admission mirroring am_rt_mk_vnode and lay_fill (ALIEN-UI-DESIGN §2.1, §3.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff a scalar prop is admitted on view kind as am_rt_mk_vnode admits it: never the core-managed
-  ;; TEXT_REV, SCROLL_CONTENT_H only as the extent layout injects on a SCROLL_VIEW, FIELD_ID only as a nonzero
-  ;; TEXT_FIELD id; the value fits the i32 (or raw u32 color/field) range and passes am-prop-i32-valid-p.
-  (def- vnode-prop-i32-ok? ((profile i64) (kind i64) (pid i64) (val i64)) -> bool
-    (let ((raw-u32 (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA))
-                       (= pid (p/AM-PROP-BORDER-RGBA)) (= pid (p/AM-PROP-FIELD-ID)))))
-      (and (p/am-profile-prop-i32-p profile pid)
-           (not (= pid (p/AM-PROP-TEXT-REV)))
-           (or (not (= pid (p/AM-PROP-SCROLL-CONTENT-H))) (= kind (p/AM-VIEW-SCROLL-VIEW)))
-           (or (not (= pid (p/AM-PROP-FIELD-ID))) (and (= kind (p/AM-VIEW-TEXT-FIELD)) (not (= val 0))))
-           (>= val -2147483648)
-           (<= val (if raw-u32 4294967295 2147483647))
-           (p/am-prop-i32-valid-p pid (if (> val 2147483647) (- val 4294967296) val)))))
-
-  ;; Return AM_ERR_INVALID for the first scalar prop am_rt_mk_vnode would reject on view kind, else 0.
-  (def- vnode-props-i32-err ((profile i64) (kind i64) (ps (list ui/PropI32))) -> i64
-    (cond
-      ((null ps) 0)
-      ((vnode-prop-i32-ok? profile kind (ui/propi32-prop-id (car ps)) (ui/propi32-val (car ps)))
-       (vnode-props-i32-err profile kind (cdr ps)))
-      (t (p/AM-ERR-INVALID))))
-
-  ;; Return AM_ERR_UTF8 if any string prop is not UTF-8, else 0: am_rt_mk_str rejects such a string when
-  ;; it is created, before am_rt_mk_vnode checks the node or lay_fill reaches OOM / DUP_KEY guards.
-  (def- vnode-props-utf8-err ((ps (list ui/PropStr))) -> i64
-    (cond
-      ((null ps) 0)
-      ((cod/utf8-valid? (ui/propstr-val (car ps))) (vnode-props-utf8-err (cdr ps)))
-      (t (p/AM-ERR-UTF8))))
-
-  ;; Validate one (already UTF-8 checked) string prop: profile membership, the 65,535 B cap, and the
-  ;; AM_VIEW_NATIVE-only NATIVE_KIND grammar and NATIVE_CONFIG (8,192 B, no NUL) rules; returns 0 or an error.
-  (def- vnode-prop-str-err ((profile i64) (kind i64) (pid i64) (s str)) -> i64
-    (let ((native (= kind (p/AM-VIEW-NATIVE))))
-      (cond
-        ((or (not (p/am-profile-prop-str-p profile pid)) (> (len s) 65535)) (p/AM-ERR-INVALID))
-        ((= pid (p/AM-PROP-NATIVE-KIND))
-         (if (and native (cod/ascii-id-valid? s (p/AM-NATIVE-KIND-MAX-BYTES))) 0 (p/AM-ERR-INVALID)))
-        ((not (= pid (p/AM-PROP-NATIVE-CONFIG))) 0)
-        ((or (not native) (> (len s) (p/AM-NATIVE-CONFIG-MAX-BYTES)) (cod/bytes-have-nul? s))
-         (p/AM-ERR-INVALID))
-        (t 0))))
-
-  ;; Return the first string-prop error on a node of view kind, else 0.
-  (def- vnode-props-str-err ((profile i64) (kind i64) (ps (list ui/PropStr))) -> i64
-    (if (null ps)
-      0
-      (let ((e (vnode-prop-str-err profile kind (ui/propstr-prop-id (car ps)) (ui/propstr-val (car ps)))))
-        (if (= e 0) (vnode-props-str-err profile kind (cdr ps)) e))))
-
-  ;; Return AM_ERR_INVALID for the first binding outside the profile's bindability matrix
-  ;; for view kind (or with a handler id outside u32), else 0.
-  (def- vnode-binds-err ((profile i64) (kind i64) (bs (list ui/EventBind))) -> i64
-    (cond
-      ((null bs) 0)
-      ((and (p/am-profile-event-bindable-p profile kind (ui/eventbind-ev-kind (car bs)))
-            (>= (ui/eventbind-handler-id (car bs)) 0)
-            (<= (ui/eventbind-handler-id (car bs)) 4294967295))
-       (vnode-binds-err profile kind (cdr bs)))
-      (t (p/AM-ERR-INVALID))))
-
-  ;; Admit one VNode the way am_rt_mk_str and am_rt_mk_vnode do: string UTF-8 first, then view kind, props,
-  ;; the mandatory nonzero TEXT_FIELD FIELD_ID and NATIVE_KIND, and binds.
-  (def- vnode-profile-err ((profile i64) (vn ui/VNode)) -> i64
-    (let* ((kind (ui/vnode-kind vn))
-           (e0 (vnode-props-utf8-err (ui/vnode-props-str vn)))
-           (e1 (cond
-                 ((not (= e0 0)) e0)
-                 ((p/am-profile-view-admitted-p profile kind) (vnode-props-i32-err profile kind (ui/vnode-props-i32 vn)))
-                 (t (p/AM-ERR-INVALID))))
-           (e2 (if (= e1 0) (vnode-props-str-err profile kind (ui/vnode-props-str vn)) e1)))
-      (cond
-        ((not (= e2 0)) e2)
-        ((and (= kind (p/AM-VIEW-TEXT-FIELD))
-              (= (ui/vnode-get-i32 vn (p/AM-PROP-FIELD-ID)) 0))
-         (p/AM-ERR-INVALID))
-        ((and (= kind (p/AM-VIEW-NATIVE))
-              (= (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-KIND))) 0))
-         (p/AM-ERR-INVALID))
-        (t (vnode-binds-err profile kind (ui/vnode-binds vn))))))
-
-  ;; Admit LayoutNodes depth-first (LazyList rows included), threading the aggregate
-  ;; AM_PROP_NATIVE_CONFIG byte count; returns (error-or-0 . aggregate-bytes).
-  (def- profile-admit-nodes ((profile i64) (ns (list lay/LayoutNode)) (agg i64)) -> (pair i64 i64)
+  ;; Admit LayoutNodes depth-first (LazyList rows included) with the am_rt_mk_str / am_rt_mk_vnode rules
+  ;; (lay/vnode-profile-err, skipped when admit is false), threading the aggregate AM_PROP_NATIVE_CONFIG byte
+  ;; count; returns (error-or-0 . aggregate-bytes).
+  (def- profile-admit-nodes ((profile i64) (admit bool) (ns (list lay/LayoutNode)) (agg i64)) -> (pair i64 i64)
     (if (null ns)
       (cons 0 agg)
       (let* ((vn (lay/layoutnode-vnode (car ns)))
-             (e (vnode-profile-err profile vn)))
+             (e (if admit (lay/vnode-profile-err profile vn) 0)))
         (if (not (= e 0))
           (cons e agg)
-          (let ((r (profile-admit-nodes profile (lay/layoutnode-children (car ns))
+          (let ((r (profile-admit-nodes profile admit (lay/layoutnode-children (car ns))
                                         (+ agg (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-CONFIG)))))))
-            (if (= (car r) 0) (profile-admit-nodes profile (cdr ns) (cdr r)) r))))))
+            (if (= (car r) 0) (profile-admit-nodes profile admit (cdr ns) (cdr r)) r))))))
 
   ;; Collect presentation root LayoutNodes in stack order.
   (def- pres-root-nodes ((pres (list (tuple i64 lay/LayoutNode i64 str))) (acc (list lay/LayoutNode)))
@@ -610,14 +530,15 @@
     (or (null pres)
         (and (cod/utf8-valid? (at (car pres) 3)) (pres-titles-utf8? (cdr pres)))))
 
-  ;; Admit the staged main and presentation trees under profile, reject a non-UTF-8 screen title, then enforce
-  ;; the unconditional aggregate NATIVE_CONFIG cap of the AM_SLAB_MAX tier this engine models (64 KiB, AM_ERR_OOM).
-  (def- validate-profile-all ((profile i64) (root (res/Option lay/LayoutNode))
+  ;; Admit the staged main and presentation trees under profile (unless admit is false: lay/layout-tree already
+  ;; did), reject a non-UTF-8 screen title, then enforce the unconditional aggregate NATIVE_CONFIG cap of the
+  ;; AM_SLAB_MAX tier this engine models (64 KiB, AM_ERR_OOM).
+  (def- validate-profile-all ((profile i64) (admit bool) (root (res/Option lay/LayoutNode))
                               (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
     (let* ((nodes (match root
                     ((res/None) (pres-root-nodes pres nil))
                     ((res/Some rn) (cons rn (pres-root-nodes pres nil)))))
-           (r (profile-admit-nodes profile nodes 0)))
+           (r (profile-admit-nodes profile admit nodes 0)))
       (cond
         ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
         ((not (= (car r) 0)) (res/Err (car r)))
@@ -1644,7 +1565,7 @@
           (dry-run-props-i32 profile (cdr ps) acc)))))
 
   ;; Dry-run count and validate string props into packed (bytes << 20 | ops), or -1 on fallback; their UTF-8
-  ;; was already admitted by validate-profile-all.
+  ;; was already admitted (validate-profile-all or lay/layout-tree).
   (def- dry-run-props-str ((profile i64) (ps (list ui/PropStr)) (is-tf bool) (acc i64)) -> i64
     (if (or (null ps) (< acc 0))
       acc
@@ -1860,12 +1781,13 @@
          (res/Ok (make-reconcileoutput (at out 0) (at out 1) (at out 2) nil next-view-epoch))))))
 
   ;; Reconcile next laid-out tree against prev under profile with the always-resettable check and
-  ;; auto-promotion, after am_rt_mk_vnode/lay_fill-equivalent profile admission of every node.
-  (def reconcile-trees-profile ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
-                                (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
-                                (force-full-reset bool) (next-view-epoch i64)
-                                (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
-    (match (match (validate-profile-all profile next-root next-pres)
+  ;; auto-promotion, after am_rt_mk_vnode/lay_fill-equivalent profile admission of every node (admit) or of
+  ;; only the trees' titles and aggregate NATIVE_CONFIG (lay/layout-tree admitted the nodes).
+  (def- reconcile-trees-in ((profile i64) (admit bool) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                            (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                            (force-full-reset bool) (next-view-epoch i64)
+                            (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
+    (match (match (validate-profile-all profile admit next-root next-pres)
              ((res/Err e) (res/Err e))
              ((res/Ok _) (validate-layout-all next-root next-pres)))
       ((res/Err e) (res/Err e))
@@ -1887,6 +1809,22 @@
                  ((res/Ok reset)
                   (reconcile-incremental profile prev next-root next-pres next-view-epoch measure-env-gen
                                          edits (res/Some reset)))))))))))
+
+  ;; Reconcile next laid-out tree against prev under profile with the always-resettable check and
+  ;; auto-promotion, after am_rt_mk_vnode/lay_fill-equivalent profile admission of every node.
+  (def reconcile-trees-profile ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                                (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                                (force-full-reset bool) (next-view-epoch i64)
+                                (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
+    (reconcile-trees-in profile t prev next-root next-pres force-full-reset next-view-epoch measure-env-gen edits))
+
+  ;; reconcile-trees-profile for trees lay/layout-tree laid out under a LayoutCtx of this same profile, which
+  ;; admitted every node (lazy rows included) in construction order: skips only that per-node re-admission.
+  (def reconcile-admitted-trees-profile ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                                         (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                                         (force-full-reset bool) (next-view-epoch i64) (measure-env-gen i64)
+                                         (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
+    (reconcile-trees-in profile nil prev next-root next-pres force-full-reset next-view-epoch measure-env-gen edits))
 
   ;; Reconcile next laid-out tree against prev under AM_PROFILE_LEGACY_V1.
   (def reconcile-trees ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
