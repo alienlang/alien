@@ -64,7 +64,7 @@
 
 ;; Share precisely the same child twice per level instead of constructing an exponential test fixture.
 (def- (dag v w) ((v v) (left i64)) -> w
-  (if (fx= left 0) (vec-ref (vec 0 v) 1)
+  (if (fx= left 0) (let ((k 1)) (vec-ref (vec 0 v) k))
     (dag (r/some-val (a/asn1-constructed 0 16 (list v v))) (fx- left 1))))
 
 ;; Allocate the 64 MiB string outside the timed region.

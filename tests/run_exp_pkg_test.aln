@@ -40,8 +40,10 @@
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
 ;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
 ;;;         and live bidirectional references against bzip2, xz and Python, also under AArch64 QEMU.
-;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it),
-;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
+;;;   crypto exp.crypto & PQC pure cryptography suites (--strict-types --caps none), standalone compile checks of all 12
+;;;         zero-capability crypto modules (core, field/scalar25519, hash, bitsliced AES, SHA-3, ML-KEM, ML-DSA, SLH-DSA, HPKE),
+;;;         codec memory/scale bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity and linked
+;;;         dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64, [SKIP] without it).
 ;;;   cryptoproto exp.bech32, exp.argon2, exp.noise, and exp.age pure zero-caps compiles (--strict-types --caps none), standards-vector suite
 ;;;         (tests/exp_crypto_proto_test.aln: BIP-173/BIP-350, RFC 7693 BLAKE2b, RFC 9106 Argon2d/2i/2id + PHC, Noise XX/IK/NK, C2SP age v1,
 ;;;         exact SHA-256 parity across -O1/-O2/GC64K/AArch64), and hostile bomb + mutation fuzz suite (tests/exp_crypto_proto_hostile_test.aln).
@@ -1059,12 +1061,60 @@
         (run-linked-crypto-opt repo-dir alien tmp-dir suite marker qemu "-O2")))))
 
 ;; Compile the zero-capability module and run functional crypto checks in native, GC and AArch64 modes.
+(def- crypto-modules ()
+  (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
+        "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
+        "crypto_slhdsa" "crypto_hpke"))
+
+;; Compiles each named pure lib/exp/ crypto module standalone at -O2 with --caps none --strict-types.
+(def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
+  (if (null mods)
+    tally
+    (run-crypto-compiles repo-dir alien tmp-dir (cdr mods)
+      (run-marker-check repo-dir (cat "exp." (car mods) " compiles with --caps none --strict-types -O2")
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" (car mods) ".aln")
+              "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
+        nil nil tally))))
+
+;; Pure tests/crypto/ suites (name file marker): scalar25519, ML-KEM, ML-DSA, and SLH-DSA/HPKE.
+(def- crypto-suites ()
+  (list (list "crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
+        (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")))
+
+;; Runs one pure crypto suite on AArch64 -O2 under qemu-aarch64 with its expected success marker.
+(def- run-crypto-suite-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                         "--file" file "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
+            marker t1)
+          t1)))))
+
+;; Runs each pure tests/crypto/ suite with --strict-types --caps none across -O1/-O2/GC64K and AArch64 -O2.
+(def- run-crypto-suites (repo-dir alien tmp-dir suites tally) (!io !fs-ro !exec)
+  (if (null suites)
+    tally
+    (let* ((entry (car suites))
+           (name (car entry))
+           (file (car (cdr entry)))
+           (marker (car (cdr (cdr entry)))))
+      (run-crypto-suites repo-dir alien tmp-dir (cdr suites)
+        (->> tally
+          (run-modes repo-dir alien (cat name " --strict-types --caps none") file
+            (list "--strict-types" "--caps" "none") marker (all-modes))
+          (run-crypto-suite-a64 repo-dir alien tmp-dir name file marker))))))
+
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-marker-check repo-dir "exp.crypto compiles with --caps none --strict-types -O2"
-      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/crypto.aln"
-            "--bin" (sh/path-join tmp-dir "crypto_core"))
-      nil nil)
+    (run-crypto-compiles repo-dir alien tmp-dir (crypto-modules))
     (run-modes repo-dir alien "exp_crypto --strict-types --caps none" "tests/exp_crypto_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/exp_crypto_mem_test.aln"
@@ -1072,6 +1122,7 @@
     (run-modes repo-dir alien "exp_crypto Base64 small-to-medium latency (64 B..32 KiB)" "tests/exp_crypto_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CRYPTO_SCALE_OK" (list 'o2))
     (run-pure-a64 repo-dir alien tmp-dir "exp_crypto" "tests/exp_crypto_test.aln")
+    (run-crypto-suites repo-dir alien tmp-dir (crypto-suites))
     (run-linked-crypto repo-dir alien tmp-dir "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203 adversarial vectors")
     (run-linked-crypto repo-dir alien tmp-dir "sha256_hw_parity_test" "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks")
     (run-linked-crypto repo-dir alien tmp-dir "ct_dudect_linked" "PASS linked smoke (no timing claim)")))
