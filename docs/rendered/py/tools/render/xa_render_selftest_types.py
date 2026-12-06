@@ -3022,7 +3022,7 @@ def xar_st_t12_sym_vecn_refine(td):
         )
     )
 
-# Dispatch one numbered self-test case (1..49) in an isolated temp directory for `--st-case` worker subprocesses.
+# Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -3124,6 +3124,10 @@ def xar_st_run_one(idx, td):
         return xar_st_t11_fix_or_defaults(td)
     elif al_equal(__xar_case_k, 49):
         return xar_st_t12_sym_vecn_refine(td)
+    elif al_equal(__xar_case_k, 50):
+        return xar_st_swift(td)
+    elif al_equal(__xar_case_k, 51):
+        return xar_st_kotlin(td)
     else:
         return None
 
@@ -3228,7 +3232,7 @@ def xar_st_collect(i, n, td, rmap, all_ok, nskip):
                 print(("[FAIL] self-test case " + str(i) + " exited rc=" + str(rc)))
             return xar_st_collect(al_wrap((i + 1)), n, td, rmap, (al_bool(al_num_eq(rc, 0)) if al_truthy(all_ok) else None), al_wrap((nskip + skp)))
 
-# Orchestrate all 49 built-in `--self-test` cases (53 reported checks), report optional-tool skip counts and elapsed
+# Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
 # time, clean up the temp dir, and return exit code 0 or 1.
 # !caps: (!io !fs !exec !actors !try)
 def xar_run_self_test():
@@ -3291,12 +3295,14 @@ def xar_run_self_test():
             26,
             27,
             5,
-            11
+            11,
+            50,
+            51
         ]
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 49, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 51, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)

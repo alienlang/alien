@@ -1,0 +1,412 @@
+# [Alien pure view (python) | 13 fns, 0 structs | 4 effectful]
+# effects: sys-exec=2
+from __future__ import annotations
+# Alien semantics helpers used below
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Skip a double-quoted string literal in Swift/Kotlin source, handling backslash escapes.
+# local
+def xar_st_sk_skip_str(s: str, i: int, n: int) -> int:
+    if (i >= n):
+        return -1
+    elif al_num_eq(al_at(s, i), 92):
+        return xar_st_sk_skip_str(s, al_wrap((i + 2)), n)
+    elif al_num_eq(al_at(s, i), 34):
+        return al_wrap((i + 1))
+    else:
+        return xar_st_sk_skip_str(s, al_wrap((i + 1)), n)
+
+# Skip a backtick-quoted Swift/Kotlin identifier, returning -1 if unterminated.
+# local
+def xar_st_sk_skip_bt(s: str, i: int, n: int) -> int:
+    if (i >= n):
+        return -1
+    elif al_num_eq(al_at(s, i), 96):
+        return al_wrap((i + 1))
+    elif al_num_eq(al_at(s, i), 10):
+        return -1
+    else:
+        return xar_st_sk_skip_bt(s, al_wrap((i + 1)), n)
+
+# Skip a nestable `/* ... */` block comment in Swift/Kotlin, returning -1 if unterminated.
+# local
+def xar_st_sk_skip_blk(s: str, i: int, n: int, depth: int) -> int:
+    if (depth <= 0):
+        return i
+    elif (al_wrap((i + 1)) >= n):
+        return -1
+    elif (al_num_eq(al_at(s, i), 47) and al_num_eq(al_at(s, al_wrap((i + 1))), 42)):
+        return xar_st_sk_skip_blk(s, al_wrap((i + 2)), n, al_wrap((depth + 1)))
+    elif (al_num_eq(al_at(s, i), 42) and al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
+        return xar_st_sk_skip_blk(s, al_wrap((i + 2)), n, al_wrap((depth - 1)))
+    else:
+        return xar_st_sk_skip_blk(s, al_wrap((i + 1)), n, depth)
+
+# Skip a `// ...` line comment to the next newline or EOF.
+# local
+def xar_st_sk_skip_line(s: str, i: int, n: int) -> int:
+    nl = bytes_find_byte(s, i, 10)
+    if (nl < 0):
+        return n
+    else:
+        return al_wrap((nl + 1))
+
+# Scan Swift/Kotlin source verifying balanced `()`, `[]`, `{}` delimiters outside strings, backticks, and comments.
+# local
+def xar_st_sk_bal_loop(s: str, i: int, n: int, stk) -> bool:
+    if (i >= n):
+        return al_bool((stk is None))
+    else:
+        cc = al_at(s, i)
+        if al_num_eq(cc, 0):
+            return None
+        elif al_num_eq(cc, 34):
+            nxt = xar_st_sk_skip_str(s, al_wrap((i + 1)), n)
+            if (nxt < 0):
+                return None
+            else:
+                return xar_st_sk_bal_loop(s, nxt, n, stk)
+        elif al_num_eq(cc, 96):
+            nxt = xar_st_sk_skip_bt(s, al_wrap((i + 1)), n)
+            if (nxt < 0):
+                return None
+            else:
+                return xar_st_sk_bal_loop(s, nxt, n, stk)
+        elif (al_num_eq(cc, 47) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 47)):
+            return xar_st_sk_bal_loop(s, xar_st_sk_skip_line(s, al_wrap((i + 2)), n), n, stk)
+        elif (al_num_eq(cc, 47) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 42)):
+            nxt = xar_st_sk_skip_blk(s, al_wrap((i + 2)), n, 1)
+            if (nxt < 0):
+                return None
+            else:
+                return xar_st_sk_bal_loop(s, nxt, n, stk)
+        elif (al_num_eq(cc, 40) or al_num_eq(cc, 91) or al_num_eq(cc, 123)):
+            return xar_st_sk_bal_loop(s, al_wrap((i + 1)), n, cons(cc, stk))
+        elif al_num_eq(cc, 41):
+            if (pairp(stk) and al_num_eq(head(stk), 40)):
+                return xar_st_sk_bal_loop(s, al_wrap((i + 1)), n, tail(stk))
+            else:
+                return None
+        elif al_num_eq(cc, 93):
+            if (pairp(stk) and al_num_eq(head(stk), 91)):
+                return xar_st_sk_bal_loop(s, al_wrap((i + 1)), n, tail(stk))
+            else:
+                return None
+        elif al_num_eq(cc, 125):
+            if (pairp(stk) and al_num_eq(head(stk), 123)):
+                return xar_st_sk_bal_loop(s, al_wrap((i + 1)), n, tail(stk))
+            else:
+                return None
+        else:
+            return xar_st_sk_bal_loop(s, al_wrap((i + 1)), n, stk)
+
+# Verify that rendered Swift or Kotlin source has balanced delimiters and zero NUL bytes.
+def xar_st_sk_balanced_p(s: str) -> bool:
+    return (xar_st_sk_bal_loop(s, 0, al_len(s), None) if (al_len(s) > 0) else None)
+
+# Build a standalone compile-clean Alien fixture suitable for external `swiftc -parse` and `kotlinc` verification.
+# local
+def xar_st_sk_standalone_src() -> str:
+    return (";; Counter state struct.\n" + "(struct State (count i64))\n" + ";; Recursive tree ADT.\n" + "(data Tree (Leaf (v i64)) (Node (l Tree) (r Tree)))\n" + ";; Generic option ADT.\n" + "(data (Option a) (None) (Some (val a)))\n" + "(type PosI64 (i64 n (> n 0)))\n" + "(type NoSlash (str s (not (equal s \"/*\"))))\n" + "(type OptUnion (? (or str i64)))\n" + ";; Start the counter at zero.\n" + "(def init () -> State (make-State 0))\n" + ";; Private helper with refinement and let*.\n" + "(def- bump ((s State) (delta i64 (>= delta 0))) -> (i64 (>= result 0))\n" + "  (let* ((c (State-count s))\n" + "         (f (lambda ((x i64)) -> i64 (+ x delta))))\n" + "    (funcall f c)))\n" + ";; ADT match with :when guard.\n" + "(def unwrap-pos ((o (Option i64)) (fallback i64)) -> i64\n" + "  (match o\n" + "    (None fallback)\n" + "    ((Some v) :when (> v 0) v)\n" + "    ((Some _) fallback)))\n" + ";; Simple unguarded ADT match.\n" + "(def tree-sum ((tr Tree)) -> i64\n" + "  (match tr\n" + "    ((Leaf v) v)\n" + "    ((Node l r) (+ (tree-sum l) (tree-sum r)))))\n" + ";; Cond, effects, bool params, wildcard params, and keyword identifiers.\n" + "(def classify ((default i64) (in i64) (val i64) (when i64) (flag bool) (_ i64)) -> str !io\n" + "  (progn\n" + "    (print \"$100\")\n" + "    (if flag\n" + "      \"flag\"\n" + "      (cond\n" + "        ((let ((y default)) (< y in)) \"lo\")\n" + "        ((= val when) \"eq\")\n" + "        (t \"hi\")))))\n" + "(def collections ((xs (vec i64)) (m (map str i64)) (p (tuple str i64))) -> (? i64)\n" + "  (if (> (len xs) 0)\n" + "    (get-or m (car p) 0)\n" + "    nil))\n")
+
+# Build the extended regression fixture covering nested sub-patterns, partial ADT match, quasiquote, recv-match, and bare top-level forms.
+# local
+def xar_st_sk_edge_src() -> str:
+    return ("(struct State (count i64))\n" + "(data (Option a) (None) (Some (val a)))\n" + "(type RegPid (? (pid (list (or str i64)))))\n" + "(def nested-match ((o (Option i64))) -> str\n" + "  (match o\n" + "    ((Some 0) \"zero\")\n" + "    ((Some (or 1 2)) \"small\")\n" + "    ((Some _) \"other\")\n" + "    (None \"none\")))\n" + "(def partial-match ((o (Option i64))) -> i64\n" + "  (match o\n" + "    ((Some v) v)))\n" + "(def qq-demo (x) `(a ,x))\n" + "(def actor-wait () !actors (recv-match (nil 0) (x x) (after 10 -1)))\n" + "(def helpers ((s State) (tag sym) (pr (pair i64 i64)))\n" + "  (let* ((s2 (State-with-count s 9))\n" + "         (ok (State-p s2))\n" + "         (c (case tag ((a b) 1) (else 2))))\n" + "    (match pr\n" + "      ((cons h tail) (+ h (+ tail c)))\n" + "      (_ (if ok 1 0)))))\n" + "(print \"top\")\n")
+
+# Build the mobile UI fixture modeled on `examples/mobile/counter.aln`.
+# local
+def xar_st_sk_mobile_src() -> str:
+    return ("(struct State (count i64))\n" + ";; Start the counter at zero on a fresh app instance.\n" + "(def init () -> State (make-State 0))\n" + ";; Increment only on the counter button's committed tap binding.\n" + "(def update ((s State) (ev Event))\n" + "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n" + ";; Keep widget identities stable.\n" + "(def view ((s State))\n" + "  (let ((st (make-style -1 -1 0 16))\n" + "        (button-style (make-style 1536 704 0 0)))\n" + "    (v-vstack 1 st\n" + "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n" + "           (v-button 3 button-style \"Increment\" 1)))))\n")
+
+# Optional external `swiftc -parse` check; emits `[SKIP]` when `swiftc` is unavailable.
+# local
+# !caps: (!io !fs !exec)
+def xar_st_swift_tool_check(td, code: str) -> bool:
+    swb = xar_which_cached("swiftc", td)
+    if al_equal(swb, ""):
+        xar_skip("swiftc", "swift syntax check", (td + "/x"))
+        return True
+    else:
+        p = xar_path_join(td, "st_check.swift")
+        _w = write_file(p, code)
+        r = sys_exec([swb, "-parse", p], "")
+        xar_safe_unlink(p)
+        return al_bool(al_num_eq(head(r), 0))
+
+# Optional external `kotlinc` check on the standalone fixture; emits `[SKIP]` when `kotlinc` is unavailable.
+# local
+# !caps: (!io !fs !exec)
+def xar_st_kotlin_tool_check(td, code: str) -> bool:
+    ktb = xar_which_cached("kotlinc", td)
+    if al_equal(ktb, ""):
+        xar_skip("kotlinc", "kotlin syntax check", (td + "/x"))
+        return True
+    else:
+        p = xar_path_join(td, "st_check.kt")
+        jar = xar_path_join(td, "st_check.jar")
+        _w = write_file(p, code)
+        r = sys_exec([ktb, p, "-d", jar], "")
+        xar_safe_unlink(p)
+        xar_safe_unlink(jar)
+        return al_bool(al_num_eq(head(r), 0))
+
+# Self-test case 50: Swift renderer (`--lang swift`) core language, regressions (H1-H5/M1-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
+# !caps: (!io !fs !exec)
+def xar_st_swift(td):
+    csrc = xar_st_sk_standalone_src()
+    esrc = xar_st_sk_edge_src()
+    msrc = xar_st_sk_mobile_src()
+    cp = xar_parse_lisp(csrc)
+    ep = xar_parse_lisp(esrc)
+    mp = xar_parse_lisp(msrc)
+    if ((head(cp) is None) or (head(ep) is None) or (head(mp) is None)):
+        return xar_st_report("swift-renderer", None, "self-test source parse error")
+    else:
+        sw1, _d1, _s1, _e1, _l1 = xar_render_program_src(csrc, tail(cp), "swift", None)
+        sw2, _d2, _s2, _e2, _l2 = xar_render_program_src(csrc, tail(cp), "swift", None)
+        sw_ann, _d3, _s3, _e3, _l3 = xar_render_program_src(csrc, tail(cp), "swift", True)
+        sw_edge, _d4, _s4, _e4, _l4 = xar_render_program_src(esrc, tail(ep), "swift", None)
+        sw_mob, _d5, _s5, _e5, _l5 = xar_render_program_src(msrc, tail(mp), "swift", None)
+        det = al_equal(sw1, sw2)
+        bal = (
+            (
+                (xar_st_sk_balanced_p(sw_mob) if al_truthy(xar_st_sk_balanced_p(sw_edge)) else None)
+                if al_truthy(xar_st_sk_balanced_p(sw_ann))
+                else None
+            )
+            if al_truthy(xar_st_sk_balanced_p(sw1))
+            else None
+        )
+        core_ok = xar_has_all(
+            sw1,
+            "// Generated by alien-render --lang swift",
+            "/// Counter state struct.",
+            "struct State {",
+            "let count: Int64",
+            "indirect enum Tree {",
+            "case leaf(Int64)",
+            "case node(Tree, Tree)",
+            "enum Option<A> {",
+            "case none",
+            "case some(A)",
+            "typealias PosI64 = Int64 /* refine n: (> n 0) */",
+            "typealias OptUnion = Any? /* String | Int64 */",
+            "func `init`() -> State {",
+            "return State(count: 0)",
+            "private func bump(_ s: State, _ delta: Int64) -> Int64 {",
+            "precondition(delta >= 0, \"requires contract failed\")",
+            "precondition(result >= 0, \"ensures contract failed\")",
+            "switch o {",
+            "case .none:",
+            "case .some(let v) where v > 0:",
+            "if flag {",
+            "if ({\n",
+            "// !caps: !io",
+            "_ `default`: Int64, _ `in`: Int64",
+            "[Int64]",
+            "[String: Int64]",
+            "(String, Int64)",
+            "-> Int64?"
+        )
+        edge_ok = xar_has_all(
+            sw_edge,
+            "typealias RegPid = Any? /* pid<[Any]> */",
+            "if case Option.some(let _p0) = __match { return _p0 == 0 }",
+            "(_p0 == 1 || _p0 == 2)",
+            "default:\n        fatalError(\"non-exhaustive\")",
+            "[\"a\", x]",
+            "State(count: 9)",
+            "(s2 is State)",
+            "case \"a\", \"b\":"
+        )
+        ann_ok = xar_str_contains_p(sw_ann, "// Alien: (struct state (count i64))")
+        mob_ok = xar_has_all(
+            sw_mob,
+            "struct State {",
+            "func `init`() -> State {",
+            "func update(_ s: State, _ ev: Event) -> Any?",
+            "State(count: 0)",
+            "State(count: s.count + 1)",
+            "evHandlerId(ev) == 1",
+            "vVstack(",
+            "\"Count: \" + String(s.count)",
+            "vButton(3, buttonStyle, \"Increment\", 1)"
+        )
+        tool_ok = (xar_st_swift_tool_check(td, sw_edge) if al_truthy(xar_st_swift_tool_check(td, sw1)) else None)
+        ok = (
+            (
+                (
+                    (
+                        ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                        if al_truthy(edge_ok)
+                        else None
+                    )
+                    if al_truthy(core_ok)
+                    else None
+                )
+                if al_truthy(bal)
+                else None
+            )
+            if al_truthy(det)
+            else None
+        )
+        return xar_st_report(
+            "swift-renderer",
+            ok,
+            (
+                "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI balanced and deterministic"
+                if al_truthy(ok)
+                else xar_st_m_flags(
+                    "det"(det),
+                    "bal"(bal),
+                    "core"(core_ok),
+                    "edge"(edge_ok),
+                    "ann"(ann_ok),
+                    "mob"(mob_ok),
+                    "tool"(tool_ok)
+                )
+            )
+        )
+
+# Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
+# !caps: (!io !fs !exec)
+def xar_st_kotlin(td):
+    csrc = xar_st_sk_standalone_src()
+    esrc = xar_st_sk_edge_src()
+    msrc = xar_st_sk_mobile_src()
+    cp = xar_parse_lisp(csrc)
+    ep = xar_parse_lisp(esrc)
+    mp = xar_parse_lisp(msrc)
+    if ((head(cp) is None) or (head(ep) is None) or (head(mp) is None)):
+        return xar_st_report("kotlin-renderer", None, "self-test source parse error")
+    else:
+        kt1, _d1, _s1, _e1, _l1 = xar_render_program_src(csrc, tail(cp), "kotlin", None)
+        kt2, _d2, _s2, _e2, _l2 = xar_render_program_src(csrc, tail(cp), "kotlin", None)
+        kt_ann, _d3, _s3, _e3, _l3 = xar_render_program_src(csrc, tail(cp), "kotlin", True)
+        kt_edge, _d4, _s4, _e4, _l4 = xar_render_program_src(esrc, tail(ep), "kotlin", None)
+        kt_mob, _d5, _s5, _e5, _l5 = xar_render_program_src(msrc, tail(mp), "kotlin", None)
+        det = al_equal(kt1, kt2)
+        bal = (
+            (
+                (xar_st_sk_balanced_p(kt_mob) if al_truthy(xar_st_sk_balanced_p(kt_edge)) else None)
+                if al_truthy(xar_st_sk_balanced_p(kt_ann))
+                else None
+            )
+            if al_truthy(xar_st_sk_balanced_p(kt1))
+            else None
+        )
+        core_ok = xar_has_all(
+            kt1,
+            "// Generated by alien-render --lang kotlin",
+            "// Counter state struct.",
+            "data class State(val count: Long)",
+            "sealed interface Tree {",
+            "data class Leaf(val v: Long) : Tree",
+            "data class Node(val l: Tree, val r: Tree) : Tree",
+            "sealed interface Option<out A> {",
+            "data object None : Option<Nothing>",
+            "data class Some<out A>(val `val`: A) : Option<A>",
+            "typealias PosI64 = Long /* refine n: (> n 0) */",
+            "typealias OptUnion = Any? /* String | Long */",
+            "fun init(): State {",
+            "return State(0L)",
+            "private fun bump(s: State, delta: Long): Long {",
+            "require(delta >= 0L) { \"requires contract failed\" }",
+            "check(result >= 0L) { \"ensures contract failed\" }",
+            "when (tr) {",
+            "is Tree.Leaf -> {",
+            "is Tree.Node -> {",
+            "o is Option.Some && o.`val` > 0L -> {",
+            "if (flag) {",
+            "// !caps: !io",
+            "println(\"\\$100\")",
+            "`in`: Long, `val`: Long, `when`: Long, flag: Boolean, _unused: Long",
+            "xs.size > 0L",
+            "List<Long>",
+            "Map<String, Long>",
+            "Pair<String, Long>",
+            "): Long?"
+        )
+        edge_ok = xar_has_all(
+            kt_edge,
+            "typealias RegPid = Any? /* pid<List<Any?>> */",
+            "o is Option.Some && o.`val` == 0L -> {",
+            "o is Option.Some && (o.`val` == 1L || o.`val` == 2L) -> {",
+            "else -> {\n            error(\"non-exhaustive\")",
+            "listOf(\"a\", x)",
+            "private fun alInit",
+            "s.copy(count = 9L)",
+            "(s2 is State)",
+            "\"a\", \"b\" -> {"
+        )
+        ann_ok = xar_str_contains_p(kt_ann, "// Alien: (struct state (count i64))")
+        mob_ok = xar_has_all(
+            kt_mob,
+            "data class State(val count: Long)",
+            "fun init(): State {",
+            "State(0L)",
+            "State(s.count + 1L)",
+            "Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)",
+            "vVstack(",
+            "\"Count: \" + s.count.toString()",
+            "vButton(3L, buttonStyle, \"Increment\", 1L)"
+        )
+        tool_ok = xar_st_kotlin_tool_check(td, kt1)
+        ok = (
+            (
+                (
+                    (
+                        ((tool_ok if al_truthy(mob_ok) else None) if al_truthy(ann_ok) else None)
+                        if al_truthy(edge_ok)
+                        else None
+                    )
+                    if al_truthy(core_ok)
+                    else None
+                )
+                if al_truthy(bal)
+                else None
+            )
+            if al_truthy(det)
+            else None
+        )
+        return xar_st_report(
+            "kotlin-renderer",
+            ok,
+            (
+                "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI balanced and deterministic"
+                if al_truthy(ok)
+                else xar_st_m_flags(
+                    "det"(det),
+                    "bal"(bal),
+                    "core"(core_ok),
+                    "edge"(edge_ok),
+                    "ann"(ann_ok),
+                    "mob"(mob_ok),
+                    "tool"(tool_ok)
+                )
+            )
+        )
+
