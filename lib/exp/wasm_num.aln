@@ -246,22 +246,30 @@
 
   ;; Native value of f64 bits (exact; a NaN maps to the native default NaN).
   (def f64-of ((tab f64-vec) (lo i64) (hi i64)) -> f64
+    (f64-of-native tab lo hi))
+
+  ;; Internal, unboxed entry for Wasm arithmetic.
+  (def- f64-of-native ((tab f64-vec) (lo i64) (hi i64)) -> f64
     (let* ((e (fxand (fxshr hi 20) 2047))
            (m (fx+ (fxshl (fxand hi 1048575) 32) lo))
            (mag (cond
-                  ((fx= e 0) (f64* (f64 m) (at tab 0)))
+                  ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 0)))
                   ((fx= e 2047) (if (fx= m 0) (f-inf) (f64- (f-inf) (f-inf))))
-                  (t (f64* (f64 (fx+ m 4503599627370496)) (at tab (fx- e 1)))))))
+                  (t (f64* (f64 (fx+ m 4503599627370496)) (f64-vec-ref tab (fx- e 1)))))))
       (if (fx>= hi 2147483648) (f64* mag -1.0) mag)))
 
   ;; Native value of f32 bits (exact).
   (def f32-of ((tab f64-vec) (b i64)) -> f64
+    (f32-of-native tab b))
+
+  ;; Internal, unboxed entry for Wasm arithmetic.
+  (def- f32-of-native ((tab f64-vec) (b i64)) -> f64
     (let* ((e (fxand (fxshr b 23) 255))
            (m (fxand b 8388607))
            (mag (cond
-                  ((fx= e 0) (f64* (f64 m) (at tab 925)))
+                  ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 925)))
                   ((fx= e 255) (if (fx= m 0) (f-inf) (f64- (f-inf) (f-inf))))
-                  (t (f64* (f64 (fx+ m 8388608)) (at tab (fx+ e 924)))))))
+                  (t (f64* (f64 (fx+ m 8388608)) (f64-vec-ref tab (fx+ e 924)))))))
       (if (fx>= b 2147483648) (f64* mag -1.0) mag)))
 
   ;; Largest k in [lo, hi) with 2^(k-1074) <= a (binary search over the power table).
@@ -269,10 +277,31 @@
     (if (fx<= (fx- hi lo) 1)
       lo
       (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (f64< a (at tab mid)) (exp-search tab a lo mid) (exp-search tab a mid hi)))))
+        (if (f64< a (f64-vec-ref tab mid)) (exp-search tab a lo mid) (exp-search tab a mid hi)))))
+
+  ;; Checks the adjacent result exponents before searching; cancellation and subnormals may fall outside this range.
+  (def- exp-index ((tab f64-vec) (a f64) (hint i64)) -> i64
+    (cond
+      ((or (fx< hint 1) (fx> hint 2095)) (exp-search tab a 0 2098))
+      ((f64< a (f64-vec-ref tab hint))
+       (if (f64< a (f64-vec-ref tab (fx- hint 1))) (exp-search tab a 0 hint) (fx- hint 1)))
+      ((f64< a (f64-vec-ref tab (fx+ hint 1))) hint)
+      ((f64< a (f64-vec-ref tab (fx+ hint 2))) (fx+ hint 1))
+      (t (exp-search tab a (fx+ hint 2) 2098))))
+
+  ;; An exponent estimate from the operand exponents; only exp-index establishes the actual exponent.
+  (def- binary-hint ((op i64) (e1 i64) (e2 i64)) -> i64
+    (fx+ 1074 (case op
+                ((148 162) (fx+ e1 e2))
+                ((149 163) (fx- e1 e2))
+                (else (if (fx> e1 e2) e1 e2)))))
 
   ;; f64 bits of a native value (any NaN becomes the canonical NaN 0x7ff8000000000000).
   (def f64-bits ((tab f64-vec) (x f64)) -> (values i64 i64)
+    (f64-bits-hint tab x 0))
+
+  ;; Uses a checked exponent hint when the input came from arithmetic on known IEEE bit patterns.
+  (def- f64-bits-hint ((tab f64-vec) (x f64) (hint i64)) -> (values i64 i64)
     (cond
       ((not (f64= x x)) (values 0 2146959360))
       ((f64= x 0.0) (if (f64< (f64/ 1.0 x) 0.0) (values 0 2147483648) (values 0 0)))
@@ -282,11 +311,11 @@
               (sb (if neg 2147483648 0)))
          (if (f64= a (f-inf))
            (values 0 (fxor sb 2146435072))
-           (let ((k (fx- (exp-search tab a 0 2098) 1074)))
+           (let ((k (fx- (exp-index tab a hint) 1074)))
              (if (fx>= k -1022)
-               (let ((m (f64->int (f64/ a (at tab (fx+ k 1022))))))
+               (let ((m (f64->int (f64/ a (f64-vec-ref tab (fx+ k 1022))))))
                  (values (fxand m 4294967295) (fxor sb (fxor (fxshl (fx+ k 1023) 20) (fxand (fxshr m 32) 1048575)))))
-               (let ((m (f64->int (f64/ a (at tab 0)))))
+               (let ((m (f64->int (f64/ a (f64-vec-ref tab 0)))))
                  (values (fxand m 4294967295) (fxor sb (fxshr m 32)))))))))))
 
   ;; Rounds a significand right by sh bits (1..62) to nearest, ties to even.
@@ -337,7 +366,11 @@
 
   ;; f32 bits of a native value (rounded to nearest even).
   (def f32-bits ((tab f64-vec) (x f64)) -> i64
-    (bind ((lo i64) (hi i64)) (f64-bits tab x)
+    (f32-bits-hint tab x 0))
+
+  ;; Rounds the exact f64 result with the same ties-to-even encoding and an optional exponent hint.
+  (def- f32-bits-hint ((tab f64-vec) (x f64) (hint i64)) -> i64
+    (bind ((lo i64) (hi i64)) (f64-bits-hint tab x hint)
       (demote-bits lo hi)))
 
   ;; Index of the highest set bit of a nonzero 64-bit pair.
@@ -469,10 +502,10 @@
       ((fx= op 153) (values lo (fxand hi 2147483647)))
       ((fx= op 154) (values lo (fxxor hi 2147483648)))
       ((nan64 lo hi) (values lo (fxor hi 524288)))
-      ((fx= op 159) (f64-bits tab (f64sqrt (f64-of tab lo hi))))
+      ((fx= op 159) (f64-bits-hint tab (f64sqrt (f64-of-native tab lo hi)) 0))
       ((fx>= (fxand (fxshr hi 20) 2047) 1075) (values lo hi))
-      (t (let ((r (round-native (f64-of tab lo hi) (fx- op 155))))
-           (if (f64= r 0.0) (values 0 (fxand hi 2147483648)) (f64-bits tab r))))))
+      (t (let ((r (round-native (f64-of-native tab lo hi) (fx- op 155))))
+           (if (f64= r 0.0) (values 0 (fxand hi 2147483648)) (f64-bits-hint tab r 0))))))
 
   ;; f32 unary operator (0x8b..0x91) on bits.
   (def f32-unop ((tab f64-vec) (op i64) (b i64)) -> i64
@@ -480,10 +513,10 @@
       ((fx= op 139) (fxand b 2147483647))
       ((fx= op 140) (fxxor b 2147483648))
       ((nan32 b) (fxor b 4194304))
-      ((fx= op 145) (f32-bits tab (f64sqrt (f32-of tab b))))
+      ((fx= op 145) (f32-bits-hint tab (f64sqrt (f32-of-native tab b)) 0))
       ((fx>= (fxand (fxshr b 23) 255) 150) b)
-      (t (let ((r (round-native (f32-of tab b) (fx- op 141))))
-           (if (f64= r 0.0) (fxand b 2147483648) (f32-bits tab r))))))
+      (t (let ((r (round-native (f32-of-native tab b) (fx- op 141))))
+           (if (f64= r 0.0) (fxand b 2147483648) (f32-bits-hint tab r 0))))))
 
   ;; f64 binary operator (0xa0..0xa6: add sub mul div min max copysign) on bits.
   (def f64-binop ((tab f64-vec) (op i64) (al i64) (ah i64) (bl i64) (bh i64)) -> (values i64 i64)
@@ -498,9 +531,10 @@
             (values 0 (if (fx= op 164) (fxor ah bh) (fxand ah bh))))
            ((fx= op 164) (if (fx= c 1) (values bl bh) (values al ah)))
            (t (if (fx= c -1) (values bl bh) (values al ah))))))
-      (t (let ((x (f64-of tab al ah))
-               (y (f64-of tab bl bh)))
-           (f64-bits tab (case op (160 (f64+ x y)) (161 (f64- x y)) (162 (f64* x y)) (else (f64/ x y))))))))
+      (t (let ((x (f64-of-native tab al ah))
+               (y (f64-of-native tab bl bh)))
+           (f64-bits-hint tab (case op (160 (f64+ x y)) (161 (f64- x y)) (162 (f64* x y)) (else (f64/ x y)))
+             (binary-hint op (fx- (fxand (fxshr ah 20) 2047) 1023) (fx- (fxand (fxshr bh 20) 2047) 1023)))))))
 
   ;; f32 binary operator (0x92..0x98) on bits (computed in f64 and rounded once, which is exact for f32).
   (def f32-binop ((tab f64-vec) (op i64) (a i64) (b i64)) -> i64
@@ -514,9 +548,10 @@
            ((and (fx= c 0) (fx= (fxand a 2147483647) 0)) (if (fx= op 150) (fxor a b) (fxand a b)))
            ((fx= op 150) (if (fx= c 1) b a))
            (t (if (fx= c -1) b a)))))
-      (t (let ((x (f32-of tab a))
-               (y (f32-of tab b)))
-           (f32-bits tab (case op (146 (f64+ x y)) (147 (f64- x y)) (148 (f64* x y)) (else (f64/ x y))))))))
+      (t (let ((x (f32-of-native tab a))
+               (y (f32-of-native tab b)))
+           (f32-bits-hint tab (case op (146 (f64+ x y)) (147 (f64- x y)) (148 (f64* x y)) (else (f64/ x y)))
+             (binary-hint op (fx- (fxand (fxshr a 23) 255) 127) (fx- (fxand (fxshr b 23) 255) 127)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Value-stack slot and linear-memory lane/bulk helpers
@@ -526,6 +561,7 @@
   (def move-slots ((st !i64-vec) (src i64) (dst i64) (n i64)) -> !i64-vec
     (cond
       ((or (fx<= n 0) (fx= src dst)) st)
+      ((fx= n 1) (put st dst (i64-vec-ref st src)))
       ((fx< dst src) (move-up st src dst 0 n))
       (t (move-down st src dst (fx- n 1)))))
 
@@ -533,14 +569,14 @@
   (def- move-up ((st !i64-vec) (src i64) (dst i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       st
-      (let ((v (at st (fx+ src i))))
+      (let ((v (i64-vec-ref st (fx+ src i))))
         (move-up (put st (fx+ dst i) v) src dst (fx+ i 1) n))))
 
   ;; Descending copy of slots i..0.
   (def- move-down ((st !i64-vec) (src i64) (dst i64) (i i64)) -> !i64-vec
     (if (fx< i 0)
       st
-      (let ((v (at st (fx+ src i))))
+      (let ((v (i64-vec-ref st (fx+ src i))))
         (move-down (put st (fx+ dst i) v) src dst (fx- i 1)))))
 
   ;; Zeroes slots i..n-1.
@@ -550,7 +586,7 @@
   ;; Initializes a frame at fp: zeroes non-parameter locals and stores the return pc and caller fp (the zeroed
   ;; vector is bound first: a put applied directly to a call result would copy the whole stack).
   (def frame-init ((st !i64-vec) (fp i64) (nps i64) (nls i64) (ret i64) (cfp i64)) -> !i64-vec
-    (let (((z !i64-vec) (zero-slots st (fx+ fp nps) (fx+ fp nls))))
+    (let (((z !i64-vec) (if (fx= nps nls) st (zero-slots st (fx+ fp nps) (fx+ fp nls)))))
       (put (put z (fx+ fp nls) ret) (fx+ fp (fx+ nls 1)) cfp)))
 
   ;; Copies the first n slots of src into dst.
@@ -604,10 +640,10 @@
     (cond
       ((fx<= n 0) mem)
       ((and (fx>= n 4) (fx= (fxand d 3) 0) (fx= (fxand s 3) 0))
-       (let ((v (at mem (fxshr s 2))))
+       (let ((v (i32-vec-ref mem (fxshr s 2))))
          (copy-up (put mem (fxshr d 2) v) (fx+ d 4) (fx+ s 4) (fx- n 4))))
-      (t (let* ((b (mem-byte (at mem (fxshr s 2)) s))
-                (l (at mem (fxshr d 2))))
+      (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s))
+                (l (i32-vec-ref mem (fxshr d 2))))
            (copy-up (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
 
   ;; Copies n bytes ending before d+n from those before s+n, downward (for overlapping moves to higher addresses).
@@ -615,12 +651,12 @@
     (cond
       ((fx<= n 0) mem)
       ((and (fx>= n 4) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
-       (let ((v (at mem (fxshr (fx- (fx+ s n) 4) 2))))
+       (let ((v (i32-vec-ref mem (fxshr (fx- (fx+ s n) 4) 2))))
          (copy-down (put mem (fxshr (fx- (fx+ d n) 4) 2) v) d s (fx- n 4))))
       (t (let* ((sa (fx- (fx+ s n) 1))
                 (da (fx- (fx+ d n) 1))
-                (b (mem-byte (at mem (fxshr sa 2)) sa))
-                (l (at mem (fxshr da 2))))
+                (b (mem-byte (i32-vec-ref mem (fxshr sa 2)) sa))
+                (l (i32-vec-ref mem (fxshr da 2))))
            (copy-down (put mem (fxshr da 2) (wr-lane-lo l b (fxand da 3) 1)) d s (fx- n 1))))))
 
   ;; Fills n bytes from d with byte b (lane at a time when aligned).
@@ -629,7 +665,7 @@
       ((fx<= n 0) mem)
       ((and (fx>= n 4) (fx= (fxand d 3) 0))
        (fill-mem (put mem (fxshr d 2) (s32 (fx* b 16843009))) (fx+ d 4) b (fx- n 4)))
-      (t (let ((l (at mem (fxshr d 2))))
+      (t (let ((l (i32-vec-ref mem (fxshr d 2))))
            (fill-mem (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) b (fx- n 1))))))
 
   ;; Copies n bytes of string s from offset o into memory at d (four bytes per lane when aligned).
@@ -639,7 +675,7 @@
       ((and (fx>= n 4) (fx= (fxand d 3) 0))
        (let ((v (fxor (fxor (byte s o) (fxshl (byte s (fx+ o 1)) 8)) (fxor (fxshl (byte s (fx+ o 2)) 16) (fxshl (byte s (fx+ o 3)) 24)))))
          (init-mem (put mem (fxshr d 2) (s32 v)) (fx+ d 4) s (fx+ o 4) (fx- n 4))))
-      (t (let ((l (at mem (fxshr d 2))))
+      (t (let ((l (i32-vec-ref mem (fxshr d 2))))
            (init-mem (put mem (fxshr d 2) (wr-lane-lo l (byte s o) (fxand d 3) 1)) (fx+ d 1) s (fx+ o 1) (fx- n 1))))))
 
   ;; New memory of lanes capacity holding the first n lanes of mem.
