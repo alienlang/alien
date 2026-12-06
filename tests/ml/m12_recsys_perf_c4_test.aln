@@ -91,7 +91,6 @@
     (cond
       ((and (stringp env-bin) (fx> (len env-bin) 0))
        (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin))))
-      ((and (sh/file-p "build/alien-ml-rt") (sh/exec-p "build/alien-ml-rt")) "build/alien-ml-rt")
       (t
        (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
               (gcc (sh/sys-which "gcc"))
@@ -302,7 +301,7 @@
 (def- prepare-pool-leak-lib! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
   (let* ((ldir (sh/path-join tmpdir "pool_lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
-         (_cp (sh/exec-cmd (list "cp" "lib/acr_net.aln" "lib/acr_supervisor.aln" "lib/acr_tls.aln" ldir) ""))
+         (_cp (sh/exec-cmd (list "sh" "-c" "cp lib/acr_*.aln \"\$1\"" "--" ldir) ""))
          (src (read-file "lib/acr_http.aln"))
          (needle "          HttpPoolCmd\n")
          (repl (cat "          HttpPoolCmd\n"

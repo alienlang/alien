@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3120,4 +3120,31 @@ def xa_o2_try_sink_slice(vname, rhs, scope, mset, globs, rhs_shad, body_shad):
                     return None
             else:
                 return None
+
+# Lowercase constructor name of a parameterized impl's target `(C a ...)`, or nil when the target is not one.
+def xa_tr_bimpl_chead(ty):
+    if (pairp(ty) and
+        al_truthy(xa_proper_list_p(ty)) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None))):
+        return string_downcase(str(head(ty)))
+    else:
+        return None
+
+# Metadata record of one `(impl ...)` form for the unit's XIF1 interface: a concrete impl keys its record by the
+# target type, a parameterized one by the target constructor plus its own constraint slot, which is what lets the
+# linker reject two units implementing one trait for one whole constructor.
+def xa_tr_impl_any_meta(f, hdr):
+    if al_truthy(xa_tr_pimpl_form_p(f)):
+        th = nth(2, f)
+        return xa_tr_impl_meta(
+            f,
+            string_downcase(str(head(th))),
+            xa_tr_bimpl_chead((nth(1, th) if pairp(tail(th)) else None)),
+            nth(1, f)
+        )
+    elif (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None)) and pairp(tail(hdr))):
+        return xa_tr_impl_meta(f, string_downcase(str(head(hdr))), xa_tr_tyname(nth(1, hdr)), None)
+    else:
+        return None
 

@@ -1,0 +1,800 @@
+;;; lib/exp/regex_dfa.aln -- Internal to exp.regex: lazily built DFAs over the forward and reversed programs
+;;;
+;;; A DFA state is the priority-ordered list of the NFA leaves (consuming, MATCH and pending assertion pcs) live at
+;;; an offset, as in RE2: the forward program keeps leftmost-first order and cuts lower-priority threads at an
+;;; accepted MATCH, so its last accepting offset is the end of the leftmost-first match, and the reversed program
+;;; run backwards from that end with longest-match semantics finds its start. Assertions that need the byte after
+;;; an offset stay pending in the state and are re-run in place when that byte arrives, so the order equals the
+;;; Pike VM's. Transitions are cached in a dense table over byte classes (plus a final-newline and an edge symbol)
+;;; inside the caller's unique i64-vec; the cache grows to a cap and is cleared when full, so a search stays
+;;; O(N * M) and costs one table load per byte once its states are cached. Not a public API.
+
+(module exp.regex_dfa
+  (import exp.regex_syntax :as sx)
+  (export Dfa dfa-of dfa-words dfa-setup dfa-find dfa-match-start dfa-yes-no dfa-last dfa-stop dfa-base)
+
+  ;; DFA context of one pattern: forward and reversed programs (instructions, class tables), the class of each byte,
+  ;; the symbol count (byte classes, final newline, edge), each symbol's representative byte and context class, the
+  ;; forward literal prefix and single first byte, forward anchoring and the larger program size.
+  (struct Dfa (fcode i64-vec) (fctab str) (rcode i64-vec) (rctab str) (bcls str) (nsym i64) (rep str) (sctx str)
+    (lit str) (pf1 i64) (anch bool) (mm i64))
+
+  ;; Per-transition constants: program, class tables, representative bytes, symbol, left and right context classes,
+  ;; context of the next state, direction, whether a MATCH may be accepted, and the two stamp generations.
+  (struct Tx (code i64-vec) (ctab str) (rep str) (sym i64) (l i64) (r i64) (nctx i64) (fwd bool) (acc bool) (g1 i64)
+    (g2 i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte classes
+  ;; ---------------------------------------------------------------------------
+  ;; The class vector holds the class of each byte (0..255), the class count at 256, a renumbering scratch area at
+  ;; 257..768, seen-byte flags at 769..1024 and seen-table flags from 1025.
+
+  ;; True for an ASCII word byte [A-Za-z0-9_].
+  (def- word-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+  ;; True when byte b is in the set of a refinement: kind 0 the class table at off of ctab, 1 the byte off, 2 words.
+  (def- in-set ((kind i64) (ctab str) (off i64) (b i64)) -> bool
+    (cond
+      ((fx= kind 0) (fx= (byte ctab (fx+ off b)) 1))
+      ((fx= kind 1) (fx= b off))
+      (t (word-byte-p b))))
+
+  ;; Clears the renumbering scratch words from i to the end of the area.
+  (def- scratch-reset ((cv !i64-vec) (i i64)) -> !i64-vec
+    (if (fx> i 768) cv (scratch-reset (put cv i -1) (fx+ i 1))))
+
+  ;; Splits every class at byte b and above into its members inside and outside one set, numbering the new classes
+  ;; in order of their smallest byte; next is the next new class number.
+  (def- refine-loop ((cv !i64-vec) (kind i64) (ctab str) (off i64) (b i64) (next i64)) -> !i64-vec
+    (if (fx> b 255)
+      (put cv 256 next)
+      (let* ((key (fx+ 257 (fx+ (fx* 2 (at cv b)) (if (in-set kind ctab off b) 1 0))))
+             (id (at cv key)))
+        (if (fx>= id 0)
+          (refine-loop (put cv b id) kind ctab off (fx+ b 1) next)
+          (refine-loop (put (put cv key next) b next) kind ctab off (fx+ b 1) (fx+ next 1))))))
+
+  ;; Classes refined by one set.
+  (def- refine ((cv !i64-vec) (kind i64) (ctab str) (off i64)) -> !i64-vec
+    (refine-loop (scratch-reset cv 257) kind ctab off 0 0))
+
+  ;; Refines the classes by the set of each consuming instruction from pc on, each distinct byte or table once.
+  (def- refine-prog ((cv !i64-vec) (code i64-vec) (ctab str) (pc i64) (m i64)) -> !i64-vec
+    (if (fx>= pc m)
+      cv
+      (let* ((o (fx* 3 pc))
+             (op (at code o))
+             (a (at code (fx+ o 1))))
+        (cond
+          ((and (fx= op 0) (fx= (at cv (fx+ 769 a)) 0))
+           (refine-prog (refine (put cv (fx+ 769 a) 1) 1 ctab a) code ctab (fx+ pc 1) m))
+          ((and (fx= op 1) (fx= (at cv (fx+ 1025 (fxshr a 8))) 0))
+           (refine-prog (refine (put cv (fx+ 1025 (fxshr a 8)) 1) 0 ctab a) code ctab (fx+ pc 1) m))
+          (t (refine-prog cv code ctab (fx+ pc 1) m))))))
+
+  ;; Byte classes of a program: bytes that every consuming instruction, the newline tests and the word-byte tests
+  ;; treat alike share a class.
+  (def- classes ((code i64-vec) (ctab str) (m i64)) -> !i64-vec
+    (let* (((cv0 !i64-vec) (i64-vec-make (fx+ 1025 (fx+ (fxshr (len ctab) 8) 1)) 0))
+           ((cv !i64-vec) (put cv0 256 1)))
+      (refine-prog (refine (refine cv 1 ctab 10) 2 ctab 0) code ctab 0 m)))
+
+  ;; The class of each byte as a 256-byte string.
+  (def- cls-string ((cv !i64-vec) (b i64) (out !strbuf)) -> str
+    (if (fx> b 255)
+      (strbuf-to-str out)
+      (let ((c (at cv b)))
+        (cls-string cv (fx+ b 1) (strbuf-push-byte! out c)))))
+
+  ;; Representative bytes of the classes: the smallest member of each, in class order (classes are numbered by
+  ;; their smallest member), then a newline for the final-newline symbol and 0 for the edge symbol.
+  (def- rep-string ((bcls str) (b i64) (next i64) (out !strbuf)) -> str
+    (cond
+      ((fx> b 255) (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! out 10) 0)))
+      ((fx= (byte bcls b) next) (rep-string bcls (fx+ b 1) (fx+ next 1) (strbuf-push-byte! out b)))
+      (t (rep-string bcls (fx+ b 1) next out))))
+
+  ;; Context class of each symbol: 1 newline, 2 word byte, 3 other byte, then 4 for the final newline and 0 for the
+  ;; edge of the text.
+  (def- ctx-string ((rep str) (i i64) (nbc i64) (out !strbuf)) -> str
+    (if (fx>= i nbc)
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! out 4) 0))
+      (let ((b (byte rep i)))
+        (ctx-string rep (fx+ i 1) nbc
+                    (strbuf-push-byte! out (cond
+                                             ((fx= b 10) 1)
+                                             ((word-byte-p b) 2)
+                                             (t 3)))))))
+
+  ;; DFA context of a compiled pattern (byte classes come from the forward program, whose sets the reversed one
+  ;; shares).
+  (def dfa-of ((c sx/Compiled)) -> Dfa
+    (let* ((fw (sx/compiled-fwd c))
+           (rv (sx/compiled-rev c))
+           ((cv !i64-vec) (classes (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw)))
+           (nbc (at cv 256))
+           (bcls (cls-string cv 0 (strbuf-new 256)))
+           (rep (rep-string bcls 0 0 (strbuf-new (fx+ nbc 2))))
+           (sctx (ctx-string rep 0 nbc (strbuf-new (fx+ nbc 2)))))
+      (make-dfa (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-code rv) (sx/prog-ctab rv) bcls (fx+ nbc 2) rep sctx
+                (sx/prog-lit fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (if (fx> (sx/prog-m fw) (sx/prog-m rv))
+                                                                      (sx/prog-m fw)
+                                                                      (sx/prog-m rv)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Memory layout
+  ;; ---------------------------------------------------------------------------
+  ;; The DFA lives in its caller's unique i64-vec: words 16..95 are its header and its regions start at the offset
+  ;; passed to dfa-setup: two stamp areas (the offset being left and the next one), the closure stack, the state
+  ;; under construction (its key), the open-addressing state index, per-state (key offset, key length), the key
+  ;; arena and the transition table (one row of nsym entries per state). A key is a header word (bit 0 reversed
+  ;; program, bit 1 full match, bit 2 no empty match, context class from bit 3) and the state's leaves in priority
+  ;; order, the restart mark last for an unanchored search. A table entry is -1 when unknown, the target row's
+  ;; offset when plain, or -2 - (row * 8 + flags) when the transition accepts (1), dies (2) or enters an idle start
+  ;; state the prefilter may skip (4).
+
+  ;; Header word: states cached.
+  (def- h-nst () -> i64 16)
+
+  ;; Header word: state capacity.
+  (def- h-cap () -> i64 17)
+
+  ;; Header word: key arena words used.
+  (def- h-aused () -> i64 18)
+
+  ;; Header word: key arena size.
+  (def- h-asz () -> i64 19)
+
+  ;; Header word: last stamp generation.
+  (def- h-gen () -> i64 20)
+
+  ;; Header word: index size (a power of two).
+  (def- h-hsz () -> i64 21)
+
+  ;; Header word: offset of the stamps of the offset being left.
+  (def- h-st1 () -> i64 22)
+
+  ;; Header word: offset of the stamps of the next offset.
+  (def- h-st2 () -> i64 23)
+
+  ;; Header word: offset of the closure stack.
+  (def- h-stk () -> i64 24)
+
+  ;; Header word: offset of the state under construction.
+  (def- h-new () -> i64 25)
+
+  ;; Header word: offset of the state index.
+  (def- h-hash () -> i64 26)
+
+  ;; Header word: offset of the per-state key offsets and lengths.
+  (def- h-info () -> i64 27)
+
+  ;; Header word: offset of the key arena.
+  (def- h-arena () -> i64 28)
+
+  ;; Header word: offset of the transition table.
+  (def- h-tab () -> i64 29)
+
+  ;; Header word: result entry of the last transition or start computation.
+  (def- h-res () -> i64 30)
+
+  ;; Header word: words of the state under construction (its header word included).
+  (def- h-nnew () -> i64 31)
+
+  ;; Header word: flags of the transition being computed (1 accepted, 2 cut, 4 thread before restart, 8 pending
+  ;; assertion, 16 restart reached).
+  (def- h-fl () -> i64 32)
+
+  ;; Header word: search result (forward match end or reverse match start, -1 for none).
+  (def- h-last () -> i64 33)
+
+  ;; Header word: cache clears so far.
+  (def- h-clr () -> i64 34)
+
+  ;; Header word: 1 when idle start states are flagged for the prefilter.
+  (def- h-pf () -> i64 35)
+
+  ;; Header word: 1 when a forward search stops at its first accepting offset (yes/no searches).
+  (def- h-early () -> i64 36)
+
+  ;; Header word: offset where the last forward search stopped (no thread of the search lives past it).
+  (def- h-stop () -> i64 39)
+
+  ;; Header word: hash computed by key-hash.
+  (def- h-t1 () -> i64 37)
+
+  ;; Header word: index slot found by probe.
+  (def- h-t2 () -> i64 38)
+
+  ;; Header word: first word of the start-state cache (40 forward slots, then 5 reverse ones).
+  (def- h-start () -> i64 40)
+
+  ;; Leaf standing for the restart thread of an unanchored search (above every pc).
+  (def- restart-mark () -> i64 1048576)
+
+  ;; Start-cache value of a slot not computed yet.
+  (def- no-entry () -> i64 -3)
+
+  ;; Most states a cache holds before it is cleared.
+  (def- max-cap () -> i64 2048)
+
+  ;; Most key arena words a cache holds before it is cleared.
+  (def- max-arena () -> i64 262144)
+
+  ;; Offset of the result word, which dfa-find and dfa-match-start set.
+  (def dfa-last () -> i64 33)
+
+  ;; Offset of the word where dfa-find leaves the offset its scan stopped at.
+  (def dfa-stop () -> i64 39)
+
+  ;; First word after the header, where a caller with no other memory places the DFA regions.
+  (def dfa-base () -> i64 96)
+
+  ;; Words of the fixed regions (stamps, stack, state under construction) for program size mm.
+  (def- fixed-words ((mm i64)) -> i64
+    (fx+ (fx* 2 mm) (fx+ (fx+ (fx* 3 mm) 16) (fx+ mm 4))))
+
+  ;; Words of the growable regions for cap states, asz arena words and nsym symbols.
+  (def- grow-words ((cap i64) (asz i64) (nsym i64)) -> i64
+    (fx+ (fx* 6 cap) (fx+ asz (fx* cap nsym))))
+
+  ;; Initial key arena size for program size mm.
+  (def- asz0 ((mm i64)) -> i64
+    (fx* 32 (if (fx< mm 30) (fx+ mm 4) 34)))
+
+  ;; Words the DFA regions take initially.
+  (def dfa-words ((d Dfa)) -> i64
+    (fx+ (fixed-words (dfa-mm d)) (grow-words 32 (asz0 (dfa-mm d)) (dfa-nsym d))))
+
+  ;; Sets words from i up to end of mem to v.
+  (def- fill ((mem !i64-vec) (i i64) (end i64) (v i64)) -> !i64-vec
+    (if (fx>= i end) mem (fill (put mem i v) (fx+ i 1) end v)))
+
+  ;; Writes the offsets of the growable regions after fixed-end for cap states and asz arena words.
+  (def- set-grow-offsets ((mem !i64-vec) (fixed-end i64) (cap i64) (asz i64)) -> !i64-vec
+    (let* ((hsz (fx* 4 cap))
+           (info (fx+ fixed-end hsz))
+           (arena (fx+ info (fx* 2 cap))))
+      (put (put (put (put (put (put (put mem (h-cap) cap) (h-asz) asz) (h-hsz) hsz) (h-hash) fixed-end) (h-info) info)
+                (h-arena) arena)
+           (h-tab) (fx+ arena asz))))
+
+  ;; Initializes the DFA header and regions of mem from offset base (mem holds dfa-words words from there); pf
+  ;; enables the prefilter on idle start states.
+  (def dfa-setup ((d Dfa) (mem !i64-vec) (base i64) (pf bool)) -> !i64-vec
+    (let* ((mm (dfa-mm d))
+           (st2 (fx+ base mm))
+           (stk (fx+ st2 mm))
+           (nw (fx+ stk (fx+ (fx* 3 mm) 16)))
+           (fixed-end (fx+ nw (fx+ mm 4)))
+           ((m1 !i64-vec) (put (put (put (put (put (put (put (put mem (h-nst) 0) (h-aused) 0) (h-gen) 0) (h-st1) base)
+                                              (h-st2) st2)
+                                         (h-stk) stk)
+                                    (h-new) nw)
+                               (h-pf) (if pf 1 0)))
+           ((m2 !i64-vec) (fill (set-grow-offsets m1 fixed-end 32 (asz0 mm)) (h-start) 96 (no-entry))))
+      (fill m2 fixed-end (fx+ fixed-end 128) -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cache: index, growth and clearing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sets h-t1 to the hash of the words of mem from i to end, accumulated in h.
+  (def- key-hash ((mem !i64-vec) (i i64) (end i64) (h i64)) -> !i64-vec
+    (if (fx>= i end)
+      (put mem (h-t1) (fxand (fxxor h (fxshr h 17)) 1152921504606846975))
+      (let ((w (at mem i)))
+        (key-hash mem (fx+ i 1) end (fxand (fx+ (fx* h 1000003) w) 1152921504606846975)))))
+
+  ;; Sets h-t2 to the index slot holding the state whose key is the n words at k, or the empty slot where it
+  ;; belongs, probing from slot i.
+  (def- probe ((mem !i64-vec) (k i64) (n i64) (i i64)) -> !i64-vec
+    (let ((id (at mem (fx+ (at mem (h-hash)) i))))
+      (if (fx< id 0)
+        (put mem (h-t2) i)
+        (let* ((io (fx+ (at mem (h-info)) (fx* 2 id)))
+               (same-len (fx= (at mem (fx+ io 1)) n))
+               (ko (fx+ (at mem (h-arena)) (at mem io)))
+               (mask (fx- (at mem (h-hsz)) 1)))
+          (if same-len (probe-cmp mem k n i ko 0) (probe mem k n (fxand (fx+ i 1) mask)))))))
+
+  ;; Compares the key at k with the stored key at ko from word j: equal keys end the probe at slot i, a difference
+  ;; continues it at the next slot.
+  (def- probe-cmp ((mem !i64-vec) (k i64) (n i64) (i i64) (ko i64) (j i64)) -> !i64-vec
+    (cond
+      ((fx>= j n) (put mem (h-t2) i))
+      ((fx= (at mem (fx+ k j)) (at mem (fx+ ko j))) (probe-cmp mem k n i ko (fx+ j 1)))
+      (t (let ((mask (fx- (at mem (h-hsz)) 1)))
+           (probe mem k n (fxand (fx+ i 1) mask))))))
+
+  ;; Sets h-t2 to the index slot of the key of n words at k (see probe).
+  (def- slot-of ((mem !i64-vec) (k i64) (n i64)) -> !i64-vec
+    (let* (((m1 !i64-vec) (key-hash mem k (fx+ k n) 0))
+           (h (at m1 (h-t1)))
+           (mask (fx- (at m1 (h-hsz)) 1)))
+      (probe m1 k n (fxand h mask))))
+
+  ;; Re-enters states id..nst-1 into a fresh index.
+  (def- reindex ((mem !i64-vec) (id i64) (nst i64)) -> !i64-vec
+    (if (fx>= id nst)
+      mem
+      (let* ((io (fx+ (at mem (h-info)) (fx* 2 id)))
+             (ko (fx+ (at mem (h-arena)) (at mem io)))
+             (kn (at mem (fx+ io 1)))
+             ((m1 !i64-vec) (slot-of mem ko kn))
+             (sl (fx+ (at m1 (h-hash)) (at m1 (h-t2)))))
+        (reindex (put m1 sl id) (fx+ id 1) nst))))
+
+  ;; Entry e with its row moved by delta.
+  (def- move-entry ((e i64) (delta i64)) -> i64
+    (cond
+      ((fx>= e 0) (fx+ e delta))
+      ((fx>= e -5) e)
+      (t (let ((v (fx- -2 e))) (fx- -2 (fx+ (fx* (fx+ (fxshr v 3) delta) 8) (fxand v 7)))))))
+
+  ;; Copies n words from offset from of src to offset to of dst (moving table entries by delta when it is not 0),
+  ;; then the regions listed in rs as (from to n delta) quadruples.
+  (def- copy-regions ((src !i64-vec) (dst !i64-vec) (rs (list i64)) (from i64) (to i64) (n i64) (delta i64)) -> !i64-vec
+    (cond
+      ((fx> n 0)
+       (let ((w (at src from)))
+         (copy-regions src (put dst to (if (fx= delta 0) w (move-entry w delta))) rs (fx+ from 1) (fx+ to 1) (fx- n 1)
+                       delta)))
+      ((null rs) dst)
+      (t (let ((r2 (cdr rs)))
+           (copy-regions src dst (cdr (cdr (cdr r2))) (car rs) (car r2) (car (cdr r2)) (car (cdr (cdr r2))))))))
+
+  ;; Copies n words of mem from offset from to the non-overlapping offset to.
+  (def- copy-within ((mem !i64-vec) (from i64) (to i64) (n i64)) -> !i64-vec
+    (if (fx<= n 0)
+      mem
+      (let ((w (at mem from)))
+        (copy-within (put mem to w) (fx+ from 1) (fx+ to 1) (fx- n 1)))))
+
+  ;; Moves the start-cache entries from slot i by delta.
+  (def- move-starts ((mem !i64-vec) (i i64) (delta i64)) -> !i64-vec
+    (if (fx>= i 96)
+      mem
+      (let ((e (at mem i)))
+        (move-starts (if (fx= e (no-entry)) mem (put mem i (move-entry e delta))) (fx+ i 1) delta))))
+
+  ;; mem with room for cap2 states and asz2 arena words: a new vector with the caller's words, the header and the
+  ;; fixed regions copied, the state info, keys and table rows moved (row offsets adjusted) and the index rebuilt.
+  (def- grow ((d Dfa) (mem !i64-vec) (cap2 i64) (asz2 i64)) -> !i64-vec
+    (let* ((nsym (dfa-nsym d))
+           (fixed-end (at mem (h-hash)))
+           (nst (at mem (h-nst)))
+           (info (at mem (h-info)))
+           (arena (at mem (h-arena)))
+           (tab (at mem (h-tab)))
+           (aused (at mem (h-aused)))
+           (info2 (fx+ fixed-end (fx* 4 cap2)))
+           (arena2 (fx+ info2 (fx* 2 cap2)))
+           (tab2 (fx+ arena2 asz2))
+           (delta (fx- tab2 tab))
+           ((m0 !i64-vec) (i64-vec-make (fx+ fixed-end (grow-words cap2 asz2 nsym)) 0))
+           ((m1 !i64-vec) (copy-regions mem m0 (list info info2 (fx* 2 nst) 0 arena arena2 aused 0 tab tab2 (fx* nst nsym) delta)
+                                        0 0 fixed-end 0))
+           ((m2 !i64-vec) (fill (set-grow-offsets m1 fixed-end cap2 asz2) fixed-end info2 -1)))
+      (reindex (move-starts m2 (h-start) delta) 0 nst)))
+
+  ;; mem with the cache emptied: no states, no keys, a clear index and start cache (the state under construction
+  ;; is kept).
+  (def- clear ((mem !i64-vec)) -> !i64-vec
+    (let* ((hash (at mem (h-hash)))
+           (hsz (at mem (h-hsz)))
+           (clr (at mem (h-clr)))
+           ((m1 !i64-vec) (put (put (put mem (h-nst) 0) (h-aused) 0) (h-clr) (fx+ clr 1))))
+      (fill (fill m1 hash (fx+ hash hsz) -1) (h-start) 96 (no-entry))))
+
+  ;; Adds the state under construction (n key words) as a new state in index slot sl and sets h-res to its row.
+  (def- add-state ((d Dfa) (mem !i64-vec) (n i64) (sl i64)) -> !i64-vec
+    (let* ((id (at mem (h-nst)))
+           (nsym (dfa-nsym d))
+           (row (fx+ (at mem (h-tab)) (fx* id nsym)))
+           (io (fx+ (at mem (h-info)) (fx* 2 id)))
+           (au (at mem (h-aused)))
+           (nw (at mem (h-new)))
+           (ar (at mem (h-arena)))
+           (hs (at mem (h-hash)))
+           ((m1 !i64-vec) (copy-within (put (put mem io au) (fx+ io 1) n) nw (fx+ ar au) n))
+           ((m2 !i64-vec) (put (put (put m1 (fx+ hs sl) id) (h-nst) (fx+ id 1)) (h-aused) (fx+ au n)))
+           ((m3 !i64-vec) (fill m2 row (fx+ row nsym) -1)))
+      (put m3 (h-res) row)))
+
+  ;; Interns the state under construction: finds it or adds it, growing the cache or clearing it when full; sets
+  ;; h-res to its row.
+  (def- intern ((d Dfa) (mem !i64-vec)) -> !i64-vec
+    (let* ((k (at mem (h-new)))
+           (n (at mem (h-nnew)))
+           ((m1 !i64-vec) (slot-of mem k n))
+           (sl (at m1 (h-t2)))
+           (id (at m1 (fx+ (at m1 (h-hash)) sl)))
+           (nst (at m1 (h-nst)))
+           (cap (at m1 (h-cap)))
+           (au (at m1 (h-aused)))
+           (asz (at m1 (h-asz)))
+           (tab (at m1 (h-tab))))
+      (cond
+        ((fx>= id 0) (put m1 (h-res) (fx+ tab (fx* id (dfa-nsym d)))))
+        ((and (fx< nst cap) (fx<= (fx+ au n) asz)) (add-state d m1 n sl))
+        ((fx>= nst cap) (if (fx< cap (max-cap)) (intern d (grow d m1 (fx* 2 cap) asz)) (intern d (clear m1))))
+        ((fx< asz (max-arena)) (intern d (grow d m1 cap (fx* 2 asz))))
+        (t (intern d (clear m1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Closures and transitions
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when assertion kind holds between context classes l (before the offset) and r (after it): 0 edge of the
+  ;; text, 1 newline, 2 word byte, 3 other byte, 4 the final newline of the text (kinds as in the NFA compiler).
+  (def- holds ((kind i64) (l i64) (r i64)) -> bool
+    (case kind
+      (1 (fx= l 0))
+      (2 (or (fx= r 0) (fx= r 4)))
+      (3 (or (fx= l 0) (fx= l 1) (fx= l 4)))
+      (4 (or (fx= r 0) (fx= r 1) (fx= r 4)))
+      (5 (not (eq (fx= l 2) (fx= r 2))))
+      (6 (eq (fx= l 2) (fx= r 2)))
+      (else (fx= r 0))))
+
+  ;; True when assertion kind depends only on the side a closure knows: the byte before the offset when forward
+  ;; (\A and multiline ^), the byte after it when reversed ($, multiline $ and \z).
+  (def- known-side-p ((kind i64) (fwd bool)) -> bool
+    (if fwd (or (fx= kind 1) (fx= kind 3)) (or (fx= kind 2) (fx= kind 4) (fx= kind 7))))
+
+  ;; True when consuming instruction pc of tx's program accepts tx's symbol.
+  (def- accepts ((tx Tx) (pc i64)) -> bool
+    (let* ((code (tx-code tx))
+           (o (fx* 3 pc))
+           (b (byte (tx-rep tx) (tx-sym tx))))
+      (if (fx= (at code o) 0) (fx= (at code (fx+ o 1)) b) (fx= (byte (tx-ctab tx) (fx+ (at code (fx+ o 1)) b)) 1))))
+
+  ;; Appends leaf pc to the state under construction.
+  (def- add-leaf ((mem !i64-vec) (pc i64)) -> !i64-vec
+    (let ((n (at mem (h-nnew)))
+          (nw (at mem (h-new))))
+      (put (put mem (fx+ nw n) pc) (h-nnew) (fx+ n 1))))
+
+  ;; Epsilon closure at the next offset of the pcs on the stack above base (top below sp), stamped g2: follows JMP,
+  ;; SPLIT (preferred branch first), SAVE and the assertions its known side decides, and appends consuming, MATCH and
+  ;; undecided assertion pcs as leaves.
+  (def- closure ((tx Tx) (mem !i64-vec) (base i64) (sp i64)) -> !i64-vec
+    (if (fx<= sp base)
+      mem
+      (let* ((q (at mem (fx- sp 1)))
+             (sp1 (fx- sp 1))
+             (si (fx+ (at mem (h-st2)) q)))
+        (if (fx= (at mem si) (tx-g2 tx))
+          (closure tx mem base sp1)
+          (let* ((code (tx-code tx))
+                 (o (fx* 3 q))
+                 (a (at code (fx+ o 1)))
+                 (fl (at mem (h-fl)))
+                 ((m0 !i64-vec) (put mem si (tx-g2 tx))))
+            (case (at code o)
+              (3 (closure tx (put m0 sp1 a) base sp))
+              (4 (closure tx (put (put m0 sp1 (at code (fx+ o 2))) sp a) base (fx+ sp 1)))
+              (5 (closure tx (put m0 sp1 (fx+ q 1)) base sp))
+              (6 (cond
+                   ((not (known-side-p a (tx-fwd tx))) (closure tx (add-leaf (put m0 (h-fl) (fxor fl 8)) q) base sp1))
+                   ((holds a (tx-nctx tx) (tx-nctx tx)) (closure tx (put m0 sp1 (fx+ q 1)) base sp))
+                   (t (closure tx m0 base sp1))))
+              (else (closure tx (add-leaf m0 q) base sp1))))))))
+
+  ;; Closure of pc at the next offset, using the stack from sp.
+  (def- close-at ((tx Tx) (mem !i64-vec) (sp i64) (pc i64)) -> !i64-vec
+    (closure tx (put mem sp pc) sp (fx+ sp 1)))
+
+  ;; Records an accepted MATCH: sets the accepted flag and, in the forward program, the cut flag.
+  (def- accept ((tx Tx) (mem !i64-vec)) -> !i64-vec
+    (let ((fl (at mem (h-fl))))
+      (put mem (h-fl) (fxor fl (if (tx-fwd tx) 3 1)))))
+
+  ;; True when a cut stopped the transition.
+  (def- cut-p ((fl i64)) -> bool
+    (fx= (fxand fl 2) 2))
+
+  ;; True when tx's symbol is a byte (not the edge of the text).
+  (def- byte-sym-p ((tx Tx)) -> bool
+    (fx< (tx-sym tx) (fx- (len (tx-rep tx)) 1)))
+
+  ;; Depth-first walk at the offset being left, both neighbours known, of the pcs on the stack above base (stamped
+  ;; g1): steps consuming leaves over the symbol into the next state, accepts MATCH (stopping at a cut) and follows
+  ;; the assertions that hold.
+  (def- rerun ((tx Tx) (mem !i64-vec) (base i64) (sp i64)) -> !i64-vec
+    (if (fx<= sp base)
+      mem
+      (let* ((q (at mem (fx- sp 1)))
+             (sp1 (fx- sp 1))
+             (si (fx+ (at mem (h-st1)) q)))
+        (if (fx= (at mem si) (tx-g1 tx))
+          (rerun tx mem base sp1)
+          (let* ((code (tx-code tx))
+                 (o (fx* 3 q))
+                 (op (at code o))
+                 (a (at code (fx+ o 1)))
+                 ((m0 !i64-vec) (put mem si (tx-g1 tx))))
+            (case op
+              (3 (rerun tx (put m0 sp1 a) base sp))
+              (4 (rerun tx (put (put m0 sp1 (at code (fx+ o 2))) sp a) base (fx+ sp 1)))
+              (5 (rerun tx (put m0 sp1 (fx+ q 1)) base sp))
+              (6 (if (holds a (tx-l tx) (tx-r tx)) (rerun tx (put m0 sp1 (fx+ q 1)) base sp) (rerun tx m0 base sp1)))
+              (2 (cond
+                   ((not (tx-acc tx)) (rerun tx m0 base sp1))
+                   ((tx-fwd tx) (accept tx m0))
+                   (t (rerun tx (accept tx m0) base sp1))))
+              (else
+               (if (and (byte-sym-p tx) (accepts tx q))
+                 (rerun tx (close-at tx m0 sp1 (at code (fx+ o 2))) base sp1)
+                 (rerun tx m0 base sp1)))))))))
+
+  ;; Steps the leaves of a key from arena word i to end in priority order (a stamped leaf was reached earlier this
+  ;; step); the restart mark seeds a new start thread unless the symbol is the edge.
+  (def- walk ((tx Tx) (mem !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end)
+      mem
+      (let* ((leaf (at mem i))
+             (stk (at mem (h-stk)))
+             (fl (at mem (h-fl)))
+             (nn (at mem (h-nnew)))
+             (st1 (at mem (h-st1))))
+        (cond
+          ((fx= leaf (restart-mark))
+           (if (byte-sym-p tx)
+             (add-leaf (close-at tx (put mem (h-fl) (fxor fl (if (fx> nn 1) 20 16))) stk 0) (restart-mark))
+             mem))
+          ((fx= (at mem (fx+ st1 leaf)) (tx-g1 tx)) (walk tx mem (fx+ i 1) end))
+          (t
+           (let (((m1 !i64-vec) (rerun tx (put mem stk leaf) stk (fx+ stk 1))))
+             (if (cut-p (at m1 (h-fl))) m1 (walk tx m1 (fx+ i 1) end))))))))
+
+  ;; Context class of the byte before offset pos (forward start) or 0 at the start of the text.
+  (def- ctx-before ((d Dfa) (s str) (pos i64)) -> i64
+    (if (fx= pos 0) 0 (byte (dfa-sctx d) (byte (dfa-bcls d) (byte s (fx- pos 1))))))
+
+  ;; Context class of the byte at offset pos (reverse start): 0 at the end, 4 for a final newline.
+  (def- ctx-after ((d Dfa) (s str) (pos i64)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx>= pos n) 0)
+        ((and (fx= pos (fx- n 1)) (fx= (byte s pos) 10)) 4)
+        (t (byte (dfa-sctx d) (byte (dfa-bcls d) (byte s pos)))))))
+
+  ;; Entry of the state under construction (header word hw) after a step with flags fl: dead when it has no leaf,
+  ;; else interned with the accepted and idle flags folded in.
+  (def- finish ((d Dfa) (mem !i64-vec) (hw i64) (fl i64) (idle bool)) -> !i64-vec
+    (let ((acc (fxand fl 1))
+          (nn (at mem (h-nnew)))
+          (nw (at mem (h-new))))
+      (if (fx<= nn 1)
+        (put mem (h-res) (fx- -4 acc))
+        (let* (((m1 !i64-vec) (intern d (put mem nw hw)))
+               (row (at m1 (h-res)))
+               (f2 (fxor acc (if idle 4 0))))
+          (if (fx= f2 0) m1 (put m1 (h-res) (fx- -2 (fx+ (fx* row 8) f2))))))))
+
+  ;; Header word of a next state: program, full-match bit and, when it holds a pending assertion, context ctx.
+  (def- next-hw ((hw i64) (ctx i64) (fl i64)) -> i64
+    (fxor (fxand hw 3) (if (fx= (fxand fl 8) 8) (fxshl ctx 3) 0)))
+
+  ;; Computes the transition of the state at row over symbol sym, records it in the table (unless the cache was
+  ;; cleared meanwhile) and sets h-res to the entry.
+  (def- step ((d Dfa) (mem !i64-vec) (row i64) (sym i64)) -> !i64-vec
+    (let* ((nsym (dfa-nsym d))
+           (id (fx/ (fx- row (at mem (h-tab))) nsym))
+           (io (fx+ (at mem (h-info)) (fx* 2 id)))
+           (ko (fx+ (at mem (h-arena)) (at mem io)))
+           (kn (at mem (fx+ io 1)))
+           (hw (at mem ko))
+           (fwd (fx= (fxand hw 1) 0))
+           (ctx (fxshr hw 3))
+           (sc (byte (dfa-sctx d) sym))
+           (nctx (if (and fwd (fx= sc 4)) 1 sc))
+           (gen (at mem (h-gen)))
+           (clr (at mem (h-clr)))
+           (pfon (fx= (at mem (h-pf)) 1))
+           (acc (and (fx= (fxand hw 4) 0) (or (fx= (fxand hw 2) 0) (fx= sym (fx- nsym 1)))))
+           (tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) sym
+                        (if fwd ctx sc) (if fwd sc ctx) nctx fwd acc (fx+ gen 1) (fx+ gen 2)))
+           ((m1 !i64-vec) (walk tx (put (put (put mem (h-gen) (fx+ gen 2)) (h-nnew) 1) (h-fl) 0) (fx+ ko 1) (fx+ ko kn)))
+           (fl (at m1 (h-fl)))
+           (idle (and fwd pfon (fx= (fxand fl 20) 16)))
+           ((m2 !i64-vec) (finish d m1 (next-hw hw nctx fl) fl idle))
+           (res (at m2 (h-res)))
+           (tab2 (at m2 (h-tab)))
+           (clr2 (at m2 (h-clr))))
+      (if (fx= clr2 clr) (put m2 (fx+ (fx+ tab2 (fx* id nsym)) sym) res) m2)))
+
+  ;; Start state of the forward (prog 0) or reverse (prog 1) program at offset pos: the closure of pc 0 in the
+  ;; context the program knows there, plus the restart mark when restart; cached per kind and context. Sets h-res
+  ;; to its entry (idle-flagged when the prefilter may skip it).
+  (def- start-state ((d Dfa) (s str) (mem !i64-vec) (prog i64) (pos i64) (noempty bool) (full bool) (restart bool))
+    -> !i64-vec
+    (let* ((fwd (fx= prog 0))
+           (ctx (if fwd (ctx-before d s pos) (ctx-after d s pos)))
+           (slot (if fwd
+                   (fx+ (h-start) (fx+ ctx (fx* 5 (fx+ (if noempty 1 0) (fx+ (if full 2 0) (if restart 4 0))))))
+                   (fx+ (h-start) (fx+ 40 ctx))))
+           (cached (at mem slot)))
+      (if (not (fx= cached (no-entry)))
+        (put mem (h-res) cached)
+        (let* ((gen (fx+ (at mem (h-gen)) 1))
+               (stk (at mem (h-stk)))
+               (pfon (fx= (at mem (h-pf)) 1))
+               (tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) 0 ctx
+                            ctx ctx fwd t gen gen))
+               ((m1 !i64-vec) (close-at tx (put (put (put mem (h-gen) gen) (h-nnew) 1) (h-fl) 0) stk 0))
+               ((m2 !i64-vec) (if restart (add-leaf m1 (restart-mark)) m1))
+               (fl (at m2 (h-fl)))
+               (hw (fxor prog (fxor (if full 2 0) (fxor (if noempty 4 0) (if (fx= (fxand fl 8) 8) (fxshl ctx 3) 0)))))
+               ((m3 !i64-vec) (finish d m2 hw 0 (and restart (not noempty) pfon)))
+               (e (at m3 (h-res))))
+          (put m3 slot e)))))
+
+  ;; Row of a plain or flagged entry (not unknown, not dead).
+  (def- row-of ((e i64)) -> i64
+    (if (fx>= e 0) e (fxshr (fx- -2 e) 3)))
+
+  ;; True for the entry of a dead state (no thread left).
+  (def- dead-p ((e i64)) -> bool
+    (and (fx< e 0) (fx>= e -5)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Forward search
+  ;; ---------------------------------------------------------------------------
+
+  ;; Next offset at or after pos where a match can start according to the literal prefix or first byte, or -1
+  ;; (pos itself when the pattern has neither).
+  (def- candidate ((d Dfa) (s str) (pos i64)) -> i64
+    (let ((lit (dfa-lit d)))
+      (cond
+        ((fx>= pos (len s)) -1)
+        ((fx>= (len lit) 2) (string-find s lit pos))
+        ((fx>= (dfa-pf1 d) 0) (bytes-find-byte s pos (dfa-pf1 d)))
+        (t pos))))
+
+  ;; Forward loop at pos in the state at row: follows plain cached transitions and hands any other entry to f-entry.
+  (def- f-run ((d Dfa) (s str) (cls str) (mem !i64-vec) (pos i64) (n1 i64) (row i64)) -> !i64-vec
+    (if (fx< pos n1)
+      (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
+        (cond
+          ((fx>= e 0) (f-run d s cls mem (fx+ pos 1) n1 e))
+          ((fx= e -1)
+           (let* (((m1 !i64-vec) (step d mem row (byte cls (byte s pos))))
+                  (e1 (at m1 (h-res))))
+             (f-entry d s cls m1 pos n1 e1)))
+          (t (f-entry d s cls mem pos n1 e))))
+      (f-tail d s cls mem pos n1 row)))
+
+  ;; Continues after the transition with entry e out of offset pos: records an accepting offset (stopping there in a
+  ;; yes/no search), stops when the state dies and lets the prefilter skip from an idle start state.
+  (def- f-entry ((d Dfa) (s str) (cls str) (mem !i64-vec) (pos i64) (n1 i64) (e i64)) -> !i64-vec
+    (if (fx>= e 0)
+      (f-run d s cls mem (fx+ pos 1) n1 e)
+      (let* ((v (fx- -2 e))
+             (fl (fxand v 7))
+             (early (fx= (at mem (h-early)) 1))
+             ((m1 !i64-vec) (if (fx= (fxand fl 1) 1) (put mem (h-last) pos) mem)))
+        (cond
+          ((and (fx= (fxand fl 1) 1) early) m1)
+          ((fx= (fxand fl 2) 2) (put m1 (h-stop) (fx+ pos 1)))
+          ((fx= (fxand fl 4) 4) (f-skip d s cls m1 (fx+ pos 1) n1 (fxshr v 3)))
+          (t (f-run d s cls m1 (fx+ pos 1) n1 (fxshr v 3)))))))
+
+  ;; In the idle start state at row at offset pos: jumps to the next prefilter candidate (in its own start state),
+  ;; or ends the search when there is none.
+  (def- f-skip ((d Dfa) (s str) (cls str) (mem !i64-vec) (pos i64) (n1 i64) (row i64)) -> !i64-vec
+    (let ((q (candidate d s pos)))
+      (cond
+        ((fx< q 0) (if (fx< pos (len s)) (put mem (h-stop) pos) (f-run d s cls mem pos n1 row)))
+        ((fx= q pos) (f-run d s cls mem pos n1 row))
+        (t
+         (let* (((m1 !i64-vec) (start-state d s mem 0 q nil nil t))
+                (e (at m1 (h-res))))
+           (f-run d s cls m1 q n1 (row-of e)))))))
+
+  ;; The last steps of a forward search at pos >= n1: the final newline (when the text ends with one), then the edge
+  ;; of the text, whose accepting entry means a match ends at the end.
+  (def- f-tail ((d Dfa) (s str) (cls str) (mem !i64-vec) (pos i64) (n1 i64) (row i64)) -> !i64-vec
+    (let* ((n (len s))
+           (sym (if (fx< pos n) (fx- (dfa-nsym d) 2) (fx- (dfa-nsym d) 1)))
+           (e0 (at mem (fx+ row sym)))
+           ((m1 !i64-vec) (if (fx= e0 -1) (step d mem row sym) (put mem (h-res) e0)))
+           (e (at m1 (h-res)))
+           (fl (if (fx>= e 0) 0 (fxand (fx- -2 e) 7)))
+           (early (fx= (at m1 (h-early)) 1))
+           ((m2 !i64-vec) (if (fx= (fxand fl 1) 1) (put m1 (h-last) pos) m1)))
+      (cond
+        ((fx>= pos n) (put m2 (h-stop) n))
+        ((and (fx= (fxand fl 1) 1) early) m2)
+        ((fx= (fxand fl 2) 2) (put m2 (h-stop) (fx+ pos 1)))
+        (t (f-tail d s cls m2 (fx+ pos 1) n1 (row-of e))))))
+
+  ;; Runs a forward search from offset pos in the start state with entry e.
+  (def- f-start ((d Dfa) (s str) (mem !i64-vec) (pos i64) (e i64)) -> !i64-vec
+    (let* ((n (len s))
+           (n1 (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (fx- n 1) n)))
+      (cond
+        ((dead-p e) (put mem (h-stop) pos))
+        ((and (fx< e 0) (fx= (fxand (fx- -2 e) 4) 4)) (f-skip d s (dfa-bcls d) mem pos n1 (row-of e)))
+        (t (f-run d s (dfa-bcls d) mem pos n1 (row-of e))))))
+
+  ;; Leftmost-first forward search of s from offset pos (an empty match at pos is not accepted when noempty):
+  ;; afterwards word dfa-last holds the end of the first match, or -1 when there is none, and word dfa-stop the
+  ;; offset where the scan stopped.
+  (def dfa-find ((d Dfa) (s str) (mem !i64-vec) (pos i64) (noempty bool)) -> !i64-vec
+    (let (((m0 !i64-vec) (put (put (put mem (h-last) -1) (h-early) 0) (h-stop) pos)))
+      (if (and (dfa-anch d) (fx> pos 0))
+        m0
+        (let* (((m1 !i64-vec) (start-state d s m0 0 pos noempty nil (not (dfa-anch d))))
+               (e (at m1 (h-res))))
+          (f-start d s m1 pos e)))))
+
+  ;; True when DFA d matches somewhere in s (or all of s when full), stopping at the first accepting offset.
+  (def dfa-yes-no ((d Dfa) (s str) (full bool)) -> bool
+    (let* ((base (dfa-base))
+           (restart (and (not full) (not (dfa-anch d))))
+           (pf (and restart (or (fx> (len (dfa-lit d)) 0) (fx>= (dfa-pf1 d) 0))))
+           ((m0 !i64-vec) (dfa-setup d (i64-vec-make (fx+ base (dfa-words d)) 0) base pf))
+           ((m1 !i64-vec) (start-state d s (put (put m0 (h-last) -1) (h-early) 1) 0 0 nil full restart))
+           (e (at m1 (h-res)))
+           ((m2 !i64-vec) (f-start d s m1 0 e)))
+      (fx>= (at m2 (h-last)) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reverse search
+  ;; ---------------------------------------------------------------------------
+
+  ;; Symbol of the byte before offset pos for a backwards step: its class, or the final-newline symbol.
+  (def- sym-before ((d Dfa) (s str) (pos i64)) -> i64
+    (if (and (fx= pos (len s)) (fx= (byte s (fx- pos 1)) 10))
+      (fx- (dfa-nsym d) 2)
+      (byte (dfa-bcls d) (byte s (fx- pos 1)))))
+
+  ;; Backward loop at pos in the state at row, stepping over s[pos - 1] down to offset lo.
+  (def- r-run ((d Dfa) (s str) (cls str) (mem !i64-vec) (pos i64) (lo i64) (row i64)) -> !i64-vec
+    (if (fx> pos lo)
+      (let ((e (at mem (fx+ row (byte cls (byte s (fx- pos 1)))))))
+        (if (fx>= e 0)
+          (r-run d s cls mem (fx- pos 1) lo e)
+          (let* (((m1 !i64-vec) (if (fx= e -1) (step d mem row (byte cls (byte s (fx- pos 1)))) (put mem (h-res) e)))
+                 (e1 (at m1 (h-res))))
+            (r-entry d s cls m1 pos lo e1))))
+      (r-tail d s mem lo row)))
+
+  ;; Continues after the backwards step with entry e out of offset pos: an accepting entry means a match starts at
+  ;; pos; a dead one ends the search.
+  (def- r-entry ((d Dfa) (s str) (cls str) (mem !i64-vec) (pos i64) (lo i64) (e i64)) -> !i64-vec
+    (if (fx>= e 0)
+      (r-run d s cls mem (fx- pos 1) lo e)
+      (let* ((v (fx- -2 e))
+             ((m1 !i64-vec) (if (fx= (fxand v 1) 1) (put mem (h-last) pos) mem)))
+        (if (fx= (fxand v 2) 2) m1 (r-run d s cls m1 (fx- pos 1) lo (fxshr v 3))))))
+
+  ;; The step at the lower bound lo: over the edge of the text at 0, else over s[lo - 1] (whose result only tells
+  ;; whether a match starts at lo).
+  (def- r-tail ((d Dfa) (s str) (mem !i64-vec) (lo i64) (row i64)) -> !i64-vec
+    (let* ((sym (if (fx= lo 0) (fx- (dfa-nsym d) 1) (sym-before d s lo)))
+           (e0 (at mem (fx+ row sym)))
+           ((m1 !i64-vec) (if (fx= e0 -1) (step d mem row sym) (put mem (h-res) e0)))
+           (e (at m1 (h-res))))
+      (if (and (fx< e 0) (fx= (fxand (fx- -2 e) 1) 1)) (put m1 (h-last) lo) m1)))
+
+  ;; Start of the leftmost match that ends at offset e, no earlier than lo: the reversed program runs backwards from
+  ;; e and keeps its smallest accepting offset; afterwards word dfa-last holds it.
+  (def dfa-match-start ((d Dfa) (s str) (mem !i64-vec) (e i64) (lo i64)) -> !i64-vec
+    (let* (((m1 !i64-vec) (start-state d s (put mem (h-last) -1) 1 e nil nil nil))
+           (e0 (at m1 (h-res))))
+      (cond
+        ((dead-p e0) m1)
+        ((and (fx= e (len s)) (fx> e lo) (fx= (byte s (fx- e 1)) 10))
+         (let* ((row (row-of e0))
+                (sym (fx- (dfa-nsym d) 2))
+                (x (at m1 (fx+ row sym)))
+                ((m2 !i64-vec) (if (fx= x -1) (step d m1 row sym) (put m1 (h-res) x)))
+                (e2 (at m2 (h-res))))
+           (r-entry d s (dfa-bcls d) m2 e lo e2)))
+        (t (r-run d s (dfa-bcls d) m1 e lo (row-of e0)))))))
