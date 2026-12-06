@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 25 structs | 110 effectful]
+// [Alien pure view (go) | 189 fns, 28 structs | 113 effectful]
 // effects: spawn=12
 package acr_grpc
 
@@ -159,7 +159,7 @@ func alUnquote(x any) any { return x }
 
 // module acr_grpc
 
-// export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
+// export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcunaryfnof, grpcstreamfnof, grpcroutesof, make-grpcroutesof, grpcroutesof-unary, grpcroutesof-stream, grpcunarym, make-grpcunarym, grpcunarym-f, grpcstreamm, make-grpcstreamm, grpcstreamm-f, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
 
 // import acr_net as net
 
@@ -380,8 +380,20 @@ func makeGrpcstatus(status int64, message string, trailers map[string]string) Gr
 	return GrpcStatus{Status: status, Message: message, Trailers: trailers}
 }
 
-// Unary method implementation: (request bytes, metadata) -> GrpcReply.
-type GrpcUnaryFn = func(string, map[string]string) GrpcReply
+// Unary method implementation: (request bytes, metadata) -> GrpcReply, publishing its own effects !e.
+type GrpcUnaryFnOf = func(string, map[string]string) GrpcReply
+
+// Unary handler at the default ACR handler effects, for callers naming the type without an !e.
+type GrpcUnaryFn = GrpcUnaryFnOf
+
+// One registered unary method; the nominal wrapper keeps route maps free of raw callback containers.
+type GrpcUnaryM struct {
+	F GrpcUnaryFnOf
+}
+
+func makeGrpcunarym(f GrpcUnaryFnOf) GrpcUnaryM {
+	return GrpcUnaryM{F: f}
+}
 
 // Handle given to a server-streaming handler for sending response messages with grpc-emit.
 type GrpcEmitter struct {
@@ -394,18 +406,34 @@ func makeGrpcemitter(coord AlPid[GsMsg], sid int64, me AlPid[GsAck]) GrpcEmitter
 	return GrpcEmitter{Coord: coord, Sid: sid, Me: me}
 }
 
-// Server-streaming method implementation: (request bytes, metadata, emitter) -> GrpcStatus.
-type GrpcStreamFn = func(string, map[string]string, GrpcEmitter) GrpcStatus
+// Server-streaming method implementation: (request, metadata, emitter) -> GrpcStatus, effects !e.
+type GrpcStreamFnOf = func(string, map[string]string, GrpcEmitter) GrpcStatus
 
-// Route tables keyed by "/<service>/<method>" for unary and server-streaming methods.
-type GrpcRoutes struct {
-	Unary map[string]GrpcUnaryFn
-	Stream map[string]GrpcStreamFn
+// Server-streaming handler at the default ACR handler effects.
+type GrpcStreamFn = GrpcStreamFnOf
+
+// One registered server-streaming method, wrapped like GrpcUnaryM.
+type GrpcStreamM struct {
+	F GrpcStreamFnOf
 }
 
-func makeGrpcroutes(unary map[string]GrpcUnaryFn, stream map[string]GrpcStreamFn) GrpcRoutes {
-	return GrpcRoutes{Unary: unary, Stream: stream}
+func makeGrpcstreamm(f GrpcStreamFnOf) GrpcStreamM {
+	return GrpcStreamM{F: f}
 }
+
+// Route tables keyed by "/<service>/<method>"; the covariant !e publishes every handler's effects,
+// so one table may mix pure and effectful methods and the server dispatches them statically.
+type GrpcRoutesOf struct {
+	Unary map[string]GrpcUnaryM
+	Stream map[string]GrpcStreamM
+}
+
+func makeGrpcroutesof(unary map[string]GrpcUnaryM, stream map[string]GrpcStreamM) GrpcRoutesOf {
+	return GrpcRoutesOf{Unary: unary, Stream: stream}
+}
+
+// Route table at the default ACR handler effects.
+type GrpcRoutes = GrpcRoutesOf
 
 // Outcome of a unary call: status code, decoded grpc-message, response message bytes ("" unless OK),
 // initial response headers, and trailers (empty for trailers-only responses).
@@ -435,10 +463,8 @@ func makeGrpcstreamresponse(status int64, message string, messages []string, hea
 }
 
 // Server bounds: message sizes (clamped to the 16 MiB framing limit), streams per connection, RPC
-// lifetime (0 = only grpc-timeout), acceptors (kept for compatibility; TLS servers now run one accept
-// loop with a handshake actor per socket, at most 256 at once), handshake timeout, and the idle budget:
-// a connection with no running handler that makes no request or response progress for idle-ms is
-// closed with GOAWAY, and a stalled incomplete request is cancelled. 256 live connections per server.
+// lifetime (0 = only grpc-timeout), acceptors (compatibility only), handshake timeout, and the idle
+// budget after which a connection with no progress is closed with GOAWAY. 256 connections per server.
 type GrpcServerOpts struct {
 	MaxRecv int64
 	MaxSend int64
@@ -623,9 +649,8 @@ type GsMgrStopped struct {
 
 func (GsMgrStopped) isGsMgrReply() {}
 
-// Per-stream server state: request path, headers and body chunks, receive window accounting,
-// dispatch and watcher, send window, queued response bytes, pending trailers, an emit waiter, the
-// RPC deadline, and when the stream last received request bytes (for stalled-request cancellation).
+// Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
+// response bytes, pending trailers, an emit waiter, the RPC deadline, and the last request-byte time.
 type GsStream struct {
 	Path string
 	Headers map[string]string
@@ -652,15 +677,24 @@ func makeGsstream(path string, headers map[string]string, chunks []string, recvB
 }
 
 // Dispatch thunk of a running server: starts the method registered at path for one stream, in the
-// handler actor itself. The !e parameter publishes the route table's handler capabilities, so the
-// whole connection engine starts handlers statically instead of through a dynamic call.
+// handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
 type GsDispatchOf = func(AlPid[GsMsg], int64, string, string, map[string]string) bool
 
-// Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes
-// (newest first) written once per handled message. progress-at is the last progress event (first
-// SETTINGS, handler start or finish, response DATA, or gs-rx-unit request body bytes); activity counts
-// those events and rx-progress the body bytes since the last unit. watchers holds every live handler
-// watcher, including cancelled ones.
+// What a running server dispatches through: a caller-supplied thunk or a route table (use-routes
+// selects). Both publish their handlers' effects as the covariant !e, so no call here is dynamic.
+type GsDisp struct {
+	Thunk GsDispatchOf
+	Routes GrpcRoutesOf
+	UseRoutes bool
+}
+
+func makeGsdisp(thunk GsDispatchOf, routes GrpcRoutesOf, useRoutes bool) GsDisp {
+	return GsDisp{Thunk: thunk, Routes: routes, UseRoutes: useRoutes}
+}
+
+// Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
+// first), progress-at the last progress event, activity its count, rx-progress the body bytes since
+// the last unit, and watchers every live handler watcher, cancelled ones included.
 type GsConn struct {
 	Tr h2.H2transport
 	Dec h2.Hpackctx
@@ -678,7 +712,7 @@ type GsConn struct {
 	GotSettings bool
 	GoawayIn bool
 	Wbuf []string
-	RoutesDispatch GsDispatchOf
+	RoutesDispatch GsDisp
 	RoutesPaths map[string]bool
 	Opts GrpcServerOpts
 	PeerCert string
@@ -690,7 +724,7 @@ type GsConn struct {
 	Watchers map[AlPid[GsWatchMsg]]bool
 }
 
-func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, routesDispatch GsDispatchOf, routesPaths map[string]bool, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]bool) GsConn {
+func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, routesDispatch GsDisp, routesPaths map[string]bool, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]bool) GsConn {
 	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers}
 }
 
@@ -781,23 +815,49 @@ func grpcStatusError(status int64, message string) GrpcStatus {
 	return makeGrpcstatus(status, message, map[any]any{})
 }
 
-// An empty route table.
-func grpcNewRoutes() GrpcRoutes {
-	return makeGrpcroutes(map[any]any{}, map[any]any{})
+// An empty route table. It is pure, so covariance widens it into whatever effects its methods use.
+func grpcNewRoutes() GrpcRoutesOf {
+	var u map[string]GrpcUnaryM = map[any]any{}
+	var s map[string]GrpcStreamM = map[any]any{}
+	return makeGrpcroutesof(u, s)
+}
+
+// Build a route table from its unary and server-streaming method maps (back-compat constructor).
+// !caps: !e
+func makeGrpcroutes(unary map[string]GrpcUnaryM, stream map[string]GrpcStreamM) GrpcRoutesOf {
+	return makeGrpcroutesof(unary, stream)
+}
+
+// Unary method map of a route table (back-compat accessor).
+// !caps: !e
+func grpcroutesUnary(routes GrpcRoutesOf) map[string]GrpcUnaryM {
+	return grpcroutesofUnary(routes)
+}
+
+// Server-streaming method map of a route table (back-compat accessor).
+// !caps: !e
+func grpcroutesStream(routes GrpcRoutesOf) map[string]GrpcStreamM {
+	return grpcroutesofStream(routes)
 }
 
 // Register a unary method under /<service>/<method> (replacing any method at that path).
-// !caps: (!io !actors !dyn)
-func grpcRouteUnary(routes GrpcRoutes, service string, method string, f GrpcUnaryFn) GrpcRoutes {
+// !caps: !e
+func grpcRouteUnary(routes GrpcRoutesOf, service string, method string, f GrpcUnaryFnOf) GrpcRoutesOf {
 	path := alCat("/", service, "/", method)
-	return makeGrpcroutes(alPut(grpcroutesUnary(routes), path, f), alDel(grpcroutesStream(routes), path))
+	return makeGrpcroutesof(
+		alPut(grpcroutesofUnary(routes), path, makeGrpcunarym(f)),
+		alDel(grpcroutesofStream(routes), path),
+	)
 }
 
 // Register a server-streaming method under /<service>/<method> (replacing any method at that path).
-// !caps: (!io !actors !dyn)
-func grpcRouteStream(routes GrpcRoutes, service string, method string, f GrpcStreamFn) GrpcRoutes {
+// !caps: !e
+func grpcRouteStream(routes GrpcRoutesOf, service string, method string, f GrpcStreamFnOf) GrpcRoutesOf {
 	path := alCat("/", service, "/", method)
-	return makeGrpcroutes(alDel(grpcroutesUnary(routes), path), alPut(grpcroutesStream(routes), path, f))
+	return makeGrpcroutesof(
+		alDel(grpcroutesofUnary(routes), path),
+		alPut(grpcroutesofStream(routes), path, makeGrpcstreamm(f)),
+	)
 }
 
 // Add every key of a method map to a path set.
@@ -813,10 +873,11 @@ func pathSetAdd(ks []string, acc map[string]bool) map[string]bool {
 // Registered method paths of a route table. The connection engine answers unknown methods from
 // this set, so it never has to hold the handlers themselves to know a path exists.
 // local
-func routePaths(routes GrpcRoutes) map[string]bool {
+// !caps: !e
+func routePaths(routes GrpcRoutesOf) map[string]bool {
 	return pathSetAdd(
-		mapKeys(grpcroutesUnary(routes)),
-		pathSetAdd(mapKeys(grpcroutesStream(routes)), map[any]any{}),
+		mapKeys(grpcroutesofUnary(routes)),
+		pathSetAdd(mapKeys(grpcroutesofStream(routes)), map[any]any{}),
 	)
 }
 
@@ -1158,9 +1219,8 @@ func tlsLink(conn *tls.Tlsconnection) *GrpcTlsLink {
 	}
 }
 
-// Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (other acr-tls-accept-opts
-// options such as 'key-kind, 'cipher-pref, 'client-ca-pem, 'require-client-cert, 'timeout-ms apply);
-// nil on timeout, handshake failure, or a client that negotiated no ALPN.
+// Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
+// acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.
 // !caps: (!io !fs-ro !actors !try)
 func grpcH2StartTls(lfd int64, certDer string, key string, opts map[AlSym]string) *GrpcTlsLink {
 	return tlsLink(tls.acrTlsAcceptOpts(lfd, certDer, key, alPut(opts, alSym("alpn"), "h2")))
@@ -1791,26 +1851,33 @@ func grpcEmit(em GrpcEmitter, msg string) bool {
 	return gsAwaitEmit(coord, sid, token, alWrap((token + 60000000000)))
 }
 
-// Run the method registered at path (unary or server-streaming) for stream sid.
-// A legacy untyped route table publishes no handler effects, so this adapter, and only this
-// adapter, pays for the dynamic call; grpc-server-dispatch wraps it into a GsDispatchOf thunk.
+// Run the method registered at path (unary or server-streaming) for stream sid. The route table
+// publishes its handlers' effects through !e, so the call is statically checked and never dynamic.
 // local
-// !caps: (!io !actors !dyn)
-func gsRunHandler(coord AlPid[GsMsg], sid int64, routes GrpcRoutes, path string, req string, md map[string]string) bool {
-	if alHas(grpcroutesUnary(routes), path) {
-		return gsRunUnary(coord, sid, alGet(grpcroutesUnary(routes), path), req, md)
+// !caps: (!io !actors !e)
+func gsRunHandler(coord AlPid[GsMsg], sid int64, routes GrpcRoutesOf, path string, req string, md map[string]string) bool {
+	if alHas(grpcroutesofUnary(routes), path) {
+		return gsRunUnary(coord, sid, grpcunarymF(alGet(grpcroutesofUnary(routes), path)), req, md)
 	} else {
-		return gsRunStream(coord, sid, alGet(grpcroutesStream(routes), path), req, md)
+		return gsRunStream(coord, sid, grpcstreammF(alGet(grpcroutesofStream(routes), path)), req, md)
 	}
 }
 
-// Dispatch thunk of a legacy untyped route table, instantiated at !e = !dyn: the connection engine
-// itself stays free of dynamic calls, and only this closure carries the untyped handlers.
+// Placeholder thunk stored by a route-table dispatch source; it is never called.
 // local
-// !caps: (!io !actors !dyn)
-func gsLegacyDispatch(routes GrpcRoutes) GsDispatchOf {
-	return func(coord AlPid[GsMsg], sid int64, path string, req string, md map[string]string) bool {
-		return gsRunHandler(coord, sid, routes, path, req, md)
+// !caps: !e
+func gsNoDispatch(coord AlPid[GsMsg], sid int64, path string, req string, md map[string]string) bool {
+	return nil
+}
+
+// Start the method a dispatch source names for stream sid, in the handler actor itself.
+// local
+// !caps: (!io !actors !e)
+func gsRunDisp(disp GsDisp, coord AlPid[GsMsg], sid int64, path string, req string, md map[string]string) bool {
+	if alTruthy(gsdispUseRoutes(disp)) {
+		return gsRunHandler(coord, sid, gsdispRoutes(disp), path, req, md)
+	} else {
+		return gsdispThunk(disp)(coord, sid, path, req, md)
 	}
 }
 
@@ -1879,13 +1946,13 @@ func gsWatch(coord AlPid[GsMsg], sid int64, hp AlPid[GsAck]) AlSym {
 // Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
 // local
 // !caps: (!io !actors !e !try)
-func gsSpawnHandler(coord AlPid[GsMsg], sid int64, dispatch GsDispatchOf, path string, req string, md map[string]string) AlPid[GsWatchMsg] {
+func gsSpawnHandler(coord AlPid[GsMsg], sid int64, dispatch GsDisp, path string, req string, md map[string]string) AlPid[GsWatchMsg] {
 	return spawn(
 		func() any {
 			var wme AlPid[GsWatchMsg] = self()
 			var hp AlPid[GsAck] = spawn(
 				func() any {
-					dispatch(coord, sid, path, req, md)
+					gsRunDisp(dispatch, coord, sid, path, req, md)
 					send(wme, GsHandlerFin{})
 					return alSym("done")
 				},
@@ -1959,9 +2026,8 @@ func gsExpire(st GsConn, sid int64, s GsStream) GsConn {
 	}
 }
 
-// Validate a complete request body: exactly one uncompressed message within max-recv is required
-// (anything else is INTERNAL or RESOURCE_EXHAUSTED), then the handler actor starts unless max-streams
-// handlers (cancelled ones included) are still live, which keeps rapid resets bounded.
+// Validate a complete request body (exactly one uncompressed message within max-recv, else INTERNAL or
+// RESOURCE_EXHAUSTED), then start the handler actor unless max-streams handlers are already live.
 // local
 // !caps: (!io !actors !e !try)
 func gsDispatchBody(st GsConn, sid int64, s0 GsStream, body string) GsConn {
@@ -2638,11 +2704,9 @@ func gsWatcherDown(st GsConn, w AlPid[GsWatchMsg]) GsConn {
 	return gsconnWithWatchers(st, alDel(gsconnWatchers(st), w))
 }
 
-// Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
-// the activity count at the last progress mark. A connection with no running handler whose
-// progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
-// half-open streams, PINGs or other control frames it carries. A header block left unfinished
-// (CONTINUATION pending) for 2 s is a connection error, GOAWAY(PROTOCOL_ERROR), busy or not.
+// Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
+// activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
+// header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
 // local
 // !caps: (!io !actors !e !try)
 func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
@@ -2787,7 +2851,7 @@ func gsLoop(st GsConn, reader AlPid[GsReadAck], seen int64) AlSym {
 // increment, then enter the coordinator loop.
 // local
 // !caps: (!io !actors !e !try)
-func gsConnRun(tr h2.H2transport, dispatch GsDispatchOf, paths map[string]bool, opts GrpcServerOpts, peerCert string) AlSym {
+func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]bool, opts GrpcServerOpts, peerCert string) AlSym {
 	var me AlPid[GsMsg] = self()
 	now := net.acrMonotonicNs()
 	until := alWrap((now + 2000000000))
@@ -2838,14 +2902,14 @@ type GsConns = map[AlPid[GsMsg]]h2.H2transport
 // Server manager state: routes, bounds, live connections, and the count of acceptor loops (the h2c
 // accept loop or the TLS handshake pool) that have not reported done.
 type GsMgr struct {
-	RoutesDispatch GsDispatchOf
+	RoutesDispatch GsDisp
 	RoutesPaths map[string]bool
 	Opts GrpcServerOpts
 	Conns GsConns
 	Loops int64
 }
 
-func makeGsmgr(routesDispatch GsDispatchOf, routesPaths map[string]bool, opts GrpcServerOpts, conns GsConns, loops int64) GsMgr {
+func makeGsmgr(routesDispatch GsDisp, routesPaths map[string]bool, opts GrpcServerOpts, conns GsConns, loops int64) GsMgr {
 	return GsMgr{RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, Conns: conns, Loops: loops}
 }
 
@@ -3108,9 +3172,8 @@ func gsHsDrain(hs GsHs, until int64) bool {
 	}
 }
 
-// TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, so silent
-// or slow clients never delay the next accept. At most gs-hs-cap handshakes run at once (excess
-// sockets are closed); once the listener closes, in-flight handshake sockets are closed too.
+// TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, at most
+// gs-hs-cap at once (excess and, once the listener closes, in-flight handshake sockets are closed).
 // local
 // !caps: (!io !fs-ro !actors !try)
 func gsTlsAcceptLoop(lfd int64, cfg tls.Tlsservercfg, tmo int64, mgr AlPid[GsMgrMsg], hs GsHs) AlSym {
@@ -3149,9 +3212,8 @@ func gsTlsAcceptLoop(lfd int64, cfg tls.Tlsservercfg, tmo int64, mgr AlPid[GsMgr
 	}
 }
 
-// Transfer a transport only after acknowledged admission. The manager answers every offer (a stale one, past
-// deadline, with owned nil), so waiting for that answer or its down notice with no racing timeout keeps a single
-// owner: either a coordinator owns tr, or this acceptor closes it.
+// Transfer a transport only after acknowledged admission. The manager answers every offer, so waiting for
+// that answer or its down notice keeps one owner: either a coordinator owns tr, or this acceptor closes it.
 // local
 // !caps: (!io !actors !try)
 func gsHandoff(mgr AlPid[GsMgrMsg], tr h2.H2transport, pc string) bool {
@@ -3213,7 +3275,7 @@ func gsTcpAcceptLoop(lfd int64, mgr AlPid[GsMgrMsg]) AlSym {
 // Spawn the server manager actor expecting loops acceptor-loop done reports.
 // local
 // !caps: (!io !actors !e !try)
-func gsSpawnMgr(dispatch GsDispatchOf, paths map[string]bool, opts GrpcServerOpts, loops int64) AlPid[GsMgrMsg] {
+func gsSpawnMgr(dispatch GsDisp, paths map[string]bool, opts GrpcServerOpts, loops int64) AlPid[GsMgrMsg] {
 	return spawn(
 		func() any {
 			return gsMgrLoop(makeGsmgr(dispatch, paths, opts, map[any]any{}, loops))
@@ -3222,17 +3284,17 @@ func gsSpawnMgr(dispatch GsDispatchOf, paths map[string]bool, opts GrpcServerOpt
 	)
 }
 
-// Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
-// names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
-// method at path in its handler actor. Needs no !dyn, whatever capabilities the handlers use.
+// Bind port (0 picks an ephemeral one) and run an h2c server over a dispatch source; nil when the
+// port cannot be bound.
+// local
 // !caps: (!io !actors !e !try)
-func grpcServerStartDispatchOpts(port int64, dispatch GsDispatchOf, paths map[string]bool, opts GrpcServerOpts) *GrpcServer {
+func gsStartH2c(port int64, disp GsDisp, paths map[string]bool, opts GrpcServerOpts) *GrpcServer {
 	lr := net.acrTcpListenOpt(port)
 	if (lr == nil) {
 		return nil
 	} else {
 		lfd := alHead(lr)
-		mgr := gsSpawnMgr(dispatch, paths, gsNormOpts(opts), 1)
+		mgr := gsSpawnMgr(disp, paths, gsNormOpts(opts), 1)
 		spawn(
 			func() any {
 				monitor(mgr)
@@ -3244,15 +3306,23 @@ func grpcServerStartDispatchOpts(port int64, dispatch GsDispatchOf, paths map[st
 	}
 }
 
+// Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
+// names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
+// method at path in its handler actor. No dynamic dispatch, whatever capabilities the handlers use.
+// !caps: (!io !actors !e !try)
+func grpcServerStartDispatchOpts(port int64, dispatch GsDispatchOf, paths map[string]bool, opts GrpcServerOpts) *GrpcServer {
+	return gsStartH2c(port, makeGsdisp(dispatch, grpcNewRoutes(), nil), paths, opts)
+}
+
 // Start a cleartext h2c gRPC server on port (0 picks an ephemeral port) with explicit bounds.
-// !caps: (!io !actors !dyn !try)
-func grpcServerStartOpts(port int64, routes GrpcRoutes, opts GrpcServerOpts) *GrpcServer {
-	return grpcServerStartDispatchOpts(port, gsLegacyDispatch(routes), routePaths(routes), opts)
+// !caps: (!io !actors !e !try)
+func grpcServerStartOpts(port int64, routes GrpcRoutesOf, opts GrpcServerOpts) *GrpcServer {
+	return gsStartH2c(port, makeGsdisp(gsNoDispatch, routes, true), routePaths(routes), opts)
 }
 
 // Start a cleartext h2c gRPC server with default bounds.
-// !caps: (!io !actors !dyn !try)
-func grpcServerStart(port int64, routes GrpcRoutes) *GrpcServer {
+// !caps: (!io !actors !e !try)
+func grpcServerStart(port int64, routes GrpcRoutesOf) *GrpcServer {
 	return grpcServerStartOpts(port, routes, grpcDefaultServerOpts())
 }
 
@@ -3281,14 +3351,11 @@ func gsHsMs(topts map[AlSym]string, dflt int64) int64 {
 	}
 }
 
-// Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
-// 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
-// mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
-// socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
-// are invalid (an unreadable 'client-ca-pem path included) or the port cannot be bound. Methods are
-// dispatched through the statically effect-checked thunk, exactly as for h2c.
+// Bind port and run a TLS 1.3 ALPN h2 server over a dispatch source: the options are parsed once and
+// one accept loop hands every socket to its own handshake actor. nil on invalid options or bind failure.
+// local
 // !caps: (!io !fs-ro !actors !e !try)
-func grpcServerStartDispatchTlsOpts(port int64, dispatch GsDispatchOf, paths map[string]bool, certDer string, key string, topts map[AlSym]string, opts GrpcServerOpts) *GrpcServer {
+func gsStartTls(port int64, disp GsDisp, paths map[string]bool, certDer string, key string, topts map[AlSym]string, opts GrpcServerOpts) *GrpcServer {
 	o := gsNormOpts(opts)
 	tmo := gsHsMs(topts, grpcserveroptsHandshakeMs(o))
 	cfg := func() any {
@@ -3315,7 +3382,7 @@ func grpcServerStartDispatchTlsOpts(port int64, dispatch GsDispatchOf, paths map
 			return nil
 		} else {
 			lfd := alHead(lr)
-			mgr := gsSpawnMgr(dispatch, paths, o, 1)
+			mgr := gsSpawnMgr(disp, paths, o, 1)
 			spawn(
 				func() any {
 					monitor(mgr)
@@ -3328,12 +3395,20 @@ func grpcServerStartDispatchTlsOpts(port int64, dispatch GsDispatchOf, paths map
 	}
 }
 
-// Start a TLS 1.3 ALPN h2 gRPC server from a legacy untyped route table, with explicit bounds.
-// !caps: (!io !fs-ro !actors !dyn !try)
-func grpcServerStartTlsOpts(port int64, routes GrpcRoutes, certDer string, key string, topts map[AlSym]string, opts GrpcServerOpts) *GrpcServer {
-	return grpcServerStartDispatchTlsOpts(
+// Start a TLS 1.3 ALPN h2 gRPC server dispatching through a statically effect-checked thunk: cert-der
+// and key (32-byte Ed25519 seed or P-256 scalar per 'key-kind) plus acr-tls-accept-opts options
+// ('cipher-pref, 'client-ca-pem, 'require-client-cert for mTLS, 'timeout-ms); ALPN is always "h2".
+// !caps: (!io !fs-ro !actors !e !try)
+func grpcServerStartDispatchTlsOpts(port int64, dispatch GsDispatchOf, paths map[string]bool, certDer string, key string, topts map[AlSym]string, opts GrpcServerOpts) *GrpcServer {
+	return gsStartTls(port, makeGsdisp(dispatch, grpcNewRoutes(), nil), paths, certDer, key, topts, opts)
+}
+
+// Start a TLS 1.3 ALPN h2 gRPC server from a route table, with explicit bounds.
+// !caps: (!io !fs-ro !actors !e !try)
+func grpcServerStartTlsOpts(port int64, routes GrpcRoutesOf, certDer string, key string, topts map[AlSym]string, opts GrpcServerOpts) *GrpcServer {
+	return gsStartTls(
 		port,
-		gsLegacyDispatch(routes),
+		makeGsdisp(gsNoDispatch, routes, true),
 		routePaths(routes),
 		certDer,
 		key,
@@ -3343,8 +3418,8 @@ func grpcServerStartTlsOpts(port int64, routes GrpcRoutes, certDer string, key s
 }
 
 // Start a TLS 1.3 ALPN h2 gRPC server with default bounds.
-// !caps: (!io !fs-ro !actors !dyn !try)
-func grpcServerStartTls(port int64, routes GrpcRoutes, certDer string, key string, topts map[AlSym]string) *GrpcServer {
+// !caps: (!io !fs-ro !actors !e !try)
+func grpcServerStartTls(port int64, routes GrpcRoutesOf, certDer string, key string, topts map[AlSym]string) *GrpcServer {
 	return grpcServerStartTlsOpts(port, routes, certDer, key, topts, grpcDefaultServerOpts())
 }
 
@@ -3353,9 +3428,8 @@ func grpcServerPort(srv GrpcServer) int64 {
 	return grpcserverPort(srv)
 }
 
-// Stop a server: close the listener (waking every acceptor), GOAWAY and close every connection, and
-// wait until acceptors and connections are gone; t when shutdown completed in time. The manager exits right
-// after replying and its down notice is consumed, so the caller's mailbox is left as it was.
+// Stop a server: close the listener, GOAWAY and close every connection, and wait until acceptors and
+// connections are gone; t on a timely shutdown. The caller's mailbox is left exactly as it was.
 // !caps: (!io !actors)
 func grpcServerStop(srv GrpcServer) bool {
 	var me AlPid[GsMgrReply] = self()
@@ -3589,9 +3663,8 @@ type GrpcCallDone struct {
 
 func (GrpcCallDone) isGrpcCallReply() {}
 
-// Use only the time left after H2 admission. Every wait here (admission, response) ends by the deadline and a
-// timed-out request is cancelled without waiting for an answer, so the proxy running this exits right after the
-// deadline and grpc-call-raw can always collect its exit.
+// Use only the time left after H2 admission; every wait here ends by the deadline and a timed-out request
+// is cancelled at once, so the proxy exits right after the deadline and its exit is always collectable.
 // local
 // !caps: (!io !actors)
 func callH2(client h2.H2client, path string, body string, md map[string]string, timeoutP bool, until int64) h2.H2result {
@@ -3645,9 +3718,8 @@ func grpcPathOk(path string) bool {
 	return ((alLen(path) > 0) && (alAt(path, 0) == 47) && alTruthy(pathOkLoop(path, 0, alLen(path))))
 }
 
-// Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
-// passed. The proxy exits right after replying and every wait it makes ends by the deadline, so this is only
-// reached when the scheduler cannot run it for that long.
+// Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
+// proxy exits right after replying, so this is reached only when the scheduler cannot run it for that long.
 // local
 func callReapMs() int64 {
 	return 2000
@@ -3710,9 +3782,8 @@ func callWindDown(proxy AlPid[GrpcCallReply]) h2.H2result {
 	}
 }
 
-// Wait for the proxy's reply until the deadline, consuming its down notice on every path (reply, crash, deadline).
-// A normal exit without a reply means the proxy saw the deadline pass first, so it is DEADLINE_EXCEEDED rather than
-// a failure, whichever of that notice and this actor's own timer arrives first.
+// Wait for the proxy's reply until the deadline, consuming its down notice on every path. A normal exit with
+// no reply means the proxy saw the deadline first, so that is DEADLINE_EXCEEDED rather than a failure.
 // local
 // !caps: (!io !actors)
 func callAwait(proxy AlPid[GrpcCallReply], until int64) h2.H2result {
@@ -3753,8 +3824,7 @@ func callAwait(proxy AlPid[GrpcCallReply], until int64) h2.H2result {
 
 // Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
 // reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
-// reply and down notice are both consumed. H2 owns uploads; it must discard queued outbound DATA if trailers-only
-// finishes a call early.
+// reply and down notice are both consumed.
 // !caps: (!io !actors)
 func grpcCallRaw(c GrpcClient, path string, body string, md map[string]string, timeoutMs int64) GrpcStreamResponse {
 	if (!alTruthy(grpcPathOk(path))) {

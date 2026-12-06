@@ -1,0 +1,35 @@
+;;; tests/web/wasm_rpc_srv.aln -- Live ACR HTTP-encapsulated ALNR v1 server for wasm32-web E2E testing
+;;; Run with: build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf ...
+
+(import result :as res)
+(import exp.web.types :as wt)
+(import exp.web.aln_rpc :as alnr)
+(import exp.web.rpc_dsl :as rpc)
+(import exp.web.server :as srv)
+
+;; Multiply a 61-bit i64 ABV1 payload by 3 and return the 8-byte LE result.
+(def- triple-handler ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+  (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+    ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+    ((res/Ok p1) (res/Ok (bytes-u64 (fx* (car p1) 3))))))
+
+;; Park server main actor until terminated.
+(def- park () -> i64 !actors
+  (recv-match ('never 0)))
+
+;; Start live HTTP-encapsulated ALNR v1 server and announce READY <port> <schema_hash>.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (match (rpc/rpc-service-build "alien.demo.v1" "Math"
+           (list (rpc/make-rpcmethod 1 "triple" (rpc/RpcUnary) (rpc/AuthRead) 2000 t triple-handler)))
+    ((res/Err e) (print e) 1)
+    ((res/Ok svc)
+     (match (srv/web-server-start 0
+              (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                (if (and (equal (wt/webreq-method req) "POST")
+                         (equal (wt/webreq-path req) "/aln-rpc/alien.demo.v1.Math/triple"))
+                  (rpc/rpc-dispatch-alnr-http svc "triple" req env)
+                  (wt/resp-text 404 "Not Found"))))
+       ((res/Err e) (print e) 1)
+       ((res/Ok ws)
+        (print (cat "READY " (str (srv/web-server-port ws)) " " (str (rpc/rpcservice-schema-hash svc))))
+        (park))))))

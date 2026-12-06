@@ -2,6 +2,7 @@
 #define ALIEN_ML_RT_CUDA_QUANT_H
 
 #include "rt_common.h"
+#include "rt_cuda_quant_mma.h"
 
 /* These PTX fragments share the decode and epilogue across the W4 and W8
  * entry points. Slots hold dense row-major tensors. W8 stores signed bytes
@@ -847,7 +848,8 @@ static const char RT_CUDA_QUANT_PTX[] =
     RT_QUANT_MMA("quant_w8a16_mma", "0", "144", "2304",
         RT_QUANT_MMA_W8_SETUP, RT_QUANT_MMA_W8_A, RT_QUANT_MMA_W8_META, RT_QUANT_MMA_W8_STAGE)
     RT_QUANT_GEMM("quant_w4a16_gemm", "1", RT_QUANT_GEMM_W4_META, RT_QUANT_GEMM_W4)
-    RT_QUANT_GEMM("quant_w8a16_gemm", "0", RT_QUANT_GEMM_W8_META, RT_QUANT_GEMM_W8);
+    RT_QUANT_GEMM("quant_w8a16_gemm", "0", RT_QUANT_GEMM_W8_META, RT_QUANT_GEMM_W8)
+    RT_QUANT_MMA_PTX;
 
 #undef RT_QUANT_F32_AT
 #undef RT_QUANT_EPILOGUE
@@ -948,6 +950,31 @@ static bool rt_quant_load(RtState *st, char *errcode, char *errbuf, size_t errsz
             st->cu.cuModuleUnload(mod);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", rt_quant_ops[i].entry, result);
+            return false;
+        }
+    }
+    /* Resolve every tensor-core GEMM entry now so lazy module loading never
+     * happens inside a CUDA Graph capture. Launches look them up by name. */
+    CUresult (*set_attr)(CUfunction, int, int) = NULL;
+    if (st->cu.dl_handle) {
+        void *sym = dlsym(st->cu.dl_handle, "cuFuncSetAttribute");
+        memcpy(&set_attr, &sym, sizeof(set_attr));
+    }
+    for (int i = 0; i < RT_QMMA_COUNT * 2; ++i) {
+        CUfunction probe = NULL;
+        const char *entry = rt_qmma_specs[i / 2].entry[i % 2];
+        uint32_t smem = rt_qmma_specs[i / 2].smem;
+        result = st->cu.cuModuleGetFunction(&probe, mod, entry);
+        const char *what = "cuModuleGetFunction";
+        /* 8 == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: opt in above 48 KB. */
+        if (result == CUDA_SUCCESS && smem > 49152u) {
+            what = "cuFuncSetAttribute";
+            result = set_attr ? set_attr(probe, 8, (int)smem) : (CUresult)801; /* CUDA_ERROR_NOT_SUPPORTED */
+        }
+        if (result != CUDA_SUCCESS) {
+            st->cu.cuModuleUnload(mod);
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "%s(%s) failed: %d", what, entry, result);
             return false;
         }
     }
@@ -1057,6 +1084,64 @@ static int rt_quant_pack(RtState *st, RtQuantOp op, char **arg, int count,
                            params, errcode, errbuf, errsz);
 }
 
+/* Launches one tensor-core spec. GEMM specs tile M x N by BM x BN; decode specs
+ * (threads == 0) tile N by 16 rows and M by BM tokens, splitting K over up to
+ * eight warps with at least two 128-K chunks each. Returns 0 when the grid
+ * does not fit, leaving the caller's fallback path. */
+static int rt_qmma_launch(RtState *st, RtQmmaKernel kid, bool f16, const char *verb, uint32_t m, uint32_t n,
+                          uint32_t k, void **params, char *errcode, char *errbuf, size_t errsz) {
+    const RtQmmaSpec *spec = &rt_qmma_specs[kid];
+    uint32_t threads = spec->threads, smem = spec->smem;
+    uint32_t gx = (m - 1u) / spec->bm + 1u, gy = (n - 1u) / spec->bn + 1u;
+    if (threads == 0) {
+        uint32_t warps = k / 256u;
+        warps = warps < 1u ? 1u : (warps > 8u ? 8u : warps);
+        threads = 32u * warps;
+        smem = warps * (spec->bm / 8u) * 512u;
+        uint32_t tmp = gx;
+        gx = gy;
+        gy = tmp;
+    }
+    if (gy > 65535u || k % spec->bk != 0) return 0;
+    if (!rt_quant_load(st, errcode, errbuf, errsz)) return -1;
+    CUfunction fn = NULL;
+    CUresult result = st->cu.cuModuleGetFunction(&fn, st->cu.quant_mod, spec->entry[f16 ? 1 : 0]);
+    if (result == CUDA_SUCCESS) {
+        result = st->cu.cuLaunchKernel(fn, gx, gy, 1u, threads, 1u, 1u, smem, st->cu.stream, params, NULL);
+    }
+    if (result != CUDA_SUCCESS) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "%s tensor-core launch failed: %d", verb, result);
+        return -1;
+    }
+    st->cuda_launches++;
+    return 1;
+}
+
+/* Picks the tensor-core kernel for M >= 2 half-precision activations with K a
+ * multiple of 32 and 16-byte aligned X and W, or returns RT_QMMA_COUNT. The
+ * shape rules come from A100 sweeps over Llama projection shapes: decode
+ * sizes stream weights through registers, M <= 32 splits K inside the CTA,
+ * mid-size M uses 64 x 32 split-K tiles and prefill-size M uses 128 x 64
+ * tiles at three CTAs per SM unless N is too narrow to fill the SMs. */
+static RtQmmaKernel rt_qmma_select(bool w4, uint32_t dtype, uint32_t m, uint32_t n, uint32_t k,
+                                   uint32_t groups, uint32_t group_shift, CUdeviceptr x, CUdeviceptr w) {
+    if ((dtype != DT_BF16 && dtype != DT_F16) || m < 2 || k % 32 != 0 || (x | w) % 16 != 0 ||
+        (w4 && (uint64_t)n * groups > UINT32_MAX)) {
+        return RT_QMMA_COUNT;
+    }
+    if (m <= 16 && k % 128 == 0 && (!w4 || group_shift == 7)) {
+        if (m <= 8) return w4 ? RT_QMMV_w4_t1 : RT_QMMV_w8_t1;
+        return w4 ? RT_QMMV_w4_t2 : RT_QMMV_w8_t2;
+    }
+    if (w4) {
+        if (m <= 32) return RT_QMMA_w4_skinny;
+        return m >= 256 && n >= 5120 && k <= 4096 ? RT_QMMA_w4_wide : RT_QMMA_w4_mid;
+    }
+    if (m <= 32) return n >= 4096 && k % 128 == 0 ? RT_QMMA_w8_m32 : RT_QMMA_w8_skinny;
+    return m < 256 || n <= 2048 ? RT_QMMA_w8_mid : RT_QMMA_w8_wide;
+}
+
 static int rt_quant_linear(RtState *st, RtQuantOp op, char **arg, int count,
                            char *errcode, char *errbuf, size_t errsz) {
     bool w4 = op == RT_QUANT_W4_GEMV || op == RT_QUANT_W4_GEMM;
@@ -1101,6 +1186,12 @@ static int rt_quant_linear(RtState *st, RtQuantOp op, char **arg, int count,
     CUdeviceptr zero_ptr = w4 ? zero->dev_ptr : 0;
     void *params[] = { &x->dev_ptr, &packed->dev_ptr, &scale->dev_ptr, &zero_ptr, &out->dev_ptr,
                        &bias, &residual, &m, &n, &k, &groups, &group_shift, &dtype };
+    RtQmmaKernel tc = rt_qmma_select(w4, dtype, m, n, k, groups, group_shift, x->dev_ptr, packed->dev_ptr);
+    if (tc != RT_QMMA_COUNT) {
+        int launched = rt_qmma_launch(st, tc, dtype == DT_F16, rt_quant_ops[op].verb, m, n, k, params,
+                                      errcode, errbuf, errsz);
+        if (launched != 0) return launched;
+    }
     /* A single token favors vector GEMV. Batch small aligned tiles to share
      * each packed load across activation rows. */
     if (gemv && m > 1 && dtype != DT_F32 && k % 128 == 0 && (!w4 || group == 128)) {
