@@ -1,4 +1,4 @@
-;;; Exact before/after reproducers for the six MILP numerical review findings.
+;;; Exact before/after reproducers for MILP numerical review and adversarial audit findings.
 (import exp.combopt_limits :as lim)
 (import exp.milp :as m)
 
@@ -6,6 +6,19 @@
 (def- optimum? ((r m/MilpResult) (expected f64) (tol f64)) -> bool
   (match r
     ((m/MilpOptimal value _) (and (not (f64> (f64- value expected) tol)) (not (f64> (f64- expected value) tol))))
+    (_ nil)))
+
+;; Accepts either an exact optimum within tol or an honest fail-closed MilpInvalid, never a wrong status/value.
+(def- optimum-or-invalid? ((r m/MilpResult) (expected f64) (tol f64)) -> bool
+  (match r
+    ((m/MilpInvalid _) t)
+    (_ (optimum? r expected tol))))
+
+;; Accepts either MilpUnbounded or an honest fail-closed MilpInvalid, never a finite optimum or infeasibility.
+(def- unbounded-or-invalid? ((r m/MilpResult)) -> bool
+  (match r
+    ((m/MilpUnbounded) t)
+    ((m/MilpInvalid _) t)
     (_ nil)))
 
 ;; Calls the dense solver with the standard budgets, retaining each fixture's exact data.
@@ -68,7 +81,145 @@
 (def m2c () -> bool
   (optimum? (solve (list 1.0) (list 0.9999999995) (list -1.0) (vec 0.0) (vec 10.0) (list 1)) 0.0 0.0))
 
-;; Every named reproducer must pass, including both alternatives in findings C1, M1 and M2.
+;; R1: big-M integer constraints near the Phase-I cutoff must not self-branch or skip Phase I.
+(def r1 () -> bool
+  (and
+    (optimum? (solve (list -1e12) (list -1.0) (list 1.0) (vec 0.0) (vec 1.0) (list 1)) 1.0 0.0)
+    (optimum? (solve (list -1e13) (list -1.0) (list 1.0) (vec 0.0) (vec 1.0) (list 1)) 1.0 0.0)
+    (optimum? (solve (list -1.0) (list -5e-13) (list 1.0) (vec 0.0) (vec 1.0) (list 1)) 1.0 0.0)
+    (match (solve (list 1.0) (list -5e-13) (list 1.0) (vec 0.0) (vec 1.0) (list 1))
+      ((m/MilpInfeasible) t) (_ nil))))
+
+;; R2: fixed-variable elimination and per-node rescaling keep big-M branches exact.
+(def r2 () -> bool
+  (and
+    (optimum? (solve (list 1e15) (list 999999999999999.0) (list -1.0) (vec 0.0) (vec 1.0) (list 1)) 0.0 0.0)
+    (optimum? (solve (list -1e14 -1.0) (list -1.0) (list 1.0 10.0) (vec 0.0 0.0) (vec 1.0 1.0) (list 1 1)) 1.0 0.0)
+    (optimum? (solve (list -1.0 -1e-14) (list -1e-14) (list 10.0 1.0) (vec 0.0 0.0) (vec 1.0 1.0) (list 1 0)) 1.0 1e-9)
+    (match (solve (list 0.0 -1.0 -1e13 0.0) (list -1.0 -1.0) (list 1.0 1.0)
+             (vec 0.0 0.0) (vec 0.0 2.0) (list 1 1))
+      ((m/MilpInfeasible) t) (_ nil))))
+
+;; R3: snapping a fractional integer coordinate must never accept an infeasible mixed-integer point (exact OPT or fail closed).
+(def r3 () -> bool
+  (optimum-or-invalid? (solve (list 1e6 1.0 -1e13 1e13 1e13 -1e13 1e13 -1.0)
+                         (list 1.0 9999999999999.0 0.0 -1.0) (list 0.0 -1.0)
+                         (vec nil nil) (vec nil 2.0) (list 0 1)) 0.0 1e-9))
+
+;; R4: big-M ill-conditioned rows never accept violated primal points; tiny continuous RHS still solves exactly.
+(def r4 () -> bool
+  (and
+    (optimum-or-invalid? (solve (list 1.0 1e12 -1.0 0.0 0.0 -1.0 0.0 1.0)
+                           (list -1.0 1.0 0.0 0.0) (list -2.0 -3.0)
+                           (vec nil nil) (vec 2.0 2.0) (list 0 0)) 2.0 1e-6)
+    (optimum? (solve (list -1e13) (list -1.0) (list 1.0) (vec 0.0) (vec 1.0) (list 0)) 1e-13 1e-15)))
+
+;; R5: exact rationalized and nudged rays certify unbounded LPs without relative-tolerance false positives.
+(def r5 () -> bool
+  (and
+    (match (solve (list -1.0 3.0 1.0 1.0 -3.0 -1.0) (list 2.0 -2.0) (list -3.0 -2.0 2.0)
+             (vec -1.0 nil -2.0) (vec nil nil 2.0) (list 0 0 0))
+      ((m/MilpUnbounded) t) (_ nil))
+    (match (solve (list -0.8999999999999999 0.3) (list 1e10) (list 0.0 -3.0)
+             (vec nil -1.0) (vec nil nil) (list 0 0))
+      ((m/MilpUnbounded) t) (_ nil))
+    (unbounded-or-invalid? (solve (list -2.0 3.0 3.0 2.0 -3.0 -3.0) (list 1.0 -1.0) (list 0.0 3.0 2.0)
+                             (vec nil -2.0 nil) (vec nil 2.0 2.0) (list 1 0 0)))
+    (unbounded-or-invalid? (solve (list -0.1 -0.30000000000000004 0.0 0.30000000000000004 -0.5 -0.4 -0.5 -0.5 0.1 -0.5 0.1 0.1)
+                             (list 0.5 0.6000000000000001 -0.30000000000000004 0.4) (list 0.2 -0.4 -0.1)
+                             (vec -1.0 nil -1.0) (vec nil nil nil) (list 1 0 1)))))
+
+;; R6: scale-aware primal certificates and subnormal row scaling handle extreme continuous/integer scales.
+(def r6 () -> bool
+  (and
+    (optimum? (solve (list 3.1 7.3 2.7 5.9) (list 1e14 7e13) (list -1.0 -1.0)
+                (vec 0.0 0.0) (vec nil nil) (list 0 0)) -25925925925925.926 1e5)
+    (optimum? (solve (list -0.6 -0.6) (list 1e14 4e14) (list 3.0)
+                (vec nil) (vec 2.0) (list 0)) -5e14 1e6)
+    (match (solve (list -0.3 -0.6 -1.2 -0.6 0.8999999999999999 -1.2 -0.3 -0.3)
+             (list 5e10 6e10 7e10 -1e10) (list -3.0 2.0)
+             (vec nil -1.0) (vec nil nil) (list 0 0))
+      ((m/MilpUnbounded) t) (_ nil))
+    (optimum? (solve (list -1e-320) (list -1e-320) (list 1.0) (vec 0.0) (vec 2.0) (list 1)) 1.0 0.0)))
+
+;; R7 (R65 H1a/H1b): feasible wedge MILP and LP must never be declared infeasible by an approximate Farkas test.
+(def r7 () -> bool
+  (and
+    (optimum? (solve (list 1.0 -1.0 1e-12 -1.0 0.9999999999999 0.0) (list 0.0 0.0) (list 0.0 0.0 1.0)
+                (vec 0.0 0.0 1.0) (vec nil nil 3.0) (list 0 0 1)) 1.0 1e-9)
+    (optimum? (solve (list 1.0 -1.0 -1.0 0.9999999999999) (list -1e-12 0.0) (list 0.0 0.0)
+                (vec 0.0 0.0) (vec nil nil) (list 0 0)) 0.0 1e-9)))
+
+;; R8 (R65 H2a/H2b): bounded near-parallel LPs must never be reported MilpUnbounded.
+(def r8 () -> bool
+  (and
+    (optimum? (solve (list 1.0 -0.99999999999999 -1.0 1.0) (list 1e-13 1e-13) (list -1.0 -1.0)
+                (vec 0.0 0.0) (vec nil nil) (list 0 0)) -40.031996687737646 1e-4)
+    (optimum-or-invalid? (solve (list -2.0 -1.0 3.0 2.0 0.0 -5.0 0.0 3.0 1.0 2.0 1.0 -2.999999999999999)
+                           (list 1e-12 10.0 2.0 -1e-13) (list 1.0 2.0 1.0)
+                           (vec nil nil nil) (vec nil nil nil) (list 0 0 0)) -521.6549581 1e-3)))
+
+;; R9 (R65 H3a/H3b): dual-magnitude gap inflation and infeasible bound-integer assignments must never return wrong optima.
+(def r9 () -> bool
+  (and
+    (optimum-or-invalid? (solve (list -1e13 0.0 -4.0 -1e15 1.0 -4.0) (list 1.0 -9.0) (list 1.0 -3.0 -1.0)
+                           (vec -3.0 nil 0.0) (vec 0.0 nil 2.0) (list 1 0 0)) 1.0 1e-6)
+    (optimum-or-invalid? (solve (list -2.0 1.0 -2.0 3.0 1.999999999998 -3.0) (list 5.0 -1e-12 0.0) (list 4.0 3.0)
+                           (vec nil -3.0) (vec nil 1.0) (list 0 1)) 9.000000000002 1e-6)))
+
+;; R10 (R65 M3 + L2): infeasible bound-integer mixed rows and large shifted products must never return silent wrong answers.
+(def r10 () -> bool
+  (and
+    (optimum-or-invalid? (solve (list 2.0 2.0 1.0 -2.0 -2.0 -0.999999999999999) (list 0.0 0.0) (list -4.0 0.0 -3.0)
+                           (vec -2.0 nil -2.0) (vec 0.0 nil 1.0) (list 1 0 1)) 0.0 1e-9)
+    (optimum? (solve (list 0.3 -1.0) (list -1.0) (list 1.0 0.0) (vec 1e17 3e16) (vec nil 3e16) (list 0 0)) 1e17 1e9)))
+
+;; R11 (R67 HIGH-1 N1a/N1b + Probe B): bound-face zero-slack LPs must never return MilpInfeasible from rounded shifts.
+(def r11 () -> bool
+  (and
+    (optimum? (solve (list -3.0) (list -3.0) (list 0.0) (vec -0.4) (vec 1.0) (list 0)) 0.0 1e-9)
+    (optimum? (solve (list -3.0) (list -3.0) (list 1.0) (vec -0.4) (vec 1.0) (list 0)) 1.0 1e-9)
+    (optimum? (solve (list -3.0 0.5) (list -2.0) (list 1.0 0.0) (vec -0.4 2.0) (vec 1.0 2.0) (list 0 1)) 1.0 1e-9)
+    (optimum-or-invalid? (solve (list -3.0) (list -3000000.0) (list 0.0) (vec -400000.4) (vec 1000000.0) (list 0))
+      0.0 1e-6)))
+
+;; R12 (R67 HIGH-1 N1c/N1d + Probes A3/A4box/A3direct): fixed-variable and box zero-slack models stay feasible; exact infeasible stays INF.
+(def r12 () -> bool
+  (and
+    (optimum? (solve (list 3.0 0.363 -1.0 -0.776) (list -4.9 -2.9516666666666667) (list 1.0 0.0)
+                (vec nil 7.0) (vec nil 7.0) (list 0 1)) -2.4803333333333333 1e-9)
+    (optimum? (solve (list 3.0 0.363 -1.0 -0.776) (list -4.9 -2.9516666666666667) (list 0.0 1.0)
+                (vec nil 5.0) (vec nil 7.0) (list 0 1)) 7.0 1e-9)
+    (match (solve (list 3.0 -1.0) (list -7.441000000000001 2.4803333333333333) (list 1.0)
+             (vec nil) (vec nil) (list 0))
+      ((m/MilpInfeasible) t) (_ nil))))
+
+;; R13 (R67 HIGH-1 N1e + Probe A5): corpus #109147 and magnitude-1e6 fixed/box zero-slack systems solve to exact optima.
+(def r13 () -> bool
+  (and
+    (optimum? (solve (list -4.0 4.0 5.0 -1.0 0.0 -2.0 3.0 1.0 -1e-12 2.0 -3.0 -1.0) (list 4.0 -1.0 1.0)
+                (list 4.0 -5.0 1.0 -1.0) (vec -1.0 1.0 -2.0 0.0) (vec 0.0 1.0 -1.0 nil) (list 1 1 0 0)) -14.0 1e-6)
+    (optimum? (solve (list 3.0 986000.0 -1.0 -117000.0) (list -3299999.5346562853 3428333.178218762) (list 1.0 0.0)
+                (vec nil 11.0) (vec nil 11.0) (list 0 1)) -4715333.178218761 1e-3)
+    (optimum? (solve (list 3.0 986000.0 -1.0 -117000.0) (list -3299999.5346562853 3428333.178218762) (list 0.0 1.0)
+                (vec nil 11.0) (vec nil 13.0) (list 0 1)) 11.0 1e-6)))
+
+;; R14 (R67 MED-1 N2 + LOW-1 L1 + exact free-variable Farkas): sub-1e-140 int rows, large-x exact residual check, and exact RREF INF.
+(def r14 () -> bool
+  (and
+    (optimum-or-invalid? (solve (list 1.0 1e-150 -1e-150) (list 5e-150) (list 0.0 0.0 0.0)
+                           (vec 0.0 5.0 0.0) (vec 0.0 7.0 1.0) (list 1 1 1)) 0.0 1e-9)
+    (optimum? (solve (list 1.0 1e-150 -1e-150) (list 5e-150) (list 0.0 0.0 0.0)
+                (vec 0.0 5.0 0.0) (vec 0.0 7.0 1.0) (list 1 1 0)) 0.0 1e-9)
+    (optimum-or-invalid? (solve (list 1.0 -4.0 0.0 3.0 2.0 -1.0 0.0 3.0 -3.0 -2.99999999999997 -2.0 1.0)
+                           (list 8.0 -1.0 -7.0 1e-12) (list 5.0 4.0 -2.0)
+                           (vec nil nil nil) (vec nil nil nil) (list 0 0 0)) 33115000000000.0 33000000.0)
+    (match (solve (list 3.0 -3.0 -4.0 3.0 -2.0 0.0 2.0 -3e-16) (list 8.0 5.0 -1e-12 1e-12) (list -3.0 -3.0)
+             (vec -2.0 nil) (vec 1.0 nil) (list 1 0))
+      ((m/MilpInfeasible) t) (_ nil))))
+
+;; Every named reproducer must pass, including findings C1, M1, M2 and R1..R14.
 (def main () -> str
-  (if (and (c1a) (c1b) (c1c) (c2) (h1) (h2) (m1a) (m1b) (m2a) (m2b) (m2c))
-    "COMBOPT_MILP_REVIEW_OK cases=11 ALL_TESTS_PASSED" (error "MILP numerical review regression")))
+  (if (and (c1a) (c1b) (c1c) (c2) (h1) (h2) (m1a) (m1b) (m2a) (m2b) (m2c)
+           (r1) (r2) (r3) (r4) (r5) (r6) (r7) (r8) (r9) (r10) (r11) (r12) (r13) (r14))
+    "COMBOPT_MILP_REVIEW_OK cases=25 ALL_TESTS_PASSED" (error "MILP numerical review regression")))

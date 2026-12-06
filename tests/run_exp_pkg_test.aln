@@ -2673,7 +2673,7 @@
       "parity=2388295568:2875258816 ALL_TESTS_PASSED")
     (run-modes repo-dir alien "combopt 60,000-trial rejection corpus" "tests/exp_combopt_edge_test.aln"
       (list "--strict-types" "--caps" "none") "COMBOPT_EDGE_OK" (all-modes))
-    (run-modes repo-dir alien "combopt MILP numerical review (11 cases)" "tests/exp_combopt_milp_review_test.aln"
+    (run-modes repo-dir alien "combopt MILP numerical review (25 cases)" "tests/exp_combopt_milp_review_test.aln"
       (list "--strict-types" "--caps" "none") "COMBOPT_MILP_REVIEW_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_combopt_milp_review" "tests/exp_combopt_milp_review_test.aln")
     (run-pure-a64 repo-dir alien tmp-dir "exp_combopt_edge" "tests/exp_combopt_edge_test.aln")

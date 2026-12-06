@@ -1,7 +1,50 @@
 ;;; Exact signs of finite binary64 dot products used by MILP certificates.
 (module exp.milp_exact
   (import exp.stats_num :as n)
-  (export residual-sign)
+  (export residual-sign residual-within? FarkasCtx make-farkasctx farkas-original? rationalize-vec)
+
+  ;; Greatest common divisor of positive fixnum denominators.
+  (def- gcd-i64 ((a i64) (b i64)) -> i64
+    (if (fx= b 0) a (gcd-i64 b (fx- a (fx* (fx/ a b) b)))))
+
+  ;; Largest finite absolute entry of d, or -1.0 if any entry is non-finite.
+  (def- max-abs ((d f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (len d)) best
+      (let ((v (n/abs (f64-vec-ref d i))))
+        (if (not (n/finite? v)) -1.0 (max-abs d (fx+ i 1) (n/max-f best v))))))
+
+  ;; Continued-fraction best rational convergent p/q to x in [0, 1] with 1 <= q <= max-den.
+  (def- cf-approx ((x f64) (max-den i64) (p0 i64) (q0 i64) (p1 i64) (q1 i64) (steps i64)) -> (values i64 i64)
+    (if (or (not (n/finite? x)) (f64> x 1e15)) (values p1 q1)
+      (let ((a (f64->int x)))
+        (if (and (fx> q1 0) (fx> a (fx/ (fx- max-den q0) q1))) (values p1 q1)
+          (let ((p2 (fx+ (fx* a p1) p0)) (q2 (fx+ (fx* a q1) q0)) (rem (f64- x (f64 a))))
+            (if (or (fx<= steps 1) (f64< rem 1e-12)) (values p2 q2)
+              (cf-approx (f64/ 1.0 rem) max-den p1 q1 p2 q2 (fx- steps 1))))))))
+
+  ;; Scales rationalized entries by the common denominator L, preserving exact original signs.
+  (def- rat-build ((d f64-vec) (ps i64-vec) (qs i64-vec) (lcm i64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len d)) out
+      (let* ((mag (f64 (fx* (fx/ lcm (i64-vec-ref qs j)) (i64-vec-ref ps j))))
+             (v (if (and (f64> mag 0.0) (f64< (f64-vec-ref d j) 0.0)) (f64- 0.0 mag) mag)))
+        (rat-build d ps qs lcm (put out j v) (fx+ j 1)))))
+
+  ;; Collects bounded rational convergents and builds the integer-scaled vector, or nil on LCM overflow past 2^52.
+  (def- rat-collect ((d f64-vec) (mx f64) (max-den i64) (ps !i64-vec) (qs !i64-vec) (j i64) (lcm i64)) -> (? f64-vec)
+    (if (fx= j (len d)) (rat-build d ps qs lcm (f64-vec-make (len d) 0.0) 0)
+      (let ((r (f64/ (n/abs (f64-vec-ref d j)) mx)))
+        (if (f64< r 1e-13)
+          (rat-collect d mx max-den (put ps j 0) (put qs j 1) (fx+ j 1) lcm)
+          (bind ((p i64) (q i64)) (cf-approx r max-den 0 1 1 0 24)
+            (let ((step (fx/ q (gcd-i64 lcm q))))
+              (if (fx> lcm (fx/ 4503599627370496 step)) nil
+                (rat-collect d mx max-den (put ps j p) (put qs j q) (fx+ j 1) (fx* lcm step)))))))))
+
+  ;; Returns an exact integer-valued binary64 multiple of a candidate direction, or nil if no bounded rational fits.
+  (def rationalize-vec ((d f64-vec) (max-den i64)) -> (? f64-vec)
+    (let ((mx (max-abs d 0 0.0)) (w (len d)))
+      (if (or (fx= w 0) (not (f64> mx 0.0))) nil
+        (rat-collect d mx max-den (i64-vec-make w 0) (i64-vec-make w 1) 0 1))))
 
   ;; A signed integer significand times 2^exponent, including subnormals.
   (struct Dyadic (value int) (exponent i64))
@@ -44,4 +87,385 @@
 
   ;; Checks A_i*x - rhs without FP underflow, overflow, or a feasibility tolerance.
   (def residual-sign ((a f64-vec) (x f64-vec) (off i64) (rhs f64)) -> i64
-    (let ((q (exact rhs))) (dot a x off 0 (- 0 (dyadic-value q)) (dyadic-exponent q)))))
+    (let ((q (exact rhs))) (dot a x off 0 (- 0 (dyadic-value q)) (dyadic-exponent q))))
+
+  ;; Exact sum of two dyadic rationals, normalizing exact zeros to exponent 0.
+  (def- dyadic-add ((a Dyadic) (b Dyadic)) -> Dyadic
+    (let ((av (dyadic-value a)) (ae (dyadic-exponent a)) (bv (dyadic-value b)) (be (dyadic-exponent b)))
+      (cond
+        ((= av 0) (if (= bv 0) (make-dyadic 0 0) b))
+        ((= bv 0) a)
+        ((fx= ae be) (let ((s (+ av bv))) (if (= s 0) (make-dyadic 0 0) (make-dyadic s ae))))
+        ((fx< ae be)
+         (let ((s (+ av (* bv (power (fx- be ae) 2 1)))))
+           (if (= s 0) (make-dyadic 0 0) (make-dyadic s ae))))
+        (t (let ((s (+ (* av (power (fx- ae be) 2 1)) bv)))
+             (if (= s 0) (make-dyadic 0 0) (make-dyadic s be)))))))
+
+  ;; Exact product of two dyadic rationals.
+  (def- dyadic-mul ((a Dyadic) (b Dyadic)) -> Dyadic
+    (let ((av (dyadic-value a)) (bv (dyadic-value b)))
+      (if (or (= av 0) (= bv 0)) (make-dyadic 0 0)
+        (make-dyadic (* av bv) (fx+ (dyadic-exponent a) (dyadic-exponent b))))))
+
+  ;; Exact negation of a dyadic rational.
+  (def- dyadic-neg ((a Dyadic)) -> Dyadic
+    (make-dyadic (- 0 (dyadic-value a)) (dyadic-exponent a)))
+
+  ;; Checks A_i*x - rhs <= tol in exact dyadic arithmetic without rounding rhs + tol.
+  (def residual-within? ((a f64-vec) (x f64-vec) (off i64) (rhs f64) (tol f64)) -> bool
+    (let ((init (dyadic-add (dyadic-neg (exact rhs)) (dyadic-neg (exact tol)))))
+      (fx<= (dot a x off 0 (dyadic-value init) (dyadic-exponent init)) 0)))
+
+  ;; Trailing zero bit count of a positive power-of-two fixnum.
+  (def- ctz-pow2 ((m i64) (k i64)) -> i64
+    (if (fx= m 1) k (ctz-pow2 (fxshr m 1) (fx+ k 1))))
+
+  ;; Floor log2 of a positive fixnum.
+  (def- msb-pos ((m i64) (k i64)) -> i64
+    (if (fx<= m 1) k (msb-pos (fxshr m 1) (fx+ k 1))))
+
+  ;; Exact base-2 exponent of a positive binary64 power of two (including subnormals), or nil otherwise.
+  (def- pow2-log2 ((x f64)) -> (? i64)
+    (cond
+      ((f64= x 1.0) 0)
+      ((not (and (n/finite? x) (f64> x 0.0))) nil)
+      (t (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+                (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
+                (low (fxand (bytes-u56-at b 0) 4503599627370495)))
+           (cond
+             ((fx> (fxand top 32768) 0) nil)
+             ((fx= exp 0)
+              (if (and (fx> low 0) (fx= (fxand low (fx- low 1)) 0)) (fx- (ctz-pow2 low 0) 1074) nil))
+             ((fx= low 0) (fx- exp 1023))
+             (t nil))))))
+
+  ;; Exact floor(log2(x)) of a finite positive binary64, including subnormals.
+  (def- floor-log2 ((x f64)) -> i64
+    (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+           (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
+           (low (fxand (bytes-u56-at b 0) 4503599627370495)))
+      (if (fx= exp 0) (fx- (msb-pos low 0) 1074) (fx- exp 1023))))
+
+  ;; Builds exact nonnegative unscaled row multipliers lambda_r = pi_r / (row_scales[r] * extras[r]).
+  (def- build-lambdas ((pi f64-vec) (row-scales f64-vec) (extras f64-vec) (h i64) (r i64)
+                       (out (!vec Dyadic)) (any-nz bool)) -> (? (vec Dyadic))
+    (if (fx= r h) (if any-nz out nil)
+      (let ((pr (f64-vec-ref pi r)))
+        (cond
+          ((or (not (n/finite? pr)) (f64< pr 0.0)) nil)
+          ((f64= pr 0.0) (build-lambdas pi row-scales extras h (fx+ r 1) out any-nz))
+          (t (let ((e1 (pow2-log2 (f64-vec-ref row-scales r)))
+                   (e2 (pow2-log2 (f64-vec-ref extras r))))
+               (if (or (null e1) (null e2)) nil
+                 (let* ((d (exact pr))
+                        (lam (make-dyadic (dyadic-value d) (fx- (fx- (dyadic-exponent d) e1) e2))))
+                   (build-lambdas pi row-scales extras h (fx+ r 1) (put out r lam) t)))))))))
+
+  ;; Computes exact b' * lambda in dyadic arithmetic.
+  (def- farkas-rhs ((b f64-vec) (lams (vec Dyadic)) (r i64) (acc Dyadic)) -> Dyadic
+    (if (fx= r (len lams)) acc
+      (let ((lr (at lams r)) (br (f64-vec-ref b r)))
+        (farkas-rhs b lams (fx+ r 1)
+          (if (or (= (dyadic-value lr) 0) (f64= br 0.0)) acc (dyadic-add acc (dyadic-mul lr (exact br))))))))
+
+  ;; Computes exact column dot product g_j = sum_r lambda_r * A_{r,j}.
+  (def- farkas-col ((a f64-vec) (lams (vec Dyadic)) (w i64) (j i64) (r i64) (acc Dyadic)) -> Dyadic
+    (if (fx= r (len lams)) acc
+      (let ((lr (at lams r)) (arj (f64-vec-ref a (fx+ (fx* r w) j))))
+        (farkas-col a lams w j (fx+ r 1)
+          (if (or (= (dyadic-value lr) 0) (f64= arj 0.0)) acc (dyadic-add acc (dyadic-mul lr (exact arj))))))))
+
+  ;; Checks box-bound dual feasibility and accumulates b'lambda - sum_j g_j * bound_j < 0 exactly.
+  (def- farkas-check-cols ((a f64-vec) (lo (vec (? f64))) (hi (vec (? f64))) (lams (vec Dyadic))
+                           (w i64) (j i64) (acc Dyadic)) -> bool
+    (if (fx= j w) (< (dyadic-value acc) 0)
+      (let* ((g (farkas-col a lams w j 0 (make-dyadic 0 0))) (gv (dyadic-value g)))
+        (cond
+          ((= gv 0) (farkas-check-cols a lo hi lams w (fx+ j 1) acc))
+          ((> gv 0)
+           (let ((lj (at lo j)))
+             (if (null lj) nil
+               (farkas-check-cols a lo hi lams w (fx+ j 1)
+                 (if (f64= lj 0.0) acc (dyadic-add acc (dyadic-mul (dyadic-neg g) (exact lj))))))))
+          (t (let ((uj (at hi j)))
+               (if (null uj) nil
+                 (farkas-check-cols a lo hi lams w (fx+ j 1)
+                   (if (f64= uj 0.0) acc (dyadic-add acc (dyadic-mul (dyadic-neg g) (exact uj))))))))))))
+
+  ;; Exact arbitrary-precision rational number with d > 0 and gcd(|n|, d) = 1.
+  (struct Rat (n int) (d int))
+
+  ;; Absolute value of an arbitrary-precision integer.
+  (def- abs-int ((x int)) -> int
+    (if (< x 0) (- 0 x) x))
+
+  ;; Greatest common divisor of nonnegative arbitrary-precision integers.
+  (def- gcd-int ((a int) (b int)) -> int
+    (if (= b 0) a (gcd-int b (mod a b))))
+
+  ;; Constructs a reduced rational with strictly positive denominator.
+  (def- rat-norm ((n int) (d int)) -> Rat
+    (if (= n 0) (make-rat 0 1)
+      (let* ((sn (if (< d 0) (- 0 n) n)) (sd (if (< d 0) (- 0 d) d)) (g (gcd-int (abs-int sn) sd)))
+        (make-rat (/ sn g) (/ sd g)))))
+
+  ;; Exact sum of two rationals.
+  (def- rat-add ((x Rat) (y Rat)) -> Rat
+    (rat-norm (+ (* (rat-n x) (rat-d y)) (* (rat-n y) (rat-d x))) (* (rat-d x) (rat-d y))))
+
+  ;; Exact difference of two rationals.
+  (def- rat-sub ((x Rat) (y Rat)) -> Rat
+    (rat-norm (- (* (rat-n x) (rat-d y)) (* (rat-n y) (rat-d x))) (* (rat-d x) (rat-d y))))
+
+  ;; Exact product of two rationals.
+  (def- rat-mul ((x Rat) (y Rat)) -> Rat
+    (rat-norm (* (rat-n x) (rat-n y)) (* (rat-d x) (rat-d y))))
+
+  ;; Exact quotient of two rationals with nonzero divisor.
+  (def- rat-div ((x Rat) (y Rat)) -> Rat
+    (rat-norm (* (rat-n x) (rat-d y)) (* (rat-d x) (rat-n y))))
+
+  ;; True when |x| > |y| for exact rationals.
+  (def- rat-abs-gt? ((x Rat) (y Rat)) -> bool
+    (> (* (abs-int (rat-n x)) (rat-d y)) (* (abs-int (rat-n y)) (rat-d x))))
+
+  ;; Converts an exact dyadic rational into a reduced Rat.
+  (def- dyadic->rat ((x Dyadic)) -> Rat
+    (let ((v (dyadic-value x)) (e (dyadic-exponent x)))
+      (cond
+        ((= v 0) (make-rat 0 1))
+        ((fx>= e 0) (make-rat (* v (power e 2 1)) 1))
+        (t (rat-norm v (power (fx- 0 e) 2 1))))))
+
+  ;; Collects column indices where A'lambda violates a missing lower or upper box bound.
+  (def- offending-cols ((a f64-vec) (lo (vec (? f64))) (hi (vec (? f64))) (lams (vec Dyadic))
+                        (w i64) (j i64) (acc (list i64))) -> (list i64)
+    (if (fx= j w) (reverse acc)
+      (let* ((gv (dyadic-value (farkas-col a lams w j 0 (make-dyadic 0 0))))
+             (bad (or (and (> gv 0) (null (at lo j))) (and (< gv 0) (null (at hi j))))))
+        (offending-cols a lo hi lams w (fx+ j 1) (if bad (cons j acc) acc)))))
+
+  ;; True when x appears in xs.
+  (def- in-list-i64? ((x i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= x (car xs)) (in-list-i64? x (cdr xs)))))
+
+  ;; Appends any indices from more not already present in base.
+  (def- merge-cols ((base (list i64)) (more (list i64))) -> (list i64)
+    (if (null more) base
+      (merge-cols (if (in-list-i64? (car more) base) base (append base (list (car more)))) (cdr more))))
+
+  ;; Finds the minimum exponent among nonzero dyadic multipliers for integer normalization.
+  (def- min-lam-exp ((lams (vec Dyadic)) (r i64) (best i64) (found bool)) -> i64
+    (if (fx= r (len lams)) (if found best 0)
+      (let ((d (at lams r)))
+        (if (= (dyadic-value d) 0) (min-lam-exp lams (fx+ r 1) best found)
+          (let ((e (dyadic-exponent d)))
+            (min-lam-exp lams (fx+ r 1) (if (or (not found) (fx< e best)) e best) t))))))
+
+  ;; Shifts all dyadic multipliers by -shift so every entry has nonnegative exponent.
+  (def- shift-lams ((lams (vec Dyadic)) (shift i64) (r i64) (out (!vec Dyadic))) -> (vec Dyadic)
+    (if (fx= r (len lams)) out
+      (let ((d (at lams r)))
+        (shift-lams lams shift (fx+ r 1)
+          (if (= (dyadic-value d) 0) out (put out r (make-dyadic (dyadic-value d) (fx- (dyadic-exponent d) shift))))))))
+
+  ;; Converts every dyadic multiplier to an exact Rat.
+  (def- lams->rats ((lams (vec Dyadic)) (r i64) (out (!vec Rat))) -> (vec Rat)
+    (if (fx= r (len lams)) out (lams->rats lams (fx+ r 1) (put out r (dyadic->rat (at lams r))))))
+
+  ;; Fills one row of the exact rational repair system [A_j^T | -g_j].
+  (def- fill-rref-row ((a f64-vec) (lams (vec Dyadic)) (w i64) (h i64) (t0 i64) (j i64) (r i64)
+                       (mat (!vec Rat))) -> (!vec Rat)
+    (let ((cols (fx+ h 1)))
+      (if (fx= r h)
+        (put mat (fx+ (fx* t0 cols) h) (dyadic->rat (dyadic-neg (farkas-col a lams w j 0 (make-dyadic 0 0)))))
+        (fill-rref-row a lams w h t0 j (fx+ r 1)
+          (put mat (fx+ (fx* t0 cols) r) (dyadic->rat (exact (f64-vec-ref a (fx+ (fx* r w) j)))))))))
+
+  ;; Builds the exact u x (h + 1) rational linear system for the active column set ucols.
+  (def- build-rref-mat ((a f64-vec) (lams (vec Dyadic)) (w i64) (h i64) (ucols (list i64)) (t0 i64)
+                        (mat (!vec Rat))) -> (!vec Rat)
+    (if (null ucols) mat
+      (build-rref-mat a lams w h (cdr ucols) (fx+ t0 1) (fill-rref-row a lams w h t0 (car ucols) 0 mat))))
+
+  ;; Selects the best unused support column maximizing |M[t, r] * lam_r| for row t.
+  (def- pick-piv-support ((mat (vec Rat)) (lrats (vec Rat)) (used u8-vec) (h i64) (t0 i64) (r i64)
+                          (best-r i64) (best-w Rat)) -> i64
+    (if (fx= r h) best-r
+      (let* ((cols (fx+ h 1)) (lr (at lrats r)) (m (at mat (fx+ (fx* t0 cols) r))))
+        (if (or (fx= (at used r) 1) (= (rat-n lr) 0) (= (rat-n m) 0))
+          (pick-piv-support mat lrats used h t0 (fx+ r 1) best-r best-w)
+          (let ((wt (rat-mul m lr)))
+            (if (or (fx< best-r 0) (rat-abs-gt? wt best-w))
+              (pick-piv-support mat lrats used h t0 (fx+ r 1) r wt)
+              (pick-piv-support mat lrats used h t0 (fx+ r 1) best-r best-w)))))))
+
+  ;; Fallback pivot selector over non-support columns preferring positive delta_r = rhs / M[t, r].
+  (def- pick-piv-other ((mat (vec Rat)) (lrats (vec Rat)) (used u8-vec) (h i64) (t0 i64) (r i64)
+                        (rhs Rat) (best-r i64) (best-pos bool) (best-m Rat)) -> i64
+    (if (fx= r h) best-r
+      (let* ((cols (fx+ h 1)) (lr (at lrats r)) (m (at mat (fx+ (fx* t0 cols) r))))
+        (if (or (fx= (at used r) 1) (not (= (rat-n lr) 0)) (= (rat-n m) 0))
+          (pick-piv-other mat lrats used h t0 (fx+ r 1) rhs best-r best-pos best-m)
+          (let* ((pos (or (= (rat-n rhs) 0) (> (* (rat-n rhs) (rat-n m)) 0)))
+                 (better (or (fx< best-r 0)
+                           (and pos (not best-pos))
+                           (and (eq pos best-pos) (rat-abs-gt? m best-m)))))
+            (pick-piv-other mat lrats used h t0 (fx+ r 1) rhs
+              (if better r best-r) (if better pos best-pos) (if better m best-m)))))))
+
+  ;; Divides row t0 of mat by piv.
+  (def- rref-scale-row ((mat (vec Rat)) (off i64) (cols i64) (c i64) (piv Rat)) -> (vec Rat)
+    (if (fx= c cols) mat
+      (let ((v (at mat (fx+ off c))))
+        (rref-scale-row (if (= (rat-n v) 0) mat (put mat (fx+ off c) (rat-div v piv))) off cols (fx+ c 1) piv))))
+
+  ;; Subtracts fac * row[src] from row[dst] across all columns.
+  (def- rref-sub-row ((mat (vec Rat)) (dst i64) (src i64) (cols i64) (c i64) (fac Rat)) -> (vec Rat)
+    (if (fx= c cols) mat
+      (let ((sv (at mat (fx+ src c))))
+        (rref-sub-row
+          (if (= (rat-n sv) 0) mat (put mat (fx+ dst c) (rat-sub (at mat (fx+ dst c)) (rat-mul fac sv))))
+          dst src cols (fx+ c 1) fac))))
+
+  ;; Eliminates column pc from every row i != t0.
+  (def- rref-elim ((mat (vec Rat)) (u i64) (cols i64) (t0 i64) (pc i64) (i i64)) -> (vec Rat)
+    (cond
+      ((fx= i u) mat)
+      ((fx= i t0) (rref-elim mat u cols t0 pc (fx+ i 1)))
+      (t (let ((fac (at mat (fx+ (fx* i cols) pc))))
+           (rref-elim
+             (if (= (rat-n fac) 0) mat (rref-sub-row mat (fx* i cols) (fx* t0 cols) cols 0 fac))
+             u cols t0 pc (fx+ i 1))))))
+
+  ;; Runs exact rational Gauss-Jordan RREF across all u rows, returning (mat . pivs) or nil if inconsistent.
+  (def- rref-solve ((mat (vec Rat)) (lrats (vec Rat)) (used u8-vec) (pivs i64-vec)
+                    (u i64) (h i64) (t0 i64)) -> (? (pair (vec Rat) i64-vec))
+    (if (fx= t0 u) (cons mat pivs)
+      (let* ((cols (fx+ h 1)) (rhs (at mat (fx+ (fx* t0 cols) h)))
+             (p1 (pick-piv-support mat lrats used h t0 0 -1 (make-rat 0 1)))
+             (pc (if (fx>= p1 0) p1 (pick-piv-other mat lrats used h t0 0 rhs -1 nil (make-rat 0 1)))))
+        (cond
+          ((fx< pc 0) (if (not (= (rat-n rhs) 0)) nil (rref-solve mat lrats used (put pivs t0 -1) u h (fx+ t0 1))))
+          (t (let* ((piv (at mat (fx+ (fx* t0 cols) pc)))
+                    (m1 (rref-scale-row mat (fx* t0 cols) cols 0 piv))
+                    (m2 (rref-elim m1 u cols t0 pc 0)))
+               (rref-solve m2 lrats (put used pc 1) (put pivs t0 pc) u h (fx+ t0 1))))))))
+
+  ;; Adds exact rational RREF deltas to lrats, returning nil if any multiplier becomes negative.
+  (def- apply-rref-deltas ((mat (vec Rat)) (pivs i64-vec) (u i64) (h i64) (t0 i64) (out (vec Rat))) -> (? (vec Rat))
+    (if (fx= t0 u) out
+      (let ((pc (i64-vec-ref pivs t0)))
+        (if (fx< pc 0) (apply-rref-deltas mat pivs u h (fx+ t0 1) out)
+          (let ((nv (rat-add (at out pc) (at mat (fx+ (fx* t0 (fx+ h 1)) h)))))
+            (if (< (rat-n nv) 0) nil (apply-rref-deltas mat pivs u h (fx+ t0 1) (put out pc nv))))))))
+
+  ;; Computes the LCM of all denominators of a rational vector.
+  (def- lcm-dens ((rs (vec Rat)) (i i64) (acc int)) -> int
+    (if (fx= i (len rs)) acc
+      (let* ((d (rat-d (at rs i))) (g (gcd-int acc d)))
+        (lcm-dens rs (fx+ i 1) (* (/ acc g) d)))))
+
+  ;; Converts nonnegative rationals to exact integer dyadics by multiplying through by common denominator L.
+  (def- rats->dyadics ((rs (vec Rat)) (lcm int) (i i64) (out (!vec Dyadic)) (any-nz bool)) -> (? (vec Dyadic))
+    (if (fx= i (len rs)) (if any-nz out nil)
+      (let* ((r (at rs i)) (v (* (rat-n r) (/ lcm (rat-d r)))))
+        (if (< v 0) nil
+          (rats->dyadics rs lcm (fx+ i 1) (put out i (make-dyadic v 0)) (or any-nz (> v 0)))))))
+
+  ;; Attempts exact rational active-set RREF repair of lams so all unbounded-side columns cancel identically to 0.
+  (def- farkas-repair-loop ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                            (lams (vec Dyadic)) (lrats (vec Rat)) (w i64) (h i64)
+                            (ucols (list i64)) (left i64)) -> bool
+    (let ((u (length ucols)))
+      (if (or (fx= left 0) (fx= u 0) (fx> u 16)) nil
+        (let* ((mat0 (build-rref-mat a lams w h ucols 0 (vec-make (fx* u (fx+ h 1)) (make-rat 0 1))))
+               (sol (rref-solve mat0 lrats (u8-vec-make h 0) (i64-vec-make u -1) u h 0)))
+          (if (null sol) nil
+            (let ((nrs (apply-rref-deltas (car sol) (cdr sol) u h 0 lrats)))
+              (if (null nrs) nil
+                (let* ((lcm (lcm-dens nrs 0 1))
+                       (nlams (rats->dyadics nrs lcm 0 (vec-make h (make-dyadic 0 0)) nil)))
+                  (cond
+                    ((null nlams) nil)
+                    ((farkas-check-cols a lo hi nlams w 0 (farkas-rhs b nlams 0 (make-dyadic 0 0))) t)
+                    (t (let* ((more (offending-cols a lo hi nlams w 0 nil))
+                              (next (merge-cols ucols more)))
+                         (if (fx<= (length next) u) nil
+                           (farkas-repair-loop a b lo hi lams lrats w h next (fx- left 1))))))))))))))
+
+  ;; Attempts exact rational nullspace repair on lams when FP roundoff left tiny nonzero entries on unbounded columns.
+  (def- farkas-repair-exact ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                             (lams (vec Dyadic)) (w i64) (h i64)) -> bool
+    (if (fx> h 64) nil
+      (let ((bad (offending-cols a lo hi lams w 0 nil)))
+        (if (or (null bad) (fx> (length bad) 16)) nil
+          (let* ((sh (min-lam-exp lams 0 0 nil))
+                 (slams (shift-lams lams sh 0 (vec-make h (make-dyadic 0 0))))
+                 (lrats (lams->rats slams 0 (vec-make h (make-rat 0 1)))))
+            (farkas-repair-loop a b lo hi slams lrats w h bad 6))))))
+
+  ;; Verifies one exact nonnegative multiplier vector pi against original (A, b, lo, hi) with row power-of-two scales.
+  (def- farkas-check-one ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                          (row-scales f64-vec) (extras f64-vec) (pi f64-vec)) -> bool
+    (let ((h (len b)) (w (len lo)))
+      (if (or (fx= h 0) (fx< (len pi) h)) nil
+        (let ((lams (build-lambdas pi row-scales extras h 0 (vec-make h (make-dyadic 0 0)) nil)))
+          (if (null lams) nil
+            (or (farkas-check-cols a lo hi lams w 0 (farkas-rhs b lams 0 (make-dyadic 0 0)))
+              (farkas-repair-exact a b lo hi lams w h)))))))
+
+  ;; Copies the first h entries of pi into a fresh vector for rationalization.
+  (def- slice-f64 ((v f64-vec) (h i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i h) out (slice-f64 v h (fx+ i 1) (put out i (f64-vec-ref v i)))))
+
+  ;; Finds the maximum base-2 exponent among positive unscaled multipliers lambda_r, or nil if invalid/all zero.
+  (def- max-lam-exp ((pi f64-vec) (row-scales f64-vec) (extras f64-vec) (h i64) (r i64)
+                     (best i64) (found bool)) -> (? i64)
+    (if (fx= r h) (if found best nil)
+      (let ((pr (f64-vec-ref pi r)))
+        (cond
+          ((or (not (n/finite? pr)) (f64< pr 0.0)) nil)
+          ((f64= pr 0.0) (max-lam-exp pi row-scales extras h (fx+ r 1) best found))
+          (t (let ((e1 (pow2-log2 (f64-vec-ref row-scales r)))
+                   (e2 (pow2-log2 (f64-vec-ref extras r))))
+               (if (or (null e1) (null e2)) nil
+                 (let ((e (fx- (fx- (floor-log2 pr) e1) e2)))
+                   (max-lam-exp pi row-scales extras h (fx+ r 1) (if (or (not found) (fx> e best)) e best) t)))))))))
+
+  ;; Normalizes unscaled lambda_r by 2^(-max-e) into a representable f64 vector for cross-scale rationalization.
+  (def- build-lam-norm ((pi f64-vec) (row-scales f64-vec) (extras f64-vec) (h i64) (max-e i64)
+                        (r i64) (out !f64-vec)) -> f64-vec
+    (if (fx= r h) out
+      (let ((pr (f64-vec-ref pi r)))
+        (if (not (f64> pr 0.0)) (build-lam-norm pi row-scales extras h max-e (fx+ r 1) out)
+          (let ((e1 (pow2-log2 (f64-vec-ref row-scales r))) (e2 (pow2-log2 (f64-vec-ref extras r))))
+            (if (or (null e1) (null e2)) (build-lam-norm pi row-scales extras h max-e (fx+ r 1) out)
+              (let ((shift (fx- 0 (fx+ (fx+ e1 e2) max-e))))
+                (build-lam-norm pi row-scales extras h max-e (fx+ r 1) (put out r (n/scale2 pr shift))))))))))
+
+  ;; Original unshifted node LP data and row power-of-two scales for exact Farkas verification.
+  (struct FarkasCtx (a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+    (row-scales f64-vec) (extras f64-vec))
+
+  ;; Verifies a Farkas certificate strictly against the original unshifted node LP (A, b, lo, hi) in exact dyadic arithmetic.
+  (def farkas-original? ((ctx FarkasCtx) (pi f64-vec)) -> bool
+    (let* ((a (farkasctx-a ctx)) (b (farkasctx-b ctx)) (lo (farkasctx-lo ctx)) (hi (farkasctx-hi ctx))
+           (row-scales (farkasctx-row-scales ctx)) (extras (farkasctx-extras ctx)) (h (len b)))
+      (cond
+        ((or (fx= h 0) (fx< (len pi) h)) nil)
+        ((farkas-check-one a b lo hi row-scales extras pi) t)
+        (t (let* ((p0 (slice-f64 pi h 0 (f64-vec-make h 0.0)))
+                  (r1 (rationalize-vec p0 1000)))
+             (if (and (not (null r1)) (farkas-check-one a b lo hi row-scales extras r1)) t
+               (let ((r2 (rationalize-vec p0 1000000)))
+                 (if (and (not (null r2)) (farkas-check-one a b lo hi row-scales extras r2)) t
+                   (let ((me (max-lam-exp p0 row-scales extras h 0 0 nil)))
+                     (if (null me) nil
+                       (let* ((ln (build-lam-norm p0 row-scales extras h me 0 (f64-vec-make h 0.0)))
+                              (ones (f64-vec-make h 1.0))
+                              (q1 (rationalize-vec ln 1000)))
+                         (if (and (not (null q1)) (farkas-check-one a b lo hi ones ones q1)) t
+                           (let ((q2 (rationalize-vec ln 1000000)))
+                             (and (not (null q2)) (farkas-check-one a b lo hi ones ones q2))))))))))))))))
