@@ -221,7 +221,7 @@ pub fn xa_acr_uring_data_ir() -> Val {
 
 /// Declare the trailing uring-only data for manifest validation.
 pub fn xa_acr_uring_data_labels() -> Val {
-    vec!["acr_uring_eexist", "acr_uring_pbuf_on"]
+    vec!["acr_uring_eexist", "acr_uring_pbuf_on", "acr_uring_batch_on", "acr_uring_accept_ok"]
 }
 
 /// Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
@@ -1297,7 +1297,9 @@ fn xa_acr_reactor_core_sigs() -> Val {
         vec!["rt_acr_uring_enter", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_clear_queue", vec!["i64"], None],
         vec!["rt_acr_uring_enqueue_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_uring_stage_batch_locked", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_submit_locked", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_uring_poll_submit_locked", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_drain_locked", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_close_sync", vec!["i64", "i64", "i64"], None],
         vec!["rt_acr_uring_await_ack", vec!["i64", "i64", "i64"], None],
@@ -1306,6 +1308,7 @@ fn xa_acr_reactor_core_sigs() -> Val {
         vec!["rt_acr_reactor_evfd_drain", vec!["i64"], None],
         vec!["rt_acr_uring_put_locked", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_pending", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_uring_batch_limit", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_uring_flush_locked", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_uring_unwatch_locked", vec!["i64", "i64"], None],
         vec!["rt_acr_uring_forget_locked", vec!["i64", "i64"], vec!["i64"]],
@@ -1320,6 +1323,9 @@ fn xa_acr_reactor_core_sigs() -> Val {
         vec!["rt_acr_uring_cq_ready", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_uring_needs_enter", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_uring_wait", vec!["i64", "i64"], None],
+        vec!["rt_acr_uring_submit_wait", vec!["i64", "i64", "i64"], None],
+        vec!["rt_acr_uring_handoff_locked", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_uring_batch_wait_locked", vec!["i64", "i64", "i64", "i64"], None],
         vec!["rt_acr_uring_spin", vec!["i64", "i64"], None],
         vec!["rt_acr_uring_peer_locked", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_inline_poll", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
@@ -1371,6 +1377,7 @@ fn xa_acr_reactor_core_sigs() -> Val {
         vec!["rt_acr_reactor_fdst_ptr", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_reactor_fd_et_locked", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_reactor_wake_list", vec!["i64"], None],
+        vec!["rt_acr_reactor_lock_delete", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_reactor_del_fd", vec!["i64", "i64"], None],
         vec!["rt_acr_reactor_cancel_where", vec!["i64", "i64", "i64"], None],
         vec!["rt_acr_reactor_cancel_key", vec!["i64"], None],
@@ -1425,13 +1432,14 @@ fn xa_acr_reactor_net_sigs() -> Val {
         vec!["rt_acr_tcp_listen", vec!["val"], vec!["val"]],
         vec!["rt_acr_tcp_listen_reuseport", vec!["val"], vec!["val"]],
         vec!["rt_acr_tcp_accept", vec!["val", "val"], vec!["val"]],
+        vec!["rt_acr_tcp_accept_poll", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_tcp_accept_publish", vec!["i64"], vec!["val"]],
         vec!["rt_acr_tcp_connect", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_read", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_read_stk", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_read_core", vec!["val", "val", "val", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_rbuf", None, vec!["i64"]],
         vec!["rt_acr_tcp_write", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_tcp_owner_cas", vec!["val", "val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_sendfile", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_xfer_live", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_xfer_deadline", vec!["i64"], vec!["i64"]],
