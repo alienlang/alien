@@ -6803,6 +6803,25 @@
         (cons 'err (cat "Lean failed on " (sh/basename spath) " (exit " (str (at r 1)) ")\n" (at r 2) (at r 3)))
         (rv-check-wave1-suites-rc (cdr suites) rmap)))))
 
+;; Wave-T15 expected-failure proof jobs (docs/WAVE-T15-DESIGN.md section 6.1): forged record maps that must fail
+;; their record predicate.
+(def rv-t15-neg-fixtures ()
+  (list "t15_record_neg_missing" "t15_record_neg_extra" "t15_record_neg_dupkey"))
+
+;; Every expected-failure fixture must be REFUTED by the kernel (non-zero exit and a `decide` refutation), so a
+;; fixture that starts passing, or one that fails for an unrelated reason such as a missing file, fails the run.
+(def rv-t15-expected-failures (names rmap)
+  (if (null names)
+    (cons 'ok t)
+    (let* ((r (get-or rmap (cat "neg:" (car names)) nil))
+           (out (if (null r) "" (cat (at r 2) (at r 3)))))
+      (cond
+        ((null r) (cons 'err (cat "Expected-failure fixture " (car names) ".lean did not run")))
+        ((fx= (at r 1) 0) (cons 'err (cat "Expected-failure fixture " (car names) ".lean was ACCEPTED by Lean (it must fail)")))
+        ((not (fx>= (string-find out "is false" 0) 0))
+         (cons 'err (cat "Expected-failure fixture " (car names) ".lean failed for an unexpected reason:\n" out)))
+        (t (rv-t15-expected-failures (cdr names) rmap))))))
+
 ;; Verify all 6 security suites' axiom reports, public theorem counts, and minimum theorem thresholds.
 ;; Returns (ok . #(summary-map total-theorems opt-proved-map)) or (err . msg).
 (def rv-verify-security-suites (suites rmap raw-map strip-map sum-map total-thms opt-proved) !io
@@ -7281,7 +7300,10 @@
                                                                 (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
                                                                 (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout)
                                                                 (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
-                                                                (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)))
+                                                                (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
+                                                                (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "t15_record_neg_missing.lean")) nil nil step-timeout)
+                                                                (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "t15_record_neg_extra.lean")) nil nil step-timeout)
+                                                                (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "t15_record_neg_dupkey.lean")) nil nil step-timeout)))
                                                      (w1-st (if (null lean-st-log)
                                                               (cons (vec "selftest" (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str st-jobs)) nil nil step-timeout) w1-core)
                                                               w1-core))
@@ -7342,6 +7364,8 @@
                                                                 ((not (eq (car sw1-rc) 'ok)) sw1-rc)
                                                                 ((not (fx= (at r-c 1) 0))
                                                                  (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
+                                                                ((not (eq (car (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap)) 'ok))
+                                                                 (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap))
                                                                 ((not (fx= (at r-laws 1) 0))
                                                                  (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
                                                                 ((not (fx= (at r-ir1-p 1) 0))
