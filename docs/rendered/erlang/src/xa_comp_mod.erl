@@ -203,13 +203,14 @@ xa_cli_strict_types_p() ->
         false -> nil
     end.
 
-%% Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+%% Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
     Pend = xa_nth_safe(7, Cflags),
     Mt = xa_nth_safe(9, Cflags),
+    Acr = xa_nth_safe(10, Cflags),
     case ((NoTc =:= nil orelse NoTc =:= []) andalso (StrictTc =:= nil orelse StrictTc =:= [])) of
         true -> Cflags;
-        false -> case (not (Mt =:= nil orelse Mt =:= [])) of
+        false -> case (not (Acr =:= nil orelse Acr =:= [])) of
             true -> [
                 xa_nth_safe(0, Cflags),
                 xa_nth_safe(1, Cflags),
@@ -220,33 +221,11 @@ xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
                 (not (NoTc =:= nil orelse NoTc =:= [])),
                 Pend,
                 (not (StrictTc =:= nil orelse StrictTc =:= [])),
-                Mt
+                Mt,
+                Acr
             ];
-            false -> case (StrictTc =:= nil orelse StrictTc =:= []) of
-                true -> case (Pend =:= nil orelse Pend =:= []) of
-                    true ->
-                        [
-                            xa_nth_safe(0, Cflags),
-                            xa_nth_safe(1, Cflags),
-                            xa_nth_safe(2, Cflags),
-                            xa_nth_safe(3, Cflags),
-                            xa_nth_safe(4, Cflags),
-                            xa_nth_safe(5, Cflags),
-                            true
-                        ];
-                    false ->
-                        [
-                            xa_nth_safe(0, Cflags),
-                            xa_nth_safe(1, Cflags),
-                            xa_nth_safe(2, Cflags),
-                            xa_nth_safe(3, Cflags),
-                            xa_nth_safe(4, Cflags),
-                            xa_nth_safe(5, Cflags),
-                            true,
-                            Pend
-                        ]
-                end;
-                false -> [
+            false -> case (not (Mt =:= nil orelse Mt =:= [])) of
+                true -> [
                     xa_nth_safe(0, Cflags),
                     xa_nth_safe(1, Cflags),
                     xa_nth_safe(2, Cflags),
@@ -255,8 +234,45 @@ xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
                     xa_nth_safe(5, Cflags),
                     (not (NoTc =:= nil orelse NoTc =:= [])),
                     Pend,
-                    true
-                ]
+                    (not (StrictTc =:= nil orelse StrictTc =:= [])),
+                    Mt
+                ];
+                false -> case (StrictTc =:= nil orelse StrictTc =:= []) of
+                    true -> case (Pend =:= nil orelse Pend =:= []) of
+                        true ->
+                            [
+                                xa_nth_safe(0, Cflags),
+                                xa_nth_safe(1, Cflags),
+                                xa_nth_safe(2, Cflags),
+                                xa_nth_safe(3, Cflags),
+                                xa_nth_safe(4, Cflags),
+                                xa_nth_safe(5, Cflags),
+                                true
+                            ];
+                        false ->
+                            [
+                                xa_nth_safe(0, Cflags),
+                                xa_nth_safe(1, Cflags),
+                                xa_nth_safe(2, Cflags),
+                                xa_nth_safe(3, Cflags),
+                                xa_nth_safe(4, Cflags),
+                                xa_nth_safe(5, Cflags),
+                                true,
+                                Pend
+                            ]
+                    end;
+                    false -> [
+                        xa_nth_safe(0, Cflags),
+                        xa_nth_safe(1, Cflags),
+                        xa_nth_safe(2, Cflags),
+                        xa_nth_safe(3, Cflags),
+                        xa_nth_safe(4, Cflags),
+                        xa_nth_safe(5, Cflags),
+                        (not (NoTc =:= nil orelse NoTc =:= [])),
+                        Pend,
+                        true
+                    ]
+                end
             end
         end
     end.
@@ -320,23 +336,41 @@ xa_cmod_sdk_ver(Mod) ->
         false -> 0
     end.
 
-%% Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+%% Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 xa_cflags_with_mt(Cflags, MtOpts) ->
     case (MtOpts =:= nil orelse MtOpts =:= []) of
         true -> Cflags;
         false ->
-            [
-                xa_nth_safe(0, Cflags),
-                xa_nth_safe(1, Cflags),
-                xa_nth_safe(2, Cflags),
-                xa_nth_safe(3, Cflags),
-                xa_nth_safe(4, Cflags),
-                xa_nth_safe(5, Cflags),
-                xa_nth_safe(6, Cflags),
-                xa_nth_safe(7, Cflags),
-                xa_nth_safe(8, Cflags),
-                MtOpts
-            ]
+            Acr = xa_nth_safe(10, Cflags),
+            case (not (Acr =:= nil orelse Acr =:= [])) of
+                true ->
+                    [
+                        xa_nth_safe(0, Cflags),
+                        xa_nth_safe(1, Cflags),
+                        xa_nth_safe(2, Cflags),
+                        xa_nth_safe(3, Cflags),
+                        xa_nth_safe(4, Cflags),
+                        xa_nth_safe(5, Cflags),
+                        xa_nth_safe(6, Cflags),
+                        xa_nth_safe(7, Cflags),
+                        xa_nth_safe(8, Cflags),
+                        MtOpts,
+                        Acr
+                    ];
+                false ->
+                    [
+                        xa_nth_safe(0, Cflags),
+                        xa_nth_safe(1, Cflags),
+                        xa_nth_safe(2, Cflags),
+                        xa_nth_safe(3, Cflags),
+                        xa_nth_safe(4, Cflags),
+                        xa_nth_safe(5, Cflags),
+                        xa_nth_safe(6, Cflags),
+                        xa_nth_safe(7, Cflags),
+                        xa_nth_safe(8, Cflags),
+                        MtOpts
+                    ]
+            end
     end.
 
 %% Report whether ACR preemption is active on `mod` (`cflags` slot 10).

@@ -199,7 +199,8 @@
          (hi (fxor b2 (fxor (fxshl 194 8) (fxor (fxshl modrm 16) (fxshl imm 24))))))
     (fxor lo (fxshl hi 32))))
 
-;; Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
+;; Float/SIMD binary op helper on XMM (dst = op-a op op-b; preserves operand order for NaN payload parity;
+;; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore).
 (def xa-be-x64-emit-xmm-binop-ex (xx-op dst-xloc op-a op-b loc-map vmap fr data-map st ety f32-cvt-p simd16-p)
   (let* ((dx (xa-be-x64-op-xmm-id dst-xloc))
          (b-var-p (eq (xa-air-v-op-tag op-b) 'var))
@@ -217,10 +218,6 @@
          (r-d (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp (if (fx>= bx 0) (list bx) nil))))
          (st0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save-op fr st-op tmp0 r-d st) st)))
     (cond
-      ((and (fx>= bx 0) (fx= bx r-d) (fx>= ax 0) (not (fx= ax bx)) (not f32-cvt-p) (not simd16-p)
-            (or (fx= xx-op 86) (fx= xx-op 88) (fx= xx-op 118) (fx= xx-op 119)))
-       ;; Commutative scalar add/mul whose second operand already sits in the register destination: dst op= a.
-       (xa-be-x64-emit (list xx-op r-d ax) st0))
       ((or f32-cvt-p imm-b-f32 (and (fx>= bx 0) (fx= bx r-d) (not (equal a-xloc b-xloc))))
        (let* ((t1 (xa-be-x64-pick-xmm-temp (list r-d (if (fx>= ax 0) ax -1) (if (fx>= bx 0) bx -1))))
               (s1 (->> st0

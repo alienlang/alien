@@ -259,7 +259,8 @@ def xa_be_x64_vcmppd_q64(dst, src1, src2, imm):
     hi = (b2 | (al_wrap((194 << 8)) | (al_wrap((modrm << 16)) | al_wrap((imm << 24)))))
     return (lo | al_wrap((hi << 32)))
 
-# Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
+# Float/SIMD binary op helper on XMM (dst = op-a op op-b; preserves operand order for NaN payload parity;
+# `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore).
 def xa_be_x64_emit_xmm_binop_ex(xx_op, dst_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, ety, f32_cvt_p, simd16_p):
     dx = xa_be_x64_op_xmm_id(dst_xloc)
     b_var_p = al_eq(xa_air_v_op_tag(op_b), sym("var"))
@@ -278,15 +279,7 @@ def xa_be_x64_emit_xmm_binop_ex(xx_op, dst_xloc, op_a, op_b, loc_map, vmap, fr, 
     imm_b_f32 = (al_equal(ety, "f32") and al_bool((not al_truthy(b_var_p))))
     r_d = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(([bx] if (bx >= 0) else None)))
     st0 = (xa_be_x64_emit_xmm_tmp_save_op(fr, st_op, tmp0, r_d, st) if (dx < 0) else st)
-    if ((bx >= 0) and
-        al_num_eq(bx, r_d) and
-        (ax >= 0) and
-        (not al_num_eq(ax, bx)) and
-        (not al_truthy(f32_cvt_p)) and
-        (not al_truthy(simd16_p)) and
-        (al_num_eq(xx_op, 86) or al_num_eq(xx_op, 88) or al_num_eq(xx_op, 118) or al_num_eq(xx_op, 119))):
-        return xa_be_x64_emit([xx_op, r_d, ax], st0)
-    elif (al_truthy(f32_cvt_p) or
+    if (al_truthy(f32_cvt_p) or
         al_truthy(imm_b_f32) or
         ((bx >= 0) and al_num_eq(bx, r_d) and (not al_equal(a_xloc, b_xloc)))):
         t1 = xa_be_x64_pick_xmm_temp([r_d, (ax if (ax >= 0) else -1), (bx if (bx >= 0) else -1)])
