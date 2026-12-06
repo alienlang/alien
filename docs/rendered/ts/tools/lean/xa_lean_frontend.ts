@@ -1268,8 +1268,8 @@ export function xalBuiltinArityProblem(hd: unknown, args: unknown): unknown {
 
 /**
  * Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
- * ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
- * integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
+ * ASCII case maps, range hashes, back-references, the boxed vec-make fill and the IEEE-754 bit casts have no AVal
+ * definition yet (the integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
  */
 // local
 function xalUnmodeledBytesP(op: string): boolean {
@@ -1295,6 +1295,8 @@ function xalUnmodeledBytesP(op: string): boolean {
                   case sym("strbuf-push-f64!"):
                   case sym("strbuf-push-f32!"):
                   case sym("vec-make"):
+                  case sym("f64->bits"):
+                  case sym("bits->f64"):
                   {
                     return true;
                   }

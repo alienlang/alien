@@ -3819,6 +3819,22 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
 		alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
 		return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2)
+	} else if alTruthy(xaAirH2lWordF2bP(cname, args, valtbl, dst)) {
+		return xaAirH2lWordEmitF2b(
+			nth(1, args),
+			xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64"),
+			dst,
+			st0,
+		)
+	} else if alTruthy(xaAirH2lWordB2fP(cname, args, valtbl)) {
+		return xaAirH2lWordEmitB2f(
+			nth(1, args),
+			xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
+			dst,
+			facts,
+			attrs,
+			st0,
+		)
 	} else if alTruthy(xaAirH2lWordF64P(cname, args, valtbl)) {
 		return xaAirH2lWordEmitF64(
 			cname,

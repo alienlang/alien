@@ -590,7 +590,20 @@ function xaXaoRunBaseWaves(forms, baseMset, startId, passNum, allowPre, left) {
       const hasauth = nth(2n, pmInfo);
       const authcounts = (al_truthy(hasauth) ? nth(3n, pmInfo) : null);
       const preMset = (al_truthy(allowPre) ? xaXaoBeforeSepMacs(forms, null) : null);
-      const crMacs = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, hasauth, authcounts, preMset, null);
+      const crMacs = xaUmacCompileReady(
+        ready,
+        0n,
+        null,
+        null,
+        null,
+        null,
+        privmap,
+        hasauth,
+        authcounts,
+        preMset,
+        null,
+        xaUmacMresTable(forms, ready, preMset)
+      );
       const macFns = head(crMacs);
       const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, tail(crMacs), null) : forms);
       const walker = xaStdParseLisp(xaUmacWalkerSrc());

@@ -477,6 +477,12 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "bytes-ascii-downcase" => {
             "rt_b_bytes_ascii_downcase"
         }
+        "f64->bits" => {
+            "rt_b_f64_to_bits"
+        }
+        "bits->f64" => {
+            "rt_b_bits_to_f64"
+        }
         "strbuf-clear!" => {
             "rt_b_strbuf_clear"
         }

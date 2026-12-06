@@ -785,8 +785,8 @@ xal_builtin_arity_problem(Hd, Args) ->
     end.
 
 %% Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
-%% ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
-%% integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
+%% ASCII case maps, range hashes, back-references, the boxed vec-make fill and the IEEE-754 bit casts have no AVal
+%% definition yet (the integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
@@ -800,7 +800,7 @@ xal_unmodeled_bytes_p(Op) ->
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
                             case Op of
-                                AlCase_1 when AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!'; AlCase_1 =:= 'vec-make' -> true;
+                                AlCase_1 when AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!'; AlCase_1 =:= 'vec-make'; AlCase_1 =:= 'f64->bits'; AlCase_1 =:= 'bits->f64' -> true;
                                 _ -> nil
                             end
                     end

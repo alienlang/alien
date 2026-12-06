@@ -1618,8 +1618,9 @@ def xal_st_native_prim_reject():
         "strbuf-push-f32!"
     ]
     ops4 = ["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"]
-    calls = xal_st_native_prim_srcs(ops, True, "a b", xal_st_native_prim_srcs(ops4, True, "s a b k", None))
-    values = xal_st_native_prim_srcs(ops, None, "", xal_st_native_prim_srcs(ops4, None, "", None))
+    ops1 = ["f64->bits", "bits->f64"]
+    calls = xal_st_native_prim_srcs(ops, True, "a b", xal_st_native_prim_srcs(ops4, True, "s a b k", xal_st_native_prim_srcs(ops1, True, "a", None)))
+    values = xal_st_native_prim_srcs(ops, None, "", xal_st_native_prim_srcs(ops4, None, "", xal_st_native_prim_srcs(ops1, None, "", None)))
     alias = [
         "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
         "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1634,7 +1635,7 @@ def xal_st_native_prim_reject():
         "native-primitive-fail-closed",
         pass_,
         (
-            "13 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+            "15 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
             if al_truthy(pass_)
             else ("calls=" + ("t" if al_truthy(call_rej) else "nil") + " values=" + ("t" if al_truthy(val_rej) else "nil") + " good=" + ("t" if al_truthy(good_ok) else "nil"))
         )

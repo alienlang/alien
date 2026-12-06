@@ -259,6 +259,75 @@
     (and (car dr)
          (equal (xar-compute-cache-key opts tool-fp (vec-get-or (cdr dr) 0 "") (vec-get-or (cdr dr) 1 nil)) key))))
 
+;; Push the path of each resolved module file onto acc.
+(def- xar-stamp-mod-paths ((mods (list xar-VecRes)) (acc xar-StrList)) -> xar-StrList
+  (if (null mods)
+    acc
+    (xar-stamp-mod-paths (cdr mods) (cons (vec-get-or (car mods) 1 "") acc))))
+
+;; Kernel identity stamps (dev, inode, size, and mtime and ctime in ns) of every file a compile reads, the script and
+;; each transitively resolved module, or nil when the sources or their metadata cannot be read. Any write updates
+;; ctime, which no user call can set back (a rename-over save also changes the inode), so equal stamps before and
+;; after a compile prove no source changed in between, even an edit undone before the content re-hash (an A-B-A edit
+;; that a content check alone would miss): such a compile is retried on the new sources. Directories are not stamped:
+;; unrelated files coming and going in a busy script directory such as /tmp must not force recompiles.
+(def- xar-source-stamps ((script-path str) (lib-dir any)) -> any (!fs-ro !exec !try)
+  (let ((dr (xar-collect-script-deps script-path lib-dir)))
+    (if (not (car dr))
+      nil
+      (let ((sr (xar-stat-batch t (xar-stamp-mod-paths (vec-get-or (cdr dr) 1 nil) (list script-path)))))
+        (if (car sr) (xar-stamp-fps (cdr sr) nil) nil)))))
+
+;; The fingerprint field of each stat record, in order.
+(def- xar-stamp-fps ((recs any) (acc xar-StrList)) -> xar-StrList
+  (if (null recs) (reverse acc) (xar-stamp-fps (cdr recs) (cons (at (car recs) 3) acc))))
+
+;; Create directory `dir` below a private staging directory unless it already exists; true when it is a directory.
+(def- xar-snap-mkdir ((dir str)) -> bool (!fs !try)
+  (or (xar-dir-stat-p (xar-try-lstat dir))
+      (let ((_r (xa-try (lambda () (sys-mkdir dir)))))
+        (xar-dir-stat-p (xar-try-lstat dir)))))
+
+;; Write the source bytes `txt` to the new mode-0600 file `path`; true on success.
+(def- xar-snap-write ((path str) (txt str)) -> bool (!fs !try)
+  (eq (vec-get-or (xa-try (lambda () (bytes-write-file txt path 384))) 0 'err) 'ok))
+
+;; Snapshot path of the module with name segments `segs` below `dir` (`a.b.c` -> dir/a/b/c.aln), creating its
+;; directories; nil when one cannot be created.
+(def- xar-snap-mod-path ((dir str) (segs xar-StrList)) -> any (!fs !try)
+  (cond
+    ((null segs) nil)
+    ((null (cdr segs)) (xar-path-join dir (cat (car segs) ".aln")))
+    (t (let ((sub (xar-path-join dir (car segs))))
+         (if (xar-snap-mkdir sub) (xar-snap-mod-path sub (cdr segs)) nil)))))
+
+;; Write each resolved module's bytes at its module path below `root`; nil, or the error.
+(def- xar-snap-write-mods ((root str) (mods (list xar-VecRes))) -> any (!fs !try)
+  (if (null mods)
+    nil
+    (let* ((name (vec-get-or (car mods) 0 ""))
+           (path (xar-snap-mod-path root (xar-split-mod-segs name))))
+      (cond
+        ((null path) (cat "cannot stage module " name))
+        ((not (xar-snap-write path (vec-get-or (car mods) 2 ""))) (cat "cannot stage module file " path))
+        (t (xar-snap-write-mods root (cdr mods)))))))
+
+;; Write the compile snapshot into stage-dir/src: the script bytes `src` as `0-entry.aln` (a name no module path
+;; segment can take) and each resolved module (`mods`) at its module path, the exact bytes the cache key hashes. The
+;; compiler then resolves every import inside this private directory first, so no symlink retarget, module created in
+;; the script's directory (shadowing a --lib-dir module) or edit of a user file can change what it compiles. Returns
+;; (t . entry-path) or (nil . error).
+(def- xar-write-snapshot ((stage-dir str) (src str) (mods (list xar-VecRes))) -> xar-Result (!fs !try)
+  (let ((root (xar-path-join stage-dir "src")))
+    (if (not (xar-snap-mkdir root))
+      (cons nil (cat "cannot create compile snapshot directory " root))
+      (let ((err (xar-snap-write-mods root mods))
+            (entry (xar-path-join root "0-entry.aln")))
+        (cond
+          ((not (null err)) (cons nil err))
+          ((not (xar-snap-write entry src)) (cons nil (cat "cannot stage script file " entry)))
+          (t (cons t entry)))))))
+
 ;; True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
 (def- xar-stale-temp-name-p ((name str)) -> bool
   (and (fx> (len name) 5)
@@ -293,9 +362,12 @@
       (xar-sweep-stale-loop cache-dir (vec-get-or r 1 nil) (nth 1 st))
       nil)))
 
-;; Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
-;; hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
-(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (tool-fp str)) -> xar-VecRes (!fs !exec !try)
+;; Compile a snapshot of exactly the script and module bytes `key` hashes (`src`, `mods`, see xar-write-snapshot) into a
+;; private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint, so the binary
+;; cached under `key` is always built from the sources `key` names. Returns #(changed) without publishing when a user
+;; source changed while compiling (its content no longer hashes to key, or its stamps moved or could not be read, see
+;; xar-source-stamps), so the caller re-hashes and compiles the new sources.
+(def xar-cache-compile-store ((cache-dir str) (key str) (hint-key any) (cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (tool-fp str) (src str) (mods (list xar-VecRes))) -> xar-VecRes (!fs !exec !try)
   (xar-let-ok-with (e (vec 'sys-err e))
     ((stage-dir (xar-mktemp-dir-in cache-dir ".tmp.stage")))
     (let* ((_sw (xar-sweep-stale-temps cache-dir stage-dir))
@@ -303,13 +375,19 @@
            (staged-sha (xar-path-join stage-dir "script.sha256"))
            (entry (xar-path-join cache-dir (cat "script-" key)))
            (sidecar (cat entry ".sha256"))
-           (cres (xar-compile-to-bin cli compiler lib-dir opts script-path staged-bin)))
+           (stamps (xar-source-stamps script-path lib-dir))
+           (snap (xar-write-snapshot stage-dir src mods))
+           (cres (if (car snap)
+                   (xar-compile-to-bin cli compiler lib-dir opts (cdr snap) staged-bin)
+                   (vec 'sys-err (cdr snap)))))
       (cond
         ((not (eq (vec-get-or cres 0 'err) 'ok))
          (progn
            (xar-rm-temp-dir stage-dir)
            cres))
-        ((not (xar-sources-still-match-p key opts tool-fp script-path lib-dir))
+        ((not (and (not (null stamps))
+                   (xar-sources-still-match-p key opts tool-fp script-path lib-dir)
+                   (equal (xar-source-stamps script-path lib-dir) stamps)))
          (progn
            (xar-rm-temp-dir stage-dir)
            (vec 'changed nil)))
@@ -620,7 +698,7 @@
                  (let ((diag (xar-entry-diagnostic script-path src mods t)))
                    (if (not (null diag))
                      (xar-err diag 1)
-                     (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dir opts script-path tool-fp)))
+                     (let ((sres (xar-cache-compile-store cache-dir key hkey cli compiler lib-dir opts script-path tool-fp src mods)))
                        (cond
                          ((eq (vec-get-or sres 0 'sys-err) 'ok)
                           (let ((bin-path (vec-get-or sres 1 "")))
@@ -1120,6 +1198,114 @@
                               st25)))
     st26))
 
+;; Run self-test checks 27 and 28: an edit to only a transitively imported --lib-dir module (same size, mtime put back) is
+;; seen at once by a run, by --build-only and by the built binary; and a module edited and restored while the compiler
+;; runs (an A-B-A edit whose content re-hash matches; only its ctime moves) never caches the binary of the transient
+;; content under the restored content's key.
+(def- xar-st-run-libcache-checks ((cli str) (base xar-StrList) (work str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
+  (let* ((lc-dir (xar-path-join work "libcache"))
+         (lc-lib (xar-path-join lc-dir "lib"))
+         (lc-cache (xar-path-join lc-dir "cache"))
+         (lc-script (xar-path-join lc-dir "app.aln"))
+         (lc-leaf (xar-path-join (xar-path-join lc-lib "ab") "leaf.aln"))
+         (_md (progn (sys-mkdir lc-dir) (sys-mkdir lc-lib) (sys-mkdir (xar-path-join lc-lib "ab"))))
+         (_wl (write-file lc-leaf "(module ab.leaf\n  (export leaf)\n  (def leaf () 1))\n"))
+         (_wm (write-file (xar-path-join lc-lib "ab.aln")
+                          "(module ab\n  (export ab-val)\n  (import ab.leaf)\n  (def ab-val () (+ (leaf) 40)))\n"))
+         (_ws (write-file lc-script "(import ab)\n(def xa-cli-main () !io\n  (print (cat \"ab=\" (str (ab-val))))\n  0)\n"))
+         (lc-args (list "--lib-dir" lc-lib "--cache-dir" lc-cache))
+         (r27a (xar-st-exec (append base (append lc-args (list lc-script)))))
+         ;; Same-size edit of the leaf only, with its mtime put back (an mtime/size check alone would miss it).
+         (r27e (xar-st-exec (list "/bin/sh" "-c"
+                                  (cat "set -eu; f=\"$1\"; cp -p -- \"$f\" \"$f.ref\"; "
+                                       "printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 2))' > \"$f\"; "
+                                       "touch -r \"$f.ref\" -- \"$f\"; rm -f -- \"$f.ref\"")
+                                  "_" lc-leaf)))
+         (r27b (xar-st-exec (append base (append lc-args (list lc-script)))))
+         (b27 (xar-st-exec (append base (append lc-args (list "--build-only" lc-script)))))
+         (d27 (if (xar-m-rc0 b27) (xar-st-exec (list (xar-m-out1 b27))) (vec 1 "" "" 0)))
+         (ok27 (and (xar-m-ok-out r27a "ab=41\n") (xar-m-rc0 r27e) (xar-m-ok-out r27b "ab=42\n")
+                    (xar-m-ok-out d27 "ab=42\n")))
+         (st27 (xar-st-record ok27 "edit to only an imported --lib-dir module is seen by run, --build-only and its binary"
+                              (if ok27
+                                "same-size leaf edit with mtime restored recompiled"
+                                (cat "run1=" (xar-m-out1 r27a) " edit=" (xar-m-rc-str r27e) " run2=" (xar-m-out1 r27b)
+                                     " built=" (xar-m-out1 d27) " " (vec-get-or r27b 2 "")))
+                              st0))
+         ;; A-B-A (#28): the first compile sees the leaf swapped to `(leaf) = 7` and restored (same size, inode and mtime)
+         ;; before alien-run re-hashes; only the stamps' ctime moves, so the transient binary must not be cached.
+         (ab-cli (xar-path-join lc-dir "abacli"))
+         (_wc (write-file ab-cli
+                (cat "#!/bin/sh\n"
+                     "if [ ! -e \"$XAR_AB_DIR/marker\" ]; then : > \"$XAR_AB_DIR/marker\"; f=\"$XAR_AB_LEAF\"; "
+                     "cp -p -- \"$f\" \"$f.keep\"; "
+                     "printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 7))' > \"$f\"; "
+                     "\"$XAR_AB_CLI\" \"$@\"; rc=$?; cp -p -- \"$f.keep\" \"$f\"; rm -f -- \"$f.keep\"; exit $rc; fi\n"
+                     "exec \"$XAR_AB_CLI\" \"$@\"\n")))
+         (_cc (sys-exec (list "chmod" "--" "755" ab-cli) ""))
+         (ab-env (list "/usr/bin/env" (cat "XAR_AB_DIR=" lc-dir) (cat "XAR_AB_LEAF=" lc-leaf) (cat "XAR_AB_CLI=" cli)))
+         (ab-args (list "--cli" ab-cli "--lib-dir" lc-lib "--cache-dir" (xar-path-join lc-dir "abacache")))
+         (r28a (xar-st-exec (append ab-env (append base (append ab-args (list lc-script))))))
+         (r28b (xar-st-exec (append ab-env (append base (append ab-args (list lc-script))))))
+         (b28 (xar-st-exec (append ab-env (append base (append ab-args (list "--build-only" lc-script))))))
+         (d28 (if (xar-m-rc0 b28) (xar-st-exec (list (xar-m-out1 b28))) (vec 1 "" "" 0)))
+         (ok28 (and (xar-m-ok-out r28a "ab=42\n") (xar-m-ok-out r28b "ab=42\n") (xar-m-ok-out d28 "ab=42\n"))))
+    (xar-st-record ok28 "module edited and restored mid-compile (A-B-A, same content hash) is never cached stale"
+                   (if ok28
+                     "ctime stamp mismatch re-hashed & recompiled the restored source"
+                     (cat "run1=" (xar-m-out1 r28a) " run2=" (xar-m-out1 r28b) " built=" (xar-m-out1 d28)
+                          " " (vec-get-or r28a 2 "")))
+                   st27)))
+
+;; Write an executable wrapper CLI that runs the shell fragments `once-pre` before and `once-post` after the first real
+;; compile only (with $D the case directory), then delegates every later compile unchanged to $XAR_SN_CLI.
+(def- xar-st-write-once-cli ((path str) (once-pre str) (once-post str)) -> any (!fs !exec)
+  (let ((_w (write-file path
+              (cat "#!/bin/sh\n"
+                   "D=\"$XAR_SN_DIR\"\n"
+                   "if [ ! -e \"$D/marker\" ]; then : > \"$D/marker\"; " once-pre
+                   " \"$XAR_SN_CLI\" \"$@\"; rc=$?; " once-post " exit $rc; fi\n"
+                   "exec \"$XAR_SN_CLI\" \"$@\"\n"))))
+    (sys-exec (list "chmod" "--" "755" path) "")))
+
+;; Run one snapshot case with wrapper `wcli` (run, run again, --build-only and the built binary), true when every run
+;; prints `want`; `detail` collects the outputs for the failure report.
+(def- xar-st-snap-case ((cli str) (base xar-StrList) (dir str) (wcli str) (extra xar-StrList) (script str) (want str)) -> any (!io !fs !exec !try)
+  (let* ((env (list "/usr/bin/env" (cat "XAR_SN_DIR=" dir) (cat "XAR_SN_CLI=" cli)))
+         (args (append (list "--cli" wcli "--cache-dir" (xar-path-join dir "cache")) extra))
+         (r1 (xar-st-exec (append env (append base (append args (list script))))))
+         (r2 (xar-st-exec (append env (append base (append args (list script))))))
+         (b (xar-st-exec (append env (append base (append args (list "--build-only" script))))))
+         (d (if (xar-m-rc0 b) (xar-st-exec (list (xar-m-out1 b))) (vec 1 "" "" 0))))
+    (cons (and (xar-m-ok-out r1 want) (xar-m-ok-out r2 want) (xar-m-ok-out d want))
+          (cat "run1=" (xar-m-out1 r1) " run2=" (xar-m-out1 r2) " built=" (xar-m-out1 d) " " (vec-get-or r1 2 "")))))
+
+;; Run self-test checks 29 and 30: the binary cached under a key is built from exactly the sources the key hashes, even
+;; when, during the first compile only, the symlinked script is retargeted to another file and back (#29) or a module
+;; shadowing the --lib-dir one appears in the script's directory and is removed again (#30).
+(def- xar-st-run-snapshot-checks ((cli str) (base xar-StrList) (work str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
+  (let* ((sl-dir (xar-path-join work "snaplink"))
+         (sh-dir (xar-path-join work "snapshadow"))
+         (sh-lib (xar-path-join sh-dir "lib"))
+         (_md (progn (sys-mkdir sl-dir) (sys-mkdir sh-dir) (sys-mkdir sh-lib) (sys-mkdir (xar-path-join sh-lib "ab"))))
+         (_w1 (write-file (xar-path-join sl-dir "s1.aln") "(def xa-cli-main () !io\n  (print \"S1\")\n  0)\n"))
+         (_w2 (write-file (xar-path-join sl-dir "s2.aln") "(def xa-cli-main () !io\n  (print \"S2\")\n  0)\n"))
+         (_ln (sys-exec (list "ln" "-s" "--" "s1.aln" (xar-path-join sl-dir "app.aln")) ""))
+         (sl-cli (xar-path-join sl-dir "swapcli"))
+         (_c1 (xar-st-write-once-cli sl-cli "ln -sfn s2.aln \"$D/app.aln\";" "ln -sfn s1.aln \"$D/app.aln\";"))
+         (r29 (xar-st-snap-case cli base sl-dir sl-cli nil (xar-path-join sl-dir "app.aln") "S1\n"))
+         (st29 (xar-st-record (car r29) "script symlink retargeted and restored mid-compile never caches the other file"
+                              (if (car r29) "compiled the hashed snapshot of the symlink target" (cdr r29)) st0))
+         (_wl (write-file (xar-path-join (xar-path-join sh-lib "ab") "leaf.aln") "(module ab.leaf\n  (export leaf)\n  (def leaf () 10))\n"))
+         (_ws (write-file (xar-path-join sh-dir "app.aln") "(import ab.leaf)\n(def xa-cli-main () !io\n  (print (str (leaf)))\n  0)\n"))
+         (sh-cli (xar-path-join sh-dir "shadowcli"))
+         (_c2 (xar-st-write-once-cli sh-cli
+                (cat "mkdir -p -- \"$D/ab\"; printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 99))' > \"$D/ab/leaf.aln\";")
+                "rm -rf -- \"$D/ab\";"))
+         (r30 (xar-st-snap-case cli base sh-dir sh-cli (list "--lib-dir" sh-lib) (xar-path-join sh-dir "app.aln") "10\n")))
+    (xar-st-record (car r30) "module shadowing a --lib-dir module in the script directory mid-compile never caches it"
+                   (if (car r30) "compiled the hashed --lib-dir module snapshot" (cdr r30)) st29)))
+
 ;; Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 (def xar-st-run-safety-and-speed ((base xar-StrList) (work str) (cache-dir str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
   (let ((pure-script (xar-path-join work "pure_ok.aln"))
@@ -1391,7 +1577,7 @@
                      (cat "cf=" (xar-m-rc-str r15-cf) " run=" (xar-m-rc-str r15-run)))
                    st14)))
 
-;; Execute the 26-check built-in self-test suite in an isolated temporary workspace.
+;; Execute the 30-check built-in self-test suite in an isolated temporary workspace.
 (def xar-run-self-test ((opts xar-Opts) (self-exe str) (self-dir str) (mnts any)) -> i64 (!io !fs !exec !try)
   (xar-let-ok-with (e (xar-err e 1))
     ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") "alien CLI" "--cli" mnts))
@@ -1440,7 +1626,8 @@
                (st13 (xar-st-run-safety-and-speed base work cache-dir st9))
                (st15s (xar-st-run-typecheck-checks base work cache-dir tmp-root args-script notc-script st13))
                (st23 (xar-st-run-audit-checks self-exe cli-abs comp-abs base work cache-dir (xar-path-join work "fast_hello.aln") st15s))
-               (st-final (xar-st-run-entry-checks cli-abs base work st23)))
+               (st-final (xar-st-run-snapshot-checks cli-abs base work
+                           (xar-st-run-libcache-checks cli-abs base work (xar-st-run-entry-checks cli-abs base work st23)))))
           (xar-rm-temp-dir work)
           (print (cat "alien-run self-test: " (str (vec-get-or st-final 0 0)) " passed, " (str (vec-get-or st-final 1 1)) " failed"))
           (if (fx= (vec-get-or st-final 1 1) 0) 0 1))))))
