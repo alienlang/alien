@@ -180,6 +180,10 @@
     (and (not (null e))
          (fx= (leaseentry-tag e) (dbreadcap-auth-tag cap))))
 
+  ;; True iff any reader PID other than owner is currently registered on the lease.
+  (def- has-helper-readers-p ((rs (list (pid sym))) (owner (pid sym))) -> bool
+    (not (null (pid-remove rs owner nil))))
+
   ;; Handle LeaseRenew / LeaseAdvance: owner-authenticated TTL renewal and monotonic snap-tx advancement.
   (def- handle-lease-update ((leases (map i64 LeaseEntry)) (ref i64) (cap DbReadCap) (caller (pid sym))
                              (new-snap-tx i64) (ttl-ms i64) (advance-p bool) (reply (pid LeaseReply)))
@@ -202,6 +206,9 @@
         ((and advance-p (fx< new-snap-tx (leaseentry-snap-tx e)))
          (send reply (LRepCap ref (res/Err "lease: snap-tx must advance monotonically")))
          leases)
+        ((and advance-p (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
+         (send reply (LRepCap ref (res/Err "lease: helper readers active")))
+         leases)
         (t
          (let* ((stx (if advance-p new-snap-tx (leaseentry-snap-tx e)))
                 (dl-ms (fx+ now-ms ttl-ms))
@@ -212,13 +219,14 @@
            (send reply (LRepCap ref (res/Ok cap1)))
            (put leases (leaseentry-id e) e1))))))
 
-  ;; Handle fire-and-forget monotonic snap-tx watermark advance (validates owner, tag, unrevoked, monotonic).
+  ;; Handle fire-and-forget monotonic snap-tx watermark advance (no-op if any helper reader is registered).
   (def- handle-lease-advance-async ((leases (map i64 LeaseEntry)) (cap DbReadCap)
                                     (caller (pid sym)) (new-snap-tx i64)) -> (map i64 LeaseEntry)
     (let ((e (get leases (dbreadcap-lease-id cap))))
       (if (and (cap-tag-valid-p e cap)
                (equal (leaseentry-owner e) caller)
                (not (leaseentry-revoked e))
+               (not (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
                (fx>= new-snap-tx (leaseentry-snap-tx e)))
         (let ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
                     new-snap-tx (leaseentry-deadline-ms e) nil (leaseentry-readers e) t)))
@@ -405,7 +413,8 @@
         (make-dbreadcap (dbreadcap-lease-id cap) (dbreadcap-tenant cap) (dbreadcap-principal cap)
           new-snap-tx (dbreadcap-deadline-ms cap) (dbreadcap-auth-tag cap)))))
 
-  ;; Local zero-hop fence check for a registered, monitored reader: true iff snap-tx >= cap.snap-tx and now+margin <= deadline.
+  ;; Local zero-hop fence check: valid ONLY inside the monitored lease owner's actor loop with a fresh
+  ;; monotonic now-ms sample (true iff snap-tx >= cap.snap-tx and now-ms + margin-ms <= deadline-ms).
   (def lease-cap-valid-local-p ((cap DbReadCap) (snap-tx i64) (now-ms i64) (margin-ms i64)) -> bool
     (and (fx>= snap-tx (dbreadcap-snap-tx cap))
          (fx>= margin-ms 0)
