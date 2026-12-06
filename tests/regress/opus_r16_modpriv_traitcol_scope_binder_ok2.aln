@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 merge review MEDIUM-2: a module keeps compiling when a name that matches a top-level trait method is a
+;; typed `let` binder it calls, the data of a vector literal, or a default method of the module's own trait.
+(trait (Foo a) (bar ((x a)) -> i64) (le ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)) (def le ((x i64)) -> i64 (- x 1)))
+(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))
+(module mc
+  (export f g h)
+  (import mb :as b)
+  (def- bar ((x i64)) -> i64 (+ x 10))
+  (def g () -> i64 (b/bar 1))
+  (def f ((n i64)) -> i64 (let (((bar (fn (i64) i64)) (lambda ((v i64)) -> i64 (+ v 1)))) (bar n)))
+  (def h () -> (vec any) #(1 2 (bar 3))))
+(module md
+  (export Ord cmp run)
+  (trait (Ord a)
+    (cmp ((x a) (y a)) -> i64)
+    (def le ((x a) (y a)) -> bool (< (cmp x y) 1)))
+  (def run () -> bool (le 1 2)))
+(import mc)
+(import md :as d)
+(impl (d/Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def main () -> (list any) (list (f 1) (g) (len (h)) (d/run) (bar 5) (le 5)))
