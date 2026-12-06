@@ -1,0 +1,195 @@
+;;; bench/db/bench_10m_pager.aln -- 10M-row variable-schema exp.db.pager_schema table in a 16 MiB buffer pool
+;;; Run: build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_10m_pager.aln --run main --args '(10000000)'
+;;; Pairs with bench/db/bench_10m_oss.cpp (RocksDB / LMDB, same rows, keys, probes and checksums).
+;;; Rows (pk, ts i64 = pk / 4, cat str "c" + 3 digits, score f64, flag bool) with a disk-backed secondary index on
+;;; ts. Phases, every one checksummed:
+;;;   load    n rows in batches of 10,000 (pschema-put-batch: one heap write, two pager batches), a commit each
+;;;   ckpt    one checkpoint after the load (reported separately)
+;;;   get     1,000,000 random pk lookups, each row read from the heap and decoded (sum of ts)
+;;;   idxeq   100,000 random ts equality lookups through the index (4 rows each; sum of pks)
+;;;   idxrng  10,000 ts ranges of 25 values (100 rows each; sum of pks)
+;;;   scan    10,000 pk range scans of 100 rows (sum of pks)
+;;;   reopen  close, reopen from disk and re-check 1,000 random rows
+;;; VmHWM (peak resident set) is read from /proc/self/status at the end and printed with the pool size.
+
+(import exp.db.pager_schema :as ps)
+(import exp.db.pager :as pg)
+(import exp.db.types :as dbt)
+
+;; Buffer-pool frames: 4,096 x 4 KiB = 16 MiB for the whole table (primary and secondary index pages).
+(def- pool-frames () -> i64 4096)
+
+;; Columns of the benchmark table.
+(def- cols () -> (list ps/PCol)
+  (list (ps/make-pcol "ts" 'i64) (ps/make-pcol "cat" 'str) (ps/make-pcol "score" 'f64) (ps/make-pcol "flag" 'bool)))
+
+;; Three-digit zero-padded decimal of 0 <= x < 1000.
+(def- pad3 ((x i64)) -> str
+  (cat (if (fx< x 100) "0" "") (if (fx< x 10) "0" "") (str x)))
+
+;; The benchmark row with primary key pk.
+(def- mk-row ((pk i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt (fx/ pk 4)) (dbt/DbText (cat "c" (pad3 (fxmod (fx* pk 7919) 1000))))
+                          (dbt/DbReal (f64* 0.5 (f64 (fxmod pk 1000)))) (dbt/DbBool (fx= (fxmod pk 3) 0)))))
+
+;; Rows b .. b+m-1 consed onto acc, highest first.
+(def- batch-rows ((b i64) (i i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx< i 0) acc (batch-rows b (fx- i 1) (cons (mk-row (fx+ b i)) acc))))
+
+;; The i-th pseudo-random probe in 0..n-1 (two 32-bit LCG rounds with xorshift mixing, as bench_10m_oss.cpp).
+(def- probe ((i i64) (n i64)) -> i64
+  (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
+         (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
+    (fxmod (fxxor h2 (fxshr h2 13)) n)))
+
+;; Format nanoseconds as milliseconds with two decimals.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (frac (fxmod hun 100)))
+    (cat (str (fx/ hun 100)) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Operations per second of cnt operations in ns nanoseconds.
+(def- ops ((cnt i64) (ns i64)) -> i64 (if (fx<= ns 0) 0 (fx/ (fx* cnt 1000000) (fx/ (fx+ ns 999) 1000))))
+
+;; Load rows b.. n-1 in batches of 10,000, committing each batch.
+(def- load ((st !i64-vec) (b i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (or (fx>= b n) (not (fx= (i64-vec-ref st (ps/pschema-ix-err)) 0)))
+    st
+    (let* ((m (if (fx< (fx- n b) 10000) (fx- n b) 10000))
+           ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch st (apply vec (batch-rows b (fx- m 1) nil))))))
+      (load s1 (fx+ b m) n))))
+
+;; Point lookups i.. cnt-1, decoding every row and summing its ts into acc (stored in the count register at the end;
+;; a missing or undecodable row adds -1000000000).
+(def- gets ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (ps/pschema-ix-count) acc)
+    (let* ((pk (probe i n))
+           ((s1 !i64-vec) (ps/pschema-get st pk))
+           (row (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) pk))
+           (v (if (null row) -1000000000 (match (at (dbt/dbrow-vals row) 0) ((dbt/DbInt x) x) (_ -1000000000)))))
+      (gets s1 (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; Sum of the n result pks of the scan buffer from slot i.
+(def- sum-pks ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec
+  (if (fx>= i n)
+    (i64-vec-set st (ps/pschema-ix-next) acc)
+    (let ((k (i64-vec-ref st (pg/pager-ix-scan-key i))))
+      (sum-pks st (fx+ i 1) n (fx+ acc k)))))
+
+;; Index equality lookups i.. cnt-1 on random ts values; the sum of all matching pks ends in the count register.
+(def- idxeq ((st !i64-vec) (i i64) (cnt i64) (nts i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (ps/pschema-ix-count) acc)
+    (let* (((s1 !i64-vec) (ps/pschema-idx-lookup st 0 (dbt/DbInt (probe i nts)) 512 -1))
+           (m (i64-vec-ref s1 (ps/pschema-ix-count)))
+           ((s2 !i64-vec) (sum-pks s1 0 m 0))
+           (sm (i64-vec-ref s2 (ps/pschema-ix-next))))
+      (idxeq s2 (fx+ i 1) cnt nts (fx+ acc sm)))))
+
+;; Index range queries i.. cnt-1 over 25 consecutive ts values; the pk sum ends in the count register.
+(def- idxrng ((st !i64-vec) (i i64) (cnt i64) (nts i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (ps/pschema-ix-count) acc)
+    (let* ((lo (probe i (fx- nts 25)))
+           ((s1 !i64-vec) (ps/pschema-idx-range st 0 (dbt/DbInt lo) (dbt/DbInt (fx+ lo 24)) 512 -1))
+           (m (i64-vec-ref s1 (ps/pschema-ix-count)))
+           ((s2 !i64-vec) (sum-pks s1 0 m 0))
+           (sm (i64-vec-ref s2 (ps/pschema-ix-next))))
+      (idxrng s2 (fx+ i 1) cnt nts (fx+ acc sm)))))
+
+;; Primary key range scans i.. cnt-1 of 100 rows; the pk sum ends in the count register.
+(def- scans ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (ps/pschema-ix-count) acc)
+    (let* ((lo (probe i (fx- n 100)))
+           ((s1 !i64-vec) (ps/pschema-scan-range st lo (fx+ lo 99) 100))
+           (m (i64-vec-ref s1 (ps/pschema-ix-count)))
+           ((s2 !i64-vec) (sum-pks s1 0 m 0))
+           (sm (i64-vec-ref s2 (ps/pschema-ix-next))))
+      (scans s2 (fx+ i 1) cnt n (fx+ acc sm)))))
+
+;; Re-check rows i.. cnt-1 after reopening: each must equal its generated row; mismatches counted in acc.
+(def- verify ((st !i64-vec) (i i64) (cnt i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set st (ps/pschema-ix-count) bad)
+    (let* ((pk (probe (fx+ i 7777777) n))
+           ((s1 !i64-vec) (ps/pschema-get st pk))
+           (row (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) pk)))
+      (verify s1 (fx+ i 1) cnt n (if (equal row (mk-row pk)) bad (fx+ bad 1))))))
+
+;; Peak resident set size in KiB from /proc/self/status (VmHWM), or -1 when unavailable.
+(def- vm-hwm () -> i64 (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file "/proc/self/status"))))
+         (s (if (eq (at r 0) 'ok) (at r 1) ""))
+         (i (string-find s "VmHWM:" 0)))
+    (if (fx< i 0) -1 (hwm-digits s (fx+ i 6) 0 nil))))
+
+;; Decimal number after position i of s (skipping spaces).
+(def- hwm-digits ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (hwm-digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) t))
+        ((and (fx= b 32) (not seen)) (hwm-digits s (fx+ i 1) acc seen))
+        ((fx= b 9) (hwm-digits s (fx+ i 1) acc seen))
+        (t acc)))))
+
+;; Create a unique mktemp -d scratch directory, or "" on failure.
+(def- scratch-dir () -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_10m.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (n (len raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+
+;; Print one phase line.
+(def- line ((tag str) (ns i64) (cnt i64) (chk i64)) -> bool !io
+  (let ((_ (print (cat "  " tag "=" (fmt-ms ns) " ms (" (str (ops cnt ns)) " ops/s, chk=" (str chk) ")")))) t))
+
+;; Run every phase over n rows in a fresh scratch table, then remove it. Returns 0 when error-free and every
+;; reopened row checks out.
+(def main ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((n (if (fx< n0 100000) 10000000 n0))
+         (dir0 (scratch-dir))
+         (dir (if (fx= (len dir0) 0) (error "mktemp -d failed") (cat dir0 "/t")))
+         (nts (fx/ (fx+ n 3) 4))
+         ((s0 !i64-vec) (ps/pschema-idx-create (ps/pschema-open dir (cols) (pool-frames) 0) 0))
+         (t0 (sys-time-ns))
+         ((s1 !i64-vec) (load s0 0 n))
+         (t1 (sys-time-ns))
+         (_l (line "load" (fx- t1 t0) n (i64-vec-ref s1 (ps/pschema-ix-err))))
+         ((s2 !i64-vec) (ps/pschema-checkpoint s1))
+         (t2 (sys-time-ns))
+         (_c (line "ckpt" (fx- t2 t1) 1 (i64-vec-ref s2 (pg/pager-ix-npages))))
+         ((s3 !i64-vec) (gets s2 0 1000000 n 0))
+         (t3 (sys-time-ns))
+         (_g (line "get1M" (fx- t3 t2) 1000000 (i64-vec-ref s3 (ps/pschema-ix-count))))
+         ((s4 !i64-vec) (idxeq s3 0 100000 nts 0))
+         (t4 (sys-time-ns))
+         (_e (line "idxeq100k" (fx- t4 t3) 100000 (i64-vec-ref s4 (ps/pschema-ix-count))))
+         ((s5 !i64-vec) (idxrng s4 0 10000 nts 0))
+         (t5 (sys-time-ns))
+         (_r (line "idxrng10kx25" (fx- t5 t4) 10000 (i64-vec-ref s5 (ps/pschema-ix-count))))
+         ((s6 !i64-vec) (scans s5 0 10000 n 0))
+         (t6 (sys-time-ns))
+         (_s (line "scan10kx100" (fx- t6 t5) 10000 (i64-vec-ref s6 (ps/pschema-ix-count))))
+         (pages (i64-vec-ref s6 (pg/pager-ix-npages)))
+         (err (i64-vec-ref s6 (ps/pschema-ix-err)))
+         (rc (ps/pschema-close s6))
+         (t7 (sys-time-ns))
+         ((r0 !i64-vec) (ps/pschema-open dir (cols) (pool-frames) 0))
+         (t8 (sys-time-ns))
+         ((r1 !i64-vec) (verify r0 0 1000 n 0))
+         (bad (i64-vec-ref r1 (ps/pschema-ix-count)))
+         (rc2 (ps/pschema-close r1))
+         (hwm (vm-hwm))
+         (_rm (sys-exec (list "rm" "-rf" "--" dir0) "")))
+    (progn
+      (print (cat "  reopen=" (fmt-ms (fx- t8 t7)) " ms (1,000 rows re-checked, mismatches=" (str bad) ")"))
+      (print (cat "AlienDB pager_schema " (str n) " rows (-O2, " (str (fx/ (fx* (pool-frames) 4) 1024)) " MiB pool) | load="
+                  (fmt-ms (fx- t1 t0)) " ms | ckpt=" (fmt-ms (fx- t2 t1)) " ms | get1M=" (fmt-ms (fx- t3 t2))
+                  " ms | idxeq100k=" (fmt-ms (fx- t4 t3)) " ms | idxrng10kx25=" (fmt-ms (fx- t5 t4)) " ms | scan10kx100="
+                  (fmt-ms (fx- t6 t5)) " ms | pages=" (str pages) " (" (str (fx/ (fx* pages 4) 1024)) " MiB) | VmHWM="
+                  (str (fx/ hwm 1024)) " MiB | err=" (str err)))
+      (if (and (fx= err 0) (fx= rc 0) (fx= rc2 0) (fx= bad 0)) 0 1))))

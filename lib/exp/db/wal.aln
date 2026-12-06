@@ -821,8 +821,9 @@
                      0 snap tid pk row plen)
                    0)))
            (hcrc (crc32c-str 0 s0 0 28))
-           (s1 (bytes-patch-u32 s0 28 hcrc)))
-      (bytes-patch-u32 s1 (fx+ 32 plen) (crc32c-str hcrc s1 28 (fx+ 4 plen)))))
+           ;; CRC32C(header || LE32(CRC32C(header))) is the fixed residue 0x48674bc7.
+           (pcrc (crc32c-str 1214729159 s0 32 plen)))
+      (bytes-patch-u32 (bytes-patch-u32 s0 28 hcrc) (fx+ 32 plen) pcrc)))
 
   ;; Encode a complete transaction directly into a flat u8-vec for zero-string fd-pwrite-u8 commits.
   (def wal-encode-txn-u8 ((tbl i64-vec) (snap st/DbSnap) (first-lsn i64) (tx-id i64) (ops (list st/TxnOp)))
