@@ -2985,7 +2985,8 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-xlsx-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), envS, wd, null),
     xrtCmdJob("exp-raster-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raster"]), envS, wd, null),
     xrtCmdJob("exp-x509-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["x509"]), envS, wd, null),
-    xrtCmdJob("exp-gif-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["gif"]), envS, wd, null)
+    xrtCmdJob("exp-gif-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["gif"]), envS, wd, null),
+    xrtCmdJob("exp-automata-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["automata"]), envS, wd, null)
   ];
 }
 
