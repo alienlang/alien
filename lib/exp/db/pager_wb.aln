@@ -1,0 +1,277 @@
+;;; lib/exp/db/pager_wb.aln -- pure write-batch ordering and page / meta codec helpers of exp.db.pager
+;;;
+;;; pager-put-batch applies a batch of (key, value) puts in ascending key order, so consecutive puts land in the same
+;;; (cache-hot) leaf, skip the root-to-leaf descent and merge into it in one pass. pager-batch-order computes that
+;;; order with a stable LSD radix sort over the keys' offset from the batch minimum: each element is packed as
+;;; (key - min) * 2^ib + index, the 11-bit digit passes run over the key bits only, and the indices come back in key
+;;; order with equal keys kept in batch order (so the last put of a repeated key still wins). The CRC32C page seal and
+;;; validation, layout checks, meta page codec, positional read / write helpers and recovery scans after it are the
+;;; pure (or fd-only) parts of exp.db.pager, moved here unchanged to keep pager.aln under its file cap.
+
+(module exp.db.pager_wb
+  (export
+    pager-batch-order fixp layout-word layout-ok-p page-crc page-seal page-valid-p words-fix-p meta-page meta-seq
+    meta-fields-ok-p zero-p unformatted-p scan-chunk scan-pages chain-rows pread-or-nil ring-pwrite pwrite-each
+    ensure-dir bulk-levels bulk-min run-end)
+
+  ;; Smallest key of keys[i..n) (lo so far).
+  (def- key-min ((keys i64-vec) (i i64) (n i64) (lo i64)) -> i64
+    (if (fx>= i n) lo (let ((k (i64-vec-ref keys i))) (key-min keys (fx+ i 1) n (if (fx< k lo) k lo)))))
+
+  ;; Largest key of keys[i..n) (hi so far).
+  (def- key-max ((keys i64-vec) (i i64) (n i64) (hi i64)) -> i64
+    (if (fx>= i n) hi (let ((k (i64-vec-ref keys i))) (key-max keys (fx+ i 1) n (if (fx> k hi) k hi)))))
+
+  ;; Number of significant bits of x >= 0 (0 for 0), counted from b.
+  (def- bit-len ((x i64) (b i64)) -> i64
+    (if (fx= x 0) b (bit-len (fxshr x 1) (fx+ b 1))))
+
+  ;; Pack element i as (keys[i] - lo) * 2^ib + i into w[i..n).
+  (def- pack ((w !i64-vec) (keys i64-vec) (i i64) (n i64) (lo i64) (ib i64)) -> !i64-vec
+    (if (fx>= i n) w (pack (i64-vec-set w i (fxor (fxshl (fx- (i64-vec-ref keys i) lo) ib) i)) keys (fx+ i 1) n lo ib)))
+
+  ;; Count the 11-bit digit (w >> sh) & 2047 of src[i..n) into cnt.
+  (def- hist ((src i64-vec) (cnt !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+    (if (fx>= i n)
+      cnt
+      (let* ((g (fxand (fxshr (i64-vec-ref src i) sh) 2047))
+             (c (fx+ (i64-vec-ref cnt g) 1)))
+        (hist src (i64-vec-set cnt g c) (fx+ i 1) n sh))))
+
+  ;; Turn digit counts cnt[i..2048) into exclusive prefix sums starting at acc (each digit's first output slot).
+  (def- prefix ((cnt !i64-vec) (i i64) (acc i64)) -> !i64-vec
+    (if (fx>= i 2048)
+      cnt
+      (let ((c (i64-vec-ref cnt i)))
+        (prefix (i64-vec-set cnt i acc) (fx+ i 1) (fx+ acc c)))))
+
+  ;; Stable scatter of src[i..n) into dst by digit, cnt holding each digit's next output slot.
+  (def- scatter ((src i64-vec) (cnt !i64-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((w (i64-vec-ref src i))
+             (g (fxand (fxshr w sh) 2047))
+             (p (i64-vec-ref cnt g)))
+        (scatter src (i64-vec-set cnt g (fx+ p 1)) (i64-vec-set dst p w) (fx+ i 1) n sh))))
+
+  ;; One stable 11-bit digit pass at shift sh, then the passes above it up to bit top.
+  (def- passes ((src i64-vec) (n i64) (sh i64) (top i64)) -> i64-vec
+    (if (fx>= sh top)
+      src
+      (let* (((c0 !i64-vec) (hist src (i64-vec-make 2048 0) 0 n sh))
+             ((c1 !i64-vec) (prefix c0 0 0))
+             (dst (scatter src c1 (i64-vec-make n 0) 0 n sh)))
+        (passes dst n (fx+ sh 11) top))))
+
+  ;; Store the index bits (mask m) of the packed words src[i..n) into dst.
+  (def- unpack ((dst !i64-vec) (src i64-vec) (i i64) (n i64) (m i64)) -> !i64-vec
+    (if (fx>= i n) dst (unpack (i64-vec-set dst i (fxand (i64-vec-ref src i) m)) src (fx+ i 1) n m)))
+
+  ;; Batch indices 0..n-1 in ascending key order, equal keys in index order (stable), for n = len keys >= 1 fixnum
+  ;; keys. Returns an empty vector when (key - min) and the index do not fit one fixnum together (keys spread over
+  ;; more than about 2^59 / n), and the caller then applies the batch in index order instead (same result).
+  (def pager-batch-order ((keys i64-vec)) -> i64-vec
+    (let* ((n (i64-vec-len keys))
+           (lo (if (fx> n 0) (key-min keys 1 n (i64-vec-ref keys 0)) 0))
+           (hi (if (fx> n 0) (key-max keys 1 n (i64-vec-ref keys 0)) 0))
+           (ib (bit-len n 0)))
+      (if (or (fx= n 0) (fx< lo -288230376151711744) (fx> hi 288230376151711744))
+        (i64-vec-make 0 0)
+        (let ((kb (bit-len (fx- hi lo) 0)))
+          (if (fx> (fx+ kb ib) 59)
+            (i64-vec-make 0 0)
+            (let* (((w0 !i64-vec) (pack (i64-vec-make n 0) keys 0 n lo ib))
+                   (ws (passes w0 n ib (fx+ ib kb))))
+              (unpack (i64-vec-make n 0) ws 0 n (fx- (fxshl 1 ib) 1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure page/meta codecs and positional I/O helpers of exp.db.pager
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entries per page: (4096 - 64) / 16.
+  (defmacro MAXE () 252)
+
+  ;; APG1 magic as a little-endian u32 ("APG1").
+  (defmacro PG-MAGIC () 826757185)
+
+  ;; Entries per bulk-built page (95% of 252, leaving room for later inserts).
+  (defmacro BULKE () 239)
+
+  ;; True when x (any exact integer decoded from disk, a BigInt included) is in the 61-bit fixnum range, checked with
+  ;; generic comparisons so a crafted word can never reach an i64-typed parameter or an fx operation.
+  (def fixp ((x int)) -> bool
+    (and (>= x -1152921504606846976) (<= x 1152921504606846975)))
+
+  ;; Word w4 of a page with n entries from slot start: free-start + free-end * 2^16 + start * 2^32.
+  (def layout-word ((n i64) (start i64)) -> i64
+    (fx+ (fx+ (fx+ 64 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296)))
+
+  ;; True when key count n and layout word w4 (raw decoded words) describe a well-formed slot range inside the
+  ;; 252-entry page, so a CRC-valid but crafted page can never steer a copy outside its own frame.
+  (def layout-ok-p ((n int) (w4 int)) -> bool
+    (and (>= n 0) (<= n (MAXE)) (>= w4 0) (< w4 1099511627776) (fixnump n) (fixnump w4)
+         (let ((start (fxand (fxshr w4 32) 65535)))
+           (and (fx<= (fx+ start n) (MAXE)) (fx= w4 (layout-word n start))))))
+
+  ;; CRC32C of an APG1 page image: bytes [0, 56) then [64, 4096), skipping the CRC word itself.
+  (def page-crc ((s str)) -> i64
+    (crc32c-str (crc32c-str 0 s 0 56) s 64 4032))
+
+  ;; Seal a page image by storing its CRC32C in bytes [56, 60).
+  (def page-seal ((s str)) -> str
+    (bytes-patch-u32 s 56 (page-crc s)))
+
+  ;; True when s is a full 4096-byte APG1 page image for pid with a valid CRC32C. The CRC is checked before the page id,
+  ;; which is compared generically, so a BigInt id decoded from disk is a mismatch, never a type error.
+  (def page-valid-p ((s str) (pid i64)) -> bool
+    (and (fx= (len s) 4096)
+         (fx= (bytes-u32-at s 0) (PG-MAGIC))
+         (fx= (bytes-u32-at s 56) (page-crc s))
+         (= (bytes-i64-at s 8) pid)))
+
+  ;; True when the n words of s from byte o are all 61-bit fixnums: checked on a replayed WAL record before any of its
+  ;; words is used, since bytes-i64-at returns any other word as a BigInt every fx operator rejects.
+  (def words-fix-p ((s str) (o i64) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((fixnump (bytes-i64-at s o)) (words-fix-p s (fx+ o 8) (fx- n 1)))
+      (t nil)))
+
+  ;; A 4096-byte meta page image for slot pid: checkpoint LSN, root, page count, height, row count and sequence.
+  (def meta-page ((pid i64) (seq i64) (lsn i64) (root i64) (np i64) (ht i64) (rows i64)) -> str
+    (let ((sb (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 4104) (PG-MAGIC)) pid)
+                                                    lsn)
+                                  root)
+                np)
+              ht)
+            rows)
+          0)
+        1)
+      seq)))
+      (page-seal (cat (strbuf-to-str sb) (bytes-from-tvec (i64-vec-make 502 0) 0 502)))))
+
+  ;; Sequence number of a valid meta page image for slot pid, or -1 (also for a negative or non-fixnum sequence word,
+  ;; and for a failed or short read, checked before any word is decoded).
+  (def meta-seq ((s str) (pid i64)) -> i64
+    (if (page-valid-p s pid)
+      (let ((q (bytes-i64-at s 72)))
+        (if (and (fixp q) (>= q 0)) q -1))
+      -1))
+
+  ;; True when meta page image m holds in-range fields: checkpoint LSN and rows non-negative fixnums, root a page id,
+  ;; the page count past the root and a height in 1..31 (compared generically, so BigInt words are rejected).
+  (def meta-fields-ok-p ((m str)) -> bool
+    (let ((lsn (bytes-i64-at m 16))
+          (root (bytes-i64-at m 24))
+          (np (bytes-i64-at m 32))
+          (ht (bytes-i64-at m 40))
+          (rows (bytes-i64-at m 48)))
+      (and (fixp lsn) (>= lsn 0) (>= root 2) (<= root 1099511627776) (> np root) (<= np 1099511627777) (>= ht 1)
+           (<= ht 31) (fixp rows) (>= rows 0))))
+
+  ;; True when the bytes of s in [i, n) are all zero (n - i a multiple of 4), read as u32 words (always fixnums, so a
+  ;; flipped high bit can never surface as a BigInt).
+  (def zero-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (bytes-u32-at s i) 0) (zero-p s (fx+ i 4) n))
+      (t nil)))
+
+  ;; True when the 12,288 bytes s of a pager.db beside an empty WAL are exactly what a first open interrupted before
+  ;; its first meta write leaves (a crash, or an I/O error such as ENOSPC): both meta slots still all zero and page 2
+  ;; zero or the never-modified empty root leaf (a leaf with page LSN 0 and no keys). No open ever returned on such a
+  ;; file, so it holds no row and is formatted afresh instead of failing every later open with PG-ERR-CRC.
+  (def unformatted-p ((s str)) -> bool
+    (and (fx= (len s) 12288) (zero-p s 0 8192)
+         (or (zero-p s 8192 12288)
+             (let ((p2 (sub s 8192 12288)))
+               (and (page-valid-p p2 2) (fx= (bytes-u32-at p2 4) 2) (zero-p p2 16 32))))))
+
+  ;; Fold pages i .. k-1 of chunk s (page pid0 + j at byte 4096 j) into (highest page LSN . live rows in leaf pages),
+  ;; counting only pages that pass their CRC32C.
+  (def scan-chunk ((s str) (pid0 i64) (i i64) (k i64) (mx i64) (rows i64)) -> (pair i64 i64)
+    (if (fx>= i k)
+      (cons mx rows)
+      (let ((o (fx* i 4096)))
+        (if (and (fx= (bytes-u32-at s o) (PG-MAGIC)) (= (bytes-i64-at s (fx+ o 8)) (fx+ pid0 i))
+                 (fx= (bytes-u32-at s (fx+ o 56)) (crc32c-str (crc32c-str 0 s o 56) s (fx+ o 64) 4032)))
+          (let* ((l0 (bytes-i64-at s (fx+ o 16)))
+                 (l (if (fixp l0) l0 -1))
+                 (n0 (bytes-i64-at s (fx+ o 24)))
+                 (n (if (and (fx= (bytes-u32-at s (fx+ o 4)) 2) (>= n0 0) (<= n0 (MAXE))) n0 0)))
+            (scan-chunk s pid0 (fx+ i 1) k (if (fx> l mx) l mx) (fx+ rows n)))
+          (scan-chunk s pid0 (fx+ i 1) k mx rows)))))
+
+  ;; Scan data pages pid .. fp-1 of pager.db 64 pages per read for (highest page LSN . leaf row total), or nil when a
+  ;; read fails or comes up short (fp is the page count of the just-flushed file, so all of those pages are there).
+  (def scan-pages ((fd i64) (pid i64) (fp i64) (mx i64) (rows i64)) -> (? (pair i64 i64)) (!fs-ro !try)
+    (if (fx>= pid fp)
+      (cons mx rows)
+      (let* ((k (if (fx< (fx- fp pid) 64) (fx- fp pid) 64))
+             (r0 (pread-or-nil fd (fx* k 4096) (fx* pid 4096)))
+             (s (if (null r0) "" r0)))
+        (if (not (fx= (len s) (fx* k 4096)))
+          nil
+          (let ((r (scan-chunk s pid 0 k mx rows)))
+            (scan-pages fd (fx+ pid k) fp (car r) (cdr r)))))))
+
+  ;; Rows reachable on disk from page pid: descend leftmost children to the first leaf, then sum the key counts along
+  ;; the right-sibling chain, so unreachable pages (left by a bulk load cut short) are never counted. np is the page
+  ;; count of the just-flushed file: -1 when a page on the way lies past it or is malformed, or after np steps (a
+  ;; crafted cycle); -2 when a read fails or comes up short.
+  (def chain-rows ((fd i64) (pid i64) (np i64) (steps i64) (rows i64)) -> i64 (!fs-ro !try)
+    (if (or (fx>= steps np) (fx< pid 2) (fx>= pid np))
+      -1
+      (let* ((r (pread-or-nil fd 4096 (fx* pid 4096)))
+             (s (if (null r) "" r)))
+        (if (not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))
+          (if (fx< (len s) 4096) -2 -1)
+          (let ((ty (bytes-u32-at s 4))
+                (next (if (fx= (bytes-u32-at s 4) 1) (bytes-i64-at s 40) (bytes-i64-at s 48))))
+            (cond
+              ((not (fixp next)) -1)
+              ((fx= ty 1) (chain-rows fd next np (fx+ steps 1) rows))
+              ((not (fx= ty 2)) -1)
+              ((fx= next 0) (fx+ rows (bytes-i64-at s 24)))
+              (t (chain-rows fd next np (fx+ steps 1) (fx+ rows (bytes-i64-at s 24))))))))))
+
+  ;; Positional read of n bytes at off, or nil when the OS read fails: fd-pread raises on an I/O error such as EIO,
+  ;; so the read is caught here and the caller records PG-ERR-IO instead of unwinding with its fds and flock held.
+  (def pread-or-nil ((fd i64) (n i64) (off i64)) -> (? str) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (fd-pread fd n off)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Submit the page images bufs at offsets offs through ring handle ring: bytes written, or -1 when the call raises
+  ;; (its batch scratch mmap failed).
+  (def ring-pwrite ((ring i64) (fd i64) (bufs (list str)) (offs (list i64))) -> i64 (!fs !try)
+    (let ((r (xa-try (lambda () (uring-ring-pwrite-sync ring fd (apply vec bufs) (apply vec offs) 0)))))
+      (if (eq (at r 0) 'ok) (at r 1) -1)))
+
+  ;; Write each page image with fd-pwrite, returning nil on the first short write.
+  (def pwrite-each ((fd i64) (bufs (list str)) (offs (list i64))) -> bool (!fs)
+    (cond
+      ((null bufs) t)
+      ((fx= (fd-pwrite fd (car bufs) (car offs)) 4096) (pwrite-each fd (cdr bufs) (cdr offs)))
+      (t nil)))
+
+  ;; Create dir if missing (an existing directory is fine).
+  (def ensure-dir ((dir str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () (sys-mkdir dir))))) t))
+
+  ;; Node counts per level of a bulk-built tree (n > 0 entries first, then leaves of up to BULKE entries, then internal
+  ;; levels of up to BULKE + 1 children), ending with the single root.
+  (def bulk-levels ((m i64) (per i64) (acc (list i64))) -> (list i64)
+    (let ((up (fx/ (fx+ m (fx- per 1)) per)))
+      (if (fx= up 1) (reverse (cons 1 acc)) (bulk-levels up (fx+ (BULKE) 1) (cons up acc)))))
+
+  ;; Smallest key under node k of level lvl (level 0 is the entries themselves): node k of level l covers items
+  ;; [k * lv[l-1] / lv[l], (k+1) * lv[l-1] / lv[l]) of level l - 1, so its minimum is that of its first item.
+  (def bulk-min ((keys i64-vec) (lv i64-vec) (lvl i64) (k i64)) -> i64
+    (if (fx= lvl 0)
+      (i64-vec-ref keys k)
+      (bulk-min keys lv (fx- lvl 1) (fx/ (fx* k (i64-vec-ref lv (fx- lvl 1))) (i64-vec-ref lv lvl)))))
+
+  ;; End of the run of sorted batch entries from i (below the limit index lim) whose keys stay below hi.
+  (def run-end ((keys i64-vec) (ord i64-vec) (i i64) (lim i64) (hi i64)) -> i64
+    (if (or (fx>= i lim) (fx>= (i64-vec-ref keys (i64-vec-ref ord i)) hi)) i (run-end keys ord (fx+ i 1) lim hi))))
