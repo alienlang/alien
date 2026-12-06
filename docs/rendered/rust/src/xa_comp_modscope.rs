@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 92 fns, 0 structs | 16 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -192,7 +192,7 @@ pub fn xa_mod_uses_loop(stk: Val, acc: Val) -> Val {
         } else if al_truthy(&(xa_str_in(hn, "quote", "__xa_vec_lit"))) {
             xa_mod_uses_loop(rem, acc)
         } else if (hn == "quasiquote") {
-            xa_mod_uses_loop(xa_mod_uses_unquotes(vec![x], bnd, rem), acc)
+            xa_mod_uses_loop(xa_mod_uses_push(xa_chk_push_qq_unq_raw(vec![cons(xa_list_nth_safe(x, 1), 0)], None), bnd, rem), acc)
         } else if al_truthy(&(xa_str_in(hn, "let", "let*", "par-let"))) {
             xa_mod_uses_loop(xa_mod_uses_let(x, hn, bnd, rem), acc)
         } else if al_truthy(&(xa_str_in(hn, "lambda", "bind", "mv-let"))) {
@@ -236,24 +236,6 @@ pub fn xa_mod_uses_let_inits(bs: Val, seq: Val, bnd: Val, stk: Val) -> Val {
         } else {
             bnd
         }, xa_mod_uses_push(xa_list_tail_safe(head(bs), 1), bnd, stk))
-    }
-}
-
-/// Pushes the unquoted expressions of a quasiquote template: only they become code.
-pub fn xa_mod_uses_unquotes(stk: Val, bnd: Val, acc: Val) -> Val {
-    if stk.is_none() {
-        acc
-    } else {
-        let x = head(stk);
-        let rem = tail(stk);
-        let hn = (if pairp(x) { xa_mpm_head(x) } else { "" });
-        if pairp(x).is_none() {
-            xa_mod_uses_unquotes(rem, bnd, acc)
-        } else if al_truthy(&(xa_str_in(hn, "unquote", "unquote-splicing"))) {
-            xa_mod_uses_unquotes(rem, bnd, xa_mod_uses_push(xa_list_tail_safe(x, 1), bnd, acc))
-        } else {
-            xa_mod_uses_unquotes(cons(head(x), cons(tail(x), rem)), bnd, acc)
-        }
     }
 }
 

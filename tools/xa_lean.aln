@@ -27,8 +27,8 @@
                         (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 20 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (20 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 21 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (21 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.

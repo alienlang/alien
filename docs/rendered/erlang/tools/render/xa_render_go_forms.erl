@@ -611,7 +611,9 @@ xar_go_fmt_params(Pnames, Ptypes, HasRest, Acc) ->
 %% Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
     {values, _FnSym, FnRaw, Tparams0} = xar_split_fn_hdr(al_car(al_cdr(Form))),
-    {values, Tparams, Evars} = xar_partition_tparams(Tparams0),
+    {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
+    Lenvs = xar_t12_len_tparams(Form, TparamsAll),
+    Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
     Params = al_car(al_cdr(al_cdr(Form))),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_env_kw(Env0),
@@ -622,7 +624,8 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
         false -> BaseFn
     end,
     ModCtx = xar_env_to_mod_ctx(Env0),
-    {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
+    {values, Tvars, Tpset0} = xar_disambig_tparams(Tparams, Kw, true),
+    Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
     Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
     Tdecl = xar_go_fmt_tparams_decl(Tvars, nil),
     ReqNote = case al_truthy(xar_any_bounds_p(Bounds)) of

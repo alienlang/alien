@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 137 fns, 19 structs | 81 effectful]
+# [Alien pure view (python) | 138 fns, 19 structs | 81 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -2202,14 +2202,35 @@ def acr_h2__cli_cancel_stream(cs: AcrH2__H2CliState, sid: int, err_code: int) ->
     else:
         return acr_h2__h2clistate_with_queue(cs, acr_h2__cli_queue_remove(acr_h2__h2clistate_queue(cs), sid, None))
 
-# Register a PING waiter; a payload already outstanding (live or stale) or more than 64
-# outstanding pings are refused so ACKs always correlate with exactly one waiter.
+# Find the payload key of the oldest stale (timed-out, reply-to=nil) PING entry, or nil if none.
+# local
+def acr_h2__cli_oldest_stale_ping(pings: dict[str, AcrH2__H2PingWait], ks: list[str], best_k: str | None, best_tok: int) -> str | None:
+    if (ks is None):
+        return best_k
+    else:
+        k = head(ks)
+        w = pings.get(k)
+        tok = acr_h2__h2pingwait_token(w)
+        if ((acr_h2__h2pingwait_reply_to(w) is None) and ((best_k is None) or (tok < best_tok))):
+            return acr_h2__cli_oldest_stale_ping(pings, tail(ks), k, tok)
+        else:
+            return acr_h2__cli_oldest_stale_ping(pings, tail(ks), best_k, best_tok)
+
+# Register a PING waiter; refuses any payload already in the 64-slot table (live or stale) to
+# prevent ACK aliasing, and refuses when all 64 slots hold live waiters. When full for a distinct
+# fresh payload, evicts the oldest stale timed-out entry so transient timeouts cannot wedge PINGs.
 # local
 # !caps: !actors
 def acr_h2__cli_on_ping_req(cs: AcrH2__H2CliState, reply_to: Pid[AcrH2__H2ClientReply], opaque8: str) -> AcrH2__H2CliState:
-    pings = acr_h2__h2clistate_pings(cs)
+    pings0 = acr_h2__h2clistate_pings(cs)
     cself = self()
     tok = acr_h2__h2clistate_ping_seq(cs)
+    evict = (
+        acr_h2__cli_oldest_stale_ping(pings0, map_keys(pings0), None, 0)
+        if ((not (opaque8 in pings0)) and (al_len(pings0) >= 64))
+        else None
+    )
+    pings = (pings0 if (evict is None) else map_del(pings0, evict))
     if ((opaque8 in pings) or (al_len(pings) >= 64)):
         send(reply_to, AcrH2__H2PingStarted(cself, -1))
         return cs
@@ -2486,8 +2507,9 @@ def acr_h2__acr_h2_cancel_stream(client: AcrH2__H2Client, stream_id: int) -> boo
     return True
 
 # Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
-# nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
-# when 64 pings are already outstanding.
+# nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+# table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+# payloads when keepalives may time out.
 # !caps: !actors
 def acr_h2__acr_h2_ping(client: AcrH2__H2Client, opaque8: str, timeout_ms: int) -> str | None:
     if (not al_num_eq(al_len(opaque8), 8)):

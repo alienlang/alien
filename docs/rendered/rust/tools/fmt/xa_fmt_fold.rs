@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -850,9 +850,11 @@ pub fn xaf_type_hdr_tparams(nd: Val) -> Val {
     }
 }
 
-/// Recognize built-in, `!Type`, compound, or type-parameter annotations in struct field specs.
+/// Recognize built-in, `!Type`, singleton, compound, or type-parameter annotations in struct field specs.
 pub fn xaf_is_builtin_type_node_p(nd: Val, tparams: Val) -> Val {
     if al_eq(al_at(nd, 0), sym("list")) {
+        true
+    } else if al_truthy(&(xaf_is_singleton_type_p(nd))) {
         true
     } else if al_truthy(&(xaf_is_sym_node(nd))) {
         let s = al_at(nd, 2);
@@ -1479,7 +1481,7 @@ pub fn xaf_t2_static_type_items_ok_p(items: Val, fctx: Val) -> Val {
 }
 
 /// Verify that a Tier-2 template static type CST node (lambda return type or typed binder annotation)
-/// is purely static (no `,`, `,@`, `` ` ``, `'`, `(quote ...)`, or `x#`) and has no module-unsafe symbols.
+/// is purely static (allowing singleton `'sym` types, rejecting `,`, `,@`, `` ` ``, or `x#`) and module-safe.
 pub fn xaf_t2_static_type_ok_p(nd: Val, fctx: Val) -> Val {
     if (!xaf_unq_inner(nd).is_none()) {
         None
@@ -1490,7 +1492,18 @@ pub fn xaf_t2_static_type_ok_p(nd: Val, fctx: Val) -> Val {
     } else if al_truthy(&(xaf_has_trailing_hash_node_p(nd))) {
         None
     } else if al_eq(al_at(nd, 0), sym("quote")) {
-        None
+        if (al_at(nd, 1) == "'") {
+            {
+                let inner = xaf_item_node(al_at(nd, 2));
+                if al_truthy(&(xaf_is_sym_node(inner))) {
+                    (!al_truthy(&(xaf_has_trailing_hash_node_p(inner))))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
     } else if al_eq(al_at(nd, 0), sym("atom")) {
         if al_truthy(&(xaf_is_sym_node(nd))) {
             (!(al_truthy(&(xaf_tmpl_sym_mod_unsafe_p(al_at(nd, 2), fctx)))))
@@ -1499,7 +1512,23 @@ pub fn xaf_t2_static_type_ok_p(nd: Val, fctx: Val) -> Val {
         }
     } else if al_eq(al_at(nd, 0), sym("list")) {
         if (xaf_list_head_low(nd) == "quote") {
-            None
+            let xs = al_at(nd, 1);
+            if pairp(tail(xs)) {
+                if tail(tail(xs)).is_none() {
+                    {
+                        let inner = xaf_item_node(head(tail(xs)));
+                        if al_truthy(&(xaf_is_sym_node(inner))) {
+                            (!al_truthy(&(xaf_has_trailing_hash_node_p(inner))))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             xaf_t2_static_type_items_ok_p(al_at(nd, 1), fctx)
         }
@@ -3193,7 +3222,413 @@ pub fn xaf_defun_head_p(name: Val) -> Val {
     ((name == "def") || ((name == "defun") || ((name == "def-") || (name == "defun-local"))))
 }
 
-/// Transform top-level or direct `(module ...)` declaration items, preserving `(type ...)` aliases untouched.
+/// Mark single-line predicate list items that exceed the column budget as synthetic so the emitter wraps them.
+// local
+fn xaf_mark_over_col_items(items: Val, src: Val, limit: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        let nd = xaf_item_node(it);
+        let it2 = if (al_eq(al_at(nd, 0), sym("list")) &&
+                pairp(al_at(nd, 1)) &&
+                pairp(tail(al_at(nd, 1))) &&
+                al_truthy(&(xaf_node_over_col_p(nd, src, limit)))) {
+            xaf_item_with_node(it, xaf_mk_list_node(al_at(nd, 1), al_at(nd, 2)))
+        } else {
+            it
+        };
+        xaf_mark_over_col_items(tail(items), src, limit, cons(it2, acc))
+    }
+}
+
+/// Transform predicate expressions inside a refinement type `(Base b p1 p2 ...)` using ordinary expression rules.
+// local
+fn xaf_xform_refinement_type(nd: Val, items: Val, bound: Val, flags: Val, src: Val) -> Val {
+    let base_it = head(items);
+    let b_it = head(tail(items));
+    let preds = tail(tail(items));
+    let bnm = al_at(xaf_item_node(b_it), 2);
+    let pbound = map_put(bound, bnm, true);
+    let pflags = vec![al_at(flags, 0), al_at(flags, 1), al_at(flags, 2), al_at(flags, 3), None, None];
+    let (pchg, preds2) = xaf_xform_items(preds, pbound, pflags);
+    let over = (if (!al_truthy(&(pchg))) { xaf_node_over_col_p(nd, src, 88) } else { None });
+    if (al_truthy(&(pchg)) || al_truthy(&(over))) {
+        let preds3 = (if al_truthy(&(over)) { xaf_mark_over_col_items(preds2, src, 88, None) } else { preds2 });
+        (true, xaf_mk_list_node(cons(base_it, cons(b_it, preds3)), al_at(nd, 2)))
+    } else {
+        (None, nd)
+    }
+}
+
+/// Transform a list of sibling type-expression items, preserving unchanged items verbatim.
+// local
+fn xaf_xform_type_items(items: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
+    if items.is_none() {
+        (any_chg, reverse(acc))
+    } else {
+        let it = head(items);
+        let nd = xaf_item_node(it);
+        if al_eq(al_at(nd, 0), sym("list")) {
+            let (chg, nd2) = xaf_xform_type_node(nd, bound, flags);
+            let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
+            xaf_xform_type_items(tail(items), bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+        } else {
+            xaf_xform_type_items(tail(items), bound, flags, cons(it, acc), any_chg)
+        }
+    }
+}
+
+/// Transform parameter and return types inside a `(fn (A ...) R [eff])` function type.
+// local
+fn xaf_xform_fn_type(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
+    let p_it = head(tail(items));
+    let p_nd = xaf_item_node(p_it);
+    let rest = tail(tail(items));
+    let (pchg, p_it2) = if al_eq(al_at(p_nd, 0), sym("list")) {
+    {
+        let (c, ps2) = xaf_xform_type_items(al_at(p_nd, 1), bound, flags, None, None);
+        if al_truthy(&(c)) {
+            (true, xaf_item_with_node(p_it, xaf_mk_list_node(ps2, al_at(p_nd, 2))))
+        } else {
+            (None, p_it)
+        }
+    }
+} else {
+    (None, p_it)
+};
+    let (rchg, rest2) = if pairp(rest) {
+    {
+        let (c, r2) = xaf_xform_type_node(xaf_item_node(head(rest)), bound, flags);
+        if al_truthy(&(c)) {
+            (true, cons(xaf_item_with_node(head(rest), r2), tail(rest)))
+        } else {
+            (None, rest)
+        }
+    }
+} else {
+    (None, rest)
+};
+    xaf_ret_list_if(
+        (if al_truthy(&(pchg)) { pchg } else { rchg }),
+        cons(head(items), cons(p_it2, rest2)),
+        al_at(nd, 2),
+        nd
+    )
+}
+
+/// Transform a type expression: format refinement predicates and wrap over-wide singleton unions at 88 cols.
+// local
+fn xaf_xform_type_node(nd: Val, bound: Val, flags: Val) -> Val {
+    if (al_truthy(&(al_at(flags, 5))) || (!(al_eq(al_at(nd, 0), sym("list"))))) {
+        (None, nd)
+    } else {
+        let items = al_at(nd, 1);
+        if items.is_none() {
+            (None, nd)
+        } else {
+            let tmap = bound.get("__xaf_types__");
+            let src = bound.get("__xaf_src__");
+            let hd_it = head(items);
+            let hn = xaf_sym_low(xaf_item_node(hd_it));
+            if al_truthy(&(xaf_is_refinement_type_p(nd, tmap))) {
+                xaf_xform_refinement_type(nd, items, bound, flags, src)
+            } else if ((hn == "or") && pairp(tail(items))) {
+                let (chg, args2) = xaf_xform_type_items(tail(items), bound, flags, None, None);
+                let new_args = (if al_truthy(&(chg)) { args2 } else { tail(items) });
+                let has_sing = xaf_items_have_singleton_type_p(new_args);
+                let wrap_p = if (!al_truthy(&(chg))) {
+                    if pairp(tail(tail(items))) {
+                        (if al_truthy(&(has_sing)) { xaf_node_over_col_p(nd, src, 88) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if (al_truthy(&(chg)) || al_truthy(&(wrap_p))) {
+                    (true, if al_truthy(&(has_sing)) {
+                        xaf_mk_type_or_node(cons(hd_it, new_args), al_at(nd, 2))
+                    } else {
+                        xaf_mk_list_node(cons(hd_it, new_args), al_at(nd, 2))
+                    })
+                } else {
+                    (None, nd)
+                }
+            } else if (((hn == "fn") || (hn == "function")) && pairp(tail(items))) {
+                xaf_xform_fn_type(nd, items, bound, flags)
+            } else if (hn == "quote") {
+                (None, nd)
+            } else {
+                let (chg, args2) = xaf_xform_type_items(tail(items), bound, flags, None, None);
+                xaf_ret_list_if(chg, cons(hd_it, args2), al_at(nd, 2), nd)
+            }
+        }
+    }
+}
+
+/// Transform the RHS type of a top-level or module `(type Name RHS)` alias declaration.
+pub fn xaf_xform_type_decl_node(nd: Val, bound: Val, flags: Val) -> Val {
+    if (al_truthy(&(al_at(flags, 5))) ||
+        (!(al_eq(al_at(nd, 0), sym("list")))) ||
+        (!(xaf_list_len(al_at(nd, 1)) == 3))) {
+        (None, nd)
+    } else {
+        let items = al_at(nd, 1);
+        let hdr_nd = xaf_item_node(head(tail(items)));
+        let rhs_it = nth(2, items);
+        let b1 = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
+                pairp(al_at(hdr_nd, 1)) &&
+                pairp(tail(al_at(hdr_nd, 1)))) {
+            map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(tail(al_at(hdr_nd, 1)), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new())))
+        } else {
+            bound
+        };
+        let (chg, rhs2) = xaf_xform_type_node(xaf_item_node(rhs_it), b1, flags);
+        xaf_ret_list_if(
+            chg,
+            vec![head(items), head(tail(items)), xaf_item_with_node(rhs_it, rhs2)],
+            al_at(nd, 2),
+            nd
+        )
+    }
+}
+
+/// Transform the type annotation inside a single `(var Type)` binder item when present.
+// local
+fn xaf_xform_typed_binder_item(it: Val, bound: Val, flags: Val) -> Val {
+    let nd = xaf_item_node(it);
+    if (al_eq(al_at(nd, 0), sym("list")) &&
+        al_truthy(&({
+            let xs = al_at(nd, 1);
+            if pairp(xs) {
+                if pairp(tail(xs)) {
+                    (if tail(tail(xs)).is_none() { xaf_is_sym_node(xaf_item_node(head(xs))) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let xs = al_at(nd, 1);
+        let ty_it = head(tail(xs));
+        let (chg, ty2) = xaf_xform_type_node(xaf_item_node(ty_it), bound, flags);
+        if al_truthy(&(chg)) {
+            (true, xaf_item_with_node(
+                it,
+                xaf_mk_list_node(vec![head(xs), xaf_item_with_node(ty_it, ty2)], al_at(nd, 2))
+            ))
+        } else {
+            (None, it)
+        }
+    } else {
+        (None, it)
+    }
+}
+
+/// Transform type annotations across a list of parameter or `bind` binder items.
+// local
+fn xaf_xform_typed_binders_loop(items: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
+    if items.is_none() {
+        (any_chg, reverse(acc))
+    } else {
+        let (chg, it2) = xaf_xform_typed_binder_item(head(items), bound, flags);
+        xaf_xform_typed_binders_loop(tail(items), bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+    }
+}
+
+/// Transform type annotations inside a parenthesized parameter or `bind` binder list node.
+// local
+fn xaf_xform_typed_binders_node(nd: Val, bound: Val, flags: Val) -> Val {
+    if (!(al_eq(al_at(nd, 0), sym("list")))) {
+        (None, nd)
+    } else {
+        let (chg, xs2) = xaf_xform_typed_binders_loop(al_at(nd, 1), bound, flags, None, None);
+        xaf_ret_list_if(chg, xs2, al_at(nd, 2), nd)
+    }
+}
+
+/// Detect whether a return-type CST node contains a singleton union or refinement under the active scope `tmap`.
+// local
+fn xaf_type_has_wrap_p(nd: Val, tmap: Val) -> Val {
+    if (!(al_eq(al_at(nd, 0), sym("list")))) {
+        None
+    } else {
+        let items = al_at(nd, 1);
+        if items.is_none() {
+            None
+        } else {
+            let hn = xaf_sym_low(xaf_item_node(head(items)));
+            if ((hn == "or") &&
+                pairp(tail(items)) &&
+                al_truthy(&(xaf_items_have_singleton_type_p(tail(items))))) {
+                true
+            } else if al_truthy(&(xaf_is_refinement_type_p(nd, tmap))) {
+                true
+            } else {
+                xaf_any_p(
+                    tail(items),
+                    (|it| {
+                        xaf_type_has_wrap_p(xaf_item_node(it), tmap)
+                    })
+                )
+            }
+        }
+    }
+}
+
+/// Tag the `->` atom of a rebuilt `def`/`lambda` return header when its return type follows the 88-col budget.
+// local
+fn xaf_tag_t12_ret_hdr(hdr: Val, tmap: Val) -> Val {
+    if (pairp(hdr) &&
+        pairp(tail(hdr)) &&
+        (xaf_sym_low(xaf_item_node(head(hdr))) == "->") &&
+        al_truthy(&(xaf_type_has_wrap_p(xaf_item_node(head(tail(hdr))), tmap)))) {
+        let a_it = head(hdr);
+        let a_nd = xaf_item_node(a_it);
+        let tagged = vec![
+            sym("atom"),
+            al_at(a_nd, 1),
+            al_at(a_nd, 2),
+            al_at(a_nd, 3),
+            al_at(a_nd, 4),
+            al_at(a_nd, 5),
+            al_at(a_nd, 6),
+            sym("t12-ret")
+        ];
+        cons(xaf_item_with_node(a_it, tagged), tail(hdr))
+    } else {
+        hdr
+    }
+}
+
+/// Test whether a declaration head (`struct`/`defstruct`/`data`) is shadowed by a local binder or top-level def.
+// local
+fn xaf_decl_shadowed_p(hn: String, bound: HashMap<Val, Val>) -> bool {
+    if (!bound.get(hn).is_none()) {
+        true
+    } else {
+        {
+            let ls = bound.get("__xaf_ldef_set__");
+            ((!ls.is_none()) && ls.contains_key(hn))
+        }
+    }
+}
+
+/// Transform the return type inside an optional `(-> RetType [!caps])` header list.
+// local
+fn xaf_xform_ret_hdr(hdr: Val, bound: Val, flags: Val) -> Val {
+    if (pairp(hdr) && pairp(tail(hdr)) && (xaf_sym_low(xaf_item_node(head(hdr))) == "->")) {
+        let r_it = head(tail(hdr));
+        let (chg, r2) = xaf_xform_type_node(xaf_item_node(r_it), bound, flags);
+        if al_truthy(&(chg)) {
+            (true, cons(head(hdr), cons(xaf_item_with_node(r_it, r2), tail(tail(hdr)))))
+        } else {
+            (None, hdr)
+        }
+    } else {
+        (None, hdr)
+    }
+}
+
+/// Transform field type annotations inside a `struct` or `data` variant field list.
+// local
+fn xaf_xform_struct_fields(fields: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
+    if fields.is_none() {
+        (any_chg, reverse(acc))
+    } else {
+        let (chg, it2) = xaf_xform_typed_binder_item(head(fields), bound, flags);
+        xaf_xform_struct_fields(tail(fields), bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+    }
+}
+
+/// Transform field type annotations inside a `struct`/`defstruct` declaration without touching field names.
+// local
+fn xaf_xform_struct_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
+    if (tail(items).is_none() || tail(tail(items)).is_none()) {
+        (None, nd)
+    } else {
+        let hdr_nd = xaf_item_node(head(tail(items)));
+        let fields = tail(tail(items));
+        let b1 = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
+                pairp(al_at(hdr_nd, 1)) &&
+                pairp(tail(al_at(hdr_nd, 1)))) {
+            map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(tail(al_at(hdr_nd, 1)), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new())))
+        } else {
+            bound
+        };
+        if (tail(fields).is_none() &&
+            al_truthy(&({
+                let f0 = xaf_item_node(head(fields));
+                (
+                    al_eq(al_at(f0, 0), sym("list")) &&
+                    (pairp(al_at(f0, 1)) && al_eq(al_at(xaf_item_node(head(al_at(f0, 1))), 0), sym("list")))
+                )
+            }))) {
+            let f0_it = head(fields);
+            let f0_nd = xaf_item_node(head(fields));
+            let (chg, fs2) = xaf_xform_struct_fields(al_at(f0_nd, 1), b1, flags, None, None);
+            xaf_ret_list_if(
+                chg,
+                vec![
+                    head(items),
+                    head(tail(items)),
+                    xaf_item_with_node(f0_it, xaf_mk_list_node(fs2, al_at(f0_nd, 2)))
+                ],
+                al_at(nd, 2),
+                nd
+            )
+        } else {
+            let (chg, fs2) = xaf_xform_struct_fields(fields, b1, flags, None, None);
+            xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), fs2)), al_at(nd, 2), nd)
+        }
+    }
+}
+
+/// Transform payload field types across all variants of a `data` declaration.
+// local
+fn xaf_xform_data_variants(vars: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
+    if vars.is_none() {
+        (any_chg, reverse(acc))
+    } else {
+        let it = head(vars);
+        let vnd = xaf_item_node(it);
+        if (al_eq(al_at(vnd, 0), sym("list")) && pairp(al_at(vnd, 1)) && pairp(tail(al_at(vnd, 1)))) {
+            let xs = al_at(vnd, 1);
+            let (chg, fs2) = xaf_xform_struct_fields(tail(xs), bound, flags, None, None);
+            let it2 = if al_truthy(&(chg)) {
+                xaf_item_with_node(it, xaf_mk_list_node(cons(head(xs), fs2), al_at(vnd, 2)))
+            } else {
+                it
+            };
+            xaf_xform_data_variants(tail(vars), bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+        } else {
+            xaf_xform_data_variants(tail(vars), bound, flags, cons(it, acc), any_chg)
+        }
+    }
+}
+
+/// Transform variant field type annotations inside a `data` ADT declaration.
+// local
+fn xaf_xform_data_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
+    if (tail(items).is_none() || tail(tail(items)).is_none()) {
+        (None, nd)
+    } else {
+        let hdr_nd = xaf_item_node(head(tail(items)));
+        let b1 = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
+                pairp(al_at(hdr_nd, 1)) &&
+                pairp(tail(al_at(hdr_nd, 1)))) {
+            map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(tail(al_at(hdr_nd, 1)), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new())))
+        } else {
+            bound
+        };
+        let (chg, vs2) = xaf_xform_data_variants(tail(tail(items)), b1, flags, None, None);
+        xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), vs2)), al_at(nd, 2), nd)
+    }
+}
+
+/// Transform top-level or direct `(module ...)` declaration items, formatting `(type ...)` RHS refinements and unions.
 pub fn xaf_xform_decl_items(items: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
     if items.is_none() {
         (any_chg, reverse(acc))
@@ -3201,7 +3636,9 @@ pub fn xaf_xform_decl_items(items: Val, bound: Val, flags: Val, acc: Val, any_ch
         let it = head(items);
         let nd = xaf_item_node(it);
         if (xaf_list_head_low(nd) == "type") {
-            xaf_xform_decl_items(tail(items), bound, flags, cons(it, acc), any_chg)
+            let (chg, nd2) = xaf_xform_type_decl_node(nd, bound, flags);
+            let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
+            xaf_xform_decl_items(tail(items), bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
         } else {
             let (chg, nd2) = xaf_xform_node(nd, bound, flags);
             let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
@@ -3223,7 +3660,13 @@ pub fn xaf_xform_scope_items(items: Val, bound: Val, flags: Val, mmods: Val, mex
             let b2 = map_put(bound, "__xaf_fold_ctx__", fctx2);
             xaf_xform_scope_items(tail(items), b2, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
         } else if (name == "type") {
-            xaf_xform_scope_items(tail(items), bound, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
+            if al_truthy(&(al_at(flags, 5))) {
+                xaf_xform_scope_items(tail(items), bound, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
+            } else {
+                let (chg, nd2) = xaf_xform_type_decl_node(nd, bound, flags);
+                let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
+                xaf_xform_scope_items(tail(items), bound, flags, mmods, mexports, aconf, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+            }
         } else if (al_truthy(&(al_at(flags, 5))) && (!al_truthy(&(xaf_defun_head_p(name))))) {
             xaf_xform_scope_items(tail(items), bound, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
         } else {
@@ -3234,7 +3677,7 @@ pub fn xaf_xform_scope_items(items: Val, bound: Val, flags: Val, mmods: Val, mex
     }
 }
 
-/// Transform RHS expressions of `let`/`let*`/`par-let` bindings under the appropriate parallel or sequential scope.
+/// Transform typed LHS annotations and RHS expressions of `let`/`let*`/`par-let` bindings under lexical scope.
 pub fn xaf_xform_let_bnds(bitems: Val, eval_bound: Val, cur_bound: Val, seq_p: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
     if bitems.is_none() {
         (any_chg, reverse(acc), cur_bound)
@@ -3261,20 +3704,25 @@ pub fn xaf_xform_let_bnds(bitems: Val, eval_bound: Val, cur_bound: Val, seq_p: V
             };
             let eb = (if al_truthy(&(seq_p)) { cur_bound } else { eval_bound });
             let nb = (if nm.is_none() { cur_bound } else { map_put(cur_bound, nm, tag) });
-            if al_eq(al_at(rhs_nd, 0), sym("list")) {
-                let (chg, rhs2) = xaf_xform_node(rhs_nd, eb, flags);
-                let bi2 = if al_truthy(&(chg)) {
-                    xaf_item_with_node(
-                        bi,
-                        xaf_mk_list_node(vec![lhs_it, xaf_item_with_node(rhs_it, rhs2)], al_at(bnd, 2))
+            let (lchg, lhs_it2) = xaf_xform_typed_binder_item(lhs_it, eb, flags);
+            let (rchg, rhs2) = if al_eq(al_at(rhs_nd, 0), sym("list")) {
+    xaf_xform_node(rhs_nd, eb, flags)
+} else {
+    (None, rhs_nd)
+};
+            let chg = (if al_truthy(&(lchg)) { lchg } else { rchg });
+            let bi2 = if al_truthy(&(chg)) {
+                xaf_item_with_node(
+                    bi,
+                    xaf_mk_list_node(
+                        vec![lhs_it2, (if al_truthy(&(rchg)) { xaf_item_with_node(rhs_it, rhs2) } else { rhs_it })],
+                        al_at(bnd, 2)
                     )
-                } else {
-                    bi
-                };
-                xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+                )
             } else {
-                xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi, acc), any_chg)
-            }
+                bi
+            };
+            xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
         } else {
             xaf_xform_let_bnds(tail(bitems), eval_bound, cur_bound, seq_p, flags, cons(bi, acc), any_chg)
         }
@@ -3564,10 +4012,34 @@ pub fn xaf_skip_defun_contracts(rest: Val, acc: Val) -> Val {
     }
 }
 
-/// Transform only the member definitions (`def`, `def-`, `defun`, `defun-local` with a body, fixed-arity or
-/// rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
+/// Transform parameter and return type annotations inside a bodyless trait method declaration.
 // local
-fn xaf_xform_trait_members(items: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
+fn xaf_xform_trait_method_decl(nd: Val, bound: Val, flags: Val) -> Val {
+    let xs = al_at(nd, 1);
+    if (tail(xs).is_none() || (!(al_eq(al_at(xaf_item_node(head(tail(xs))), 0), sym("list"))))) {
+        (None, nd)
+    } else {
+        let (pchg, ps2) = xaf_xform_typed_binders_node(xaf_item_node(head(tail(xs))), bound, flags);
+        let (hchg, rest2) = xaf_xform_ret_hdr(tail(tail(xs)), bound, flags);
+        xaf_ret_list_if(
+            (if al_truthy(&(pchg)) { pchg } else { hchg }),
+            cons(
+                head(xs),
+                cons(
+                    (if al_truthy(&(pchg)) { xaf_item_with_node(head(tail(xs)), ps2) } else { head(tail(xs)) }),
+                    rest2
+                )
+            ),
+            al_at(nd, 2),
+            nd
+        )
+    }
+}
+
+/// Transform member definitions (`def`, `def-`, `defun`, `defun-local`) and bodyless `trait` method type
+/// signatures while leaving `impl` non-def forms untouched.
+// local
+fn xaf_xform_trait_members(items: Val, is_trait: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
     if items.is_none() {
         (any_chg, reverse(acc))
     } else {
@@ -3583,12 +4055,16 @@ fn xaf_xform_trait_members(items: Val, bound: Val, flags: Val, acc: Val, any_chg
         } else {
             None
         };
-        if defp.is_none() {
-            xaf_xform_trait_members(tail(items), bound, flags, cons(it, acc), any_chg)
-        } else {
+        if al_truthy(&(defp)) {
             let (chg, nd2) = xaf_xform_node(nd, bound, flags);
             let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
-            xaf_xform_trait_members(tail(items), bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+            xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+        } else if (al_truthy(&(is_trait)) && (!xs.is_none())) {
+            let (chg, nd2) = xaf_xform_trait_method_decl(nd, bound, flags);
+            let it2 = (if al_truthy(&(chg)) { xaf_item_with_node(it, nd2) } else { it });
+            xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it2, acc), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+        } else {
+            xaf_xform_trait_members(tail(items), is_trait, bound, flags, cons(it, acc), any_chg)
         }
     }
 }
@@ -3603,7 +4079,7 @@ fn xaf_xform_trait_impl_form(nd: Val, hn: Val, items: Val, bound: Val, flags: Va
         al_eq(al_at(h0, 0), sym("list")) &&
         pairp(al_at(h0, 1)) &&
         pairp(tail(al_at(h0, 1)))) { map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(tail(al_at(h0, 1)), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new()))) } else { (if ((hn == "impl") && pairp(tail(hdr)) && al_eq(al_at(h0, 0), sym("list")) && pairp(al_at(h0, 1))) { map_put(bound, "__xaf_fn_tparams__", xaf_bind_tparams_map(al_at(h0, 1), al_map_get_or(bound, "__xaf_fn_tparams__", HashMap::new()))) } else { bound }) });
-    let (chg, ms) = xaf_xform_trait_members(members, b0, flags, None, None);
+    let (chg, ms) = xaf_xform_trait_members(members, (hn == "trait"), b0, flags, None, None);
     xaf_ret_list_if(chg, cons(head(items), xaf_append(hdr, ms)), al_at(nd, 2), nd)
 }
 
@@ -3640,13 +4116,10 @@ fn xaf_skip_head_p(hn: String, c0: i64) -> bool {
             ((hn == "unquote") || (hn == "unquote-splicing"))
         }
         100 => {
-            ((hn == "defmacro") || ((hn == "defstruct") || (hn == "data")))
+            (hn == "defmacro")
         }
         95 => {
             (hn == "__xa_vec_lit")
-        }
-        115 => {
-            (hn == "struct")
         }
         101 => {
             ((hn == "export") || ((hn == "extern-c") || (hn == "export-c")))
@@ -3709,11 +4182,12 @@ fn xaf_bind_param_spec(nd: Val, bmap: Val) -> Val {
     }
 }
 
-/// Transform a `def`/`def-`/`defun`/`defun-local` body after binding its type parameters and params.
+/// Transform a `def`/`def-`/`defun`/`defun-local` parameter types, return type, and body after binding tparams/params.
 // local
 fn xaf_xform_defun_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
     let hdr_nd = xaf_item_node(head(tail(items)));
-    let p_nd = xaf_item_node(nth(2, items));
+    let p_it = nth(2, items);
+    let p_nd = xaf_item_node(p_it);
     let b1 = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
             pairp(al_at(hdr_nd, 1)) &&
             pairp(tail(al_at(hdr_nd, 1)))) {
@@ -3722,14 +4196,22 @@ fn xaf_xform_defun_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
         bound
     };
     let b2 = xaf_bind_param_spec(p_nd, b1);
+    let (pchg, p_nd2) = xaf_xform_typed_binders_node(p_nd, b1, flags);
     let (hdr, rest1) = xaf_skip_defun_header(tail(tail(tail(items))));
+    let (hchg, hdr2) = xaf_xform_ret_hdr(hdr, b1, flags);
     let (ctrs, body) = xaf_skip_defun_contracts(rest1, None);
-    let (chg, body2) = xaf_xform_items(body, b2, flags);
+    let (bchg, body2) = xaf_xform_items(body, b2, flags);
     xaf_ret_list_if(
-        chg,
+        (if al_truthy(&(pchg)) { pchg } else { (if al_truthy(&(hchg)) { hchg } else { bchg }) }),
         cons(
             head(items),
-            cons(head(tail(items)), cons(nth(2, items), xaf_append(hdr, xaf_append(ctrs, body2))))
+            cons(
+                head(tail(items)),
+                cons(
+                    (if al_truthy(&(pchg)) { xaf_item_with_node(p_it, p_nd2) } else { p_it }),
+                    xaf_append(xaf_tag_t12_ret_hdr(hdr2, b1.get("__xaf_types__")), xaf_append(ctrs, body2))
+                )
+            )
         ),
         al_at(nd, 2),
         nd
@@ -3763,14 +4245,22 @@ fn xaf_xform_module_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
     }
 }
 
-/// Transform a `(mv-let ...)` or `(bind ...)` form, extending bound with its value binders for the body.
+/// Transform a `(mv-let ...)` or `(bind ...)` form, formatting typed binders and extending bound for the body.
 // local
 fn xaf_xform_mvlet_form(nd: Val, items: Val, bound: Val, flags: Val) -> Val {
-    let vitems = al_at(xaf_item_node(head(tail(items))), 1);
-    let b2 = xaf_bind_params_map(vitems, bound);
+    let v_it = head(tail(items));
+    let v_nd = xaf_item_node(v_it);
+    let b2 = xaf_bind_params_map(al_at(v_nd, 1), bound);
+    let (vchg, v_nd2) = xaf_xform_typed_binders_node(v_nd, bound, flags);
     let (chg1, p2) = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags);
     let (chg2, bd2) = xaf_xform_items(tail(tail(tail(items))), b2, flags);
-    xaf_finish_list_node((if al_truthy(&(chg1)) { chg1 } else { chg2 }), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
+    xaf_finish_list_node((if al_truthy(&(vchg)) { vchg } else { (if al_truthy(&(chg1)) { chg1 } else { chg2 }) }), cons(
+        head(items),
+        cons(
+            (if al_truthy(&(vchg)) { xaf_item_with_node(v_it, v_nd2) } else { v_it }),
+            cons((if al_truthy(&(chg1)) { xaf_item_with_node(nth(2, items), p2) } else { nth(2, items) }), bd2)
+        )
+    ), al_at(nd, 2), nd, bound, flags)
 }
 
 /// Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls.
@@ -3804,6 +4294,29 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                                 (xaf_list_len(items) >= 4) &&
                                 al_truthy(&(xaf_param_spec_node_p(xaf_item_node(nth(2, items)))))) {
                                 xaf_xform_defun_form(nd, items, bound, flags)
+                            } else if (hn == "defstruct") {
+                                if al_truthy(&(xaf_decl_shadowed_p(hn, bound))) {
+                                    (None, nd)
+                                } else {
+                                    xaf_xform_struct_form(nd, items, bound, flags)
+                                }
+                            } else if (hn == "data") {
+                                if al_truthy(&(xaf_decl_shadowed_p(hn, bound))) {
+                                    (None, nd)
+                                } else {
+                                    xaf_xform_data_form(nd, items, bound, flags)
+                                }
+                            } else {
+                                xaf_xform_call_default(nd, items, bound, flags)
+                            }
+                        }
+                        115 => {
+                            if (hn == "struct") {
+                                if al_truthy(&(xaf_decl_shadowed_p(hn, bound))) {
+                                    (None, nd)
+                                } else {
+                                    xaf_xform_struct_form(nd, items, bound, flags)
+                                }
                             } else {
                                 xaf_xform_call_default(nd, items, bound, flags)
                             }
@@ -3829,10 +4342,24 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                             } else if ((hn == "lambda") &&
                                 (xaf_list_len(items) >= 3) &&
                                 al_truthy(&(xaf_param_spec_node_p(xaf_item_node(head(tail(items))))))) {
-                                let b2 = xaf_bind_param_spec(xaf_item_node(head(tail(items))), bound);
+                                let p_it = head(tail(items));
+                                let p_nd = xaf_item_node(p_it);
+                                let b2 = xaf_bind_param_spec(p_nd, bound);
+                                let (pchg, p_nd2) = xaf_xform_typed_binders_node(p_nd, bound, flags);
                                 let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                                let (hchg, lhdr2) = xaf_xform_ret_hdr(lhdr, bound, flags);
                                 let (chg, bd2) = xaf_xform_items(lbody, b2, flags);
-                                xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), xaf_append(lhdr, bd2))), al_at(nd, 2), nd, bound, flags)
+                                let any = (if al_truthy(&(pchg)) { pchg } else { (if al_truthy(&(hchg)) { hchg } else { chg }) });
+                                xaf_finish_list_node(any, cons(
+                                    head(items),
+                                    cons(
+                                        (if al_truthy(&(pchg)) { xaf_item_with_node(p_it, p_nd2) } else { p_it }),
+                                        xaf_append(
+                                            (if al_truthy(&(any)) { xaf_tag_t12_ret_hdr(lhdr2, bound.get("__xaf_types__")) } else { lhdr2 }),
+                                            bd2
+                                        )
+                                    )
+                                ), al_at(nd, 2), nd, bound, flags)
                             } else {
                                 xaf_xform_call_default(nd, items, bound, flags)
                             }

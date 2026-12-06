@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 871 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1125,6 +1125,8 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
     } else if (name == "ffi-parse-i64-to") {
         vec![5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
+    } else if (name == "ffi-parse-f64-to") {
+        vec![5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"]
     } else if (name == "ffi-read-f64-vec") {
         vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     } else if (name == "ffi-read-f64-vec-into!") {
@@ -1896,123 +1898,6 @@ pub fn xa_type_fbip_base_p(s: Val) -> Val {
     )
 }
 
-/// Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
-/// itself so `(f64-vec N)` takes only the compile-time length.
-pub fn xa_vecn_packed_kind_p(s: Val) -> Val {
-    (
-        (s == "f64-vec") ||
-        ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
-    )
-}
-
-/// Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
-/// every static length computation (index bounds, descriptor strings) assumes.
-pub fn xa_vecn_max_len() -> Val {
-    1048576
-}
-
-/// Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget).
-pub fn xa_vecn_len_ok_p(n: Val) -> Val {
-    (numberp(n) && (f64p(n).is_none() && ((n >= 0) && (n <= xa_vecn_max_len()))))
-}
-
-/// Element type term of a packed length-indexed vector kind (`f64`-valued vs `i64`-valued lanes).
-pub fn xa_vecn_packed_elem(kind: Val) -> Val {
-    if ((kind == "f64-vec") || (kind == "f32-vec")) {
-        "f64"
-    } else {
-        "i64"
-    }
-}
-
-/// Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
-/// the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
-pub fn xa_vecn_desc_pfx(kind: Val) -> Val {
-    if (kind == "vec") {
-        "vecn:"
-    } else if (kind == "f64-vec") {
-        "f64vn:"
-    } else if (kind == "i64-vec") {
-        "i64vn:"
-    } else if (kind == "f32-vec") {
-        "f32vn:"
-    } else if (kind == "i32-vec") {
-        "i32vn:"
-    } else {
-        "u8vn:"
-    }
-}
-
-/// Builds the runtime descriptor string of a length-indexed vector type.
-pub fn xa_vecn_desc(kind: Val, n: Val) -> Val {
-    concat(xa_vecn_desc_pfx(kind), n.to_string())
-}
-
-/// Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code.
-pub fn xa_typ_vecn_kind(tp: Val) -> Val {
-    if (stringp(tp).is_none() || (tp.len() < 6)) {
-        None
-    } else if ((&tp[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "vecn:") {
-        "vec"
-    } else if ((&tp[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "f64vn:") {
-        "f64-vec"
-    } else if ((&tp[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "i64vn:") {
-        "i64-vec"
-    } else if ((&tp[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "f32vn:") {
-        "f32-vec"
-    } else if ((&tp[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "i32vn:") {
-        "i32-vec"
-    } else if ((&tp[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "u8vn:") {
-        "u8-vec"
-    } else {
-        None
-    }
-}
-
-/// Tests whether a runtime descriptor string is length-indexed.
-pub fn xa_typ_is_vecn_p(tp: Val) -> Val {
-    (!xa_typ_vecn_kind(tp).is_none())
-}
-
-/// Parses the declared length out of a length-indexed runtime descriptor string.
-pub fn xa_typ_vecn_len(tp: Val) -> Val {
-    let k = xa_typ_vecn_kind(tp);
-    if k.is_none() {
-        None
-    } else {
-        xa_parse_uint_str(
-            (&tp[xa_vecn_desc_pfx(k).len()..tp.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-            0,
-            0
-        )
-    }
-}
-
-/// Recognizes the generic-unifier term of a length-indexed vector, `("vn" kind elem N)`.
-pub fn xa_gtyp_vn_p(tp: Val) -> Val {
-    (pairp(tp) && (head(tp) == "vn"))
-}
-
-/// Constructs the generic-unifier term of a length-indexed vector type.
-pub fn xa_gtyp_mk_vn(kind: Val, elem: Val, n: Val) -> Val {
-    vec!["vn", kind, elem, n]
-}
-
-/// Constructs a length-indexed vector term keeping the `'inf` marker of an INFERRED length (a `*-make`
-/// call), which constant-index bounds rejection must not treat as a programmer-declared length.
-pub fn xa_gtyp_mk_vn_k(kind: Val, elem: Val, n: Val, inf: Val) -> Val {
-    if inf.is_none() {
-        vec!["vn", kind, elem, n]
-    } else {
-        vec!["vn", kind, elem, n, inf]
-    }
-}
-
-/// Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared.
-pub fn xa_gtyp_vn_inferred_p(tp: Val) -> Val {
-    (!(xa_nth_safe(4, tp)).is_none())
-}
-
 /// Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 pub fn xa_type_is_unique_p(typ: Val) -> Val {
     if (symbolp(typ) || stringp(typ)) {
@@ -2023,49 +1908,6 @@ pub fn xa_type_is_unique_p(typ: Val) -> Val {
         ((s.len() > 0) && (al_at(s, 0) == 33))
     } else {
         None
-    }
-}
-
-/// Recognizes a length-indexed vector type expression (`(vec T N)`, `(!vec T N)`, `(f64-vec N)`, `(!u8-vec N)`),
-/// returning `(kind elem-raw raw-N)` with the length argument still unvalidated, else `nil`.
-pub fn xa_vecn_parse(typ: Val) -> Val {
-    if (pairp(typ).is_none() || symbolp(head(typ)).is_none() || xa_proper_list_p(typ).is_none()) {
-        None
-    } else {
-        let raw = string_downcase(head(typ).to_string());
-        let kind = if ((raw.len() > 1) && (al_at(raw, 0) == 33)) {
-            (&raw[1..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            raw
-        };
-        let args = tail(typ);
-        let argc = xa_list_len(args);
-        if ((kind == "vec") && (argc == 2) && al_truthy(&(xa_vecn_int_lit_p(nth(1, args))))) {
-            vec![kind, nth(0, args), nth(1, args)]
-        } else if (al_truthy(&(xa_vecn_packed_kind_p(kind))) &&
-            (argc == 1) &&
-            al_truthy(&(xa_vecn_int_lit_p(nth(0, args))))) {
-            vec![kind, None, nth(0, args)]
-        } else {
-            None
-        }
-    }
-}
-
-/// Tests whether a type argument is an integer literal, the only shape that turns `(vec T x)` into a
-/// length-indexed vector instead of the historical wrong-arity diagnostic.
-pub fn xa_vecn_int_lit_p(n: Val) -> Val {
-    (numberp(n) && f64p(n).is_none())
-}
-
-/// Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
-/// negative or over-budget `N`.
-pub fn xa_vecn_check_len(pr: Val, typ: Val) -> Val {
-    let n = nth(2, pr);
-    if al_truthy(&(xa_vecn_len_ok_p(n))) {
-        n
-    } else {
-        panic!("{}", concat("Type error: ", concat(nth(0, pr), concat(" length must be a non-negative integer literal <= 1048576, got ", (nth(2, pr)).to_string()))));
     }
 }
 
@@ -2785,7 +2627,13 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
             let args = tail(expr);
             let argc = xa_list_len(args);
             let td = xa_lookup_tdecl_info(s, stbl, isstypes);
-            if ((!intarg.is_none()) && al_truthy(&(xa_eff_list_targ_p(expr)))) {
+            if al_truthy(&(xa_sym_type_quote_p(expr))) {
+                if xa_sym_quote_expr_name(expr).is_none() {
+                    None
+                } else {
+                    xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+                }
+            } else if ((!intarg.is_none()) && al_truthy(&(xa_eff_list_targ_p(expr)))) {
                 xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             } else if ((!td.is_none()) && (nth(1, td) > 0)) {
                 if (nth(1, td) == argc) {
@@ -2795,7 +2643,7 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
                 }
             } else if (!xa_vecn_parse(expr).is_none()) {
                 let pr = xa_vecn_parse(expr);
-                if (xa_vecn_len_ok_p(nth(2, pr))).is_none() {
+                if (xa_vecn_len_arg_ok_p(nth(2, pr), stbl, isstypes, tpset, allow_alltp)).is_none() {
                     None
                 } else if ((al_at(s, 0) == 33) && (!intarg.is_none())) {
                     None
@@ -2955,9 +2803,12 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
             let args = tail(expr);
             let td = xa_lookup_tdecl_info(hs, stbl, isstypes);
             let got = xa_list_len(args);
-            if (!xa_vecn_parse(expr).is_none()) {
+            if al_truthy(&(xa_sym_type_quote_p(expr))) {
+                let _qn = xa_sym_type_quote_name(expr);
+                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+            } else if (!xa_vecn_parse(expr).is_none()) {
                 let pr = xa_vecn_parse(expr);
-                let _n = xa_vecn_check_len(pr, expr);
+                let _n = xa_vecn_norm_len(pr, expr, stbl, isstypes, tpset, allow_alltp);
                 if ((al_at(hs, 0) == 33) && (!intarg.is_none())) {
                     panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
                 } else if (nth(0, pr) == "vec") {
@@ -3183,8 +3034,10 @@ pub fn xa_norm_or_members(ms: Val, stbl: Val, isstypes: Val, tpset: Val, allow_a
     }
 }
 
-/// Normalizes a closed union type expression's member list to one runtime descriptor.
+/// Normalizes a closed union type expression's member list to one runtime descriptor, rejecting a repeated
+/// singleton symbol member first so an unreachable arm never reaches `case` exhaustiveness.
 pub fn xa_norm_or_type_in(ms: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
+    let _d = xa_sym_chk_union_dups(ms);
     xa_norm_or_members(ms, stbl, isstypes, tpset, allow_alltp, cons(None, None))
 }
 
@@ -3201,7 +3054,7 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
         typ
     } else if (!xa_vecn_parse(typ).is_none()) {
         let pr = xa_vecn_parse(typ);
-        xa_vecn_desc(nth(0, pr), xa_vecn_check_len(pr, typ))
+        xa_vecn_desc(nth(0, pr), xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp))
     } else if al_truthy(&(xa_type_is_unique_p(typ))) {
         xa_type_unique_base(typ)
     } else if stringp(typ) {
@@ -3231,7 +3084,9 @@ pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_all
     } else if (pairp(typ) && symbolp(head(typ))) {
         let hs = string_downcase(head(typ).to_string());
         let td = xa_lookup_tdecl_info(hs, stbl, isstypes);
-        if ((!td.is_none()) && (nth(1, td) > 0)) {
+        if al_truthy(&(xa_sym_type_quote_p(typ))) {
+            xa_sym_type_quote_norm(typ)
+        } else if ((!td.is_none()) && (nth(1, td) > 0)) {
             concat("struct:", hs)
         } else if (hs == "vec") {
             "vec"
@@ -3323,7 +3178,11 @@ pub fn xa_typ_name(typ: Val) -> Val {
     } else if (typ == 1) {
         "i64"
     } else if stringp(typ) {
-        typ
+        if al_truthy(&(xa_sym_lit_p(typ))) {
+            xa_sym_disp(typ)
+        } else {
+            typ
+        }
     } else if pairp(typ) {
         xa_typ_desc_name(typ)
     } else {
@@ -3394,29 +3253,6 @@ pub fn xa_typ_is_tup_p(tp: Val) -> Val {
     )
 }
 
-/// Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
-/// length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while
-/// precise length agreement is enforced by the generic checker.
-pub fn xa_typ_vecn_compat_p(t1: Val, t2: Val) -> Val {
-    let k1 = xa_typ_vecn_kind(t1);
-    let k2 = xa_typ_vecn_kind(t2);
-    if ((!k1.is_none()) && (!k2.is_none())) {
-        (k1 == k2)
-    } else if (!k1.is_none()) {
-        if (t2 == k1) {
-            true
-        } else {
-            (if (k1 == "vec") { al_or(xa_typ_is_tup_p(t2), || xa_typ_is_struct_p(t2)) } else { None })
-        }
-    } else {
-        if (t1 == k2) {
-            true
-        } else {
-            (if (k2 == "vec") { al_or(xa_typ_is_tup_p(t1), || xa_typ_is_struct_p(t1)) } else { None })
-        }
-    }
-}
-
 /// Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
 /// hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
 /// predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
@@ -3438,6 +3274,8 @@ pub fn xa_typ_compat_core_p(t1: Val, t2: Val) -> Val {
         true
     } else if al_truthy(&(xa_typ_num_widen_ok_p(t1, t2))) {
         true
+    } else if al_truthy(&(xa_sym_widen_ok_p(t1, t2))) {
+        true
     } else if (al_truthy(&(xa_typ_is_vecn_p(t1))) || al_truthy(&(xa_typ_is_vecn_p(t2)))) {
         xa_typ_vecn_compat_p(t1, t2)
     } else if (al_truthy(&(xa_typ_is_struct_p(t1))) && (t2 == "vec")) {
@@ -3448,22 +3286,6 @@ pub fn xa_typ_compat_core_p(t1: Val, t2: Val) -> Val {
         true
     } else {
         (((t1 == "list") && (t2 == "pair")) || ((t1 == "pair") && (t2 == "list")))
-    }
-}
-
-/// Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
-/// nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
-pub fn xa_typ_nil_ok_some_p(ms: Val) -> Val {
-    if ms.is_none() {
-        None
-    } else if ((head(ms) == "nil") ||
-        (head(ms) == "bool") ||
-        (head(ms) == "list") ||
-        al_truthy(&(xa_typ_is_opt_p(head(ms)))) ||
-        (pairp(head(ms)) && al_eq(head(head(ms)), sym("opt")))) {
-        true
-    } else {
-        xa_typ_nil_ok_some_p(tail(ms))
     }
 }
 
@@ -3497,29 +3319,6 @@ pub fn xa_typ_compat_p(t1: Val, t2: Val) -> Val {
         xa_typ_compat_core_p((if al_truthy(&(xa_typ_is_opt_p(t1))) { xa_typ_opt_inner(t1) } else { t1 }), (if al_truthy(&(xa_typ_is_opt_p(t2))) { xa_typ_opt_inner(t2) } else { t2 }))
     } else {
         xa_typ_compat_core_p(t1, t2)
-    }
-}
-
-/// Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
-/// keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
-pub fn xa_typ_compat_into_some_p(ms: Val, ta: Val) -> Val {
-    if ms.is_none() {
-        None
-    } else if al_truthy(&(xa_typ_compat_p(ta, head(ms)))) {
-        true
-    } else {
-        xa_typ_compat_into_some_p(tail(ms), ta)
-    }
-}
-
-/// Tests whether any member of a union descriptor is mono-compatible with `tk`.
-pub fn xa_typ_compat_some_p(ms: Val, tk: Val) -> Val {
-    if ms.is_none() {
-        None
-    } else if al_truthy(&(xa_typ_compat_p(head(ms), tk))) {
-        true
-    } else {
-        xa_typ_compat_some_p(tail(ms), tk)
     }
 }
 
@@ -3707,7 +3506,8 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         } else {
             0
         }
-    } else if ((argc == 5) && al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to")))) {
+    } else if ((argc == 5) &&
+        al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to")))) {
         1
     } else if ((argc == 6) && (hname == "ffi-scan-copy-json-str")) {
         1
@@ -4266,8 +4066,9 @@ pub fn xa_ret_or_union_shape_p(p0: Val) -> Val {
 }
 
 /// Explicit-stack check that every pending `(or ...)` argument reads as a type rather than as a predicate call: a bare
-/// symbol (`i64`), the nullable `nil` member, a builtin container application, an application of a user type declared
-/// in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own arguments are pushed in turn.
+/// symbol (`i64`), a quoted symbol literal (`'get`), the nullable `nil` member, a builtin container application, an
+/// application of a user type declared in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own
+/// arguments are pushed in turn.
 pub fn xa_ret_or_type_args_loop(stk: Val, ctx: Val) -> Val {
     if stk.is_none() {
         true
@@ -4282,6 +4083,8 @@ pub fn xa_ret_or_type_args_loop(stk: Val, ctx: Val) -> Val {
             None
         } else if al_truthy(&(xa_ret_or_union_shape_p(a))) {
             xa_ret_or_type_args_loop(xa_rev_prepend_safe(tail(a), rem), ctx)
+        } else if al_truthy(&(xa_sym_type_quote_p(a))) {
+            xa_ret_or_type_args_loop(rem, ctx)
         } else if al_truthy(&(xa_ret_pred_head_sym_p(head(a)))) {
             None
         } else if (al_truthy(&(xa_ret_user_type_head_p(head(a), ctx))) ||
@@ -5145,6 +4948,8 @@ pub fn xa_mac_top_needs_p(forms: Val) -> Val {
                 }
             } else if al_truthy(&(xa_mac_has_match_loop(vec![f]))) {
                 true
+            } else if al_truthy(&(xa_ref_needs_p(vec![f]))) {
+                true
             } else {
                 xa_mac_top_needs_p(tail(forms))
             }
@@ -5224,7 +5029,7 @@ pub fn xa_mac_struct_fields_in_with(form: Val, stbl: Val, tpset: Val) -> Val {
             } else if pairp(f0) {
                 if (symbolp(head(f0)) &&
                     pairp(tail(f0)) &&
-                    tail(tail(f0)).is_none() &&
+                    al_truthy(&(xa_ref_field_tail_ok_p(tail(tail(f0))))) &&
                     al_truthy(&(xa_mac_field_texpr_p_in(nth(1, f0), stbl, tpset)))) {
                     r2
                 } else {
@@ -5309,7 +5114,11 @@ pub fn xa_mac_validate_fields(fields: Val, pfx: Val, ctx: Val, seen: Val) -> Val
         panic!("{}", concat(pfx, concat(": malformed field list in ", ctx)));
     } else {
         let sp = head(fields);
-        if (!(symbolp(sp) || (pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && tail(tail(sp)).is_none()))) {
+        if (!(symbolp(sp) ||
+            (pairp(sp) &&
+                symbolp(head(sp)) &&
+                pairp(tail(sp)) &&
+                al_truthy(&(xa_ref_field_tail_ok_p(tail(tail(sp)))))))) {
             panic!("{}", concat(pfx, concat(": invalid field specification in ", ctx)));
         } else {
             let fnm = string_downcase((if pairp(sp) { head(sp) } else { sp }).to_string());
@@ -5595,21 +5404,18 @@ pub fn xa_mac_struct_mk_params(fields: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let sp = head(fields);
-        let item = if (pairp(sp) && pairp(tail(sp))) {
-            vec![head(sp), nth(1, sp)]
-        } else {
-            xa_mac_field_name(sp)
-        };
+        let item = xa_ref_mk_param(sp);
         xa_mac_struct_mk_params(tail(fields), cons(item, acc))
     }
 }
 
-/// Rebuilds a raw-i64 struct around one replacement so updaters use the constructor's signed-range checks.
-pub fn xa_mac_raw_i64_update_fields(i: Val, count: Val, updated: Val, acc: Val) -> Val {
+/// Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
+/// which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
+pub fn xa_mac_struct_update_fields(i: Val, count: Val, updated: Val, refop: Val, acc: Val) -> Val {
     if (i > count) {
         reverse(acc)
     } else {
-        xa_mac_raw_i64_update_fields((i + 1), count, updated, cons((if (i == updated) { sym("nv") } else { vec![sym("__xa_raw_i64_ref"), sym("v"), i] }), acc))
+        xa_mac_struct_update_fields((i + 1), count, updated, refop, cons((if (i == updated) { sym("__xa_snv") } else { vec![refop, sym("__xa_sv"), i] }), acc))
     }
 }
 
@@ -5665,8 +5471,9 @@ pub fn xa_mac_gen_defun_pure(sym0: Val, tpsyms: Val, params: Val, rett: Val, bod
     vec![sym("defun"), xa_mac_gen_hdr(sym0, tpsyms), params, sym("->"), rett, body]
 }
 
-/// Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops.
-pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, idx: Val, accop: Val, setop: Val, tag: Val, nf: Val, acc: Val) -> Val {
+/// Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
+/// ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
+pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, idx: Val, accop: Val, mkop: Val, tag: Val, nf: Val, acc: Val) -> Val {
     if fields.is_none() {
         acc
     } else {
@@ -5676,36 +5483,29 @@ pub fn xa_mac_struct_field_fns(nstr: Val, ptsym: Val, tpsyms: Val, fields: Val, 
         let updsym = string_to_symbol(concat(nstr, concat("-with-", fstr)));
         let hastyp = (pairp(sp) && pairp(tail(sp)));
         let accfn = if al_truthy(&(hastyp)) {
-            xa_mac_gen_defun_pure(accsym, tpsyms, vec![vec![sym("v"), ptsym]], nth(1, sp), vec![accop, sym("v"), idx])
+            xa_mac_gen_defun_pure(accsym, tpsyms, vec![vec![sym("__xa_sv"), ptsym]], xa_ref_acc_ret(sp), vec![accop, sym("__xa_sv"), idx])
         } else {
             vec![
                 sym("defun"),
                 xa_mac_gen_hdr(accsym, tpsyms),
-                vec![vec![sym("v"), ptsym]],
-                vec![accop, sym("v"), idx]
+                vec![vec![sym("__xa_sv"), ptsym]],
+                vec![accop, sym("__xa_sv"), idx]
             ]
         };
-        let upd_body = if al_eq(accop, sym("__xa_raw_i64_ref")) {
-            cons(
-                sym("__xa_raw_i64_struct"),
-                cons(vec![sym("quote"), tag], xa_mac_raw_i64_update_fields(1, nf, idx, None))
-            )
-        } else {
-            vec![setop, sym("v"), idx, sym("nv")]
-        };
+        let upd_body = cons(mkop, cons(vec![sym("quote"), tag], xa_mac_struct_update_fields(1, nf, idx, accop, None)));
         let updfn = if al_truthy(&(hastyp)) {
-            xa_mac_gen_defun(updsym, tpsyms, vec![vec![sym("v"), ptsym], vec![sym("nv"), nth(1, sp)]], ptsym, upd_body)
+            xa_mac_gen_defun(updsym, tpsyms, vec![vec![sym("__xa_sv"), ptsym], xa_ref_upd_param(sp, sym("__xa_snv"))], ptsym, upd_body)
         } else {
             vec![
                 sym("defun"),
                 xa_mac_gen_hdr(updsym, tpsyms),
-                vec![vec![sym("v"), ptsym], sym("nv")],
+                vec![vec![sym("__xa_sv"), ptsym], sym("__xa_snv")],
                 sym("->"),
                 ptsym,
                 upd_body
             ]
         };
-        xa_mac_struct_field_fns(nstr, ptsym, tpsyms, tail(fields), (idx + 1), accop, setop, tag, nf, cons(updfn, cons(accfn, acc)))
+        xa_mac_struct_field_fns(nstr, ptsym, tpsyms, tail(fields), (idx + 1), accop, mkop, tag, nf, cons(updfn, cons(accfn, acc)))
     }
 }
 
@@ -5733,7 +5533,6 @@ pub fn xa_mac_expand_defstruct(form: Val, stbl: Val, acc: Val) -> Val {
         (if (ntparams == 0) { xa_typ_all_i64_fields_p(ftypes) } else { None })
     };
     let vrefop = xa_mac_bi_sym("vec-ref", stbl);
-    let vsetop = xa_mac_bi_sym("vec-set", stbl);
     let accop = (if al_truthy(&(isf64raw)) { sym("__xa_raw_f64_ref") } else { (if al_truthy(&(isi64raw)) { sym("__xa_raw_i64_ref") } else { vrefop }) });
     let mkop = (if al_truthy(&(isf64raw)) { sym("__xa_raw_f64_struct") } else { (if al_truthy(&(isi64raw)) { sym("__xa_raw_i64_struct") } else { xa_mac_bi_sym("vec", stbl) }) });
     let metafn = vec![sym("__xa_struct_meta"), nstr, nf, ftypes, ntparams, rawftypes, tparams];
@@ -5753,7 +5552,7 @@ pub fn xa_mac_expand_defstruct(form: Val, stbl: Val, acc: Val) -> Val {
         ]
     ] }) });
     let predfn = vec![sym("defun"), predsym, vec![sym("v")], sym("->"), sym("bool"), predbody];
-    xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, 1, accop, vsetop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))))
+    xa_mac_struct_field_fns(nstr, ptsym, tpsyms, fields, 1, accop, mkop, tag, nf, cons(predfn, cons(mkfn, cons(metafn, acc))))
 }
 
 /// Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
@@ -5784,20 +5583,20 @@ pub fn xa_mac_data_field_fns(vname: Val, tsym: Val, tpsyms: Val, tagk: Val, nf: 
             sym("if"),
             vec![
                 sym("and"),
-                vec![xa_mac_bi_sym("vecp", stbl), sym("x")],
+                vec![xa_mac_bi_sym("vecp", stbl), sym("__xa_sx")],
                 vec![
                     sym("and"),
-                    vec![xa_mac_bi_sym("fx=", stbl), vec![xa_mac_bi_sym("vec-len", stbl), sym("x")], (nf + 1)],
-                    vec![xa_mac_bi_sym("eq", stbl), vec![vrefop, sym("x"), 0], tagk]
+                    vec![xa_mac_bi_sym("fx=", stbl), vec![xa_mac_bi_sym("vec-len", stbl), sym("__xa_sx")], (nf + 1)],
+                    vec![xa_mac_bi_sym("eq", stbl), vec![vrefop, sym("__xa_sx"), 0], tagk]
                 ]
             ],
-            vec![vrefop, sym("x"), idx],
+            vec![vrefop, sym("__xa_sx"), idx],
             vec![sym("__xa_b_error"), concat("ADT accessor tag mismatch: ", concat(vname, concat("-", fstr)))]
         ];
         let accfn = if al_truthy(&(hastyp)) {
-            xa_mac_gen_defun_pure(accsym, tpsyms, vec![vec![sym("x"), tsym]], rawt, chk)
+            xa_mac_gen_defun_pure(accsym, tpsyms, vec![vec![sym("__xa_sx"), tsym]], xa_ref_acc_ret(sp), chk)
         } else {
-            vec![sym("defun"), xa_mac_gen_hdr(accsym, tpsyms), vec![vec![sym("x"), tsym]], chk]
+            vec![sym("defun"), xa_mac_gen_hdr(accsym, tpsyms), vec![vec![sym("__xa_sx"), tsym]], chk]
         };
         xa_mac_data_field_fns(vname, tsym, tpsyms, tagk, nf, tail(fspecs), (idx + 1), tpset, stbl, cons(accfn, acc))
     }
@@ -9873,6 +9672,8 @@ pub fn xa_chk_decl_loop(dstk: Val) -> Val {
             } else {
                 xa_chk_decl_loop(rem)
             }
+        } else if al_truthy(&(xa_sym_type_quote_p(d))) {
+            xa_chk_decl_loop(rem)
         } else if pairp(d) {
             xa_chk_decl_loop(xa_chk_push_list(d, rem))
         } else {
@@ -10488,7 +10289,8 @@ pub fn xa_chk_shape_form_b(hn: Val, args: Val, n: Val) -> Val {
             al_truthy(&(xa_proper_list_p(head(args)))) &&
             symbolp(head(head(args))) &&
             head(head(args)).is_none().is_none()) {
-            let _hi = xa_parse_fn_hdr(head(args), "Function error");
+            let hi = xa_parse_fn_hdr(head(args), "Function error");
+            let _rl = xa_vecn_chk_sig_roles(hi, args);
             xa_chk_shape_params(nth(1, args))
         } else {
             panic!("{}", "defun requires name, params, and body");
@@ -17406,11 +17208,13 @@ pub fn xa_ta_valid_tparams_p(tps: Val, seen: Val) -> Val {
     }
 }
 
-/// Validates the shape and invariants of an `(__xa_type_meta name arity tparams target)` XIF record.
+/// Validates the shape and invariants of an `(__xa_type_meta name arity tparams target [refined])` XIF record.
+/// The optional 6th slot is the Wave-T12 refined-alias marker and may only be `t`: XIF1 carries an alias
+/// TARGET but not its refinement predicate, so the marker is what lets an importing unit fail closed.
 pub fn xa_ta_valid_meta_p(m: Val) -> Val {
     if pairp(m) {
         if al_truthy(&(xa_proper_list_p(m))) {
-            if (xa_list_len(m) == 5) {
+            if ((xa_list_len(m) == 5) || ((xa_list_len(m) == 6) && al_eq(nth(5, m), true))) {
                 if symbolp(head(m)) {
                     if (string_downcase(head(m).to_string()) == "__xa_type_meta") {
                         {
@@ -17476,7 +17280,11 @@ pub fn xa_ta_seed_metas(ifm: Val, sdmap: Val, tamap: Val) -> Val {
                 panic!("{}", "Type error: malformed __xa_type_meta record");
             } else {
                 let nm = string_downcase(nth(1, m));
-                let ent = vec![nth(2, m), nth(3, m), nth(4, m)];
+                let ent = if (xa_list_len(m) == 6) {
+                    vec![nth(2, m), nth(3, m), nth(4, m), true]
+                } else {
+                    vec![nth(2, m), nth(3, m), nth(4, m)]
+                };
                 let prev = xa_avl_get(nm, tamap);
                 if (!(xa_sb_has_p(nm, sdmap)).is_none()) {
                     panic!("{}", concat("Type error: type alias ", concat(nm, " conflicts with struct/data definition")));
@@ -17544,64 +17352,6 @@ pub fn xa_ta_bind_submap(tps: Val, vals: Val, acc: Val) -> Val {
     }
 }
 
-/// Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
-/// instantiation bound to it, or the token unchanged when the alias does not parameterize it.
-pub fn xa_ta_sub_eff_tok(x: Val, submap: Val) -> Val {
-    if symbolp(x).is_none() {
-        x
-    } else {
-        let hit = xa_avl_get(string_downcase(x.to_string()), submap);
-        if hit.is_none() {
-            x
-        } else {
-            tail(hit)
-        }
-    }
-}
-
-/// Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
-/// argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
-pub fn xa_ta_sub_eff_list(xs: Val, submap: Val, acc: Val) -> Val {
-    if pairp(xs).is_none() {
-        reverse(acc)
-    } else {
-        let v = xa_ta_sub_eff_tok(head(xs), submap);
-        if v.is_none() {
-            xa_ta_sub_eff_list(tail(xs), submap, acc)
-        } else if (symbolp(v) && (string_downcase(v.to_string()) == "!pure")) {
-            xa_ta_sub_eff_list(tail(xs), submap, acc)
-        } else if (pairp(v) && al_truthy(&(xa_proper_list_p(v)))) {
-            xa_ta_sub_eff_list(tail(xs), submap, xa_rev_prepend(v, acc))
-        } else {
-            xa_ta_sub_eff_list(tail(xs), submap, cons(v, acc))
-        }
-    }
-}
-
-/// Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
-/// alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
-/// and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
-/// which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
-pub fn xa_ta_sub_eff(eff: Val, submap: Val) -> Val {
-    if submap.is_none() {
-        eff
-    } else {
-        let r = (if symbolp(eff) { xa_ta_sub_eff_tok(eff, submap) } else { (if (pairp(eff) && al_truthy(&(xa_proper_list_p(eff)))) { {
-            let l = xa_ta_sub_eff_list(eff, submap, None);
-            if l.is_none() {
-                sym("!pure")
-            } else {
-                l
-            }
-        } } else { eff }) });
-        if al_truthy(&(xa_fn_eff_syntax_p(r))) {
-            r
-        } else {
-            panic!("{}", "Type error: a type alias effect parameter needs an effect argument");
-        }
-    }
-}
-
 /// Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
 /// struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
 /// minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
@@ -17629,6 +17379,7 @@ pub fn xa_ta_exp_eval_at(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: V
                     xa_ta_exp_cont(texpr, sdmap, tamap, kstk, steps)
                 }
             } else {
+                let _fr = xa_ta_chk_foreign_refined(low, ent);
                 let ar = head(ent);
                 let tgt = nth(2, ent);
                 if (ar > 0) {
@@ -17664,6 +17415,7 @@ pub fn xa_ta_exp_eval_at(texpr: Val, submap: Val, vis: Val, sdmap: Val, tamap: V
         } else {
             let ent = xa_sb_get_val(hs, tamap);
             if al_truthy(&(ent)) {
+                let _fr = xa_ta_chk_foreign_refined(hs, ent);
                 let ar = head(ent);
                 let tps = nth(1, ent);
                 let tgt = nth(2, ent);
@@ -18317,8 +18069,14 @@ pub fn xa_expand_type_aliases_if(forms: Val, ifm: Val) -> Val {
     xa_expand_type_aliases_lim(forms, ifm, 0)
 }
 
-/// Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds).
+/// Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
+/// after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 pub fn xa_expand_type_aliases_lim(forms: Val, ifm: Val, nodelim: Val) -> Val {
+    xa_ta_expand_lim_d(xa_ref_desugar(forms), ifm, nodelim)
+}
+
+/// Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
+pub fn xa_ta_expand_lim_d(forms: Val, ifm: Val, nodelim: Val) -> Val {
     if (xa_ta_has_alias_p(forms, ifm)).is_none() {
         forms
     } else {
@@ -18335,9 +18093,50 @@ pub fn xa_expand_type_aliases_lim(forms: Val, ifm: Val, nodelim: Val) -> Val {
     }
 }
 
+/// Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
+/// serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
+/// expanding the name here would hand this unit the bare base type and silently drop the contract the
+/// declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
+/// named at the use site instead of compiling into an unchecked value.
+pub fn xa_ta_chk_foreign_refined(low: Val, ent: Val) -> Val {
+    if (pairp(ent) && (xa_list_len(ent) == 4) && (!(nth(3, ent)).is_none())) {
+        panic!("{}", concat("Type error: refined type alias ", concat(low, " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")));
+    } else {
+        true
+    }
+}
+
+/// Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
+/// sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
+/// bare base type.
+pub fn xa_ta_mark_refined_metas(metas: Val, names: Val, acc: Val) -> Val {
+    if metas.is_none() {
+        reverse(acc)
+    } else {
+        let m = head(metas);
+        xa_ta_mark_refined_metas(tail(metas), names, cons(
+            if (pairp(m) &&
+                    al_truthy(&(xa_proper_list_p(m))) &&
+                    (xa_list_len(m) == 5) &&
+                    stringp(nth(1, m)) &&
+                    (!(xa_sb_has_p(string_downcase(nth(1, m)), names)).is_none())) {
+                xa_append_fast(m, vec![true])
+            } else {
+                m
+            },
+            acc
+        ))
+    }
+}
+
 /// The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 /// or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
-pub fn xa_ta_own_metas(forms: Val, ifm: Val) -> Val {
+pub fn xa_ta_own_metas(forms0: Val, ifm: Val) -> Val {
+    xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar(forms0), ifm), xa_str_list_to_avl(xa_ref_refined_names(forms0), None), None)
+}
+
+/// Desugared worker of `xa-ta-own-metas`.
+pub fn xa_ta_own_metas_d(forms: Val, ifm: Val) -> Val {
     if (xa_ta_has_alias_p(forms, None)).is_none() {
         None
     } else {
@@ -18350,8 +18149,18 @@ pub fn xa_ta_own_metas(forms: Val, ifm: Val) -> Val {
 }
 
 /// `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
-/// take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
-pub fn xa_ta_xif_expand_if(forms: Val, ifm: Val) -> Val {
+/// take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
+/// each refined one carrying the marker that makes a sibling's use of it fail closed.
+pub fn xa_ta_xif_expand_if(forms0: Val, ifm: Val) -> Val {
+    let r = xa_ta_xif_expand_d(xa_ref_desugar(forms0), ifm);
+    cons(
+        head(r),
+        xa_ta_mark_refined_metas(tail(r), xa_str_list_to_avl(xa_ref_refined_names(forms0), None), None)
+    )
+}
+
+/// Desugared worker of `xa-ta-xif-expand-if`.
+pub fn xa_ta_xif_expand_d(forms: Val, ifm: Val) -> Val {
     if (xa_ta_has_alias_p(forms, ifm)).is_none() {
         cons(forms, None)
     } else {
@@ -18369,7 +18178,8 @@ pub fn xa_ta_xif_expand_if(forms: Val, ifm: Val) -> Val {
 
 /// Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 /// enforces privacy.
-pub fn xa_expand_macros_body(forms0: Val, nodelim: Val) -> Val {
+pub fn xa_expand_macros_body(forms00: Val, nodelim: Val) -> Val {
+    let forms0 = xa_ref_desugar(forms00);
     let _pre = xa_mod_chk_privs_pre(forms0);
     let need = xa_tr_needs_p(forms0);
     let pa = (if al_truthy(&(need)) { xa_tr_pass_a(forms0, None) } else { None });

@@ -2409,7 +2409,7 @@ def xa_air_rt_w1d_bytes_part_06():
                             [
                                 sym("let"),
                                 [
-                                    [sym("bias"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 96]],
+                                    [sym("v32"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 32]],
                                     [sym("quote_v"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 34]],
                                     [sym("slash_v"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 92]]
                                 ],
@@ -2425,21 +2425,15 @@ def xa_air_rt_w1d_bytes_part_06():
                                                 [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sp"), sym("pos")]
                                             ],
                                             [
-                                                sym("marked"),
-                                                [sym("vec"), sym("i8"), 16],
-                                                [
-                                                    sym("vor"),
-                                                    sym("w"),
-                                                    [sym("vor"), [sym("veq"), sym("w"), sym("quote_v")], [sym("veq"), sym("w"), sym("slash_v")]]
-                                                ]
-                                            ],
-                                            [
                                                 sym("hit"),
                                                 sym("i64"),
                                                 [
-                                                    sym("or"),
-                                                    [sym("vmask"), sym("marked")],
-                                                    [sym("xor"), [sym("vmask"), [sym("vadd"), sym("w"), sym("bias")]], 65535]
+                                                    sym("vmask"),
+                                                    [
+                                                        sym("vor"),
+                                                        [sym("vgt"), sym("v32"), sym("w")],
+                                                        [sym("vor"), [sym("veq"), sym("w"), sym("quote_v")], [sym("veq"), sym("w"), sym("slash_v")]]
+                                                    ]
                                                 ]
                                             ]
                                         ],
@@ -2833,25 +2827,19 @@ def xa_air_rt_w1d_bytes_part_07():
                                             [sym("vec"), sym("i8"), 16],
                                             [sym("vload"), [sym("vec"), sym("i8"), 16], sym("sp"), sym("lo")]
                                         ],
-                                        [sym("bias"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 96]],
+                                        [sym("v32"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 32]],
                                         [sym("qv"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 34]],
                                         [sym("sv"), [sym("vec"), sym("i8"), 16], [sym("vbcast"), [sym("vec"), sym("i8"), 16], 92]],
-                                        [
-                                            sym("mk"),
-                                            [sym("vec"), sym("i8"), 16],
-                                            [
-                                                sym("vor"),
-                                                sym("w"),
-                                                [sym("vor"), [sym("veq"), sym("w"), sym("qv")], [sym("veq"), sym("w"), sym("sv")]]
-                                            ]
-                                        ],
                                         [
                                             sym("hit"),
                                             sym("i64"),
                                             [
-                                                sym("or"),
-                                                [sym("vmask"), sym("mk")],
-                                                [sym("xor"), [sym("vmask"), [sym("vadd"), sym("w"), sym("bias")]], 65535]
+                                                sym("vmask"),
+                                                [
+                                                    sym("vor"),
+                                                    [sym("vgt"), sym("v32"), sym("w")],
+                                                    [sym("vor"), [sym("veq"), sym("w"), sym("qv")], [sym("veq"), sym("w"), sym("sv")]]
+                                                ]
                                             ]
                                         ]
                                     ],

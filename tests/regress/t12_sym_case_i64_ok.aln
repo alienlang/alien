@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T12 Feature 4: a `case` on `i64` is untouched by singleton symbol checking.
+(def pick ((n i64)) -> i64 (case n ((1) 10) ((2) 20) (t 0)))
+(def main () -> i64 (+ (pick 1) (+ (pick 2) (pick 9))))

@@ -1444,7 +1444,7 @@ function xaBeA64PeepRunR6G4(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
       const isLsl = (al_eq(op, sym("ubfm")) && (al_bool((immr >= 1n)) && al_bool((imms === al_wrap((immr - 1n))))));
       const lslK = (al_truthy(isLsl) ? al_wrap((64n - immr)) : 0n);
       const retgt = xaBeA64PeepTryRetarget(ins, r1);
-      const shAlu = (((retgt === null) && pairp(r1)) ? xaBeA64PeepFoldShiftAlu(ins, head(r1)) : null);
+      const shAlu = (((retgt === null) && pairp(r1)) ? xaBeA64PeepFoldShiftAluEx(ins, head(r1), tail(r1)) : null);
       if ((!(retgt === null))) {
         return xaBeA64PeepRunR6(cons(retgt, tail(r1)), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
       } else if (((immr === 0n) &&
@@ -1768,6 +1768,7 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("fdiv-d"):
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
+    case sym("fmsub-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("scvtf-dx"):
@@ -1777,6 +1778,7 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("fdiv-s"):
     case sym("fsqrt-s"):
     case sym("fmadd-s"):
+    case sym("fmsub-s"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
     case sym("fmov-ss"):
@@ -2741,6 +2743,7 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("fdiv-d"):
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
+    case sym("fmsub-d"):
     case sym("fcmp-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
@@ -2749,6 +2752,7 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("fdiv-s"):
     case sym("fsqrt-s"):
     case sym("fmadd-s"):
+    case sym("fmsub-s"):
     case sym("fcmp-s"):
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
@@ -2910,6 +2914,28 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("stlxr-b"):
     {
       return ((xaBeA64PeepGbit(nth(2n, ins)) | xaBeA64PeepGbit(nth(3n, ins))) | al_wrap((xaBeA64PeepGbit(head(tail(ins))) << 29n)));
+    }
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    {
+      return ((xaBeA64PeepGbit(head(tail(ins))) | (xaBeA64PeepGbit(nth(2n, ins)) | xaBeA64PeepGbit(nth(3n, ins)))) | al_wrap((xaBeA64PeepGbit(head(tail(ins))) << 29n)));
+    }
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
+    {
+      return ((xaBeA64PeepGbit(head(tail(ins))) | xaBeA64PeepGbit(nth(3n, ins))) | al_wrap((xaBeA64PeepGbit(nth(2n, ins)) << 29n)));
     }
     case sym("madd"):
     case sym("msub"):

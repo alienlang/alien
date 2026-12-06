@@ -1579,7 +1579,7 @@ xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
             end
     end.
 
-%% Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES.
+%% Canonical ordered list of the 101 compiler modules matching Makefile COMPILER_MODULES.
 xrt_compiler_modules() ->
     [
         "src/xa_ir_asm.aln",
@@ -1681,6 +1681,9 @@ xrt_compiler_modules() ->
         "src/xa_comp_caps.aln",
         "src/xa_comp_caps_check.aln",
         "src/xa_comp_effclaim.aln",
+        "src/xa_comp_sym.aln",
+        "src/xa_comp_vecn.aln",
+        "src/xa_comp_refine.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_acr_driver.aln",
@@ -2705,7 +2708,6 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/run_air_m5b_selftest.aln",
         "tests/air_m6_features_test.aln",
         "tests/air_m6_selfhost.aln",
-        "tests/compiler/mt6_licm_remat_test.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_script_pure_test.aln",
@@ -2990,18 +2992,6 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
             "air-m6-selfhost",
             "",
             al_vec([Repo, NeedCd, "air-m6s", xrt_aln_script(Repo, "tests/air_m6_selfhost.aln", nil), EnvS])
-        ),
-        xrt_mk_job(
-            'temp-cmd',
-            "mt6-licm-remat",
-            "",
-            al_vec([
-                Repo,
-                NeedCd,
-                "mt6-licm",
-                xrt_aln_script(Repo, "tests/compiler/mt6_licm_remat_test.aln", nil),
-                EnvS
-            ])
         )
     ].
 

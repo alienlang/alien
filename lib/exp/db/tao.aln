@@ -254,19 +254,19 @@
           (make-taostore (taostore-objs st) assocs1 (taostore-inverses st) (fx+ (taostore-op-seq st) 1)
                          (taostore-obj-vers st) (put (taostore-list-vers st) ak lver) es1)))))
 
-  ;; Atomically add association (id1, atype, id2) AND its registered inverse (id2, inv, id1) on same store.
+  ;; Add an association and its distinct registered inverse atomically, counting a self-loop once.
   (def tao-assoc-add ((st TaoStore) (id1 i64) (atype sym) (id2 i64) (time i64) (data str)) -> TaoStore
     (let ((s1 (tao-assoc-add-single st id1 atype id2 time data))
           (inv (tao-inverse-of st atype)))
-      (if (null inv)
+      (if (or (null inv) (and (fx= id1 id2) (eq atype inv)))
         s1
         (tao-assoc-add-single s1 id2 inv id1 time data))))
 
-  ;; Atomically delete association (id1, atype, id2) AND its registered inverse (id2, inv, id1) on same store.
+  ;; Tombstone an association and its distinct inverse without advancing the same edge twice.
   (def tao-assoc-delete ((st TaoStore) (id1 i64) (atype sym) (id2 i64)) -> TaoStore
     (let ((s1 (tao-assoc-del-single st id1 atype id2))
           (inv (tao-inverse-of st atype)))
-      (if (null inv)
+      (if (or (null inv) (and (fx= id1 id2) (eq atype inv)))
         s1
         (tao-assoc-del-single s1 id2 inv id1))))
 

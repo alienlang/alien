@@ -5678,6 +5678,7 @@ def xao_run_self_test_in(tmp_dir):
                 {},
                 map_put({}, sym("x"), True)
             )),
+        xao_st_test_t12(laws, tmp_dir),
         xao_st_finish_lean_chain(chain, certs)
     )
     ms = xao_format_ms((sys_time_ns() - t0))

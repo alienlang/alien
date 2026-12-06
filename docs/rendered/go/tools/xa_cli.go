@@ -136,6 +136,15 @@ func alMapGetOr(m any, k any, d any) any {
 	}
 	return d
 }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 
 // Return the compiler module names in Makefile COMPILER_MODULES order for --assemble.
 func xacCompilerModules() XacStrlist {
@@ -239,6 +248,9 @@ func xacCompilerModules() XacStrlist {
 		"xa_comp_caps.aln",
 		"xa_comp_caps_check.aln",
 		"xa_comp_effclaim.aln",
+		"xa_comp_sym.aln",
+		"xa_comp_vecn.aln",
+		"xa_comp_refine.aln",
 		"xa_comp_mod.aln",
 		"xa_comp_modscope.aln",
 		"xa_acr_driver.aln",
@@ -1192,8 +1204,18 @@ func xaCliMain() int64 {
 	} else {
 		return xacLetOkWith(
 			e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()),
-			(opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts0, "args")))),
+			(opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts00, "args")))),
 			func() any {
+				lseEnv := func() any { if (alGet(opts00, "a64-lse") == nil) { return xacGetenv("ALIEN_A64_LSE") }; return nil }()
+				opts0 := func() any {
+					if alEqual(lseEnv, "1") {
+						return alPut(opts00, "a64-lse", "on")
+					} else if alEqual(lseEnv, "0") {
+						return alPut(opts00, "a64-lse", "off")
+					} else {
+						return opts00
+					}
+				}()
 				sourceOutputErr := xacSourceOutputConflictErr(opts0)
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {

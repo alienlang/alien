@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 21 structs | 73 effectful]
+# [Alien pure view (python) | 99 fns, 23 structs | 73 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -231,7 +231,7 @@ class AcrWs__WsFrameProtoErr:
 
 @dataclass(frozen=True)
 class AcrWs__WsFrameTimeout:
-    pass
+    partial_buf: str
 
 @dataclass(frozen=True)
 class AcrWs__WsFrameEof:
@@ -252,15 +252,14 @@ class AcrWs__WsHdrErr:
 
 AcrWs__WsHdrReadRes = AcrWs__WsHdrOk | AcrWs__WsHdrErr
 
-# Result of reading exact byte count from buffered TCP stream.
+# Result of gathering at least want bytes from a buffered TCP stream, preserving partial bytes on timeout.
 @dataclass(frozen=True)
 class AcrWs__WsExactOk:
     data: str
-    rest: str
 
 @dataclass(frozen=True)
 class AcrWs__WsExactTimeout:
-    pass
+    partial_buf: str
 
 @dataclass(frozen=True)
 class AcrWs__WsExactErr:
@@ -268,11 +267,27 @@ class AcrWs__WsExactErr:
 
 AcrWs__WsExactRes = AcrWs__WsExactOk | AcrWs__WsExactTimeout | AcrWs__WsExactErr
 
-# Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag.
+# In-progress fragmented message state preserved across ws:// receive timeouts.
+@dataclass(frozen=True)
+class AcrWs__WsFragState:
+    op: int
+    total_len: int
+    parts: list[str]
+    count: int
+
+# One-slot auto-Pong credit window for ws:// reader (mirrors WssRd pong-out/pong-pend, RFC 6455 5.5.3).
+@dataclass(frozen=True)
+class AcrWs__WsPongWin:
+    out: bool
+    pend: str | None
+
+# Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, pong window, and terminal flag.
 @dataclass(frozen=True)
 class AcrWs__WsReadStep:
     msg: AcrWs__WsMessage | None
     next_buf: str
+    frag: AcrWs__WsFragState
+    pong: AcrWs__WsPongWin
     terminal: bool
 
 # Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
@@ -348,46 +363,101 @@ def acr_ws__read_http_hdr_loop(fd: int, buf: str, max_bytes: int, deadline_ns: i
                 next_scan = (al_wrap((blen - 3)) if (blen > 3) else 0)
                 return acr_ws__read_http_hdr_loop(fd, next_buf, max_bytes, deadline_ns, next_scan)
 
-# Read remaining bytes into reversed chunk list until at least want bytes have been gathered.
+# Return an empty ws:// fragmentation state.
+# local
+def acr_ws__ws_empty_frag() -> AcrWs__WsFragState:
+    return acr_ws__make_wsfragstate(0, 0, None, 0)
+
+# Return an idle ws:// auto-Pong credit window with no Pong in flight.
+# local
+def acr_ws__ws_empty_pong() -> AcrWs__WsPongWin:
+    return acr_ws__make_wspongwin(None, None)
+
+# Retire one in-flight ws:// Pong on writer ack: dispatch the latest queued Ping payload if any, unless closed.
+# local
+# !caps: !actors
+def acr_ws__ws_pong_acked(pw: AcrWs__WsPongWin, writer: Pid[AcrWs__WsWriterCmd], closed: bool) -> AcrWs__WsPongWin:
+    pending = acr_ws__wspongwin_pend(pw)
+    if al_truthy(closed):
+        return acr_ws__ws_empty_pong()
+    elif (pending is None):
+        return acr_ws__make_wspongwin(None, None)
+    else:
+        acr_ws__wss_post_frame(writer, 10, pending)
+        return acr_ws__make_wspongwin(True, None)
+
+# Non-blockingly drain ready writer acknowledgements in the ws:// reader mailbox to free Pong credit.
+# local
+# !caps: !actors
+def acr_ws__ws_pong_drain_acks(pw: AcrWs__WsPongWin, writer: Pid[AcrWs__WsWriterCmd]) -> AcrWs__WsPongWin:
+    __xar_msg = recv_timeout(0)  # recv-match
+    if __xar_msg is None:
+        return pw
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrWs__WsWriteAck(_, _, _):
+                return acr_ws__ws_pong_drain_acks(acr_ws__ws_pong_acked(pw, writer, None), writer)
+
+# Answer a ws:// Ping with at most one in-flight Pong (RFC 6455 5.5.3), never blocking on writer backpressure.
+# local
+# !caps: !actors
+def acr_ws__ws_queue_pong(pw: AcrWs__WsPongWin, writer: Pid[AcrWs__WsWriterCmd], payload: str) -> AcrWs__WsPongWin:
+    pw1 = acr_ws__ws_pong_drain_acks(pw, writer)
+    if al_truthy(acr_ws__wspongwin_out(pw1)):
+        return acr_ws__make_wspongwin(True, payload)
+    else:
+        acr_ws__wss_post_frame(writer, 10, payload)
+        return acr_ws__make_wspongwin(True, None)
+
+# Join a reversed chunk list into one contiguous byte string.
+# local
+def acr_ws__ws_join_chunks(chunks: list[str]) -> str:
+    if (chunks is None):
+        return ""
+    elif (tail(chunks) is None):
+        return head(chunks)
+    else:
+        return bytes_concat(reverse(chunks))
+
+# Convert a relative ws:// read timeout-ms to a deadline token: -1 infinite, -2 non-blocking poll (0), or >= 0 ns.
 # local
 # !caps: !io
-def acr_ws__read_exact_more(fd: int, want: int, got: int, timeout_ms: int, chunks: list[str]) -> AcrWs__WsExactRes:
+def acr_ws__ws_read_deadline(timeout_ms: int) -> int:
+    if (timeout_ms < 0):
+        return -1
+    elif al_num_eq(timeout_ms, 0):
+        return -2
+    else:
+        return acr_ws__wss_deadline(timeout_ms)
+
+# True when a non-blocking poll (-2) has completed one step or a monotonic deadline-ns has elapsed.
+# local
+# !caps: !io
+def acr_ws__ws_deadline_expired_p(deadline_ns: int) -> bool:
+    return (
+        al_bool(al_num_eq(deadline_ns, -2)) or
+        (al_bool((deadline_ns >= 0)) and al_bool(al_num_eq(acr_ws__wss_ms_left(deadline_ns), 0)))
+    )
+
+# Read from fd into reversed chunk list until at least want bytes are gathered, preserving all
+# already-read bytes on timeout. deadline-ns is -1 (infinite), -2 (non-blocking MSG_DONTWAIT), or >= 0.
+# local
+# !caps: !io
+def acr_ws__read_at_least_more(fd: int, want: int, got: int, deadline_ns: int, chunks: list[str]) -> AcrWs__WsExactRes:
     if (got >= want):
-        joined = bytes_concat(reverse(chunks))
-        jlen = al_len(joined)
-        if al_num_eq(jlen, want):
-            return AcrWs__WsExactOk(joined, "")
-        else:
-            return AcrWs__WsExactOk(al_sub(joined, 0, want), al_sub(joined, want, jlen))
+        return AcrWs__WsExactOk(acr_ws__ws_join_chunks(chunks))
     else:
         rem = al_wrap((want - got))
         ask = (4096 if (rem < 4096) else (65536 if (rem > 65536) else rem))
-        chunk = net.acr_tcp_read_opt(fd, ask, timeout_ms)
+        ms = (-1 if al_num_eq(deadline_ns, -1) else (0 if al_num_eq(deadline_ns, -2) else acr_ws__wss_ms_left(deadline_ns)))
+        chunk = (None if ((deadline_ns >= 0) and al_num_eq(ms, 0)) else net.acr_tcp_read_opt(fd, ask, ms))
         if (chunk is None):
-            if al_num_eq(got, 0):
-                return AcrWs__WsExactTimeout()
-            else:
-                return AcrWs__WsExactErr()
+            return AcrWs__WsExactTimeout(acr_ws__ws_join_chunks(chunks))
         elif al_num_eq(al_len(chunk), 0):
             return AcrWs__WsExactErr()
         else:
-            return acr_ws__read_exact_more(fd, want, al_wrap((got + al_len(chunk))), timeout_ms, cons(chunk, chunks))
-
-# Read exact want bytes from buffered TCP stream (fd + buf), preserving excess bytes in rest.
-# local
-# !caps: !io
-def acr_ws__read_exact_buf(fd: int, buf: str, want: int, timeout_ms: int) -> AcrWs__WsExactRes:
-    blen = al_len(buf)
-    if (want <= 0):
-        return AcrWs__WsExactOk("", buf)
-    elif al_num_eq(blen, want):
-        return AcrWs__WsExactOk(buf, "")
-    elif (blen > want):
-        return AcrWs__WsExactOk(al_sub(buf, 0, want), al_sub(buf, want, blen))
-    elif al_num_eq(blen, 0):
-        return acr_ws__read_exact_more(fd, want, 0, timeout_ms, None)
-    else:
-        return acr_ws__read_exact_more(fd, want, blen, timeout_ms, [buf])
+            return acr_ws__read_at_least_more(fd, want, al_wrap((got + al_len(chunk))), deadline_ns, cons(chunk, chunks))
 
 # Write complete string data to fd within timeout-ms, returning t iff every byte was sent.
 # local
@@ -396,162 +466,34 @@ def acr_ws__tcp_write_all(fd: int, data: str, timeout_ms: int) -> bool:
     nw = net.acr_tcp_write_opt(fd, data, timeout_ms)
     return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(data))))
 
-# Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.
-# local
-# !caps: !io
-def acr_ws__read_frame_payload(fd: int, buf: str, fin: bool, rsv: int, opcode: int, masked: bool, plen: int, timeout_ms: int) -> AcrWs__WsFrameRes:
-    if al_truthy(masked):
-        if (plen <= 1152921504606846971):
-            match acr_ws__read_exact_buf(fd, buf, al_wrap((4 + plen)), timeout_ms):
-                case AcrWs__WsExactOk(wire_2, rest):
-                    return AcrWs__WsFrameOk(fin, rsv, opcode, True, wire.ws_unmask(wire_2, 4, plen, 0), rest)
-                case _:
-                    return AcrWs__WsFrameEof()
-        else:
-            match acr_ws__read_exact_buf(fd, buf, 4, timeout_ms):
-                case AcrWs__WsExactOk(key, rest):
-                    match acr_ws__read_exact_buf(fd, rest, plen, timeout_ms):
-                        case AcrWs__WsExactOk(wire_2, rest1):
-                            return AcrWs__WsFrameOk(
-                                fin,
-                                rsv,
-                                opcode,
-                                True,
-                                bytes_concat(wire.ws_xor_mask_chunks(wire_2, 0, plen, bytes_u32_at(key, 0))),
-                                rest1
-                            )
-                        case _:
-                            return AcrWs__WsFrameEof()
-                case _:
-                    return AcrWs__WsFrameEof()
-    else:
-        match acr_ws__read_exact_buf(fd, buf, plen, timeout_ms):
-            case AcrWs__WsExactOk(raw, buf1):
-                return AcrWs__WsFrameOk(fin, rsv, opcode, None, raw, buf1)
-            case _:
-                return AcrWs__WsFrameEof()
-
-# Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
-# offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
-# buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
-# the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
-# local
-def acr_ws__read_frame_fast(buf: str, is_client: bool, max_frame_bytes: int) -> AcrWs__WsFrameRes | None:
-    blen = al_len(buf)
-    if (blen < 2):
-        return None
-    else:
-        b0 = al_at(buf, 0)
-        b1 = al_at(buf, 1)
-        fin = al_bool((not al_num_eq((b0 & 128), 0)))
-        opcode = (b0 & 15)
-        masked = al_bool((not al_num_eq((b1 & 128), 0)))
-        len7 = (b1 & 127)
-        is_ctrl = al_bool((opcode >= 8))
-        ext = (0 if (len7 <= 125) else (2 if al_num_eq(len7, 126) else 8))
-        hdr = al_wrap((2 + ext))
-        if ((not al_num_eq((b0 & 112), 0)) or
-            (not al_truthy(wire.ws_valid_opcode_p(opcode))) or
-            (al_truthy(is_ctrl) and (not al_truthy(fin))) or
-            (al_truthy(is_ctrl) and (len7 > 125)) or
-            (not al_eq(masked, al_bool((not al_truthy(is_client))))) or
-            (blen < hdr)):
-            return None
-        else:
-            plen = wire.ws_fast_plen(buf, len7, ext, max_frame_bytes)
-            start = (al_wrap((hdr + 4)) if al_truthy(masked) else hdr)
-            if ((plen < 0) or (blen < start) or (plen > al_wrap((blen - start)))):
-                return None
-            else:
-                end = al_wrap((start + plen))
-                return AcrWs__WsFrameOk(
-                    fin,
-                    0,
-                    opcode,
-                    masked,
-                    ("" if al_num_eq(plen, 0) else (wire.ws_unmask(buf, start, plen, hdr) if al_truthy(masked) else al_sub(buf, start, end))),
-                    ("" if al_num_eq(end, blen) else al_sub(buf, end, blen))
-                )
-
-# Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
+# Read and validate one RFC 6455 frame from fd + buf using the shared wss-parse-frame parser.
 # Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
-# minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
-# A complete valid frame already buffered is decoded in place by read-frame-fast.
+# minimal length encoding, 64-bit MSB==0, and max-frame-bytes; preserves partial bytes on timeout.
 # local
 # !caps: !io
-def acr_ws__read_one_frame(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int) -> AcrWs__WsFrameRes:
-    fast = acr_ws__read_frame_fast(buf, is_client, max_frame_bytes)
-    if (not (fast is None)):
-        return fast
-    else:
-        return acr_ws__read_one_frame_slow(fd, buf, is_client, max_frame_bytes, timeout_ms)
-
-# Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
-# reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
-# local
-# !caps: !io
-def acr_ws__read_one_frame_slow(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int) -> AcrWs__WsFrameRes:
-    match acr_ws__read_exact_buf(fd, buf, 2, timeout_ms):
-        case AcrWs__WsExactTimeout():
-            return AcrWs__WsFrameTimeout()
-        case AcrWs__WsExactErr():
-            return AcrWs__WsFrameEof()
-        case AcrWs__WsExactOk(hdr2, buf1):
-            b0 = al_at(hdr2, 0)
-            b1 = al_at(hdr2, 1)
-            fin = al_bool((not al_num_eq((b0 & 128), 0)))
-            rsv = (b0 & 112)
-            opcode = (b0 & 15)
-            masked = al_bool((not al_num_eq((b1 & 128), 0)))
-            len7 = (b1 & 127)
-            is_ctrl = al_bool((opcode >= 8))
-            if (not al_num_eq(rsv, 0)):
-                return AcrWs__WsFrameProtoErr(1002, "non-zero RSV bits", buf1)
-            elif (not al_truthy(wire.ws_valid_opcode_p(opcode))):
-                return AcrWs__WsFrameProtoErr(1002, "unsupported opcode", buf1)
-            elif (al_truthy(is_ctrl) and (not al_truthy(fin))):
-                return AcrWs__WsFrameProtoErr(1002, "fragmented control frame", buf1)
-            elif (al_truthy(is_ctrl) and (len7 > 125)):
-                return AcrWs__WsFrameProtoErr(1002, "control frame payload > 125", buf1)
-            elif ((not al_truthy(is_client)) and (not al_truthy(masked))):
-                return AcrWs__WsFrameProtoErr(1002, "unmasked client frame", buf1)
-            elif (al_truthy(is_client) and al_truthy(masked)):
-                return AcrWs__WsFrameProtoErr(1002, "masked server frame", buf1)
-            elif (len7 <= 125):
-                if (len7 > max_frame_bytes):
-                    return AcrWs__WsFrameProtoErr(1009, "frame exceeds max-frame-bytes", buf1)
-                else:
-                    return acr_ws__read_frame_payload(fd, buf1, fin, rsv, opcode, masked, len7, timeout_ms)
-            elif al_num_eq(len7, 126):
-                match acr_ws__read_exact_buf(fd, buf1, 2, timeout_ms):
-                    case AcrWs__WsExactOk(ext2, buf2):
-                        plen = wire.u16_be_at(ext2, 0)
-                        if (plen < 126):
-                            return AcrWs__WsFrameProtoErr(1002, "non-minimal 16-bit payload length", buf2)
-                        elif (plen > max_frame_bytes):
-                            return AcrWs__WsFrameProtoErr(1009, "frame exceeds max-frame-bytes", buf2)
-                        else:
-                            return acr_ws__read_frame_payload(fd, buf2, fin, rsv, opcode, masked, plen, timeout_ms)
-                    case _:
-                        return AcrWs__WsFrameEof()
-            else:
-                match acr_ws__read_exact_buf(fd, buf1, 8, timeout_ms):
-                    case AcrWs__WsExactOk(ext8, buf2):
-                        hi = wire.u32_be_at(ext8, 0)
-                        lo = wire.u32_be_at(ext8, 4)
-                        max_hi = (max_frame_bytes >> 32)
-                        max_lo = (max_frame_bytes & 4294967295)
-                        if (not al_num_eq((hi & 2147483648), 0)):
-                            return AcrWs__WsFrameProtoErr(1002, "64-bit payload length has MSB set", buf2)
-                        elif (al_num_eq(hi, 0) and (lo < 65536)):
-                            return AcrWs__WsFrameProtoErr(1002, "non-minimal 64-bit payload length", buf2)
-                        elif ((hi > max_hi) or (al_num_eq(hi, max_hi) and (lo > max_lo))):
-                            return AcrWs__WsFrameProtoErr(1009, "frame exceeds max-frame-bytes", buf2)
-                        else:
-                            plen = (al_wrap((hi << 32)) | lo)
-                            return acr_ws__read_frame_payload(fd, buf2, fin, rsv, opcode, masked, plen, timeout_ms)
-                    case _:
-                        return AcrWs__WsFrameEof()
+def acr_ws__read_one_frame(fd: int, buf: str, is_client: bool, max_frame_bytes: int, deadline_ns: int) -> AcrWs__WsFrameRes:
+    match acr_ws__wss_parse_frame(buf, 0, is_client, max_frame_bytes):
+        case AcrWs__WssParseFrame(fin, opcode, payload, used):
+            blen = al_len(buf)
+            return AcrWs__WsFrameOk(
+                fin,
+                0,
+                opcode,
+                None,
+                payload,
+                ("" if al_num_eq(used, blen) else al_sub(buf, used, blen))
+            )
+        case AcrWs__WssParseErr(code, detail):
+            return AcrWs__WsFrameProtoErr(code, detail, buf)
+        case AcrWs__WssParseNeed(need):
+            blen = al_len(buf)
+            match acr_ws__read_at_least_more(fd, need, blen, deadline_ns, (None if al_num_eq(blen, 0) else [buf])):
+                case AcrWs__WsExactOk(buf1):
+                    return acr_ws__read_one_frame(fd, buf1, is_client, max_frame_bytes, deadline_ns)
+                case AcrWs__WsExactTimeout(partial):
+                    return AcrWs__WsFrameTimeout(partial)
+                case AcrWs__WsExactErr():
+                    return AcrWs__WsFrameEof()
 
 # Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
 # local
@@ -581,30 +523,6 @@ def acr_ws__writer_send_frame(writer: Pid[AcrWs__WsWriterCmd], opcode: int, fin:
         match __xar_m:
             case AcrWs__WsWriteAck(from_, ok, _) if al_equal(from_, writer):
                 return ok
-
-# Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
-# local
-# !caps: !actors
-def acr_ws__writer_send_close_ack(writer: Pid[AcrWs__WsWriterCmd], code: int, reason: str, shutdown_fd: bool) -> AcrWs__WsWriterReply:
-    acr_ws__ws_flush_write_acks()
-    me = self()
-    send(writer, AcrWs__WsWriteClose(me, code, reason, shutdown_fd))
-    __xar_msg = recv_timeout(15000)  # recv-match
-    if __xar_msg is None:
-        return AcrWs__WsWriteAck(writer, None, True)
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrWs__WsWriteAck(from_, ok, already) if al_equal(from_, writer):
-                return AcrWs__WsWriteAck(from_, ok, already)
-
-# Synchronously request writer actor to send a Close frame (at most once), returning t on success.
-# local
-# !caps: !actors
-def acr_ws__writer_send_close(writer: Pid[AcrWs__WsWriterCmd], code: int, reason: str, shutdown_fd: bool) -> bool:
-    match acr_ws__writer_send_close_ack(writer, code, reason, shutdown_fd):
-        case AcrWs__WsWriteAck(_, ok, _):
-            return ok
 
 # Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
 # local
@@ -655,133 +573,212 @@ def acr_ws__ws_writer_loop(fd: int, is_client: bool, write_tmo: int, close_sent:
         case _:
             return acr_ws__ws_writer_loop(fd, is_client, write_tmo, close_sent, fd_closed, owner)
 
-# Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
-# frag-count counts the frames of an open fragmented message, capped like WSS by wss-max-fragments.
+# Read one complete WebSocket message (handling fragmentation, credit-bounded auto-Pong on Ping, and
+# Close reply) under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns)
+# so Ping floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial
+# bytes, fragment state, and in-flight Pong state across timeouts.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int, writer: Pid[AcrWs__WsWriterCmd], frag_op: int, frag_len: int, frag_parts: list[str], frag_count: int) -> AcrWs__WsReadStep:
-    match acr_ws__read_one_frame(fd, buf, is_client, max_frame_bytes, timeout_ms):
-        case AcrWs__WsFrameTimeout():
-            if al_num_eq(frag_op, 0):
-                return acr_ws__make_wsreadstep(None, buf, None)
-            else:
-                return acr_ws__make_wsreadstep(None, "", True)
+def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, deadline_ns: int, writer: Pid[AcrWs__WsWriterCmd], frag: AcrWs__WsFragState, pong: AcrWs__WsPongWin) -> AcrWs__WsReadStep:
+    frag_op = acr_ws__wsfragstate_op(frag)
+    frag_len = acr_ws__wsfragstate_total_len(frag)
+    frag_parts = acr_ws__wsfragstate_parts(frag)
+    frag_count = acr_ws__wsfragstate_count(frag)
+    match acr_ws__read_one_frame(fd, buf, is_client, max_frame_bytes, deadline_ns):
+        case AcrWs__WsFrameTimeout(partial_buf):
+            return acr_ws__make_wsreadstep(None, partial_buf, frag, pong, None)
         case AcrWs__WsFrameEof():
-            return acr_ws__make_wsreadstep(None, "", True)
+            return acr_ws__make_wsreadstep(None, "", acr_ws__ws_empty_frag(), acr_ws__ws_empty_pong(), True)
         case AcrWs__WsFrameProtoErr(code, detail, buf1):
-            acr_ws__writer_send_close(writer, code, detail, None)
-            return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(sym("error"), detail, code), buf1, True)
+            acr_ws__wss_post_close(writer, code, detail, None)
+            return acr_ws__make_wsreadstep(
+                acr_ws__make_wsmessage(sym("error"), detail, code),
+                buf1,
+                acr_ws__ws_empty_frag(),
+                acr_ws__ws_empty_pong(),
+                True
+            )
         case AcrWs__WsFrameOk(fin, _rsv, opcode, _masked, payload, buf1):
             if al_num_eq(opcode, 9):
-                acr_ws__writer_send_frame(writer, 10, True, payload)
-                return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, frag_len, frag_parts, frag_count)
+                pong1 = acr_ws__ws_queue_pong(pong, writer, payload)
+                if al_truthy(acr_ws__ws_deadline_expired_p(deadline_ns)):
+                    return acr_ws__make_wsreadstep(None, buf1, frag, pong1, None)
+                else:
+                    return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag, pong1)
             elif al_num_eq(opcode, 10):
                 if (frag_op > 0):
-                    return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, frag_len, frag_parts, frag_count)
+                    if al_truthy(acr_ws__ws_deadline_expired_p(deadline_ns)):
+                        return acr_ws__make_wsreadstep(None, buf1, frag, pong, None)
+                    else:
+                        return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag, pong)
                 else:
-                    return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(sym("pong"), payload, 0), buf1, None)
+                    return acr_ws__make_wsreadstep(
+                        acr_ws__make_wsmessage(sym("pong"), payload, 0),
+                        buf1,
+                        acr_ws__ws_empty_frag(),
+                        pong,
+                        None
+                    )
             elif al_num_eq(opcode, 8):
                 plen = al_len(payload)
                 if al_num_eq(plen, 0):
-                    acr_ws__writer_send_close(writer, 0, "", None)
-                    return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(sym("close"), "", 1005), buf1, True)
+                    acr_ws__wss_post_close(writer, 0, "", None)
+                    return acr_ws__make_wsreadstep(
+                        acr_ws__make_wsmessage(sym("close"), "", 1005),
+                        buf1,
+                        acr_ws__ws_empty_frag(),
+                        acr_ws__ws_empty_pong(),
+                        True
+                    )
                 elif al_num_eq(plen, 1):
-                    acr_ws__writer_send_close(writer, 1002, "invalid close payload length", None)
+                    acr_ws__wss_post_close(writer, 1002, "invalid close payload length", None)
                     return acr_ws__make_wsreadstep(
                         acr_ws__make_wsmessage(sym("error"), "invalid close payload length", 1002),
                         buf1,
+                        acr_ws__ws_empty_frag(),
+                        acr_ws__ws_empty_pong(),
                         True
                     )
                 else:
                     code = wire.u16_be_at(payload, 0)
                     reason = (al_sub(payload, 2, plen) if (plen > 2) else "")
                     if (not al_truthy(wire.ws_valid_close_code_p(code))):
-                        acr_ws__writer_send_close(writer, 1002, "invalid close status code", None)
+                        acr_ws__wss_post_close(writer, 1002, "invalid close status code", None)
                         return acr_ws__make_wsreadstep(
                             acr_ws__make_wsmessage(sym("error"), "invalid close status code", 1002),
                             buf1,
+                            acr_ws__ws_empty_frag(),
+                            acr_ws__ws_empty_pong(),
                             True
                         )
                     elif (not al_truthy(wire.ws_valid_utf8_p(reason))):
-                        acr_ws__writer_send_close(writer, 1007, "invalid UTF-8 in close reason", None)
+                        acr_ws__wss_post_close(writer, 1007, "invalid UTF-8 in close reason", None)
                         return acr_ws__make_wsreadstep(
                             acr_ws__make_wsmessage(sym("error"), "invalid UTF-8 in close reason", 1007),
                             buf1,
+                            acr_ws__ws_empty_frag(),
+                            acr_ws__ws_empty_pong(),
                             True
                         )
                     else:
-                        acr_ws__writer_send_close(writer, code, reason, None)
-                        return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(sym("close"), reason, code), buf1, True)
+                        acr_ws__wss_post_close(writer, code, reason, None)
+                        return acr_ws__make_wsreadstep(
+                            acr_ws__make_wsmessage(sym("close"), reason, code),
+                            buf1,
+                            acr_ws__ws_empty_frag(),
+                            acr_ws__ws_empty_pong(),
+                            True
+                        )
             elif al_num_eq(opcode, 0):
                 if al_num_eq(frag_op, 0):
-                    acr_ws__writer_send_close(writer, 1002, "unexpected continuation frame", None)
+                    acr_ws__wss_post_close(writer, 1002, "unexpected continuation frame", None)
                     return acr_ws__make_wsreadstep(
                         acr_ws__make_wsmessage(sym("error"), "unexpected continuation frame", 1002),
                         buf1,
+                        acr_ws__ws_empty_frag(),
+                        acr_ws__ws_empty_pong(),
                         True
                     )
                 elif (al_len(payload) > al_wrap((max_frame_bytes - frag_len))):
-                    acr_ws__writer_send_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None)
+                    acr_ws__wss_post_close(writer, 1009, "fragmented message exceeds max-frame-bytes", None)
                     return acr_ws__make_wsreadstep(
                         acr_ws__make_wsmessage(sym("error"), "fragmented message exceeds max-frame-bytes", 1009),
                         buf1,
+                        acr_ws__ws_empty_frag(),
+                        acr_ws__ws_empty_pong(),
                         True
                     )
                 elif (frag_count >= acr_ws__wss_max_fragments()):
-                    acr_ws__writer_send_close(writer, 1009, "fragmented message has too many frames", None)
+                    acr_ws__wss_post_close(writer, 1009, "fragmented message has too many frames", None)
                     return acr_ws__make_wsreadstep(
                         acr_ws__make_wsmessage(sym("error"), "fragmented message has too many frames", 1009),
                         buf1,
+                        acr_ws__ws_empty_frag(),
+                        acr_ws__ws_empty_pong(),
                         True
                     )
                 else:
                     parts1 = (frag_parts if al_num_eq(al_len(payload), 0) else cons(payload, frag_parts))
+                    frag1 = acr_ws__make_wsfragstate(
+                        frag_op,
+                        al_wrap((frag_len + al_len(payload))),
+                        parts1,
+                        al_wrap((frag_count + 1))
+                    )
                     if al_truthy(fin):
                         full = bytes_concat(reverse(parts1))
                         if (al_num_eq(frag_op, 1) and (not al_truthy(wire.ws_valid_utf8_p(full)))):
-                            acr_ws__writer_send_close(writer, 1007, "invalid UTF-8 in text message", None)
+                            acr_ws__wss_post_close(writer, 1007, "invalid UTF-8 in text message", None)
                             return acr_ws__make_wsreadstep(
                                 acr_ws__make_wsmessage(sym("error"), "invalid UTF-8 in text message", 1007),
                                 buf1,
+                                acr_ws__ws_empty_frag(),
+                                acr_ws__ws_empty_pong(),
                                 True
                             )
                         else:
                             kind = (sym("text") if al_num_eq(frag_op, 1) else sym("binary"))
-                            return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(kind, full, 0), buf1, None)
+                            return acr_ws__make_wsreadstep(
+                                acr_ws__make_wsmessage(kind, full, 0),
+                                buf1,
+                                acr_ws__ws_empty_frag(),
+                                pong,
+                                None
+                            )
+                    elif al_truthy(acr_ws__ws_deadline_expired_p(deadline_ns)):
+                        return acr_ws__make_wsreadstep(None, buf1, frag1, pong, None)
                     else:
-                        return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, frag_op, al_wrap((frag_len + al_len(payload))), parts1, al_wrap((frag_count + 1)))
+                        return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag1, pong)
             else:
                 if (frag_op > 0):
-                    acr_ws__writer_send_close(writer, 1002, "data frame interleaved in fragmented message", None)
+                    acr_ws__wss_post_close(writer, 1002, "data frame interleaved in fragmented message", None)
                     return acr_ws__make_wsreadstep(
                         acr_ws__make_wsmessage(sym("error"), "data frame interleaved in fragmented message", 1002),
                         buf1,
+                        acr_ws__ws_empty_frag(),
+                        acr_ws__ws_empty_pong(),
                         True
                     )
                 elif al_truthy(fin):
                     if (al_num_eq(opcode, 1) and (not al_truthy(wire.ws_valid_utf8_p(payload)))):
-                        acr_ws__writer_send_close(writer, 1007, "invalid UTF-8 in text frame", None)
+                        acr_ws__wss_post_close(writer, 1007, "invalid UTF-8 in text frame", None)
                         return acr_ws__make_wsreadstep(
                             acr_ws__make_wsmessage(sym("error"), "invalid UTF-8 in text frame", 1007),
                             buf1,
+                            acr_ws__ws_empty_frag(),
+                            acr_ws__ws_empty_pong(),
                             True
                         )
                     else:
                         kind = (sym("text") if al_num_eq(opcode, 1) else sym("binary"))
-                        return acr_ws__make_wsreadstep(acr_ws__make_wsmessage(kind, payload, 0), buf1, None)
+                        return acr_ws__make_wsreadstep(
+                            acr_ws__make_wsmessage(kind, payload, 0),
+                            buf1,
+                            acr_ws__ws_empty_frag(),
+                            pong,
+                            None
+                        )
                 else:
-                    return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, timeout_ms, writer, opcode, al_len(payload), (None if al_num_eq(al_len(payload), 0) else [payload]), 1)
+                    frag1 = acr_ws__make_wsfragstate(
+                        opcode,
+                        al_len(payload),
+                        (None if al_num_eq(al_len(payload), 0) else [payload]),
+                        1
+                    )
+                    if al_truthy(acr_ws__ws_deadline_expired_p(deadline_ns)):
+                        return acr_ws__make_wsreadstep(None, buf1, frag1, pong, None)
+                    else:
+                        return acr_ws__ws_read_message_loop(fd, buf1, is_client, max_frame_bytes, deadline_ns, writer, frag1, pong)
 
 # After this side sent Close, keep reading (discarding in-flight data and Pong messages) until the
 # peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_drain_close_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], deadline_ns: int) -> AcrWs__WsMessage | None:
-    rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000)
-    if (rem_ms <= 0):
+def acr_ws__ws_drain_close_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], frag: AcrWs__WsFragState, pong: AcrWs__WsPongWin, deadline_ns: int) -> AcrWs__WsMessage | None:
+    if al_num_eq(acr_ws__ws_hdr_ms_left(deadline_ns), 0):
         return None
     else:
-        step = acr_ws__ws_read_message_loop(fd, buf, is_client, max_frame_bytes, rem_ms, writer, 0, 0, None, 0)
+        step = acr_ws__ws_read_message_loop(fd, buf, is_client, max_frame_bytes, deadline_ns, writer, frag, pong)
         msg = acr_ws__wsreadstep_msg(step)
         if ((msg is None) or al_truthy(acr_ws__wsreadstep_terminal(step))):
             return msg
@@ -789,42 +786,46 @@ def acr_ws__ws_drain_close_loop(fd: int, buf: str, is_client: bool, max_frame_by
             al_eq(acr_ws__wsmessage_kind(msg), sym("error"))):
             return msg
         else:
-            return acr_ws__ws_drain_close_loop(fd, acr_ws__wsreadstep_next_buf(step), is_client, max_frame_bytes, writer, deadline_ns)
+            return acr_ws__ws_drain_close_loop(fd, acr_ws__wsreadstep_next_buf(step), is_client, max_frame_bytes, writer, acr_ws__wsreadstep_frag(step), acr_ws__wsreadstep_pong(step), deadline_ns)
 
-# Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
-# Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
+# Dedicated per-connection reader actor owning the leftover byte buffer, reassembly state, and Pong window.
+# Retires in-flight auto-Pong acknowledgements between reads so Pong bursts never backpressure the reader.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_reader_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], closed: bool, owner: Pid[AcrWs__WsConnReply] | None) -> str:
+def acr_ws__ws_reader_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], frag: AcrWs__WsFragState, pong: AcrWs__WsPongWin, closed: bool, owner: Pid[AcrWs__WsConnReply] | None) -> str:
     rself = self()
     __xar_msg = recv()  # recv-match
     match __xar_msg:
         case [_xa_m0, p, _] if (_xa_m0 == sym("down") and ((not (owner is None)) and al_equal(p, owner))):
             return sym("owner-down")
+        case AcrWs__WsWriteAck(_, _, _):
+            return acr_ws__ws_reader_loop(fd, buf, is_client, max_frame_bytes, writer, frag, acr_ws__ws_pong_acked(pong, writer, closed), closed, owner)
         case AcrWs__WsReadMsg(reply_to, timeout_ms):
             if al_truthy(closed):
                 send(reply_to, AcrWs__WsReadAns(rself, None))
-                return acr_ws__ws_reader_loop(fd, "", is_client, max_frame_bytes, writer, True, owner)
+                return acr_ws__ws_reader_loop(fd, "", is_client, max_frame_bytes, writer, acr_ws__ws_empty_frag(), acr_ws__ws_empty_pong(), True, owner)
             else:
-                step = acr_ws__ws_read_message_loop(fd, buf, is_client, max_frame_bytes, timeout_ms, writer, 0, 0, None, 0)
+                step = acr_ws__ws_read_message_loop(fd, buf, is_client, max_frame_bytes, acr_ws__ws_read_deadline(timeout_ms), writer, frag, pong)
                 msg = acr_ws__wsreadstep_msg(step)
                 buf1 = acr_ws__wsreadstep_next_buf(step)
+                frag1 = acr_ws__wsreadstep_frag(step)
+                pong1 = acr_ws__wsreadstep_pong(step)
                 is_term = acr_ws__wsreadstep_terminal(step)
                 send(reply_to, AcrWs__WsReadAns(rself, msg))
-                return acr_ws__ws_reader_loop(fd, ("" if al_truthy(is_term) else buf1), is_client, max_frame_bytes, writer, is_term, owner)
+                return acr_ws__ws_reader_loop(fd, ("" if al_truthy(is_term) else buf1), is_client, max_frame_bytes, writer, (acr_ws__ws_empty_frag() if al_truthy(is_term) else frag1), (acr_ws__ws_empty_pong() if al_truthy(is_term) else pong1), is_term, owner)
         case AcrWs__WsReaderDrainClose(reply_to, timeout_ms):
             if al_truthy(closed):
                 send(reply_to, AcrWs__WsReadAns(rself, None))
                 return sym("stopped")
             else:
-                msg = acr_ws__ws_drain_close_loop(fd, buf, is_client, max_frame_bytes, writer, (sys_time_ns() + (timeout_ms * 1000000)))
+                msg = acr_ws__ws_drain_close_loop(fd, buf, is_client, max_frame_bytes, writer, frag, pong, acr_ws__wss_deadline(timeout_ms))
                 send(reply_to, AcrWs__WsReadAns(rself, msg))
                 return sym("stopped")
         case AcrWs__WsReaderStop(reply_to):
             send(reply_to, AcrWs__WsReadAns(rself, None))
             return sym("stopped")
         case _:
-            return acr_ws__ws_reader_loop(fd, buf, is_client, max_frame_bytes, writer, closed, owner)
+            return acr_ws__ws_reader_loop(fd, buf, is_client, max_frame_bytes, writer, frag, pong, closed, owner)
 
 # Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
 # local
@@ -838,7 +839,7 @@ def acr_ws__ws_make_conn(fd: int, is_client: bool, opts: AcrWs__WsOpts, leftover
         None
     )
     reader = spawn(
-        (lambda : ((monitor(owner) if (not (owner is None)) else None), acr_ws__ws_reader_loop(fd, leftover, is_client, max_fb, writer, None, owner))[-1]),
+        (lambda : ((monitor(owner) if (not (owner is None)) else None), acr_ws__ws_reader_loop(fd, leftover, is_client, max_fb, writer, acr_ws__ws_empty_frag(), acr_ws__ws_empty_pong(), None, owner))[-1]),
         None
     )
     return acr_ws__make_wsconn(fd, is_client, max_fb, rd_tmo, writer, reader, path, headers)
@@ -1061,15 +1062,15 @@ def acr_ws__ws_abandon_reader(reader: Pid[AcrWs__WsReaderCmd]) -> bool:
     return acr_ws__ws_flush_read_answers()
 
 # Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-# Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
-# answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
+# Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
+# timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
 # !caps: !actors
 def acr_ws__acr_ws_recv_timeout(conn: AcrWs__WsConn, timeout_ms: int) -> AcrWs__WsMessage | None:
     me = self()
     reader = acr_ws__wsconn_reader(conn)
     acr_ws__ws_flush_read_answers()
     send(reader, AcrWs__WsReadMsg(me, timeout_ms))
-    if (timeout_ms < 0):
+    if ((timeout_ms < 0) or (timeout_ms > 1000000000000)):
         __xar_msg = recv()  # recv-match
         match __xar_msg:
             case AcrWs__WsReadAns(from_, msg) if al_equal(from_, reader):
@@ -1533,20 +1534,25 @@ def acr_ws__wss_tls_write_all(conn: tls.Tlsconnection, data: str) -> tls.Tlsconn
 # local
 # !caps: !io
 def acr_ws__wss_ms_left(deadline_ns: int) -> int:
-    left = (deadline_ns - sys_time_ns())
+    left = al_wrap((deadline_ns - sys_time_ns()))
     if (left <= 0):
         return 0
     else:
-        return (al_div(left, 1000000) + 1)
+        return al_wrap((al_wrap((left // 1000000)) + 1))
 
-# Absolute deadline for a relative timeout, or -1 for an infinite (negative) timeout.
+# Absolute deadline for a relative timeout, or -1 for an infinite (negative or overflow-clamped) timeout.
 # local
 # !caps: !io
 def acr_ws__wss_deadline(timeout_ms: int) -> int:
     if (timeout_ms < 0):
         return -1
     else:
-        return (sys_time_ns() + (timeout_ms * 1000000))
+        now = sys_time_ns()
+        max_ms = al_wrap((al_wrap((1152921504606846975 - now)) // 1000000))
+        if (timeout_ms > max_ms):
+            return -1
+        else:
+            return al_wrap((now + al_wrap((timeout_ms * 1000000))))
 
 # Read HTTP headers from TLS until "\r\n\r\n" (bounded by max-bytes and one absolute deadline). A nil
 # TLS read is terminal, so every error returns the latest state for the caller to close.
@@ -1568,8 +1574,8 @@ def acr_ws__wss_tls_read_http_hdr(conn: tls.Tlsconnection, buf: str, max_bytes: 
     elif (blen >= al_wrap((max_bytes + 4))):
         return AcrWs__WssTlsHdrErr(conn, sym("too-large"), "header too large")
     else:
-        ms = acr_ws__wss_ms_left(deadline_ns)
-        if (ms <= 0):
+        ms = acr_ws__ws_hdr_ms_left(deadline_ns)
+        if al_num_eq(ms, 0):
             return AcrWs__WssTlsHdrErr(conn, sym("timeout"), "header read timeout")
         else:
             rd = tls.acr_tls_read(conn, ms)
@@ -1586,14 +1592,15 @@ def acr_ws__wss_tls_read_http_hdr(conn: tls.Tlsconnection, buf: str, max_bytes: 
                 return acr_ws__wss_tls_read_http_hdr(head(rd), (buf + tail(rd)), max_bytes, deadline_ns, (al_wrap((blen - 3)) if (blen > 3) else 0), 32)
 
 # Finish parsing once header and payload length are known: wait for the whole frame, then unmask it.
+# Guard against 61-bit fixnum wraparound when plen approaches 2^60 - 1.
 # local
 def acr_ws__wss_parse_body(buf: str, off: int, n: int, fin: bool, opcode: int, masked: bool, hlen: int, plen: int) -> AcrWs__WssParse:
-    mlen = (4 if al_truthy(masked) else 0)
-    total = al_wrap((al_wrap((hlen + mlen)) + plen))
-    if (n < total):
-        return AcrWs__WssParseNeed(total)
+    hdr = al_wrap((hlen + (4 if al_truthy(masked) else 0)))
+    fx_max = 1152921504606846975
+    if ((n < hdr) or (plen > al_wrap((n - hdr)))):
+        return AcrWs__WssParseNeed((fx_max if (plen > al_wrap((fx_max - hdr))) else al_wrap((hdr + plen))))
     else:
-        pstart = al_wrap((off + al_wrap((hlen + mlen))))
+        pstart = al_wrap((off + hdr))
         return AcrWs__WssParseFrame(
             fin,
             opcode,
@@ -1602,7 +1609,7 @@ def acr_ws__wss_parse_body(buf: str, off: int, n: int, fin: bool, opcode: int, m
                 if al_truthy(masked)
                 else al_sub(buf, pstart, al_wrap((pstart + plen)))
             ),
-            total
+            al_wrap((hdr + plen))
         )
 
 # Parse and validate one RFC 6455 frame at buf[off..]: RSV, opcode, control-frame FIN and length,

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -389,6 +389,22 @@ def xal_vec_from_list_safe_p(kind, lexpr, maxcap, vt):
         )(xal_proper_list_len(elems))
     )
 
+# Is `isym < len(w)` known for some vector `w` proven to have the same length as `vexpr`?  This is
+# what discharges a symbolic length index: the entry precondition `(= (len b) (len a))` puts `a`
+# and `b` in the equal-length graph, so a bound proved against `a` also bounds `b`.
+# local
+def xal_vt_lt_vlen_via_eq_p(vt, isym, vexpr):
+    return xal_t12_lt_vlen_peer_p(xal_vt_get_list_k(vt, 5), vt, isym, vexpr)
+
+# Scans the recorded `< length` facts for one whose vector shares a proven length with `vexpr`.
+def xal_t12_lt_vlen_peer_p(pairs, vt, isym, vexpr):
+    if (pairs is None):
+        return None
+    elif (al_eq(head(head(pairs)), isym) and al_truthy(xal_vec_same_len_p(tail(head(pairs)), vexpr, vt))):
+        return True
+    else:
+        return xal_t12_lt_vlen_peer_p(tail(pairs), vt, isym, vexpr)
+
 # Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts.
 def xal_vec_idx_safe_p(vexpr, iexpr, vt):
     ib = xal_expr_ibound(iexpr, vt)
@@ -403,7 +419,10 @@ def xal_vec_idx_safe_p(vexpr, iexpr, vt):
             (
                 al_or(
                     (xal_vt_is_lt_vlen_p(vt, iexpr, vsym) if (not (vsym is None)) else None),
-                    lambda: (xal_vt_is_lt_vlen_p(vt, iexpr, lsym) if (not (lsym is None)) else None)
+                    lambda: al_or(
+                        (xal_vt_is_lt_vlen_p(vt, iexpr, lsym) if (not (lsym is None)) else None),
+                        lambda: (xal_vt_lt_vlen_via_eq_p(vt, iexpr, vsym) if (not (vsym is None)) else None)
+                    )
                 )
                 if (head(ib) >= 0)
                 else None
@@ -760,7 +779,8 @@ def xal_utd_int_p(k):
     return (al_eq(tail(k), sym("int")) if al_truthy(xal_utd_p(k)) else None)
 
 # May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
-# unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
+# unvalidated value of the expected (non-bool) kind, a truthiness-only bool where the receiver re-taints it, or a
+# closed symbol union into a closed symbol union, whose membership the receiver proves (xal-t12-symset-flow-ok-p).
 def xal_kind_boundary_ok_p(actual, expected, allow_tbool):
     return (
         True
@@ -771,15 +791,19 @@ def xal_kind_boundary_ok_p(actual, expected, allow_tbool):
                 if al_truthy(xal_utd_p(actual))
                 else None
             ),
-            lambda: (
-                (al_eq(actual, sym("tbool")) and al_eq(expected, sym("bool")))
-                if al_truthy(allow_tbool)
-                else None
+            lambda: al_or(
+                (
+                    (al_eq(actual, sym("tbool")) and al_eq(expected, sym("bool")))
+                    if al_truthy(allow_tbool)
+                    else None
+                ),
+                lambda: xal_t12_symset_flow_ok_p(xal_strip_utd(actual), expected)
             )
         )
     )
 
-# Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise.
+# Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
+# closed symbol unions; nil otherwise.
 def xal_kind_join(a, b):
     if al_equal(a, b):
         return a
@@ -787,6 +811,8 @@ def xal_kind_join(a, b):
         return a
     elif (al_truthy(xal_utd_p(b)) and al_equal(tail(b), a)):
         return b
+    elif (al_truthy(xal_t12_symset_kind_p(a)) and al_truthy(xal_t12_symset_kind_p(b))):
+        return xal_t12_symset_join(a, b)
     else:
         return None
 
@@ -1351,7 +1377,9 @@ def xal_typed_cond(clauses, vt, tsigs, tenv, expected_k):
 
 # Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
 def xal_typed_case_one_key(k, svar, sk):
-    if (al_eq(sk, sym("int")) and numberp(k) and al_truthy(xal_safe_const_for_cmp(k, None))):
+    if (al_truthy(xal_t12_symish_p(sk)) and al_truthy(xal_t12_sym_ok_p(k))):
+        return ("(" + svar + " = (AVal.sym " + xal_lean_str(str(k)) + "))")
+    elif (al_eq(sk, sym("int")) and numberp(k) and al_truthy(xal_safe_const_for_cmp(k, None))):
         return ("(" + svar + " = " + (("(" + str(k) + " : Int)") if (k < 0) else ("(" + str(k) + " : Int)")) + ")")
     elif (al_eq(sk, sym("str")) and stringp(k)):
         return ("(" + svar + " = " + xal_lean_str(k) + ")")
@@ -1436,13 +1464,17 @@ def xal_typed_case(scrut, clauses, vt, tsigs, tenv, expected_k):
             return None
         else:
             sk = head(rs)
-            if (not (al_eq(sk, sym("int")) or al_eq(sk, sym("str")) or al_eq(sk, sym("bool")))):
+            if (not (al_eq(sk, sym("int")) or
+                al_eq(sk, sym("str")) or
+                al_eq(sk, sym("bool")) or
+                al_truthy(xal_t12_symish_p(sk)))):
                 return None
             else:
                 use_let = al_bool((not (symbolp(scrut) and (scrut in vt))))
                 svar = ("__xal_tc" if al_truthy(use_let) else tail(rs))
                 sref = (None if al_truthy(use_let) else scrut)
-                res = xal_typed_case_clauses(clauses, svar, sref, sk, vt, tsigs, tenv, expected_k)
+                cls2 = (xal_t12_case_exhaustive_else(clauses, sk) if symbolp(scrut) else clauses)
+                res = xal_typed_case_clauses(cls2, svar, sref, sk, vt, tsigs, tenv, expected_k)
                 if (res is None):
                     return None
                 elif al_truthy(use_let):
@@ -3356,6 +3388,8 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
         return cons(sym("bool"), "false")
     elif stringp(expr):
         return cons(sym("str"), xal_lean_str(expr))
+    elif (not (xal_t12_symlit_name(expr) is None)):
+        return cons(xal_t12_symset_kind(expr), ("(AVal.sym " + xal_lean_str(xal_t12_symlit_name(expr)) + ")"))
     elif symbolp(expr):
         k = vt.get(expr)
         if (not (k is None)):

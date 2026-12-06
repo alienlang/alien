@@ -4422,7 +4422,11 @@ func xanPrepareForms(rawForms0 any) any {
 			threaded(xanExpandThreadForms(flat)),
 			forms(xanT9cDesugar(threaded)),
 			tav(xanCollectTypeArities(forms, map[any]any{}, map[any]any{}, nil, map[any]any{})),
-			normAmap(xanValidateAndNormAliases(alAt(tav, 2), alAt(tav, 0), alAt(tav, 1))),
+			rr(xanT12CollectRefines(alAt(tav, 2), alAt(tav, 0), alAt(tav, 1), map[any]any{})),
+			rawmap(xanT12InheritRefines(alAt(tav, 2), xanT12MaxRefDepth(), alTail(rr), alHead(rr))),
+			_ar(xanT12CheckAliasRefines(alAt(tav, 2), alTail(rr), rawmap)),
+			namap0(xanValidateAndNormAliases(alAt(tav, 2), alAt(tav, 0), alTail(rr))),
+			normAmap(xanT12AttachRefines(alAt(tav, 2), rawmap, namap0, map[any]any{})),
 			dv(
 				xanCollectDecls(
 					forms,
@@ -4500,24 +4504,28 @@ func xanVerifyForms(rawForms any) any {
 			tmap := alAt(p, 10)
 			normAmap := alAt(p, 11)
 			return xanLetOk(
-				(vd(
-					xanVerifyAllDefuns(
-						defuns,
-						smap,
-						dmap,
-						vmap,
-						fnmap,
-						tsigs,
-						cg,
-						sopmap,
-						alAt(p, 9),
-						tmap,
-						normAmap,
-						0,
-						0,
-						0,
+				(_cv(xanT12CheckCallVlens(defuns, fnmap)))(
+					_ec(xanT12CheckEffCtors(defuns, sopmap, vmap)),
+					vd(
+						xanVerifyAllDefuns(
+							defuns,
+							smap,
+							dmap,
+							vmap,
+							fnmap,
+							tsigs,
+							cg,
+							sopmap,
+							alAt(p, 9),
+							tmap,
+							normAmap,
+							0,
+							0,
+							0,
+						),
 					),
-				))(vl(xanVerifyAllLaws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, normAmap, 0, 0, 0))),
+					vl(xanVerifyAllLaws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, normAmap, 0, 0, 0)),
+				),
 				alCons(true, []any{
 					xanProperListLen(defuns),
 					alAt(vd, 0),

@@ -492,7 +492,8 @@ func xaBeX64FfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_write_i64") ||
 		alEqual(nm, "rt_ffi_write_f64") ||
 		alEqual(nm, "rt_ffi_scan_copy_json_str") ||
-		alEqual(nm, "rt_ffi_parse_i64_to"))
+		alEqual(nm, "rt_ffi_parse_i64_to") ||
+		alEqual(nm, "rt_ffi_parse_f64_to"))
 }
 
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
@@ -621,6 +622,7 @@ func xaBeX64RtNogcP(rtName string) bool {
 		case 102:
 			return (alEqual(rtName, "rt_f64_unbox") ||
 				alEqual(rtName, "rt_f64_both") ||
+				alEqual(rtName, "rt_fatal_str") ||
 				alTruthy(xaBeX64FfiNogcP(rtName)))
 		case 109:
 			return alEqual(rtName, "rt_map_get_str_range")
@@ -1845,6 +1847,7 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "l.xadd") ||
 		alEqual(op, "l.cas") ||
 		alEqual(op, "l.fma") ||
+		alEqual(op, "l.fmsub") ||
 		alEqual(op, "l.fsqrt") ||
 		alEqual(op, "l.fadd") ||
 		alEqual(op, "l.fsub") ||
@@ -1878,6 +1881,7 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "v.mul") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
+		alEqual(op, "v.cmpgt") ||
 		alEqual(op, "v.movemask") ||
 		alEqual(op, "v.broadcast") ||
 		alEqual(op, "v.reduce") ||
@@ -3401,6 +3405,7 @@ func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.cmpeq") ||
+		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or")) {
 		if (pairp(rawArgs) &&
 			alEq(xaAirVOpTag(alHead(rawArgs)), alSym("var")) &&
