@@ -1998,8 +1998,7 @@ static inline __m512d rt_cpu_fused_vector_wide(unsigned code, __m512d a, __m512d
             return _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a), _mm512_set1_epi64(INT64_MAX)));
         case CF_SQRT: return _mm512_sqrt_pd(a);
         case CF_RSQRT: return _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(a));
-        /* ReLU keep-mask from the bits: clang lowers _CMP_NLE_UQ to the signaling VCMPNLEPD. */
-        default: return _mm512_maskz_mov_pd(rt_avx512_relu_keep_pd(a), a);
+        default: return rt_avx512_relu_pd(a);
     }
 }
 
@@ -2058,7 +2057,7 @@ static inline void rt_cpu_fused_tiles(const RtCpuFused *p, uint8_t result, int64
                 break;
             case CF_SQRT: CF_TILE_MAP(_mm512_sqrt_ps(a[k])); break;
             case CF_RSQRT: CF_TILE_MAP(_mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_sqrt_ps(a[k]))); break;
-            case CF_RELU: CF_TILE_MAP(_mm512_maskz_mov_ps(rt_avx512_relu_keep_ps(a[k]), a[k])); break;
+            case CF_RELU: CF_TILE_MAP(rt_avx512_relu_ps(a[k])); break;
             default: CF_TILE_MAP(rt_cpu_fused_activation(code, a[k])); break;
         }
 #undef CF_TILE_MAP
