@@ -1,0 +1,229 @@
+;;; tests/web/auth_test.aln -- Pure (--caps none --strict-types) test suite for exp.web.auth
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/auth_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/auth_test.aln --run main
+
+(import result :as res)
+(import exp.crypto :as crypto)
+(import exp.web.types :as wt)
+(import exp.web.mw :as mw)
+(import exp.web.auth :as auth)
+
+;; Fail loudly with label if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Lookup response header case-insensitively.
+(def- resp-hdr ((resp wt/WebResp) (key str)) -> (? str)
+  (resp-hdr-loop (wt/webresp-headers resp) (wt/ascii-lower key)))
+
+;; Scan response header list for lowercase key lk.
+(def- resp-hdr-loop ((hs (list (pair str str))) (lk str)) -> (? str)
+  (cond
+    ((null hs) nil)
+    ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
+    (t (resp-hdr-loop (cdr hs) lk))))
+
+;; Construct a synthetic WebReq for pure middleware tests.
+(def- mk-req ((meth str) (path str) (hdrs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "app.example.com" hdrs (vec) body "10.0.0.1" "" 0 "req-1"))
+
+;; Construct a synthetic ReqEnv at explicit unix/ms timestamps.
+(def- mk-env ((now-ms i64)) -> wt/ReqEnv
+  (wt/make-reqenv (fx/ now-ms 1000) now-ms "nonce-1234567890" nil "" ""))
+
+;; 1. Constant-time byte comparison tests.
+(def- test-ct-eq () -> bool
+  (and
+    (chk "ct-eq-empty" (auth/auth-ct-eq "" ""))
+    (chk "ct-eq-same" (auth/auth-ct-eq "secret-token-value-1234" "secret-token-value-1234"))
+    (chk "ct-eq-diff-first" (not (auth/auth-ct-eq "Aecret-token" "secret-token")))
+    (chk "ct-eq-diff-mid" (not (auth/auth-ct-eq "secret-Xoken" "secret-token")))
+    (chk "ct-eq-diff-last" (not (auth/auth-ct-eq "secret-tokeN" "secret-token")))
+    (chk "ct-eq-diff-len" (not (auth/auth-ct-eq "short" "shorter")))
+    (chk "ct-eq-empty-nonempty" (not (auth/auth-ct-eq "" "a")))))
+
+;; 2. HS256 JWT sign/verify and fail-closed adversarial tests.
+(def- test-jwt-hs256 () -> bool
+  (let* ((secret "0123456789abcdef0123456789abcdef")
+         (short-secret "too-short-secret")
+         (claims "{\"sub\":\"u-42\",\"iss\":\"https://auth.example.com\",\"aud\":\"api\",\"nbf\":1000,\"exp\":2000}")
+         (signed (auth/jwt-sign-hs256 secret claims))
+         (weak-sign (auth/jwt-sign-hs256 short-secret claims))
+         (empty-sign (auth/jwt-sign-hs256 "" claims)))
+    (match signed
+      ((res/Err e) (chk (cat "jwt-sign-ok: " e) nil))
+      ((res/Ok tok)
+       (let* ((alg-none-hdr (crypto/base64url-nopad-encode "{\"alg\":\"none\",\"typ\":\"JWT\"}"))
+              (alg-512-hdr (crypto/base64url-nopad-encode "{\"alg\":\"HS512\",\"typ\":\"JWT\"}"))
+              (pl-b64 (crypto/base64url-nopad-encode claims))
+              (none-inp (cat alg-none-hdr "." pl-b64))
+              (none-tok (cat none-inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret none-inp))))
+              (h512-inp (cat alg-512-hdr "." pl-b64))
+              (h512-tok (cat h512-inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret h512-inp))))
+              (dot1 (bytes-find-byte tok 0 46))
+              (dot2 (bytes-find-byte tok (fx+ dot1 1) 46))
+              (padded-tok (cat tok "="))
+              (trailing-tok (cat tok ".extra"))
+              (bad-sig (cat (sub tok 0 (fx- (len tok) 1)) (if (equal (sub tok (fx- (len tok) 1) (len tok)) "A") "B" "A")))
+              (ok-v (auth/jwt-verify-hs256 secret tok 1500 "https://auth.example.com" "api"))
+              (ok-nbf-eq (auth/jwt-verify-hs256 secret tok 1000 "https://auth.example.com" "api")))
+         (and
+           (chk "jwt-reject-short-secret-sign" (match weak-sign ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-empty-secret-sign" (match empty-sign ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-short-secret-verify" (match (auth/jwt-verify-hs256 short-secret tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-verify-ok" (match ok-v ((res/Ok p) (equal p claims)) (_ nil)))
+           (chk "jwt-verify-nbf-boundary-ok" (match ok-nbf-eq ((res/Ok _) t) (_ nil)))
+           (chk "jwt-reject-exp-eq-now" (match (auth/jwt-verify-hs256 secret tok 2000 "https://auth.example.com" "api") ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-exp-past" (match (auth/jwt-verify-hs256 secret tok 2500 "https://auth.example.com" "api") ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-nbf-future" (match (auth/jwt-verify-hs256 secret tok 999 "https://auth.example.com" "api") ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-wrong-iss" (match (auth/jwt-verify-hs256 secret tok 1500 "https://evil.example.com" "api") ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-wrong-aud" (match (auth/jwt-verify-hs256 secret tok 1500 "https://auth.example.com" "other") ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-alg-none" (match (auth/jwt-verify-hs256 secret none-tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-alg-hs512" (match (auth/jwt-verify-hs256 secret h512-tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-padded-b64" (match (auth/jwt-verify-hs256 secret padded-tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-trailing-segment" (match (auth/jwt-verify-hs256 secret trailing-tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-bad-sig" (match (auth/jwt-verify-hs256 secret bad-sig 1500 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-now-zero" (match (auth/jwt-verify-hs256 secret tok 0 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-has-two-dots" (and (fx> dot1 0) (fx> dot2 dot1)))))))))
+
+;; 3. CSRF double-submit + signed synchronizer middleware tests.
+(def- test-csrf () -> bool
+  (let* ((secret "fedcba9876543210fedcba9876543210")
+         (origin "https://app.example.com")
+         (cfg-bad (auth/csrf-cfg-build "short" "__Host-csrf" "x-csrf-token" origin))
+         (cfg-res (auth/csrf-cfg-build secret "__Host-csrf" "x-csrf-token" origin))
+         (tok-res (auth/csrf-token-make secret "sess-99" "nonce-0123456789abcdef")))
+    (match cfg-res
+      ((res/Err e) (chk (cat "csrf-cfg-ok: " e) nil))
+      ((res/Ok cfg)
+       (match tok-res
+         ((res/Err e) (chk (cat "csrf-tok-ok: " e) nil))
+         ((res/Ok tok)
+          (let* ((ok-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                 (mw-h (funcall (auth/csrf-middleware cfg (lambda ((_req wt/WebReq)) -> (? str) "sess-99")) ok-h))
+                 (env (mk-env 1700000000000))
+                 (r-get (funcall mw-h (mk-req "GET" "/items" nil (wt/ReqEmpty)) env))
+                 (r-head (funcall mw-h (mk-req "HEAD" "/items" nil (wt/ReqEmpty)) env))
+                 (r-opt (funcall mw-h (mk-req "OPTIONS" "/items" nil (wt/ReqEmpty)) env))
+                 (hdrs-ok (list (cons "origin" origin)
+                                (cons "sec-fetch-site" "same-origin")
+                                (cons "cookie" (cat "__Host-csrf=" tok))
+                                (cons "x-csrf-token" tok)))
+                 (r-post-ok (funcall mw-h (mk-req "POST" "/items" hdrs-ok (wt/ReqEmpty)) env))
+                 (r-put-ok (funcall mw-h (mk-req "PUT" "/items" hdrs-ok (wt/ReqEmpty)) env))
+                 (r-patch-ok (funcall mw-h (mk-req "PATCH" "/items" hdrs-ok (wt/ReqEmpty)) env))
+                 (r-del-ok (funcall mw-h (mk-req "DELETE" "/items" hdrs-ok (wt/ReqEmpty)) env))
+                 (hdrs-form (list (cons "origin" origin)
+                                  (cons "sec-fetch-site" "same-origin")
+                                  (cons "cookie" (cat "__Host-csrf=" tok))
+                                  (cons "content-type" "application/x-www-form-urlencoded")))
+                 (r-form-ok (funcall mw-h (mk-req "POST" "/items" hdrs-form
+                                            (wt/ReqBytes (cat "a=1&csrf_token=" tok "&b=2"))) env))
+                 (r-no-orig (funcall mw-h (mk-req "POST" "/items"
+                                            (list (cons "cookie" (cat "__Host-csrf=" tok))
+                                                  (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-cross (funcall mw-h (mk-req "POST" "/items"
+                                          (list (cons "origin" origin)
+                                                (cons "sec-fetch-site" "cross-site")
+                                                (cons "cookie" (cat "__Host-csrf=" tok))
+                                                (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-bad-orig (funcall mw-h (mk-req "POST" "/items"
+                                             (list (cons "origin" "https://evil.example.com")
+                                                   (cons "cookie" (cat "__Host-csrf=" tok))
+                                                   (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-no-cookie (funcall mw-h (mk-req "POST" "/items"
+                                              (list (cons "origin" origin)
+                                                    (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-mismatch (funcall mw-h (mk-req "POST" "/items"
+                                             (list (cons "origin" origin)
+                                                   (cons "cookie" (cat "__Host-csrf=" tok))
+                                                   (cons "x-csrf-token" "other.token")) (wt/ReqEmpty)) env)))
+            (and
+              (chk "csrf-reject-weak-cfg" (match cfg-bad ((res/Err _) t) (_ nil)))
+              (chk "csrf-verify-valid" (auth/csrf-verify secret "sess-99" tok tok))
+              (chk "csrf-verify-wrong-session" (not (auth/csrf-verify secret "sess-other" tok tok)))
+              (chk "csrf-verify-mismatch" (not (auth/csrf-verify secret "sess-99" tok "bad")))
+              (chk "csrf-get-pass" (fx= (wt/webresp-status r-get) 200))
+              (chk "csrf-head-pass" (fx= (wt/webresp-status r-head) 200))
+              (chk "csrf-options-pass" (fx= (wt/webresp-status r-opt) 200))
+              (chk "csrf-post-ok" (fx= (wt/webresp-status r-post-ok) 200))
+              (chk "csrf-put-ok" (fx= (wt/webresp-status r-put-ok) 200))
+              (chk "csrf-patch-ok" (fx= (wt/webresp-status r-patch-ok) 200))
+              (chk "csrf-delete-ok" (fx= (wt/webresp-status r-del-ok) 200))
+              (chk "csrf-form-token-ok" (fx= (wt/webresp-status r-form-ok) 200))
+              (chk "csrf-reject-missing-origin" (fx= (wt/webresp-status r-no-orig) 403))
+              (chk "csrf-reject-cross-site" (fx= (wt/webresp-status r-cross) 403))
+              (chk "csrf-reject-bad-origin" (fx= (wt/webresp-status r-bad-orig) 403))
+              (chk "csrf-reject-missing-cookie" (fx= (wt/webresp-status r-no-cookie) 403))
+              (chk "csrf-reject-mismatch-token" (fx= (wt/webresp-status r-mismatch) 403))))))))))
+
+;; 4. OAuth2 PKCE S256 RFC 7636 Appendix B test vector and charset/length checks.
+(def- test-pkce () -> bool
+  (let* ((rfc-v "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+         (rfc-c "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+         (too-short "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (bad-char "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX+")
+         (v128 (cat rfc-v rfc-v (sub rfc-v 0 42)))
+         (v129 (cat v128 "a")))
+    (and
+      (chk "pkce-rfc7636-challenge"
+        (match (auth/pkce-code-challenge-s256 rfc-v)
+          ((res/Ok c) (equal c rfc-c))
+          (_ nil)))
+      (chk "pkce-verify-ok" (auth/pkce-verify-s256 rfc-v rfc-c))
+      (chk "pkce-verify-wrong" (not (auth/pkce-verify-s256 rfc-v "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN")))
+      (chk "pkce-reject-42" (not (auth/pkce-verifier-valid-p too-short)))
+      (chk "pkce-reject-bad-char" (match (auth/pkce-code-challenge-s256 bad-char) ((res/Err _) t) (_ nil)))
+      (chk "pkce-accept-128" (auth/pkce-verifier-valid-p v128))
+      (chk "pkce-reject-129" (not (auth/pkce-verifier-valid-p v129))))))
+
+;; Insert n distinct keys into rl to verify bounded max-keys eviction invariant.
+(def- flood-keys-loop ((rl auth/RateLimiter) (i i64) (n i64) (max-k i64)) -> bool
+  (if (fx>= i n)
+    (fx<= (len (auth/ratelimiter-buckets rl)) max-k)
+    (let* ((r (auth/rate-limiter-check rl (cat "ip-" (str i)) (fx+ 1000 (fx* i 10)) 1))
+           (rl1 (auth/ratelimitres-limiter r)))
+      (and (fx<= (len (auth/ratelimiter-buckets rl1)) max-k)
+           (flood-keys-loop rl1 (fx+ i 1) n max-k)))))
+
+;; 5. Deterministic token-bucket rate limiter, LRU eviction, and 429 middleware tests.
+(def- test-rate-limiter () -> bool
+  (let ((bad-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 0 10 100)))
+        (ok-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 2 2 3))))
+    (match ok-cfg
+      ((res/Err e) (chk (cat "rl-new-ok: " e) nil))
+      ((res/Ok rl0)
+       (let* ((r1 (auth/rate-limiter-check rl0 "k1" 1000 1))
+              (r2 (auth/rate-limiter-check (auth/ratelimitres-limiter r1) "k1" 1000 1))
+              (r3 (auth/rate-limiter-check (auth/ratelimitres-limiter r2) "k1" 1000 1))
+              ;; Refill 2 tokens/sec => 500ms grants 1 token!
+              (r4 (auth/rate-limiter-check (auth/ratelimitres-limiter r3) "k1" 1500 1))
+              ;; Clock skew backwards must not mint free tokens
+              (r5 (auth/rate-limiter-check (auth/ratelimitres-limiter r4) "k1" 1200 1))
+              (base-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+              (req (mk-req "GET" "/api" nil (wt/ReqEmpty)))
+              (mw-ok (funcall (auth/rate-limit-middleware rl0 (lambda ((r wt/WebReq)) -> str (wt/webreq-peer-addr r)) 1) base-h))
+              (resp-ok (funcall mw-ok req (mk-env 1000)))
+              (mw-deny (funcall (auth/rate-limit-middleware (auth/ratelimitres-limiter r2)
+                                  (lambda ((_r wt/WebReq)) -> str "k1") 1) base-h))
+              (resp-429 (funcall mw-deny req (mk-env 1000))))
+         (and
+           (chk "rl-reject-bad-cfg" (match bad-cfg ((res/Err _) t) (_ nil)))
+           (chk "rl-first-allowed" (and (auth/ratelimitres-allowed r1) (fx= (auth/ratelimitres-remaining r1) 1)))
+           (chk "rl-second-allowed" (and (auth/ratelimitres-allowed r2) (fx= (auth/ratelimitres-remaining r2) 0)))
+           (chk "rl-third-denied" (and (not (auth/ratelimitres-allowed r3)) (fx= (auth/ratelimitres-retry-after-ms r3) 500)))
+           (chk "rl-refill-500ms-allowed" (and (auth/ratelimitres-allowed r4) (fx= (auth/ratelimitres-remaining r4) 0)))
+           (chk "rl-clock-skew-denied" (not (auth/ratelimitres-allowed r5)))
+           (chk "rl-bounded-lru-eviction" (flood-keys-loop rl0 0 25 3))
+           (chk "rl-mw-200" (and (fx= (wt/webresp-status resp-ok) 200)
+                                 (equal (resp-hdr resp-ok "x-ratelimit-remaining") "1")))
+           (chk "rl-mw-429" (and (fx= (wt/webresp-status resp-429) 429)
+                                 (equal (resp-hdr resp-429 "retry-after") "1")
+                                 (equal (resp-hdr resp-429 "x-ratelimit-remaining") "0")))))))))
+
+;; Run all exp.web.auth tests.
+(def main () -> i64
+  (if (and (test-ct-eq) (test-jwt-hs256) (test-csrf) (test-pkce) (test-rate-limiter))
+    0
+    1))
