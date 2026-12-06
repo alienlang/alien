@@ -239422,18 +239422,18 @@ zE U2 ^ !zE0 #AA
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))
+         ;; One cmod threads through every function; user code compiles first so its quotes reach the init roots.
+         (cmod1 cmod0)
+         (ur (xa-obj-x64-compile-fns-td (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt tgt-desc nil))
+         (cmod2 (car ur))
+         (u-irs (cdr ur))
+         (extra-roots (xa-obj-rt-roots-for cmod2 lib-p has-ffi bclo-flbls))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
          (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
          (rt-mod-data (xa-air-mod-data rt-mod))
          (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
-         ;; Object codegen threads one cmod through all functions, so intern only literals it actually emits.
-         (cmod1 cmod0)
-         (ur (xa-obj-x64-compile-fns-td (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt tgt-desc nil))
-         (cmod2 (car ur))
-         (u-irs (cdr ur))
          ;; x86-64 Android starts runtime threads with Bionic pthread_create through the tc-r15 machine trampoline.
          (pswap (xa-obj-x64-android-pthread-swap (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))
                   (xa-air-mod-funcs rt-mod)))
@@ -239533,20 +239533,20 @@ zE U2 ^ !zE0 #AA
          ;; As on x86-64, bare xa-jit-call checks for the compiler export before using any host symbols.
          ;; Keep the full symbol table for actual hosts, including first-class sandbox builtin references.
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0))
+         ;; One cmod threads through every function; user code compiles first so its quotes reach the init roots.
+         (cmod1 cmod0)
+         (ra-tgt (xa-air-ra-target-a64))
+         (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
+         (cmod2 (car ur))
+         (u-irs (cdr ur))
          (extra-roots (xa-obj-a64-jit-roots uses-jit-p
-                        (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))))
+                        (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod2 lib-p has-ffi bclo-flbls))))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
          (bclo-refs1 (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
          (rt-mod-data (xa-air-mod-data rt-mod))
          (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
-         ;; Object codegen threads one cmod through all functions, so intern only literals it actually emits.
-         (cmod1 cmod0)
-         (ra-tgt (xa-air-ra-target-a64))
-         (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
-         (cmod2 (car ur))
-         (u-irs (cdr ur))
          ;; Apple and Android start runtime threads with pthread_create through the machine-level trampoline.
          (pswap (xa-obj-a64-apple-pthread-swap (or apple-p (xa-tgt-android-p tgt-desc)) (xa-air-mod-funcs rt-mod)))
          (rr (xa-obj-a64-compile-fns (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt nil))
