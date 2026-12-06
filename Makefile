@@ -76,8 +76,8 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln c
 # alien-air-eval source shards, in concatenation order: values/arithmetic core, memory + parser + runtime helpers,
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
-# alien-link and alien-eval source shards, in concatenation order: the module-scope scanner shard, then the driver.
-LINK_MODULES := $(addprefix tools/link/xa_xao_,scope.aln) tools/xa_xao_linker.aln
+# Linker forms are assembled in their original order, from the scope scanner through the CLI driver.
+XAO_LINKER_MODULES := tools/link/xa_xao_scope.aln tools/xao_linker/xa_xao_objects.aln tools/xao_linker/xa_xao_elf.aln tools/xao_linker/xa_xao_interfaces.aln tools/xao_linker/xa_xao_build.aln tools/xao_linker/xa_xao_self_test.aln tools/xao_linker/xa_xao_cli.aln tools/xa_xao_linker.aln
 EVAL_MODULES := $(addprefix tools/eval/xa_eval_,scope.aln) tools/xa_eval_ext.aln
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
 # alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
@@ -447,14 +447,12 @@ build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build
 build/alien: build/xa_cli_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-# alien-link and alien-eval are each split across a tools/<tool>/*.aln scope shard plus their driver (shard first:
-# every type alias and macro the driver uses is declared in it). Each set is concatenated, in order, into one
-# gitignored build/*_all.aln, the single compilation unit both tools have always been.
-build/xa_xao_all.aln: $(LINK_MODULES) Makefile | build
-	@set -eu; tmp=$$(mktemp build/.xa_xao_all.XXXXXX); \
+# Assemble one compilation unit for both the Linux ELF and Darwin Mach-O tool recipes.
+build/xa_xao_linker_all.aln: $(XAO_LINKER_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_xao_linker_all.XXXXXX); \
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
-	first=1; for module in $(LINK_MODULES); do \
+	first=1; for module in $(XAO_LINKER_MODULES); do \
 		if [ "$$first" = 0 ]; then printf '\n'; fi; \
 		cat -- "$$module"; first=0; \
 	done > "$$tmp"; \
@@ -462,7 +460,7 @@ build/xa_xao_all.aln: $(LINK_MODULES) Makefile | build
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
-build/alien-link: build/xa_xao_all.aln $(compiler-prereq) | build
+build/alien-link: build/xa_xao_linker_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/xa_eval_all.aln: $(EVAL_MODULES) Makefile | build
