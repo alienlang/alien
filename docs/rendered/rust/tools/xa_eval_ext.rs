@@ -18868,19 +18868,8 @@ pub fn xae_mod_build_privmap_loop(mns: XaeStrList, modmap: HashMap<String, Vec<V
     }
 }
 
-/// Extracts the owning module prefix from a qualified function name, or nil for top-level definitions.
-pub fn xae_mod_priv_of_fn(fnm: String) -> Val {
-    let low = string_downcase(fnm);
-    let sl = xae_mod_last_slash(low, 0, -1);
-    if (sl < 0) {
-        None
-    } else {
-        (&low[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    }
-}
-
 /// Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
-/// A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
+/// Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
 pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> bool {
     if ((privmap.len() == 0) || stk.is_none()) {
         true
@@ -18888,18 +18877,16 @@ pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> b
         let x = head(stk);
         let rem = tail(stk);
         if symbolp(x) {
-            let low0 = string_downcase(x.to_string());
-            let tr = (if privmap.get(low0).is_none() { xae_xat_helper_trait(low0) } else { None });
-            let low = (if ((!tr.is_none()) && (string_find(tr, "/", 0) >= 0)) { tr } else { low0 });
-            let pmod = privmap.get(low);
-            if ((!pmod.is_none()) && (ownmod.is_none() || (!(pmod == ownmod)))) {
+            let hit = xae_mod_priv_hit(string_downcase(x.to_string()), privmap);
+            if ((!hit.is_none()) && (ownmod.is_none() || (!(tail(hit) == ownmod)))) {
+                let low = head(hit);
                 let sl = xae_mod_last_slash(low, 0, -1);
                 let mem = if (sl < 0) {
                     low
                 } else {
                     (&low[al_wrap((sl + 1))..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 };
-                xae_raise(concat("Module error: symbol ", mem, " is not exported by module ", pmod))
+                xae_raise(concat("Module error: symbol ", mem, " is not exported by module ", tail(hit)))
             } else {
                 xae_mod_chk_priv_stk(rem, privmap, ownmod)
             }
@@ -18986,6 +18973,9 @@ pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, hasauth: 
                 let own = (if al_truthy(&(hassl)) { xae_mod_priv_of_fn(lowt) } else { None });
                 let _ok = xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, own);
                 xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            } else if (hn == "export") {
+                let _ok = xae_mod_chk_export_priv(tail(f), privmap);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
             } else {
                 let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
                 xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
@@ -19075,9 +19065,9 @@ pub fn xae_mod_imp_types_step(impform: Val, modmap: Val, typs: Val) -> Val {
     }
 }
 
-/// Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
-/// updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
-/// structs referencing imported types parse accurately before collision checks.
+/// Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+/// accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+/// single-field structs referencing imported types parse accurately before collision checks.
 pub fn xae_mod_top_decl_defs(forms: Val, modmap: Val, toptypes: Val, defs: Val) -> Val {
     if forms.is_none() {
         defs
@@ -19110,6 +19100,11 @@ pub fn xae_mod_top_decl_defs(forms: Val, modmap: Val, toptypes: Val, defs: Val) 
             } else if (hn == "type") {
                 let aname = al_at(xae_parse_type_alias_hdr(head(tail(f))), 0);
                 xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, aname, true))
+            } else if ((hn == "trait") &&
+                pairp(head(tail(f))) &&
+                symbolp(head(head(tail(f)))) &&
+                (!head(head(tail(f))).is_none())) {
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, string_downcase(head(head(tail(f))).to_string()), true))
             } else {
                 xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
             }
@@ -19119,7 +19114,8 @@ pub fn xae_mod_top_decl_defs(forms: Val, modmap: Val, toptypes: Val, defs: Val) 
     }
 }
 
-/// Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
+/// Runs module collection, rewriting, and privacy/auth map construction, returning
+/// `#(rewritten-forms privmap top-unqual authcounts modmap)`.
 pub fn xae_expand_modules_with_privs_u(forms: Val) -> Val {
     let outer_types = xae_mod_prescan_types(forms, HashMap::new());
     let mod_exptyps = xae_mod_prescan_mod_exptyps(forms, HashMap::new());
@@ -19147,7 +19143,7 @@ pub fn xae_expand_modules_with_privs_u(forms: Val) -> Val {
     } else {
         xae_mod_build_authcounts(head(rwp), HashMap::new())
     };
-    vec![head(rwp), privmap, tail(rwp), authcounts]
+    vec![head(rwp), privmap, tail(rwp), authcounts, modmap]
 }
 
 /// Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
@@ -22199,7 +22195,12 @@ pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs
                 true;
             }
             if (unqual.len() > 0) {
-                xae_trait_chk_unqual_imports(forms, unqual)
+                xae_trait_chk_unqual_imports(forms, unqual);
+            } else {
+                true;
+            }
+            if (unqual.len() > 0) {
+                xae_trait_chk_unqual_names(forms, unqual)
             } else {
                 true
             }
@@ -22227,43 +22228,17 @@ pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs
     }
 }
 
-/// Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
-pub fn xae_mod_chk_all_privs_pre(forms: Val, privmap: Val) -> Val {
-    if ((privmap.len() == 0) || forms.is_none()) {
+/// Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through
+/// `xae-mod-priv-hit`) with the compiler's `xa-mod-chk-export-priv` diagnostic.
+pub fn xae_mod_chk_export_priv(syms: Val, privmap: XaeStrMap) -> bool {
+    if (!pairp(syms)) {
         true
+    } else if (symbolp(head(syms)) &&
+        (!head(syms).is_none()) &&
+        (!(xae_mod_priv_hit(string_downcase(head(syms).to_string()), privmap)).is_none())) {
+        xae_raise(concat("Module error: cannot export private module symbol ", head(syms).to_string()))
     } else {
-        let f = head(forms);
-        if (pairp(f) && symbolp(head(f))) {
-            let hn = string_downcase(head(f).to_string());
-            if ((hn == "__xa_mod_top") &&
-                pairp(tail(f)) &&
-                pairp(tail(tail(f))) &&
-                tail(tail(tail(f))).is_none()) {
-                xae_mod_chk_priv_stk(vec![nth(2, f)], privmap, head(tail(f)));
-                xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else if (((hn == "def") ||
-                    (hn == "defun") ||
-                    (hn == "def-") ||
-                    (hn == "defun-local") ||
-                    (hn == "defmacro")) &&
-                pairp(tail(f)) &&
-                (!xae_def_hdr_name(head(tail(f))).is_none())) {
-                let chk = (if pairp(head(tail(f))) { cons(tail(head(tail(f))), tail(tail(f))) } else { tail(tail(f)) });
-                xae_mod_chk_priv_stk(vec![chk], privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
-                xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) &&
-                pairp(tail(f)) &&
-                (!xae_def_hdr_name(head(tail(f))).is_none())) {
-                xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
-                xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else {
-                xae_mod_chk_priv_stk(vec![f], privmap, None);
-                xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            }
-        } else {
-            xae_mod_chk_priv_stk(vec![f], privmap, None);
-            xae_mod_chk_all_privs_pre(tail(forms), privmap)
-        }
+        xae_mod_chk_export_priv(tail(syms), privmap)
     }
 }
 
@@ -24721,6 +24696,25 @@ pub fn xae_trait_chk_unqual_imports(forms: Val, unqual: Val) -> bool {
     }
 }
 
+/// Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`).
+pub fn xae_sym_set_loop(stk: Vec<Val>, acc: XaeStrSet) -> XaeStrSet {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            xae_sym_set_loop(rem, (if x.is_none() { acc } else { map_put(acc, string_downcase(x.to_string()), true) }))
+        } else if pairp(x) {
+            xae_sym_set_loop(cons(head(x), cons(tail(x), rem)), acc)
+        } else if vecp(x) {
+            xae_sym_set_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), acc)
+        } else {
+            xae_sym_set_loop(rem, acc)
+        }
+    }
+}
+
 /// Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 /// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -24734,15 +24728,29 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let mres = if al_truthy(&(hasm)) {
         xae_expand_modules_with_privs_u(forms)
     } else {
-        vec![forms, HashMap::new(), HashMap::new(), HashMap::new()]
+        vec![forms, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]
     };
     let expanded0 = al_at(mres, 0);
     let privmap = al_at(mres, 1);
     let unqual = al_at(mres, 2);
     let authcounts = al_at(mres, 3);
-    let _pchk0 = (if al_truthy(&(hasm)) { xae_mod_chk_all_privs_pre(expanded0, privmap) } else { true });
+    let _pchk0 = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
+        xae_mod_chk_all_privs_pre(expanded0, privmap)
+    } else {
+        true
+    };
     let _tic = if ((unqual.len() > 0) && al_truthy(&(xae_has_trait_p(expanded0)))) {
         xae_trait_chk_unqual_imports(expanded0, unqual)
+    } else {
+        true
+    };
+    let scope = if (al_truthy(&(hasm)) && ((al_at(mres, 4)).len() > 0)) {
+        xae_mod_scope_binds_all(forms, al_at(mres, 4), HashMap::new())
+    } else {
+        HashMap::new()
+    };
+    let _msc = if al_truthy(&(xae_has_trait_p(forms))) {
+        xae_mod_chk_scope_binds(forms, scope)
     } else {
         true
     };
@@ -24759,7 +24767,8 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
 } else {
     (expanded0, authcounts)
 };
-    let expanded = if al_truthy(&(hasm)) {
+    let _mscw = (if (scope.len() > 0) { xae_mod_chk_scope_binds(expanded1, scope) } else { true });
+    let expanded = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
         xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, true, authcounts2, None)
     } else {
         expanded1
@@ -26144,7 +26153,7 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else if __xar_case_k == sym("sys-fd-read-ptr") || __xar_case_k == sym("sys-fd-read-exact-ptr") || __xar_case_k == sym("sys-fd-write-ptr") || __xar_case_k == sym("sys-fd-read-bytes") || __xar_case_k == sym("sys-fd-write-bytes") {
         xae_raise(concat("IO error: cannot execute raw-fd I/O builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -26766,12 +26775,16 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-ptr-add"),
         sym("ffi-read-bytes"),
         sym("ffi-write-bytes"),
+        sym("ffi-find-json-special"),
+        sym("ffi-skip-json-ws"),
         sym("ffi-read-str"),
         sym("ffi-read-cstr"),
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
         sym("ffi-write-f64"),
+        sym("ffi-span-eq"),
+        sym("ffi-copy-at"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),
@@ -26867,10 +26880,14 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-write-bytes"),
         sym("ffi-read-str"),
         sym("ffi-read-cstr"),
+        sym("ffi-find-json-special"),
+        sym("ffi-skip-json-ws"),
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
         sym("ffi-write-f64"),
+        sym("ffi-span-eq"),
+        sym("ffi-copy-at"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),

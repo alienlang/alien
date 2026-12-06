@@ -1,6 +1,6 @@
 ;;; src/xa_air_rt_pal.aln -- OS Platform Abstraction Layer (Linux Static, Linux Lib, Darwin, iOS)
 ;;; Stage-0 compliant, pure Alien-S v2 routines lowering to direct Linux syscalls or libSystem call.ext.
-;;; Covers OS PAL (§4), FFI marshaling & foreign-memory helpers (§3.2), and linearizable --lib lifecycle (§5.4).
+;;; Holds OS primitives and assembles the PAL, FFI, and --lib lifecycle routine list.
 
 ;; Return the canonical PAL open-flag bit for the named flag (for cross-target translation).
 (def xa-pal-open-flag-bit (name)
@@ -101,8 +101,8 @@
 (def xa-air-rt-pal-import-names ()
   (xa-air-rt-pal-ext-names-loop (xa-air-rt-pal-routines) nil))
 
-;; Return PAL flag translation, 4-class error normalization, and memory management routines.
-(def xa-air-rt-pal-core-routines ()
+;; Probe FSGSBASE and translate PAL open flags to native flag bits.
+(def- xa-air-rt-pal-core-open-flags ()
   '(
     ;; Apple arms sign-extend libSystem int results, (sext i64 (trunc i32 ...)): AAPCS64 leaves the upper half
     ;; of x0 unspecified for a 32-bit return, so a -1 would otherwise read as 4294967295.
@@ -151,7 +151,11 @@
             (if (!= (and pal_flags 256) 0) (set! out (or out 65536)))    ;; O_DIRECTORY = 0x10000
             (if (!= (and pal_flags 512) 0) (set! out (or out 128)))))    ;; O_EXCL = 0x80
         (ret out)))
+   ))
 
+;; Normalize host errno values for guarded and raw callers.
+(def- xa-air-rt-pal-core-errno ()
+  '(
     ;; Map a positive OS-native errno code to its canonical positive PAL_E* code (Linux identity, Darwin remapped).
     (routine "rt_pal_map_os_errno" ((e i64)) -> (i64)
       (attrs noguard no-tc)
@@ -243,7 +247,11 @@
               (ret (- 0 (if (<= e 0) 22 e))))))
         (portable
           (ret -22))))
+   ))
 
+;; Provide PAL mappings, page advice, protection, and JIT memory primitives.
+(def- xa-air-rt-pal-core-memory ()
+  '(
     ;; Map sz bytes of anonymous RW private memory; returns pointer >= 0 or negative -PAL_E*.
     (routine "rt_pal_mmap_anon" ((sz i64)) -> (i64)
       (attrs noguard)
@@ -369,8 +377,14 @@
         (portable (ret))))
    ))
 
-;; Return PAL file, filesystem, time, RNG, and process routines.
-(def xa-air-rt-pal-fs-routines ()
+;; Return PAL flag translation, 4-class error normalization, and memory management routines.
+(def xa-air-rt-pal-core-routines ()
+  (->> (xa-air-rt-pal-core-memory)
+    (xa-append-fast (xa-air-rt-pal-core-errno))
+    (xa-append-fast (xa-air-rt-pal-core-open-flags))))
+
+;; Provide fd I/O and normalize path and fd stat results.
+(def- xa-air-rt-pal-fs-file-io ()
   '(
     ;; Open NUL-terminated path with canonical PAL_O_* flags and mode; uses variadic open(2) on Apple.
     (routine "rt_pal_open" ((path i64) (pal_flags i64) (mode i64)) -> (i64)
@@ -486,7 +500,11 @@
               (store i64 out 32 (load i64 tmp 24))
               (store i64 out 40 (load i64 tmp 32))
               (ret 0))))))
+   ))
 
+;; Wrap path operations and descriptor flag changes in the PAL ABI.
+(def- xa-air-rt-pal-fs-paths-and-flags ()
+  '(
     ;; Create a directory with mode; returns 0 or -PAL_E*.
     (routine "rt_pal_mkdir" ((path i64) (mode i64)) -> (i64)
       (attrs noguard)
@@ -583,7 +601,11 @@
             (ret 0)))
         (portable
           (ret (sys fcntl fd 2 1)))))
+   ))
 
+;; Provide clocks, RNG, exit, pipes, and executable path lookup.
+(def- xa-air-rt-pal-fs-process-basics ()
+  '(
     ;; Read monotonic clock in nanoseconds (CLOCK_MONOTONIC=6 on Apple, 1 on Linux).
     (routine "rt_pal_clock_ns" () -> (i64)
       (attrs noguard)
@@ -668,7 +690,11 @@
           (ret -38))
         (portable
           (ret -38))))
+   ))
 
+;; Enumerate directory entries through the native filesystem ABI.
+(def- xa-air-rt-pal-fs-directory-list ()
+  '(
     ;; Enumerate a directory once via a single DIR* (opendir/readdir/closedir) on Apple, returning an Alien cons list of
     ;; names (skipping . and ..). Names are staged as [u16 len][bytes] records in an mmap buffer and the DIR* is closed
     ;; before any GC allocation; while the strings are built the buffer sits in the TC scratch slots (+88 base, +312
@@ -741,7 +767,11 @@
                 (ret acc)))))
         (portable
           (ret (nil)))))
+   ))
 
+;; Provide process spawning and PATH-based executable lookup.
+(def- xa-air-rt-pal-fs-spawn ()
+  '(
     ;; Spawn a child process via posix_spawn on macOS (Class 2 direct error code); never emitted on iOS.
     (routine "rt_pal_posix_spawn" ((pid_out i64) (path i64) (file_actions i64) (attrp i64) (argv i64) (envp i64)) -> (i64)
       (attrs noguard)
@@ -845,8 +875,16 @@
           (ret -38))))
    ))
 
-;; Return PAL threading, stack bounds, Darwin 64-bucket futex parking table, and socket routines.
-(def xa-air-rt-pal-sync-net-routines ()
+;; Return PAL file, filesystem, time, RNG, and process routines.
+(def xa-air-rt-pal-fs-routines ()
+  (->> (xa-air-rt-pal-fs-spawn)
+    (xa-append-fast (xa-air-rt-pal-fs-directory-list))
+    (xa-append-fast (xa-air-rt-pal-fs-process-basics))
+    (xa-append-fast (xa-air-rt-pal-fs-paths-and-flags))
+    (xa-append-fast (xa-air-rt-pal-fs-file-io))))
+
+;; Provide basic thread creation, handle lookup, and joins.
+(def- xa-air-rt-pal-sync-net-threads ()
   '(
     ;; Spawn a new OS thread running fn_ptr(arg); writes thread handle to out_tid and returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn" ((fn_ptr i64) (arg i64) (out_tid i64)) -> (i64)
@@ -975,7 +1013,11 @@
           (if (< h 0) (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0))
           (ret))
         (portable (ret))))
+   ))
 
+;; Provide pthread trampoline setup, teardown, and the fail-closed fallback.
+(def- xa-air-rt-pal-sync-net-trampoline ()
+  '(
     ;; Unpack 32-byte pthread start packet {entry_fn, arg, tc, flags} into out_buf[0..24], free packet, set [tc+504]
     ;; stack limit, mark the TC runtime-owned (TC+70072 = 1, so alien_lib_thread_detach() never frees a live runtime
     ;; thread's TC) and bind the --lib TLS key when library mode is active.
@@ -1053,7 +1095,11 @@
           (call-ext-raw-void "abort" 0)
           (ret 0))
         (portable (ret 0))))
+   ))
 
+;; Start runtime threads with a thread context and optional join handle.
+(def- xa-air-rt-pal-sync-net-spawn-tc ()
+  '(
     ;; GC-safe runtime thread start on Apple and Android with an 8 MiB pthread stack and a malloc'd 32-byte start packet
     ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
     ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Apple: joinable == 0 detaches
@@ -1174,7 +1220,11 @@
           (tailcall "rt_pal_thread_spawn_tc_opts" entry_fn arg tc out_tid 0 0))
         (portable
           (ret -38))))
+   ))
 
+;; Expose thread identity, stack bounds, and scheduler yield.
+(def- xa-air-rt-pal-sync-net-stack-and-yield ()
+  '(
     ;; Return the current OS thread ID (pthread_threadid_np on Apple, gettid on Linux).
     (routine "rt_pal_tid" () -> (i64)
       (attrs noguard)
@@ -1241,7 +1291,11 @@
           (call-ext-raw-void "sched_yield" 0))
         (portable
           (sys-void sched_yield))))
+   ))
 
+;; Provide futex setup, teardown, wait, and wake across native ABIs.
+(def- xa-air-rt-pal-sync-net-futex ()
+  '(
     ;; Initialize the 64-bucket public libSystem futex parking table on Apple with rollback on failure (no-op on Linux).
     (routine "rt_pal_futex_table_init" () -> (i64)
       (attrs noguard no-tc)
@@ -1354,7 +1408,11 @@
               (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
         (portable
           (ret (sys futex addr 129 count 0 0 0)))))
+   ))
 
+;; Translate socket address buffers between the PAL and Darwin layouts.
+(def- xa-air-rt-pal-sync-net-sockaddr ()
+  '(
     ;; Helper translating Linux sockaddr_in/sockaddr_in6/sockaddr_un (2B family) into Darwin sockaddr (1B len + 1B family) into dst.
     (routine "rt_pal_sockaddr_to_darwin" ((src i64) (slen i64) (dst i64)) -> (i64)
       (attrs noguard)
@@ -1407,7 +1465,11 @@
         (if (== fam 30) (set! fam 10))
         (store i16 (i64->ptr addr) 0 (trunc i16 fam)))
       (ret))
+   ))
 
+;; Provide socket creation and connection setup on each native ABI.
+(def- xa-air-rt-pal-sync-net-connections ()
+  '(
     ;; Create a socket; on Apple maps AF_INET6 (10->30), strips Linux SOCK_NONBLOCK/SOCK_CLOEXEC, applies fcntl, and sets SO_NOSIGPIPE=0x1022.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
@@ -1484,7 +1546,11 @@
             (ret 0)))
         (portable
           (ret (sys connect fd addr addrlen)))))
+   ))
 
+;; Provide socket message I/O and map Darwin socket option numbers.
+(def- xa-air-rt-pal-sync-net-messages ()
+  '(
     ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000), maps MSG_DONTWAIT (0x40->0x80) and passes the
     ;; translated destination with its Darwin length (rt_pal_sockaddr_len_darwin, like bind/connect) on Apple.
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
@@ -1553,7 +1619,11 @@
       (if (== optname 20) (ret 4102))    ;; SO_RCVTIMEO (0x1006)
       (if (== optname 21) (ret 4101))    ;; SO_SNDTIMEO (0x1005)
       (ret -1))
+   ))
 
+;; Provide socket option access, name queries, shutdown, and polling.
+(def- xa-air-rt-pal-sync-net-options-and-poll ()
+  '(
     ;; Set socket option; translates Linux SOL_SOCKET=1 (rt_pal_darwin_so_opt; unknown options -> -ENOPROTOOPT) and
     ;; IPPROTO_IPV6=41 IPV6_V6ONLY to Darwin values.
     (routine "rt_pal_setsockopt" ((fd i64) (level i64) (optname i64) (optval i64) (optlen i64)) -> (i64)
@@ -1633,8 +1703,20 @@
               (ret (sys ppoll fds nfds (ptr->i64 ts) 0 8)))))))
    ))
 
-;; Return Apple syscall compatibility bridges used when legacy Linux (sys ...) forms lower on Darwin/iOS.
-(def xa-air-rt-pal-compat-routines ()
+;; Return PAL threading, stack bounds, Darwin 64-bucket futex parking table, and socket routines.
+(def xa-air-rt-pal-sync-net-routines ()
+  (->> (xa-air-rt-pal-sync-net-options-and-poll)
+    (xa-append-fast (xa-air-rt-pal-sync-net-messages))
+    (xa-append-fast (xa-air-rt-pal-sync-net-connections))
+    (xa-append-fast (xa-air-rt-pal-sync-net-sockaddr))
+    (xa-append-fast (xa-air-rt-pal-sync-net-futex))
+    (xa-append-fast (xa-air-rt-pal-sync-net-stack-and-yield))
+    (xa-append-fast (xa-air-rt-pal-sync-net-spawn-tc))
+    (xa-append-fast (xa-air-rt-pal-sync-net-trampoline))
+    (xa-append-fast (xa-air-rt-pal-sync-net-threads))))
+
+;; Bridge Linux memory, open, RNG, clock, and futex calls to native APIs.
+(def- xa-air-rt-pal-compat-memory-and-time ()
   '(
     ;; Translate Linux mmap(addr, len, prot, flags, fd, off) to Apple libSystem mmap: MAP_SHARED (1) and MAP_FIXED
     ;; (0x10) keep their values, MAP_PRIVATE (2) is the default otherwise, MAP_ANONYMOUS 0x20 -> 0x1000.
@@ -1732,7 +1814,11 @@
         (if (or (== cmd 1) (== cmd 10))
           (tailcall "rt_pal_futex_wake" addr val))
         (ret -38)))
+   ))
 
+;; Bridge legacy fd, polling, and path operations to native APIs.
+(def- xa-air-rt-pal-compat-fd-and-paths ()
+  '(
     ;; Bridge Linux fcntl(fd, cmd, arg) to Apple variadic fcntl(2), translating every command the runtime issues.
     ;; F_DUPFD/F_GETFD pass through, F_DUPFD_CLOEXEC 1030 -> 67, O_NONBLOCK/O_APPEND flags map both ways, others -EINVAL.
     (routine "rt_pal_sys_fcntl" ((fd i64) (cmd i64) (arg i64)) -> (i64)
@@ -1847,7 +1933,11 @@
     (routine "rt_pal_sys_fchmodat" ((dirfd i64) (path i64) (mode i64) (flags i64)) -> (i64)
       (attrs noguard)
       (tailcall "rt_pal_chmod" path mode))
+   ))
 
+;; Bridge wait, signal delivery, and descriptor calls; supply ENOSYS stubs.
+(def- xa-air-rt-pal-compat-process ()
+  '(
     ;; Bridge Linux wait4(pid, status, opts, rusage) to Apple waitpid. The wait status layout matches Linux, but a
     ;; terminating (low 7 bits) or stopping (bits 8..15 when the low byte is 0x7f) signal is a Darwin number and is
     ;; mapped back with rt_pal_unmap_sig (Darwin-only signals are left as they are).
@@ -1939,7 +2029,11 @@
     (routine "rt_pal_sys_enosys3" ((a0 i64) (a1 i64) (a2 i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_enosys4" ((a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_enosys5" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (i64) (attrs noguard) (ret -38))
+   ))
 
+;; Translate resource IDs, signals, masks, and sigaction layouts.
+(def- xa-air-rt-pal-compat-signal-layout ()
+  '(
     ;; Map Linux RLIMIT_* resource ID (0..9) to Darwin RLIMIT_* resource ID, or -1 if unsupported.
     (routine "rt_pal_map_rlimit_res" ((res i64)) -> (i64)
       (attrs noguard)
@@ -2056,7 +2150,11 @@
                 (ret 0)))))
         (portable
           (ret (sys rt_sigaction sig act oldact sigsetsize)))))
+   ))
 
+;; Bridge resource limit queries and Linux stat layouts to native APIs.
+(def- xa-air-rt-pal-compat-limits-and-stat ()
+  '(
     ;; Bridge Linux getrlimit(res, rlim) to Darwin _getrlimit with resource ID and RLIM_INFINITY translation.
     (routine "rt_pal_sys_getrlimit" ((res i64) (rlim i64)) -> (i64)
       (attrs noguard)
@@ -2177,2513 +2275,13 @@
           (ret (sys statx dirfd path flags mask out_buf)))))
    ))
 
-;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
-;; reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
-;; Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
-;; past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
-;; air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
-;; and the scalar marshalers only compute, compare or convert integers and floats.
-(def xa-air-rt-pal-ffi-routines ()
-  '(
-    ;; Tier-1 gate of the foreign-memory builtins, tail-called from their entry when sandbox == 2: no sandbox holds
-    ;; `ffi` (rt_sb_parse_cap_tok refuses it), so such a call, which only a host closure run inside a sandbox can make,
-    ;; is a capability violation. Val-typed and noreturn, so the gate costs a builtin neither a frame nor a live argument
-    ;; on its normal path: a TC load, a compare and a not-taken branch.
-    (routine "rt_ffi_sb_cap_val" () -> (val)
-      (attrs noguard noreturn)
-      (call-void "rt_sb_cap_err")
-      (ret (nil)))
-
-    ;; The same gate for the raw-word marshaler rt_ffi_val_to_cstr_buf, whose i64 result a val-typed tail call cannot
-    ;; carry.
-    (routine "rt_ffi_sb_cap_i64" () -> (i64)
-      (attrs noguard noreturn)
-      (call-void "rt_sb_cap_err")
-      (ret 0))
-
-    ;; Trap cleanly with an FFI error string from static data.
-    (routine "rt_ffi_trap_msg" ((msg val)) -> ()
-      (attrs noguard)
-      (tailcall "rt_fatal_str" msg))
-
-    ;; Marshal signed 64-bit C integer into exact Alien int (fixnum if in [-2^60, 2^60-1], else BigInt).
-    (routine "rt_ffi_i64_to_val" ((x i64)) -> (val)
-      (attrs noguard)
-      (tailcall "rt_i64_to_val" x))
-
-    ;; Marshal unsigned 64-bit C integer or opaque c-ptr address into exact non-negative Alien int.
-    (routine "rt_ffi_u64_to_val" ((x i64)) -> (val)
-      (attrs noguard)
-      (tailcall "rt_u64_to_val" x))
-
-    ;; Marshal Alien int/i64 into signed 64-bit C integer; traps if outside [-2^63, 2^63-1].
-    (routine "rt_ffi_val_to_i64" ((v val)) -> (i64)
-      (attrs noguard)
-      (tailcall "rt_val_to_raw_i64" v))
-
-    ;; Marshal Alien int/i64 into unsigned 64-bit C integer or c-ptr; traps if < 0 or >= 2^64.
-    (routine "rt_ffi_val_to_u64" ((v val)) -> (i64)
-      (attrs noguard)
-      (let* ((w i64 (val->i64 v))
-             (tg i64 (and w 7)))
-        (if (== tg 0)
-          (let ((n i64 (sar w 3)))
-            (if (< n 0)
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret 0)))
-            (ret n)))
-        (if (!= tg 6)
-          (progn (call-void "rt_err_not_num") (ret 0)))
-        (let* ((obj i64 (- w 6))
-               (sign i64 (load i64 (i64->ptr obj) 8))
-               (nl i64 (load i64 (i64->ptr obj) 16)))
-          (if (or (< sign 0) (u> nl 2))
-            (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret 0)))
-          (let ((u i64 0))
-            (if (> nl 0)
-              (let ((lp ptr (i64->ptr (+ obj 24))))
-                (set! u (zext i64 (load i32 lp 0)))
-                (if (== nl 2)
-                  (set! u (or u (shl (zext i64 (load i32 lp 4)) 32))))))
-            (ret u)))))
-
-    ;; Marshal Alien int/i64 into signed 32-bit C integer (sign-extended in i64); traps if outside [-2^31, 2^31-1].
-    (routine "rt_ffi_val_to_i32" ((v val)) -> (i64)
-      (attrs noguard)
-      (let ((x i64 (call "rt_ffi_val_to_i64" v)))
-        (if (or (< x -2147483648) (> x 2147483647))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret 0)))
-        (ret x)))
-
-    ;; Marshal Alien int/i64 into unsigned 32-bit C integer (zero-extended in i64); traps if outside [0, 2^32-1].
-    (routine "rt_ffi_val_to_u32" ((v val)) -> (i64)
-      (attrs noguard)
-      (let ((x i64 (call "rt_ffi_val_to_u64" v)))
-        (if (u> x 4294967295)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret 0)))
-        (ret x)))
-
-    ;; Marshal Alien number (f64, fixnum, or BigInt) into C double (f64).
-    (routine "rt_ffi_val_to_f64" ((v val)) -> (f64)
-      (attrs noguard)
-      (tailcall "rt_f64_unbox" v))
-
-    ;; Marshal Alien number into C float (f32) via f64 narrowing.
-    (routine "rt_ffi_val_to_f32" ((v val)) -> (f32)
-      (attrs noguard)
-      (let ((d f64 (call "rt_f64_unbox" v)))
-        (ret (f64->f32 d))))
-
-    ;; Marshal Alien truthy value into C bool (0 if nil, else 1).
-    (routine "rt_ffi_val_to_bool" ((v val)) -> (i64)
-      (attrs noguard)
-      (if (== (val->i64 v) 7) (ret 0) (ret 1)))
-
-    ;; Box a C double (f64) into an Alien f64 value.
-    (routine "rt_ffi_box_f64" ((x f64)) -> (val)
-      (attrs noguard)
-      (tailcall "rt_f64_box" x))
-
-    ;; Marshal C bool (i64) into Alien nil (0) or t (non-zero).
-    (routine "rt_ffi_bool_to_val" ((b i64)) -> (val)
-      (attrs noguard)
-      (if (== b 0)
-        (ret (nil))
-        (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0))))
-
-    ;; Marshal C const char * into an immutable Alien str; traps on NULL or missing NUL within 16 MiB.
-    ;; Tier-1 gate: it reads foreign memory, so inside a sandbox (a host closure run there) the call is a capability
-    ;; violation.
-    (routine "rt_ffi_cstr_to_val" ((p i64)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (if (== p 0)
-        (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-      (let ((n i64 0)
-            (found i64 0))
-        (while (< n 16777216)
-          (if (== (zext i64 (load i8 (i64->ptr (+ p n)) 0)) 0)
-            (progn (set! found 1) (break)))
-          (set! n (+ n 1)))
-        (if (== found 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_cstr_term")) (ret (nil))))
-        (let* ((s val (call "rt_str_alloc" n))
-               (dst i64 (+ (- (val->i64 s) 2) 16)))
-          (if (> n 0)
-            (memcpy (i64->ptr dst) (i64->ptr p) n))
-          (ret s))))
-
-    ;; Marshal Alien str into a NUL-terminated foreign buffer registered on TC[70064] (ffi-cleanup-top) as a 16B LIFO
-    ;; node {prev, size} followed by the bytes; returns the byte pointer (node + 16). Rejects non-strings and interior
-    ;; NUL bytes before allocating. Strings up to 1023 bytes (1 KiB with the NUL) bump the per-TC LIFO scratch arena
-    ;; TC+70144..72191 (top offset at TC+70080, node size 0 marks an arena node): zero syscalls on the hot path, and a
-    ;; trap unwinding the node reclaims its arena space. Larger strings (or a full arena) fall back to rt_pal_mmap_anon.
-    ;; Tier-1 gate: it only feeds a foreign call, so inside a sandbox (a host closure run there) it is a capability
-    ;; violation.
-    (routine "rt_ffi_val_to_cstr_buf" ((v val)) -> (i64)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_i64"))
-      (let ((w i64 (val->i64 v)))
-        (if (!= (and w 7) 2)
-          (progn (call-void "rt_err_not_str") (ret 0)))
-        (let* ((obj i64 (- w 2))
-               (slen i64 (load i64 (i64->ptr obj) 8))
-               (src i64 (+ obj 16))
-               (i i64 0))
-          (if (u> slen 268435456)
-            (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret 0)))
-          ;; Interior-NUL scan: 8 bytes per step (exact SWAR zero-byte test), then the < 8-byte tail.
-          (while (u<= (+ i 8) slen)
-            (let ((x i64 (load i64 (i64->ptr (+ src i)) 0)))
-              (if (!= (and (and (- x 72340172838076673) (xor x -1)) -9187201950435737472) 0)
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_cstr_nul")) (ret 0)))
-              (set! i (+ i 8))))
-          (while (< i slen)
-            (if (== (zext i64 (load i8 (i64->ptr (+ src i)) 0)) 0)
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_cstr_nul")) (ret 0)))
-            (set! i (+ i 1)))
-          (if (u< slen 1024)
-            (let* ((tc i64 (tc-load base))
-                   (top i64 (load i64 (i64->ptr (+ tc 70080)) 0))
-                   (need i64 (and (+ slen 32) -16)))
-              (if (and (>= top 0) (u<= (+ top need) 2048))
-                (let ((node i64 (+ (+ tc 70144) top)))
-                  (store i64 (i64->ptr node) 0 (tc-load ffi-cleanup-top))
-                  (store i64 (i64->ptr node) 8 0)
-                  (tc-store ffi-cleanup-top node)
-                  (store i64 (i64->ptr (+ tc 70080)) 0 (+ top need))
-                  (if (> slen 0)
-                    (memcpy (i64->ptr (+ node 16)) (i64->ptr src) slen))
-                  (store i8 (i64->ptr (+ (+ node 16) slen)) 0 (trunc i8 0))
-                  (ret (+ node 16))))))
-          (let* ((tot i64 (and (+ (+ slen 17) 4095) -4096))
-                 (m i64 (call "rt_pal_mmap_anon" tot)))
-            (if (or (<= m 0) (u> m -4096))
-              (progn (call-void "rt_gc_oom") (ret 0)))
-            ;; Link 16B LIFO cleanup header {prev_node @0, mmap_size @8} onto TC[70064]
-            (let ((prev i64 (tc-load ffi-cleanup-top)))
-              (store i64 (i64->ptr m) 0 prev)
-              (store i64 (i64->ptr m) 8 tot)
-              (tc-store ffi-cleanup-top m))
-            (if (> slen 0)
-              (memcpy (i64->ptr (+ m 16)) (i64->ptr src) slen))
-            (store i8 (i64->ptr (+ (+ m 16) slen)) 0 (trunc i8 0))
-            (ret (+ m 16))))))
-
-    ;; Release one popped FFI cleanup node (nogc): an arena node (size 0) rewinds the TC scratch top to its own start,
-    ;; anything else is a private mapping returned with munmap.
-    (routine "rt_ffi_cleanup_free_node" ((node i64) (sz i64)) -> ()
-      (attrs noguard)
-      (if (== sz 0)
-        (let ((tc i64 (tc-load base)))
-          (store i64 (i64->ptr (+ tc 70080)) 0 (- node (+ tc 70144)))
-          (ret)))
-      (call-void "rt_pal_munmap_raw" node sz))
-
-    ;; Pop and release the single top temporary FFI cleanup buffer on TC[70064] if non-empty (nogc).
-    (routine "rt_ffi_cleanup_pop_one" () -> ()
-      (attrs noguard)
-      (let ((cur i64 (tc-load ffi-cleanup-top)))
-        (if (!= cur 0)
-          (let ((prev i64 (load i64 (i64->ptr cur) 0))
-                (sz i64 (load i64 (i64->ptr cur) 8)))
-            (tc-store ffi-cleanup-top prev)
-            (call-void "rt_ffi_cleanup_free_node" cur sz)))))
-
-    ;; Unwind and release LIFO temporary FFI cleanup buffers on TC[70064] back to target_top (nogc).
-    (routine "rt_ffi_cleanup_unwind" ((target_top i64)) -> ()
-      (attrs noguard)
-      (let ((cur i64 (tc-load ffi-cleanup-top)))
-        (while (and (!= cur 0) (!= cur target_top))
-          (let ((prev i64 (load i64 (i64->ptr cur) 0))
-                (sz i64 (load i64 (i64->ptr cur) 8)))
-            (tc-store ffi-cleanup-top prev)
-            (call-void "rt_ffi_cleanup_free_node" cur sz)
-            (set! cur prev)))
-        (tc-store ffi-cleanup-top target_top)))
-
-    ;; Atomically adjust rt_lib_err_active in --lib/.o builds (no-op in static zero-libc ELF builds).
-    ;; All "raw" PAL globals are 8-byte words emitted 8-byte aligned in .data, satisfying x86-64 lock xadd
-    ;; and AArch64 ldxr/stxr/ldadd alignment requirements. rt_lib_err_active is an aggregate count across TCs.
-    (routine "rt_lib_err_active_add" ((delta i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (xadd i64 (i64->ptr (sym-addr "rt_lib_err_active")) 0 delta)
-          (ret))))
-
-    ;; Copy at most 1023 bytes of msg_ptr[0..msg_len) into the 1 KiB TC+65536 errbuf (the efw words and catch-record
-    ;; overflow area start right after it), NUL-terminate, and set ffi-last-err=1 (nogc).
-    (routine "rt_ffi_set_last_err" ((msg_ptr i64) (msg_len i64)) -> ()
-      (attrs noguard)
-      (let* ((tc i64 (tc-load base))
-             (dst i64 (+ tc 65536))
-             (n i64 (if (< msg_len 0) 0 (if (> msg_len 1023) 1023 msg_len))))
-        (if (and (!= msg_ptr 0) (> n 0))
-          (memcpy (i64->ptr dst) (i64->ptr msg_ptr) n))
-        (store i8 (i64->ptr (+ dst n)) 0 (trunc i8 0))
-        (if (== (tc-load ffi-last-err) 0)
-          (progn
-            (tc-store ffi-last-err 1)
-            (call-void "rt_lib_err_active_add" 1)))))
-
-    ;; Clear ffi-last-err (TC+70048) and decrement rt_lib_err_active on 1 -> 0 transition (nogc).
-    (routine "rt_ffi_clear_last_err" () -> ()
-      (attrs noguard)
-      (if (!= (tc-load ffi-last-err) 0)
-        (progn
-          (tc-store ffi-last-err 0)
-          (call-void "rt_lib_err_active_add" -1))))
-
-    ;; Copy a thrown Alien error value (string tag==2 or fallback message) into TC+65536 with zero allocation (nogc).
-    (routine "rt_ffi_set_last_err_val" ((v val)) -> ()
-      (attrs noguard)
-      (let* ((w i64 (val->i64 v))
-             (tg i64 (and w 7)))
-        (if (== tg 2)
-          (let* ((obj i64 (- w 2))
-                 (slen i64 (load i64 (i64->ptr obj) 8)))
-            (call-void "rt_ffi_set_last_err" (+ obj 16) slen)
-            (ret)))
-        (let* ((fb i64 (- (val->i64 (data "rt_d_ffi_generic_err")) 2))
-               (fblen i64 (load i64 (i64->ptr fb) 8)))
-          (call-void "rt_ffi_set_last_err" (+ fb 16) fblen))))
-
-    ;; Internal checked raw foreign pointer addition: rejects p == 0 and 64-bit unsigned wraparound.
-    (routine "rt_ffi_ptr_add_raw" ((p i64) (off i64)) -> (i64)
-      (attrs noguard)
-      (if (== p 0)
-        (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret 0)))
-      (let ((res i64 (+ p off)))
-        (if (and (>= off 0) (u< res p))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_ptr_ovf")) (ret 0)))
-        (if (and (< off 0) (u> res p))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_ptr_ovf")) (ret 0)))
-        (ret res)))
-
-    ;; Builtin (ffi-ptr-add p off): checked foreign pointer addition. Inline fast path for fixnum p>0 +
-    ;; fixnum off with no wrap and a positive fixnum sum returns without any helper call; else falls back.
-    (routine "rt_ffi_ptr_add" ((pv val) (offv val)) -> (val)
-      (attrs noguard)
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv)))
-        (if (and (== (and (or wp wo) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo)))
-            (if (and (>= sum 0)
-                     (if (>= wo 0) (>= sum wp) (<= sum wp)))
-              (ret (i64->val sum))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (res i64 (call "rt_ffi_ptr_add_raw" p off)))
-        (tailcall "rt_ffi_u64_to_val" res)))
-
-    ;; Builtin (ffi-read-bytes p n): read n bytes from foreign pointer p into a fresh immutable Alien u8-vec (0 <= n <= 256 MiB).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_bytes" ((pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (call "rt_ffi_ptr_add_raw" p n))
-        (let* ((totb i64 (and (+ (+ 16 n) 7) -8))
-               (raw i64 (call "rt_alloc" totb))
-               (pp ptr (i64->ptr raw)))
-          (store i64 pp 0 (or (shl totb 8) 248))
-          (store i64 pp 8 n)
-          (if (> n 0)
-            (progn
-              (store i64 pp (- totb 8) 0)
-              (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) n)))
-          (ret (i64->val (or raw 5))))))
-
-    ;; Builtin (ffi-write-bytes p cap b): write Alien u8-vec OR str b into foreign buffer p[0..cap); returns len.
-    ;; Accepting str directly avoids an intermediate u8-vec copy when writing Alien strings to C buffers.
-    ;; Traps "expected u8-vec or str" when b is neither type (via rt_err_not_u8v_or_str).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_write_bytes" ((pv val) (capv val) (b val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (cap i64 (call "rt_ffi_val_to_i64" capv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let* ((w i64 (val->i64 b))
-               (tg i64 (and w 7)))
-          (if (== tg 5)
-            (let* ((obj i64 (- w 5))
-                   (hdr i64 (load i64 (i64->ptr obj) 0)))
-              (if (!= (and hdr 248) 248)
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
-              (let ((n i64 (load i64 (i64->ptr obj) 8)))
-                (if (or (< cap 0) (u> n cap))
-                  (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-                (if (> n 0)
-                  (progn
-                    (call "rt_ffi_ptr_add_raw" p n)
-                    (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n)))
-                (tailcall "rt_ffi_i64_to_val" n))))
-          (if (!= tg 2) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_not_u8v_or_str")) (ret (nil))))
-          (let* ((obj i64 (- w 2))
-                 (n i64 (load i64 (i64->ptr obj) 8)))
-            (if (or (< cap 0) (u> n cap))
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-            (if (> n 0)
-              (progn
-                (call "rt_ffi_ptr_add_raw" p n)
-                (memcpy (i64->ptr p) (i64->ptr (+ obj 16)) n)))
-            (tailcall "rt_ffi_i64_to_val" n)))))
-
-    ;; Builtin (ffi-read-str p n): read n bytes from foreign pointer p into a fresh immutable Alien str (0 <= n <= 256 MiB).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_str" ((pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (call "rt_ffi_ptr_add_raw" p n))
-        (let* ((s val (call "rt_str_alloc" n))
-               (dst i64 (+ (- (val->i64 s) 2) 16)))
-          (if (> n 0)
-            (memcpy (i64->ptr dst) (i64->ptr p) n))
-          (ret s))))
-
-    ;; Builtin (ffi-read-cstr p max-n): read NUL-terminated C string up to min(max_n, 16 MiB); returns nil if p == 0.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_cstr" ((pv val) (maxv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (max_n i64 (call "rt_ffi_val_to_i64" maxv)))
-        (if (== p 0) (ret (nil)))
-        (if (< max_n 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (let ((lim i64 (if (> max_n 16777216) 16777216 max_n))
-              (n i64 0)
-              (found i64 0))
-          (while (< n lim)
-            (let ((addr i64 (+ p n)))
-              (if (and (> n 0) (u< addr p))
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_ptr_ovf")) (ret (nil))))
-              (if (== (zext i64 (load i8 (i64->ptr addr) 0)) 0)
-                (progn (set! found 1) (break))))
-            (set! n (+ n 1)))
-          (if (== found 0)
-            (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_cstr_term")) (ret (nil))))
-          (let* ((s val (call "rt_str_alloc" n))
-                 (dst i64 (+ (- (val->i64 s) 2) 16)))
-            (if (> n 0)
-              (memcpy (i64->ptr dst) (i64->ptr p) n))
-            (ret s)))))
-
-    ;; Builtin (ffi-read-i64 p off): signed 64-bit load. Fast path for fixnum p>0 + fixnum off with no wrap
-    ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); i64 outside [-2^60, 2^60-1] boxes via rt_i64_to_val.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_i64" ((pv val) (offv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv)))
-        (if (and (== (and (or wp wo) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo)))
-            (if (and (> sum 0)
-                     (if (>= wo 0) (>= sum wp) (<= sum wp)))
-              (let* ((x i64 (load i64 (i64->ptr (sar sum 3)) 0))
-                     (s i64 (shl x 3)))
-                (if (== (sar s 3) x) (ret (i64->val s)))
-                (tailcall "rt_i64_to_val" x))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-        (if (== addr 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((x i64 (load i64 (i64->ptr addr) 0)))
-          (tailcall "rt_ffi_i64_to_val" x))))
-
-    ;; Builtin (ffi-write-i64 p off v): signed 64-bit store. Fast path for fixnum p>0 + fixnum off + fixnum v,
-    ;; resulting addr > 0 (sum == 0 maps to NULL and traps).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_write_i64" ((pv val) (offv val) (v val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv))
-            (wv i64 (val->i64 v)))
-        (if (and (== (and (or (or wp wo) wv) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo)))
-            (if (and (> sum 0)
-                     (if (>= wo 0) (>= sum wp) (<= sum wp)))
-              (progn
-                (store i64 (i64->ptr (sar sum 3)) 0 (sar wv 3))
-                (ret (nil)))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-        (if (== addr 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((x i64 (call "rt_ffi_val_to_i64" v)))
-          (store i64 (i64->ptr addr) 0 x)
-          (ret (nil)))))
-
-    ;; Builtin (ffi-read-f64 p off): IEEE-754 double load. Fast path for fixnum p>0 + fixnum off with no wrap
-    ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); tail-boxes via rt_f64_box (inlined nursery bump).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_f64" ((pv val) (offv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv)))
-        (if (and (== (and (or wp wo) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo)))
-            (if (and (> sum 0)
-                     (if (>= wo 0) (>= sum wp) (<= sum wp)))
-              (tailcall "rt_f64_box" (load f64 (i64->ptr (sar sum 3)) 0))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-        (if (== addr 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((x f64 (load f64 (i64->ptr addr) 0)))
-          (tailcall "rt_f64_box" x))))
-
-    ;; Builtin (ffi-write-f64 p off v): IEEE-754 double store. Fast path for fixnum p>0 + fixnum off and
-    ;; resulting addr > 0 (sum == 0 maps to NULL and traps); rt_f64_unbox handles any numeric v generically.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_write_f64" ((pv val) (offv val) (v val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv)))
-        (if (and (== (and (or wp wo) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo)))
-            (if (and (> sum 0)
-                     (if (>= wo 0) (>= sum wp) (<= sum wp)))
-              (let ((x f64 (call "rt_f64_unbox" v)))
-                (store f64 (i64->ptr (sar sum 3)) 0 x)
-                (ret (nil)))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-        (if (== addr 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((x f64 (call "rt_f64_unbox" v)))
-          (store f64 (i64->ptr addr) 0 x)
-          (ret (nil)))))
-
-    ;; Builtin (ffi-read-u8 p off): unsigned 8-bit load from foreign address p + off (addr > 0 enforced), returned as Alien int.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_u8" ((pv val) (offv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv)))
-        (if (and (== (and (or wp wo) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo)))
-            (if (and (> sum 0)
-                     (if (>= wo 0) (>= sum wp) (<= sum wp)))
-              (let ((b i8 (load i8 (i64->ptr (sar sum 3)) 0)))
-                (ret (i64->val (shl (zext i64 b) 3))))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-        (if (== addr 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((b i8 (load i8 (i64->ptr addr) 0)))
-          (ret (i64->val (shl (zext i64 b) 3))))))
-
-    ;; Builtin (ffi-write-u8 p off b): unsigned 8-bit store to foreign address p + off (addr > 0 enforced); b must be Alien int in [0,255].
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_write_u8" ((pv val) (offv val) (bv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv))
-            (wo i64 (val->i64 offv))
-            (wb i64 (val->i64 bv)))
-        (if (and (== (and (or (or wp wo) wb) 7) 0) (> wp 0))
-          (let ((sum i64 (+ wp wo))
-                (bi i64 (sar wb 3)))
-            (if (and (and (> sum 0)
-                          (if (>= wo 0) (>= sum wp) (<= sum wp)))
-                     (and (>= bi 0) (<= bi 255)))
-              (progn
-                (store i8 (i64->ptr (sar sum 3)) 0 (trunc i8 bi))
-                (ret (nil)))))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (off i64 (call "rt_ffi_val_to_i64" offv))
-             (addr i64 (call "rt_ffi_ptr_add_raw" p off))
-             (bi i64 (call "rt_ffi_val_to_i64" bv)))
-        (if (== addr 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< bi 0) (> bi 255))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret (nil))))
-        (store i8 (i64->ptr addr) 0 (trunc i8 bi))
-        (ret (nil))))
-
-    ;; Builtin (ffi-memcpy dst src n): raw NON-OVERLAPPING memcpy of n bytes (0 <= n <= 256 MiB); returns n. Null-checked.
-    ;; dst and src MUST NOT overlap (not memmove); overlapping ranges are undefined behavior.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_memcpy" ((dstv val) (srcv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
-             (s i64 (call "rt_ffi_val_to_u64" srcv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (or (== d 0) (== s 0))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (progn
-            (call "rt_ffi_ptr_add_raw" d n)
-            (call "rt_ffi_ptr_add_raw" s n)
-            (memcpy (i64->ptr d) (i64->ptr s) n)))
-        (tailcall "rt_ffi_i64_to_val" n)))
-
-    ;; Builtin (ffi-memset dst byte n): raw foreign memset of n bytes (0 <= n <= 256 MiB, byte in [0,255]); returns n.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_memset" ((dstv val) (bv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
-             (bi i64 (call "rt_ffi_val_to_i64" bv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== d 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< bi 0) (> bi 255))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (progn
-            (call "rt_ffi_ptr_add_raw" d n)
-            (let ((i i64 0)
-                  (dp ptr (i64->ptr d))
-                  (bb i8 (trunc i8 bi)))
-              (while (< i n)
-                (store i8 dp i bb)
-                (set! i (+ i 1))))))
-        (tailcall "rt_ffi_i64_to_val" n)))
-
-    ;; Builtin (ffi-read-f64-vec p n): bulk memcpy of n doubles from foreign p into a fresh immutable f64-vec.
-    ;; Tier-1 never grants `ffi`, so a call inside a sandbox (a host closure run there) is a capability violation.
-    (routine "rt_ffi_read_f64_vec" ((pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 33554432))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (call "rt_ffi_ptr_add_raw" p (shl n 3)))
-        (let* ((totb i64 (+ 16 (shl n 3)))
-               (raw i64 (call "rt_alloc" totb))
-               (pp ptr (i64->ptr raw)))
-          (store i64 pp 0 (or (shl totb 8) 56))
-          (store i64 pp 8 n)
-          (if (> n 0)
-            (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))
-          (ret (i64->val (or raw 5))))))
-
-    ;; Builtin (ffi-read-f64-vec-into! dst p n), shared path: dst may be aliased (a plain f64-vec, a first-class
-    ;; funcall/apply call), so it is never written. After the same type and n == len(dst) traps as the in-place path,
-    ;; the n doubles land in a fresh f64-vec (rt_ffi_read_f64_vec). A Tier-1 call is a capability violation.
-    (routine "rt_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wd i64 (val->i64 dstv)))
-        (if (!= (and wd 7) 5) (tailcall "rt_w1d_err_not_f64v_val" wd))
-        (let* ((ov i64 (- wd 5))
-               (hdr i64 (load i64 (i64->ptr ov) 0)))
-          (if (!= (and hdr 248) 56) (tailcall "rt_w1d_err_not_f64v_val" wd))
-          (let* ((nchk i64 (call "rt_ffi_val_to_i64" nv))
-                 (dlen0 i64 (load i64 (i64->ptr ov) 8)))
-            (if (or (< nchk 0) (!= nchk dlen0))
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil)))))
-          (tailcall "rt_ffi_read_f64_vec" pv nv))))
-
-    ;; Builtin (ffi-read-f64-vec-into! dst p n), unique path: zero-alloc in-place memcpy of n doubles into dst, which
-    ;; lowering selects only for a statically unique !f64-vec (xa-air-l-fbip-upd-lbl), like rt_fbip_f64_vec_set.
-    ;; n must equal len(dst). Enables zero-alloc AVX2 f64-vec-dot/axpy pipelines on pre-allocated scratch vectors.
-    ;; A Tier-1 call (sandbox == 2) is a capability violation, never a foreign read. Ownership guard (mirrors
-    ;; rt_fbip_f64_vec_set): a dst outside the owned nursery/arena/old-gen region (frozen global, cross-actor) gets
-    ;; a fresh f64-vec via rt_ffi_read_f64_vec, so frozen/foreign memory is never mutated in place.
-    (routine "rt_fbip_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wd i64 (val->i64 dstv)))
-        (if (!= (and wd 7) 5) (tailcall "rt_w1d_err_not_f64v_val" wd))
-        (let* ((ov i64 (- wd 5))
-               (hdr i64 (load i64 (i64->ptr ov) 0)))
-          (if (!= (and hdr 248) 56) (tailcall "rt_w1d_err_not_f64v_val" wd))
-          ;; Validate n == dlen BEFORE any fallback so owned/frozen paths trap identically on OOB.
-          (let* ((nchk i64 (call "rt_ffi_val_to_i64" nv))
-                 (dlen0 i64 (load i64 (i64->ptr (- wd 5)) 8)))
-            (if (or (< nchk 0) (!= nchk dlen0))
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil)))))
-          (let* ((ns i64 (tc-load nursery-start))
-                 (ab i64 (tc-load arena-base))
-                 (ne i64 (tc-load nursery-end))
-                 (lo i64 (select (u< ns ab) ab ns)))
-            (if (and (or (u< ov lo) (u>= ov ne))
-                     (or (!= ab 0) (!= (tc-load arena-depth) 0)
-                         (and (!= (tc-load sandbox) 0) (!= (tc-load sandbox) 3))
-                         (u< ov (tc-load old-start)) (u>= ov (tc-load old-bump))))
-              (tailcall "rt_ffi_read_f64_vec" pv nv)))
-          (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-                 (n i64 (call "rt_ffi_val_to_i64" nv))
-                 (dlen i64 (load i64 (i64->ptr ov) 8)))
-            (if (== p 0)
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-            (if (or (< n 0) (!= n dlen))
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-            (if (> n 0)
-              (progn
-                (call "rt_ffi_ptr_add_raw" p (shl n 3))
-                (memcpy (i64->ptr (+ ov 16)) (i64->ptr p) (shl n 3))))
-            (ret dstv)))))
-
-    ;; Builtin (ffi-write-f64-vec p cap v): bulk memcpy from f64-vec v into foreign p[0..cap*8); returns len(v).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_write_f64_vec" ((pv val) (capv val) (v val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (cap i64 (call "rt_ffi_val_to_i64" capv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((w i64 (val->i64 v)))
-          (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_f64v_val" w))
-          (let* ((ov i64 (- w 5))
-                 (hdr i64 (load i64 (i64->ptr ov) 0)))
-            (if (!= (and hdr 248) 56) (tailcall "rt_w1d_err_not_f64v_val" w))
-            (let ((n i64 (load i64 (i64->ptr ov) 8)))
-              (if (or (< cap 0) (u> n cap))
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-              (if (> n 0)
-                (progn
-                  (call "rt_ffi_ptr_add_raw" p (shl n 3))
-                  (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))
-              (tailcall "rt_ffi_i64_to_val" n))))))
-
-    ;; Builtin (ffi-read-i64-vec p n): bulk memcpy of n i64s from foreign p into a fresh immutable i64-vec.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_read_i64_vec" ((pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 33554432))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (call "rt_ffi_ptr_add_raw" p (shl n 3)))
-        (let* ((totb i64 (+ 16 (shl n 3)))
-               (raw i64 (call "rt_alloc" totb))
-               (pp ptr (i64->ptr raw)))
-          (store i64 pp 0 (or (shl totb 8) 136))
-          (store i64 pp 8 n)
-          (if (> n 0)
-            (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))
-          (ret (i64->val (or raw 5))))))
-
-    ;; Builtin (ffi-write-i64-vec p cap v): bulk memcpy from i64-vec v into foreign p[0..cap*8); returns len(v).
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_write_i64_vec" ((pv val) (capv val) (v val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (cap i64 (call "rt_ffi_val_to_i64" capv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (let ((w i64 (val->i64 v)))
-          (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_i64v_val" w))
-          (let* ((ov i64 (- w 5))
-                 (hdr i64 (load i64 (i64->ptr ov) 0)))
-            (if (!= (and hdr 248) 136) (tailcall "rt_w1d_err_not_i64v_val" w))
-            (let ((n i64 (load i64 (i64->ptr ov) 8)))
-              (if (or (< cap 0) (u> n cap))
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-              (if (> n 0)
-                (progn
-                  (call "rt_ffi_ptr_add_raw" p (shl n 3))
-                  (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))
-              (tailcall "rt_ffi_i64_to_val" n))))))
-
-    ;; AVX2+FMA3 (x86-64) / NEON (AArch64) 4-accumulator f64 dot product over raw C pointers (m >= 4).
-    (routine "rt_pal_f64_dot_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64)
-      (attrs noguard)
-      (impl
-        (x86-64
-          (let ((y0 (vec f64 4) (vzero (vec f64 4)))
-                (y1 (vec f64 4) (vzero (vec f64 4)))
-                (y2 (vec f64 4) (vzero (vec f64 4)))
-                (y3 (vec f64 4) (vzero (vec f64 4)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim16 i64 (and m -16))
-                (lim32 i64 (and m -32))
-                (res f64 (f 0.0)))
-            (while (< k lim32)
-              (set! y0 (vfma (vload (vec f64 4) ca 0) (vload (vec f64 4) cb 0) y0))
-              (set! y1 (vfma (vload (vec f64 4) ca 32) (vload (vec f64 4) cb 32) y1))
-              (set! y2 (vfma (vload (vec f64 4) ca 64) (vload (vec f64 4) cb 64) y2))
-              (set! y3 (vfma (vload (vec f64 4) ca 96) (vload (vec f64 4) cb 96) y3))
-              (set! y0 (vfma (vload (vec f64 4) ca 128) (vload (vec f64 4) cb 128) y0))
-              (set! y1 (vfma (vload (vec f64 4) ca 160) (vload (vec f64 4) cb 160) y1))
-              (set! y2 (vfma (vload (vec f64 4) ca 192) (vload (vec f64 4) cb 192) y2))
-              (set! y3 (vfma (vload (vec f64 4) ca 224) (vload (vec f64 4) cb 224) y3))
-              (set! ca (ptr+ ca 256))
-              (set! cb (ptr+ cb 256))
-              (set! k (+ k 32)))
-            (if (< k lim16)
-              (progn
-                (set! y0 (vfma (vload (vec f64 4) ca 0) (vload (vec f64 4) cb 0) y0))
-                (set! y1 (vfma (vload (vec f64 4) ca 32) (vload (vec f64 4) cb 32) y1))
-                (set! y2 (vfma (vload (vec f64 4) ca 64) (vload (vec f64 4) cb 64) y2))
-                (set! y3 (vfma (vload (vec f64 4) ca 96) (vload (vec f64 4) cb 96) y3))
-                (set! ca (ptr+ ca 128))
-                (set! cb (ptr+ cb 128))
-                (set! k (+ k 16))))
-            (set! y0 (vadd y0 y1))
-            (set! y2 (vadd y2 y3))
-            (set! y0 (vadd y0 y2))
-            (while (<= (+ k 4) m)
-              (set! y0 (vfma (vload (vec f64 4) ca 0) (vload (vec f64 4) cb 0) y0))
-              (set! ca (ptr+ ca 32))
-              (set! cb (ptr+ cb 32))
-              (set! k (+ k 4)))
-            (let* ((hi (vec f64 2) (vget (vec f64 2) y0 1))
-                   (lo (vec f64 2) (vget (vec f64 2) y0 0)))
-              (vzeroupper)
-              (let ((x (vec f64 2) (vadd lo hi)))
-                (if (<= (+ k 2) m)
-                  (progn
-                    (set! x (vadd x (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
-                    (set! ca (ptr+ ca 16))
-                    (set! cb (ptr+ cb 16))
-                    (set! k (+ k 2))))
-                (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
-                (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0)))))))
-            (ret res)))
-        (aarch64
-          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
-                (b0 (vec f64 2) (vzero (vec f64 2)))
-                (a1 (vec f64 2) (vzero (vec f64 2)))
-                (b1 (vec f64 2) (vzero (vec f64 2)))
-                (a2 (vec f64 2) (vzero (vec f64 2)))
-                (b2 (vec f64 2) (vzero (vec f64 2)))
-                (a3 (vec f64 2) (vzero (vec f64 2)))
-                (b3 (vec f64 2) (vzero (vec f64 2)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim16 i64 (and m -16))
-                (res f64 (f 0.0)))
-            (while (< k lim16)
-              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
-              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
-              (set! a1 (vfma (vload (vec f64 2) ca 32) (vload (vec f64 2) cb 32) a1))
-              (set! b1 (vfma (vload (vec f64 2) ca 48) (vload (vec f64 2) cb 48) b1))
-              (set! a2 (vfma (vload (vec f64 2) ca 64) (vload (vec f64 2) cb 64) a2))
-              (set! b2 (vfma (vload (vec f64 2) ca 80) (vload (vec f64 2) cb 80) b2))
-              (set! a3 (vfma (vload (vec f64 2) ca 96) (vload (vec f64 2) cb 96) a3))
-              (set! b3 (vfma (vload (vec f64 2) ca 112) (vload (vec f64 2) cb 112) b3))
-              (set! ca (ptr+ ca 128))
-              (set! cb (ptr+ cb 128))
-              (set! k (+ k 16)))
-            (set! a0 (vadd a0 a1))
-            (set! b0 (vadd b0 b1))
-            (set! a2 (vadd a2 a3))
-            (set! b2 (vadd b2 b3))
-            (set! a0 (vadd a0 a2))
-            (set! b0 (vadd b0 b2))
-            (while (<= (+ k 4) m)
-              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
-              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
-              (set! ca (ptr+ ca 32))
-              (set! cb (ptr+ cb 32))
-              (set! k (+ k 4)))
-            (let ((x (vec f64 2) (vadd a0 b0)))
-              (if (<= (+ k 2) m)
-                (progn
-                  (set! x (vadd x (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
-                  (set! ca (ptr+ ca 16))
-                  (set! cb (ptr+ cb 16))
-                  (set! k (+ k 2))))
-              (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
-              (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))))
-            (ret res)))
-        (portable
-          (let ((ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (res f64 (f 0.0)))
-            (while (< k m)
-              (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))
-              (set! ca (ptr+ ca 8))
-              (set! cb (ptr+ cb 8))
-              (set! k (+ k 1)))
-            (ret res)))))
-
-    ;; SSE2 (x86-64) / NEON (AArch64) / scalar fallback f64 dot product over raw C pointers.
-    (routine "rt_pal_f64_dot_sse" ((pa ptr) (pb ptr) (m i64)) -> (f64)
-      (attrs noguard)
-      (impl
-        (x86-64
-          (let ((x0 (vec f64 2) (vzero (vec f64 2)))
-                (x1 (vec f64 2) (vzero (vec f64 2)))
-                (x2 (vec f64 2) (vzero (vec f64 2)))
-                (x3 (vec f64 2) (vzero (vec f64 2)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim8 i64 (and m -8))
-                (res f64 (f 0.0)))
-            (while (< k lim8)
-              (set! x0 (vadd x0 (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
-              (set! x1 (vadd x1 (vmul (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16))))
-              (set! x2 (vadd x2 (vmul (vload (vec f64 2) ca 32) (vload (vec f64 2) cb 32))))
-              (set! x3 (vadd x3 (vmul (vload (vec f64 2) ca 48) (vload (vec f64 2) cb 48))))
-              (set! ca (ptr+ ca 64))
-              (set! cb (ptr+ cb 64))
-              (set! k (+ k 8)))
-            (set! x0 (vadd x0 x1))
-            (set! x2 (vadd x2 x3))
-            (set! x0 (vadd x0 x2))
-            (while (<= (+ k 2) m)
-              (set! x0 (vadd x0 (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
-              (set! ca (ptr+ ca 16))
-              (set! cb (ptr+ cb 16))
-              (set! k (+ k 2)))
-            (set! res (fadd (vget f64 x0 0) (vget f64 x0 1)))
-            (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0)))))
-            (ret res)))
-        (aarch64
-          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
-                (b0 (vec f64 2) (vzero (vec f64 2)))
-                (a1 (vec f64 2) (vzero (vec f64 2)))
-                (b1 (vec f64 2) (vzero (vec f64 2)))
-                (a2 (vec f64 2) (vzero (vec f64 2)))
-                (b2 (vec f64 2) (vzero (vec f64 2)))
-                (a3 (vec f64 2) (vzero (vec f64 2)))
-                (b3 (vec f64 2) (vzero (vec f64 2)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim16 i64 (and m -16))
-                (res f64 (f 0.0)))
-            (while (< k lim16)
-              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
-              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
-              (set! a1 (vfma (vload (vec f64 2) ca 32) (vload (vec f64 2) cb 32) a1))
-              (set! b1 (vfma (vload (vec f64 2) ca 48) (vload (vec f64 2) cb 48) b1))
-              (set! a2 (vfma (vload (vec f64 2) ca 64) (vload (vec f64 2) cb 64) a2))
-              (set! b2 (vfma (vload (vec f64 2) ca 80) (vload (vec f64 2) cb 80) b2))
-              (set! a3 (vfma (vload (vec f64 2) ca 96) (vload (vec f64 2) cb 96) a3))
-              (set! b3 (vfma (vload (vec f64 2) ca 112) (vload (vec f64 2) cb 112) b3))
-              (set! ca (ptr+ ca 128))
-              (set! cb (ptr+ cb 128))
-              (set! k (+ k 16)))
-            (set! a0 (vadd a0 a1))
-            (set! b0 (vadd b0 b1))
-            (set! a2 (vadd a2 a3))
-            (set! b2 (vadd b2 b3))
-            (set! a0 (vadd a0 a2))
-            (set! b0 (vadd b0 b2))
-            (while (<= (+ k 4) m)
-              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
-              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
-              (set! ca (ptr+ ca 32))
-              (set! cb (ptr+ cb 32))
-              (set! k (+ k 4)))
-            (let ((x (vec f64 2) (vadd a0 b0)))
-              (if (<= (+ k 2) m)
-                (progn
-                  (set! x (vadd x (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
-                  (set! ca (ptr+ ca 16))
-                  (set! cb (ptr+ cb 16))
-                  (set! k (+ k 2))))
-              (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
-              (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))))
-            (ret res)))
-        (portable
-          (let ((ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (res f64 (f 0.0)))
-            (while (< k m)
-              (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))
-              (set! ca (ptr+ ca 8))
-              (set! cb (ptr+ cb 8))
-              (set! k (+ k 1)))
-            (ret res)))))
-
-    ;; Single-pass AVX2+FMA3 (x86-64) / NEON (AArch64) fused dot(a,b) and norm2(b) kernel (m >= 4).
-    ;; Loads b[i] once into vector registers and drives 4 independent FMA chains for dot and 4 for norm2.
-    ;; Win64 allocates only xmm0..xmm5, too few for those eight live 256-bit accumulators, so it runs the 4-chain
-    ;; rt_pal_f64_dot_avx twice (dot(a,b), then dot(b,b)): same lane split and summation order, bit-identical results.
-    (routine "rt_pal_f64_dot_norm_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
-      (attrs noguard)
-      (impl
-        (x86-64-pc-windows-msvc
-          (let ((dres f64 (call "rt_pal_f64_dot_avx" pa pb m))
-                (nres f64 (call "rt_pal_f64_dot_avx" pb pb m)))
-            (ret dres nres)))
-        (x86-64
-          (let ((d0 (vec f64 4) (vzero (vec f64 4)))
-                (d1 (vec f64 4) (vzero (vec f64 4)))
-                (d2 (vec f64 4) (vzero (vec f64 4)))
-                (d3 (vec f64 4) (vzero (vec f64 4)))
-                (n0 (vec f64 4) (vzero (vec f64 4)))
-                (n1 (vec f64 4) (vzero (vec f64 4)))
-                (n2 (vec f64 4) (vzero (vec f64 4)))
-                (n3 (vec f64 4) (vzero (vec f64 4)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim16 i64 (and m -16))
-                (dres f64 (f 0.0))
-                (nres f64 (f 0.0)))
-            (while (< k lim16)
-              (let ((vb0 (vec f64 4) (vload (vec f64 4) cb 0)))
-                (set! d0 (vfma (vload (vec f64 4) ca 0) vb0 d0))
-                (set! n0 (vfma vb0 vb0 n0)))
-              (let ((vb1 (vec f64 4) (vload (vec f64 4) cb 32)))
-                (set! d1 (vfma (vload (vec f64 4) ca 32) vb1 d1))
-                (set! n1 (vfma vb1 vb1 n1)))
-              (let ((vb2 (vec f64 4) (vload (vec f64 4) cb 64)))
-                (set! d2 (vfma (vload (vec f64 4) ca 64) vb2 d2))
-                (set! n2 (vfma vb2 vb2 n2)))
-              (let ((vb3 (vec f64 4) (vload (vec f64 4) cb 96)))
-                (set! d3 (vfma (vload (vec f64 4) ca 96) vb3 d3))
-                (set! n3 (vfma vb3 vb3 n3)))
-              (set! ca (ptr+ ca 128))
-              (set! cb (ptr+ cb 128))
-              (set! k (+ k 16)))
-            (set! d0 (vadd d0 d1))
-            (set! d2 (vadd d2 d3))
-            (set! d0 (vadd d0 d2))
-            (set! n0 (vadd n0 n1))
-            (set! n2 (vadd n2 n3))
-            (set! n0 (vadd n0 n2))
-            (while (<= (+ k 4) m)
-              (let ((vb (vec f64 4) (vload (vec f64 4) cb 0)))
-                (set! d0 (vfma (vload (vec f64 4) ca 0) vb d0))
-                (set! n0 (vfma vb vb n0)))
-              (set! ca (ptr+ ca 32))
-              (set! cb (ptr+ cb 32))
-              (set! k (+ k 4)))
-            (let* ((dhi (vec f64 2) (vget (vec f64 2) d0 1))
-                   (dlo (vec f64 2) (vget (vec f64 2) d0 0))
-                   (nhi (vec f64 2) (vget (vec f64 2) n0 1))
-                   (nlo (vec f64 2) (vget (vec f64 2) n0 0)))
-              (vzeroupper)
-              (let ((dx (vec f64 2) (vadd dlo dhi))
-                    (nx (vec f64 2) (vadd nlo nhi)))
-                (if (<= (+ k 2) m)
-                  (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
-                    (set! dx (vadd dx (vmul (vload (vec f64 2) ca 0) vb)))
-                    (set! nx (vadd nx (vmul vb vb)))
-                    (set! ca (ptr+ ca 16))
-                    (set! cb (ptr+ cb 16))
-                    (set! k (+ k 2))))
-                (set! dres (fadd (vget f64 dx 0) (vget f64 dx 1)))
-                (set! nres (fadd (vget f64 nx 0) (vget f64 nx 1)))
-                (if (< k m)
-                  (let ((sb f64 (load f64 cb 0)))
-                    (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
-                    (set! nres (fadd nres (fmul sb sb)))))))
-            (ret dres nres)))
-        (aarch64
-          (let ((d0 (vec f64 2) (vzero (vec f64 2)))
-                (d1 (vec f64 2) (vzero (vec f64 2)))
-                (d2 (vec f64 2) (vzero (vec f64 2)))
-                (d3 (vec f64 2) (vzero (vec f64 2)))
-                (n0 (vec f64 2) (vzero (vec f64 2)))
-                (n1 (vec f64 2) (vzero (vec f64 2)))
-                (n2 (vec f64 2) (vzero (vec f64 2)))
-                (n3 (vec f64 2) (vzero (vec f64 2)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim8 i64 (and m -8))
-                (dres f64 (f 0.0))
-                (nres f64 (f 0.0)))
-            (while (< k lim8)
-              (let ((vb0 (vec f64 2) (vload (vec f64 2) cb 0)))
-                (set! d0 (vfma (vload (vec f64 2) ca 0) vb0 d0))
-                (set! n0 (vfma vb0 vb0 n0)))
-              (let ((vb1 (vec f64 2) (vload (vec f64 2) cb 16)))
-                (set! d1 (vfma (vload (vec f64 2) ca 16) vb1 d1))
-                (set! n1 (vfma vb1 vb1 n1)))
-              (let ((vb2 (vec f64 2) (vload (vec f64 2) cb 32)))
-                (set! d2 (vfma (vload (vec f64 2) ca 32) vb2 d2))
-                (set! n2 (vfma vb2 vb2 n2)))
-              (let ((vb3 (vec f64 2) (vload (vec f64 2) cb 48)))
-                (set! d3 (vfma (vload (vec f64 2) ca 48) vb3 d3))
-                (set! n3 (vfma vb3 vb3 n3)))
-              (set! ca (ptr+ ca 64))
-              (set! cb (ptr+ cb 64))
-              (set! k (+ k 8)))
-            (set! d0 (vadd d0 d1))
-            (set! d2 (vadd d2 d3))
-            (set! d0 (vadd d0 d2))
-            (set! n0 (vadd n0 n1))
-            (set! n2 (vadd n2 n3))
-            (set! n0 (vadd n0 n2))
-            (while (<= (+ k 2) m)
-              (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
-                (set! d0 (vfma (vload (vec f64 2) ca 0) vb d0))
-                (set! n0 (vfma vb vb n0)))
-              (set! ca (ptr+ ca 16))
-              (set! cb (ptr+ cb 16))
-              (set! k (+ k 2)))
-            (set! dres (fadd (vget f64 d0 0) (vget f64 d0 1)))
-            (set! nres (fadd (vget f64 n0 0) (vget f64 n0 1)))
-            (if (< k m)
-              (let ((sb f64 (load f64 cb 0)))
-                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
-                (set! nres (fadd nres (fmul sb sb)))))
-            (ret dres nres)))
-        (portable
-          (let ((ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (dres f64 (f 0.0))
-                (nres f64 (f 0.0)))
-            (while (< k m)
-              (let ((sb f64 (load f64 cb 0)))
-                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
-                (set! nres (fadd nres (fmul sb sb))))
-              (set! ca (ptr+ ca 8))
-              (set! cb (ptr+ cb 8))
-              (set! k (+ k 1)))
-            (ret dres nres)))))
-
-    ;; Single-pass SSE2 (x86-64) / NEON (AArch64) / scalar fallback fused dot(a,b) and norm2(b) kernel.
-    (routine "rt_pal_f64_dot_norm_sse" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
-      (attrs noguard)
-      (impl
-        (x86-64
-          (let ((d0 (vec f64 2) (vzero (vec f64 2)))
-                (d1 (vec f64 2) (vzero (vec f64 2)))
-                (n0 (vec f64 2) (vzero (vec f64 2)))
-                (n1 (vec f64 2) (vzero (vec f64 2)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim4 i64 (and m -4))
-                (dres f64 (f 0.0))
-                (nres f64 (f 0.0)))
-            (while (< k lim4)
-              (let ((vb0 (vec f64 2) (vload (vec f64 2) cb 0)))
-                (set! d0 (vadd d0 (vmul (vload (vec f64 2) ca 0) vb0)))
-                (set! n0 (vadd n0 (vmul vb0 vb0))))
-              (let ((vb1 (vec f64 2) (vload (vec f64 2) cb 16)))
-                (set! d1 (vadd d1 (vmul (vload (vec f64 2) ca 16) vb1)))
-                (set! n1 (vadd n1 (vmul vb1 vb1))))
-              (set! ca (ptr+ ca 32))
-              (set! cb (ptr+ cb 32))
-              (set! k (+ k 4)))
-            (set! d0 (vadd d0 d1))
-            (set! n0 (vadd n0 n1))
-            (if (<= (+ k 2) m)
-              (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
-                (set! d0 (vadd d0 (vmul (vload (vec f64 2) ca 0) vb)))
-                (set! n0 (vadd n0 (vmul vb vb)))
-                (set! ca (ptr+ ca 16))
-                (set! cb (ptr+ cb 16))
-                (set! k (+ k 2))))
-            (set! dres (fadd (vget f64 d0 0) (vget f64 d0 1)))
-            (set! nres (fadd (vget f64 n0 0) (vget f64 n0 1)))
-            (if (< k m)
-              (let ((sb f64 (load f64 cb 0)))
-                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
-                (set! nres (fadd nres (fmul sb sb)))))
-            (ret dres nres)))
-        (aarch64
-          (let ((d0 (vec f64 2) (vzero (vec f64 2)))
-                (d1 (vec f64 2) (vzero (vec f64 2)))
-                (d2 (vec f64 2) (vzero (vec f64 2)))
-                (d3 (vec f64 2) (vzero (vec f64 2)))
-                (n0 (vec f64 2) (vzero (vec f64 2)))
-                (n1 (vec f64 2) (vzero (vec f64 2)))
-                (n2 (vec f64 2) (vzero (vec f64 2)))
-                (n3 (vec f64 2) (vzero (vec f64 2)))
-                (ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (lim8 i64 (and m -8))
-                (dres f64 (f 0.0))
-                (nres f64 (f 0.0)))
-            (while (< k lim8)
-              (let ((vb0 (vec f64 2) (vload (vec f64 2) cb 0)))
-                (set! d0 (vfma (vload (vec f64 2) ca 0) vb0 d0))
-                (set! n0 (vfma vb0 vb0 n0)))
-              (let ((vb1 (vec f64 2) (vload (vec f64 2) cb 16)))
-                (set! d1 (vfma (vload (vec f64 2) ca 16) vb1 d1))
-                (set! n1 (vfma vb1 vb1 n1)))
-              (let ((vb2 (vec f64 2) (vload (vec f64 2) cb 32)))
-                (set! d2 (vfma (vload (vec f64 2) ca 32) vb2 d2))
-                (set! n2 (vfma vb2 vb2 n2)))
-              (let ((vb3 (vec f64 2) (vload (vec f64 2) cb 48)))
-                (set! d3 (vfma (vload (vec f64 2) ca 48) vb3 d3))
-                (set! n3 (vfma vb3 vb3 n3)))
-              (set! ca (ptr+ ca 64))
-              (set! cb (ptr+ cb 64))
-              (set! k (+ k 8)))
-            (set! d0 (vadd d0 d1))
-            (set! d2 (vadd d2 d3))
-            (set! d0 (vadd d0 d2))
-            (set! n0 (vadd n0 n1))
-            (set! n2 (vadd n2 n3))
-            (set! n0 (vadd n0 n2))
-            (while (<= (+ k 2) m)
-              (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
-                (set! d0 (vfma (vload (vec f64 2) ca 0) vb d0))
-                (set! n0 (vfma vb vb n0)))
-              (set! ca (ptr+ ca 16))
-              (set! cb (ptr+ cb 16))
-              (set! k (+ k 2)))
-            (set! dres (fadd (vget f64 d0 0) (vget f64 d0 1)))
-            (set! nres (fadd (vget f64 n0 0) (vget f64 n0 1)))
-            (if (< k m)
-              (let ((sb f64 (load f64 cb 0)))
-                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
-                (set! nres (fadd nres (fmul sb sb)))))
-            (ret dres nres)))
-        (portable
-          (let ((ca ptr pa)
-                (cb ptr pb)
-                (k i64 0)
-                (dres f64 (f 0.0))
-                (nres f64 (f 0.0)))
-            (while (< k m)
-              (let ((sb f64 (load f64 cb 0)))
-                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
-                (set! nres (fadd nres (fmul sb sb))))
-              (set! ca (ptr+ ca 8))
-              (set! cb (ptr+ cb 8))
-              (set! k (+ k 1)))
-            (ret dres nres)))))
-
-    ;; Box two f64 results in a single 32-byte nursery bump (or single rt_alloc(32) on slow path).
-    (routine "rt_pal_f64_box2" ((x f64) (y f64)) -> (val val)
-      (attrs noguard)
-      (let* ((cur i64 (hp-get))
-             (nxt i64 (+ cur 32)))
-        (if (u<= nxt (hl-get))
-          (progn
-            (hp-set nxt)
-            (let ((pp ptr (i64->ptr cur)))
-              (store i64 pp 0 4312)
-              (store f64 pp 8 x)
-              (store i64 pp 16 4312)
-              (store f64 pp 24 y)
-              (ret (i64->val (or cur 5)) (i64->val (or (+ cur 16) 5)))))
-          (let* ((xb i64 (f64->bits x))
-                 (yb i64 (f64->bits y))
-                 (p i64 (call "rt_alloc" 32))
-                 (pp ptr (i64->ptr p)))
-            (store i64 pp 0 4312)
-            (store i64 pp 8 xb)
-            (store i64 pp 16 4312)
-            (store i64 pp 24 yb)
-            (ret (i64->val (or p 5)) (i64->val (or (+ p 16) 5)))))))
-
-    ;; Builtin (ffi-f64-dot-ptr a-ptr b-ptr n): zero-copy SIMD dot product of two raw double* buffers.
-    ;; Validates n in [0, 2^28] and non-null pointers when n > 0; n == 0 returns 0.0 without dereferencing.
-    (routine "rt_ffi_f64_dot_ptr" ((ap val) (bp val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (!= (tc-load sandbox) 0) (call-void "rt_w1s_chk_cap" 512))
-      (let ((wa i64 (val->i64 ap))
-            (wb i64 (val->i64 bp))
-            (wn i64 (val->i64 nv)))
-        (if (and (== (and (or wa (or wb wn)) 7) 0) (>= (or wa wb) 0))
-          (let ((n i64 (sar wn 3)))
-            (if (or (< n 0) (u> n 268435456))
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-            (if (== n 0) (tailcall "rt_f64_box" (f 0.0)))
-            (let ((a i64 (sar wa 3))
-                  (b i64 (sar wb 3)))
-              (if (or (== a 0) (== b 0))
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-              (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-                (tailcall "rt_f64_box" (call "rt_pal_f64_dot_avx" (i64->ptr a) (i64->ptr b) n))
-                (tailcall "rt_f64_box" (call "rt_pal_f64_dot_sse" (i64->ptr a) (i64->ptr b) n)))))))
-      (let* ((a i64 (call "rt_ffi_val_to_u64" ap))
-             (b i64 (call "rt_ffi_val_to_u64" bp))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (== n 0) (tailcall "rt_f64_box" (f 0.0)))
-        (if (or (== a 0) (== b 0))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-          (tailcall "rt_f64_box" (call "rt_pal_f64_dot_avx" (i64->ptr a) (i64->ptr b) n))
-          (tailcall "rt_f64_box" (call "rt_pal_f64_dot_sse" (i64->ptr a) (i64->ptr b) n)))))
-
-    ;; Builtin (ffi-f64-dot-norm-ptr a-ptr b-ptr n): single-pass SIMD dot(a,b) and norm2(b) returning (values f64 f64).
-    ;; Validates n in [0, 2^28] and non-null pointers when n > 0; n == 0 returns (values 0.0 0.0) without dereferencing.
-    (routine "rt_ffi_f64_dot_norm_ptr" ((ap val) (bp val) (nv val)) -> (val val)
-      (attrs noguard)
-      (if (!= (tc-load sandbox) 0) (call-void "rt_w1s_chk_cap" 512))
-      (let ((wa i64 (val->i64 ap))
-            (wb i64 (val->i64 bp))
-            (wn i64 (val->i64 nv)))
-        (if (and (== (and (or wa (or wb wn)) 7) 0) (>= (or wa wb) 0))
-          (let ((n i64 (sar wn 3)))
-            (if (or (< n 0) (u> n 268435456))
-              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil) (nil))))
-            (if (== n 0) (tailcall "rt_pal_f64_box2" (f 0.0) (f 0.0)))
-            (let ((a i64 (sar wa 3))
-                  (b i64 (sar wb 3)))
-              (if (or (== a 0) (== b 0))
-                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil) (nil))))
-              (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-                (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_avx" (i64->ptr a) (i64->ptr b) n)
-                  (tailcall "rt_pal_f64_box2" d n2))
-                (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_sse" (i64->ptr a) (i64->ptr b) n)
-                  (tailcall "rt_pal_f64_box2" d n2)))))))
-      (let* ((a i64 (call "rt_ffi_val_to_u64" ap))
-             (b i64 (call "rt_ffi_val_to_u64" bp))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil) (nil))))
-        (if (== n 0) (tailcall "rt_pal_f64_box2" (f 0.0) (f 0.0)))
-        (if (or (== a 0) (== b 0))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil) (nil))))
-        (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-          (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_avx" (i64->ptr a) (i64->ptr b) n)
-            (tailcall "rt_pal_f64_box2" d n2))
-          (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_sse" (i64->ptr a) (i64->ptr b) n)
-            (tailcall "rt_pal_f64_box2" d n2)))))
-
-    ;; Builtin (ffi-alloc-buf n): PAL anonymous page-aligned buffer allocation (0 < n <= 256 MiB); returns raw ptr int.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_alloc_buf" ((nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (or (<= n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (let* ((sz i64 (and (+ n 4095) -4096))
-               (m i64 (call "rt_pal_mmap_anon" sz)))
-          (if (or (<= m 0) (u> m -4096))
-            (progn (call-void "rt_gc_oom") (ret (nil))))
-          (tailcall "rt_ffi_u64_to_val" m))))
-
-    ;; Builtin (ffi-free-buf ptr n): PAL munmap of a page-aligned raw buffer allocated via ffi-alloc-buf; returns nil.
-    ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
-    (routine "rt_ffi_free_buf" ((pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (<= n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (let ((sz i64 (and (+ n 4095) -4096)))
-          (call "rt_ffi_ptr_add_raw" p sz)
-          (call "rt_pal_munmap" p sz)
-          (ret (nil)))))
-
-    ;; Builtin (sys-fd-read-ptr fd ptr n): single PAL read retrying EINTR; returns bytes read, 0 on EOF, or -errno.
-    ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
-    (routine "rt_b_sys_fd_read_ptr" ((fdv val) (pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
-             (p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (or (< fd 0) (> fd 2147483647))
-          (tailcall "rt_ffi_i64_to_val" -9))
-        (if (== n 0)
-          (tailcall "rt_ffi_i64_to_val" 0))
-        (call "rt_ffi_ptr_add_raw" p n)
-        (let ((r i64 -4))
-          (while (== r -4)
-            (set! r (call "rt_pal_read" fd p n)))
-          (tailcall "rt_ffi_i64_to_val" r))))
-
-    ;; Builtin (sys-fd-read-exact-ptr fd ptr n): loop PAL read retrying EINTR until n bytes read; returns n, 0 on clean EOF, -1 on truncated EOF, or -errno.
-    ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
-    (routine "rt_b_sys_fd_read_exact_ptr" ((fdv val) (pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
-             (p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (or (< fd 0) (> fd 2147483647))
-          (tailcall "rt_ffi_i64_to_val" -9))
-        (if (== n 0)
-          (tailcall "rt_ffi_i64_to_val" 0))
-        (call "rt_ffi_ptr_add_raw" p n)
-        (let ((got i64 0))
-          (while (< got n)
-            (let ((r i64 (call "rt_pal_read" fd (+ p got) (- n got))))
-              (if (== r -4) (continue))
-              (if (< r 0) (tailcall "rt_ffi_i64_to_val" r))
-              (if (== r 0)
-                (if (== got 0)
-                  (tailcall "rt_ffi_i64_to_val" 0)
-                  (tailcall "rt_ffi_i64_to_val" -1)))
-              (set! got (+ got r))))
-          (tailcall "rt_ffi_i64_to_val" got))))
-
-    ;; Builtin (sys-fd-write-ptr fd ptr n): loop PAL write retrying EINTR until all n bytes written; returns n or -errno.
-    ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
-    (routine "rt_b_sys_fd_write_ptr" ((fdv val) (pv val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
-             (p i64 (call "rt_ffi_val_to_u64" pv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (== p 0)
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (or (< fd 0) (> fd 2147483647))
-          (tailcall "rt_ffi_i64_to_val" -9))
-        (if (== n 0)
-          (tailcall "rt_ffi_i64_to_val" 0))
-        (call "rt_ffi_ptr_add_raw" p n)
-        (let ((sent i64 0))
-          (while (< sent n)
-            (let ((w i64 (call "rt_pal_write" fd (+ p sent) (- n sent))))
-              (if (== w -4) (continue))
-              (if (< w 0) (tailcall "rt_ffi_i64_to_val" w))
-              (if (== w 0) (tailcall "rt_ffi_i64_to_val" -5))
-              (set! sent (+ sent w))))
-          (tailcall "rt_ffi_i64_to_val" sent))))
-   ))
-
-;; Return linearizable --lib lifecycle routines (rt_lib_lifecycle_lock, init, attach, detach, shutdown, last_error).
-(def xa-air-rt-pal-lib-routines ()
-  '(
-    ;; Return the Alien C-ABI version number (1).
-    (routine "rt_lib_abi_version" () -> (i64)
-      (attrs noguard no-tc)
-      (ret 1))
-
-    ;; Acquire the global --lib lifecycle CAS spinlock (noguard, host-ABI safe).
-    (routine "rt_lib_lock_acquire" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (let ((lp ptr (i64->ptr (sym-addr "rt_lib_lifecycle_lock"))))
-            (while (== 1 1)
-              (let-mv ((old i64) (ok b1)) (cas i64 lp 0 0 1)
-                (if ok (break)))
-              (spin-hint))))))
-
-    ;; Release the global --lib lifecycle CAS spinlock.
-    (routine "rt_lib_lock_release" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_lifecycle_lock")) 0 0))))
-
-    ;; Copy a NUL-terminated C string from src_i into static rt_lib_init_errbuf (max 255 bytes).
-    (routine "rt_lib_set_init_err" ((src_i i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (let ((dst i64 (sym-addr "rt_lib_init_errbuf"))
-                (i i64 0))
-            (if (!= src_i 0)
-              (while (< i 255)
-                (let ((b i8 (load i8 (i64->ptr (+ src_i i)) 0)))
-                  (if (== (zext i64 b) 0) (break))
-                  (store i8 (i64->ptr (+ dst i)) 0 b)
-                  (set! i (+ i 1)))))
-            (store i8 (i64->ptr (+ dst i)) 0 (trunc i8 0))))))
-
-    ;; Unmap every tracked permanent allocator slab linked from rt_perm_chunk_head and reset perm pointers (no-TC).
-    (routine "rt_lib_free_perm_slabs" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (let ((cur i64 (load i64 (i64->ptr (sym-addr "rt_perm_chunk_head")) 0)))
-            (while (!= cur 0)
-              (let ((nxt i64 (load i64 (i64->ptr cur) 0))
-                    (sz i64 (load i64 (i64->ptr cur) 8)))
-                (call-void "rt_pal_munmap_raw" cur sz)
-                (set! cur nxt)))
-            (store i64 (i64->ptr (sym-addr "rt_perm_chunk_head")) 0 0)
-            (store i64 (i64->ptr (sym-addr "rt_perm_ptr")) 0 0)
-            (store i64 (i64->ptr (sym-addr "rt_perm_end")) 0 0)))))
-
-    ;; Unmap a work-steal scratch heap's nursery, old-gen and remset (descriptor at sc; the descriptor itself lives in
-    ;; perm memory). no-TC, so alien_lib_shutdown and rt_lib_tc_free can release scratch heaps on host gs:/x28.
-    (routine "rt_lib_free_scratch" ((sc i64)) -> ()
-      (attrs noguard no-tc)
-      (if (== sc 0) (ret))
-      (let ((ns i64 (load i64 (i64->ptr sc) 0))
-            (nsz i64 (load i64 (i64->ptr sc) 16))
-            (os i64 (load i64 (i64->ptr sc) 24))
-            (oe i64 (load i64 (i64->ptr sc) 32))
-            (rb i64 (load i64 (i64->ptr sc) 48))
-            (rcap i64 (load i64 (i64->ptr sc) 56))
-            (nc i64 (load i64 (i64->ptr (+ sc 2152)) 0)))
-        (if (and (!= ns 0) (> nsz 0)) (call-void "rt_pal_munmap_raw" ns nsz))
-        (if (and (!= os 0) (u> oe os)) (call-void "rt_pal_munmap_raw" os (- oe os)))
-        (if (and (!= rb 0) (> rcap 0)) (call-void "rt_pal_munmap_raw" rb (shl rcap 3)))
-        ;; Unmap every 16 KiB small-message slab chunk recorded at [sc+2160..2671] by rt_w2p_smsg_alloc.
-        (if (u> nc 64) (set! nc 64))
-        (let ((ci i64 0))
-          (while (< ci nc)
-            (let* ((slot i64 (+ (+ sc 2160) (shl ci 3)))
-                   (ch i64 (load i64 (i64->ptr slot) 0)))
-              (if (!= ch 0)
-                (progn
-                  (store i64 (i64->ptr slot) 0 0)
-                  (call-void "rt_pal_munmap_raw" ch 16384))))
-            (set! ci (+ ci 1))))
-        (store i64 (i64->ptr sc) 0 0)
-        (store i64 (i64->ptr sc) 8 0)
-        (store i64 (i64->ptr sc) 24 0)
-        (store i64 (i64->ptr sc) 32 0)
-        (store i64 (i64->ptr sc) 48 0)
-        (store i64 (i64->ptr sc) 56 0)
-        (store i64 (i64->ptr (+ sc 2136)) 0 0)
-        (store i64 (i64->ptr (+ sc 2144)) 0 0)
-        (store i64 (i64->ptr (+ sc 2152)) 0 0)))
-
-    ;; Release a chain (node+0 links, 0 or the closed sentinel 1 ends it) of actor message nodes without a TC:
-    ;; plain message pages are unmapped; nodes whose flags still own shared payloads (xfer refs, shared bins,
-    ;; futures, remote pending bytes) move to rt_lib_orphan_msgs for rt_lib_drain_orphans (TC context).
-    (routine "rt_lib_release_msgs" ((head i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (let ((cur i64 head)
-                (oh ptr (i64->ptr (sym-addr "rt_lib_orphan_msgs"))))
-            (while (and (!= cur 0) (!= cur 1))
-              (let ((nxt i64 (load i64 (i64->ptr cur) 0))
-                    (fl i64 (load i64 (i64->ptr cur) 16))
-                    (ab i64 (load i64 (i64->ptr cur) 8)))
-                (if (!= (and fl 3746994889972252672) 0)
-                  (let ((done i64 0))
-                    (while (== done 0)
-                      (let ((old i64 (load-acq i64 oh 0)))
-                        (store i64 (i64->ptr cur) 0 old)
-                        (let-mv ((o2 i64) (ok b1)) (cas i64 oh 0 old cur)
-                          (if ok (set! done 1))))))
-                  (if (> ab 0) (call-void "rt_pal_munmap_raw" cur ab)))
-                (set! cur nxt))))
-          (ret))))
-
-    ;; Free the actor messages rt_lib_release_msgs deferred, with the full rt_w2p_msg_free payload cleanup (TC
-    ;; context; called by rt_w2p_reap_dead_threads).
-    (routine "rt_lib_drain_orphans" () -> ()
-      (attrs noguard)
-      (impl
-        (static (ret))
-        (portable
-          (let ((oh ptr (i64->ptr (sym-addr "rt_lib_orphan_msgs"))))
-            (if (== (load-acq i64 oh 0) 0) (ret))
-            (let ((cur i64 (xchg i64 oh 0 0)))
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                  (call-void "rt_w2p_msg_free" cur)
-                  (set! cur nxt)))))
-          (ret))))
-
-    ;; Unmap every message still deferred on rt_lib_orphan_msgs without a TC (alien_lib_shutdown teardown; shared
-    ;; payloads they still reference die with the library). Only page-granular nodes are unmapped: slab nodes and
-    ;; larger frames (>= 4 KiB on x86-64, >= 16 KiB on AArch64, see rt_w2p_msg_alloc); a 256-byte small-message node
-    ;; lives inside a shared 16 KiB small-message chunk, which a node-sized munmap would tear out from under its siblings.
-    (routine "rt_lib_free_orphans_raw" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (let ((cur i64 (xchg i64 (i64->ptr (sym-addr "rt_lib_orphan_msgs")) 0 0))
-                (nsz i64 (if (== (arch-id) 1) 16384 4096)))
-            (while (!= cur 0)
-              (let ((nxt i64 (load i64 (i64->ptr cur) 0))
-                    (ab i64 (load i64 (i64->ptr cur) 8)))
-                (if (>= ab nsz) (call-void "rt_pal_munmap_raw" cur ab))
-                (set! cur nxt))))
-          (ret))))
-
-    ;; Retire the implicit actor of a host thread whose TC is being released (no-TC): unlink it from rt_actor_buckets
-    ;; (the rt_w2p_actor_unlink protocol, act+8 left intact for concurrent lock-free lookups) so its pid stops
-    ;; resolving, mark it dead under its monitor lock, close the mailbox (act+16 = 1, the sentinel senders check) and
-    ;; release the stash and every pending message. Monitors of a detached host thread get no (down ...) notice.
-    (routine "rt_lib_actor_detach" ((act i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (if (== act 0) (ret))
-          (let* ((ap ptr (i64->ptr act))
-                 (lid i64 (and (load i64 ap 0) 4294967295))
-                 (alp ptr (i64->ptr (sym-addr "rt_actor_lock")))
-                 (slot ptr (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and lid 1023) 3))))
-                 (mlp ptr (i64->ptr (+ act 48))))
-            (while (!= (xchg i64 alp 0 1) 0)
-              (spin-hint))
-            (let ((cur i64 (load i64 slot 0))
-                  (prev i64 0))
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 8)))
-                  (if (== cur act)
-                    (progn
-                      (if (== prev 0)
-                        (store-rel i64 slot 0 nxt)
-                        (store-rel i64 (i64->ptr prev) 8 nxt))
-                      (break)))
-                  (set! prev cur)
-                  (set! cur nxt))))
-            (store-rel i64 alp 0 0)
-            (while (!= (xchg i64 mlp 0 1) 0)
-              (spin-hint))
-            (store-rel i64 ap 40 0)
-            (store-rel i64 mlp 0 0)
-            (let ((stash i64 (load i64 ap 24)))
-              (store i64 ap 24 0)
-              (call-void "rt_lib_release_msgs" stash))
-            (call-void "rt_lib_release_msgs" (xchg i64 ap 16 1)))
-          (ret))))
-
-    ;; Release all heap regions, weak tables, nested steal scratch (TC+69640), and the TC mapping itself for an explicit
-    ;; tc pointer (no-TC; does NOT touch rt_lib_tc_count). A host thread's still-live implicit actor (TC+264) is
-    ;; retired and c-str buffers still linked on TC[70064] are unmapped first (arena nodes live inside the TC).
-    (routine "rt_lib_tc_free" ((tc i64)) -> ()
-      (attrs noguard no-tc)
-      (if (== tc 0) (ret))
-      (if (!= (load i64 (i64->ptr (+ tc 70048)) 0) 0)
-        (progn
-          (store i64 (i64->ptr (+ tc 70048)) 0 0)
-          (call-void "rt_lib_err_active_add" -1)))
-      (let ((act i64 (load i64 (i64->ptr (+ tc 264)) 0)))
-        (if (and (!= act 0) (!= (load-acq i64 (i64->ptr act) 40) 0))
-          (call-void "rt_lib_actor_detach" act))
-        (store i64 (i64->ptr (+ tc 264)) 0 0))
-      (let ((cur i64 (load i64 (i64->ptr (+ tc 70064)) 0)))
-        (store i64 (i64->ptr (+ tc 70064)) 0 0)
-        (while (!= cur 0)
-          (let ((nxt i64 (load i64 (i64->ptr cur) 0))
-                (sz i64 (load i64 (i64->ptr cur) 8)))
-            (if (!= sz 0) (call-void "rt_pal_munmap_raw" cur sz))
-            (set! cur nxt))))
-      (call-void "rt_w2p_sbin_release_all_tc" tc 1)
-      (call-void "rt_w1s_fut_weak_release_all" tc 1)
-      (call-void "rt_lib_free_scratch" (load i64 (i64->ptr (+ tc 69640)) 0))
-      (let ((rb i64 (load i64 (i64->ptr (+ tc 120)) 0))
-            (rcap i64 (load i64 (i64->ptr (+ tc 136)) 0)))
-        (if (and (!= rb 0) (> rcap 0))
-          (call-void "rt_pal_munmap_raw" rb (shl rcap 3))))
-      (let ((os i64 (load i64 (i64->ptr (+ tc 40)) 0))
-            (oe i64 (load i64 (i64->ptr (+ tc 48)) 0)))
-        (if (and (!= os 0) (u> oe os))
-          (call-void "rt_pal_munmap_raw" os (- oe os))))
-      (let ((as i64 (load i64 (i64->ptr (+ tc 64)) 0))
-            (ae i64 (load i64 (i64->ptr (+ tc 72)) 0)))
-        (if (and (!= as 0) (u> ae as))
-          (call-void "rt_pal_munmap_raw" as (- ae as))))
-      (let ((ns i64 (load i64 (i64->ptr (+ tc 16)) 0))
-            (ne i64 (load i64 (i64->ptr (+ tc 24)) 0)))
-        (if (and (!= ns 0) (u> ne ns))
-          (call-void "rt_pal_munmap_raw" ns (- ne ns))))
-      ;; Unmap TC last via call.ext.raw munmap (131072 bytes = 128 KiB TC); zero tc accesses after this point.
-      (call-void "rt_pal_munmap_raw" tc 131072))
-
-    ;; pthread_key destructor invoked on host thread exit (host gs:/x28): frees tc, then decrements rt_lib_tc_count under lock.
-    (routine "rt_lib_tc_destroy" ((tc i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (if (== tc 0) (ret))
-          (call-void "rt_lib_tc_free" tc)
-          (call-void "rt_lib_lock_acquire")
-          (let* ((cp ptr (i64->ptr (sym-addr "rt_lib_tc_count")))
-                 (c i64 (load i64 cp 0)))
-            (if (> c 0) (store i64 cp 0 (- c 1))))
-          (call-void "rt_lib_lock_release"))))
-
-    ;; Allocate and initialize a fresh 128 KiB TC + 4 MiB nursery for a --lib thread (no-TC, host gs:/x28). Returns tc or 0.
-    (routine "rt_lib_alloc_tc_raw" ((non_main i64)) -> (i64)
-      (attrs noguard no-tc)
-      (let ((tc i64 (call "rt_pal_mmap_anon_raw" 131072)))
-        (if (or (<= tc 0) (u> tc -4096))
-          (ret 0))
-        (let ((nur i64 (call "rt_pal_mmap_anon_raw" 4194304)))
-          (if (or (<= nur 0) (u> nur -4096))
-            (progn
-              (call-void "rt_pal_munmap_raw" tc 131072)
-              (ret 0)))
-          (store i64 (i64->ptr tc) 0 tc)
-          (store i64 (i64->ptr (+ tc 16)) 0 nur)
-          (store i64 (i64->ptr (+ tc 24)) 0 (+ nur 4194304))
-          (store i64 (i64->ptr (+ tc 32)) 0 4194304)
-          (store i64 (i64->ptr (+ tc 80)) 0 4194304)
-          (store i64 (i64->ptr (+ tc 272)) 0 non_main)
-          (store i64 (i64->ptr (+ tc 320)) 0 3) ;; --lib contained trap mode
-          (store i64 (i64->ptr (+ tc 70016)) 0 nur)
-          (store i64 (i64->ptr (+ tc 70024)) 0 (+ nur 4194304))
-          (let ((slim i64 (call "rt_pal_stack_limit_raw")))
-            (store i64 (i64->ptr (+ tc 504)) 0 slim))
-          (ret tc))))
-
-    ;; Initialize the main TC with the entrypoint's nursery size (--gc-size; also published as rt_semi_size, which sizes
-    ;; the nurseries of pool workers, actors and node threads), then install static roots and CLI args.
-    (routine "rt_init_main_tc" ((argc i64) (argv i64) (nursery_bytes i64)) -> ()
-      (attrs noguard)
-      (let ((nur i64 (call "rt_pal_mmap_anon_raw" nursery_bytes)))
-        (if (or (<= nur 0) (u> nur -4096))
-          (call-void "rt_pal_exit" 1))
-        (store-rel i64 (i64->ptr (sym-addr "rt_semi_size")) 0 nursery_bytes)
-        (let ((end i64 (+ nur nursery_bytes)))
-          (tc-store nursery-start nur)
-          (tc-store nursery-end end)
-          (tc-store nursery-size nursery_bytes)
-          (tc-store semi-size nursery_bytes)
-          (tc-store ffi-saved-hp nur)
-          (tc-store ffi-saved-hl end)
-          (hp-set nur)
-          (hl-set end))
-        (store i64 (i64->ptr (sym-addr "rt_cli_argc")) 0 argc)
-        (store i64 (i64->ptr (sym-addr "rt_cli_argv")) 0 argv)
-        (store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0 -7046029254386353131)
-        (let ((tab i64 (call "rt_pal_mmap_anon_raw" 131072)))
-          (if (or (<= tab 0) (u> tab -4096))
-            (call-void "rt_pal_exit" 1))
-          (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab))
-        (store i64 (i64->ptr (sym-addr "rt_val_empty_str")) 0 (+ (sym-addr "rt_str_empty") 2))
-        (let ((tv val (call "rt_intern_buf" (+ (- (val->i64 (data "rt_d_sym_t")) 2) 16) 1)))
-          (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv))
-        (tc-store ffi-saved-hp (hp-get))
-        (tc-store ffi-saved-hl (hl-get))
-        ;; Standalone main TC is runtime-owned (matches rt_pal_pthread_trampoline_prep / rt_lib_thr_key_set):
-        ;; export-c / callback trampolines must use the reentrant path that preserves outer frames and sets TC[320]=3.
-        (tc-store ffi-tramp-prev 1)))
-
-    ;; Run library one-time global initialization on an active Alien TC (called via rt_lib_run_init_on_tc under a catch frame).
-    (routine "rt_lib_init_globals_on_tc" () -> ()
-      (attrs noguard)
-      (store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0 -7046029254386353131)
-      (let ((tab i64 (call "rt_pal_mmap_anon_raw" 131072)))
-        (if (or (<= tab 0) (u> tab -4096))
-          (progn (call-void "rt_gc_oom") (ret)))
-        (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab))
-      (store i64 (i64->ptr (sym-addr "rt_val_empty_str")) 0 (+ (sym-addr "rt_str_empty") 2))
-      (let ((tv val (call "rt_intern_buf" (+ (- (val->i64 (data "rt_d_sym_t")) 2) 16) 1)))
-        (store val (i64->ptr (sym-addr "rt_val_t")) 0 tv))
-      (call-void "xa_init_program")
-      (call-void "rt_freeze_const_globals"))
-
-    ;; Release the library's shared globals once no runtime thread can touch them (no-TC): the symbol table, deferred
-    ;; actor messages, perm slabs (actors, pool descriptors) and the Darwin futex parking table.
-    (routine "rt_lib_release_globals" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (portable
-          (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
-            (if (!= sb 0)
-              (progn
-                (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0)
-                (call-void "rt_pal_munmap_raw" sb 131072))))
-          (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0)
-          (call-void "rt_lib_free_orphans_raw")
-          (call-void "rt_lib_free_perm_slabs")
-          (call-void "rt_pal_futex_table_destroy")
-          (ret))))
-
-    ;; Roll back a failed initialization (no-TC, state 2): stop every runtime thread the user init code started (actors,
-    ;; node threads, the work-steal pool) BEFORE freeing anything they use, free the temporary init TC (itc, or 0),
-    ;; then release the shared globals. Returns -1, or -3 when a runtime thread did not stop in time: the globals stay
-    ;; mapped (no use-after-free by the live thread) and alien_lib_shutdown retries the stop before releasing them.
-    ;; --acr --lib libraries roll back through rt_acr_lib_init_rollback, which joins every ACR thread first.
-    (routine "rt_lib_init_rollback" ((itc i64)) -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret -1))
-        (acr-lib (tailcall "rt_acr_lib_init_rollback" itc))
-        (portable
-          (let ((src i64 (call "rt_lib_stop_threads")))
-            (if (!= itc 0) (call-void "rt_lib_tc_free" itc))
-            (if (!= src 0) (ret -3))
-            (call-void "rt_lib_release_globals")
-            (ret -1)))))
-
-    ;; Run init steps 0..3 WITHOUT rt_lib_lifecycle_lock (rt_lib_init_state == 2, owned by the calling thread): CPU
-    ;; probe, Darwin futex table, xa_init_program + const freeze on a temporary TC, then pthread_key_create. User
-    ;; top-level code may call C that re-enters export-c here without deadlocking. Returns 0; on failure
-    ;; rt_lib_init_errbuf is set and rt_lib_init_rollback returns -1 (fully rolled back) or -3 (a runtime thread
-    ;; started by init code outlived the rollback). The caller publishes the terminal state under the lock.
-    (routine "rt_lib_do_init" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret -1))
-        (portable
-          ;; Step 0: Probe FSGSBASE hardware support on x86-64 Linux.
-          (call-void "rt_pal_init_fsgsbase")
-          ;; Step 1: Initialize Darwin 64-bucket futex parking table (no-op returning 0 on Linux).
-          (let ((frc i64 (call "rt_pal_futex_table_init")))
-            (if (!= frc 0)
-              (progn
-                (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-                (ret -1))))
-          ;; Step 2: Run xa_init_program + rt_freeze_const_globals on a temporary TC under a catch frame.
-          (let ((itc i64 (call "rt_lib_alloc_tc_raw" 1)))
-            (if (== itc 0)
-              (progn
-                (call-void "rt_pal_futex_table_destroy")
-                (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-                (ret -1)))
-            (let ((irc i64 (call "rt_lib_run_init_on_tc" itc)))
-              (if (!= irc 0)
-                (progn
-                  (if (!= (zext i64 (load i8 (i64->ptr (+ itc 65536)) 0)) 0)
-                    (call-void "rt_lib_set_init_err" (+ itc 65536))
-                    (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16)))
-                  (ret (call "rt_lib_init_rollback" itc)))))
-            (call-void "rt_lib_tc_free" itc))
-          ;; Step 3: Create pthread_key BEFORE publishing ready state (Class 2 error code).
-          (let ((krc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_key_create" 0 (sym-addr "rt_lib_tc_key")
-                                               (sym-addr "rt_lib_tc_destroy"))))))
-            (if (!= krc 0)
-              (progn
-                (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-                (ret (call "rt_lib_init_rollback" 0)))))
-          (ret 0))))
-
-    ;; Drive library initialization to a terminal state, never holding rt_lib_lifecycle_lock across user init: the first
-    ;; caller moves 0 -> 2 (initializing, owner = pthread_self) under the lock, runs rt_lib_do_init unlocked, then
-    ;; publishes 1 (ready), -1 (failed, rolled back) or -3 (failed, a runtime thread outlived the rollback). Other
-    ;; threads back off until the state settles; a re-entrant call from the initializing thread fails closed instead of
-    ;; deadlocking. Returns 0 when ready, else -1.
-    (routine "rt_lib_ensure_init" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret -1))
-        (portable
-          (let ((spins i64 0))
-            (while (== 1 1)
-              (call-void "rt_lib_lock_acquire")
-              (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
-                (if (== st 1)
-                  (progn (call-void "rt_lib_lock_release") (ret 0)))
-                (if (== st 0)
-                  (progn
-                    (store i64 (i64->ptr (sym-addr "rt_lib_init_owner")) 0 (call-ext-raw "pthread_self" 0))
-                    (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 2)
-                    (call-void "rt_lib_lock_release")
-                    (let ((rc i64 (call "rt_lib_do_init")))
-                      (call-void "rt_lib_lock_acquire")
-                      (store i64 (i64->ptr (sym-addr "rt_lib_init_owner")) 0 0)
-                      (if (== rc 0)
-                        (progn
-                          ;; Step 4: publish multicore + frozen flags, clear the init error, commit ready (1).
-                          (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)
-                          (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
-                          (store i8 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 (trunc i8 0))
-                          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1))
-                        (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 rc))
-                      (call-void "rt_lib_lock_release")
-                      (ret (if (== rc 0) 0 -1)))))
-                (if (== st 2)
-                  (progn
-                    (if (== (load i64 (i64->ptr (sym-addr "rt_lib_init_owner")) 0) (call-ext-raw "pthread_self" 0))
-                      (progn
-                        (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_reent")) 2) 16))
-                        (call-void "rt_lib_lock_release")
-                        (ret -1)))
-                    (call-void "rt_lib_lock_release")
-                    (if (< spins 64)
-                      (spin-hint)
-                      (call-void "rt_pal_sched_yield_raw"))
-                    (set! spins (+ spins 1))
-                    (continue)))
-                ;; -1 (init failed) keeps its message; -2 (shut down) and 3 (stopping) report the shutdown.
-                (if (or (== st -2) (== st 3))
-                  (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_shutdown_msg")) 2) 16)))
-                (call-void "rt_lib_lock_release")
-                (ret -1)))
-            (ret -1)))))
-
-    ;; Public C-ABI <pfx>alien_lib_init(): idempotent; returns 0 once the library is ready, -1 on failure or after shutdown.
-    (routine "rt_lib_init" () -> (i64)
-      (attrs noguard no-tc)
-      (tailcall "rt_lib_ensure_init"))
-
-    ;; Fast lock-free + slow locked thread-TC acquisition for export-c trampolines. Returns attached TC pointer or 0 on error.
-    (routine "rt_lib_attach_tc" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret 0))
-        (portable
-          ;; Fast path (zero locks) when library is already ready and thread already has a TC in TLS.
-          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-            (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
-                   (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
-              (if (!= tc 0) (ret tc))))
-          ;; Slow path: settle initialization first (unlocked), then attach under rt_lib_lifecycle_lock.
-          (if (!= (call "rt_lib_ensure_init") 0) (ret 0))
-          (call-void "rt_lib_lock_acquire")
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-            (progn
-              (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_stopping_msg")) 2) 16))
-              (call-void "rt_lib_lock_release")
-              (ret 0)))
-          (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
-                 (tc0 i64 (call-ext-raw "pthread_getspecific" 0 key)))
-            (if (!= tc0 0)
-              (progn (call-void "rt_lib_lock_release") (ret tc0)))
-            (let ((tc i64 (call "rt_lib_alloc_tc_raw" 1)))
-              (if (== tc 0)
-                (progn
-                  (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
-                  (call-void "rt_lib_lock_release")
-                  (ret 0)))
-              (let ((src i64 (sext i64 (trunc i32 (call-ext-raw "pthread_setspecific" 0 key tc)))))
-                (if (!= src 0)
-                  (progn
-                    ;; Must NOT decrement rt_lib_tc_count on pthread_setspecific failure.
-                    (call-void "rt_lib_tc_free" tc)
-                    (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
-                    (call-void "rt_lib_lock_release")
-                    (ret 0))))
-              (let ((cp ptr (i64->ptr (sym-addr "rt_lib_tc_count"))))
-                (store i64 cp 0 (+ (load i64 cp 0) 1)))
-              (call-void "rt_lib_lock_release")
-              (ret tc))))))
-
-    ;; Public C-ABI <pfx>alien_lib_thread_detach(): detaches calling thread's TC while keeping tc_count>=1 during rt_lib_tc_free.
-    ;; Refuses (-1) inside an active export-c frame and on library-owned actor threads (TC+70072 marker), whose TC the
-    ;; runtime itself owns and reclaims when the actor exits.
-    (routine "rt_lib_thread_detach" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret 0))
-        (portable
-          (call-void "rt_lib_lock_acquire")
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-            (progn (call-void "rt_lib_lock_release") (ret 0)))
-          (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
-                 (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
-            (if (== tc 0)
-              (progn (call-void "rt_lib_lock_release") (ret 0)))
-            ;; Refuse detach while reentrantly inside an active export-c frame (ffi-depth != 0) or on a runtime thread.
-            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
-              (progn (call-void "rt_lib_lock_release") (ret -1)))
-            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "pthread_setspecific" 0 key 0)))))
-              (if (!= rc 0)
-                (progn (call-void "rt_lib_lock_release") (ret -1))))
-            ;; Release lock WITHOUT decrementing rt_lib_tc_count yet so shutdown cannot race rt_lib_tc_free.
-            (call-void "rt_lib_lock_release")
-            (call-void "rt_lib_tc_free" tc)
-            (call-void "rt_lib_lock_acquire")
-            (let* ((cp ptr (i64->ptr (sym-addr "rt_lib_tc_count")))
-                   (c i64 (load i64 cp 0)))
-              (if (> c 0) (store i64 cp 0 (- c 1))))
-            (call-void "rt_lib_lock_release")
-            (ret 0)))))
-
-    ;; No-TC sched_yield for lifecycle back-off loops on host gs:/x28 (libSystem on Apple, raw syscall on Linux).
-    (routine "rt_pal_sched_yield_raw" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (apple
-          (call-ext-raw-void "sched_yield" 0))
-        (portable
-          (sys-void sched_yield))))
-
-    ;; Register a library-created actor thread's own TC as its rt_lib_tc_key value (nested C->Alien callbacks reuse it)
-    ;; and mark it runtime-owned (TC+70072) so alien_lib_thread_detach() never frees it (Linux --lib/.o only).
-    (routine "rt_lib_thr_key_set" ((tc i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (linux
-          (store i64 (i64->ptr (+ tc 70072)) 0 1)
-          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-            (call-ext-raw-void "pthread_setspecific" 0 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc))
-          (ret))
-        (portable (ret))))
-
-    ;; Clear an exiting runtime thread's rt_lib_tc_key value when it is the thread's own runtime-owned TC (so the TLS
-    ;; destructor never frees it); a TC the thread attached separately stays registered and is freed by that destructor.
-    (routine "rt_lib_thr_key_clear" ((tc i64)) -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (linux
-          (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
-            (if (or (== st 1) (== st 3))
-              (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
-                (if (== (call-ext-raw "pthread_getspecific" 0 key) tc)
-                  (call-ext-raw-void "pthread_setspecific" 0 key 0)))))
-          (ret))
-        (portable (ret))))
-
-    ;; Trap the calling runtime thread once alien_lib_shutdown started stopping library threads (Linux, Apple and
-    ;; Android --lib/.o): blocked receivers, spawn, and node readers unwind through their normal exit paths.
-    (routine "rt_lib_stop_check" () -> ()
-      (attrs noguard)
-      (impl
-        (static (ret))
-        (linux
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
-            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
-          (ret))
-        (apple
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
-            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
-          (ret))
-        (android
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
-            (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
-          (ret))
-        (portable (ret))))
-
-    ;; Wake every registered actor mailbox (bump the act+32 futex word like a producer, then FUTEX_WAKE, or a broadcast
-    ;; on its Apple futex bucket) so receivers parked in recv observe rt_lib_stopping. No-TC: spins on rt_actor_lock
-    ;; directly.
-    (routine "rt_lib_wake_actors" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (linux
-          (let ((alp i64 (sym-addr "rt_actor_lock"))
-                (bkts i64 (sym-addr "rt_actor_buckets"))
-                (b i64 0))
-            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
-              (spin-hint))
-            (while (< b 1024)
-              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
-                (while (!= cur 0)
-                  (xadd i64 (i64->ptr cur) 32 2)
-                  (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
-                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
-              (set! b (+ b 1)))
-            (store-rel i64 (i64->ptr alp) 0 0))
-          (ret))
-        ;; Android: Linux kernel futexes, exactly as on Linux.
-        (android
-          (let ((alp i64 (sym-addr "rt_actor_lock"))
-                (bkts i64 (sym-addr "rt_actor_buckets"))
-                (b i64 0))
-            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
-              (spin-hint))
-            (while (< b 1024)
-              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
-                (while (!= cur 0)
-                  (xadd i64 (i64->ptr cur) 32 2)
-                  (sys-void futex (+ cur 32) 129 2147483647 0 0 0)
-                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
-              (set! b (+ b 1)))
-            (store-rel i64 (i64->ptr alp) 0 0))
-          (ret))
-        (apple
-          (let ((alp i64 (sym-addr "rt_actor_lock"))
-                (bkts i64 (sym-addr "rt_actor_buckets"))
-                (b i64 0))
-            (while (!= (xchg i64 (i64->ptr alp) 0 1) 0)
-              (spin-hint))
-            (while (< b 1024)
-              (let ((cur i64 (load-acq i64 (i64->ptr (+ bkts (shl b 3))) 0)))
-                (while (!= cur 0)
-                  (xadd i64 (i64->ptr cur) 32 2)
-                  (call-void "rt_pal_futex_wake" (+ cur 32) 2147483647)
-                  (set! cur (load-acq i64 (i64->ptr cur) 8))))
-              (set! b (+ b 1)))
-            (store-rel i64 (i64->ptr alp) 0 0))
-          (ret))
-        (portable (ret))))
-
-    ;; Evict every node connection still in its authentication handshake (rt_hs_slots, the rt_w2p_hs_reg protocol: mark
-    ;; the slot evicting, shut the socket down, mark it evicted) so a stalled peer cannot hold its reader thread inside a
-    ;; 5 s receive window while alien_lib_shutdown waits. No-TC, raw syscalls (libSystem shutdown on Apple) only.
-    (routine "rt_lib_evict_handshakes" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (linux
-          (let ((slots i64 (sym-addr "rt_hs_slots"))
-                (e_bit i64 (shl 1 40))
-                (i i64 0))
-            (while (< i 32)
-              (let* ((sp i64 (+ slots (shl i 3)))
-                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
-                (if (and (!= cur 0) (u< cur e_bit))
-                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
-                    (if ok
-                      (progn
-                        (sys-void shutdown (- cur 1) 2)
-                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
-              (set! i (+ i 1))))
-          (ret))
-        (android
-          (let ((slots i64 (sym-addr "rt_hs_slots"))
-                (e_bit i64 (shl 1 40))
-                (i i64 0))
-            (while (< i 32)
-              (let* ((sp i64 (+ slots (shl i 3)))
-                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
-                (if (and (!= cur 0) (u< cur e_bit))
-                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
-                    (if ok
-                      (progn
-                        (sys-void shutdown (- cur 1) 2)
-                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
-              (set! i (+ i 1))))
-          (ret))
-        (apple
-          (let ((slots i64 (sym-addr "rt_hs_slots"))
-                (e_bit i64 (shl 1 40))
-                (i i64 0))
-            (while (< i 32)
-              (let* ((sp i64 (+ slots (shl i 3)))
-                     (cur i64 (load-acq i64 (i64->ptr sp) 0)))
-                (if (and (!= cur 0) (u< cur e_bit))
-                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 cur (or cur e_bit))
-                    (if ok
-                      (progn
-                        (sys-void shutdown (- cur 1) 2)
-                        (store-rel i64 (i64->ptr sp) 0 (or cur (shl 1 41))))))))
-              (set! i (+ i 1))))
-          (ret))
-        (portable (ret))))
-
-    ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
-    ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node. An
-    ;; Apple or Android node without a joinable handle (a detached ACR thread) is freed only once its pthread
-    ;; trampoline published the [tc+192] exit flag, its last access to the TC.
-    (routine "rt_lib_reap_all" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (linux
-          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
-                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
-            (while (!= (xchg i64 lk 0 1) 0)
-              (spin-hint))
-            (let ((cur i64 (load i64 hd 0)))
-              (store i64 hd 0 0)
-              (store-rel i64 lk 0 0)
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
-                      (sb i64 (load i64 (i64->ptr cur) 0))
-                      (ssz i64 (load i64 (i64->ptr cur) 8))
-                      (tc i64 (load i64 (i64->ptr cur) 16))
-                      (h i64 (load i64 (i64->ptr cur) 24)))
-                  (call-void "rt_pal_thread_join" h)
-                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
-                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
-                  (set! cur nxt)))))
-          (ret))
-        (apple
-          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
-                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
-            (while (!= (xchg i64 lk 0 1) 0)
-              (spin-hint))
-            (let ((cur i64 (load i64 hd 0)))
-              (store i64 hd 0 0)
-              (store-rel i64 lk 0 0)
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
-                      (sb i64 (load i64 (i64->ptr cur) 0))
-                      (ssz i64 (load i64 (i64->ptr cur) 8))
-                      (tc i64 (load i64 (i64->ptr cur) 16))
-                      (h i64 (load i64 (i64->ptr cur) 24)))
-                  (call-void "rt_pal_thread_join" h)
-                  ;; A detached ACR thread has no joinable handle: wait for its trampoline's [tc+192] exit flag.
-                  (if (and (>= h 0) (!= tc 0))
-                    (while (== (load-acq i64 (i64->ptr (+ tc 192)) 0) 0)
-                      (call-void "rt_pal_sched_yield_raw")))
-                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
-                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
-                  (set! cur nxt)))))
-          (ret))
-        ;; Android: joinable library threads (bit 63 handles) are joined; detached ACR threads wait for [tc+192].
-        (android
-          (let ((lk ptr (i64->ptr (sym-addr "rt_dead_thr_lock")))
-                (hd ptr (i64->ptr (sym-addr "rt_dead_thr_head"))))
-            (while (!= (xchg i64 lk 0 1) 0)
-              (spin-hint))
-            (let ((cur i64 (load i64 hd 0)))
-              (store i64 hd 0 0)
-              (store-rel i64 lk 0 0)
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 32))
-                      (sb i64 (load i64 (i64->ptr cur) 0))
-                      (ssz i64 (load i64 (i64->ptr cur) 8))
-                      (tc i64 (load i64 (i64->ptr cur) 16))
-                      (h i64 (load i64 (i64->ptr cur) 24)))
-                  (call-void "rt_pal_thread_join" h)
-                  ;; A detached ACR thread has no joinable handle: wait for its trampoline's [tc+192] exit flag.
-                  (if (and (>= h 0) (!= tc 0))
-                    (while (== (load-acq i64 (i64->ptr (+ tc 192)) 0) 0)
-                      (call-void "rt_pal_sched_yield_raw")))
-                  (if (!= tc 0) (call-void "rt_lib_tc_free" tc))
-                  (if (and (!= sb 0) (> ssz 0)) (call-void "rt_pal_munmap_raw" sb ssz))
-                  (set! cur nxt)))))
-          (ret))
-        (portable (ret))))
-
-    ;; Unmap the message slab cache (rt_msg_slab_head: free message nodes carved from 64 KiB batch maps by
-    ;; rt_w2p_msg_alloc, 4 KiB on x86-64 and 16 KiB on AArch64, so each node is whole pages even on 16 KiB-page
-    ;; kernels) once rt_lib_stop_pool joined every pool worker, so no runtime thread can pop or push it (hence no
-    ;; rt_msg_slab_lock); a node still holding a live message is not on the list and stays mapped. No-TC.
-    (routine "rt_lib_free_msg_slabs" () -> ()
-      (attrs noguard no-tc)
-      (let ((hd i64 (sym-addr "rt_msg_slab_head"))
-            (nsz i64 (if (== (arch-id) 1) 16384 4096))
-            (cur i64 0))
-        (set! cur (load i64 (i64->ptr hd) 0))
-        (store i64 (i64->ptr hd) 0 0)
-        (store i64 (i64->ptr (sym-addr "rt_msg_slab_cnt")) 0 0)
-        (while (!= cur 0)
-          (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-            (call-void "rt_pal_munmap_raw" cur nsz)
-            (set! cur nxt)))
-        (ret)))
-
-    ;; Unmap the 5-class transfer block cache (rt_xf_blk_head / rt_xf_blk_cnt: 64 KiB << 2 * cls blocks, cls 0..4,
-    ;; linked through their first word by rt_w2p_xf_blk_release; every class is a 16 KiB multiple) at --lib shutdown,
-    ;; after rt_lib_stop_pool joined the pool workers, so no runtime thread can pop or push it. No-TC.
-    (routine "rt_lib_free_xf_blks" () -> ()
-      (attrs noguard no-tc)
-      (let ((cls i64 0))
-        (while (< cls 5)
-          (let* ((hd i64 (+ (sym-addr "rt_xf_blk_head") (shl cls 3)))
-                 (bytes i64 (shl 65536 (shl cls 1)))
-                 (cur i64 (load i64 (i64->ptr hd) 0)))
-            (store i64 (i64->ptr hd) 0 0)
-            (store i64 (i64->ptr (+ (sym-addr "rt_xf_blk_cnt") (shl cls 3))) 0 0)
-            (while (!= cur 0)
-              (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                (call-void "rt_pal_munmap_raw" cur bytes)
-                (set! cur nxt))))
-          (set! cls (+ cls 1)))
-        (ret)))
-
-    ;; Stop, join and unmap the persistent work-steal pool: raise rt_pool_stop, wake parked workers, join each
-    ;; recorded {pthread_t, tc} in rt_lib_pool_thr, free its heaps/TC/stack, the caller steal scratch, the message slab
-    ;; cache and the transfer block cache, and reset the pool so nothing of it survives alien_lib_shutdown (Linux and
-    ;; Apple --lib/.o and Android; no-TC).
-    (routine "rt_lib_stop_pool" () -> ()
-      (attrs noguard no-tc)
-      (impl
-        (static (ret))
-        (linux
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
-            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
-                  (tab i64 (sym-addr "rt_lib_pool_thr"))
-                  (i i64 0))
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 1)
-              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
-              (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
-              (if (> nw 8) (set! nw 8))
-              (while (< i nw)
-                (let* ((ep i64 (+ tab (shl i 4)))
-                       (h i64 (load i64 (i64->ptr ep) 0))
-                       (tc i64 (load i64 (i64->ptr ep) 8)))
-                  (if (!= h 0)
-                    (progn
-                      (call-void "rt_pal_thread_join" h)
-                      (call-void "rt_lib_tc_free" tc)
-                      (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
-                  (store i64 (i64->ptr ep) 0 0)
-                  (store i64 (i64->ptr ep) 8 0))
-                (set! i (+ i 1)))
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 0)))
-          (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
-            (call-void "rt_lib_free_scratch" sc)
-            (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
-          (call-void "rt_lib_free_msg_slabs")
-          (call-void "rt_lib_free_xf_blks")
-          (ret))
-        (apple
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
-            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
-                  (tab i64 (sym-addr "rt_lib_pool_thr"))
-                  (i i64 0))
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 1)
-              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
-              (call-void "rt_pal_futex_wake" (sym-addr "rt_pool_wake_seq") 2147483647)
-              (if (> nw 8) (set! nw 8))
-              (while (< i nw)
-                (let* ((ep i64 (+ tab (shl i 4)))
-                       (h i64 (load i64 (i64->ptr ep) 0))
-                       (tc i64 (load i64 (i64->ptr ep) 8)))
-                  (if (!= h 0)
-                    (progn
-                      (call-void "rt_pal_thread_join" h)
-                      (call-void "rt_lib_tc_free" tc)
-                      (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
-                  (store i64 (i64->ptr ep) 0 0)
-                  (store i64 (i64->ptr ep) 8 0))
-                (set! i (+ i 1)))
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 0)))
-          (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
-            (call-void "rt_lib_free_scratch" sc)
-            (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
-          (call-void "rt_lib_free_msg_slabs")
-          (call-void "rt_lib_free_xf_blks")
-          (ret))
-        ;; Android: the same stop on the joinable Bionic pool workers rt_pool_ensure_init recorded.
-        (android
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0)
-            (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0))
-                  (tab i64 (sym-addr "rt_lib_pool_thr"))
-                  (i i64 0))
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 1)
-              (xadd i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0 1)
-              (sys-void futex (sym-addr "rt_pool_wake_seq") 129 2147483647 0 0 0)
-              (if (> nw 8) (set! nw 8))
-              (while (< i nw)
-                (let* ((ep i64 (+ tab (shl i 4)))
-                       (h i64 (load i64 (i64->ptr ep) 0))
-                       (tc i64 (load i64 (i64->ptr ep) 8)))
-                  (if (!= h 0)
-                    (progn
-                      (call-void "rt_pal_thread_join" h)
-                      (call-void "rt_lib_tc_free" tc)
-                      (call-void "rt_pal_munmap_raw" (- tc 2097152) 2097152)))
-                  (store i64 (i64->ptr ep) 0 0)
-                  (store i64 (i64->ptr ep) 8 0))
-                (set! i (+ i 1)))
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 0)
-              (store-rel i64 (i64->ptr (sym-addr "rt_pool_stop")) 0 0)))
-          (let ((sc i64 (load i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0)))
-            (call-void "rt_lib_free_scratch" sc)
-            (store-rel i64 (i64->ptr (sym-addr "rt_pool_l0_scratch")) 0 0))
-          (call-void "rt_lib_free_msg_slabs")
-          (call-void "rt_lib_free_xf_blks")
-          (ret))
-        (portable (ret))))
-
-    ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux and Apple --lib/.o
-    ;; and Android; host thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they
-    ;; unwind through their normal exit paths, wait up to ~5 s for rt_lib_thr_live to drain, join and unmap them, close
-    ;; the listener, then stop the pool. Returns 0, or -1 (stopping cleared, library still usable) when a runtime thread
-    ;; does not exit in time.
-    (routine "rt_lib_stop_threads" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret 0))
-        (linux
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
-          (call-void "rt_lib_wake_actors")
-          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd 0) (sys-void shutdown lfd 2)))
-          (call-void "rt_lib_evict_handshakes")
-          (let ((waited i64 0)
-                (ts i64 (ptr->i64 (alloca 16))))
-            (store i64 (i64->ptr ts) 0 0)
-            (store i64 (i64->ptr ts) 8 1000000)
-            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
-              (if (>= waited 5000)
-                (progn
-                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-                  (ret -1)))
-              (if (== (and waited 63) 0)
-                (progn
-                  (call-void "rt_lib_wake_actors")
-                  (call-void "rt_lib_evict_handshakes")))
-              (sys-void nanosleep ts 0)
-              (set! waited (+ waited 1))))
-          (call-void "rt_lib_reap_all")
-          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd2 0)
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
-                (sys-void close lfd2))))
-          (call-void "rt_lib_stop_pool")
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-          (ret 0))
-        (apple
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
-          (call-void "rt_lib_wake_actors")
-          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd 0) (sys-void shutdown lfd 2)))
-          (call-void "rt_lib_evict_handshakes")
-          (let ((waited i64 0)
-                (ts i64 (ptr->i64 (alloca 16))))
-            (store i64 (i64->ptr ts) 0 0)
-            (store i64 (i64->ptr ts) 8 1000000)
-            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
-              (if (>= waited 5000)
-                (progn
-                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-                  (ret -1)))
-              (if (== (and waited 63) 0)
-                (progn
-                  (call-void "rt_lib_wake_actors")
-                  (call-void "rt_lib_evict_handshakes")))
-              (sys-void nanosleep ts 0)
-              (set! waited (+ waited 1))))
-          (call-void "rt_lib_reap_all")
-          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd2 0)
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
-                (sys-void close lfd2))))
-          (call-void "rt_lib_stop_pool")
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-          (ret 0))
-        ;; Android: the Apple protocol (joinable, counted library actor and node threads; Linux futex wakes).
-        (android
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 1)
-          (call-void "rt_lib_wake_actors")
-          (let ((lfd i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd 0) (sys-void shutdown lfd 2)))
-          (call-void "rt_lib_evict_handshakes")
-          (let ((waited i64 0)
-                (ts i64 (ptr->i64 (alloca 16))))
-            (store i64 (i64->ptr ts) 0 0)
-            (store i64 (i64->ptr ts) 8 1000000)
-            (while (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
-              (if (>= waited 5000)
-                (progn
-                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-                  (ret -1)))
-              (if (== (and waited 63) 0)
-                (progn
-                  (call-void "rt_lib_wake_actors")
-                  (call-void "rt_lib_evict_handshakes")))
-              (sys-void nanosleep ts 0)
-              (set! waited (+ waited 1))))
-          (call-void "rt_lib_reap_all")
-          (let ((lfd2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_listen_fd")) 0)))
-            (if (>= lfd2 0)
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
-                (sys-void close lfd2))))
-          (call-void "rt_lib_stop_pool")
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
-          (ret 0))
-        (portable (ret 0))))
-
-    ;; Public C-ABI <pfx>alien_lib_shutdown(): -1 (EBUSY) while host threads remain attached, initialization is in
-    ;; progress, or a runtime thread does not stop in time; otherwise stops and joins every library-created thread
-    ;; (actors, node threads, pool workers), then frees the TLS key, symbol table, perm slabs and Darwin buckets.
-    ;; After a failed init (-1) the rollback already stopped every thread and released the globals; after -3 it retries
-    ;; the thread stop the rollback could not finish (state 4 while that runs) and only then releases the globals.
-    (routine "rt_lib_shutdown" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret 0))
-        (portable
-          (call-void "rt_lib_lock_acquire")
-          (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
-            (if (== st -2)
-              (progn (call-void "rt_lib_lock_release") (ret 0)))
-            (if (== st 0)
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
-                (call-void "rt_lib_lock_release")
-                (ret 0)))
-            (if (== st -1)
-              (progn
-                (if (or (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0) 0)
-                        (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 0))
-                  (progn (call-void "rt_lib_lock_release") (ret -1)))
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
-                (call-void "rt_lib_lock_release")
-                (ret 0)))
-            (if (== st -3)
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 4)
-                (call-void "rt_lib_lock_release")
-                (let ((frc i64 (call "rt_lib_stop_threads")))
-                  (call-void "rt_lib_lock_acquire")
-                  (if (!= frc 0)
-                    (progn
-                      (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -3)
-                      (call-void "rt_lib_lock_release")
-                      (ret -1)))
-                  (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
-                  (call-void "rt_lib_release_globals")
-                  (call-void "rt_lib_lock_release")
-                  (ret 0))))
-            (if (!= st 1)
-              (progn (call-void "rt_lib_lock_release") (ret -1)))
-            (if (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0)
-              (progn (call-void "rt_lib_lock_release") (ret -1)))
-            ;; 3 = stopping: new attaches fail closed while runtime threads are stopped without the lock held
-            ;; (their TLS destructors and exit paths may need it).
-            (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 3)
-            (call-void "rt_lib_lock_release"))
-          (let ((src i64 (call "rt_lib_stop_threads")))
-            (call-void "rt_lib_lock_acquire")
-            (if (or (!= src 0) (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0))
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
-                (call-void "rt_lib_lock_release")
-                (ret -1))))
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
-          (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
-            (call-ext-raw-void "pthread_key_delete" 0 key))
-          (call-void "rt_lib_release_globals")
-          (call-void "rt_lib_lock_release")
-          (ret 0))))
-
-    ;; Public C-ABI <pfx>alien_last_error(): returns NUL-terminated error pointer or 0 (NULL) across all lifecycle states.
-    (routine "rt_lib_last_error" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret 0))
-        (portable
-          (call-void "rt_lib_lock_acquire")
-          (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0))
-                (res i64 0))
-            (if (== st 0)
-              (set! res 0)
-              (if (!= st 1)
-                (let ((eb i64 (sym-addr "rt_lib_init_errbuf")))
-                  (if (!= (zext i64 (load i8 (i64->ptr eb) 0)) 0)
-                    (set! res eb)))
-                (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
-                       (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
-                  (if (== tc 0)
-                    (let ((eb i64 (sym-addr "rt_lib_init_errbuf")))
-                      (if (!= (zext i64 (load i8 (i64->ptr eb) 0)) 0)
-                        (set! res eb)))
-                    (if (!= (load i64 (i64->ptr (+ tc 70048)) 0) 0)
-                      (set! res (+ tc 65536)))))))
-            (call-void "rt_lib_lock_release")
-            (ret res)))))
-   ))
+;; Return Apple syscall compatibility bridges used when legacy Linux (sys ...) forms lower on Darwin/iOS.
+(def xa-air-rt-pal-compat-routines ()
+  (->> (xa-air-rt-pal-compat-limits-and-stat)
+    (xa-append-fast (xa-air-rt-pal-compat-signal-layout))
+    (xa-append-fast (xa-air-rt-pal-compat-process))
+    (xa-append-fast (xa-air-rt-pal-compat-fd-and-paths))
+    (xa-append-fast (xa-air-rt-pal-compat-memory-and-time))))
 
 ;; Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
 ;; packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
@@ -4789,4 +2387,5 @@
           (xa-air-rt-pal-sync-net-routines)
           (xa-air-rt-pal-compat-routines)
           (xa-air-rt-pal-ffi-routines)
+          (xa-air-rt-pal-ffi-scan-routines)
           (xa-air-rt-pal-lib-routines))))

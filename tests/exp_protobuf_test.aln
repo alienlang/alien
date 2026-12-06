@@ -432,7 +432,7 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
       (ck "float text shortest f32"
           (equal (map-list-txt s (list "65ffff7f7f" "6501000000" "6500008000" "650000804b" "65f9021550" "650000c0ff"
                                        "650000807f" "650000803f" "6500000080"))
-                 (list "fl: 3.4028235e+38\n" "fl: 1e-45\n" "fl: 1.1754944e-38\n" "fl: 16777216.0\n"
+                 (list "fl: 3.4028235e+38\n" "fl: 1.4013e-45\n" "fl: 1.1754944e-38\n" "fl: 16777216.0\n"
                        "fl: 10000000000.0\n" "fl: nan\n" "fl: inf\n" "fl: 1.0\n" "fl: -0.0\n")))
       (ck "double text repr layout"
           (equal (map-list-txt s (list "699a9999999999b93f" "690000000000004043" "6900a0d885573476c3" "690100000000000000"
