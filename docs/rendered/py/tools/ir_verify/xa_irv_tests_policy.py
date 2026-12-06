@@ -1630,6 +1630,44 @@ def xav_pol_pos_v3_cases() -> list[Any]:
             "v3-pos-ffi-allowlisted",
             None,
             xav_pol_dump("xfn_v3p4", 0, [[0, "xfn_v3p4"], [18, 5], [1, 5, 4], [20, 0], [9, "rt_ffi_null_ptr"], [1, 4, 5], [19, 5], [21]])
+        ],
+        [
+            "v3-pos-ffi-exact-arity-dead-unused",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3p5",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3p5"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_v3p5h"],
+                        [4, 7, 0],
+                        [4, 6, 0],
+                        [9, "rt_ffi_read_u8"],
+                        [4, 7, 0],
+                        [4, 6, 0],
+                        [4, 2, 0],
+                        [9, "rt_ffi_write_u8"],
+                        [4, 0, 0],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_v3p5h",
+                    0,
+                    80,
+                    True,
+                    [[0, "xfn_v3p5h"], [70, 6, 0], [70, 2, 0], [70, 1, 0], [70, 8, 0], [4, 0, 7], [21]]
+                ]
+            ])
         ]
     ]
 
@@ -2060,6 +2098,34 @@ def xav_pol_neg_v3_cases() -> list[Any]:
             None,
             xav_pol_dump("xfn_v3n14", 0, [[0, "xfn_v3n14"], [18, 5], [1, 5, 4], [20, 0], [9, "rt_ffi_trap_msg"], [1, 4, 5], [19, 5], [21]]),
             "non-user-callable runtime routine: rt_ffi_trap_msg"
+        ],
+        [
+            "v3-neg-ffi-dead-live-arg",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n15",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n15"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_v3n15h"],
+                        [4, 7, 0],
+                        [9, "rt_ffi_read_u8"],
+                        [4, 0, 0],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v3n15h", 0, 80, True, [[0, "xfn_v3n15h"], [70, 6, 0], [4, 0, 7], [21]]]
+            ]),
+            "call-clobbered register passed in rsi to rt_ffi_read_u8"
         ]
     ]
 
