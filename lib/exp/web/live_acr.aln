@@ -408,10 +408,18 @@
          (if (or (null st) (not (equal (substate-spid st) caller)))
            (cdc-loop subs)
            (let* ((ls (get-or (substate-last-sent st) sh 0))
+                  (gp (get-or (substate-gap-pending st) sh nil))
                   (gt (get-or (substate-gap-target st) sh 0))
                   (ls1 (if (fx> snap-tx ls) snap-tx ls))
                   (cleared (fx>= snap-tx gt)))
              (cond
+               ;; No gap outstanding: a duplicate/late/out-of-order ack only fast-forwards the baseline and NEVER
+               ;; re-arms a spurious CdcGap from the already-cleared gap-target.
+               ((not gp)
+                (let ((st1 (make-substate sid (substate-spid st) (substate-credits st)
+                             (put (substate-last-sent st) sh ls1)
+                             (substate-gap-pending st) (substate-gap-target st) (substate-gap-adv st))))
+                  (cdc-loop (put subs sid st1))))
                (cleared
                 (let ((st1 (make-substate sid (substate-spid st) (substate-credits st)
                              (put (substate-last-sent st) sh ls1)
