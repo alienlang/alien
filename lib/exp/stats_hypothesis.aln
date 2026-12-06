@@ -24,9 +24,12 @@
       (let ((stat (f64/ delta (f64sqrt se2))))
         (outcome stat (f64* 2.0 (d/student-tail (n/abs stat) df)) df))))
 
-  ;; Computes either a pooled equal-variance or Welch-Satterthwaite standard error.
-  (def- two-sample ((x f64-vec) (y f64-vec) (pooled bool)) -> (res/Result Test str)
-    (let ((nx (f64-vec-len x)) (ny (f64-vec-len y)))
+  ;; Computes either a pooled equal-variance or Welch-Satterthwaite standard error. Both samples share one exact
+  ;; power-of-two rescaling first, which leaves t, p and df unchanged but keeps M2 inside the f64 range.
+  (def- two-sample ((x0 f64-vec) (y0 f64-vec) (pooled bool)) -> (res/Result Test str)
+    (let* ((nx (f64-vec-len x0)) (ny (f64-vec-len y0))
+           (sc (n/unit-scale (n/max-f (n/max-abs x0) (n/max-abs y0))))
+           (x (if (f64= sc 1.0) x0 (f64-vec-scale x0 sc))) (y (if (f64= sc 1.0) y0 (f64-vec-scale y0 sc))))
       (if (or (fx< nx 2) (fx< ny 2)) (res/Err "t-test: each sample needs at least two observations")
         (match (s/mean-m2 x)
           ((res/Err e) (res/Err e))
@@ -53,15 +56,16 @@
   (def student-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str)
     (two-sample x y t))
 
-  ;; Tests whether the mean within-pair difference is zero.
+  ;; Tests whether the mean within-pair difference is zero, after one shared exact power-of-two rescaling.
   (def paired-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str)
     (let ((size (f64-vec-len x)))
       (if (or (fx< size 2) (not (fx= size (f64-vec-len y)))) (res/Err "paired t-test: invalid sample lengths")
-        (match (s/mean-m2 (f64-vec-axpy -1.0 y x))
-          ((res/Err e) (res/Err e))
-          ((res/Ok a)
-           (let ((df (f64 (fx- size 1))))
-             (t-outcome (car a) (f64/ (cdr a) (f64* df (f64 size))) df)))))))
+        (let ((sc (n/unit-scale (n/max-f (n/max-abs x) (n/max-abs y)))))
+          (match (s/mean-m2 (if (f64= sc 1.0) (f64-vec-axpy -1.0 y x) (f64-vec-axpy (f64- 0.0 sc) y (f64-vec-scale x sc))))
+            ((res/Err e) (res/Err e))
+            ((res/Ok a)
+             (let ((df (f64 (fx- size 1))))
+               (t-outcome (car a) (f64/ (cdr a) (f64* df (f64 size))) df))))))))
 
   ;; Adds one Pearson contribution without squaring a potentially large raw count difference.
   (def- chi-term ((obs f64) (ex f64)) -> f64

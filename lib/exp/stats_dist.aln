@@ -415,15 +415,28 @@
       (n/finite-result (beta-value a b (probability x)))
       (res/Err "beta-cdf: need finite x and positive a,b")))
 
-  ;; Inverts beta on [0,1], transforming the upper tail to a lower-tail solve.
+  ;; Evaluates the upper tail 1 - I_x(a,b) directly on the side where it is small, so an upper-tail quantile can be
+  ;; bisected in x itself (a tiny quantile keeps its relative precision instead of being reflected through 1 - u).
+  (def- beta-upper ((a f64) (b f64) (x f64)) -> f64
+    (cond
+      ((f64= x 0.0) 1.0) ((f64= x 1.0) 0.0)
+      ((f64< x (f64/ (f64+ a 1.0) (f64+ (f64+ a b) 2.0))) (probability (f64- 1.0 (beta-lower a b x))))
+      (t (probability (beta-lower-with b a (f64- 1.0 x) x (log1m x) (m/log x))))))
+
+  ;; Inverts beta on [0,1], bisecting x when the quantile lies in [0, 0.5] and u = 1 - x otherwise, against the tail
+  ;; (p or 1 - p) that carries the precision, so neither a tiny x nor a tiny 1 - x is rounded away.
   (def beta-ppf ((p f64) (a f64) (b f64)) -> (res/Result f64 str)
     (cond
       ((not (and (ieee/f64-ge p 0.0) (ieee/f64-le p 1.0) (positive? a) (positive? b)))
        (res/Err "beta-ppf: need p in [0,1], positive a,b"))
       ((or (f64= p 0.0) (f64= p 1.0)) (res/Ok p))
-      ((f64> p 0.5)
-       (n/finite-result (f64- 1.0 (invert (lambda ((u f64)) -> f64 (beta-value b a u)) (f64- 1.0 p) 0.0 1.0 t 0))))
-      (t (n/finite-result (invert (lambda ((u f64)) -> f64 (beta-value a b u)) p 0.0 1.0 t 0)))))
+      (t (let ((upper (f64> p 0.5)) (q (f64- 1.0 p)) (low-half (not (f64< (beta-value a b 0.5) p))))
+           (n/finite-result
+             (cond
+               ((and low-half upper) (invert (lambda ((x f64)) -> f64 (beta-upper a b x)) q 0.0 0.5 nil 0))
+               (low-half (invert (lambda ((x f64)) -> f64 (beta-value a b x)) p 0.0 0.5 t 0))
+               (upper (f64- 1.0 (invert (lambda ((u f64)) -> f64 (beta-value b a u)) q 0.0 0.5 t 0)))
+               (t (f64- 1.0 (invert (lambda ((u f64)) -> f64 (beta-upper b a u)) p 0.0 0.5 nil 0)))))))))
 
   ;; Returns the Poisson mass at k via log-space factorials.
   (def poisson-pmf ((k i64) (rate f64)) -> (res/Result f64 str)
@@ -451,12 +464,18 @@
                 (choose (f64- (f64- (lg-pos (f64+ z 1.0)) (lg-pos (f64+ x 1.0))) (lg-pos (f64+ y 1.0)))))
            (n/finite-result (m/exp (f64+ choose (f64+ (f64* x (m/log p)) (f64* y (log1m p))))))))))
 
-  ;; Returns Pr(X <= k) from incomplete beta without summing over k.
+  ;; Returns Pr(X <= k) from incomplete beta without summing over k. A lower tail (p above (k+2)/(n+3)) is read
+  ;; directly as I_{1-p}(n-k, k+1) with accurate logs, so a tiny probability is not lost to 1 - (1 - tail).
   (def binomial-cdf ((k i64) (trials i64) (p f64)) -> (res/Result f64 str)
     (cond
       ((not (and (fx>= trials 0) (ieee/f64-ge p 0.0) (ieee/f64-le p 1.0))) (res/Err "binomial: invalid trials or p"))
       ((fx< k 0) (res/Ok 0.0))
       ((fx>= k trials) (res/Ok 1.0))
+      ((f64= p 0.0) (res/Ok 1.0))
+      ((f64= p 1.0) (res/Ok 0.0))
       (t (let ((a (f64 (fx- trials k))) (b (f64+ (f64 k) 1.0)))
-           (n/finite-result (if (f64< p 0.5)
-             (f64- 1.0 (beta-value b a p)) (beta-value a b (f64- 1.0 p)))))))))
+           (n/finite-result
+             (probability
+               (if (f64> p (f64/ (f64+ b 1.0) (f64+ (f64 trials) 3.0)))
+                 (beta-lower-with a b (f64- 1.0 p) p (log1m p) (m/log p))
+                 (f64- 1.0 (beta-lower b a p))))))))))
