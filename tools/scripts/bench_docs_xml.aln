@@ -615,6 +615,80 @@
                                 (f64->str vw) "," (f64->str vh) ")")))
                (t (validate-svg-rects (cdr rects) name vx vy vw vh)))))))))
 
+  ;; Tests whether any decoded <text> element contains needle.
+  (def- texts-contain-p (texts needle)
+    (cond
+      ((null texts) nil)
+      ((s/contains (at (car texts) 1) needle) t)
+      (t (texts-contain-p (cdr texts) needle))))
+
+  ;; Rejects literal UTF-8 or entity-encoded em dashes (U+2014) anywhere in generated SVGs.
+  (def- svg-has-mdash-p (svg-text texts)
+    (let ((md (u-mdash)))
+      (or (s/contains svg-text md)
+          (svg-ci-contains svg-text "&#8212;")
+          (svg-ci-contains svg-text "&#x2014;")
+          (texts-contain-p texts md))))
+
+  ;; Tests whether hay[pos..pos+nlen) matches lowercase needle ASCII case-insensitively.
+  (def- svg-ci-match-at (hay pos needle j nlen)
+    (cond
+      ((fx>= j nlen) t)
+      ((fx= (ascii-lower-byte (byte hay (fx+ pos j))) (byte needle j))
+       (svg-ci-match-at hay pos needle (fx+ j 1) nlen))
+      (t nil)))
+
+  ;; Scans hay[pos..limit] case-insensitively for lowercase needle, returning offset or -1.
+  (def- svg-ci-find-loop (hay pos limit needle nlen b0 b0u)
+    (cond
+      ((fx> pos limit) -1)
+      ((fx= b0 b0u)
+       (let ((hit (bytes-find-byte hay pos b0)))
+         (cond
+           ((or (fx< hit 0) (fx> hit limit)) -1)
+           ((svg-ci-match-at hay hit needle 1 nlen) hit)
+           (t (svg-ci-find-loop hay (fx+ hit 1) limit needle nlen b0 b0u)))))
+      (t
+       (let ((b (byte hay pos)))
+         (if (and (or (fx= b b0) (fx= b b0u))
+                  (svg-ci-match-at hay pos needle 1 nlen))
+           pos
+           (svg-ci-find-loop hay (fx+ pos 1) limit needle nlen b0 b0u))))))
+
+  ;; Tests whether hay contains lowercase needle (ASCII case-insensitive).
+  (def- svg-ci-contains (hay needle)
+    (let ((nlen (len needle))
+          (hlen (len hay)))
+      (cond
+        ((fx= nlen 0) t)
+        ((fx> nlen hlen) nil)
+        (t
+         (let* ((b0 (byte needle 0))
+                (b0u (if (and (fx>= b0 97) (fx<= b0 122)) (fx- b0 32) b0)))
+           (fx>= (svg-ci-find-loop hay 0 (fx- hlen nlen) needle nlen b0 b0u) 0))))))
+
+  ;; Tests whether any decoded <text> element contains lowercase needle case-insensitively.
+  (def- texts-ci-contain-p (texts needle)
+    (cond
+      ((null texts) nil)
+      ((svg-ci-contains (at (car texts) 1) needle) t)
+      (t (texts-ci-contain-p (cdr texts) needle))))
+
+  ;; Returns the first forbidden OSS IP token found in raw SVG or decoded text nodes, or nil.
+  (def- svg-find-ip-loop (svg-text texts toks)
+    (if (null toks)
+      nil
+      (let ((tok (car toks)))
+        (if (or (svg-ci-contains svg-text tok) (texts-ci-contain-p texts tok))
+          tok
+          (svg-find-ip-loop svg-text texts (cdr toks))))))
+
+  ;; Checks generated SVG content and decoded text nodes for internal OSS IP tokens.
+  (def- svg-find-oss-ip-token (svg-text texts)
+    (svg-find-ip-loop svg-text texts
+      (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
+            "fwdproxy" "/home/" "agent:yariv.")))
+
   ;; Validates SVG XML 1.0 well-formedness, viewBox/size, forbidden tokens, and text/rect bounds.
   (def validate-svg (svg-text name)
     (let* ((nsvg (len svg-text))
@@ -630,10 +704,15 @@
                    (root-tag (at doc 0))
                    (rattrs (at doc 1))
                    (texts (at doc 2))
-                   (rects (at doc 3)))
+                   (rects (at doc 3))
+                   (bad-ip (svg-find-oss-ip-token svg-text texts)))
               (cond
                 ((not (equal (xml-local-name root-tag) "svg"))
                  (cons 'err (cat name ": root element is not <svg>")))
+                ((svg-has-mdash-p svg-text texts)
+                 (cons 'err (cat name ": contains forbidden em-dash (U+2014)")))
+                ((not (null bad-ip))
+                 (cons 'err (cat name ": contains forbidden internal token '" bad-ip "'")))
                 ((contains-whole-word svg-text "NaN")
                  (cons 'err (cat name ": contains forbidden token 'NaN'")))
                 ((contains-whole-word svg-text "None")
@@ -666,6 +745,4 @@
                               (let ((tr (validate-svg-texts texts name vx vy vw vh)))
                                 (if (not (eq (car tr) 'ok))
                                   tr
-                                  (validate-svg-rects rects name vx vy vw vh))))))))))))))))))
-
-)
+                                  (validate-svg-rects rects name vx vy vw vh)))))))))))))))))))
