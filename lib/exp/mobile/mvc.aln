@@ -1,0 +1,475 @@
+;;; lib/exp/mobile/mvc.aln -- AlienMVC Pure Core & Declarative View DSL for Alien-Mobile.
+;;; Aligned with docs/ALIEN-MVC-DESIGN.md v1.1 shared seams (coordinated with exp.mvc):
+;;;   1. Pure Changeset & strong-params permit allowlist (FieldErr, Changeset, validators, JSON)
+;;;   2. Generic fail-closed BeforeOutcome(ctx, resp) controller before-action pipeline
+;;;   3. Pure canonical route matcher & typed path builder aligned with AM_EV_DEEP_LINK & AM_PRES_NAV
+;;;   4. Compile-time flat :keyword S-expr view macro (mvc-node / defmobile-view) lowering to exp.mobile.dsl
+;;; 100% pure (--caps none --strict-types), 0 !dyn, Wave R0 compliant.
+
+(module exp.mobile.mvc
+  (import exp.mobile.proto_ids :as p)
+  (import exp.mobile.ui :as ui)
+  (import exp.mobile.dsl :as dsl)
+  (import exp.mobile.codec :as cod)
+  (import result :as res)
+  (export FieldErr make-fielderr fielderr-p fielderr-field fielderr-code fielderr-msg
+          Changeset make-changeset changeset-p changeset-data changeset-errors changeset-valid
+          cs-new cs-add-error cs-valid-p cs-errors-for
+          validate-required validate-length validate-range-i64 validate-inclusion validate-custom
+          cs-errors->json
+          permit-params
+          BeforeOutcome BeforeContinue BeforeHalt run-before-actions
+          MobileRoute make-mobileroute mobileroute-p
+          mobileroute-name mobileroute-pattern mobileroute-screen-id
+          mobileroute-pres-kind mobileroute-nav-transition mobileroute-title
+          RouteMatch make-routematch routematch-p routematch-route routematch-params
+          match-mobile-route route-param-str route-param-i64 build-route-path
+          mvc__build-node mvc-node defmobile-view)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure Changesets & Validation Pipeline (shared seam with exp.mvc.changeset)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Structured per-field validation error.
+  (struct FieldErr
+    (field str)
+    (code str)
+    (msg str))
+
+  ;; Typed immutable validation changeset over domain model data of type a.
+  (struct (Changeset a)
+    (data a)
+    (errors (list FieldErr))
+    (valid bool))
+
+  ;; Construct a fresh valid changeset wrapping domain model value d.
+  (def (cs-new a) ((d a)) -> (Changeset a)
+    (make-changeset d nil t))
+
+  ;; Append a validation error to cs and mark it invalid.
+  (def (cs-add-error a) ((cs (Changeset a)) (field str) (code str) (msg str)) -> (Changeset a)
+    (make-changeset (changeset-data cs)
+                    (append (changeset-errors cs) (list (make-fielderr field code msg)))
+                    nil))
+
+  ;; Return true iff cs has zero validation errors.
+  (def (cs-valid-p a) ((cs (Changeset a))) -> bool
+    (and (changeset-valid cs) (null (changeset-errors cs))))
+
+  ;; Collect errors matching field name in order.
+  (def- filter-field-errs ((xs (list FieldErr)) (field str) (acc (list FieldErr))) -> (list FieldErr)
+    (if (null xs)
+      (reverse acc)
+      (let ((e (car xs)))
+        (if (equal (fielderr-field e) field)
+          (filter-field-errs (cdr xs) field (cons e acc))
+          (filter-field-errs (cdr xs) field acc)))))
+
+  ;; Return all FieldErr records targeting field.
+  (def (cs-errors-for a) ((cs (Changeset a)) (field str)) -> (list FieldErr)
+    (filter-field-errs (changeset-errors cs) field nil))
+
+  ;; True iff ASCII byte b is whitespace (space, tab, LF, CR).
+  (def- ws-byte? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+  ;; True iff s contains at least one non-whitespace byte.
+  (def- has-non-ws? ((src str) (i i64) (n i64)) -> bool
+    (cond
+      ((>= i n) nil)
+      ((not (ws-byte? (byte src i))) t)
+      (t (has-non-ws? src (+ i 1) n))))
+
+  ;; True iff src ends with suffix suf.
+  (def- str-ends-with? ((src str) (suf str)) -> bool
+    (let ((ns (len src))
+          (nf (len suf)))
+      (and (>= ns nf) (equal (sub src (- ns nf) ns) suf))))
+
+  ;; Validate that trimmed string val is non-empty.
+  (def (validate-required a) ((cs (Changeset a)) (field str) (val str)) -> (Changeset a)
+    (if (not (has-non-ws? val 0 (len val)))
+      (cs-add-error cs field "required" "cannot be blank")
+      cs))
+
+  ;; Validate that byte length of val lies within [min-len, max-len].
+  (def (validate-length a) ((cs (Changeset a)) (field str) (val str)
+                            (min-len i64) (max-len i64)) -> (Changeset a)
+    (let ((n (len val)))
+      (cond
+        ((< n min-len)
+         (cs-add-error cs field "too_short"
+                       (cat "must be at least " (cat (str min-len) " chars"))))
+        ((> n max-len)
+         (cs-add-error cs field "too_long"
+                       (cat "must be at most " (cat (str max-len) " chars"))))
+        (t cs))))
+
+  ;; Validate that integer val lies within inclusive range [lo, hi].
+  (def (validate-range-i64 a) ((cs (Changeset a)) (field str) (val i64)
+                               (lo i64) (hi i64)) -> (Changeset a)
+    (if (or (< val lo) (> val hi))
+      (cs-add-error cs field "out_of_range"
+                    (cat "must be between " (cat (str lo) (cat " and " (str hi)))))
+      cs))
+
+  ;; True iff s equals an element of allowed.
+  (def- str-member? ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (str-member? x (cdr xs)))))
+
+  ;; Validate that val is a member of closed allowlist allowed.
+  (def (validate-inclusion a) ((cs (Changeset a)) (field str) (val str)
+                               (allowed (list str))) -> (Changeset a)
+    (if (str-member? val allowed)
+      cs
+      (cs-add-error cs field "inclusion" "is not in allowed set")))
+
+  ;; Apply an arbitrary pure predicate returning Option FieldErr to cs.
+  (def (validate-custom a) ((cs (Changeset a))
+                            (pred (fn (a) (res/Option FieldErr)))) -> (Changeset a)
+    (match (pred (changeset-data cs))
+      ((res/None) cs)
+      ((res/Some fe)
+       (cs-add-error cs (fielderr-field fe) (fielderr-code fe) (fielderr-msg fe)))))
+
+  ;; Escape a string for safe RFC 8259 JSON string literals.
+  (def- json-esc-loop ((src str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte src i))
+             (piece
+               (cond
+                 ((= b 34) "\\\"")
+                 ((= b 92) "\\\\")
+                 ((= b 10) "\\n")
+                 ((= b 13) "\\r")
+                 ((= b 9) "\\t")
+                 ((< b 32) " ")
+                 (t (sub src i (+ i 1))))))
+        (json-esc-loop src (+ i 1) n (cons piece acc)))))
+
+  ;; Quote s as a JSON string literal.
+  (def- json-q ((src str)) -> str
+    (cat "\"" (cat (json-esc-loop src 0 (len src) nil) "\"")))
+
+  ;; Format error list as JSON array elements.
+  (def- errs-json-loop ((xs (list FieldErr)) (first bool) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (let* ((e (car xs))
+             (sep (if first "" ","))
+             (obj (cat sep
+                       (cat "{\"field\":"
+                            (cat (json-q (fielderr-field e))
+                                 (cat ",\"code\":"
+                                      (cat (json-q (fielderr-code e))
+                                           (cat ",\"msg\":"
+                                                (cat (json-q (fielderr-msg e)) "}")))))))))
+        (errs-json-loop (cdr xs) nil (cons obj acc)))))
+
+  ;; Serialize changeset errors as deterministic RFC 8259 JSON.
+  (def (cs-errors->json a) ((cs (Changeset a))) -> str
+    (cat "{\"valid\":"
+         (cat (if (cs-valid-p cs) "true" "false")
+              (cat ",\"errors\":["
+                   (cat (errs-json-loop (changeset-errors cs) t nil) "]}")))))
+
+  ;; Strong-params allowlist filter: retain only (key . val) entries whose key is in allowed.
+  (def- permit-loop ((raw (list (pair str str))) (allowed (list str))
+                     (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null raw)
+      (reverse acc)
+      (let ((kv (car raw)))
+        (if (str-member? (car kv) allowed)
+          (permit-loop (cdr raw) allowed (cons kv acc))
+          (permit-loop (cdr raw) allowed acc)))))
+
+  ;; Filter raw key-value parameters through explicit allowlist (anti-mass-assignment).
+  (def permit-params ((raw (list (pair str str))) (allowed (list str))) -> (list (pair str str))
+    (permit-loop raw allowed nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Generic Fail-Closed BeforeOutcome Pipeline (shared seam with exp.mvc.controller)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generic controller guard outcome parameterized over context ctx and response resp.
+  (data (BeforeOutcome ctx resp)
+    (BeforeContinue (ctx ctx))
+    (BeforeHalt (resp resp)))
+
+  ;; Run sequential before-action guards fail-closed; first BeforeHalt skips remaining guards and action.
+  (def (run-before-actions ctx resp) ((guards (list (fn (ctx) (BeforeOutcome ctx resp))))
+                                      (c ctx)
+                                      (action (fn (ctx) resp))) -> resp
+    (if (null guards)
+      (action c)
+      (let ((g (car guards)))
+        (match (g c)
+          ((BeforeHalt r) r)
+          ((BeforeContinue c1) (run-before-actions (cdr guards) c1 action))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pure Route & Deep-Link Matcher (shared seam with exp.mvc.router + AM_EV_DEEP_LINK)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Declarative mobile screen route mapped to AM_PRES_NAV / AM_EV_DEEP_LINK.
+  (struct MobileRoute
+    (name str)
+    (pattern str)
+    (screen-id i64)
+    (pres-kind i64)
+    (nav-transition i64)
+    (title str))
+
+  ;; Matched mobile route with extracted named path parameters.
+  (struct RouteMatch
+    (route MobileRoute)
+    (params (list (pair str str))))
+
+  ;; Split a canonical path on "/" into non-empty segments ("/" -> nil).
+  (def- split-segs ((path str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((>= i n)
+       (let ((acc1 (if (> i start) (cons (sub path start i) acc) acc)))
+         (reverse acc1)))
+      ((= (byte path i) 47)
+       (let ((acc1 (if (> i start) (cons (sub path start i) acc) acc)))
+         (split-segs path (+ i 1) n (+ i 1) acc1)))
+      (t (split-segs path (+ i 1) n start acc))))
+
+  ;; Parse non-negative base-10 integer string strictly (empty or non-digit -> None).
+  (def- parse-uint-loop ((src str) (i i64) (n i64) (acc i64)) -> (res/Option i64)
+    (if (>= i n)
+      (res/Some acc)
+      (let ((b (byte src i)))
+        (if (or (< b 48) (> b 57) (> acc 900000000000000000))
+          (res/None)
+          (parse-uint-loop src (+ i 1) n (+ (* acc 10) (- b 48)))))))
+
+  ;; Parse a strictly non-negative integer segment.
+  (def- parse-uint ((src str)) -> (res/Option i64)
+    (if (= (len src) 0) (res/None) (parse-uint-loop src 0 (len src) 0)))
+
+  ;; Match pattern segments against concrete path segments, validating :name:i64 integer segments.
+  (def- match-segs ((pats (list str)) (segs (list str))
+                    (acc (list (pair str str)))) -> (res/Option (list (pair str str)))
+    (cond
+      ((and (null pats) (null segs)) (res/Some (reverse acc)))
+      ((or (null pats) (null segs)) (res/None))
+      (t
+       (let ((pat (car pats))
+             (seg (car segs)))
+         (cond
+           ((and (> (len pat) 1) (= (byte pat 0) 58))
+            (let ((body (sub pat 1 (len pat))))
+              (if (str-ends-with? body ":i64")
+                (match (parse-uint seg)
+                  ((res/None) (res/None))
+                  ((res/Some _)
+                   (let ((pname (sub body 0 (- (len body) 4))))
+                     (match-segs (cdr pats) (cdr segs) (cons (cons pname seg) acc)))))
+                (match-segs (cdr pats) (cdr segs) (cons (cons body seg) acc)))))
+           ((equal pat seg) (match-segs (cdr pats) (cdr segs) acc))
+           (t (res/None)))))))
+
+  ;; Try matching canonical route path against route table in declaration order.
+  (def- match-routes-loop ((routes (list MobileRoute)) (segs (list str))) -> (res/Option RouteMatch)
+    (if (null routes)
+      (res/None)
+      (let* ((rt (car routes))
+             (pats (split-segs (mobileroute-pattern rt) 0 (len (mobileroute-pattern rt)) 0 nil)))
+        (match (match-segs pats segs nil)
+          ((res/None) (match-routes-loop (cdr routes) segs))
+          ((res/Some ps) (res/Some (make-routematch rt ps)))))))
+
+  ;; Match an AM_EV_DEEP_LINK path against routes after enforcing canonical dot-free route grammar.
+  (def match-mobile-route ((routes (list MobileRoute)) (path str)) -> (res/Option RouteMatch)
+    (if (not (cod/deep-link-route-valid? path))
+      (res/None)
+      (match-routes-loop routes (split-segs path 0 (len path) 0 nil))))
+
+  ;; Look up string parameter name in RouteMatch.
+  (def- lookup-param ((ps (list (pair str str))) (name str)) -> (res/Option str)
+    (cond
+      ((null ps) (res/None))
+      ((equal (car (car ps)) name) (res/Some (cdr (car ps))))
+      (t (lookup-param (cdr ps) name))))
+
+  ;; Extract string route parameter or fallback.
+  (def route-param-str ((rm RouteMatch) (name str) (fallback str)) -> str
+    (match (lookup-param (routematch-params rm) name)
+      ((res/None) fallback)
+      ((res/Some v) v)))
+
+  ;; Extract i64 route parameter or fallback.
+  (def route-param-i64 ((rm RouteMatch) (name str) (fallback i64)) -> i64
+    (match (lookup-param (routematch-params rm) name)
+      ((res/None) fallback)
+      ((res/Some v)
+       (match (parse-uint v)
+         ((res/None) fallback)
+         ((res/Some n) n)))))
+
+  ;; Substitute :param placeholders in pattern using params to produce a canonical path.
+  (def- build-segs ((pats (list str)) (params (list (pair str str)))
+                    (acc (list str))) -> str
+    (if (null pats)
+      (if (null acc) "/" (bytes-concat (reverse acc)))
+      (let* ((pat (car pats))
+             (seg
+               (if (and (> (len pat) 1) (= (byte pat 0) 58))
+                 (let* ((body (sub pat 1 (len pat)))
+                        (pname (if (str-ends-with? body ":i64")
+                                 (sub body 0 (- (len body) 4))
+                                 body)))
+                   (match (lookup-param params pname)
+                     ((res/None) "")
+                     ((res/Some v) v)))
+                 pat)))
+        (build-segs (cdr pats) params (cons (cat "/" seg) acc)))))
+
+  ;; Build a canonical route path string from pattern and named params.
+  (def build-route-path ((pattern str) (params (list (pair str str)))) -> str
+    (build-segs (split-segs pattern 0 (len pattern) 0 nil) params nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Flat :keyword S-Expression View Macro (aligned with exp.mvc.view §3.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exported macro-support node constructor invoked by expanded (mvc-node ...) forms.
+  (def mvc__build-node ((kind i64) (key i64) (st ui/Style) (pi (list ui/PropI32))
+                        (ps (list ui/PropStr)) (bs (list ui/EventBind))
+                        (kids (list ui/VNode))) -> ui/VNode
+    (ui/make-vnode kind key st pi ps bs kids (res/None) (res/None)))
+
+  ;; True iff form is a keyword symbol starting with ":".
+  (def- kw-sym? (x)
+    (and (symbolp x) (> (len (str x)) 1) (= (byte (str x) 0) 58)))
+
+  ;; Map leading element tag keyword to AM_VIEW_* numeric constant.
+  (def- tag->view-kind (kw)
+    (cond
+      ((equal kw ":box") 0)
+      ((equal kw ":vstack") 1)
+      ((equal kw ":hstack") 2)
+      ((equal kw ":zstack") 3)
+      ((equal kw ":text") 4)
+      ((equal kw ":button") 5)
+      ((equal kw ":text-field") 6)
+      ((equal kw ":image") 7)
+      ((equal kw ":scroll-view") 8)
+      ((equal kw ":toggle") 10)
+      ((equal kw ":spacer") 11)
+      ((equal kw ":native") 12)
+      (t (error (cat "mvc-node: unknown mobile view tag " kw)))))
+
+  ;; Split flat (:kw val ...) attribute pairs from trailing child forms.
+  (def- split-attrs (xs attrs)
+    (cond
+      ((null xs) (cons (reverse attrs) nil))
+      ((kw-sym? (car xs))
+       (if (null (cdr xs))
+         (error (cat "mvc-node: attribute missing value: " (str (car xs))))
+         (split-attrs (cdr (cdr xs))
+                      (cons (cons (str (car xs)) (car (cdr xs))) attrs))))
+      (t (cons (reverse attrs) xs))))
+
+  ;; Fold one (:attr . val-expr) into accumulated builder expressions.
+  ;; Logical-point geometry attributes (:w, :h, :pad, :gap, :radius, :size)
+  ;; convert pt -> Q4 (* 16) at compile time for zero-tax ergonomics.
+  (def- fold-attr (k v key-e st-e pi-e ps-e bs-e)
+    (let ((q4 (list '* v 16)))
+      (cond
+        ((equal k ":key") (list v st-e pi-e ps-e bs-e))
+        ((equal k ":w") (list key-e (list 'exp.mobile.dsl/st-size st-e q4 -1) pi-e ps-e bs-e))
+        ((equal k ":h") (list key-e (list 'exp.mobile.dsl/st-size st-e -1 q4) pi-e ps-e bs-e))
+        ((equal k ":pad") (list key-e (list 'exp.mobile.dsl/st-pad-xy st-e q4 q4) pi-e ps-e bs-e))
+        ((equal k ":gap") (list key-e (list 'exp.mobile.dsl/st-gap st-e q4) pi-e ps-e bs-e))
+        ((equal k ":grow") (list key-e (list 'exp.mobile.dsl/st-flex st-e v 1 -1) pi-e ps-e bs-e))
+        ((equal k ":bg") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 1 v) pi-e) ps-e bs-e))
+        ((equal k ":fg") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 2 v) pi-e) ps-e bs-e))
+        ((equal k ":size") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 3 q4) pi-e) ps-e bs-e))
+        ((equal k ":weight") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 4 v) pi-e) ps-e bs-e))
+        ((equal k ":radius") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 5 q4) pi-e) ps-e bs-e))
+        ((equal k ":clip") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 12 v) pi-e) ps-e bs-e))
+        ((equal k ":fit") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 18 v) pi-e) ps-e bs-e))
+        ((equal k ":nav-tx") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 21 v) pi-e) ps-e bs-e))
+        ((equal k ":anim-ms") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 27 v) pi-e) ps-e bs-e))
+        ((equal k ":anim-curve") (list key-e st-e (list 'cons (list 'exp.mobile.ui/make-propi32 28 v) pi-e) ps-e bs-e))
+        ((equal k ":text") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 100 v) ps-e) bs-e))
+        ((equal k ":placeholder") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 101 v) ps-e) bs-e))
+        ((equal k ":asset") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 102 v) ps-e) bs-e))
+        ((equal k ":label") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 103 v) ps-e) bs-e))
+        ((equal k ":role") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 104 v) ps-e) bs-e))
+        ((equal k ":native-kind") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 108 v) ps-e) bs-e))
+        ((equal k ":native-config") (list key-e st-e pi-e (list 'cons (list 'exp.mobile.ui/make-propstr 109 v) ps-e) bs-e))
+        ((equal k ":on-tap") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 2 v) bs-e)))
+        ((equal k ":on-change") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 4 v) bs-e)))
+        ((equal k ":on-swipe") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 11 v) bs-e)))
+        ((equal k ":on-refresh") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 12 v) bs-e)))
+        ((equal k ":on-pinch") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 15 v) bs-e)))
+        ((equal k ":on-pan") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 16 v) bs-e)))
+        ((equal k ":on-double-tap") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 17 v) bs-e)))
+        ((equal k ":on-native") (list key-e st-e pi-e ps-e (list 'cons (list 'exp.mobile.ui/make-eventbind 18 v) bs-e)))
+        (t (error (cat "mvc-node: unknown attribute " k))))))
+
+  ;; Fold all parsed attributes into (key st pi ps bs) expression tuple.
+  (def- fold-attrs (attrs state)
+    (if (null attrs)
+      state
+      (let ((kv (car attrs)))
+        (fold-attrs (cdr attrs)
+                    (fold-attr (car kv) (cdr kv)
+                               (nth 0 state) (nth 1 state) (nth 2 state)
+                               (nth 3 state) (nth 4 state))))))
+
+  ;; Expand a list of child forms recursively into a (list ...) expression.
+  (def- expand-kids (kids acc)
+    (if (null kids)
+      (cons 'list (reverse acc))
+      (expand-kids (cdr kids) (cons (expand-view-form (car kids)) acc))))
+
+  ;; Expand one declarative flat :keyword mobile view form at compile time.
+  (def- expand-view-form (form)
+    (cond
+      ((not (pairp form)) form)
+      ((not (kw-sym? (car form))) form)
+      (t
+       (let ((kw (str (car form))))
+         (cond
+           ((equal kw ":if")
+            (list 'if (nth 1 form) (expand-view-form (nth 2 form)) (expand-view-form (nth 3 form))))
+           ((equal kw ":let")
+            (list 'let (nth 1 form) (expand-view-form (nth 2 form))))
+           (t
+            (let* ((kind (tag->view-kind kw))
+                   (split (split-attrs (cdr form) nil))
+                   (attrs (car split))
+                   (kids (cdr split))
+                   (st0 (list 1 (list 'exp.mobile.dsl/st-default) 'nil 'nil 'nil))
+                   (st1 (fold-attrs attrs st0))
+                   (key-e (nth 0 st1))
+                   (sty-e (nth 1 st1))
+                   (pi-e (nth 2 st1))
+                   (ps-e (nth 3 st1))
+                   (bs-e (nth 4 st1))
+                   ;; Allow bare string/expr child on :text and :button as shorthand for :text prop.
+                   (is-leaf-str (and (or (= kind 4) (= kind 5))
+                                     (pairp kids) (null (cdr kids))
+                                     (not (and (pairp (car kids)) (kw-sym? (car (car kids)))))))
+                   (ps-final (if is-leaf-str
+                               (list 'cons (list 'exp.mobile.ui/make-propstr 100 (car kids)) ps-e)
+                               ps-e))
+                   (kids-final (if is-leaf-str 'nil (expand-kids kids nil))))
+              (list 'exp.mobile.mvc/mvc__build-node kind key-e sty-e pi-e ps-final bs-e kids-final))))))))
+
+  ;; Compile-time flat :keyword S-expr view macro (mirrors exp.mvc.view §3.1 syntax).
+  (defmacro mvc-node (form)
+    (expand-view-form form))
+
+  ;; Define a typed mobile view function whose body uses flat :keyword mvc-node syntax.
+  (defmacro defmobile-view (name params body)
+    (list 'def name params '-> 'exp.mobile.ui/VNode (expand-view-form body))))
