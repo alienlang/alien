@@ -2856,6 +2856,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/prox_opt/alien_arm.aln",
+		"bench/prox_opt/run.aln",
 		"bench/mini_alien.aln",
 		"bench/workload_eval.aln",
 		"bench/f64_bench_run.aln",
@@ -2980,6 +2982,8 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_prox_opt_test.aln",
+		"tests/exp_prox_opt_edge_test.aln",
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
@@ -3931,6 +3935,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 // local
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
+		xrtCmdJob(
+			"exp-prox-opt-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prox_opt"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob(
 			"exp-stats-trees-test",
 			"",
