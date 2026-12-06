@@ -131,12 +131,13 @@ int main(int argc, char **argv) {
     need(mars_btn != NULL, "Mars filter chip found");
     need(am_ios_host_send_tap(host, mars_btn->node_id, 5, am_ios_host_view_epoch(host), 30) == AM_OK, "Mars tap");
     drain_effects(host, NULL, NULL, 0);
-    need(find_by_text(&mock, "Mars Explorer") != NULL, "Mars Explorer row rendered");
+    need(find_by_text(&mock, "Xen") != NULL, "Xen · Mars row rendered");
 
     /* 3. Feed photo Double-Tap + transient Pinch (pid = 1) */
     const AmMockView *photo = find_by_handler(&mock, AM_EV_DOUBLE_TAP, 200001);
-    need(photo != NULL && photo->handlers[AM_EV_PINCH] == 300001 && photo->handlers[AM_EV_PAN] == 0,
-         "feed photo binds DOUBLE_TAP + PINCH without PAN");
+    need(photo != NULL && photo->handlers[AM_EV_TAP] == 400001 &&
+         photo->handlers[AM_EV_PINCH] == 300001 && photo->handlers[AM_EV_PAN] == 0,
+         "feed photo binds TAP + DOUBLE_TAP + PINCH without PAN");
     need(am_ios_host_send_double_tap(host, photo->node_id, 200001, am_ios_host_view_epoch(host),
                                      1600, 960, 40) == AM_OK, "double tap");
     drain_effects(host, NULL, NULL, 0);
@@ -152,14 +153,32 @@ int main(int argc, char **argv) {
                                 512, 2400, 1200, 2, 60) == AM_OK, "pinch end");
     drain_effects(host, NULL, NULL, 0);
 
-    /* 4. Open Detail Sheet (Inspect pid=1 -> hid=400001) & verify AM_VIEW_NATIVE */
-    const AmMockView *inspect = find_by_handler(&mock, AM_EV_TAP, 400001);
-    need(inspect != NULL, "Inspect button found");
-    need(am_ios_host_send_tap(host, inspect->node_id, 400001, am_ios_host_view_epoch(host), 70) == AM_OK,
-         "open detail sheet");
+    /* 4. Tap Feed Photo (hid=400001) -> Full Photo Page (AM_PRES_NAV) with comments, reactions & world_card */
+    need(am_ios_host_send_tap(host, photo->node_id, 400001, am_ios_host_view_epoch(host), 70) == AM_OK,
+         "open photo page");
     drain_effects(host, NULL, NULL, 0);
-    need(mock.presentation_depth == 1 && mock.presentation[0].pres_kind == AM_PRES_SHEET,
-         "AM_PRES_SHEET presented");
+    need(mock.presentation_depth == 1 && mock.presentation[0].pres_kind == AM_PRES_NAV,
+         "AM_PRES_NAV Photo Page presented");
+    need(find_by_text(&mock, "Comments (4)") != NULL, "Photo Page comments rendered");
+
+    /* 4b. Toggle Alien reaction (hid 30) & post live comment (hid 28 + 29) */
+    const AmMockView *rx_btn = find_by_handler(&mock, AM_EV_TAP, 30);
+    need(rx_btn != NULL, "reaction button found");
+    need(am_ios_host_send_tap(host, rx_btn->node_id, 30, am_ios_host_view_epoch(host), 72) == AM_OK, "reaction tap");
+    drain_effects(host, NULL, NULL, 0);
+
+    const AmMockView *tf = find_by_handler(&mock, AM_EV_TEXT_CHANGE, 28);
+    need(tf != NULL, "comment text field found");
+    const uint8_t cmsg[] = "Awesome Mars shot!";
+    need(am_ios_host_send_text_change(host, tf->node_id, 28, am_ios_host_view_epoch(host),
+                                      2, cmsg, (uint16_t)(sizeof(cmsg) - 1U), 74) == AM_OK, "comment draft");
+    drain_effects(host, NULL, NULL, 0);
+    const AmMockView *post_btn = find_by_handler(&mock, AM_EV_TAP, 29);
+    need(post_btn != NULL, "Post comment button found");
+    need(am_ios_host_send_tap(host, post_btn->node_id, 29, am_ios_host_view_epoch(host), 76) == AM_OK, "post comment");
+    drain_effects(host, NULL, NULL, 0);
+    need(find_by_text(&mock, "Comments (5)") != NULL && find_by_text(&mock, "Awesome Mars shot!") != NULL,
+         "posted comment rendered live on Photo Page");
 
     const AmMockView *wc = find_native(&mock, "alienpic.world_card");
     need(wc != NULL && wc->handlers[AM_EV_NATIVE_EVENT] == 23, "AM_VIEW_NATIVE world_card mounted");
@@ -206,10 +225,26 @@ int main(int argc, char **argv) {
          "copy effect result ok");
     drain_effects(host, NULL, NULL, 0);
 
-    /* 7. Dismiss sheet via AM_EV_NAV_POP */
-    need(am_ios_host_send_dismiss_modal(host, am_ios_host_view_epoch(host), 0, 110) == AM_OK, "nav pop");
+    /* 7. Open Creator Profile Page (@xen, hid 51) + toggle Follow (hid 40), then pop back to Feed */
+    const AmMockView *prof_btn = find_by_handler(&mock, AM_EV_TAP, 51);
+    need(prof_btn != NULL, "Profile @xen button found");
+    need(am_ios_host_send_tap(host, prof_btn->node_id, 51, am_ios_host_view_epoch(host), 108) == AM_OK,
+         "open profile page");
     drain_effects(host, NULL, NULL, 0);
-    need(mock.presentation_depth == 0, "Detail Sheet dismissed cleanly");
+    need(mock.presentation_depth == 2 && find_by_text(&mock, "Canyon rover captain") != NULL,
+         "Profile Page stacked at depth 2 with @xen bio");
+    const AmMockView *fol_btn = find_by_handler(&mock, AM_EV_TAP, 40);
+    need(fol_btn != NULL, "Follow button found");
+    need(am_ios_host_send_tap(host, fol_btn->node_id, 40, am_ios_host_view_epoch(host), 109) == AM_OK, "follow tap");
+    drain_effects(host, NULL, NULL, 0);
+    need(find_by_text(&mock, "Following") != NULL, "Follow toggled to Following");
+
+    need(am_ios_host_send_dismiss_modal(host, am_ios_host_view_epoch(host), 0, 110) == AM_OK, "nav pop 1");
+    drain_effects(host, NULL, NULL, 0);
+    need(mock.presentation_depth == 1, "First nav pop returned to Photo Page");
+    need(am_ios_host_send_dismiss_modal(host, am_ios_host_view_epoch(host), 0, 112) == AM_OK, "nav pop 2");
+    drain_effects(host, NULL, NULL, 0);
+    need(mock.presentation_depth == 0, "Second nav pop returned cleanly to Feed");
 
     am_ios_host_destroy(host);
     free(bc);
