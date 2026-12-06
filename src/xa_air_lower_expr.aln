@@ -536,10 +536,12 @@
   (cond
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
+    ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
     ((or (and (fx= argc 4) (equal bn "f64-beam-reset")) (and (fx= argc 7) (equal bn "f64-beam-merge"))
          (and (fx= argc 2) (equal bn "f64-beam-pop")) (and (fx= argc 3) (equal bn "f64-beam-sort"))
          (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
-         (and (fx= argc 10) (equal bn "f32-beam-step")))
+         (and (fx= argc 10) (equal bn "f32-beam-step"))
+         (and (fx= argc 10) (equal bn "f32-beam-search")))
      0)
     (t -1)))
 

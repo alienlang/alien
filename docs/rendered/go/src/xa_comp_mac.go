@@ -1258,6 +1258,8 @@ func xaBuiltinInfoF32(name any) any {
 		return []any{5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"}
 	} else if alEqual(name, "f32-beam-step") {
 		return []any{10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"}
+	} else if alEqual(name, "f32-beam-search") {
+		return []any{10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"}
 	} else if alEqual(name, "f32-vec-rng-select") {
 		return []any{10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"}
 	} else {
@@ -1819,6 +1821,10 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
 		return []any{1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"}
+	} else if alEqual(name, "u8-vec-hamming-rows") {
+		return []any{6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"}
+	} else if alEqual(name, "u8-vec-adc-rows") {
+		return []any{6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"}
 	} else {
 		return nil
 	}
@@ -4101,7 +4107,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 5) && alEqual(hname, "f64-vec-scatter-add")) ||
 				(alEqual(argc, 8) && alEqual(hname, "f32-vec-dot-batch")) ||
 				(alEqual(argc, 7) && alTruthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
-				(alEqual(argc, 10) && alEqual(hname, "f32-beam-step")) ||
+				(alEqual(argc, 10) && alTruthy(xaStrIn(hname, "f32-beam-step", "f32-beam-search"))) ||
+				(alEqual(argc, 6) && alTruthy(xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) ||
 				(alEqual(argc, 4) && alEqual(hname, "f64-beam-reset")) ||
 				(alEqual(argc, 2) && alEqual(hname, "f64-beam-pop")) ||
 				(alEqual(argc, 3) && alEqual(hname, "f64-beam-sort"))) {

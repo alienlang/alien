@@ -781,12 +781,15 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         7
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
+    } else if ((argc == 6) && ((bn == "u8-vec-hamming-rows") || (bn == "u8-vec-adc-rows"))) {
+        5
     } else if (((argc == 4) && (bn == "f64-beam-reset")) ||
         ((argc == 7) && (bn == "f64-beam-merge")) ||
         ((argc == 2) && (bn == "f64-beam-pop")) ||
         ((argc == 3) && (bn == "f64-beam-sort")) ||
         ((argc == 10) && (bn == "f32-vec-rng-select")) ||
-        ((argc == 10) && (bn == "f32-beam-step"))) {
+        ((argc == 10) && (bn == "f32-beam-step")) ||
+        ((argc == 10) && (bn == "f32-beam-search"))) {
         0
     } else {
         -1

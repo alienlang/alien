@@ -1119,6 +1119,8 @@ pub fn xa_builtin_info_f32(name: Val) -> Val {
         vec![5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"]
     } else if (name == "f32-beam-step") {
         vec![10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"]
+    } else if (name == "f32-beam-search") {
+        vec![10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"]
     } else if (name == "f32-vec-rng-select") {
         vec![10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     } else {
@@ -1695,6 +1697,10 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
         vec![1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"]
+    } else if (name == "u8-vec-hamming-rows") {
+        vec![6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"]
+    } else if (name == "u8-vec-adc-rows") {
+        vec![6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"]
     } else {
         None
     }
@@ -3680,7 +3686,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 5) && (hname == "f64-vec-scatter-add")) ||
                 ((argc == 8) && (hname == "f32-vec-dot-batch")) ||
                 ((argc == 7) && al_truthy(&(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge")))) ||
-                ((argc == 10) && (hname == "f32-beam-step")) ||
+                ((argc == 10) && al_truthy(&(xa_str_in(hname, "f32-beam-step", "f32-beam-search")))) ||
+                ((argc == 6) && al_truthy(&(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) ||
                 ((argc == 4) && (hname == "f64-beam-reset")) ||
                 ((argc == 2) && (hname == "f64-beam-pop")) ||
                 ((argc == 3) && (hname == "f64-beam-sort"))) {
