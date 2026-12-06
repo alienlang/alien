@@ -341,22 +341,58 @@ def xa_be_x64_ffi_nogc_p(nm):
             (
                 al_equal(nm, "rt_ffi_span_eq") or
                 (
-                    al_equal(nm, "rt_ffi_copy_at") or
+                    al_equal(nm, "rt_ffi_memeq") or
                     (
-                        al_equal(nm, "rt_ffi_memcpy") or
+                        al_equal(nm, "rt_ffi_copy_at") or
                         (
-                            al_equal(nm, "rt_ffi_memset") or
+                            al_equal(nm, "rt_ffi_memcpy") or
                             (
-                                al_equal(nm, "rt_ffi_read_u8") or
+                                al_equal(nm, "rt_ffi_memset") or
                                 (
-                                    al_equal(nm, "rt_ffi_write_u8") or
+                                    al_equal(nm, "rt_ffi_read_u8") or
                                     (
-                                        al_equal(nm, "rt_ffi_write_i64") or
+                                        al_equal(nm, "rt_ffi_write_u8") or
                                         (
-                                            al_equal(nm, "rt_ffi_write_f64") or
+                                            al_equal(nm, "rt_ffi_read_i64_fx") or
                                             (
-                                                al_equal(nm, "rt_ffi_scan_copy_json_str") or
-                                                (al_equal(nm, "rt_ffi_parse_i64_to") or al_equal(nm, "rt_ffi_parse_f64_to"))
+                                                al_equal(nm, "rt_ffi_read_i32") or
+                                                (
+                                                    al_equal(nm, "rt_ffi_read_u32") or
+                                                    (
+                                                        al_equal(nm, "rt_ffi_write_i32") or
+                                                        (
+                                                            al_equal(nm, "rt_ffi_write_i64") or
+                                                            (
+                                                                al_equal(nm, "rt_ffi_write_f64") or
+                                                                (
+                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
+                                                                    (
+                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
+                                                                        (
+                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
+                                                                            (
+                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                (al_equal(nm, "rt_ffi_write_zigzag_from") or al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
                                             )
                                         )
                                     )

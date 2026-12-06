@@ -447,22 +447,58 @@ function xaBeX64FfiNogcP(nm: unknown): unknown {
       (
         al_equal(nm, "rt_ffi_span_eq") ||
         (
-          al_equal(nm, "rt_ffi_copy_at") ||
+          al_equal(nm, "rt_ffi_memeq") ||
           (
-            al_equal(nm, "rt_ffi_memcpy") ||
+            al_equal(nm, "rt_ffi_copy_at") ||
             (
-              al_equal(nm, "rt_ffi_memset") ||
+              al_equal(nm, "rt_ffi_memcpy") ||
               (
-                al_equal(nm, "rt_ffi_read_u8") ||
+                al_equal(nm, "rt_ffi_memset") ||
                 (
-                  al_equal(nm, "rt_ffi_write_u8") ||
+                  al_equal(nm, "rt_ffi_read_u8") ||
                   (
-                    al_equal(nm, "rt_ffi_write_i64") ||
+                    al_equal(nm, "rt_ffi_write_u8") ||
                     (
-                      al_equal(nm, "rt_ffi_write_f64") ||
+                      al_equal(nm, "rt_ffi_read_i64_fx") ||
                       (
-                        al_equal(nm, "rt_ffi_scan_copy_json_str") ||
-                        (al_equal(nm, "rt_ffi_parse_i64_to") || al_equal(nm, "rt_ffi_parse_f64_to"))
+                        al_equal(nm, "rt_ffi_read_i32") ||
+                        (
+                          al_equal(nm, "rt_ffi_read_u32") ||
+                          (
+                            al_equal(nm, "rt_ffi_write_i32") ||
+                            (
+                              al_equal(nm, "rt_ffi_write_i64") ||
+                              (
+                                al_equal(nm, "rt_ffi_write_f64") ||
+                                (
+                                  al_equal(nm, "rt_ffi_scan_copy_json_str") ||
+                                  (
+                                    al_equal(nm, "rt_ffi_parse_i64_to") ||
+                                    (
+                                      al_equal(nm, "rt_ffi_parse_f64_to") ||
+                                      (
+                                        al_equal(nm, "rt_ffi_read_leb128_to") ||
+                                        (
+                                          al_equal(nm, "rt_ffi_read_zigzag_to") ||
+                                          (
+                                            al_equal(nm, "rt_ffi_read_zigzag_array") ||
+                                            (
+                                              al_equal(nm, "rt_ffi_write_leb128") ||
+                                              (
+                                                al_equal(nm, "rt_ffi_write_zigzag") ||
+                                                (al_equal(nm, "rt_ffi_write_zigzag_from") || al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
                       )
                     )
                   )

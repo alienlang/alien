@@ -2018,7 +2018,11 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-str") ||
                     (nm == "ffi-read-cstr") ||
                     (nm == "ffi-read-i64") ||
+                    (nm == "ffi-read-i64-fx") ||
                     (nm == "ffi-write-i64") ||
+                    (nm == "ffi-read-i32") ||
+                    (nm == "ffi-read-u32") ||
+                    (nm == "ffi-write-i32") ||
                     (nm == "ffi-read-f64") ||
                     (nm == "ffi-write-f64") ||
                     (nm == "ffi-alloc-buf") ||
@@ -2033,9 +2037,17 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-find-json-special") ||
                     (nm == "ffi-skip-json-ws") ||
                     (nm == "ffi-span-eq") ||
+                    (nm == "ffi-memeq") ||
                     (nm == "ffi-scan-copy-json-str") ||
                     (nm == "ffi-parse-i64-to") ||
                     (nm == "ffi-parse-f64-to") ||
+                    (nm == "ffi-read-leb128-to") ||
+                    (nm == "ffi-read-zigzag-to") ||
+                    (nm == "ffi-read-zigzag-array") ||
+                    (nm == "ffi-write-leb128") ||
+                    (nm == "ffi-write-zigzag") ||
+                    (nm == "ffi-write-zigzag-from") ||
+                    (nm == "ffi-write-zigzag-array") ||
                     (nm == "ffi-read-f64-vec") ||
                     (nm == "ffi-read-f64-vec-into!") ||
                     (nm == "ffi-write-f64-vec") ||
