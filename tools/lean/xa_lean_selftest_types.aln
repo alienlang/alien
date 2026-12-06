@@ -2353,9 +2353,10 @@
              (k26 (xal-st-finish-t11-intnum lean-bin tmp-dir (xal-st-prep-t11-intnum lean-bin tmp-dir use-pre) nil use-pre))
              (k27 (xal-st-finish-t12 lean-bin tmp-dir (xal-st-prep-t12 lean-bin tmp-dir use-pre) nil use-pre))
              (k28 (xal-st-native-prim-reject))
-             (k29 (xal-st-finish-bytes lean-bin tmp-dir (xal-st-prep-bytes lean-bin tmp-dir use-pre) nil use-pre)))
+             (k29 (xal-st-finish-bytes lean-bin tmp-dir (xal-st-prep-bytes lean-bin tmp-dir use-pre) nil use-pre))
+             (k30 (xal-st-finish-t14 lean-bin tmp-dir (xal-st-prep-t14 lean-bin tmp-dir use-pre) nil use-pre)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
-             k26 k27 k28 k29)))))
+             k26 k27 k28 k29 k30)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -2396,8 +2397,9 @@
              (p26 (xal-st-prep-t11-intnum lean-bin tmp-dir t))
              (p27 (xal-st-prep-t12 lean-bin tmp-dir t))
              (p29 (xal-st-prep-bytes lean-bin tmp-dir t))
+             (p30 (xal-st-prep-t14 lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p26 p27 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25 p29) nil))
+             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p26 p27 p30 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25 p29) nil))
              (all-jobs (xal-st-prioritize-jobs jobs nil nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
@@ -2427,6 +2429,7 @@
              (k26 (xal-st-finish-t11-intnum lean-bin tmp-dir p26 res-map t))
              (k27 (xal-st-finish-t12 lean-bin tmp-dir p27 res-map t))
              (k28 (xal-st-native-prim-reject))
-             (k29 (xal-st-finish-bytes lean-bin tmp-dir p29 res-map t)))
+             (k29 (xal-st-finish-bytes lean-bin tmp-dir p29 res-map t))
+             (k30 (xal-st-finish-t14 lean-bin tmp-dir p30 res-map t)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
-             k26 k27 k28 k29)))))
+             k26 k27 k28 k29 k30)))))

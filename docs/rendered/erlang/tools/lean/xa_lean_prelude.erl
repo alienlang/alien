@@ -53,150 +53,156 @@ xal_ta_expand_type_budget(Ty, Taenv, Subst, Active, Depth, Budget) ->
                         B1_1 = al_wrap((Budget - 1)),
                         case (Hd =:= quote) of
                             true -> [true | al_cons(Ty, B1_1)];
-                            false -> case (S =:= "?") of
-                                true -> case (not (N =:= 1)) of
-                                    true -> al_cons(nil, ("Type error: nullable type ? expects 1 type argument, got " ++ al_str(N)));
-                                    false ->
-                                        xal_let_ok(
-                                            (er(xal_ta_expand_type_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1)))(),
-                                            [true | al_cons(xal_ta_make_opt(al_car(er)), al_cdr(er))]
-                                        )
-                                end;
-                                false -> case (S =:= "pid") of
+                            false -> case al_truthy(xal_t14_ref_type_p(Ty)) of
+                                true -> xal_let_ok(
+                                    (er(xal_ta_expand_type_budget(al_car(al_cdr(Ty)), Taenv, Subst, Active, Depth, B1_1)))(),
+                                    [true | al_cons([Hd | al_cons(al_car(er), al_cdr(al_cdr(Ty)))], al_cdr(er))]
+                                );
+                                false -> case (S =:= "?") of
                                     true -> case (not (N =:= 1)) of
-                                        true -> al_cons(nil, ("Type error: pid type expects 1 type argument, got " ++ al_str(N)));
+                                        true -> al_cons(nil, ("Type error: nullable type ? expects 1 type argument, got " ++ al_str(N)));
                                         false ->
                                             xal_let_ok(
                                                 (er(xal_ta_expand_type_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1)))(),
-                                                [true | al_cons([pid, al_car(er)], al_cdr(er))]
+                                                [true | al_cons(xal_ta_make_opt(al_car(er)), al_cdr(er))]
                                             )
                                     end;
-                                    false -> case (S =:= "or") of
-                                        true -> case (N < 2) of
-                                            true -> al_cons(nil, ("Type error: union type or expects at least 2 type arguments, got " ++ al_str(N)));
+                                    false -> case (S =:= "pid") of
+                                        true -> case (not (N =:= 1)) of
+                                            true -> al_cons(nil, ("Type error: pid type expects 1 type argument, got " ++ al_str(N)));
                                             false ->
                                                 xal_let_ok(
-                                                    (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(flat(xal_ta_flatten_or(al_car(eargs), nil, nil))),
-                                                    begin
-                                                        HasNil = al_car(flat),
-                                                        Mems = al_cdr(flat),
-                                                        case (Mems =:= nil orelse Mems =:= []) of
-                                                            true -> al_cons(nil, "Type error: union type or cannot contain only nil");
-                                                            false -> case al_truthy(HasNil) of
-                                                                true -> case al_null(al_cdr(Mems)) of
-                                                                    true -> [true | al_cons(xal_ta_make_opt(al_car(Mems)), al_cdr(eargs))];
-                                                                    false -> [true | al_cons(['?', al_cons('or', Mems)], al_cdr(eargs))]
-                                                                end;
-                                                                false -> case al_null(al_cdr(Mems)) of
-                                                                    true -> [true | al_cons(al_car(Mems), al_cdr(eargs))];
-                                                                    false -> [true | al_cons(al_cons('or', Mems), al_cdr(eargs))]
+                                                    (er(xal_ta_expand_type_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1)))(),
+                                                    [true | al_cons([pid, al_car(er)], al_cdr(er))]
+                                                )
+                                        end;
+                                        false -> case (S =:= "or") of
+                                            true -> case (N < 2) of
+                                                true -> al_cons(nil, ("Type error: union type or expects at least 2 type arguments, got " ++ al_str(N)));
+                                                false ->
+                                                    xal_let_ok(
+                                                        (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(flat(xal_ta_flatten_or(al_car(eargs), nil, nil))),
+                                                        begin
+                                                            HasNil = al_car(flat),
+                                                            Mems = al_cdr(flat),
+                                                            case (Mems =:= nil orelse Mems =:= []) of
+                                                                true -> al_cons(nil, "Type error: union type or cannot contain only nil");
+                                                                false -> case al_truthy(HasNil) of
+                                                                    true -> case al_null(al_cdr(Mems)) of
+                                                                        true -> [true | al_cons(xal_ta_make_opt(al_car(Mems)), al_cdr(eargs))];
+                                                                        false -> [true | al_cons(['?', al_cons('or', Mems)], al_cdr(eargs))]
+                                                                    end;
+                                                                    false -> case al_null(al_cdr(Mems)) of
+                                                                        true -> [true | al_cons(al_car(Mems), al_cdr(eargs))];
+                                                                        false -> [true | al_cons(al_cons('or', Mems), al_cdr(eargs))]
+                                                                    end
                                                                 end
                                                             end
                                                         end
-                                                    end
-                                                )
-                                        end;
-                                        false -> case (S =:= "tuple") of
-                                            true -> case (N < 1) of
-                                                true -> al_cons(nil, "Type error: tuple type expects at least 1 type argument");
-                                                false ->
-                                                    xal_let_ok(
-                                                        (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(),
-                                                        [true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]
                                                     )
                                             end;
-                                            false -> case (S =:= "values") of
+                                            false -> case (S =:= "tuple") of
                                                 true -> case (N < 1) of
-                                                    true -> al_cons(nil, "Type error: values type expects at least 1 type argument");
+                                                    true -> al_cons(nil, "Type error: tuple type expects at least 1 type argument");
                                                     false ->
                                                         xal_let_ok(
                                                             (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(),
                                                             [true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]
                                                         )
                                                 end;
-                                                false -> case (S =:= "future") of
-                                                    true -> case (not (N =:= 1)) of
-                                                        true -> al_cons(nil, ("Type error: future type expects 1 type argument, got " ++ al_str(N)));
+                                                false -> case (S =:= "values") of
+                                                    true -> case (N < 1) of
+                                                        true -> al_cons(nil, "Type error: values type expects at least 1 type argument");
                                                         false ->
                                                             xal_let_ok(
-                                                                (er(xal_ta_expand_type_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1)))(),
-                                                                [true | al_cons([Hd, al_car(er)], al_cdr(er))]
+                                                                (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(),
+                                                                [true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]
                                                             )
                                                     end;
-                                                    false -> case ((S =:= "fn") orelse (S =:= "function")) of
-                                                        true -> case (((N =:= 2) orelse (N =:= 3)) andalso al_truthy(xal_proper_list_p(al_car(Args)))) of
-                                                            true ->
+                                                    false -> case (S =:= "future") of
+                                                        true -> case (not (N =:= 1)) of
+                                                            true -> al_cons(nil, ("Type error: future type expects 1 type argument, got " ++ al_str(N)));
+                                                            false ->
                                                                 xal_let_ok(
-                                                                    (ep(xal_ta_expand_type_list_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1, nil)))(er(xal_ta_expand_type_budget(al_car(al_cdr(Args)), Taenv, Subst, Active, Depth, al_cdr(ep)))),
-                                                                    case (N =:= 2) of
-                                                                        true -> [true | al_cons([Hd, al_car(ep), al_car(er)], al_cdr(er))];
-                                                                        false ->
-                                                                            Se = xal_ta_subst_eff(al_nth(2, Args), Subst),
-                                                                            B2_1 = xal_ta_charge_size([Se], al_cdr(er)),
-                                                                            case (B2_1 < 0) of
-                                                                                true -> al_cons(nil, "Type error: type alias expansion limit exceeded");
-                                                                                false -> [true | al_cons([Hd, al_car(ep), al_car(er), Se], B2_1)]
-                                                                            end
-                                                                    end
-                                                                );
-                                                            false -> al_cons(nil, ("Type error: malformed function type " ++ format_sexp(Ty)))
+                                                                    (er(xal_ta_expand_type_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1)))(),
+                                                                    [true | al_cons([Hd, al_car(er)], al_cdr(er))]
+                                                                )
                                                         end;
-                                                        false -> case ((not (Subst =:= nil orelse Subst =:= [])) andalso maps:is_key(Hd, Subst)) of
-                                                            true -> al_cons(nil, ("Type error: type parameter " ++ al_str(Hd) ++ " cannot take type arguments"));
-                                                            false -> case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Hd, Amap)) of
-                                                                true -> Arec_1 = maps:get(Hd, Amap, nil),
-                                                                Atps_1 = al_at(Arec_1, 1),
-                                                                Atarget_1 = al_at(Arec_1, 2),
-                                                                Expected = xal_proper_list_len(Atps_1),
-                                                                case (Expected =:= 0) of
-                                                                    true -> al_cons(nil, ("Type error: type alias " ++ al_str(Hd) ++ " takes no type arguments"));
-                                                                    false -> case (not (N =:= Expected)) of
-                                                                        true -> al_cons(nil, ("Type error: type alias " ++ al_str(Hd) ++ " expects " ++ al_str(Expected) ++ " type arguments, got " ++ al_str(N)));
-                                                                        false -> case maps:is_key(Hd, Active) of
-                                                                            true -> al_cons(nil, ("Type error: cyclic type alias involving " ++ al_str(Hd)));
-                                                                            false -> xal_let_ok(
-                                                                                (eargs(
-                                                                                    xal_ta_expand_app_args_budget(
-                                                                                        Args,
-                                                                                        xal_tmap_entry_from_params(Atps_1),
-                                                                                        Taenv,
-                                                                                        Subst,
-                                                                                        Active,
-                                                                                        al_wrap((Depth - 1)),
-                                                                                        B1_1,
-                                                                                        nil
-                                                                                    )
-                                                                                ))(),
-                                                                                begin
-                                                                                    Subst2 = xal_ta_bind_subst(Atps_1, al_car(eargs), #{}),
-                                                                                    xal_ta_expand_type_budget(
-                                                                                        Atarget_1,
-                                                                                        Taenv,
-                                                                                        Subst2,
-                                                                                        al_put(Active, Hd, true),
-                                                                                        al_wrap((Depth - 1)),
-                                                                                        al_cdr(eargs)
-                                                                                    )
+                                                        false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                            true -> case (((N =:= 2) orelse (N =:= 3)) andalso al_truthy(xal_proper_list_p(al_car(Args)))) of
+                                                                true ->
+                                                                    xal_let_ok(
+                                                                        (ep(xal_ta_expand_type_list_budget(al_car(Args), Taenv, Subst, Active, Depth, B1_1, nil)))(er(xal_ta_expand_type_budget(al_car(al_cdr(Args)), Taenv, Subst, Active, Depth, al_cdr(ep)))),
+                                                                        case (N =:= 2) of
+                                                                            true -> [true | al_cons([Hd, al_car(ep), al_car(er)], al_cdr(er))];
+                                                                            false ->
+                                                                                Se = xal_ta_subst_eff(al_nth(2, Args), Subst),
+                                                                                B2_1 = xal_ta_charge_size([Se], al_cdr(er)),
+                                                                                case (B2_1 < 0) of
+                                                                                    true -> al_cons(nil, "Type error: type alias expansion limit exceeded");
+                                                                                    false -> [true | al_cons([Hd, al_car(ep), al_car(er), Se], B2_1)]
                                                                                 end
-                                                                            )
                                                                         end
+                                                                    );
+                                                                false -> al_cons(nil, ("Type error: malformed function type " ++ format_sexp(Ty)))
+                                                            end;
+                                                            false -> case ((not (Subst =:= nil orelse Subst =:= [])) andalso maps:is_key(Hd, Subst)) of
+                                                                true -> al_cons(nil, ("Type error: type parameter " ++ al_str(Hd) ++ " cannot take type arguments"));
+                                                                false -> case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Hd, Amap)) of
+                                                                    true -> Arec_1 = maps:get(Hd, Amap, nil),
+                                                                    Atps_1 = al_at(Arec_1, 1),
+                                                                    Atarget_1 = al_at(Arec_1, 2),
+                                                                    Expected = xal_proper_list_len(Atps_1),
+                                                                    case (Expected =:= 0) of
+                                                                        true -> al_cons(nil, ("Type error: type alias " ++ al_str(Hd) ++ " takes no type arguments"));
+                                                                        false -> case (not (N =:= Expected)) of
+                                                                            true -> al_cons(nil, ("Type error: type alias " ++ al_str(Hd) ++ " expects " ++ al_str(Expected) ++ " type arguments, got " ++ al_str(N)));
+                                                                            false -> case maps:is_key(Hd, Active) of
+                                                                                true -> al_cons(nil, ("Type error: cyclic type alias involving " ++ al_str(Hd)));
+                                                                                false -> xal_let_ok(
+                                                                                    (eargs(
+                                                                                        xal_ta_expand_app_args_budget(
+                                                                                            Args,
+                                                                                            xal_tmap_entry_from_params(Atps_1),
+                                                                                            Taenv,
+                                                                                            Subst,
+                                                                                            Active,
+                                                                                            al_wrap((Depth - 1)),
+                                                                                            B1_1,
+                                                                                            nil
+                                                                                        )
+                                                                                    ))(),
+                                                                                    begin
+                                                                                        Subst2 = xal_ta_bind_subst(Atps_1, al_car(eargs), #{}),
+                                                                                        xal_ta_expand_type_budget(
+                                                                                            Atarget_1,
+                                                                                            Taenv,
+                                                                                            Subst2,
+                                                                                            al_put(Active, Hd, true),
+                                                                                            al_wrap((Depth - 1)),
+                                                                                            al_cdr(eargs)
+                                                                                        )
+                                                                                    end
+                                                                                )
+                                                                            end
+                                                                        end
+                                                                    end;
+                                                                    false -> Ent = case (Tmap =:= nil orelse Tmap =:= []) of
+                                                                        true -> nil;
+                                                                        false -> maps:get(Hd, Tmap, nil)
+                                                                    end,
+                                                                    case ((is_list(Ent) andalso Ent =/= []) andalso (N =:= xal_proper_list_len(Ent))) of
+                                                                        true ->
+                                                                            xal_let_ok(
+                                                                                (eargs(xal_ta_expand_app_args_budget(Args, Ent, Taenv, Subst, Active, Depth, B1_1, nil)))(),
+                                                                                [true | al_cons(al_cons(Hd, xal_t14_store_adt_args(Hd, al_car(eargs), Amap)), al_cdr(eargs))]
+                                                                            );
+                                                                        false ->
+                                                                            xal_let_ok(
+                                                                                (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(),
+                                                                                [true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]
+                                                                            )
                                                                     end
-                                                                end;
-                                                                false -> Ent = case (Tmap =:= nil orelse Tmap =:= []) of
-                                                                    true -> nil;
-                                                                    false -> maps:get(Hd, Tmap, nil)
-                                                                end,
-                                                                case ((is_list(Ent) andalso Ent =/= []) andalso (N =:= xal_proper_list_len(Ent))) of
-                                                                    true ->
-                                                                        xal_let_ok(
-                                                                            (eargs(xal_ta_expand_app_args_budget(Args, Ent, Taenv, Subst, Active, Depth, B1_1, nil)))(),
-                                                                            [true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]
-                                                                        );
-                                                                    false ->
-                                                                        xal_let_ok(
-                                                                            (eargs(xal_ta_expand_type_list_budget(Args, Taenv, Subst, Active, Depth, B1_1, nil)))(),
-                                                                            [true | al_cons(al_cons(Hd, al_car(eargs)), al_cdr(eargs))]
-                                                                        )
                                                                 end
                                                             end
                                                         end
@@ -799,7 +805,7 @@ xal_expand_type_aliases(Forms) ->
     xal_let_ok(
         (col(xal_ta_collect_loop(Forms, #{}, nil, #{}, #{}, nil)))(),
         begin
-            Amap = al_at(col, 0),
+            Amap = al_put(al_at(col, 0), 0, xal_t14_data_names(Forms, #{})),
             Aorder = al_at(col, 1),
             BaseTmap = al_at(col, 2),
             AllTmap = al_at(col, 3),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -52,6 +52,33 @@ func alEqual(a, b any) bool { // structural equality
 		return true
 	default:
 		return alEq(a, b)
+	}
+}
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
 	}
 }
 func alLen(v any) int64 {
@@ -528,6 +555,130 @@ func xaMacPbPushVec(pats any, vs any, idx any, stk any) any {
 	}
 }
 
+// Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
+// reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
+// binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
+func xaMacAdtFldProj(vs any, idx any, vname any, stbl any) any {
+	proj := []any{alSym("__xa_b_vec-ref"), vs, idx}
+	vrec := func() any { if ((vname == nil) || (symbolp(vs) == nil)) { return nil }; return xaSbGetVal(alCat("__data_var:", vname), stbl) }()
+	fnm := func() any { if (vrec == nil) { return nil }; return xaNthSafe((idx - 1), nth(3, vrec)) }()
+	drec := func() any { if (fnm == nil) { return nil }; return xaSbGetVal(alCat("__data_type:", nth(0, vrec)), stbl) }()
+	raws := func() any { if (drec == nil) { return nil }; return alTail(assoc(vname, nth(5, drec))) }()
+	rawt := func() any { if pairp(raws) { return xaNthSafe((idx - 1), raws) }; return 0 }()
+	if ((fnm == nil) || (rawt == nil) || alEqual(rawt, 0)) {
+		return proj
+	} else {
+		acc := alSym(alCat(vname, alCat("-", stringDowncase(alStr(fnm)))))
+		hint := func() any { if (nth(4, drec) == nil) { return nil }; return xaMacMfldHint(rawt, nth(0, vrec), nth(4, drec), vs, stbl) }()
+		return []any{
+			alSym("__xa_uniq"),
+			nil,
+			proj,
+			nil,
+			[]any{
+				alSym("quote"),
+				func() any { if (hint == nil) { return []any{acc, nth(0, vrec)} }; return []any{acc, nth(0, vrec), hint} }(),
+			},
+		}
+	}
+}
+
+// Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
+// accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
+// any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
+func xaMacMfldHint(rawt any, tname any, tps any, vs any, stbl any) any {
+	srt := xaSbGetVal(alCat(" ?mvty:", alStr(vs)), stbl)
+	targs := func() any {
+		if (pairp(srt) &&
+			symbolp(alHead(srt)) &&
+			(!(alHead(srt) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(srt))), tname)) {
+			return alTail(srt)
+		} else {
+			return nil
+		}
+	}()
+	h := xaMacTySubstEval(rawt, tps, targs, nil)
+	if alTruthy(xaMacTyOpaqueP([]any{h}, stbl)) {
+		return nil
+	} else {
+		return h
+	}
+}
+
+// True when a raw type worklist holds an unknown (0) slot, an effect token, or a type parameter of the enclosing
+// definition (a trait specialization rewrites those only inside type annotations) outside a quoted symbol.
+func xaMacTyOpaqueP(stk any, stbl any) any {
+	if (stk == nil) {
+		return nil
+	} else if alEqual(alHead(stk), 0) {
+		return true
+	} else if (symbolp(alHead(stk)) &&
+		(!(alHead(stk) == nil)) &&
+		(alEqual(alAt(alStr(alHead(stk)), 0), 33) ||
+			alTruthy(xaMacFnTparamP(stringDowncase(alStr(alHead(stk))), stbl)))) {
+		return true
+	} else if (pairp(alHead(stk)) && alEqual(alHead(alHead(stk)), alSym("quote"))) {
+		return xaMacTyOpaqueP(alTail(stk), stbl)
+	} else if pairp(alHead(stk)) {
+		return xaMacTyOpaqueP(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), stbl)
+	} else {
+		return xaMacTyOpaqueP(alTail(stk), stbl)
+	}
+}
+
+// Explicit-stack substitution of ADT type parameters `tps` by `targs` at every position of a raw type (an
+// unbound parameter becomes 0); quoted symbols are left alone.
+func xaMacTySubstEval(rt any, tps any, targs any, kstk any) any {
+	if (symbolp(rt) && (!(rt == nil))) {
+		return xaMacTySubstCont(xaMacMatTargFor(stringDowncase(alStr(rt)), rt, tps, targs), tps, targs, kstk)
+	} else if (pairp(rt) && alEqual(alHead(rt), alSym("quote"))) {
+		return xaMacTySubstCont(rt, tps, targs, kstk)
+	} else if pairp(rt) {
+		return xaMacTySubstEval(alHead(rt), tps, targs, alCons([]any{nil, alTail(rt)}, kstk))
+	} else {
+		return xaMacTySubstCont(rt, tps, targs, kstk)
+	}
+}
+
+// Continuation step of `xa-mac-ty-subst-eval` rebuilding each list once its elements are substituted.
+func xaMacTySubstCont(val any, tps any, targs any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		ndone := alCons(val, nth(0, fr))
+		todo := nth(1, fr)
+		if pairp(todo) {
+			return xaMacTySubstEval(alHead(todo), tps, targs, alCons([]any{ndone, alTail(todo)}, alTail(kstk)))
+		} else {
+			return xaMacTySubstCont(xaRevPrepend(ndone, todo), tps, targs, alTail(kstk))
+		}
+	}
+}
+
+// Records the declared raw type of a bound match value `vs` as ` ?mvty:<vs>` (from a typed scrutinee parameter or
+// from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
+func xaMacMvtyNote(vs any, ve any, stbl any) any {
+	spec := func() any { if (pairp(ve) && alEqual(alHead(ve), alSym("__xa_uniq"))) { return xaGtypMfldSpec(alTail(ve)) }; return nil }()
+	if (pairp(spec) && pairp(alTail(alTail(spec)))) {
+		return xaAvlPut(alCat(" ?mvty:", alStr(vs)), nth(2, spec), stbl)
+	} else {
+		return stbl
+	}
+}
+
+// Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads.
+func xaMacPbPushAdt(pats any, vs any, idx any, vname any, stbl any, stk any) any {
+	if (pats == nil) {
+		return stk
+	} else {
+		p := alHead(pats)
+		nstk := func() any { if alTruthy(xaMacPatHasVarsP(p)) { return alCons(alCons(p, xaMacAdtFldProj(vs, idx, vname, stbl)), stk) }; return stk }()
+		return xaMacPbPushAdt(alTail(pats), vs, (idx - 1), vname, stbl, nstk)
+	}
+}
+
 // Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure.
 func xaMacPbLoop(stk any, allowAdt any, bnds any, stbl any, gid any) any {
 	if (stk == nil) {
@@ -570,7 +721,16 @@ func xaMacPbCompound(hn any, args any, ve any, rem any, allowAdt any, bnds any, 
 		gp := xaMacGensym(gid)
 		vs := alHead(gp)
 		gid1 := alTail(gp)
-		return xaMacPbCompoundSym(hn, args, vs, rem, allowAdt, alCons([]any{vs, ve}, bnds), stbl, gid1)
+		return xaMacPbCompoundSym(
+			hn,
+			args,
+			vs,
+			rem,
+			allowAdt,
+			alCons([]any{vs, ve}, bnds),
+			xaMacMvtyNote(vs, ve, stbl),
+			gid1,
+		)
 	}
 }
 
@@ -594,7 +754,7 @@ func xaMacPbCompoundSym(hn any, args any, vs any, rem any, allowAdt any, bnds an
 				return xaMacPbLoop(rem, allowAdt, bnds, stbl, gid)
 			} else {
 				nf := xaListLen(nth(3, alTail(vhit)))
-				s1 := xaMacPbPushVec(reverse(args), vs, nf, rem)
+				s1 := xaMacPbPushAdt(reverse(args), vs, nf, stringDowncase(hn), stbl, rem)
 				return xaMacPbLoop(s1, allowAdt, bnds, stbl, gid)
 			}
 		} else {
@@ -1300,14 +1460,14 @@ func xaMacAdtNormScls(scls any, acc any) any {
 	}
 }
 
-// Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via `__xa_b_vec-ref`.
-func xaMacAdtBuildBnds(pats any, vsym any, idx any, acc any) any {
+// Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via typed field reads.
+func xaMacAdtBuildBnds(pats any, vsym any, idx any, vname any, stbl any, acc any) any {
 	if (pats == nil) {
 		return reverse(acc)
 	} else {
 		p := alHead(pats)
-		nacc := func() any { if alEqual(alStr(p), "_") { return acc }; return alCons([]any{p, []any{alSym("__xa_b_vec-ref"), vsym, idx}}, acc) }()
-		return xaMacAdtBuildBnds(alTail(pats), vsym, (idx + 1), nacc)
+		nacc := func() any { if alEqual(alStr(p), "_") { return acc }; return alCons([]any{p, xaMacAdtFldProj(vsym, idx, vname, stbl)}, acc) }()
+		return xaMacAdtBuildBnds(alTail(pats), vsym, (idx + 1), vname, stbl, nacc)
 	}
 }
 
@@ -1664,6 +1824,17 @@ func xaMacAdtUngSubsRows(subs any, acc any) any {
 	}
 }
 
+// Declared raw type of a scrutinee naming a typed, never-rebound parameter of the enclosing definition (see
+// `xa-mac-def-scope-stbl`), or nil.
+func xaMacScrutRawt(scrut any, stbl any) any {
+	pm := func() any { if (symbolp(scrut) && (!(scrut == nil))) { return xaSbGetVal(" ?mtparams", stbl) }; return nil }()
+	if (pm == nil) {
+		return nil
+	} else {
+		return xaSbGetVal(stringDowncase(alStr(scrut)), pm)
+	}
+}
+
 // Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
 // definition (see `xa-mac-def-scope-stbl`) whose type is the matched ADT; nil leaves type parameters open.
 func xaMacScrutTargs(scrut any, tname any, stbl any) any {
@@ -2013,20 +2184,21 @@ func xaMacAdtFieldsEval(fargs any, vsym any, idx any, stbl any, gid any, tests a
 	}
 }
 
-// Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with `__xa_b_vec-ref` projections.
-func xaMacAdtFieldsPush(fargs any, vsym any, idx any, stk any) any {
+// Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with typed field reads.
+func xaMacAdtFieldsPush(fargs any, vsym any, idx any, vname any, stbl any, stk any) any {
 	if (fargs == nil) {
 		return stk
 	} else {
 		fa := alHead(fargs)
-		nstk := func() any { if alTruthy(xaMacPatHasVarsP(fa)) { return alCons(alCons(fa, []any{alSym("__xa_b_vec-ref"), vsym, idx}), stk) }; return stk }()
-		return xaMacAdtFieldsPush(alTail(fargs), vsym, (idx + 1), nstk)
+		nstk := func() any { if alTruthy(xaMacPatHasVarsP(fa)) { return alCons(alCons(fa, xaMacAdtFldProj(vsym, idx, vname, stbl)), stk) }; return stk }()
+		return xaMacAdtFieldsPush(alTail(fargs), vsym, (idx + 1), vname, stbl, nstk)
 	}
 }
 
-// Extracts `let*` variable bindings for all fields of a matched ADT variant.
+// Extracts `let*` variable bindings for all fields of the matched ADT variant that `xa-mac-adt-build-arms`
+// records under `" ?mvar"`.
 func xaMacAdtFieldsBnds(fargs any, vsym any, stbl any, gid any) any {
-	stk := reverse(xaMacAdtFieldsPush(fargs, vsym, 1, nil))
+	stk := reverse(xaMacAdtFieldsPush(fargs, vsym, 1, xaSbGetVal(" ?mvar", stbl), stbl, nil))
 	if (stk == nil) {
 		return alCons(nil, gid)
 	} else {
@@ -2178,7 +2350,7 @@ func xaMacAdtBuildArms(vmeta any, vcls any, vsym any, stbl any, elsebody any, gi
 			if ((alTail(subs) == nil) &&
 				(nth(1, s0) == nil) &&
 				alTruthy(xaMacAdtSimpleFieldsP(nth(0, s0), stbl))) {
-				bnds := xaMacAdtBuildBnds(nth(0, s0), vsym, 1, nil)
+				bnds := xaMacAdtBuildBnds(nth(0, s0), vsym, 1, vname, stbl, nil)
 				bexpr := xaMacMkProgn(nth(3, s0))
 				armbody0 := func() any { if (bnds == nil) { return bexpr }; return []any{alSym("let"), bnds, bexpr} }()
 				armbody := []any{
@@ -2190,7 +2362,7 @@ func xaMacAdtBuildArms(vmeta any, vcls any, vsym any, stbl any, elsebody any, gi
 				arm := []any{[]any{tagk}, armbody}
 				return xaMacAdtBuildArms(alTail(vmeta), vcls, vsym, stbl, elsebody, gid, alCons(arm, arms))
 			} else {
-				cr := xaMacAdtSubchainLoop(reverse(subs), vsym, stbl, gid, elsebody)
+				cr := xaMacAdtSubchainLoop(reverse(subs), vsym, xaAvlPut(" ?mvar", vname, stbl), gid, elsebody)
 				armbody := []any{
 					alSym("if"),
 					[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), vsym}, (exp + 1)},
@@ -2416,14 +2588,16 @@ func xaMacSubstSymCont(val any, target any, rep any, kstk any) any {
 
 // Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 // or `if` chain.
-func xaMacExpandMatch(scrut any, clauses any, stbl any, gid any) any {
+func xaMacExpandMatch(scrut any, clauses any, stbl0 any, gid0 any) any {
 	scls0 := xaMacSplitAllClauses(clauses, nil)
-	adt := xaMacAdtDetect(clauses, stbl)
-	allowAdt := alOr((!(adt == nil)), func() any { return xaMacHasAnyAdtP(clauses, stbl) })
-	_dup := xaMacCheckClauseDups(scls0, allowAdt, stbl)
-	gp := xaMacGensym(gid)
+	adt := xaMacAdtDetect(clauses, stbl0)
+	allowAdt := alOr((!(adt == nil)), func() any { return xaMacHasAnyAdtP(clauses, stbl0) })
+	_dup := xaMacCheckClauseDups(scls0, allowAdt, stbl0)
+	gp := xaMacGensym(gid0)
 	vsym := alHead(gp)
 	gid1 := alTail(gp)
+	srt := xaMacScrutRawt(scrut, stbl0)
+	stbl := func() any { if (srt == nil) { return stbl0 }; return xaAvlPut(alCat(" ?mvty:", alStr(vsym)), srt, stbl0) }()
 	res := func() any {
 		if (adt == nil) {
 			cr := xaMacMatchSclsLoop(reverse(scls0), vsym, allowAdt, stbl, gid1, nil)

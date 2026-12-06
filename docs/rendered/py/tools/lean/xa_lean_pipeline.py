@@ -789,14 +789,15 @@ def xal_translate_validate(tdecls, defuns, laws, top_other, tenv):
 # typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
 # or references such a function would silently skip the obligation, so fail closed (same rule as
 # alien-verify: "cannot call typed/contracted function ... from untyped function").
-# Collects the map of all functions carrying `requires` preconditions whose call sites must be statically checked.
-def xal_collect_req_names(defuns, acc):
+# Lists functions whose preconditions or proof-carrying signatures require a checked caller.
+def xal_collect_req_names(defuns, tenv, acc):
     if (defuns is None):
         return acc
-    elif (not (al_at(head(defuns), 6) is None)):
-        return xal_collect_req_names(tail(defuns), map_put(acc, al_at(head(defuns), 0), True))
+    elif ((not (al_at(head(defuns), 6) is None)) or
+        al_truthy(xal_t14_signature_proof_p(head(defuns), tenv))):
+        return xal_collect_req_names(tail(defuns), tenv, map_put(acc, al_at(head(defuns), 0), True))
     else:
-        return xal_collect_req_names(tail(defuns), acc)
+        return xal_collect_req_names(tail(defuns), tenv, acc)
 
 # Scans an untyped function body for any call or reference to a precondition-bearing function.
 def xal_find_req_mention(stk, reqs):
@@ -831,7 +832,7 @@ def xal_check_untyped_req_calls(defuns, tsigs, reqs):
         else:
             return cons(
                 None,
-                ("Lean verify error: untyped function '" + str(al_at(head(defuns), 0)) + "' calls or references '" + str(hit) + "' which has requires; add type annotations to the caller so the precondition is checked")
+                ("Lean verify error: untyped function '" + str(al_at(head(defuns), 0)) + "' calls or references '" + str(hit) + "' which has requires or a proof-carrying signature; add type annotations to the caller so the precondition is checked")
             )
 
 # Reject precondition-bearing references in laws: their AVal backend has no call-site proof arguments.
@@ -931,13 +932,16 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
             if (al_at(wrap_t_res, 0) is None):
                 return [None, al_at(wrap_t_res, 1), 0, 0]
             else:
-                reqs = xal_collect_req_names(defuns, {})
-                rq = (
-                    cons(True, None)
-                    if al_num_eq(al_len(reqs), 0)
-                    else xal_let_ok(
-                        (_r(xal_check_law_req_calls(laws, reqs)))(),
-                        xal_check_untyped_req_calls(defuns, al_at(wrap_t_res, 2), reqs)
+                reqs = xal_collect_req_names(defuns, tenv, {})
+                rq = xal_let_ok(
+                    (_c(xal_t14_check_untyped_ctors(defuns, al_at(wrap_t_res, 2), tenv)))(),
+                    (
+                        cons(True, None)
+                        if al_num_eq(al_len(reqs), 0)
+                        else xal_let_ok(
+                            (_r(xal_check_law_req_calls(laws, reqs)))(),
+                            xal_check_untyped_req_calls(defuns, al_at(wrap_t_res, 2), reqs)
+                        )
                     )
                 )
                 if (head(rq) is None):
@@ -1096,13 +1100,20 @@ def xal_translate_program_opts(forms0, mod_name, use_pre):
 def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
     return xal_let_ok_or(
         xal_fail_mv4,
-        (nforms(
+        (_internal(
             (
-                xal_mnorm_eval(forms0, None)
-                if al_truthy(xal_mnorm_needed_p(forms0, None))
-                else cons(True, forms0)
+                cons(None, "Type error: reserved ADT field marker")
+                if al_truthy(xal_has_sym_loop([forms0], sym("__xat_match_field")))
+                else cons(True, None)
             )
         ))(
+            nforms(
+                (
+                    xal_mnorm_eval(forms0, None)
+                    if al_truthy(xal_mnorm_needed_p(forms0, None))
+                    else cons(True, forms0)
+                )
+            ),
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
             tforms(xal_t9c_desugar(mforms)),
@@ -1120,9 +1131,16 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
                                     (None, tail(vres), 0, 0)
                                     if (head(vres) is None)
                                     else (
-                                        lambda r:
-                                            (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
-                                    )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre))
+                                        lambda t14:
+                                            (
+                                                (None, tail(t14), 0, 0)
+                                                if (head(t14) is None)
+                                                else (
+                                                    lambda r:
+                                                        (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
+                                                )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre))
+                                            )
+                                    )(xal_t14_check_unextracted(parsed, top_other, defuns, tenv, xal_t12_ctor_ref_names(forms)))
                                 )
                         )(xal_translate_validate(tdecls, defuns, laws, top_other, tenv))
                 )(*(xal_collect_parsed_loop(parsed, None, None, None, None, {}, {}, {}, {}, {})))
