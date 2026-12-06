@@ -1,0 +1,2294 @@
+{
+  "postgres": "postgres (PostgreSQL) 17.2",
+  "transactions_per_client": 1000,
+  "repeats": 3,
+  "arms": {
+    "alnr": "AlienDB ALNR v1 (1-RTT binary RPC)",
+    "pg17_function": "PostgreSQL 17.2 (1-RTT PL/pgSQL function)",
+    "pg17_sql": "PostgreSQL 17.2 (6-RTT pgbench SQL)"
+  },
+  "pgbench_query_mode": "extended",
+  "pgbench_transaction_logging": false,
+  "architecture": "x86_64",
+  "filesystem": "btrfs",
+  "latency_unit": "ms",
+  "latency": {
+    "alnr": "Mean client RPC duration from in-memory timings",
+    "pgbench": "Summary latency average (estimated from runtime and client count); no per-tx log",
+    "aggregate": "Median of trial means"
+  },
+  "cpu_affinity_count": 8,
+  "alien_workers_per_process": 4,
+  "durability": {
+    "fsync": "ALNR fdatasync per group; PostgreSQL synchronous_commit=on",
+    "async_mode": "ALNR OS append before ack + periodic fdatasync; PostgreSQL synchronous_commit=off"
+  },
+  "verified_fields": [
+    "row_count",
+    "signed_sum",
+    "positive_sum"
+  ],
+  "table_rows": {
+    "accounts": 100000,
+    "branches": 10,
+    "tellers": 100
+  },
+  "results": [
+    {
+      "mode": "fsync",
+      "clients": 1,
+      "trial_order": [
+        [
+          "alnr",
+          "pg17_function",
+          "pg17_sql"
+        ],
+        [
+          "pg17_function",
+          "pg17_sql",
+          "alnr"
+        ],
+        [
+          "pg17_sql",
+          "alnr",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 2603.2142,
+        "mean_ms": 0.384,
+        "trials": [
+          {
+            "tps": 2603.214208888786,
+            "mean_ms": 0.384008999,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 1000,
+            "max_group_size": 1
+          },
+          {
+            "tps": 2471.701055884244,
+            "mean_ms": 0.404431022,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 1000,
+            "max_group_size": 1
+          },
+          {
+            "tps": 2620.9669899927367,
+            "mean_ms": 0.38142225,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 1000,
+            "max_group_size": 1
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 1744.7744,
+        "mean_ms": 0.573,
+        "trials": [
+          {
+            "tps": 1795.438509,
+            "mean_ms": 0.557,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 1508.309276,
+            "mean_ms": 0.663,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 1744.774401,
+            "mean_ms": 0.573,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 1329.075,
+        "mean_ms": 0.752,
+        "trials": [
+          {
+            "tps": 1353.297173,
+            "mean_ms": 0.739,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 1329.074977,
+            "mean_ms": 0.752,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 1265.774717,
+            "mean_ms": 0.79,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "fsync",
+      "clients": 4,
+      "trial_order": [
+        [
+          "pg17_sql",
+          "pg17_function",
+          "alnr"
+        ],
+        [
+          "pg17_function",
+          "alnr",
+          "pg17_sql"
+        ],
+        [
+          "alnr",
+          "pg17_sql",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 4485.3935,
+        "mean_ms": 0.8887,
+        "trials": [
+          {
+            "tps": 4551.388262741131,
+            "mean_ms": 0.8771526709999999,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2117,
+            "max_group_size": 4
+          },
+          {
+            "tps": 3506.6026562183747,
+            "mean_ms": 1.13542937275,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2114,
+            "max_group_size": 3
+          },
+          {
+            "tps": 4485.393455260142,
+            "mean_ms": 0.8886769274999999,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2127,
+            "max_group_size": 4
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 4234.1529,
+        "mean_ms": 0.945,
+        "trials": [
+          {
+            "tps": 4283.856928,
+            "mean_ms": 0.934,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 4234.152889,
+            "mean_ms": 0.945,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 3965.107058,
+            "mean_ms": 1.009,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 3509.2337,
+        "mean_ms": 1.14,
+        "trials": [
+          {
+            "tps": 3145.334093,
+            "mean_ms": 1.272,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 3509.233671,
+            "mean_ms": 1.14,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 4158.129507,
+            "mean_ms": 0.962,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "fsync",
+      "clients": 8,
+      "trial_order": [
+        [
+          "alnr",
+          "pg17_function",
+          "pg17_sql"
+        ],
+        [
+          "pg17_function",
+          "pg17_sql",
+          "alnr"
+        ],
+        [
+          "pg17_sql",
+          "alnr",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 7597.9705,
+        "mean_ms": 1.0493,
+        "trials": [
+          {
+            "tps": 7597.970487108262,
+            "mean_ms": 1.049651643625,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2023,
+            "max_group_size": 7
+          },
+          {
+            "tps": 8660.046327545682,
+            "mean_ms": 0.9191156145,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2037,
+            "max_group_size": 7
+          },
+          {
+            "tps": 7596.874152176974,
+            "mean_ms": 1.0493084137500002,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2045,
+            "max_group_size": 7
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 7898.8786,
+        "mean_ms": 1.013,
+        "trials": [
+          {
+            "tps": 7898.878557,
+            "mean_ms": 1.013,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 7531.595041,
+            "mean_ms": 1.062,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 8977.496782,
+            "mean_ms": 0.891,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 7446.453,
+        "mean_ms": 1.074,
+        "trials": [
+          {
+            "tps": 7805.662423,
+            "mean_ms": 1.025,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 7446.453022,
+            "mean_ms": 1.074,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 7073.15499,
+            "mean_ms": 1.131,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "fsync",
+      "clients": 16,
+      "trial_order": [
+        [
+          "pg17_sql",
+          "pg17_function",
+          "alnr"
+        ],
+        [
+          "pg17_function",
+          "alnr",
+          "pg17_sql"
+        ],
+        [
+          "alnr",
+          "pg17_sql",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 12994.753,
+        "mean_ms": 1.2187,
+        "trials": [
+          {
+            "tps": 12994.7529550988,
+            "mean_ms": 1.2186530855625,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2030,
+            "max_group_size": 15
+          },
+          {
+            "tps": 12937.391056554601,
+            "mean_ms": 1.22846114625,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2028,
+            "max_group_size": 15
+          },
+          {
+            "tps": 13536.111560164562,
+            "mean_ms": 1.175928222,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            },
+            "sync_mode": 0,
+            "group_commit_batches": 2022,
+            "max_group_size": 15
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 9039.7421,
+        "mean_ms": 1.77,
+        "trials": [
+          {
+            "tps": 8458.394216,
+            "mean_ms": 1.892,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 9478.931298,
+            "mean_ms": 1.688,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 9039.742096,
+            "mean_ms": 1.77,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 8701.9942,
+        "mean_ms": 1.839,
+        "trials": [
+          {
+            "tps": 8701.994225,
+            "mean_ms": 1.839,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 8870.669519,
+            "mean_ms": 1.804,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 6829.356158,
+            "mean_ms": 2.343,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "async",
+      "clients": 1,
+      "trial_order": [
+        [
+          "alnr",
+          "pg17_function",
+          "pg17_sql"
+        ],
+        [
+          "pg17_function",
+          "pg17_sql",
+          "alnr"
+        ],
+        [
+          "pg17_sql",
+          "alnr",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 30544.1924,
+        "mean_ms": 0.0326,
+        "trials": [
+          {
+            "tps": 36425.504088908536,
+            "mean_ms": 0.027318508999999998,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 1000,
+            "max_group_size": 1
+          },
+          {
+            "tps": 30544.192437209083,
+            "mean_ms": 0.03261069,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 1000,
+            "max_group_size": 1
+          },
+          {
+            "tps": 27832.955064918697,
+            "mean_ms": 0.035814766000000005,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 1000,
+            "max_group_size": 1
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 14372.1525,
+        "mean_ms": 0.07,
+        "trials": [
+          {
+            "tps": 14372.152517,
+            "mean_ms": 0.07,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 10565.575243,
+            "mean_ms": 0.095,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 15762.428675,
+            "mean_ms": 0.063,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 4956.7032,
+        "mean_ms": 0.202,
+        "trials": [
+          {
+            "tps": 5095.022163,
+            "mean_ms": 0.196,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 4851.072087,
+            "mean_ms": 0.206,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          },
+          {
+            "tps": 4956.703198,
+            "mean_ms": 0.202,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                500
+              ],
+              "branches": [
+                10,
+                0,
+                500
+              ],
+              "tellers": [
+                100,
+                0,
+                500
+              ],
+              "history": [
+                1000,
+                0,
+                500
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "async",
+      "clients": 4,
+      "trial_order": [
+        [
+          "pg17_sql",
+          "pg17_function",
+          "alnr"
+        ],
+        [
+          "pg17_function",
+          "alnr",
+          "pg17_sql"
+        ],
+        [
+          "alnr",
+          "pg17_sql",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 46906.9691,
+        "mean_ms": 0.0847,
+        "trials": [
+          {
+            "tps": 46906.969114985695,
+            "mean_ms": 0.08469390975,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 2164,
+            "max_group_size": 3
+          },
+          {
+            "tps": 45993.46446667968,
+            "mean_ms": 0.08641434675,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 2175,
+            "max_group_size": 3
+          },
+          {
+            "tps": 50103.10090847193,
+            "mean_ms": 0.07938295575,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 2132,
+            "max_group_size": 4
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 40284.8136,
+        "mean_ms": 0.099,
+        "trials": [
+          {
+            "tps": 40284.813632,
+            "mean_ms": 0.099,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 36482.369895,
+            "mean_ms": 0.11,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 40793.432257,
+            "mean_ms": 0.098,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 14407.9244,
+        "mean_ms": 0.278,
+        "trials": [
+          {
+            "tps": 14407.924358,
+            "mean_ms": 0.278,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 13641.448176,
+            "mean_ms": 0.293,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          },
+          {
+            "tps": 14740.457396,
+            "mean_ms": 0.271,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                2000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                4000,
+                0,
+                2000
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "async",
+      "clients": 8,
+      "trial_order": [
+        [
+          "alnr",
+          "pg17_function",
+          "pg17_sql"
+        ],
+        [
+          "pg17_function",
+          "pg17_sql",
+          "alnr"
+        ],
+        [
+          "pg17_sql",
+          "alnr",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 38383.009,
+        "mean_ms": 0.1945,
+        "trials": [
+          {
+            "tps": 38054.25565521558,
+            "mean_ms": 0.2037586405,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 3230,
+            "max_group_size": 8
+          },
+          {
+            "tps": 42004.09298383058,
+            "mean_ms": 0.18507848062499999,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 2680,
+            "max_group_size": 7
+          },
+          {
+            "tps": 38383.009039448116,
+            "mean_ms": 0.19445427462499998,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 3092,
+            "max_group_size": 7
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 51698.2888,
+        "mean_ms": 0.155,
+        "trials": [
+          {
+            "tps": 51698.288787,
+            "mean_ms": 0.155,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 52352.252128,
+            "mean_ms": 0.153,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 47855.476461,
+            "mean_ms": 0.167,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 19821.7038,
+        "mean_ms": 0.404,
+        "trials": [
+          {
+            "tps": 20998.698081,
+            "mean_ms": 0.381,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 19797.569848,
+            "mean_ms": 0.404,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          },
+          {
+            "tps": 19821.703775,
+            "mean_ms": 0.404,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                4000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                8000,
+                0,
+                4000
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "mode": "async",
+      "clients": 16,
+      "trial_order": [
+        [
+          "pg17_sql",
+          "pg17_function",
+          "alnr"
+        ],
+        [
+          "pg17_function",
+          "alnr",
+          "pg17_sql"
+        ],
+        [
+          "alnr",
+          "pg17_sql",
+          "pg17_function"
+        ]
+      ],
+      "alnr": {
+        "tps": 48617.4917,
+        "mean_ms": 0.3176,
+        "trials": [
+          {
+            "tps": 45538.383170407054,
+            "mean_ms": 0.34355835537499996,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 3379,
+            "max_group_size": 16
+          },
+          {
+            "tps": 48617.49173487447,
+            "mean_ms": 0.3156240141875,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 3460,
+            "max_group_size": 16
+          },
+          {
+            "tps": 48786.9757289461,
+            "mean_ms": 0.3175863340625,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            },
+            "sync_mode": 2,
+            "group_commit_batches": 3420,
+            "max_group_size": 16
+          }
+        ]
+      },
+      "pg17_function": {
+        "tps": 45209.8727,
+        "mean_ms": 0.354,
+        "trials": [
+          {
+            "tps": 46997.450388,
+            "mean_ms": 0.34,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 44163.637317,
+            "mean_ms": 0.362,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 45209.872706,
+            "mean_ms": 0.354,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          }
+        ]
+      },
+      "pg17_sql": {
+        "tps": 22010.5541,
+        "mean_ms": 0.727,
+        "trials": [
+          {
+            "tps": 20303.821306,
+            "mean_ms": 0.788,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 22460.774363,
+            "mean_ms": 0.712,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          },
+          {
+            "tps": 22010.554061,
+            "mean_ms": 0.727,
+            "verified": {
+              "accounts": [
+                100000,
+                0,
+                8000
+              ],
+              "branches": [
+                10,
+                0,
+                0
+              ],
+              "tellers": [
+                100,
+                0,
+                0
+              ],
+              "history": [
+                16000,
+                0,
+                8000
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
