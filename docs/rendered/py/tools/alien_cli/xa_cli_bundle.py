@@ -3072,7 +3072,9 @@ def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], amb: Any, cl
         )
         return xac_macro_modules_loop(runner, ctx, tail(parts), amb, clean, cdeps, cons(next, acc))
 
-# Materialize imports and carry one cache context through both expansion tiers.
+# Materialize imports and carry one cache context through both expansion tiers. The bundle record is
+# (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
+# `--verify` can tell entry modules from library modules without re-reading the entry file.
 # local
 # !caps: (!fs !exec !try)
 def xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: str, lib_ok: bool, self_dir: str, runner: Any) -> XacTagged[Any]:
@@ -3107,7 +3109,7 @@ def xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: str, lib_ok: bool, se
         return xac_let_ok_with(
             e(cons(sym("err"), e)),
             stage(xac_stage_source(src))(),
-            cons(sym("bundled"), cons([stage, ctx, mac_runner], tail(stage)))
+            cons(sym("bundled"), cons([stage, ctx, mac_runner, tail(head(reverse(pairs)))], tail(stage)))
         )
 
 # Return a self-contained entry directly or snapshot resolved imports for source tooling.
