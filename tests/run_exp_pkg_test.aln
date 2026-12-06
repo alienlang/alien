@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp] ...
 ;;;   (default: all)
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
@@ -273,6 +273,13 @@
 ;;;         the adversarial review, each under a 5 s bound) in every mode, and the live oracle against Python
 ;;;         decimal and fractions (2,300 decimal and 1,725 rational cases per mode; ALIEN_PYTHON_BIN, else python3;
 ;;;         [SKIP] without Python).
+
+;;;   dsp      exp.dsp signal processing and audio DSP (exp.dsp_core, exp.dsp_filter, exp.dsp_spectral, exp.dsp): zero-caps
+;;;         strict compile checks of every module, the pure suite (tests/exp_dsp_test.aln, pinned DSP_SHA256 bit parity
+;;;         across -O1/-O2/GC64K and AArch64 -O2 under qemu-aarch64), the hostile gate (tests/exp_dsp_hostile_test.aln:
+;;;         review regressions, crafted sweep + 52,000 mutated calls under xa-try over every public entry point at -O2
+;;;         and -O2 GC64K, 0 raises, every Ok payload finite, every call < 10 s; smoke subset on AArch64) and the live scipy.signal/numpy oracle (tests/exp_dsp_oracle_test.aln, librosa
+;;;         and pyloudnorm parity when installed; [SKIP] without python3 + numpy + scipy, from ALIEN_PYTHON_BIN or PATH).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -3353,6 +3360,46 @@
       "TRIALS=60000 RAISES=0 PATHFIND_HOSTILE_OK ALL_TESTS_PASSED" (list 'o2 'o2gc))
     (run-caps-a64 repo-dir alien tmp-dir "exp_pathfind_hostile" "tests/exp_pathfind_hostile_test.aln" "io,try")))
 
+;; Marker of tests/exp_dsp_test.aln: the pinned digest of its output bits plus the pass line, identical in every mode.
+(def- dsp-test-marker () -> str
+  "DSP_SHA256=940413b1430691cbe03daa125f5adf1b7167de0c4e8422d12448c69ad566ecf1 ALL_TESTS_PASSED")
+
+;; Builds file for aarch64-linux -O2 (--strict-types, --caps caps) and requires marker from entry point fn under
+;; qemu-aarch64 ([SKIP] without qemu-aarch64).
+(def- run-dsp-a64 ((repo-dir str) (alien str) (tmp-dir str) (file str) (caps str) (fn str) (marker str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir (cat "exp_dsp_a64_" fn))))
+    (if (null qemu)
+      (progn (print (cat "[SKIP] " file " aarch64 -O2: qemu-aarch64 not found")) tally)
+      (let ((t1 (run-marker-check repo-dir (cat file " build aarch64 -O2")
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" caps "--lib-dir" "lib" "--file" file "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat file " " fn " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" fn) nil marker t1)
+          t1)))))
+
+;; Runs the live scipy.signal oracle at -O2, passing its [SKIP] through uncounted when scipy is unavailable.
+(def- run-dsp-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_dsp_oracle_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (if (and (fx= (at res 0) 0) (s/contains out "DSP_ORACLE_SKIP"))
+      (progn (print-skips (skip-lines out)) tally)
+      (run-marker-check repo-dir "exp_dsp_oracle live scipy.signal/numpy differential -O2" argv nil "DSP_ORACLE_OK" tally))))
+
+;; Section dsp: zero-caps strict compiles of the four modules, the pinned-digest pure suite in every mode and on
+;; AArch64, the 52,000-call hostile gate at -O2 and -O2 GC64K (plus an AArch64 smoke run) and the scipy oracle.
+(def run-dsp ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir (list "dsp_core" "dsp_filter" "dsp_spectral" "dsp"))
+    (run-modes repo-dir alien "exp_dsp --strict-types --caps none (pinned DSP_SHA256)" "tests/exp_dsp_test.aln"
+      (list "--strict-types" "--caps" "none") (dsp-test-marker) (all-modes))
+    (run-dsp-a64 repo-dir alien tmp-dir "tests/exp_dsp_test.aln" "none" "main" (dsp-test-marker))
+    (run-modes repo-dir alien "exp_dsp_hostile regressions + sweep + 52,000 mutated calls (0 raises, finite Ok) --strict-types --caps io,try"
+      "tests/exp_dsp_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "DSP_HOSTILE_OK" (list 'o2 'o2gc))
+    (run-dsp-a64 repo-dir alien tmp-dir "tests/exp_dsp_hostile_test.aln" "io,try" "smoke" "DSP_HOSTILE_OK")
+    (run-dsp-oracle repo-dir alien)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -3440,8 +3487,9 @@
          (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
          (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78))
          (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79))
-         (t81 (if (or all-p (equal section "pathfind")) (run-pathfind repo-dir alien tmp-dir t80) t80)))
-    (if (or all-p (equal section "cas")) (run-cas repo-dir alien tmp-dir t81) t81)))
+         (t81 (if (or all-p (equal section "pathfind")) (run-pathfind repo-dir alien tmp-dir t80) t80))
+         (t82 (if (or all-p (equal section "cas")) (run-cas repo-dir alien tmp-dir t81) t81)))
+    (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82) t82)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3748,7 +3796,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3820,7 +3868,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
