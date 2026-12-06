@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; `f64->bits` / `bits->f64` wrapped in `def-` helpers and called twice: the second call follows a user call that left
+;; rsi..r9 call-clobbered, and alien-ir-verify modeled rt_b_f64_to_bits with two arguments (an `rt_b_f64_*` prefix
+;; default) and rt_b_bits_to_f64 with six, so the helpers' live-on-entry masks named those dead registers and the
+;; second call sites were rejected. Both take exactly one argument.
+
+;; Raw IEEE-754 bits of an f64.
+(def- bits ((x f64)) (f64->bits x))
+
+;; The f64 with raw IEEE-754 bits w.
+(def- unbits ((w int)) -> f64 (bits->f64 w))
+
+;; Entry point: two calls of each helper, round-tripped.
+(def main ()
+  (list (bits 1.5) (bits -0.0) (unbits 4609434218613702656) (unbits 9223372036854775808)
+        (bits (unbits 4611686018427387904))))

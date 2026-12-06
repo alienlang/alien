@@ -558,7 +558,8 @@
 ;;   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
 ;;   6: raw-slots     (packed rbp-off -> t|'alloc|'nfx|'fx|'uninit|'clob slot tags, xav-rs-get / xav-rs-put)
 ;;   7: saved-offs    (nil when empty, or 5-element i64 vec [o3 o12 o13 o14 o15], 0 = absent)
-;;   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
+;;   8: aux           (60-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask,
+;;                     bits 48..59 = dec-mask of rax..r11, xav-amir-dec-has-p)
 ;;   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
 ;;  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies;
 ;;                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
@@ -609,6 +610,35 @@
 (def xav-amir-untag-has-p ((aux i64) (r i64)) -> bool
   (not (fx= (fxand (fxshr aux 32) (xav-bit r)) 0)))
 
+;; Test whether register `r` (rax..r11 only) holds a decoded fixnum in packed provenance mask `aux` (bits 48..59): the
+;; `sar r, 3` of a fixnum candidate (xav-amir-fx-cand-p), or a `mov` copy of one, not rewritten since.
+(def xav-amir-dec-has-p ((aux i64) (r i64)) -> bool
+  (and (fx< r 12) (not (fx= (fxand (fxshr aux 48) (xav-bit r)) 0))))
+
+;; True when GPR `r` holds a tagged or any (1/3) word not known to be a non-fixnum (nfx): the operand the legacy
+;; `sar d, 3; imul d, s` fixnum-product idiom (xav-update-vkind) trusts to be a fixnum.
+(def xav-amir-fx-cand-p ((vk i64) (nfx i64) (r i64)) -> bool
+  (let ((k (xav-vk-get vk r)))
+    (and (or (fx= k 1) (fx= k 3)) (not (xav-nfx-p nfx r)))))
+
+;; True when `imul d, s` multiplies a decoded fixnum (xav-amir-dec-has-p) by a fixnum candidate: the product of the
+;; legacy idiom, now also when the decoded operand was copied or other instructions ran between the `sar` and `imul`.
+(def xav-amir-dec-prod-p ((aux i64) (vk i64) (nfx i64) (d i64) (s i64)) -> bool
+  (or (and (xav-amir-dec-has-p aux d) (xav-amir-fx-cand-p vk nfx s))
+      (and (xav-amir-dec-has-p aux s) (xav-amir-fx-cand-p vk nfx d))))
+
+;; Decoded-fixnum mask (rax..r11 as bits 0..11) after `ins`: every register it writes loses its bit, then a
+;; `sar r, 3` of a fixnum candidate sets r and a `mov d, s` copies s's bit to d (`notw`: the unwritten GPRs).
+(def xav-amir-step-dec ((ins list) (aux i64) (vk i64) (nfx i64) (notw i64)) -> i64
+  (let* ((op (car ins))
+         (d0 (fxand (fxshr aux 48) (fxand notw 4095)))
+         (r (if (or (fx= op 36) (fx= op 1)) (xav-i1 ins) -1)))
+    (cond
+      ((or (not (fixnump r)) (fx< r 0) (fx>= r 12)) d0)
+      ((fx= op 36) (if (and (equal (xav-i2 ins) 3) (xav-amir-fx-cand-p vk nfx r)) (fxor d0 (xav-bit r)) d0))
+      ((and (fixnump (xav-i2 ins)) (xav-amir-dec-has-p aux (xav-i2 ins))) (fxor d0 (xav-bit r)))
+      (t d0))))
+
 ;; Pack 16-bit header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) masks into one 48-bit `aux` word.
 (def xav-amir-pack-aux ((hdr i64) (fx i64) (untag i64)) -> i64
   (fxor (fxand hdr 65535)
@@ -630,8 +660,9 @@
       (not (xav-amir-untag-has-p aux r))
       (not (xav-amir-fx-has-p aux r)))))
 
-;; Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (aux i64) (vk i64) (amask i64) (wmask i64)) -> i64
+;; Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`) and decoded-fixnum (`dec`,
+;; xav-amir-step-dec) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
+(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (aux i64) (vk i64) (amask i64) (wmask i64) (nfx i64)) -> i64
   (let* ((op (car ins))
          (notw (fxand (fxxor wmask 65535) 65535))
          (h0 (fxand aux notw))
@@ -704,7 +735,7 @@
                       (xav-amir-hdr-has-p prev-aux (xav-i2 ins)))
                  (fxor fx0 (xav-bitm (xav-i1 ins))))
                 (t fx0))))
-    (xav-amir-pack-aux h1 fx1 u1)))
+    (fxor (xav-amir-pack-aux h1 fx1 u1) (fxshl (xav-amir-step-dec ins aux vk nfx notw) 48))))
 
 ;; Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
 ;; with a proven fixnum, see the AIR mov-mr rule) sets the destination's `fx` bit in packed provenance mask `aux`.
@@ -1272,9 +1303,10 @@
            (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
+      ;; So does a decoded fixnum times a fixnum candidate (xav-amir-dec-prod-p: the legacy idiom through copies).
       ((37)
        (let* ((d (xav-i1 ins)) (s (xav-i2 ins))
-              (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
+              (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s) (xav-amir-dec-prod-p aux vk nfx d s))))
          (if is-fx-prod
            (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))

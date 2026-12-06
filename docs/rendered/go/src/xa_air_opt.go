@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 176 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,8 +54,10 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -2960,6 +2962,572 @@ func xaAirOptLFmmCarriedP(wl any, seen any, blocks any, blkidx any, xn any, yn a
 	}
 }
 
+// Set of the names worklist `wl` reaches through block-parameter edges (at most `fuel` names): where the selected
+// value travels once its `br` becomes a select.
+func xaAirOptLFmmReach(wl any, seen any, blocks any, blkidx any, fuel int64) any {
+	if ((wl == nil) || (fuel <= 0)) {
+		return seen
+	} else if alHas(seen, alHead(wl)) {
+		return xaAirOptLFmmReach(alTail(wl), seen, blocks, blkidx, fuel)
+	} else {
+		return xaAirOptLFmmReach(
+			xaAirOptLFmmFlows(blocks, 0, alLen(blocks), alHead(wl), blkidx, alTail(wl)),
+			alPut(seen, alHead(wl), true),
+			blocks,
+			blkidx,
+			alWrap((fuel - 1)),
+		)
+	}
+}
+
+// The instruction defining SSA name `n` according to `valtbl` (checked against `blocks`), or nil for a block
+// parameter, an unknown name or a stale entry.
+func xaAirOptLFmmDefInst(n any, blocks any, valtbl any) any {
+	ve := alGet(valtbl, n)
+	bi := func() any { if pairp(ve) { return nth(3, ve) }; return nil }()
+	ii := func() any { if pairp(ve) { return nth(4, ve) }; return nil }()
+	insts := func() any { if (numberp(bi) && numberp(ii) && (bi >= 0) && (bi < alLen(blocks)) && (ii >= 0)) { return xaAirBlkInsts(alVecRef(blocks, bi)) }; return nil }()
+	ins := func() any { if ((!(insts == nil)) && (ii < alLen(insts))) { return alVecRef(insts, ii) }; return nil }()
+	ds := func() any { if (ins == nil) { return nil }; return xaAirInstDsts(ins) }()
+	if (pairp(ds) && alEqual(alStr(alHead(alHead(ds))), alStr(n))) {
+		return ins
+	} else {
+		return nil
+	}
+}
+
+// Base name `n` with `h.refine` / `l.copy` renamings peeled (at most `k` steps), so one vector has one name.
+func xaAirOptLFmmBase(n any, blocks any, valtbl any, k int64) any {
+	ins := func() any { if (k > 0) { return xaAirOptLFmmDefInst(n, blocks, valtbl) }; return nil }()
+	op := func() any { if (ins == nil) { return "" }; return alStr(xaAirInstOp(ins)) }()
+	a := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
+	if ((alEqual(op, "h.refine") || alEqual(op, "l.copy")) &&
+		pairp(a) &&
+		alEq(xaAirVOpTag(alHead(a)), alSym("var"))) {
+		return xaAirOptLFmmBase(xaAirVOpArg1(alHead(a)), blocks, valtbl, alWrap((k - 1)))
+	} else {
+		return n
+	}
+}
+
+// Integer of immediate operand `op` when its magnitude is below 2^28, or nil: with every affine coefficient and
+// constant also kept below 2^28 (xa-air-opt-l-fmm-lin-ok), no product of two of them reaches the 61-bit fixnum range.
+func xaAirOptLFmmImm(op any) any {
+	v := func() any { if (pairp(op) && alEq(xaAirVOpTag(op), alSym("imm-i"))) { return xaAirVOpArg1(op) }; return nil }()
+	if (numberp(v) && (v < 268435456) && (v > -268435456)) {
+		return v
+	} else {
+		return nil
+	}
+}
+
+// Affine form `(root k c)` of integer operand `op`: its word is `k * U(root) + c`, U(root) the integer of a fixnum val
+// root (word `8 * U`) or the word of an i64 root, through `l.val.bits`, `l.fix.word`, `h.refine`, `l.add` / `l.sub`,
+// constant `l.mul` / `l.shl`, exact `l.sar`, and join parameters (xa-air-opt-l-fmm-lin-param). `(nil 0 c)` is a
+// constant, nil unknown (past `fuel` levels or terms beyond 2^28). One query memoizes every name it reaches
+// (xa-air-opt-l-fmm-lin-m), so a shared operand DAG costs time linear in its size.
+func xaAirOptLFmmLin(op any, blocks any, blkidx any, valtbl any, fuel int64) any {
+	return alHead(xaAirOptLFmmLinM(op, blocks, blkidx, valtbl, fuel, map[any]any{}))
+}
+
+// xa-air-opt-l-fmm-lin as `(form . memo)`, where `memo` maps each SSA name already analyzed to its form ('none for
+// unknown).
+func xaAirOptLFmmLinM(op any, blocks any, blkidx any, valtbl any, fuel int64, memo any) any {
+	c := xaAirOptLFmmImm(op)
+	if (!(c == nil)) {
+		return alCons([]any{nil, 0, c}, memo)
+	} else if ((fuel <= 0) || (!pairp(op)) || (!(alEq(xaAirVOpTag(op), alSym("var"))))) {
+		return alCons(nil, memo)
+	} else {
+		return xaAirOptLFmmLinMemo(xaAirVOpArg1(op), blocks, blkidx, valtbl, fuel, memo)
+	}
+}
+
+// `(form . memo)` of SSA name `n`: its memo entry, or xa-air-opt-l-fmm-lin-name's result recorded under `n`. The name
+// is marked 'none while it is being analyzed, so a cycle through join parameters reads it as unknown.
+func xaAirOptLFmmLinMemo(n any, blocks any, blkidx any, valtbl any, fuel int64, memo any) any {
+	hit := alGet(memo, n)
+	if (!(hit == nil)) {
+		return alCons(func() any { if alEq(hit, alSym("none")) { return nil }; return hit }(), memo)
+	} else {
+		r := xaAirOptLFmmLinName(
+			n,
+			blocks,
+			blkidx,
+			valtbl,
+			alWrap((fuel - 1)),
+			alPut(memo, n, alSym("none")),
+		)
+		return alCons(alHead(r), alPut(alTail(r), n, func() any { if (alHead(r) == nil) { return alSym("none") }; return alHead(r) }()))
+	}
+}
+
+// `(form . memo)` of SSA name `n` from its defining instruction, or as a block parameter (xa-air-opt-l-fmm-lin-param).
+func xaAirOptLFmmLinName(n any, blocks any, blkidx any, valtbl any, fuel int64, memo any) any {
+	ins := xaAirOptLFmmDefInst(n, blocks, valtbl)
+	o := func() any { if (ins == nil) { return "" }; return alStr(xaAirInstOp(ins)) }()
+	a := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
+	if (ins == nil) {
+		return xaAirOptLFmmLinParam(n, blocks, blkidx, valtbl, fuel, memo)
+	} else if (alEqual(o, "l.val.bits") ||
+		alEqual(o, "l.fix.word") ||
+		alEqual(o, "h.refine") ||
+		alEqual(o, "l.copy")) {
+		return xaAirOptLFmmLinM(alHead(a), blocks, blkidx, valtbl, fuel, memo)
+	} else if alEqual(o, "h.const") {
+		k := xaAirOptLFmmImm(alHead(a))
+		return alCons(func() any { if (k == nil) { return nil }; return xaAirOptLFmmLinOk([]any{nil, 0, alWrap((8 * k))}) }(), memo)
+	} else if (alEqual(o, "l.add") ||
+		alEqual(o, "l.sub") ||
+		alEqual(o, "l.mul") ||
+		alEqual(o, "l.shl") ||
+		alEqual(o, "l.sar")) {
+		return xaAirOptLFmmLinBin(o, a, blocks, blkidx, valtbl, fuel, memo)
+	} else {
+		return alCons(nil, memo)
+	}
+}
+
+// `(form . memo)` of binary AIR-L integer op `o` on operand list `a` (xa-air-opt-l-fmm-lin-arith of both forms).
+func xaAirOptLFmmLinBin(o any, a any, blocks any, blkidx any, valtbl any, fuel int64, memo any) any {
+	p := xaAirOptLFmmLinM(alHead(a), blocks, blkidx, valtbl, fuel, memo)
+	q := xaAirOptLFmmLinM(nth(1, a), blocks, blkidx, valtbl, fuel, alTail(p))
+	return alCons(xaAirOptLFmmLinOk(xaAirOptLFmmLinArith(o, alHead(p), alHead(q))), alTail(q))
+}
+
+// Affine form `l` when its coefficient and constant stay below 2^28 (so a product of two terms stays below 2^56),
+// else nil.
+func xaAirOptLFmmLinOk(l any) any {
+	if (pairp(l) &&
+		(nth(1, l) < 268435456) &&
+		(nth(1, l) > -268435456) &&
+		(nth(2, l) < 268435456) &&
+		(nth(2, l) > -268435456)) {
+		return l
+	} else {
+		return nil
+	}
+}
+
+// Affine form of AIR-L integer op `o` (l.add, l.sub, l.mul, l.shl, l.sar) of affine operands `p` and `q`, or nil:
+// products and shifts need a constant factor (shifts by at most 28), and a right shift only applies when it divides
+// both terms exactly.
+func xaAirOptLFmmLinArith(o any, p any, q any) any {
+	if ((p == nil) || (q == nil)) {
+		return nil
+	} else if alEqual(o, "l.add") {
+		return xaAirOptLFmmLinSum(p, q, 1)
+	} else if alEqual(o, "l.sub") {
+		return xaAirOptLFmmLinSum(p, q, -1)
+	} else if (alEqual(o, "l.mul") && (alHead(q) == nil)) {
+		return []any{alHead(p), alWrap((nth(1, p) * nth(2, q))), alWrap((nth(2, p) * nth(2, q)))}
+	} else if (alEqual(o, "l.mul") && (alHead(p) == nil)) {
+		return []any{alHead(q), alWrap((nth(1, q) * nth(2, p))), alWrap((nth(2, q) * nth(2, p)))}
+	} else if ((!(alHead(q) == nil)) || (nth(2, q) < 0) || (nth(2, q) > 28)) {
+		return nil
+	} else if alEqual(o, "l.shl") {
+		return []any{
+			alHead(p),
+			alWrap((nth(1, p) * alWrap(alShl(1, nth(2, q))))),
+			alWrap((nth(2, p) * alWrap(alShl(1, nth(2, q))))),
+		}
+	} else if (alEqual(o, "l.sar") &&
+		(alMod(nth(1, p), alWrap(alShl(1, nth(2, q)))) == 0) &&
+		(alMod(nth(2, p), alWrap(alShl(1, nth(2, q)))) == 0)) {
+		return []any{
+			alHead(p),
+			alWrap(alDiv(nth(1, p), alWrap(alShl(1, nth(2, q))))),
+			alWrap(alDiv(nth(2, p), alWrap(alShl(1, nth(2, q))))),
+		}
+	} else {
+		return nil
+	}
+}
+
+// Affine `p + s * q` (s = 1 or -1) when the operands share their root or one is a constant, else nil.
+func xaAirOptLFmmLinSum(p any, q any, s int64) any {
+	if (alHead(q) == nil) {
+		return []any{alHead(p), nth(1, p), alWrap((nth(2, p) + alWrap((s * nth(2, q)))))}
+	} else if (alHead(p) == nil) {
+		return []any{alHead(q), alWrap((s * nth(1, q))), alWrap((nth(2, p) + alWrap((s * nth(2, q)))))}
+	} else if alEqual(alHead(p), alHead(q)) {
+		k := alWrap((nth(1, p) + alWrap((s * nth(1, q)))))
+		return []any{
+			func() any { if (k == 0) { return nil }; return alHead(p) }(),
+			k,
+			alWrap((nth(2, p) + alWrap((s * nth(2, q))))),
+		}
+	} else {
+		return nil
+	}
+}
+
+// `(form . memo)` of block parameter `n`: itself as a root (`k` 8 for a val, 1 for an i64) in a loop header, an entry
+// block or when its incoming values disagree, else the common form of the values its non-cold predecessors pass.
+func xaAirOptLFmmLinParam(n any, blocks any, blkidx any, valtbl any, fuel int64, memo any) any {
+	ve := alGet(valtbl, n)
+	bi := func() any { if pairp(ve) { return nth(3, ve) }; return nil }()
+	root := []any{
+		n,
+		func() any { if (pairp(ve) && alTruthy(xaAirVTypeIsP(nth(1, ve), "val"))) { return 8 }; return 1 }(),
+		0,
+	}
+	tb := func() any { if (numberp(bi) && (bi >= 0) && (bi < alLen(blocks))) { return alVecRef(blocks, bi) }; return nil }()
+	if ((tb == nil) || alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(tb), "loop-header"))) {
+		return alCons(root, memo)
+	} else {
+		u := xaAirOptLFmmLinIn(
+			blocks,
+			0,
+			alLen(blocks),
+			tb,
+			n,
+			blkidx,
+			valtbl,
+			fuel,
+			alCons(alSym("none"), memo),
+		)
+		return alCons(func() any { if (alEq(alHead(u), alSym("none")) || alEq(alHead(u), alSym("mixed"))) { return root }; return alHead(u) }(), alTail(u))
+	}
+}
+
+// Unifies the affine forms of the values the terminators of the non-cold blocks b..nb-1 pass to parameter `n` of
+// block `tb`, from state `st` = `(acc . memo)`: `acc` is `'none` before any value, then their common form, or `'mixed`
+// once one differs.
+func xaAirOptLFmmLinIn(blocks any, b int64, nb int64, tb any, n any, blkidx any, valtbl any, fuel int64, st any) any {
+	if ((b >= nb) || alEq(alHead(st), alSym("mixed"))) {
+		return st
+	} else {
+		blk := alVecRef(blocks, b)
+		tm := xaAirBlkTerm(blk)
+		ops := func() any {
+			if ((tm == nil) || alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"))) {
+				return nil
+			} else {
+				return xaAirOptLFmmEdgeArgs(
+					xaAirTermArgs(tm),
+					xaAirBlkName(tb),
+					xaAirOptLFmmParamPos(xaAirBlkParams(tb), n, 0),
+					nil,
+				)
+			}
+		}()
+		return xaAirOptLFmmLinIn(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			tb,
+			n,
+			blkidx,
+			valtbl,
+			fuel,
+			xaAirOptLFmmLinJoin(ops, blocks, blkidx, valtbl, fuel, st),
+		)
+	}
+}
+
+// Folds the affine forms of operands `ops` into unification state `st` (see xa-air-opt-l-fmm-lin-in).
+func xaAirOptLFmmLinJoin(ops any, blocks any, blkidx any, valtbl any, fuel int64, st any) any {
+	if ((!pairp(ops)) || alEq(alHead(st), alSym("mixed"))) {
+		return st
+	} else {
+		r := xaAirOptLFmmLinM(alHead(ops), blocks, blkidx, valtbl, fuel, alTail(st))
+		l := alHead(r)
+		acc := alHead(st)
+		return xaAirOptLFmmLinJoin(
+			alTail(ops),
+			blocks,
+			blkidx,
+			valtbl,
+			fuel,
+			alCons(func() any {
+				if (l == nil) {
+					return alSym("mixed")
+				} else if alEq(acc, alSym("none")) {
+					return l
+				} else if alEqual(acc, l) {
+					return acc
+				} else {
+					return alSym("mixed")
+				}
+			}(), alTail(r)),
+		)
+	}
+}
+
+// Index of the parameter named `n` in block parameter list `ps` (from `i`), or -1.
+func xaAirOptLFmmParamPos(ps any, n any, i int64) int64 {
+	if (!pairp(ps)) {
+		return -1
+	} else if alEqual(xaAirVParamName(alHead(ps)), n) {
+		return i
+	} else {
+		return xaAirOptLFmmParamPos(alTail(ps), n, alWrap((i + 1)))
+	}
+}
+
+// Pushes onto `acc` the operand at position `k` of every `blk-ref` to block `name` among terminator operands `ops`.
+func xaAirOptLFmmEdgeArgs(ops any, name any, k int64, acc any) any {
+	if ((!pairp(ops)) || (k < 0)) {
+		return acc
+	} else if (alEq(xaAirVOpTag(alHead(ops)), alSym("blk-ref")) &&
+		alEqual(xaAirVOpArg1(alHead(ops)), name) &&
+		(k < xaListLen(xaAirVOpArg2(alHead(ops))))) {
+		return xaAirOptLFmmEdgeArgs(alTail(ops), name, k, alCons(nth(k, xaAirVOpArg2(alHead(ops))), acc))
+	} else {
+		return xaAirOptLFmmEdgeArgs(alTail(ops), name, k, acc)
+	}
+}
+
+// Per-iteration step of induction root `r` in U(r) units: the common `c / k0` of the incoming values of `r` affine in
+// `r` itself (`(r k0 c)`, a latch's update), or nil when there is none, they differ or the step is 0.
+func xaAirOptLFmmIvStep(r any, k0 int64, blocks any, blkidx any, valtbl any) any {
+	ve := alGet(valtbl, r)
+	bi := func() any { if pairp(ve) { return nth(3, ve) }; return nil }()
+	tb := func() any { if (numberp(bi) && (bi >= 0) && (bi < alLen(blocks))) { return alVecRef(blocks, bi) }; return nil }()
+	pos := func() any { if (tb == nil) { return -1 }; return xaAirOptLFmmParamPos(xaAirBlkParams(tb), r, 0) }()
+	ins := func() any { if (pos < 0) { return nil }; return xaAirOptLFmmAllIn(blocks, 0, alLen(blocks), xaAirBlkName(tb), pos, nil) }()
+	st := xaAirOptLFmmSteps(ins, r, k0, blocks, blkidx, valtbl, alSym("none"))
+	if (alEq(st, alSym("none")) || alEq(st, alSym("mixed")) || (st == 0)) {
+		return nil
+	} else {
+		return st
+	}
+}
+
+// Every operand the terminators of blocks b..nb-1 pass at position `k` to block `name`.
+func xaAirOptLFmmAllIn(blocks any, b int64, nb int64, name any, k int64, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		tm := xaAirBlkTerm(alVecRef(blocks, b))
+		return xaAirOptLFmmAllIn(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			name,
+			k,
+			func() any { if (tm == nil) { return acc }; return xaAirOptLFmmEdgeArgs(xaAirTermArgs(tm), name, k, acc) }(),
+		)
+	}
+}
+
+// Folds the steps of the incoming values `ops` of root `r` (xa-air-opt-l-fmm-iv-step) into `acc`.
+func xaAirOptLFmmSteps(ops any, r any, k0 int64, blocks any, blkidx any, valtbl any, acc any) any {
+	if ((!pairp(ops)) || alEq(acc, alSym("mixed"))) {
+		return acc
+	} else {
+		l := xaAirOptLFmmLin(alHead(ops), blocks, blkidx, valtbl, 24)
+		return xaAirOptLFmmSteps(
+			alTail(ops),
+			r,
+			k0,
+			blocks,
+			blkidx,
+			valtbl,
+			func() any {
+				if ((l == nil) || (!(alEqual(alHead(l), r)))) {
+					return acc
+				} else if ((!(nth(1, l) == k0)) || (!(alMod(nth(2, l), k0) == 0))) {
+					return alSym("mixed")
+				} else if (alEq(acc, alSym("none")) || (acc == alWrap(alDiv(nth(2, l), k0)))) {
+					return alWrap(alDiv(nth(2, l), k0))
+				} else {
+					return alSym("mixed")
+				}
+			}(),
+		)
+	}
+}
+
+// Affine byte offset `(root k c)` of memory instruction `ins` (`disp` for l.load / l.store, `idx * scale + disp` for
+// l.loadx / l.storex), or nil.
+func xaAirOptLFmmAddr(ins any, blocks any, blkidx any, valtbl any) any {
+	o := alStr(xaAirInstOp(ins))
+	a := xaAirInstArgs(ins)
+	if ((alEqual(o, "l.load") || alEqual(o, "l.store")) && (!(xaAirOptLFmmImm(nth(2, a)) == nil))) {
+		return []any{nil, 0, xaAirOptLFmmImm(nth(2, a))}
+	} else if (alEqual(o, "l.loadx") || alEqual(o, "l.storex")) {
+		l := xaAirOptLFmmLin(nth(2, a), blocks, blkidx, valtbl, 24)
+		s := xaAirOptLFmmImm(nth(3, a))
+		d := xaAirOptLFmmImm(nth(4, a))
+		if ((l == nil) || (s == nil) || (d == nil)) {
+			return nil
+		} else {
+			return xaAirOptLFmmLinOk([]any{alHead(l), alWrap((nth(1, l) * s)), alWrap((alWrap((nth(2, l) * s)) + d))})
+		}
+	} else {
+		return nil
+	}
+}
+
+// Pushes onto `acc` `(base addr)` (canonical base, xa-air-opt-l-fmm-addr) for every `l.store` / `l.storex` of `insts`
+// from index `i` whose stored value (its last operand) is a name of set `vals`.
+func xaAirOptLFmmBlkStores(insts []any, i int64, blocks any, blkidx any, vals any, valtbl any, acc any) any {
+	if (i >= alLen(insts)) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		a := xaAirInstArgs(ins)
+		v := func() any { if ((alEqual(op, "l.store") || alEqual(op, "l.storex")) && pairp(a) && pairp(alTail(a))) { return alHead(reverse(a)) }; return nil }()
+		return xaAirOptLFmmBlkStores(
+			insts,
+			alWrap((i + 1)),
+			blocks,
+			blkidx,
+			vals,
+			valtbl,
+			func() any {
+				if ((!(v == nil)) &&
+					alEq(xaAirVOpTag(v), alSym("var")) &&
+					alHas(vals, xaAirVOpArg1(v)) &&
+					alEq(xaAirVOpTag(nth(1, a)), alSym("var"))) {
+					return alCons([]any{
+						xaAirOptLFmmBase(xaAirVOpArg1(nth(1, a)), blocks, valtbl, 8),
+						xaAirOptLFmmAddr(ins, blocks, blkidx, valtbl),
+					}, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// xa-air-opt-l-fmm-blk-stores over blocks b..nb-1.
+func xaAirOptLFmmMemScan(blocks any, b int64, nb int64, blkidx any, vals any, valtbl any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaAirOptLFmmMemScan(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			blkidx,
+			vals,
+			valtbl,
+			xaAirOptLFmmBlkStores(xaAirBlkInsts(alVecRef(blocks, b)), 0, blocks, blkidx, vals, valtbl, acc),
+		)
+	}
+}
+
+// `(base addr)` of every `l.load` / `l.loadx` that names of worklist `wl` are, or are computed from through
+// instruction operands (at most `fuel` names, block parameters ending a path), pushed onto `acc`.
+func xaAirOptLFmmLoads(wl any, seen any, blocks any, blkidx any, valtbl any, fuel int64, acc any) any {
+	if ((wl == nil) || (fuel <= 0)) {
+		return acc
+	} else if ((alHead(wl) == nil) || alHas(seen, alHead(wl))) {
+		return xaAirOptLFmmLoads(alTail(wl), seen, blocks, blkidx, valtbl, fuel, acc)
+	} else {
+		ins := xaAirOptLFmmDefInst(alHead(wl), blocks, valtbl)
+		op := func() any { if (ins == nil) { return "" }; return alStr(xaAirInstOp(ins)) }()
+		a := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
+		ld := ((alEqual(op, "l.load") || alEqual(op, "l.loadx")) &&
+			pairp(alTail(a)) &&
+			alEq(xaAirVOpTag(nth(1, a)), alSym("var")))
+		return xaAirOptLFmmLoads(
+			xaAirOptLFmmVarNames(a, alTail(wl)),
+			alPut(seen, alHead(wl), true),
+			blocks,
+			blkidx,
+			valtbl,
+			alWrap((fuel - 1)),
+			func() any {
+				if alTruthy(ld) {
+					return alCons([]any{
+						xaAirOptLFmmBase(xaAirVOpArg1(nth(1, a)), blocks, valtbl, 8),
+						xaAirOptLFmmAddr(ins, blocks, blkidx, valtbl),
+					}, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Pushes onto `acc` the names of the `(var n)` operands of operand list `ops`.
+func xaAirOptLFmmVarNames(ops any, acc any) any {
+	if (!pairp(ops)) {
+		return acc
+	} else if alEq(xaAirVOpTag(alHead(ops)), alSym("var")) {
+		return xaAirOptLFmmVarNames(alTail(ops), alCons(xaAirVOpArg1(alHead(ops)), acc))
+	} else {
+		return xaAirOptLFmmVarNames(alTail(ops), acc)
+	}
+}
+
+// True when load `ld` reads, a whole positive number of iterations later, the element store `st` writes (both
+// `(base addr)`): one base and root, one nonzero coefficient `k`, and `(c_st - c_ld) / (k * step)` an integer >= 1.
+func xaAirOptLFmmLagP(st any, ld any, blocks any, blkidx any, valtbl any) any {
+	sa := nth(1, st)
+	la := nth(1, ld)
+	r := func() any { if pairp(sa) { return alHead(sa) }; return nil }()
+	k := func() any { if pairp(sa) { return nth(1, sa) }; return 0 }()
+	ve := func() any { if (r == nil) { return nil }; return alGet(valtbl, r) }()
+	dlt := func() any {
+		if ((!(r == nil)) &&
+			alEqual(alHead(st), alHead(ld)) &&
+			pairp(la) &&
+			alEqual(alHead(la), r) &&
+			(nth(1, la) == k) &&
+			(!(k == 0))) {
+			return xaAirOptLFmmIvStep(
+				r,
+				func() any { if (pairp(ve) && alTruthy(xaAirVTypeIsP(nth(1, ve), "val"))) { return 8 }; return 1 }(),
+				blocks,
+				blkidx,
+				valtbl,
+			)
+		} else {
+			return nil
+		}
+	}()
+	u := func() any { if (dlt == nil) { return 0 }; return alWrap((k * dlt)) }()
+	d := func() any { if (dlt == nil) { return 0 }; return alWrap((nth(2, sa) - nth(2, la))) }()
+	return ((!(u == 0)) && (alMod(d, u) == 0) && (alWrap(alDiv(d, u)) >= 1))
+}
+
+// True when some store of `sts` and load of `lds` satisfy xa-air-opt-l-fmm-lag-p.
+func xaAirOptLFmmAnyLagP(sts any, lds any, allLds any, blocks any, blkidx any, valtbl any) any {
+	if (!pairp(sts)) {
+		return nil
+	} else if (!pairp(lds)) {
+		return xaAirOptLFmmAnyLagP(alTail(sts), allLds, allLds, blocks, blkidx, valtbl)
+	} else if alTruthy(xaAirOptLFmmLagP(alHead(sts), alHead(lds), blocks, blkidx, valtbl)) {
+		return true
+	} else {
+		return xaAirOptLFmmAnyLagP(sts, alTail(lds), allLds, blocks, blkidx, valtbl)
+	}
+}
+
+// True when the select is carried through memory: a value it reaches (xa-air-opt-l-fmm-reach from `dst`) is stored to
+// an element that a load feeding operand `x` or `y` reads on a later iteration of the store's induction variable
+// (xa-air-opt-l-fmm-lag-p: a projected Gauss-Seidel sweep reads v[i-1] after writing v[i] = max(...) on the iteration
+// before). A select would put its latency on that recurrence every iteration, while a predicted branch whose taken arm
+// is a fresh load breaks the chain; an in-place v[i] = min(v[i], d) or a store to other elements keeps its select.
+func xaAirOptLFmmMemCarriedP(blocks any, blkidx any, valtbl any, dst any, x any, y any) any {
+	vals := xaAirOptLFmmReach([]any{dst}, map[any]any{}, blocks, blkidx, 64)
+	sts := xaAirOptLFmmMemScan(blocks, 0, alLen(blocks), blkidx, vals, valtbl, nil)
+	lds := func() any {
+		if pairp(sts) {
+			return xaAirOptLFmmLoads(
+				xaAirOptLFmmVarNames([]any{x, y}, nil),
+				map[any]any{},
+				blocks,
+				blkidx,
+				valtbl,
+				96,
+				nil,
+			)
+		} else {
+			return nil
+		}
+	}()
+	return xaAirOptLFmmAnyLagP(sts, lds, lds, blocks, blkidx, valtbl)
+}
+
 // `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil.
 func xaAirOptLFmmMatch(blk any, blocks any, blkidx any, valtbl any) any {
 	term := xaAirBlkTerm(blk)
@@ -3000,6 +3568,9 @@ func xaAirOptLFmmMatch(blk any, blocks any, blkidx any, valtbl any) any {
 				xaAirVOpArg1(nth(2, cargs)),
 				64,
 			))) {
+			return nil
+		} else if ((!(dst == nil)) &&
+			alTruthy(xaAirOptLFmmMemCarriedP(blocks, blkidx, valtbl, dst, nth(1, cargs), nth(2, cargs)))) {
 			return nil
 		} else {
 			return []any{sel, shp, ci}

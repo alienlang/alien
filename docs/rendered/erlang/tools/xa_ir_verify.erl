@@ -4,11 +4,11 @@
 -export([xav_self_test_usage/0, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xav_run_ct_mode/2, xa_cli_main/0]).
 
 %% The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-%% the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
+%% the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
 %% the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
 % -spec xav_self_test_usage() -> string().
 xav_self_test_usage() ->
-    ("  --self-test         Run AIR/MIR (" ++ al_str(xav_list_len(xav_air_self_test_targets())) ++ "x2+" ++ al_str(xav_list_len(xav_air_o2_self_test_targets())) ++ "xO2 + 11 regress + " ++ al_str(al_wrap((xav_list_len(xav_air_negative_tests()) + 2))) ++ " neg), " ++ al_str(xav_list_len(xav_gcd_unit_cases())) ++ " gcd + " ++ al_str(xav_list_len(xav_sh_unit_cases())) ++ " stub-hoist units & encoder cross-check").
+    ("  --self-test         Run AIR/MIR (" ++ al_str(xav_list_len(xav_air_self_test_targets())) ++ "x2+" ++ al_str(xav_list_len(xav_air_o2_self_test_targets())) ++ "xO2 + " ++ al_str(al_wrap((al_wrap((3 * xav_list_len(xav_air_reg3_tags()))) + 2))) ++ " regress + " ++ al_str(al_wrap((xav_list_len(xav_air_negative_tests()) + 2))) ++ " neg), " ++ al_str(xav_list_len(xav_gcd_unit_cases())) ++ " gcd + " ++ al_str(xav_list_len(xav_sh_unit_cases())) ++ " stub-hoist units & encoder cross-check").
 
 %% Print CLI usage and option descriptions for alien-ir-verify.
 % !caps: !io

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 176 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 204 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,14 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -2699,6 +2707,508 @@ function xaAirOptLFmmCarriedP(wl, seen, blocks, blkidx, xn, yn, fuel) {
   }
 }
 
+/**
+ * Set of the names worklist `wl` reaches through block-parameter edges (at most `fuel` names): where the selected
+ * value travels once its `br` becomes a select.
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmReach(wl, seen, blocks, blkidx, fuel) {
+  if (((wl === null) || (fuel <= 0n))) {
+    return seen;
+  } else if (seen.has(head(wl))) {
+    return xaAirOptLFmmReach(tail(wl), seen, blocks, blkidx, fuel);
+  } else {
+    return xaAirOptLFmmReach(xaAirOptLFmmFlows(blocks, 0n, al_len(blocks), head(wl), blkidx, tail(wl)), mapPut(seen, head(wl), true), blocks, blkidx, al_wrap((fuel - 1n)));
+  }
+}
+
+/**
+ * The instruction defining SSA name `n` according to `valtbl` (checked against `blocks`), or nil for a block
+ * parameter, an unknown name or a stale entry.
+ */
+function xaAirOptLFmmDefInst(n, blocks, valtbl) {
+  const ve = (valtbl.get(n) ?? null);
+  const bi = (pairp(ve) ? nth(3n, ve) : null);
+  const ii = (pairp(ve) ? nth(4n, ve) : null);
+  const insts = (
+    (numberp(bi) && numberp(ii) && (bi >= 0n) && (bi < al_len(blocks)) && (ii >= 0n))
+      ? xaAirBlkInsts(al_vec_ref(blocks, bi))
+      : null
+  );
+  const ins = (((!(insts === null)) && (ii < al_len(insts))) ? al_vec_ref(insts, ii) : null);
+  const ds = ((ins === null) ? null : xaAirInstDsts(ins));
+  if ((pairp(ds) && al_equal(al_str(head(head(ds))), al_str(n)))) {
+    return ins;
+  } else {
+    return null;
+  }
+}
+
+/** Base name `n` with `h.refine` / `l.copy` renamings peeled (at most `k` steps), so one vector has one name. */
+/** @param {bigint} k */
+function xaAirOptLFmmBase(n, blocks, valtbl, k) {
+  const ins = ((k > 0n) ? xaAirOptLFmmDefInst(n, blocks, valtbl) : null);
+  const op = ((ins === null) ? "" : al_str(xaAirInstOp(ins)));
+  const a = ((ins === null) ? null : xaAirInstArgs(ins));
+  if (((al_equal(op, "h.refine") || al_equal(op, "l.copy")) &&
+    pairp(a) &&
+    al_eq(xaAirVOpTag(head(a)), sym("var")))) {
+    return xaAirOptLFmmBase(xaAirVOpArg1(head(a)), blocks, valtbl, al_wrap((k - 1n)));
+  } else {
+    return n;
+  }
+}
+
+/**
+ * Integer of immediate operand `op` when its magnitude is below 2^28, or nil: with every affine coefficient and
+ * constant also kept below 2^28 (xa-air-opt-l-fmm-lin-ok), no product of two of them reaches the 61-bit fixnum range.
+ */
+function xaAirOptLFmmImm(op) {
+  const v = ((pairp(op) && al_eq(xaAirVOpTag(op), sym("imm-i"))) ? xaAirVOpArg1(op) : null);
+  if ((numberp(v) && (v < 268435456n) && (v > -268435456n))) {
+    return v;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Affine form `(root k c)` of integer operand `op`: its word is `k * U(root) + c`, U(root) the integer of a fixnum val
+ * root (word `8 * U`) or the word of an i64 root, through `l.val.bits`, `l.fix.word`, `h.refine`, `l.add` / `l.sub`,
+ * constant `l.mul` / `l.shl`, exact `l.sar`, and join parameters (xa-air-opt-l-fmm-lin-param). `(nil 0 c)` is a
+ * constant, nil unknown (past `fuel` levels or terms beyond 2^28). One query memoizes every name it reaches
+ * (xa-air-opt-l-fmm-lin-m), so a shared operand DAG costs time linear in its size.
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLin(op, blocks, blkidx, valtbl, fuel) {
+  return head(xaAirOptLFmmLinM(op, blocks, blkidx, valtbl, fuel, new Map()));
+}
+
+/**
+ * xa-air-opt-l-fmm-lin as `(form . memo)`, where `memo` maps each SSA name already analyzed to its form ('none for
+ * unknown).
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLinM(op, blocks, blkidx, valtbl, fuel, memo) {
+  const c = xaAirOptLFmmImm(op);
+  if ((!(c === null))) {
+    return cons([null, 0n, c], memo);
+  } else if (((fuel <= 0n) || (!pairp(op)) || (!(al_eq(xaAirVOpTag(op), sym("var")))))) {
+    return cons(null, memo);
+  } else {
+    return xaAirOptLFmmLinMemo(xaAirVOpArg1(op), blocks, blkidx, valtbl, fuel, memo);
+  }
+}
+
+/**
+ * `(form . memo)` of SSA name `n`: its memo entry, or xa-air-opt-l-fmm-lin-name's result recorded under `n`. The name
+ * is marked 'none while it is being analyzed, so a cycle through join parameters reads it as unknown.
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLinMemo(n, blocks, blkidx, valtbl, fuel, memo) {
+  const hit = (memo.get(n) ?? null);
+  if ((!(hit === null))) {
+    return cons((al_eq(hit, sym("none")) ? null : hit), memo);
+  } else {
+    const r = xaAirOptLFmmLinName(n, blocks, blkidx, valtbl, al_wrap((fuel - 1n)), mapPut(memo, n, sym("none")));
+    return cons(head(r), mapPut(tail(r), n, ((head(r) === null) ? sym("none") : head(r))));
+  }
+}
+
+/** `(form . memo)` of SSA name `n` from its defining instruction, or as a block parameter (xa-air-opt-l-fmm-lin-param). */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLinName(n, blocks, blkidx, valtbl, fuel, memo) {
+  const ins = xaAirOptLFmmDefInst(n, blocks, valtbl);
+  const o = ((ins === null) ? "" : al_str(xaAirInstOp(ins)));
+  const a = ((ins === null) ? null : xaAirInstArgs(ins));
+  if ((ins === null)) {
+    return xaAirOptLFmmLinParam(n, blocks, blkidx, valtbl, fuel, memo);
+  } else if ((al_equal(o, "l.val.bits") ||
+    al_equal(o, "l.fix.word") ||
+    al_equal(o, "h.refine") ||
+    al_equal(o, "l.copy"))) {
+    return xaAirOptLFmmLinM(head(a), blocks, blkidx, valtbl, fuel, memo);
+  } else if (al_equal(o, "h.const")) {
+    const k = xaAirOptLFmmImm(head(a));
+    return cons(((k === null) ? null : xaAirOptLFmmLinOk([null, 0n, al_wrap((8n * k))])), memo);
+  } else if ((al_equal(o, "l.add") ||
+    al_equal(o, "l.sub") ||
+    al_equal(o, "l.mul") ||
+    al_equal(o, "l.shl") ||
+    al_equal(o, "l.sar"))) {
+    return xaAirOptLFmmLinBin(o, a, blocks, blkidx, valtbl, fuel, memo);
+  } else {
+    return cons(null, memo);
+  }
+}
+
+/** `(form . memo)` of binary AIR-L integer op `o` on operand list `a` (xa-air-opt-l-fmm-lin-arith of both forms). */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLinBin(o, a, blocks, blkidx, valtbl, fuel, memo) {
+  const p = xaAirOptLFmmLinM(head(a), blocks, blkidx, valtbl, fuel, memo);
+  const q = xaAirOptLFmmLinM(nth(1n, a), blocks, blkidx, valtbl, fuel, tail(p));
+  return cons(xaAirOptLFmmLinOk(xaAirOptLFmmLinArith(o, head(p), head(q))), tail(q));
+}
+
+/**
+ * Affine form `l` when its coefficient and constant stay below 2^28 (so a product of two terms stays below 2^56),
+ * else nil.
+ */
+function xaAirOptLFmmLinOk(l) {
+  if ((pairp(l) &&
+    (nth(1n, l) < 268435456n) &&
+    (nth(1n, l) > -268435456n) &&
+    (nth(2n, l) < 268435456n) &&
+    (nth(2n, l) > -268435456n))) {
+    return l;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Affine form of AIR-L integer op `o` (l.add, l.sub, l.mul, l.shl, l.sar) of affine operands `p` and `q`, or nil:
+ * products and shifts need a constant factor (shifts by at most 28), and a right shift only applies when it divides
+ * both terms exactly.
+ */
+function xaAirOptLFmmLinArith(o, p, q) {
+  if (((p === null) || (q === null))) {
+    return null;
+  } else if (al_equal(o, "l.add")) {
+    return xaAirOptLFmmLinSum(p, q, 1n);
+  } else if (al_equal(o, "l.sub")) {
+    return xaAirOptLFmmLinSum(p, q, -1n);
+  } else if ((al_equal(o, "l.mul") && (head(q) === null))) {
+    return [head(p), al_wrap((nth(1n, p) * nth(2n, q))), al_wrap((nth(2n, p) * nth(2n, q)))];
+  } else if ((al_equal(o, "l.mul") && (head(p) === null))) {
+    return [head(q), al_wrap((nth(1n, q) * nth(2n, p))), al_wrap((nth(2n, q) * nth(2n, p)))];
+  } else if (((!(head(q) === null)) || (nth(2n, q) < 0n) || (nth(2n, q) > 28n))) {
+    return null;
+  } else if (al_equal(o, "l.shl")) {
+    return [
+      head(p),
+      al_wrap((nth(1n, p) * al_wrap((1n << (nth(2n, q) & 63n))))),
+      al_wrap((nth(2n, p) * al_wrap((1n << (nth(2n, q) & 63n)))))
+    ];
+  } else if ((al_equal(o, "l.sar") &&
+    (al_mod(nth(1n, p), al_wrap((1n << (nth(2n, q) & 63n)))) === 0n) &&
+    (al_mod(nth(2n, p), al_wrap((1n << (nth(2n, q) & 63n)))) === 0n))) {
+    return [
+      head(p),
+      al_wrap(al_div(nth(1n, p), al_wrap((1n << (nth(2n, q) & 63n))))),
+      al_wrap(al_div(nth(2n, p), al_wrap((1n << (nth(2n, q) & 63n)))))
+    ];
+  } else {
+    return null;
+  }
+}
+
+/** Affine `p + s * q` (s = 1 or -1) when the operands share their root or one is a constant, else nil. */
+/** @param {bigint} s */
+function xaAirOptLFmmLinSum(p, q, s) {
+  if ((head(q) === null)) {
+    return [head(p), nth(1n, p), al_wrap((nth(2n, p) + al_wrap((s * nth(2n, q)))))];
+  } else if ((head(p) === null)) {
+    return [head(q), al_wrap((s * nth(1n, q))), al_wrap((nth(2n, p) + al_wrap((s * nth(2n, q)))))];
+  } else if (al_equal(head(p), head(q))) {
+    const k = al_wrap((nth(1n, p) + al_wrap((s * nth(1n, q)))));
+    return [((k === 0n) ? null : head(p)), k, al_wrap((nth(2n, p) + al_wrap((s * nth(2n, q)))))];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `(form . memo)` of block parameter `n`: itself as a root (`k` 8 for a val, 1 for an i64) in a loop header, an entry
+ * block or when its incoming values disagree, else the common form of the values its non-cold predecessors pass.
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLinParam(n, blocks, blkidx, valtbl, fuel, memo) {
+  const ve = (valtbl.get(n) ?? null);
+  const bi = (pairp(ve) ? nth(3n, ve) : null);
+  const root = [n, ((pairp(ve) && al_truthy(xaAirVTypeIsP(nth(1n, ve), "val"))) ? 8n : 1n), 0n];
+  const tb = ((numberp(bi) && (bi >= 0n) && (bi < al_len(blocks))) ? al_vec_ref(blocks, bi) : null);
+  if (((tb === null) || al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(tb), "loop-header")))) {
+    return cons(root, memo);
+  } else {
+    const u = xaAirOptLFmmLinIn(blocks, 0n, al_len(blocks), tb, n, blkidx, valtbl, fuel, cons(sym("none"), memo));
+    return cons(((al_eq(head(u), sym("none")) || al_eq(head(u), sym("mixed"))) ? root : head(u)), tail(u));
+  }
+}
+
+/**
+ * Unifies the affine forms of the values the terminators of the non-cold blocks b..nb-1 pass to parameter `n` of
+ * block `tb`, from state `st` = `(acc . memo)`: `acc` is `'none` before any value, then their common form, or `'mixed`
+ * once one differs.
+ */
+/** @param {bigint} b @param {bigint} nb @param {bigint} fuel */
+function xaAirOptLFmmLinIn(blocks, b, nb, tb, n, blkidx, valtbl, fuel, st) {
+  if (((b >= nb) || al_eq(head(st), sym("mixed")))) {
+    return st;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const tm = xaAirBlkTerm(blk);
+    const ops = (
+      ((tm === null) || al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")))
+        ? null
+        : xaAirOptLFmmEdgeArgs(xaAirTermArgs(tm), xaAirBlkName(tb), xaAirOptLFmmParamPos(xaAirBlkParams(tb), n, 0n), null)
+    );
+    return xaAirOptLFmmLinIn(blocks, al_wrap((b + 1n)), nb, tb, n, blkidx, valtbl, fuel, xaAirOptLFmmLinJoin(ops, blocks, blkidx, valtbl, fuel, st));
+  }
+}
+
+/** Folds the affine forms of operands `ops` into unification state `st` (see xa-air-opt-l-fmm-lin-in). */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLinJoin(ops, blocks, blkidx, valtbl, fuel, st) {
+  if (((!pairp(ops)) || al_eq(head(st), sym("mixed")))) {
+    return st;
+  } else {
+    const r = xaAirOptLFmmLinM(head(ops), blocks, blkidx, valtbl, fuel, tail(st));
+    const l = head(r);
+    const acc = head(st);
+    return xaAirOptLFmmLinJoin(tail(ops), blocks, blkidx, valtbl, fuel, cons(
+      ((l === null) ? sym("mixed") : (al_eq(acc, sym("none")) ? l : (al_equal(acc, l) ? acc : sym("mixed")))),
+      tail(r)
+    ));
+  }
+}
+
+/** Index of the parameter named `n` in block parameter list `ps` (from `i`), or -1. */
+/** @param {bigint} i @returns {bigint} */
+function xaAirOptLFmmParamPos(ps, n, i) {
+  if ((!pairp(ps))) {
+    return -1n;
+  } else if (al_equal(xaAirVParamName(head(ps)), n)) {
+    return i;
+  } else {
+    return xaAirOptLFmmParamPos(tail(ps), n, al_wrap((i + 1n)));
+  }
+}
+
+/** Pushes onto `acc` the operand at position `k` of every `blk-ref` to block `name` among terminator operands `ops`. */
+/** @param {bigint} k */
+function xaAirOptLFmmEdgeArgs(ops, name, k, acc) {
+  if (((!pairp(ops)) || (k < 0n))) {
+    return acc;
+  } else if ((al_eq(xaAirVOpTag(head(ops)), sym("blk-ref")) &&
+    al_equal(xaAirVOpArg1(head(ops)), name) &&
+    (k < xaListLen(xaAirVOpArg2(head(ops)))))) {
+    return xaAirOptLFmmEdgeArgs(tail(ops), name, k, cons(nth(k, xaAirVOpArg2(head(ops))), acc));
+  } else {
+    return xaAirOptLFmmEdgeArgs(tail(ops), name, k, acc);
+  }
+}
+
+/**
+ * Per-iteration step of induction root `r` in U(r) units: the common `c / k0` of the incoming values of `r` affine in
+ * `r` itself (`(r k0 c)`, a latch's update), or nil when there is none, they differ or the step is 0.
+ */
+/** @param {bigint} k0 */
+function xaAirOptLFmmIvStep(r, k0, blocks, blkidx, valtbl) {
+  const ve = (valtbl.get(r) ?? null);
+  const bi = (pairp(ve) ? nth(3n, ve) : null);
+  const tb = ((numberp(bi) && (bi >= 0n) && (bi < al_len(blocks))) ? al_vec_ref(blocks, bi) : null);
+  const pos = ((tb === null) ? -1n : xaAirOptLFmmParamPos(xaAirBlkParams(tb), r, 0n));
+  const ins = ((pos < 0n) ? null : xaAirOptLFmmAllIn(blocks, 0n, al_len(blocks), xaAirBlkName(tb), pos, null));
+  const st = xaAirOptLFmmSteps(ins, r, k0, blocks, blkidx, valtbl, sym("none"));
+  if ((al_eq(st, sym("none")) || al_eq(st, sym("mixed")) || (st === 0n))) {
+    return null;
+  } else {
+    return st;
+  }
+}
+
+/** Every operand the terminators of blocks b..nb-1 pass at position `k` to block `name`. */
+/** @param {bigint} b @param {bigint} nb @param {bigint} k */
+function xaAirOptLFmmAllIn(blocks, b, nb, name, k, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const tm = xaAirBlkTerm(al_vec_ref(blocks, b));
+    return xaAirOptLFmmAllIn(blocks, al_wrap((b + 1n)), nb, name, k, ((tm === null) ? acc : xaAirOptLFmmEdgeArgs(xaAirTermArgs(tm), name, k, acc)));
+  }
+}
+
+/** Folds the steps of the incoming values `ops` of root `r` (xa-air-opt-l-fmm-iv-step) into `acc`. */
+/** @param {bigint} k0 */
+function xaAirOptLFmmSteps(ops, r, k0, blocks, blkidx, valtbl, acc) {
+  if (((!pairp(ops)) || al_eq(acc, sym("mixed")))) {
+    return acc;
+  } else {
+    const l = xaAirOptLFmmLin(head(ops), blocks, blkidx, valtbl, 24n);
+    return xaAirOptLFmmSteps(tail(ops), r, k0, blocks, blkidx, valtbl, (((l === null) || (!(al_equal(head(l), r)))) ? acc : (((!(nth(1n, l) === k0)) || (!(al_mod(nth(2n, l), k0) === 0n))) ? sym("mixed") : ((al_eq(acc, sym("none")) || (acc === al_wrap(al_div(nth(2n, l), k0)))) ? al_wrap(al_div(nth(2n, l), k0)) : sym("mixed")))));
+  }
+}
+
+/**
+ * Affine byte offset `(root k c)` of memory instruction `ins` (`disp` for l.load / l.store, `idx * scale + disp` for
+ * l.loadx / l.storex), or nil.
+ */
+function xaAirOptLFmmAddr(ins, blocks, blkidx, valtbl) {
+  const o = al_str(xaAirInstOp(ins));
+  const a = xaAirInstArgs(ins);
+  if (((al_equal(o, "l.load") || al_equal(o, "l.store")) && (!(xaAirOptLFmmImm(nth(2n, a)) === null)))) {
+    return [null, 0n, xaAirOptLFmmImm(nth(2n, a))];
+  } else if ((al_equal(o, "l.loadx") || al_equal(o, "l.storex"))) {
+    const l = xaAirOptLFmmLin(nth(2n, a), blocks, blkidx, valtbl, 24n);
+    const s = xaAirOptLFmmImm(nth(3n, a));
+    const d = xaAirOptLFmmImm(nth(4n, a));
+    if (((l === null) || (s === null) || (d === null))) {
+      return null;
+    } else {
+      return xaAirOptLFmmLinOk([head(l), al_wrap((nth(1n, l) * s)), al_wrap((al_wrap((nth(2n, l) * s)) + d))]);
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Pushes onto `acc` `(base addr)` (canonical base, xa-air-opt-l-fmm-addr) for every `l.store` / `l.storex` of `insts`
+ * from index `i` whose stored value (its last operand) is a name of set `vals`.
+ */
+/** @param {readonly unknown[]} insts @param {bigint} i */
+function xaAirOptLFmmBlkStores(insts, i, blocks, blkidx, vals, valtbl, acc) {
+  if ((i >= al_len(insts))) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const a = xaAirInstArgs(ins);
+    const v = (
+      ((al_equal(op, "l.store") || al_equal(op, "l.storex")) && pairp(a) && pairp(tail(a)))
+        ? head(reverse(a))
+        : null
+    );
+    return xaAirOptLFmmBlkStores(insts, al_wrap((i + 1n)), blocks, blkidx, vals, valtbl, (
+      ((!(v === null)) &&
+        al_eq(xaAirVOpTag(v), sym("var")) &&
+        vals.has(xaAirVOpArg1(v)) &&
+        al_eq(xaAirVOpTag(nth(1n, a)), sym("var")))
+        ? cons(
+          [
+            xaAirOptLFmmBase(xaAirVOpArg1(nth(1n, a)), blocks, valtbl, 8n),
+            xaAirOptLFmmAddr(ins, blocks, blkidx, valtbl)
+          ],
+          acc
+        )
+        : acc
+    ));
+  }
+}
+
+/** xa-air-opt-l-fmm-blk-stores over blocks b..nb-1. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirOptLFmmMemScan(blocks, b, nb, blkidx, vals, valtbl, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    return xaAirOptLFmmMemScan(blocks, al_wrap((b + 1n)), nb, blkidx, vals, valtbl, xaAirOptLFmmBlkStores(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, blocks, blkidx, vals, valtbl, acc));
+  }
+}
+
+/**
+ * `(base addr)` of every `l.load` / `l.loadx` that names of worklist `wl` are, or are computed from through
+ * instruction operands (at most `fuel` names, block parameters ending a path), pushed onto `acc`.
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmLoads(wl, seen, blocks, blkidx, valtbl, fuel, acc) {
+  if (((wl === null) || (fuel <= 0n))) {
+    return acc;
+  } else if (((head(wl) === null) || seen.has(head(wl)))) {
+    return xaAirOptLFmmLoads(tail(wl), seen, blocks, blkidx, valtbl, fuel, acc);
+  } else {
+    const ins = xaAirOptLFmmDefInst(head(wl), blocks, valtbl);
+    const op = ((ins === null) ? "" : al_str(xaAirInstOp(ins)));
+    const a = ((ins === null) ? null : xaAirInstArgs(ins));
+    const ld = (
+      (al_equal(op, "l.load") || al_equal(op, "l.loadx")) &&
+      (pairp(tail(a)) && al_eq(xaAirVOpTag(nth(1n, a)), sym("var")))
+    );
+    return xaAirOptLFmmLoads(xaAirOptLFmmVarNames(a, tail(wl)), mapPut(seen, head(wl), true), blocks, blkidx, valtbl, al_wrap((fuel - 1n)), (
+      al_truthy(ld)
+        ? cons(
+          [
+            xaAirOptLFmmBase(xaAirVOpArg1(nth(1n, a)), blocks, valtbl, 8n),
+            xaAirOptLFmmAddr(ins, blocks, blkidx, valtbl)
+          ],
+          acc
+        )
+        : acc
+    ));
+  }
+}
+
+/** Pushes onto `acc` the names of the `(var n)` operands of operand list `ops`. */
+function xaAirOptLFmmVarNames(ops, acc) {
+  if ((!pairp(ops))) {
+    return acc;
+  } else if (al_eq(xaAirVOpTag(head(ops)), sym("var"))) {
+    return xaAirOptLFmmVarNames(tail(ops), cons(xaAirVOpArg1(head(ops)), acc));
+  } else {
+    return xaAirOptLFmmVarNames(tail(ops), acc);
+  }
+}
+
+/**
+ * True when load `ld` reads, a whole positive number of iterations later, the element store `st` writes (both
+ * `(base addr)`): one base and root, one nonzero coefficient `k`, and `(c_st - c_ld) / (k * step)` an integer >= 1.
+ */
+function xaAirOptLFmmLagP(st, ld, blocks, blkidx, valtbl) {
+  const sa = nth(1n, st);
+  const la = nth(1n, ld);
+  const r = (pairp(sa) ? head(sa) : null);
+  const k = (pairp(sa) ? nth(1n, sa) : 0n);
+  const ve = ((r === null) ? null : (valtbl.get(r) ?? null));
+  const dlt = (
+    ((!(r === null)) &&
+      al_equal(head(st), head(ld)) &&
+      pairp(la) &&
+      al_equal(head(la), r) &&
+      (nth(1n, la) === k) &&
+      (!(k === 0n)))
+      ? xaAirOptLFmmIvStep(r, ((pairp(ve) && al_truthy(xaAirVTypeIsP(nth(1n, ve), "val"))) ? 8n : 1n), blocks, blkidx, valtbl)
+      : null
+  );
+  const u = ((dlt === null) ? 0n : al_wrap((k * dlt)));
+  const d = ((dlt === null) ? 0n : al_wrap((nth(2n, sa) - nth(2n, la))));
+  return (
+    al_bool((!(u === 0n))) &&
+    (al_bool((al_mod(d, u) === 0n)) && al_bool((al_wrap(al_div(d, u)) >= 1n)))
+  );
+}
+
+/** True when some store of `sts` and load of `lds` satisfy xa-air-opt-l-fmm-lag-p. */
+function xaAirOptLFmmAnyLagP(sts, lds, allLds, blocks, blkidx, valtbl) {
+  if ((!pairp(sts))) {
+    return null;
+  } else if ((!pairp(lds))) {
+    return xaAirOptLFmmAnyLagP(tail(sts), allLds, allLds, blocks, blkidx, valtbl);
+  } else if (al_truthy(xaAirOptLFmmLagP(head(sts), head(lds), blocks, blkidx, valtbl))) {
+    return true;
+  } else {
+    return xaAirOptLFmmAnyLagP(sts, tail(lds), allLds, blocks, blkidx, valtbl);
+  }
+}
+
+/**
+ * True when the select is carried through memory: a value it reaches (xa-air-opt-l-fmm-reach from `dst`) is stored to
+ * an element that a load feeding operand `x` or `y` reads on a later iteration of the store's induction variable
+ * (xa-air-opt-l-fmm-lag-p: a projected Gauss-Seidel sweep reads v[i-1] after writing v[i] = max(...) on the iteration
+ * before). A select would put its latency on that recurrence every iteration, while a predicted branch whose taken arm
+ * is a fresh load breaks the chain; an in-place v[i] = min(v[i], d) or a store to other elements keeps its select.
+ */
+function xaAirOptLFmmMemCarriedP(blocks, blkidx, valtbl, dst, x, y) {
+  const vals = xaAirOptLFmmReach([dst], new Map(), blocks, blkidx, 64n);
+  const sts = xaAirOptLFmmMemScan(blocks, 0n, al_len(blocks), blkidx, vals, valtbl, null);
+  const lds = (
+    pairp(sts)
+      ? xaAirOptLFmmLoads(xaAirOptLFmmVarNames([x, y], null), new Map(), blocks, blkidx, valtbl, 96n, null)
+      : null
+  );
+  return xaAirOptLFmmAnyLagP(sts, lds, lds, blocks, blkidx, valtbl);
+}
+
 /** `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil. */
 function xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl) {
   const term = xaAirBlkTerm(blk);
@@ -2733,6 +3243,9 @@ function xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl) {
       return null;
     } else if (((!(dst === null)) &&
       al_truthy(xaAirOptLFmmCarriedP([dst], new Map(), blocks, blkidx, xaAirVOpArg1(nth(1n, cargs)), xaAirVOpArg1(nth(2n, cargs)), 64n)))) {
+      return null;
+    } else if (((!(dst === null)) &&
+      al_truthy(xaAirOptLFmmMemCarriedP(blocks, blkidx, valtbl, dst, nth(1n, cargs), nth(2n, cargs))))) {
       return null;
     } else {
       return [sel, shp, ci];

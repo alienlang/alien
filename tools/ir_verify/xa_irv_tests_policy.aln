@@ -678,6 +678,17 @@
                       (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
               (list "xfn_v3p5h" 0 80 t
                 (list (list 0 "xfn_v3p5h") (list 70 6 0) (list 70 2 0) (list 70 1 0) (list 70 8 0)
+                      (list 4 0 7) (list 21))))))
+    ;; V3-P6: exact GPR arity 1 for the IEEE-754 bit casts rt_b_f64_to_bits & rt_b_bits_to_f64 allows dead unused
+    ;; argument registers (rsi..r9), so a `def-` wrapper of `f64->bits` called twice verifies
+    (list "v3-pos-bitcast-exact-arity-dead-unused" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3p6" 0 80 t
+                (list (list 0 "xfn_v3p6") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p6h")
+                      (list 4 7 0) (list 9 "rt_b_f64_to_bits") (list 4 7 0) (list 9 "rt_b_bits_to_f64")
+                      (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3p6h" 0 80 t
+                (list (list 0 "xfn_v3p6h") (list 70 6 0) (list 70 2 0) (list 70 1 0) (list 70 8 0) (list 70 9 0)
                       (list 4 0 7) (list 21))))))))
 
 ;; Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
@@ -812,7 +823,17 @@
                       (list 4 7 0) (list 9 "rt_ffi_read_u8") (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
               (list "xfn_v3n15h" 0 80 t
                 (list (list 0 "xfn_v3n15h") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "call-clobbered register passed in rsi to rt_ffi_read_u8")))
+      "call-clobbered register passed in rsi to rt_ffi_read_u8")
+    ;; V3-N16: rt_b_f64_vec_dot_sel takes 3 arguments, so a dead call-clobbered rdx is an argument (an `rt_b_f64_*`
+    ;; prefix default of 2 would never check it)
+    (list "v3-neg-arity-dot-sel-dead-rdx" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n16" 0 80 t
+                (list (list 0 "xfn_v3n16") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3n16h")
+                      (list 4 7 0) (list 4 6 0) (list 9 "rt_b_f64_vec_dot_sel") (list 4 0 0) (list 1 4 5) (list 19 5)
+                      (list 21)))
+              (list "xfn_v3n16h" 0 80 t (list (list 0 "xfn_v3n16h") (list 70 2 0) (list 4 0 7) (list 21)))))
+      "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")))
 
 ;;; ---- Deterministic Adversarial MIR Property Fuzzer (5 Families, 160 Seeds) ----
 
