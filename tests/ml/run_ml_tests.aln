@@ -1633,7 +1633,10 @@
         (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes))
         (run-gpu-plan-perf repo-dir alien
           (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
-        (run-gpu-plan-perf-spoof repo-dir alien tmp-dir))
+        (run-gpu-plan-perf-spoof repo-dir alien tmp-dir)
+        (run-marker-check repo-dir "m14_r62_wpack_release_test (CPU_WPACK registry released on session teardown and fork)"
+          (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_r62_wpack_release_test.aln") nil
+          "[PASS] m14_r62_wpack_release_test"))
       tally)))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
