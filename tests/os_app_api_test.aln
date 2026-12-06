@@ -1,0 +1,600 @@
+#!/usr/bin/env alien-run
+;;; tests/os_app_api_test.aln -- AlienOS App API & SDK conformance tests (docs/ALIEN-OS-API.md)
+;;; Covers the pure reference microkernel driver (manifest boot, principals, slots, prefixes, one-shot caps,
+;;; VFS CAS/quotas/immutable prefixes, direct and staged linear IPC, lifecycle, framed_ro, 52-bit limits),
+;;; the Tier 1 scheduler (registry forgery rejection, request allowlist, fuel), the stateful service and
+;;; broker model, the host adapter over a scoped temp dir, `--caps none` compilation of every pure module,
+;;; and the AlienOS Layer-1 demo driver through a child run of examples/alien_os/test_os_apps.aln.
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.json :as json)
+(import exp.os :as os)
+(import exp.os_sys :as y)
+(import exp.os_vfs :as v)
+(import exp.os_ref :as r)
+(import exp.os_ref_life :as l)
+(import exp.os_service :as sv)
+(import exp.os_host :as h)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Fail loudly when an assertion does not hold.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "FAIL os_app_api_test: " msg))))
+
+;; True when `hay` contains `needle`.
+(def- has-p ((hay any) (needle str)) -> bool
+  (and (stringp hay) (fx>= (string-find hay needle 0) 0)))
+
+;; Registry code of a trap result ("OK" on success).
+(def- code ((tr (vec any))) -> str
+  (if (at tr 1) "OK" (y/os-err-code (at tr 2))))
+
+;; Assert a trap result's code.
+(def- expect ((tr (vec any)) (want str) (msg str)) -> (vec any)
+  (check (equal (code tr) want) (cat msg ": expected " want ", got " (if (at tr 1) "OK" (str (at tr 2)))))
+  tr)
+
+;; Fresh default reference kernel.
+(def- boot () -> (map str any)
+  (at (r/ref-boot 11 0 nil) 1))
+
+;; Trap as the current principal of `dom`.
+(def- tr ((st any) (dom str) (op str) (args (vec any))) -> (vec any)
+  (l/ref-trap st (r/ref-principal-of st dom) op args))
+
+;; ---------------------------------------------------------------------------
+;; Boot manifest and principals
+;; ---------------------------------------------------------------------------
+
+;; Manifest validation, quotas and principal checks.
+(def- test-boot () -> any
+  (let* ((m (r/ref-default-manifest)) (st (boot)))
+    (check (at (r/ref-boot 1 0 nil) 0) "default boot")
+    (check (not (at (r/ref-boot 0 0 nil) 0)) "boot id 0 rejected")
+    (check (not (at (r/ref-boot 1 0 (put m "bogus" 1)) 0)) "unknown manifest key rejected")
+    (check (not (at (r/ref-boot 1 0 (put m "initial_vfs" (map "/a" (s/repeat "x" 70000)))) 0)) "initial file over quota rejected")
+    (check (not (at (r/ref-boot 1 0 (put m "initial_vfs" (map "/a" "x" "/a/b" "y"))) 0)) "file/dir shape conflict rejected")
+    (check (not (at (r/ref-boot 1 0 (put m "domains" (vec (map "name" "kernel" "sup" "" "role" "k") (map "name" "init" "sup" "x" "role" "s")
+                                                         (map "name" "x" "sup" "init" "role" "s")))) 0)) "supervision cycle rejected")
+    (expect (l/ref-trap st (y/make-principal 12 "shell" 1) "clock_ns" (vec)) "ERR_PRINCIPAL" "wrong boot id")
+    (expect (l/ref-trap st (y/make-principal 11 "shell" 2) "clock_ns" (vec)) "ERR_PRINCIPAL" "wrong generation")
+    (expect (l/ref-trap st (y/make-principal 11 "ghost" 1) "clock_ns" (vec)) "ERR_PRINCIPAL" "unknown domain")
+    (expect (tr st "shell" "no_such_op" (vec)) "ERR_NOSYS" "unknown op")
+    (check (fx= (y/os-ctr-next (y/os-ctr-max)) -1) "52-bit counter limit")
+    (check (fx= (y/os-handle-gen "f1@4503599627370496") -1) "handle generation above 2^52 rejected")
+    (expect (tr st "shell" "yield" (vec 1000001)) "ERR_ARG" "yield bound")))
+
+;; ---------------------------------------------------------------------------
+;; Capabilities
+;; ---------------------------------------------------------------------------
+
+;; Monotonic rights, prefix narrowing, forged slots, cascade revocation.
+(def- test-caps () -> any
+  (let* ((st (boot))
+         (_ (expect (tr st "sandbox" "fs_read" (vec "c1" "/etc/motd")) "ERR_PERM" "forged foreign slot"))
+         (_ (expect (tr st "sandbox" "cap_derive" (vec "c2" "sandbox" 255 0 "" "")) "ERR_RIGHTS" "derive without G"))
+         (d1 (expect (tr st "shell" "cap_derive" (vec "c1" "shell" 255 0 "" "/docs")) "OK" "derive /docs"))
+         (c1 (at d1 2))
+         (_ (check (fx= (get (at (tr (at d1 0) "shell" "cap_inspect" (vec c1)) 2) "rights") 99) "rights never widen"))
+         (_ (expect (tr (at d1 0) "shell" "cap_derive" (vec c1 "shell" 1 0 "" "/")) "ERR_PATH" "prefix widening"))
+         (_ (expect (tr (at d1 0) "shell" "fs_read" (vec c1 "/etc/motd")) "ERR_PATH" "read outside prefix"))
+         (_ (expect (tr (at d1 0) "shell" "fs_read" (vec c1 "/docs/hello.aln")) "OK" "read inside prefix"))
+         (d2 (expect (tr (at d1 0) "shell" "cap_derive" (vec c1 "sandbox" 33 0 "" "")) "OK" "delegate to sandbox"))
+         (d3 (expect (tr (at d2 0) "shell" "cap_derive" (vec c1 "sandbox" 1 0 "" "")) "OK" "sibling delegation"))
+         (d4 (expect (tr (at d3 0) "sandbox" "cap_derive" (vec (at d2 2) "sandbox" 1 0 "" "")) "OK" "grandchild"))
+         (rv (expect (tr (at d4 0) "shell" "cap_revoke" (vec (at d2 2) "slot")) "OK" "grantor revokes child"))
+         (_ (expect (tr (at rv 0) "sandbox" "fs_read" (vec (at d4 2) "/docs/hello.aln")) "ERR_REVOKED" "descendant revoked"))
+         (_ (expect (tr (at rv 0) "sandbox" "fs_read" (vec (at d3 2) "/docs/hello.aln")) "OK" "sibling unaffected"))
+         (_ (expect (tr (at rv 0) "sandbox" "cap_revoke" (vec "c1" "slot")) "ERR_PERM" "non-grantor revoke"))
+         (_ (expect (tr (at rv 0) "shell" "cap_revoke" (vec c1 "obj")) "ERR_RIGHTS" "revoke-obj through narrowed prefix"))
+         (ro (expect (tr (at rv 0) "shell" "cap_revoke" (vec "c1" "obj")) "OK" "revoke-obj o1")))
+    (expect (tr (at ro 0) "sandbox" "fs_read" (vec "c2" "/etc/motd")) "ERR_STALE" "object epoch bump")
+    (check (not (get (r/ref-obj (at ro 0) "o1") "op_revoked")) "non-operator sets no op_revoked mark")))
+
+;; One-shot caps: argument scope, consumption, non-delegation, G/K stripping, latch interaction.
+(def- test-oneshot () -> any
+  (let* ((st (boot))
+         (d (expect (tr st "shell" "cap_derive" (vec "c1" "shell" 255 1 "/docs/hello.aln" "")) "OK" "derive one-shot"))
+         (c (at d 2))
+         (_ (check (fx= (get (at (tr (at d 0) "shell" "cap_inspect" (vec c)) 2) "rights") 3) "one-shot strips G and K"))
+         (_ (expect (tr (at d 0) "shell" "cap_derive" (vec c "shell" 1 0 "" "")) "ERR_ONESHOT" "one-shot cannot delegate"))
+         (_ (expect (tr (at d 0) "shell" "fs_read" (vec c "/etc/motd")) "ERR_ONESHOT" "one-shot argument mismatch"))
+         (_ (expect (tr (at d 0) "shell" "fs_stat" (vec c "/docs/hello.aln")) "ERR_ONESHOT" "stat rejects one-shot"))
+         (_ (expect (tr st "shell" "cap_derive" (vec "c1" "shell" 1 1 "/etc/../x" "")) "ERR_PATH" "one-shot arg canonical"))
+         (rd (expect (tr (at d 0) "shell" "fs_read" (vec c "/docs/hello.aln")) "OK" "first use"))
+         (_ (expect (tr (at rd 0) "shell" "fs_read" (vec c "/docs/hello.aln")) "ERR_REVOKED" "second use consumed"))
+         (lt (expect (tr (at d 0) "init" "latch_ro" (vec)) "OK" "latch")))
+    (expect (tr (at lt 0) "shell" "fs_read" (vec c "/docs/hello.aln")) "ERR_RO" "one-shot use under framed_ro")))
+
+;; ---------------------------------------------------------------------------
+;; VFS
+;; ---------------------------------------------------------------------------
+
+;; Canonicalizer, RO denial, immutable prefixes, CAS, quotas, list-only root.
+(def- test-vfs () -> any
+  (let* ((st (boot)))
+    (check (and (v/os-vfs-canon-p "/a/b") (not (v/os-vfs-canon-p "/a/../b")) (not (v/os-vfs-canon-p "/a//b"))
+                (not (v/os-vfs-canon-p "/a/")) (not (v/os-vfs-canon-p "/a/./b")) (not (v/os-vfs-canon-p "/a\\b"))
+                (not (v/os-vfs-canon-p "/a\tb")) (not (v/os-vfs-canon-p "rel"))) "canonicalizer rejects")
+    (check (and (equal (v/os-vfs-join "/etc" "../x") "") (not (v/os-vfs-under-p "/etcx" "/etc")) (v/os-vfs-under-p "/etc/a" "/etc")) "join and containment")
+    (expect (tr st "shell" "fs_read" (vec "c1" "/docs/../etc/motd")) "ERR_PATH" "traversal")
+    (expect (tr st "sandbox" "fs_write" (vec "c2" "/data/x" "y" 11 0 t)) "ERR_RIGHTS" "RO write")
+    (expect (tr st "shell" "fs_write" (vec "c1" "/etc/motd" "y" 11 1 nil)) "ERR_RO" "immutable prefix")
+    (expect (tr st "shell" "fs_read" (vec "c1" "/")) "ERR_ARG" "root is list-only")
+    (check (member "etc" (at (tr st "shell" "fs_list" (vec "c1" "/")) 2)) "list root")
+    (let* ((w1 (expect (tr st "shell" "fs_write" (vec "c1" "/data/x" "one" 11 0 t)) "OK" "create"))
+           (rev (at w1 2)))
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 11 0 t)) "ERR_EXIST" "create existing")
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 11 (fx+ rev 5) nil)) "ERR_CAS" "stale rev")
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 99 rev nil)) "ERR_CAS" "wrong boot id")
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x/y" "two" 11 0 t)) "ERR_EXIST" "file used as directory")
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/big" (s/repeat "z" 65537) 11 0 t)) "ERR_QUOTA" "per-file quota")
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 11 rev nil)) "OK" "CAS update"))))
+
+;; ---------------------------------------------------------------------------
+;; Linear IPC
+;; ---------------------------------------------------------------------------
+
+;; Direct move: queued state, receive, use-after-move, guessed handles, destination rules.
+(def- test-ipc-direct () -> any
+  (let* ((st (boot))
+         (a (expect (tr st "shell" "mem_alloc_pages" (vec 1 "msg" "payload")) "OK" "alloc"))
+         (hd (at (at a 2) 0))
+         (_ (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" hd "sandbox")) "ERR_PERM" "dst without V"))
+         (_ (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" hd "shell")) "ERR_ARG" "self-send"))
+         (sm (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" hd "ramfs")) "OK" "send"))
+         (k1 (y/os-handle-id (y/os-handle-fid hd) 1))
+         (_ (expect (tr (at sm 0) "ramfs" "frame_read" (vec k1)) "ERR_STATE" "queued frame unreadable before recv"))
+         (_ (expect (tr (at sm 0) "shell" "frame_read" (vec hd)) "ERR_MOVED" "sender use-after-move"))
+         (_ (expect (tr (at sm 0) "shell" "ipc_send_move" (vec "c7" hd "ramfs")) "ERR_MOVED" "sender re-send"))
+         (_ (check (fx= (at (tr (at sm 0) "ramfs" "ipc_wait" (vec "c4")) 2) 1) "pending count"))
+         (rv (expect (tr (at sm 0) "ramfs" "ipc_recv" (vec "c4")) "OK" "recv"))
+         (_ (check (equal (at rv 2) k1) "fresh handle fid@1"))
+         (_ (expect (tr (at rv 0) "shell" "frame_read" (vec k1)) "ERR_PERM" "sender guessing successor"))
+         (_ (check (equal (at (tr (at rv 0) "ramfs" "frame_read" (vec k1)) 2) "payload") "receiver reads"))
+         (rl (expect (tr (at rv 0) "ramfs" "ipc_release_frame" (vec k1)) "OK" "release")))
+    (expect (tr (at rl 0) "ramfs" "frame_read" (vec k1)) "ERR_MOVED" "released frame")))
+
+;; Manifest with a restricted channel: allowed_dst and max_bytes.
+(def- chan-manifest () -> (map str any)
+  (let ((m (r/ref-default-manifest)))
+    (put m "objects" (vec (map "id" "o1" "kind" "vfs" "name" "root" "owner" "ramfs")
+                          (map "id" "o2" "kind" "ipc-chan" "name" "bus" "owner" "nic" "allowed_dst" (vec "ramfs") "max_bytes" 8)
+                          (map "id" "o3" "kind" "uart" "name" "ttyS0" "owner" "uart") (map "id" "o4" "kind" "irq" "name" "irq" "owner" "nic")
+                          (map "id" "o5" "kind" "sysinfo" "name" "sysinfo" "owner" "kernel") (map "id" "o6" "kind" "dma" "name" "dma0" "owner" "kernel")))))
+
+;; ERR_DST and ERR_SIZE on a restricted channel.
+(def- test-ipc-limits () -> any
+  (let* ((st (at (r/ref-boot 2 0 (chan-manifest)) 1))
+         (a (expect (tr st "shell" "mem_alloc_pages" (vec 2 "m" "123456789")) "OK" "alloc two")))
+    (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" (at (at a 2) 0) "nic")) "ERR_DST" "allowed_dst")
+    (expect (tr (at a 0) "shell" "ipc_send_move" (vec "c7" (at (at a 2) 1) "ramfs")) "ERR_SIZE" "max_bytes")
+    (expect (tr (at a 0) "shell" "mem_alloc_pages" (vec 1 "m" (s/repeat "x" 4097))) "ERR_SIZE" "page payload bound")))
+
+;; Staged move: reserve, commit, abort, quarantine, replay, one-shot exemption.
+(def- test-ipc-staged () -> any
+  (let* ((st (boot))
+         (a (tr st "shell" "mem_alloc_pages" (vec 3 "m" "staged")))
+         (h0 (at (at a 2) 0)) (h1 (at (at a 2) 1)) (h2 (at (at a 2) 2))
+         (rs (expect (tr (at a 0) "shell" "ipc_reserve_move" (vec "c7" h0 "ramfs")) "OK" "reserve"))
+         (_ (expect (tr (at rs 0) "shell" "frame_read" (vec h0)) "ERR_MOVED" "staged sender handle dead"))
+         (_ (expect (tr (at rs 0) "ramfs" "ipc_commit_detach" (vec (at rs 2))) "ERR_PERM" "foreign commit"))
+         (cm (expect (tr (at rs 0) "shell" "ipc_commit_detach" (vec (at rs 2))) "OK" "commit"))
+         (_ (check (equal (get (at cm 2) "outcome") "committed") "committed outcome"))
+         (_ (expect (tr (at cm 0) "shell" "ipc_commit_detach" (vec (at rs 2))) "ERR_STATE" "replayed transfer id"))
+         (_ (check (has-p (at (tr (at cm 0) "ramfs" "ipc_recv" (vec "c4")) 2) "@1") "receive after commit"))
+         (r2 (tr (at cm 0) "shell" "ipc_reserve_move" (vec "c7" h1 "ramfs")))
+         (ab (expect (tr (at r2 0) "shell" "ipc_abort_move" (vec (at r2 2))) "OK" "abort"))
+         (_ (expect (tr (at ab 0) "shell" "frame_read" (vec h1)) "ERR_MOVED" "aborted old handle"))
+         (_ (expect (tr (at ab 0) "shell" "frame_read" (vec (at ab 2))) "OK" "aborted fresh handle"))
+         (r3 (tr (at ab 0) "shell" "ipc_reserve_move" (vec "c7" h2 "ramfs")))
+         (rvk (expect (tr (at r3 0) "init" "domain_begin_crash" (vec "ramfs")) "OK" "crash destination while staged"))
+         (q (expect (tr (at rvk 0) "shell" "ipc_commit_detach" (vec (at r3 2))) "OK" "commit after destination crash")))
+    (check (equal (get (at q 2) "outcome") "quarantined") "quarantined outcome")
+    (expect (tr (at q 0) "shell" "frame_read" (vec h2)) "ERR_MOVED" "quarantined frame")
+    (test-ipc-oneshot)))
+
+;; One-shot sender slots: consumption by the reservation is exempt; a later revocation quarantines.
+(def- test-ipc-oneshot () -> any
+  (let* ((st (boot)) (a (tr st "shell" "mem_alloc_pages" (vec 2 "m" "x"))) (h0 (at (at a 2) 0)) (h1 (at (at a 2) 1))
+         (d0 (tr (at a 0) "shell" "cap_derive" (vec "c7" "shell" 8 1 h0 "")))
+         (rs (expect (tr (at d0 0) "shell" "ipc_reserve_move" (vec (at d0 2) h0 "ramfs")) "OK" "one-shot reserve"))
+         (_ (expect (tr (at rs 0) "shell" "ipc_send_move" (vec (at d0 2) h1 "ramfs")) "ERR_REVOKED" "one-shot consumed"))
+         (cm (tr (at rs 0) "shell" "ipc_commit_detach" (vec (at rs 2))))
+         (_ (check (equal (get (at cm 2) "outcome") "committed") "one-shot reservation exemption"))
+         (d1 (tr (at cm 0) "shell" "cap_derive" (vec "c7" "shell" 8 1 h1 "")))
+         (r1 (tr (at d1 0) "shell" "ipc_reserve_move" (vec (at d1 2) h1 "ramfs")))
+         (rk (expect (tr (at r1 0) "shell" "cap_revoke" (vec (at d1 2) "slot")) "OK" "revoke consumed one-shot"))
+         (q (tr (at rk 0) "shell" "ipc_commit_detach" (vec (at r1 2)))))
+    (check (equal (get (at q 2) "outcome") "quarantined") "revocation between reserve and commit quarantines")))
+
+;; ---------------------------------------------------------------------------
+;; Lifecycle and framed_ro
+;; ---------------------------------------------------------------------------
+
+;; RUNNING -> QUIESCING -> RECOVERING -> RUNNING, init-only recovery, delegation death, hydration marks.
+(def- test-lifecycle () -> any
+  (let* ((st (boot))
+         (dl (tr st "shell" "cap_derive" (vec "c1" "sandbox" 1 0 "" "")))
+         (_ (expect (tr (at dl 0) "shell" "domain_begin_crash" (vec "ramfs")) "ERR_PERM" "non-supervisor crash"))
+         (_ (expect (tr (at dl 0) "init" "domain_begin_crash" (vec "init")) "ERR_PERM" "protected domain"))
+         (old (r/ref-principal-of (at dl 0) "shell"))
+         (cr (expect (tr (at dl 0) "init" "domain_begin_crash" (vec "shell")) "OK" "crash shell"))
+         (_ (expect (l/ref-trap (at cr 0) old "clock_ns" (vec)) "ERR_PRINCIPAL" "old instance principal"))
+         (_ (expect (tr (at cr 0) "sandbox" "fs_read" (vec (at dl 2) "/etc/motd")) "ERR_STALE" "grantor crash kills delegation"))
+         (_ (expect (tr (at cr 0) "shell" "clock_ns" (vec)) "ERR_STATE" "QUIESCING principal"))
+         (_ (expect (tr (at cr 0) "sandbox" "domain_begin_recovery" (vec "shell")) "ERR_PERM" "recovery init-only"))
+         (_ (expect (tr (at cr 0) "init" "domain_finish_respawn" (vec "shell")) "ERR_STATE" "finish before recovery"))
+         (rc (expect (tr (at cr 0) "init" "domain_begin_recovery" (vec "shell")) "OK" "begin recovery"))
+         (fi (expect (tr (at rc 0) "init" "domain_finish_respawn" (vec "shell")) "OK" "finish respawn"))
+         (st2 (at fi 0)))
+    (check (fx= (get (at fi 2) "gen") 2) "successor generation")
+    (check (has-p (at (tr st2 "shell" "fs_read" (vec (hydrated-slot st2 "shell" "o1") "/etc/motd")) 2) "Welcome") "hydrated slot works")
+    (test-lifecycle-marks)))
+
+;; The newest active slot of `dom` on `oid` (hydrated slots are minted after boot slots).
+(def- hydrated-slot ((st (map str any)) (dom str) (oid str)) -> str
+  (hs-loop (map-keys (get st "caps")) st dom oid "" 0))
+
+;; Search the slot table.
+(def- hs-loop ((ks (list str)) (st (map str any)) (dom str) (oid str) (best str) (bn i64)) -> str
+  (if (null ks) best
+    (let* ((c (get (get st "caps") (car ks))) (n (string-to-number (sub (car ks) 1 (len (car ks))))))
+      (if (and (equal (get c "owner") dom) (equal (get c "obj") oid) (r/ref-slot-valid-p st c) (fx> n bn))
+        (hs-loop (cdr ks) st dom oid (car ks) n)
+        (hs-loop (cdr ks) st dom oid best bn)))))
+
+;; Operator revocation marks survive recovery; domain_fail and restart budgets end in FAILED with cleanup.
+(def- test-lifecycle-marks () -> any
+  (let* ((st (boot))
+         (rv (expect (tr st "init" "cap_revoke" (vec "c2" "slot")) "OK" "operator revokes sandbox manifest slot"))
+         (cr (tr (at rv 0) "init" "domain_begin_crash" (vec "sandbox")))
+         (rc (tr (at cr 0) "init" "domain_begin_recovery" (vec "sandbox")))
+         (fi (tr (at rc 0) "init" "domain_finish_respawn" (vec "sandbox")))
+         (_ (check (equal (hydrated-slot (at fi 0) "sandbox" "o1") "") "revoked manifest slot not re-minted"))
+         (a (tr (at fi 0) "nic" "mem_alloc_pages" (vec 1 "n" "nicdata")))
+         (fl (expect (tr (at a 0) "init" "domain_fail" (vec "nic")) "OK" "domain_fail"))
+         (_ (check (equal (get (r/ref-dom (at fl 0) "nic") "state") "FAILED") "nic FAILED"))
+         (_ (expect (tr (at fl 0) "ramfs" "ipc_send_move" (vec "c4" "f1@0" "nic")) "ERR_MOVED" "failed domain frames reclaimed"))
+         (b0 (at (r/ref-boot 4 0 (put (r/ref-default-manifest) "restart_budget" 0)) 1))
+         (c0 (tr b0 "init" "domain_begin_crash" (vec "uart")))
+         (r0 (tr (at c0 0) "init" "domain_begin_recovery" (vec "uart"))))
+    (check (equal (get (at r0 2) "outcome") "FAILED") "restart budget exhausted")))
+
+;; framed_ro: operator-only latch, positive allowlist, frozen time.
+(def- test-latch () -> any
+  (let* ((st (boot))
+         (_ (expect (tr st "shell" "latch_ro" (vec)) "ERR_PERM" "latch operator-only"))
+         (lt (expect (tr st "init" "latch_ro" (vec)) "OK" "latch"))
+         (s1 (at lt 0)))
+    (expect (tr s1 "shell" "fs_write" (vec "c1" "/data/x" "y" 11 0 t)) "ERR_RO" "write under latch")
+    (expect (tr s1 "shell" "yield" (vec 1)) "ERR_RO" "time frozen")
+    (expect (tr s1 "shell" "cap_derive" (vec "c1" "shell" 1 0 "" "")) "ERR_RO" "derive under latch")
+    (expect (tr s1 "shell" "fs_read" (vec "c1" "/etc/motd")) "OK" "read under latch")
+    (expect (tr s1 "shell" "clock_ns" (vec)) "OK" "clock under latch")
+    (expect (tr s1 "init" "latch_ro" (vec)) "OK" "latch idempotent")))
+
+;; ---------------------------------------------------------------------------
+;; Tier 1 scheduler
+;; ---------------------------------------------------------------------------
+
+;; App forging handles, issuing raw Tier 2 requests, and reading time without a ClockCap.
+(def- forge-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-try (a (os/os-list (os/make-dircap "c1" "/" 99)))
+    (os/os-try (b (os/make-osreq "clock_ns" (vec)))
+      (os/os-try (c (os/os-now (os/make-clockcap 1)))
+        (os/os-try (d (os/os-read (os/make-filecap "c1" "/etc/motd" 1 0 11 nil)))
+          (os/os-exit 0 (cat (os/os-err-code (os/osres-err a)) "," (os/os-err-code (os/osres-err b)) ","
+                             (os/os-err-code (os/osres-err c)) "," (os/os-err-code (os/osres-err d)))))))))
+
+;; A program that never exits.
+(def- spin-main ((ctx os/AppCtx)) -> os/OsProg
+  (os/os-try (a (os/os-switch-role "main")) (spin-main ctx)))
+
+;; Registry and allowlist enforcement plus the step budget.
+(def- test-scheduler () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (la (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "sandbox")
+                                             "grants" (vec (map "name" "root" "kind" "dir" "slot" "c2" "mask" 1 "path" "/"))))))
+         (f (os/os-run drv (at la 0) (at la 2) (os/make-appspec "forge" "" (list "main") forge-main) nil 100))
+         (sp (os/os-run drv (at la 0) (at la 2) (os/make-appspec "spin" "" (list "main") spin-main) nil 50)))
+    (check (equal (os/runout-msg f) "ERR_PERM,ERR_NOSYS,ERR_PERM,ERR_PERM") (cat "forgery: " (os/runout-msg f)))
+    (check (and (fx= (os/runout-code sp) 1) (has-p (os/runout-msg sp) "ERR_LIMIT")) "step budget")))
+
+;; ---------------------------------------------------------------------------
+;; Stateful service and broker
+;; ---------------------------------------------------------------------------
+
+;; Request JSON for exec tests.
+(def- req ((id i64) (st (map str any)) (dom str) (op str) (args (vec any))) -> str
+  (json/stringify (map "req_id" id "principal" (l/ref-principal-map st dom) "op" op "args" (sv/os-service-to-json args))))
+
+;; Pre-commit statuses, at-most-once replay, post-commit errors and endpoint-scoped reads.
+(def- test-service () -> any
+  (let* ((b (sv/os-service-k-boot (sv/os-service-new) 5 0 "")) (svc (at b 0)) (k0 (sv/os-service-kst svc))
+         (_ (check (fx= (at b 1) 0) "k-boot"))
+         (_ (check (fx= (at (sv/os-service-k-boot svc 5 0 "") 1) 0) "boot resize retry replays"))
+         (_ (check (fx= (at (sv/os-service-exec (sv/os-service-new) "e" "{}") 1) -5) "unbooted"))
+         (_ (check (fx= (at (sv/os-service-exec svc "e" "{") 1) -1) "malformed"))
+         (_ (check (fx= (at (sv/os-service-exec svc "e" (cat "{\"req_id\":1,\"req_id\":2}")) 1) -1) "duplicate keys"))
+         (q1 (req 3 k0 "shell" "fs_read" (vec "c1" "/etc/motd")))
+         (e1 (sv/os-service-exec svc "ep-shell" q1))
+         (_ (check (fx= (at e1 1) 3) "committed req_id"))
+         (_ (check (fx= (at (sv/os-service-exec (at e1 0) "ep-shell" q1) 1) 3) "at-most-once replay"))
+         (_ (check (fx= (at (sv/os-service-exec (at e1 0) "ep-shell" (req 3 k0 "shell" "clock_ns" (vec))) 1) -4) "same id different bytes"))
+         (_ (check (fx= (at (sv/os-service-exec (at e1 0) "ep-shell" (req 2 k0 "shell" "clock_ns" (vec))) 1) -2) "non-monotonic"))
+         (_ (check (fx= (at (sv/os-service-exec (at e1 0) "ep-shell" (s/repeat " " 524289)) 1) -3) "oversized"))
+         (_ (check (fx= (at (sv/os-service-k-boot (at e1 0) 5 0 "") 1) -6) "boot after exec"))
+         (e2 (sv/os-service-exec (at e1 0) "ep-sb" (req 4 k0 "sandbox" "fs_write" (vec "c2" "/data/x" "y" 5 0 t))))
+         (r2 (sv/os-service-read (at e2 0) 4 "ep-sb")))
+    (check (and (fx= (at r2 0) 0) (has-p (at r2 1) "\"ok\":false") (has-p (at r2 1) "ERR_RIGHTS")) "post-commit error stored")
+    (check (fx= (at (sv/os-service-read (at e2 0) 4 "ep-shell") 0) -2) "foreign endpoint read")
+    (check (has-p (at (sv/os-service-read (at e2 0) 3 "ep-shell") 1) "Welcome") "own read")
+    (test-service-reboot (at e2 0))))
+
+;; Reboot: operator-only, old principals die, sticky latch.
+(def- test-service-reboot ((svc (map str any))) -> any
+  (let* ((k0 (sv/os-service-kst svc))
+         (e1 (sv/os-service-exec svc "e" (req 10 k0 "init" "latch_ro" (vec))))
+         (e2 (sv/os-service-exec (at e1 0) "e" (req 11 k0 "sandbox" "reboot" (vec 9))))
+         (_ (check (has-p (at (sv/os-service-read (at e2 0) 11 "e") 1) "ERR_PERM") "reboot operator-only"))
+         (e3 (sv/os-service-exec (at e2 0) "e" (req 12 k0 "init" "reboot" (vec 9))))
+         (_ (check (has-p (at (sv/os-service-read (at e3 0) 12 "e") 1) "\"ok\":true") "reboot ok"))
+         (k1 (sv/os-service-kst (at e3 0)))
+         (e4 (sv/os-service-exec (at e3 0) "e" (req 13 k0 "shell" "clock_ns" (vec))))
+         (_ (check (has-p (at (sv/os-service-read (at e4 0) 13 "e") 1) "ERR_PRINCIPAL") "old boot principal"))
+         (e5 (sv/os-service-exec (at e4 0) "e" (req 14 k1 "shell" "fs_write" (vec "c1" "/data/q" "y" 9 0 t)))))
+    (check (has-p (at (sv/os-service-read (at e5 0) 14 "e") 1) "ERR_RO") "latch sticky across reboot")
+    (test-snapshot)))
+
+;; Snapshot authorization, metadata-only rows, caps filtering and the 8 KiB page bound.
+(def- test-snapshot () -> any
+  (let* ((st0 (boot)) (st (fill-files st0 0 40)) (svc (put (put (sv/os-service-new) "booted" t) "kst" st))
+         (e1 (sv/os-service-exec svc "e" (req 1 st "sandbox" "snapshot" (vec "c2" "vfs" ""))))
+         (_ (check (has-p (at (sv/os-service-read (at e1 0) 1 "e") 1) "ERR_KIND") "snapshot needs sysinfo"))
+         (e2 (sv/os-service-exec (at e1 0) "e" (req 2 st "shell" "snapshot" (vec "c10" "vfs" ""))))
+         (p1 (at (sv/os-service-read (at e2 0) 2 "e") 1))
+         (e3 (sv/os-service-exec (at e2 0) "e" (req 3 st "shell" "snapshot" (vec "c10" "caps" ""))))
+         (p3 (at (sv/os-service-read (at e3 0) 3 "e") 1)))
+    (check (and (fx< (len p1) 8192) (has-p p1 "\"next\":\"/") (not (has-p p1 "fill-payload"))) "vfs page bounded, paginated, metadata only")
+    (check (and (has-p p3 "\"owner\":\"shell\"") (not (has-p p3 "\"owner\":\"sandbox\""))) "caps rows filtered for non-operators")))
+
+;; Write `n` files of ~900 bytes so the vfs snapshot needs several pages.
+(def- fill-files ((st (map str any)) (i i64) (n i64)) -> (map str any)
+  (if (fx= i n) st
+    (fill-files (at (tr st "shell" "fs_write" (vec "c1" (cat "/data/" (s/repeat "p" 200) (str i)) (cat "fill-payload" (str i)) 11 0 t)) 0) (fx+ i 1) n)))
+
+;; Broker binds principals and allocates ids; clients cannot read others' responses.
+(def- test-broker () -> any
+  (let* ((b0 (sv/os-broker-new (at (sv/os-service-k-boot (sv/os-service-new) 3 0 "") 0)))
+         (b1 (sv/os-broker-bind (sv/os-broker-bind b0 "w-shell" "shell") "w-sb" "sandbox"))
+         (s1 (sv/os-broker-submit b1 "w-shell" "fs_read" (vec "c1" "/etc/motd")))
+         (s2 (sv/os-broker-submit (at s1 0) "w-sb" "fs_read" (vec "c1" "/etc/motd")))
+         (s3 (sv/os-broker-submit (at s2 0) "nobody" "clock_ns" (vec))))
+    (check (and (fx= (at s1 2) 1) (fx= (at s2 2) 2)) "broker-allocated ids")
+    (check (has-p (at (sv/os-broker-read (at s2 0) "w-sb" 2) 1) "ERR_PERM") "sandbox cannot use shell slot")
+    (check (fx= (at (sv/os-broker-read (at s2 0) "w-sb" 1) 0) -2) "sandbox cannot read shell response")
+    (check (fx= (at s3 1) -1) "unbound endpoint rejected")))
+
+;; ---------------------------------------------------------------------------
+;; Host adapter
+;; ---------------------------------------------------------------------------
+
+;; Host app: read in.txt, write out/result.txt, then try `..` and a write outside /host scope.
+(def- host-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root")))
+    (os/os-let ((f (os/os-open-at root "in.txt" 3)) (txt (os/os-read f)) (nf (os/os-create-at root "out/result.txt"))
+                (_ (os/os-write nf (cat "seen:" txt))))
+      (os/os-try (t1 (os/os-open-at root "../in.txt" 1))
+        (os/os-exit (if (equal (os/os-err-code (os/osres-err t1)) "ERR_PATH") (if (equal (os/os-arg-or ctx 0 "") "fail") 3 0) 2) "host app done")))))
+
+;; Scoped temp dir: load, run, commit on exit 0 only, symlink and non-ASCII names never loaded.
+(def- test-host () -> any (!fs-ro !fs !try !exec)
+  (let ((dir (sh/mktemp-dir "alien-os-host")) (outside (sh/mktemp-dir "alien-os-outside")))
+    (write-file (cat dir "/in.txt") "abc")
+    (write-file (cat outside "/secret.txt") "top-secret")
+    (sh/exec-cmd (list "ln" "-s" (cat outside "/secret.txt") (cat dir "/link.txt")) "")
+    (write-file (cat dir "/tab\tname.txt") "control byte name")
+    (let* ((spec (os/make-appspec "host" "" (list "main") host-main))
+           (ld (h/os-host-load dir))
+           (r1 (h/os-host-run dir spec (list "fail") 35))
+           (_ (check (and (fx= (at r1 0) 3) (not (sh/file-p (cat dir "/out/result.txt")))) "nonzero exit commits nothing"))
+           (r2 (h/os-host-run dir spec nil 35)))
+      (check (at ld 0) "host load")
+      (check (and (has (at ld 2) "/host/in.txt") (not (has (at ld 2) "/host/link.txt")) (fx= (map-len (at ld 2)) 1)) "only regular ASCII files loaded")
+      (check (fx= (at r2 0) 0) (cat "host run: " (str (at r2 3))))
+      (check (equal (read-file (cat dir "/out/result.txt")) "seen:abc") "committed file")
+      (check (equal (read-file (cat outside "/secret.txt")) "top-secret") "outside untouched")
+      (let ((ro (h/os-host-run dir spec nil 1)) (esc (test-host-escape spec outside)))
+        (sh/rm-rf dir)
+        (sh/rm-rf outside)
+        (check (fx= (at ro 0) 1) "RO grant cannot create")
+        esc))))
+
+;; A parent directory symlinked outside the root makes the commit fail closed for that path.
+(def- test-host-escape ((spec os/AppSpec) (outside str)) -> any (!fs-ro !fs !try !exec)
+  (let ((dir (sh/mktemp-dir "alien-os-host-esc")))
+    (write-file (cat dir "/in.txt") "abc")
+    (sh/exec-cmd (list "ln" "-s" outside (cat dir "/out")) "")
+    (let ((r (h/os-host-run dir spec nil 35)))
+      (sh/rm-rf dir)
+      (check (fx= (at r 0) 0) "escape run exits 0")
+      (check (has-p (s/join-nonempty (at r 2) "; ") "ERR_PATH: out/result.txt") (cat "escape refused: " (s/join-nonempty (at r 2) "; ")))
+      (check (not (sh/file-p (cat outside "/result.txt"))) "nothing written outside the root"))))
+
+;; ---------------------------------------------------------------------------
+;; Adversarial-review regressions
+;; ---------------------------------------------------------------------------
+
+;; Derive `n` self-slots from `cid` as `dom`, returning the last result.
+(def- derive-n ((st any) (dom str) (cid str) (n i64) (last (vec any))) -> (vec any)
+  (if (fx= n 0) last
+    (let ((r (tr st dom "cap_derive" (vec cid dom 8 0 "" ""))))
+      (derive-n (at r 0) dom cid (fx- n 1) r))))
+
+;; Reserved one-shot slots are never evicted; per-domain derive quota bounds table filling.
+(def- test-evict-quota () -> any
+  (let* ((st (boot)) (a (tr st "shell" "mem_alloc_pages" (vec 1 "m" "x"))) (h0 (at (at a 2) 0))
+         (d0 (tr (at a 0) "shell" "cap_derive" (vec "c7" "shell" 8 1 h0 "")))
+         (rs (tr (at d0 0) "shell" "ipc_reserve_move" (vec (at d0 2) h0 "ramfs")))
+         (fl (derive-n (at rs 0) "nic" "c3" 200 (vec (at rs 0) t ""))))
+    (expect fl "ERR_LIMIT" "per-domain derive quota")
+    (check (equal (get (at (tr (at fl 0) "shell" "ipc_commit_detach" (vec (at rs 2))) 2) "outcome") "committed") "reserved slot survives table pressure")))
+
+;; Effect ids fail closed at the 52-bit limit; the IPC sequence cannot pass it on commit.
+(def- test-counters () -> any
+  (let* ((st (put (boot) "next_eff" (y/os-ctr-max)))
+         (_ (expect (tr st "shell" "fs_write" (vec "c1" "/data/e" "x" 11 0 t)) "ERR_LIMIT" "effect id exhaustion"))
+         (s2 (boot)) (a (tr s2 "shell" "mem_alloc_pages" (vec 1 "m" "x")))
+         (rs (tr (at a 0) "shell" "ipc_reserve_move" (vec "c7" (at (at a 2) 0) "ramfs"))))
+    (expect (tr (put (at rs 0) "next_ipc" (y/os-ctr-max)) "shell" "ipc_commit_detach" (vec (at rs 2))) "ERR_LIMIT" "ipc sequence exhaustion")))
+
+;; JSON payloads: booleans serialize as false, empty lists as [].
+(def- test-json-shapes () -> any
+  (let* ((m (put (put (r/ref-default-manifest) "initial_vfs" (map)) "immutable_prefixes" (vec)))
+         (b (sv/os-service-boot 3 0 m)) (svc (at b 0)) (k0 (sv/os-service-kst svc))
+         (e1 (sv/os-service-exec svc "e" (req 1 k0 "shell" "fs_list" (vec "c1" "/"))))
+         (e2 (sv/os-service-exec (at e1 0) "e" (req 2 k0 "init" "cap_revoke" (vec "c2" "slot"))))
+         (e3 (sv/os-service-exec (at e2 0) "e" (req 3 k0 "sandbox" "cap_inspect" (vec "c2")))))
+    (check (has-p (at (sv/os-service-read (at e3 0) 1 "e") 1) "\"output\":[]") "empty list as []")
+    (check (has-p (at (sv/os-service-read (at e3 0) 3 "e") 1) "\"valid\":false") "boolean false")))
+
+;; A failed respawn request must not refresh any endpoint principal.
+(def- test-broker-refresh () -> any
+  (let* ((b0 (sv/os-broker-new (at (sv/os-service-k-boot (sv/os-service-new) 3 0 "") 0)))
+         (b1 (sv/os-broker-bind (sv/os-broker-bind (sv/os-broker-bind b0 "w-sh" "shell") "w-sb" "sandbox") "w-init" "init"))
+         (s1 (sv/os-broker-submit b1 "w-init" "domain_begin_crash" (vec "shell")))
+         (s2 (sv/os-broker-submit (at s1 0) "w-sb" "domain_finish_respawn" (vec "shell"))))
+    (check (fx= (get (sv/os-broker-principal (at s2 0) "w-sh") "gen") 1) "failed respawn leaks no successor principal")
+    (let* ((s3 (sv/os-broker-submit (at s2 0) "w-init" "domain_begin_recovery" (vec "shell")))
+           (s4 (sv/os-broker-submit (at s3 0) "w-init" "domain_finish_respawn" (vec "shell"))))
+      (check (fx= (get (sv/os-broker-principal (at s4 0) "w-sh") "gen") 2) "successful respawn refreshes"))))
+
+;; Snapshot pages stay under 8 KiB even with quote-heavy maximal paths.
+(def- test-snapshot-bound () -> any
+  (let* ((files (long-files 0 12 (map))) (m (put (put (r/ref-default-manifest) "initial_vfs" files) "immutable_prefixes" (vec)))
+         (b (sv/os-service-boot 3 0 m)))
+    (snap-pages (at b 0) (sv/os-service-kst (at b 0)) "" 1 0)))
+
+;; Twelve ~1000-byte paths made of quotes (escaping doubles them).
+(def- long-files ((i i64) (n i64) (acc (map str any))) -> (map str any)
+  (if (fx= i n) acc (long-files (fx+ i 1) n (put acc (cat "/" (s/repeat "\"" 240) "/" (s/repeat "q" 240) (str i) "/" (s/repeat "\"" 240) "/z" (str i)) "x"))))
+
+;; Walk every page, asserting each stored response is below 8 KiB.
+(def- snap-pages ((svc (map str any)) (k0 (map str any)) (after str) (id i64) (pages i64)) -> any
+  (let* ((e (sv/os-service-exec svc "e" (req id k0 "shell" "snapshot" (vec "c10" "vfs" after))))
+         (js (at (sv/os-service-read (at e 0) id "e") 1)) (pr (json/parse-unique js)) (out (get (cdr pr) "output")))
+    (check (fx< (len js) 8192) (cat "snapshot page size " (str (len js))))
+    (if (or (json/json-null-p (get out "next")) (fx> pages 20))
+      (check (fx> pages 1) "multi-page snapshot")
+      (snap-pages (at e 0) k0 (get out "next") (fx+ id 1) (fx+ pages 1)))))
+
+;; Scheduler: forged FrameCap in derive-oneshot, bad masks, effect-log overflow.
+(def- forged-frame-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((tx (os/os-bag-tx ctx "tx")) (root (os/os-bag-dir ctx "root")))
+    (os/os-try (a (os/os-derive-oneshot tx 8 (os/make-framecap "f999@0")))
+      (os/os-try (b (os/os-open-at root "etc/motd" -1))
+        (os/os-exit 0 (cat (os/os-err-code (os/osres-err a)) "," (os/os-err-code (os/osres-err b))))))))
+
+;; Write one file `n` times.
+(def- writes-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root")))
+    (os/os-let ((f (os/os-create-at root "data/w"))) (write-loop f 1100))))
+
+;; Successive CAS writes through the successor FileCap.
+(def- write-loop ((f any) (n i64)) -> os/OsProg
+  (if (fx= n 0) (os/os-exit 0 "done")
+    (os/os-let ((nf (os/os-write f (str n)))) (write-loop nf (fx- n 1)))))
+
+;; Scheduler regressions on the reference driver.
+(def- test-scheduler-regress () -> any
+  (let* ((drv (l/os-ref-driver)) (st (boot))
+         (la (os/os-launch drv st (list (map "role" "main" "principal" (r/ref-principal-of st "shell")
+                                             "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                                                           (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 40 "dst" "ramfs" "derive" t))))))
+         (f (os/os-run drv (at la 0) (at la 2) (os/make-appspec "ff" "" (list "main") forged-frame-main) nil 100))
+         (w (os/os-run drv (at la 0) (at la 2) (os/make-appspec "ww" "" (list "main") writes-main) nil 5000)))
+    (check (equal (os/runout-msg f) "ERR_PERM,ERR_ARG") (cat "forged frame / bad mask: " (os/runout-msg f)))
+    (check (and (fx= (os/runout-code w) 1) (has-p (os/runout-msg w) "effect log overflow")) (cat "effect overflow: " (os/runout-msg w)))))
+
+;; Host: hidden files, skipped oversized files and in-root symlinks are never clobbered; unreadable files skipped.
+(def- clobber-main ((ctx os/AppCtx)) -> os/OsProg
+  (let ((root (os/os-bag-dir ctx "root")))
+    (os/os-let ((a (os/os-create-at root ".git/config")) (_ (os/os-write a "pwned"))
+                (b (os/os-create-at root "big.bin")) (_ (os/os-write b "pwned"))
+                (c (os/os-create-at root "link")) (_ (os/os-write c "pwned")))
+      (os/os-exit 0 "attempted"))))
+
+;; Host adapter commit hardening.
+(def- test-host-clobber () -> any (!fs-ro !fs !try !exec)
+  (let ((dir (sh/mktemp-dir "alien-os-clobber")))
+    (sh/mkdir-p (cat dir "/.git"))
+    (write-file (cat dir "/.git/config") "orig-config")
+    (write-file (cat dir "/big.bin") (s/repeat "b" 70000))
+    (write-file (cat dir "/locked.txt") "locked")
+    (sh/exec-cmd (list "chmod" "000" (cat dir "/locked.txt")) "")
+    (sh/exec-cmd (list "ln" "-s" ".git/config" (cat dir "/link")) "")
+    (let* ((r (h/os-host-run dir (os/make-appspec "clobber" "" (list "main") clobber-main) nil 35))
+           (rep (s/join-nonempty (at r 2) "; ")))
+      (sh/exec-cmd (list "chmod" "644" (cat dir "/locked.txt")) "")
+      (check (equal (read-file (cat dir "/.git/config")) "orig-config") (cat "hidden file untouched: " rep))
+      (check (fx= (len (read-file (cat dir "/big.bin"))) 70000) (cat "skipped file untouched: " rep))
+      (check (and (has-p rep "ERR_PATH: .git/config") (has-p rep "ERR_PATH: big.bin") (has-p rep "ERR_PATH: link")) rep)
+      (sh/rm-rf dir)
+      (check (or (has-p rep "skipped unreadable locked.txt") (equal (sh/getenv-or "USER" "") "root")) (cat "unreadable skipped: " rep)))))
+
+;; ---------------------------------------------------------------------------
+;; --caps none compilation and the demo-driver child run
+;; ---------------------------------------------------------------------------
+
+;; Compile a stub under `--caps none` importing `mod` and calling `expr`; true when it builds.
+(def- caps-none-ok-p ((root str) (work str) (mod str) (expr str)) -> bool (!fs-ro !fs !try !exec)
+  (let ((f (cat work "/stub.aln")))
+    (write-file f (cat "(import " mod " :as m)\n;; Stub entry.\n(def main () -> i64 (progn " expr " 0))\n"))
+    (fx= (at (sh/exec-cmd (list (cat root "/build/alien") "--caps" "none" "--lib-dir" (cat root "/lib") "--file" f "--bin" (cat work "/stub")) "") 0) 0)))
+
+;; Every pure SDK module compiles under --caps none; the effectful host adapter must not.
+(def- test-caps-none ((root str)) -> any (!fs-ro !fs !try !exec)
+  (let ((work (sh/mktemp-dir "alien-os-capsnone")))
+    (check (caps-none-ok-p root work "exp.os_sys" "(m/os-ctr-max)") "os_sys --caps none")
+    (check (caps-none-ok-p root work "exp.os" "(m/os-tier1-ops)") "os --caps none")
+    (check (caps-none-ok-p root work "exp.os_vfs" "(m/os-vfs-canon-p \"/a\")") "os_vfs --caps none")
+    (check (caps-none-ok-p root work "exp.os_ref" "(m/ref-boot 1 0 nil)") "os_ref --caps none")
+    (check (caps-none-ok-p root work "exp.os_ref_ipc" "(m/ipc-crash-cleanup (map) \"x\")") "os_ref_ipc --caps none")
+    (check (caps-none-ok-p root work "exp.os_ref_life" "(m/os-ref-driver)") "os_ref_life --caps none")
+    (check (caps-none-ok-p root work "exp.os_service" "(m/os-service-new)") "os_service --caps none")
+    (check (not (caps-none-ok-p root work "exp.os_host" "(m/os-host-manifest (map))")) "os_host is effectful (negative control)")
+    (copy-pure-example root work "os_kernel")
+    (copy-pure-example root work "os_app_driver")
+    (copy-pure-example root work "os_apps")
+    (check (caps-none-ok-p root work "os_app_driver" "(m/aod-driver)") "os_app_driver --caps none")
+    (check (caps-none-ok-p root work "os_apps" "(m/os-app-names)") "os_apps --caps none")
+    (sh/rm-rf work)))
+
+;; Copy an example module next to the stub so it resolves from the stub's directory.
+(def- copy-pure-example ((root str) (work str) (name str)) -> bool (!fs-ro !fs)
+  (write-file (cat work "/" name ".aln") (read-file (cat root "/examples/alien_os/" name ".aln")))
+  t)
+
+;; Run the demo-driver and app suite as a child process.
+(def- test-demo-child ((root str)) -> any (!fs-ro !fs !try !exec)
+  (let ((r (sh/exec-cmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat root "/examples/alien_os/test_os_apps.aln")) "")))
+    (check (and (fx= (at r 0) 0) (has-p (at r 1) "[PASS]")) (cat "demo driver child run failed:\n" (at r 1) (at r 2)))))
+
+;; Run every suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/abs-path script))))))
+    (test-boot) (test-caps) (test-oneshot) (test-vfs)
+    (test-ipc-direct) (test-ipc-limits) (test-ipc-staged)
+    (test-lifecycle) (test-latch) (test-scheduler)
+    (test-service) (test-broker) (test-host)
+    (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-snapshot-bound)
+    (test-scheduler-regress) (test-host-clobber)
+    (test-caps-none root) (test-demo-child root)
+    (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
+    0))

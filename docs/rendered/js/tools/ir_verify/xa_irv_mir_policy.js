@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 36 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.descriptio
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -77,40 +78,116 @@ function xavAmirBuildJspanMap(jtbls, acc) {
   }
 }
 
-/** Delete every unsigned upper bound key (40 + r) whose register bit is set in `mask`. */
-/** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {XaiFpMap} */
-function xavUbndDelMaskLoop(fpm, mask, r) {
-  if (((r >= 16n) || (mask === 0n))) {
-    return fpm;
-  } else if (((!((mask & xavBit(r)) === 0n)) && fpm.has(al_wrap((40n + r))))) {
-    return xavUbndDelMaskLoop(mapDel(fpm, al_wrap((40n + r))), mask, al_wrap((r + 1n)));
+/** Delete a single register `r`'s exclusive unsigned upper bound from `(ubnds, um)` in O(1). */
+/** @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} r @returns {[XaiIntIntMap, bigint]} */
+function xavUbndDelReg(ubnds, um, r) {
+  const bit = xavBitm(r);
+  if (((um & bit) === 0n)) {
+    return [ubnds, um];
   } else {
-    return xavUbndDelMaskLoop(fpm, mask, al_wrap((r + 1n)));
+    return [mapDel(ubnds, r), (um & (bit ^ 65535n))];
   }
 }
 
-/** Clear all unsigned upper bounds (fpm keys 40..55), used on catch-handler entry edges. */
-/** @param {XaiFpMap} fpm @returns {XaiFpMap} */
-function xavUbndClearAll(fpm) {
-  return xavUbndDelMaskLoop(fpm, 65535n, 0n);
+/** Delete every register whose bit is set in `kill` from `ubnds`, stopping as soon as `kill` reaches zero. */
+// local
+/** @param {XaiIntIntMap} ubnds @param {bigint} kill @param {bigint} r @returns {XaiIntIntMap} */
+function xavUbndDelKillLoop(ubnds, kill, r) {
+  if ((kill === 0n)) {
+    return ubnds;
+  } else if (((kill & 1n) === 0n)) {
+    return xavUbndDelKillLoop(ubnds, (kill >> 1n), al_wrap((r + 1n)));
+  } else {
+    return xavUbndDelKillLoop(mapDel(ubnds, r), (kill >> 1n), al_wrap((r + 1n)));
+  }
+}
+
+/** Clear all unsigned upper bounds in bitmask `mask` from `(ubnds, um)`, skipping in O(1) when disjoint. */
+/** @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} mask @returns {[XaiIntIntMap, bigint]} */
+function xavUbndDelMask(ubnds, um, mask) {
+  const kill = (um & mask);
+  if ((kill === 0n)) {
+    return [ubnds, um];
+  } else {
+    return [xavUbndDelKillLoop(ubnds, kill, 0n), (um & (kill ^ 65535n))];
+  }
 }
 
 /** Tighten GPR `r`'s exclusive unsigned upper bound (`0 <= unsigned(r) < u`, `u > 0`) to `min(old, u)`. */
-/** @param {XaiFpMap} fpm @param {bigint} r @param {bigint} u @returns {XaiFpMap} */
-function xavUbndTighten(fpm, r, u) {
+/** @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} r @param {bigint} u @returns {[XaiIntIntMap, bigint]} */
+function xavUbndTighten(ubnds, um, r, u) {
   if (((r < 0n) || (r >= 16n) || (u <= 0n))) {
-    return fpm;
+    return [ubnds, um];
   } else {
-    const k = al_wrap((40n + r));
-    if (fpm.has(k)) {
-      const old = fpm.get(k);
+    const bit = xavBitm(r);
+    if ((!((um & bit) === 0n))) {
+      const old = ubnds.get(r);
       if ((u < old)) {
-        return mapPut(fpm, k, u);
+        return [mapPut(ubnds, r, u), um];
       } else {
-        return fpm;
+        return [ubnds, um];
       }
     } else {
-      return mapPut(fpm, k, u);
+      return [mapPut(ubnds, r, u), (um | bit)];
+    }
+  }
+}
+
+/** Compare active unsigned upper bounds for bitmask `m` across two maps without generic HAMT NaN scans. */
+// local
+/** @param {XaiIntIntMap} u1 @param {XaiIntIntMap} u2 @param {bigint} m @param {bigint} r @returns {boolean} */
+function xavUbndEqLoop(u1, u2, m, r) {
+  if ((m === 0n)) {
+    return true;
+  } else if (((m & 1n) === 0n)) {
+    return xavUbndEqLoop(u1, u2, (m >> 1n), al_wrap((r + 1n)));
+  } else if ((u1.get(r) === u2.get(r))) {
+    return xavUbndEqLoop(u1, u2, (m >> 1n), al_wrap((r + 1n)));
+  } else {
+    return null;
+  }
+}
+
+/** Fast pointer- and bitmask-first equality for separate `(ubnds, um)` pairs. */
+/** @param {XaiIntIntMap} u1 @param {bigint} m1 @param {XaiIntIntMap} u2 @param {bigint} m2 @returns {boolean} */
+function xavUbndEqP(u1, m1, u2, m2) {
+  if ((!(m1 === m2))) {
+    return null;
+  } else if (((m1 === 0n) || al_eq(u1, u2))) {
+    return true;
+  } else {
+    return xavUbndEqLoop(u1, u2, m1, 0n);
+  }
+}
+
+/** Update common keys in `acc` (started from `u1` with dropped keys removed) to `max(u1[r], u2[r])`. */
+// local
+/** @param {XaiIntIntMap} acc @param {XaiIntIntMap} u2 @param {bigint} common @param {bigint} r @returns {XaiIntIntMap} */
+function xavUbndMergeCommon(acc, u2, common, r) {
+  if ((common === 0n)) {
+    return acc;
+  } else if (((common & 1n) === 0n)) {
+    return xavUbndMergeCommon(acc, u2, (common >> 1n), al_wrap((r + 1n)));
+  } else {
+    const va = acc.get(r);
+    const vb = u2.get(r);
+    return xavUbndMergeCommon(((vb > va) ? mapPut(acc, r, vb) : acc), u2, (common >> 1n), al_wrap((r + 1n)));
+  }
+}
+
+/** Merge two `(ubnds, um)` pairs at a CFG join (`max` on common registers, drop others), keeping `u1` eq when unchanged. */
+/** @param {XaiIntIntMap} u1 @param {bigint} m1 @param {XaiIntIntMap} u2 @param {bigint} m2 @returns {[XaiIntIntMap, bigint]} */
+function xavUbndMerge(u1, m1, u2, m2) {
+  if (((m1 === m2) && al_eq(u1, u2))) {
+    return [u1, m1];
+  } else {
+    const common = (m1 & m2);
+    if ((common === 0n)) {
+      return [((m1 === 0n) ? u1 : ((m2 === 0n) ? u2 : new Map())), 0n];
+    } else {
+      const drop = (m1 & (common ^ 65535n));
+      const u1d = ((drop === 0n) ? u1 : xavUbndDelKillLoop(u1, drop, 0n));
+      return [xavUbndMergeCommon(u1d, u2, common, 0n), common];
     }
   }
 }
@@ -123,71 +200,100 @@ function xavUbndPow2(sh) {
 }
 
 /**
- * Advance per-GPR exclusive unsigned upper bounds (`fpm` keys `40..55`) across one MIR instruction.
+ * Advance per-GPR exclusive unsigned upper bounds `(ubnds, um)` across one MIR instruction.
  * Opcodes verified against `src/xa_ir_asm.aln`: 1=mov-rr, 4=mov-ri, 10=cmp-ri, 13=test-ri (flag-only),
  * 24=sub-rr, 27=xor-rr, 31=and-ri, 35=shr-ri (logical), 36=sar-ri (signed, clears), 141=movzx-rb,
  * 163=xor-rr32. All other GPR writes clear via fail-closed `xav-gpr-write-superset`.
  */
-/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @returns {XaiFpMap} */
-function xavUbndStepInst(ins, fpm) {
+/** @param {readonly unknown[]} ins @param {XaiIntIntMap} ubnds @param {bigint} um @returns {[XaiIntIntMap, bigint]} */
+function xavUbndStepInst(ins, ubnds, um) {
   const op = head(ins);
-  if (((op === 0n) ||
-    (op === 5n) ||
-    (op === 6n) ||
-    (op === 7n) ||
-    (op === 8n) ||
-    (op === 10n) ||
-    (op === 13n) ||
-    (op === 22n) ||
-    (op === 28n) ||
-    (op === 21n) ||
-    (op === 60n))) {
-    return fpm;
-  } else if ((op === 4n)) {
-    const d = nth(1n, ins);
-    const imm = nth(2n, ins);
-    if ((numberp(imm) && (imm >= 0n) && (imm <= 2147483646n))) {
-      return mapPut(fpm, al_wrap((40n + d)), al_wrap((imm + 1n)));
-    } else {
-      return xavUbndDelMaskLoop(fpm, xavBit(d), 0n);
+  switch (op) {
+    case 0n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 8n:
+    case 10n:
+    case 13n:
+    case 21n:
+    case 22n:
+    case 28n:
+    case 60n:
+    {
+      return [ubnds, um];
     }
-  } else if ((
-    (al_bool((op === 24n)) || (al_bool((op === 27n)) || al_bool((op === 163n)))) &&
-    al_equal(nth(1n, ins), nth(2n, ins))
-  )) {
-    return mapPut(fpm, al_wrap((40n + nth(1n, ins))), 1n);
-  } else if ((op === 1n)) {
-    const d = nth(1n, ins);
-    const s = nth(2n, ins);
-    if (fpm.has(al_wrap((40n + s)))) {
-      return mapPut(fpm, al_wrap((40n + d)), fpm.get(al_wrap((40n + s))));
-    } else {
-      return xavUbndDelMaskLoop(fpm, xavBit(d), 0n);
+    case 4n:
+    {
+      const d = xavI1(ins);
+      const imm = xavI2(ins);
+      if ((numberp(imm) && (imm >= 0n) && (imm <= 2147483646n))) {
+        return [mapPut(ubnds, d, al_wrap((imm + 1n))), (um | xavBitm(d))];
+      } else {
+        return xavUbndDelReg(ubnds, um, d);
+      }
     }
-  } else if ((op === 31n)) {
-    const d = nth(1n, ins);
-    const m = nth(2n, ins);
-    if ((numberp(m) && (m >= 0n) && (m <= 2147483646n))) {
-      return mapPut(fpm, al_wrap((40n + d)), al_wrap((m + 1n)));
-    } else {
-      return xavUbndDelMaskLoop(fpm, xavBit(d), 0n);
+    case 24n:
+    case 27n:
+    case 163n:
+    {
+      const d = xavI1(ins);
+      if (al_equal(d, xavI2(ins))) {
+        return [mapPut(ubnds, d, 1n), (um | xavBitm(d))];
+      } else {
+        return xavUbndDelReg(ubnds, um, d);
+      }
     }
-  } else if ((op === 35n)) {
-    const d = nth(1n, ins);
-    const k = (numberp(nth(2n, ins)) ? (nth(2n, ins) & 63n) : 0n);
-    if (((k >= 33n) && (k <= 63n))) {
-      return mapPut(fpm, al_wrap((40n + d)), xavUbndPow2(al_wrap((64n - k))));
-    } else {
-      return xavUbndDelMaskLoop(fpm, xavBit(d), 0n);
+    case 1n:
+    {
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      if ((!((um & xavBitm(s)) === 0n))) {
+        return [mapPut(ubnds, d, ubnds.get(s)), (um | xavBitm(d))];
+      } else {
+        return xavUbndDelReg(ubnds, um, d);
+      }
     }
-  } else if ((op === 141n)) {
-    return mapPut(fpm, al_wrap((40n + nth(1n, ins))), 256n);
-  } else if (((op === 9n) || (op === 59n))) {
-    return xavUbndDelMaskLoop(fpm, 4039n, 0n);
-  } else if ((op === 53n)) {
-    return xavUbndDelMaskLoop(fpm, 4039n, 0n);
-  } else {
-    return xavUbndDelMaskLoop(fpm, xavGprWriteSuperset(ins), 0n);
+    case 31n:
+    {
+      const d = xavI1(ins);
+      const m = xavI2(ins);
+      if ((numberp(m) && (m >= 0n) && (m <= 2147483646n))) {
+        return [mapPut(ubnds, d, al_wrap((m + 1n))), (um | xavBitm(d))];
+      } else {
+        return xavUbndDelReg(ubnds, um, d);
+      }
+    }
+    case 35n:
+    {
+      const d = xavI1(ins);
+      const imm = xavI2(ins);
+      const k = (numberp(imm) ? (imm & 63n) : 0n);
+      if (((k >= 33n) && (k <= 63n))) {
+        return [mapPut(ubnds, d, xavUbndPow2(al_wrap((64n - k)))), (um | xavBitm(d))];
+      } else {
+        return xavUbndDelReg(ubnds, um, d);
+      }
+    }
+    case 141n:
+    {
+      const d = xavI1(ins);
+      return [mapPut(ubnds, d, 256n), (um | xavBitm(d))];
+    }
+    case 9n:
+    case 59n:
+    case 53n:
+    {
+      return xavUbndDelMask(ubnds, um, 4039n);
+    }
+    default:
+    {
+      if ((um === 0n)) {
+        return [ubnds, 0n];
+      } else {
+        return xavUbndDelMask(ubnds, um, xavGprWriteSuperset(ins));
+      }
+    }
   }
 }
 
@@ -208,18 +314,18 @@ function xavUbndBranchEdge(imap, s, e, l2b, fallBlk) {
     const op1 = head(ins1);
     if ((!((op1 === 10n) &&
       ((op0 === 5n) || (op0 === 6n)) &&
-      numberp(nth(1n, ins1)) &&
-      (nth(1n, ins1) >= 0n) &&
-      (nth(1n, ins1) < 16n) &&
-      numberp(nth(2n, ins1)) &&
-      (nth(2n, ins1) >= 0n) &&
-      (nth(2n, ins1) <= 2147483646n)))) {
+      numberp(xavI1(ins1)) &&
+      (xavI1(ins1) >= 0n) &&
+      (xavI1(ins1) < 16n) &&
+      numberp(xavI2(ins1)) &&
+      (xavI2(ins1) >= 0n) &&
+      (xavI2(ins1) <= 2147483646n)))) {
       return [-1n, -1n, 0n];
     } else {
-      const r = nth(1n, ins1);
-      const k = nth(2n, ins1);
-      const cc = nth(1n, ins0);
-      const tk = xavLblKey(nth(2n, ins0));
+      const r = xavI1(ins1);
+      const k = xavI2(ins1);
+      const cc = xavI1(ins0);
+      const tk = xavLblKey(xavI2(ins0));
       const tblk = (l2b.has(tk) ? l2b.get(tk) : -1n);
       if (((tblk < 0n) || (tblk === fallBlk))) {
         return [-1n, -1n, 0n];
@@ -250,22 +356,24 @@ function xavUbndMarkEdges(edges, tgtBlk, r, u, acc) {
     const b = head(ed);
     const st = tail(ed);
     if ((b === tgtBlk)) {
-      const nfpm = xavUbndTighten(nth(10n, st), r, u);
+      const [nub, num] = xavUbndTighten(al_at(st, 11n), al_at(st, 12n), r, u);
       return xavUbndMarkEdges(tail(edges), tgtBlk, r, u, cons(
         cons(
           b,
           xavAmirMkSt(
-            nth(0n, st),
-            nth(1n, st),
-            nth(2n, st),
-            nth(3n, st),
-            nth(4n, st),
-            nth(5n, st),
-            nth(6n, st),
-            nth(7n, st),
-            nth(8n, st),
-            nth(9n, st),
-            nfpm
+            al_at(st, 0n),
+            al_at(st, 1n),
+            al_at(st, 2n),
+            al_at(st, 3n),
+            al_at(st, 4n),
+            al_at(st, 5n),
+            al_at(st, 6n),
+            al_at(st, 7n),
+            al_at(st, 8n),
+            al_at(st, 9n),
+            al_at(st, 10n),
+            nub,
+            num
           )
         ),
         acc
@@ -287,14 +395,14 @@ function xavAmirJtblLoadSite(imap, s, cur, dstReg, rem) {
   } else {
     const ins = al_at(imap, cur);
     const op = head(ins);
-    if (((op === 44n) && (nth(1n, ins) === dstReg))) {
+    if (((op === 44n) && (xavI1(ins) === dstReg))) {
       if (((cur > s) && (xavListLen(ins) === 4n))) {
         const i2 = al_at(imap, al_wrap((cur - 1n)));
         if (((head(i2) === 15n) &&
-          (nth(1n, i2) === nth(2n, ins)) &&
-          stringp(nth(2n, i2)) &&
-          al_truthy(xavAmirUserNsP(nth(2n, i2), "xjtbl_")))) {
-          return [cur, nth(2n, i2)];
+          (xavI1(i2) === xavI2(ins)) &&
+          stringp(xavI2(i2)) &&
+          al_truthy(xavAmirUserNsP(xavI2(i2), "xjtbl_")))) {
+          return [cur, xavI2(i2)];
         } else {
           return [-1n, null];
         }
@@ -303,7 +411,7 @@ function xavAmirJtblLoadSite(imap, s, cur, dstReg, rem) {
       }
     } else if (((op === 9n) || (op === 59n) || (op === 53n) || (op === 54n) || (op === 55n))) {
       return [-1n, null];
-    } else if ((!((xavGprWriteSuperset(ins) & xavBit(dstReg)) === 0n))) {
+    } else if ((!((xavGprWriteSuperset(ins) & xavBitm(dstReg)) === 0n))) {
       return [-1n, null];
     } else {
       return xavAmirJtblLoadSite(imap, s, al_wrap((cur - 1n)), dstReg, al_wrap((rem - 1n)));
@@ -312,94 +420,202 @@ function xavAmirJtblLoadSite(imap, s, cur, dstReg, rem) {
 }
 
 /** Verify pre-step at a jump-table `(44 dst base idx)` load that `0 <= unsigned(idx) < span` holds in `st`. */
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {string} tlbl @param {bigint} span @param {string} fnName @param {bigint} idx @returns {string} */
+/** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {string} tlbl @param {bigint} span @param {string} fnName @param {bigint} idx @returns {string} */
 function xavAmirJtblBoundsErr(ins, st, tlbl, span, fnName, idx) {
-  const ireg = nth(3n, ins);
-  const fpm = nth(10n, st);
-  const k = al_wrap((40n + ireg));
+  const ireg = xavI3(ins);
+  const ubnds = al_at(st, 11n);
+  const um = al_at(st, 12n);
   if ((span <= 0n)) {
     return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " has non-positive span");
-  } else if ((!fpm.has(k))) {
+  } else if (((um & xavBitm(ireg)) === 0n)) {
     return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " index " + xavRegName(ireg) + " not proven in [0, " + al_str(span) + ")");
-  } else if ((fpm.get(k) > span)) {
-    return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " index " + xavRegName(ireg) + " bound " + al_str(fpm.get(k)) + " exceeds table span " + al_str(span));
+  } else if ((ubnds.get(ireg) > span)) {
+    return (fnName + "@" + al_str(idx) + ": jump-table dispatch " + tlbl + " index " + xavRegName(ireg) + " bound " + al_str(ubnds.get(ireg)) + " exceeds table span " + al_str(span));
   } else {
     return "";
   }
 }
 
-/** Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR. */
+/**
+ * Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
+ * Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation.
+ */
 // local
 /** @param {string} lbl @returns {boolean} */
 function xavAmirRtCoreAllowP(lbl) {
-  return xavAmirStrInP(
-    lbl,
-    [
-      "rt_alloc",
-      "rt_alloc_slow",
-      "rt_alloc_clo",
-      "rt_call_clo",
-      "rt_call_clo_vec",
-      "rt_tail_guard",
-      "rt_tail_guard_chk",
-      "rt_unwind_return",
-      "rt_bad_ret",
-      "rt_arena_enter",
-      "rt_arena_exit",
-      "rt_arena_exit_mv",
-      "rt_arena_unwind_to",
-      "rt_arena_unwind_to_depth",
-      "rt_gc_oom",
-      "rt_div_zero",
-      "rt_fx_ovf",
-      "rt_type_err",
-      "rt_error",
-      "rt_fatal_str",
-      "rt_sandbox_fuel_err",
-      "rt_sandbox_tick",
-      "rt_sb_cap_err",
-      "rt_sb_stack_err",
-      "rt_add2",
-      "rt_add2_fold",
-      "rt_sub2",
-      "rt_sub2_fold",
-      "rt_mul2",
-      "rt_mul2_fold",
-      "rt_div2",
-      "rt_mod2",
-      "rt_neg",
-      "rt_cmp",
-      "rt_cmp_i",
-      "rt_equal_bool",
-      "rt_big_cmp_abs",
-      "rt_f64_both",
-      "rt_f64_box",
-      "rt_f64_box_slow",
-      "rt_f64_to_str_raw",
-      "rt_f64_unbox",
-      "rt_i64_to_val",
-      "rt_u64_to_val",
-      "rt_val_to_i64",
-      "rt_val_to_raw_i64",
-      "rt_cstr_to_num",
-      "rt_el_core",
-      "rt_ryu_ent_mv",
-      "rt_crc32c_hw",
-      "rt_sha256_blocks_shani",
-      "rt_rem_slot",
-      "rt_slice_chk",
-      "rt_map_get_str_range",
-      "rt_str_append2",
-      "rt_str_range_eq",
-      "rt_str_range_to_str",
-      "rt_str_range_to_sym",
-      "rt_vref_f64s",
-      "rt_vref_i64s",
-      "rt_w1d_in_nursery",
-      "rt_w1d_vec_writable",
-      "rt_w1d_strbuf_writable"
-    ]
-  );
+  if ((al_len(lbl) < 6n)) {
+    return null;
+  } else {
+    switch (al_at(lbl, 3n)) {
+      case 97n:
+      {
+        return (
+          al_equal(lbl, "rt_alloc") ||
+          (
+            al_equal(lbl, "rt_alloc_slow") ||
+            (
+              al_equal(lbl, "rt_alloc_clo") ||
+              (
+                al_equal(lbl, "rt_arena_enter") ||
+                (
+                  al_equal(lbl, "rt_arena_exit") ||
+                  (
+                    al_equal(lbl, "rt_arena_exit_mv") ||
+                    (
+                      al_equal(lbl, "rt_arena_unwind_to") ||
+                      (
+                        al_equal(lbl, "rt_arena_unwind_to_depth") ||
+                        (al_equal(lbl, "rt_add2") || al_equal(lbl, "rt_add2_fold"))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      }
+      case 98n:
+      {
+        return (al_equal(lbl, "rt_bad_ret") || al_equal(lbl, "rt_big_cmp_abs"));
+      }
+      case 99n:
+      {
+        return (
+          al_equal(lbl, "rt_call_clo") ||
+          (
+            al_equal(lbl, "rt_call_clo_vec") ||
+            (
+              al_equal(lbl, "rt_cmp") ||
+              (
+                al_equal(lbl, "rt_cmp_i") ||
+                (al_equal(lbl, "rt_cstr_to_num") || al_equal(lbl, "rt_crc32c_hw"))
+              )
+            )
+          )
+        );
+      }
+      case 100n:
+      {
+        return (al_equal(lbl, "rt_div_zero") || al_equal(lbl, "rt_div2"));
+      }
+      case 101n:
+      {
+        return (al_equal(lbl, "rt_error") || (al_equal(lbl, "rt_equal_bool") || al_equal(lbl, "rt_el_core")));
+      }
+      case 102n:
+      {
+        return (
+          al_equal(lbl, "rt_fx_ovf") ||
+          (
+            al_equal(lbl, "rt_fatal_str") ||
+            (
+              al_equal(lbl, "rt_f64_both") ||
+              (
+                al_equal(lbl, "rt_f64_box") ||
+                (
+                  al_equal(lbl, "rt_f64_box_slow") ||
+                  (al_equal(lbl, "rt_f64_to_str_raw") || al_equal(lbl, "rt_f64_unbox"))
+                )
+              )
+            )
+          )
+        );
+      }
+      case 103n:
+      {
+        return al_equal(lbl, "rt_gc_oom");
+      }
+      case 105n:
+      {
+        return al_equal(lbl, "rt_i64_to_val");
+      }
+      case 109n:
+      {
+        return (
+          al_equal(lbl, "rt_mul2") ||
+          (
+            al_equal(lbl, "rt_mul2_fold") ||
+            (al_equal(lbl, "rt_mod2") || al_equal(lbl, "rt_map_get_str_range"))
+          )
+        );
+      }
+      case 110n:
+      {
+        return al_equal(lbl, "rt_neg");
+      }
+      case 114n:
+      {
+        return (al_equal(lbl, "rt_ryu_ent_mv") || al_equal(lbl, "rt_rem_slot"));
+      }
+      case 115n:
+      {
+        return (
+          al_equal(lbl, "rt_sandbox_fuel_err") ||
+          (
+            al_equal(lbl, "rt_sandbox_tick") ||
+            (
+              al_equal(lbl, "rt_sb_cap_err") ||
+              (
+                al_equal(lbl, "rt_sb_stack_err") ||
+                (
+                  al_equal(lbl, "rt_sub2") ||
+                  (
+                    al_equal(lbl, "rt_sub2_fold") ||
+                    (
+                      al_equal(lbl, "rt_sha256_blocks_shani") ||
+                      (
+                        al_equal(lbl, "rt_slice_chk") ||
+                        (
+                          al_equal(lbl, "rt_str_append2") ||
+                          (
+                            al_equal(lbl, "rt_str_range_eq") ||
+                            (al_equal(lbl, "rt_str_range_to_str") || al_equal(lbl, "rt_str_range_to_sym"))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      }
+      case 116n:
+      {
+        return (
+          al_equal(lbl, "rt_tail_guard") ||
+          (al_equal(lbl, "rt_tail_guard_chk") || al_equal(lbl, "rt_type_err"))
+        );
+      }
+      case 117n:
+      {
+        return (al_equal(lbl, "rt_unwind_return") || al_equal(lbl, "rt_u64_to_val"));
+      }
+      case 118n:
+      {
+        return (
+          al_equal(lbl, "rt_val_to_i64") ||
+          (
+            al_equal(lbl, "rt_val_to_raw_i64") ||
+            (al_equal(lbl, "rt_vref_f64s") || al_equal(lbl, "rt_vref_i64s"))
+          )
+        );
+      }
+      case 119n:
+      {
+        return (
+          al_equal(lbl, "rt_w1d_in_nursery") ||
+          (al_equal(lbl, "rt_w1d_vec_writable") || al_equal(lbl, "rt_w1d_strbuf_writable"))
+        );
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
 }
 
 /**
@@ -409,49 +625,108 @@ function xavAmirRtCoreAllowP(lbl) {
 // local
 /** @param {string} lbl @returns {boolean} */
 function xavAmirRtAcrAllowP(lbl) {
-  return al_or(
-    xavStrStartsWithP(lbl, "rt_acr_io_"),
-    () => al_or(
-      xavStrStartsWithP(lbl, "rt_acr_tcp"),
-      () => al_or(
-        xavStrStartsWithP(lbl, "rt_acr_udp_"),
-        () => al_or(
-          xavStrStartsWithP(lbl, "rt_acr_unix_"),
-          () => al_or(
-            xavStrStartsWithP(lbl, "rt_acr_node_"),
-            () => al_or(
-              xavStrStartsWithP(lbl, "rt_acr_recv"),
-              () => xavAmirStrInP(
-                lbl,
-                [
-                  "rt_acr_poll",
-                  "rt_acr_spawn",
-                  "rt_acr_send",
-                  "rt_acr_send_move",
-                  "rt_acr_self",
-                  "rt_acr_link",
-                  "rt_acr_unlink",
-                  "rt_acr_monitor",
-                  "rt_acr_demonitor",
-                  "rt_acr_trap_exit",
-                  "rt_acr_exit_signal",
-                  "rt_acr_pid_alive",
-                  "rt_acr_future",
-                  "rt_acr_force",
-                  "rt_acr_pmap",
-                  "rt_acr_pmap_vec",
-                  "rt_acr_pfold",
-                  "rt_acr_par_run",
-                  "rt_acr_monotonic_ns",
-                  "rt_acr_epoll_wait_fd"
-                ]
+  if ((al_len(lbl) < 10n)) {
+    return null;
+  } else {
+    switch (al_at(lbl, 7n)) {
+      case 100n:
+      {
+        return al_equal(lbl, "rt_acr_demonitor");
+      }
+      case 101n:
+      {
+        return (al_equal(lbl, "rt_acr_exit_signal") || al_equal(lbl, "rt_acr_epoll_wait_fd"));
+      }
+      case 102n:
+      {
+        return (al_equal(lbl, "rt_acr_future") || al_equal(lbl, "rt_acr_force"));
+      }
+      case 105n:
+      {
+        return stringEqAt(lbl, 0n, "rt_acr_io_");
+      }
+      case 108n:
+      {
+        return al_equal(lbl, "rt_acr_link");
+      }
+      case 109n:
+      {
+        return (al_equal(lbl, "rt_acr_monitor") || al_equal(lbl, "rt_acr_monotonic_ns"));
+      }
+      case 110n:
+      {
+        return stringEqAt(lbl, 0n, "rt_acr_node_");
+      }
+      case 112n:
+      {
+        return (
+          al_equal(lbl, "rt_acr_poll") ||
+          (
+            al_equal(lbl, "rt_acr_pid_alive") ||
+            (
+              al_equal(lbl, "rt_acr_pmap") ||
+              (
+                al_equal(lbl, "rt_acr_pmap_vec") ||
+                (al_equal(lbl, "rt_acr_pfold") || al_equal(lbl, "rt_acr_par_run"))
               )
             )
           )
-        )
-      )
-    )
-  );
+        );
+      }
+      case 114n:
+      {
+        return stringEqAt(lbl, 0n, "rt_acr_recv");
+      }
+      case 115n:
+      {
+        return (
+          al_equal(lbl, "rt_acr_spawn") ||
+          (
+            al_equal(lbl, "rt_acr_send") ||
+            (al_equal(lbl, "rt_acr_send_move") || al_equal(lbl, "rt_acr_self"))
+          )
+        );
+      }
+      case 116n:
+      {
+        return al_or(stringEqAt(lbl, 0n, "rt_acr_tcp"), () => al_equal(lbl, "rt_acr_trap_exit"));
+      }
+      case 117n:
+      {
+        return al_or(
+          stringEqAt(lbl, 0n, "rt_acr_udp_"),
+          () => al_or(stringEqAt(lbl, 0n, "rt_acr_unix_"), () => al_equal(lbl, "rt_acr_unlink"))
+        );
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`. */
+// local
+/** @param {string} lbl @returns {boolean} */
+function xavAmirRtCallableFastP(lbl) {
+  if (al_truthy(stringEqAt(lbl, 0n, "rt_b_"))) {
+    return true;
+  } else if (al_truthy(xavTrapLabelP(lbl))) {
+    return true;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_err_"))) {
+    return true;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_prim_"))) {
+    return true;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_fbip_"))) {
+    return true;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_ffi_"))) {
+    return true;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_acr_"))) {
+    return xavAmirRtAcrAllowP(lbl);
+  } else {
+    return xavAmirRtCoreAllowP(lbl);
+  }
 }
 
 /**
@@ -464,159 +739,164 @@ function xavAmirRtAcrAllowP(lbl) {
 function xavAmirRtCallableP(lbl) {
   if ((!stringp(lbl))) {
     return null;
-  } else if ((!(al_truthy(xavStrStartsWithP(lbl, "rt_"))))) {
+  } else if ((!(al_truthy(stringEqAt(lbl, 0n, "rt_"))))) {
     return true;
   } else if (al_truthy(xavAmirInternalUnwindP(lbl))) {
     return null;
   } else if (al_truthy(xavAmirRtDataLblP(lbl))) {
     return null;
-  } else if (al_truthy(xavTrapLabelP(lbl))) {
-    return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_b_"))) {
-    return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_err_"))) {
-    return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_prim_"))) {
-    return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_fbip_"))) {
-    return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_ffi_"))) {
-    return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_acr_"))) {
-    return xavAmirRtAcrAllowP(lbl);
   } else {
-    return xavAmirRtCoreAllowP(lbl);
+    return xavAmirRtCallableFastP(lbl);
   }
 }
 
-/** True when a `rt_b_*` or `rt_clo_*` suffix names an effectful builtin (IO/FS/Net/Exec/Actors/JIT/FFI). */
+/**
+ * True when a `rt_b_*` or `rt_clo_*` suffix names an effectful builtin (IO/FS/Net/Exec/Actors/JIT/FFI).
+ * Dispatches on the first byte of `suf` so pure builtins reject in 1-4 prefix checks.
+ */
 // local
 /** @param {string} suf @returns {boolean} */
 function xavAmirEffectfulBuiltinSuffixP(suf) {
-  return al_or(
-    xavStrStartsWithP(suf, "sys_"),
-    () => al_or(
-      xavStrStartsWithP(suf, "tcp_"),
-      () => al_or(
-        xavStrStartsWithP(suf, "tcp6_"),
-        () => al_or(
-          xavStrStartsWithP(suf, "udp_"),
+  if ((al_len(suf) === 0n)) {
+    return null;
+  } else {
+    switch (al_at(suf, 0n)) {
+      case 97n:
+      {
+        return stringEqAt(suf, 0n, "append_file");
+      }
+      case 98n:
+      {
+        return stringEqAt(suf, 0n, "bytes_write_file");
+      }
+      case 99n:
+      {
+        return stringEqAt(suf, 0n, "cli_args");
+      }
+      case 100n:
+      {
+        return stringEqAt(suf, 0n, "demonitor");
+      }
+      case 101n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "exit_signal"),
+          () => al_or(stringEqAt(suf, 0n, "eval"), () => stringEqAt(suf, 0n, "exit"))
+        );
+      }
+      case 102n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "fd_"),
           () => al_or(
-            xavStrStartsWithP(suf, "unix_"),
+            stringEqAt(suf, 0n, "ffi_"),
+            () => al_or(stringEqAt(suf, 0n, "future"), () => stringEqAt(suf, 0n, "force"))
+          )
+        );
+      }
+      case 103n:
+      {
+        return stringEqAt(suf, 0n, "getenv");
+      }
+      case 108n:
+      {
+        return al_or(stringEqAt(suf, 0n, "link"), () => stringEqAt(suf, 0n, "load"));
+      }
+      case 109n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "mmap_"),
+          () => al_or(stringEqAt(suf, 0n, "monitor"), () => stringEqAt(suf, 0n, "monotonic_"))
+        );
+      }
+      case 110n:
+      {
+        return stringEqAt(suf, 0n, "node_");
+      }
+      case 112n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "proc_"),
+          () => al_or(
+            stringEqAt(suf, 0n, "print"),
             () => al_or(
-              xavStrStartsWithP(suf, "node_"),
+              stringEqAt(suf, 0n, "pid_alive"),
               () => al_or(
-                xavStrStartsWithP(suf, "proc_"),
-                () => al_or(
-                  xavStrStartsWithP(suf, "fd_"),
-                  () => al_or(
-                    xavStrStartsWithP(suf, "shm_"),
-                    () => al_or(
-                      xavStrStartsWithP(suf, "uring_"),
-                      () => al_or(
-                        xavStrStartsWithP(suf, "ffi_"),
-                        () => al_or(
-                          xavStrStartsWithP(suf, "xa_jit_"),
-                          () => al_or(
-                            xavStrStartsWithP(suf, "print"),
-                            () => al_or(
-                              xavStrStartsWithP(suf, "read_"),
-                              () => al_or(
-                                xavStrStartsWithP(suf, "write_"),
-                                () => al_or(
-                                  xavStrStartsWithP(suf, "append_file"),
-                                  () => al_or(
-                                    xavStrStartsWithP(suf, "bytes_write_file"),
-                                    () => al_or(
-                                      xavStrStartsWithP(suf, "mmap_"),
-                                      () => al_or(
-                                        xavStrStartsWithP(suf, "spawn"),
-                                        () => al_or(
-                                          xavStrStartsWithP(suf, "send"),
-                                          () => al_or(
-                                            xavStrStartsWithP(suf, "recv"),
-                                            () => al_or(
-                                              xavStrStartsWithP(suf, "monitor"),
-                                              () => al_or(
-                                                xavStrStartsWithP(suf, "demonitor"),
-                                                () => al_or(
-                                                  xavStrStartsWithP(suf, "link"),
-                                                  () => al_or(
-                                                    xavStrStartsWithP(suf, "unlink"),
-                                                    () => al_or(
-                                                      xavStrStartsWithP(suf, "trap_exit"),
-                                                      () => al_or(
-                                                        xavStrStartsWithP(suf, "exit_signal"),
-                                                        () => al_or(
-                                                          xavStrStartsWithP(suf, "pid_alive"),
-                                                          () => al_or(
-                                                            xavStrStartsWithP(suf, "self"),
-                                                            () => al_or(
-                                                              xavStrStartsWithP(suf, "sleep"),
-                                                              () => al_or(
-                                                                xavStrStartsWithP(suf, "monotonic_"),
-                                                                () => al_or(
-                                                                  xavStrStartsWithP(suf, "wall_"),
-                                                                  () => al_or(
-                                                                    xavStrStartsWithP(suf, "cli_args"),
-                                                                    () => al_or(
-                                                                      xavStrStartsWithP(suf, "getenv"),
-                                                                      () => al_or(
-                                                                        xavStrStartsWithP(suf, "future"),
-                                                                        () => al_or(
-                                                                          xavStrStartsWithP(suf, "force"),
-                                                                          () => al_or(
-                                                                            xavStrStartsWithP(suf, "par_run"),
-                                                                            () => al_or(
-                                                                              xavStrStartsWithP(suf, "pmap"),
-                                                                              () => al_or(
-                                                                                xavStrStartsWithP(suf, "pfold"),
-                                                                                () => al_or(
-                                                                                  xavStrStartsWithP(suf, "xa_try"),
-                                                                                  () => al_or(
-                                                                                    xavStrStartsWithP(suf, "eval"),
-                                                                                    () => al_or(xavStrStartsWithP(suf, "load"), () => xavStrStartsWithP(suf, "exit"))
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+                stringEqAt(suf, 0n, "par_run"),
+                () => al_or(stringEqAt(suf, 0n, "pmap"), () => stringEqAt(suf, 0n, "pfold"))
               )
             )
           )
-        )
-      )
-    )
-  );
+        );
+      }
+      case 114n:
+      {
+        return al_or(stringEqAt(suf, 0n, "read_"), () => stringEqAt(suf, 0n, "recv"));
+      }
+      case 115n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "sys_"),
+          () => al_or(
+            stringEqAt(suf, 0n, "shm_"),
+            () => al_or(
+              stringEqAt(suf, 0n, "spawn"),
+              () => al_or(
+                stringEqAt(suf, 0n, "send"),
+                () => al_or(stringEqAt(suf, 0n, "self"), () => stringEqAt(suf, 0n, "sleep"))
+              )
+            )
+          )
+        );
+      }
+      case 116n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "tcp_"),
+          () => al_or(stringEqAt(suf, 0n, "tcp6_"), () => stringEqAt(suf, 0n, "trap_exit"))
+        );
+      }
+      case 117n:
+      {
+        return al_or(
+          stringEqAt(suf, 0n, "udp_"),
+          () => al_or(
+            stringEqAt(suf, 0n, "unix_"),
+            () => al_or(stringEqAt(suf, 0n, "uring_"), () => stringEqAt(suf, 0n, "unlink"))
+          )
+        );
+      }
+      case 119n:
+      {
+        return al_or(stringEqAt(suf, 0n, "write_"), () => stringEqAt(suf, 0n, "wall_"));
+      }
+      case 120n:
+      {
+        return al_or(stringEqAt(suf, 0n, "xa_jit_"), () => stringEqAt(suf, 0n, "xa_try"));
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** Tier B fast path for an `rt_*` string already cleared by Tier A (`xav-amir-rt-callable-fast-p`). */
+// local
+/** @param {string} lbl @returns {boolean} */
+function xavAmirRtStrictUnprivFastP(lbl) {
+  if (al_truthy(stringEqAt(lbl, 0n, "rt_b_"))) {
+    return al_bool((!(al_truthy(xavAmirEffectfulBuiltinSuffixP(al_sub(lbl, 5n, al_len(lbl)))))));
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_ffi_"))) {
+    return null;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_fbip_ffi_"))) {
+    return null;
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_acr_"))) {
+    return null;
+  } else {
+    return true;
+  }
 }
 
 /**
@@ -629,18 +909,10 @@ function xavAmirRtStrictUnprivP(lbl) {
     return null;
   } else if ((!stringp(lbl))) {
     return null;
-  } else if ((!(al_truthy(xavStrStartsWithP(lbl, "rt_"))))) {
+  } else if ((!(al_truthy(stringEqAt(lbl, 0n, "rt_"))))) {
     return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_ffi_"))) {
-    return null;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_fbip_ffi_"))) {
-    return null;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_acr_"))) {
-    return null;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_b_"))) {
-    return al_bool((!(al_truthy(xavAmirEffectfulBuiltinSuffixP(al_sub(lbl, 5n, al_len(lbl)))))));
   } else {
-    return true;
+    return xavAmirRtStrictUnprivFastP(lbl);
   }
 }
 
@@ -649,9 +921,9 @@ function xavAmirRtStrictUnprivP(lbl) {
 function xavAmirCloStrictUnprivP(lbl) {
   if ((!stringp(lbl))) {
     return true;
-  } else if (al_truthy(xavStrStartsWithP(lbl, "rt_acr_clo_"))) {
+  } else if (al_truthy(stringEqAt(lbl, 0n, "rt_acr_clo_"))) {
     return null;
-  } else if ((!(al_truthy(xavStrStartsWithP(lbl, "rt_clo_"))))) {
+  } else if ((!(al_truthy(stringEqAt(lbl, 0n, "rt_clo_"))))) {
     return true;
   } else {
     return al_bool((!(al_truthy(xavAmirEffectfulBuiltinSuffixP(al_sub(lbl, 7n, al_len(lbl)))))));
@@ -661,28 +933,7 @@ function xavAmirCloStrictUnprivP(lbl) {
 /** Variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`. */
 /** @param {string} lbl @returns {boolean} */
 function xavAmirRtVariadicP(lbl) {
-  return xavAmirStrInP(
-    lbl,
-    [
-      "rt_b_append",
-      "rt_b_apply",
-      "rt_b_add",
-      "rt_b_error",
-      "rt_b_funcall",
-      "rt_b_fx_sub_v",
-      "rt_b_list",
-      "rt_b_mul",
-      "rt_b_map_new",
-      "rt_b_print",
-      "rt_b_print_err",
-      "rt_b_string_append",
-      "rt_b_sub",
-      "rt_b_vec",
-      "rt_b_xa_jit_sandbox",
-      "rt_b_xa_jit_sandbox_stats",
-      "rt_b_xa_jit_sandbox_isolated"
-    ]
-  );
+  return xavRtVariadicNameP(lbl);
 }
 
 /**
@@ -692,19 +943,20 @@ function xavAmirRtVariadicP(lbl) {
  * whose entire non-wrapping footprint `[off .. off + 8*N)` stays strictly below `-8`.
  */
 // local
-/** @param {readonly unknown[]} st @param {bigint} cntReg @param {bigint} baseReg @param {string} tgt @param {string} fnName @param {bigint} idx @returns {string} */
+/** @param {XaiAmirSt} st @param {bigint} cntReg @param {bigint} baseReg @param {string} tgt @param {string} fnName @param {bigint} idx @returns {string} */
 function xavAmirStagedWindowErr(st, cntReg, baseReg, tgt, fnName, idx) {
-  const fpm = nth(10n, st);
-  const flags = nth(2n, st);
-  const framed = xavFlagP(flags, 1n);
-  const hasPushi = xavFlagP(flags, 2n);
-  const nslots = nth(1n, st);
-  const be = al_map_get_or(fpm, baseReg, null);
-  const ck = al_wrap((40n + cntReg));
-  if ((!fpm.has(ck))) {
+  const fpm = al_at(st, 10n);
+  const ubnds = al_at(st, 11n);
+  const um = al_at(st, 12n);
+  const flags = al_at(st, 2n);
+  const framed = xavFlagPm(flags, 1n);
+  const hasPushi = xavFlagPm(flags, 2n);
+  const nslots = al_at(st, 1n);
+  const be = ((al_len(fpm) === 0n) ? null : al_map_get_or(fpm, baseReg, null));
+  if (((um & xavBitm(cntReg)) === 0n)) {
     return (fnName + "@" + al_str(idx) + ": staged-array count in " + xavRegName(cntReg) + " has no proven upper bound for " + tgt);
   } else {
-    const maxCnt = al_wrap((fpm.get(ck) - 1n));
+    const maxCnt = al_wrap((ubnds.get(cntReg) - 1n));
     if ((maxCnt <= 0n)) {
       return "";
     } else if (((be === null) || (!al_truthy(framed)) || (!al_truthy(hasPushi)) || (!numberp(be)))) {
@@ -725,72 +977,88 @@ function xavAmirStagedWindowErr(st, cntReg, baseReg, tgt, fnName, idx) {
 
 /** Check one SysV/closure argument register `r` at a call/jmp to `tgt` (or indirect when `tgt` is nil). */
 // local
-/** @param {bigint} r @param {readonly unknown[]} st @param {bigint} allowFrameR @param {bigint} allowElblR @param {bigint} allowTcR @param {string} fnName @param {bigint} idx @returns {string} */
-function xavAmirCheckArgReg(r, st, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx) {
-  const fpm = nth(10n, st);
-  const bit = xavBit(r);
-  const tstr = ((tgt === null) ? "<indirect>" : al_str(tgt));
+/** @param {bigint} r @param {XaiFpMap} fpm @param {bigint} allowFrameR @param {bigint} allowElblR @param {bigint} allowTcR @param {string} fnName @param {bigint} idx @returns {string} */
+function xavAmirCheckArgReg(r, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx) {
+  const bit = xavBitm(r);
   if (((!(r === allowTcR)) && fpm.has(al_wrap((r + 16n))))) {
-    return (fnName + "@" + al_str(idx) + ": thread-context pointer passed in " + xavRegName(r) + " to " + tstr);
+    return (fnName + "@" + al_str(idx) + ": thread-context pointer passed in " + xavRegName(r) + " to " + ((tgt === null) ? "<indirect>" : al_str(tgt)));
   } else if ((!((al_map_get_or(fpm, 36n, 0n) & bit) === 0n))) {
-    return (fnName + "@" + al_str(idx) + ": local code label passed in " + xavRegName(r) + " to " + tstr);
+    return (fnName + "@" + al_str(idx) + ": local code label passed in " + xavRegName(r) + " to " + ((tgt === null) ? "<indirect>" : al_str(tgt)));
   } else if (((!(r === allowElblR)) && (!((al_map_get_or(fpm, 37n, 0n) & bit) === 0n)))) {
-    return (fnName + "@" + al_str(idx) + ": rip-relative label address passed in " + xavRegName(r) + " to " + tstr);
+    return (fnName + "@" + al_str(idx) + ": rip-relative label address passed in " + xavRegName(r) + " to " + ((tgt === null) ? "<indirect>" : al_str(tgt)));
   } else if (((!(r === allowFrameR)) && fpm.has(r))) {
-    return (fnName + "@" + al_str(idx) + ": frame pointer passed in " + xavRegName(r) + " to " + tstr);
+    return (fnName + "@" + al_str(idx) + ": frame pointer passed in " + xavRegName(r) + " to " + ((tgt === null) ? "<indirect>" : al_str(tgt)));
   } else {
     return "";
   }
 }
 
-/** Check a list of argument registers for provenance leaks at a call/jmp site. */
+/** Check the first `n` SysV GPR argument registers (`rdi, rsi, rdx, rcx, r8, r9`) in exact order with zero list allocation. */
 // local
-/** @param {XaiIntList} regs @param {readonly unknown[]} st @param {bigint} allowFrameR @param {bigint} allowElblR @param {bigint} allowTcR @param {string} fnName @param {bigint} idx @returns {string} */
-function xavAmirCheckArgRegs(regs, st, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx) {
-  if ((regs === null)) {
+/** @param {bigint} n @param {XaiFpMap} fpm @param {bigint} allowFrameR @param {bigint} allowElblR @param {bigint} allowTcR @param {string} fnName @param {bigint} idx @returns {string} */
+function xavAmirCheckSysvN(n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx) {
+  if ((n <= 0n)) {
     return "";
   } else {
-    const e = xavAmirCheckArgReg(head(regs), st, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
-    if ((!(al_equal(e, "")))) {
-      return e;
+    const e1 = xavAmirCheckArgReg(7n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+    if (((!(al_equal(e1, ""))) || (n <= 1n))) {
+      return e1;
     } else {
-      return xavAmirCheckArgRegs(tail(regs), st, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+      const e2 = xavAmirCheckArgReg(6n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+      if (((!(al_equal(e2, ""))) || (n <= 2n))) {
+        return e2;
+      } else {
+        const e3 = xavAmirCheckArgReg(2n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+        if (((!(al_equal(e3, ""))) || (n <= 3n))) {
+          return e3;
+        } else {
+          const e4 = xavAmirCheckArgReg(1n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+          if (((!(al_equal(e4, ""))) || (n <= 4n))) {
+            return e4;
+          } else {
+            const e5 = xavAmirCheckArgReg(8n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+            if (((!(al_equal(e5, ""))) || (n <= 5n))) {
+              return e5;
+            } else {
+              return xavAmirCheckArgReg(9n, fpm, tgt, allowFrameR, allowElblR, allowTcR, fnName, idx);
+            }
+          }
+        }
+      }
     }
   }
 }
 
-/** Map fixed arity `n` (0..6) to the x86-64 System V GPR argument registers read by the callee. */
+/** Check closure-call argument registers `(7, 6, 2, 10)` in exact order with zero list allocation. */
 // local
-/** @param {bigint} n @returns {XaiIntList} */
-function xavAmirArityRegs(n) {
-  switch (n) {
-    case 0n:
-    {
-      return null;
-    }
-    case 1n:
-    {
-      return [7n];
-    }
-    case 2n:
-    {
-      return [7n, 6n];
-    }
-    case 3n:
-    {
-      return [7n, 6n, 2n];
-    }
-    case 4n:
-    {
-      return [7n, 6n, 2n, 1n];
-    }
-    case 5n:
-    {
-      return [7n, 6n, 2n, 1n, 8n];
-    }
-    default:
-    {
-      return [7n, 6n, 2n, 1n, 8n, 9n];
+/** @param {XaiFpMap} fpm @param {bigint} allowFrameR @param {string} fnName @param {bigint} idx @returns {string} */
+function xavAmirCheckCloRegs(fpm, tgt, allowFrameR, fnName, idx) {
+  const e = xavAmirCheckSysvN(3n, fpm, tgt, allowFrameR, -1n, -1n, fnName, idx);
+  if ((!(al_equal(e, "")))) {
+    return e;
+  } else {
+    return xavAmirCheckArgReg(10n, fpm, tgt, allowFrameR, -1n, -1n, fnName, idx);
+  }
+}
+
+/** Check `rt_tail_guard` argument registers `(7, 6, 2, 1, 8, 9, 10, 0, 11)` in exact order with zero list allocation. */
+// local
+/** @param {XaiFpMap} fpm @param {string} fnName @param {bigint} idx @returns {string} */
+function xavAmirCheckTgRegs(fpm, tgt, fnName, idx) {
+  const e = xavAmirCheckSysvN(6n, fpm, tgt, -1n, 11n, -1n, fnName, idx);
+  if ((!(al_equal(e, "")))) {
+    return e;
+  } else {
+    const e7 = xavAmirCheckArgReg(10n, fpm, tgt, -1n, 11n, -1n, fnName, idx);
+    if ((!(al_equal(e7, "")))) {
+      return e7;
+    } else {
+      const e8 = xavAmirCheckArgReg(0n, fpm, tgt, -1n, 11n, -1n, fnName, idx);
+      if ((!(al_equal(e8, "")))) {
+        return e8;
+      } else {
+        return xavAmirCheckArgReg(11n, fpm, tgt, -1n, 11n, -1n, fnName, idx);
+      }
     }
   }
 }
@@ -1180,33 +1448,21 @@ function xavAmirRtArityBHi(nm, c5) {
 }
 
 /**
- * Return the SysV argument registers read by an `rt_*` target (using exact arity tables to avoid
+ * Return the fixed SysV argument count (`0..6`) for an `rt_*` target (using exact arity tables to avoid
  * false positives on dead scratch registers left by `h.catch.enter` or prior operations).
  */
 // local
-/** @returns {XaiIntList} */
-function xavAmirRtCheckRegs(tgt) {
-  if ((!stringp(tgt))) {
-    return [7n, 6n, 2n, 1n, 8n, 9n];
-  } else if (al_truthy(xavTrapLabelP(tgt))) {
-    return null;
-  } else if (al_equal(tgt, "rt_tail_guard")) {
-    return [7n, 6n, 2n, 1n, 8n, 9n, 10n, 0n, 11n];
-  } else if ((al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_call_clo_vec"))) {
-    return [7n, 6n, 2n, 10n];
-  } else if (al_truthy(xavAmirRtVariadicP(tgt))) {
-    return [7n, 6n];
-  } else if (al_equal(tgt, "rt_arena_unwind_to")) {
-    return [7n, 6n];
-  } else if (al_equal(tgt, "rt_alloc_clo")) {
-    return [7n, 6n, 2n, 1n];
-  } else if (((al_len(tgt) >= 6n) && al_truthy(xavStrStartsWithP(tgt, "rt_b_")))) {
+/** @param {string} tgt @returns {bigint} */
+function xavAmirRtArity(tgt) {
+  if (al_truthy(xavTrapLabelP(tgt))) {
+    return 0n;
+  } else if (((al_len(tgt) >= 6n) && al_truthy(stringEqAt(tgt, 0n, "rt_b_")))) {
     const c5 = al_at(tgt, 5n);
     const ar = ((c5 < 108n) ? xavAmirRtArityBLo(tgt, c5) : xavAmirRtArityBHi(tgt, c5));
     if ((ar >= 0n)) {
-      return xavAmirArityRegs(ar);
+      return ar;
     } else {
-      return [7n, 6n, 2n, 1n, 8n, 9n];
+      return 6n;
     }
   } else if ((al_equal(tgt, "rt_arena_enter") ||
     al_equal(tgt, "rt_arena_exit_mv") ||
@@ -1215,7 +1471,7 @@ function xavAmirRtCheckRegs(tgt) {
     al_equal(tgt, "rt_acr_self") ||
     al_equal(tgt, "rt_freeze_const_globals") ||
     al_equal(tgt, "rt_gc_entry"))) {
-    return null;
+    return 0n;
   } else if ((al_equal(tgt, "rt_alloc") ||
     al_equal(tgt, "rt_alloc_slow") ||
     al_equal(tgt, "rt_arena_exit") ||
@@ -1236,7 +1492,7 @@ function xavAmirRtCheckRegs(tgt) {
     al_equal(tgt, "rt_neg") ||
     al_equal(tgt, "rt_fbip_reverse") ||
     al_equal(tgt, "rt_ffi_alloc_buf"))) {
-    return [7n];
+    return 1n;
   } else if ((al_equal(tgt, "rt_add2") ||
     al_equal(tgt, "rt_add2_fold") ||
     al_equal(tgt, "rt_sub2") ||
@@ -1254,7 +1510,7 @@ function xavAmirRtCheckRegs(tgt) {
     al_equal(tgt, "rt_arena_unwind_to_depth") ||
     al_equal(tgt, "rt_cstr_to_num") ||
     al_equal(tgt, "rt_ffi_free_buf"))) {
-    return [7n, 6n];
+    return 2n;
   } else if ((al_equal(tgt, "rt_fbip_map_put") ||
     al_equal(tgt, "rt_fbip_vec_set") ||
     al_equal(tgt, "rt_slice_chk") ||
@@ -1262,11 +1518,11 @@ function xavAmirRtCheckRegs(tgt) {
     al_equal(tgt, "rt_str_range_to_sym") ||
     al_equal(tgt, "rt_sha256_blocks_shani") ||
     al_equal(tgt, "rt_crc32c_hw"))) {
-    return [7n, 6n, 2n];
+    return 3n;
   } else if ((al_equal(tgt, "rt_map_get_str_range") || al_equal(tgt, "rt_str_range_eq"))) {
-    return [7n, 6n, 2n, 1n];
+    return 4n;
   } else {
-    return [7n, 6n, 2n, 1n, 8n, 9n];
+    return 6n;
   }
 }
 
@@ -1275,10 +1531,11 @@ function xavAmirRtCheckRegs(tgt) {
  * (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
  */
 // local
-/** @param {bigint} treg @param {readonly unknown[]} st @param {string} fnName @param {bigint} idx @returns {string} */
-function xavAmirCheckIndTgt(treg, st, fnName, idx) {
-  const fpm = nth(10n, st);
-  if (fpm.has(al_wrap((treg + 16n)))) {
+/** @param {bigint} treg @param {XaiFpMap} fpm @param {string} fnName @param {bigint} idx @returns {string} */
+function xavAmirCheckIndTgt(treg, fpm, fnName, idx) {
+  if ((al_len(fpm) === 0n)) {
+    return "";
+  } else if (fpm.has(al_wrap((treg + 16n)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden indirect transfer to thread-context pointer in " + xavRegName(treg));
   } else if (fpm.has(treg)) {
     return (fnName + "@" + al_str(idx) + ": forbidden indirect transfer to frame pointer in " + xavRegName(treg));
@@ -1292,40 +1549,49 @@ function xavAmirCheckIndTgt(treg, st, fnName, idx) {
  * Enforces TC, local-code-label, exact-label, and frame-pointer rules (with audited exceptions for
  * `rt_arena_unwind_to`, `rt_alloc_clo`, `rt_tail_guard`, `rt_call_clo`, and variadic staged arrays).
  */
-/** @param {bigint} op @param {readonly unknown[]} st @param {string} fnName @param {bigint} idx @returns {string} */
+/** @param {bigint} op @param {XaiAmirSt} st @param {string} fnName @param {bigint} idx @returns {string} */
 function xavAmirCallProvErr(op, tgt, st, fnName, idx) {
+  const fpm = al_at(st, 10n);
   if (((op === 59n) || (op === 60n))) {
     if (numberp(tgt)) {
-      return xavAmirCheckIndTgt(tgt, st, fnName, idx);
+      return xavAmirCheckIndTgt(tgt, fpm, fnName, idx);
     } else {
       return "";
     }
-  } else if (((!stringp(tgt)) || (!(al_truthy(xavStrStartsWithP(tgt, "rt_")))))) {
+  } else if (((!stringp(tgt)) || (!(al_truthy(stringEqAt(tgt, 0n, "rt_")))))) {
     return "";
   } else if (al_truthy(xavTrapLabelP(tgt))) {
     return "";
   } else if (al_equal(tgt, "rt_arena_unwind_to")) {
     return (fnName + "@" + al_str(idx) + ": forbidden standalone call to rt_arena_unwind_to outside verified catch-arena-unwind block");
-  } else if (al_equal(tgt, "rt_alloc_clo")) {
-    return xavAmirCheckArgRegs([7n, 6n, 2n, 1n], st, tgt, -1n, 7n, -1n, fnName, idx);
-  } else if (al_equal(tgt, "rt_tail_guard")) {
-    return xavAmirCheckArgRegs([7n, 6n, 2n, 1n, 8n, 9n, 10n, 0n, 11n], st, tgt, -1n, 11n, -1n, fnName, idx);
   } else if (al_equal(tgt, "rt_call_clo")) {
     const we = xavAmirStagedWindowErr(st, 6n, 2n, tgt, fnName, idx);
     if ((!(al_equal(we, "")))) {
       return we;
+    } else if ((al_len(fpm) === 0n)) {
+      return "";
     } else {
-      return xavAmirCheckArgRegs([7n, 6n, 2n, 10n], st, tgt, 2n, -1n, -1n, fnName, idx);
+      return xavAmirCheckCloRegs(fpm, tgt, 2n, fnName, idx);
     }
-  } else if (al_truthy(xavAmirRtVariadicP(tgt))) {
+  } else if (al_truthy(xavRtVariadicNameP(tgt))) {
     const we = xavAmirStagedWindowErr(st, 7n, 6n, tgt, fnName, idx);
     if ((!(al_equal(we, "")))) {
       return we;
+    } else if ((al_len(fpm) === 0n)) {
+      return "";
     } else {
-      return xavAmirCheckArgRegs([7n, 6n], st, tgt, 6n, -1n, -1n, fnName, idx);
+      return xavAmirCheckSysvN(2n, fpm, tgt, 6n, -1n, -1n, fnName, idx);
     }
+  } else if ((al_len(fpm) === 0n)) {
+    return "";
+  } else if (al_equal(tgt, "rt_alloc_clo")) {
+    return xavAmirCheckSysvN(4n, fpm, tgt, -1n, 7n, -1n, fnName, idx);
+  } else if (al_equal(tgt, "rt_tail_guard")) {
+    return xavAmirCheckTgRegs(fpm, tgt, fnName, idx);
+  } else if (al_equal(tgt, "rt_call_clo_vec")) {
+    return xavAmirCheckCloRegs(fpm, tgt, -1n, fnName, idx);
   } else {
-    return xavAmirCheckArgRegs(xavAmirRtCheckRegs(tgt), st, tgt, -1n, -1n, -1n, fnName, idx);
+    return xavAmirCheckSysvN(xavAmirRtArity(tgt), fpm, tgt, -1n, -1n, -1n, fnName, idx);
   }
 }
 

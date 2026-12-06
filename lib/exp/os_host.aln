@@ -1,0 +1,175 @@
+;;; lib/exp/os_host.aln -- AlienOS portable host adapter (Linux and macOS, `!fs-ro !fs !try`)
+;;;
+;;; Loads a scoped host directory into a fresh reference kernel mounted at `/host`, runs an app with
+;;; the pure Tier 1 scheduler, and on exit code 0 commits every file the app wrote back under the root.
+;;; Loading and committing are path-based and advisory against concurrent host writers (the same
+;;; TOCTOU disclosure as `exp.fs_safe`). Specification: docs/ALIEN-OS-API.md section 11.3.
+
+(module exp.os_host
+  (export os-host-manifest os-host-run os-host-load)
+
+  (import exp.str :as s)
+  (import exp.sh :as sh)
+  (import exp.fs_safe :as fsafe)
+  (import exp.os_sys :as y)
+  (import exp.os_vfs :as v)
+  (import exp.os_ref :as r)
+  (import exp.os_ref_life :as l)
+  (import exp.os :as os)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every byte is printable ASCII.
+  (def- ascii-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x)) (and (fx>= (byte x i) 32) (fx<= (byte x i) 126) (ascii-p x (fx+ i 1)))))
+
+  ;; ASCII lower-case for case-fold collision checks.
+  (def- fold ((x str)) -> str
+    (string-downcase x))
+
+  ;; True when two distinct paths in `xs` fold to the same key.
+  (def- fold-collision-p ((xs (list str)) (seen (map str bool))) -> bool
+    (and (not (null xs))
+         (or (has seen (fold (car xs))) (fold-collision-p (cdr xs) (put seen (fold (car xs)) t)))))
+
+  ;; Host-adapter topology: an `app` and a `worker` domain, a VFS, a channel and a sysinfo object.
+  (def os-host-manifest ((files (map str any))) -> (map str any)
+    (map "domains" (vec (map "name" "kernel" "sup" "" "role" "microkernel") (map "name" "init" "sup" "kernel" "role" "supervisor")
+                        (map "name" "app" "sup" "init" "role" "untrusted") (map "name" "worker" "sup" "init" "role" "untrusted"))
+         "objects" (vec (map "id" "o1" "kind" "vfs" "name" "host" "owner" "kernel")
+                        (map "id" "o2" "kind" "ipc-chan" "name" "pipe" "owner" "kernel" "allowed_dst" (vec "worker" "app"))
+                        (map "id" "o5" "kind" "sysinfo" "name" "sysinfo" "owner" "kernel"))
+         "default_caps" (vec (map "obj" "o1" "owner" "app" "rights" 99 "prefix" "/host") (map "obj" "o2" "owner" "app" "rights" 56)
+                             (map "obj" "o2" "owner" "worker" "rights" 24) (map "obj" "o5" "owner" "app" "rights" 33))
+         "immutable_prefixes" (vec) "initial_vfs" files "quota_total" 4194304 "max_files" 256))
+
+  ;; Launch rows for the app (`main` in `app`, `worker` in `worker`) with the requested root rights.
+  (def- launch-rows ((kst (map str any)) (rights i64)) -> (list any)
+    (list (map "role" "main" "principal" (r/ref-principal-of kst "app")
+               "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" rights "path" "/host" "derive" t)
+                             (map "name" "tx" "kind" "tx" "slot" "c2" "mask" 8 "dst" "worker" "derive" t)
+                             (map "name" "inspect" "kind" "inspect" "slot" "c4" "mask" 1 "derive" t)
+                             (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2)))
+          (map "role" "worker" "principal" (r/ref-principal-of kst "worker")
+               "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c3" "mask" 16) (map "name" "console" "kind" "console" "mask" 2)))))
+
+  ;; Unique `/host/...` paths named by `vfs_write` effects, in first-write order.
+  (def- written-paths ((fx (list any)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null fx) (reverse acc)
+      (let* ((e (car fx)) (p (get-or e "path" "")))
+        (if (and (equal (get-or e "kind" "") "vfs_write") (stringp p) (v/os-vfs-under-p p "/host") (not (equal p "/host")) (not (has seen p)))
+          (written-paths (cdr fx) (put seen p t) (cons p acc))
+          (written-paths (cdr fx) seen acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Load
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classify walked files: `#(ok files-map report-or-error)`; at most 192 files, 64 KiB each, 4 MiB total.
+  (def- load-loop ((paths (list any)) (root str) (files (map str any)) (rels (list str)) (total i64) (report (list str))) -> (vec any) (!fs-ro !try)
+    (if (null paths)
+      (if (fold-collision-p rels (map)) (vec nil (map) (list "ERR_PATH: case-fold collision in host tree"))
+        (vec t files (reverse report)))
+      (let* ((full (car paths)) (rel (if (and (stringp full) (s/starts-with full (cat root "/"))) (sub full (fx+ (len root) 1) (len full)) ""))
+             (st (if (equal rel "") nil (sys-lstat full))))
+        (cond ((or (equal rel "") (not (ascii-p rel 0)) (not (v/os-vfs-rel-p rel)))
+               (load-loop (cdr paths) root files rels total (cons (cat "skipped non-canonical or non-ASCII name") report)))
+              ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
+               (load-loop (cdr paths) root files rels total (cons (cat "skipped non-regular " rel) report)))
+              ((fx> (nth 0 st) 65536) (load-loop (cdr paths) root files rels total (cons (cat "skipped oversized " rel) report)))
+              ((or (fx>= (map-len files) 192) (fx> (fx+ total (nth 0 st)) 4194304))
+               (vec nil (map) (list "ERR_QUOTA: host tree exceeds 192 files or 4 MiB")))
+              (t (let ((rd (xa-try (lambda () (read-file full)))))
+                   (if (not (eq (at rd 0) 'ok))
+                     (load-loop (cdr paths) root files rels total (cons (cat "skipped unreadable " rel) report))
+                     (load-loop (cdr paths) root (put files (cat "/host/" rel) (at rd 1)) (cons rel rels) (fx+ total (len (at rd 1))) report))))))))
+
+  ;; Resolve `root` and load its files: `#(ok canonical-root files-map report)`.
+  (def os-host-load ((root str)) -> (vec any) (!fs-ro !try)
+    (let ((rc (fsafe/realpath-m root)))
+      (if (or (not (car rc)) (not (sh/dir-p (cdr rc)))) (vec nil "" (map) (list (cat "ERR_PATH: root is not a directory: " root)))
+        (let* ((croot (cdr rc)) (w (fsafe/walk-files-safe croot croot)))
+          (if (not (car w)) (vec nil croot (map) (list (cat "ERR_PATH: " (cdr w))))
+            (let ((ld (load-loop (cdr w) croot (map) nil 0 nil)))
+              (vec (at ld 0) croot (at ld 1) (at ld 2))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Commit
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a different entry of `dir` folds to the same name (case-insensitive volume alias).
+  (def- dir-alias-p ((dir str) (name str)) -> bool (!fs-ro !try)
+    (and (sh/dir-p dir) (alias-loop (sys-readdir dir) name)))
+
+  ;; Search directory entries for a case-fold alias.
+  (def- alias-loop ((xs (list any)) (name str)) -> bool
+    (and (not (null xs))
+         (or (and (stringp (car xs)) (not (equal (car xs) name)) (equal (fold (car xs)) (fold name)))
+             (alias-loop (cdr xs) name))))
+
+  ;; Split a relative path into segments.
+  (def- segs ((rel str)) -> (list str)
+    (s/split-char rel "/"))
+
+  ;; Walk parent segments from the root: each must be non-hidden, not a case-fold alias, and either absent or a
+  ;; real directory (never a symlink); "" when acceptable, else the first problem.
+  (def- parents-err ((dir str) (ss (list str))) -> str (!fs-ro !try)
+    (if (null (cdr ss)) ""
+      (let* ((seg (car ss)) (p (cat dir "/" seg)) (st (sys-lstat p)))
+        (cond ((s/starts-with seg ".") "hidden path segment")
+              ((dir-alias-p dir seg) "case-fold alias of an existing entry")
+              ((null st) "")
+              ((not (fx= (fxand (nth 2 st) 61440) 16384)) "parent is not a real directory")
+              (t (parents-err p (cdr ss)))))))
+
+  ;; Final target check: absent, or a regular non-symlink file that was loaded at start.
+  (def- target-err ((root str) (rel str) (loaded (map str any))) -> str (!fs-ro !try)
+    (let* ((ss (segs rel)) (name (car (reverse ss))) (sl (s/last-index-of rel "/"))
+           (dir (if (fx< sl 0) root (cat root "/" (sub rel 0 sl)))) (st (sys-lstat (cat root "/" rel))))
+      (cond ((s/starts-with name ".") "hidden path segment")
+            ((null st) (if (dir-alias-p dir name) "case-fold alias of an existing entry" ""))
+            ((not (fx= (fxand (nth 2 st) 61440) 32768)) "target is not a regular file")
+            ((not (has loaded (cat "/host/" rel))) "target exists on the host but was not loaded")
+            (t ""))))
+
+  ;; Commit one file under the canonical root: a report line. Refuses hidden segments, symlinked or non-directory
+  ;; parents, case-fold aliases, non-regular targets and host files that were not loaded (so a VFS create can
+  ;; never clobber a skipped host file), then re-resolves with `exp.fs_safe` and writes atomically.
+  (def- commit-one ((root str) (vpath str) (text str) (loaded (map str any))) -> str (!fs-ro !fs !try)
+    (let* ((rel (sub vpath 6 (len vpath))) (sl (s/last-index-of rel "/"))
+           (parent-rel (if (fx< sl 0) "" (sub rel 0 sl)))
+           (pe (parents-err root (segs rel))) (te (if (equal pe "") (target-err root rel loaded) pe)))
+      (cond ((not (equal te "")) (cat "ERR_PATH: " rel ": " te))
+            ((and (not (equal parent-rel "")) (not (sh/mkdir-p (cat root "/" parent-rel)))) (cat "ERR_PATH: " rel ": cannot create parent"))
+            (t (let ((tc (fsafe/resolve-canonical root rel)))
+                 (cond ((not (car tc)) (cat "ERR_PATH: " rel ": " (cdr tc)))
+                       ((not (equal (cdr tc) (cat root "/" rel))) (cat "ERR_PATH: " rel ": resolves through a link"))
+                       ((sh/write-atomic (cdr tc) text 420) (cat "OK " rel))
+                       (t (cat "ERR_PATH: " rel ": write failed"))))))))
+
+  ;; Commit every written path.
+  (def- commit-loop ((root str) (paths (list str)) (files (map str any)) (loaded (map str any)) (acc (list str))) -> (list str) (!fs-ro !fs !try)
+    (if (null paths) (reverse acc)
+      (let ((f (get-or files (car paths) nil)))
+        (commit-loop root (cdr paths) files loaded
+                     (cons (if (mapp f) (commit-one root (car paths) (get f "data") loaded) (cat "ERR_ENOENT: " (car paths))) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Entry
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run `spec` over a scoped host directory: `#(exit-code console report msg)`.
+  (def os-host-run ((root str) (spec os/AppSpec) (args (list str)) (rights i64)) -> (vec any) (!fs-ro !fs !try)
+    (let ((ld (os-host-load root)))
+      (if (not (at ld 0)) (vec 1 "" (at ld 3) (s/join-nonempty (at ld 3) "; "))
+        (let* ((b (r/ref-boot 1 0 (os-host-manifest (at ld 2)))) (drv (l/os-ref-driver)))
+          (if (not (at b 0)) (vec 1 "" (at ld 3) (at b 1))
+            (let ((la (os/os-launch drv (at b 1) (launch-rows (at b 1) rights))))
+              (if (not (at la 1)) (vec 1 "" (at ld 3) (at la 2))
+                (let* ((out (os/os-run drv (at la 0) (at la 2) spec args 10000))
+                       (code (os/runout-code out))
+                       (paths (written-paths (y/os-vec-list (os/runout-effects out)) (map) nil))
+                       (report (if (fx= code 0) (commit-loop (at ld 1) paths (v/os-vfs-files (get (os/runout-kst out) "vfs")) (at ld 2) nil) nil)))
+                  (vec code (os/runout-console out) (append (at ld 3) report) (os/runout-msg out)))))))))))

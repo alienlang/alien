@@ -28,6 +28,10 @@ import android.text.TextPaint;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.graphics.BitmapFactory;
+import android.util.LruCache;
+import java.io.IOException;
+import java.io.InputStream;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -386,6 +390,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final FrameLayout mainLayer;
     private final FrameLayout modalLayer;
     private final FrameLayout transitionOverlayLayer;
+    private final LruCache<String, Bitmap> assetBitmapCache = new LruCache<String, Bitmap>(64);
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final AndroidWave3ImageLoader imageLoader;
     private int profile = AmProtocol.PROFILE_LEGACY_V1;
@@ -1932,6 +1937,28 @@ public final class AndroidViewBackend implements AlienViewBackend {
         applyEditTextValueSuppressed(et, st, incomingText);
     }
 
+    private Bitmap loadBundledAssetBitmap(String assetId) {
+        if (assetId == null || assetId.isEmpty() || assetId.indexOf('/') >= 0
+                || assetId.indexOf('\\') >= 0 || assetId.indexOf("..") >= 0) {
+            return null;
+        }
+        Bitmap cached = assetBitmapCache.get(assetId);
+        if (cached != null && !cached.isRecycled()) return cached;
+        String[] exts = new String[] { ".jpg", ".png", ".webp" };
+        for (int i = 0; i < exts.length; i++) {
+            try (InputStream is = context.getAssets().open(assetId + exts[i])) {
+                Bitmap bmp = BitmapFactory.decodeStream(is);
+                if (bmp != null) {
+                    assetBitmapCache.put(assetId, bmp);
+                    return bmp;
+                }
+            } catch (IOException ignored) {
+                /* try next extension */
+            }
+        }
+        return null;
+    }
+
     private void destroyNativeHostedView(NodeRecord rec) {
         rec.mountGen = ++nextMountGen;
         rec.bindGen += 1L;
@@ -1963,8 +1990,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 NodeRecord cur = nodes.get(id);
                 if (cur == null || cur.mountGen != capturedMountGen) return;
                 if (nativeEventListener != null && cur.dismissHandlerId != 0L) {
+                    long ep = (liveViewEpoch != 0L) ? liveViewEpoch : cur.dismissViewEpoch;
                     nativeEventListener.onNativeEvent(id, cur.dismissHandlerId, eventCode,
-                        (int) arg1U, arg2, (payload != null) ? payload : "", cur.dismissViewEpoch);
+                        (int) arg1U, arg2, (payload != null) ? payload : "", ep);
                 }
             }
         };
@@ -2279,6 +2307,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                             text, "drawable", context.getPackageName());
                         if (resId != 0) {
                             iv.setImageResource(resId);
+                        } else {
+                            Bitmap bmp = loadBundledAssetBitmap(text);
+                            if (bmp != null) {
+                                iv.setImageBitmap(bmp);
+                            } else {
+                                iv.setImageDrawable(null);
+                            }
                         }
                     }
                     applyRoundedClip(rec);

@@ -6482,13 +6482,25 @@ function xaAirRtW2pLockPart15() {
           [sym("plen"), sym("i64"), [sym("and"), sym("fl"), 4294967295n]],
           [sym("beg"), sym("i64"), [sym("+"), sym("msg"), 24n]],
           [sym("end"), sym("i64"), [sym("+"), sym("beg"), sym("plen")]],
-          [sym("cst"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32n]]],
-          [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cst")]]
+          [sym("cst"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32n]]]
         ],
-        [sym("store"), sym("i64"), sym("cp"), 0n, sym("beg")],
-        [sym("store"), sym("i64"), sym("cp"), 8n, sym("end")],
-        [sym("store"), sym("i64"), sym("cp"), 16n, 1n],
-        [sym("store"), sym("i64"), sym("cp"), 24n, sym("is_rem")],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("=="), sym("is_rem"), 0n],
+            [sym("!="), [sym("and"), sym("fl"), [sym("shl"), 1n, 60n]], 0n]
+          ],
+          [sym("call-void"), "rt_w2p_hold_gc_pressure"]
+        ],
+        [
+          sym("let"),
+          [[sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cst")]]],
+          [sym("store"), sym("i64"), sym("cp"), 0n, sym("beg")],
+          [sym("store"), sym("i64"), sym("cp"), 8n, sym("end")],
+          [sym("store"), sym("i64"), sym("cp"), 16n, 1n],
+          [sym("store"), sym("i64"), sym("cp"), 24n, sym("is_rem")]
+        ],
         [
           sym("let*"),
           [

@@ -6,7 +6,7 @@
     "rows": 1000000,
     "metric": "p50_ms",
     "checksum_parity_verified": true,
-    "lean4_optimizer_proofs": 53,
+    "lean4_optimizer_proofs": 60,
     "lean4_proofs_commit": "f0b00e199"
   },
   "workloads": {
