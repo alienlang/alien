@@ -189,6 +189,10 @@
 ;; 3. MTL_* verb checks on any session
 ;; ---------------------------------------------------------------------------
 
+;; True iff every lane of v from i on is NaN.
+(def- all-nan-p ((v f32-vec) (i i64)) -> bool
+  (or (fx>= i (f32-vec-len v)) (and (not (f64= (f32-vec-ref v i) (f32-vec-ref v i))) (all-nan-p v (fx+ i 1)))))
+
 ;; Max |a - b| over two equal-length f32 vectors (NaN or length mismatch -> 1e30).
 (def- max-err ((a f32-vec) (b f32-vec)) -> f64
   (if (not (fx= (f32-vec-len a) (f32-vec-len b))) 1e30 (max-err-loop a b 0 (f32-vec-len a) 0.0)))
@@ -266,12 +270,16 @@
          (_z2 (ok! "rmsnorm D=0 weighted" (mtl/mtl-rmsnorm! sess x ones y 1 0 0.0)))
          (_z3 (ok! "softmax D=0" (mtl/mtl-softmax! sess x y 1 0)))
          (_z4 (check! "D=0 leaves y untouched" (f64< (max-err (down sess y) (fv (list 8.573165 15.712221))) 1e-4)))
+         ;; An all-zero row with eps = 0 is 0 * rsqrt(0) = NaN on Metal; the CPU reference must not divide by 0.
+         (zr (up sess (list 0.0 0.0)))
+         (_z5 (ok! "rmsnorm zero row eps=0" (mtl/mtl-rmsnorm! sess zr 0 y 1 2 0.0)))
+         (_z6 (check! "zero row eps=0 -> NaN" (all-nan-p (down sess y) 0)))
          (_eo (expect-err! "embed V=D=2^31 T=1" (mtl/mtl-embed! sess tab ids eo 1 2147483648 2147483648) "ERR_INVALID_ARG"))
          (_u (expect-err! "unknown verb" (rt/rt-rpc sess "MTL_BOGUS 1") "ERR_UNKNOWN_VERB"))
          (_p (expect-err! "arity" (rt/rt-rpc sess "MTL_ADD 1 2") "ERR_PARSE"))
          (_st (expect-err! "stale handle" (mtl/mtl-add! sess 999999 a a 1) "ERR_STALE_HANDLE"))
-         (_f (map-free sess (list a b c y ones tab ids eo bad src dst h16 x))))
-    (print "[PASS] MTL_* verbs: GEMM NN/TT, GEMV, ADD, EMBED (+OOB ids), COPY (+overlap/OOB), CAST, RMSNORM, SOFTMAX, SWIGLU, errors")
+         (_f (map-free sess (list a b c y ones tab ids eo bad src dst h16 x zr))))
+    (print "[PASS] MTL_* verbs: GEMM NN/TT, GEMV, ADD, EMBED (+OOB ids), COPY (+overlap/OOB), CAST, RMSNORM (+zero row, eps 0), SOFTMAX, SWIGLU, errors")
     t))
 
 ;; Frees a list of handles.
