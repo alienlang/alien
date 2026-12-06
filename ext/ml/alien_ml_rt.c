@@ -7,6 +7,7 @@
 /* CR1-W1 end */
 #include "rt_neon_ops.h"
 #include "rt_metal_ops.h"
+#include "rt_vulkan_dispatch.h" /* public types only in legacy single-TU builds */
 #include "rt_metal_dispatch.h"
 #include "rt_qdecode.h"
 #include "rt_ops.h"
@@ -38,6 +39,69 @@
 /* CR1-W4 begin */
 #include "rt_ann_ops.h"
 /* CR1-W4 end */
+
+#define RT_VULKAN_EXIT_UNAVAILABLE 4
+
+/* An automatic probe does not pick a software ICD (e.g. Lavapipe) over CPU
+ * kernels. Explicit Vulkan sessions may use any supported implementation. */
+static RtVulkanStatus rt_open_vulkan(RtState *st, bool automatic, char *err, size_t cap) {
+#ifdef ALIEN_ML_WITH_VULKAN
+    RtVulkanCtx *ctx = NULL;
+    RtVulkanStatus rc = rt_vulkan_init(&ctx, err, cap);
+    if (rc != RT_VULKAN_OK) return rc;
+    RtVulkanInfo info;
+    (void)rt_vulkan_info(ctx, &info);
+    if (automatic && (info.device_type < 1u || info.device_type > 3u)) {
+        /* Automatic selection accepts integrated, discrete and virtual GPUs, not CPU ICDs. */
+        rt_vulkan_destroy(ctx);
+        return RT_VULKAN_ERR_UNAVAILABLE;
+    }
+    st->vulkan = ctx;
+    st->vulkan_auto = automatic;
+    st->device_id = 0;
+    snprintf(st->device_name, sizeof(st->device_name), "%.*s", (int)sizeof(st->device_name) - 1, info.device_name);
+    for (char *p = st->device_name; *p; ++p) {
+        if (*p <= ' ' || *p > '~' || *p == '=') *p = '_';
+    }
+    return RT_VULKAN_OK;
+#else
+    (void)st;
+    (void)automatic;
+    snprintf(err, cap, "runtime was built without Vulkan support");
+    return RT_VULKAN_ERR_UNAVAILABLE;
+#endif
+}
+
+static void rt_close_vulkan(RtState *st) {
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (st->vulkan) rt_vulkan_destroy(st->vulkan);
+    st->vulkan = NULL;
+#else
+    (void)st;
+#endif
+}
+
+#ifdef ALIEN_ML_WITH_VULKAN
+/* Generic GEMM is shared by the single-command and BATCH paths. Unsupported
+ * slots/shapes stay on the CPU; auto also falls back after a Vulkan failure. */
+static int rt_vk_try_gemm(RtState *st, const RtSlot *a, const RtSlot *b, int64_t m, int64_t n, int64_t k,
+                          bool ta, bool tb, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if ((st->vulkan_auto && st->deterministic) || !a || !b || a->dtype != DT_F32 ||
+        b->dtype != DT_F32 || a->is_mmap || b->is_mmap || m <= 0 || n <= 0 || k <= 0 ||
+        m > RT_VULKAN_MAX_ELEMS || n > RT_VULKAN_MAX_ELEMS || k > RT_VULKAN_MAX_ELEMS ||
+        !a->host_ptr || !b->host_ptr || a->numel < m*k || b->numel < k*n) return 0;
+    int slot = rt_alloc_slot_ex(st, DT_F32, m*n, false, out_h, errbuf, errsz);
+    if (slot < 0) { strcpy(errcode, "ERR_OOM"); return -1; }
+    RtMtlErr e = {errcode, errbuf, errsz};
+    if (rt_vk_gemm(st, a, b, &st->slots[slot], (uint32_t)m, (uint32_t)n, (uint32_t)k, ta, tb, &e)) return 1;
+    rt_free_slot_idx(st, slot);
+    *out_h = 0;
+    if (!st->vulkan_auto) return -1;
+    errcode[0] = '\0';
+    if (errsz) errbuf[0] = '\0';
+    return 0;
+}
+#endif
 
 /* Stream-ordered 64-bit fill. CUDA caps gridDim.x at 2^31 - 1, and rt_cuda_grid_1d_capped computes
  * ceil(work / 256) without overflow and clamps to 131072 (<= INT32_MAX); alien_fill_u64 grid-strides
@@ -854,6 +918,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
+    rt_close_vulkan(st);
     rt_host_pool_drain(st);
     rt_batch_scratch_free();
     if (st->dir_fd >= 0) {
@@ -1594,6 +1659,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             return true;
         }
+#ifdef ALIEN_ML_WITH_VULKAN
+        if (st->vulkan) {
+            int vk = rt_vk_try_gemm(st, sa, sb, M, N, K, ta != 0, tb != 0, out_h, errcode, errbuf, errsz);
+            if (vk != 0) return vk > 0;
+        }
+#endif
 #if defined(__AVX512F__)
         if (sa && sa->dtype == DT_F32 && !ta && tb && M >= 2 && M <= 8)
             return rt_op_gemm(st, sa, sb, M, N, K, false, true, out_h, errcode, errbuf, errsz);
@@ -3725,9 +3796,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W2 begin */
                  "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
-                 st->is_cuda ? "cuda" : "cpu",
+                 rt_mtl_backend_name(st),
                  st->is_cuda ? st->device_id : 0,
-                 (st->is_cuda && st->device_name[0]) ? st->device_name : "cpu",
+                 st->device_name[0] ? st->device_name : "cpu",
                  (st->is_cuda && st->sm_arch[0]) ? st->sm_arch : "none",
                  (st->is_cuda && st->cublas.loaded) ? 1 : 0,
                  (st->is_cuda && st->cublas.loaded &&
@@ -3750,6 +3821,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
                  rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), st->session_dir, st->cache_dir);
                  /* CR1-W2 end */
+#ifdef ALIEN_ML_WITH_VULKAN
+        rt_vk_append_info(st, payload, sizeof(payload));
+#endif
         send_ok(fd, req_id, payload);
         return true;
     }
@@ -4988,7 +5062,7 @@ int main(int argc, char **argv) {
 
     const char *backend = "auto";
     int device_id = 0;
-    bool device_set = false;
+    bool device_set = false, device_seen = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--serve") == 0) {
             continue; /* Legacy invocation; serving is now the only mode. */
@@ -4999,20 +5073,21 @@ int main(int argc, char **argv) {
             }
             backend = argv[++i];
         } else if (strcmp(argv[i], "--device") == 0) {
-            if (i + 1 >= argc || device_set) {
-                fprintf(stderr, "[alien-ml-rt] --device requires exactly one ordinal\n");
+            if (i + 1 >= argc || device_seen) {
+                fprintf(stderr, "[alien-ml-rt] --device requires exactly one device name or ordinal\n");
                 return 1;
             }
             uint64_t dev_v = 0;
             const char *dev_be = NULL;
-            if (!rt_mtl_parse_device_name(argv[++i], &dev_be, &dev_v) &&
+            if (!rt_parse_device_name(argv[++i], &dev_be, &dev_v) &&
                 (!rt_parse_u64(argv[i], &dev_v) || dev_v > INT_MAX)) {
                 fprintf(stderr, "[alien-ml-rt] invalid --device value: %s\n", argv[i]);
                 return 1;
             }
             if (dev_be) backend = dev_be;
             device_id = (int)dev_v;
-            device_set = true;
+            device_seen = true;
+            device_set = !dev_be || strcmp(dev_be, "auto") != 0;
         } else {
             fprintf(stderr, "[alien-ml-rt] unknown argument: %s\n", argv[i]);
             return 1;
@@ -5021,11 +5096,16 @@ int main(int argc, char **argv) {
     bool cpu = strcmp(backend, "cpu") == 0;
     bool cuda = strcmp(backend, "cuda") == 0;
     bool metal = strcmp(backend, "metal") == 0;
-    if (!cpu && !cuda && !metal && strcmp(backend, "auto") != 0) {
+    bool vulkan = strcmp(backend, "vulkan") == 0;
+    if (!cpu && !cuda && !metal && !vulkan && strcmp(backend, "auto") != 0) {
         fprintf(stderr, "[alien-ml-rt] invalid --backend value: %s\n", backend);
         return 1;
     }
-    if (!device_set && !cpu && !metal) {
+    if (vulkan && device_id != 0) {
+        fprintf(stderr, "[alien-ml-rt] only vulkan:0 (the highest-ranked compute device) is supported\n");
+        return 1;
+    }
+    if (!device_set && !cpu && !metal && !vulkan) {
         const char *env_dev = getenv("ALIEN_ML_DEVICE_ID");
         if (env_dev && env_dev[0] != '\0') {
             uint64_t dev_v = 0;
@@ -5055,21 +5135,32 @@ int main(int argc, char **argv) {
 
     char errbuf[256] = {0};
     if (metal && !rt_mtl_init(st, device_id, errbuf, sizeof(errbuf))) return rt_mtl_fail_no_metal(st, errbuf);
-    if (!cpu && !metal && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
+    if (vulkan) {
+        RtVulkanStatus rc = rt_open_vulkan(st, false, errbuf, sizeof(errbuf));
+        if (rc != RT_VULKAN_OK) {
+            const char *code = rc == RT_VULKAN_ERR_UNAVAILABLE ? "ERR_NO_VULKAN UNAVAILABLE" : "ERR_VULKAN";
+            printf("%s: %s\n", code, errbuf);
+            fprintf(stderr, "[alien-ml-rt] %s: %s\n", code, errbuf);
+            free(st);
+            return rc == RT_VULKAN_ERR_UNAVAILABLE ? RT_VULKAN_EXIT_UNAVAILABLE : 1;
+        }
+    }
+    if (!cpu && !metal && !vulkan && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
         fprintf(stderr, "[alien-ml-rt] cuda init failed: %s\n", errbuf);
         free(st);
         return 1;
     }
 
-    if (!rt_setup_cache_dir(st, errbuf, sizeof(errbuf))) {
-        fprintf(stderr, "[alien-ml-rt] cache dir failed: %s\n", errbuf);
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (!cpu && !metal && !vulkan && !cuda && !device_set && !st->is_cuda && !st->deterministic)
+        (void)rt_open_vulkan(st, true, errbuf, sizeof(errbuf));
+#endif
+    bool cache_ready = rt_setup_cache_dir(st, errbuf, sizeof(errbuf));
+    if (!cache_ready || !rt_create_session_dir(st, errbuf, sizeof(errbuf))) {
+        fprintf(stderr, "[alien-ml-rt] %s dir failed: %s\n", cache_ready ? "session" : "cache", errbuf);
         rt_cuda_shutdown(st);
-        free(st);
-        return 1;
-    }
-    if (!rt_create_session_dir(st, errbuf, sizeof(errbuf))) {
-        fprintf(stderr, "[alien-ml-rt] session dir failed: %s\n", errbuf);
-        rt_cuda_shutdown(st);
+        rt_mtl_shutdown(st);
+        rt_close_vulkan(st);
         free(st);
         return 1;
     }
