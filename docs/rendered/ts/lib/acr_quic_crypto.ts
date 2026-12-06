@@ -1,10 +1,11 @@
-// [Alien pure view (ts) | 77 fns, 1 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 1 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -345,14 +346,43 @@ export namespace acr_quic_crypto {
   }
 
   /**
+   * True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+   * matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+   */
+  // local
+  function unprotectArgsOk(cipher: bigint, pkt: string, pnoff: bigint, end: bigint, long: boolean, key: string, iv: string, hp: string): boolean {
+    const klen = quicKeyLen(cipher);
+    return (
+      (
+        al_bool((cipher === cipherAes128Gcm())) ||
+        (al_bool((cipher === cipherAes256Gcm())) || al_bool((cipher === cipherChacha20Poly1305())))
+      ) &&
+      (
+        al_bool((al_len(key) === klen)) &&
+        (
+          al_bool((al_len(hp) === klen)) &&
+          (
+            al_bool((al_len(iv) === 12n)) &&
+            (
+              al_bool((pnoff >= 1n)) &&
+              (
+                al_bool((al_wrap((pnoff + 20n)) <= end)) &&
+                (al_bool((end <= al_len(pkt))) && al_eq(long, al_bool((!((al_at(pkt, 0n) & 128n) === 0n)))))
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+
+  /**
    * Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
    * nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
    */
   // local
   function unprotectCore(cipher: bigint, pkt: string, pnoff: bigint, end: bigint, long: boolean, key: string, iv: string, hp: string, largest: bigint, kpOk: boolean): [bigint, [string, bigint]] | null {
-    if (((!(al_len(key) === quicKeyLen(cipher))) ||
-      (al_wrap((pnoff + 20n)) > end) ||
-      (end > al_len(pkt)))) {
+    if ((!(al_truthy(unprotectArgsOk(cipher, pkt, pnoff, end, long, key, iv, hp))))) {
       return null;
     } else {
       const mask = quicHpMaskFor(cipher, hp, al_sub(pkt, al_wrap((pnoff + 4n)), al_wrap((pnoff + 20n))));
@@ -379,8 +409,8 @@ export namespace acr_quic_crypto {
    * strict additionally rejects a short header Key Phase of 1.
    */
   // local
-  function reservedOk(b0: bigint, strict: boolean): boolean {
-    if ((!((b0 & 128n) === 0n))) {
+  function reservedOk(b0: bigint, long: boolean, strict: boolean): boolean {
+    if (al_truthy(long)) {
       return al_bool(((b0 & 12n) === 0n));
     } else {
       return al_bool(((b0 & (al_truthy(strict) ? 28n : 24n)) === 0n));
@@ -402,7 +432,7 @@ export namespace acr_quic_crypto {
   /** Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt. */
   export function unprotectRaw(pkt: string, pnoff: bigint, end: bigint, long: boolean, key: string, iv: string, hp: string, largest: bigint): [bigint, [string, bigint]] | null {
     const r = unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, largest);
-    if (((r === null) || (!(al_truthy(reservedOk(tail(tail(r)), true)))))) {
+    if (((r === null) || (!(al_truthy(reservedOk(tail(tail(r)), long, true)))))) {
       return null;
     } else {
       return r;
@@ -415,7 +445,7 @@ export namespace acr_quic_crypto {
    */
   export function unprotectCipher(cipher: bigint, pkt: string, pnoff: bigint, end: bigint, long: boolean, key: string, iv: string, hp: string, largest: bigint): [bigint, [string, bigint]] | null {
     const r = unprotectCore(cipher, pkt, pnoff, end, long, key, iv, hp, largest, true);
-    if (((r === null) || (!(al_truthy(reservedOk(tail(tail(r)), null)))))) {
+    if (((r === null) || (!(al_truthy(reservedOk(tail(tail(r)), long, null)))))) {
       return null;
     } else {
       return r;

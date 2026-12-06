@@ -201,6 +201,39 @@
       (equal (qc/quic-aead-encrypt (nth 0 ka) (nth 1 ka) "a" "b") (qc/quic-aead-seal (qc/cipher-aes-128-gcm) (nth 0 ka) (nth 1 ka) "a" "b")))
     5))
 
+;; unprotect-cipher with largest-acked 1 (test shorthand).
+(def- unprot-l1 ((cc i64) (pkt str) (off i64) (end i64) (long bool) (key str) (iv str) (hp str)) -> (? (pair i64 (pair str i64)))
+  (qc/unprotect-cipher cc pkt off end long key iv hp 1))
+
+;; unprotect-cipher fails closed (nil, never a runtime error) on unsupported suites, mismatched key/hp/iv lengths,
+;; out-of-range offsets and a header form bit that disagrees with long.
+(def- test-unprotect-fail-closed () -> i64
+  (let* ((s0 (sha256 "t64-secret"))
+         (c (qc/cipher-chacha20-poly1305))
+         (k (qc/quic-packet-keys c s0))
+         (ka (qc/quic-packet-keys (qc/cipher-aes-128-gcm) s0))
+         (dcid (hx "0102030405060708"))
+         (p (qc/protect-short-cipher c 0 dcid 9 1 "fail-closed-unprotect-payload" (nth 0 k) (nth 1 k) (nth 2 k)))
+         (lp (qc/protect-long-cipher c 2 dcid (hx "a1a2a3a4") "" 7 -1 "fail-closed-long" (nth 0 k) (nth 1 k) (nth 2 k)))
+         (lh (q/quic-parse-header lp 8)))
+    (check "fail-closed baseline accepts" (not (null (unprot-l1 c p 9 (len p) nil (nth 0 k) (nth 1 k) (nth 2 k)))))
+    (check "fail-closed unknown suite 0x1305" (null (unprot-l1 4869 p 9 (len p) nil (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed unknown suite 0" (null (unprot-l1 0 p 9 (len p) nil (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed short key" (null (unprot-l1 c p 9 (len p) nil (nth 0 ka) (nth 1 k) (nth 2 k))))
+    (check "fail-closed short hp key" (null (unprot-l1 c p 9 (len p) nil (nth 0 k) (nth 1 k) (nth 2 ka))))
+    (check "fail-closed AES-128 suite with 32 B hp key" (null (unprot-l1 (qc/cipher-aes-128-gcm) p 9 (len p) nil (nth 0 ka) (nth 1 ka) (nth 2 k))))
+    (check "fail-closed 8 B iv" (null (unprot-l1 c p 9 (len p) nil (nth 0 k) (sub (nth 1 k) 0 8) (nth 2 k))))
+    (check "fail-closed 16 B iv" (null (unprot-l1 c p 9 (len p) nil (nth 0 k) (cat (nth 1 k) "abcd") (nth 2 k))))
+    (check "fail-closed pnoff 0" (null (unprot-l1 c p 0 (len p) nil (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed negative pnoff" (null (unprot-l1 c p -4 (len p) nil (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed end past packet" (null (unprot-l1 c p 9 (fx+ (len p) 1) nil (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed empty packet" (null (unprot-l1 c "" 9 0 nil (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed short packet parsed as long" (null (unprot-l1 c p 9 (len p) t (nth 0 k) (nth 1 k) (nth 2 k))))
+    (check "fail-closed long packet parsed as short"
+      (and (not (null lh)) (null (unprot-l1 c lp (q/qhdr-pnoff lh) (q/qhdr-end lh) nil (nth 0 k) (nth 1 k) (nth 2 k)))))
+    (check "fail-closed legacy unprotect-raw 24 B key" (null (qc/unprotect-raw p 9 (len p) nil (sub (nth 0 k) 0 24) (nth 1 k) (nth 2 k) 1)))
+    15))
+
 ;; ============================================================================
 ;; 3. X25519MLKEM768 handshake codecs
 ;; ============================================================================
@@ -322,7 +355,7 @@
 ;; deterministic wire output for HW / ALIEN_NO_HW_AEAD=1 parity.
 (def- run-offline () -> (pair i64 str)
   (let* ((n (fx+ (test-block-vectors) (fx+ (test-rfc9001-vectors) (fx+ (test-legacy-parity)
-               (fx+ (test-ch-codec) (test-fragmentation))))))
+               (fx+ (test-ch-codec) (fx+ (test-unprotect-fail-closed) (test-fragmentation)))))))
          (w (cat (test-suite-packets (qc/cipher-aes-128-gcm) "AES-128-GCM")
                  (test-suite-packets (qc/cipher-aes-256-gcm) "AES-256-GCM")
                  (test-suite-packets (qc/cipher-chacha20-poly1305) "ChaCha20-Poly1305")

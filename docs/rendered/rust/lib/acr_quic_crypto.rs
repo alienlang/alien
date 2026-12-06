@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 1 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 1 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -301,11 +301,40 @@ pub mod acr_quic_crypto {
         protect_long_cipher(cipher_for_key(key), ptype, dcid, scid, token, pn, largest_acked, payload, key, iv, hp)
     }
 
+    /// True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+    /// matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+    // local
+    fn unprotect_args_ok(cipher: i64, pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String) -> bool {
+        let klen = quic_key_len(cipher);
+        (
+            (
+                (cipher == cipher_aes_128_gcm()) ||
+                ((cipher == cipher_aes_256_gcm()) || (cipher == cipher_chacha20_poly1305()))
+            ) &&
+            (
+                (key.len() == klen) &&
+                (
+                    (hp.len() == klen) &&
+                    (
+                        (iv.len() == 12) &&
+                        (
+                            (pnoff >= 1) &&
+                            (
+                                (al_wrap((pnoff + 20)) <= end) &&
+                                ((end <= pkt.len()) && al_eq(long, (!((al_at(pkt, 0) & 128) == 0))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+
     /// Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
     /// nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
     // local
     fn unprotect_core(cipher: i64, pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64, kp_ok: bool) -> Option<(i64, (String, i64))> {
-        if ((!(key.len() == quic_key_len(cipher))) || (al_wrap((pnoff + 20)) > end) || (end > pkt.len())) {
+        if (!(al_truthy(&(unprotect_args_ok(cipher, pkt, pnoff, end, long, key, iv, hp))))) {
             None
         } else {
             let mask = quic_hp_mask_for(cipher, hp, (&pkt[al_wrap((pnoff + 4))..al_wrap((pnoff + 20))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
@@ -333,8 +362,8 @@ pub mod acr_quic_crypto {
     /// True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
     /// strict additionally rejects a short header Key Phase of 1.
     // local
-    fn reserved_ok(b0: i64, strict: bool) -> bool {
-        if (!((b0 & 128) == 0)) {
+    fn reserved_ok(b0: i64, long: bool, strict: bool) -> bool {
+        if al_truthy(&(long)) {
             ((b0 & 12) == 0)
         } else {
             ((b0 & (if al_truthy(&(strict)) { 28 } else { 24 })) == 0)
@@ -354,7 +383,7 @@ pub mod acr_quic_crypto {
     /// Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
     pub fn unprotect_raw(pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64) -> Option<(i64, (String, i64))> {
         let r = unprotect_raw_any(pkt, pnoff, end, long, key, iv, hp, largest);
-        if (r.is_none() || (!(al_truthy(&(reserved_ok(tail(tail(r)), true)))))) {
+        if (r.is_none() || (!(al_truthy(&(reserved_ok(tail(tail(r)), long, true)))))) {
             None
         } else {
             r
@@ -365,7 +394,7 @@ pub mod acr_quic_crypto {
     /// Section 6) and rejects non-zero reserved bits; nil on any failure.
     pub fn unprotect_cipher(cipher: i64, pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64) -> Option<(i64, (String, i64))> {
         let r = unprotect_core(cipher, pkt, pnoff, end, long, key, iv, hp, largest, true);
-        if (r.is_none() || (!(al_truthy(&(reserved_ok(tail(tail(r)), None)))))) {
+        if (r.is_none() || (!(al_truthy(&(reserved_ok(tail(tail(r)), long, None)))))) {
             None
         } else {
             r
