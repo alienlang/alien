@@ -127,22 +127,21 @@
             (t ""))))
     (tuple args (if (equal name "am_wasm_destroy") "" "7f"))))
 
-;; Validate export names, kinds and linked types while collecting public roots.
-(def- export-roots ((b str) (p i64) (n i64) (expected (list str)) (roots (list i64)) (mem bool)
-                    (types (vec (tuple str str))) (ft (vec i64))) -> (list i64)
+;; Validate the exact export names, kinds and linked types.
+(def- check-exports ((b str) (p i64) (n i64) (expected (list str)) (mem bool)
+                     (types (vec (tuple str str))) (ft (vec i64))) -> bool
   (if (= n 0)
-    (progn (need (and mem (null expected) (= p (len b))) "export allowlist mismatch") roots)
+    (need (and mem (null expected) (= p (len b))) "export allowlist mismatch")
     (let* ((x (sized b p)) (name (at x 0)) (kind (byte b (at x 1))) (idx (leb b (+ (at x 1) 1))))
       (if (equal name "memory")
         (progn (need (and (not mem) (= kind 2) (= (at idx 0) 0)) "bad memory export")
-               (export-roots b (at idx 1) (- n 1) expected roots t types ft))
+               (check-exports b (at idx 1) (- n 1) expected t types ft))
         (progn
           (need (and (= kind 0) (includes name expected)) (cat "unexpected export: " name))
           (let ((sig (at types (at ft (at idx 0)))) (want (abi-type name)))
             (need (and (equal (s/bytes-to-hex (at sig 0)) (at want 0))
                        (equal (s/bytes-to-hex (at sig 1)) (at want 1))) (cat "wrong export signature: " name)))
-          (export-roots b (at idx 1) (- n 1) (without name expected)
-                        (cons (at idx 0) roots) mem types ft))))))
+          (check-exports b (at idx 1) (- n 1) (without name expected) mem types ft))))))
 
 ;; Get the largest branch label, including the default, without retaining it.
 (def- max-label ((b str) (p i64) (n i64) (high i64)) -> (tuple i64 i64)
@@ -284,18 +283,19 @@
 ;; Re-audit changed instructions before adding a new compiler/core witness.
 (def- linked-witnesses ((dev bool)) -> (map str str)
   (let ((base
-          (map "am_layout_run" "cd5d490881a459929209b26071c4ac68575c402438777bc32ec3e4d54740a4c4"
+          (map "am_layout_run" "c34cea9befbcc2534520f690d7efccc534141d927a3d0aace11fc05364725c99"
                "conf_val" "7e8b6e0196419b490e619e90d897b44cbfb780a9bcc9583f10db4448aaff0d06"
                "lay_assign_h" "3647a7645adfa771f1f330205d8973fb28196751eccca5cabe38621e2142406a"
                "lay_assign_w" "1b9595715da91adc6ba8016c988150345e7e62396abf432ac8b21012bf9f29a3"
                "lay_build_roots" "bc5f83200b07eb0a93ed479435b4406ac696291ce2235aa0c52653e6fae2d99a"
-               "lay_fill" "d9cfd1422ecf08b8f84340366100b8e6f4a009a94eee607f3d8c8c82cdb70841"
+               "lay_fill" "e27f15f1a39eaf0b791b17775ceb793b2334df01488b42dae295378a2fc066ec"
+               "lay_fill_children" "21822f337f602985e61de3592b586914c387f8d0d2c89b252e9f13cda63ccd09"
                "lay_intrinsic_h" "20f822ebe9f67998845940355749b18a59dde65b8072276591f5112d6a97b56f"
                "lay_intrinsic_w" "ed40fa5f9002e2bad0cc99859a2532f901e0252441d3a869ee52851fc214cf69"
                "lay_lists" "3b352eeaf609c93169dd7b37ab15f1922ae91409cea601b227deef09b9e89c7b"
                "lay_round1" "c4399b0363146cb425c397628c1c01c5cddd4baf4c3f46284652d8f3a5ff8a22"
                "lay_round2" "b7a6d3f9b878beea3db78a39983d765d3836aae02611dcaf52c055724abfaa09"
-               "rec_match_children" "a38770ebe512e2d9a21b748404a17b0da8e81e9e618b38d431bb3a2e9b4ea745"
+               "rec_match_children" "e9182c0c04f90855da75447d5370c8ad0d19ecc3aad46233412fb202e94f344d"
                "rec_postorder_from" "a96981ba9aa5649fbc27a1b5efccadcf82a23e9cdc9b54a241107e8bf699f32e"
                "rec_preorder_from" "7863a576e57ce43ad96a0645cba6a1a99a55d110d3f98f59ba2e2cf16d3d4eba"
                "val_eq_rec" "832f6c4651a8e9e67373e19ae343f71b0bd60a7b93b493c27efcd4cb42086abb")))
@@ -329,6 +329,7 @@
            (edges (scan-body b (at frame 2) id frame nil (map) types ft table 0 nil))
            (name (get-or names id ""))
            (left2 (check-witness proofs left name b entry names)))
+      (need (or (not (has edges id)) (has proofs name)) (cat "unaudited recursive edge: " name))
       (bodies code (at item 1) (- n 1) types ft table
               (cons (tuple (at frame 0) (map-keys edges)) out) names proofs left2))))
 
@@ -339,7 +340,7 @@
   (cond
     ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
     ((equal name "val_eq_rec") 258)
-    ((includes name '("lay_fill" "lay_round1" "lay_intrinsic_w" "lay_assign_w" "lay_round2" "lay_intrinsic_h" "lay_assign_h")) 258)
+    ((includes name '("lay_round1" "lay_intrinsic_w" "lay_assign_w" "lay_round2" "lay_intrinsic_h" "lay_assign_h")) 258)
     ((includes name '("rec_match_children" "rec_preorder_from" "rec_postorder_from")) 260)
     (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
 
@@ -347,10 +348,10 @@
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "61bb927a350db051c3203ba3efacf92d8be561ab743b62b1f8659fb4364a0b7c")
-        (tuple "am_reconcile.c" "018d45a431a3a87196035296da6c2c269ebf7a9653fbb64e6aab066fde2d5345")
-        (tuple "am_vm.c" "cb9e1a8c69f2e60df6c60f08a5050792a0246d6ba6523c04c4a6465dfc8f9179")
-        (tuple "am_codec.c" "4c603fa2109d346910ae0e5f6056ca4d53a10dab725292a872ce50cee7fd257b")))
+  (list (tuple "am_layout.c" "f8b5d5339021eb8962170c35a77fe8102a76656408486e524bfdffc7f9bba556")
+        (tuple "am_reconcile.c" "4d6237b2fe28887255af4587a25aa267e01017710c340b8f151707ae44d81680")
+        (tuple "am_vm.c" "cfe854f76b9020659d8af2eae04eff812293b70b2210fb6afb5b0a95349165d2")
+        (tuple "am_codec.c" "3b18d7f49ed9bd3e8c4638d6308a6a45a480344bd413a2f2cf659a28a3021d91")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
@@ -359,8 +360,28 @@
       (need (equal (s/bytes-to-hex (sha256 bytes)) (at pin 1)) (cat "re-audit recursion after changing " name))
       (check-bound-sources core (cdr pins)))))
 
-;; Calculate longest simultaneous native frame usage. Only reviewed direct
-;; self recursion is collapsible; every other cycle fails, even off the roots.
+;; The layout cycle's two linked names were checked exactly once in bodies.
+(def- named-id ((ids (list i64)) (names (map i64 str)) (want str)) -> i64
+  (need (not (null ids)) (cat "missing layout cycle member: " want))
+  (if (equal (get-or names (car ids) "") want) (car ids) (named-id (cdr ids) names want)))
+
+;; M1's lay_fill no longer inlines lay_fill_children at -Os. The pinned
+;; bodies allow only guarded descent: fill checks depth <= 256 before calling
+;; children, which increments it before calling fill. Root and row producers
+;; start at 1 and parent depth + 1. Charge 258 of each frame (including the
+;; possible guard failure), and retain both members' outgoing calls.
+(def- collapse-fill ((graph (vec (tuple i64 (list i64)))) (names (map i64 str))) -> (vec (tuple i64 (list i64)))
+  (let* ((ids (map-keys names)) (fill (named-id ids names "lay_fill"))
+         (children (named-id ids names "lay_fill_children"))
+         (f (at graph fill)) (c (at graph children)) (fc (at f 1)) (cc (at c 1)))
+    (need (and (includes children fc) (includes fill cc) (not (includes fill fc)) (not (includes children cc)))
+          "unexpected layout recursion shape")
+    (put (put graph fill (tuple (* 258 (+ (at f 0) (at c 0)))
+                                (append (without children fc) (without fill cc))))
+         children (tuple 0 (list fill)))))
+
+;; Calculate longest simultaneous native frame usage on the collapsed graph.
+;; Only witnessed self recursion is bounded; all other cycles fail.
 (def- depth ((id i64) (graph (vec (tuple i64 (list i64)))) (names (map i64 str))
              (active (map i64 bool)) (memo (map i64 i64))) -> (tuple i64 (map i64 i64))
   (need (< id (len graph)) "invalid function index")
@@ -394,7 +415,6 @@
          (funcs (get parts 3)) (nf (leb funcs 0)) (ft (indexes funcs (at nf 1) (at nf 0) nil))
          (fn-types (apply vec (at ft 0)))
          (ex (get parts 7)) (ne (leb ex 0))
-         (roots (export-roots ex (at ne 1) (at ne 0) (expected-exports dev) nil nil sig fn-types))
          (table (table-targets (get-or parts 4 "") (get-or parts 9 "")))
          (code (get parts 10)) (nc (leb code 0))
          (names (name-map (get-or parts 0 "") 0)))
@@ -402,10 +422,11 @@
     (need (and (= (byte g 0) 1) (= (byte g 1) 127) (= (byte g 2) 1) (= (byte g 3) 65)
                (= (stack-constant g 4) 262144) (= (byte g p) 11) (= (+ p 1) (len g))) "expected one 256 KiB stack-pointer global")
     (need (and (= (at nf 0) (at nc 0)) (= (at ft 1) (len funcs))) "function/code count mismatch")
+    (check-exports ex (at ne 1) (at ne 0) (expected-exports dev) nil sig fn-types)
     (let* ((proofs (linked-witnesses dev))
-           (graph (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs))
-           (all (longest (all-ids (len graph) nil) graph names (map) (map) 0))
-           (max-stack (at (longest roots graph names (map) (at all 1) 0) 0)))
+           (linked (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs))
+           (graph (collapse-fill linked names))
+           (max-stack (at (longest (all-ids (len graph) nil) graph names (map) (map) 0) 0)))
       (need (<= max-stack 196608) (cat "stack budget exceeded: " (str max-stack)))
       max-stack)))
 
@@ -433,15 +454,6 @@
     (if (= (at r 0) 0) (at r 1)
       (error (cat "build_wasm: " (car argv) " failed\n" (at r 1) (at r 2))))))
 
-;; A profile constant alone is insufficient: the core must enforce it.
-(def- profile-flag ((cc str) (core str)) -> (list str) !exec
-  (let ((r (sh/exec-cmd (list cc "--target=wasm32" "-std=c11" "-ffreestanding" (cat "-I" core)
-                             "-x" "c" "-fsyntax-only" "-")
-                        (cat "#include \"am_runtime.h\"\n"
-                             "_Static_assert(AM_PROFILE_UI_V1 == 2, \"profile ID\");\n"
-                             "void probe(void) { (void)&am_app_init_with_config_profile; }\n"))))
-    (if (= (at r 0) 0) (list "-DAM_WASM_HAS_PROFILES") nil)))
-
 ;; Compile each object with the same target, warnings and freestanding flags.
 (def- compile-files ((sources (list str)) (flags (list str)) (tmp str) (out (list str))) -> (list str) !exec
   (if (null sources) (reverse out)
@@ -457,8 +469,8 @@
          (src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") engine)))
          (flags (append (list cc "--target=wasm32" "-std=c11" "-Os" "-ffreestanding" "-fno-builtin"
                               "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                              "-DAM_NO_HOST_ALLOC" (cat "-I" core))
-                        (if dev nil (list "-DALIEN_MOBILE_RELEASE")) (profile-flag cc core)))
+                              "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" (cat "-I" core))
+                        (if dev nil (list "-DALIEN_MOBILE_RELEASE"))))
          (file (if dev "alien_mobile_vm_dev.wasm" "alien_mobile_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
