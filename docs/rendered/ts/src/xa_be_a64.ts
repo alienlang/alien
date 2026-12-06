@@ -1670,6 +1670,18 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     {
       return xaBeA64Dproc2Word(134282240n, a2, a3, a1);
     }
+    case sym("dmb-oshld"):
+    {
+      return 3573756351n;
+    }
+    case sym("dmb-osh"):
+    {
+      return 3573756863n;
+    }
+    case sym("dmb-ishld"):
+    {
+      return 3573758399n;
+    }
     case sym("dmb-ish"):
     {
       return 3573758911n;
@@ -1677,6 +1689,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     case sym("dsb-ish"):
     {
       return 3573758879n;
+    }
+    case sym("dsb-sy"):
+    {
+      return 3573759903n;
     }
     case sym("isb"):
     {

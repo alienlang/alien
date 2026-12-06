@@ -3505,21 +3505,7 @@ pub fn xa_be_x64_lower_inst_op_lf(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
     } else if (opstr == "l.fcmp") {
         xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "l.fence") {
-        let ord = {
-            let h = xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord");
-            if h.is_none() {
-                "sc"
-            } else {
-                tail(h).to_string()
-            }
-        };
-        if ((ord == "sc") || (ord == "acqrel")) {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![4, 11, 0], __th_1);
-            xa_be_x64_emit(vec![73, 5, xa_be_x64_fr_tmp2(fr), 11], __th_2)
-        } else {
-            st
-        }
+        xa_be_x64_emit_fence(ins, args, fr, st)
     } else {
         panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
     }
@@ -3892,7 +3878,7 @@ pub fn xa_be_x64_lower_inst_op_lt(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
 
 /// `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 pub fn xa_be_x64_lower_inst_op_ls(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val, c2: Val, args: Val, dsts: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, has_d0: Val, d0: Val, d0_ty: Val, d0_xloc: Val) -> Val {
-    if (opstr == "l.store") {
+    if ((opstr == "l.store") || (opstr == "l.store.vol")) {
         xa_be_x64_emit_store(args, None, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "l.sub") {
         xa_be_x64_emit_alu_gpr(

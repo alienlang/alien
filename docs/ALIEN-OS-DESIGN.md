@@ -195,7 +195,7 @@ Allow a Typed Alien-S module (`xa-air-rt-s-expand-mod forms`) to declare `struct
 
 ### 3.2 Phase S2 Roadmap (Future Bare-Metal Enablement)
 - Freestanding targets (`--target x86_64-none`, `--target aarch64-none`) with linker layout control and zero hosted runtime/CLI linkage.
-- `volatile` aligned MMIO slice views (`(slice u32 vol)`, `(slice u64 vol)`) lowering to `l.load.vol` / `l.store.vol`, plus atomic slice ops (`cas-u64!`, `load-acq-u64`, `store-rel-u64`) and SWAR ISR-safe `popcnt` fallback.
+- [Checked volatile MMIO accessors and hardware fences](ALIEN-S.md#checked-mmio-and-hardware-fences) on byte slices lower to `l.load.vol` / `l.store.vol` and `l.fence`. Atomic slice ops (`cas-u64!`, `load-acq-u64`, `store-rel-u64`) and a SWAR ISR-safe `popcnt` fallback remain follow-up work.
 - Privileged ISA intrinsics & interrupt-handler `attrs (isr)` calling convention (`iretq`/`eret`, `-mno-red-zone`, explicit FP/SIMD save, `swapgs`/`TPIDR_EL1`).
 - Lean 4 extractor frontend for Typed Alien-S modules.
 

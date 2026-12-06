@@ -8571,6 +8571,36 @@ def xav_air_neg_group_38() -> list[Any]:
             [20, 1515870755],
             [12, 4, 24],
             [9, "rt_err_type"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-3",
+            "xfn_s2_684",
+            0,
+            True,
+            [0, "xfn_s2_684"],
+            [1, 0, 7],
+            [186, 3],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-float",
+            "xfn_s2_685",
+            0,
+            True,
+            [0, "xfn_s2_685"],
+            [1, 0, 7],
+            [186, 1.5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-extra-arg",
+            "xfn_s2_686",
+            0,
+            True,
+            [0, "xfn_s2_686"],
+            [1, 0, 7],
+            [186, 1, 2],
+            [21]
         )
     ]
 

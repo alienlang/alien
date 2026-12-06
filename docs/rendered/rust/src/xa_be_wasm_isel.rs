@@ -2115,7 +2115,7 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
                 cons(xa_be_wasm_set(d0, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))
             }
         ),
-        ("l.load"("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(ins, fx, mc, acc)),
+        ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(ins, fx, mc, acc)),
         ("l.store"("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store(ins, fx, mc, acc)),
         "l.loadx"(xa_be_wasm_emit_loadx(ins, fx, mc, acc)),
         "l.storex"(xa_be_wasm_emit_storex(ins, fx, mc, acc)),
@@ -2181,7 +2181,14 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         "l.rotr32"(xa_be_wasm_emit_rotr32(ins, fx, mc, acc)),
         "l.cycles"(xa_be_wasm_emit_nullary_call(ins, "rt_wasm_clock_ns", xa_obj_wasm_i64_const(1, None), fx, mc, acc)),
         "l.cpu.has"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)),
-        ("l.fence"("l.spin-hint", "l.icache.flush", "v.zeroupper"))(cons(acc, mc)),
+        "l.fence"(
+            if al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) {
+                panic!("{}", "unsupported on wasm32: native hardware I/O fence")
+            } else {
+                cons(acc, mc)
+            }
+        ),
+        ("l.spin-hint"("l.icache.flush", "v.zeroupper"))(cons(acc, mc)),
         "l.sys"(xa_be_wasm_emit_sys(ins, bi, ii, fx, mc, acc)),
         ("call"("call.u", "call.rt"))(xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc)),
         "call.clo"("h.mv.call")(xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc)),
@@ -2775,7 +2782,10 @@ pub fn xa_be_wasm_op_supported_p(op: Val) -> Val {
                                                                     (op.len() >= 2) &&
                                                                     (
                                                                         ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "l.") &&
-                                                                        ((!xa_air_op_info(op).is_none()) && (!(op == "l.alloca.dyn")))
+                                                                        (
+                                                                            (!xa_air_op_info(op).is_none()) &&
+                                                                            ((!(op == "l.alloca.dyn")) && ((!(op == "l.load.vol")) && (!(op == "l.store.vol"))))
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -2839,7 +2849,7 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
         let ins = xa_air_v_inst_at(insts, i);
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
-        let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
+        let m = (if (!al_truthy(&(xa_be_wasm_op_supported_p(op)))) { concat("AIR-L op ", op) } else { (if ((op == "l.fence") && al_truthy(&(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))))) { "native hardware I/O fence" } else { (if (op == "call.ext.raw") { concat("native-only call.ext.raw ", xa_air_v_op_arg1(head(args)).to_string()) } else { (if (op == "call.ext") { {
             let s = xa_air_v_op_arg1(head(args)).to_string();
             let imp = mc.get("imports").get(s);
             if (imp.is_none() ||
@@ -2868,7 +2878,7 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
             concat("closure of ", xa_air_v_callee_name(args))
         } else {
             None
-        } } else { None }) }) }) }) }) });
+        } } else { None }) }) }) }) }) }) });
         if (!m.is_none()) {
             m
         } else {

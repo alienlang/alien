@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 42 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1759,6 +1759,7 @@ fn xa_be_a64_selftest_encoder_bit_pattern_spot() -> Val {
     };
     let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
     let _rotate_check = xa_be_a64_rotate_selftest();
+    let _mmio_check = xa_be_a64_mmio_selftest();
     let _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest();
     let _r11_peep_check = if _r11_peep_fail.is_none() {
         true
@@ -3883,6 +3884,97 @@ pub fn xa_be_a64_rotate_selftest() -> Val {
         true
     } else {
         panic!("{}", "a64 selftest: 64-bit rotate idiom (ror/EXTR) regression");
+    }
+}
+
+/// Count non-x29/non-x28 64-bit loads (`ldr-x`/`ldur-x`) or stores (`str-x`/`stur-x`) in an AArch64 IR list.
+// local
+fn xa_be_a64_st_nonfp_mem_cnt(ir: Val, store_p: Val, n: Val) -> Val {
+    if ir.is_none() {
+        n
+    } else {
+        let ins = head(ir);
+        let op = head(ins);
+        let rn = (if (pairp(tail(ins)) && pairp(tail(tail(ins)))) { nth(2, ins) } else { -1 });
+        let hit = if al_truthy(&(if al_truthy(&(store_p)) {
+                (al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x")))
+            } else {
+                (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x")))
+            })) {
+            ((!(rn == 29)) && (!(rn == 28)))
+        } else {
+            None
+        };
+        xa_be_a64_st_nonfp_mem_cnt(tail(ir), store_p, (if al_truthy(&(hit)) { al_wrap((n + 1)) } else { n }))
+    }
+}
+
+/// Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences.
+pub fn xa_be_a64_mmio_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_mmio_selftest_src());
+    let full = if al_truthy(&(head(pr))) {
+        xa_be_a64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true)
+    } else {
+        xa_air_err("mmio parse")
+    };
+    let fast = if al_truthy(&(head(pr))) {
+        xa_be_a64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), true, true)
+    } else {
+        xa_air_err("mmio parse")
+    };
+    let fi = (if al_truthy(&(xa_air_err_p(full))) { None } else { nth(0, tail(full)) });
+    let ai = (if al_truthy(&(xa_air_err_p(fast))) { None } else { nth(0, tail(fast)) });
+    let rw32 = (if fi.is_none() { None } else { nth(0, fi) });
+    let rw64 = (if fi.is_none() { None } else { nth(1, fi) });
+    let pair64 = (if fi.is_none() { None } else { nth(2, fi) });
+    let leg = (if fi.is_none() { None } else { nth(3, fi) });
+    let rw32_f = (if ai.is_none() { None } else { nth(0, ai) });
+    let rw64_f = (if ai.is_none() { None } else { nth(1, ai) });
+    if ((!al_truthy(&(xa_air_err_p(full)))) &&
+        (!al_truthy(&(xa_air_err_p(fast)))) &&
+        (al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("str-w")))) ||
+            al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("stur-w"))))) &&
+        (al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("ldr-w")))) ||
+            al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("ldur-w"))))) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("dmb-osh")))) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("dmb-oshld")))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("dmb-ish")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("dmb-ishld")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw32, sym("dsb-sy")))))) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-osh")))) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-oshld")))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-ish")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw32_f, sym("dmb-ishld")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw32_f, sym("dsb-sy")))))) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(rw64, sym("dsb-sy")))) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(rw64_f, sym("dsb-sy")))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw64, sym("dmb-osh")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw64, sym("dmb-oshld")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw64, sym("dmb-ish")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw64, sym("dmb-ishld")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(rw64, sym("stp-off")))))) &&
+        (xa_be_a64_st_nonfp_mem_cnt(rw64, true, 0) == 2) &&
+        (xa_be_a64_st_nonfp_mem_cnt(rw64, None, 0) == 2) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(pair64, sym("ldp-off")))))) &&
+        (xa_be_a64_st_nonfp_mem_cnt(pair64, None, 0) == 2) &&
+        al_truthy(&(xa_be_a64_ir_has_op_p(leg, sym("dmb-ish")))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(leg, sym("dmb-osh")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(leg, sym("dmb-oshld")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(leg, sym("dmb-ishld")))))) &&
+        (!(al_truthy(&(xa_be_a64_ir_has_op_p(leg, sym("dsb-sy")))))) &&
+        al_truthy(&(xa_be_a64_rcs_known_op_p(sym("dmb-oshld")))) &&
+        al_truthy(&(xa_be_a64_rcs_known_op_p(sym("dmb-osh")))) &&
+        (xa_be_a64_chk_one_inst(vec![sym("dmb-oshld")], 0, None)).is_none() &&
+        (xa_be_a64_chk_one_inst(vec![sym("dmb-osh")], 0, None)).is_none() &&
+        (xa_be_a64_chk_one_inst(vec![sym("dsb-sy")], 0, None)).is_none() &&
+        (xa_be_a64_inst_word(vec![sym("dmb-oshld")], 0, None) == 3573756351) &&
+        (xa_be_a64_inst_word(vec![sym("dmb-osh")], 0, None) == 3573756863) &&
+        (xa_be_a64_inst_word(vec![sym("dmb-ishld")], 0, None) == 3573758399) &&
+        (xa_be_a64_inst_word(vec![sym("dmb-ish")], 0, None) == 3573758911) &&
+        (xa_be_a64_inst_word(vec![sym("dsb-sy")], 0, None) == 3573759903)) {
+        true
+    } else {
+        panic!("{}", "a64 selftest: MMIO volatile load/store and hardware I/O fence regression");
     }
 }
 

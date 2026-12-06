@@ -918,8 +918,8 @@ function xavAmirRtDataLblP(lbl) {
 
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
- * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183;
- * rejects Win64 page probe 182); label-bearing ops route to `xav-amir-check-inst-labels`, others straight to `xav-check-inst-bounds`.
+ * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
+ * I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
  */
 /** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
 function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP) {
@@ -930,12 +930,14 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 183n) ||
+      (op > 186n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
-      (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..183: " + al_str(op));
+      (op === 182n) ||
+      (op === 184n) ||
+      (op === 185n))) {
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..186: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1203,6 +1205,14 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
             return (fnName + "@" + al_str(idx) + ": rotate immediate out of 0..63 in op 183");
           }
         }
+        case 186n:
+        {
+          if (((alen === 2n) && al_truthy(fixnump(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 2n))) {
+            return null;
+          } else {
+            return (fnName + "@" + al_str(idx) + ": fence kind out of 0..2 in op 186");
+          }
+        }
         default:
         {
           return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries);
@@ -1417,6 +1427,7 @@ function xavAmirRwMasks(ins) {
       return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 150n:
+    case 186n:
     {
       return [0n, 0n, 0n, 0n];
     }

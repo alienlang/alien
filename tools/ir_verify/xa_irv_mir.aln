@@ -277,16 +277,17 @@
           (xav-amir-rt-data-global-p lbl c3)))))
 
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
-;; Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183;
-;; rejects Win64 page probe 182); label-bearing ops route to `xav-amir-check-inst-labels`, others straight to `xav-check-inst-bounds`.
+;; Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
+;; I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
                                      (code-lbls xai-str-set) (strict-p bool))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 183) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..183: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 186) (fx= op 146) (fx= op 147) (fx= op 149)
+              (fx= op 182) (fx= op 184) (fx= op 185))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..186: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -379,6 +380,9 @@
           (183
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 63))
              nil (cat fn-name "@" (str idx) ": rotate immediate out of 0..63 in op 183")))
+          (186
+           (if (and (fx= alen 2) (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 2))
+             nil (cat fn-name "@" (str idx) ": fence kind out of 0..2 in op 186")))
           (else (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))))))
 
 ;; Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds via O(1) `case op` dispatch.
@@ -502,7 +506,7 @@
       (144 (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins))) 0 0 0))
       (145 (values (xav-bitm (xav-i3 ins)) (xav-bitm (xav-i2 ins)) 0 0))
       (148 (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
-      (150 (values 0 0 0 0))
+      ((150 186) (values 0 0 0 0))
       (else (xav-inst-rw-masks ins)))))
 
 ;; Memory access classification extending xav-mem-access-info for R5 opcodes 142..144

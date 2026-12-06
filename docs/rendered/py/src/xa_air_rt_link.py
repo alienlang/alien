@@ -1223,7 +1223,11 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc))
             elif (al_equal(hd, "sdiv") or al_equal(hd, "udiv") or al_equal(hd, "srem") or al_equal(hd, "urem")):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
-            elif (al_equal(hd, "xa-s-byte-at") or al_equal(hd, "xa-s-load-u64") or al_equal(hd, "xa-s-byte-put")):
+            elif (al_equal(hd, "xa-s-byte-at") or
+                al_equal(hd, "xa-s-load-u64") or
+                al_equal(hd, "xa-s-byte-put") or
+                al_equal(hd, "xa-s-mmio-load") or
+                al_equal(hd, "xa-s-mmio-put")):
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
             elif (al_equal(hd, "xa-s-load-w") or al_equal(hd, "xa-s-put-w")):
                 mode = xa_air_rt_kw_str(nth(3, form))
@@ -1234,7 +1238,7 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                     if (al_equal(mode, "none") and (al_equal(hd, "xa-s-load-w") or al_num_eq(w, 8)))
                     else cons("rt_prim_oob", acc)
                 ))
-            elif al_equal(hd, "xa-s-call-leaf"):
+            elif (al_equal(hd, "xa-s-call-leaf") or al_equal(hd, "xa-s-call-leaf-sync")):
                 nm = xa_air_rt_lbl_str(nth(1, form))
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (cons(nm, acc) if stringp(nm) else acc))
             elif al_equal(hd, "trap"):
