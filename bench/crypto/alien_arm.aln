@@ -1,0 +1,231 @@
+;;; bench/crypto/alien_arm.aln -- Alien -O2 arm for the classical + PQC crypto benchmark suite
+;;; Usage: alien_arm --call main --args '("<action>")'
+;;; Actions: verify | <workload>, where <workload> is one of the 14 names in `workloads` below.
+;;; Every workload is a deterministic loop whose final output is hashed by `verify`, so the exact
+;;; loop that is timed is the loop that is cross-checked bit-for-bit against OpenSSL and Go.
+
+(import result :as res)
+(import exp.crypto :as c)
+(import exp.crypto_sha3 :as sha3)
+(import exp.x509_crypto :as x5)
+(import exp.crypto_mlkem :as kem)
+(import exp.crypto_mldsa :as dsa)
+
+;; Unwrap a Result or abort on an unexpected benchmark error.
+(def- (ok! a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "alien_arm: " e)))))
+
+;; Abort unless a verification predicate held, so a broken verifier can never be timed as fast.
+(def- must ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "alien_arm: verification failed: " what))))
+
+;; Build a deterministic byte string with byte[i] = (i * mul + add) & 255 (shared with every arm).
+(def- gen-loop ((i i64) (n i64) (mul i64) (add i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (gen-loop (fx+ i 1) n mul add (strbuf-push-byte! sb (fxand (fx+ (fx* i mul) add) 255)))))
+
+;; Return the n-byte deterministic input pattern for (mul, add).
+(def- gen ((n i64) (mul i64) (add i64)) -> str
+  (gen-loop 0 n mul add (strbuf-new n)))
+
+;; Return the 32-byte all-zero string used to pad the X25519 RFC 7748 starting point.
+(def- zeros ((n i64)) -> str
+  (gen n 0 0))
+
+;; Fixed per-workload iteration counts (identical in baseline_openssl.c and baseline_go.go).
+(def- iters ((w str)) -> i64
+  (cond
+    ((equal w "aes128gcm_16k") 20000)
+    ((equal w "chacha20poly1305_16k") 10000)
+    ((equal w "sha256_64k") 10000)
+    ((equal w "sha3_256_16k") 2000)
+    ((equal w "x25519") 1000)
+    ((or (equal w "ed25519_sign") (equal w "ed25519_verify")) 1000)
+    ((or (equal w "p256_sign") (equal w "p256_verify")) 1000)
+    ((equal w "mlkem768_keygen") 1000)
+    ((or (equal w "mlkem768_encaps") (equal w "mlkem768_decaps")) 1000)
+    ((equal w "mldsa65_sign") 100)
+    ((equal w "mldsa65_verify") 300)
+    (t (error (cat "unknown workload: " w)))))
+
+;; AES-128-GCM chain: each round seals the previous ciphertext and opens it back, returning the last ct||tag.
+(def- aes-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
+  (if (fx>= i n)
+    last
+    (let* ((ct (bytes-aes128-gcm-seal key nonce aad pt))
+           (back (bytes-aes128-gcm-open key nonce aad ct)))
+      (must (and (stringp back) (fx= (len back) (len pt))) "aes128gcm open")
+      (aes-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
+
+;; ChaCha20-Poly1305 chain with the same structure as aes-loop.
+(def- chacha-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
+  (if (fx>= i n)
+    last
+    (let* ((ct (bytes-chacha20-poly1305-seal key nonce aad pt))
+           (back (bytes-chacha20-poly1305-open key nonce aad ct)))
+      (must (and (stringp back) (fx= (len back) (len pt))) "chacha20poly1305 open")
+      (chacha-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
+
+;; Hash the fixed buffer n times with the SHA-NI `sha256` builtin, returning the last digest.
+(def- sha256-loop ((i i64) (n i64) (buf str) (last str)) -> str
+  (if (fx>= i n) last (sha256-loop (fx+ i 1) n buf (sha256 buf))))
+
+;; Hash the fixed buffer n times with SHA3-256, returning the last digest.
+(def- sha3-loop ((i i64) (n i64) (buf str) (last str)) -> str
+  (if (fx>= i n) last (sha3-loop (fx+ i 1) n buf (sha3/sha3-256 buf))))
+
+;; RFC 7748 section 5.2 iteration: (k, u) <- (X25519(k, u), k); 1,000 rounds has a published answer.
+(def- x25519-loop ((i i64) (n i64) (k str) (u str)) -> str
+  (if (fx>= i n) k (x25519-loop (fx+ i 1) n (ok! (c/x25519 k u)) k)))
+
+;; Ed25519 sign chain: each signature becomes the next message.
+(def- ed-sign-loop ((i i64) (n i64) (seed str) (msg str)) -> str
+  (if (fx>= i n) msg (ed-sign-loop (fx+ i 1) n seed (ok! (c/ed25519-sign seed msg)))))
+
+;; Verify one fixed Ed25519 signature n times, failing closed on any rejection.
+(def- ed-verify-loop ((i i64) (n i64) (pk str) (msg str) (sig str)) -> str
+  (if (fx>= i n)
+    sig
+    (progn
+      (must (c/ed25519-verify pk msg sig) "ed25519 verify")
+      (ed-verify-loop (fx+ i 1) n pk msg sig))))
+
+;; RFC 6979 ECDSA P-256/SHA-256 sign chain: each r||s becomes the next message.
+(def- p256-sign-loop ((i i64) (n i64) (priv str) (msg str)) -> str
+  (if (fx>= i n)
+    msg
+    (let ((rs (ok! (x5/p256-sign priv msg))))
+      (p256-sign-loop (fx+ i 1) n priv (cat (car rs) (cdr rs))))))
+
+;; Verify one fixed P-256 signature n times, failing closed on any rejection.
+(def- p256-verify-loop ((i i64) (n i64) (pub str) (msg str) (r-val int) (s-val int) (sig str)) -> str
+  (if (fx>= i n)
+    sig
+    (progn
+      (must (ok! (x5/p256-verify pub 'sha256 msg r-val s-val)) "p256 verify")
+      (p256-verify-loop (fx+ i 1) n pub msg r-val s-val sig))))
+
+;; ML-KEM-768 keygen chain: d for the next round is the first 32 bytes of the previous ek.
+(def- kem-keygen-loop ((i i64) (n i64) (d str) (z str) (ek str)) -> str
+  (if (fx>= i n)
+    ek
+    (let ((nek (kem/kemkeys-ek (ok! (kem/mlkem768-keygen-internal d z)))))
+      (kem-keygen-loop (fx+ i 1) n (sub nek 0 32) z nek))))
+
+;; ML-KEM-768 encaps chain: the shared secret of one round is the message m of the next.
+(def- kem-encaps-loop ((i i64) (n i64) (ek str) (m str) (out str)) -> str
+  (if (fx>= i n)
+    out
+    (let* ((e (ok! (kem/mlkem768-encaps-internal ek m)))
+           (ss (kem/kemenc-ss e)))
+      (kem-encaps-loop (fx+ i 1) n ek ss (cat (kem/kemenc-ct e) ss)))))
+
+;; Decapsulate one fixed ML-KEM-768 ciphertext n times, checking the honest shared secret each round.
+(def- kem-decaps-loop ((i i64) (n i64) (dk str) (ct str) (want str)) -> str
+  (if (fx>= i n)
+    want
+    (progn
+      (must (equal (ok! (kem/mlkem768-decaps dk ct)) want) "mlkem768 decaps")
+      (kem-decaps-loop (fx+ i 1) n dk ct want))))
+
+;; Deterministic (rnd = 0^32) ML-DSA-65 sign chain with empty context: each signature is the next message.
+(def- dsa-sign-loop ((i i64) (n i64) (xi str) (msg str)) -> str
+  (if (fx>= i n) msg (dsa-sign-loop (fx+ i 1) n xi (ok! (dsa/mldsa-sign-deterministic 65 xi msg "")))))
+
+;; Verify one fixed ML-DSA-65 signature n times, failing closed on any rejection.
+(def- dsa-verify-loop ((i i64) (n i64) (pk str) (msg str) (sig str)) -> str
+  (if (fx>= i n)
+    sig
+    (progn
+      (must (dsa/mldsa-verify 65 pk msg "" sig) "mldsa65 verify")
+      (dsa-verify-loop (fx+ i 1) n pk msg sig))))
+
+;; Shared fixed message for all signature workloads.
+(def- msg0 () -> str
+  (gen 64 37 7))
+
+;; Run the symmetric and hash workloads for n iterations and return their final output bytes.
+(def- run-sym ((w str) (n i64)) -> str
+  (let ((pt (gen 16384 131 17))
+        (aad (gen 16 37 3)))
+    (cond
+      ((equal w "aes128gcm_16k") (aes-loop 0 n (gen 16 37 1) (gen 12 37 2) aad pt ""))
+      ((equal w "chacha20poly1305_16k") (chacha-loop 0 n (gen 32 37 4) (gen 12 37 5) aad pt ""))
+      ((equal w "sha256_64k") (sha256-loop 0 n (gen 65536 131 17) ""))
+      (t (sha3-loop 0 n pt "")))))
+
+;; Run the elliptic-curve workloads for n iterations and return their final output bytes.
+(def- run-ec ((w str) (n i64)) -> str
+  (let ((seed (gen 32 37 6))
+        (priv (gen 32 37 8)))
+    (cond
+      ((equal w "x25519")
+       (let ((nine (cat (bytes-byte 9) (zeros 31))))
+         (x25519-loop 0 n nine nine)))
+      ((equal w "ed25519_sign") (ed-sign-loop 0 n seed (msg0)))
+      ((equal w "ed25519_verify")
+       (ed-verify-loop 0 n (ok! (c/ed25519-public-key seed)) (msg0) (ok! (c/ed25519-sign seed (msg0)))))
+      ((equal w "p256_sign") (p256-sign-loop 0 n priv (msg0)))
+      (t
+       (let ((rs (ok! (x5/p256-sign priv (msg0)))))
+         (p256-verify-loop 0 n (ok! (x5/p256-public-key priv)) (msg0)
+                           (x5/bytes->uint (car rs)) (x5/bytes->uint (cdr rs)) (cat (car rs) (cdr rs))))))))
+
+;; Run the post-quantum workloads for n iterations and return their final output bytes.
+(def- run-pq ((w str) (n i64)) -> str
+  (let ((d (gen 32 37 9))
+        (z (gen 32 37 10))
+        (m (gen 32 37 11))
+        (xi (gen 32 37 12)))
+    (cond
+      ((equal w "mlkem768_keygen") (kem-keygen-loop 0 n d z ""))
+      ((equal w "mlkem768_encaps")
+       (kem-encaps-loop 0 n (kem/kemkeys-ek (ok! (kem/mlkem768-keygen-internal d z))) m ""))
+      ((equal w "mlkem768_decaps")
+       (let* ((keys (ok! (kem/mlkem768-keygen-internal d z)))
+              (e (ok! (kem/mlkem768-encaps-internal (kem/kemkeys-ek keys) m))))
+         (kem-decaps-loop 0 n (kem/kemkeys-dk keys) (kem/kemenc-ct e) (kem/kemenc-ss e))))
+      ((equal w "mldsa65_sign") (dsa-sign-loop 0 n xi (msg0)))
+      (t
+       (let ((kp (ok! (dsa/mldsa-keygen 65 xi))))
+         (dsa-verify-loop 0 n (dsa/keypair-pk kp) (msg0) (ok! (dsa/mldsa-sign-deterministic 65 xi (msg0) ""))))))))
+
+;; Ordered workload names shared by every arm and by run.aln.
+(def- workloads () -> (list str)
+  (list "aes128gcm_16k" "chacha20poly1305_16k" "sha256_64k" "sha3_256_16k" "x25519"
+        "ed25519_sign" "ed25519_verify" "p256_sign" "p256_verify"
+        "mlkem768_keygen" "mlkem768_encaps" "mlkem768_decaps" "mldsa65_sign" "mldsa65_verify"))
+
+;; Dispatch one workload family for n iterations.
+(def- run-workload ((w str) (n i64)) -> str
+  (cond
+    ((or (equal w "aes128gcm_16k") (equal w "chacha20poly1305_16k") (equal w "sha256_64k") (equal w "sha3_256_16k"))
+     (run-sym w n))
+    ((or (equal w "x25519") (equal w "ed25519_sign") (equal w "ed25519_verify") (equal w "p256_sign")
+         (equal w "p256_verify"))
+     (run-ec w n))
+    (t (run-pq w n))))
+
+;; Print "<workload>/<iters>=<sha256 hex of final output>" for every workload at its timed iteration count.
+(def- verify-lines ((ws (list str)) (acc str)) -> str
+  (if (null ws)
+    acc
+    (let* ((w (car ws))
+           (line (cat w "/" (str (iters w)) "=" (c/hex-encode (sha256 (run-workload w (iters w)))))))
+      (verify-lines (cdr ws) (if (equal acc "") line (cat acc "\n" line))))))
+
+;; Time one workload after a short warmup, returning elapsed milliseconds as a string.
+(def- time-workload ((w str)) -> str !io
+  (let* ((n (iters w))
+         (_warm (run-workload w (if (fx< n 10) 1 (fx/ n 10))))
+         (t0 (sys-time-ns))
+         (_out (run-workload w n))
+         (t1 (sys-time-ns)))
+    (str (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+
+;; Entry point: `verify` prints all digests, otherwise time the named workload.
+(def main ((action str)) -> str !io
+  (if (equal action "verify")
+    (verify-lines (workloads) "")
+    (progn (iters action) (time-workload action))))
