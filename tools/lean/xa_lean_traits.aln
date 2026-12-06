@@ -17,7 +17,7 @@
 ;; caller type variable (`len`, `null`, `not`, `=`, `equal`, `eq`, `str` and `char-code` accept any value).
 (def- xal-t9c-operand-op-p ((hn str)) -> bool
   (or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fxand") (equal hn "fxor")
-      (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr") (equal hn "fx=") (equal hn "fx<")
+      (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr") (equal hn "fxmulhi") (equal hn "fx=") (equal hn "fx<")
       (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=") (equal hn "+") (equal hn "-") (equal hn "*")
       (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=") (equal hn "cat")
       (equal hn "string-append") (equal hn "string-length")))
