@@ -7,7 +7,7 @@ type AlSym string
 func alSym(s string) AlSym { return AlSym(s) }
 
 // Returns static data forms for uring/mmap error strings.
-// The 8200-byte spinlock-protected slot table (rt_mmap_tab) is emitted via xa_comp_mod.aln.
+// The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
 func xaAirRtW1uData() any {
 	return []any{
 		[]any{alSym("data"), "rt_d_w1u_bad_vec", "string", "uring: expected vec"},
