@@ -40,22 +40,21 @@ static void *wrong_thread_tap(void *arg) {
   return NULL;
 }
 
-static void test_counter(const char *path) {
+static void test_counter(AmMockUIKit *m, const char *path) {
   uint8_t bc[4096];
   size_t n = read_file(path, bc, sizeof(bc));
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  AmIosHost *h = am_ios_host_create(0, &o, m);
   need(h && am_ios_host_load_bytecode(h, bc, n) == AM_OK, "counter load");
   need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
        "counter viewport");
-  const AmMockView *r = am_mock_uikit_find(&m, m.root_id);
+  const AmMockView *r = am_mock_uikit_find(m, m->root_id);
   need(r && r->kind == AM_VIEW_VSTACK && r->child_count == 2, "counter tree");
   uint32_t label = r->children[0], button = r->children[1];
   for (unsigned i = 0; i <= 12; i++) {
-    const AmMockView *l = am_mock_uikit_find(&m, label),
-                     *b = am_mock_uikit_find(&m, button);
+    const AmMockView *l = am_mock_uikit_find(m, label),
+                     *b = am_mock_uikit_find(m, button);
     char want[32];
     int z = snprintf(want, sizeof(want), "Count: %u", i);
     need(l && l->text_len == (uint16_t)z && !memcmp(l->text, want, (size_t)z),
@@ -76,18 +75,17 @@ static void test_counter(const char *path) {
        "API");
 }
 
-static void test_pulse(const char *path) {
+static void test_pulse(AmMockUIKit *m, const char *path) {
   uint8_t bc[4096];
   size_t n = read_file(path, bc, sizeof(bc));
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  AmIosHost *h = am_ios_host_create(0, &o, m);
   need(h && am_ios_host_load_bytecode(h, bc, n) == AM_OK, "pulse load");
   need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
        "pulse viewport");
   for (uint32_t i = 1; i <= 120; i++) {
-    const AmMockView *v = am_mock_uikit_find(&m, m.root_id);
+    const AmMockView *v = am_mock_uikit_find(m, m->root_id);
     need(v && v->kind == AM_VIEW_LAZY_LIST && v->total == 10000, "pulse list");
     int64_t max = v->content_h_q4 - v->h_q4;
     int64_t y = ((int64_t)i * max) / 120;
@@ -95,11 +93,11 @@ static void test_pulse(const char *path) {
                                  v->handler_epoch[AM_EV_SCROLL], v->scroll_gen,
                                  i, y, v->h_q4, 512, i) == AM_OK,
          "pulse scroll");
-    v = am_mock_uikit_find(&m, m.root_id);
+    v = am_mock_uikit_find(m, m->root_id);
     need(v && v->end > v->first && v->child_count == v->end - v->first,
          "pulse window rows");
     for (uint32_t k = 0; k < v->child_count; k++) {
-      const AmMockView *row = am_mock_uikit_find(&m, v->children[k]);
+      const AmMockView *row = am_mock_uikit_find(m, v->children[k]);
       need(row && row->y_q4 ==
                       (int32_t)(v->window_origin_y_q4 - v->logical_base_y_q4 +
                                 (int64_t)k * v->item_h_q4),
@@ -157,24 +155,23 @@ static uint32_t make_full_patch(uint8_t *b, bool paired, bool deep) {
   return w.len;
 }
 
-static void test_crafted(void) {
+static void test_crafted(AmMockUIKit *m) {
   uint8_t *p = malloc(65536);
   need(p != NULL, "patch allocation");
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  AmIosHost *h = am_ios_host_create(0, &o, m);
   bool reset = false;
   uint32_t n = make_full_patch(p, false, true);
   need(apply(h, p, n, 1, &reset) == AM_ERR_INVALID && !reset &&
-           m.mutation_calls == 0,
+           m->mutation_calls == 0,
        "unpaired TEXT/TEXT_REV Pass 1 rejection");
   n = make_full_patch(p, true, true);
   need(apply(h, p, n, 1, &reset) == AM_OK, "full crafted patch");
-  const AmMockView *list = am_mock_uikit_find(&m, 2),
-                   *row = am_mock_uikit_find(&m, 3),
-                   *field = am_mock_uikit_find(&m, 7),
-                   *toggle = am_mock_uikit_find(&m, 5);
+  const AmMockView *list = am_mock_uikit_find(m, 2),
+                   *row = am_mock_uikit_find(m, 3),
+                   *field = am_mock_uikit_find(m, 7),
+                   *toggle = am_mock_uikit_find(m, 5);
   need(list && list->logical_base_y_q4 > 0 && row &&
            row->y_q4 ==
                (int32_t)(list->window_origin_y_q4 - list->logical_base_y_q4),
@@ -182,10 +179,10 @@ static void test_crafted(void) {
   need(field && field->props[AM_PROP_TEXT_REV] == 1 && field->text_len == 3,
        "TEXT-before-REV paired text field");
   need(toggle && toggle->props[AM_PROP_CHECKED] == 1 &&
-           m.presentation_depth == 1,
+           m->presentation_depth == 1,
        "toggle and modal push");
-  need(m.present_order > m.last_insert_order &&
-           m.present_order > m.last_frame_order,
+  need(m->present_order > m->last_insert_order &&
+           m->present_order > m->last_frame_order,
        "presentation deferred until after structure and frames");
   uint64_t old_incarnation = 0;
   uint32_t old_gen = 0, old_jump = 0;
@@ -199,11 +196,11 @@ static void test_crafted(void) {
   am_pw_list_window(&w, 2, 42, 10000, 6000, 6002, 65536, (int64_t)10000 * 65536,
                     origin, origin, 4, 4);
   am_pw_finish(&w, 0, 1, 2);
-  uint32_t before_rebase_calls = m.mutation_calls;
+  uint32_t before_rebase_calls = m->mutation_calls;
   need(apply(h, p, w.len, 1, &reset) == AM_OK, "retained-row rebase");
-  list = am_mock_uikit_find(&m, 2);
-  row = am_mock_uikit_find(&m, 3);
-  need(m.mutation_calls == before_rebase_calls + 3 &&
+  list = am_mock_uikit_find(m, 2);
+  row = am_mock_uikit_find(m, 3);
+  need(m->mutation_calls == before_rebase_calls + 3 &&
            row->y_q4 ==
                (int32_t)(list->window_origin_y_q4 - list->logical_base_y_q4),
        "atomic retained-row reprojection");
@@ -245,27 +242,27 @@ static void test_crafted(void) {
   am_pw_begin(&w, p, 65536, false);
   am_pw_frame(&w, 3, 12, 1, 4000, 65536);
   am_pw_finish(&w, 0, 1, 3);
-  uint32_t before_row = m.mutation_calls;
+  uint32_t before_row = m->mutation_calls;
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && !reset &&
-           m.mutation_calls == before_row && row->y_q4 == projected,
+           m->mutation_calls == before_row && row->y_q4 == projected,
        "row-only frame update validates the otherwise untouched list");
   am_pw_begin(&w, p, 65536, false);
   am_pw_frame(&w, 3, 12, 0, 4000, 65536);
   am_pw_scroll_to(&w, 6, INT64_MAX, 1);
   am_pw_finish(&w, 0, 1, 3);
   need(apply(h, p, w.len, 1, &reset) == AM_OK && row->x_q4 == 12 &&
-           row->y_q4 == projected && am_mock_uikit_find(&m, 6)->scroll_y_q4 == 19000 &&
-           !memcmp(m.presentation[0].title_utf8, "Sheet", 5),
+           row->y_q4 == projected && am_mock_uikit_find(m, 6)->scroll_y_q4 == 19000 &&
+           !memcmp(m->presentation[0].title_utf8, "Sheet", 5),
        "row-only frame keeps projection, scroll target clamps, modal title survives");
 
   /* Dismissed presentation roots cannot be promoted to main root. */
-  uint32_t role_mutations = m.mutation_calls;
+  uint32_t role_mutations = m->mutation_calls;
   am_pw_begin(&w, p, 65536, false);
   am_pw_present_begin(&w, 0, 0);
   am_pw_set_root(&w, 8);
   am_pw_finish(&w, 0, 1, 4);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
-           m.mutation_calls == role_mutations,
+           m->mutation_calls == role_mutations,
        "dismissed presentation root cross-role rejection");
   /* A detached child likewise cannot become the main root. */
   am_pw_begin(&w, p, 65536, false);
@@ -273,7 +270,7 @@ static void test_crafted(void) {
   am_pw_set_root(&w, 5);
   am_pw_finish(&w, 0, 1, 4);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
-           m.mutation_calls == role_mutations,
+           m->mutation_calls == role_mutations,
        "detached child cross-role rejection");
 
   /* Dismiss then shallow-destroy the released presentation root. */
@@ -281,16 +278,16 @@ static void test_crafted(void) {
   am_pw_present_begin(&w, 0, 0);
   am_pw_destroy(&w, 8);
   am_pw_finish(&w, 0, 1, 4);
-  need(apply(h, p, w.len, 1, &reset) == AM_OK && m.presentation_depth == 0 &&
-           !am_mock_uikit_find(&m, 8),
+  need(apply(h, p, w.len, 1, &reset) == AM_OK && m->presentation_depth == 0 &&
+           !am_mock_uikit_find(m, 8),
        "modal dismiss and destroy");
-  /* Cycle and depth are both checked entirely in Pass 1. */ uint32_t mut =
-      m.mutation_calls;
+  /* Cycle and depth are both checked entirely in Pass 1. */
+  uint32_t mut = m->mutation_calls;
   am_pw_begin(&w, p, 65536, false);
   am_pw_insert_child(&w, 2, 1, 2);
   am_pw_finish(&w, 0, 1, 5);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
-           m.mutation_calls == mut,
+           m->mutation_calls == mut,
        "cycle rejection");
 
   am_pw_begin(&w, p, 65536, false);
@@ -313,8 +310,8 @@ static void test_crafted(void) {
 
   am_ios_host_destroy(h);
   /* Build a 257-level candidate and reject before native mutation. */
-  am_mock_uikit_init(&m);
-  h = am_ios_host_create(0, &o, &m);
+  am_mock_uikit_init(m);
+  h = am_ios_host_create(0, &o, m);
   am_pw_begin(&w, p, 65536, false);
   for (uint32_t i = 1; i <= 257; i++)
     am_pw_create(&w, i, AM_VIEW_BOX);
@@ -322,7 +319,7 @@ static void test_crafted(void) {
   for (uint32_t i = 1; i < 257; i++)
     am_pw_insert_child(&w, i, i + 1, 0);
   am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1, 1);
-  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && m.mutation_calls == 0,
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && m->mutation_calls == 0,
        "depth 257 rejection");
   am_ios_host_destroy(h);
   free(p);
@@ -330,13 +327,12 @@ static void test_crafted(void) {
        "modal, cycle/depth, atomic rebase");
 }
 
-static void test_environment_and_thread_guards(void) {
+static void test_environment_and_thread_guards(AmMockUIKit *m) {
   uint8_t *p = malloc(65536);
   need(p != NULL, "guard patch allocation");
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  AmIosHost *h = am_ios_host_create(0, &o, m);
   bool reset = false;
   uint32_t n = make_full_patch(p, true, false);
   need(h && apply(h, p, n, 1, &reset) == AM_OK, "guard initial patch");
@@ -349,7 +345,7 @@ static void test_environment_and_thread_guards(void) {
        "wrong-thread call rejected before host state");
 
   uint32_t old_gen = am_ios_host_measure_env_gen(h);
-  uint32_t before = m.mutation_calls;
+  uint32_t before = m->mutation_calls;
   need(am_ios_host_invalidate_measure_env(h) == AM_OK &&
            am_ios_host_measure_env_gen(h) != old_gen,
        "measure environment invalidation");
@@ -357,7 +353,7 @@ static void test_environment_and_thread_guards(void) {
   am_pw_begin(&w, p, 65536, false);
   am_pw_finish(&w, 0, 1, 2);
   need(apply(h, p, w.len, old_gen, &reset) == AM_ERR_STALE &&
-           m.mutation_calls == before,
+           m->mutation_calls == before,
        "stale measure-generation patch rejected before mutation");
 
   am_ios_host_destroy(h);
@@ -365,24 +361,23 @@ static void test_environment_and_thread_guards(void) {
   puts("[PASS] owner-thread and measure-environment generation guards");
 }
 
-static void test_faults(void) {
+static void test_faults(AmMockUIKit *m) {
   uint8_t *p = malloc(65536);
   need(p != NULL, "fault patch allocation");
   uint32_t n = make_full_patch(p, true, false);
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
-  m.fail_on_mutation_n = 8;
+  AmIosHost *h = am_ios_host_create(0, &o, m);
+  m->fail_on_mutation_n = 8;
   bool reset = false;
   need(apply(h, p, n, 1, &reset) == AM_IOS_ERR_HOST_APPLY && reset &&
-           m.live_count == 0,
+           m->live_count == 0,
        "Pass 2 rollback");
   am_ios_host_destroy(h);
-  am_mock_uikit_init(&m);
-  h = am_ios_host_create(0, &o, &m);
-  m.host_for_reentrant_destroy = h;
-  m.destroy_host_on_next_set_frame = true;
+  am_mock_uikit_init(m);
+  h = am_ios_host_create(0, &o, m);
+  m->host_for_reentrant_destroy = h;
+  m->destroy_host_on_next_set_frame = true;
   need(apply(h, p, n, 1, &reset) == AM_IOS_ERR_HOST_APPLY, "deferred destroy");
   free(p);
   puts("[PASS] Pass 2 fault rollback and destroy-inside-callback guard");
@@ -404,16 +399,15 @@ static int observe_frame(void *ctx, uint32_t id, int32_t x, int32_t y, int32_t w
   return mock_frame(ctx, id, x, y, w, h);
 }
 
-static void test_indexed_delta(void) {
+static void test_indexed_delta(AmMockUIKit *m) {
   uint8_t p[4096];
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
   mock_frame = o.set_frame;
   o.set_frame = observe_frame;
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  AmIosHost *h = am_ios_host_create(0, &o, m);
   need(h != NULL, "indexed host allocation");
-  m.host_for_reentrant_destroy = h;
+  m->host_for_reentrant_destroy = h;
   AmPw w;
   bool reset = false;
   uint32_t parent = sparse_id(0), old_field = sparse_id(1), new_field = sparse_id(49);
@@ -431,7 +425,7 @@ static void test_indexed_delta(void) {
 
   /* An invalid patch stages enough nodes to grow the vector halfway through
    * staging a parent/child pair. The child array and live index must survive. */
-  uint32_t before = m.mutation_calls;
+  uint32_t before = m->mutation_calls;
   am_pw_begin(&w, p, sizeof(p), false);
   for (uint32_t i = 2; i < 17; ++i)
     am_pw_frame(&w, sparse_id(i), 0, 0, 100, 100);
@@ -441,7 +435,7 @@ static void test_indexed_delta(void) {
   am_pw_set_i32(&w, new_field, AM_PROP_FIELD_ID, 12345);
   am_pw_finish(&w, 0, 1, 2);
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_DUP_KEY && !reset &&
-           m.mutation_calls == before && am_ios_host_live_count(h) == 49,
+           m->mutation_calls == before && am_ios_host_live_count(h) == 49,
        "duplicate of untouched field rolls back the entire staged delta");
 
   am_pw_begin(&w, p, sizeof(p), false);
@@ -458,11 +452,11 @@ static void test_indexed_delta(void) {
   am_pw_frame(&w, sparse_id(48), 7, 9, 100, 100);
   am_pw_finish(&w, 0, 1, 2);
   need(apply(h, p, w.len, 1, &reset) == AM_OK && !reset &&
-           am_ios_host_live_count(h) == 48 && !am_mock_uikit_find(&m, old_field),
+           am_ios_host_live_count(h) == 48 && !am_mock_uikit_find(m, old_field),
        "destroyed identity can be reused and removals compact live slots");
-  const AmMockView *field = am_mock_uikit_find(&m, new_field);
+  const AmMockView *field = am_mock_uikit_find(m, new_field);
   need(field && field->text_len == 5 && !memcmp(field->text, "final", 5) &&
-           field->props[AM_PROP_TEXT_REV] == 1 && m.mutation_calls == before + 10,
+           field->props[AM_PROP_TEXT_REV] == 1 && m->mutation_calls == before + 10,
        "Pass 2 projects only the final TEXT/TEXT_REV pair");
 
   /* A newly created node cannot change role after it has been attached. */
@@ -472,23 +466,23 @@ static void test_indexed_delta(void) {
   am_pw_remove_child(&w, parent, sparse_id(50));
   am_pw_set_root(&w, sparse_id(50));
   am_pw_finish(&w, 0, 1, 3);
-  before = m.mutation_calls;
+  before = m->mutation_calls;
   need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID &&
-           m.mutation_calls == before && !reset,
+           m->mutation_calls == before && !reset,
        "same-frame child-to-root promotion rejected without callbacks");
 
   am_pw_begin(&w, p, sizeof(p), false);
   am_pw_set_str(&w, sparse_id(48), AM_PROP_TEXT, (const uint8_t *)"ok", 2);
   am_pw_move_child(&w, parent, sparse_id(48), 0);
   am_pw_finish(&w, 0, 1, 3);
-  m.fail_on_mutation_n = before + 2;
+  m->fail_on_mutation_n = before + 2;
   need(apply(h, p, w.len, 1, &reset) == AM_IOS_ERR_HOST_APPLY && reset &&
-           !m.live_count && !am_ios_host_live_count(h) && am_ios_host_frame_seq(h) == 2,
+           !m->live_count && !am_ios_host_live_count(h) && am_ios_host_frame_seq(h) == 2,
        "incremental Pass 2 failure resets native and shadow without publishing");
-  before = m.mutation_calls;
+  before = m->mutation_calls;
   am_pw_begin(&w, p, sizeof(p), false);
   am_pw_finish(&w, 0, 1, 3);
-  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && m.mutation_calls == before,
+  need(apply(h, p, w.len, 1, &reset) == AM_ERR_INVALID && m->mutation_calls == before,
        "incremental updates barred until a full reset repairs the host");
   am_pw_begin(&w, p, sizeof(p), false);
   am_pw_create(&w, parent, AM_VIEW_BOX);
@@ -500,65 +494,69 @@ static void test_indexed_delta(void) {
   puts("[PASS] sparse IDs, COW rollback, identity reuse, committed callback reads");
 }
 
-static void test_compact_slab_tiers(const char *counter_path,
+static void test_compact_slab_tiers(AmMockUIKit *m, const char *counter_path,
                                     const char *pulse_path) {
-  AmMockUIKit m;
   AMUIKitOps o = am_mock_uikit_ops();
 
   /* NULL / invalid config fails closed */
-  am_mock_uikit_init(&m);
-  need(am_ios_host_create_with_config(0, &o, &m, NULL) == NULL,
+  am_mock_uikit_init(m);
+  need(am_ios_host_create_with_config(0, &o, m, NULL) == NULL,
        "ios create_with_config rejects NULL cfg");
   AmSlabConfig bad = AM_SLAB_COMPACT;
   bad.tree_snapshot_bytes = 4097U;
-  need(am_ios_host_create_with_config(0, &o, &m, &bad) == NULL,
+  need(am_ios_host_create_with_config(0, &o, m, &bad) == NULL,
        "ios create_with_config rejects invalid cfg");
 
   /* COMPACT tier on counter.ambc */
   uint8_t bc[4096];
   size_t n = read_file(counter_path, bc, sizeof(bc));
-  am_mock_uikit_init(&m);
-  AmIosHost *h = am_ios_host_create_with_config(0, &o, &m, &AM_SLAB_COMPACT);
+  am_mock_uikit_init(m);
+  AmIosHost *h = am_ios_host_create_with_config(0, &o, m, &AM_SLAB_COMPACT);
   need(h && am_ios_host_load_bytecode(h, bc, n) == AM_OK,
        "ios compact counter load");
   need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
        "ios compact counter viewport");
-  const AmMockView *r = am_mock_uikit_find(&m, m.root_id);
+  const AmMockView *r = am_mock_uikit_find(m, m->root_id);
   need(r && r->kind == AM_VIEW_VSTACK && r->child_count == 2,
        "ios compact counter tree");
   uint32_t label = r->children[0], button = r->children[1];
-  const AmMockView *b = am_mock_uikit_find(&m, button);
+  const AmMockView *b = am_mock_uikit_find(m, button);
   need(b != NULL, "ios compact counter button");
   need(am_ios_host_send_tap(h, button, b->tap_handler_id, b->tap_view_epoch,
                             0) == AM_OK,
        "ios compact counter tap");
-  const AmMockView *l = am_mock_uikit_find(&m, label);
+  const AmMockView *l = am_mock_uikit_find(m, label);
   need(l && l->text_len == 8 && memcmp(l->text, "Count: 1", 8) == 0,
        "ios compact counter text after tap");
   am_ios_host_destroy(h);
 
   /* FEED tier on pulse_feed.ambc */
   n = read_file(pulse_path, bc, sizeof(bc));
-  am_mock_uikit_init(&m);
-  h = am_ios_host_create_with_config(0, &o, &m, &AM_SLAB_FEED);
+  am_mock_uikit_init(m);
+  h = am_ios_host_create_with_config(0, &o, m, &AM_SLAB_FEED);
   need(h && am_ios_host_load_bytecode(h, bc, n) == AM_OK,
        "ios feed pulse load");
   need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
        "ios feed pulse viewport");
-  need(m.root_id != 0, "ios feed pulse mounted");
+  need(m->root_id != 0, "ios feed pulse mounted");
   am_ios_host_destroy(h);
   puts("[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + fail-closed");
 }
 
 int main(int argc, char **argv) {
   need(argc == 3, "usage: test_ios_smoke counter.ambc pulse_feed.ambc");
-  test_counter(argv[1]);
-  test_pulse(argv[2]);
-  test_crafted();
-  test_environment_and_thread_guards();
-  test_faults();
-  test_indexed_delta();
-  test_compact_slab_tiers(argv[1], argv[2]);
+  /* Each case resets this fixture. Keep the large view table off the stack
+   * even when Clang inlines all of the cases in a sanitizer build. */
+  AmMockUIKit *m = malloc(sizeof(*m));
+  need(m != NULL, "mock UIKit allocation");
+  test_counter(m, argv[1]);
+  test_pulse(m, argv[2]);
+  test_crafted(m);
+  test_environment_and_thread_guards(m);
+  test_faults(m);
+  test_indexed_delta(m);
+  test_compact_slab_tiers(m, argv[1], argv[2]);
+  free(m);
   puts("[PASS] full iOS host-adapter smoke suite");
   return 0;
 }
