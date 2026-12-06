@@ -1,5 +1,5 @@
 ;;; lib/exp/mvc/job.aln -- AlienMVC expiry-fenced durable background jobs, atomic cron &
-;;; supervised worker pool via acr_supervisor/start-supervisor-typed.
+;;; supervised worker pool with the acr_supervisor stop protocol.
 ;;; Effects: !io !actors !try (all persistence flows through data-only MvcRepo transactions;
 ;;; ZERO closures ever cross ACR send).
 
@@ -371,7 +371,7 @@
                          (lambda ((w mdl/WriteBatchResult)) -> bool (fx> (mdl/writebatchresult-affected w) 0))))))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Supervised Worker Pool (acr_supervisor/start-supervisor-typed + xa-try + Heartbeat)
+  ;; 4. Supervised Worker Pool (linked workers + xa-try + heartbeat)
   ;; ---------------------------------------------------------------------------
 
   (struct JobPool
@@ -381,17 +381,19 @@
   (data HbAck (HbStopped (ref i64)))
   (data HbCmd (HbStop (ref i64) (reply-to (pid HbAck))))
 
-  ;; Lightweight heartbeat actor renewing the job lease every tick-ms until HbStop arrives.
-  (def- heartbeat-loop ((repo mdl/MvcRepo) (jid i64) (ep i64) (lease-ms i64) (tick-ms i64)) -> bool (!io !actors)
+  ;; Renew while the worker lives. Forced pool stop must not leave a heartbeat extending its lease.
+  (def- heartbeat-loop ((repo mdl/MvcRepo) (jid i64) (ep i64) (lease-ms i64) (tick-ms i64) (worker (pid sym))) -> bool (!io !actors)
     (recv-match
+      ((list 'down who _) :when (equal who worker) t)
       ((HbStop href rto)
        (send rto (HbStopped href))
        t)
       ((:after tick-ms)
        (match (job-renew-lease! repo jid ep lease-ms)
-         ((res/Ok _) (heartbeat-loop repo jid ep lease-ms tick-ms))
+         ((res/Ok _) (heartbeat-loop repo jid ep lease-ms tick-ms worker))
          ((res/Err _)
           (recv-match
+            ((list 'down who _) :when (equal who worker) t)
             ((HbStop href rto) (send rto (HbStopped href)) t)
             ((:after 60000) t)))))))
 
@@ -406,10 +408,10 @@
 
   ;; Stop the heartbeat actor and wait for its tagged ack so no late renew races completion.
   (def- stop-heartbeat ((hb (pid HbCmd))) -> bool (!io !actors)
-    (let ((href (net/acr-monotonic-ns))
-          ((ack (pid HbAck)) (self)))
-      (send hb (HbStop href ack))
-      (await-hb-stop href (fx+ (fx/ href 1000000) 2000))))
+    (if (not (__acr_rt_pid_alive hb)) t
+      (let ((href (net/acr-monotonic-ns)) ((ack (pid HbAck)) (self)))
+        (send hb (HbStop href ack))
+        (await-hb-stop href (fx+ (fx/ href 1000000) 2000)))))
 
   ;; Run one claimed job under xa-try isolation with an active lease-renewal heartbeat actor.
   (def- (exec-one-job !e) ((repo mdl/MvcRepo) (job MvcJob) (lease-ms i64) (base-backoff-ms i64)
@@ -419,7 +421,10 @@
            (ep (mvcjob-lease-epoch job))
            (t0 (fx/ lease-ms 3))
            (tick-ms (if (fx< t0 20) 20 t0))
-           (hb (spawn (lambda () -> bool (heartbeat-loop repo jid ep lease-ms tick-ms)) nil))
+           ((worker (pid sym)) (self))
+           (hb (spawn (lambda () -> bool
+                  (monitor worker)
+                  (and (__acr_rt_pid_alive worker) (heartbeat-loop repo jid ep lease-ms tick-ms worker))) nil))
            (outcome (res/from-try (xa-try (lambda () -> (res/Result bool str) (funcall dispatch job)))))
            (_hb-done (stop-heartbeat hb)))
       (match outcome
@@ -447,37 +452,102 @@
        (recv-match ((:after poll-ms) nil))
        (worker-loop repo queue lease-ms poll-ms base-backoff-ms dispatch))))
 
-  (def- (build-worker-specs !e) ((i i64) (n i64) (repo mdl/MvcRepo) (queue str) (lease-ms i64) (poll-ms i64)
-                                 (base-backoff-ms i64) (dispatch (fn (MvcJob) (res/Result bool str) !e))
-                                 (acc (list (sup/ChildSpec sym bool (!io !actors !try !e)))))
-      -> (list (sup/ChildSpec sym bool (!io !actors !try !e))) (!io !actors !try !e)
-    (if (fx>= i n)
-      (reverse acc)
-      (let* ((wid (sym (cat "mvc-job-worker-" (str i))))
-             (sp (sup/acr-child-spec wid
-                   (lambda () -> bool (worker-loop repo queue lease-ms poll-ms base-backoff-ms dispatch)))))
-        (build-worker-specs (fx+ i 1) n repo queue lease-ms poll-ms base-backoff-ms dispatch (cons sp acc)))))
+  ;; One typed dispatcher stays in the supervisor's scope, never in a container of child closures.
+  (struct PoolSettings (repo mdl/MvcRepo) (queue str) (lease-ms i64) (poll-ms i64) (backoff-ms i64) (max-restarts i64))
 
-  ;; Start a supervised one-for-one job worker pool and wait until sup-ready arrives.
+  ;; Link before releasing the start gate so abnormal supervisor exit also stops every worker.
+  (def- (start-worker !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+      -> sup/SupPid (!io !actors !try !e)
+    (let (((p sup/SupPid) (spawn (lambda () -> bool
+             (recv-match ('start (worker-loop (poolsettings-repo s) (poolsettings-queue s)
+                                    (poolsettings-lease-ms s) (poolsettings-poll-ms s) (poolsettings-backoff-ms s) dispatch)))) nil)))
+      (sup/link p)
+      (send p 'start)
+      p))
+
+  ;; Start uniform children and retain data-only ids for one-for-one restarts.
+  (def- (start-workers !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e))
+      (left i64) (ps (map sup/SupPid sym))) -> (map sup/SupPid sym) (!io !actors !try !e)
+    (if (fx= left 0) ps
+      (start-workers s dispatch (fx- left 1) (put ps (start-worker s dispatch) (sym (cat "mvc-job-worker-" (str left)))))))
+
+  ;; ACR liveness lets shutdown wait for actual exit, without consuming another child's notice.
+  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors (if (eq p (self)) t (pidp p)))
+
+  ;; Kill every child before waiting on any of them.
+  (def- kill-workers ((ps (list sup/SupPid))) -> bool !actors
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-workers (cdr ps)))))
+
+  ;; Join killed workers before acknowledging supervisor stop.
+  (def- join-workers ((ps (list sup/SupPid))) -> bool !actors
+    (cond ((null ps) t)
+          ((not (__acr_rt_pid_alive (car ps))) (join-workers (cdr ps)))
+          (t (recv-match ((:after 5) nil)) (join-workers ps))))
+
+  ;; Collect the same child summary shape as acr_supervisor's control protocol.
+  (def- worker-summary ((ps (map sup/SupPid sym)) (keys (list sup/SupPid)) (acc (list (pair sym (list sup/SupPid)))))
+      -> (list (pair sym (list sup/SupPid)))
+    (if (null keys) acc
+      (let ((p (car keys))) (worker-summary ps (cdr keys) (cons (cons (get-or ps p 'unknown) (list p)) acc)))))
+
+  ;; Drop old restarts from the oldest-first history before applying the sliding minute budget.
+  (def- recent-restarts ((ts (list i64)) (now i64)) -> (list i64)
+    (if (or (null ts) (fx< (fx- now (car ts)) 60000000000)) ts (recent-restarts (cdr ts) now)))
+
+  ;; Stop all children before notifying the requester; a forced manager kill propagates through the links.
+  (def- stop-workers ((ps (map sup/SupPid sym))) -> bool !actors
+    (let ((pids (map-keys ps))) (kill-workers pids) (join-workers pids)))
+
+  ;; Use the standard control messages while restarting only the failed worker.
+  (def- (pool-loop !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e)) (parent (pid sup/SupNotice))
+      (ps (map sup/SupPid sym)) (ts (list i64))) -> bool (!io !actors !try !e)
+    (recv-match
+      ('stop (stop-workers ps) (send parent (cons 'sup-stopped (cons (self) nil))) t)
+      ((list 'stop reply) (stop-workers ps) (if (pidp reply) (send reply (cons 'sup-stopped (cons (self) nil))) nil) t)
+      ((list 'which-children reply)
+       (if (pidp reply) (send reply (cons 'children (cons (worker-summary ps (map-keys ps) nil) nil))) nil)
+       (pool-loop s dispatch parent ps ts))
+      ((list 'exit p why)
+       (let ((id (get ps p)))
+         (cond ((null id) (pool-loop s dispatch parent ps ts))
+               ((eq why 'normal) (send parent (cons 'child-done (cons id (cons p nil)))) (pool-loop s dispatch parent (del ps p) ts))
+               (t (let* ((now (net/acr-monotonic-ns)) (past (recent-restarts ts now)) (n (len past)))
+                    (if (fx>= n (poolsettings-max-restarts s))
+                      (progn (stop-workers (del ps p)) (send parent (cons 'sup-max-restarts (cons id (cons p (cons n nil))))) nil)
+                      (let ((next (start-worker s dispatch)))
+                        (send parent (cons 'child-restarted (cons id (cons p (cons next (cons (fx+ n 1) nil))))))
+                        (pool-loop s dispatch parent (put (del ps p) next id) (append past (list now))))))))))))
+
+  ;; Own the links independently of the creator so the app handle can transfer to another actor.
+  (def- (pool-entry !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e))
+      (parent (pid sup/SupNotice)) (n i64)) -> bool (!io !actors !try !e)
+    (sup/trap-exit t)
+    (let ((ps (start-workers s dispatch n (map))))
+      (send parent (cons 'sup-ready (cons (self) (cons (worker-summary ps (map-keys ps) nil) nil))))
+      (pool-loop s dispatch parent ps nil)))
+
+  ;; Start a supervised one-for-one pool without putting effectful callables in child-spec values.
   (def (job-pool-start !e) ((repo mdl/MvcRepo) (queue str) (num-workers i64) (lease-ms i64) (poll-ms i64)
                             (base-backoff-ms i64) (max-restarts i64)
                             (dispatch (fn (MvcJob) (res/Result bool str) !e)))
       -> JobPool (!io !actors !try !e)
     (let* ((nw (if (fx< num-workers 1) 1 num-workers))
-           (pms (if (fx< poll-ms 5) 5 poll-ms))
-           (mr (if (fx< max-restarts 0) 0 max-restarts))
-           (specs (build-worker-specs 0 nw repo queue lease-ms pms base-backoff-ms dispatch nil))
-           (spid (sup/start-supervisor-typed 'one-for-one specs mr)))
+           (s (make-poolsettings repo queue lease-ms (if (fx< poll-ms 5) 5 poll-ms) base-backoff-ms
+                (if (fx< max-restarts 0) 0 max-restarts)))
+           ((me (pid sup/SupNotice)) (self))
+           ((spid (pid sup/SupCtl)) (spawn (lambda () -> bool (pool-entry s dispatch me nw)) nil)))
       (recv-match
-        ((list 'sup-ready _ _) nil)
-        ((:after 5000) nil))
-      (make-jobpool spid nw)))
+        ((list 'sup-ready p _) :when (equal p spid) (make-jobpool spid nw))
+        ((:after 5000)
+         (sup/exit-actor spid 'kill)
+         (error "mvc: job supervisor startup timed out")))))
 
   ;; Stop the supervised worker pool cleanly, waiting until every worker exits (zero leaked actors).
   (def job-pool-stop ((pool JobPool)) -> bool !actors
     (let ((spid (jobpool-sup pool))
           ((me (pid sup/SupNotice)) (self)))
-      (send spid (list 'stop me))
-      (recv-match
-        ((list 'sup-stopped _) t)
-        ((:after 5000) nil)))))
+      (if (not (__acr_rt_pid_alive spid)) t
+        (progn (send spid (list 'stop me))
+          (recv-match
+            ((list 'sup-stopped from) :when (equal from spid) t)
+            ((:after 5000) nil)))))))
