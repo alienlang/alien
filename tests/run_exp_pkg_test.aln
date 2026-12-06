@@ -1884,11 +1884,11 @@
     (append (cons alien (mode-flags mode)) (list "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file" "tests/exp_pdf_hostile_test.aln" "--run" "fuzz"))
     nil "PDF_FUZZ_ALL_OK" tally))
 
-;; Section dw: the AlienDW M1a+M1b suite (its file and lock tests need the default capabilities) and the round-54 and
+;; Section dw: the AlienDW M1a-M3 suite (its file and lock tests need the default capabilities) and the round-54 and
 ;; round-56 strict pure regressions in every mode, plus the regressions on AArch64 -O2 under qemu-aarch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a+M1b suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a+M1b TEST SUITE: 9 / 9 PASS"
+    (run-modes repo-dir alien "dw M1a-M3 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a+M1b+M1c+M2a+M2b+M3 TEST SUITE: 13 / 13 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
