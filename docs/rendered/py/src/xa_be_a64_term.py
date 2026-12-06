@@ -3518,6 +3518,14 @@ def xa_be_a64_chk_one_inst_g2(ins, idx, errs, op):
             return errs
         else:
             return cons(("invalid NEON movi operand at #" + str(idx)), errs)
+    elif al_equal(__xar_case_k, sym("fmov-di")):
+        if (al_truthy(xa_be_a64_chk_reg31_p(nth(1, ins))) and
+            al_truthy(xa_be_a64_chk_fx_p(nth(2, ins))) and
+            (nth(2, ins) >= 0) and
+            (nth(2, ins) <= 255)):
+            return errs
+        else:
+            return cons(("invalid fmov immediate operand at #" + str(idx)), errs)
     else:
         return cons(("unknown A64 mnemonic at #" + str(idx) + ": " + str(op)), errs)
 

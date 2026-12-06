@@ -3591,6 +3591,8 @@ fn xa_be_a64_lower_inst_op_g6(st: Val, opstr: Val, args: Val, dsts: Val, data_ma
                     let __th_1 = st;
                     let __th_2 = xa_be_a64_load_op_fpr_typed(src_op, "f32", tx, loc_map, vmap, fr, data_map, __th_1);
                     xa_be_a64_store_fpr(d0_xloc, tx, fr, __th_2)
+                } else if ((dty == "f64") && al_truthy(&(xa_be_a64_f64_imm_to_fpr_p(d0_xloc, src_op)))) {
+                    xa_be_a64_emit_f64_imm_to_fpr(d0_xloc, src_op, st)
                 } else if (dty == "i32") {
                     let s1 = xa_be_a64_move_op_to_xloc(d0_xloc, src_op, loc_map, vmap, fr, None, data_map, st);
                     let dg = xa_be_a64_op_gpr_id(d0_xloc);

@@ -1136,6 +1136,18 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
         return (fnName + "@" + al_str(idx) + ": invalid NEON movi0 operand");
       }
     }
+    case sym("fmov-di"):
+    {
+      if (((n === 3n) &&
+        al_truthy(xavA64Reg31P(nth(1n, ins))) &&
+        al_truthy(xavA64FxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 255n))) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid fmov immediate operand");
+      }
+    }
     default:
     {
       return (fnName + "@" + al_str(idx) + ": unknown or disallowed AArch64 opcode: " + al_str(op));
@@ -1447,6 +1459,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -1673,6 +1686,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-umov-b"):
     case sym("v-umov-h"):
     case sym("v-umov-s"):
