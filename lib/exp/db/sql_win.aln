@@ -145,6 +145,15 @@
       ((dbt/DbText s) (cat "'" (escape-sql-str s 0 (len s) nil) "'"))
       ((dbt/DbBytes s) (cat "'" (escape-sql-str s 0 (len s) nil) "'"))))
 
+  ;; Render a DbVal substituted for a scalar subquery or an outer column reference as a parenthesized constant.
+  ;; The parens keep a negative value from forming a "--" comment after a minus ("10-(SELECT -5)" became
+  ;; "10--5", i.e. 10), and integers become "(n+0)" so ORDER BY / GROUP BY never reads them as a column index.
+  (def- dbval->sql-scalar ((v dbt/DbVal)) -> str
+    (match v
+      ((dbt/DbInt n) (cat "(" (str n) "+0)"))
+      ((dbt/DbBool b) (if b "(1+0)" "(0+0)"))
+      (_ (cat "(" (dbval->sql-lit v) ")"))))
+
   ;; True when a list of DbVals contains at least one DbNull.
   (def- vals-has-null-p ((vs (list dbt/DbVal))) -> bool
     (cond
@@ -163,17 +172,44 @@
   ;; 2. Derived Tables (FROM (SELECT ...) AS sub)
   ;; ---------------------------------------------------------------------------
 
-  ;; Infer column type symbol from rows at column index ci, defaulting to 'str if all NULL.
-  (def- infer-col-type ((rows (list (list dbt/DbVal))) (ci i64)) -> sym
-    (if (null rows)
-      'i64
-      (let ((v (nth ci (car rows))))
-        (match v
-          (dbt/DbNull (infer-col-type (cdr rows) ci))
-          ((dbt/DbInt _) 'i64)
-          ((dbt/DbReal _) 'f64)
-          ((dbt/DbBool _) 'bool)
-          (_ 'str)))))
+  ;; True when byte b can occur in text that SQLite numeric affinity might read as a number.
+  (def- numeric-ch-p ((b i64)) -> bool
+    (let ((l (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (or (and (fx>= l 48) (fx<= l 57)) (fx= l 43) (fx= l 45) (fx= l 46) (fx= l 32) (and (fx>= l 9) (fx<= l 13))
+          (fx= l 101))))
+
+  ;; True when text s holds a byte no numeric spelling uses, so INTEGER/REAL affinity keeps it as text.
+  (def- non-numeric-text-p ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (or (not (numeric-ch-p (byte s i))) (non-numeric-text-p s (fx+ i 1)))))
+
+  ;; Kind bit of a derived-table value: 1 int, 2 non-integral real, 4 integral real, 8 non-numeric text,
+  ;; 16 other text, 32 bool, 64 bytes (NULL is 0).
+  (def- val-kind-bit ((v dbt/DbVal)) -> i64
+    (match v
+      (dbt/DbNull 0)
+      ((dbt/DbInt _) 1)
+      ((dbt/DbReal r)
+       (if (and (not (f64< r -9223372036854775808.0)) (f64< r 9223372036854775808.0) (f64= (f64 (f64->int r)) r)) 4 2))
+      ((dbt/DbText s) (if (non-numeric-text-p s 0) 8 16))
+      ((dbt/DbBool _) 32)
+      (_ 64)))
+
+  ;; OR of the value kind bits of column ci over rows.
+  (def- col-kinds ((rows (list (list dbt/DbVal))) (ci i64) (acc i64)) -> i64
+    (if (null rows) acc (col-kinds (cdr rows) ci (fxor acc (val-kind-bit (nth ci (car rows)))))))
+
+  ;; Column type whose exp.sql affinity keeps every value of kind set k unchanged, or nil when none does. The old
+  ;; first-non-NULL inference turned a later integer into TEXT ('2') under a text first row, and the like. Known
+  ;; gap: SQLite gives a derived-table expression column no affinity, but sql_compat has no NONE-affinity type, so
+  ;; a comparison such as "v = '2'" converts the text and matches integer 2 here while SQLite returns no row.
+  (def- infer-col-type ((k i64)) -> (? sym)
+    (cond
+      ((fx= k 0) 'i64)
+      ((fx= (fxor k 24) 24) 'str)
+      ((fx= (fxor k 11) 11) 'i64)
+      ((fx= (fxor k 14) 14) 'f64)
+      ((fx= k 32) 'bool)
+      (t nil)))
 
   ;; Sanitize a projected column name into a clean SQL identifier.
   (def- clean-col-name ((nm str) (ci i64)) -> str
@@ -181,15 +217,17 @@
            (s (if (fx>= dot 0) (sub nm (fx+ dot 1) (len nm)) nm)))
       (if (and (fx> (len s) 0) (ident-ch-p (byte s 0))) s (cat "c" (str ci)))))
 
-  ;; Build ColDefs for a materialized derived table: synthetic __rid PK + inner columns.
+  ;; Build ColDefs for a materialized derived table: synthetic __rid PK + inner columns. Fails closed for a column
+  ;; whose values no single affinity stores unchanged (e.g. '5' and 7).
   (def- build-sub-cols ((cols (list str)) (rows (list (list dbt/DbVal))) (ci i64)
-                        (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+                        (acc (list dbt/ColDef))) -> (res/Result (list dbt/ColDef) dbt/DbErr)
     (if (null cols)
-      (reverse acc)
+      (res/Ok (reverse acc))
       (let* ((cn (clean-col-name (car cols) ci))
-             (ct (infer-col-type rows ci)))
-        (build-sub-cols (cdr cols) rows (fx+ ci 1)
-                        (cons (dbt/make-coldef cn ct t "") acc)))))
+             (ct (infer-col-type (col-kinds rows ci 0))))
+        (if (null ct)
+          (res/Err (dbt/DbErrSql (cat "derived table column " cn " mixes value types the engine cannot keep exact")))
+          (build-sub-cols (cdr cols) rows (fx+ ci 1) (cons (dbt/make-coldef cn ct t "") acc))))))
 
   ;; Insert materialized derived rows with sequential synthetic PKs into snap.
   (def- put-sub-rows ((snap st/DbSnap) (tid i64) (rows (list (list dbt/DbVal))) (pk i64))
@@ -205,18 +243,20 @@
   ;; Materialize a SqlCompatResult into a temporary table in snap, returning (snap . col-list).
   (def- materialize-subtable ((snap st/DbSnap) (tname str) (tid i64) (qr sqlc/SqlCompatResult))
       -> (res/Result (pair st/DbSnap (list str)) dbt/DbErr)
-    (let* ((cols (sqlc/sqlcompatresult-cols qr))
-           (rows (sqlc/sqlcompatresult-rows qr))
-           (cdefs (cons (dbt/make-coldef "__rid" 'i64 nil "")
-                        (build-sub-cols cols rows 0 nil)))
-           (sc (dbt/make-tableschema tid tname 1 "__rid" cdefs nil 'local)))
-      (match (st/db-create-table snap sc)
+    (let ((cols (sqlc/sqlcompatresult-cols qr))
+          (rows (sqlc/sqlcompatresult-rows qr)))
+      (match (build-sub-cols cols rows 0 nil)
         ((res/Err e) (res/Err e))
-        ((res/Ok s1)
-         (match (put-sub-rows s1 tid rows 1)
-           ((res/Err e) (res/Err e))
-           ((res/Ok s2)
-            (res/Ok (cons s2 (map-col-names cdefs 0 nil)))))))))
+        ((res/Ok sub-cols)
+         (let* ((cdefs (cons (dbt/make-coldef "__rid" 'i64 nil "") sub-cols))
+                (sc (dbt/make-tableschema tid tname 1 "__rid" cdefs nil 'local)))
+           (match (st/db-create-table snap sc)
+             ((res/Err e) (res/Err e))
+             ((res/Ok s1)
+              (match (put-sub-rows s1 tid rows 1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok s2)
+                 (res/Ok (cons s2 (map-col-names cdefs 0 nil))))))))))))
 
   ;; Extract non-__rid column names from ColDef list.
   (def- map-col-names ((cs (list dbt/ColDef)) (i i64) (acc (list str))) -> (list str)
@@ -432,7 +472,7 @@
       inner
       (let* ((cn (dbt/coldef-name (car cols)))
              (needle (cat alias "." cn))
-             (lit (dbval->sql-lit (at vals ci)))
+             (lit (dbval->sql-scalar (at vals ci)))
              (inner2 (replace-ref inner needle lit 0 (len inner) nil)))
         (subst-outer-row inner2 alias (cdr cols) vals (fx+ ci 1)))))
 
@@ -528,41 +568,37 @@
                                  (sql2 (cat (sub sql 0 st-pos) rep (sub sql (fx+ rp 1) (len sql)))))
                             (rewrite-subqueries snap sql2 (fx- fuel 1))))))))
                   ((equal w1 "IN")
-                   (let ((neg (equal w2 "NOT")))
-                     (match (sql-win-query snap inner)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok qr)
-                        (let* ((vs (first-col-vals (sqlc/sqlcompatresult-rows qr) nil))
-                               (sql2 (rewrite-in-expr sql lp rp s1 s2 neg vs)))
-                          (rewrite-subqueries snap sql2 (fx- fuel 1)))))))
+                   (match (run-one-col-subquery snap inner)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok qr)
+                      (let* ((vs (first-col-vals (sqlc/sqlcompatresult-rows qr) nil))
+                             (sql2 (rewrite-in-expr sql lp rp vs)))
+                        (rewrite-subqueries snap sql2 (fx- fuel 1))))))
                   (t
-                   (match (sql-win-query snap inner)
+                   (match (run-one-col-subquery snap inner)
                      ((res/Err e) (res/Err e))
                      ((res/Ok qr)
                       (let* ((rows (sqlc/sqlcompatresult-rows qr))
                              (val (if (or (null rows) (null (car rows))) (dbt/DbNull) (car (car rows))))
-                             (sql2 (cat (sub sql 0 lp) (dbval->sql-lit val) (sub sql (fx+ rp 1) (len sql)))))
+                             (sql2 (cat (sub sql 0 lp) (dbval->sql-scalar val) (sub sql (fx+ rp 1) (len sql)))))
                         (rewrite-subqueries snap sql2 (fx- fuel 1))))))))))))))
 
-  ;; Rewrite "col [NOT] IN (SELECT ...)" preserving SQLite3 empty-set and NULL semantics.
-  (def- rewrite-in-expr ((sql str) (lp i64) (rp i64) (s1 i64) (s2 i64)
-                         (neg bool) (vs (list dbt/DbVal))) -> str
-    (if (null vs)
-      ;; Empty subquery: "x IN ()" -> always false, "x NOT IN ()" -> always true (even if x is NULL).
-      (let* ((op-start (if neg s2 s1))
-             (lhs-end (prev-word-end sql op-start))
-             (lhs-start (scan-lhs-start sql lhs-end))
-             (rep (if neg "(1 = 1)" "(1 = 0)")))
-        (cat (sub sql 0 lhs-start) rep (sub sql (fx+ rp 1) (len sql))))
-      (cat (sub sql 0 lp) "(" (vals->sql-list vs nil) ")" (sub sql (fx+ rp 1) (len sql)))))
+  ;; Run a scalar or IN subquery, failing closed like SQLite ("sub-select returns N columns - expected 1") unless it
+  ;; yields exactly one column; the rewrite used to read the first column and silently drop the rest.
+  (def- run-one-col-subquery ((snap st/DbSnap) (inner str)) -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
+    (match (sql-win-query snap inner)
+      ((res/Err e) (res/Err e))
+      ((res/Ok qr)
+       (let ((nc (len (sqlc/sqlcompatresult-cols qr))))
+         (if (fx= nc 1)
+           (res/Ok qr)
+           (res/Err (dbt/DbErrSql (cat "sub-select returns " (str nc) " columns - expected 1"))))))))
 
-  ;; Scan backwards from end of LHS expression (identifier or table.col) before IN/NOT IN.
-  (def- scan-lhs-start ((s str) (pos i64)) -> i64
-    (if (and (fx> pos 0)
-             (let ((c (byte s (fx- pos 1))))
-               (or (ident-ch-p c) (fx= c 46))))
-      (scan-lhs-start s (fx- pos 1))
-      pos))
+  ;; Rewrite "lhs [NOT] IN (SELECT ...)" into a literal list. An empty result becomes "IN ()", which exp.sql
+  ;; evaluates like SQLite (IN is false and NOT IN true even for a NULL lhs) for any lhs expression; the old
+  ;; lhs-scanning rewrite turned "(x + 1) IN (SELECT ... empty)" into a syntax error.
+  (def- rewrite-in-expr ((sql str) (lp i64) (rp i64) (vs (list dbt/DbVal))) -> str
+    (cat (sub sql 0 lp) "(" (vals->sql-list vs nil) ")" (sub sql (fx+ rp 1) (len sql))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Window Function Engine (OVER (PARTITION BY ... ORDER BY ...))
@@ -587,11 +623,13 @@
     (desc bool)
     (nulls-last bool))
 
-  ;; Parsed SELECT projection item: either a plain expression or a window function call.
+  ;; Parsed SELECT projection item: a plain expression, a window function call (lag-off / lag-def keep the
+  ;; LAG/LEAD offset and default expressions), or a form the engine cannot evaluate exactly (fails closed).
   (data SelectItem
     (PlainItem (expr str) (alias str))
-    (WinItem (func str) (arg str) (lag-n i64) (lag-def str)
-             (part-cols (list str)) (ord-specs (list OrdSpec)) (alias str)))
+    (WinItem (func str) (arg str) (lag-off str) (lag-def str)
+             (part-cols (list str)) (ord-specs (list OrdSpec)) (alias str))
+    (BadItem (msg str)))
 
   ;; Split optional "AS alias" or trailing bare alias from a SELECT item string.
   (def- split-alias ((item str)) -> (pair str str)
@@ -601,91 +639,155 @@
         (cons (trim-ws (sub s 0 as-pos)) (trim-ws (sub s (fx+ as-pos 2) (len s))))
         (cons s s))))
 
-  ;; Parse comma-separated ORDER BY specs into (list OrdSpec), rejecting malformed NULLS clauses.
-  (def- parse-ord-specs ((s str)) -> (res/Result (list OrdSpec) dbt/DbErr)
-    (if (fx= (len (trim-ws s)) 0)
-      (res/Ok nil)
-      (parse-ord-items (split-top-commas s 0 0 (len s) 0 nil) nil)))
+  ;; Parse comma-separated ORDER BY specs into (list OrdSpec); an empty list yields a rejected spec.
+  (def- parse-ord-specs ((s str)) -> (list OrdSpec)
+    (parse-ord-items (split-top-commas s 0 0 (len s) 0 nil) nil))
 
-  ;; Parse each ORDER BY item supporting ASC/DESC and NULLS FIRST/NULLS LAST.
-  (def- parse-ord-items ((xs (list str)) (acc (list OrdSpec))) -> (res/Result (list OrdSpec) dbt/DbErr)
+  ;; Parse each ORDER BY item "<expr> [ASC|DESC] [NULLS FIRST|NULLS LAST]" into an OrdSpec; without NULLS, NULLs
+  ;; sort first ascending and last descending, as in SQLite. Any other item (a frame, junk after ASC/DESC or the
+  ;; NULLS clause, which the old slice before the first ASC/DESC silently dropped, an empty term) gets the empty
+  ;; expression, which every caller rejects.
+  (def- parse-ord-items ((xs (list str)) (acc (list OrdSpec))) -> (list OrdSpec)
     (if (null xs)
-      (res/Ok (reverse acc))
+      (reverse acc)
       (let* ((it (trim-ws (car xs)))
              (np (find-top-kw it "NULLS" 0 (len it) 0))
-             (head (if (fx>= np 0) (trim-ws (sub it 0 np)) it))
-             (ntail (if (fx>= np 0) (trim-ws (sub it (fx+ np 5) (len it))) ""))
-             (utail (to-upper-loop ntail 0 (len ntail) nil))
-             (dp (find-top-kw head "DESC" 0 (len head) 0))
-             (ap (find-top-kw head "ASC" 0 (len head) 0))
-             (desc (fx>= dp 0))
-             (expr (cond
-                     ((fx>= dp 0) (trim-ws (sub head 0 dp)))
-                     ((fx>= ap 0) (trim-ws (sub head 0 ap)))
-                     (t head))))
-        (if (and (fx>= np 0) (not (equal utail "FIRST")) (not (equal utail "LAST")))
-          (res/Err (dbt/DbErrSql "ORDER BY NULLS requires FIRST or LAST"))
-          (let ((nlast (cond
-                         ((and (fx>= np 0) (equal utail "LAST")) t)
-                         ((and (fx>= np 0) (equal utail "FIRST")) nil)
-                         (t desc))))
-            (parse-ord-items (cdr xs) (cons (make-ordspec expr desc nlast) acc)))))))
+             (tl (if (fx>= np 0) (trim-ws (sub it (fx+ np 5) (len it))) ""))
+             (ut (to-upper-loop tl 0 (len tl) nil))
+             (hd (if (fx>= np 0) (trim-ws (sub it 0 np)) it))
+             (n (len hd))
+             (d? (and (fx>= n 4) (kw-match-p hd (fx- n 4) "DESC")))
+             (a? (and (fx>= n 3) (kw-match-p hd (fx- n 3) "ASC")))
+             (ex (trim-ws (sub hd 0 (cond (d? (fx- n 4)) (a? (fx- n 3)) (t n)))))
+             (ok (and (not (bad-term-p ex)) (or (fx< np 0) (equal ut "FIRST") (equal ut "LAST")))))
+        (parse-ord-items (cdr xs)
+                         (cons (make-ordspec (if ok ex "") d? (if (fx>= np 0) (equal ut "LAST") d?)) acc)))))
 
-  ;; Parse the interior of OVER (...) into (cons part-cols ord-specs).
-  (def- parse-over-clause ((body str)) -> (res/Result (pair (list str) (list OrdSpec)) dbt/DbErr)
+  ;; True when an ORDER BY or PARTITION BY term is empty or holds a top-level ASC, DESC, NULLS, ROWS, RANGE or
+  ;; GROUPS keyword: a form the window engine cannot evaluate exactly.
+  (def- bad-term-p ((e str)) -> bool
+    (or (fx= (len e) 0) (has-top-kw-p e (list "ASC" "DESC" "NULLS" "ROWS" "RANGE" "GROUPS"))))
+
+  ;; True when any keyword of kws occurs at top level (outside parens and quotes) in e.
+  (def- has-top-kw-p ((e str) (kws (list str))) -> bool
+    (and (not (null kws)) (or (fx>= (find-top-kw e (car kws) 0 (len e) 0) 0) (has-top-kw-p e (cdr kws)))))
+
+  ;; True when any partition term fails bad-term-p or any ORDER BY spec was rejected by parse-ord-items.
+  (def- over-terms-bad-p ((pcols (list str)) (os (list OrdSpec))) -> bool
+    (cond
+      ((not (null pcols)) (or (bad-term-p (car pcols)) (over-terms-bad-p (cdr pcols) os)))
+      ((not (null os)) (or (fx= (len (ordspec-expr (car os))) 0) (over-terms-bad-p nil (cdr os))))
+      (t nil)))
+
+  ;; Parse the interior of OVER (...) into (cons part-cols ord-specs). Only "[PARTITION BY terms] [ORDER BY specs]"
+  ;; is accepted: any other body (a base window name, a frame, PARTITION or ORDER without BY or terms, junk) yields
+  ;; part-cols ("") so parse-select-item fails closed; it used to run over the whole table.
+  (def- parse-over-clause ((body str)) -> (pair (list str) (list OrdSpec))
     (let* ((s (trim-ws body))
            (n (len s))
            (pp (find-top-kw s "PARTITION" 0 n 0))
            (op (find-top-kw s "ORDER" 0 n 0))
-           (pcols
-             (if (fx< pp 0)
-               nil
-               (let* ((by-p (find-top-kw s "BY" (fx+ pp 9) n 0))
-                      (p-start (if (fx>= by-p 0) (fx+ by-p 2) (fx+ pp 9)))
-                      (p-end (if (fx>= op 0) op n))
-                      (pstr (trim-ws (sub s p-start p-end))))
-                 (if (fx= (len pstr) 0) nil (split-top-commas pstr 0 0 (len pstr) 0 nil))))))
-      (if (fx< op 0)
-        (res/Ok (cons pcols nil))
-        (let* ((by-o (find-top-kw s "BY" (fx+ op 5) n 0))
-               (o-start (if (fx>= by-o 0) (fx+ by-o 2) (fx+ op 5))))
-          (match (parse-ord-specs (sub s o-start n))
-            ((res/Err e) (res/Err e))
-            ((res/Ok ospecs) (res/Ok (cons pcols ospecs))))))))
+           (pb (if (fx>= pp 0) (trim-l s (fx+ pp 9) n) 0))
+           (ob (if (fx>= op 0) (trim-l s (fx+ op 5) n) 0))
+           (shape-ok (and (fx= (cond ((fx>= pp 0) pp) ((fx>= op 0) op) (t n)) 0)
+                          (or (fx< pp 0) (kw-match-p s pb "BY"))
+                          (or (fx< op 0) (kw-match-p s ob "BY"))))
+           (pstr (if (and shape-ok (fx>= pp 0)) (sub s (fx+ pb 2) (if (fx>= op 0) op n)) ""))
+           (pcols (if (and shape-ok (fx>= pp 0)) (split-top-commas pstr 0 0 (len pstr) 0 nil) nil))
+           (ospecs (if (and shape-ok (fx>= op 0)) (parse-ord-specs (sub s (fx+ ob 2) n)) nil)))
+      (if (and shape-ok (not (over-terms-bad-p pcols ospecs)))
+        (cons pcols ospecs)
+        (cons (list "") nil))))
 
-  ;; Parse one SELECT projection item into PlainItem or WinItem.
-  (def- parse-select-item ((raw str)) -> (res/Result SelectItem dbt/DbErr)
+  ;; True when s is a non-empty run of identifier characters.
+  (def- all-ident-p ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) (fx> (len s) 0))
+      ((ident-ch-p (byte s i)) (all-ident-p s (fx+ i 1)))
+      (t nil)))
+
+  ;; True when s is a non-empty run of ASCII digits (an ORDER BY column position).
+  (def- all-digits-p ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) (fx> (len s) 0))
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1)))
+      (t nil)))
+
+  ;; Allowed (min . max) argument counts of a supported window function, or nil when unsupported.
+  (def- win-arity ((fname str)) -> (? (pair i64 i64))
+    (cond
+      ((or (equal fname "ROW_NUMBER") (equal fname "RANK") (equal fname "DENSE_RANK")) (cons 0 0))
+      ((or (equal fname "LAG") (equal fname "LEAD")) (cons 1 3))
+      ((or (equal fname "SUM") (equal fname "AVG") (equal fname "COUNT") (equal fname "MIN") (equal fname "MAX"))
+       (cons 1 1))
+      (t nil)))
+
+  ;; Validate a parsed "NAME(args) OVER (spec)" item: BadItem for anything the engine would otherwise silently
+  ;; mis-evaluate (expression around the call, named or trailing OVER text, unknown function, bad arity).
+  (def- check-win-item ((expr str) (fn-part str) (flp i64) (frp i64) (fname str) (fargs (list str))
+                        (olp i64) (orp i64) (ov i64) (item SelectItem)) -> SelectItem
+    (let ((ar (win-arity fname))
+          (fn-raw (if (fx> flp 0) (trim-ws (sub fn-part 0 flp)) "")))
+      (cond
+        ((or (fx<= flp 0) (not (fx= frp (fx- (len fn-part) 1))) (not (all-ident-p fn-raw 0)))
+         (BadItem (cat "window function inside an expression is not supported: " expr)))
+        ((or (fx< olp 0) (not (fx= olp (trim-l expr (fx+ ov 4) (len expr)))) (fx< orp 0)
+             (fx> (len (trim-ws (sub expr (fx+ orp 1) (len expr)))) 0))
+         (BadItem (cat "unsupported OVER clause (named window or trailing expression): " expr)))
+        ((null ar) (BadItem (cat "unsupported window function: " fname)))
+        ((or (fx< (len fargs) (car ar)) (fx> (len fargs) (cdr ar))
+             (and (equal (if (null fargs) "" (car fargs)) "*") (not (equal fname "COUNT"))))
+         (BadItem (cat "wrong arguments to window function " fname)))
+        ((and (not (null fargs)) (kw-match-p (car fargs) 0 "DISTINCT"))
+         (BadItem "DISTINCT is not supported for window functions"))
+        (t item))))
+
+  ;; True when a projection item is "*" or a qualified "<table> . *" (whitespace allowed around the dot); the old
+  ;; check only saw "t.*", so "emp . *" ran as a plain expression and silently dropped columns.
+  (def- star-item-p ((e str)) -> bool
+    (let* ((n (len e))
+           (pre (if (and (fx> n 0) (fx= (byte e (fx- n 1)) 42)) (trim-ws (sub e 0 (fx- n 1))) "x")))
+      (or (fx= (len pre) 0) (fx= (byte pre (fx- (len pre) 1)) 46))))
+
+  ;; Parse one SELECT projection item into PlainItem, WinItem, or BadItem.
+  (def- parse-select-item ((raw str)) -> SelectItem
     (let* ((pr (split-alias raw))
            (expr (car pr))
            (alias (cdr pr))
            (ov (find-top-kw expr "OVER" 0 (len expr) 0)))
-      (if (fx< ov 0)
-        (res/Ok (PlainItem expr alias))
-        (let* ((fn-part (trim-ws (sub expr 0 ov)))
-               (flp (string-find fn-part "(" 0))
-               (frp (if (fx>= flp 0) (find-matching-rparen fn-part flp (len fn-part) 0) -1))
-               (fname (to-upper-loop (trim-ws (sub fn-part 0 flp)) 0 (len (trim-ws (sub fn-part 0 flp))) nil))
-               (fargs-str (if (and (fx>= flp 0) (fx> frp flp)) (trim-ws (sub fn-part (fx+ flp 1) frp)) ""))
-               (fargs (if (fx= (len fargs-str) 0) nil (split-top-commas fargs-str 0 0 (len fargs-str) 0 nil)))
-               (arg0 (if (null fargs) "" (car fargs)))
-               (lag-n (if (fx>= (len fargs) 2) (int (nth 1 fargs)) 1))
-               (lag-def (if (fx>= (len fargs) 3) (nth 2 fargs) "NULL"))
-               (olp (string-find expr "(" ov))
-               (orp (if (fx>= olp 0) (find-matching-rparen expr olp (len expr) 0) -1))
-               (obody (if (and (fx>= olp 0) (fx> orp olp)) (sub expr (fx+ olp 1) orp) "")))
-          (match (parse-over-clause obody)
-            ((res/Err e) (res/Err e))
-            ((res/Ok ov-pr)
-             (res/Ok (WinItem fname arg0 lag-n lag-def (car ov-pr) (cdr ov-pr) alias))))))))
+      (cond
+        ((and (fx< ov 0) (star-item-p expr))
+         (BadItem "SELECT * together with window functions is not supported"))
+        ((fx< ov 0) (PlainItem expr alias))
+        (t
+         (let* ((fn-part (trim-ws (sub expr 0 ov)))
+                (flp (string-find fn-part "(" 0))
+                (frp (if (fx>= flp 0) (find-matching-rparen fn-part flp (len fn-part) 0) -1))
+                (fname (to-upper-loop (trim-ws (sub fn-part 0 (imax0 flp))) 0 (len (trim-ws (sub fn-part 0 (imax0 flp)))) nil))
+                (fargs-str (if (and (fx>= flp 0) (fx> frp flp)) (trim-ws (sub fn-part (fx+ flp 1) frp)) ""))
+                (fargs (if (fx= (len fargs-str) 0) nil (split-top-commas fargs-str 0 0 (len fargs-str) 0 nil)))
+                (arg0 (if (null fargs) "" (car fargs)))
+                (lag-off (if (fx>= (len fargs) 2) (nth 1 fargs) "1"))
+                (lag-def (if (fx>= (len fargs) 3) (nth 2 fargs) "NULL"))
+                (olp (string-find expr "(" ov))
+                (orp (if (fx>= olp 0) (find-matching-rparen expr olp (len expr) 0) -1))
+                (obody (if (and (fx>= olp 0) (fx> orp olp)) (sub expr (fx+ olp 1) orp) ""))
+                (ov-pr (parse-over-clause obody)))
+           (if (str-in-list-p "" (car ov-pr))
+             (BadItem (cat "unsupported OVER clause (frames, named windows and malformed terms are not supported): "
+                           expr))
+             (check-win-item expr fn-part flp frp fname fargs olp orp ov
+                             (WinItem fname arg0 lag-off lag-def (car ov-pr) (cdr ov-pr) alias))))))))
+
+  ;; Clamp a possibly negative index to 0.
+  (def- imax0 ((i i64)) -> i64
+    (if (fx< i 0) 0 i))
 
   ;; Parse all SELECT items from a list of raw comma-split strings.
-  (def- parse-select-items ((raws (list str)) (acc (list SelectItem)))
-      -> (res/Result (list SelectItem) dbt/DbErr)
+  (def- parse-select-items ((raws (list str)) (acc (list SelectItem))) -> (list SelectItem)
     (if (null raws)
-      (res/Ok (reverse acc))
-      (match (parse-select-item (car raws))
-        ((res/Err e) (res/Err e))
-        ((res/Ok it) (parse-select-items (cdr raws) (cons it acc))))))
+      (reverse acc)
+      (parse-select-items (cdr raws) (cons (parse-select-item (car raws)) acc))))
 
   ;; True when any SelectItem in items is a WinItem.
   (def- has-win-item-p ((items (list SelectItem))) -> bool
@@ -715,11 +817,18 @@
       (match (car items)
         ((PlainItem ex _)
          (collect-win-exprs (cdr items) (add-base-expr ex acc)))
-        ((WinItem _ arg _ _ pcols ospecs _)
+        ((WinItem _ arg _ ldef pcols ospecs _)
          (let* ((a1 (add-base-expr arg acc))
                 (a2 (add-str-list pcols a1))
-                (a3 (add-ord-list ospecs a2)))
-           (collect-win-exprs (cdr items) a3))))))
+                (a3 (add-ord-list ospecs a2))
+                (a4 (if (null-lit-p ldef) a3 (add-base-expr ldef a3))))
+           (collect-win-exprs (cdr items) a4)))
+        ((BadItem _) (collect-win-exprs (cdr items) acc)))))
+
+  ;; True when a LAG/LEAD default expression is the NULL literal (no per-row default column needed).
+  (def- null-lit-p ((e str)) -> bool
+    (let ((te (trim-ws e)))
+      (equal (to-upper-loop te 0 (len te) nil) "NULL")))
 
   ;; Add all strings in xs into acc via add-base-expr.
   (def- add-str-list ((xs (list str)) (acc (list str))) -> (list str)
@@ -831,76 +940,6 @@
              (r (sort-part-idxs (cdr pr) (fx- n h) rows os)))
         (merge-idx l r rows os nil))))
 
-  ;; Unescape doubled SQL single quotes ('') inside a quoted string body.
-  (def- unescape-sq ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (cond
-      ((fx>= i n) (bytes-concat (reverse acc)))
-      ((and (fx= (byte s i) 39) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
-       (unescape-sq s (fx+ i 2) n (cons "'" acc)))
-      (t (unescape-sq s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))
-
-  ;; True when s[i..n) consists solely of ASCII decimal digits.
-  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (and (fx>= c 48) (fx<= c 57) (all-digits-p s (fx+ i 1) n)))))
-
-  ;; True when s is a valid signed decimal integer literal fitting in i61.
-  (def- valid-int-lit-p ((s str)) -> bool
-    (let ((n (len s)))
-      (if (fx= n 0)
-        nil
-        (let* ((c0 (byte s 0))
-               (start (if (or (fx= c0 43) (fx= c0 45)) 1 0))
-               (dlen (fx- n start)))
-          (and (fx>= dlen 1) (fx<= dlen 18) (all-digits-p s start n))))))
-
-  ;; Validate mantissa and exponent syntax of a real literal starting at index i.
-  (def- valid-real-loop ((s str) (i i64) (n i64) (seen-dot bool) (seen-exp bool)
-                         (has-dig bool)) -> bool
-    (if (fx>= i n)
-      (and has-dig (or seen-dot seen-exp))
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57))
-           (valid-real-loop s (fx+ i 1) n seen-dot seen-exp t))
-          ((and (fx= c 46) (not seen-dot) (not seen-exp))
-           (valid-real-loop s (fx+ i 1) n t nil has-dig))
-          ((and (or (fx= c 101) (fx= c 69)) has-dig (not seen-exp))
-           (let* ((j0 (fx+ i 1))
-                  (j1 (if (and (fx< j0 n) (or (fx= (byte s j0) 43) (fx= (byte s j0) 45)))
-                        (fx+ j0 1)
-                        j0)))
-             (and (fx< j1 n) (all-digits-p s j1 n))))
-          (t nil)))))
-
-  ;; True when s is a valid signed decimal floating-point literal.
-  (def- valid-real-lit-p ((s str)) -> bool
-    (let ((n (len s)))
-      (if (fx= n 0)
-        nil
-        (let* ((c0 (byte s 0))
-               (start (if (or (fx= c0 43) (fx= c0 45)) 1 0)))
-          (valid-real-loop s start n nil nil nil)))))
-
-  ;; Parse a simple literal default value for LAG/LEAD (NULL, int, real, or quoted string).
-  (def- parse-default-lit ((s str)) -> (res/Result dbt/DbVal dbt/DbErr)
-    (let* ((ts (trim-ws s))
-           (us (to-upper-loop ts 0 (len ts) nil)))
-      (cond
-        ((or (fx= (len ts) 0) (equal us "NULL")) (res/Ok (dbt/DbNull)))
-        ((and (fx>= (len ts) 2) (fx= (byte ts 0) 39) (fx= (byte ts (fx- (len ts) 1)) 39))
-         (let ((body (sub ts 1 (fx- (len ts) 1))))
-           (res/Ok (dbt/DbText (unescape-sq body 0 (len body) nil)))))
-        ((valid-int-lit-p ts) (res/Ok (dbt/DbInt (int ts))))
-        ((valid-real-lit-p ts)
-         (let ((v (f64 ts)))
-           (if (dbt/db-f64-finite-p v)
-             (res/Ok (dbt/DbReal v))
-             (res/Err (dbt/DbErrSql (cat "non-finite LAG/LEAD default literal: " ts))))))
-        (t (res/Err (dbt/DbErrSql (cat "invalid LAG/LEAD default literal: " ts)))))))
-
   ;; Accumulate aggregate stats over range [lo..hi], detecting signed 61-bit integer SUM overflow.
   (def- agg-range ((part (vec i64)) (rows (vec (vec dbt/DbVal))) (ci i64)
                    (i i64) (hi i64) (cnt i64) (cnn i64) (s-i i64) (s-f f64)
@@ -976,38 +1015,38 @@
       out
       (fill-range part (fx+ i 1) hi v (put out (at part i) v))))
 
+  ;; LAG/LEAD default for partition slot i: the current row's value of default column di, or NULL when di < 0.
+  (def- row-default ((rows (vec (vec dbt/DbVal))) (part (vec i64)) (i i64) (di i64)) -> dbt/DbVal
+    (if (fx< di 0) (dbt/DbNull) (at (at rows (at part i)) di)))
+
   ;; Evaluate ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, or aggregate window over one sorted partition.
-  (def- eval-win-part ((fname str) (arg str) (ci i64) (lag-n i64) (def-v dbt/DbVal)
+  (def- eval-win-part ((fname str) (arg str) (ci i64) (lag-n i64) (di i64)
                        (part (vec i64)) (rows (vec (vec dbt/DbVal)))
                        (os (list ResOrdSpec)) (i i64) (n i64) (drank i64)
                        (out (map i64 dbt/DbVal))) -> (res/Result (map i64 dbt/DbVal) dbt/DbErr)
     (cond
       ((fx>= i n) (res/Ok out))
       ((equal fname "ROW_NUMBER")
-       (eval-win-part fname arg ci lag-n def-v part rows os (fx+ i 1) n drank
+       (eval-win-part fname arg ci lag-n di part rows os (fx+ i 1) n drank
                       (put out (at part i) (dbt/DbInt (fx+ i 1)))))
       ((equal fname "RANK")
        (let* ((pe (if (null os) (fx- n 1) (peer-end part rows os i n)))
               (out2 (fill-range part i pe (dbt/DbInt (fx+ i 1)) out)))
-         (eval-win-part fname arg ci lag-n def-v part rows os (fx+ pe 1) n drank out2)))
+         (eval-win-part fname arg ci lag-n di part rows os (fx+ pe 1) n drank out2)))
       ((equal fname "DENSE_RANK")
        (let* ((pe (if (null os) (fx- n 1) (peer-end part rows os i n)))
               (out2 (fill-range part i pe (dbt/DbInt drank) out)))
-         (eval-win-part fname arg ci lag-n def-v part rows os (fx+ pe 1) n (fx+ drank 1) out2)))
+         (eval-win-part fname arg ci lag-n di part rows os (fx+ pe 1) n (fx+ drank 1) out2)))
       ((equal fname "LAG")
-       (if (fx< lag-n 0)
-         (res/Err (dbt/DbErrSql "LAG offset must be non-negative"))
-         (let* ((src (fx- i lag-n))
-                (v (if (and (fx>= src 0) (fx< src n)) (at (at rows (at part src)) ci) def-v)))
-           (eval-win-part fname arg ci lag-n def-v part rows os (fx+ i 1) n drank
-                          (put out (at part i) v)))))
+       (let* ((src (fx- i lag-n))
+              (v (if (and (fx>= src 0) (fx< src n)) (at (at rows (at part src)) ci) (row-default rows part i di))))
+         (eval-win-part fname arg ci lag-n di part rows os (fx+ i 1) n drank
+                        (put out (at part i) v))))
       ((equal fname "LEAD")
-       (if (fx< lag-n 0)
-         (res/Err (dbt/DbErrSql "LEAD offset must be non-negative"))
-         (let* ((src (fx+ i lag-n))
-                (v (if (and (fx>= src 0) (fx< src n)) (at (at rows (at part src)) ci) def-v)))
-           (eval-win-part fname arg ci lag-n def-v part rows os (fx+ i 1) n drank
-                          (put out (at part i) v)))))
+       (let* ((src (fx+ i lag-n))
+              (v (if (and (fx>= src 0) (fx< src n)) (at (at rows (at part src)) ci) (row-default rows part i di))))
+         (eval-win-part fname arg ci lag-n di part rows os (fx+ i 1) n drank
+                        (put out (at part i) v))))
       (t
        ;; Aggregate window: whole partition if no ORDER BY, else RANGE UNBOUNDED PRECEDING..CURRENT ROW
        (if (null os)
@@ -1021,27 +1060,23 @@
              ((res/Err e) (res/Err e))
              ((res/Ok v)
               (let ((out2 (fill-range part i pe v out)))
-                (eval-win-part fname arg ci lag-n def-v part rows os (fx+ pe 1) n drank out2)))))))))
+                (eval-win-part fname arg ci lag-n di part rows os (fx+ pe 1) n drank out2)))))))))
 
   ;; Evaluate one WinItem across all partitions, returning map from base row index -> DbVal.
-  (def- eval-win-item ((item SelectItem) (rows (vec (vec dbt/DbVal)))
+  (def- eval-win-item ((item SelectItem) (lag-n i64) (rows (vec (vec dbt/DbVal)))
                        (base-exprs (list str))) -> (res/Result (map i64 dbt/DbVal) dbt/DbErr)
     (match item
-      ((PlainItem _ _) (res/Ok (map)))
-      ((WinItem fname arg lag-n lag-def pcols ospecs _)
-       (if (and (or (equal fname "LAG") (equal fname "LEAD")) (fx< lag-n 0))
-         (res/Err (dbt/DbErrSql "LAG/LEAD offset must be non-negative"))
-         (match (parse-default-lit lag-def)
-           ((res/Err e) (res/Err e))
-           ((res/Ok def-v)
-            (let* ((pidxs (resolve-idxs pcols base-exprs nil))
-                   (oidxs (resolve-ord-idxs ospecs base-exprs nil))
-                   (ci (if (or (fx= (len arg) 0) (equal arg "*")) -1 (find-expr-idx arg base-exprs 0)))
-                   (gp (group-partitions rows pidxs 0 (len rows) (map) nil)))
-              (eval-parts-loop fname arg ci lag-n def-v (cdr gp) (car gp) rows oidxs (map)))))))))
+      ((WinItem fname arg _ lag-def pcols ospecs _)
+       (let* ((pidxs (resolve-idxs pcols base-exprs nil))
+              (oidxs (resolve-ord-idxs ospecs base-exprs nil))
+              (ci (if (or (fx= (len arg) 0) (equal arg "*")) -1 (find-expr-idx arg base-exprs 0)))
+              (di (if (null-lit-p lag-def) -1 (find-expr-idx (trim-ws lag-def) base-exprs 0)))
+              (gp (group-partitions rows pidxs 0 (len rows) (map) nil)))
+         (eval-parts-loop fname arg ci lag-n di (cdr gp) (car gp) rows oidxs (map))))
+      (_ (res/Ok (map)))))
 
   ;; Iterate over partition keys, sort each partition, and compute window values.
-  (def- eval-parts-loop ((fname str) (arg str) (ci i64) (lag-n i64) (def-v dbt/DbVal)
+  (def- eval-parts-loop ((fname str) (arg str) (ci i64) (lag-n i64) (di i64)
                          (pkeys (list str)) (pmap (map str (list i64)))
                          (rows (vec (vec dbt/DbVal))) (oidxs (list ResOrdSpec))
                          (out (map i64 dbt/DbVal))) -> (res/Result (map i64 dbt/DbVal) dbt/DbErr)
@@ -1050,10 +1085,10 @@
       (let* ((raw-idxs (reverse (get pmap (car pkeys))))
              (sorted (sort-part-idxs raw-idxs (len raw-idxs) rows oidxs))
              (pvec (apply vec sorted)))
-        (match (eval-win-part fname arg ci lag-n def-v pvec rows oidxs 0 (len pvec) 1 out)
+        (match (eval-win-part fname arg ci lag-n di pvec rows oidxs 0 (len pvec) 1 out)
           ((res/Err e) (res/Err e))
           ((res/Ok out2)
-           (eval-parts-loop fname arg ci lag-n def-v (cdr pkeys) pmap rows oidxs out2))))))
+           (eval-parts-loop fname arg ci lag-n di (cdr pkeys) pmap rows oidxs out2))))))
 
   ;; Convert list of list of DbVal into vec of vec of DbVal for O(1) indexed access.
   (def- rows-to-vecs ((rows (list (list dbt/DbVal))) (acc (list (vec dbt/DbVal))))
@@ -1062,15 +1097,50 @@
       (apply vec (reverse acc))
       (rows-to-vecs (cdr rows) (cons (apply vec (car rows)) acc))))
 
-  ;; Evaluate all WinItems in items and store results as a list of (map i64 DbVal).
-  (def- eval-all-wins ((items (list SelectItem)) (rows (vec (vec dbt/DbVal)))
+  ;; Evaluate all WinItems in items (offs holds each item's LAG/LEAD offset) as a list of (map i64 DbVal).
+  (def- eval-all-wins ((items (list SelectItem)) (offs (list i64)) (rows (vec (vec dbt/DbVal)))
                        (base-exprs (list str)) (acc (list (map i64 dbt/DbVal))))
       -> (res/Result (list (map i64 dbt/DbVal)) dbt/DbErr)
     (if (null items)
       (res/Ok (reverse acc))
-      (match (eval-win-item (car items) rows base-exprs)
+      (match (eval-win-item (car items) (car offs) rows base-exprs)
         ((res/Err e) (res/Err e))
-        ((res/Ok wm) (eval-all-wins (cdr items) rows base-exprs (cons wm acc))))))
+        ((res/Ok wm) (eval-all-wins (cdr items) (cdr offs) rows base-exprs (cons wm acc))))))
+
+  ;; Evaluate a constant SQL expression (LIMIT, OFFSET, LAG/LEAD offset) through exp.sql. Column references,
+  ;; reals and text fail closed instead of being truncated by `int` ("1+1" used to read as 1).
+  (def- eval-const-int ((snap st/DbSnap) (expr str) (what str)) -> (res/Result i64 dbt/DbErr)
+    (let* ((e (trim-ws expr))
+           (neg? (and (fx> (len e) 1) (fx= (byte e 0) 45)))
+           (digits (if neg? (sub e 1 (len e)) e)))
+      (if (and (all-digits-p digits 0) (fx<= (len digits) 18))
+        (res/Ok (int e))
+        (eval-const-int-sql snap e what))))
+
+  ;; eval-const-int slow path: run "SELECT (expr)" through exp.sql and require one integer result. The parens make
+  ;; trailing junk ("2 garbage", read as an alias) a syntax error instead of a silently accepted value.
+  (def- eval-const-int-sql ((snap st/DbSnap) (expr str) (what str)) -> (res/Result i64 dbt/DbErr)
+    (match (sqlc/db-sql-query snap (cat "SELECT (" expr ")") nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok qr)
+       (let ((rows (sqlc/sqlcompatresult-rows qr)))
+         (match (if (or (null rows) (null (car rows))) (dbt/DbNull) (car (car rows)))
+           ((dbt/DbInt n) (if (fixnump n) (res/Ok n) (res/Err (dbt/DbErrRange (cat what " out of range")))))
+           (_ (res/Err (dbt/DbErrSql (cat what " must be a constant integer: " expr)))))))))
+
+  ;; Resolve every item's LAG/LEAD offset (1 for other items), in item order.
+  (def- resolve-lag-offs ((snap st/DbSnap) (items (list SelectItem)) (acc (list i64)))
+      -> (res/Result (list i64) dbt/DbErr)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (match (car items)
+        ((WinItem fname _ off _ _ _ _)
+         (if (or (equal fname "LAG") (equal fname "LEAD"))
+           (match (eval-const-int snap off (cat fname " offset"))
+             ((res/Err e) (res/Err e))
+             ((res/Ok n) (resolve-lag-offs snap (cdr items) (cons n acc))))
+           (resolve-lag-offs snap (cdr items) (cons 1 acc))))
+        (_ (resolve-lag-offs snap (cdr items) (cons 1 acc))))))
 
   ;; Project one final output row from base row i and computed window maps.
   (def- project-row ((items (list SelectItem)) (wmaps (list (map i64 dbt/DbVal)))
@@ -1082,7 +1152,8 @@
                  ((PlainItem ex _) (at rv (find-expr-idx ex base-exprs 0)))
                  ((WinItem _ _ _ _ _ _ _)
                   (let ((m (car wmaps)))
-                    (if (has m ri) (get m ri) (dbt/DbNull)))))))
+                    (if (has m ri) (get m ri) (dbt/DbNull))))
+                 ((BadItem _) (dbt/DbNull)))))
         (project-row (cdr items) (cdr wmaps) rv base-exprs ri (cons v acc)))))
 
   ;; Project all output rows for base row indices 0..n-1.
@@ -1100,20 +1171,51 @@
       (reverse acc)
       (let ((nm (match (car items)
                   ((PlainItem _ al) al)
-                  ((WinItem _ _ _ _ _ _ al) al))))
+                  ((WinItem _ _ _ _ _ _ al) al)
+                  ((BadItem _) ""))))
         (item-col-names (cdr items) (cons nm acc)))))
 
-  ;; Collect non-alias outer ORDER BY expressions that need to be fetched in the base query.
+  ;; Collect non-alias, non-position outer ORDER BY expressions that need to be fetched in the base query.
   (def- collect-outer-ord-base ((os (list OrdSpec)) (aliases (list str))
                                 (acc (list str))) -> (list str)
     (if (null os)
       acc
       (let ((nm (ordspec-expr (car os))))
-        (if (str-in-list-p nm aliases)
+        (if (or (str-in-list-p nm aliases) (not (null (ord-pos-int nm))))
           (collect-outer-ord-base (cdr os) aliases acc)
           (collect-outer-ord-base (cdr os) aliases (add-base-expr nm acc))))))
 
-  ;; Resolve outer ORDER BY spec to OuterOrdSpec checking aliases then base-exprs.
+  ;; SQLite's reading of an outer ORDER BY term as a column position (sqlite3ExprIsInteger): an integer literal that
+  ;; fits in 32 bits (leading zeros allowed), possibly parenthesized or under unary + or -; nil for any other term.
+  (def- ord-pos-int ((e str)) -> (? i64)
+    (let* ((s (trim-ws e))
+           (n (len s))
+           (b (if (fx> n 0) (byte s 0) 0)))
+      (cond
+        ((fx= n 0) nil)
+        ((and (fx= b 40) (fx= (find-matching-rparen s 0 n 0) (fx- n 1))) (ord-pos-int (sub s 1 (fx- n 1))))
+        ((fx= b 43) (ord-pos-int (sub s 1 n)))
+        ((and (fx= b 45) (fx> n 1) (not (fx= (byte s 1) 45)))
+         (let ((v (ord-pos-int (sub s 1 n)))) (if (null v) nil (fx- 0 v))))
+        ((not (all-digits-p s 0)) nil)
+        (t (let ((d (sub s (skip-zeros s 0 n) n)))
+             (cond ((fx= (len d) 0) 0) ((and (fx<= (len d) 10) (fx<= (int d) 2147483647)) (int d)) (t nil)))))))
+
+  ;; Index of the first byte of s at or after i that is not '0'.
+  (def- skip-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
+
+  ;; First outer ORDER BY column position outside 1..nitems (SQLite rejects -1, 0 and 3 of 2), or "" when all are
+  ;; valid. Positions are read like SQLite: 00000000001, +2 and (2) are positions, 2147483648 is a constant.
+  (def- bad-ord-pos ((os (list OrdSpec)) (nitems i64)) -> str
+    (if (null os)
+      ""
+      (let ((p (ord-pos-int (ordspec-expr (car os)))))
+        (if (and (not (null p)) (or (fx< p 1) (fx> p nitems)))
+          (ordspec-expr (car os))
+          (bad-ord-pos (cdr os) nitems)))))
+
+  ;; Resolve outer ORDER BY specs to OuterOrdSpec, checking column positions, then aliases, then base-exprs.
   (def- resolve-outer-ord ((os (list OrdSpec)) (aliases (list str))
                            (base-exprs (list str)) (acc (list OuterOrdSpec)))
       -> (list OuterOrdSpec)
@@ -1121,14 +1223,13 @@
       (reverse acc)
       (let* ((sp (car os))
              (nm (ordspec-expr sp))
-             (desc (ordspec-desc sp))
-             (nl (ordspec-nulls-last sp))
-             (ai (find-expr-idx nm aliases 0)))
-        (if (fx>= ai 0)
-          (resolve-outer-ord (cdr os) aliases base-exprs (cons (make-outerordspec t ai desc nl) acc))
-          (let ((bi (find-expr-idx nm base-exprs 0)))
-            (resolve-outer-ord (cdr os) aliases base-exprs
-                               (cons (make-outerordspec nil (if (fx>= bi 0) bi 0) desc nl) acc)))))))
+             (pos (ord-pos-int nm))
+             (ai (if (null pos) (find-expr-idx nm aliases 0) (fx- pos 1)))
+             (bi (if (fx>= ai 0) ai (find-expr-idx nm base-exprs 0))))
+        (resolve-outer-ord (cdr os) aliases base-exprs
+                           (cons (make-outerordspec (fx>= ai 0) (if (fx>= bi 0) bi 0)
+                                                    (ordspec-desc sp) (ordspec-nulls-last sp))
+                                 acc)))))
 
   ;; Compare two rows using resolved outer ORDER BY specs (reading from pvecs or rvecs).
   (def- cmp-outer-ord ((i1 i64) (i2 i64) (pvecs (vec (vec dbt/DbVal)))
@@ -1187,54 +1288,110 @@
          (materialize-final-rows (cdr idxs) pvecs 0 (if (fx> lim 0) (fx- lim 1) lim)
                                  (cons (vec->list-loop rv 0 (len rv) nil) acc))))))
 
-  ;; Execute a SELECT query containing one or more window functions (OVER (...)).
+  ;; First BadItem message among items, or "".
+  (def- first-bad-item ((items (list SelectItem))) -> str
+    (if (null items)
+      ""
+      (match (car items)
+        ((BadItem m) m)
+        (_ (first-bad-item (cdr items))))))
+
+  ;; Resolve a window query's trailing "LIMIT n [OFFSET m]" or "LIMIT m, n" (SQLite order) as constant
+  ;; expressions: Ok (offset . limit), limit -1 for none; negative offsets read as 0 and negative limits as none.
+  (def- window-limits ((snap st/DbSnap) (sql str) (lim-pos i64) (off-pos i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (if (fx< lim-pos 0)
+      (res/Ok (cons 0 -1))
+      (let* ((n (len sql))
+             (lstr (trim-ws (sub sql (fx+ lim-pos 5) (if (fx>= off-pos 0) off-pos n))))
+             (cm (find-top-comma lstr 0 (len lstr) 0))
+             (lexpr (if (fx>= cm 0) (sub lstr (fx+ cm 1) (len lstr)) lstr))
+             (oexpr (cond ((fx>= cm 0) (sub lstr 0 cm)) ((fx>= off-pos 0) (sub sql (fx+ off-pos 6) n)) (t "0"))))
+        (match (eval-const-int snap lexpr "LIMIT")
+          ((res/Err e) (res/Err e))
+          ((res/Ok lv)
+           (match (eval-const-int snap oexpr "OFFSET")
+             ((res/Err e) (res/Err e))
+             ((res/Ok ov) (res/Ok (cons (if (fx< ov 0) 0 ov) (if (fx< lv 0) -1 lv))))))))))
+
+  ;; Expressions of the PlainItems among items (kept verbatim in the base query, as they may carry a bare alias).
+  (def- plain-exprs ((items (list SelectItem)) (acc (list str))) -> (list str)
+    (if (null items)
+      acc
+      (plain-exprs (cdr items) (match (car items) ((PlainItem ex _) (cons ex acc)) (_ acc)))))
+
+  ;; Base query SELECT list. Window-only terms are parenthesized so junk such as "salary garbage" (otherwise read as
+  ;; an alias) fails in exp.sql instead of being silently accepted; "1" for a select list of windows only (it used
+  ;; to emit "SELECT  FROM", a syntax error).
+  (def- base-list-sql ((xs (list str)) (plain (list str)) (acc (list str))) -> str
+    (cond
+      ((not (null xs))
+       (base-list-sql (cdr xs) plain
+                      (cons (if (str-in-list-p (car xs) plain) (car xs) (cat "(" (car xs) ")")) acc)))
+      ((null acc) "1")
+      (t (join-strs (reverse acc) ", " nil))))
+
+  ;; Run the base query for a validated window SELECT, evaluate the windows, then ORDER BY / OFFSET / LIMIT.
+  (def- run-window-select ((snap st/DbSnap) (sql str) (frm i64) (base-end i64) (items (list SelectItem))
+                           (aliases (list str)) (outer-ord (list OrdSpec)) (offs (list i64))
+                           (lims (pair i64 i64))) -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
+    (let* ((base-exprs0 (collect-win-exprs items nil))
+           (base-exprs (reverse (collect-outer-ord-base outer-ord aliases (reverse base-exprs0))))
+           (base-sql (cat "SELECT " (base-list-sql base-exprs (plain-exprs items nil) nil) " "
+                          (sub sql frm base-end))))
+      (match (sqlc/db-sql-query snap base-sql nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok bqr)
+         (let ((rvecs (rows-to-vecs (sqlc/sqlcompatresult-rows bqr) nil)))
+           (match (eval-all-wins items offs rvecs base-exprs nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok wmaps)
+              (let* ((pvecs (project-all-rows items wmaps rvecs base-exprs 0 (len rvecs) nil))
+                     (oidxs (resolve-outer-ord outer-ord aliases base-exprs nil))
+                     (init-idxs (iota-list 0 (len pvecs) nil))
+                     (sorted-idxs (if (null oidxs) init-idxs (sort-outer-idxs init-idxs (len pvecs) pvecs rvecs oidxs)))
+                     (final-rows (materialize-final-rows sorted-idxs pvecs (car lims) (cdr lims) nil)))
+                (res/Ok (sqlc/make-sqlcompatresult aliases final-rows 0))))))))))
+
+  ;; Execute a SELECT query containing one or more window functions (OVER (...)). Forms the engine cannot
+  ;; evaluate exactly (DISTINCT, *, expressions around a window call, unknown functions, frames, malformed ORDER BY
+  ;; terms) fail closed.
   (def- exec-window-select ((snap st/DbSnap) (sql str)) -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
     (let* ((n (len sql))
            (sel (find-top-kw sql "SELECT" 0 n 0))
            (frm (find-top-kw sql "FROM" (fx+ sel 6) n 0))
            (proj-str (trim-ws (sub sql (fx+ sel 6) frm)))
+           (items (parse-select-items (split-top-commas proj-str 0 0 (len proj-str) 0 nil) nil))
            (ord-pos (find-top-kw sql "ORDER" frm n 0))
            (lim-pos (find-top-kw sql "LIMIT" frm n 0))
-           (off-pos (find-top-kw sql "OFFSET" frm n 0))
+           ;; OFFSET only follows LIMIT: scanning from FROM matched a column named offset in WHERE.
+           (off-pos (if (fx>= lim-pos 0) (find-top-kw sql "OFFSET" (fx+ lim-pos 5) n 0) -1))
            (base-end (cond ((fx>= ord-pos 0) ord-pos) ((fx>= lim-pos 0) lim-pos) (t n)))
-           (ord-end (cond ((fx>= lim-pos 0) lim-pos) ((fx>= off-pos 0) off-pos) (t n))))
-      (match (parse-select-items (split-top-commas proj-str 0 0 (len proj-str) 0 nil) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok items)
-         (let ((outer-ord-res
-                 (if (fx< ord-pos 0)
-                   (res/Ok nil)
-                   (let ((by-p (find-top-kw sql "BY" (fx+ ord-pos 5) ord-end 0)))
-                     (parse-ord-specs (sub sql (if (fx>= by-p 0) (fx+ by-p 2) (fx+ ord-pos 5)) ord-end))))))
-           (match outer-ord-res
-             ((res/Err e) (res/Err e))
-             ((res/Ok outer-ord)
-              (let* ((aliases (item-col-names items nil))
-                     (lim-val
-                       (if (fx< lim-pos 0)
-                         -1
-                         (let ((le (if (fx>= off-pos 0) off-pos n)))
-                           (int (trim-ws (sub sql (fx+ lim-pos 5) le))))))
-                     (off-val
-                       (if (fx< off-pos 0) 0 (int (trim-ws (sub sql (fx+ off-pos 6) n)))))
-                     (base-exprs0 (collect-win-exprs items nil))
-                     (base-exprs1 (reverse (collect-outer-ord-base outer-ord aliases (reverse base-exprs0))))
-                     (base-exprs (if (null base-exprs1) (list "1") base-exprs1))
-                     (base-sql (cat "SELECT " (join-strs base-exprs ", " nil) " " (sub sql frm base-end))))
-                (match (sqlc/db-sql-query snap base-sql nil)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok bqr)
-                   (let ((rvecs (rows-to-vecs (sqlc/sqlcompatresult-rows bqr) nil)))
-                     (match (eval-all-wins items rvecs base-exprs nil)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok wmaps)
-                        (let* ((pvecs (project-all-rows items wmaps rvecs base-exprs 0 (len rvecs) nil))
-                               (oidxs (resolve-outer-ord outer-ord aliases base-exprs nil))
-                               (init-idxs (iota-list 0 (len pvecs) nil))
-                               (sorted-idxs
-                                 (if (null oidxs) init-idxs (sort-outer-idxs init-idxs (len pvecs) pvecs rvecs oidxs)))
-                               (final-rows (materialize-final-rows sorted-idxs pvecs off-val lim-val nil)))
-                          (res/Ok (sqlc/make-sqlcompatresult aliases final-rows 0))))))))))))))))
+           (ord-end (if (fx>= lim-pos 0) lim-pos n))
+           (ob (if (fx>= ord-pos 0) (trim-l sql (fx+ ord-pos 5) n) 0))
+           ;; ORDER without BY, or after LIMIT, becomes a rejected spec (empty expression).
+           (outer-ord
+             (cond
+               ((fx< ord-pos 0) nil)
+               ((and (fx< ord-pos ord-end) (kw-match-p sql ob "BY") (fx<= (fx+ ob 2) ord-end))
+                (parse-ord-specs (sub sql (fx+ ob 2) ord-end)))
+               (t (list (make-ordspec "" nil nil)))))
+           (bad (first-bad-item items))
+           (bad-pos (bad-ord-pos outer-ord (len items))))
+      (cond
+        ((kw-match-p proj-str 0 "DISTINCT")
+         (res/Err (dbt/DbErrSql "SELECT DISTINCT together with window functions is not supported")))
+        ((fx> (len bad) 0) (res/Err (dbt/DbErrSql bad)))
+        ((over-terms-bad-p nil outer-ord)
+         (res/Err (dbt/DbErrSql "unsupported ORDER BY in a window query (frame, junk or malformed term)")))
+        ((fx> (len bad-pos) 0) (res/Err (dbt/DbErrSql (cat "ORDER BY term out of range: " bad-pos))))
+        (t
+         (match (window-limits snap sql lim-pos off-pos)
+           ((res/Err e) (res/Err e))
+           ((res/Ok lims)
+            (match (resolve-lag-offs snap items nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok offs)
+               (run-window-select snap sql frm base-end items (item-col-names items nil) outer-ord offs lims)))))))))
 
   ;; Execute an extended SQL SELECT supporting derived tables, subqueries, and window functions.
   (def sql-win-query ((snap st/DbSnap) (sql str)) -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
@@ -1374,7 +1531,8 @@
                      (cat "NOT NULL constraint failed: " tname "." (dbt/coldef-name cd))))
           (validate-not-null-loop (cdr cols) vals tname (fx+ ci 1))))))
 
-  ;; Insert row into tname enforcing row arity, NOT NULL, FOREIGN KEY, and CHECK constraints.
+  ;; Insert row into tname enforcing row arity, NOT NULL, FOREIGN KEY and CHECK constraints. Like SQLite, the FK
+  ;; check sees the row itself, so a self-referencing row (id 1, parent 1) is accepted.
   (def sql-win-insert ((snap st/DbSnap) (cc ConstraintCatalog) (tname str) (row dbt/DbRow))
       -> (res/Result st/DbSnap dbt/DbErr)
     (match (st/db-table-by-name snap tname)
@@ -1389,12 +1547,12 @@
            (match (validate-not-null-loop cols vals tname 0)
              ((res/Err e) (res/Err e))
              ((res/Ok _)
-              (match (validate-fks-loop snap (constraintcatalog-fks cc) tname sc row)
+              (match (st/db-snap-put snap (dbt/tableschema-id sc) row)
                 ((res/Err e) (res/Err e))
-                ((res/Ok _)
-                 (match (st/db-snap-put snap (dbt/tableschema-id sc) row)
+                ((res/Ok s2)
+                 (match (validate-fks-loop s2 (constraintcatalog-fks cc) tname sc row)
                    ((res/Err e) (res/Err e))
-                   ((res/Ok s2)
+                   ((res/Ok _)
                     (match (validate-checks-loop s2 (constraintcatalog-checks cc) tname
                                                  (dbt/tableschema-pk-col sc) (dbt/dbrow-pk row))
                       ((res/Err e) (res/Err e))
@@ -1526,14 +1684,15 @@
                           ((res/Ok s2)
                            (enforce-on-delete-loop s2 cc (cdr fks) tname sc prow visited depth)))))))))))))))
 
-  ;; Recursive FK-enforced delete: deletes target row first, tracks visited (table:pk) set, and caps depth <= 64.
+  ;; Recursive FK-enforced delete: deletes target row first, tracks visited (table:pk) set, and caps the cascade
+  ;; depth at SQLite's default SQLITE_MAX_TRIGGER_DEPTH (1000; a 100-row self-referencing chain failed at 64).
   (def- sql-win-delete-rec ((snap st/DbSnap) (cc ConstraintCatalog) (tname str) (pk i64)
                             (visited (map str bool)) (depth i64))
       -> (res/Result st/DbSnap dbt/DbErr)
     (let ((vkey (cat tname ":" (str pk))))
       (cond
-        ((fx> depth 64)
-         (res/Err (dbt/DbErrConstraint "FOREIGN KEY CASCADE max recursion depth (64) exceeded")))
+        ((fx> depth 1000)
+         (res/Err (dbt/DbErrConstraint "FOREIGN KEY CASCADE max recursion depth (1000) exceeded")))
         ((has visited vkey) (res/Ok snap))
         (t
          (match (st/db-table-by-name snap tname)
