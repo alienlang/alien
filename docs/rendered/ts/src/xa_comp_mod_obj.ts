@@ -920,7 +920,7 @@ export function xaObjA64JitSyms(usesJitP: unknown, rtLblMap: unknown, trampIr: u
  * Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
  * so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
  */
-export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
+export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   const appleP = xaTgtAppleP(tgtDesc);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
@@ -979,9 +979,9 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
   const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
   const rtDataPal = xaBeA64RtDataPal(appleP);
-  const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, null, tgtDesc, minos), rtDataPal));
+  const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), rtDataPal));
   const rtSplit = xaRtBssSplit(
-    xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos), rtDataPal),
+    xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
     sym("lbl"),
     sym("zeros")
   );
@@ -1010,7 +1010,7 @@ export function xaObjA64BuildBundle(ir: unknown, libP: unknown, libPfx: unknown,
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
 export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
-  const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes), libP, libPfx, minos, sdk, exts, tgtDesc);
+  const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes), libP, libPfx, minos, sdk, exts, tgtDesc);
   if (al_truthy(xaTgtAppleP(tgtDesc))) {
     return xaObjMachoEmit(bundle);
   } else {

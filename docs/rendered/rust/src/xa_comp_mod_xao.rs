@@ -1912,11 +1912,17 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                                 (if (mh == "__xa_type_meta") { xa_ta_valid_meta_p(m) } else { None }),
                                                 || al_or(
                                                     (if (mh == "__xa_mod_meta") { xa_mod_valid_meta_p(m) } else { None }),
-                                                    || if al_truthy(&(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta"))) {
-                                                        xa_tr_valid_meta_p(m)
-                                                    } else {
-                                                        None
-                                                    }
+                                                    || al_or(
+                                                        if al_truthy(&(xa_str_in(mh, "__xa_trait_meta", "__xa_impl_meta"))) {
+                                                            xa_tr_valid_meta_p(m)
+                                                        } else {
+                                                            None
+                                                        },
+                                                        || al_or(
+                                                            (if (mh == "__xa_tgen_meta") { xa_tgx_valid_meta_p(m) } else { None }),
+                                                            || (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None })
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -2182,7 +2188,7 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     };
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
-    let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e);
+    let mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
     let mod1 = xa_rstl_lower_cmod(
         if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
             mod1a
@@ -2206,7 +2212,7 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
         cons(cons("xa-std-proper-list-p", 1), extalist)
     };
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
-    let mv_ret_map = xa_xao_a64_mv_ret_map(ifitems, alias_metas, HashMap::new());
+    let mv_ret_map = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(ifitems), alias_metas, HashMap::new());
     let ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, HashMap::new());
     let fn_lbl_map_ext = xa_xao_a64_ext_lbls_loop(extalist1, local_set, HashMap::new());
     let top_fn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(mod1ty), fn_lbl_map_ext, concat("xa_top_", objid), 0);

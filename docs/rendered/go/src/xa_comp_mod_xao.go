@@ -2280,7 +2280,17 @@ func xaXaoChkIfitems(xs any) any {
 																		return alOr(
 																			alAnd(alEqual(mh, "__xa_mod_meta"), func() any { return xaModValidMetaP(m) }),
 																			func() any {
-																				return alAnd(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta"), func() any { return xaTrValidMetaP(m) })
+																				return alOr(
+																					alAnd(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta"), func() any { return xaTrValidMetaP(m) }),
+																					func() any {
+																						return alOr(
+																							alAnd(alEqual(mh, "__xa_tgen_meta"), func() any { return xaTgxValidMetaP(m) }),
+																							func() any {
+																								return alAnd(alEqual(mh, "__xa_tgen_none"), func() any { return xaTgxValidNoneP(m) })
+																							},
+																						)
+																					},
+																				)
 																			},
 																		)
 																	},
@@ -2557,7 +2567,7 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e)
+	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
 	mod1 := xaRstlLowerCmod(func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }())
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(xaTrmKeepImpls(mod1u), nil)
@@ -2567,7 +2577,7 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	localSet := xaBuildNameSet(xaCmodXcmfunord(mod1ty), nil)
 	extalist1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", localSet) == nil)) { return extalist }; return alCons(alCons("xa-std-proper-list-p", 1), extalist) }()
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
-	mvRetMap := xaXaoA64MvRetMap(ifitems, aliasMetas, map[any]any{})
+	mvRetMap := xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, map[any]any{})
 	extSigs := xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, map[any]any{})
 	fnLblMapExt := xaXaoA64ExtLblsLoop(extalist1, localSet, map[any]any{})
 	topFn := xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, alCat("xa_top_", objid), 0)
