@@ -2667,6 +2667,16 @@ function xaAcrReactorCoreCancelRoutines(): unknown {
                           ],
                           [
                             sym("if"),
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 8n],
+                            [
+                              sym("call-void"),
+                              "rt_acr_udp_wait_cancelled",
+                              sym("sh"),
+                              [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n]
+                            ]
+                          ],
+                          [
+                            sym("if"),
                             [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 3n],
                             [sym("call-void"), "rt_acr_upb_cancel_locked", sym("sh"), sym("cur"), sym("res")],
                             [
