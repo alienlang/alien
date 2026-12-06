@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 11 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 12 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -30,11 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
 
 # True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
 def xa_gtyp_eff_claim_neg_p(t0, subst):
-    return (
-        (xa_gtyp_eff_claim_pol_p([cons(t0, None)], subst, 0) if (not al_equal(t0, "__err__")) else None)
-        if (not (t0 is None))
-        else None
-    )
+    return (xa_gtyp_eff_claim_pol_p([cons(t0, None)], subst, 0) if pairp(t0) else None)
 
 # Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
 def xa_gtyp_any_claim_push(a, b, rem):
@@ -169,4 +165,15 @@ def xa_gtyp_or_refine_mem(bn, m):
         return "f64"
     else:
         return m
+
+# Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+def xa_gtyp_chk_any_args(hn, args, state, dyn):
+    if (args is None):
+        return dyn
+    else:
+        ta = head(args)
+        if (pairp(ta) and al_truthy(xa_gtyp_eff_claim_neg_p(ta, head(dyn)))):
+            raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected any, got " + xa_gtyp_fmt_eval(ta, head(dyn), None)))))))
+        else:
+            return xa_gtyp_chk_any_args(hn, tail(args), state, dyn)
 
