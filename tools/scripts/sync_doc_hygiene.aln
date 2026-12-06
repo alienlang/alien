@@ -7,7 +7,8 @@
 
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
-          sdh-check-md-hygiene sdh-check-json-lines sdh-check-bench-jsons
+          sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
+          sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-parse-extra-tokens
           sdh-ci-contains sdh-has-local-home-leak-p)
   (import exp.str :as s)
   (import exp.sh :as sh)
@@ -320,7 +321,6 @@
                    (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
               (cond
                 ((fx<= s1 s0) (sdh-has-local-home-leak-loop hay s0 n))
-                ((equal lseg "yariv") t)
                 ((sdh-preceded-by-http-url-p hay hit)
                  (sdh-has-local-home-leak-loop hay s0 n))
                 ((and (fx< s1 n)
@@ -331,18 +331,24 @@
                  t)
                 (t (sdh-has-local-home-leak-loop hay s0 n)))))))))
 
-  ;; Returns t when hay contains a leaked local /home/ path (always /home/yariv, or non-URL non-placeholder /home/<user>/<subpath>).
+  ;; Returns t when hay contains a leaked local /home/<user>/<subpath> path outside HTTP URLs and generic placeholders.
   (def sdh-has-local-home-leak-p ((hay str)) -> bool
     (sdh-has-local-home-leak-loop hay 0 (len hay)))
 
-  ;; Internal OSS IP tokens disallowed across all public Markdown docs and benchmark JSONs.
+  ;; Generic internal-domain tokens disallowed across public Markdown docs and benchmark JSON files.
   (def- sdh-md-ip-tokens () -> (list str)
-    (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
-          "fwdproxy" "agent:yariv."))
+    (list ".internal." ".corp." "corp.local" "intranet."))
 
-  ;; Internal OSS IP tokens disallowed in benchmark result JSON files (adds +meta toolchain suffix).
-  (def- sdh-json-ip-tokens () -> (list str)
-    (append (sdh-md-ip-tokens) (list "+meta")))
+  ;; Splits comma-separated custom denylist tokens (from an external env var) into trimmed lowercase non-empty tokens.
+  (def- sdh-parse-extra-loop ((parts (list str)) (acc (list str))) -> (list str)
+    (if (null parts)
+      (reverse acc)
+      (let ((tok (sdh-ascii-lower (s/trim (car parts)))))
+        (sdh-parse-extra-loop (cdr parts) (if (fx> (len tok) 0) (cons tok acc) acc)))))
+
+  ;; Parses an optional comma-separated custom forbidden-token list into normalized lowercase entries.
+  (def sdh-parse-extra-tokens ((raw str)) -> (list str)
+    (if (fx= (len raw) 0) nil (sdh-parse-extra-loop (s/split-char raw ",") nil)))
 
   ;; Accumulates [OSS-IP] diagnostics for every forbidden token matching line (case-insensitive).
   (def- sdh-check-ip-tokens-loop ((rel str) (ln i64) (line str) (toks (list str))
@@ -434,11 +440,15 @@
                    e2)))
         (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence ip-toks e3))))
 
-  ;; Pure entry point auditing one Markdown document for prose em dashes, OSS IP tokens, and stale paths.
-  (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
-    (sdh-check-md-lines-loop doc-rel lines 1 nil (sdh-md-ip-tokens) nil))
+  ;; Pure entry point auditing one Markdown document with extra caller-supplied forbidden tokens.
+  (def sdh-check-md-hygiene-with ((doc-rel str) (lines (list str)) (extra-toks (list str))) -> (list str)
+    (sdh-check-md-lines-loop doc-rel lines 1 nil (append (sdh-md-ip-tokens) extra-toks) nil))
 
-  ;; Audits one benchmark JSON file's lines for OSS IP tokens including '+meta'.
+  ;; Pure entry point auditing one Markdown document for prose em dashes, generic internal tokens, and stale paths.
+  (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
+    (sdh-check-md-hygiene-with doc-rel lines nil))
+
+  ;; Audits one benchmark JSON file's lines for forbidden internal tokens and local /home/ path leaks.
   (def- sdh-check-json-lines-loop ((rel str) (lines (list str)) (ln i64) (toks (list str))
                                    (errs-rev (list str))) -> (list str)
     (if (null lines)
@@ -448,7 +458,7 @@
 
   ;; Pure entry point auditing one benchmark JSON file's lines for forbidden internal tokens.
   (def sdh-check-json-lines ((rel str) (lines (list str))) -> (list str)
-    (sdh-check-json-lines-loop rel lines 1 (sdh-json-ip-tokens) nil))
+    (sdh-check-json-lines-loop rel lines 1 (sdh-md-ip-tokens) nil))
 
   ;; Tests whether rel is a direct top-level docs/<name>.md entry excluding docs/README.md.
   (def- sdh-direct-docs-md-p ((rel str)) -> bool
@@ -650,18 +660,23 @@
         (at r 1)
         (sh/read-file-or abs-path nil))))
 
-  ;; Audits a list of discovered benchmark JSON files under root, accumulating diagnostics.
-  (def- sdh-check-jsons-loop ((root str) (jsons (list str)) (errs-rev (list str))) -> (list str) (!fs-ro !try)
+  ;; Audits a list of discovered benchmark JSON files under root against built-in and extra forbidden tokens.
+  (def- sdh-check-jsons-loop ((root str) (jsons (list str)) (toks (list str)) (errs-rev (list str))) -> (list str) (!fs-ro !try)
     (if (null jsons)
       (reverse errs-rev)
       (let* ((rel (car jsons))
              (raw (sdh-read-file-fast (path/normalize-lexical (sh/path-join root rel))))
              (jerrs (if (null raw)
                       (list (cat "[ERROR] " rel ": failed to read benchmark JSON"))
-                      (sdh-check-json-lines rel (s/split-lines raw)))))
-        (sdh-check-jsons-loop root (cdr jsons) (append (reverse jerrs) errs-rev)))))
+                      (sdh-check-json-lines-loop rel (s/split-lines raw) 1 toks nil))))
+        (sdh-check-jsons-loop root (cdr jsons) toks (append (reverse jerrs) errs-rev)))))
 
-  ;; Discovers and audits all bench/**/*.json files under root for OSS IP leaks and symlink escapes.
+  ;; Discovers and audits all bench/**/*.json files under root with optional extra forbidden tokens.
+  (def sdh-check-bench-jsons-with ((root str) (extra-toks (list str))) -> (list str) (!fs-ro !try)
+    (let ((res (sdh-discover-bench-jsons-checked root))
+          (toks (append (sdh-md-ip-tokens) extra-toks)))
+      (append (cdr res) (sdh-check-jsons-loop root (car res) toks nil))))
+
+  ;; Discovers and audits all bench/**/*.json files under root using built-in generic tokens.
   (def sdh-check-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
-    (let ((res (sdh-discover-bench-jsons-checked root)))
-      (append (cdr res) (sdh-check-jsons-loop root (car res) nil)))))
+    (sdh-check-bench-jsons-with root nil)))

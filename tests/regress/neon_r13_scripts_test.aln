@@ -249,15 +249,15 @@
     (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n")
     (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean indexed doc.\n")
     (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview.\n")
-    (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " devvm\n"))
+    (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
     (write-file (cat repo "/examples/demo/README.md") "# Example Demo\n\nClean.\n")
     (write-file (cat repo "/lib/exp/README.md") "# Lib Exp\n\nClean.\n")
     (write-file (cat repo "/tools/sub/README.md") "# Tools Sub\n\nClean.\n")
     (write-file (cat repo "/tests/sub/README.md") "# Tests Sub\n\nClean.\n")
     (write-file (cat repo "/ext/sub/README.md") "# Ext Sub\n\nClean.\n")
-    (write-file (cat repo "/build/ignored.md") "# Ignored\n\ndevvm\n")
-    (write-file (cat repo "/node_modules/pkg/README.md") "# Ignored\n\ndevvm\n")
+    (write-file (cat repo "/build/ignored.md") "# Ignored\n\nhost.corp.example\n")
+    (write-file (cat repo "/node_modules/pkg/README.md") "# Ignored\n\nhost.corp.example\n")
     (write-file (cat repo "/bench/results.json") "{\"python\": \"CPython 3.12.0\"}\n")
     t))
 
@@ -305,29 +305,30 @@
                               (r13-contains (nth 2 r-em) "[EM-DASH] docs/orphan.md:4:"))
                "sync-doc-hygiene flags prose and non-empty table em dashes"
                (cat (nth 1 r-em) (nth 2 r-em))))
-         ;; 4. OSS IP guard flags case-insensitive tokens in docs (including fences) and +meta in bench JSON.
+         ;; 4. Generic internal-token guard flags case-insensitive tokens in docs (including fences), bench JSON, and ALIEN_FORBIDDEN_TOKENS.
          (_wip (write-file (cat repo "/docs/orphan.md")
                  (cat "# Orphan\n\n"
-                      "Host: " (cat "DEV" "VM99") " and " (cat "Face" "book.com") "\n"
-                      "Links: " (cat "internal" "meta") " " (cat "/usr/local/" "fbcode/x") " " (cat "fwd" "proxy") "\n"
-                      "Path: " (cat "/ho" "me/u/repo") "\n"
+                      "Host: build.INTERNAL.example and api.CORP.example\n"
+                      "Links: db.corp.local and intranet.example\n"
+                      "Path: /home/jdoe/work/repo\n"
                       "```text\n"
-                      (cat "agent:" "yariv.web") "\n"
+                      "customtok1\n"
                       "```\n")))
          (_wj (write-file (cat repo "/bench/sub/results_extra.json")
-                (cat "{\"py\": \"CPython 3.12" "+meta\"}\n")))
-         (r-ip (r13-exec (list runner script "--root" repo "--check")))
+                "{\"host\": \"api.corp.example\", \"tag\": \"customtok2\"}\n"))
+         (r-ip (r13-exec (list "env" "ALIEN_FORBIDDEN_TOKENS=customtok1,customtok2"
+                               runner script "--root" repo "--check")))
          (ip-err (nth 2 r-ip))
          (_6 (r13-assert (and (fx= (nth 0 r-ip) 1)
-                              (r13-contains ip-err "forbidden internal token 'devvm'")
-                              (r13-contains ip-err "forbidden internal token 'facebook.com'")
-                              (r13-contains ip-err "forbidden internal token 'internalmeta'")
-                              (r13-contains ip-err "forbidden internal token '/usr/local/fbcode'")
-                              (r13-contains ip-err "forbidden internal token 'fwdproxy'")
+                              (r13-contains ip-err "forbidden internal token '.internal.'")
+                              (r13-contains ip-err "forbidden internal token '.corp.'")
+                              (r13-contains ip-err "forbidden internal token 'corp.local'")
+                              (r13-contains ip-err "forbidden internal token 'intranet.'")
                               (r13-contains ip-err "forbidden internal token '/home/'")
-                              (r13-contains ip-err "forbidden internal token 'agent:yariv.'")
-                              (r13-contains ip-err "[OSS-IP] bench/sub/results_extra.json:1: forbidden internal token '+meta'"))
-               "sync-doc-hygiene catches all OSS IP tokens in docs and bench JSON"
+                              (r13-contains ip-err "forbidden internal token 'customtok1'")
+                              (r13-contains ip-err "[OSS-IP] bench/sub/results_extra.json:1: forbidden internal token '.corp.'")
+                              (r13-contains ip-err "[OSS-IP] bench/sub/results_extra.json:1: forbidden internal token 'customtok2'"))
+               "sync-doc-hygiene catches generic and env-configured forbidden tokens in docs and bench JSON"
                (cat (nth 1 r-ip) ip-err)))
          (_rmj (sys-unlink (cat repo "/bench/sub/results_extra.json")))
          ;; 5. Stale pre-migration path guard flags ./scripts/, ./bootstrap/, src_rendered/, and bare verify/acr/.
@@ -386,19 +387,17 @@
          (_1 (r13-assert (fx= (nth 0 r-pass) 0)
                "sync-doc-hygiene-edges valid H1/H2/M5 patterns pass"
                (cat (nth 1 r-pass) (nth 2 r-pass))))
-         ;; H1 FAIL: /home/yariv/alien, /home/yariv, /home/alice_real/secret/x.
+         ;; H1 FAIL: non-placeholder local /home/<user>/<subpath> leaks.
          (_wh1 (write-file (cat repo "/docs/indexed.md")
                  (cat "# Intro\n\n"
-                      "A: " (cat "/ho" "me/yariv/alien") "\n"
-                      "B: " (cat "/ho" "me/yariv") "\n"
-                      "C: " (cat "/ho" "me/alice_real/secret/x") "\n")))
+                      "A: /home/jdoe/work/alien\n"
+                      "B: /home/alice_real/secret/x\n")))
          (r-h1 (r13-exec (list runner script "--root" repo "--check")))
          (h1-err (nth 2 r-h1))
          (_2 (r13-assert (and (fx= (nth 0 r-h1) 1)
                               (r13-contains h1-err "docs/indexed.md:3: forbidden internal token '/home/'")
-                              (r13-contains h1-err "docs/indexed.md:4: forbidden internal token '/home/'")
-                              (r13-contains h1-err "docs/indexed.md:5: forbidden internal token '/home/'"))
-               "sync-doc-hygiene H1 flags all 3 leaked /home/ forms"
+                              (r13-contains h1-err "docs/indexed.md:4: forbidden internal token '/home/'"))
+               "sync-doc-hygiene H1 flags leaked local /home/<user>/<subpath> forms"
                (cat (nth 1 r-h1) h1-err)))
          ;; M3 (HTML entity em dashes) + M5 (prose with single pipe | em) + L2 (make/makefile fence).
          (_wm3 (write-file (cat repo "/docs/indexed.md")
@@ -422,19 +421,19 @@
                (cat (nth 1 r-m3) m3-err)))
          (_wclean (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean.\n"))
          ;; M4 (non-results bench JSON scanned) + M2 (symlinked bench JSON fails closed).
-         (_wm4 (write-file (cat repo "/bench/sub/timings.json") (cat "{\"v\": \"3.12" "+meta\"}\n")))
+         (_wm4 (write-file (cat repo "/bench/sub/timings.json") "{\"host\": \"box.corp.local\"}\n"))
          (_sym (r13-exec (list "ln" "-s" (cat repo "/bench/results.json") (cat repo "/bench/sub/link.json"))))
          (_s0 (r13-assert (fx= (nth 0 _sym) 0) "create symlinked bench json" (nth 2 _sym)))
          (r-m24 (r13-exec (list runner script "--root" repo "--check")))
          (m24-err (nth 2 r-m24))
          (_4 (r13-assert (and (fx= (nth 0 r-m24) 1)
-                              (r13-contains m24-err "[OSS-IP] bench/sub/timings.json:1: forbidden internal token '+meta'")
+                              (r13-contains m24-err "[OSS-IP] bench/sub/timings.json:1: forbidden internal token 'corp.local'")
                               (r13-contains m24-err "[SYMLINK] bench/sub/link.json:"))
                "sync-doc-hygiene M4 scans all bench JSONs and M2 fails closed on JSON symlinks"
                (cat (nth 1 r-m24) m24-err))))
     t))
 
-;; Verify bench_docs_xml/validate-svg enforces H1 (/home/ precision), M1 (+meta), and M3 (entity-decoded non-text nodes).
+;; Verify bench_docs_xml/validate-svg enforces H1 (/home/ precision), generic internal domains, and M3 (entity-decoded non-text nodes).
 (def- test-svg-hygiene ((root str) (work str)) -> bool (!fs !exec)
   (let* ((alien-bin (cat root "/build/alien"))
          (sdir (cat work "/svg_hyg"))
@@ -468,22 +467,21 @@
                      "         (e4 (bxml/validate-svg (mk-raw \"<title>A &#08212; B</title>\") \"m3t.svg\"))\n"
                      "         (e5 (bxml/validate-svg (mk-raw \"<rect x=\\\"0\\\" y=\\\"0\\\" width=\\\"10\\\" height=\\\"10\\\" aria-label=\\\"A &#x02014; B\\\"/>\") \"m3a.svg\"))\n"
                      "         (e6 (bxml/validate-svg (mk-raw \"<!-- &mdash; -->\") \"m3c.svg\"))\n"
-                     "         (e7 (bxml/validate-svg (mk-raw (cat \"<title>&#100;ev\" \"vm1</title>\")) \"m3d.svg\"))\n"
-                     "         (e8 (bxml/validate-svg (mk-svg (cat \"Py 3.12\" \"+META\")) \"m1.svg\"))\n"
-                     "         (e9 (bxml/validate-svg (mk-svg (cat \"Face\" \"book.com\")) \"ip2.svg\"))\n"
-                     "         (e10 (bxml/validate-svg (mk-svg (cat \"agent:\" \"yariv.ml\")) \"ip3.svg\"))\n"
-                     "         (e11 (bxml/validate-svg (mk-svg (cat \"/ho\" \"me/yariv/alien\")) \"h1a.svg\"))\n"
-                     "         (e12 (bxml/validate-svg (mk-svg (cat \"/ho\" \"me/yariv\")) \"h1b.svg\"))\n"
-                     "         (e13 (bxml/validate-svg (mk-svg (cat \"/ho\" \"me/alice_real/secret/x\")) \"h1c.svg\")))\n"
+                     "         (e7 (bxml/validate-svg (mk-raw \"<title>api.&#99;orp.example</title>\") \"m3d.svg\"))\n"
+                     "         (e8 (bxml/validate-svg (mk-svg \"svc.INTERNAL.example\") \"ip1.svg\"))\n"
+                     "         (e9 (bxml/validate-svg (mk-svg \"corp.local\") \"ip2.svg\"))\n"
+                     "         (e10 (bxml/validate-svg (mk-svg \"intranet.example\") \"ip3.svg\"))\n"
+                     "         (e11 (bxml/validate-svg (mk-svg \"/home/jdoe/work/alien\") \"h1a.svg\"))\n"
+                     "         (e12 (bxml/validate-svg (mk-svg \"/home/alice_real/secret/x\") \"h1b.svg\")))\n"
                      "    (if (and (eq (car ok0) 'ok) (eq (car ok1) 'ok) (eq (car ok2) 'ok)\n"
                      "             (eq (car ok3) 'ok) (eq (car ok4) 'ok)\n"
                      "             (err-has e1 \"em-dash\") (err-has e2 \"em-dash\") (err-has e3 \"em-dash\")\n"
                      "             (err-has e4 \"em-dash\") (err-has e5 \"em-dash\") (err-has e6 \"em-dash\")\n"
-                     "             (err-has e7 \"'devvm'\") (err-has e8 \"'+meta'\")\n"
-                     "             (err-has e9 \"'facebook.com'\") (err-has e10 \"'agent:yariv.'\")\n"
-                     "             (err-has e11 \"'/home/'\") (err-has e12 \"'/home/'\") (err-has e13 \"'/home/'\"))\n"
+                     "             (err-has e7 \"'.corp.'\") (err-has e8 \"'.internal.'\")\n"
+                     "             (err-has e9 \"'corp.local'\") (err-has e10 \"'intranet.'\")\n"
+                     "             (err-has e11 \"'/home/'\") (err-has e12 \"'/home/'\"))\n"
                      "      \"SVG_HYG_OK\"\n"
-                     "      (cat \"FAIL:\" (str ok1) \"|\" (str e4) \"|\" (str e5) \"|\" (str e7) \"|\" (str e8) \"|\" (str e11) \"|\" (str e12) \"|\" (str e13)))))\n")))
+                     "      (cat \"FAIL:\" (str ok1) \"|\" (str e4) \"|\" (str e5) \"|\" (str e7) \"|\" (str e8) \"|\" (str e11) \"|\" (str e12)))))\n")))
          (r-svg (r13-exec (list alien-bin "--lib-dir" (cat root "/lib") "--file" chk-f "--run" "main")))
          (_1 (r13-assert (and (fx= (nth 0 r-svg) 0)
                               (r13-contains (nth 1 r-svg) "SVG_HYG_OK"))
