@@ -2641,6 +2641,8 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/graph_analytics/run.aln",
         "bench/tensor_decomp/alien_arm.aln",
         "bench/tensor_decomp/run.aln",
+        "bench/sig_stats/alien_arm.aln",
+        "bench/sig_stats/run.aln",
         "bench/bzip2_xz/run.aln",
         "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
@@ -2899,6 +2901,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_git_oracle_test.aln",
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
+        "tests/exp_sig_stats_test.aln",
+        "tests/exp_sig_stats_edge_test.aln",
+        "tests/exp_sig_stats_review_test.aln",
         "tests/exp_trees_test.aln",
         "tests/exp_cheb_test.aln",
         "tests/exp_cheb_edge_test.aln",
@@ -3208,6 +3213,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
         xrt_cmd_job("exp-stats-trees-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stats", "trees"]), env_s, wd, None),
+        xrt_cmd_job("exp-sig-stats-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sig_stats"]), env_s, wd, None),
         xrt_cmd_job("exp-graph-analytics-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["graph_comm"]), env_s, wd, None),
         xrt_cmd_job("exp-cfd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cfd"]), env_s, wd, None),
         xrt_cmd_job("exp-combopt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["combopt"]), env_s, wd, None),
