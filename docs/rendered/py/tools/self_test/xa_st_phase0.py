@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 10 effectful]
-# effects: sys-exec=1
+# [Alien pure view (python) | 103 fns, 0 structs | 11 effectful]
+# effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1559,8 +1559,33 @@ def xat_phase0_size_lint_selfcheck():
         ]
     )
 
+# Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
+# the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
+# quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
+def xat_phase0_init_prefix_budget():
+    return 1572864
+
+# Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
+# ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
+# other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+# !caps: (!fs-ro !exec)
+def xat_phase0_init_prefix(comp):
+    if ((not al_truthy(xat_stat_exists(comp))) or
+        (not al_equal(head(tail(sys_exec(["uname", "-sm"], ""))), "Linux x86_64\n"))):
+        return -1
+    else:
+        res = sys_exec([comp, "--gc-stats", "--call", "xa-qs-min-cells"], "")
+        ab = xat_extract_int_after(nth(2, res), "ALLOC_BYTES=")
+        if ((not al_num_eq(head(res), 0)) or (ab < 0)):
+            return ("probe `" + comp + " --gc-stats --call xa-qs-min-cells` failed (rc " + str(head(res)) + "): " + xat_trunc(xat_trim(nth(2, res)), 200))
+        elif (ab > xat_phase0_init_prefix_budget()):
+            return ("compiler init prefix " + str(ab) + " B exceeds the " + str(xat_phase0_init_prefix_budget()) + " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)")
+        else:
+            return ab
+
 # Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
-# collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, and module-list parity.
+# collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+# compiler init-prefix budget.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -1707,6 +1732,23 @@ def xat_run_phase0(cfg):
                         else xat_phase0_size_lint(root)
                     )
                     sl_ms = xat_ms_since(t_sl)
+                    ip = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
+                            al_truthy(sl_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err) or
+                            al_truthy(rg_err) or
+                            al_truthy(ml_err) or
+                            al_truthy(size_err))
+                        else xat_phase0_init_prefix(comp)
+                    )
                     ms = xat_ms_since(t0)
                     if (not (dups is None)):
                         return ("Phase 0 tools/src name collision: " + head(dups))
@@ -1734,11 +1776,17 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 compiler module-list parity: " + ml_err)
                     elif al_truthy(size_err):
                         return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + size_err)
+                    elif stringp(ip):
+                        return ("Phase 0 init-prefix budget (docs/internals.md): " + ip)
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
                         print(
                             ("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + str(xat_list_len(xat_compiler_modules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (
+                                "init prefix skipped (Linux x86-64 compiler only), "
+                                if (ip < 0)
+                                else ("init prefix " + str(ip) + " B <= " + str(xat_phase0_init_prefix_budget()) + " B, ")
+                            ) + (
                                 "module lists in sync + size ratchet OK ("
                                 if al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp")))
                                 else "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
