@@ -572,7 +572,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             )((r12b & notw))
         )
         aux1 = xav_amir_fx_slot_load(
-            xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask),
+            xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask, al_at(st, 9)),
             ins,
             rsp,
             framed,

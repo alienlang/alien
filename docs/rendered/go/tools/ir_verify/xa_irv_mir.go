@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1186,7 +1186,8 @@ func xavAmirMemInfo(ins any) any {
 //   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
 //   6: raw-slots     (packed rbp-off -> t|'alloc|'nfx|'fx|'uninit|'clob slot tags, xav-rs-get / xav-rs-put)
 //   7: saved-offs    (nil when empty, or 5-element i64 vec [o3 o12 o13 o14 o15], 0 = absent)
-//   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
+//   8: aux           (60-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask,
+//                     bits 48..59 = dec-mask of rax..r11, xav-amir-dec-has-p)
 //   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
 //  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies;
 //                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
@@ -1254,6 +1255,47 @@ func xavAmirUntagHasP(aux int64, r int64) bool {
 	return (!((alShr(aux, 32) & xavBit(r)) == 0))
 }
 
+// Test whether register `r` (rax..r11 only) holds a decoded fixnum in packed provenance mask `aux` (bits 48..59): the
+// `sar r, 3` of a fixnum candidate (xav-amir-fx-cand-p), or a `mov` copy of one, not rewritten since.
+func xavAmirDecHasP(aux int64, r int64) bool {
+	return ((r < 12) && (!((alShr(aux, 48) & xavBit(r)) == 0)))
+}
+
+// True when GPR `r` holds a tagged or any (1/3) word not known to be a non-fixnum (nfx): the operand the legacy
+// `sar d, 3; imul d, s` fixnum-product idiom (xav-update-vkind) trusts to be a fixnum.
+func xavAmirFxCandP(vk int64, nfx int64, r int64) bool {
+	k := xavVkGet(vk, r)
+	return (((k == 1) || (k == 3)) && (!(alTruthy(xavNfxP(nfx, r)))))
+}
+
+// True when `imul d, s` multiplies a decoded fixnum (xav-amir-dec-has-p) by a fixnum candidate: the product of the
+// legacy idiom, now also when the decoded operand was copied or other instructions ran between the `sar` and `imul`.
+func xavAmirDecProdP(aux int64, vk int64, nfx int64, d int64, s int64) bool {
+	return ((alTruthy(xavAmirDecHasP(aux, d)) && alTruthy(xavAmirFxCandP(vk, nfx, s))) ||
+		(alTruthy(xavAmirDecHasP(aux, s)) && alTruthy(xavAmirFxCandP(vk, nfx, d))))
+}
+
+// Decoded-fixnum mask (rax..r11 as bits 0..11) after `ins`: every register it writes loses its bit, then a
+// `sar r, 3` of a fixnum candidate sets r and a `mov d, s` copies s's bit to d (`notw`: the unwritten GPRs).
+func xavAmirStepDec(ins []any, aux int64, vk int64, nfx int64, notw int64) int64 {
+	op := alHead(ins)
+	d0 := (alShr(aux, 48) & (notw & 4095))
+	r := func() any { if ((op == 36) || (op == 1)) { return xavI1(ins) }; return -1 }()
+	if ((!alTruthy(fixnump(r))) || (r < 0) || (r >= 12)) {
+		return d0
+	} else if (op == 36) {
+		if (alEqual(xavI2(ins), 3) && alTruthy(xavAmirFxCandP(vk, nfx, r))) {
+			return (d0 | xavBit(r))
+		} else {
+			return d0
+		}
+	} else if (alTruthy(fixnump(xavI2(ins))) && alTruthy(xavAmirDecHasP(aux, xavI2(ins)))) {
+		return (d0 | xavBit(r))
+	} else {
+		return d0
+	}
+}
+
 // Pack 16-bit header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) masks into one 48-bit `aux` word.
 func xavAmirPackAux(hdr int64, fx_2 int64, untag int64) int64 {
 	return ((hdr & 65535) | (alWrap(alShl((fx_2 & 65535), 16)) | alWrap(alShl((untag & 65535), 32))))
@@ -1275,8 +1317,9 @@ func xavAmirTagPtrBaseP(r int64, vk int64, amask int64, aux int64) bool {
 		(!(alTruthy(xavAmirFxHasP(aux, r)))))
 }
 
-// Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, amask int64, wmask int64) int64 {
+// Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`) and decoded-fixnum (`dec`,
+// xav-amir-step-dec) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
+func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, amask int64, wmask int64, nfx int64) int64 {
 	op := alHead(ins)
 	notw := ((wmask ^ 65535) & 65535)
 	h0 := (aux & notw)
@@ -1368,7 +1411,7 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 			return fx0
 		}
 	}()
-	return xavAmirPackAux(h1, fx1, u1)
+	return (xavAmirPackAux(h1, fx1, u1) | alWrap(alShl(xavAmirStepDec(ins, aux, vk, nfx, notw), 48)))
 }
 
 // Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
@@ -2334,7 +2377,12 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 	case 37:
 		d := xavI1(ins)
 		s := xavI2(ins)
-		isFxProd := alOr(xavAmirFxHasP(aux, d), func() any { return xavAmirFxHasP(aux, s) })
+		isFxProd := alOr(
+			xavAmirFxHasP(aux, d),
+			func() any {
+				return alOr(xavAmirFxHasP(aux, s), func() any { return xavAmirDecProdP(aux, vk, nfx, d, s) })
+			},
+		)
 		if alTruthy(isFxProd) {
 			return alValues(xavVkSet(vk, d, 1), rslots, xavNfxClr(nfx, d))
 		} else {

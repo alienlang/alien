@@ -6,11 +6,12 @@
 ;;; ============================================================================
 
 ;; The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-;; the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
+;; the AIR regress jobs (each xav-air-reg3-tags source air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
 ;; the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
 (def xav-self-test-usage () -> str
   (cat "  --self-test         Run AIR/MIR (" (str (xav-list-len (xav-air-self-test-targets))) "x2+"
-       (str (xav-list-len (xav-air-o2-self-test-targets))) "xO2 + 11 regress + "
+       (str (xav-list-len (xav-air-o2-self-test-targets))) "xO2 + "
+       (str (fx+ (fx* 3 (xav-list-len (xav-air-reg3-tags))) 2)) " regress + "
        (str (fx+ (xav-list-len (xav-air-negative-tests)) 2)) " neg), "
        (str (xav-list-len (xav-gcd-unit-cases))) " gcd + "
        (str (xav-list-len (xav-sh-unit-cases))) " stub-hoist units & encoder cross-check"))

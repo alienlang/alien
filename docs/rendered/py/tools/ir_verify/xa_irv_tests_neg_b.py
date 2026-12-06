@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 20 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 21 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8188,7 +8188,7 @@ def xav_air_neg_group_37() -> list[Any]:
         )
     ]
 
-# Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+# Negative suite group 38, suite entries 675-705 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 # local
 def xav_air_neg_group_38() -> list[Any]:
     return [
@@ -8803,6 +8803,79 @@ def xav_air_neg_group_38() -> list[Any]:
         )
     ]
 
+# Group 39 of fault-injected AIR/MIR negative tests (R16 decoded-fixnum provenance).
+# local
+def xav_air_neg_group_39() -> list[Any]:
+    return [
+        xav_amir_neg(
+            "air-mir-neg-r16-dec-nfx-src",
+            "xfn_r16d_691",
+            1,
+            True,
+            [0, "xfn_r16d_691"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [18, 3],
+            [12, 4, 64],
+            [4, 10, 7],
+            [36, 10, 3],
+            [1, 7, 10],
+            [37, 7, 6],
+            [1, 3, 7],
+            [9, "rt_b_cons"],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-dec-overwritten",
+            "xfn_r16d_692",
+            1,
+            True,
+            [0, "xfn_r16d_692"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [18, 3],
+            [12, 4, 64],
+            [1, 10, 6],
+            [36, 10, 3],
+            [1, 7, 10],
+            [11, 7, 1],
+            [37, 7, 6],
+            [1, 3, 7],
+            [9, "rt_b_cons"],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-dec-times-dec",
+            "xfn_r16d_693",
+            1,
+            True,
+            [0, "xfn_r16d_693"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [18, 3],
+            [12, 4, 64],
+            [1, 10, 6],
+            [36, 10, 3],
+            [1, 7, 10],
+            [37, 7, 10],
+            [1, 3, 7],
+            [9, "rt_b_cons"],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        )
+    ]
+
 # Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 def xav_air_negative_tests():
     return xav_amir_cat_segs(
@@ -8844,7 +8917,8 @@ def xav_air_negative_tests():
             xav_air_neg_group_35(),
             xav_air_neg_group_36(),
             xav_air_neg_group_37(),
-            xav_air_neg_group_38()
+            xav_air_neg_group_38(),
+            xav_air_neg_group_39()
         ],
         None
     )

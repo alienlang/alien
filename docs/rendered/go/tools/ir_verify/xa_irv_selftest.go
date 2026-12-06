@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 51 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 21 effectful]
 // effects: spawn=1
 package alien
 
@@ -2528,6 +2528,9 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-t18f1-sse-sib-handler-xmm", "xfn_t18f1_695@25: frame, thread-context or code-label word escapes into an XMM register"),
 		alCons("air-mir-neg-t18f1-sse-sib-frame-xmm", "xfn_t18f1_696@25: frame, thread-context or code-label word escapes into an XMM register"),
 		alCons("air-mir-neg-t18f1-sse-sib-jtbl-xmm", "xfn_t18f1_697@6: unscaled SIB load from a jump table"),
+		alCons("air-mir-neg-r16-dec-nfx-src", "xfn_r16d_691@11: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
+		alCons("air-mir-neg-r16-dec-overwritten", "xfn_r16d_692@12: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
+		alCons("air-mir-neg-r16-dec-times-dec", "xfn_r16d_693@11: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
 	}
 }
 
@@ -2658,6 +2661,19 @@ func xavAirMulfxPath() string {
 // across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
 func xavAirWordfxPath() string {
 	return "tests/regress/r16_word_live_gc.aln"
+}
+
+// Regression source shared with the runtime corpus: a three-container fill whose fact-trusted `(fx* i i)` product sits
+// in callee-saved r14 across rt_fbip_i64_vec_set, its untagged factor reaching the multiply through a register copy,
+// must stay R1-clean at -O1, M4b and -O2.
+func xavAirTriPath() string {
+	return "tests/regress/r16_fill_tri_fxmul_r1.aln"
+}
+
+// Regression source shared with the runtime corpus: `def-` wrappers of `f64->bits` / `bits->f64` called twice, after
+// a user call left rsi..r9 dead, pass the call-clobber checks with the bit casts' exact one-register arity.
+func xavAirBitsPath() string {
+	return "tests/regress/r16_def_f64_bits_twice.aln"
 }
 
 // Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
@@ -3099,29 +3115,29 @@ func xavCollectAirRegTailfall(rmap any, af int64, mf int64, mi int64, verbose an
 	}
 }
 
-// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_tailfall) into the running
-// AIR totals.
+// Tags of the positive AIR regression sources verified as AIR, M4b and AIR -O2 (reg_tailfall, AIR and M4b only, is
+// collected on its own).
+func xavAirReg3Tags() XaiStrList {
+	return []any{"reg_n22", "reg_r3", "reg_mulfx", "reg_wordfx", "reg_tri", "reg_bits"}
+}
+
+// Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_tailfall) into the running AIR totals.
 // !caps: !io
-func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) (any, any, any, any, any) {
-	ok1, af1, mf1, mi1, err1 := xavCollectAirReg(rmap, "reg_n22", af, mf, mi, verbose)
-	if (ok1 == nil) {
-		return nil, af1, mf1, mi1, err1
+func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) any {
+	return xavCollectAirRegsLoop(xavAirReg3Tags(), rmap, af, mf, mi, verbose)
+}
+
+// xav-collect-air-reg over the tags `tags`, stopping at the first failure, then reg_tailfall.
+// !caps: !io
+func xavCollectAirRegsLoop(tags XaiStrList, rmap any, af int64, mf int64, mi int64, verbose any) (any, any, any, any, any) {
+	if (tags == nil) {
+		return xavCollectAirRegTailfall(rmap, af, mf, mi, verbose)
 	} else {
-		ok2, af2, mf2, mi2, err2 := xavCollectAirReg(rmap, "reg_r3", af1, mf1, mi1, verbose)
-		if (ok2 == nil) {
-			return nil, af2, mf2, mi2, err2
+		ok, af1, mf1, mi1, err := xavCollectAirReg(rmap, alHead(tags), af, mf, mi, verbose)
+		if (ok == nil) {
+			return nil, af1, mf1, mi1, err
 		} else {
-			ok3, af3, mf3, mi3, err3 := xavCollectAirReg(rmap, "reg_mulfx", af2, mf2, mi2, verbose)
-			if (ok3 == nil) {
-				return nil, af3, mf3, mi3, err3
-			} else {
-				ok4, af4, mf4, mi4, err4 := xavCollectAirReg(rmap, "reg_wordfx", af3, mf3, mi3, verbose)
-				if (ok4 == nil) {
-					return nil, af4, mf4, mi4, err4
-				} else {
-					return xavCollectAirRegTailfall(rmap, af4, mf4, mi4, verbose)
-				}
-			}
+			return xavCollectAirRegsLoop(alTail(tags), rmap, af1, mf1, mi1, verbose)
 		}
 	}
 }
@@ -3562,7 +3578,7 @@ func xavRunShUnitsRtLoop(cases any, comp string, rtTbls []any, cnt int64, verbos
 	}
 }
 
-// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tailfall
+// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tailfall
 // regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
 // encoder cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
@@ -3633,6 +3649,12 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:reg_wordfx:air", xavAirWordfxPath(), "reg_wordfx_air", nil},
 		[]any{alSym("air"), "air:reg_wordfx:m4b", xavAirWordfxPath(), "reg_wordfx_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_wordfx:o2", xavAirWordfxPath(), "reg_wordfx_air_o2"},
+		[]any{alSym("air"), "air:reg_tri:air", xavAirTriPath(), "reg_tri_air", nil},
+		[]any{alSym("air"), "air:reg_tri:m4b", xavAirTriPath(), "reg_tri_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_tri:o2", xavAirTriPath(), "reg_tri_air_o2"},
+		[]any{alSym("air"), "air:reg_bits:air", xavAirBitsPath(), "reg_bits_air", nil},
+		[]any{alSym("air"), "air:reg_bits:m4b", xavAirBitsPath(), "reg_bits_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_bits:o2", xavAirBitsPath(), "reg_bits_air_o2"},
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},

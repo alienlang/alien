@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R1 at a GC call in a three-container fill: the register allocator keeps the fixnum product `(fx* i i)`, lowered as
+;; `(sar i 3) * i` (tag-correct for the fact-trusted fixnum `i`), in callee-saved r14 across rt_fbip_i64_vec_set, and
+;; its untagged factor reaches the multiply through a register copy. `alien-ir-verify --file` proves the product a
+;; fixnum through that copy (decoded-fixnum provenance) at -O1 and -O2; fresh, arena-outer and many short-lived
+;; inputs keep the -O1/-O2/eval values on a 64 KiB heap.
+
+;; `a[i] = 2i` (f64), `b[i] = i * i` (i64) and `c[n - 1 - i] = i` (f64).
+(def- fill-tri ((a !f64-vec) (b !i64-vec) (c !f64-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list a b c)
+    (fill-tri (f64-vec-set a i (f64* 2.0 (f64 i))) (i64-vec-set b i (fx* i i))
+      (f64-vec-set c (fx- (fx- n 1) i) (f64 i)) (fx+ i 1) n)))
+
+;; Sum of an f64 vector's lanes.
+(def- fsum ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (len v)) acc (fsum v (fx+ i 1) (f64+ acc (f64-vec-ref v i)))))
+
+;; Sum of an i64 vector's lanes.
+(def- isum ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (isum v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; Lane sums of a fill result and the first lane of its reversed vector.
+(def- sums ((r list)) -> list
+  (list (fsum (car r) 0 0.0) (isum (cadr r) 0 0) (fsum (car (cddr r)) 0 0.0) (f64-vec-ref (car (cddr r)) 0)))
+
+;; `k` fills of fresh n-lane vectors (garbage for the collector), summing their i64 lane sums.
+(def- churn ((k i64) (n i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let ((r (fill-tri (f64-vec-make n 0.0) (i64-vec-make n 0) (f64-vec-make n 0.0) 0 n)))
+      (churn (fx- k 1) n (fx+ acc (isum (cadr r) 0 0))))))
+
+;; Entry point: fresh, arena-outer, zero-trip and repeated fills.
+(def main () !try
+  (let* (((p !f64-vec) (f64-vec-make 24 0.0))
+         ((q !i64-vec) (i64-vec-make 24 0))
+         ((s !f64-vec) (f64-vec-make 24 0.0))
+         (fresh (sums (fill-tri (f64-vec-make 30 0.0) (i64-vec-make 30 0) (f64-vec-make 30 0.0) 0 30)))
+         (arena (with-arena (sums (fill-tri p q s 0 24))))
+         (zero (sums (fill-tri (f64-vec-make 3 1.0) (i64-vec-make 3 2) (f64-vec-make 3 3.0) 3 3))))
+    (list fresh arena zero (churn 400 33 0))))

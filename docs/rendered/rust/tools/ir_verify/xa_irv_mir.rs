@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1294,7 +1294,8 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
 ///   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
 ///   6: raw-slots     (packed rbp-off -> t|'alloc|'nfx|'fx|'uninit|'clob slot tags, xav-rs-get / xav-rs-put)
 ///   7: saved-offs    (nil when empty, or 5-element i64 vec [o3 o12 o13 o14 o15], 0 = absent)
-///   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
+///   8: aux           (60-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask,
+///                     bits 48..59 = dec-mask of rax..r11, xav-amir-dec-has-p)
 ///   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
 ///  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies;
 ///                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
@@ -1362,6 +1363,49 @@ pub fn xav_amir_untag_has_p(aux: i64, r: i64) -> bool {
     (!(((aux >> 32) & xav_bit(r)) == 0))
 }
 
+/// Test whether register `r` (rax..r11 only) holds a decoded fixnum in packed provenance mask `aux` (bits 48..59): the
+/// `sar r, 3` of a fixnum candidate (xav-amir-fx-cand-p), or a `mov` copy of one, not rewritten since.
+pub fn xav_amir_dec_has_p(aux: i64, r: i64) -> bool {
+    ((r < 12) && (!(((aux >> 48) & xav_bit(r)) == 0)))
+}
+
+/// True when GPR `r` holds a tagged or any (1/3) word not known to be a non-fixnum (nfx): the operand the legacy
+/// `sar d, 3; imul d, s` fixnum-product idiom (xav-update-vkind) trusts to be a fixnum.
+pub fn xav_amir_fx_cand_p(vk: i64, nfx: i64, r: i64) -> bool {
+    let k = xav_vk_get(vk, r);
+    (((k == 1) || (k == 3)) && (!(al_truthy(&(xav_nfx_p(nfx, r))))))
+}
+
+/// True when `imul d, s` multiplies a decoded fixnum (xav-amir-dec-has-p) by a fixnum candidate: the product of the
+/// legacy idiom, now also when the decoded operand was copied or other instructions ran between the `sar` and `imul`.
+pub fn xav_amir_dec_prod_p(aux: i64, vk: i64, nfx: i64, d: i64, s: i64) -> bool {
+    al_or(
+        (if al_truthy(&(xav_amir_dec_has_p(aux, d))) { xav_amir_fx_cand_p(vk, nfx, s) } else { None }),
+        || (if al_truthy(&(xav_amir_dec_has_p(aux, s))) { xav_amir_fx_cand_p(vk, nfx, d) } else { None })
+    )
+}
+
+/// Decoded-fixnum mask (rax..r11 as bits 0..11) after `ins`: every register it writes loses its bit, then a
+/// `sar r, 3` of a fixnum candidate sets r and a `mov d, s` copies s's bit to d (`notw`: the unwritten GPRs).
+pub fn xav_amir_step_dec(ins: Vec<Val>, aux: i64, vk: i64, nfx: i64, notw: i64) -> i64 {
+    let op = head(ins);
+    let d0 = ((aux >> 48) & (notw & 4095));
+    let r = (if ((op == 36) || (op == 1)) { xav_i1(ins) } else { -1 });
+    if ((!al_truthy(&(fixnump(r)))) || (r < 0) || (r >= 12)) {
+        d0
+    } else if (op == 36) {
+        if ((xav_i2(ins) == 3) && al_truthy(&(xav_amir_fx_cand_p(vk, nfx, r)))) {
+            (d0 | xav_bit(r))
+        } else {
+            d0
+        }
+    } else if (al_truthy(&(fixnump(xav_i2(ins)))) && al_truthy(&(xav_amir_dec_has_p(aux, xav_i2(ins))))) {
+        (d0 | xav_bit(r))
+    } else {
+        d0
+    }
+}
+
 /// Pack 16-bit header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) masks into one 48-bit `aux` word.
 pub fn xav_amir_pack_aux(hdr: i64, fx: i64, untag: i64) -> i64 {
     ((hdr & 65535) | (al_wrap(((fx & 65535) << 16)) | al_wrap(((untag & 65535) << 32))))
@@ -1399,8 +1443,9 @@ pub fn xav_amir_tag_ptr_base_p(r: i64, vk: i64, amask: i64, aux: i64) -> bool {
     )
 }
 
-/// Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, vk: i64, amask: i64, wmask: i64) -> i64 {
+/// Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`) and decoded-fixnum (`dec`,
+/// xav-amir-step-dec) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
+pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, vk: i64, amask: i64, wmask: i64, nfx: i64) -> i64 {
     let op = head(ins);
     let notw = ((wmask ^ 65535) & 65535);
     let h0 = (aux & notw);
@@ -1441,7 +1486,7 @@ pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, 
         (xav_i1(prev_ins) == xav_i2(ins)) &&
         (xav_i2(prev_ins) == 8) &&
         al_truthy(&(xav_amir_hdr_has_p(prev_aux, xav_i2(ins))))) { (fx0 | xav_bitm(xav_i1(ins))) } else { fx0 }) }) }) }) }) }) }) }) }) }) }) }) }) });
-    xav_amir_pack_aux(h1, fx1, u1)
+    (xav_amir_pack_aux(h1, fx1, u1) | al_wrap((xav_amir_step_dec(ins, aux, vk, nfx, notw) << 48)))
 }
 
 /// Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
@@ -2484,7 +2529,10 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
         37 => {
             let d = xav_i1(ins);
             let s = xav_i2(ins);
-            let is_fx_prod = al_or(xav_amir_fx_has_p(aux, d), || xav_amir_fx_has_p(aux, s));
+            let is_fx_prod = al_or(
+                xav_amir_fx_has_p(aux, d),
+                || al_or(xav_amir_fx_has_p(aux, s), || xav_amir_dec_prod_p(aux, vk, nfx, d, s))
+            );
             if al_truthy(&(is_fx_prod)) {
                 (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
             } else {

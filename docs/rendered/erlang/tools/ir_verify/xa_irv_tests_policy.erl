@@ -1933,6 +1933,43 @@ xav_pol_pos_v3_cases() ->
                     ]
                 ]
             )
+        ],
+        [
+            "v3-pos-bitcast-exact-arity-dead-unused",
+            nil,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_v3p6",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_v3p6"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [4, 7, 7],
+                            [9, "xfn_v3p6h"],
+                            [4, 7, 0],
+                            [9, "rt_b_f64_to_bits"],
+                            [4, 7, 0],
+                            [9, "rt_b_bits_to_f64"],
+                            [4, 0, 0],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    [
+                        "xfn_v3p6h",
+                        0,
+                        80,
+                        true,
+                        [[0, "xfn_v3p6h"], [70, 6, 0], [70, 2, 0], [70, 1, 0], [70, 8, 0], [70, 9, 0], [4, 0, 7], [21]]
+                    ]
+                ]
+            )
         ]
     ].
 
@@ -2419,6 +2456,37 @@ xav_pol_neg_v3_cases() ->
                 ]
             ),
             "call-clobbered register passed in rsi to rt_ffi_read_u8"
+        ],
+        [
+            "v3-neg-arity-dot-sel-dead-rdx",
+            nil,
+            xav_pol_fns_dump(
+                [
+                    [
+                        "xfn_v3n16",
+                        0,
+                        80,
+                        true,
+                        [
+                            [0, "xfn_v3n16"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [4, 7, 7],
+                            [9, "xfn_v3n16h"],
+                            [4, 7, 0],
+                            [4, 6, 0],
+                            [9, "rt_b_f64_vec_dot_sel"],
+                            [4, 0, 0],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    ["xfn_v3n16h", 0, 80, true, [[0, "xfn_v3n16h"], [70, 2, 0], [4, 0, 7], [21]]]
+                ]
+            ),
+            "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel"
         ]
     ].
 

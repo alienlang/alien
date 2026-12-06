@@ -680,7 +680,7 @@ fn xav_amir_step_cs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, p
             }
         };
         let aux1 = xav_amir_fx_slot_load(
-            xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask),
+            xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask, al_at(st, 9)),
             ins,
             rsp,
             framed,
