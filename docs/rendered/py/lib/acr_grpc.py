@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 25 structs | 110 effectful]
+# [Alien pure view (python) | 189 fns, 28 structs | 113 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -45,7 +45,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_grpc
 
-# export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
+# export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcunaryfnof, grpcstreamfnof, grpcroutesof, make-grpcroutesof, grpcroutesof-unary, grpcroutesof-stream, grpcunarym, make-grpcunarym, grpcunarym-f, grpcstreamm, make-grpcstreamm, grpcstreamm-f, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
 
 import acr_net as net
 
@@ -228,8 +228,16 @@ class AcrGrpc__GrpcStatus:
     message: str
     trailers: dict[str, str]
 
-# Unary method implementation: (request bytes, metadata) -> GrpcReply.
-type AcrGrpc__GrpcUnaryFn = Callable[[str, dict[str, str]], AcrGrpc__GrpcReply]
+# Unary method implementation: (request bytes, metadata) -> GrpcReply, publishing its own effects !e.
+type AcrGrpc__GrpcUnaryFnOf = Callable[[str, dict[str, str]], AcrGrpc__GrpcReply]
+
+# Unary handler at the default ACR handler effects, for callers naming the type without an !e.
+type AcrGrpc__GrpcUnaryFn = AcrGrpc__GrpcUnaryFnOf
+
+# One registered unary method; the nominal wrapper keeps route maps free of raw callback containers.
+@dataclass(frozen=True)
+class AcrGrpc__GrpcUnaryM:
+    f: AcrGrpc__GrpcUnaryFnOf
 
 # Handle given to a server-streaming handler for sending response messages with grpc-emit.
 @dataclass(frozen=True)
@@ -238,14 +246,26 @@ class AcrGrpc__GrpcEmitter:
     sid: int
     me: Pid[AcrGrpc__GsAck]
 
-# Server-streaming method implementation: (request bytes, metadata, emitter) -> GrpcStatus.
-type AcrGrpc__GrpcStreamFn = Callable[[str, dict[str, str], AcrGrpc__GrpcEmitter], AcrGrpc__GrpcStatus]
+# Server-streaming method implementation: (request, metadata, emitter) -> GrpcStatus, effects !e.
+type AcrGrpc__GrpcStreamFnOf = Callable[[str, dict[str, str], AcrGrpc__GrpcEmitter], AcrGrpc__GrpcStatus]
 
-# Route tables keyed by "/<service>/<method>" for unary and server-streaming methods.
+# Server-streaming handler at the default ACR handler effects.
+type AcrGrpc__GrpcStreamFn = AcrGrpc__GrpcStreamFnOf
+
+# One registered server-streaming method, wrapped like GrpcUnaryM.
 @dataclass(frozen=True)
-class AcrGrpc__GrpcRoutes:
-    unary: dict[str, AcrGrpc__GrpcUnaryFn]
-    stream: dict[str, AcrGrpc__GrpcStreamFn]
+class AcrGrpc__GrpcStreamM:
+    f: AcrGrpc__GrpcStreamFnOf
+
+# Route tables keyed by "/<service>/<method>"; the covariant !e publishes every handler's effects,
+# so one table may mix pure and effectful methods and the server dispatches them statically.
+@dataclass(frozen=True)
+class AcrGrpc__GrpcRoutesOf:
+    unary: dict[str, AcrGrpc__GrpcUnaryM]
+    stream: dict[str, AcrGrpc__GrpcStreamM]
+
+# Route table at the default ACR handler effects.
+type AcrGrpc__GrpcRoutes = AcrGrpc__GrpcRoutesOf
 
 # Outcome of a unary call: status code, decoded grpc-message, response message bytes ("" unless OK),
 # initial response headers, and trailers (empty for trailers-only responses).
@@ -267,10 +287,8 @@ class AcrGrpc__GrpcStreamResponse:
     trailers: dict[str, str]
 
 # Server bounds: message sizes (clamped to the 16 MiB framing limit), streams per connection, RPC
-# lifetime (0 = only grpc-timeout), acceptors (kept for compatibility; TLS servers now run one accept
-# loop with a handshake actor per socket, at most 256 at once), handshake timeout, and the idle budget:
-# a connection with no running handler that makes no request or response progress for idle-ms is
-# closed with GOAWAY, and a stalled incomplete request is cancelled. 256 live connections per server.
+# lifetime (0 = only grpc-timeout), acceptors (compatibility only), handshake timeout, and the idle
+# budget after which a connection with no progress is closed with GOAWAY. 256 connections per server.
 @dataclass(frozen=True)
 class AcrGrpc__GrpcServerOpts:
     max_recv: int
@@ -405,9 +423,8 @@ class AcrGrpc__GsMgrStopped:
 
 AcrGrpc__GsMgrReply = AcrGrpc__GsMgrStopped
 
-# Per-stream server state: request path, headers and body chunks, receive window accounting,
-# dispatch and watcher, send window, queued response bytes, pending trailers, an emit waiter, the
-# RPC deadline, and when the stream last received request bytes (for stalled-request cancellation).
+# Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
+# response bytes, pending trailers, an emit waiter, the RPC deadline, and the last request-byte time.
 @dataclass(frozen=True)
 class AcrGrpc__GsStream:
     path: str
@@ -430,15 +447,20 @@ class AcrGrpc__GsStream:
     rx_at: int
 
 # Dispatch thunk of a running server: starts the method registered at path for one stream, in the
-# handler actor itself. The !e parameter publishes the route table's handler capabilities, so the
-# whole connection engine starts handlers statically instead of through a dynamic call.
+# handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
 type AcrGrpc__GsDispatchOf = Callable[[Pid[AcrGrpc__GsMsg], int, str, str, dict[str, str]], bool]
 
-# Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes
-# (newest first) written once per handled message. progress-at is the last progress event (first
-# SETTINGS, handler start or finish, response DATA, or gs-rx-unit request body bytes); activity counts
-# those events and rx-progress the body bytes since the last unit. watchers holds every live handler
-# watcher, including cancelled ones.
+# What a running server dispatches through: a caller-supplied thunk or a route table (use-routes
+# selects). Both publish their handlers' effects as the covariant !e, so no call here is dynamic.
+@dataclass(frozen=True)
+class AcrGrpc__GsDisp:
+    thunk: AcrGrpc__GsDispatchOf
+    routes: AcrGrpc__GrpcRoutesOf
+    use_routes: bool
+
+# Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
+# first), progress-at the last progress event, activity its count, rx-progress the body bytes since
+# the last unit, and watchers every live handler watcher, cancelled ones included.
 @dataclass(frozen=True)
 class AcrGrpc__GsConn:
     tr: h2.H2transport
@@ -457,7 +479,7 @@ class AcrGrpc__GsConn:
     got_settings: bool
     goaway_in: bool
     wbuf: list[str]
-    routes_dispatch: AcrGrpc__GsDispatchOf
+    routes_dispatch: AcrGrpc__GsDisp
     routes_paths: dict[str, bool]
     opts: AcrGrpc__GrpcServerOpts
     peer_cert: str
@@ -534,26 +556,43 @@ def acr_grpc__grpc_status_ok() -> AcrGrpc__GrpcStatus:
 def acr_grpc__grpc_status_error(status: int, message: str) -> AcrGrpc__GrpcStatus:
     return acr_grpc__make_grpcstatus(status, message, {})
 
-# An empty route table.
-def acr_grpc__grpc_new_routes() -> AcrGrpc__GrpcRoutes:
-    return acr_grpc__make_grpcroutes({}, {})
+# An empty route table. It is pure, so covariance widens it into whatever effects its methods use.
+def acr_grpc__grpc_new_routes() -> AcrGrpc__GrpcRoutesOf:
+    u: dict[str, AcrGrpc__GrpcUnaryM] = {}
+    s: dict[str, AcrGrpc__GrpcStreamM] = {}
+    return acr_grpc__make_grpcroutesof(u, s)
+
+# Build a route table from its unary and server-streaming method maps (back-compat constructor).
+# !caps: !e
+def acr_grpc__make_grpcroutes(unary: dict[str, AcrGrpc__GrpcUnaryM], stream: dict[str, AcrGrpc__GrpcStreamM]) -> AcrGrpc__GrpcRoutesOf:
+    return acr_grpc__make_grpcroutesof(unary, stream)
+
+# Unary method map of a route table (back-compat accessor).
+# !caps: !e
+def acr_grpc__grpcroutes_unary(routes: AcrGrpc__GrpcRoutesOf) -> dict[str, AcrGrpc__GrpcUnaryM]:
+    return acr_grpc__grpcroutesof_unary(routes)
+
+# Server-streaming method map of a route table (back-compat accessor).
+# !caps: !e
+def acr_grpc__grpcroutes_stream(routes: AcrGrpc__GrpcRoutesOf) -> dict[str, AcrGrpc__GrpcStreamM]:
+    return acr_grpc__grpcroutesof_stream(routes)
 
 # Register a unary method under /<service>/<method> (replacing any method at that path).
-# !caps: (!io !actors !dyn)
-def acr_grpc__grpc_route_unary(routes: AcrGrpc__GrpcRoutes, service: str, method: str, f: AcrGrpc__GrpcUnaryFn) -> AcrGrpc__GrpcRoutes:
+# !caps: !e
+def acr_grpc__grpc_route_unary(routes: AcrGrpc__GrpcRoutesOf, service: str, method: str, f: AcrGrpc__GrpcUnaryFnOf) -> AcrGrpc__GrpcRoutesOf:
     path = ("/" + service + "/" + method)
-    return acr_grpc__make_grpcroutes(
-        map_put(acr_grpc__grpcroutes_unary(routes), path, f),
-        map_del(acr_grpc__grpcroutes_stream(routes), path)
+    return acr_grpc__make_grpcroutesof(
+        map_put(acr_grpc__grpcroutesof_unary(routes), path, acr_grpc__make_grpcunarym(f)),
+        map_del(acr_grpc__grpcroutesof_stream(routes), path)
     )
 
 # Register a server-streaming method under /<service>/<method> (replacing any method at that path).
-# !caps: (!io !actors !dyn)
-def acr_grpc__grpc_route_stream(routes: AcrGrpc__GrpcRoutes, service: str, method: str, f: AcrGrpc__GrpcStreamFn) -> AcrGrpc__GrpcRoutes:
+# !caps: !e
+def acr_grpc__grpc_route_stream(routes: AcrGrpc__GrpcRoutesOf, service: str, method: str, f: AcrGrpc__GrpcStreamFnOf) -> AcrGrpc__GrpcRoutesOf:
     path = ("/" + service + "/" + method)
-    return acr_grpc__make_grpcroutes(
-        map_del(acr_grpc__grpcroutes_unary(routes), path),
-        map_put(acr_grpc__grpcroutes_stream(routes), path, f)
+    return acr_grpc__make_grpcroutesof(
+        map_del(acr_grpc__grpcroutesof_unary(routes), path),
+        map_put(acr_grpc__grpcroutesof_stream(routes), path, acr_grpc__make_grpcstreamm(f))
     )
 
 # Add every key of a method map to a path set.
@@ -567,8 +606,9 @@ def acr_grpc__path_set_add(ks: list[str], acc: dict[str, bool]) -> dict[str, boo
 # Registered method paths of a route table. The connection engine answers unknown methods from
 # this set, so it never has to hold the handlers themselves to know a path exists.
 # local
-def acr_grpc__route_paths(routes: AcrGrpc__GrpcRoutes) -> dict[str, bool]:
-    return acr_grpc__path_set_add(map_keys(acr_grpc__grpcroutes_unary(routes)), acr_grpc__path_set_add(map_keys(acr_grpc__grpcroutes_stream(routes)), {}))
+# !caps: !e
+def acr_grpc__route_paths(routes: AcrGrpc__GrpcRoutesOf) -> dict[str, bool]:
+    return acr_grpc__path_set_add(map_keys(acr_grpc__grpcroutesof_unary(routes)), acr_grpc__path_set_add(map_keys(acr_grpc__grpcroutesof_stream(routes)), {}))
 
 # Default server bounds: 4 MiB messages, 100 streams, no extra handler limit, acceptors 4 (unused),
 # 10 s TLS handshakes, 15 s idle budget.
@@ -849,9 +889,8 @@ def acr_grpc__tls_link(conn: tls.Tlsconnection | None) -> AcrGrpc__GrpcTlsLink |
             tls.acr_tls_peer_cert(conn)
         )
 
-# Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (other acr-tls-accept-opts
-# options such as 'key-kind, 'cipher-pref, 'client-ca-pem, 'require-client-cert, 'timeout-ms apply);
-# nil on timeout, handshake failure, or a client that negotiated no ALPN.
+# Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
+# acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.
 # !caps: (!io !fs-ro !actors !try)
 def acr_grpc__grpc_h2_start_tls(lfd: int, cert_der: str, key: str, opts: dict[str, str]) -> AcrGrpc__GrpcTlsLink | None:
     return acr_grpc__tls_link(tls.acr_tls_accept_opts(lfd, cert_der, key, map_put(opts, sym("alpn"), "h2")))
@@ -1383,23 +1422,30 @@ def acr_grpc__grpc_emit(em: AcrGrpc__GrpcEmitter, msg: str) -> bool:
     send(coord, AcrGrpc__GsEmit(sid, msg, acr_grpc__grpcemitter_me(em), token))
     return acr_grpc__gs_await_emit(coord, sid, token, al_wrap((token + 60000000000)))
 
-# Run the method registered at path (unary or server-streaming) for stream sid.
-# A legacy untyped route table publishes no handler effects, so this adapter, and only this
-# adapter, pays for the dynamic call; grpc-server-dispatch wraps it into a GsDispatchOf thunk.
+# Run the method registered at path (unary or server-streaming) for stream sid. The route table
+# publishes its handlers' effects through !e, so the call is statically checked and never dynamic.
 # local
-# !caps: (!io !actors !dyn)
-def acr_grpc__gs_run_handler(coord: Pid[AcrGrpc__GsMsg], sid: int, routes: AcrGrpc__GrpcRoutes, path: str, req: str, md: dict[str, str]) -> bool:
-    if (path in acr_grpc__grpcroutes_unary(routes)):
-        return acr_grpc__gs_run_unary(coord, sid, acr_grpc__grpcroutes_unary(routes).get(path), req, md)
+# !caps: (!io !actors !e)
+def acr_grpc__gs_run_handler(coord: Pid[AcrGrpc__GsMsg], sid: int, routes: AcrGrpc__GrpcRoutesOf, path: str, req: str, md: dict[str, str]) -> bool:
+    if (path in acr_grpc__grpcroutesof_unary(routes)):
+        return acr_grpc__gs_run_unary(coord, sid, acr_grpc__grpcunarym_f(acr_grpc__grpcroutesof_unary(routes).get(path)), req, md)
     else:
-        return acr_grpc__gs_run_stream(coord, sid, acr_grpc__grpcroutes_stream(routes).get(path), req, md)
+        return acr_grpc__gs_run_stream(coord, sid, acr_grpc__grpcstreamm_f(acr_grpc__grpcroutesof_stream(routes).get(path)), req, md)
 
-# Dispatch thunk of a legacy untyped route table, instantiated at !e = !dyn: the connection engine
-# itself stays free of dynamic calls, and only this closure carries the untyped handlers.
+# Placeholder thunk stored by a route-table dispatch source; it is never called.
 # local
-# !caps: (!io !actors !dyn)
-def acr_grpc__gs_legacy_dispatch(routes: AcrGrpc__GrpcRoutes) -> AcrGrpc__GsDispatchOf:
-    return (lambda coord, sid, path, req, md: acr_grpc__gs_run_handler(coord, sid, routes, path, req, md))
+# !caps: !e
+def acr_grpc__gs_no_dispatch(coord: Pid[AcrGrpc__GsMsg], sid: int, path: str, req: str, md: dict[str, str]) -> bool:
+    return None
+
+# Start the method a dispatch source names for stream sid, in the handler actor itself.
+# local
+# !caps: (!io !actors !e)
+def acr_grpc__gs_run_disp(disp: AcrGrpc__GsDisp, coord: Pid[AcrGrpc__GsMsg], sid: int, path: str, req: str, md: dict[str, str]) -> bool:
+    if al_truthy(acr_grpc__gsdisp_use_routes(disp)):
+        return acr_grpc__gs_run_handler(coord, sid, acr_grpc__gsdisp_routes(disp), path, req, md)
+    else:
+        return acr_grpc__gsdisp_thunk(disp)(coord, sid, path, req, md)
 
 # Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
 # watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
@@ -1434,7 +1480,7 @@ def acr_grpc__gs_watch(coord: Pid[AcrGrpc__GsMsg], sid: int, hp: Pid[AcrGrpc__Gs
 # Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
 # local
 # !caps: (!io !actors !e !try)
-def acr_grpc__gs_spawn_handler(coord: Pid[AcrGrpc__GsMsg], sid: int, dispatch: AcrGrpc__GsDispatchOf, path: str, req: str, md: dict[str, str]) -> Pid[AcrGrpc__GsWatchMsg]:
+def acr_grpc__gs_spawn_handler(coord: Pid[AcrGrpc__GsMsg], sid: int, dispatch: AcrGrpc__GsDisp, path: str, req: str, md: dict[str, str]) -> Pid[AcrGrpc__GsWatchMsg]:
     return spawn(
         (lambda : (
             lambda wme:
@@ -1442,7 +1488,7 @@ def acr_grpc__gs_spawn_handler(coord: Pid[AcrGrpc__GsMsg], sid: int, dispatch: A
                     lambda hp:
                         (monitor(hp), monitor(coord), acr_grpc__gs_watch(coord, sid, hp))[-1]
                 )(spawn(
-                        (lambda : (dispatch(coord, sid, path, req, md), send(wme, AcrGrpc__GsHandlerFin()), sym("done"))[-1]),
+                        (lambda : (acr_grpc__gs_run_disp(dispatch, coord, sid, path, req, md), send(wme, AcrGrpc__GsHandlerFin()), sym("done"))[-1]),
                         None
                     ))
         )(self())),
@@ -1493,9 +1539,8 @@ def acr_grpc__gs_expire(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream) -> 
     else:
         return acr_grpc__gs_drop(acr_grpc__gs_emit_headers(st, sid, acr_grpc__gs_status_pairs(4, "deadline exceeded", {}), True), sid)
 
-# Validate a complete request body: exactly one uncompressed message within max-recv is required
-# (anything else is INTERNAL or RESOURCE_EXHAUSTED), then the handler actor starts unless max-streams
-# handlers (cancelled ones included) are still live, which keeps rapid resets bounded.
+# Validate a complete request body (exactly one uncompressed message within max-recv, else INTERNAL or
+# RESOURCE_EXHAUSTED), then start the handler actor unless max-streams handlers are already live.
 # local
 # !caps: (!io !actors !e !try)
 def acr_grpc__gs_dispatch_body(st: AcrGrpc__GsConn, sid: int, s0: AcrGrpc__GsStream, body: str) -> AcrGrpc__GsConn:
@@ -2056,11 +2101,9 @@ def acr_grpc__gs_cancel_emit(st: AcrGrpc__GsConn, sid: int, token: int) -> AcrGr
 def acr_grpc__gs_watcher_down(st: AcrGrpc__GsConn, w: Pid[AcrGrpc__GsWatchMsg]) -> AcrGrpc__GsConn:
     return acr_grpc__gsconn_with_watchers(st, map_del(acr_grpc__gsconn_watchers(st), w))
 
-# Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
-# the activity count at the last progress mark. A connection with no running handler whose
-# progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
-# half-open streams, PINGs or other control frames it carries. A header block left unfinished
-# (CONTINUATION pending) for 2 s is a connection error, GOAWAY(PROTOCOL_ERROR), busy or not.
+# Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
+# activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
+# header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
 # local
 # !caps: (!io !actors !e !try)
 def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen: int) -> str:
@@ -2158,7 +2201,7 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
 # increment, then enter the coordinator loop.
 # local
 # !caps: (!io !actors !e !try)
-def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDispatchOf, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts, peer_cert: str) -> str:
+def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDisp, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts, peer_cert: str) -> str:
     me: Pid[AcrGrpc__GsMsg] = self()
     now = net.acr_monotonic_ns()
     until = al_wrap((now + 2000000000))
@@ -2208,7 +2251,7 @@ type AcrGrpc__GsConns = dict[Pid[AcrGrpc__GsMsg], h2.H2transport]
 # accept loop or the TLS handshake pool) that have not reported done.
 @dataclass(frozen=True)
 class AcrGrpc__GsMgr:
-    routes_dispatch: AcrGrpc__GsDispatchOf
+    routes_dispatch: AcrGrpc__GsDisp
     routes_paths: dict[str, bool]
     opts: AcrGrpc__GrpcServerOpts
     conns: AcrGrpc__GsConns
@@ -2386,9 +2429,8 @@ def acr_grpc__gs_hs_drain(hs: AcrGrpc__GsHs, until: int) -> bool:
                 case [_xa_m0, a, _] if _xa_m0 == sym("down"):
                     return acr_grpc__gs_hs_drain(map_del(hs, a), until)
 
-# TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, so silent
-# or slow clients never delay the next accept. At most gs-hs-cap handshakes run at once (excess
-# sockets are closed); once the listener closes, in-flight handshake sockets are closed too.
+# TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, at most
+# gs-hs-cap at once (excess and, once the listener closes, in-flight handshake sockets are closed).
 # local
 # !caps: (!io !fs-ro !actors !try)
 def acr_grpc__gs_tls_accept_loop(lfd: int, cfg: tls.Tlsservercfg, tmo: int, mgr: Pid[AcrGrpc__GsMgrMsg], hs: AcrGrpc__GsHs) -> str:
@@ -2416,9 +2458,8 @@ def acr_grpc__gs_tls_accept_loop(lfd: int, cfg: tls.Tlsservercfg, tmo: int, mgr:
             pass
         return acr_grpc__gs_tls_accept_loop(lfd, cfg, tmo, mgr, hs1)
 
-# Transfer a transport only after acknowledged admission. The manager answers every offer (a stale one, past
-# deadline, with owned nil), so waiting for that answer or its down notice with no racing timeout keeps a single
-# owner: either a coordinator owns tr, or this acceptor closes it.
+# Transfer a transport only after acknowledged admission. The manager answers every offer, so waiting for
+# that answer or its down notice keeps one owner: either a coordinator owns tr, or this acceptor closes it.
 # local
 # !caps: (!io !actors !try)
 def acr_grpc__gs_handoff(mgr: Pid[AcrGrpc__GsMgrMsg], tr: h2.H2transport, pc: str) -> bool:
@@ -2463,34 +2504,41 @@ def acr_grpc__gs_tcp_accept_loop(lfd: int, mgr: Pid[AcrGrpc__GsMgrMsg]) -> str:
 # Spawn the server manager actor expecting loops acceptor-loop done reports.
 # local
 # !caps: (!io !actors !e !try)
-def acr_grpc__gs_spawn_mgr(dispatch: AcrGrpc__GsDispatchOf, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts, loops: int) -> Pid[AcrGrpc__GsMgrMsg]:
+def acr_grpc__gs_spawn_mgr(dispatch: AcrGrpc__GsDisp, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts, loops: int) -> Pid[AcrGrpc__GsMgrMsg]:
     return spawn(
         (lambda : acr_grpc__gs_mgr_loop(acr_grpc__make_gsmgr(dispatch, paths, opts, {}, loops))),
         None
     )
 
-# Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
-# names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
-# method at path in its handler actor. Needs no !dyn, whatever capabilities the handlers use.
+# Bind port (0 picks an ephemeral one) and run an h2c server over a dispatch source; nil when the
+# port cannot be bound.
+# local
 # !caps: (!io !actors !e !try)
-def acr_grpc__grpc_server_start_dispatch_opts(port: int, dispatch: AcrGrpc__GsDispatchOf, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
+def acr_grpc__gs_start_h2c(port: int, disp: AcrGrpc__GsDisp, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
     lr = net.acr_tcp_listen_opt(port)
     if (lr is None):
         return None
     else:
         lfd = head(lr)
-        mgr = acr_grpc__gs_spawn_mgr(dispatch, paths, acr_grpc__gs_norm_opts(opts), 1)
+        mgr = acr_grpc__gs_spawn_mgr(disp, paths, acr_grpc__gs_norm_opts(opts), 1)
         spawn((lambda : (monitor(mgr), acr_grpc__gs_tcp_accept_loop(lfd, mgr))[-1]), None)
         return acr_grpc__make_grpcserver(lfd, tail(lr), mgr)
 
+# Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
+# names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
+# method at path in its handler actor. No dynamic dispatch, whatever capabilities the handlers use.
+# !caps: (!io !actors !e !try)
+def acr_grpc__grpc_server_start_dispatch_opts(port: int, dispatch: AcrGrpc__GsDispatchOf, paths: dict[str, bool], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
+    return acr_grpc__gs_start_h2c(port, acr_grpc__make_gsdisp(dispatch, acr_grpc__grpc_new_routes(), None), paths, opts)
+
 # Start a cleartext h2c gRPC server on port (0 picks an ephemeral port) with explicit bounds.
-# !caps: (!io !actors !dyn !try)
-def acr_grpc__grpc_server_start_opts(port: int, routes: AcrGrpc__GrpcRoutes, opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
-    return acr_grpc__grpc_server_start_dispatch_opts(port, acr_grpc__gs_legacy_dispatch(routes), acr_grpc__route_paths(routes), opts)
+# !caps: (!io !actors !e !try)
+def acr_grpc__grpc_server_start_opts(port: int, routes: AcrGrpc__GrpcRoutesOf, opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
+    return acr_grpc__gs_start_h2c(port, acr_grpc__make_gsdisp(acr_grpc__gs_no_dispatch, routes, True), acr_grpc__route_paths(routes), opts)
 
 # Start a cleartext h2c gRPC server with default bounds.
-# !caps: (!io !actors !dyn !try)
-def acr_grpc__grpc_server_start(port: int, routes: AcrGrpc__GrpcRoutes) -> AcrGrpc__GrpcServer | None:
+# !caps: (!io !actors !e !try)
+def acr_grpc__grpc_server_start(port: int, routes: AcrGrpc__GrpcRoutesOf) -> AcrGrpc__GrpcServer | None:
     return acr_grpc__grpc_server_start_opts(port, routes, acr_grpc__grpc_default_server_opts())
 
 # True for a TLS option value naming a supported key kind and cipher preference.
@@ -2521,14 +2569,11 @@ def acr_grpc__gs_hs_ms(topts: dict[str, str], dflt: int) -> int:
     else:
         return gc.parse_digits(s, 0, al_len(s), 0)
 
-# Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
-# 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
-# mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
-# socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
-# are invalid (an unreadable 'client-ca-pem path included) or the port cannot be bound. Methods are
-# dispatched through the statically effect-checked thunk, exactly as for h2c.
+# Bind port and run a TLS 1.3 ALPN h2 server over a dispatch source: the options are parsed once and
+# one accept loop hands every socket to its own handshake actor. nil on invalid options or bind failure.
+# local
 # !caps: (!io !fs-ro !actors !e !try)
-def acr_grpc__grpc_server_start_dispatch_tls_opts(port: int, dispatch: AcrGrpc__GsDispatchOf, paths: dict[str, bool], cert_der: str, key: str, topts: dict[str, str], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
+def acr_grpc__gs_start_tls(port: int, disp: AcrGrpc__GsDisp, paths: dict[str, bool], cert_der: str, key: str, topts: dict[str, str], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
     o = acr_grpc__gs_norm_opts(opts)
     tmo = acr_grpc__gs_hs_ms(topts, acr_grpc__grpcserveropts_handshake_ms(o))
     cfg = (
@@ -2547,27 +2592,33 @@ def acr_grpc__grpc_server_start_dispatch_tls_opts(port: int, dispatch: AcrGrpc__
             return None
         else:
             lfd = head(lr)
-            mgr = acr_grpc__gs_spawn_mgr(dispatch, paths, o, 1)
+            mgr = acr_grpc__gs_spawn_mgr(disp, paths, o, 1)
             spawn((lambda : (monitor(mgr), acr_grpc__gs_tls_accept_loop(lfd, cfg, tmo, mgr, {}))[-1]), None)
             return acr_grpc__make_grpcserver(lfd, tail(lr), mgr)
 
-# Start a TLS 1.3 ALPN h2 gRPC server from a legacy untyped route table, with explicit bounds.
-# !caps: (!io !fs-ro !actors !dyn !try)
-def acr_grpc__grpc_server_start_tls_opts(port: int, routes: AcrGrpc__GrpcRoutes, cert_der: str, key: str, topts: dict[str, str], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
-    return acr_grpc__grpc_server_start_dispatch_tls_opts(port, acr_grpc__gs_legacy_dispatch(routes), acr_grpc__route_paths(routes), cert_der, key, topts, opts)
+# Start a TLS 1.3 ALPN h2 gRPC server dispatching through a statically effect-checked thunk: cert-der
+# and key (32-byte Ed25519 seed or P-256 scalar per 'key-kind) plus acr-tls-accept-opts options
+# ('cipher-pref, 'client-ca-pem, 'require-client-cert for mTLS, 'timeout-ms); ALPN is always "h2".
+# !caps: (!io !fs-ro !actors !e !try)
+def acr_grpc__grpc_server_start_dispatch_tls_opts(port: int, dispatch: AcrGrpc__GsDispatchOf, paths: dict[str, bool], cert_der: str, key: str, topts: dict[str, str], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
+    return acr_grpc__gs_start_tls(port, acr_grpc__make_gsdisp(dispatch, acr_grpc__grpc_new_routes(), None), paths, cert_der, key, topts, opts)
+
+# Start a TLS 1.3 ALPN h2 gRPC server from a route table, with explicit bounds.
+# !caps: (!io !fs-ro !actors !e !try)
+def acr_grpc__grpc_server_start_tls_opts(port: int, routes: AcrGrpc__GrpcRoutesOf, cert_der: str, key: str, topts: dict[str, str], opts: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServer | None:
+    return acr_grpc__gs_start_tls(port, acr_grpc__make_gsdisp(acr_grpc__gs_no_dispatch, routes, True), acr_grpc__route_paths(routes), cert_der, key, topts, opts)
 
 # Start a TLS 1.3 ALPN h2 gRPC server with default bounds.
-# !caps: (!io !fs-ro !actors !dyn !try)
-def acr_grpc__grpc_server_start_tls(port: int, routes: AcrGrpc__GrpcRoutes, cert_der: str, key: str, topts: dict[str, str]) -> AcrGrpc__GrpcServer | None:
+# !caps: (!io !fs-ro !actors !e !try)
+def acr_grpc__grpc_server_start_tls(port: int, routes: AcrGrpc__GrpcRoutesOf, cert_der: str, key: str, topts: dict[str, str]) -> AcrGrpc__GrpcServer | None:
     return acr_grpc__grpc_server_start_tls_opts(port, routes, cert_der, key, topts, acr_grpc__grpc_default_server_opts())
 
 # Bound port of a running server.
 def acr_grpc__grpc_server_port(srv: AcrGrpc__GrpcServer) -> int:
     return acr_grpc__grpcserver_port(srv)
 
-# Stop a server: close the listener (waking every acceptor), GOAWAY and close every connection, and
-# wait until acceptors and connections are gone; t when shutdown completed in time. The manager exits right
-# after replying and its down notice is consumed, so the caller's mailbox is left as it was.
+# Stop a server: close the listener, GOAWAY and close every connection, and wait until acceptors and
+# connections are gone; t on a timely shutdown. The caller's mailbox is left exactly as it was.
 # !caps: (!io !actors)
 def acr_grpc__grpc_server_stop(srv: AcrGrpc__GrpcServer) -> bool:
     me: Pid[AcrGrpc__GsMgrReply] = self()
@@ -2758,9 +2809,8 @@ class AcrGrpc__GrpcCallDone:
 
 AcrGrpc__GrpcCallReply = AcrGrpc__GrpcCallDone
 
-# Use only the time left after H2 admission. Every wait here (admission, response) ends by the deadline and a
-# timed-out request is cancelled without waiting for an answer, so the proxy running this exits right after the
-# deadline and grpc-call-raw can always collect its exit.
+# Use only the time left after H2 admission; every wait here ends by the deadline and a timed-out request
+# is cancelled at once, so the proxy exits right after the deadline and its exit is always collectable.
 # local
 # !caps: (!io !actors)
 def acr_grpc__call_h2(client: h2.H2client, path: str, body: str, md: dict[str, str], timeout_p: bool, until: int) -> h2.H2result:
@@ -2806,9 +2856,8 @@ def acr_grpc__grpc_path_ok(path: str) -> bool:
         else None
     )
 
-# Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
-# passed. The proxy exits right after replying and every wait it makes ends by the deadline, so this is only
-# reached when the scheduler cannot run it for that long.
+# Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
+# proxy exits right after replying, so this is reached only when the scheduler cannot run it for that long.
 # local
 def acr_grpc__call_reap_ms() -> int:
     return 2000
@@ -2843,9 +2892,8 @@ def acr_grpc__call_wind_down(proxy: Pid[AcrGrpc__GrpcCallReply]) -> h2.H2result:
             case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, proxy)):
                 return h2.h2err("request timeout")
 
-# Wait for the proxy's reply until the deadline, consuming its down notice on every path (reply, crash, deadline).
-# A normal exit without a reply means the proxy saw the deadline pass first, so it is DEADLINE_EXCEEDED rather than
-# a failure, whichever of that notice and this actor's own timer arrives first.
+# Wait for the proxy's reply until the deadline, consuming its down notice on every path. A normal exit with
+# no reply means the proxy saw the deadline first, so that is DEADLINE_EXCEEDED rather than a failure.
 # local
 # !caps: (!io !actors)
 def acr_grpc__call_await(proxy: Pid[AcrGrpc__GrpcCallReply], until: int) -> h2.H2result:
@@ -2866,8 +2914,7 @@ def acr_grpc__call_await(proxy: Pid[AcrGrpc__GrpcCallReply], until: int) -> h2.H
 
 # Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
 # reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
-# reply and down notice are both consumed. H2 owns uploads; it must discard queued outbound DATA if trailers-only
-# finishes a call early.
+# reply and down notice are both consumed.
 # !caps: (!io !actors)
 def acr_grpc__grpc_call_raw(c: AcrGrpc__GrpcClient, path: str, body: str, md: dict[str, str], timeout_ms: int) -> AcrGrpc__GrpcStreamResponse:
     if (not al_truthy(acr_grpc__grpc_path_ok(path))):

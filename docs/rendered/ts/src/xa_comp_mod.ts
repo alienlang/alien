@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1112 fns, 0 structs | 124 effectful]
+// [Alien pure view (ts) | 1113 fns, 0 structs | 124 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20675,20 +20675,24 @@ export function xaObjPickEntryLbl(fnLblMap: unknown): unknown {
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod. */
-export function xaObjX64CompileFnsTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, acc: unknown): unknown {
+// local
+function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, nogc: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnTd(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td);
+    const res = xaBeX64CompileFnTdNogc(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td, nogc);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
-      const ir = xaPeepholeForMod(nth(0n, pl), nth(1n, pl));
-      const ncmod = xaCmodUpd(nth(1n, pl), _code, null);
-      return xaObjX64CompileFnsTd(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, td, cons(ir, acc));
+      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, nogc, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
     }
   }
+}
+
+/** Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts. */
+export function xaObjX64CompileFnsTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, acc: unknown): unknown {
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, xaBeX64ComputeNogcFns(funcs), acc);
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */

@@ -1,0 +1,475 @@
+;;; lib/exp/web/live_acr.aln -- Hardened LiveAdmissionController & Sticky-Gap Commit-Atomic CDC Broker
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Hardening guarantees:
+;;;   - Raw AdmCmd, AdmReply, CdcCmd, and CdcReply constructors are UNEXPORTED; tagged reply ADTs + timeouts
+;;;     prevent mailbox cross-talk or dead-authority hangs.
+;;;   - live-admission-mint purges expired grants with now-u; pid-to-lids maps pid -> (list i64) for multi-lease
+;;;     crash cleanup; bind/release verify reservation owner PID (self).
+;;;   - CdcBroker enforces prev-tx contiguity (out-of-order/missing commits trigger CdcGap instead of skipping!),
+;;;     tracks gap-adv separately from gap-target so stale CdcAckResync immediately re-advertises the newer
+;;;     target (zero stuck resync!), monitors spid directly, and isolates slow subscribers via xa-try.
+
+(module exp.web.live_acr
+  (export
+    SlotLease make-slotlease slotlease-id slotlease-principal slotlease-tenant slotlease-worker
+    AdmCmd
+    live-admission-start live-admission-mint live-admission-consume live-admission-bind
+    live-admission-release live-admission-stats live-admission-stop
+    DbCommitBatch make-dbcommitbatch dbcommitbatch-shard dbcommitbatch-tx dbcommitbatch-prev-tx dbcommitbatch-rows
+    CdcEvent CdcBatch CdcGap
+    CdcCmd
+    cdc-broker-start cdc-subscribe cdc-ack-credits cdc-ack-resync cdc-publish-commit cdc-watermark-sweep cdc-stop)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import exp.web.live :as live)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. LiveAdmissionController (Multi-Lease Safe + Owner-Authorized + Request-ID Replies)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Active reserved/bound live-view concurrency slot tracked by LiveAdmissionController.
+  (struct SlotLease
+    (id i64)
+    (principal str)
+    (tenant str)
+    (owner (pid sym))
+    (worker (? (pid sym))))
+
+  ;; Tagged reply ADT carrying request ID ref so late timed-out replies NEVER satisfy subsequent calls!
+  (data AdmReply
+    (AdmRepBool (ref i64) (v bool))
+    (AdmRepLease (ref i64) (v (res/Result SlotLease str)))
+    (AdmRepInt (ref i64) (v i64)))
+
+  ;; Opaque command ADT for LiveAdmissionController (constructors intentionally unexported).
+  (data AdmCmd
+    (AdmMintGrant (ref i64) (grant live/AttachGrant) (now-u i64) (reply (pid AdmReply)))
+    (AdmConsumeAndReserve (ref i64) (tok str) (princ str) (sid str) (vid str) (orig str)
+      (tenant str) (now-u i64) (caller (pid sym)) (reply (pid AdmReply)))
+    (AdmBindWorker (ref i64) (lid i64) (caller (pid sym)) (wpid (pid sym)) (reply (pid AdmReply)))
+    (AdmReleaseSlot (ref i64) (lid i64) (caller (pid sym)) (reply (pid AdmReply)))
+    (AdmStats (ref i64) (reply (pid AdmReply)))
+    (AdmStop))
+
+  ;; Decrement a map counter by 1, deleting the key when it reaches 0.
+  (def- dec-cnt ((m (map str i64)) (k str)) -> (map str i64)
+    (let ((v (get-or m k 0)))
+      (if (fx<= v 1) (del m k) (put m k (fx- v 1)))))
+
+  ;; Purge expired AttachGrants from grant map using current now-u.
+  (def- purge-expired-grants ((ks (list str)) (now-u i64) (gm (map str live/AttachGrant))) -> (map str live/AttachGrant)
+    (if (null ks)
+      gm
+      (let* ((k (car ks))
+             (g (get gm k)))
+        (if (and (not (null g)) (fx> now-u (live/attachgrant-exp-unix g)))
+          (purge-expired-grants (cdr ks) now-u (del gm k))
+          (purge-expired-grants (cdr ks) now-u gm)))))
+
+  ;; Remove one integer lid from an i64 list.
+  (def- list-remove-i64 ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) x) (list-remove-i64 (cdr xs) x acc))
+      (t (list-remove-i64 (cdr xs) x (cons (car xs) acc)))))
+
+  ;; Add lid to pid->lids map without overwriting earlier reservations owned by pid.
+  (def- pid-lids-add ((m (map (pid sym) (list i64))) (p (pid sym)) (lid i64)) -> (map (pid sym) (list i64))
+    (put m p (cons lid (get-or m p nil))))
+
+  ;; Remove lid from pid->lids map, deleting key when list becomes empty.
+  (def- pid-lids-del ((m (map (pid sym) (list i64))) (p (pid sym)) (lid i64)) -> (map (pid sym) (list i64))
+    (let ((xs (list-remove-i64 (get-or m p nil) lid nil)))
+      (if (null xs) (del m p) (put m p xs))))
+
+  ;; Release one lease ID from (leases, p-cnt, t-cnt, total, p2l).
+  (def- release-one-lease ((lid i64) (leases (map i64 SlotLease)) (p-cnt (map str i64))
+                           (t-cnt (map str i64)) (total i64) (p2l (map (pid sym) (list i64))))
+    -> (pair i64 (pair (map i64 SlotLease) (pair (map str i64) (pair (map str i64) (map (pid sym) (list i64))))))
+    (let ((sl (get leases lid)))
+      (if (null sl)
+        (cons total (cons leases (cons p-cnt (cons t-cnt p2l))))
+        (let* ((p2l1 (pid-lids-del p2l (slotlease-owner sl) lid))
+               (w (slotlease-worker sl))
+               (p2l2 (if (null w) p2l1 (pid-lids-del p2l1 w lid))))
+          (cons (if (fx> total 0) (fx- total 1) 0)
+            (cons (del leases lid)
+              (cons (dec-cnt p-cnt (slotlease-principal sl))
+                (cons (dec-cnt t-cnt (slotlease-tenant sl)) p2l2))))))))
+
+  ;; Release every lease ID associated with a crashed/exited PID.
+  (def- release-lids-loop ((lids (list i64)) (leases (map i64 SlotLease)) (p-cnt (map str i64))
+                          (t-cnt (map str i64)) (total i64) (p2l (map (pid sym) (list i64))))
+    -> (pair i64 (pair (map i64 SlotLease) (pair (map str i64) (pair (map str i64) (map (pid sym) (list i64))))))
+    (if (null lids)
+      (cons total (cons leases (cons p-cnt (cons t-cnt p2l))))
+      (let* ((st (release-one-lease (car lids) leases p-cnt t-cnt total p2l))
+             (t1 (car st))
+             (r1 (cdr st))
+             (l1 (car r1))
+             (r2 (cdr r1))
+             (pc1 (car r2))
+             (r3 (cdr r2)))
+        (release-lids-loop (cdr lids) l1 pc1 (car r3) t1 (cdr r3)))))
+
+  ;; Single-owner LiveAdmissionController event loop enforcing quotas, grant expiry, owner auth, and DOWN cleanup.
+  (def- adm-loop ((grants (map str live/AttachGrant)) (leases (map i64 SlotLease))
+                  (p-cnt (map str i64)) (t-cnt (map str i64)) (total i64)
+                  (p2l (map (pid sym) (list i64))) (next-lid i64)
+                  (max-per-princ i64) (max-global i64)) -> bool !actors
+    (recv-match
+      ((AdmMintGrant ref g now-u reply)
+       (let* ((g1 (purge-expired-grants (map-keys grants) now-u grants))
+              (max-grants (fx* max-global 4))
+              (ok (and (fx< (len (map-keys g1)) max-grants) (fx<= now-u (live/attachgrant-exp-unix g)))))
+         (if ok
+           (progn
+             (send reply (AdmRepBool ref t))
+             (adm-loop (put g1 (live/attachgrant-id g) g) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+           (progn
+             (send reply (AdmRepBool ref nil))
+             (adm-loop g1 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))))
+      ((AdmConsumeAndReserve ref tok princ sid vid orig tenant now-u caller reply)
+       (let* ((g1 (purge-expired-grants (map-keys grants) now-u grants))
+              (g (get g1 tok)))
+         (if (null g)
+           (progn
+             (send reply (AdmRepLease ref (res/Err "adm: unknown or expired attach grant")))
+             (adm-loop g1 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+           (let ((ok-match (live/live-grant-valid-p g princ sid vid orig now-u))
+                 (cur-p (get-or p-cnt princ 0)))
+             (cond
+               ((not ok-match)
+                (let ((g2 (if (fx> now-u (live/attachgrant-exp-unix g)) (del g1 tok) g1)))
+                  (send reply (AdmRepLease ref (res/Err "adm: attach grant mismatch")))
+                  (adm-loop g2 leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)))
+               ((or (fx>= cur-p max-per-princ) (fx>= total max-global))
+                (send reply (AdmRepLease ref (res/Err "adm: concurrency limit reached")))
+                (adm-loop (del g1 tok) leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+               (t
+                (let ((sl (make-slotlease next-lid princ tenant caller nil)))
+                  (monitor caller)
+                  (send reply (AdmRepLease ref (res/Ok sl)))
+                  (adm-loop (del g1 tok) (put leases next-lid sl)
+                    (put p-cnt princ (fx+ cur-p 1)) (put t-cnt tenant (fx+ (get-or t-cnt tenant 0) 1))
+                    (fx+ total 1) (pid-lids-add p2l caller next-lid) (fx+ next-lid 1)
+                    max-per-princ max-global))))))))
+      ((AdmBindWorker ref lid caller wpid reply)
+       (let ((sl (get leases lid)))
+         (cond
+           ((or (null sl) (not (equal (slotlease-owner sl) caller)))
+            (send reply (AdmRepBool ref nil))
+            (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+           (t
+            (monitor wpid)
+            (let* ((sl1 (make-slotlease lid (slotlease-principal sl) (slotlease-tenant sl) wpid wpid))
+                   (p2l1 (pid-lids-add (pid-lids-del p2l caller lid) wpid lid)))
+              (send reply (AdmRepBool ref t))
+              (adm-loop grants (put leases lid sl1) p-cnt t-cnt total p2l1 next-lid max-per-princ max-global))))))
+      ((AdmReleaseSlot ref lid caller reply)
+       (let ((sl (get leases lid)))
+         (if (or (null sl) (not (equal (slotlease-owner sl) caller)))
+           (progn
+             (send reply (AdmRepBool ref nil))
+             (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+           (let* ((st (release-one-lease lid leases p-cnt t-cnt total p2l))
+                  (t1 (car st))
+                  (r1 (cdr st))
+                  (l1 (car r1))
+                  (r2 (cdr r1))
+                  (pc1 (car r2))
+                  (r3 (cdr r2)))
+             (send reply (AdmRepBool ref t))
+             (adm-loop grants l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
+      ((AdmStats ref reply)
+       (send reply (AdmRepInt ref total))
+       (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global))
+      ((list 'down from _)
+       (let ((lids (get-or p2l from nil)))
+         (if (null lids)
+           (adm-loop grants leases p-cnt t-cnt total p2l next-lid max-per-princ max-global)
+           (let* ((st (release-lids-loop lids leases p-cnt t-cnt total (del p2l from)))
+                  (t1 (car st))
+                  (r1 (cdr st))
+                  (l1 (car r1))
+                  (r2 (cdr r1))
+                  (pc1 (car r2))
+                  (r3 (cdr r2)))
+             (adm-loop grants l1 pc1 (car r3) t1 (cdr r3) next-lid max-per-princ max-global)))))
+      ((AdmStop) t)))
+
+  ;; Start the LiveAdmissionController actor with per-principal and global slot caps.
+  (def live-admission-start ((max-per-princ i64) (max-global i64)) -> (pid AdmCmd) !actors
+    (spawn (lambda () (adm-loop (map) (map) (map) (map) 0 (map) 1 max-per-princ max-global)) nil))
+
+  ;; Mint an AttachGrant into the controller, purging grants expired at now-u first (req-ID matched reply).
+  (def live-admission-mint ((adm (pid AdmCmd)) (g live/AttachGrant) (now-u i64)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((rep (pid AdmReply)) (self)))
+      (send adm (AdmMintGrant ref g now-u rep))
+      (recv-match
+        ((AdmRepBool r v) :when (fx= r ref) v)
+        ((:after 5000) nil))))
+
+  ;; Atomically validate & consume tok and reserve a SlotLease owned by (self) (req-ID matched reply).
+  (def live-admission-consume ((adm (pid AdmCmd)) (tok str) (princ str) (sid str) (vid str)
+                               (orig str) (tenant str) (now-u i64)) -> (res/Result SlotLease str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid AdmReply)) (self)))
+      (send adm (AdmConsumeAndReserve ref tok princ sid vid orig tenant now-u me rep))
+      (recv-match
+        ((AdmRepLease r v) :when (fx= r ref) v)
+        ((:after 5000) (res/Err "adm: controller timeout")))))
+
+  ;; Transfer ownership of a reserved SlotLease from caller (self) to the live-view worker PID.
+  (def live-admission-bind ((adm (pid AdmCmd)) (lid i64) (wpid (pid sym))) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid AdmReply)) (self)))
+      (send adm (AdmBindWorker ref lid me wpid rep))
+      (recv-match
+        ((AdmRepBool r v) :when (fx= r ref) v)
+        ((:after 5000) nil))))
+
+  ;; Release an owned SlotLease (authorized: only current lease owner may release).
+  (def live-admission-release ((adm (pid AdmCmd)) (lid i64)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid AdmReply)) (self)))
+      (send adm (AdmReleaseSlot ref lid me rep))
+      (recv-match
+        ((AdmRepBool r v) :when (fx= r ref) v)
+        ((:after 5000) nil))))
+
+  ;; Return the total currently active SlotLeases.
+  (def live-admission-stats ((adm (pid AdmCmd))) -> i64 (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((rep (pid AdmReply)) (self)))
+      (send adm (AdmStats ref rep))
+      (recv-match
+        ((AdmRepInt r v) :when (fx= r ref) v)
+        ((:after 5000) -1))))
+
+  ;; Stop the LiveAdmissionController actor.
+  (def live-admission-stop ((adm (pid AdmCmd))) -> bool !actors
+    (send adm (AdmStop))
+    t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Commit-Atomic CDC Broker (prev-tx Contiguity + Separate gap-adv/gap-target + Stall Isolation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Commit-atomic CDC batch emitted once per committed database transaction on a shard.
+  (struct DbCommitBatch
+    (shard i64)
+    (tx i64)
+    (prev-tx i64)
+    (rows (list str)))
+
+  ;; Typed events delivered to subscribed live-view actors.
+  (data CdcEvent
+    (CdcBatch (batch DbCommitBatch))
+    (CdcGap (shard i64) (last-sent i64) (target-tx i64)))
+
+  ;; Tagged reply ADT carrying request ID ref for CdcBroker subscribe calls.
+  (data CdcReply
+    (CdcRepBool (ref i64) (v bool)))
+
+  ;; Per-subscriber broker state: tracks gap-adv (highest advertised gap target) separately from gap-target (required).
+  (struct SubState
+    (id i64)
+    (spid (pid CdcEvent))
+    (credits i64)
+    (last-sent (map i64 i64))
+    (gap-pending (map i64 bool))
+    (gap-target (map i64 i64))
+    (gap-adv (map i64 i64)))
+
+  ;; Opaque command ADT for CdcBroker (constructors intentionally unexported, caller-authenticated acks).
+  (data CdcCmd
+    (CdcSubscribe (ref i64) (sid i64) (spid (pid CdcEvent)) (init-cr i64) (reply (pid CdcReply)))
+    (CdcAckCredits (sid i64) (caller (pid sym)) (add-c i64))
+    (CdcAckResync (sid i64) (caller (pid sym)) (shard i64) (snap-tx i64))
+    (CdcPublish (batch DbCommitBatch))
+    (CdcSweep (shard i64) (head-tx i64))
+    (CdcStop))
+
+  ;; Safe send to subscriber spid wrapped in xa-try so a full/stalled subscriber mailbox NEVER kills CdcBroker.
+  (def- safe-send-cdc ((spid (pid CdcEvent)) (ev CdcEvent)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send spid ev) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Fan out one DbCommitBatch checking monotonic tx AND prev-tx contiguity; non-contiguous batches trigger CdcGap!
+  (def- fanout-batch ((ks (list i64)) (b DbCommitBatch) (subs (map i64 SubState))) -> (map i64 SubState) (!actors !try)
+    (if (null ks)
+      subs
+      (let* ((k (car ks))
+             (st (get subs k)))
+        (if (null st)
+          (fanout-batch (cdr ks) b subs)
+          (let* ((sh (dbcommitbatch-shard b))
+                 (tx (dbcommitbatch-tx b))
+                 (ptx (dbcommitbatch-prev-tx b))
+                 (ls (get-or (substate-last-sent st) sh 0))
+                 (gp (get-or (substate-gap-pending st) sh nil))
+                 (gt (get-or (substate-gap-target st) sh 0))
+                 (ga (get-or (substate-gap-adv st) sh 0))
+                 (cr (substate-credits st))
+                 ;; Enforce prev-tx == last-sent even from initial baseline ls=0 so unseen predecessors NEVER skip history!
+                 (non-contig (not (fx= ptx ls))))
+            (cond
+              ((fx<= tx ls)
+               (fanout-batch (cdr ks) b subs))
+              ((or gp non-contig (fx<= cr 0))
+               (let ((tgt (if (fx> tx gt) tx gt)))
+                 (if (not gp)
+                   (if (safe-send-cdc (substate-spid st) (CdcGap sh ls tgt))
+                     (let ((st1 (make-substate k (substate-spid st) cr (substate-last-sent st)
+                                  (put (substate-gap-pending st) sh t)
+                                  (put (substate-gap-target st) sh tgt)
+                                  (put (substate-gap-adv st) sh tgt))))
+                       (fanout-batch (cdr ks) b (put subs k st1)))
+                     (fanout-batch (cdr ks) b (del subs k)))
+                   (let ((st1 (make-substate k (substate-spid st) cr (substate-last-sent st)
+                                (put (substate-gap-pending st) sh t)
+                                (put (substate-gap-target st) sh tgt)
+                                (put (substate-gap-adv st) sh ga))))
+                     (fanout-batch (cdr ks) b (put subs k st1))))))
+              (t
+               (if (safe-send-cdc (substate-spid st) (CdcBatch b))
+                 (let ((st1 (make-substate k (substate-spid st) (fx- cr 1)
+                              (put (substate-last-sent st) sh tx)
+                              (substate-gap-pending st) (substate-gap-target st) (substate-gap-adv st))))
+                   (fanout-batch (cdr ks) b (put subs k st1)))
+                 (fanout-batch (cdr ks) b (del subs k))))))))))
+
+  ;; Authoritative ShardHeadTx watermark sweep: re-advertises whenever required target exceeds gap-adv (zero stuck resync!).
+  (def- sweep-subs ((ks (list i64)) (sh i64) (head-tx i64) (subs (map i64 SubState))) -> (map i64 SubState) (!actors !try)
+    (if (null ks)
+      subs
+      (let* ((k (car ks))
+             (st (get subs k)))
+        (if (null st)
+          (sweep-subs (cdr ks) sh head-tx subs)
+          (let* ((ls (get-or (substate-last-sent st) sh 0))
+                 (gp (get-or (substate-gap-pending st) sh nil))
+                 (gt (get-or (substate-gap-target st) sh 0))
+                 (ga (get-or (substate-gap-adv st) sh 0))
+                 (req (if (fx> head-tx gt) head-tx gt)))
+            (cond
+              ((or (fx>= ls req) (and gp (fx>= ga req)))
+               (sweep-subs (cdr ks) sh head-tx subs))
+              ((safe-send-cdc (substate-spid st) (CdcGap sh ls req))
+               (let ((st1 (make-substate k (substate-spid st) (substate-credits st)
+                            (substate-last-sent st)
+                            (put (substate-gap-pending st) sh t)
+                            (put (substate-gap-target st) sh req)
+                            (put (substate-gap-adv st) sh req))))
+                 (sweep-subs (cdr ks) sh head-tx (put subs k st1))))
+              (t (sweep-subs (cdr ks) sh head-tx (del subs k)))))))))
+
+  ;; Delete subscriber entries whose monitored spid exited (matching spid directly).
+  (def- drop-down-subs ((ks (list i64)) (from (pid sym)) (subs (map i64 SubState))) -> (map i64 SubState)
+    (if (null ks)
+      subs
+      (let* ((k (car ks))
+             (st (get subs k)))
+        (if (and (not (null st)) (equal (substate-spid st) from))
+          (drop-down-subs (cdr ks) from (del subs k))
+          (drop-down-subs (cdr ks) from subs)))))
+
+  ;; CdcBroker actor loop enforcing subscriber cap, overflow-safe credits, stall isolation, and non-sticking resync.
+  (def- cdc-loop ((subs (map i64 SubState))) -> bool (!actors !try)
+    (recv-match
+      ((CdcSubscribe ref sid spid init-cr reply)
+       (if (or (has subs sid) (fx>= (len (map-keys subs)) 1024))
+         (progn
+           (send reply (CdcRepBool ref nil))
+           (cdc-loop subs))
+         (let ((cr0 (cond ((fx< init-cr 0) 0) ((fx> init-cr 1024) 1024) (t init-cr))))
+           (monitor spid)
+           (send reply (CdcRepBool ref t))
+           (cdc-loop (put subs sid (make-substate sid spid cr0 (map) (map) (map) (map)))))))
+      ((CdcAckCredits sid caller add-c)
+       (let ((st (get subs sid)))
+         (if (or (null st) (not (equal (substate-spid st) caller)))
+           (cdc-loop subs)
+           (let* ((clamped (cond ((fx< add-c 0) 0) ((fx> add-c 1024) 1024) (t add-c)))
+                  (nc0 (fx+ (substate-credits st) clamped))
+                  (nc (if (fx> nc0 1024) 1024 nc0))
+                  (st1 (make-substate sid (substate-spid st) nc
+                         (substate-last-sent st) (substate-gap-pending st)
+                         (substate-gap-target st) (substate-gap-adv st))))
+             (cdc-loop (put subs sid st1))))))
+      ((CdcAckResync sid caller sh snap-tx)
+       (let ((st (get subs sid)))
+         (if (or (null st) (not (equal (substate-spid st) caller)))
+           (cdc-loop subs)
+           (let* ((ls (get-or (substate-last-sent st) sh 0))
+                  (gt (get-or (substate-gap-target st) sh 0))
+                  (ls1 (if (fx> snap-tx ls) snap-tx ls))
+                  (cleared (fx>= snap-tx gt)))
+             (cond
+               (cleared
+                (let ((st1 (make-substate sid (substate-spid st) (substate-credits st)
+                             (put (substate-last-sent st) sh ls1)
+                             (put (substate-gap-pending st) sh nil)
+                             (substate-gap-target st) (put (substate-gap-adv st) sh ls1))))
+                  (cdc-loop (put subs sid st1))))
+               ;; Stale snapshot ack (snap-tx < required target gt): immediately re-advertise CdcGap(sh, ls1, gt)!
+               ((safe-send-cdc (substate-spid st) (CdcGap sh ls1 gt))
+                (let ((st1 (make-substate sid (substate-spid st) (substate-credits st)
+                             (put (substate-last-sent st) sh ls1)
+                             (put (substate-gap-pending st) sh t)
+                             (substate-gap-target st) (put (substate-gap-adv st) sh gt))))
+                  (cdc-loop (put subs sid st1))))
+               (t (cdc-loop (del subs sid))))))))
+      ((CdcPublish b)
+       (cdc-loop (fanout-batch (map-keys subs) b subs)))
+      ((CdcSweep sh head-tx)
+       (cdc-loop (sweep-subs (map-keys subs) sh head-tx subs)))
+      ((list 'down from _)
+       (cdc-loop (drop-down-subs (map-keys subs) from subs)))
+      ((CdcStop) t)))
+
+  ;; Start the CdcBroker actor.
+  (def cdc-broker-start () -> (pid CdcCmd) (!actors !try)
+    (spawn (lambda () (cdc-loop (map))) nil))
+
+  ;; Subscribe spid under unique sid with bounded initial item credits (monitors spid directly, req-ID matched reply!).
+  (def cdc-subscribe ((brk (pid CdcCmd)) (sid i64) (spid (pid CdcEvent)) (init-credits i64)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((rep (pid CdcReply)) (self)))
+      (send brk (CdcSubscribe ref sid spid init-credits rep))
+      (recv-match
+        ((CdcRepBool r v) :when (fx= r ref) v)
+        ((:after 5000) nil))))
+
+  ;; Replenish bounded item credits for subscriber sid (caller-authenticated against spid, clamped <= 1024 before adding).
+  (def cdc-ack-credits ((brk (pid CdcCmd)) (sid i64) (add-c i64)) -> bool !actors
+    (let (((me (pid sym)) (self)))
+      (send brk (CdcAckCredits sid me add-c))
+      t))
+
+  ;; Acknowledge completion of a snapshot resync at snap-tx (caller-authenticated; re-advertises CdcGap if snap-tx < target).
+  (def cdc-ack-resync ((brk (pid CdcCmd)) (sid i64) (shard i64) (snap-tx i64)) -> bool !actors
+    (let (((me (pid sym)) (self)))
+      (send brk (CdcAckResync sid me shard snap-tx))
+      t))
+
+  ;; Publish a commit-atomic DbCommitBatch from the database commit path.
+  (def cdc-publish-commit ((brk (pid CdcCmd)) (b DbCommitBatch)) -> bool !actors
+    (send brk (CdcPublish b))
+    t)
+
+  ;; Run an authoritative ShardHeadTx watermark sweep to catch silent lost-final commits.
+  (def cdc-watermark-sweep ((brk (pid CdcCmd)) (shard i64) (head-tx i64)) -> bool !actors
+    (send brk (CdcSweep shard head-tx))
+    t)
+
+  ;; Stop the CdcBroker cleanly.
+  (def cdc-stop ((brk (pid CdcCmd))) -> bool !actors
+    (send brk (CdcStop))
+    t))

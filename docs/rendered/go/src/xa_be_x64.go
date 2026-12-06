@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 992 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 1002 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -485,6 +485,22 @@ func xaBeX64RtVariadicP(rtName string) bool {
 	}
 }
 
+// Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
+// do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+// local
+func xaBeX64FfiNogcP(nm any) any {
+	return (alEqual(nm, "rt_ffi_find_json_special") ||
+		alEqual(nm, "rt_ffi_skip_json_ws") ||
+		alEqual(nm, "rt_ffi_span_eq") ||
+		alEqual(nm, "rt_ffi_copy_at") ||
+		alEqual(nm, "rt_ffi_memcpy") ||
+		alEqual(nm, "rt_ffi_memset") ||
+		alEqual(nm, "rt_ffi_read_u8") ||
+		alEqual(nm, "rt_ffi_write_u8") ||
+		alEqual(nm, "rt_ffi_write_i64") ||
+		alEqual(nm, "rt_ffi_write_f64"))
+}
+
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 // safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
 func xaBeX64RtNogcP(rtName string) bool {
@@ -500,7 +516,11 @@ func xaBeX64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_bytes_u32_at") ||
 				alEqual(rtName, "rt_b_bytes_find_byte") ||
 				alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
-				alEqual(rtName, "rt_b_bytes_skip_ws"))
+				alEqual(rtName, "rt_b_bytes_skip_ws") ||
+				alEqual(rtName, "rt_b_bytes_find_byte_in") ||
+				alEqual(rtName, "rt_b_bytes_scan_atom") ||
+				alEqual(rtName, "rt_b_bytes_find_json_special") ||
+				alEqual(rtName, "rt_b_bytes_skip_json_ws"))
 		case 99:
 			return (alEqual(rtName, "rt_b_char_code") || alEqual(rtName, "rt_b_char_code_at"))
 		case 101:
@@ -605,7 +625,9 @@ func xaBeX64RtNogcP(rtName string) bool {
 		case 101:
 			return (alEqual(rtName, "rt_equal_bool") || alEqual(rtName, "rt_el_core"))
 		case 102:
-			return (alEqual(rtName, "rt_f64_unbox") || alEqual(rtName, "rt_f64_both"))
+			return (alEqual(rtName, "rt_f64_unbox") ||
+				alEqual(rtName, "rt_f64_both") ||
+				alTruthy(xaBeX64FfiNogcP(rtName)))
 		case 109:
 			return alEqual(rtName, "rt_map_get_str_range")
 		case 114:
@@ -3502,12 +3524,12 @@ func xaBeX64MirInst(ins any, vmap any, vrepM any, target any, allCallerClobs any
 	op0 := xaAirInstOp(ins)
 	opstr := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 	c0 := func() any { if (alLen(opstr) > 0) { return alAt(opstr, 0) }; return 0 }()
-	return xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs)
+	return xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs, nil)
 }
 
 // Lower an instruction using the opcode already decoded by the MIR block walk.
 // local
-func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target any, allCallerClobs any) any {
+func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target any, allCallerClobs any, nogcFns any) any {
 	rawArgs := xaAirInstArgs(ins)
 	dsts := xaAirInstDsts(ins)
 	defVids := func() any {
@@ -3656,28 +3678,56 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		nogcCallP := alOr(
 			extRawP,
 			func() any {
-				return alAnd(
-					rtCallP,
+				return alOr(
+					alAnd(
+						rtCallP,
+						func() any {
+							return alAnd(
+								alOr(
+									(!alTruthy(rtGcP)),
+									func() any {
+										return alAnd(
+											pairp(attrs),
+											func() any {
+												return func() any {
+													ngAttr := xaAirVGetAttr(attrs, "nogc")
+													return ((!(ngAttr == nil)) &&
+														(!(alTail(ngAttr) == nil)) &&
+														((alTail(xaAirVAttrEffMask(attrs, 0, nil)) & 28) == 0))
+												}()
+											},
+										)
+									},
+								),
+								func() any {
+									return ((attrs == nil) || (xaAirVHasAttrP(attrs, "safepoint") == nil))
+								},
+							)
+						},
+					),
 					func() any {
 						return alAnd(
-							alOr(
-								(!alTruthy(rtGcP)),
-								func() any {
-									return alAnd(
-										pairp(attrs),
-										func() any {
-											return func() any {
-												ngAttr := xaAirVGetAttr(attrs, "nogc")
-												return ((!(ngAttr == nil)) &&
-													(!(alTail(ngAttr) == nil)) &&
-													((alTail(xaAirVAttrEffMask(attrs, 0, nil)) & 28) == 0))
-											}()
-										},
-									)
-								},
-							),
+							nogcFns,
 							func() any {
-								return ((attrs == nil) || (xaAirVHasAttrP(attrs, "safepoint") == nil))
+								return alAnd(
+									callP,
+									func() any {
+										return alAnd(
+											xaAirVCallOpP(opstr),
+											func() any {
+												return alAnd(
+													(!(alTruthy(xaAirVHasAttrP(attrs, "safepoint")))),
+													func() any {
+														return func() any {
+															callee := xaAirVCalleeName(rawArgs)
+															return alAnd(callee, func() any { return alHas(nogcFns, callee) })
+														}()
+													},
+												)
+											},
+										)
+									},
+								)
 							},
 						)
 					},
@@ -3769,7 +3819,7 @@ func xaBeX64MirInstsLoop(insts any, i any, n any, vmap any, vrepM any, target an
 // Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 // Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
 // local
-func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any, allCallerClobs any, acc any, fmask any, cloRev any) any {
+func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any, allCallerClobs any, nogcFns any, acc any, fmask any, cloRev any) any {
 	if (i >= n) {
 		return []any{acc, fmask, cloRev}
 	} else {
@@ -3777,7 +3827,7 @@ func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 		op0 := xaAirInstOp(ins)
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
-		mi := xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs)
+		mi := xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns)
 		extra := func() any {
 			if ((c0 == 104) && alEqual(op, "h.case")) {
 				return 512
@@ -3799,6 +3849,7 @@ func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 			vrepM,
 			target,
 			allCallerClobs,
+			nogcFns,
 			alCons(mi, acc),
 			(fmask | (xaAirRaMinstFlags(mi) | extra)),
 			clo1,
@@ -3832,7 +3883,7 @@ func xaBeX64NoreturnRtP(nm any) any {
 // Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 // Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 // local
-func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, cloRev any, blkAcc any, spP any, catchP any) any {
+func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, nogcFns any, cloRev any, blkAcc any, spP any, catchP any) any {
 	if (i >= n) {
 		cloVids := reverse(cloRev)
 		blks := xaAirListToVec(reverse(blkAcc))
@@ -3862,7 +3913,19 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		}()
 		handlerP := alAnd(pairp(battrs), func() any { return xaAirVHasAttrP(battrs, "handler") })
 		params := alVecRef(bpvids, i)
-		miRes := xaBeX64MirInstsRev(insts, 0, ni, vmap, vrepM, target, allCallerClobs, nil, coldSeed, cloRev)
+		miRes := xaBeX64MirInstsRev(
+			insts,
+			0,
+			ni,
+			vmap,
+			vrepM,
+			target,
+			allCallerClobs,
+			nogcFns,
+			nil,
+			coldSeed,
+			cloRev,
+		)
 		minstsRev := alVecRef(miRes, 0)
 		bodyFmask := alVecRef(miRes, 1)
 		coldP := (!((bodyFmask & 1024) == 0))
@@ -3928,6 +3991,7 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 			abnEdgesM,
 			target,
 			allCallerClobs,
+			nogcFns,
 			alVecRef(miRes, 2),
 			alCons(mblk, blkAcc),
 			alOr(spP, func() any { return blkSp }),
@@ -3938,7 +4002,8 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 
 // Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 // vreg list needed to drive register allocation.
-func xaBeX64BuildMir(airFn any, target any) any {
+// local
+func xaBeX64BuildMirNogc(airFn any, target any, nogcFns any) any {
 	blocks := xaAirFnBlocks(airFn)
 	nblks := xaAirVNblks(blocks)
 	valtbl := xaAirFnValtbl(airFn)
@@ -3976,6 +4041,7 @@ func xaBeX64BuildMir(airFn any, target any) any {
 		abnEdgesM,
 		target,
 		allCallerClobs,
+		nogcFns,
 		nil,
 		nil,
 		nil,
@@ -3995,6 +4061,11 @@ func xaBeX64BuildMir(airFn any, target any) any {
 		bmap,
 		nth(3, bres),
 	}
+}
+
+// Build MIR for a single function without assuming anything about direct callees.
+func xaBeX64BuildMir(airFn any, target any) any {
+	return xaBeX64BuildMirNogc(airFn, target, nil)
 }
 
 // Emit prologue + entry parameter setup
@@ -29049,11 +29120,136 @@ func xaBeX64ComputeSvLbls(funcs any, fnLblMap any) any {
 	}
 }
 
-// Compile one AIR-L function to x86-64 IR with optional module-wide single-value map `sv-m`.
-func xaBeX64CompileFnWithTgtSv(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
+// Classify a call for transitive GC analysis. Only explicit, audited runtime
+// entries qualify; an instruction-level `nogc` hint is not a transitive proof.
+// local
+func xaBeX64NogcCallDeps(op any, args any, attrs any, deps any) any {
+	callee := xaAirVCalleeName(args)
+	if ((callee == nil) || alTruthy(xaAirVHasAttrP(attrs, "safepoint"))) {
+		return nil
+	} else if alTruthy(xaAirVCallOpP(op)) {
+		return alCons(callee, func() any { if alEq(deps, true) { return nil }; return deps }())
+	} else if (alTruthy(xaBeX64RtNogcP(callee)) &&
+		(!(alTruthy(stringEqAt(callee, 0, "rt_arena_")))) &&
+		(!(alEqual(op, "tailcall.rt") && alTruthy(xaBeX64RtVariadicP(callee))))) {
+		return deps
+	} else {
+		return nil
+	}
+}
+
+// Scan one block's instructions. Dependencies are t (none yet), a nonempty
+// list of callees, or nil for a locally unproved function.
+// local
+func xaBeX64NogcInstDeps(insts any, i any, n any, deps any) any {
+	if ((deps == nil) || (i >= n)) {
+		return deps
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		d1 := func() any {
+			if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "call.rt")) {
+				return xaBeX64NogcCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps)
+			} else if (alEqual(op, "h.const") || alEqual(op, "h.refine")) {
+				return deps
+			} else if alTruthy(stringEqAt(op, 0, "v.")) {
+				return deps
+			} else if (alTruthy(stringEqAt(op, 0, "l.")) &&
+				(!(alEqual(op, "l.alloc") ||
+					alEqual(op, "l.alloc.fill") ||
+					alEqual(op, "l.gc.poll") ||
+					alEqual(op, "l.sys") ||
+					alEqual(op, "l.store.wb")))) {
+				return deps
+			} else {
+				return nil
+			}
+		}()
+		return xaBeX64NogcInstDeps(insts, alWrap((i + 1)), n, d1)
+	}
+}
+
+// Scan every block, including cold overflow paths and tail jumps that leave
+// no MIR safepoint in this frame but can still allocate in the destination.
+// local
+func xaBeX64NogcBlkDeps(blocks any, i any, n any, deps any) any {
+	if ((deps == nil) || (i >= n)) {
+		return deps
+	} else {
+		blk := xaAirVBlkAt(blocks, i)
+		ins := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		op := alStr(xaAirTermOp(tm))
+		args := xaAirTermArgs(tm)
+		d1 := func() any {
+			if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) {
+				return nil
+			} else if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "tailcall.rt")) {
+				return xaBeX64NogcCallDeps(op, args, xaAirTermAttrs(tm), deps)
+			} else if (alEqual(op, "ret") ||
+				alEqual(op, "jump") ||
+				alEqual(op, "br") ||
+				alEqual(op, "switch") ||
+				alEqual(op, "unreachable")) {
+				return deps
+			} else if (alEqual(op, "trap") && (!(alEqual(alStr(xaAirVOpArg1(alHead(args))), "user")))) {
+				return deps
+			} else {
+				return nil
+			}
+		}()
+		return xaBeX64NogcBlkDeps(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			xaBeX64NogcInstDeps(ins, 0, xaAirVNinsts(ins), d1),
+		)
+	}
+}
+
+// Collect optimistic candidates and edges. Calls to missing or GC-capable
+// functions are rejected by pruning, while closed recursive cycles survive.
+// local
+func xaBeX64NogcInit(funcs any, candidates any, edges any) any {
+	if (funcs == nil) {
+		return alCons(candidates, edges)
+	} else {
+		fn := alHead(funcs)
+		nm := xaAirFnName(fn)
+		blocks := xaAirFnBlocks(fn)
+		deps := xaBeX64NogcBlkDeps(blocks, 0, xaAirVNblks(blocks), true)
+		return xaBeX64NogcInit(
+			alTail(funcs),
+			func() any { if alTruthy(deps) { return alPut(candidates, nm, true) }; return candidates }(),
+			func() any { if pairp(deps) { return alCons(alCons(nm, deps), edges) }; return edges }(),
+		)
+	}
+}
+
+// Prove transitive no-GC over the functions actually supplied to this backend
+// invocation. External callees (including other XAO shards) remain unknown.
+func xaBeX64ComputeNogcFns(funcs any) any {
+	init := xaBeX64NogcInit(funcs, map[any]any{}, nil)
+	return xaBeX64MapOrNil(xaBeX64SvFixpoint(alTail(init), alHead(init)))
+}
+
+// Compile one AIR-L function with optional module-wide single-value and GC facts.
+// local
+func xaBeX64CompileFnWithFacts(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any) any {
 	wideSite := xaBeX64WideAbiSite(airLFn)
 	if (wideSite == nil) {
-		return xaBeX64CompileFnRaSv(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM)
+		return xaBeX64CompileFnRaSvTd(
+			airLFn,
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			target,
+			svM,
+			nil,
+			nogcFns,
+		)
 	} else {
 		return xaAirErr(alCat("x64 SIMD: 256-bit vector crosses a function boundary as ", alCat(wideSite, alCat(" in ", alStr(xaAirFnName(airLFn))))))
 	}
@@ -29062,7 +29258,7 @@ func xaBeX64CompileFnWithTgtSv(airLFn any, fnLblMap any, dataMap any, cmod any, 
 // Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
 // a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
 func xaBeX64CompileFnWithTgt(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any) any {
-	return xaBeX64CompileFnWithTgtSv(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, nil)
+	return xaBeX64CompileFnWithFacts(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, nil, nil)
 }
 
 // An empty map as nil, so the boolean-join consumers (all nil-guarded) skip their per-branch lookups.
@@ -29075,8 +29271,8 @@ func xaBeX64MapOrNil(m any) any {
 }
 
 // Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-func xaBeX64CompileFnRaSvTd(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, td any) any {
-	mirRes := xaBeX64BuildMir(airLFn, target)
+func xaBeX64CompileFnRaSvTd(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, td any, nogcFns any) any {
+	mirRes := xaBeX64BuildMirNogc(airLFn, target, nogcFns)
 	mfn := nth(0, mirRes)
 	vmap := nth(1, mirRes)
 	vrepM := nth(2, mirRes)
@@ -29173,7 +29369,7 @@ func xaBeX64CompileFnRaSvTd(airLFn any, fnLblMap any, dataMap any, cmod any, fas
 
 // Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 func xaBeX64CompileFnRaSv(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
-	return xaBeX64CompileFnRaSvTd(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nil)
+	return xaBeX64CompileFnRaSvTd(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nil, nil)
 }
 
 // Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
@@ -29220,19 +29416,30 @@ func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
 	}
 }
 
-// Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
-func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, acc any) any {
+// Compile each function with the same module facts, while threading updated intern tables.
+// local
+func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, acc any) any {
 	if (funcs == nil) {
 		return xaAirOk([]any{reverse(acc), cmod})
 	} else {
-		res := xaBeX64CompileFnWithTgtSv(alHead(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM)
+		res := xaBeX64CompileFnWithFacts(
+			alHead(funcs),
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			target,
+			svM,
+			nogcFns,
+		)
 		if alTruthy(xaAirErrP(res)) {
 			return res
 		} else {
 			payload := alTail(res)
 			fnIr := nth(0, payload)
 			cmod1 := nth(1, payload)
-			return xaBeX64CompileModLoopTgtSv(
+			return xaBeX64CompileModLoopFacts(
 				alTail(funcs),
 				fnLblMap,
 				dataMap,
@@ -29241,10 +29448,27 @@ func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, 
 				checkP,
 				target,
 				svM,
+				nogcFns,
 				alCons(fnIr, acc),
 			)
 		}
 	}
+}
+
+// Compute the GC facts once for all functions supplied to the module backend.
+func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, acc any) any {
+	return xaBeX64CompileModLoopFacts(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		svM,
+		xaBeX64ComputeNogcFns(funcs),
+		acc,
+	)
 }
 
 // Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -29291,6 +29515,24 @@ func xaBeX64CompileModOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, all
 // Public entry point to verify and compile a standard (non-privileged) AIR-L module to x86-64 IR.
 func xaBeX64CompileMod(airLMod any, fnLblMap any, cmod any, fastRaP any) any {
 	return xaBeX64CompileModOpts(airLMod, fnLblMap, cmod, fastRaP, nil)
+}
+
+// Emit a verified AIR-L fixture as ELF64 so tests can inspect the module
+// backend (exercising module-wide nogc propagation).
+// !caps: (!io !fs-rw)
+func xaBeX64NogcFixtureCli() any {
+	args := xaObjCliAfterDd(sysArgv())
+	parsed := xaAirParseStr(readFile(alHead(args)))
+	md := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
+	cm := xaCmodNew()
+	r := xaBeX64CompileModOpts(md, map[any]any{}, cm, nil, true)
+	irs := func() any { if alTruthy(xaAirErrP(r)) { return func() any { panic(alTail(r)) }() }; return alHead(alTail(r)) }()
+	code := xaNormInsts(xaObjFlattenIrsRev(irs, nil))
+	defs := xaObjX64CollectDefs(code, map[any]any{})
+	exts := xaObjX64CollectExts(code, defs, map[any]any{}, nil)
+	obj := xaEmitX64ObjBundle(code, nil, 0, nil, exts, nil)
+	xaObjWriteFile(alHead(alTail(args)), xaObjElfEmit(obj))
+	return 0
 }
 
 // Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
@@ -29686,11 +29928,21 @@ func xaBeX64JitInitProgramIr(cmod any, topFn any, fnLblMap any) any {
 
 // Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 // non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, acc any) any {
+func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, nogcFns any, acc any) any {
 	if (funcs == nil) {
 		return alCons(reverse(acc), cmod)
 	} else {
-		res := xaBeX64CompileFnWithTgt(alHead(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target)
+		res := xaBeX64CompileFnWithFacts(
+			alHead(funcs),
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			target,
+			nil,
+			nogcFns,
+		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -29707,6 +29959,7 @@ func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fas
 				checkP,
 				o2PeepP,
 				target,
+				nogcFns,
 				alCons(opt, acc),
 			)
 		}
@@ -29739,6 +29992,7 @@ func xaBeX64JitParChunk(task any) any {
 		alAt(task, 6),
 		alAt(task, 7),
 		xaAirRaTargetX64(),
+		alAt(task, 8),
 		nil,
 	)
 	cm := alTail(r)
@@ -29756,7 +30010,7 @@ func xaBeX64JitParChunk(task any) any {
 }
 
 // Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, o2PeepP any, acc any) any {
+func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, o2PeepP any, nogcFns any, acc any) any {
 	if (chunks == nil) {
 		return xaAirListToVec(reverse(acc))
 	} else {
@@ -29771,6 +30025,7 @@ func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, data
 			fastRaP,
 			checkP,
 			o2PeepP,
+			nogcFns,
 			alCons([]any{
 				base,
 				alHead(chunks),
@@ -29780,6 +30035,7 @@ func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, data
 				fastRaP,
 				checkP,
 				o2PeepP,
+				nogcFns,
 			}, acc),
 		)
 	}
@@ -30014,6 +30270,7 @@ func xaBeX64JitParCompileIrs(funcs any, n any, fnLblMap any, dataMap any, cmod0 
 		fastRaP,
 		checkP,
 		o2PeepP,
+		xaBeX64ComputeNogcFns(funcs),
 		nil,
 	)
 	resVec := pmapVec(xaBeX64JitParChunk, tasks)
@@ -30054,7 +30311,18 @@ func xaBeX64JitCompileIrs(funcs any, fnLblMap any, dataMap any, cmod any, fastRa
 	if (n >= 24) {
 		return xaBeX64JitParCompileIrs(funcs, n, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP)
 	} else {
-		return xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP, target, acc)
+		return xaBeX64JitCompileIrsSeq(
+			funcs,
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			o2PeepP,
+			target,
+			xaBeX64ComputeNogcFns(funcs),
+			acc,
+		)
 	}
 }
 
@@ -35683,13 +35951,18 @@ func xaBeX64EmitX64CMain(entryFnLbl any, nurseryBytes any) any {
 }
 
 // Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-func xaBeX64CompileFnTd(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any) any {
+func xaBeX64CompileFnTdNogc(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any, nogcFns any) any {
 	wideSite := xaBeX64WideAbiSite(fn)
 	if (wideSite == nil) {
-		return xaBeX64CompileFnRaSvTd(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, nil, td)
+		return xaBeX64CompileFnRaSvTd(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, nil, td, nogcFns)
 	} else {
 		return xaAirErr(alCat("x64 SIMD: 256-bit vector crosses a function boundary as ", alCat(wideSite, alCat(" in ", alStr(xaAirFnName(fn))))))
 	}
+}
+
+// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+func xaBeX64CompileFnTd(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any) any {
+	return xaBeX64CompileFnTdNogc(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, td, nil)
 }
 
 // Extract FFI type string from a parameter entry (supporting (name . ty), (name ty), or bare ty).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2547,10 +2547,96 @@ func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 	}
 }
 
-// Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
-// consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
-// multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
-// always preserves `'var` invariants after parameter substitution).
+// Whitelist of non-reentrant, non-allocating leaf runtime routines that only read or write foreign/ffi
+// memory and never capture continuations, inspect caller frames, mutate the sandbox TLS slot or invoke
+// closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
+// leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
+func xaAirOptHInlineLeafRtP(rtName any) any {
+	if (!stringp(rtName)) {
+		return nil
+	} else {
+		return (alEqual(rtName, "rt_ffi_find_json_special") ||
+			alEqual(rtName, "rt_ffi_skip_json_ws") ||
+			alEqual(rtName, "rt_ffi_span_eq") ||
+			alEqual(rtName, "rt_ffi_copy_at") ||
+			alEqual(rtName, "rt_ffi_memcpy") ||
+			alEqual(rtName, "rt_ffi_memset") ||
+			alEqual(rtName, "rt_ffi_read_u8") ||
+			alEqual(rtName, "rt_ffi_write_u8") ||
+			alEqual(rtName, "rt_ffi_write_i64") ||
+			alEqual(rtName, "rt_ffi_write_f64"))
+	}
+}
+
+// True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+// `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+func xaAirOptHInlineCallRtOkP(ins any, valtbl any, dataKinds any, args any, attrs any, facts any, dsts any) any {
+	return alAnd(
+		pairp(args),
+		func() any {
+			return alAnd(
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+				func() any {
+					return alAnd(
+						xaAirOptHInlineLeafRtP(alStr(xaAirVOpArg1(alHead(args)))),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))),
+								func() any {
+									return alAnd(
+										(!(alTruthy(xaAirVHasAttrP(attrs, "handler")))),
+										func() any {
+											return alAnd(
+												(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))),
+												func() any {
+													return alAnd(
+														func() any {
+															ca := xaAirVGetAttr(attrs, "cap")
+															return ((ca == nil) || alEqual(alStr(alTail(ca)), "ffi"))
+														}(),
+														func() any {
+															return alAnd(
+																(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))),
+																func() any {
+																	return alAnd(
+																		(!(alTruthy(xaAirVHasAttrP(attrs, "safepoint")))),
+																		func() any {
+																			return alAnd(
+																				(!(alTruthy(xaAirVHasFactP(facts, "unique")))),
+																				func() any {
+																					return alAnd(
+																						(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))),
+																						func() any {
+																							return xaAirOptHInlineDataOkP(args, dataKinds)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Checks whether an instruction is safe to clone during AIR-H inlining. In addition to `h.refine` (allowed
+// only in multi-block DAG callees), `call.rt` to a whitelisted leaf runtime and the canonical
+// `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
+// small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
+// existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
 func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any) any {
 	op := xaAirInstOp(ins)
 	opstr := alStr(op)
@@ -2559,10 +2645,15 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any
 		return nil
 	} else {
 		flags := xaAirVOpFlags(info)
-		if alTruthy(xaAirVAnyCallOpP(opstr)) {
+		attrs := xaAirInstAttrs(ins)
+		facts := xaAirInstFacts(ins)
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		if alEqual(opstr, "call.rt") {
+			return xaAirOptHInlineCallRtOkP(ins, valtbl, dataKinds, args, attrs, facts, dsts)
+		} else if alTruthy(xaAirVAnyCallOpP(opstr)) {
 			return nil
 		} else if alEqual(opstr, "h.refine") {
-			args := xaAirInstArgs(ins)
 			a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
 			ty0 := func() any { if ((!(a0 == nil)) && alEq(xaAirVOpTag(a0), alSym("var"))) { return xaAirVOpType(a0, valtbl) }; return nil }()
 			return alAnd(
@@ -2570,8 +2661,8 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any
 				func() any {
 					return ((!(ty0 == nil)) &&
 						alEqual(alStr(ty0), "val") &&
-						(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
-						(!(alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl)))))
+						(!(alTruthy(xaAirVHasFactP(facts, "unique")))) &&
+						(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))))
 				},
 			)
 		} else if (alEqual(opstr, "h.catch.enter") ||
@@ -2583,18 +2674,33 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any
 			alEqual(opstr, "l.alloca") ||
 			alEqual(opstr, "l.clo.self") ||
 			alEqual(opstr, "l.sys") ||
-			alEqual(opstr, "l.tc.load") ||
 			alEqual(opstr, "l.tc.store")) {
 			return nil
+		} else if alEqual(opstr, "l.tc.load") {
+			return (pairp(args) &&
+				pairp(alTail(args)) &&
+				(alTail(alTail(args)) == nil) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")) &&
+				alEqual(xaAirVOpArg1(alHead(args)), "i64") &&
+				alEq(xaAirVOpTag(alHead(alTail(args))), alSym("imm-sym")) &&
+				alEqual(xaAirVOpArg1(alHead(alTail(args))), "sandbox") &&
+				(!(alTruthy(xaAirVHasFactP(facts, "unique")))) &&
+				(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))))
+		} else if alEqual(opstr, "l.i64.to.ptr") {
+			ca := xaAirVGetAttr(attrs, "cap")
+			return ((!(ca == nil)) &&
+				alEqual(alStr(alTail(ca)), "ffi") &&
+				(!(alTruthy(xaAirVHasFactP(facts, "unique")))) &&
+				(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))))
 		} else if (!((flags & 1510) == 0)) {
 			return nil
 		} else if alTruthy(xaAirVIsConsumingP(ins)) {
 			return nil
-		} else if alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")) {
+		} else if alTruthy(xaAirVHasFactP(facts, "unique")) {
 			return nil
-		} else if alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl)) {
+		} else if alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)) {
 			return nil
-		} else if (!(alTruthy(xaAirOptHInlineDataOkP(xaAirInstArgs(ins), dataKinds)))) {
+		} else if (!(alTruthy(xaAirOptHInlineDataOkP(args, dataKinds)))) {
 			return nil
 		} else {
 			return true
@@ -2771,8 +2877,11 @@ func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl an
 
 // Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 // `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
-// with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-// per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
+// with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
+// and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
+// `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
+// cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
+// ceiling (pure) or 28-block, 160-instruction ceiling (impure).
 func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	if alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)) {
 		return nil
@@ -2782,7 +2891,19 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		valtbl := xaAirFnValtbl(fn)
 		nrets := xaListLen(xaAirFnRets(fn))
 		pureP := alEqual(xaAirFnCaps(fn), 0)
-		maxInsts := func() any { if alTruthy(pureP) { return func() any { if (nrets > 1) { return 64 }; return 320 }() }; return 35 }()
+		maxInsts := func() any {
+			if alTruthy(pureP) {
+				if (nrets > 1) {
+					return 64
+				} else {
+					return 320
+				}
+			} else if (nrets > 1) {
+				return 160
+			} else {
+				return 180
+			}
+		}()
 		if (nb == 1) {
 			blk0 := alVecRef(blocks, 0)
 			insts := xaAirBlkInsts(blk0)
@@ -2791,7 +2912,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 				(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")))),
 				func() any {
 					return alAnd(
-						(alLen(insts) <= 20),
+						(alLen(insts) <= func() any { if alTruthy(pureP) { return 20 }; return 40 }()),
 						func() any {
 							return alAnd(
 								xaAirOptHInlineTermOkP(term, nrets, dataKinds, nil),
@@ -2815,8 +2936,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 			)
 		} else if ((nb >= 2) &&
 			(nrets <= 4) &&
-			((alTruthy(pureP) && (nb <= func() any { if (nrets > 1) { return 12 }; return 48 }())) ||
-				(nb <= 6))) {
+			alTruthy(func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 48 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }())) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(

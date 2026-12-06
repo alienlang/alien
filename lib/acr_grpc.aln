@@ -6,6 +6,8 @@
 ;;; half (reader actor) so AEAD nonces are never reused, answers peer KeyUpdate requests, and closes the
 ;;; socket exactly once. The server runs its own trailer-capable HTTP/2 connection engine with flow
 ;;; control, deadlines (grpc-timeout), trailers-only error responses and watched handler actors.
+;;; Route tables and dispatch thunks carry their handlers' effects in a covariant !e, so a server needs
+;;; no dynamic dispatch whatever its methods do.
 ;;; Usage:
 ;;;   (import acr_grpc :as grpc)
 ;;;   Compile with: build/alien --acr --strict-types --lib-dir lib --file app.aln ...
@@ -22,6 +24,8 @@
     GrpcReply make-grpcreply grpcreply-payload grpcreply-status grpcreply-message grpcreply-trailers
     GrpcStatus make-grpcstatus grpcstatus-status grpcstatus-message grpcstatus-trailers
     GrpcUnaryFn GrpcStreamFn GrpcEmitter grpc-emit GrpcRoutes make-grpcroutes grpcroutes-unary grpcroutes-stream
+    GrpcUnaryFnOf GrpcStreamFnOf GrpcRoutesOf make-grpcroutesof grpcroutesof-unary grpcroutesof-stream
+    GrpcUnaryM make-grpcunarym grpcunarym-f GrpcStreamM make-grpcstreamm grpcstreamm-f
     GrpcResponse make-grpcresponse grpcresponse-status grpcresponse-message grpcresponse-payload
     grpcresponse-headers grpcresponse-trailers
     GrpcStreamResponse make-grpcstreamresponse grpcstreamresponse-status grpcstreamresponse-message
@@ -157,27 +161,35 @@
     (trailers (map str str)))
 
   ;; Final status of a server-streaming handler (its messages were already sent by emit).
-  (struct GrpcStatus
-    (status i64)
-    (message str)
-    (trailers (map str str)))
+  (struct GrpcStatus (status i64) (message str) (trailers (map str str)))
 
-  ;; Unary method implementation: (request bytes, metadata) -> GrpcReply.
-  (type GrpcUnaryFn (fn (str (map str str)) GrpcReply (!io !actors !dyn)))
+  ;; Unary method implementation: (request bytes, metadata) -> GrpcReply, publishing its own effects !e.
+  (type (GrpcUnaryFnOf !e) (fn (str (map str str)) GrpcReply !e))
+
+  ;; Unary handler at the default ACR handler effects, for callers naming the type without an !e.
+  (type GrpcUnaryFn (GrpcUnaryFnOf (!io !actors)))
+
+  ;; One registered unary method; the nominal wrapper keeps route maps free of raw callback containers.
+  (struct (GrpcUnaryM !e) (f (GrpcUnaryFnOf !e)))
 
   ;; Handle given to a server-streaming handler for sending response messages with grpc-emit.
-  (struct GrpcEmitter
-    (coord (pid GsMsg))
-    (sid i64)
-    (me (pid GsAck)))
+  (struct GrpcEmitter (coord (pid GsMsg)) (sid i64) (me (pid GsAck)))
 
-  ;; Server-streaming method implementation: (request bytes, metadata, emitter) -> GrpcStatus.
-  (type GrpcStreamFn (fn (str (map str str) GrpcEmitter) GrpcStatus (!io !actors !dyn)))
+  ;; Server-streaming method implementation: (request, metadata, emitter) -> GrpcStatus, effects !e.
+  (type (GrpcStreamFnOf !e) (fn (str (map str str) GrpcEmitter) GrpcStatus !e))
 
-  ;; Route tables keyed by "/<service>/<method>" for unary and server-streaming methods.
-  (struct GrpcRoutes
-    (unary (map str GrpcUnaryFn))
-    (stream (map str GrpcStreamFn)))
+  ;; Server-streaming handler at the default ACR handler effects.
+  (type GrpcStreamFn (GrpcStreamFnOf (!io !actors)))
+
+  ;; One registered server-streaming method, wrapped like GrpcUnaryM.
+  (struct (GrpcStreamM !e) (f (GrpcStreamFnOf !e)))
+
+  ;; Route tables keyed by "/<service>/<method>"; the covariant !e publishes every handler's effects,
+  ;; so one table may mix pure and effectful methods and the server dispatches them statically.
+  (struct (GrpcRoutesOf !e) (unary (map str (GrpcUnaryM !e))) (stream (map str (GrpcStreamM !e))))
+
+  ;; Route table at the default ACR handler effects.
+  (type GrpcRoutes (GrpcRoutesOf (!io !actors)))
 
   ;; Outcome of a unary call: status code, decoded grpc-message, response message bytes ("" unless OK),
   ;; initial response headers, and trailers (empty for trailers-only responses).
@@ -197,10 +209,8 @@
     (trailers (map str str)))
 
   ;; Server bounds: message sizes (clamped to the 16 MiB framing limit), streams per connection, RPC
-  ;; lifetime (0 = only grpc-timeout), acceptors (kept for compatibility; TLS servers now run one accept
-  ;; loop with a handshake actor per socket, at most 256 at once), handshake timeout, and the idle budget:
-  ;; a connection with no running handler that makes no request or response progress for idle-ms is
-  ;; closed with GOAWAY, and a stalled incomplete request is cancelled. 256 live connections per server.
+  ;; lifetime (0 = only grpc-timeout), acceptors (compatibility only), handshake timeout, and the idle
+  ;; budget after which a connection with no progress is closed with GOAWAY. 256 connections per server.
   (struct GrpcServerOpts
     (max-recv i64)
     (max-send i64)
@@ -222,10 +232,7 @@
     (peer-cert str))
 
   ;; Running gRPC server handle.
-  (struct GrpcServer
-    (lfd i64)
-    (port i64)
-    (mgr (pid GsMgrMsg)))
+  (struct GrpcServer (lfd i64) (port i64) (mgr (pid GsMgrMsg)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Internal Actor Protocols & Server Connection State
@@ -270,9 +277,8 @@
   (data GsMgrReply
     (GsMgrStopped (ok bool)))
 
-  ;; Per-stream server state: request path, headers and body chunks, receive window accounting,
-  ;; dispatch and watcher, send window, queued response bytes, pending trailers, an emit waiter, the
-  ;; RPC deadline, and when the stream last received request bytes (for stalled-request cancellation).
+  ;; Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
+  ;; response bytes, pending trailers, an emit waiter, the RPC deadline, and the last request-byte time.
   (struct GsStream
     (path str)
     (headers (map str str))
@@ -294,15 +300,16 @@
     (rx-at i64))
 
   ;; Dispatch thunk of a running server: starts the method registered at path for one stream, in the
-  ;; handler actor itself. The !e parameter publishes the route table's handler capabilities, so the
-  ;; whole connection engine starts handlers statically instead of through a dynamic call.
+  ;; handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
   (type (GsDispatchOf !e) (fn ((pid GsMsg) i64 str str (map str str)) bool !e))
 
-  ;; Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes
-  ;; (newest first) written once per handled message. progress-at is the last progress event (first
-  ;; SETTINGS, handler start or finish, response DATA, or gs-rx-unit request body bytes); activity counts
-  ;; those events and rx-progress the body bytes since the last unit. watchers holds every live handler
-  ;; watcher, including cancelled ones.
+  ;; What a running server dispatches through: a caller-supplied thunk or a route table (use-routes
+  ;; selects). Both publish their handlers' effects as the covariant !e, so no call here is dynamic.
+  (struct (GsDisp !e) (thunk (GsDispatchOf !e)) (routes (GrpcRoutesOf !e)) (use-routes bool))
+
+  ;; Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
+  ;; first), progress-at the last progress event, activity its count, rx-progress the body bytes since
+  ;; the last unit, and watchers every live handler watcher, cancelled ones included.
   (struct (GsConn !e)
     (tr h2/H2Transport)
     (dec h2/HpackCtx)
@@ -320,7 +327,7 @@
     (got-settings bool)
     (goaway-in bool)
     (wbuf (list str))
-    (routes-dispatch (GsDispatchOf !e))
+    (routes-dispatch (GsDisp !e))
     (routes-paths (map str bool))
     (opts GrpcServerOpts)
     (peer-cert str)
@@ -332,14 +339,10 @@
     (watchers (map (pid GsWatchMsg) bool)))
 
   ;; Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
-  (struct (GsSet !e)
-    (err i64)
-    (st (GsConn !e)))
+  (struct (GsSet !e) (err i64) (st (GsConn !e)))
 
   ;; Result of one round-robin DATA drain pass.
-  (struct (GsPass !e)
-    (st (GsConn !e))
-    (progressed bool))
+  (struct (GsPass !e) (st (GsConn !e)) (progressed bool))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure Helpers: Bytes, Percent-Encoding, Base64, Timeouts, Status (acr_grpc_codec)
@@ -403,19 +406,34 @@
   (def grpc-status-error ((status i64) (message str)) -> GrpcStatus
     (make-grpcstatus status message (map)))
 
-  ;; An empty route table.
-  (def grpc-new-routes () -> GrpcRoutes
-    (make-grpcroutes (map) (map)))
+  ;; An empty route table. It is pure, so covariance widens it into whatever effects its methods use.
+  (def grpc-new-routes () -> (GrpcRoutesOf !pure)
+    (let (((u (map str (GrpcUnaryM !pure))) (map)) ((s (map str (GrpcStreamM !pure))) (map)))
+      (make-grpcroutesof u s)))
+
+  ;; Build a route table from its unary and server-streaming method maps (back-compat constructor).
+  (def (make-grpcroutes !e) ((unary (map str (GrpcUnaryM !e))) (stream (map str (GrpcStreamM !e))))
+      -> (GrpcRoutesOf !e) !e (make-grpcroutesof unary stream))
+
+  ;; Unary method map of a route table (back-compat accessor).
+  (def (grpcroutes-unary !e) ((routes (GrpcRoutesOf !e))) -> (map str (GrpcUnaryM !e)) (grpcroutesof-unary routes))
+
+  ;; Server-streaming method map of a route table (back-compat accessor).
+  (def (grpcroutes-stream !e) ((routes (GrpcRoutesOf !e))) -> (map str (GrpcStreamM !e)) (grpcroutesof-stream routes))
 
   ;; Register a unary method under /<service>/<method> (replacing any method at that path).
-  (def grpc-route-unary ((routes GrpcRoutes) (service str) (method str) (f GrpcUnaryFn)) -> GrpcRoutes (!io !actors !dyn)
+  (def (grpc-route-unary !e) ((routes (GrpcRoutesOf !e)) (service str) (method str) (f (GrpcUnaryFnOf !e)))
+      -> (GrpcRoutesOf !e) !e
     (let ((path (cat "/" service "/" method)))
-      (make-grpcroutes (put (grpcroutes-unary routes) path f) (del (grpcroutes-stream routes) path))))
+      (make-grpcroutesof (put (grpcroutesof-unary routes) path (make-grpcunarym f))
+        (del (grpcroutesof-stream routes) path))))
 
   ;; Register a server-streaming method under /<service>/<method> (replacing any method at that path).
-  (def grpc-route-stream ((routes GrpcRoutes) (service str) (method str) (f GrpcStreamFn)) -> GrpcRoutes (!io !actors !dyn)
+  (def (grpc-route-stream !e) ((routes (GrpcRoutesOf !e)) (service str) (method str) (f (GrpcStreamFnOf !e)))
+      -> (GrpcRoutesOf !e) !e
     (let ((path (cat "/" service "/" method)))
-      (make-grpcroutes (del (grpcroutes-unary routes) path) (put (grpcroutes-stream routes) path f))))
+      (make-grpcroutesof (del (grpcroutesof-unary routes) path)
+        (put (grpcroutesof-stream routes) path (make-grpcstreamm f)))))
 
   ;; Add every key of a method map to a path set.
   (def- path-set-add ((ks (list str)) (acc (map str bool))) -> (map str bool)
@@ -423,9 +441,9 @@
 
   ;; Registered method paths of a route table. The connection engine answers unknown methods from
   ;; this set, so it never has to hold the handlers themselves to know a path exists.
-  (def- route-paths ((routes GrpcRoutes)) -> (map str bool)
-    (path-set-add (map-keys (grpcroutes-unary routes))
-      (path-set-add (map-keys (grpcroutes-stream routes)) (map))))
+  (def- (route-paths !e) ((routes (GrpcRoutesOf !e))) -> (map str bool)
+    (path-set-add (map-keys (grpcroutesof-unary routes))
+      (path-set-add (map-keys (grpcroutesof-stream routes)) (map))))
 
   ;; Default server bounds: 4 MiB messages, 100 streams, no extra handler limit, acceptors 4 (unused),
   ;; 10 s TLS handshakes, 15 s idle budget.
@@ -604,9 +622,8 @@
          (make-grpctlslink (car sp) (cdr sp) (tls/acr-tls-cipher conn) (tls/acr-tls-alpn conn)
            (tls/acr-tls-peer-cert conn))))))
 
-  ;; Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (other acr-tls-accept-opts
-  ;; options such as 'key-kind, 'cipher-pref, 'client-ca-pem, 'require-client-cert, 'timeout-ms apply);
-  ;; nil on timeout, handshake failure, or a client that negotiated no ALPN.
+  ;; Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
+  ;; acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.
   (def grpc-h2-start-tls ((lfd i64) (cert-der str) (key str) (opts (map sym str))) -> (? GrpcTlsLink) (!io !fs-ro !actors !try)
     (tls-link (tls/acr-tls-accept-opts lfd cert-der key (put opts 'alpn "h2"))))
 
@@ -956,20 +973,23 @@
       (send coord (GsEmit sid msg (grpcemitter-me em) token))
       (gs-await-emit coord sid token (fx+ token 60000000000))))
 
-  ;; Run the method registered at path (unary or server-streaming) for stream sid.
-  ;; A legacy untyped route table publishes no handler effects, so this adapter, and only this
-  ;; adapter, pays for the dynamic call; grpc-server-dispatch wraps it into a GsDispatchOf thunk.
-  (def- gs-run-handler ((coord (pid GsMsg)) (sid i64) (routes GrpcRoutes) (path str) (req str) (md (map str str)))
-      -> bool (!io !actors !dyn)
-    (if (has (grpcroutes-unary routes) path)
-      (gs-run-unary coord sid (get (grpcroutes-unary routes) path) req md)
-      (gs-run-stream coord sid (get (grpcroutes-stream routes) path) req md)))
+  ;; Run the method registered at path (unary or server-streaming) for stream sid. The route table
+  ;; publishes its handlers' effects through !e, so the call is statically checked and never dynamic.
+  (def- (gs-run-handler !e) ((coord (pid GsMsg)) (sid i64) (routes (GrpcRoutesOf !e)) (path str) (req str)
+                             (md (map str str))) -> bool (!io !actors !e)
+    (if (has (grpcroutesof-unary routes) path)
+      (gs-run-unary coord sid (grpcunarym-f (get (grpcroutesof-unary routes) path)) req md)
+      (gs-run-stream coord sid (grpcstreamm-f (get (grpcroutesof-stream routes) path)) req md)))
 
-  ;; Dispatch thunk of a legacy untyped route table, instantiated at !e = !dyn: the connection engine
-  ;; itself stays free of dynamic calls, and only this closure carries the untyped handlers.
-  (def- gs-legacy-dispatch ((routes GrpcRoutes)) -> (GsDispatchOf (!io !actors !dyn)) (!io !actors !dyn)
-    (lambda ((coord (pid GsMsg)) (sid i64) (path str) (req str) (md (map str str))) -> bool
-      (gs-run-handler coord sid routes path req md)))
+  ;; Placeholder thunk stored by a route-table dispatch source; it is never called.
+  (def- (gs-no-dispatch !e) ((coord (pid GsMsg)) (sid i64) (path str) (req str) (md (map str str))) -> bool nil)
+
+  ;; Start the method a dispatch source names for stream sid, in the handler actor itself.
+  (def- (gs-run-disp !e) ((disp (GsDisp !e)) (coord (pid GsMsg)) (sid i64) (path str) (req str)
+                          (md (map str str))) -> bool (!io !actors !e)
+    (if (gsdisp-use-routes disp)
+      (gs-run-handler coord sid (gsdisp-routes disp) path req md)
+      (funcall (gsdisp-thunk disp) coord sid path req md)))
 
   ;; Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
   ;; watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
@@ -988,14 +1008,14 @@
        'crashed)))
 
   ;; Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
-  (def- (gs-spawn-handler !e) ((coord (pid GsMsg)) (sid i64) (dispatch (GsDispatchOf !e)) (path str) (req str)
+  (def- (gs-spawn-handler !e) ((coord (pid GsMsg)) (sid i64) (dispatch (GsDisp !e)) (path str) (req str)
                                (md (map str str)))
       -> (pid GsWatchMsg) (!io !actors !e !try)
     (spawn (lambda ()
       (let* (((wme (pid GsWatchMsg)) (self))
              ((hp (pid GsAck))
               (spawn (lambda ()
-                (funcall dispatch coord sid path req md)
+                (gs-run-disp dispatch coord sid path req md)
                 (send wme (GsHandlerFin))
                 'done)
                 nil)))
@@ -1033,9 +1053,8 @@
       ((fx> (gsstream-out-off s) 0) (gs-reset st sid 8))
       (t (gs-drop (gs-emit-headers st sid (gs-status-pairs 4 "deadline exceeded" (map)) t) sid))))
 
-  ;; Validate a complete request body: exactly one uncompressed message within max-recv is required
-  ;; (anything else is INTERNAL or RESOURCE_EXHAUSTED), then the handler actor starts unless max-streams
-  ;; handlers (cancelled ones included) are still live, which keeps rapid resets bounded.
+  ;; Validate a complete request body (exactly one uncompressed message within max-recv, else INTERNAL or
+  ;; RESOURCE_EXHAUSTED), then start the handler actor unless max-streams handlers are already live.
   (def- (gs-dispatch-body !e) ((st (GsConn !e)) (sid i64) (s0 GsStream) (body str)) -> (GsConn !e) (!io !actors !e !try)
     (match (pb/grpc-decode-stream body)
       ((Err e) (gs-drop (gs-trailers-only st sid 13 (cat "malformed grpc request frame: " e) (map)) sid))
@@ -1418,11 +1437,9 @@
   (def- (gs-watcher-down !e) ((st (GsConn !e)) (w (pid GsWatchMsg))) -> (GsConn !e) !e
     (gsconn-with-watchers st (del (gsconn-watchers st) w)))
 
-  ;; Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
-  ;; the activity count at the last progress mark. A connection with no running handler whose
-  ;; progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
-  ;; half-open streams, PINGs or other control frames it carries. A header block left unfinished
-  ;; (CONTINUATION pending) for 2 s is a connection error, GOAWAY(PROTOCOL_ERROR), busy or not.
+  ;; Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
+  ;; activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
+  ;; header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
   (def- (gs-loop !e) ((st (GsConn !e)) (reader (pid GsReadAck)) (seen i64)) -> sym (!io !actors !e !try)
     (let* ((now (net/acr-monotonic-ns))
            (init (not (gsconn-got-settings st)))
@@ -1469,7 +1486,7 @@
 
   ;; Run one server connection: spawn its frame reader, send SETTINGS and the connection window
   ;; increment, then enter the coordinator loop.
-  (def- (gs-conn-run !e) ((tr h2/H2Transport) (dispatch (GsDispatchOf !e)) (paths (map str bool))
+  (def- (gs-conn-run !e) ((tr h2/H2Transport) (dispatch (GsDisp !e)) (paths (map str bool))
                           (opts GrpcServerOpts) (peer-cert str))
       -> sym (!io !actors !e !try)
     (let* (((me (pid GsMsg)) (self))
@@ -1495,7 +1512,7 @@
   ;; Server manager state: routes, bounds, live connections, and the count of acceptor loops (the h2c
   ;; accept loop or the TLS handshake pool) that have not reported done.
   (struct (GsMgr !e)
-    (routes-dispatch (GsDispatchOf !e))
+    (routes-dispatch (GsDisp !e))
     (routes-paths (map str bool))
     (opts GrpcServerOpts)
     (conns GsConns)
@@ -1611,9 +1628,8 @@
           ((list 'down a _) (gs-hs-drain (del hs a) until))
           ((:after left) (gs-hs-drain hs until))))))
 
-  ;; TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, so silent
-  ;; or slow clients never delay the next accept. At most gs-hs-cap handshakes run at once (excess
-  ;; sockets are closed); once the listener closes, in-flight handshake sockets are closed too.
+  ;; TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, at most
+  ;; gs-hs-cap at once (excess and, once the listener closes, in-flight handshake sockets are closed).
   (def- gs-tls-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (tmo i64) (mgr (pid GsMgrMsg)) (hs GsHs))
       -> sym (!io !fs-ro !actors !try)
     (let* ((fd (net/acr-tcp-accept-opt lfd -1))
@@ -1635,9 +1651,8 @@
          (recv-match ((:after 20) nil))
          (gs-tls-accept-loop lfd cfg tmo mgr hs1)))))
 
-  ;; Transfer a transport only after acknowledged admission. The manager answers every offer (a stale one, past
-  ;; deadline, with owned nil), so waiting for that answer or its down notice with no racing timeout keeps a single
-  ;; owner: either a coordinator owns tr, or this acceptor closes it.
+  ;; Transfer a transport only after acknowledged admission. The manager answers every offer, so waiting for
+  ;; that answer or its down notice keeps one owner: either a coordinator owns tr, or this acceptor closes it.
   (def- gs-handoff ((mgr (pid GsMgrMsg)) (tr h2/H2Transport) (pc str)) -> bool (!io !actors !try)
     (let ((deadline (fx+ (net/acr-monotonic-ns) 1000000000)))
       (if (and (gt/grpc-send mgr (GsMgrAccept tr pc (self) deadline))
@@ -1662,30 +1677,36 @@
          (gs-tcp-accept-loop lfd mgr)))))
 
   ;; Spawn the server manager actor expecting loops acceptor-loop done reports.
-  (def- (gs-spawn-mgr !e) ((dispatch (GsDispatchOf !e)) (paths (map str bool)) (opts GrpcServerOpts)
+  (def- (gs-spawn-mgr !e) ((dispatch (GsDisp !e)) (paths (map str bool)) (opts GrpcServerOpts)
                            (loops i64)) -> (pid GsMgrMsg) (!io !actors !e !try)
     (spawn (lambda () (gs-mgr-loop (make-gsmgr dispatch paths opts (map) loops))) nil))
 
-  ;; Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
-  ;; names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
-  ;; method at path in its handler actor. Needs no !dyn, whatever capabilities the handlers use.
-  (def (grpc-server-start-dispatch-opts !e) ((port i64) (dispatch (GsDispatchOf !e)) (paths (map str bool))
-                                             (opts GrpcServerOpts)) -> (? GrpcServer) (!io !actors !e !try)
+  ;; Bind port (0 picks an ephemeral one) and run an h2c server over a dispatch source; nil when the
+  ;; port cannot be bound.
+  (def- (gs-start-h2c !e) ((port i64) (disp (GsDisp !e)) (paths (map str bool)) (opts GrpcServerOpts))
+      -> (? GrpcServer) (!io !actors !e !try)
     (let ((lr (net/acr-tcp-listen-opt port)))
       (if (null lr)
         nil
         (let* ((lfd (car lr))
-               (mgr (gs-spawn-mgr dispatch paths (gs-norm-opts opts) 1)))
+               (mgr (gs-spawn-mgr disp paths (gs-norm-opts opts) 1)))
           (spawn (lambda () (monitor mgr) (gs-tcp-accept-loop lfd mgr)) nil)
           (make-grpcserver lfd (cdr lr) mgr)))))
 
+  ;; Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
+  ;; names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
+  ;; method at path in its handler actor. No dynamic dispatch, whatever capabilities the handlers use.
+  (def (grpc-server-start-dispatch-opts !e) ((port i64) (dispatch (GsDispatchOf !e)) (paths (map str bool))
+                                             (opts GrpcServerOpts)) -> (? GrpcServer) (!io !actors !e !try)
+    (gs-start-h2c port (make-gsdisp dispatch (grpc-new-routes) nil) paths opts))
+
   ;; Start a cleartext h2c gRPC server on port (0 picks an ephemeral port) with explicit bounds.
-  (def grpc-server-start-opts ((port i64) (routes GrpcRoutes) (opts GrpcServerOpts)) -> (? GrpcServer)
-                              (!io !actors !dyn !try)
-    (grpc-server-start-dispatch-opts port (gs-legacy-dispatch routes) (route-paths routes) opts))
+  (def (grpc-server-start-opts !e) ((port i64) (routes (GrpcRoutesOf !e)) (opts GrpcServerOpts))
+      -> (? GrpcServer) (!io !actors !e !try)
+    (gs-start-h2c port (make-gsdisp gs-no-dispatch routes t) (route-paths routes) opts))
 
   ;; Start a cleartext h2c gRPC server with default bounds.
-  (def grpc-server-start ((port i64) (routes GrpcRoutes)) -> (? GrpcServer) (!io !actors !dyn !try)
+  (def (grpc-server-start !e) ((port i64) (routes (GrpcRoutesOf !e))) -> (? GrpcServer) (!io !actors !e !try)
     (grpc-server-start-opts port routes (grpc-default-server-opts)))
 
   ;; True for a TLS option value naming a supported key kind and cipher preference.
@@ -1705,16 +1726,11 @@
         ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
         (t (gc/parse-digits s 0 (len s) 0)))))
 
-  ;; Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
-  ;; 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
-  ;; mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
-  ;; socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
-  ;; are invalid (an unreadable 'client-ca-pem path included) or the port cannot be bound. Methods are
-  ;; dispatched through the statically effect-checked thunk, exactly as for h2c.
-  (def (grpc-server-start-dispatch-tls-opts !e) ((port i64) (dispatch (GsDispatchOf !e)) (paths (map str bool))
-                                                 (cert-der str) (key str) (topts (map sym str))
-                                                 (opts GrpcServerOpts)) -> (? GrpcServer)
-                                                (!io !fs-ro !actors !e !try)
+  ;; Bind port and run a TLS 1.3 ALPN h2 server over a dispatch source: the options are parsed once and
+  ;; one accept loop hands every socket to its own handshake actor. nil on invalid options or bind failure.
+  (def- (gs-start-tls !e) ((port i64) (disp (GsDisp !e)) (paths (map str bool)) (cert-der str) (key str)
+                           (topts (map sym str)) (opts GrpcServerOpts)) -> (? GrpcServer)
+                          (!io !fs-ro !actors !e !try)
     (let* ((o (gs-norm-opts opts))
            (tmo (gs-hs-ms topts (grpcserveropts-handshake-ms o)))
            (cfg (if (and (tls-opts-ok key cert-der topts) (fx> tmo 0))
@@ -1728,28 +1744,36 @@
           (if (null lr)
             nil
             (let* ((lfd (car lr))
-                   (mgr (gs-spawn-mgr dispatch paths o 1)))
+                   (mgr (gs-spawn-mgr disp paths o 1)))
               (spawn (lambda () (monitor mgr) (gs-tls-accept-loop lfd cfg tmo mgr (map))) nil)
               (make-grpcserver lfd (cdr lr) mgr)))))))
 
-  ;; Start a TLS 1.3 ALPN h2 gRPC server from a legacy untyped route table, with explicit bounds.
-  (def grpc-server-start-tls-opts ((port i64) (routes GrpcRoutes) (cert-der str) (key str) (topts (map sym str))
-                                   (opts GrpcServerOpts)) -> (? GrpcServer) (!io !fs-ro !actors !dyn !try)
-    (grpc-server-start-dispatch-tls-opts port (gs-legacy-dispatch routes) (route-paths routes)
-      cert-der key topts opts))
+  ;; Start a TLS 1.3 ALPN h2 gRPC server dispatching through a statically effect-checked thunk: cert-der
+  ;; and key (32-byte Ed25519 seed or P-256 scalar per 'key-kind) plus acr-tls-accept-opts options
+  ;; ('cipher-pref, 'client-ca-pem, 'require-client-cert for mTLS, 'timeout-ms); ALPN is always "h2".
+  (def (grpc-server-start-dispatch-tls-opts !e) ((port i64) (dispatch (GsDispatchOf !e)) (paths (map str bool))
+                                                 (cert-der str) (key str) (topts (map sym str))
+                                                 (opts GrpcServerOpts)) -> (? GrpcServer)
+                                                (!io !fs-ro !actors !e !try)
+    (gs-start-tls port (make-gsdisp dispatch (grpc-new-routes) nil) paths cert-der key topts opts))
+
+  ;; Start a TLS 1.3 ALPN h2 gRPC server from a route table, with explicit bounds.
+  (def (grpc-server-start-tls-opts !e) ((port i64) (routes (GrpcRoutesOf !e)) (cert-der str) (key str)
+                                        (topts (map sym str)) (opts GrpcServerOpts)) -> (? GrpcServer)
+                                       (!io !fs-ro !actors !e !try)
+    (gs-start-tls port (make-gsdisp gs-no-dispatch routes t) (route-paths routes) cert-der key topts opts))
 
   ;; Start a TLS 1.3 ALPN h2 gRPC server with default bounds.
-  (def grpc-server-start-tls ((port i64) (routes GrpcRoutes) (cert-der str) (key str) (topts (map sym str)))
-      -> (? GrpcServer) (!io !fs-ro !actors !dyn !try)
+  (def (grpc-server-start-tls !e) ((port i64) (routes (GrpcRoutesOf !e)) (cert-der str) (key str)
+                                   (topts (map sym str))) -> (? GrpcServer) (!io !fs-ro !actors !e !try)
     (grpc-server-start-tls-opts port routes cert-der key topts (grpc-default-server-opts)))
 
   ;; Bound port of a running server.
   (def grpc-server-port ((srv GrpcServer)) -> i64
     (grpcserver-port srv))
 
-  ;; Stop a server: close the listener (waking every acceptor), GOAWAY and close every connection, and
-  ;; wait until acceptors and connections are gone; t when shutdown completed in time. The manager exits right
-  ;; after replying and its down notice is consumed, so the caller's mailbox is left as it was.
+  ;; Stop a server: close the listener, GOAWAY and close every connection, and wait until acceptors and
+  ;; connections are gone; t on a timely shutdown. The caller's mailbox is left exactly as it was.
   (def grpc-server-stop ((srv GrpcServer)) -> bool (!io !actors)
     (let (((me (pid GsMgrReply)) (self))
           (mgr (grpcserver-mgr srv)))
@@ -1861,9 +1885,8 @@
   ;; One-shot replies isolate late admission, completion and reset messages from the next call.
   (data GrpcCallReply (GrpcCallDone (from (pid GrpcCallReply)) (res h2/H2Result)))
 
-  ;; Use only the time left after H2 admission. Every wait here (admission, response) ends by the deadline and a
-  ;; timed-out request is cancelled without waiting for an answer, so the proxy running this exits right after the
-  ;; deadline and grpc-call-raw can always collect its exit.
+  ;; Use only the time left after H2 admission; every wait here ends by the deadline and a timed-out request
+  ;; is cancelled at once, so the proxy exits right after the deadline and its exit is always collectable.
   (def- call-h2 ((client h2/H2Client) (path str) (body str) (md (map str str)) (timeout-p bool) (until i64))
       -> h2/H2Result (!io !actors)
     (let ((left (gc/ms-until until (net/acr-monotonic-ns))))
@@ -1890,9 +1913,8 @@
   (def- grpc-path-ok ((path str)) -> bool
     (and (fx> (len path) 0) (fx= (byte path 0) 47) (path-ok-loop path 0 (len path))))
 
-  ;; Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
-  ;; passed. The proxy exits right after replying and every wait it makes ends by the deadline, so this is only
-  ;; reached when the scheduler cannot run it for that long.
+  ;; Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
+  ;; proxy exits right after replying, so this is reached only when the scheduler cannot run it for that long.
   (def- call-reap-ms () -> i64
     2000)
 
@@ -1910,9 +1932,8 @@
       ((list 'down p _) :when (equal p proxy) (h2/H2Err "request timeout"))
       ((:after (call-reap-ms)) (h2/H2Err "request timeout"))))
 
-  ;; Wait for the proxy's reply until the deadline, consuming its down notice on every path (reply, crash, deadline).
-  ;; A normal exit without a reply means the proxy saw the deadline pass first, so it is DEADLINE_EXCEEDED rather than
-  ;; a failure, whichever of that notice and this actor's own timer arrives first.
+  ;; Wait for the proxy's reply until the deadline, consuming its down notice on every path. A normal exit with
+  ;; no reply means the proxy saw the deadline first, so that is DEADLINE_EXCEEDED rather than a failure.
   (def- call-await ((proxy (pid GrpcCallReply)) (until i64)) -> h2/H2Result (!io !actors)
     (recv-match
       ((GrpcCallDone from r) :when (equal from proxy) (call-reap proxy) r)
@@ -1922,8 +1943,7 @@
 
   ;; Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
   ;; reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
-  ;; reply and down notice are both consumed. H2 owns uploads; it must discard queued outbound DATA if trailers-only
-  ;; finishes a call early.
+  ;; reply and down notice are both consumed.
   (def grpc-call-raw ((c GrpcClient) (path str) (body str) (md (map str str)) (timeout-ms i64))
       -> GrpcStreamResponse (!io !actors)
     (if (not (grpc-path-ok path))
