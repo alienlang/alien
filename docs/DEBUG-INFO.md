@@ -55,10 +55,13 @@ directly, the generic function for a trait specialization (`<fn>__xat_<type>`), 
 last definition when a name is defined twice (the compiler keeps the later one). A function no form names (a `def`
 written by a macro, an impl method on a structured type) takes the line of the form that produced it: function ids
 follow the order of the expanded top-level definitions, so it lies between its named neighbors, and the first
-top-level form between their definitions that is not itself a declaration (the macro call) is its origin.
+top-level form between their definitions that is not itself a declaration (the macro call) is its origin (with no
+named successor, the first such form after its named predecessor).
 Runtime routines are lined to their definitions in `src/xa_air_rt*.aln` and `src/xa_comp_mod.aln`
 (`(routine "rt_alloc" ...)`, `(label "_start")`, Typed Alien-S `(def rt_... )`) when the compiler runs from a source
-checkout (`<checkout>/build/`); a dozen routines built by generator helpers, and all runtime code when the sources are
+checkout (`<checkout>/build/`), and so are the embedded standard library functions a program pulls in (`pvec-push`,
+`get-or`, `xa-std-*`, ...): the runtime compile unit lines them at their `(defun` in `src/xa_stdlib_embed.aln`, under
+their source names. A dozen routines built by generator helpers, and all runtime code when the sources are
 absent, map to the pseudo file `<alien-runtime>` line 1. Every code byte therefore has a line: `perf` gives up on
 source lines for a whole binary after a run of addresses without one.
 
@@ -265,7 +268,7 @@ Sources are read through their real paths, and the names written into the debug 
 |---|---|
 | Program compile unit: `DW_AT_comp_dir` | The compiler's working directory. |
 | Program compile unit: `DW_AT_name` and line-table files | The absolute path of the entry file (not its bundled or macro-expanded temporary copy), its imports, or the manifest's files. |
-| Runtime compile unit: files | `src/xa_air_rt*.aln` and `src/xa_comp_mod.aln`, relative to the checkout. |
+| Runtime compile unit: files | `src/xa_air_rt*.aln`, `src/xa_comp_mod.aln` and `src/xa_stdlib_embed.aln`, relative to the checkout. |
 | Runtime compile unit: `DW_AT_comp_dir` | `.`, or the mapped checkout root when a `--debug-prefix-map` covers it. |
 | Object `STT_FILE` symbol | The program's entry file. |
 
