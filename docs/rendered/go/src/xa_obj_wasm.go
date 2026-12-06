@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -953,21 +953,97 @@ func xaObjWasmPpInc(m any, k any) any {
 	return alPut(m, k, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }())
 }
 
-// Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body.
-func xaObjWasmPpScan(xs any, gets any, ntbr any, last any) any {
+// Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
+func xaObjWasmPpScan(xs any, gets any, writes any, ntbr any, last any) any {
 	if (xs == nil) {
-		return []any{gets, ntbr, last}
+		return []any{gets, writes, ntbr, last}
 	} else if pairp(alHead(xs)) {
 		if alEq(alHead(alHead(xs)), alSym("tbr")) {
-			return xaObjWasmPpScan(alTail(xs), gets, alWrap((ntbr + 1)), -1)
+			return xaObjWasmPpScan(alTail(xs), gets, writes, alWrap((ntbr + 1)), -1)
 		} else {
 			panic(alCat("xa-obj-wasm: unexpected body placeholder ", alStr(alHead(xs))))
 		}
+	} else if ((alHead(xs) >= 32) && (alHead(xs) <= 34)) {
+		r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		if (alHead(xs) == 32) {
+			return xaObjWasmPpScan(alTail(r), xaObjWasmPpInc(gets, alHead(r)), writes, ntbr, 32)
+		} else {
+			return xaObjWasmPpScan(alTail(r), gets, xaObjWasmPpInc(writes, alHead(r)), ntbr, alHead(xs))
+		}
+	} else {
+		return xaObjWasmPpScan(
+			alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)),
+			gets,
+			writes,
+			ntbr,
+			alHead(xs),
+		)
+	}
+}
+
+// End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body.
+func xaObjWasmPpCopyBarrierP(op any) any {
+	return ((op == 0) || ((op >= 2) && (op <= 15)) || (op == 18) || (op == 19) || (op == 25))
+}
+
+// Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+func xaObjWasmPpCopyDst(xs any) any {
+	if (pairp(xs) && (!pairp(alHead(xs))) && (alHead(xs) == 33)) {
+		return xaObjWasmPpUleb(alTail(xs), 0, 1)
+	} else {
+		return nil
+	}
+}
+
+// Find single-read, single-write copies whose use is in the same region and sees the original source version.
+// A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
+func xaObjWasmPpCopies(xs any, np any, gets any, writes any, versions any, pending any, copies any) any {
+	if (xs == nil) {
+		return copies
+	} else if pairp(alHead(xs)) {
+		return xaObjWasmPpCopies(alTail(xs), np, gets, writes, versions, pending, copies)
 	} else if (alHead(xs) == 32) {
 		r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-		return xaObjWasmPpScan(alTail(r), xaObjWasmPpInc(gets, alHead(r)), ntbr, 32)
+		v := alHead(r)
+		p := alGet(pending, v)
+		dst := func() any { if (p == nil) { return xaObjWasmPpCopyDst(alTail(r)) }; return nil }()
+		if ((!(p == nil)) && alEq(alTail(p), alGet(versions, alHead(p)))) {
+			return xaObjWasmPpCopies(alTail(r), np, gets, writes, versions, pending, alPut(copies, v, alHead(p)))
+		} else if ((!(dst == nil)) &&
+			(alHead(dst) >= np) &&
+			(!(v == alHead(dst))) &&
+			alEq(alGet(gets, alHead(dst)), 1) &&
+			alEq(alGet(writes, alHead(dst)), 1)) {
+			return xaObjWasmPpCopies(
+				alTail(dst),
+				np,
+				gets,
+				writes,
+				xaObjWasmPpInc(versions, alHead(dst)),
+				alPut(pending, alHead(dst), alCons(v, alGet(versions, v))),
+				copies,
+			)
+		} else {
+			return xaObjWasmPpCopies(alTail(r), np, gets, writes, versions, pending, copies)
+		}
+	} else if ((alHead(xs) == 33) || (alHead(xs) == 34)) {
+		r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		return xaObjWasmPpCopies(
+			alTail(r),
+			np,
+			gets,
+			writes,
+			xaObjWasmPpInc(versions, alHead(r)),
+			pending,
+			copies,
+		)
 	} else {
-		return xaObjWasmPpScan(alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)), gets, ntbr, alHead(xs))
+		rest := alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil))
+		if alTruthy(xaObjWasmPpCopyBarrierP(alHead(xs))) {
+			return xaObjWasmPpCopies(rest, np, gets, writes, map[any]any{}, map[any]any{}, copies)
+		} else {
+			return xaObjWasmPpCopies(rest, np, gets, writes, versions, pending, copies)
+		}
 	}
 }
 
@@ -1059,16 +1135,14 @@ func xaObjWasmPpInvCmpHi(op any) any {
 	}()))
 }
 
-// Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
-// pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
-// cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
-func xaObjWasmPpRw(xs any, gets any, d any, w any, pend any, lc any, cs any, acc any) any {
+// Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+func xaObjWasmPpRw(xs any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
 	if (xs == nil) {
 		return alCons(xaObjWasmPpFlush(pend, acc), cs)
 	} else if pairp(alHead(xs)) {
 		return xaObjWasmPpRw(
 			alTail(xs),
-			gets,
+			lp,
 			d,
 			w,
 			-1,
@@ -1078,41 +1152,42 @@ func xaObjWasmPpRw(xs any, gets any, d any, w any, pend any, lc any, cs any, acc
 		)
 	} else {
 		op := alHead(xs)
-		if ((op == 32) || (op == 33)) {
+		if (op == 32) {
 			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
-			v := alHead(r)
-			if (op == 33) {
-				return xaObjWasmPpRw(
-					alTail(r),
-					gets,
-					d,
-					w,
-					v,
-					alAnd(lc, func() any { return (pend < 0) }),
-					cs,
-					xaObjWasmPpFlush(pend, acc),
-				)
-			} else if (!(v == pend)) {
-				return xaObjWasmPpRw(
-					alTail(r),
-					gets,
-					d,
-					w,
-					-1,
-					nil,
-					cs,
-					xaObjWasmPpLop(32, v, xaObjWasmPpFlush(pend, acc)),
-				)
-			} else if (alGet(gets, v) == 1) {
-				return xaObjWasmPpRw(alTail(r), gets, d, w, -1, lc, cs, acc)
+			dst := xaObjWasmPpCopyDst(alTail(r))
+			src := alGet(alTail(lp), alHead(r))
+			if ((!(dst == nil)) && alEq(alGet(alTail(lp), alHead(dst)), alHead(r))) {
+				return xaObjWasmPpRw(alTail(dst), lp, d, w, pend, lc, cs, acc)
 			} else {
-				return xaObjWasmPpRw(alTail(r), gets, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, acc))
+				return xaObjWasmPpRwGet(
+					alTail(r),
+					func() any { if (src == nil) { return alHead(r) }; return src }(),
+					lp,
+					d,
+					w,
+					pend,
+					lc,
+					cs,
+					acc,
+				)
 			}
+		} else if (op == 33) {
+			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
+			return xaObjWasmPpRw(
+				alTail(r),
+				lp,
+				d,
+				w,
+				alHead(r),
+				alAnd(lc, func() any { return (pend < 0) }),
+				cs,
+				xaObjWasmPpFlush(pend, acc),
+			)
 		} else if (op == 34) {
 			r := xaObjWasmPpUleb(alTail(xs), 0, 1)
 			return xaObjWasmPpRw(
 				alTail(r),
-				gets,
+				lp,
 				d,
 				w,
 				-1,
@@ -1123,7 +1198,7 @@ func xaObjWasmPpRw(xs any, gets any, d any, w any, pend any, lc any, cs any, acc
 		} else if ((op == 69) && alTruthy(lc) && (pend < 0)) {
 			return xaObjWasmPpRw(
 				alTail(xs),
-				gets,
+				lp,
 				d,
 				w,
 				-1,
@@ -1132,18 +1207,29 @@ func xaObjWasmPpRw(xs any, gets any, d any, w any, pend any, lc any, cs any, acc
 				alCons(xaObjWasmPpInvCmp(alHead(acc)), alTail(acc)),
 			)
 		} else {
-			return xaObjWasmPpRwOp(op, alTail(xs), gets, d, w, cs, xaObjWasmPpFlush(pend, acc))
+			return xaObjWasmPpRwOp(op, alTail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc))
 		}
 	}
 }
 
+// Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+func xaObjWasmPpRwGet(xs any, v any, lp any, d any, w any, pend any, lc any, cs any, acc any) any {
+	if (!(v == pend)) {
+		return xaObjWasmPpRw(xs, lp, d, w, -1, nil, cs, xaObjWasmPpLop(32, v, xaObjWasmPpFlush(pend, acc)))
+	} else if alEq(alGet(alHead(lp), v), 1) {
+		return xaObjWasmPpRw(xs, lp, d, w, -1, lc, cs, acc)
+	} else {
+		return xaObjWasmPpRw(xs, lp, d, w, -1, nil, cs, xaObjWasmPpLop(34, v, acc))
+	}
+}
+
 // Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
-func xaObjWasmPpRwOp(op any, xs any, gets any, d any, w any, cs any, acc any) any {
+func xaObjWasmPpRwOp(op any, xs any, lp any, d any, w any, cs any, acc any) any {
 	if ((op == 12) || (op == 13)) {
 		r := xaObjWasmPpUleb(xs, 0, 1)
 		return xaObjWasmPpRw(
 			alTail(r),
-			gets,
+			lp,
 			d,
 			w,
 			-1,
@@ -1160,12 +1246,12 @@ func xaObjWasmPpRwOp(op any, xs any, gets any, d any, w any, cs any, acc any) an
 			w,
 			xaObjWasmUleb(alHead(r), alCons(op, acc)),
 		)
-		return xaObjWasmPpRw(alHead(b), gets, d, w, -1, nil, cs, alTail(b))
+		return xaObjWasmPpRw(alHead(b), lp, d, w, -1, nil, cs, alTail(b))
 	} else if ((op == 16) || (op == 18) || (op == 210)) {
 		r := xaObjWasmPpUleb(xs, 0, 1)
 		return xaObjWasmPpRw(
 			alTail(r),
-			gets,
+			lp,
 			d,
 			w,
 			-1,
@@ -1184,7 +1270,7 @@ func xaObjWasmPpRwOp(op any, xs any, gets any, d any, w any, cs any, acc any) an
 				return d
 			}
 		}()
-		return xaObjWasmPpRw(alHead(r), gets, d2, w, -1, (xaObjWasmPpInvCmp(op) >= 0), cs, alTail(r))
+		return xaObjWasmPpRw(alHead(r), lp, d2, w, -1, (xaObjWasmPpInvCmp(op) >= 0), cs, alTail(r))
 	}
 }
 
@@ -1205,19 +1291,20 @@ func xaObjWasmPpNoreturnP(op any) any {
 // unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
 // reachable gets an inner result block plus `return` inside the trap block.
 func xaObjWasmPpBody(body any, np any, locals any, rv any, trapFn any) any {
-	r := xaObjWasmPpBodyRw(body, rv, trapFn)
+	r := xaObjWasmPpBodyRw(body, np, locals, rv, trapFn)
 	lr := xaObjWasmPpRelocal(alHead(r), np, locals)
 	return []any{alHead(r), alTail(r), alHead(lr), alTail(lr)}
 }
 
 // Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
-func xaObjWasmPpBodyRw(body any, rv any, trapFn any) any {
-	sc := xaObjWasmPpScan(body, map[any]any{}, 0, -1)
-	ntbr := nth(1, sc)
+func xaObjWasmPpBodyRw(body any, np any, locals any, rv any, trapFn any) any {
+	sc := xaObjWasmPpScan(body, map[any]any{}, map[any]any{}, 0, -1)
+	copies := func() any { if (locals == nil) { return map[any]any{} }; return xaObjWasmPpCopies(body, np, nth(0, sc), nth(1, sc), map[any]any{}, map[any]any{}, map[any]any{}) }()
+	ntbr := nth(2, sc)
 	w := func() any {
 		if (ntbr == 0) {
 			return 0
-		} else if alTruthy(xaObjWasmPpNoreturnP(nth(2, sc))) {
+		} else if alTruthy(xaObjWasmPpNoreturnP(nth(3, sc))) {
 			return 1
 		} else {
 			return 2
@@ -1236,7 +1323,7 @@ func xaObjWasmPpBodyRw(body any, rv any, trapFn any) any {
 			)
 		}
 	}()
-	r := xaObjWasmPpRw(body, nth(0, sc), 0, w, -1, nil, nil, pre)
+	r := xaObjWasmPpRw(body, alCons(nth(0, sc), copies), 0, w, -1, nil, nil, pre)
 	if (w == 0) {
 		return r
 	} else {
@@ -1513,12 +1600,49 @@ func xaObjWasmPpSelftest() any {
 	)
 }
 
+// Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
+func xaObjWasmPpCopyTest(body any) any {
+	r := xaObjWasmPpBodyRw(body, 1, []any{126, 126}, nil, 7)
+	return xaObjWasmPpFix(alHead(r), xaObjWasmPpImpMap(0, 16, map[any]any{}), map[any]any{}, nil)
+}
+
+// Pin the single-use optimization and its guards against changed sources, branch joins, GC reloads and chains.
+func xaObjWasmPpCopySelftest() any {
+	modified := []any{32, 0, 33, 1, 66, 5, 34, 0, 26, 32, 1, 26}
+	branch := []any{32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26}
+	reload := []any{32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26}
+	twice := []any{32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26}
+	return xaObjWasmPpCheck(
+		[]any{
+			[]any{
+				"copy-single",
+				xaObjWasmPpCopyTest([]any{32, 0, 33, 1, 1, 32, 1, 26}),
+				[]any{1, 32, 0, 26},
+			},
+			[]any{"copy-tee-modified", xaObjWasmPpCopyTest(modified), modified},
+			[]any{"copy-branch-boundary", xaObjWasmPpCopyTest(branch), branch},
+			[]any{
+				"copy-gc-reload",
+				xaObjWasmPpCopyTest(reload),
+				[]any{32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 26},
+			},
+			[]any{"copy-two-reads", xaObjWasmPpCopyTest(twice), twice},
+			[]any{
+				"copy-chain",
+				xaObjWasmPpCopyTest([]any{32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26}),
+				[]any{1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26},
+			},
+		},
+		nil,
+	)
+}
+
 // CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 // !caps: !io
 func xaObjWasmPpSelftestCli() any {
-	bad := xaObjWasmPpSelftest()
+	bad := xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest())
 	if (bad == nil) {
-		print("[PASS] wasm body post-pass self-test (12 cases)")
+		print("[PASS] wasm body post-pass self-test (18 cases)")
 		return 0
 	} else {
 		panic(alCat("wasm body post-pass self-test failed: ", formatSexp(bad)))

@@ -8224,6 +8224,7 @@
 ;;; The backend hands each body over as a forward list of instruction bytes plus `(tbr)` placeholders (one
 ;;; `br_if` to a shared per-function trap block). The pass decodes every instruction exactly (an opcode it does
 ;;; not know is a compile error, never a silent skip), so immediates are never mistaken for opcodes:
+;;; - a local copy with one use is propagated within its straight-line region if its source is unchanged;
 ;;; - `local.set x; local.get x` becomes `local.tee x`, or nothing when that get is the only read of x;
 ;;; - `(tbr)` becomes `br_if` to a trap block wrapped around the body that calls the trap function, and branch
 ;;;   labels that leave the body are shifted past the wrapper blocks;
@@ -8308,18 +8309,58 @@
 (def xa-obj-wasm-pp-inc (m k)
   (let ((c (get m k))) (put m k (if (null c) 1 (fx+ c 1)))))
 
-;; Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body.
-(def xa-obj-wasm-pp-scan (xs gets ntbr last)
+;; Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
+(def xa-obj-wasm-pp-scan (xs gets writes ntbr last)
   (cond
-    ((null xs) (list gets ntbr last))
+    ((null xs) (list gets writes ntbr last))
     ((pairp (car xs))
      (if (eq (car (car xs)) 'tbr)
-       (xa-obj-wasm-pp-scan (cdr xs) gets (fx+ ntbr 1) -1)
+       (xa-obj-wasm-pp-scan (cdr xs) gets writes (fx+ ntbr 1) -1)
        (error (cat "xa-obj-wasm: unexpected body placeholder " (str (car xs))))))
-    ((fx= (car xs) 32)
+    ((and (fx>= (car xs) 32) (fx<= (car xs) 34))
      (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-       (xa-obj-wasm-pp-scan (cdr r) (xa-obj-wasm-pp-inc gets (car r)) ntbr 32)))
-    (t (xa-obj-wasm-pp-scan (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) gets ntbr (car xs)))))
+       (if (fx= (car xs) 32)
+         (xa-obj-wasm-pp-scan (cdr r) (xa-obj-wasm-pp-inc gets (car r)) writes ntbr 32)
+         (xa-obj-wasm-pp-scan (cdr r) gets (xa-obj-wasm-pp-inc writes (car r)) ntbr (car xs)))))
+    (t (xa-obj-wasm-pp-scan (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) gets writes ntbr (car xs)))))
+
+;; End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body.
+(def xa-obj-wasm-pp-copy-barrier-p (op)
+  (or (fx= op 0) (and (fx>= op 2) (fx<= op 15)) (fx= op 18) (fx= op 19) (fx= op 25)))
+
+;; Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+(def xa-obj-wasm-pp-copy-dst (xs)
+  (if (and (pairp xs) (not (pairp (car xs))) (fx= (car xs) 33))
+    (xa-obj-wasm-pp-uleb (cdr xs) 0 1)
+    nil))
+
+;; Find single-read, single-write copies whose use is in the same region and sees the original source version.
+;; A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
+(def xa-obj-wasm-pp-copies (xs np gets writes versions pending copies)
+  (cond
+    ((null xs) copies)
+    ((pairp (car xs)) (xa-obj-wasm-pp-copies (cdr xs) np gets writes versions pending copies))
+    ((fx= (car xs) 32)
+     (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+            (v (car r))
+            (p (get pending v))
+            (dst (if (null p) (xa-obj-wasm-pp-copy-dst (cdr r)) nil)))
+       (cond
+         ((and (not (null p)) (eq (cdr p) (get versions (car p))))
+          (xa-obj-wasm-pp-copies (cdr r) np gets writes versions pending (put copies v (car p))))
+         ((and (not (null dst)) (fx>= (car dst) np) (not (fx= v (car dst)))
+               (eq (get gets (car dst)) 1) (eq (get writes (car dst)) 1))
+          (xa-obj-wasm-pp-copies (cdr dst) np gets writes (xa-obj-wasm-pp-inc versions (car dst))
+            (put pending (car dst) (cons v (get versions v))) copies))
+         (t (xa-obj-wasm-pp-copies (cdr r) np gets writes versions pending copies)))))
+    ((or (fx= (car xs) 33) (fx= (car xs) 34))
+     (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+       (xa-obj-wasm-pp-copies (cdr r) np gets writes (xa-obj-wasm-pp-inc versions (car r)) pending copies)))
+    (t
+     (let ((rest (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil))))
+       (if (xa-obj-wasm-pp-copy-barrier-p (car xs))
+         (xa-obj-wasm-pp-copies rest np gets writes (map) (map) copies)
+         (xa-obj-wasm-pp-copies rest np gets writes versions pending copies))))))
 
 ;; Emit a pending `local.set` (pend >= 0) onto the reversed accumulator.
 (def xa-obj-wasm-pp-flush (pend acc)
@@ -8359,50 +8400,57 @@
         (base (if (fx< op 80) 72 83)))
     (fx+ base (cond ((fx= k 0) 2) ((fx= k 1) 3) ((fx= k 2) 0) (t 1)))))
 
-;; Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
-;; pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
-;; cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
-(def xa-obj-wasm-pp-rw (xs gets d w pend lc cs acc)
+;; Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+(def xa-obj-wasm-pp-rw (xs lp d w pend lc cs acc)
   (cond
     ((null xs) (cons (xa-obj-wasm-pp-flush pend acc) cs))
     ((pairp (car xs))
-     (xa-obj-wasm-pp-rw (cdr xs) gets d w -1 nil cs (xa-obj-wasm-br-if (fx+ d (fx- w 1)) (xa-obj-wasm-pp-flush pend acc))))
+     (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (xa-obj-wasm-br-if (fx+ d (fx- w 1)) (xa-obj-wasm-pp-flush pend acc))))
     (t
      (let ((op (car xs)))
        (cond
-         ((or (fx= op 32) (fx= op 33))
+         ((fx= op 32)
           (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
-                 (v (car r)))
-            (cond
-              ((fx= op 33) (xa-obj-wasm-pp-rw (cdr r) gets d w v (and lc (fx< pend 0)) cs (xa-obj-wasm-pp-flush pend acc)))
-              ((not (fx= v pend))
-               (xa-obj-wasm-pp-rw (cdr r) gets d w -1 nil cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
-              ((fx= (get gets v) 1) (xa-obj-wasm-pp-rw (cdr r) gets d w -1 lc cs acc))
-              (t (xa-obj-wasm-pp-rw (cdr r) gets d w -1 nil cs (xa-obj-wasm-pp-lop 34 v acc))))))
+                 (dst (xa-obj-wasm-pp-copy-dst (cdr r)))
+                 (src (get (cdr lp) (car r))))
+            (if (and (not (null dst)) (eq (get (cdr lp) (car dst)) (car r)))
+              (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs acc)
+              (xa-obj-wasm-pp-rw-get (cdr r) (if (null src) (car r) src) lp d w pend lc cs acc))))
+         ((fx= op 33)
+          (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+            (xa-obj-wasm-pp-rw (cdr r) lp d w (car r) (and lc (fx< pend 0)) cs (xa-obj-wasm-pp-flush pend acc))))
          ((fx= op 34)
           (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-            (xa-obj-wasm-pp-rw (cdr r) gets d w -1 nil cs (xa-obj-wasm-pp-lop 34 (car r) (xa-obj-wasm-pp-flush pend acc)))))
+            (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 (car r) (xa-obj-wasm-pp-flush pend acc)))))
          ((and (fx= op 69) lc (fx< pend 0))
-          (xa-obj-wasm-pp-rw (cdr xs) gets d w -1 nil cs (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc))))
-         (t (xa-obj-wasm-pp-rw-op op (cdr xs) gets d w cs (xa-obj-wasm-pp-flush pend acc))))))))
+          (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc))))
+         (t (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-flush pend acc))))))))
+
+;; Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+(def xa-obj-wasm-pp-rw-get (xs v lp d w pend lc cs acc)
+  (cond
+    ((not (fx= v pend))
+     (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
+    ((eq (get (car lp) v) 1) (xa-obj-wasm-pp-rw xs lp d w -1 lc cs acc))
+    (t (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 v acc)))))
 
 ;; Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
-(def xa-obj-wasm-pp-rw-op (op xs gets d w cs acc)
+(def xa-obj-wasm-pp-rw-op (op xs lp d w cs acc)
   (cond
     ((or (fx= op 12) (fx= op 13))
      (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) gets d w -1 nil cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
     ((fx= op 14)
      (let* ((r (xa-obj-wasm-pp-uleb xs 0 1))
             (b (xa-obj-wasm-pp-brt (cdr r) (fx+ (car r) 1) d w (xa-obj-wasm-uleb (car r) (cons op acc)))))
-       (xa-obj-wasm-pp-rw (car b) gets d w -1 nil cs (cdr b))))
+       (xa-obj-wasm-pp-rw (car b) lp d w -1 nil cs (cdr b))))
     ((or (fx= op 16) (fx= op 18) (fx= op 210))
      (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) gets d w -1 nil (cons (car r) cs) (cons (list 'call op (car r)) acc))))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil (cons (car r) cs) (cons (list 'call op (car r)) acc))))
     (t
      (let ((r (xa-obj-wasm-pp-copy-imm op xs (cons op acc)))
            (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d))))
-       (xa-obj-wasm-pp-rw (car r) gets d2 w -1 (fx>= (xa-obj-wasm-pp-inv-cmp op) 0) cs (cdr r))))))
+       (xa-obj-wasm-pp-rw (car r) lp d2 w -1 (fx>= (xa-obj-wasm-pp-inv-cmp op) 0) cs (cdr r))))))
 
 ;; Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
 (def xa-obj-wasm-pp-noreturn-p (op)
@@ -8413,21 +8461,22 @@
 ;; unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
 ;; reachable gets an inner result block plus `return` inside the trap block.
 (def xa-obj-wasm-pp-body (body np locals rv trap-fn)
-  (let* ((r (xa-obj-wasm-pp-body-rw body rv trap-fn))
+  (let* ((r (xa-obj-wasm-pp-body-rw body np locals rv trap-fn))
          (lr (xa-obj-wasm-pp-relocal (car r) np locals)))
     (list (car r) (cdr r) (car lr) (cdr lr))))
 
 ;; Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
-(def xa-obj-wasm-pp-body-rw (body rv trap-fn)
-  (let* ((sc (xa-obj-wasm-pp-scan body (map) 0 -1))
-         (ntbr (nth 1 sc))
-         (w (cond ((fx= ntbr 0) 0) ((xa-obj-wasm-pp-noreturn-p (nth 2 sc)) 1) (t 2)))
+(def xa-obj-wasm-pp-body-rw (body np locals rv trap-fn)
+  (let* ((sc (xa-obj-wasm-pp-scan body (map) (map) 0 -1))
+         (copies (if (null locals) (map) (xa-obj-wasm-pp-copies body np (nth 0 sc) (nth 1 sc) (map) (map) (map))))
+         (ntbr (nth 2 sc))
+         (w (cond ((fx= ntbr 0) 0) ((xa-obj-wasm-pp-noreturn-p (nth 3 sc)) 1) (t 2)))
          (mv-chk (if (and (fx= w 2) (not (null rv)) (not (null (cdr rv))))
                    (error "wasm-pp: multi-value return unsupported in trap wrapper") t))
          (pre (cond ((fx= w 0) nil)
                     ((fx= w 1) (xa-obj-wasm-block 64 nil))
                     (t (xa-obj-wasm-block (if (null rv) 64 (car rv)) (xa-obj-wasm-block 64 nil)))))
-         (r (xa-obj-wasm-pp-rw body (nth 0 sc) 0 w -1 nil nil pre)))
+         (r (xa-obj-wasm-pp-rw body (cons (nth 0 sc) copies) 0 w -1 nil nil pre)))
     (cond
       ((fx= w 0) r)
       (t (let ((tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r)))))
@@ -8571,11 +8620,32 @@
             (list "relocal-body" (xa-obj-wasm-pp-fix (nth 0 rl) (map) (nth 3 rl) nil) (list 32 1 32 1 124 32 2 26 34 0 26)))
       nil)))
 
+;; Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
+(def xa-obj-wasm-pp-copy-test (body)
+  (let ((r (xa-obj-wasm-pp-body-rw body 1 (list 126 126) nil 7)))
+    (xa-obj-wasm-pp-fix (car r) (xa-obj-wasm-pp-imp-map 0 16 (map)) (map) nil)))
+
+;; Pin the single-use optimization and its guards against changed sources, branch joins, GC reloads and chains.
+(def xa-obj-wasm-pp-copy-selftest ()
+  (let* ((modified (list 32 0 33 1 66 5 34 0 26 32 1 26))
+         (branch (list 32 0 33 1 65 1 4 64 66 5 33 0 11 32 1 26))
+         (reload (list 32 0 33 1 16 3 65 0 41 3 0 33 1 32 1 26))
+         (twice (list 32 0 33 1 1 32 1 32 1 124 26)))
+    (xa-obj-wasm-pp-check
+      (list (list "copy-single" (xa-obj-wasm-pp-copy-test (list 32 0 33 1 1 32 1 26)) (list 1 32 0 26))
+            (list "copy-tee-modified" (xa-obj-wasm-pp-copy-test modified) modified)
+            (list "copy-branch-boundary" (xa-obj-wasm-pp-copy-test branch) branch)
+            (list "copy-gc-reload" (xa-obj-wasm-pp-copy-test reload) (list 32 0 33 1 16 3 65 0 41 3 0 26))
+            (list "copy-two-reads" (xa-obj-wasm-pp-copy-test twice) twice)
+            (list "copy-chain" (xa-obj-wasm-pp-copy-test (list 32 0 33 1 1 32 1 33 2 1 66 5 33 0 32 2 26))
+                  (list 1 32 0 33 2 1 66 5 33 0 32 2 26)))
+      nil)))
+
 ;; CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 (def xa-obj-wasm-pp-selftest-cli () !io
-  (let ((bad (xa-obj-wasm-pp-selftest)))
+  (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest) (xa-obj-wasm-pp-copy-selftest))))
     (if (null bad)
-      (progn (print "[PASS] wasm body post-pass self-test (12 cases)") 0)
+      (progn (print "[PASS] wasm body post-pass self-test (18 cases)") 0)
       (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
 
 ;;; ============================================================================
@@ -185840,23 +185910,28 @@ XF U2 ^ !XF0 xA8w
                        (xa-be-wasm-data-pass2 (cdr ins) np amap mc (xa-be-wasm-repeat 0 (fx- np pos) acc))))
         (t (error (cat "xa-be-wasm: unsupported data IR op " (str op))))))))
 
-;; Split a forward byte list into (offset bytes) segments, skipping zero runs of 64+ bytes.
-(def xa-be-wasm-segments (bs pos cur cur-start zrun acc)
+;; Split zero-initialized memory into active segments without exceeding V8's 100,000-segment limit.
+(def xa-be-wasm-segments (bs pos)
+  (xa-be-wasm-segments-loop bs pos nil 0 0 100000 nil))
+
+;; Skip zero runs of 16+ bytes while reserving one segment for the remaining payload.
+;; Sixteen pays for the new offset/length header and avoids splitting common qword padding.
+(def xa-be-wasm-segments-loop (bs pos cur cur-start zrun remaining acc)
   (cond
     ((null bs)
      (reverse (if (null cur) acc (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc))))
     ((fx= (car bs) 0)
      (cond
        ((null cur)
-        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil cur-start 0 acc))
-       ((fx>= (fx+ zrun 1) 64)
-        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil 0 0
+        (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) nil cur-start 0 remaining acc))
+       ((and (fx> remaining 1) (fx>= (fx+ zrun 1) 16))
+        (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) nil 0 0 (fx- remaining 1)
           (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc)))
        (t
-        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) acc))))
+        (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) remaining acc))))
     (t (if (null cur)
-         (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (list (car bs)) pos 0 acc)
-         (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons (car bs) cur) cur-start 0 acc)))))
+         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (list (car bs)) pos 0 remaining acc)
+         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (cons (car bs) cur) cur-start 0 remaining acc)))))
 
 ;; Drop the first n elements of a list.
 (def xa-be-wasm-drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-be-wasm-drop-n (cdr xs) (fx- n 1))))
@@ -186040,6 +186115,10 @@ XF U2 ^ !XF0 xA8w
 (def xa-be-wasm-gen-exports (exps mc acc)
   (if (null exps) (reverse acc) (xa-be-wasm-gen-exports (cdr exps) mc (cons (xa-be-wasm-gen-export (car exps) mc) acc))))
 
+;; Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize.
+(def xa-be-wasm-user-data (cmod)
+  (xa-norm-insts (xa-build-user-data-opts cmod nil nil)))
+
 ;; Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 ;; library lifecycle state) that relocatable builds keep out of the static zero-libc table.
 (def xa-be-wasm-rt-data (bclo-refs)
@@ -186121,7 +186200,7 @@ XF U2 ^ !XF0 xA8w
          (lbl2 (xa-be-wasm-rt-lbl-map rt-lbl-map (map-keys rt-lbl-map)
                  (xa-be-wasm-lbl-map fn-lbl-map (map-keys fn-lbl-map) (put (map) "xa_init_program" "xa_init_program"))))
          (rtdata0 (xa-norm-insts (xa-be-wasm-rt-data bclo-refs1)))
-         (dlbls (xa-be-wasm-data-lbls (xa-norm-insts (xa-build-user-data cmod1))
+         (dlbls (xa-be-wasm-data-lbls (xa-be-wasm-user-data cmod1)
                   (xa-be-wasm-data-lbls rtdata0 (xa-be-wasm-data-lbls (xa-be-wasm-own-data) (map)))))
          (dlbls2 (->> dlbls
                    (xa-be-wasm-mput "rt_wasm_scratch_cells" t) (xa-be-wasm-mput "rt_wasm_mmap_base" t)
@@ -186146,7 +186225,7 @@ XF U2 ^ !XF0 xA8w
                                              (str helpers-n))))))
          ;; static data layout (may allocate more closure thunks for code labels in data)
          (cm3 (get mc3 "cmod"))
-         (udata (xa-norm-insts (xa-build-user-data cm3)))
+         (udata (xa-be-wasm-user-data cm3))
          (rtdata (xa-norm-insts (xa-be-wasm-rt-data bclo-refs1)))
          (data-all (xa-append-fast rtdata (xa-append-fast udata (xa-be-wasm-own-data))))
          (base (xa-be-wasm-data-base))
@@ -186162,7 +186241,7 @@ XF U2 ^ !XF0 xA8w
                  (xa-be-wasm-mput "rt_wasm_ffi_limit" ffi-limit)))
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3 nil))
          (mc4 (cdr p2))
-         (segs (xa-be-wasm-segments (reverse (car p2)) base nil 0 0 nil))
+         (segs (xa-be-wasm-segments (reverse (car p2)) base))
          (thunks (xa-be-wasm-thunk-recs (get mc4 "thunk-ord") mc4 nil))
          (all-recs (xa-append-fast (reverse (car cu))
                      (xa-append-fast (reverse (car cr))
@@ -186217,6 +186296,85 @@ XF U2 ^ !XF0 xA8w
 ;; List base, base+1, ..., base+n-1.
 (def xa-be-wasm-iota-from (base n acc)
   (if (fx<= n 0) (reverse acc) (xa-be-wasm-iota-from (fx+ base 1) (fx- n 1) (cons base acc))))
+
+;; AIR fixture for linear fallthrough, two arms to one block with different arguments, and compact loop dispatch.
+(def xa-be-wasm-cfg-fixture ()
+  '(air-module WasmCfg
+     (func forward ((flag b1) (x i64) (y i64)) -> (i64)
+       (block entry ((flag b1) (x i64) (y i64))
+         (br flag (join x y) (join y x)))
+       (block join ((a i64) (b i64)) (jump (exit a b)))
+       (block exit ((c i64) (d i64)) (= (r i64) (l.sub c d)) (ret r)))
+     (func dispatch ((n i64)) -> (i64)
+       (attrs (effects div) (caps))
+       (block entry ((n i64))
+         (= (negative b1) (l.lt n (i 0)))
+         (br negative (special n) (prefix n)))
+       (block prefix ((normal i64)) (jump (head normal (i 7) (i 3))))
+       (block special ((neg i64)) (jump (head neg (i 9) (i 3))))
+       (block head ((left i64) (x i64) (y i64))
+         (= (ready b1) (l.le left (i 0)))
+         (br ready (exit x y) (dec left x y)))
+       (block dec ((remain i64) (a i64) (b i64))
+         (switch remain ((i 1) (one a b)) (default (again remain a b))))
+       (block one ((u i64) (v i64)) (jump (exit u v)))
+       (block again ((k i64) (p i64) (q i64))
+         (= (less i64) (l.sub k (i 1)))
+         (jump (head less q p)))
+       (block exit ((c i64) (d i64)) (= (r i64) (l.sub c d)) (ret r)))
+     (func entry_loop ((n i64) (s i64)) -> (i64)
+       (attrs (effects div) (caps))
+       (block entry ((n i64) (s i64))
+         (= (ready b1) (l.le n (i 0)))
+         (br ready (exit s) (step n s)))
+       (block step ((k i64) (a i64))
+         (= (less i64) (l.sub k (i 1)))
+         (= (sum i64) (l.add a k))
+         (jump (entry less sum)))
+       (block exit ((r i64)) (ret r)))))
+
+;; Lower a verified nonallocating fixture and check how many structured labels and dispatch cases it needs.
+(def xa-be-wasm-opt-fixture-fn (fn type-i expect-labels expect-dispatch)
+  (let* ((mc (put (map) "nogc" (map)))
+         (fx (xa-be-wasm-mk-fx fn nil nil nil mc))
+         (r (xa-be-wasm-emit-body fn fx mc))
+         (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
+         (pp (xa-obj-wasm-pp-body (reverse (car r)) (xa-list-len pv) (reverse (get fx "ltypes")) (list 126) 0)))
+    (if (and (eq (get fx "nlabels") expect-labels) (equal (get fx "dispatch-depths") expect-dispatch))
+      (list type-i (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (map) (nth 3 pp) nil))
+      (error (cat "wasm cfg fixture: incorrect label plan for " (xa-air-fn-name fn))))))
+
+;; Check zero runs below and at the split threshold, plus direct execution of structured edges in the engine.
+(def xa-be-wasm-opt-fixture-bytes ()
+  (let* ((parsed (xa-air-parse-mod (xa-be-wasm-cfg-fixture)))
+         (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (check (xa-air-verify-mod-opts m t))
+         (fs (if (car check) (xa-air-mod-funcs m) (error (xa-air-drv-join-errs (nth 1 check) ""))))
+         (short (cons 5 (xa-be-wasm-repeat 0 15 (list 9))))
+         (data (list 0 0))
+         (long (xa-append-fast short (xa-be-wasm-repeat 0 16 (list 7))))
+         (bs (xa-append-fast data (xa-append-fast long (list 0 0 0))))
+         (segments (xa-be-wasm-segments bs 4096))
+         (limited (xa-be-wasm-segments-loop bs 4096 nil 0 0 1 nil)))
+    (if (not (and (equal segments (list (list 4098 short) (list 4131 (list 7))))
+                  (equal limited (list (list 4098 long)))))
+      (error "wasm zero-run fixture: unexpected segment offsets, bytes or count")
+      (xa-obj-wasm-emit
+        (list (cons 'types (list (list (list 127 126 126) (list 126)) (list (list 126) (list 126))
+                                 (list (list 126 126) (list 126))))
+              (cons 'funcs (list (xa-be-wasm-opt-fixture-fn (nth 0 fs) 0 0 nil)
+                                 (xa-be-wasm-opt-fixture-fn (nth 1 fs) 1 5 (list 0 2))
+                                 (xa-be-wasm-opt-fixture-fn (nth 2 fs) 2 1 nil)))
+              (cons 'memory (list 1 1))
+              (cons 'datas segments)
+              (cons 'globals (xa-be-wasm-globals 61440 0 0))
+              (cons 'exports (list (list "forward" 0 0) (list "dispatch" 0 1) (list "entry_loop" 0 2) (list "memory" 2 0))))))))
+
+;; Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine.
+(def xa-be-wasm-opt-selftest-cli () (!io !fs)
+  (let ((av (xa-obj-cli-after-dd (sys-argv))))
+    (xa-obj-write-file (car av) (xa-be-wasm-opt-fixture-bytes))
+    0))
 
 ;; Global declarations (indices match xa-be-wasm-g-*).
 (def xa-be-wasm-globals (memlim ffi-base ffi-limit)
@@ -187757,24 +187915,46 @@ XF U2 ^ !XF0 xA8w
         (xa-obj-wasm-local-get ta)
         (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))))))
 
-;; Assign block-parameter locals from jump arguments (stack-based parallel copy) and branch to the target.
+;; Index of an edge target in the emitted block order.
+(def xa-be-wasm-edge-idx (bref fx)
+  (get (get fx "bidx") (xa-air-v-op-arg1 bref)))
+
+;; Number of structured labels already closed upon entering b.
+(def xa-be-wasm-label-level (fx b)
+  (get (get fx "label-levels") b))
+
+;; Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+(def xa-be-wasm-fwd-depth (bi j d fx)
+  (let ((level (xa-be-wasm-label-level fx j)))
+    (if (fx<= level (xa-be-wasm-label-level fx (fx- j 1)))
+      (error "xa-be-wasm: missing forward branch label")
+      (fx+ (fx- (fx- level (xa-be-wasm-label-level fx bi)) 1) d))))
+
+;; Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+(def xa-be-wasm-edge-copy (bref j fx mc acc)
+  (let* ((params (get (get fx "bparams") j))
+         (r (xa-be-wasm-edge-push (xa-air-v-op-arg2 bref) params fx mc acc)))
+    (cons (xa-be-wasm-edge-pop (reverse params) fx (car r)) (cdr r))))
+
+;; Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
 (def xa-be-wasm-edge (bref bi d fx mc acc)
-  (let* ((name (xa-air-v-op-arg1 bref))
-         (eargs (xa-air-v-op-arg2 bref))
-         (j (get (get fx "bidx") name))
-         (params (get (get fx "bparams") j))
-         (r (xa-be-wasm-edge-push eargs params fx mc acc))
-         (a1 (xa-be-wasm-edge-pop (reverse params) fx (car r)))
-         (nb (get fx "nb")))
+  (let* ((j (xa-be-wasm-edge-idx bref fx))
+         (r (xa-be-wasm-edge-copy bref j fx mc acc))
+         (a1 (car r)))
     (cons
       (cond
         ((and (fx= j (fx+ bi 1)) (fx= d 0)) a1)
-        ((fx> j bi) (xa-obj-wasm-br (fx+ (fx- (fx- j bi) 1) d) a1))
-        (t (->> a1
-             (xa-obj-wasm-i32-const j)
-             (xa-obj-wasm-local-set (get fx "tpc"))
-             (xa-obj-wasm-br (fx+ (fx- (fx- nb 1) bi) d)))))
+        ((fx> j bi) (xa-obj-wasm-br (xa-be-wasm-fwd-depth bi j d fx) a1))
+        (t (xa-be-wasm-back-edge bi j d fx a1)))
       (cdr r))))
+
+;; Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+(def xa-be-wasm-back-edge (bi j d fx acc)
+  (let* ((route (get fx "dispatch"))
+         (a1 (if (null route) acc
+               (xa-obj-wasm-local-set (get fx "tpc") (xa-obj-wasm-i32-const (get route j) acc))))
+         (depth (fx- (get fx "nlabels") (xa-be-wasm-label-level fx bi))))
+    (xa-obj-wasm-br (fx+ depth d) a1)))
 
 ;; Push edge arguments converted to the target parameters' valtypes.
 (def xa-be-wasm-edge-push (eargs params fx mc acc)
@@ -187788,17 +187968,47 @@ XF U2 ^ !XF0 xA8w
 (def xa-be-wasm-edge-pop (rparams fx acc)
   (if (null rparams) acc (xa-be-wasm-edge-pop (cdr rparams) fx (xa-obj-wasm-local-set (xa-be-wasm-loc (car rparams) fx) acc))))
 
-;; Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+;; A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
 (def xa-be-wasm-brif-p (bref bi fx)
-  (and (null (xa-air-v-op-arg2 bref)) (fx> (get (get fx "bidx") (xa-air-v-op-arg1 bref)) bi)))
+  (and (null (xa-air-v-op-arg2 bref)) (fx> (xa-be-wasm-edge-idx bref fx) (fx+ bi 1))))
 
-;; Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+;; Emit `br_if` to the compact label of a forward no-argument edge.
 (def xa-be-wasm-brif (bref bi d fx acc)
-  (xa-obj-wasm-br-if (fx+ (fx- (fx- (get (get fx "bidx") (xa-air-v-op-arg1 bref)) bi) 1) d) acc))
+  (xa-obj-wasm-br-if (xa-be-wasm-fwd-depth bi (xa-be-wasm-edge-idx bref fx) d fx) acc))
 
-;; Is a block ref a no-argument fallthrough to the next block?
+;; An edge to the next emitted block can fall through after assigning its arguments.
 (def xa-be-wasm-fall-p (bref bi fx)
-  (and (null (xa-air-v-op-arg2 bref)) (equal (get (get fx "bidx") (xa-air-v-op-arg1 bref)) (fx+ bi 1))))
+  (fx= (xa-be-wasm-edge-idx bref fx) (fx+ bi 1)))
+
+;; Emit a conditional arm, treating the immediate successor as fallthrough out of the `if`.
+(def xa-be-wasm-br-arm (bref bi d fx mc acc)
+  (if (xa-be-wasm-fall-p bref bi fx)
+    (xa-be-wasm-edge-copy bref (fx+ bi 1) fx mc acc)
+    (xa-be-wasm-edge bref bi d fx mc acc)))
+
+;; Emit a top-level conditional terminator, keeping each parallel copy inside its own arm when necessary.
+(def xa-be-wasm-emit-br (args bi fx mc acc)
+  (let* ((r0 (xa-be-wasm-op (nth 0 args) 127 nil fx mc acc))
+         (bt (nth 1 args))
+         (bf (nth 2 args))
+         (tf (xa-be-wasm-fall-p bt bi fx))
+         (ff (xa-be-wasm-fall-p bf bi fx)))
+    (cond
+      ((xa-be-wasm-brif-p bt bi fx)
+       (xa-be-wasm-edge bf bi 0 fx (cdr r0) (xa-be-wasm-brif bt bi 0 fx (car r0))))
+      ((xa-be-wasm-brif-p bf bi fx)
+       (xa-be-wasm-edge bt bi 0 fx (cdr r0) (xa-be-wasm-brif bf bi 0 fx (cons 69 (car r0)))))
+      ((and ff (null (xa-air-v-op-arg2 bf)))
+       (let ((r1 (xa-be-wasm-br-arm bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
+         (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
+      ((and tf (null (xa-air-v-op-arg2 bt)))
+       (let ((r1 (xa-be-wasm-br-arm bf bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (cons 69 (car r0))))))
+         (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
+      (t
+       (let* ((r1 (xa-be-wasm-br-arm bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0))))
+              (r2 (xa-be-wasm-br-arm bf bi 1 fx (cdr r1) (xa-obj-wasm-else (car r1))))
+              (a1 (xa-obj-wasm-end (car r2))))
+         (cons (if (or tf ff) a1 (xa-obj-wasm-unreachable a1)) (cdr r2)))))))
 
 ;; Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
 (def xa-be-wasm-emit-ret (vals fx mc acc)
@@ -187893,34 +188103,14 @@ XF U2 ^ !XF0 xA8w
 ;; Map a trap kind to its runtime error routine.
 (def xa-be-wasm-trap-fn (kind) (xa-be-a64-trap-label kind))
 
-;; Lower a block terminator at extra structured-nesting depth d.
-(def xa-be-wasm-lower-term (tm bi d fx mc acc)
+;; Lower a block's terminator at the outer level of its structured body.
+(def xa-be-wasm-lower-term (tm bi fx mc acc)
   (let* ((op (str (xa-air-term-op tm)))
          (args (xa-air-term-args tm)))
     (cond
-      ((equal op "jump") (xa-be-wasm-edge (car args) bi d fx mc acc))
-      ((equal op "br")
-       (let* ((r0 (xa-be-wasm-op (nth 0 args) 127 nil fx mc acc))
-              (bt (nth 1 args))
-              (bf (nth 2 args)))
-         (cond
-           ((and (fx= d 0) (xa-be-wasm-fall-p bt bi fx) (xa-be-wasm-brif-p bf bi fx))
-            (cons (xa-be-wasm-brif bf bi d fx (cons 69 (car r0))) (cdr r0)))
-           ((xa-be-wasm-brif-p bt bi fx)
-            (xa-be-wasm-edge bf bi d fx (cdr r0) (xa-be-wasm-brif bt bi d fx (car r0))))
-           ((xa-be-wasm-brif-p bf bi fx)
-            (xa-be-wasm-edge bt bi d fx (cdr r0) (xa-be-wasm-brif bf bi d fx (cons 69 (car r0)))))
-           ((and (fx= d 0) (xa-be-wasm-fall-p bf bi fx))
-            (let ((r1 (xa-be-wasm-edge bt bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (car r0)))))
-              (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
-           ((and (fx= d 0) (xa-be-wasm-fall-p bt bi fx))
-            (let ((r1 (xa-be-wasm-edge bf bi 1 fx (cdr r0) (xa-obj-wasm-if 64 (cons 69 (car r0))))))
-              (cons (xa-obj-wasm-end (car r1)) (cdr r1))))
-           (t
-            (let* ((r1 (xa-be-wasm-edge bt bi (fx+ d 1) fx (cdr r0) (xa-obj-wasm-if 64 (car r0))))
-                   (r2 (xa-be-wasm-edge bf bi (fx+ d 1) fx (cdr r1) (xa-obj-wasm-else (car r1)))))
-              (cons (xa-obj-wasm-unreachable (xa-obj-wasm-end (car r2))) (cdr r2)))))))
-      ((equal op "switch") (xa-be-wasm-emit-switch args bi d fx mc acc))
+      ((equal op "jump") (xa-be-wasm-edge (car args) bi 0 fx mc acc))
+      ((equal op "br") (xa-be-wasm-emit-br args bi fx mc acc))
+      ((equal op "switch") (xa-be-wasm-emit-switch args bi 0 fx mc acc))
       ((equal op "ret") (xa-be-wasm-emit-ret args fx mc acc))
       ((or (equal op "tailcall") (equal op "tailcall.u")) (xa-be-wasm-emit-tailcall tm fx mc acc))
       ((equal op "tailcall.rt") (xa-be-wasm-emit-tailcall tm fx mc acc))
@@ -188182,23 +188372,48 @@ XF U2 ^ !XF0 xA8w
       (xa-be-wasm-scan-insts insts (fx+ i 1) n mc s1 (fx+ r asz) am1 (or fpp (equal op "l.fp.get"))
         (or cp (xa-be-wasm-call-op-p op))))))
 
-;; Does any block have a backward (or self) edge in block order?
-(def xa-be-wasm-has-back-p (infos i n)
-  (cond
-    ((fx>= i n) nil)
-    ((xa-be-wasm-any-le (nth 0 (get infos i)) i) t)
-    (t (xa-be-wasm-has-back-p infos (fx+ i 1) n))))
-
-;; Is any element <= i?
-(def xa-be-wasm-any-le (xs i)
-  (cond ((null xs) nil) ((fx<= (car xs) i) t) (t (xa-be-wasm-any-le (cdr xs) i))))
-
 ;; Map block index -> parameter names (entry block uses its own parameter names, aliased to function params).
 (def xa-be-wasm-bparams (blks i n m)
   (if (fx>= i n)
     m
     (xa-be-wasm-bparams blks (fx+ i 1) n
       (put m i (xa-be-wasm-param-names (xa-air-blk-params (xa-air-v-blk-at blks i)) nil)))))
+
+;; Mark forward targets that need a label and backward targets that need a dispatcher case, excluding entry.
+(def xa-be-wasm-label-targets (succs i min-j marks back)
+  (if (null succs)
+    (cons marks back)
+    (let ((j (car succs)))
+      (cond
+        ((fx<= j i)
+         (xa-be-wasm-label-targets (cdr succs) i min-j (if (fx= j 0) marks (put marks j t)) (put back j t)))
+        ((fx>= j min-j) (xa-be-wasm-label-targets (cdr succs) i min-j (put marks j t) back))
+        (t (xa-be-wasm-label-targets (cdr succs) i min-j marks back))))))
+
+;; Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm.
+(def xa-be-wasm-label-marks (blks infos i n layout)
+  (if (fx>= i n)
+    layout
+    (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks i)))
+           (min-j (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "switch")) (fx+ i 1) (fx+ i 2))))
+      (xa-be-wasm-label-marks blks infos (fx+ i 1) n
+        (xa-be-wasm-label-targets (nth 0 (get infos i)) i min-j (car layout) (cdr layout))))))
+
+;; Map each block to the prefix count of used labels through its entry.
+(def xa-be-wasm-label-levels (marks i n level acc)
+  (if (fx>= i n)
+    acc
+    (let ((level1 (if (null (get marks i)) level (fx+ level 1))))
+      (xa-be-wasm-label-levels marks (fx+ i 1) n level1 (put acc i level1)))))
+
+;; Assign compact PCs to actual backward targets. The extra innermost block gives entry label depth 0.
+(def xa-be-wasm-dispatch-plan (back levels i n pc routes depths)
+  (cond
+    ((fx>= i n) (cons routes (reverse depths)))
+    ((or (fx= i 0) (not (null (get back i))))
+     (xa-be-wasm-dispatch-plan back levels (fx+ i 1) n (fx+ pc 1)
+       (put routes i pc) (cons (get levels i) depths)))
+    (t (xa-be-wasm-dispatch-plan back levels (fx+ i 1) n pc routes depths))))
 
 ;; Build the function context map (locals, liveness, slots, frame layout) for an AIR function.
 (def xa-be-wasm-mk-fx (fn dm flm rt-p mc)
@@ -188213,6 +188428,11 @@ XF U2 ^ !XF0 xA8w
          (next (nth 2 al))
          (cfg (xa-be-wasm-cfg-info blks valtbl))
          (infos (nth 2 cfg))
+         (layout (xa-be-wasm-label-marks blks infos 0 nb (cons (map) (map))))
+         (levels (xa-be-wasm-label-levels (car layout) 0 nb 0 (map)))
+         (back (cdr layout))
+         (entry-only (eq (map-len back) (if (null (get back 0)) 0 1)))
+         (dispatch (if entry-only nil (xa-be-wasm-dispatch-plan back levels 0 nb 0 (map) nil)))
          (livein (xa-be-wasm-live-fix infos (map) nb))
          (across (xa-be-wasm-across-all blks infos livein 0 nb valtbl (get mc "nogc") (map)))
          (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
@@ -188242,7 +188462,11 @@ XF U2 ^ !XF0 xA8w
       (xa-be-wasm-mput "bidx" (nth 1 cfg))
       (xa-be-wasm-mput "bparams" (xa-be-wasm-bparams blks 0 nb (map)))
       (xa-be-wasm-mput "nb" nb)
-      (xa-be-wasm-mput "back" (xa-be-wasm-has-back-p infos 0 nb))
+      (xa-be-wasm-mput "back" (fx> (map-len back) 0))
+      (xa-be-wasm-mput "dispatch" (car dispatch))
+      (xa-be-wasm-mput "dispatch-depths" (cdr dispatch))
+      (xa-be-wasm-mput "label-levels" levels)
+      (xa-be-wasm-mput "nlabels" (map-len (car layout)))
       (xa-be-wasm-mput "res" (xa-be-wasm-res-vts rets))
       (xa-be-wasm-mput "rets" rets)
       (xa-be-wasm-mput "dm" dm)
@@ -188256,7 +188480,7 @@ XF U2 ^ !XF0 xA8w
          (tm (xa-air-blk-term b)))
     (if (null tm)
       (cons (xa-obj-wasm-unreachable (car r)) (cdr r))
-      (xa-be-wasm-lower-term tm bi 0 fx (cdr r) (car r)))))
+      (xa-be-wasm-lower-term tm bi fx (cdr r) (car r)))))
 
 ;; Emit a block's instructions in order.
 (def xa-be-wasm-emit-insts (insts i n bi fx mc acc)
@@ -188265,20 +188489,18 @@ XF U2 ^ !XF0 xA8w
     (let ((r (xa-be-wasm-lower-inst (xa-air-v-inst-at insts i) bi i fx mc acc)))
       (xa-be-wasm-emit-insts insts (fx+ i 1) n bi fx (cdr r) (car r)))))
 
-;; Emit all blocks in order, closing one structured block label after each.
+;; Emit all blocks in order, closing a Wasm label only when the next block has one.
 (def xa-be-wasm-emit-blks (blks i n fx mc acc)
   (if (fx>= i n)
     (cons acc mc)
     (let* ((r (xa-be-wasm-emit-blk (xa-air-v-blk-at blks i) i fx mc acc))
-           (a1 (if (fx< i (fx- n 1)) (xa-obj-wasm-end (car r)) (car r))))
+           (close (and (fx< i (fx- n 1)) (fx< (xa-be-wasm-label-level fx i) (xa-be-wasm-label-level fx (fx+ i 1)))))
+           (a1 (if close (xa-obj-wasm-end (car r)) (car r))))
       (xa-be-wasm-emit-blks blks (fx+ i 1) n fx (cdr r) a1))))
 
 ;; Open k nested void blocks.
 (def xa-be-wasm-open-blocks (k acc)
   (if (fx<= k 0) acc (xa-be-wasm-open-blocks (fx- k 1) (xa-obj-wasm-block 64 acc))))
-
-;; Ascending list 0..n-1.
-(def xa-be-wasm-iota (n acc) (if (fx<= n 0) acc (xa-be-wasm-iota (fx- n 1) (cons (fx- n 1) acc))))
 
 ;; Force a collection at the slow allocator boundary when the host enables the test mode.
 (def xa-be-wasm-alloc-pro (nm mc acc)
@@ -188308,29 +188530,26 @@ XF U2 ^ !XF0 xA8w
        (xa-obj-wasm-end)))
     (t acc)))
 
+;; Enter the loop's first block or the block selected by a previously taken backward edge.
+(def xa-be-wasm-emit-dispatch (fx acc)
+  (let ((depths (get fx "dispatch-depths")))
+    (if (null depths)
+      acc
+      (->> acc
+        (xa-obj-wasm-block 64)
+        (xa-obj-wasm-local-get (get fx "tpc"))
+        (xa-obj-wasm-br-table depths 0)
+        (xa-obj-wasm-end)))))
+
 ;; Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
 (def xa-be-wasm-emit-body (fn fx mc)
   (let* ((blks (xa-air-fn-blocks fn))
-         (nb (get fx "nb"))
          (a0 (xa-be-wasm-pro fx mc (xa-be-wasm-alloc-pro (xa-air-fn-name fn) mc nil)))
-         (back (get fx "back")))
-    (cond
-      ((fx= nb 1)
-       (let ((r (xa-be-wasm-emit-blk (xa-air-v-blk-at blks 0) 0 fx mc a0)))
-         (cons (xa-obj-wasm-unreachable (car r)) (cdr r))))
-      (back
-       (let* ((a1 (->> a0
-                    (xa-obj-wasm-loop 64)
-                    (xa-be-wasm-open-blocks nb)
-                    (xa-obj-wasm-local-get (get fx "tpc"))
-                    (xa-obj-wasm-br-table (xa-be-wasm-iota nb nil) 0)
-                    (xa-obj-wasm-end)))
-              (r (xa-be-wasm-emit-blks blks 0 nb fx mc a1)))
-         (cons (xa-obj-wasm-unreachable (xa-obj-wasm-end (car r))) (cdr r))))
-      (t
-       (let* ((a1 (xa-be-wasm-open-blocks (fx- nb 1) a0))
-              (r (xa-be-wasm-emit-blks blks 0 nb fx mc a1)))
-         (cons (xa-obj-wasm-unreachable (car r)) (cdr r)))))))
+         (back (get fx "back"))
+         (a1 (xa-be-wasm-open-blocks (get fx "nlabels") (if back (xa-obj-wasm-loop 64 a0) a0)))
+         (r (xa-be-wasm-emit-blks blks 0 (get fx "nb") fx mc (xa-be-wasm-emit-dispatch fx a1)))
+         (a2 (if back (xa-obj-wasm-end (car r)) (car r))))
+    (cons (xa-obj-wasm-unreachable a2) (cdr r))))
 
 ;; Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.
 (def xa-be-wasm-compile-fn (fn dm flm rt-p mc)
@@ -239550,8 +239769,8 @@ XF U2 ^ !XF0 xA8w
          (aliases (car r)))
     (if (fx= (map-len aliases) 0) (reverse xs) (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
 
-;; Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
-(def xa-build-user-data-opts (mod pool-p)
+;; Assemble user data, optionally pooling native constants and appending the native backtrace extension.
+(def xa-build-user-data-opts (mod pool-p btbl-p)
   (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
          (rsyms (reverse (xa-cmod-xcmsymord mod)))
          (d0 (xa-asm nil (label "xa_user_globals_start")))
@@ -239572,23 +239791,24 @@ XF U2 ^ !XF0 xA8w
                 d8))
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
-         (expnames (xa-export-names-for mod)))
-    (->> d10
-      (xa-emit-data-exports-body expnames mod)
-      xa-emit-exports-btbl-term-onto
-      (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
-      (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)
-      xa-emit-exports-term-onto
-      (xa-emit-data-prof-table mod)
-      reverse)))
+         (d11 (xa-emit-data-exports-body (xa-export-names-for mod) mod d10))
+         (d12 (if btbl-p (xa-emit-data-btbl mod d11) d11)))
+    (->> d12 xa-emit-exports-term-onto (xa-emit-data-prof-table mod) reverse)))
+
+;; Append the metadata used to symbolize native return addresses, after the public export entries.
+(def xa-emit-data-btbl (mod acc)
+  (->> acc
+    xa-emit-exports-btbl-term-onto
+    (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
+    (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)))
 
 ;; Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
 (def xa-build-user-data (mod)
-  (xa-build-user-data-opts mod nil))
+  (xa-build-user-data-opts mod nil t))
 
 ;; Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 (def xa-build-user-data-pooled (mod)
-  (xa-build-user-data-opts mod t))
+  (xa-build-user-data-opts mod t t))
 
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 (def xa-peephole-for-mod (insts mod)
