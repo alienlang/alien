@@ -1392,10 +1392,7 @@ function xaAirLFinishArgsCallFn(data: unknown, vnames: unknown, kstk: unknown, s
         : xaAirLRccConvArgs(head(pgr), head(rcc), tail(pgr), null)
     );
     const cvargs = head(sr);
-    const __th_1 = tail(sr);
-    const __th_2 = xaAirLStSetLoophdr(__th_1);
-    const __th_3 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), selfTgt, cvargs]], null, null), __th_2);
-    return xaAirLCont([sym("term")], kstk, __th_3);
+    return xaAirLCont([sym("term")], kstk, xaAirLS1SelfJump(vnames, cvargs, selfTgt, tail(sr)));
   } else if ((pairp(xaAirLNthOrNil(data, 8n)) &&
     (retcnt === 1n) &&
     (rcc === null) &&

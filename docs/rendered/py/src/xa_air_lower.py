@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -272,9 +272,26 @@ def xa_air_l_st_fncaps(st):
 def xa_air_l_st_retguards(st):
     return st[4][14]
 
-# Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
+# Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards); slot 15's head is
+# `(label . self1-plan)` while a guard-bypass plan is installed (see `xa-air-l-s1-plan`).
 def xa_air_l_st_selftgt(st):
-    return head(st[4][15])
+    x = head(st[4][15])
+    if pairp(x):
+        return head(x)
+    else:
+        return x
+
+# Read the current function's self-tail guard-bypass plan (`xa-air-l-s1-plan`), or nil.
+def xa_air_l_st_self1(st):
+    x = head(st[4][15])
+    if pairp(x):
+        return tail(x)
+    else:
+        return None
+
+# Install or replace the current function's self-tail guard-bypass plan.
+def xa_air_l_st_set_self1(st, plan):
+    return xa_air_l_st_with_cold(st, vec_set(st[4], 15, cons(cons(xa_air_l_st_selftgt(st), plan), xa_air_l_st_pguards(st))))
 
 # Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
 def xa_air_l_st_pguards(st):
@@ -3132,7 +3149,10 @@ def xa_air_l_apply_refine(bname, ref_info, env, st):
         orig_v = nth(2, ref_info)
         kind = nth(3, ref_info)
         rr = xa_air_l_emit1((sym_2 + "_r"), "val", "h.refine", [[sym("var"), orig_v], [sym("imm-fact"), ("fix" if al_equal(kind, "fix") else ["kind", kind])]], st)
-        return cons(xa_sb_put(sym_2, head(rr), env), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
+        return cons(
+            xa_sb_put(sym_2, head(rr), env),
+            xa_air_l_refine_own_copy(sym_2, orig_v, head(rr), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
+        )
     else:
         return cons(env, st)
 

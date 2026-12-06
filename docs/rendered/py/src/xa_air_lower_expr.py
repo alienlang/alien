@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -182,6 +182,8 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
                 kstk,
                 st
             )
+    elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_self_hdr") and al_num_eq(argc, 1)):
+        return xa_air_l_s1_open(head(args), env, in_tail, want_mv, kstk, st)
     elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_lam_ret")):
         nr = xa_air_l_emit_nil(st)
         return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
@@ -666,6 +668,30 @@ def xa_air_l_uniq_bind(st, nm, v):
         return xa_air_l_st_set_fbip_at(st, 3, map_del(um, xa_air_l_uniq_key(nm, v)))
     else:
         return st
+
+# Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+# branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+# so a guarded record parameter refined to kind `map` still updates in place.
+def xa_air_l_refine_own_copy(sym_2, v, nv, st):
+    fb = xa_air_l_st_fbip(st)
+    rm = xa_air_l_nth_or_nil(fb, 0)
+    mm = xa_air_l_nth_or_nil(fb, 1)
+    um = xa_air_l_nth_or_nil(fb, 3)
+    uk = xa_air_l_uniq_key(sym_2, v)
+    st1 = (
+        xa_air_l_st_set_fbip_at(st, 0, xa_sb_put(nv, True, rm))
+        if ((not (rm is None)) and al_truthy(xa_sb_has_p(v, rm)))
+        else st
+    )
+    st2 = (
+        xa_air_l_st_set_fbip_at(st1, 1, xa_sb_put(nv, True, mm))
+        if ((not (mm is None)) and al_truthy(xa_sb_has_p(v, mm)))
+        else st1
+    )
+    if ((not (um is None)) and al_truthy(xa_sb_has_p(uk, um))):
+        return xa_air_l_st_set_fbip_at(st2, 3, xa_sb_put(xa_air_l_uniq_key(sym_2, nv), xa_sb_get_val(uk, um), um))
+    else:
+        return st2
 
 # Container kind owned by the immutable variable `e` names in `env`, when it was created at the current arena depth.
 def xa_air_l_uniq_sym_base(e, env, st):
@@ -2823,6 +2849,7 @@ def xa_air_l_lower_def(def_item, st):
         )
         self_tgt = ("body_0" if al_truthy(use_body0) else "entry")
         sq = xa_air_l_scan_setq_names(body)
+        s1 = xa_air_l_s1_plan(fname, body, params, raw_pnames, ptys, sq, is_main)
         eu0 = xa_air_l_seed_param_env(params, {}, {})
         used0 = tail(eu0)
         st0 = xa_air_l_st_reset_fn(
@@ -2924,13 +2951,20 @@ def xa_air_l_lower_def(def_item, st):
                         ))
             )(head(prep))
         )
-        res = xa_air_l_eval_seq(body, head(prep), True, xa_air_l_retcnt_capacity(retcnt), None, st_body)
+        res = xa_air_l_eval_seq(
+            (body if (s1 is None) else head(s1)),
+            head(prep),
+            True,
+            xa_air_l_retcnt_capacity(retcnt),
+            None,
+            (st_body if (s1 is None) else xa_air_l_st_set_self1(st_body, tail(s1)))
+        )
         vres = head(res)
         st2 = tail(res)
         if al_eq(head(vres), sym("err")):
             return cons(xa_air_err(nth(1, vres)), st2)
         else:
-            raw_blks = reverse(xa_air_l_st_fblks(st2))
+            raw_blks = xa_air_l_s1_mark_hdr(reverse(xa_air_l_st_fblks(st2)), xa_air_l_st_self1(st2))
             bi = xa_air_l_build_blks_loop(raw_blks, 0, xa_air_l_st_loophdr(st2), self_tgt, None, {}, None, 0, {})
             rets = (
                 ["f64"]
@@ -2981,6 +3015,285 @@ def xa_air_l_lower_defs_loop(defs, st, acc):
             return fres
         else:
             return xa_air_l_lower_defs_loop(tail(defs), st1, cons(tail(fres), acc))
+
+# True for the failure arm every synthesized parameter guard ends in.
+def xa_air_l_s1_err_p(e):
+    return al_equal(e, [sym("__xa_b_error"), "Runtime type error\n"])
+
+# Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
+def xa_air_l_s1_push_binds(bs, stk):
+    if (not pairp(bs)):
+        return stk
+    elif (pairp(head(bs)) and pairp(tail(head(bs)))):
+        return xa_air_l_s1_push_binds(tail(bs), cons(nth(1, head(bs)), stk))
+    else:
+        return xa_air_l_s1_push_binds(tail(bs), stk)
+
+# True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+# `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+# guards are pure tests of their operands that may be skipped for unchanged operands.
+def xa_air_l_s1_pure_p(stk):
+    if (stk is None):
+        return True
+    elif (not pairp(head(stk))):
+        return xa_air_l_s1_pure_p(tail(stk))
+    else:
+        e = head(stk)
+        hd = head(e)
+        hn = (symbol_to_string(hd) if (symbolp(hd) and (not (hd is None))) else "")
+        if (not al_truthy(xa_air_proper_list_p(e))):
+            return None
+        elif al_equal(hn, "quote"):
+            return xa_air_l_s1_pure_p(tail(stk))
+        elif al_equal(hn, "let"):
+            if pairp(tail(e)):
+                return xa_air_l_s1_pure_p(xa_air_l_s1_push_binds(nth(1, e), xa_append_fast(tail(tail(e)), tail(stk))))
+            else:
+                return None
+        elif (al_equal(hn, "") or al_equal(hn, "__xa_b_error")):
+            return None
+        elif (al_truthy(xa_air_l_cmod_in_str_list_p(hn, xa_air_l_cmod_guard_reserved_names())) or
+            ((al_len(hn) > 10) and al_equal(al_sub(hn, 0, 10), "__xa_recg_"))):
+            return xa_air_l_s1_pure_p(xa_append_fast(tail(e), tail(stk)))
+        else:
+            return None
+
+# True when symbol `sym` occurs anywhere in the trees of worklist `stk`.
+def xa_air_l_s1_mentions_p(stk, sym_2):
+    if (stk is None):
+        return None
+    elif al_eq(head(stk), sym_2):
+        return True
+    elif pairp(head(stk)):
+        return xa_air_l_s1_mentions_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), sym_2)
+    else:
+        return xa_air_l_s1_mentions_p(tail(stk), sym_2)
+
+# Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
+def xa_air_l_s1_peel(e, acc):
+    if (pairp(e) and
+        al_truthy(xa_air_proper_list_p(e)) and
+        al_num_eq(xa_list_len(e), 4) and
+        al_eq(head(e), sym("if")) and
+        al_truthy(xa_air_l_s1_err_p(nth(3, e)))):
+        return xa_air_l_s1_peel(nth(2, e), cons(nth(1, e), acc))
+    else:
+        return cons(reverse(acc), e)
+
+# Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
+def xa_air_l_s1_wrap(rgs, core):
+    if (rgs is None):
+        return core
+    else:
+        return xa_air_l_s1_wrap(tail(rgs), [sym("if"), head(rgs), core, [sym("__xa_b_error"), "Runtime type error\n"]])
+
+# Per-parameter flags: the parameter's name occurs in some guard.
+def xa_air_l_s1_mask(names, gs, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_s1_mask(tail(names), gs, cons(xa_air_l_s1_mentions_p(gs, string_to_symbol(head(names))), acc))
+
+# Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
+def xa_air_l_s1_pick(xs, mask, acc):
+    if (mask is None):
+        return reverse(acc)
+    elif al_truthy(head(mask)):
+        return xa_air_l_s1_pick((tail(xs) if pairp(xs) else None), tail(mask), acc)
+    else:
+        return xa_air_l_s1_pick((tail(xs) if pairp(xs) else None), tail(mask), cons((head(xs) if pairp(xs) else None), acc))
+
+# Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
+def xa_air_l_s1_names(params, raw_pnames):
+    if (pairp(raw_pnames) and al_num_eq(xa_list_len(raw_pnames), xa_list_len(params))):
+        return raw_pnames
+    else:
+        return xa_air_l_s1_col(params, 0, None)
+
+# Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
+def xa_air_l_s1_col(ps, i, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_s1_col(tail(ps), i, cons(xa_air_l_nth_or_nil(head(ps), i), acc))
+
+# Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+# `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+# guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+# definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+def xa_air_l_s1_plan(fname, body, params, raw_pnames, ptys, sq, is_main):
+    if (al_truthy(is_main) or
+        (not ((sq is None) or al_num_eq(al_len(sq), 0))) or
+        (not pairp(body)) or
+        (not (tail(body) is None))):
+        return None
+    else:
+        pc = xa_air_l_s1_peel(head(body), None)
+        gs = head(pc)
+        names = xa_air_l_s1_names(params, raw_pnames)
+        gmask = (None if (gs is None) else xa_air_l_s1_mask(names, gs, None))
+        if ((gs is None) or
+            (not al_truthy(xa_air_l_has_nonnil_p(gmask))) or
+            (not al_truthy(xa_air_l_s1_pure_p(gs))) or
+            (not al_truthy(xa_air_l_s1_mentions_p([tail(pc)], string_to_symbol(fname))))):
+            return None
+        else:
+            return cons(
+                [xa_air_l_s1_wrap(reverse(gs), [sym("__xa_self_hdr"), tail(pc)])],
+                [sym("self1"), gmask, names, ptys, xa_air_l_s1_col(params, 2, None), None, None, None]
+            )
+
+# SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
+def xa_air_l_s1_env_vals(names, env, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        v = xa_sb_get_val(head(names), env)
+        if stringp(v):
+            return xa_air_l_s1_env_vals(tail(names), env, cons(v, acc))
+        else:
+            return sym("bad")
+
+# `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
+def xa_air_l_s1_specs(names, ptys, facts, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_s1_specs(tail(names), (tail(ptys) if pairp(ptys) else None), (tail(facts) if pairp(facts) else None), cons(
+            (
+                [head(names), "f64", None]
+                if (pairp(ptys) and al_equal(head(ptys), "f64"))
+                else [head(names), "val", (head(facts) if pairp(facts) else None)]
+            ),
+            acc
+        ))
+
+# Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`.
+def xa_air_l_s1_km_copy(v, nv, st):
+    km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+    hit = (None if (km is None) else xa_sb_get_val(v, km))
+    return xa_air_l_sacc_copy(
+        v,
+        nv,
+        (st if (hit is None) else xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)))
+    )
+
+# Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+# the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+def xa_air_l_s1_own_copy(names, olds, news, st):
+    if ((names is None) or (olds is None) or (news is None)):
+        return st
+    else:
+        return xa_air_l_s1_own_copy(tail(names), tail(olds), tail(news), xa_air_l_s1_km_copy(head(olds), head(news), xa_air_l_refine_own_copy(head(names), head(olds), head(news), st)))
+
+# Environment with each name rebound to its new SSA value.
+def xa_air_l_s1_rebind(names, news, env):
+    if ((names is None) or (news is None)):
+        return env
+    else:
+        return xa_air_l_s1_rebind(tail(names), tail(news), xa_sb_put(head(names), head(news), env))
+
+# Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+# unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+# in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+# `core` lowers in place.
+def xa_air_l_s1_open(x, env, in_tail, want_mv, kstk, st):
+    plan = xa_air_l_st_self1(st)
+    vals = (sym("bad") if (plan is None) else xa_air_l_s1_env_vals(nth(2, plan), env, None))
+    if (al_eq(vals, sym("bad")) or
+        (not al_truthy(in_tail)) or
+        (xa_air_l_st_adepth(st) > 0) or
+        (not (xa_air_l_st_cstack(st) is None)) or
+        (not (nth(5, plan) is None))):
+        return xa_air_l_eval(x, env, in_tail, want_mv, kstk, st)
+    else:
+        gm = nth(1, plan)
+        ngv = xa_air_l_s1_pick(vals, gm, None)
+        ngt = xa_air_l_s1_pick(nth(3, plan), gm, None)
+        ngn = xa_air_l_s1_pick(nth(2, plan), gm, None)
+        cr = xa_air_l_rcc_conv_args(ngv, ngt, st, None)
+        br = xa_air_l_fresh_blk("s1_", tail(cr))
+        st1 = xa_air_l_close_blk(
+            xa_air_mk_term("jump", [[sym("blk-ref"), head(br), head(cr)]], None, None),
+            tail(br)
+        )
+        pr = xa_air_l_fresh_vals_loop("s1p_", xa_list_len(ngv), st1, None)
+        bxr = xa_air_l_rcc_box_names(head(pr), ngt, tail(pr), None)
+        st2 = xa_air_l_open_blk(
+            head(br),
+            xa_air_l_s1_specs(head(pr), ngt, xa_air_l_s1_pick(nth(4, plan), gm, None), None),
+            None,
+            tail(bxr)
+        )
+        st3 = xa_air_l_s1_own_copy(ngn, ngv, head(bxr), xa_air_l_rcc_emit_boxes(head(pr), head(bxr), ngt, st2))
+        gvals = xa_air_l_s1_pick_set(vals, gm, None)
+        return xa_air_l_eval(x, xa_air_l_s1_rebind(ngn, head(bxr), env), in_tail, want_mv, kstk, xa_air_l_st_set_self1(
+            st3,
+            [sym("self1"), gm, nth(2, plan), nth(3, plan), nth(4, plan), head(br), gvals, None]
+        ))
+
+# Elements of `xs` at the positions `mask` sets, nil at the others.
+def xa_air_l_s1_pick_set(xs, mask, acc):
+    if (mask is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_s1_pick_set((tail(xs) if pairp(xs) else None), tail(mask), cons((head(xs) if (al_truthy(head(mask)) and pairp(xs)) else None), acc))
+
+# True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
+def xa_air_l_s1_verbatim_p(vnames, gvals, mask):
+    if (mask is None):
+        return True
+    elif (not pairp(vnames)):
+        return None
+    elif (al_truthy(head(mask)) and
+        (not (stringp(head(vnames)) and al_equal(head(vnames), head(gvals))))):
+        return None
+    else:
+        return xa_air_l_s1_verbatim_p(tail(vnames), (tail(gvals) if pairp(gvals) else None), tail(mask))
+
+# Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+# guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+def xa_air_l_s1_self_jump(vnames, cvargs, self_tgt, st):
+    plan = xa_air_l_st_self1(st)
+    if ((not (plan is None)) and
+        stringp(nth(5, plan)) and
+        al_truthy(xa_air_l_s1_verbatim_p(vnames, nth(6, plan), nth(1, plan)))):
+        return xa_air_l_close_blk(
+            xa_air_mk_term(
+                "jump",
+                [[sym("blk-ref"), nth(5, plan), xa_air_l_s1_pick(cvargs, nth(1, plan), None)]],
+                None,
+                None
+            ),
+            xa_air_l_st_set_self1(st, xa_append_fast(xa_air_l_cw_first_n(plan, 7, None), [True]))
+        )
+    else:
+        return xa_air_l_close_blk(
+            xa_air_mk_term("jump", [[sym("blk-ref"), self_tgt, cvargs]], None, None),
+            xa_air_l_st_set_loophdr(st)
+        )
+
+# Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
+def xa_air_l_s1_mark_hdr(raw_blks, plan):
+    if ((plan is None) or (not al_truthy(nth(7, plan)))):
+        return raw_blks
+    else:
+        return xa_air_l_s1_mark_loop(raw_blks, nth(5, plan), None)
+
+# Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
+def xa_air_l_s1_mark_loop(bs, nm, acc):
+    if (bs is None):
+        return reverse(acc)
+    else:
+        b = head(bs)
+        return xa_air_l_s1_mark_loop(tail(bs), nm, cons(
+            (
+                [nth(0, b), nth(1, b), nth(2, b), nth(3, b), cons("loop-header", nth(4, b))]
+                if al_equal(nth(0, b), nm)
+                else b
+            ),
+            acc
+        ))
 
 # Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
 # self-recursion divergence bit 64) and record intra-module callees.

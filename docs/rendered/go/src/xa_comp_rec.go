@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -82,6 +83,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -723,14 +725,23 @@ func xaRecGuardFields(fields any, v any, mode any, ctx any, acc any, nreq any, o
 		f := alHead(fields)
 		qk := []any{alSym("quote"), alSym(alHead(f))}
 		req := nth(1, f)
-		g := xaRecFieldGuard(xaRecFieldCode(nth(2, f)), mode, ctx)
+		fc := xaRecFieldCode(nth(2, f))
+		g := xaRecFieldGuard(fc, mode, ctx)
 		if alTruthy(req) {
 			return xaRecGuardFields(
 				alTail(fields),
 				v,
 				mode,
 				ctx,
-				func() any { if (g == nil) { return alCons([]any{alSym("__xa_b_map-has"), v, qk}, acc) }; return alCons(xaRecFieldRead(v, qk, g), alCons([]any{alSym("__xa_b_map-has"), v, qk}, acc)) }(),
+				func() any {
+					if (g == nil) {
+						return alCons([]any{alSym("__xa_b_map-has"), v, qk}, acc)
+					} else if alTruthy(xaRecNonnilCodeP(fc)) {
+						return alCons(xaRecFieldRead(v, qk, g), acc)
+					} else {
+						return alCons(xaRecFieldRead(v, qk, g), alCons([]any{alSym("__xa_b_map-has"), v, qk}, acc))
+					}
+				}(),
 				(nreq + 1),
 				opts,
 				openP,
@@ -747,6 +758,52 @@ func xaRecGuardFields(fields any, v any, mode any, ctx any, acc any, nreq any, o
 				openP,
 			)
 		}
+	}
+}
+
+// True for a field type code whose runtime guard rejects `nil` (so a missing key, which `map-get` reads as `nil`, fails
+// it): the non-nullable primitive kinds, records, and the plain-vector shapes (structs, tuples, `pvec`, length-indexed
+// vectors), each of whose checks starts with a kind test `nil` never passes. `sym`, `list`, `bool`, `any`, symbol
+// literals, `opt:` codes and unions may accept `nil` and keep their separate `map-has` presence test.
+func xaRecNonnilCodeP(fc any) any {
+	if alEqual(fc, 1) {
+		return true
+	} else if (!stringp(fc)) {
+		return nil
+	} else if alTruthy(xaTypRecCodeP(fc)) {
+		return true
+	} else if (((alLen(fc) >= 7) && alTruthy(stringEqAt(fc, 0, "struct:"))) ||
+		((alLen(fc) >= 4) && alTruthy(stringEqAt(fc, 0, "tup:"))) ||
+		alEqual(fc, "pvec")) {
+		return true
+	} else if (!(xaAirLVnSpec(fc) == nil)) {
+		return true
+	} else {
+		return xaAirLCmodInStrListP(
+			fc,
+			[]any{
+				"i64",
+				"int",
+				"integer",
+				"num",
+				"number",
+				"f64",
+				"str",
+				"pair",
+				"fn",
+				"vec",
+				"map",
+				"slice",
+				"strbuf",
+				"pid",
+				"future",
+				"i64-vec",
+				"f64-vec",
+				"f32-vec",
+				"i32-vec",
+				"u8-vec",
+			},
+		)
 	}
 }
 
@@ -1591,6 +1648,370 @@ func xaRecRefScanItems(items any, stk any) any {
 		return xaRecRefScanItems(alTail(items), alCons(alHead(reverse(alHead(items))), stk))
 	} else {
 		return xaRecRefScanItems(alTail(items), stk)
+	}
+}
+
+// Body-wrapping guard `g` of record-typed parameter `p` prefixed by an inline `mapp` test: the predicate call proves
+// nothing to AIR lowering, while the `mapp` conjunct refines `p` to kind `map` for the whole guarded body, so every
+// `get`/`put` on the parameter takes the inline HAMT path. Any other guard is returned unchanged.
+func xaRecParamGuardRefine(p any, pt any, g any) any {
+	if ((!(g == nil)) && alTruthy(xaTypRecCodeP(pt))) {
+		return []any{alSym("and"), []any{alSym("__xa_b_mapp"), p}, g}
+	} else {
+		return g
+	}
+}
+
+// True for a closed-world record kind (see `xa-air-l-cw-*`): `(M "<canon>")` for a value that passed, or provably
+// satisfies, the record predicate of canonical text `canon`, or `(L (key . kind) ...)` for a map built by a literal
+// `(map)` / keyword `map-put` chain holding exactly those distinct keys. Both are maps; a guard is never `L`.
+func xaRecCwKP(k any) any {
+	return (pairp(k) && (alEq(alHead(k), alSym("m")) || alEq(alHead(k), alSym("l"))))
+}
+
+// Closed-world kind every value passing the record field guard of field type code `fc` has (mirroring
+// `xa-rec-field-guard`): `'any` when the field has no guard, the AIR kind of a primitive guard, `(M canon)` for a
+// nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
+// `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
+func xaRecCwFkind(fc any) any {
+	if (stringp(fc) && (alLen(fc) >= 5) && alTruthy(stringEqAt(fc, 0, "opt:"))) {
+		ik := xaRecCwFkindNonopt(xaAirLStripOptPfx(fc))
+		if (alEq(ik, alSym("any")) || alEq(ik, alSym("none")) || alEqual(ik, "list")) {
+			return ik
+		} else {
+			return alCons(alSym("o"), ik)
+		}
+	} else {
+		return xaRecCwFkindNonopt(fc)
+	}
+}
+
+// `xa-rec-cw-fkind` of a code without an `opt:` prefix.
+func xaRecCwFkindNonopt(fc any) any {
+	if (alEqual(fc, 0) || (fc == nil) || alEqual(fc, "bool")) {
+		return alSym("any")
+	} else if alEqual(fc, 1) {
+		return "fix"
+	} else if alTruthy(xaTypRecCodeP(fc)) {
+		return []any{alSym("m"), xaRecCodeCanon(fc)}
+	} else if (!stringp(fc)) {
+		return alSym("none")
+	} else if alTruthy(xaAirLCmodInStrListP(
+		fc,
+		[]any{
+			"i64",
+			"int",
+			"integer",
+			"f64",
+			"str",
+			"sym",
+			"pair",
+			"list",
+			"map",
+			"fn",
+			"i64-vec",
+			"f64-vec",
+			"f32-vec",
+			"i32-vec",
+			"u8-vec",
+		},
+	)) {
+		return xaAirLGuardKindSym(fc)
+	} else {
+		return alSym("none")
+	}
+}
+
+// Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
+func xaRecCwFields(canon any) any {
+	pr := xaRecParse(xaRecCodeTree(alCat("rec:", canon)))
+	return alCons(xaRecPOpen(pr), xaRecCwFieldsLoop(xaRecPFields(pr), nil))
+}
+
+// Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
+func xaRecCwFieldsLoop(fs any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fs)
+		return xaRecCwFieldsLoop(
+			alTail(fs),
+			alCons([]any{alHead(f), nth(1, f), xaRecCwFkind(xaRecFieldCode(nth(2, f)))}, acc),
+		)
+	}
+}
+
+// True when a value of kind `vk` passes a field guard of closed-world kind `fk`.
+func xaRecCwValOkP(vk any, fk any) any {
+	if alEq(fk, alSym("any")) {
+		return true
+	} else if alEq(fk, alSym("none")) {
+		return nil
+	} else {
+		return xaAirLCwSatP(vk, fk)
+	}
+}
+
+// Entry `(key . kind)` of key `k` in a literal kind's entry list, else nil.
+func xaRecCwEnt(k any, ents any) any {
+	if (ents == nil) {
+		return nil
+	} else if alEqual(alHead(alHead(ents)), k) {
+		return alHead(ents)
+	} else {
+		return xaRecCwEnt(k, alTail(ents))
+	}
+}
+
+// Field `(key req fkind)` of key `k` in a closed-world field list, else nil.
+func xaRecCwField(k any, fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if alEqual(alHead(alHead(fs)), k) {
+		return alHead(fs)
+	} else {
+		return xaRecCwField(k, alTail(fs))
+	}
+}
+
+// True when the literal entries `ents` satisfy every field of `fs`: a required field present, and each present field's
+// value kind passing its guard.
+func xaRecCwLitFieldsOkP(fs any, ents any) any {
+	if (fs == nil) {
+		return true
+	} else {
+		f := alHead(fs)
+		hit := xaRecCwEnt(alHead(f), ents)
+		if (hit == nil) {
+			if alTruthy(nth(1, f)) {
+				return nil
+			} else {
+				return xaRecCwLitFieldsOkP(alTail(fs), ents)
+			}
+		} else if alTruthy(xaRecCwValOkP(alTail(hit), nth(2, f))) {
+			return xaRecCwLitFieldsOkP(alTail(fs), ents)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when every literal key is a declared field (the exactness a closed record's predicate checks).
+func xaRecCwLitKeysInP(ents any, fs any) any {
+	if (ents == nil) {
+		return true
+	} else if (xaRecCwField(alHead(alHead(ents)), fs) == nil) {
+		return nil
+	} else {
+		return xaRecCwLitKeysInP(alTail(ents), fs)
+	}
+}
+
+// True when every map of literal kind `lk` passes the record predicate of `canon`.
+func xaRecCwLitSatP(lk any, canon any) any {
+	tb := xaRecCwFields(canon)
+	return alAnd(
+		xaRecCwLitFieldsOkP(alTail(tb), alTail(lk)),
+		func() any {
+			return alOr(alHead(tb), func() any { return xaRecCwLitKeysInP(alTail(lk), alTail(tb)) })
+		},
+	)
+}
+
+// True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
+// satisfying it. Distinct canonical texts are never related, so any other shape keeps its guard.
+func xaRecCwSatP(k any, g any) any {
+	if alEqual(k, g) {
+		return true
+	} else if (!(alEq(alHead(g), alSym("m")))) {
+		return nil
+	} else if (pairp(k) && alEq(alHead(k), alSym("l"))) {
+		return xaRecCwLitSatP(k, nth(1, g))
+	} else {
+		return nil
+	}
+}
+
+// Upper bound of two closed-world kinds at least one of which is a record kind: a literal joins the record it
+// satisfies, and every other mix widens to plain `map` (joined on with the other side).
+func xaRecCwJoinAny(a any, b any) any {
+	if (!alTruthy(xaRecCwKP(b))) {
+		return xaAirLCwJoinNonopt("map", b)
+	} else if (!alTruthy(xaRecCwKP(a))) {
+		return xaAirLCwJoinNonopt(a, "map")
+	} else if alEqual(a, b) {
+		return a
+	} else if (alEq(alHead(a), alSym("m")) &&
+		alEq(alHead(b), alSym("l")) &&
+		alTruthy(xaRecCwLitSatP(b, nth(1, a)))) {
+		return a
+	} else if (alEq(alHead(b), alSym("m")) &&
+		alEq(alHead(a), alSym("l")) &&
+		alTruthy(xaRecCwLitSatP(a, nth(1, b)))) {
+		return b
+	} else {
+		return "map"
+	}
+}
+
+// Keyword name of a quoted keyword literal argument AST (`':k` -> `":k"`), else nil.
+func xaRecCwQkey(x any) any {
+	if alTruthy(xaRecKwLitP(x)) {
+		return xaRecKwName(nth(1, x))
+	} else {
+		return nil
+	}
+}
+
+// Closed-world frame of a builtin call: `(rput key bn)` for `put`/`map-put` with a quoted keyword key, `(rget key bn)`
+// for a 2-argument `get`/`map-get` with one, `(rlit keys)` for a keyword-keyed `map` literal (or the empty
+// `(make-map)` its sugar expands from), else `(bi bn argc)`.
+func xaRecCwBiFrame(bn any, args any, argc any) any {
+	if (alEqual(argc, 3) &&
+		(alEqual(bn, "put") || alEqual(bn, "map-put")) &&
+		(!(xaRecCwQkey(nth(1, args)) == nil))) {
+		return []any{alSym("rput"), xaRecCwQkey(nth(1, args)), bn}
+	} else if (alEqual(argc, 2) &&
+		(alEqual(bn, "get") || alEqual(bn, "map-get")) &&
+		(!(xaRecCwQkey(nth(1, args)) == nil))) {
+		return []any{alSym("rget"), xaRecCwQkey(nth(1, args)), bn}
+	} else if (alEqual(argc, 0) && alEqual(bn, "make-map")) {
+		return []any{alSym("rlit"), nil}
+	} else if (alEqual(bn, "map") && (!(alEq(xaRecCwLitKeys(args, nil), alSym("bad"))))) {
+		return []any{alSym("rlit"), xaRecCwLitKeys(args, nil)}
+	} else {
+		return []any{alSym("bi"), bn, argc}
+	}
+}
+
+// Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
+// the arguments pair up.
+func xaRecCwLitKeys(args any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else if ((!pairp(args)) || (!pairp(alTail(args))) || (xaRecCwQkey(alHead(args)) == nil)) {
+		return alSym("bad")
+	} else {
+		return xaRecCwLitKeys(alTail(alTail(args)), alCons(xaRecCwQkey(alHead(args)), acc))
+	}
+}
+
+// Literal kind of the entries `keys` with value kinds at the odd positions of `kinds` (push order), inserted in order
+// like the `map-put` chain the literal lowers to, so a repeated key keeps its last value.
+func xaRecCwLitKind(keys any, kinds any, ents any) any {
+	if ((keys == nil) || (!pairp(kinds)) || (!pairp(alTail(kinds)))) {
+		return alCons(alSym("l"), ents)
+	} else {
+		return xaRecCwLitKind(
+			alTail(keys),
+			alTail(alTail(kinds)),
+			xaAppendFast(
+				xaRecCwDropEnt(alHead(keys), ents, nil),
+				[]any{alCons(alHead(keys), xaAirLCwK1(nth(1, kinds)))},
+			),
+		)
+	}
+}
+
+// Kind of a keyword `put` of a value of kind `kv` under key `k` into a map of kind `k0`: a record stays itself when the
+// value passes the field's guard (or the key is an extra key of an open record), a literal records the entry, and
+// anything else takes the builtin's own result kind.
+func xaRecCwPutKind(k any, bn any, ks any, ctx any) any {
+	k0 := alHead(ks)
+	kv := nth(2, ks)
+	if alEq(k0, alSym("bot")) {
+		return alSym("bot")
+	} else if (pairp(k0) && alEq(alHead(k0), alSym("m"))) {
+		tb := xaRecCwFieldsMemo(nth(1, k0), ctx)
+		f := xaRecCwField(k, alTail(tb))
+		if (f == nil) {
+			if alTruthy(alHead(tb)) {
+				return k0
+			} else {
+				return "map"
+			}
+		} else if alTruthy(xaRecCwValOkP(kv, nth(2, f))) {
+			return k0
+		} else {
+			return "map"
+		}
+	} else if (pairp(k0) && alEq(alHead(k0), alSym("l"))) {
+		return alCons(alSym("l"), xaAppendFast(xaRecCwDropEnt(k, alTail(k0), nil), []any{alCons(k, kv)}))
+	} else {
+		return xaAirLCwBiKind(bn, 3, ks)
+	}
+}
+
+// Literal entries without key `k`.
+func xaRecCwDropEnt(k any, ents any, acc any) any {
+	if (ents == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(alHead(ents)), k) {
+		return xaRecCwDropEnt(k, alTail(ents), acc)
+	} else {
+		return xaRecCwDropEnt(k, alTail(ents), alCons(alHead(ents), acc))
+	}
+}
+
+// Kind of a keyword `get` of key `k` from a map of kind `k0`: a required record field's guard kind (nullable for an
+// optional field), a literal entry's kind (`nil` when absent), else the builtin's own result kind.
+func xaRecCwGetKind(k any, bn any, ks any, ctx any) any {
+	k0 := alHead(ks)
+	if alEq(k0, alSym("bot")) {
+		return alSym("bot")
+	} else if (pairp(k0) && alEq(alHead(k0), alSym("m"))) {
+		f := xaRecCwField(k, alTail(xaRecCwFieldsMemo(nth(1, k0), ctx)))
+		if ((f == nil) || alEq(nth(2, f), alSym("any")) || alEq(nth(2, f), alSym("none"))) {
+			return alSym("none")
+		} else if alTruthy(nth(1, f)) {
+			return nth(2, f)
+		} else {
+			return xaAirLCwJoin("nil", nth(2, f))
+		}
+	} else if (pairp(k0) && alEq(alHead(k0), alSym("l"))) {
+		e := xaRecCwEnt(k, alTail(k0))
+		if (e == nil) {
+			return "nil"
+		} else {
+			return alTail(e)
+		}
+	} else {
+		return xaAirLCwBiKind(bn, 2, ks)
+	}
+}
+
+// Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
+// context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
+func xaRecCwStep(fr any, vs any, ctx any) any {
+	if alEq(alHead(fr), alSym("rlit")) {
+		pr := xaAirLCwTake(vs, alWrap((2 * xaListLen(nth(1, fr)))), nil)
+		return alCons(alCons(xaRecCwLitKind(nth(1, fr), alHead(pr), nil), alTail(pr)), ctx)
+	} else {
+		putP := alEq(alHead(fr), alSym("rput"))
+		pr := xaAirLCwTake(vs, func() any { if alTruthy(putP) { return 3 }; return 2 }(), nil)
+		ks := xaAirLCwK1All(alHead(pr), nil)
+		k0 := alHead(ks)
+		ctx1 := func() any { if (pairp(k0) && alEq(alHead(k0), alSym("m"))) { return xaRecCwMemoFill(nth(1, k0), ctx) }; return ctx }()
+		return alCons(alCons(func() any { if alTruthy(putP) { return xaRecCwPutKind(nth(1, fr), nth(2, fr), ks, ctx1) }; return xaRecCwGetKind(nth(1, fr), nth(2, fr), ks, ctx1) }(), alTail(pr)), ctx1)
+	}
+}
+
+// Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent.
+func xaRecCwFieldsMemo(canon any, ctx any) any {
+	hit := xaSbGetVal(canon, alVecRef(ctx, 9))
+	if (hit == nil) {
+		return xaRecCwFields(canon)
+	} else {
+		return hit
+	}
+}
+
+// Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
+func xaRecCwMemoFill(canon any, ctx any) any {
+	if alTruthy(xaSbHasP(canon, alVecRef(ctx, 9))) {
+		return ctx
+	} else {
+		return xaAirLCwCtxSet(ctx, 9, xaSbPut(canon, xaRecCwFields(canon), alVecRef(ctx, 9)))
 	}
 }
 

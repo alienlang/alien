@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Wave-T17 RT-2: closed-world record guard elision is exact. A `def-` record helper reached with an unproven plain map
+;; (an untyped caller) keeps its record guard, so a missing field, an extra key, a wrong field type or a `put` of a
+;; dynamic value still traps, while helpers reached only through satisfying literals and record-preserving `put`s run
+;; guard-free and compute the same results.
+(type R2 (record (:a i64) (:b i64)))
+(type Op (record (:a i64) (:b i64) &open))
+(def- hide (x) (car (list x)))
+(def- try1 (f) (!try) (xa-try f))
+(def- getb ((r R2)) -> i64 (get r ':b))
+(def- via (m) (getb m))
+(def- getb2 ((r R2)) (get r ':b))
+(def- setb ((r R2) v) (getb2 (put r ':b v)))
+(def- proven ((r R2)) -> i64 (fx+ (get r ':a) (get r ':b)))
+(def- step ((r R2)) -> R2 (put (put r ':a (fx+ (get r ':a) 1)) ':b (fx* (get r ':b) 2)))
+(def- opn ((r Op)) (len r))
+(def- opn2 ((r Op)) (len r))
+(def main () (!try)
+  (list (proven (map ':b 2 ':a 1))
+        (proven (step (step (map ':a 1 ':b 2))))
+        (getb (map ':a 1 ':b 2))
+        (via (map ':a 1 ':b 5))
+        (try1 (lambda () (via (map ':a 1))))
+        (try1 (lambda () (via (map ':a 1 ':b 2 ':c 3))))
+        (try1 (lambda () (via (map ':a 1 ':b "x"))))
+        (try1 (lambda () (via (put (map ':a 1 ':b 2) ':b nil))))
+        (try1 (lambda () (via (hide 7))))
+        (setb (map ':a 1 ':b 2) 9)
+        (try1 (lambda () (setb (map ':a 1 ':b 2) (hide "x"))))
+        (opn (put (map ':a 1 ':b 2 ':z "extra") ':z 'kept))
+        (try1 (lambda () (opn (hide (map ':a 1)))))
+        (opn2 (put (map ':a 1 ':b 2) ':y 'k))))

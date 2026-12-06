@@ -1359,10 +1359,7 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
             else xa_air_l_rcc_conv_args(head(pgr), head(rcc), tail(pgr), None)
         )
         cvargs = head(sr)
-        __th_1 = tail(sr)
-        __th_2 = xa_air_l_st_set_loophdr(__th_1)
-        __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), self_tgt, cvargs]], None, None), __th_2)
-        return xa_air_l_cont([sym("term")], kstk, __th_3)
+        return xa_air_l_cont([sym("term")], kstk, xa_air_l_s1_self_jump(vnames, cvargs, self_tgt, tail(sr)))
     elif (pairp(xa_air_l_nth_or_nil(data, 8)) and
         al_num_eq(retcnt, 1) and
         (rcc is None) and

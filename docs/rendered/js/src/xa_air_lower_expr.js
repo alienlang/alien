@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -221,6 +221,8 @@ function xaAirLEvalCallLiteral(expr, hd, hn, argc, c0, args, env, fnSigs, inTail
         st
       );
     }
+  } else if (((c0 === 95n) && al_equal(hn, "__xa_self_hdr") && (argc === 1n))) {
+    return xaAirLS1Open(head(args), env, inTail, wantMv, kstk, st);
   } else if (((c0 === 95n) && al_equal(hn, "__xa_lam_ret"))) {
     const nr = xaAirLEmitNil(st);
     return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
@@ -735,6 +737,34 @@ function xaAirLUniqBind(st, nm, v) {
     return xaAirLStSetFbipAt(st, 3n, mapDel(um, xaAirLUniqKey(nm, v)));
   } else {
     return st;
+  }
+}
+
+/**
+ * Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+ * branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+ * so a guarded record parameter refined to kind `map` still updates in place.
+ */
+function xaAirLRefineOwnCopy(sym_2, v, nv, st) {
+  const fb = xaAirLStFbip(st);
+  const rm = xaAirLNthOrNil(fb, 0n);
+  const mm = xaAirLNthOrNil(fb, 1n);
+  const um = xaAirLNthOrNil(fb, 3n);
+  const uk = xaAirLUniqKey(sym_2, v);
+  const st1 = (
+    ((!(rm === null)) && al_truthy(xaSbHasP(v, rm)))
+      ? xaAirLStSetFbipAt(st, 0n, xaSbPut(nv, true, rm))
+      : st
+  );
+  const st2 = (
+    ((!(mm === null)) && al_truthy(xaSbHasP(v, mm)))
+      ? xaAirLStSetFbipAt(st1, 1n, xaSbPut(nv, true, mm))
+      : st1
+  );
+  if (((!(um === null)) && al_truthy(xaSbHasP(uk, um)))) {
+    return xaAirLStSetFbipAt(st2, 3n, xaSbPut(xaAirLUniqKey(sym_2, nv), xaSbGetVal(uk, um), um));
+  } else {
+    return st2;
   }
 }
 
@@ -3031,6 +3061,7 @@ function xaAirLLowerDef(defItem, st) {
     const useBody0 = (al_truthy(hasPguards) ? hasPguards : (al_truthy(rawP) ? rawP : xaAirLParamsHaveFactsP(params)));
     const selfTgt = (al_truthy(useBody0) ? "body_0" : "entry");
     const sq = xaAirLScanSetqNames(body);
+    const s1 = xaAirLS1Plan(fname, body, params, rawPnames, ptys, sq, isMain);
     const eu0 = xaAirLSeedParamEnv(params, new Map(), new Map());
     const used0 = tail(eu0);
     const st0 = xaAirLStResetFn(
@@ -3100,13 +3131,20 @@ function xaAirLLowerDef(defItem, st) {
           return xaAirLStSetFbip(tail(prep), [rm, mm, km, um, null, xaAirLNthOrNil(fbipPnames, 2n)]);
         })()
     );
-    const res = xaAirLEvalSeq(body, head(prep), true, xaAirLRetcntCapacity(retcnt), null, stBody);
+    const res = xaAirLEvalSeq(
+      ((s1 === null) ? body : head(s1)),
+      head(prep),
+      true,
+      xaAirLRetcntCapacity(retcnt),
+      null,
+      ((s1 === null) ? stBody : xaAirLStSetSelf1(stBody, tail(s1)))
+    );
     const vres = head(res);
     const st2 = tail(res);
     if (al_eq(head(vres), sym("err"))) {
       return cons(xaAirErr(nth(1n, vres)), st2);
     } else {
-      const rawBlks = reverse(xaAirLStFblks(st2));
+      const rawBlks = xaAirLS1MarkHdr(reverse(xaAirLStFblks(st2)), xaAirLStSelf1(st2));
       const bi = xaAirLBuildBlksLoop(rawBlks, 0n, xaAirLStLoophdr(st2), selfTgt, null, new Map(), null, 0n, new Map());
       const rets = (
         ((!(rcc === null)) && al_equal(tail(rcc), "f64"))
@@ -3168,6 +3206,333 @@ function xaAirLLowerDefsLoop(defs, st, acc) {
     } else {
       return xaAirLLowerDefsLoop(tail(defs), st1, cons(tail(fres), acc));
     }
+  }
+}
+
+/** True for the failure arm every synthesized parameter guard ends in. */
+function xaAirLS1ErrP(e) {
+  return al_equal(e, [sym("__xa_b_error"), "Runtime type error\n"]);
+}
+
+/** Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`. */
+function xaAirLS1PushBinds(bs, stk) {
+  if ((!pairp(bs))) {
+    return stk;
+  } else if ((pairp(head(bs)) && pairp(tail(head(bs))))) {
+    return xaAirLS1PushBinds(tail(bs), cons(nth(1n, head(bs)), stk));
+  } else {
+    return xaAirLS1PushBinds(tail(bs), stk);
+  }
+}
+
+/**
+ * True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+ * `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+ * guards are pure tests of their operands that may be skipped for unchanged operands.
+ */
+function xaAirLS1PureP(stk) {
+  if ((stk === null)) {
+    return true;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirLS1PureP(tail(stk));
+  } else {
+    const e = head(stk);
+    const hd = head(e);
+    const hn = ((symbolp(hd) && (!(hd === null))) ? symbolToString(hd) : "");
+    if ((!al_truthy(xaAirProperListP(e)))) {
+      return null;
+    } else if (al_equal(hn, "quote")) {
+      return xaAirLS1PureP(tail(stk));
+    } else if (al_equal(hn, "let")) {
+      if (pairp(tail(e))) {
+        return xaAirLS1PureP(xaAirLS1PushBinds(nth(1n, e), xaAppendFast(tail(tail(e)), tail(stk))));
+      } else {
+        return null;
+      }
+    } else if ((al_equal(hn, "") || al_equal(hn, "__xa_b_error"))) {
+      return null;
+    } else if ((al_truthy(xaAirLCmodInStrListP(hn, xaAirLCmodGuardReservedNames())) ||
+      ((al_len(hn) > 10n) && al_equal(al_sub(hn, 0n, 10n), "__xa_recg_")))) {
+      return xaAirLS1PureP(xaAppendFast(tail(e), tail(stk)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when symbol `sym` occurs anywhere in the trees of worklist `stk`. */
+function xaAirLS1MentionsP(stk, sym_2) {
+  if ((stk === null)) {
+    return null;
+  } else if (al_eq(head(stk), sym_2)) {
+    return true;
+  } else if (pairp(head(stk))) {
+    return xaAirLS1MentionsP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), sym_2);
+  } else {
+    return xaAirLS1MentionsP(tail(stk), sym_2);
+  }
+}
+
+/** Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`. */
+function xaAirLS1Peel(e, acc) {
+  if ((pairp(e) &&
+    al_truthy(xaAirProperListP(e)) &&
+    (xaListLen(e) === 4n) &&
+    al_eq(head(e), sym("if")) &&
+    al_truthy(xaAirLS1ErrP(nth(3n, e))))) {
+    return xaAirLS1Peel(nth(2n, e), cons(nth(1n, e), acc));
+  } else {
+    return cons(reverse(acc), e);
+  }
+}
+
+/** Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them. */
+function xaAirLS1Wrap(rgs, core) {
+  if ((rgs === null)) {
+    return core;
+  } else {
+    return xaAirLS1Wrap(tail(rgs), [sym("if"), head(rgs), core, [sym("__xa_b_error"), "Runtime type error\n"]]);
+  }
+}
+
+/** Per-parameter flags: the parameter's name occurs in some guard. */
+function xaAirLS1Mask(names, gs, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLS1Mask(tail(names), gs, cons(xaAirLS1MentionsP(gs, stringToSymbol(head(names))), acc));
+  }
+}
+
+/** Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil). */
+function xaAirLS1Pick(xs, mask, acc) {
+  if ((mask === null)) {
+    return reverse(acc);
+  } else if (al_truthy(head(mask))) {
+    return xaAirLS1Pick((pairp(xs) ? tail(xs) : null), tail(mask), acc);
+  } else {
+    return xaAirLS1Pick((pairp(xs) ? tail(xs) : null), tail(mask), cons((pairp(xs) ? head(xs) : null), acc));
+  }
+}
+
+/** Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names. */
+function xaAirLS1Names(params, rawPnames) {
+  if ((pairp(rawPnames) && (xaListLen(rawPnames) === xaListLen(params)))) {
+    return rawPnames;
+  } else {
+    return xaAirLS1Col(params, 0n, null);
+  }
+}
+
+/** Column `i` of a list of parameter specs `(name type facts)` (nil where absent). */
+function xaAirLS1Col(ps, i, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLS1Col(tail(ps), i, cons(xaAirLNthOrNil(head(ps), i), acc));
+  }
+}
+
+/**
+ * Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+ * `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+ * guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+ * definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+ */
+function xaAirLS1Plan(fname, body, params, rawPnames, ptys, sq, isMain) {
+  if ((al_truthy(isMain) ||
+    (!((sq === null) || (al_len(sq) === 0n))) ||
+    (!pairp(body)) ||
+    (!(tail(body) === null)))) {
+    return null;
+  } else {
+    const pc = xaAirLS1Peel(head(body), null);
+    const gs = head(pc);
+    const names = xaAirLS1Names(params, rawPnames);
+    const gmask = ((gs === null) ? null : xaAirLS1Mask(names, gs, null));
+    if (((gs === null) ||
+      (!al_truthy(xaAirLHasNonnilP(gmask))) ||
+      (!al_truthy(xaAirLS1PureP(gs))) ||
+      (!(al_truthy(xaAirLS1MentionsP([tail(pc)], stringToSymbol(fname))))))) {
+      return null;
+    } else {
+      return cons(
+        [xaAirLS1Wrap(reverse(gs), [sym("__xa_self_hdr"), tail(pc)])],
+        [sym("self1"), gmask, names, ptys, xaAirLS1Col(params, 2n, null), null, null, null]
+      );
+    }
+  }
+}
+
+/** SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell. */
+function xaAirLS1EnvVals(names, env, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const v = xaSbGetVal(head(names), env);
+    if (stringp(v)) {
+      return xaAirLS1EnvVals(tail(names), env, cons(v, acc));
+    } else {
+      return sym("bad");
+    }
+  }
+}
+
+/** `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts. */
+function xaAirLS1Specs(names, ptys, facts, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLS1Specs(tail(names), (pairp(ptys) ? tail(ptys) : null), (pairp(facts) ? tail(facts) : null), cons(
+      (
+        (pairp(ptys) && al_equal(head(ptys), "f64"))
+          ? [head(names), "f64", null]
+          : [head(names), "val", (pairp(facts) ? head(facts) : null)]
+      ),
+      acc
+    ));
+  }
+}
+
+/** Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`. */
+function xaAirLS1KmCopy(v, nv, st) {
+  const km = xaAirLNthOrNil(xaAirLStFbip(st), 2n);
+  const hit = ((km === null) ? null : xaSbGetVal(v, km));
+  return xaAirLSaccCopy(v, nv, ((hit === null) ? st : xaAirLStSetFbipAt(st, 2n, xaSbPut(nv, hit, km))));
+}
+
+/**
+ * Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+ * the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+ */
+function xaAirLS1OwnCopy(names, olds, news, st) {
+  if (((names === null) || (olds === null) || (news === null))) {
+    return st;
+  } else {
+    return xaAirLS1OwnCopy(tail(names), tail(olds), tail(news), xaAirLS1KmCopy(head(olds), head(news), xaAirLRefineOwnCopy(head(names), head(olds), head(news), st)));
+  }
+}
+
+/** Environment with each name rebound to its new SSA value. */
+function xaAirLS1Rebind(names, news, env) {
+  if (((names === null) || (news === null))) {
+    return env;
+  } else {
+    return xaAirLS1Rebind(tail(names), tail(news), xaSbPut(head(names), head(news), env));
+  }
+}
+
+/**
+ * Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+ * unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+ * in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+ * `core` lowers in place.
+ */
+function xaAirLS1Open(x, env, inTail, wantMv, kstk, st) {
+  const plan = xaAirLStSelf1(st);
+  const vals = ((plan === null) ? sym("bad") : xaAirLS1EnvVals(nth(2n, plan), env, null));
+  if ((al_eq(vals, sym("bad")) ||
+    (!al_truthy(inTail)) ||
+    (xaAirLStAdepth(st) > 0n) ||
+    (!(xaAirLStCstack(st) === null)) ||
+    (!(nth(5n, plan) === null)))) {
+    return xaAirLEval(x, env, inTail, wantMv, kstk, st);
+  } else {
+    const gm = nth(1n, plan);
+    const ngv = xaAirLS1Pick(vals, gm, null);
+    const ngt = xaAirLS1Pick(nth(3n, plan), gm, null);
+    const ngn = xaAirLS1Pick(nth(2n, plan), gm, null);
+    const cr = xaAirLRccConvArgs(ngv, ngt, st, null);
+    const br = xaAirLFreshBlk("s1_", tail(cr));
+    const st1 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(br), head(cr)]], null, null), tail(br));
+    const pr = xaAirLFreshValsLoop("s1p_", xaListLen(ngv), st1, null);
+    const bxr = xaAirLRccBoxNames(head(pr), ngt, tail(pr), null);
+    const st2 = xaAirLOpenBlk(
+      head(br),
+      xaAirLS1Specs(head(pr), ngt, xaAirLS1Pick(nth(4n, plan), gm, null), null),
+      null,
+      tail(bxr)
+    );
+    const st3 = xaAirLS1OwnCopy(ngn, ngv, head(bxr), xaAirLRccEmitBoxes(head(pr), head(bxr), ngt, st2));
+    const gvals = xaAirLS1PickSet(vals, gm, null);
+    return xaAirLEval(x, xaAirLS1Rebind(ngn, head(bxr), env), inTail, wantMv, kstk, xaAirLStSetSelf1(
+      st3,
+      [sym("self1"), gm, nth(2n, plan), nth(3n, plan), nth(4n, plan), head(br), gvals, null]
+    ));
+  }
+}
+
+/** Elements of `xs` at the positions `mask` sets, nil at the others. */
+function xaAirLS1PickSet(xs, mask, acc) {
+  if ((mask === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLS1PickSet((pairp(xs) ? tail(xs) : null), tail(mask), cons(((al_truthy(head(mask)) && pairp(xs)) ? head(xs) : null), acc));
+  }
+}
+
+/** True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position. */
+function xaAirLS1VerbatimP(vnames, gvals, mask) {
+  if ((mask === null)) {
+    return true;
+  } else if ((!pairp(vnames))) {
+    return null;
+  } else if ((al_truthy(head(mask)) && (!(stringp(head(vnames)) && al_equal(head(vnames), head(gvals)))))) {
+    return null;
+  } else {
+    return xaAirLS1VerbatimP(tail(vnames), (pairp(gvals) ? tail(gvals) : null), tail(mask));
+  }
+}
+
+/**
+ * Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+ * guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+ */
+function xaAirLS1SelfJump(vnames, cvargs, selfTgt, st) {
+  const plan = xaAirLStSelf1(st);
+  if (((!(plan === null)) &&
+    stringp(nth(5n, plan)) &&
+    al_truthy(xaAirLS1VerbatimP(vnames, nth(6n, plan), nth(1n, plan))))) {
+    return xaAirLCloseBlk(
+      xaAirMkTerm(
+        "jump",
+        [[sym("blk-ref"), nth(5n, plan), xaAirLS1Pick(cvargs, nth(1n, plan), null)]],
+        null,
+        null
+      ),
+      xaAirLStSetSelf1(st, xaAppendFast(xaAirLCwFirstN(plan, 7n, null), [true]))
+    );
+  } else {
+    return xaAirLCloseBlk(
+      xaAirMkTerm("jump", [[sym("blk-ref"), selfTgt, cvargs]], null, null),
+      xaAirLStSetLoophdr(st)
+    );
+  }
+}
+
+/** Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it. */
+function xaAirLS1MarkHdr(rawBlks, plan) {
+  if (((plan === null) || (!(al_truthy(nth(7n, plan)))))) {
+    return rawBlks;
+  } else {
+    return xaAirLS1MarkLoop(rawBlks, nth(5n, plan), null);
+  }
+}
+
+/** Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks. */
+function xaAirLS1MarkLoop(bs, nm, acc) {
+  if ((bs === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(bs);
+    return xaAirLS1MarkLoop(tail(bs), nm, cons(
+      (
+        al_equal(nth(0n, b), nm)
+          ? [nth(0n, b), nth(1n, b), nth(2n, b), nth(3n, b), cons("loop-header", nth(4n, b))]
+          : b
+      ),
+      acc
+    ));
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,12 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
  * Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
@@ -652,13 +658,10 @@ function xaRecGuardFields(fields, v, mode, ctx, acc, nreq, opts, openP) {
     const f = head(fields);
     const qk = [sym("quote"), stringToSymbol(head(f))];
     const req = nth(1n, f);
-    const g = xaRecFieldGuard(xaRecFieldCode(nth(2n, f)), mode, ctx);
+    const fc = xaRecFieldCode(nth(2n, f));
+    const g = xaRecFieldGuard(fc, mode, ctx);
     if (al_truthy(req)) {
-      return xaRecGuardFields(tail(fields), v, mode, ctx, (
-        (g === null)
-          ? cons([sym("__xa_b_map-has"), v, qk], acc)
-          : cons(xaRecFieldRead(v, qk, g), cons([sym("__xa_b_map-has"), v, qk], acc))
-      ), (nreq + 1n), opts, openP);
+      return xaRecGuardFields(tail(fields), v, mode, ctx, ((g === null) ? cons([sym("__xa_b_map-has"), v, qk], acc) : (al_truthy(xaRecNonnilCodeP(fc)) ? cons(xaRecFieldRead(v, qk, g), acc) : cons(xaRecFieldRead(v, qk, g), cons([sym("__xa_b_map-has"), v, qk], acc)))), (nreq + 1n), opts, openP);
     } else {
       return xaRecGuardFields(tail(fields), v, mode, ctx, (
         (g === null)
@@ -666,6 +669,54 @@ function xaRecGuardFields(fields, v, mode, ctx, acc, nreq, opts, openP) {
           : cons([sym("if"), [sym("__xa_b_map-has"), v, qk], xaRecFieldRead(v, qk, g), true], acc)
       ), nreq, cons(qk, opts), openP);
     }
+  }
+}
+
+/**
+ * True for a field type code whose runtime guard rejects `nil` (so a missing key, which `map-get` reads as `nil`, fails
+ * it): the non-nullable primitive kinds, records, and the plain-vector shapes (structs, tuples, `pvec`, length-indexed
+ * vectors), each of whose checks starts with a kind test `nil` never passes. `sym`, `list`, `bool`, `any`, symbol
+ * literals, `opt:` codes and unions may accept `nil` and keep their separate `map-has` presence test.
+ */
+function xaRecNonnilCodeP(fc) {
+  if (al_equal(fc, 1n)) {
+    return true;
+  } else if ((!stringp(fc))) {
+    return null;
+  } else if (al_truthy(xaTypRecCodeP(fc))) {
+    return true;
+  } else if ((((al_len(fc) >= 7n) && al_truthy(stringEqAt(fc, 0n, "struct:"))) ||
+    ((al_len(fc) >= 4n) && al_truthy(stringEqAt(fc, 0n, "tup:"))) ||
+    al_equal(fc, "pvec"))) {
+    return true;
+  } else if ((!(xaAirLVnSpec(fc) === null))) {
+    return true;
+  } else {
+    return xaAirLCmodInStrListP(
+      fc,
+      [
+        "i64",
+        "int",
+        "integer",
+        "num",
+        "number",
+        "f64",
+        "str",
+        "pair",
+        "fn",
+        "vec",
+        "map",
+        "slice",
+        "strbuf",
+        "pid",
+        "future",
+        "i64-vec",
+        "f64-vec",
+        "f32-vec",
+        "i32-vec",
+        "u8-vec"
+      ]
+    );
   }
 }
 
@@ -1441,6 +1492,393 @@ function xaRecRefScanItems(items, stk) {
     return xaRecRefScanItems(tail(items), cons(head(reverse(head(items))), stk));
   } else {
     return xaRecRefScanItems(tail(items), stk);
+  }
+}
+
+/**
+ * Body-wrapping guard `g` of record-typed parameter `p` prefixed by an inline `mapp` test: the predicate call proves
+ * nothing to AIR lowering, while the `mapp` conjunct refines `p` to kind `map` for the whole guarded body, so every
+ * `get`/`put` on the parameter takes the inline HAMT path. Any other guard is returned unchanged.
+ */
+function xaRecParamGuardRefine(p, pt, g) {
+  if (((!(g === null)) && al_truthy(xaTypRecCodeP(pt)))) {
+    return [sym("and"), [sym("__xa_b_mapp"), p], g];
+  } else {
+    return g;
+  }
+}
+
+/**
+ * True for a closed-world record kind (see `xa-air-l-cw-*`): `(M "<canon>")` for a value that passed, or provably
+ * satisfies, the record predicate of canonical text `canon`, or `(L (key . kind) ...)` for a map built by a literal
+ * `(map)` / keyword `map-put` chain holding exactly those distinct keys. Both are maps; a guard is never `L`.
+ */
+function xaRecCwKP(k) {
+  return (pairp(k) && (al_eq(head(k), sym("m")) || al_eq(head(k), sym("l"))));
+}
+
+/**
+ * Closed-world kind every value passing the record field guard of field type code `fc` has (mirroring
+ * `xa-rec-field-guard`): `'any` when the field has no guard, the AIR kind of a primitive guard, `(M canon)` for a
+ * nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
+ * `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
+ */
+function xaRecCwFkind(fc) {
+  if ((stringp(fc) && (al_len(fc) >= 5n) && al_truthy(stringEqAt(fc, 0n, "opt:")))) {
+    const ik = xaRecCwFkindNonopt(xaAirLStripOptPfx(fc));
+    if ((al_eq(ik, sym("any")) || al_eq(ik, sym("none")) || al_equal(ik, "list"))) {
+      return ik;
+    } else {
+      return cons(sym("o"), ik);
+    }
+  } else {
+    return xaRecCwFkindNonopt(fc);
+  }
+}
+
+/** `xa-rec-cw-fkind` of a code without an `opt:` prefix. */
+function xaRecCwFkindNonopt(fc) {
+  if ((al_equal(fc, 0n) || (fc === null) || al_equal(fc, "bool"))) {
+    return sym("any");
+  } else if (al_equal(fc, 1n)) {
+    return "fix";
+  } else if (al_truthy(xaTypRecCodeP(fc))) {
+    return [sym("m"), xaRecCodeCanon(fc)];
+  } else if ((!stringp(fc))) {
+    return sym("none");
+  } else if (al_truthy(xaAirLCmodInStrListP(
+    fc,
+    [
+      "i64",
+      "int",
+      "integer",
+      "f64",
+      "str",
+      "sym",
+      "pair",
+      "list",
+      "map",
+      "fn",
+      "i64-vec",
+      "f64-vec",
+      "f32-vec",
+      "i32-vec",
+      "u8-vec"
+    ]
+  ))) {
+    return xaAirLGuardKindSym(fc);
+  } else {
+    return sym("none");
+  }
+}
+
+/** Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text. */
+function xaRecCwFields(canon) {
+  const pr = xaRecParse(xaRecCodeTree(("rec:" + canon)));
+  return cons(xaRecPOpen(pr), xaRecCwFieldsLoop(xaRecPFields(pr), null));
+}
+
+/** Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields. */
+function xaRecCwFieldsLoop(fs, acc) {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fs);
+    return xaRecCwFieldsLoop(tail(fs), cons([head(f), nth(1n, f), xaRecCwFkind(xaRecFieldCode(nth(2n, f)))], acc));
+  }
+}
+
+/** True when a value of kind `vk` passes a field guard of closed-world kind `fk`. */
+function xaRecCwValOkP(vk, fk) {
+  if (al_eq(fk, sym("any"))) {
+    return true;
+  } else if (al_eq(fk, sym("none"))) {
+    return null;
+  } else {
+    return xaAirLCwSatP(vk, fk);
+  }
+}
+
+/** Entry `(key . kind)` of key `k` in a literal kind's entry list, else nil. */
+function xaRecCwEnt(k, ents) {
+  if ((ents === null)) {
+    return null;
+  } else if (al_equal(head(head(ents)), k)) {
+    return head(ents);
+  } else {
+    return xaRecCwEnt(k, tail(ents));
+  }
+}
+
+/** Field `(key req fkind)` of key `k` in a closed-world field list, else nil. */
+function xaRecCwField(k, fs) {
+  if ((fs === null)) {
+    return null;
+  } else if (al_equal(head(head(fs)), k)) {
+    return head(fs);
+  } else {
+    return xaRecCwField(k, tail(fs));
+  }
+}
+
+/**
+ * True when the literal entries `ents` satisfy every field of `fs`: a required field present, and each present field's
+ * value kind passing its guard.
+ */
+function xaRecCwLitFieldsOkP(fs, ents) {
+  if ((fs === null)) {
+    return true;
+  } else {
+    const f = head(fs);
+    const hit = xaRecCwEnt(head(f), ents);
+    if ((hit === null)) {
+      if (al_truthy(nth(1n, f))) {
+        return null;
+      } else {
+        return xaRecCwLitFieldsOkP(tail(fs), ents);
+      }
+    } else if (al_truthy(xaRecCwValOkP(tail(hit), nth(2n, f)))) {
+      return xaRecCwLitFieldsOkP(tail(fs), ents);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every literal key is a declared field (the exactness a closed record's predicate checks). */
+function xaRecCwLitKeysInP(ents, fs) {
+  if ((ents === null)) {
+    return true;
+  } else if ((xaRecCwField(head(head(ents)), fs) === null)) {
+    return null;
+  } else {
+    return xaRecCwLitKeysInP(tail(ents), fs);
+  }
+}
+
+/** True when every map of literal kind `lk` passes the record predicate of `canon`. */
+function xaRecCwLitSatP(lk, canon) {
+  const tb = xaRecCwFields(canon);
+  return (
+    al_truthy(xaRecCwLitFieldsOkP(tail(tb), tail(lk)))
+      ? al_or(head(tb), () => xaRecCwLitKeysInP(tail(lk), tail(tb)))
+      : null
+  );
+}
+
+/**
+ * True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
+ * satisfying it. Distinct canonical texts are never related, so any other shape keeps its guard.
+ */
+function xaRecCwSatP(k, g) {
+  if (al_equal(k, g)) {
+    return true;
+  } else if ((!(al_eq(head(g), sym("m"))))) {
+    return null;
+  } else if ((pairp(k) && al_eq(head(k), sym("l")))) {
+    return xaRecCwLitSatP(k, nth(1n, g));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Upper bound of two closed-world kinds at least one of which is a record kind: a literal joins the record it
+ * satisfies, and every other mix widens to plain `map` (joined on with the other side).
+ */
+function xaRecCwJoinAny(a, b) {
+  if ((!al_truthy(xaRecCwKP(b)))) {
+    return xaAirLCwJoinNonopt("map", b);
+  } else if ((!al_truthy(xaRecCwKP(a)))) {
+    return xaAirLCwJoinNonopt(a, "map");
+  } else if (al_equal(a, b)) {
+    return a;
+  } else if ((al_eq(head(a), sym("m")) &&
+    al_eq(head(b), sym("l")) &&
+    al_truthy(xaRecCwLitSatP(b, nth(1n, a))))) {
+    return a;
+  } else if ((al_eq(head(b), sym("m")) &&
+    al_eq(head(a), sym("l")) &&
+    al_truthy(xaRecCwLitSatP(a, nth(1n, b))))) {
+    return b;
+  } else {
+    return "map";
+  }
+}
+
+/** Keyword name of a quoted keyword literal argument AST (`':k` -> `":k"`), else nil. */
+function xaRecCwQkey(x) {
+  if (al_truthy(xaRecKwLitP(x))) {
+    return xaRecKwName(nth(1n, x));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Closed-world frame of a builtin call: `(rput key bn)` for `put`/`map-put` with a quoted keyword key, `(rget key bn)`
+ * for a 2-argument `get`/`map-get` with one, `(rlit keys)` for a keyword-keyed `map` literal (or the empty
+ * `(make-map)` its sugar expands from), else `(bi bn argc)`.
+ */
+function xaRecCwBiFrame(bn, args, argc) {
+  if ((al_equal(argc, 3n) &&
+    (al_equal(bn, "put") || al_equal(bn, "map-put")) &&
+    (!(xaRecCwQkey(nth(1n, args)) === null)))) {
+    return [sym("rput"), xaRecCwQkey(nth(1n, args)), bn];
+  } else if ((al_equal(argc, 2n) &&
+    (al_equal(bn, "get") || al_equal(bn, "map-get")) &&
+    (!(xaRecCwQkey(nth(1n, args)) === null)))) {
+    return [sym("rget"), xaRecCwQkey(nth(1n, args)), bn];
+  } else if ((al_equal(argc, 0n) && al_equal(bn, "make-map"))) {
+    return [sym("rlit"), null];
+  } else if ((al_equal(bn, "map") && (!(al_eq(xaRecCwLitKeys(args, null), sym("bad")))))) {
+    return [sym("rlit"), xaRecCwLitKeys(args, null)];
+  } else {
+    return [sym("bi"), bn, argc];
+  }
+}
+
+/**
+ * Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
+ * the arguments pair up.
+ */
+function xaRecCwLitKeys(args, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else if (((!pairp(args)) || (!pairp(tail(args))) || (xaRecCwQkey(head(args)) === null))) {
+    return sym("bad");
+  } else {
+    return xaRecCwLitKeys(tail(tail(args)), cons(xaRecCwQkey(head(args)), acc));
+  }
+}
+
+/**
+ * Literal kind of the entries `keys` with value kinds at the odd positions of `kinds` (push order), inserted in order
+ * like the `map-put` chain the literal lowers to, so a repeated key keeps its last value.
+ */
+function xaRecCwLitKind(keys, kinds, ents) {
+  if (((keys === null) || (!pairp(kinds)) || (!pairp(tail(kinds))))) {
+    return cons(sym("l"), ents);
+  } else {
+    return xaRecCwLitKind(tail(keys), tail(tail(kinds)), xaAppendFast(xaRecCwDropEnt(head(keys), ents, null), [cons(head(keys), xaAirLCwK1(nth(1n, kinds)))]));
+  }
+}
+
+/**
+ * Kind of a keyword `put` of a value of kind `kv` under key `k` into a map of kind `k0`: a record stays itself when the
+ * value passes the field's guard (or the key is an extra key of an open record), a literal records the entry, and
+ * anything else takes the builtin's own result kind.
+ */
+function xaRecCwPutKind(k, bn, ks, ctx) {
+  const k0 = head(ks);
+  const kv = nth(2n, ks);
+  if (al_eq(k0, sym("bot"))) {
+    return sym("bot");
+  } else if ((pairp(k0) && al_eq(head(k0), sym("m")))) {
+    const tb = xaRecCwFieldsMemo(nth(1n, k0), ctx);
+    const f = xaRecCwField(k, tail(tb));
+    if ((f === null)) {
+      if (al_truthy(head(tb))) {
+        return k0;
+      } else {
+        return "map";
+      }
+    } else if (al_truthy(xaRecCwValOkP(kv, nth(2n, f)))) {
+      return k0;
+    } else {
+      return "map";
+    }
+  } else if ((pairp(k0) && al_eq(head(k0), sym("l")))) {
+    return cons(sym("l"), xaAppendFast(xaRecCwDropEnt(k, tail(k0), null), [cons(k, kv)]));
+  } else {
+    return xaAirLCwBiKind(bn, 3n, ks);
+  }
+}
+
+/** Literal entries without key `k`. */
+function xaRecCwDropEnt(k, ents, acc) {
+  if ((ents === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(head(ents)), k)) {
+    return xaRecCwDropEnt(k, tail(ents), acc);
+  } else {
+    return xaRecCwDropEnt(k, tail(ents), cons(head(ents), acc));
+  }
+}
+
+/**
+ * Kind of a keyword `get` of key `k` from a map of kind `k0`: a required record field's guard kind (nullable for an
+ * optional field), a literal entry's kind (`nil` when absent), else the builtin's own result kind.
+ */
+function xaRecCwGetKind(k, bn, ks, ctx) {
+  const k0 = head(ks);
+  if (al_eq(k0, sym("bot"))) {
+    return sym("bot");
+  } else if ((pairp(k0) && al_eq(head(k0), sym("m")))) {
+    const f = xaRecCwField(k, tail(xaRecCwFieldsMemo(nth(1n, k0), ctx)));
+    if (((f === null) || al_eq(nth(2n, f), sym("any")) || al_eq(nth(2n, f), sym("none")))) {
+      return sym("none");
+    } else if (al_truthy(nth(1n, f))) {
+      return nth(2n, f);
+    } else {
+      return xaAirLCwJoin("nil", nth(2n, f));
+    }
+  } else if ((pairp(k0) && al_eq(head(k0), sym("l")))) {
+    const e = xaRecCwEnt(k, tail(k0));
+    if ((e === null)) {
+      return "nil";
+    } else {
+      return tail(e);
+    }
+  } else {
+    return xaAirLCwBiKind(bn, 2n, ks);
+  }
+}
+
+/**
+ * Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
+ * context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
+ */
+function xaRecCwStep(fr, vs, ctx) {
+  if (al_eq(head(fr), sym("rlit"))) {
+    const pr = xaAirLCwTake(vs, al_wrap((2n * xaListLen(nth(1n, fr)))), null);
+    return cons(cons(xaRecCwLitKind(nth(1n, fr), head(pr), null), tail(pr)), ctx);
+  } else {
+    const putP = al_eq(head(fr), sym("rput"));
+    const pr = xaAirLCwTake(vs, (al_truthy(putP) ? 3n : 2n), null);
+    const ks = xaAirLCwK1All(head(pr), null);
+    const k0 = head(ks);
+    const ctx1 = ((pairp(k0) && al_eq(head(k0), sym("m"))) ? xaRecCwMemoFill(nth(1n, k0), ctx) : ctx);
+    return cons(
+      cons(
+        (
+          al_truthy(putP)
+            ? xaRecCwPutKind(nth(1n, fr), nth(2n, fr), ks, ctx1)
+            : xaRecCwGetKind(nth(1n, fr), nth(2n, fr), ks, ctx1)
+        ),
+        tail(pr)
+      ),
+      ctx1
+    );
+  }
+}
+
+/** Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent. */
+function xaRecCwFieldsMemo(canon, ctx) {
+  const hit = xaSbGetVal(canon, al_vec_ref(ctx, 9n));
+  if ((hit === null)) {
+    return xaRecCwFields(canon);
+  } else {
+    return hit;
+  }
+}
+
+/** Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil). */
+function xaRecCwMemoFill(canon, ctx) {
+  if (al_truthy(xaSbHasP(canon, al_vec_ref(ctx, 9n)))) {
+    return ctx;
+  } else {
+    return xaAirLCwCtxSet(ctx, 9n, xaSbPut(canon, xaRecCwFields(canon), al_vec_ref(ctx, 9n)));
   }
 }
 

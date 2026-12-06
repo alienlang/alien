@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_ro_upd_idx/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_apply_vec_p/4, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_def_fn_attrs/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
+-export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_refine_own_copy/4, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_ro_upd_idx/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_apply_vec_p/4, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_def_fn_attrs/2, xa_air_l_lower_defs_loop/3, xa_air_l_s1_err_p/1, xa_air_l_s1_push_binds/2, xa_air_l_s1_pure_p/1, xa_air_l_s1_mentions_p/2, xa_air_l_s1_peel/2, xa_air_l_s1_wrap/2, xa_air_l_s1_mask/3, xa_air_l_s1_pick/3, xa_air_l_s1_names/2, xa_air_l_s1_col/3, xa_air_l_s1_plan/7, xa_air_l_s1_env_vals/3, xa_air_l_s1_specs/4, xa_air_l_s1_km_copy/3, xa_air_l_s1_own_copy/4, xa_air_l_s1_rebind/3, xa_air_l_s1_open/6, xa_air_l_s1_pick_set/3, xa_air_l_s1_verbatim_p/3, xa_air_l_s1_self_jump/4, xa_air_l_s1_mark_hdr/2, xa_air_l_s1_mark_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
 
 %% True when leading byte `c0` can begin a special form dispatched by `xa-air-l-eval-call`.
 xa_air_l_special_c0_p(C0) ->
@@ -180,43 +180,46 @@ xa_air_l_eval_call_literal(Expr, Hd, Hn, Argc, C0, Args, Env, FnSigs, InTail, Wa
                                                             St
                                                         )
                                                 end;
-                                                false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_lam_ret")) of
-                                                    true -> Nr = xa_air_l_emit_nil(St),
-                                                    xa_air_l_return([ok, al_car(Nr)], InTail, WantMv, Kstk, al_cdr(Nr));
-                                                    false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_plain_vec_p")) of
-                                                        true -> case (not (Argc =:= 1)) of
-                                                            true -> xa_air_l_cont([err, "air-lower: __xa_plain_vec_p expects 1 arg"], Kstk, St);
-                                                            false -> xa_air_l_eval(al_nth(0, Args), Env, nil, 1, al_cons(['plain-vec-p', InTail, WantMv], Kstk), St)
-                                                        end;
-                                                        false -> case ((C0 =:= 95) andalso ((Hn =:= "__xa_raw_f64_struct_p") orelse (Hn =:= "__xa_raw_i64_struct_p"))) of
-                                                            true -> Sub = case (Hn =:= "__xa_raw_f64_struct_p") of
-                                                                true -> 120;
-                                                                false -> 152
-                                                            end,
-                                                            case (not (Argc =:= 3)) of
-                                                                true -> xa_air_l_cont([err, ("air-lower: " ++ (Hn ++ " expects 3 args"))], Kstk, St);
-                                                                false ->
-                                                                    Nf = al_nth(1, Args),
-                                                                    TagSym = xa_air_l_unwrap_tag_sym(al_nth(2, Args)),
-                                                                    case ((not is_number(Nf)) orelse
-                                                                        is_float(Nf) orelse
-                                                                        (Nf < 0) orelse
-                                                                        (not al_truthy(xa_air_l_fixnum_fits((Nf + 1))))) of
-                                                                        true -> xa_air_l_cont([err, ("air-lower: " ++ (Hn ++ " expects valid field count"))], Kstk, St);
-                                                                        false -> case (not is_atom(TagSym)) of
-                                                                            true -> xa_air_l_cont([err, ("air-lower: " ++ (Hn ++ " expects quoted symbol tag"))], Kstk, St);
-                                                                            false -> xa_air_l_eval(
-                                                                                al_nth(0, Args),
-                                                                                Env,
-                                                                                nil,
-                                                                                1,
-                                                                                al_cons(['raw-struct-p', Sub, Nf, TagSym, InTail, WantMv], Kstk),
-                                                                                St
-                                                                            )
-                                                                        end
-                                                                    end
+                                                false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_self_hdr") andalso (Argc =:= 1)) of
+                                                    true -> xa_air_l_s1_open(al_car(Args), Env, InTail, WantMv, Kstk, St);
+                                                    false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_lam_ret")) of
+                                                        true -> Nr = xa_air_l_emit_nil(St),
+                                                        xa_air_l_return([ok, al_car(Nr)], InTail, WantMv, Kstk, al_cdr(Nr));
+                                                        false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_plain_vec_p")) of
+                                                            true -> case (not (Argc =:= 1)) of
+                                                                true -> xa_air_l_cont([err, "air-lower: __xa_plain_vec_p expects 1 arg"], Kstk, St);
+                                                                false -> xa_air_l_eval(al_nth(0, Args), Env, nil, 1, al_cons(['plain-vec-p', InTail, WantMv], Kstk), St)
                                                             end;
-                                                            false -> xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk, St)
+                                                            false -> case ((C0 =:= 95) andalso ((Hn =:= "__xa_raw_f64_struct_p") orelse (Hn =:= "__xa_raw_i64_struct_p"))) of
+                                                                true -> Sub = case (Hn =:= "__xa_raw_f64_struct_p") of
+                                                                    true -> 120;
+                                                                    false -> 152
+                                                                end,
+                                                                case (not (Argc =:= 3)) of
+                                                                    true -> xa_air_l_cont([err, ("air-lower: " ++ (Hn ++ " expects 3 args"))], Kstk, St);
+                                                                    false ->
+                                                                        Nf = al_nth(1, Args),
+                                                                        TagSym = xa_air_l_unwrap_tag_sym(al_nth(2, Args)),
+                                                                        case ((not is_number(Nf)) orelse
+                                                                            is_float(Nf) orelse
+                                                                            (Nf < 0) orelse
+                                                                            (not al_truthy(xa_air_l_fixnum_fits((Nf + 1))))) of
+                                                                            true -> xa_air_l_cont([err, ("air-lower: " ++ (Hn ++ " expects valid field count"))], Kstk, St);
+                                                                            false -> case (not is_atom(TagSym)) of
+                                                                                true -> xa_air_l_cont([err, ("air-lower: " ++ (Hn ++ " expects quoted symbol tag"))], Kstk, St);
+                                                                                false -> xa_air_l_eval(
+                                                                                    al_nth(0, Args),
+                                                                                    Env,
+                                                                                    nil,
+                                                                                    1,
+                                                                                    al_cons(['raw-struct-p', Sub, Nf, TagSym, InTail, WantMv], Kstk),
+                                                                                    St
+                                                                                )
+                                                                            end
+                                                                        end
+                                                                end;
+                                                                false -> xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk, St)
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -856,6 +859,28 @@ xa_air_l_uniq_bind(St, Nm, V) ->
                 false -> St
             end
         end
+    end.
+
+%% Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+%% branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+%% so a guarded record parameter refined to kind `map` still updates in place.
+xa_air_l_refine_own_copy(Sym, V, Nv, St) ->
+    Fb = xa_air_l_st_fbip(St),
+    Rm = xa_air_l_nth_or_nil(Fb, 0),
+    Mm = xa_air_l_nth_or_nil(Fb, 1),
+    Um = xa_air_l_nth_or_nil(Fb, 3),
+    Uk = xa_air_l_uniq_key(Sym, V),
+    St1 = case ((not (Rm =:= nil orelse Rm =:= [])) andalso al_truthy(xa_sb_has_p(V, Rm))) of
+        true -> xa_air_l_st_set_fbip_at(St, 0, xa_sb_put(Nv, true, Rm));
+        false -> St
+    end,
+    St2 = case ((not (Mm =:= nil orelse Mm =:= [])) andalso al_truthy(xa_sb_has_p(V, Mm))) of
+        true -> xa_air_l_st_set_fbip_at(St1, 1, xa_sb_put(Nv, true, Mm));
+        false -> St1
+    end,
+    case ((not (Um =:= nil orelse Um =:= [])) andalso al_truthy(xa_sb_has_p(Uk, Um))) of
+        true -> xa_air_l_st_set_fbip_at(St2, 3, xa_sb_put(xa_air_l_uniq_key(Sym, Nv), xa_sb_get_val(Uk, Um), Um));
+        false -> St2
     end.
 
 %% Container kind owned by the immutable variable `e` names in `env`, when it was created at the current arena depth.
@@ -3479,6 +3504,7 @@ xa_air_l_lower_def(DefItem, St) ->
                 false -> "entry"
             end,
             Sq = xa_air_l_scan_setq_names(Body),
+            S1 = xa_air_l_s1_plan(Fname, Body, Params, RawPnames, Ptys, Sq, IsMain),
             Eu0 = xa_air_l_seed_param_env(Params, #{}, #{}),
             Used0 = al_cdr(Eu0),
             St0 = xa_air_l_st_reset_fn(
@@ -3558,13 +3584,26 @@ xa_air_l_lower_def(DefItem, St) ->
                     end,
                     xa_air_l_st_set_fbip(al_cdr(Prep), [Rm, Mm, Km, Um, nil, xa_air_l_nth_or_nil(FbipPnames, 2)])
             end,
-            Res = xa_air_l_eval_seq(Body, al_car(Prep), true, xa_air_l_retcnt_capacity(Retcnt), nil, StBody),
+            Res = xa_air_l_eval_seq(
+                case (S1 =:= nil orelse S1 =:= []) of
+                    true -> Body;
+                    false -> al_car(S1)
+                end,
+                al_car(Prep),
+                true,
+                xa_air_l_retcnt_capacity(Retcnt),
+                nil,
+                case (S1 =:= nil orelse S1 =:= []) of
+                    true -> StBody;
+                    false -> xa_air_l_st_set_self1(StBody, al_cdr(S1))
+                end
+            ),
             Vres = al_car(Res),
             St2_1 = al_cdr(Res),
             case (al_car(Vres) =:= err) of
                 true -> al_cons(xa_air_err(al_nth(1, Vres)), St2_1);
                 false ->
-                    RawBlks = lists:reverse(xa_air_l_st_fblks(St2_1)),
+                    RawBlks = xa_air_l_s1_mark_hdr(lists:reverse(xa_air_l_st_fblks(St2_1)), xa_air_l_st_self1(St2_1)),
                     Bi = xa_air_l_build_blks_loop(RawBlks, 0, xa_air_l_st_loophdr(St2_1), SelfTgt, nil, #{}, nil, 0, #{}),
                     Rets = case ((not (Rcc =:= nil orelse Rcc =:= [])) andalso (al_cdr(Rcc) =:= "f64")) of
                         true -> ["f64"];
@@ -3622,6 +3661,390 @@ xa_air_l_lower_defs_loop(Defs, St, Acc) ->
                 true -> Fres;
                 false -> xa_air_l_lower_defs_loop(al_cdr(Defs), St1, al_cons(al_cdr(Fres), Acc))
             end
+    end.
+
+%% True for the failure arm every synthesized parameter guard ends in.
+xa_air_l_s1_err_p(E) ->
+    (E =:= ['__xa_b_error', "Runtime type error\n"]).
+
+%% Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
+xa_air_l_s1_push_binds(Bs, Stk) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> Stk;
+        false -> case (al_pairp(al_car(Bs)) andalso al_pairp(al_cdr(al_car(Bs)))) of
+            true -> xa_air_l_s1_push_binds(al_cdr(Bs), al_cons(al_nth(1, al_car(Bs)), Stk));
+            false -> xa_air_l_s1_push_binds(al_cdr(Bs), Stk)
+        end
+    end.
+
+%% True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+%% `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+%% guards are pure tests of their operands that may be skipped for unchanged operands.
+xa_air_l_s1_pure_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false -> case (not al_pairp(al_car(Stk))) of
+            true -> xa_air_l_s1_pure_p(al_cdr(Stk));
+            false -> E = al_car(Stk),
+            Hd = al_car(E),
+            Hn = case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+                true -> al_str(Hd);
+                false -> ""
+            end,
+            case (not al_truthy(xa_air_proper_list_p(E))) of
+                true -> nil;
+                false -> case (Hn =:= "quote") of
+                    true -> xa_air_l_s1_pure_p(al_cdr(Stk));
+                    false -> case (Hn =:= "let") of
+                        true -> case al_pairp(al_cdr(E)) of
+                            true -> xa_air_l_s1_pure_p(xa_air_l_s1_push_binds(al_nth(1, E), xa_append_fast(al_cdr(al_cdr(E)), al_cdr(Stk))));
+                            false -> nil
+                        end;
+                        false -> case ((Hn =:= "") orelse (Hn =:= "__xa_b_error")) of
+                            true -> nil;
+                            false -> case (al_truthy(xa_air_l_cmod_in_str_list_p(Hn, xa_air_l_cmod_guard_reserved_names())) orelse
+                                ((al_len(Hn) > 10) andalso (al_sub(Hn, 0, 10) =:= "__xa_recg_"))) of
+                                true -> xa_air_l_s1_pure_p(xa_append_fast(al_cdr(E), al_cdr(Stk)));
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when symbol `sym` occurs anywhere in the trees of worklist `stk`.
+xa_air_l_s1_mentions_p(Stk, Sym) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case (al_car(Stk) =:= Sym) of
+            true -> true;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xa_air_l_s1_mentions_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Sym);
+                false -> xa_air_l_s1_mentions_p(al_cdr(Stk), Sym)
+            end
+        end
+    end.
+
+%% Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
+xa_air_l_s1_peel(E, Acc) ->
+    case ((is_list(E) andalso E =/= []) andalso
+        al_truthy(xa_air_proper_list_p(E)) andalso
+        (xa_list_len(E) =:= 4) andalso
+        (al_car(E) =:= 'if') andalso
+        al_truthy(xa_air_l_s1_err_p(al_nth(3, E)))) of
+        true -> xa_air_l_s1_peel(al_nth(2, E), al_cons(al_nth(1, E), Acc));
+        false -> al_cons(lists:reverse(Acc), E)
+    end.
+
+%% Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
+xa_air_l_s1_wrap(Rgs, Core) ->
+    case (Rgs =:= nil orelse Rgs =:= []) of
+        true -> Core;
+        false -> xa_air_l_s1_wrap(al_cdr(Rgs), ['if', al_car(Rgs), Core, ['__xa_b_error', "Runtime type error\n"]])
+    end.
+
+%% Per-parameter flags: the parameter's name occurs in some guard.
+xa_air_l_s1_mask(Names, Gs, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_l_s1_mask(al_cdr(Names), Gs, al_cons(xa_air_l_s1_mentions_p(Gs, al_sym(al_car(Names))), Acc))
+    end.
+
+%% Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
+xa_air_l_s1_pick(Xs, Mask, Acc) ->
+    case (Mask =:= nil orelse Mask =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(al_car(Mask)) of
+            true -> xa_air_l_s1_pick(
+                case (is_list(Xs) andalso Xs =/= []) of
+                    true -> al_cdr(Xs);
+                    false -> nil
+                end,
+                al_cdr(Mask),
+                Acc
+            );
+            false -> xa_air_l_s1_pick(
+                case (is_list(Xs) andalso Xs =/= []) of
+                    true -> al_cdr(Xs);
+                    false -> nil
+                end,
+                al_cdr(Mask),
+                al_cons(case (is_list(Xs) andalso Xs =/= []) of
+                    true -> al_car(Xs);
+                    false -> nil
+                end, Acc)
+            )
+        end
+    end.
+
+%% Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
+xa_air_l_s1_names(Params, RawPnames) ->
+    case ((is_list(RawPnames) andalso RawPnames =/= []) andalso
+        (xa_list_len(RawPnames) =:= xa_list_len(Params))) of
+        true -> RawPnames;
+        false -> xa_air_l_s1_col(Params, 0, nil)
+    end.
+
+%% Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
+xa_air_l_s1_col(Ps, I, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_l_s1_col(al_cdr(Ps), I, al_cons(xa_air_l_nth_or_nil(al_car(Ps), I), Acc))
+    end.
+
+%% Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+%% `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+%% guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+%% definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+xa_air_l_s1_plan(Fname, Body, Params, RawPnames, Ptys, Sq, IsMain) ->
+    case (al_truthy(IsMain) orelse
+        (not ((Sq =:= nil orelse Sq =:= []) orelse (al_len(Sq) =:= 0))) orelse
+        (not (is_list(Body) andalso Body =/= [])) orelse
+        (not al_null(al_cdr(Body)))) of
+        true -> nil;
+        false ->
+            Pc = xa_air_l_s1_peel(al_car(Body), nil),
+            Gs = al_car(Pc),
+            Names = xa_air_l_s1_names(Params, RawPnames),
+            Gmask = case (Gs =:= nil orelse Gs =:= []) of
+                true -> nil;
+                false -> xa_air_l_s1_mask(Names, Gs, nil)
+            end,
+            case ((Gs =:= nil orelse Gs =:= []) orelse
+                (not al_truthy(xa_air_l_has_nonnil_p(Gmask))) orelse
+                (not al_truthy(xa_air_l_s1_pure_p(Gs))) orelse
+                (not al_truthy(xa_air_l_s1_mentions_p([al_cdr(Pc)], al_sym(Fname))))) of
+                true -> nil;
+                false -> [[xa_air_l_s1_wrap(lists:reverse(Gs), ['__xa_self_hdr', al_cdr(Pc)])] | [self1, Gmask, Names, Ptys, xa_air_l_s1_col(Params, 2, nil), nil, nil, nil]]
+            end
+    end.
+
+%% SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
+xa_air_l_s1_env_vals(Names, Env, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            V = xa_sb_get_val(al_car(Names), Env),
+            case is_list(V) of
+                true -> xa_air_l_s1_env_vals(al_cdr(Names), Env, al_cons(V, Acc));
+                false -> bad
+            end
+    end.
+
+%% `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
+xa_air_l_s1_specs(Names, Ptys, Facts, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_l_s1_specs(
+                al_cdr(Names),
+                case (is_list(Ptys) andalso Ptys =/= []) of
+                    true -> al_cdr(Ptys);
+                    false -> nil
+                end,
+                case (is_list(Facts) andalso Facts =/= []) of
+                    true -> al_cdr(Facts);
+                    false -> nil
+                end,
+                al_cons(case ((is_list(Ptys) andalso Ptys =/= []) andalso (al_car(Ptys) =:= "f64")) of
+                    true -> [al_car(Names), "f64", nil];
+                    false ->
+                        [
+                            al_car(Names),
+                            "val",
+                            case (is_list(Facts) andalso Facts =/= []) of
+                                true -> al_car(Facts);
+                                false -> nil
+                            end
+                        ]
+                end, Acc)
+            )
+    end.
+
+%% Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`.
+xa_air_l_s1_km_copy(V, Nv, St) ->
+    Km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 2),
+    Hit = case (Km =:= nil orelse Km =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(V, Km)
+    end,
+    xa_air_l_sacc_copy(
+        V,
+        Nv,
+        case (Hit =:= nil orelse Hit =:= []) of
+            true -> St;
+            false -> xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(Nv, Hit, Km))
+        end
+    ).
+
+%% Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+%% the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+xa_air_l_s1_own_copy(Names, Olds, News, St) ->
+    case ((Names =:= nil orelse Names =:= []) orelse
+        (Olds =:= nil orelse Olds =:= []) orelse
+        (News =:= nil orelse News =:= [])) of
+        true -> St;
+        false ->
+            xa_air_l_s1_own_copy(
+                al_cdr(Names),
+                al_cdr(Olds),
+                al_cdr(News),
+                xa_air_l_s1_km_copy(
+                    al_car(Olds),
+                    al_car(News),
+                    xa_air_l_refine_own_copy(al_car(Names), al_car(Olds), al_car(News), St)
+                )
+            )
+    end.
+
+%% Environment with each name rebound to its new SSA value.
+xa_air_l_s1_rebind(Names, News, Env) ->
+    case ((Names =:= nil orelse Names =:= []) orelse (News =:= nil orelse News =:= [])) of
+        true -> Env;
+        false -> xa_air_l_s1_rebind(al_cdr(Names), al_cdr(News), xa_sb_put(al_car(Names), al_car(News), Env))
+    end.
+
+%% Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+%% unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+%% in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+%% `core` lowers in place.
+xa_air_l_s1_open(X, Env, InTail, WantMv, Kstk, St) ->
+    Plan = xa_air_l_st_self1(St),
+    Vals = case (Plan =:= nil orelse Plan =:= []) of
+        true -> bad;
+        false -> xa_air_l_s1_env_vals(al_nth(2, Plan), Env, nil)
+    end,
+    case ((Vals =:= bad) orelse
+        (not al_truthy(InTail)) orelse
+        (xa_air_l_st_adepth(St) > 0) orelse
+        (not al_null(xa_air_l_st_cstack(St))) orelse
+        (not al_null(al_nth(5, Plan)))) of
+        true -> xa_air_l_eval(X, Env, InTail, WantMv, Kstk, St);
+        false ->
+            Gm = al_nth(1, Plan),
+            Ngv = xa_air_l_s1_pick(Vals, Gm, nil),
+            Ngt = xa_air_l_s1_pick(al_nth(3, Plan), Gm, nil),
+            Ngn = xa_air_l_s1_pick(al_nth(2, Plan), Gm, nil),
+            Cr = xa_air_l_rcc_conv_args(Ngv, Ngt, St, nil),
+            Br = xa_air_l_fresh_blk("s1_", al_cdr(Cr)),
+            St1 = xa_air_l_close_blk(
+                xa_air_mk_term("jump", [['blk-ref', al_car(Br), al_car(Cr)]], nil, nil),
+                al_cdr(Br)
+            ),
+            Pr = xa_air_l_fresh_vals_loop("s1p_", xa_list_len(Ngv), St1, nil),
+            Bxr = xa_air_l_rcc_box_names(al_car(Pr), Ngt, al_cdr(Pr), nil),
+            St2 = xa_air_l_open_blk(
+                al_car(Br),
+                xa_air_l_s1_specs(al_car(Pr), Ngt, xa_air_l_s1_pick(al_nth(4, Plan), Gm, nil), nil),
+                nil,
+                al_cdr(Bxr)
+            ),
+            St3 = xa_air_l_s1_own_copy(
+                Ngn,
+                Ngv,
+                al_car(Bxr),
+                xa_air_l_rcc_emit_boxes(al_car(Pr), al_car(Bxr), Ngt, St2)
+            ),
+            Gvals = xa_air_l_s1_pick_set(Vals, Gm, nil),
+            xa_air_l_eval(
+                X,
+                xa_air_l_s1_rebind(Ngn, al_car(Bxr), Env),
+                InTail,
+                WantMv,
+                Kstk,
+                xa_air_l_st_set_self1(
+                    St3,
+                    [self1, Gm, al_nth(2, Plan), al_nth(3, Plan), al_nth(4, Plan), al_car(Br), Gvals, nil]
+                )
+            )
+    end.
+
+%% Elements of `xs` at the positions `mask` sets, nil at the others.
+xa_air_l_s1_pick_set(Xs, Mask, Acc) ->
+    case (Mask =:= nil orelse Mask =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_l_s1_pick_set(
+                case (is_list(Xs) andalso Xs =/= []) of
+                    true -> al_cdr(Xs);
+                    false -> nil
+                end,
+                al_cdr(Mask),
+                al_cons(case (al_truthy(al_car(Mask)) andalso (is_list(Xs) andalso Xs =/= [])) of
+                    true -> al_car(Xs);
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
+%% True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
+xa_air_l_s1_verbatim_p(Vnames, Gvals, Mask) ->
+    case (Mask =:= nil orelse Mask =:= []) of
+        true -> true;
+        false -> case (not (is_list(Vnames) andalso Vnames =/= [])) of
+            true -> nil;
+            false -> case (al_truthy(al_car(Mask)) andalso
+                (not (is_list(al_car(Vnames)) andalso (al_car(Vnames) =:= al_car(Gvals))))) of
+                true -> nil;
+                false -> xa_air_l_s1_verbatim_p(
+                    al_cdr(Vnames),
+                    case (is_list(Gvals) andalso Gvals =/= []) of
+                        true -> al_cdr(Gvals);
+                        false -> nil
+                    end,
+                    al_cdr(Mask)
+                )
+            end
+        end
+    end.
+
+%% Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+%% guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+xa_air_l_s1_self_jump(Vnames, Cvargs, SelfTgt, St) ->
+    Plan = xa_air_l_st_self1(St),
+    case ((not (Plan =:= nil orelse Plan =:= [])) andalso
+        is_list(al_nth(5, Plan)) andalso
+        al_truthy(xa_air_l_s1_verbatim_p(Vnames, al_nth(6, Plan), al_nth(1, Plan)))) of
+        true ->
+            xa_air_l_close_blk(
+                xa_air_mk_term(
+                    "jump",
+                    [['blk-ref', al_nth(5, Plan), xa_air_l_s1_pick(Cvargs, al_nth(1, Plan), nil)]],
+                    nil,
+                    nil
+                ),
+                xa_air_l_st_set_self1(St, xa_append_fast(xa_air_l_cw_first_n(Plan, 7, nil), [true]))
+            );
+        false ->
+            xa_air_l_close_blk(
+                xa_air_mk_term("jump", [['blk-ref', SelfTgt, Cvargs]], nil, nil),
+                xa_air_l_st_set_loophdr(St)
+            )
+    end.
+
+%% Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
+xa_air_l_s1_mark_hdr(RawBlks, Plan) ->
+    case ((Plan =:= nil orelse Plan =:= []) orelse (not al_truthy(al_nth(7, Plan)))) of
+        true -> RawBlks;
+        false -> xa_air_l_s1_mark_loop(RawBlks, al_nth(5, Plan), nil)
+    end.
+
+%% Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
+xa_air_l_s1_mark_loop(Bs, Nm, Acc) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            B = al_car(Bs),
+            xa_air_l_s1_mark_loop(
+                al_cdr(Bs),
+                Nm,
+                al_cons(case (al_nth(0, B) =:= Nm) of
+                    true -> [al_nth(0, B), al_nth(1, B), al_nth(2, B), al_nth(3, B), al_cons("loop-header", al_nth(4, B))];
+                    false -> B
+                end, Acc)
+            )
     end.
 
 %% Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and

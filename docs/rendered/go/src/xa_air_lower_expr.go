@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -343,6 +343,8 @@ func xaAirLEvalCallLiteral(expr any, hd any, hn any, argc any, c0 any, args any,
 				st,
 			)
 		}
+	} else if ((c0 == 95) && alEqual(hn, "__xa_self_hdr") && (argc == 1)) {
+		return xaAirLS1Open(alHead(args), env, inTail, wantMv, kstk, st)
 	} else if ((c0 == 95) && alEqual(hn, "__xa_lam_ret")) {
 		nr := xaAirLEmitNil(st)
 		return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
@@ -987,6 +989,24 @@ func xaAirLUniqBind(st any, nm any, v any) any {
 		return xaAirLStSetFbipAt(st, 3, alDel(um, xaAirLUniqKey(nm, v)))
 	} else {
 		return st
+	}
+}
+
+// Carry the ownership facts of SSA value `v` bound to `sym` onto its flow refinement `nv` (the same object, which the
+// branch now binds to `sym` instead): `-O2` linear-ownership membership (slots 0 and 1) and a `!T` owner entry (slot 3),
+// so a guarded record parameter refined to kind `map` still updates in place.
+func xaAirLRefineOwnCopy(sym any, v any, nv any, st any) any {
+	fb := xaAirLStFbip(st)
+	rm := xaAirLNthOrNil(fb, 0)
+	mm := xaAirLNthOrNil(fb, 1)
+	um := xaAirLNthOrNil(fb, 3)
+	uk := xaAirLUniqKey(sym, v)
+	st1 := func() any { if ((!(rm == nil)) && alTruthy(xaSbHasP(v, rm))) { return xaAirLStSetFbipAt(st, 0, xaSbPut(nv, true, rm)) }; return st }()
+	st2 := func() any { if ((!(mm == nil)) && alTruthy(xaSbHasP(v, mm))) { return xaAirLStSetFbipAt(st1, 1, xaSbPut(nv, true, mm)) }; return st1 }()
+	if ((!(um == nil)) && alTruthy(xaSbHasP(uk, um))) {
+		return xaAirLStSetFbipAt(st2, 3, xaSbPut(xaAirLUniqKey(sym, nv), xaSbGetVal(uk, um), um))
+	} else {
+		return st2
 	}
 }
 
@@ -3509,6 +3529,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 		)
 		selfTgt := func() any { if alTruthy(useBody0) { return "body_0" }; return "entry" }()
 		sq := xaAirLScanSetqNames(body)
+		s1 := xaAirLS1Plan(fname, body, params, rawPnames, ptys, sq, isMain)
 		eu0 := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
 		used0 := alTail(eu0)
 		st0 := xaAirLStResetFn(
@@ -3569,13 +3590,20 @@ func xaAirLLowerDef(defItem any, st any) any {
 				return xaAirLStSetFbip(alTail(prep), []any{rm, mm, km, um, nil, xaAirLNthOrNil(fbipPnames, 2)})
 			}
 		}()
-		res := xaAirLEvalSeq(body, alHead(prep), true, xaAirLRetcntCapacity(retcnt), nil, stBody)
+		res := xaAirLEvalSeq(
+			func() any { if (s1 == nil) { return body }; return alHead(s1) }(),
+			alHead(prep),
+			true,
+			xaAirLRetcntCapacity(retcnt),
+			nil,
+			func() any { if (s1 == nil) { return stBody }; return xaAirLStSetSelf1(stBody, alTail(s1)) }(),
+		)
 		vres := alHead(res)
 		st2 := alTail(res)
 		if alEq(alHead(vres), alSym("err")) {
 			return alCons(xaAirErr(nth(1, vres)), st2)
 		} else {
-			rawBlks := reverse(xaAirLStFblks(st2))
+			rawBlks := xaAirLS1MarkHdr(reverse(xaAirLStFblks(st2)), xaAirLStSelf1(st2))
 			bi := xaAirLBuildBlksLoop(
 				rawBlks,
 				0,
@@ -3639,6 +3667,364 @@ func xaAirLLowerDefsLoop(defs any, st any, acc any) any {
 		} else {
 			return xaAirLLowerDefsLoop(alTail(defs), st1, alCons(alTail(fres), acc))
 		}
+	}
+}
+
+// True for the failure arm every synthesized parameter guard ends in.
+func xaAirLS1ErrP(e any) any {
+	return alEqual(e, []any{alSym("__xa_b_error"), "Runtime type error\n"})
+}
+
+// Push the initializer of each `(name init)` binding of a synthesized guard `let` onto worklist `stk`.
+func xaAirLS1PushBinds(bs any, stk any) any {
+	if (!pairp(bs)) {
+		return stk
+	} else if (pairp(alHead(bs)) && pairp(alTail(alHead(bs)))) {
+		return xaAirLS1PushBinds(alTail(bs), alCons(nth(1, alHead(bs)), stk))
+	} else {
+		return xaAirLS1PushBinds(alTail(bs), stk)
+	}
+}
+
+// True when every call head in the guard expressions of worklist `stk` is a synthesized guard operator (a
+// `xa-air-l-cmod-guard-reserved-names` entry other than `__xa_b_error`, or a unit record predicate `__xa_recg_*`), so the
+// guards are pure tests of their operands that may be skipped for unchanged operands.
+func xaAirLS1PureP(stk any) any {
+	if (stk == nil) {
+		return true
+	} else if (!pairp(alHead(stk))) {
+		return xaAirLS1PureP(alTail(stk))
+	} else {
+		e := alHead(stk)
+		hd := alHead(e)
+		hn := func() any { if (symbolp(hd) && (!(hd == nil))) { return alStr(hd) }; return "" }()
+		if (!alTruthy(xaAirProperListP(e))) {
+			return nil
+		} else if alEqual(hn, "quote") {
+			return xaAirLS1PureP(alTail(stk))
+		} else if alEqual(hn, "let") {
+			if pairp(alTail(e)) {
+				return xaAirLS1PureP(xaAirLS1PushBinds(nth(1, e), xaAppendFast(alTail(alTail(e)), alTail(stk))))
+			} else {
+				return nil
+			}
+		} else if (alEqual(hn, "") || alEqual(hn, "__xa_b_error")) {
+			return nil
+		} else if (alTruthy(xaAirLCmodInStrListP(hn, xaAirLCmodGuardReservedNames())) ||
+			((alLen(hn) > 10) && alEqual(alSub(hn, 0, 10), "__xa_recg_"))) {
+			return xaAirLS1PureP(xaAppendFast(alTail(e), alTail(stk)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when symbol `sym` occurs anywhere in the trees of worklist `stk`.
+func xaAirLS1MentionsP(stk any, sym any) any {
+	if (stk == nil) {
+		return nil
+	} else if alEq(alHead(stk), sym) {
+		return true
+	} else if pairp(alHead(stk)) {
+		return xaAirLS1MentionsP(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), sym)
+	} else {
+		return xaAirLS1MentionsP(alTail(stk), sym)
+	}
+}
+
+// Peel the synthesized guard chain off a body form: `(guards-outermost-first . core)`.
+func xaAirLS1Peel(e any, acc any) any {
+	if (pairp(e) &&
+		alTruthy(xaAirProperListP(e)) &&
+		(xaListLen(e) == 4) &&
+		alEq(alHead(e), alSym("if")) &&
+		alTruthy(xaAirLS1ErrP(nth(3, e)))) {
+		return xaAirLS1Peel(nth(2, e), alCons(nth(1, e), acc))
+	} else {
+		return alCons(reverse(acc), e)
+	}
+}
+
+// Rewrap guards (innermost first) around `core` exactly as the parameter guard synthesis nests them.
+func xaAirLS1Wrap(rgs any, core any) any {
+	if (rgs == nil) {
+		return core
+	} else {
+		return xaAirLS1Wrap(
+			alTail(rgs),
+			[]any{alSym("if"), alHead(rgs), core, []any{alSym("__xa_b_error"), "Runtime type error\n"}},
+		)
+	}
+}
+
+// Per-parameter flags: the parameter's name occurs in some guard.
+func xaAirLS1Mask(names any, gs any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLS1Mask(alTail(names), gs, alCons(xaAirLS1MentionsP(gs, alSym(alHead(names))), acc))
+	}
+}
+
+// Elements of `xs` at the positions `mask` leaves unset (`xs` may be shorter: missing elements read as nil).
+func xaAirLS1Pick(xs any, mask any, acc any) any {
+	if (mask == nil) {
+		return reverse(acc)
+	} else if alTruthy(alHead(mask)) {
+		return xaAirLS1Pick(func() any { if pairp(xs) { return alTail(xs) }; return nil }(), alTail(mask), acc)
+	} else {
+		return xaAirLS1Pick(
+			func() any { if pairp(xs) { return alTail(xs) }; return nil }(),
+			alTail(mask),
+			alCons(func() any { if pairp(xs) { return alHead(xs) }; return nil }(), acc),
+		)
+	}
+}
+
+// Source names of a definition's parameters (the environment keys): the raw names when complete, else the SSA names.
+func xaAirLS1Names(params any, rawPnames any) any {
+	if (pairp(rawPnames) && (xaListLen(rawPnames) == xaListLen(params))) {
+		return rawPnames
+	} else {
+		return xaAirLS1Col(params, 0, nil)
+	}
+}
+
+// Column `i` of a list of parameter specs `(name type facts)` (nil where absent).
+func xaAirLS1Col(ps any, i any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLS1Col(alTail(ps), i, alCons(xaAirLNthOrNil(alHead(ps), i), acc))
+	}
+}
+
+// Self-tail guard-bypass plan of a definition, or nil: `(new-body . plan)`, where the new body is the guard chain around
+// `(__xa_self_hdr core)` and the plan is `(self1 gmask names ptys pfacts label gvals used)` with the header label, the
+// guarded SSA values and the use flag filled in during lowering. Needs a single-form guarded body that mentions the
+// definition's name, pure guards, and no `__xa_setq` (no threaded mutable variables).
+func xaAirLS1Plan(fname any, body any, params any, rawPnames any, ptys any, sq any, isMain any) any {
+	if (alTruthy(isMain) ||
+		(!((sq == nil) || (alLen(sq) == 0))) ||
+		(!pairp(body)) ||
+		(!(alTail(body) == nil))) {
+		return nil
+	} else {
+		pc := xaAirLS1Peel(alHead(body), nil)
+		gs := alHead(pc)
+		names := xaAirLS1Names(params, rawPnames)
+		gmask := func() any { if (gs == nil) { return nil }; return xaAirLS1Mask(names, gs, nil) }()
+		if ((gs == nil) ||
+			(!alTruthy(xaAirLHasNonnilP(gmask))) ||
+			(!alTruthy(xaAirLS1PureP(gs))) ||
+			(!(alTruthy(xaAirLS1MentionsP([]any{alTail(pc)}, alSym(fname)))))) {
+			return nil
+		} else {
+			return alCons([]any{xaAirLS1Wrap(reverse(gs), []any{alSym("__xa_self_hdr"), alTail(pc)})}, []any{alSym("self1"), gmask, names, ptys, xaAirLS1Col(params, 2, nil), nil, nil, nil})
+		}
+	}
+}
+
+// SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.
+func xaAirLS1EnvVals(names any, env any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		v := xaSbGetVal(alHead(names), env)
+		if stringp(v) {
+			return xaAirLS1EnvVals(alTail(names), env, alCons(v, acc))
+		} else {
+			return alSym("bad")
+		}
+	}
+}
+
+// `s1_*` block parameter specs: raw `f64` positions typed `f64`, the others `val` with the parameter's imported facts.
+func xaAirLS1Specs(names any, ptys any, facts any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLS1Specs(
+			alTail(names),
+			func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(),
+			func() any { if pairp(facts) { return alTail(facts) }; return nil }(),
+			alCons(func() any {
+				if (pairp(ptys) && alEqual(alHead(ptys), "f64")) {
+					return []any{alHead(names), "f64", nil}
+				} else {
+					return []any{
+						alHead(names),
+						"val",
+						func() any { if pairp(facts) { return alHead(facts) }; return nil }(),
+					}
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Carry the known-struct entries of SSA value `v` (`xa-air-l-known-struct-map`) onto `nv`.
+func xaAirLS1KmCopy(v any, nv any, st any) any {
+	km := xaAirLNthOrNil(xaAirLStFbip(st), 2)
+	hit := func() any { if (km == nil) { return nil }; return xaSbGetVal(v, km) }()
+	return xaAirLSaccCopy(
+		v,
+		nv,
+		func() any { if (hit == nil) { return st }; return xaAirLStSetFbipAt(st, 2, xaSbPut(nv, hit, km)) }(),
+	)
+}
+
+// Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
+// the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.
+func xaAirLS1OwnCopy(names any, olds any, news any, st any) any {
+	if ((names == nil) || (olds == nil) || (news == nil)) {
+		return st
+	} else {
+		return xaAirLS1OwnCopy(
+			alTail(names),
+			alTail(olds),
+			alTail(news),
+			xaAirLS1KmCopy(
+				alHead(olds),
+				alHead(news),
+				xaAirLRefineOwnCopy(alHead(names), alHead(olds), alHead(news), st),
+			),
+		)
+	}
+}
+
+// Environment with each name rebound to its new SSA value.
+func xaAirLS1Rebind(names any, news any, env any) any {
+	if ((names == nil) || (news == nil)) {
+		return env
+	} else {
+		return xaAirLS1Rebind(alTail(names), alTail(news), xaSbPut(alHead(names), alHead(news), env))
+	}
+}
+
+// Lower the `(__xa_self_hdr core)` marker: jump to a fresh `s1_*` header taking the unguarded parameters (raw `f64` ones
+// unboxed, as `body_0` takes them), rebind those, record the guarded parameters' SSA values in the plan, and lower `core`
+// in tail position there. Without an installed plan, outside a constant-stack tail position, or for a second marker,
+// `core` lowers in place.
+func xaAirLS1Open(x any, env any, inTail any, wantMv any, kstk any, st any) any {
+	plan := xaAirLStSelf1(st)
+	vals := func() any { if (plan == nil) { return alSym("bad") }; return xaAirLS1EnvVals(nth(2, plan), env, nil) }()
+	if (alEq(vals, alSym("bad")) ||
+		(!alTruthy(inTail)) ||
+		(xaAirLStAdepth(st) > 0) ||
+		(!(xaAirLStCstack(st) == nil)) ||
+		(!(nth(5, plan) == nil))) {
+		return xaAirLEval(x, env, inTail, wantMv, kstk, st)
+	} else {
+		gm := nth(1, plan)
+		ngv := xaAirLS1Pick(vals, gm, nil)
+		ngt := xaAirLS1Pick(nth(3, plan), gm, nil)
+		ngn := xaAirLS1Pick(nth(2, plan), gm, nil)
+		cr := xaAirLRccConvArgs(ngv, ngt, st, nil)
+		br := xaAirLFreshBlk("s1_", alTail(cr))
+		st1 := xaAirLCloseBlk(
+			xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), alHead(br), alHead(cr)}}, nil, nil),
+			alTail(br),
+		)
+		pr := xaAirLFreshValsLoop("s1p_", xaListLen(ngv), st1, nil)
+		bxr := xaAirLRccBoxNames(alHead(pr), ngt, alTail(pr), nil)
+		st2 := xaAirLOpenBlk(
+			alHead(br),
+			xaAirLS1Specs(alHead(pr), ngt, xaAirLS1Pick(nth(4, plan), gm, nil), nil),
+			nil,
+			alTail(bxr),
+		)
+		st3 := xaAirLS1OwnCopy(ngn, ngv, alHead(bxr), xaAirLRccEmitBoxes(alHead(pr), alHead(bxr), ngt, st2))
+		gvals := xaAirLS1PickSet(vals, gm, nil)
+		return xaAirLEval(
+			x,
+			xaAirLS1Rebind(ngn, alHead(bxr), env),
+			inTail,
+			wantMv,
+			kstk,
+			xaAirLStSetSelf1(
+				st3,
+				[]any{alSym("self1"), gm, nth(2, plan), nth(3, plan), nth(4, plan), alHead(br), gvals, nil},
+			),
+		)
+	}
+}
+
+// Elements of `xs` at the positions `mask` sets, nil at the others.
+func xaAirLS1PickSet(xs any, mask any, acc any) any {
+	if (mask == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLS1PickSet(
+			func() any { if pairp(xs) { return alTail(xs) }; return nil }(),
+			alTail(mask),
+			alCons(func() any { if (alTruthy(alHead(mask)) && pairp(xs)) { return alHead(xs) }; return nil }(), acc),
+		)
+	}
+}
+
+// True when the argument SSA names `vnames` repeat the recorded guarded values at every guarded position.
+func xaAirLS1VerbatimP(vnames any, gvals any, mask any) any {
+	if (mask == nil) {
+		return true
+	} else if (!pairp(vnames)) {
+		return nil
+	} else if (alTruthy(alHead(mask)) &&
+		(!(stringp(alHead(vnames)) && alEqual(alHead(vnames), alHead(gvals))))) {
+		return nil
+	} else {
+		return xaAirLS1VerbatimP(
+			alTail(vnames),
+			func() any { if pairp(gvals) { return alTail(gvals) }; return nil }(),
+			alTail(mask),
+		)
+	}
+}
+
+// Close a self tail call: a jump to the plan's `s1_*` header with only the unguarded (converted) arguments when every
+// guarded argument is the value that passed the guards, else the ordinary back edge to `self-tgt` with all arguments.
+func xaAirLS1SelfJump(vnames any, cvargs any, selfTgt any, st any) any {
+	plan := xaAirLStSelf1(st)
+	if ((!(plan == nil)) &&
+		stringp(nth(5, plan)) &&
+		alTruthy(xaAirLS1VerbatimP(vnames, nth(6, plan), nth(1, plan)))) {
+		return xaAirLCloseBlk(
+			xaAirMkTerm(
+				"jump",
+				[]any{[]any{alSym("blk-ref"), nth(5, plan), xaAirLS1Pick(cvargs, nth(1, plan), nil)}},
+				nil,
+				nil,
+			),
+			xaAirLStSetSelf1(st, xaAppendFast(xaAirLCwFirstN(plan, 7, nil), []any{true})),
+		)
+	} else {
+		return xaAirLCloseBlk(
+			xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), selfTgt, cvargs}}, nil, nil),
+			xaAirLStSetLoophdr(st),
+		)
+	}
+}
+
+// Raw blocks with `loop-header` added to the plan's `s1_*` header once some self tail call jumped to it.
+func xaAirLS1MarkHdr(rawBlks any, plan any) any {
+	if ((plan == nil) || (!(alTruthy(nth(7, plan))))) {
+		return rawBlks
+	} else {
+		return xaAirLS1MarkLoop(rawBlks, nth(5, plan), nil)
+	}
+}
+
+// Worker of `xa-air-l-s1-mark-hdr` over raw `(name params insts term attrs)` blocks.
+func xaAirLS1MarkLoop(bs any, nm any, acc any) any {
+	if (bs == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(bs)
+		return xaAirLS1MarkLoop(
+			alTail(bs),
+			nm,
+			alCons(func() any { if alEqual(nth(0, b), nm) { return []any{nth(0, b), nth(1, b), nth(2, b), nth(3, b), alCons("loop-header", nth(4, b))} }; return b }(), acc),
+		)
 	}
 }
 
