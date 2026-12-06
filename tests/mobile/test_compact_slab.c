@@ -329,12 +329,37 @@ static void test_sizes(void) {
     printf("[INFO] AM_SLAB_MAX     = %zu bytes (%.2f MiB)\n", max,
            (double)max / (1024.0 * 1024.0));
 
-    need(widget  > 0 && widget  <= 512U * 1024U,       "WIDGET tier <= 512 KiB");
+    need(widget  > 0 && widget  < 1024U * 1024U,       "WIDGET tier < 1 MiB");
+#if defined(__LP64__)
+#ifdef ALIEN_MOBILE_RELEASE
+    need(widget == 908096U, "WIDGET LP64 Release == 908,096 B (ALIEN-UI-DESIGN §3.1)");
+#else
+    need(widget == 940864U, "WIDGET LP64 Dev == 940,864 B (ALIEN-UI-DESIGN §3.1)");
+#endif
+#endif
+    need(AM_SLAB_WIDGET.frame_arena_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.state_nursery_bytes == 16U * 1024U &&
+         AM_SLAB_WIDGET.old_gen_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.layout_scratch_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.patch_buf_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.effect_buf_bytes == 12U * 1024U &&
+         AM_SLAB_WIDGET.tree_snapshot_bytes == 24U * 1024U &&
+         AM_SLAB_WIDGET.mmq_buf_bytes == 16U * 1024U &&
+         AM_SLAB_WIDGET.mcache_slots == 128U &&
+         AM_SLAB_WIDGET.mcache_max_entries == 64U &&
+         AM_SLAB_WIDGET.mcache_pool_bytes == 16U * 1024U &&
+         AM_SLAB_WIDGET.reload_amst_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.bc_max_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.bc_max_consts == 512U &&
+         AM_SLAB_WIDGET.bc_max_strs == 512U &&
+         AM_SLAB_WIDGET.code_str_arena_bytes == 32U * 1024U &&
+         AM_SLAB_WIDGET.bc_verify_scratch_bytes == 4U * 1024U,
+         "AM_SLAB_WIDGET frozen fields match ALIEN-UI-DESIGN §3.1");
     need(compact > 0 && compact < 4U * 1024U * 1024U,  "COMPACT tier < 4 MiB");
     need(feed    > 0 && feed    < 8U * 1024U * 1024U,  "FEED tier < 8 MiB");
     need(max == legacy,
          "MAX tier matches legacy am_app_required_bytes()");
-    puts("[PASS] AmSlabConfig size envelope (widget <=512 KiB, compact <4 MiB, feed <8 MiB, max = legacy)");
+    puts("[PASS] AmSlabConfig size envelope (widget <1 MiB, compact <4 MiB, feed <8 MiB, max = legacy)");
 }
 
 static void test_validation(void) {
@@ -556,8 +581,8 @@ static void test_counter_parity(const char *ambc) {
            compact_bytes, compact.len, hc);
     printf("[INFO] counter MAX     slab=%zu patch_bytes=%zu sha256=%s\n",
            max_bytes, max.len, hm);
-    need(widget_bytes <= 512U * 1024U,
-         "counter WIDGET slab <=512 KiB");
+    need(widget_bytes < 1024U * 1024U,
+         "counter WIDGET slab <1 MiB");
     need(compact_bytes < 4U * 1024U * 1024U,
          "counter COMPACT slab <4 MiB");
     need(widget.len == max.len && memcmp(widget.buf, max.buf, max.len) == 0,
@@ -571,7 +596,7 @@ static void test_counter_parity(const char *ambc) {
     trace_free(&widget);
     trace_free(&compact);
     trace_free(&max);
-    puts("[PASS] counter.ambc: WIDGET (<=512 KiB) & COMPACT (<4 MiB) byte-identical AMBP to MAX");
+    puts("[PASS] counter.ambc: WIDGET (<1 MiB) & COMPACT (<4 MiB) byte-identical AMBP to MAX");
 }
 
 /* Run the AlienPic 10,000-photo fixture through fast scroll to #13, pinch-to-zoom
