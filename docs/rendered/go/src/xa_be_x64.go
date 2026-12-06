@@ -507,7 +507,10 @@ func xaBeX64FfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_write_leb128") ||
 		alEqual(nm, "rt_ffi_write_zigzag") ||
 		alEqual(nm, "rt_ffi_write_zigzag_from") ||
-		alEqual(nm, "rt_ffi_write_zigzag_array"))
+		alEqual(nm, "rt_ffi_write_zigzag_array") ||
+		alEqual(nm, "rt_ffi_bmi2_probe") ||
+		alEqual(nm, "rt_ffi_leb128_dec_bmi2") ||
+		alEqual(nm, "rt_ffi_leb128_enc_bmi2"))
 }
 
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
@@ -1085,13 +1088,17 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			return -1
 		}
 	case 102:
-		if (alEqual(rtName, "rt_f64_unbox") ||
+		if alEqual(rtName, "rt_ffi_state_get") {
+			return 0
+		} else if (alEqual(rtName, "rt_f64_unbox") ||
 			alEqual(rtName, "rt_f64_box") ||
 			alEqual(rtName, "rt_f64_box_slow") ||
 			alEqual(rtName, "rt_f64_to_str_raw") ||
 			alEqual(rtName, "rt_fbip_reverse") ||
 			alEqual(rtName, "rt_ffi_alloc_buf") ||
-			alEqual(rtName, "rt_ffi_secret_alloc")) {
+			alEqual(rtName, "rt_ffi_state_set") ||
+			alEqual(rtName, "rt_ffi_secret_alloc") ||
+			alEqual(rtName, "rt_ffi_bmi2_probe")) {
 			return 1
 		} else if (alEqual(rtName, "rt_ffi_free_buf") || alEqual(rtName, "rt_ffi_zeroize")) {
 			return 2
@@ -1099,6 +1106,8 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			alEqual(rtName, "rt_fbip_map_put") ||
 			alEqual(rtName, "rt_fbip_ffi_read_f64_vec_into")) {
 			return 3
+		} else if (alEqual(rtName, "rt_ffi_leb128_dec_bmi2") || alEqual(rtName, "rt_ffi_leb128_enc_bmi2")) {
+			return 5
 		} else {
 			return -1
 		}

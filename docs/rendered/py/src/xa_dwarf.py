@@ -862,22 +862,24 @@ def xa_dw_min_pos(a, b):
         return b
 
 # Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-# v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-# (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
-# (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
-def xa_dw_rt_entries(s, i, n, acc):
+# v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+# (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+# definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+def xa_dw_rt_entries(s, i, n, a64, acc):
     r = string_find(s, "routine \"", i)
-    l = string_find(s, "(label \"", i)
+    l = (-1 if al_truthy(a64) else string_find(s, "(label \"", i))
+    a = (string_find(s, "\n    (list 'lbl \"", i) if al_truthy(a64) else -1)
+    c = (string_find(s, "(cons '(lbl \"", i) if al_truthy(a64) else -1)
     d = string_find(s, "(def rt_", i)
     u = string_find(s, "(defun ", i)
     k = string_find(s, "(defun-local ", i)
-    j = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(r, l), d), xa_dw_min_pos(u, k))
+    j = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(r, l), xa_dw_min_pos(a, c)), xa_dw_min_pos(d, xa_dw_min_pos(u, k)))
     if (j < 0):
         return reverse(acc)
     elif (al_num_eq(j, d) or al_num_eq(j, u) or al_num_eq(j, k)):
         b = al_wrap((j + (5 if al_num_eq(j, d) else (7 if al_num_eq(j, u) else 13))))
         e = (xa_std_scan_atom(s, al_wrap((b + 1)), n) if (b < n) else b)
-        return xa_dw_rt_entries(s, e, n, (
+        return xa_dw_rt_entries(s, e, n, a64, (
             acc
             if ((b >= n) or al_truthy(xa_std_is_delim(al_at(s, b))))
             else cons(cons(al_sub(s, b, e), j), acc)
@@ -885,28 +887,29 @@ def xa_dw_rt_entries(s, i, n, acc):
     else:
         q = al_wrap((string_find(s, "\"", j) + 1))
         e = string_find(s, "\"", q)
+        off = (al_wrap((j + 1)) if al_num_eq(j, a) else j)
         if (e < 0):
             return reverse(acc)
         else:
-            return xa_dw_rt_entries(s, al_wrap((e + 1)), n, cons(cons(al_sub(s, q, e), j), acc))
+            return xa_dw_rt_entries(s, al_wrap((e + 1)), n, a64, cons(cons(al_sub(s, q, e), off), acc))
 
-# Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
-# replaces an earlier one, as `xa-dw-lines-map` adds them).
-def xa_dw_scan_rt_source(s, file, m):
-    ents = xa_dw_rt_entries(s, 0, al_len(s), None)
+# Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+# (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+def xa_dw_scan_rt_source(s, file, m, a64):
+    ents = xa_dw_rt_entries(s, 0, al_len(s), a64, None)
     offs = xa_dw_ents_offs(ents, None)
     lm = xa_dw_off_line_map(offs, xa_dw_offs_lines(s, offs, 0, 1, None), {})
     return xa_dw_lines_map(xa_dw_ents_names(ents, None), xa_dw_ents_lines(ents, lm, None), file, m)
 
-# Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map.
+# Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
 # !caps: (!fs-ro !try)
-def xa_dw_scan_rt_sources(paths, file, m):
+def xa_dw_scan_rt_sources(paths, file, m, a64):
     if (paths is None):
         return m
     else:
         r = xa_try((lambda : read_file(head(paths))))
         txt = (al_at(r, 1) if (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1))) else None)
-        return xa_dw_scan_rt_sources(tail(paths), al_wrap((file + 1)), (m if (txt is None) else xa_dw_scan_rt_source(txt, file, m)))
+        return xa_dw_scan_rt_sources(tail(paths), al_wrap((file + 1)), (m if (txt is None) else xa_dw_scan_rt_source(txt, file, m, a64)), a64)
 
 # Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 # removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
@@ -1612,7 +1615,7 @@ def xa_dwarf_elf_from_capture(cap, dbg, a64):
         xa_dw_lam_owners(map_keys(tbl), {}),
         al_at(sc, 0),
         al_at(sc, 1),
-        xa_dw_scan_rt_sources(rsrcs, 1, {}),
+        xa_dw_scan_rt_sources(rsrcs, 1, {}, a64),
         al_wrap((al_len(rsrcs) + 1))
     ]
     fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), hi, ctx, None), al_at(sc, 2))

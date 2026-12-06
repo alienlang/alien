@@ -169,7 +169,10 @@
                  (case code (0 "Done!") (-30 "Cancel") (-31 "Copy") (t "Err"))) nil))
       (_
        (case grp
-         (1 (cons (make-State m (tog-id lk pid 63 nil nil) sv rx cp ct xf (State-dr s) "") hap))
+         (1 (let* ((nl (tog-id lk pid 63 nil nil))
+                   (on (= (= (% pid 7) 0) (= (has-id nl pid) 0))))
+              (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s) "")
+                    (if on (vec (make-effect 3 "medium") (make-effect 1 "550")) hap))))
          (2 (let ((on (= (= (% pid 7) 0) (= (has-id lk pid) 0))))
               (cons (make-State (vec-set (vec-set m 4 pid) 5 255)
                                 (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "")
@@ -466,7 +469,7 @@
         (v-node 3
           2
           (vec (make-prop 1 253176575) (make-prop 5 256) (make-prop 12 1))
-          (vec (make-bind 2 (+ 400000 pid)) (make-bind 15 (+ 300000 pid)) (make-bind 17 (+ 200000 pid)))
+          (vec (make-bind 2 (+ 400000 pid)) (make-bind 15 (+ 300000 pid)))
           (vec (pimg 1 (% pid 240) p act 3680)
             (v-node 1
               2

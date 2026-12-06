@@ -217,6 +217,8 @@
     (list 'u64 7)
     (list 'lbl "rt_cli_call_args")
     (list 'u64 7)
+    (list 'lbl "rt_ffi_state_root")
+    (list 'u64 7)
     (list 'lbl "rt_static_roots_end")
     ;; Non-root RW globals (excluded from rt_static_roots_start..end)
     (list 'lbl "rt_cli_argc") (list 'u64 0)

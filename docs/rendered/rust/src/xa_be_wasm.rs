@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 199 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2867,8 +2867,14 @@ pub fn xa_be_wasm_data_pass2(ins: Val, pos: Val, amap: Val, mc: Val, acc: Val) -
     }
 }
 
-/// Split a forward byte list into (offset bytes) segments, skipping zero runs of 64+ bytes.
-pub fn xa_be_wasm_segments(bs: Val, pos: Val, cur: Val, cur_start: Val, zrun: Val, acc: Val) -> Val {
+/// Split zero-initialized memory into active segments without exceeding V8's 100,000-segment limit.
+pub fn xa_be_wasm_segments(bs: Val, pos: Val) -> Val {
+    xa_be_wasm_segments_loop(bs, pos, None, 0, 0, 100000, None)
+}
+
+/// Skip zero runs of 16+ bytes while reserving one segment for the remaining payload.
+/// Sixteen pays for the new offset/length header and avoids splitting common qword padding.
+pub fn xa_be_wasm_segments_loop(bs: Val, pos: Val, cur: Val, cur_start: Val, zrun: Val, remaining: Val, acc: Val) -> Val {
     if bs.is_none() {
         reverse(
             if cur.is_none() {
@@ -2879,17 +2885,17 @@ pub fn xa_be_wasm_segments(bs: Val, pos: Val, cur: Val, cur_start: Val, zrun: Va
         )
     } else if (head(bs) == 0) {
         if cur.is_none() {
-            xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), None, cur_start, 0, acc)
-        } else if (al_wrap((zrun + 1)) >= 64) {
-            xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), None, 0, 0, cons(vec![cur_start, reverse(xa_be_wasm_drop_n(cur, zrun))], acc))
+            xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), None, cur_start, 0, remaining, acc)
+        } else if ((remaining > 1) && (al_wrap((zrun + 1)) >= 16)) {
+            xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), None, 0, 0, al_wrap((remaining - 1)), cons(vec![cur_start, reverse(xa_be_wasm_drop_n(cur, zrun))], acc))
         } else {
-            xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), cons(0, cur), cur_start, al_wrap((zrun + 1)), acc)
+            xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), cons(0, cur), cur_start, al_wrap((zrun + 1)), remaining, acc)
         }
     } else {
         if cur.is_none() {
-            xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), vec![head(bs)], pos, 0, acc)
+            xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), vec![head(bs)], pos, 0, remaining, acc)
         } else {
-            xa_be_wasm_segments(tail(bs), al_wrap((pos + 1)), cons(head(bs), cur), cur_start, 0, acc)
+            xa_be_wasm_segments_loop(tail(bs), al_wrap((pos + 1)), cons(head(bs), cur), cur_start, 0, remaining, acc)
         }
     }
 }
@@ -3184,6 +3190,11 @@ pub fn xa_be_wasm_gen_exports(exps: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
+/// Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize.
+pub fn xa_be_wasm_user_data(cmod: Val) -> Val {
+    xa_norm_insts(xa_build_user_data_opts(cmod, None, None))
+}
+
 /// Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 /// library lifecycle state) that relocatable builds keep out of the static zero-libc table.
 pub fn xa_be_wasm_rt_data(bclo_refs: Val) -> Val {
@@ -3315,7 +3326,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let thunk_base = al_wrap((tail(r5) + helpers_n));
     let lbl2 = xa_be_wasm_rt_lbl_map(rt_lbl_map, map_keys(rt_lbl_map), xa_be_wasm_lbl_map(fn_lbl_map, map_keys(fn_lbl_map), map_put(HashMap::new(), "xa_init_program", "xa_init_program")));
     let rtdata0 = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs1));
-    let dlbls = xa_be_wasm_data_lbls(xa_norm_insts(xa_build_user_data(cmod1)), xa_be_wasm_data_lbls(rtdata0, xa_be_wasm_data_lbls(xa_be_wasm_own_data(), HashMap::new())));
+    let dlbls = xa_be_wasm_data_lbls(xa_be_wasm_user_data(cmod1), xa_be_wasm_data_lbls(rtdata0, xa_be_wasm_data_lbls(xa_be_wasm_own_data(), HashMap::new())));
     let dlbls2 = {
         let __th_1 = dlbls;
         let __th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", true, __th_1);
@@ -3349,7 +3360,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         panic!("{}", concat("xa-be-wasm: ", concat(xa_list_len(helpers).to_string(), " host helper exports, but helpers-n reserves ", helpers_n.to_string())))
     };
     let cm3 = mc3.get("cmod");
-    let udata = xa_norm_insts(xa_build_user_data(cm3));
+    let udata = xa_be_wasm_user_data(cm3);
     let rtdata = xa_norm_insts(xa_be_wasm_rt_data(bclo_refs1));
     let data_all = xa_append_fast(rtdata, xa_append_fast(udata, xa_be_wasm_own_data()));
     let base = xa_be_wasm_data_base();
@@ -3367,7 +3378,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     };
     let p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3, None);
     let mc4 = tail(p2);
-    let segs = xa_be_wasm_segments(reverse(head(p2)), base, None, 0, 0, None);
+    let segs = xa_be_wasm_segments(reverse(head(p2)), base);
     let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
     let all_recs = xa_append_fast(
         reverse(head(cu)),
@@ -3453,6 +3464,211 @@ pub fn xa_be_wasm_iota_from(base: Val, n: Val, acc: Val) -> Val {
     } else {
         xa_be_wasm_iota_from(al_wrap((base + 1)), al_wrap((n - 1)), cons(base, acc))
     }
+}
+
+/// AIR fixture for linear fallthrough, two arms to one block with different arguments, and compact loop dispatch.
+pub fn xa_be_wasm_cfg_fixture() -> Val {
+    vec![
+        sym("air-module"),
+        sym("wasmcfg"),
+        vec![
+            sym("func"),
+            sym("forward"),
+            vec![vec![sym("flag"), sym("b1")], vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("flag"), sym("b1")], vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]],
+                vec![
+                    sym("br"),
+                    sym("flag"),
+                    vec![sym("join"), sym("x"), sym("y")],
+                    vec![sym("join"), sym("y"), sym("x")]
+                ]
+            ],
+            vec![
+                sym("block"),
+                sym("join"),
+                vec![vec![sym("a"), sym("i64")], vec![sym("b"), sym("i64")]],
+                vec![sym("jump"), vec![sym("exit"), sym("a"), sym("b")]]
+            ],
+            vec![
+                sym("block"),
+                sym("exit"),
+                vec![vec![sym("c"), sym("i64")], vec![sym("d"), sym("i64")]],
+                vec![sym("="), vec![sym("r"), sym("i64")], vec![sym("l.sub"), sym("c"), sym("d")]],
+                vec![sym("ret"), sym("r")]
+            ]
+        ],
+        vec![
+            sym("func"),
+            sym("dispatch"),
+            vec![vec![sym("n"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), vec![sym("effects"), sym("div")], vec![sym("caps")]],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("n"), sym("i64")]],
+                vec![sym("="), vec![sym("negative"), sym("b1")], vec![sym("l.lt"), sym("n"), vec![sym("i"), 0]]],
+                vec![sym("br"), sym("negative"), vec![sym("special"), sym("n")], vec![sym("prefix"), sym("n")]]
+            ],
+            vec![
+                sym("block"),
+                sym("prefix"),
+                vec![vec![sym("normal"), sym("i64")]],
+                vec![sym("jump"), vec![sym("head"), sym("normal"), vec![sym("i"), 7], vec![sym("i"), 3]]]
+            ],
+            vec![
+                sym("block"),
+                sym("special"),
+                vec![vec![sym("neg"), sym("i64")]],
+                vec![sym("jump"), vec![sym("head"), sym("neg"), vec![sym("i"), 9], vec![sym("i"), 3]]]
+            ],
+            vec![
+                sym("block"),
+                sym("head"),
+                vec![vec![sym("left"), sym("i64")], vec![sym("x"), sym("i64")], vec![sym("y"), sym("i64")]],
+                vec![sym("="), vec![sym("ready"), sym("b1")], vec![sym("l.le"), sym("left"), vec![sym("i"), 0]]],
+                vec![
+                    sym("br"),
+                    sym("ready"),
+                    vec![sym("exit"), sym("x"), sym("y")],
+                    vec![sym("dec"), sym("left"), sym("x"), sym("y")]
+                ]
+            ],
+            vec![
+                sym("block"),
+                sym("dec"),
+                vec![vec![sym("remain"), sym("i64")], vec![sym("a"), sym("i64")], vec![sym("b"), sym("i64")]],
+                vec![
+                    sym("switch"),
+                    sym("remain"),
+                    vec![vec![sym("i"), 1], vec![sym("one"), sym("a"), sym("b")]],
+                    vec![sym("default"), vec![sym("again"), sym("remain"), sym("a"), sym("b")]]
+                ]
+            ],
+            vec![
+                sym("block"),
+                sym("one"),
+                vec![vec![sym("u"), sym("i64")], vec![sym("v"), sym("i64")]],
+                vec![sym("jump"), vec![sym("exit"), sym("u"), sym("v")]]
+            ],
+            vec![
+                sym("block"),
+                sym("again"),
+                vec![vec![sym("k"), sym("i64")], vec![sym("p"), sym("i64")], vec![sym("q"), sym("i64")]],
+                vec![sym("="), vec![sym("less"), sym("i64")], vec![sym("l.sub"), sym("k"), vec![sym("i"), 1]]],
+                vec![sym("jump"), vec![sym("head"), sym("less"), sym("q"), sym("p")]]
+            ],
+            vec![
+                sym("block"),
+                sym("exit"),
+                vec![vec![sym("c"), sym("i64")], vec![sym("d"), sym("i64")]],
+                vec![sym("="), vec![sym("r"), sym("i64")], vec![sym("l.sub"), sym("c"), sym("d")]],
+                vec![sym("ret"), sym("r")]
+            ]
+        ],
+        vec![
+            sym("func"),
+            sym("entry_loop"),
+            vec![vec![sym("n"), sym("i64")], vec![sym("s"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), vec![sym("effects"), sym("div")], vec![sym("caps")]],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("n"), sym("i64")], vec![sym("s"), sym("i64")]],
+                vec![sym("="), vec![sym("ready"), sym("b1")], vec![sym("l.le"), sym("n"), vec![sym("i"), 0]]],
+                vec![sym("br"), sym("ready"), vec![sym("exit"), sym("s")], vec![sym("step"), sym("n"), sym("s")]]
+            ],
+            vec![
+                sym("block"),
+                sym("step"),
+                vec![vec![sym("k"), sym("i64")], vec![sym("a"), sym("i64")]],
+                vec![sym("="), vec![sym("less"), sym("i64")], vec![sym("l.sub"), sym("k"), vec![sym("i"), 1]]],
+                vec![sym("="), vec![sym("sum"), sym("i64")], vec![sym("l.add"), sym("a"), sym("k")]],
+                vec![sym("jump"), vec![sym("entry"), sym("less"), sym("sum")]]
+            ],
+            vec![sym("block"), sym("exit"), vec![vec![sym("r"), sym("i64")]], vec![sym("ret"), sym("r")]]
+        ]
+    ]
+}
+
+/// Lower a verified nonallocating fixture and check how many structured labels and dispatch cases it needs.
+pub fn xa_be_wasm_opt_fixture_fn(fn_: Val, type_i: Val, expect_labels: Val, expect_dispatch: Val) -> Val {
+    let mc = map_put(HashMap::new(), "nogc", HashMap::new());
+    let fx = xa_be_wasm_mk_fx(fn_, None, None, None, mc);
+    let r = xa_be_wasm_emit_body(fn_, fx, mc);
+    let pv = xa_be_wasm_param_vts(xa_air_fn_params(fn_), None);
+    let pp = xa_obj_wasm_pp_body(reverse(head(r)), xa_list_len(pv), reverse(fx.get("ltypes")), vec![126], 0);
+    if (al_eq(fx.get("nlabels"), expect_labels) && (fx.get("dispatch-depths") == expect_dispatch)) {
+        vec![type_i, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), HashMap::new(), nth(3, pp), None)]
+    } else {
+        panic!("{}", concat("wasm cfg fixture: incorrect label plan for ", xa_air_fn_name(fn_)));
+    }
+}
+
+/// Check zero runs below and at the split threshold, plus direct execution of structured edges in the engine.
+pub fn xa_be_wasm_opt_fixture_bytes() -> Val {
+    let parsed = xa_air_parse_mod(xa_be_wasm_cfg_fixture());
+    let m = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
+    let check = xa_air_verify_mod_opts(m, true);
+    let fs = if al_truthy(&(head(check))) {
+        xa_air_mod_funcs(m)
+    } else {
+        panic!("{}", xa_air_drv_join_errs(nth(1, check), ""))
+    };
+    let short = cons(5, xa_be_wasm_repeat(0, 15, vec![9]));
+    let data = vec![0, 0];
+    let long = xa_append_fast(short, xa_be_wasm_repeat(0, 16, vec![7]));
+    let bs = xa_append_fast(data, xa_append_fast(long, vec![0, 0, 0]));
+    let segments = xa_be_wasm_segments(bs, 4096);
+    let limited = xa_be_wasm_segments_loop(bs, 4096, None, 0, 0, 1, None);
+    if (!((segments == vec![vec![4098, short], vec![4131, vec![7]]]) &&
+        (limited == vec![vec![4098, long]]))) {
+        panic!("{}", "wasm zero-run fixture: unexpected segment offsets, bytes or count");
+    } else {
+        xa_obj_wasm_emit(
+            vec![
+                cons(
+                    sym("types"),
+                    vec![
+                        vec![vec![127, 126, 126], vec![126]],
+                        vec![vec![126], vec![126]],
+                        vec![vec![126, 126], vec![126]]
+                    ]
+                ),
+                cons(
+                    sym("funcs"),
+                    vec![
+                        xa_be_wasm_opt_fixture_fn(nth(0, fs), 0, 0, None),
+                        xa_be_wasm_opt_fixture_fn(nth(1, fs), 1, 5, vec![0, 2]),
+                        xa_be_wasm_opt_fixture_fn(nth(2, fs), 2, 1, None)
+                    ]
+                ),
+                cons(sym("memory"), vec![1, 1]),
+                cons(sym("datas"), segments),
+                cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
+                cons(
+                    sym("exports"),
+                    vec![vec!["forward", 0, 0], vec!["dispatch", 0, 1], vec!["entry_loop", 0, 2], vec!["memory", 2, 0]]
+                )
+            ]
+        )
+    }
+}
+
+/// Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine.
+// !caps: (!io !fs)
+pub fn xa_be_wasm_opt_selftest_cli() -> Val {
+    let av = xa_obj_cli_after_dd(sys_argv());
+    xa_obj_write_file(head(av), xa_be_wasm_opt_fixture_bytes());
+    0
 }
 
 /// Global declarations (indices match xa-be-wasm-g-*).

@@ -1237,7 +1237,7 @@ h2_srv_worker_loop(Handler, Writer, Coord, Retiring) ->
             sid,
             make_req_map(method, path, scheme, authority, headers, trailers, body)
         ),
-        case al_truthy(srv_worker_verdict(Coord, al_wrap((sys_time_ns() + 10000000000)))) of
+        case al_truthy(srv_worker_verdict(Coord, al_wrap((sys_time_ns() + 10000000000)), 10000)) of
             true -> h2_srv_worker_loop(Handler, Writer, Coord, nil);
             false -> stopped
         end;

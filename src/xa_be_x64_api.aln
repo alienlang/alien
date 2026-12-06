@@ -1448,25 +1448,43 @@
        (not (equal callee "rt_b_fx_div"))
        (not (equal callee "rt_b_fx_mod"))))
 
+;; Names of the raw-ABI module leaves (`no-tc`, such as Alien-S `call-leaf` targets) among the functions being compiled.
+(def xa-be-x64-leaf-fns (funcs m)
+  (cond
+    ((null funcs) m)
+    ((xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "no-tc")
+     (xa-be-x64-leaf-fns (cdr funcs) (put m (xa-air-fn-name (car funcs)) t)))
+    (t (xa-be-x64-leaf-fns (cdr funcs) m))))
+
+;; A non-safepoint `call.rt` (site `nogc` hint, no GC/alloc/io effects) to a `no-tc` leaf compiled in the same module:
+;; the callee runs without an Alien thread context, so it cannot reach the collector, and the caller's analysis may
+;; treat the site as an ordinary call-graph edge whose callee body is then checked transitively.
+(def xa-be-x64-leaf-call-p (op callee attrs leaf-m)
+  (and (not (null leaf-m)) (equal op "call.rt") (has leaf-m callee) (pairp attrs)
+       (let ((ng (xa-air-v-get-attr attrs "nogc")))
+         (and (not (null ng)) (not (null (cdr ng)))
+              (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)))))
+
 ;; Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
 ;; and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
-(def- xa-be-x64-nhr-call-deps (op args attrs deps)
+(def- xa-be-x64-nhr-call-deps (op args attrs deps leaf-m)
   (let ((callee (xa-air-v-callee-name args)))
     (cond
       ((or (null callee) (xa-air-v-has-attr-p attrs "safepoint")) nil)
       ((xa-air-v-call-op-p op) (cons callee (if (eq deps t) nil deps)))
       ((xa-be-x64-rt-nhr-p callee) deps)
+      ((xa-be-x64-leaf-call-p op callee attrs leaf-m) (cons callee (if (eq deps t) nil deps)))
       (t nil))))
 
 ;; Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
-(def- xa-be-x64-nhr-inst-deps (insts i n deps)
+(def- xa-be-x64-nhr-inst-deps (insts i n deps leaf-m)
   (if (or (null deps) (fx>= i n))
     deps
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (str (xa-air-inst-op ins)))
            (d1 (cond
                  ((or (xa-air-v-call-op-p op) (equal op "call.rt"))
-                  (xa-be-x64-nhr-call-deps op (xa-air-inst-args ins) (xa-air-inst-attrs ins) deps))
+                  (xa-be-x64-nhr-call-deps op (xa-air-inst-args ins) (xa-air-inst-attrs ins) deps leaf-m))
                  ((or (equal op "h.const") (equal op "h.refine")) deps)
                  ((string-eq-at op 0 "v.") deps)
                  ((and (string-eq-at op 0 "l.")
@@ -1477,10 +1495,10 @@
                                 (equal op "l.hp.get") (equal op "l.hp.set")
                                 (equal op "l.hl.get") (equal op "l.hl.set")))) deps)
                  (t nil))))
-      (xa-be-x64-nhr-inst-deps insts (fx+ i 1) n d1))))
+      (xa-be-x64-nhr-inst-deps insts (fx+ i 1) n d1 leaf-m))))
 
 ;; Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
-(def- xa-be-x64-nhr-blk-deps (blocks i n deps)
+(def- xa-be-x64-nhr-blk-deps (blocks i n deps leaf-m)
   (if (or (null deps) (fx>= i n))
     deps
     (let* ((blk (xa-air-v-blk-at blocks i))
@@ -1491,30 +1509,31 @@
            (d1 (cond
                  ((xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") nil)
                  ((or (xa-air-v-call-op-p op) (equal op "tailcall.rt"))
-                  (xa-be-x64-nhr-call-deps op args (xa-air-term-attrs tm) deps))
+                  (xa-be-x64-nhr-call-deps op args (xa-air-term-attrs tm) deps leaf-m))
                  ((or (equal op "ret") (equal op "jump") (equal op "br")
                       (equal op "switch") (equal op "unreachable")) deps)
                  ((and (equal op "trap") (not (equal (str (xa-air-v-op-arg1 (car args))) "user"))) deps)
                  (t nil))))
       (xa-be-x64-nhr-blk-deps blocks (fx+ i 1) n
-        (xa-be-x64-nhr-inst-deps ins 0 (xa-air-v-ninsts ins) d1)))))
+        (xa-be-x64-nhr-inst-deps ins 0 (xa-air-v-ninsts ins) d1 leaf-m) leaf-m))))
 
 ;; Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
-(def- xa-be-x64-nhr-init (funcs candidates edges)
+(def- xa-be-x64-nhr-init (funcs candidates edges leaf-m)
   (if (null funcs)
     (cons candidates edges)
     (let* ((fn (car funcs))
            (nm (xa-air-fn-name fn))
            (blocks (xa-air-fn-blocks fn))
-           (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
+           (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t leaf-m)))
       (xa-be-x64-nhr-init (cdr funcs)
         (if deps (put candidates nm t) candidates)
-        (if (pairp deps) (cons (cons nm deps) edges) edges)))))
+        (if (pairp deps) (cons (cons nm deps) edges) edges)
+        leaf-m))))
 
 ;; Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
 ;; directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
 (def xa-be-x64-compute-nhr-fns (funcs)
-  (let ((init (xa-be-x64-nhr-init funcs (map) nil)))
+  (let ((init (xa-be-x64-nhr-init funcs (map) nil (xa-be-x64-leaf-fns funcs (map)))))
     (xa-be-x64-map-or-nil (xa-be-x64-sv-fixpoint (cdr init) (car init)))))
 
 ;; Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies).
@@ -1535,17 +1554,236 @@
 ;; or purely self-recursive functions.
 (def xa-be-x64-fn-local-nhr-p (air-fn)
   (let* ((blocks (xa-air-fn-blocks air-fn))
-         (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
+         (deps (xa-be-x64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t nil)))
     (cond
       ((null deps) nil)
       ((eq deps t) t)
       (t (xa-be-x64-nhr-all-self-p deps (xa-air-fn-name air-fn))))))
 
+;;; ---- Interprocedural clobber sets for raw-ABI module leaves (IPRA) ----
+;;; A module leaf (`no-tc`, proven no-heap-regs) compiled earlier in the same module records the caller-saved GPRs its
+;;; final IR can write. Later `nogc` call.rt sites to it clobber only those registers (plus the argument registers the
+;;; call setup writes, `rax` and flags) instead of every caller-saved register, so values stay in untouched scratch
+;;; registers across the call. Any instruction outside the audited table, any FP/SIMD use and any call or jump to an
+;;; unknown target makes the mask -1 (full clobbers).
+
+;; Initial IPRA state `(vec leaf-m name-m lbl-m callee-m)` (no-tc no-heap-regs leaves; callee name and label -> mask;
+;; leaves called from inside the module), or nil.
+(def xa-be-x64-ipra-init (funcs nhr-ctx)
+  (let ((nhr (if (pairp nhr-ctx) (car nhr-ctx) nil)))
+    (if (not (xa-cmod-map-p nhr))
+      nil
+      (let ((leaf-m (xa-be-x64-ipra-leaf-set funcs nhr (map))))
+        (if (fx= (map-len leaf-m) 0) nil (vec leaf-m (map) (map) (xa-be-x64-ipra-callees funcs leaf-m (map))))))))
+
+;; Leaves in `leaf-m` that some function in `funcs` reaches through a raw leaf call (xa-be-x64-leaf-call-p).
+(def xa-be-x64-ipra-callees (funcs leaf-m m)
+  (if (null funcs)
+    m
+    (let ((blocks (xa-air-fn-blocks (car funcs))))
+      (xa-be-x64-ipra-callees (cdr funcs) leaf-m (xa-be-x64-ipra-callees-blks blocks 0 (xa-air-v-nblks blocks) leaf-m m)))))
+
+;; Block walk of xa-be-x64-ipra-callees.
+(def xa-be-x64-ipra-callees-blks (blocks i n leaf-m m)
+  (if (fx>= i n)
+    m
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i))))
+      (xa-be-x64-ipra-callees-blks blocks (fx+ i 1) n leaf-m
+        (xa-be-x64-ipra-callees-insts insts 0 (xa-air-v-ninsts insts) leaf-m m)))))
+
+;; Instruction walk of xa-be-x64-ipra-callees.
+(def xa-be-x64-ipra-callees-insts (insts j n leaf-m m)
+  (if (fx>= j n)
+    m
+    (let* ((ins (xa-air-v-inst-at insts j))
+           (args (xa-air-inst-args ins))
+           (callee (if (pairp args) (xa-air-v-callee-name args) nil)))
+      (xa-be-x64-ipra-callees-insts insts (fx+ j 1) n leaf-m
+        (if (and (stringp callee) (xa-be-x64-leaf-call-p (str (xa-air-inst-op ins)) callee (xa-air-inst-attrs ins) leaf-m))
+          (put m callee t)
+          m)))))
+
+;; True when `m` is a non-empty map (a module-wide fact set rather than a tag like 'local).
+(def xa-cmod-map-p (m)
+  (and (not (null m)) (not (symbolp m)) (not (pairp m)) (fx> (map-len m) 0)))
+
+;; Names of the `no-tc` functions in `funcs` that the no-heap-regs analysis proved (their r12/r13 are saved) and
+;; whose parameters and results are all integers or raw pointers (an FP/SIMD value crosses the call in XMM registers,
+;; which the narrowed clobbers never list).
+(def xa-be-x64-ipra-leaf-set (funcs nhr m)
+  (cond
+    ((null funcs) m)
+    ((and (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "no-tc") (has nhr (xa-air-fn-name (car funcs)))
+          (xa-be-x64-ipra-int-params-p (xa-air-fn-params (car funcs)))
+          (xa-be-x64-ipra-int-tys-p (xa-air-fn-rets (car funcs))))
+     (xa-be-x64-ipra-leaf-set (cdr funcs) nhr (put m (xa-air-fn-name (car funcs)) t)))
+    (t (xa-be-x64-ipra-leaf-set (cdr funcs) nhr m))))
+
+;; True for the integer and raw-pointer AIR types that travel in GPRs only.
+(def xa-be-x64-ipra-int-ty-p (ty)
+  (let ((t0 (if (stringp ty) ty (str ty))))
+    (or (equal t0 "i64") (equal t0 "i32") (equal t0 "i16") (equal t0 "i8") (equal t0 "b1") (equal t0 "ptr"))))
+
+;; True when every type in the list is an integer or raw pointer type.
+(def xa-be-x64-ipra-int-tys-p (tys)
+  (cond ((null tys) t)
+        ((xa-be-x64-ipra-int-ty-p (car tys)) (xa-be-x64-ipra-int-tys-p (cdr tys)))
+        (t nil)))
+
+;; True when every `(name type)` parameter has an integer or raw pointer type.
+(def xa-be-x64-ipra-int-params-p (ps)
+  (cond ((null ps) t)
+        ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-be-x64-ipra-int-ty-p (nth 1 (car ps))))
+         (xa-be-x64-ipra-int-params-p (cdr ps)))
+        (t nil)))
+
+;; True when every call argument is an integer literal or an integer/pointer variable.
+(def xa-be-x64-ipra-int-args-p (args valtbl)
+  (cond ((null args) t)
+        ((eq (xa-air-v-op-tag (car args)) 'imm-i) (xa-be-x64-ipra-int-args-p (cdr args) valtbl))
+        ((and (eq (xa-air-v-op-tag (car args)) 'var) (xa-be-x64-ipra-int-ty-p (xa-air-v-op-type (car args) valtbl)))
+         (xa-be-x64-ipra-int-args-p (cdr args) valtbl))
+        (t nil)))
+
+;; True when every `(name type)` destination has an integer or raw pointer type.
+(def xa-be-x64-ipra-int-dsts-p (ds)
+  (cond ((null ds) t)
+        ((xa-be-x64-ipra-int-ty-p (xa-air-v-dst-type (car ds))) (xa-be-x64-ipra-int-dsts-p (cdr ds)))
+        (t nil)))
+
+;; Records the clobber mask of a just-compiled leaf under its name and every entry label of its IR.
+(def xa-be-x64-ipra-record (ipra fn ir)
+  (if (or (null ipra) (not (has (vec-ref ipra 0) (xa-air-fn-name fn))))
+    ipra
+    (let ((mask (xa-be-x64-ipra-ir-mask ir (xa-be-x64-ipra-own-lbls ir (map)) (vec-ref ipra 2) 0)))
+      (if (fx< mask 0)
+        ipra
+        (vec (vec-ref ipra 0) (put (vec-ref ipra 1) (xa-air-fn-name fn) mask)
+             (xa-be-x64-ipra-put-lbls ir mask (vec-ref ipra 2)) (vec-ref ipra 3))))))
+
+;; String labels defined in a function's IR (its entry label and aliases).
+(def xa-be-x64-ipra-own-lbls (ir m)
+  (cond
+    ((null ir) m)
+    ((and (fx= (car (car ir)) 0) (stringp (nth 1 (car ir)))) (xa-be-x64-ipra-own-lbls (cdr ir) (put m (nth 1 (car ir)) t)))
+    (t (xa-be-x64-ipra-own-lbls (cdr ir) m))))
+
+;; Maps every string label defined in `ir` to `mask`.
+(def xa-be-x64-ipra-put-lbls (ir mask m)
+  (cond
+    ((null ir) m)
+    ((and (fx= (car (car ir)) 0) (stringp (nth 1 (car ir)))) (xa-be-x64-ipra-put-lbls (cdr ir) mask (put m (nth 1 (car ir)) mask)))
+    (t (xa-be-x64-ipra-put-lbls (cdr ir) mask m))))
+
+;; Mask contribution of a call or jump target: local numeric labels and the function's own labels add nothing, a
+;; no-return runtime error entry never comes back, a recorded leaf adds its mask, anything else is unknown (-1).
+(def xa-be-x64-ipra-tgt-mask (tgt own lbl-m)
+  (cond
+    ((numberp tgt) 0)
+    ((not (stringp tgt)) -1)
+    ((has own tgt) 0)
+    ((xa-be-x64-noreturn-rt-p tgt) 0)
+    ((has lbl-m tgt) (get lbl-m tgt))
+    (t -1)))
+
+;; GPRs (read or) written by one final IR instruction for IPRA, or -1 when it is outside the audited set or writes
+;; an FP/SIMD register.
+(def xa-be-x64-ipra-ins-mask (ins own lbl-m)
+  (let ((op (car ins)))
+    (case op
+      (9 (xa-be-x64-ipra-tgt-mask (nth 1 ins) own lbl-m))
+      ((5 6) (xa-be-x64-ipra-tgt-mask (nth 2 ins) own lbl-m))
+      ((7 8) (xa-be-x64-ipra-tgt-mask (nth 1 ins) own lbl-m))
+      ((20 21 75) 0)
+      ((18 19 57) (fxshl 1 (nth 1 ins)))
+      ;; movq xmm, r / cvtsi2sd xmm, r write an XMM register, which the GPR table does not track.
+      ((79 92) -1)
+      (else (xa-be-x64-ccw-ins-gpr-mask ins)))))
+
+;; Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
+;; every function's own frame), or -1 as soon as one instruction is unknown.
+(def xa-be-x64-ipra-ir-mask (ir own lbl-m acc)
+  (if (null ir)
+    (fxand acc 4039)
+    (let ((m (xa-be-x64-ipra-ins-mask (car ir) own lbl-m)))
+      (if (fx< m 0) -1 (xa-be-x64-ipra-ir-mask (cdr ir) own lbl-m (fxor acc m))))))
+
+;; Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated).
+(def xa-be-x64-ipra-gpr-name (r)
+  (case r (0 "rax") (1 "rcx") (2 "rdx") (6 "rsi") (7 "rdi") (8 "r8") (9 "r9") (10 "r10") (else nil)))
+
+;; Register names for the bits of `mask` among `regs`.
+(def xa-be-x64-ipra-mask-names (regs mask acc)
+  (cond
+    ((null regs) (reverse acc))
+    ((fx= (fxand mask (fxshl 1 (car regs))) 0) (xa-be-x64-ipra-mask-names (cdr regs) mask acc))
+    (t (xa-be-x64-ipra-mask-names (cdr regs) mask (cons (xa-be-x64-ipra-gpr-name (car regs)) acc)))))
+
+;; Mask of the first `n` SysV integer argument registers (rdi rsi rdx rcx r8 r9), written by the call setup.
+(def xa-be-x64-ipra-arg-mask (n)
+  (case n (0 0) (1 128) (2 192) (3 196) (4 198) (5 454) (else 966)))
+
+;; Narrow the MIR clobbers of every eligible raw leaf call (see xa-be-x64-ipra-site-mask) in `mir` (the
+;; xa-be-x64-build-mir-nogc result). MIR block i and instruction j mirror AIR block i, instruction j.
+(def xa-be-x64-ipra-apply (mir air-fn ipra-m)
+  (let ((blocks (xa-air-fn-blocks air-fn)))
+    (if (or (null ipra-m) (fx= (map-len ipra-m) 0)
+            (xa-air-ra-blocks-have-handler-p blocks 0 (xa-air-v-nblks blocks)))
+      mir
+      (let ((mfn (nth 0 mir)))
+        (cons (vec-set mfn 3 (xa-be-x64-ipra-apply-blks blocks 0 (xa-air-v-nblks blocks) (xa-air-ra-mfn-blks mfn) ipra-m
+                              (xa-air-fn-valtbl air-fn)))
+              (cdr mir))))))
+
+;; Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector.
+(def xa-be-x64-ipra-apply-blks (blocks i n mblks ipra-m valtbl)
+  (if (fx>= i n)
+    mblks
+    (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i)))
+           (mb (vec-ref mblks i))
+           (ms (xa-air-ra-mblk-minsts mb))
+           (ms1 (xa-be-x64-ipra-apply-insts insts 0 (xa-air-v-ninsts insts) ms ipra-m valtbl)))
+      (xa-be-x64-ipra-apply-blks blocks (fx+ i 1) n (if (eq ms1 ms) mblks (vec-set mblks i (vec-set mb 4 ms1)))
+        ipra-m valtbl))))
+
+;; Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
+;; the updated instruction vector.
+(def xa-be-x64-ipra-apply-insts (insts j n minsts ipra-m valtbl)
+  (if (fx>= j n)
+    minsts
+    (let* ((mi (vec-ref minsts j))
+           (mask (xa-be-x64-ipra-site-mask (xa-air-v-inst-at insts j) mi ipra-m valtbl)))
+      (xa-be-x64-ipra-apply-insts insts (fx+ j 1) n
+        (if (fx>= mask 0)
+          (vec-set minsts j
+            (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2)
+              (cons "flags" (xa-be-x64-ipra-mask-names '(0 1 2 6 7 8 9 10) mask nil)) 0))
+          minsts)
+        ipra-m valtbl))))
+
+;; Clobbered GPR mask of an eligible site, or -1: a `nogc` call.rt (no GC/alloc/io effects) with at most six
+;; integer/pointer arguments and results to a recorded leaf, whose MIR is a plain call (flag 2 only: no safepoint,
+;; cold-call or other bits). Clearing that flag only changes the allocator's crossing and clobber sets: frame layout,
+;; stack alignment and frameless decisions come from the AIR scan (xa-be-x64-scan-fn-frame), which still sees the call.
+(def xa-be-x64-ipra-site-mask (ins mi ipra-m valtbl)
+  (let* ((args (xa-air-inst-args ins))
+         (callee (if (pairp args) (xa-air-v-callee-name args) nil)))
+    (if (and (stringp callee) (has ipra-m callee) (fx= (vec-ref mi 4) 2)
+             (fx<= (xa-list-len (cdr args)) 6)
+             (xa-be-x64-ipra-int-args-p (cdr args) valtbl) (xa-be-x64-ipra-int-dsts-p (xa-air-inst-dsts ins))
+             (xa-be-x64-leaf-call-p (str (xa-air-inst-op ins)) callee (xa-air-inst-attrs ins) ipra-m))
+      (fxor (get ipra-m callee) (fxor 1 (xa-be-x64-ipra-arg-mask (xa-list-len (cdr args)))))
+      -1)))
+
 ;; Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
 (def xa-be-x64-compile-fn-with-facts-nhr (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx)
+  (xa-be-x64-compile-fn-with-facts-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx nil))
+
+;; As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`.
+(def xa-be-x64-compile-fn-with-facts-ipra (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra-m)
   (let ((wide-site (xa-be-x64-wide-abi-site air-l-fn)))
     (if (null wide-site)
-      (xa-be-x64-compile-fn-ra-sv-td-nhr air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns nhr-ctx)
+      (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns nhr-ctx ipra-m)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name air-l-fn)))))))))
 
@@ -1567,21 +1805,29 @@
 ;; is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
 ;; larger. The O(N) fast allocator does neither.
 (def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
+  (xa-be-x64-ra-remat-ipra air-fn0 fast-ra-p check-p target nogc-fns nil))
+
+;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
+(def xa-be-x64-ra-remat-ipra (air-fn0 fast-ra-p check-p target nogc-fns ipra-m)
   (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
-         (mir0 (xa-be-x64-build-mir-nogc air-fn target nogc-fns))
+         (mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
          (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target))))
     (if (null fn1)
       (list air-fn mir0 ra0)
-      (let* ((mir1 (xa-be-x64-build-mir-nogc fn1 target nogc-fns))
+      (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc fn1 target nogc-fns) fn1 ipra-m))
              (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 
 ;; Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 ;; `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
 (def xa-be-x64-compile-fn-ra-sv-td-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx)
+  (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx nil))
+
+;; xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+(def xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
   (let* ((fn0-name (xa-air-fn-name air-l-fn0))
          (nhr-tag (if (pairp nhr-ctx) (car nhr-ctx) nhr-ctx))
          (nhr-tgt (if (pairp nhr-ctx) (cdr nhr-ctx) nil))
@@ -1600,7 +1846,7 @@
                      ((null nogc-fns) (put (map) fn0-name t))
                      ((has nogc-fns fn0-name) nogc-fns)
                      (t (put nogc-fns fn0-name t))))
-         (rm (xa-be-x64-ra-remat air-l-fn0 fast-ra-p check-p target eff-nogc))
+         (rm (xa-be-x64-ra-remat-ipra air-l-fn0 fast-ra-p check-p target eff-nogc ipra-m))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
@@ -1698,22 +1944,31 @@
       (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) cm) (cons hit cm)))
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
 
-;; Compile each function with the same module facts, while threading updated intern tables.
-(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx acc)
+;; Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
+;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
-    (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx)))
+    (let ((res (xa-be-x64-compile-fn-with-facts-ipra (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+                 nogc-fns nhr-ctx (if (null ipra) nil (vec-ref ipra 1)))))
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
                (cmod1 (nth 1 payload)))
-          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns nhr-ctx (cons fn-ir acc)))))))
+          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
+            nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc)))))))
+
+;; Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
+;; function entries; entry points called only from outside the module keep the packed layout.
+(def xa-be-x64-ipra-align (ipra fn ir)
+  (if (or (null ipra) (not (has (vec-ref ipra 3) (xa-air-fn-name fn)))) ir (cons '(51) ir)))
 
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
-  (xa-be-x64-compile-mod-loop-facts funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
-    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target) acc))
+  (let ((nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
+    (xa-be-x64-compile-mod-loop-facts funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+      (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) acc)))
 
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
 (def xa-be-x64-compile-mod-loop-tgt (funcs fn-lbl-map data-map cmod fast-ra-p check-p target acc)

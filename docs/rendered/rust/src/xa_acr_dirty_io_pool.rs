@@ -5091,7 +5091,7 @@ fn xa_acr_dio_dispatch_ring_and_streams() -> Val {
                     vec![
                         sym("let*"),
                         vec![
-                            vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]],
+                            vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]],
                             vec![
                                 sym("slice_dl"),
                                 sym("i64"),
@@ -5116,7 +5116,7 @@ fn xa_acr_dio_dispatch_ring_and_streams() -> Val {
                         vec![sym("if"), vec![sym("!="), sym("wst"), 0], vec![sym("break")]],
                         vec![
                             sym("let"),
-                            vec![vec![sym("now2"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                            vec![vec![sym("now2"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                             vec![
                                 sym("if"),
                                 vec![sym("or"), vec![sym("<"), sym("now2"), 0], vec![sym(">="), sym("now2"), sym("arg1")]],

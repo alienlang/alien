@@ -999,6 +999,8 @@
       (quad-data 7)
       (label "rt_cli_call_args")
       (quad-data 7)
+      (label "rt_ffi_state_root")
+      (quad-data 7)
       (label "rt_static_roots_end")
       (label "rt_str_empty")
       (quad-data 6160)

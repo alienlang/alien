@@ -3001,6 +3001,10 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [1n, 1n, "rt_ffi_alloc_buf", "ffi"];
   } else if (al_equal(hn, "ffi-free-buf")) {
     return [2n, 2n, "rt_ffi_free_buf", "ffi"];
+  } else if (al_equal(hn, "ffi-state-get")) {
+    return [0n, 0n, "rt_ffi_state_get", "ffi"];
+  } else if (al_equal(hn, "ffi-state-set")) {
+    return [1n, 1n, "rt_ffi_state_set", "ffi"];
   } else if (al_equal(hn, "ffi-secret-alloc")) {
     return [1n, 1n, "rt_ffi_secret_alloc", "ffi"];
   } else if (al_equal(hn, "ffi-zeroize!")) {

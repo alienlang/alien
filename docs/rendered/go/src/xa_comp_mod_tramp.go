@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 52 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -49,6 +49,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -2357,5 +2358,505 @@ func xaAirM4bTrampolineIrOpts(cliMainP any) any {
 // General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 func xaAirM4bTrampolineIr() any {
 	return xaAirM4bTrampolineIrOpts(nil)
+}
+
+// Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
+// local
+func xaRtBmi2Bytes(bs any, acc any) any {
+	if (bs == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return xaRtBmi2Bytes(alTail(bs), alCons(bytesByte(alHead(bs)), acc))
+	}
+}
+
+// Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
+// local
+func xaRtFfiBmi2ProbeOnto(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_ffi_bmi2_probe"),
+		movRrip(8, "rt_cli_envp"),
+		cmpRi(8, 0),
+		jcc("e", ".Lbmi2_cpuid"),
+		subRi(4, 24),
+		movRi(0, 1162431553),
+		movMr32(4, 0, 0),
+		movRi(0, 1330536270),
+		movMr32(4, 4, 0),
+		movRi(0, 1229799999),
+		movMr32(4, 8, 0),
+		movRi(0, 50),
+		movMr8(4, 12, 0),
+		movRi(0, 61),
+		movMr8(4, 13, 0),
+		label(".Lbmi2_env_lp"),
+		movRm(9, 8, 0),
+		cmpRi(9, 0),
+		jcc("e", ".Lbmi2_env_none"),
+		addRi(8, 8),
+		movRr(10, 4),
+		movRi(11, 14),
+		label(".Lbmi2_env_cmp"),
+		cmpRi(11, 0),
+		jcc("e", ".Lbmi2_env_hit"),
+		movzxRm8(0, 9, 0),
+		movzxRm8(2, 10, 0),
+		cmpRr(0, 2),
+		jcc("ne", ".Lbmi2_env_lp"),
+		addRi(9, 1),
+		addRi(10, 1),
+		subRi(11, 1),
+		jmp(".Lbmi2_env_cmp"),
+		label(".Lbmi2_env_hit"),
+		movzxRm8(0, 9, 0),
+		cmpRi(0, 49),
+		jcc("ne", ".Lbmi2_env_lp"),
+		movzxRm8(0, 9, 1),
+		cmpRi(0, 0),
+		jcc("ne", ".Lbmi2_env_lp"),
+		addRi(4, 24),
+		movRi(0, 2),
+		ret(),
+		label(".Lbmi2_env_none"),
+		addRi(4, 24),
+		label(".Lbmi2_cpuid"),
+		push(3),
+		movRi(0, 0),
+		cpuid(),
+		cmpRi(0, 7),
+		jcc("b", ".Lbmi2_no"),
+		movRi(0, 7),
+		xorRr(1, 1),
+		cpuid(),
+		andRi(3, 264),
+		cmpRi(3, 264),
+		jcc("ne", ".Lbmi2_no"),
+		pop(3),
+		movRi(0, 1),
+		ret(),
+		label(".Lbmi2_no"),
+		pop(3),
+		movRi(0, 2),
+		ret(),
+	)
+}
+
+// Emit `rt_ffi_leb128_dec_bmi2` part A: frameless 1-byte single fast path + bulk ZigZag array PEXT loop.
+// local
+func xaRtFfiBmi2DecArrOnto(acc any) any {
+	pextRaxR11 := xaRtBmi2Bytes([]any{196, 194, 250, 245, 195}, nil)
+	pextRaxRbx := xaRtBmi2Bytes([]any{196, 226, 250, 245, 195}, nil)
+	return xaAsm(
+		acc,
+		label("rt_ffi_leb128_dec_bmi2"),
+		cmpRi(8, 0),
+		jcc("ge", ".Lbd_multi"),
+		cmpRr(6, 2),
+		jcc("ae", ".Lbd_err0"),
+		movzxRx8(0, 7, 6),
+		cmpRi(0, 128),
+		jcc("ae", ".Lbd_multi"),
+		cmpRi(8, -1),
+		jcc("e", ".Lbd_1b_raw"),
+		movRr(10, 0),
+		shrRi(0, 1),
+		andRi(10, 1),
+		negR(10),
+		xorRr(0, 10),
+		label(".Lbd_1b_raw"),
+		movMr(1, 0, 0),
+		leaRm(0, 6, 1),
+		shlRi(0, 3),
+		ret(),
+		label(".Lbd_err0"),
+		movRi(0, -8),
+		ret(),
+		label(".Lbd_multi"),
+		push(3),
+		push(12),
+		movRr(12, 1),
+		addRr(2, 7),
+		addRr(6, 7),
+		cmpRi(8, 0),
+		jcc("e", ".Lbd_done"),
+		movRi(9, -9187201950435737472),
+		movRi(3, 9187201950435737471),
+		cmpRi(8, 0),
+		jcc("l", ".Lbd_one"),
+		label(".Lbd_arr_lp"),
+		movRr(0, 2),
+		subRr(0, 6),
+		cmpRi(0, 10),
+		jcc("b", ".Lbd_arr_tail"),
+		movRm(0, 6, 0),
+		movRr(10, 0),
+		notR(10),
+		andRr(10, 9),
+		jcc("e", ".Lbd_arr_910"),
+		leaRm(11, 10, -1),
+		xorRr(11, 10),
+		andRr(11, 3),
+		ascii(pextRaxR11),
+		bsfRr(10, 10),
+		addRi(10, 1),
+		shrRi(10, 3),
+		addRr(6, 10),
+		label(".Lbd_arr_zz"),
+		movRr(11, 0),
+		shrRi(0, 1),
+		andRi(11, 1),
+		negR(11),
+		xorRr(0, 11),
+		movMr(12, 0, 0),
+		addRi(12, 8),
+		subRi(8, 1),
+		jcc("ne", ".Lbd_arr_lp"),
+		jmp(".Lbd_done"),
+		label(".Lbd_arr_910"),
+		ascii(pextRaxRbx),
+		movzxRm8(10, 6, 8),
+		cmpRi(10, 128),
+		jcc("ae", ".Lbd_arr_10"),
+		shlRi(10, 56),
+		orRr(0, 10),
+		addRi(6, 9),
+		jmp(".Lbd_arr_zz"),
+		label(".Lbd_arr_10"),
+		andRi(10, 127),
+		shlRi(10, 56),
+		orRr(0, 10),
+		movzxRm8(11, 6, 9),
+		cmpRi(11, 1),
+		jcc("a", ".Lbd_err"),
+		shlRi(11, 63),
+		orRr(0, 11),
+		addRi(6, 10),
+		jmp(".Lbd_arr_zz"),
+		label(".Lbd_arr_tail"),
+		xorRr(0, 0),
+		xorRr(1, 1),
+		label(".Lbd_at_b"),
+		cmpRr(6, 2),
+		jcc("ae", ".Lbd_err"),
+		movzxRm8(10, 6, 0),
+		addRi(6, 1),
+		cmpRi(1, 63),
+		jcc("e", ".Lbd_at_b9"),
+		movRr(11, 10),
+		andRi(11, 127),
+		shlRcl(11),
+		orRr(0, 11),
+		cmpRi(10, 128),
+		jcc("b", ".Lbd_at_st"),
+		addRi(1, 7),
+		jmp(".Lbd_at_b"),
+		label(".Lbd_at_b9"),
+		cmpRi(10, 1),
+		jcc("a", ".Lbd_err"),
+		shlRi(10, 63),
+		orRr(0, 10),
+		label(".Lbd_at_st"),
+		movRr(11, 0),
+		shrRi(0, 1),
+		andRi(11, 1),
+		negR(11),
+		xorRr(0, 11),
+		movMr(12, 0, 0),
+		addRi(12, 8),
+		subRi(8, 1),
+		jcc("ne", ".Lbd_arr_tail"),
+		jmp(".Lbd_done"),
+	)
+}
+
+// Emit `rt_ffi_leb128_dec_bmi2` part B: multi-byte single scalar PEXT decoder (-1 unsigned, -2 zigzag) + exit.
+// local
+func xaRtFfiBmi2DecOneOnto(acc any) any {
+	pextRaxR11 := xaRtBmi2Bytes([]any{196, 194, 250, 245, 195}, nil)
+	pextRaxRbx := xaRtBmi2Bytes([]any{196, 226, 250, 245, 195}, nil)
+	return xaAsm(
+		acc,
+		label(".Lbd_one"),
+		movRr(0, 2),
+		subRr(0, 6),
+		cmpRi(0, 10),
+		jcc("b", ".Lbd_one_tail"),
+		movRm(0, 6, 0),
+		movRr(10, 0),
+		notR(10),
+		andRr(10, 9),
+		jcc("e", ".Lbd_one_910"),
+		leaRm(11, 10, -1),
+		xorRr(11, 10),
+		andRr(11, 3),
+		ascii(pextRaxR11),
+		bsfRr(10, 10),
+		addRi(10, 1),
+		shrRi(10, 3),
+		addRr(6, 10),
+		jmp(".Lbd_one_st"),
+		label(".Lbd_one_910"),
+		ascii(pextRaxRbx),
+		movzxRm8(10, 6, 8),
+		cmpRi(10, 128),
+		jcc("ae", ".Lbd_one_10"),
+		shlRi(10, 56),
+		orRr(0, 10),
+		addRi(6, 9),
+		jmp(".Lbd_one_st"),
+		label(".Lbd_one_10"),
+		andRi(10, 127),
+		shlRi(10, 56),
+		orRr(0, 10),
+		movzxRm8(11, 6, 9),
+		cmpRi(11, 1),
+		jcc("a", ".Lbd_err"),
+		shlRi(11, 63),
+		orRr(0, 11),
+		addRi(6, 10),
+		jmp(".Lbd_one_st"),
+		label(".Lbd_one_tail"),
+		xorRr(0, 0),
+		xorRr(1, 1),
+		label(".Lbd_ot_b"),
+		cmpRr(6, 2),
+		jcc("ae", ".Lbd_err"),
+		movzxRm8(10, 6, 0),
+		addRi(6, 1),
+		cmpRi(1, 63),
+		jcc("e", ".Lbd_ot_b9"),
+		movRr(11, 10),
+		andRi(11, 127),
+		shlRcl(11),
+		orRr(0, 11),
+		cmpRi(10, 128),
+		jcc("b", ".Lbd_one_st"),
+		addRi(1, 7),
+		jmp(".Lbd_ot_b"),
+		label(".Lbd_ot_b9"),
+		cmpRi(10, 1),
+		jcc("a", ".Lbd_err"),
+		shlRi(10, 63),
+		orRr(0, 10),
+		label(".Lbd_one_st"),
+		cmpRi(8, -1),
+		jcc("e", ".Lbd_one_raw"),
+		movRr(11, 0),
+		shrRi(0, 1),
+		andRi(11, 1),
+		negR(11),
+		xorRr(0, 11),
+		label(".Lbd_one_raw"),
+		movMr(12, 0, 0),
+		label(".Lbd_done"),
+		movRr(0, 6),
+		subRr(0, 7),
+		shlRi(0, 3),
+		pop(12),
+		pop(3),
+		ret(),
+		label(".Lbd_err"),
+		movRi(0, -8),
+		pop(12),
+		pop(3),
+		ret(),
+	)
+}
+
+// Emit `rt_ffi_leb128_enc_bmi2` part A: zero-push frameless array & 1-byte single encoder (atomic on cap full).
+// local
+func xaRtFfiBmi2EncArrOnto(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_ffi_leb128_enc_bmi2"),
+		cmpRi(6, 0),
+		jcc("ge", ".Lbe_arr_entry"),
+		cmpRr(1, 8),
+		jcc("ae", ".Lbe_err0"),
+		movRr(0, 7),
+		cmpRi(6, -1),
+		jcc("e", ".Lbe_1b_chk"),
+		movRr(10, 0),
+		shlRi(0, 1),
+		sarRi(10, 63),
+		xorRr(0, 10),
+		label(".Lbe_1b_chk"),
+		cmpRi(0, 128),
+		jcc("ae", ".Lbe_one_mb"),
+		movXr8(2, 1, 0),
+		leaRm(0, 1, 1),
+		shlRi(0, 3),
+		ret(),
+		label(".Lbe_err0"),
+		movRi(0, -8),
+		ret(),
+		label(".Lbe_arr_entry"),
+		movRr(11, 2),
+		addRr(11, 1),
+		addRr(8, 2),
+		cmpRi(6, 0),
+		jcc("e", ".Lbe_done"),
+		label(".Lbe_arr_lp"),
+		movRr(0, 8),
+		subRr(0, 11),
+		cmpRi(0, 10),
+		jcc("b", ".Lbe_arr_tail"),
+		movRm(0, 7, 0),
+		addRi(7, 8),
+		movRr(1, 0),
+		shlRi(0, 1),
+		sarRi(1, 63),
+		xorRr(0, 1),
+		cmpRi(0, 128),
+		jcc("ae", ".Lbe_arr_mb"),
+		movMr8(11, 0, 0),
+		addRi(11, 1),
+		subRi(6, 1),
+		jcc("ne", ".Lbe_arr_lp"),
+		jmp(".Lbe_done"),
+		label(".Lbe_arr_mb"),
+		movRr(1, 0),
+		orRi(1, 128),
+		movMr8(11, 0, 1),
+		shrRi(0, 7),
+		addRi(11, 1),
+		cmpRi(0, 128),
+		jcc("ae", ".Lbe_arr_mb"),
+		movMr8(11, 0, 0),
+		addRi(11, 1),
+		subRi(6, 1),
+		jcc("ne", ".Lbe_arr_lp"),
+		jmp(".Lbe_done"),
+		label(".Lbe_arr_tail"),
+		movRm(0, 7, 0),
+		addRi(7, 8),
+		movRr(1, 0),
+		shlRi(0, 1),
+		sarRi(1, 63),
+		xorRr(0, 1),
+		movRr(9, 0),
+		movRi(10, 1),
+		label(".Lbe_at_cnt"),
+		cmpRi(9, 128),
+		jcc("b", ".Lbe_at_chk"),
+		shrRi(9, 7),
+		addRi(10, 1),
+		jmp(".Lbe_at_cnt"),
+		label(".Lbe_at_chk"),
+		movRr(9, 8),
+		subRr(9, 11),
+		cmpRr(9, 10),
+		jcc("b", ".Lbe_err0"),
+		label(".Lbe_at_wr"),
+		cmpRi(0, 128),
+		jcc("b", ".Lbe_at_last"),
+		movRr(1, 0),
+		orRi(1, 128),
+		movMr8(11, 0, 1),
+		shrRi(0, 7),
+		addRi(11, 1),
+		jmp(".Lbe_at_wr"),
+		label(".Lbe_at_last"),
+		movMr8(11, 0, 0),
+		addRi(11, 1),
+		subRi(6, 1),
+		jcc("ne", ".Lbe_arr_tail"),
+		jmp(".Lbe_done"),
+	)
+}
+
+// Emit `rt_ffi_leb128_enc_bmi2` part B: zero-push multi-byte single scalar encoder (atomic on cap full).
+// local
+func xaRtFfiBmi2EncOneOnto(acc any) any {
+	return xaAsm(
+		acc,
+		label(".Lbe_one_mb"),
+		movRr(11, 2),
+		addRr(11, 1),
+		addRr(8, 2),
+		movRr(9, 8),
+		subRr(9, 11),
+		cmpRi(9, 10),
+		jcc("b", ".Lbe_one_tail"),
+		label(".Lbe_one_lp"),
+		movRr(1, 0),
+		orRi(1, 128),
+		movMr8(11, 0, 1),
+		shrRi(0, 7),
+		addRi(11, 1),
+		cmpRi(0, 128),
+		jcc("ae", ".Lbe_one_lp"),
+		movMr8(11, 0, 0),
+		addRi(11, 1),
+		label(".Lbe_done"),
+		movRr(0, 11),
+		subRr(0, 2),
+		shlRi(0, 3),
+		ret(),
+		label(".Lbe_one_tail"),
+		movRr(9, 0),
+		movRi(10, 1),
+		label(".Lbe_ot_cnt"),
+		cmpRi(9, 128),
+		jcc("b", ".Lbe_ot_chk"),
+		shrRi(9, 7),
+		addRi(10, 1),
+		jmp(".Lbe_ot_cnt"),
+		label(".Lbe_ot_chk"),
+		movRr(9, 8),
+		subRr(9, 11),
+		cmpRr(9, 10),
+		jcc("b", ".Lbe_err0"),
+		jmp(".Lbe_one_lp"),
+	)
+}
+
+// True when any LEB128/ZigZag FFI runtime routine is in the shaken runtime routine set `rt-names`.
+func xaRtFfiBmi2NeededP(rtNames any) any {
+	return ((!(xaSbHasP("rt_ffi_read_leb128_core", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_read_zigzag_arr_core", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_write_leb128_core", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_ffi_write_zigzag_arr_core", rtNames) == nil)))
+}
+
+// True when any LEB128/ZigZag FFI runtime routine appears in AIR-L function list `fns`.
+func xaRtFfiBmi2NeededPFns(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else {
+		nm := alStr(xaAirFnName(alHead(fns)))
+		if (alEqual(nm, "rt_ffi_read_leb128_core") ||
+			alEqual(nm, "rt_ffi_read_zigzag_arr_core") ||
+			alEqual(nm, "rt_ffi_write_leb128_core") ||
+			alEqual(nm, "rt_ffi_write_zigzag_arr_core")) {
+			return true
+		} else {
+			return xaRtFfiBmi2NeededPFns(alTail(fns))
+		}
+	}
+}
+
+// Append the x86-64 BMI2 LEB128/ZigZag hardware leaf suite onto `base` if `rt-mod` includes any LEB128 core routine.
+func xaRtFfiBmi2MaybeAppend(base any, rtMod any) any {
+	if alTruthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod))) {
+		return xaAppendFast(base, xaRtFfiBmi2X64Ir())
+	} else {
+		return base
+	}
+}
+
+// Emit the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaf suite as an xa-asm IR list.
+func xaRtFfiBmi2X64Ir() any {
+	return reverse(
+		func() any {
+			__th_1 := nil
+			__th_2 := xaRtFfiBmi2ProbeOnto(__th_1)
+			__th_3 := xaRtFfiBmi2DecArrOnto(__th_2)
+			__th_4 := xaRtFfiBmi2DecOneOnto(__th_3)
+			__th_5 := xaRtFfiBmi2EncArrOnto(__th_4)
+			return xaRtFfiBmi2EncOneOnto(__th_5)
+		}(),
+	)
 }
 

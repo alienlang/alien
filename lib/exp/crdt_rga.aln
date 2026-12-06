@@ -209,7 +209,8 @@
 
   ;; w with element id mapped to serial ser (seqs skipped by deletes are padded with -1, so appends stay cheap).
   (def- where-put ((w (map i64 (pvec i64))) (id i64) (ser i64)) -> (map i64 (pvec i64))
-    (let* ((r (pid-r id)) (ix (fx- (pid-s id) 1)) (pv (get-or w r (pvec-empty))))
+    (let* ((r (pid-r id)) (ix (fx- (pid-s id) 1)) (found (get w r))
+           (pv (if (null found) (pvec-empty) found)))
       (put w r (if (fx< ix (pvec-len pv)) (pvec-set pv ix ser) (pvec-push (pad-to pv ix) ser)))))
 
   ;; pv padded with -1 up to length n.
@@ -378,6 +379,20 @@
   (def- fill-chunk ((v !i64-vec) (bs (vec Blk)) (ci i64) (bi i64)) -> !i64-vec
     (if (fx>= bi (len bs)) v (fill-chunk (i64-vec-set v (blk-serial (vec-ref bs bi)) (fxor (fxshl ci 24) bi)) bs ci (fx+ bi 1))))
 
+  ;; Copy a slice of the previous block directly into its replacement vector.
+  (def- copy-elems ((out (!vec Elem)) (old (vec Elem)) (i i64) (e i64) (dst i64)) -> (!vec Elem)
+    (if (fx>= i e) out
+      (copy-elems (vec-set out dst (at old i)) old (fx+ i 1) e (fx+ dst 1))))
+
+  ;; Fill the insertion gap without building a temporary list of all old elements.
+  (def- put-elems ((out (!vec Elem)) (nw (list Elem)) (i i64)) -> (!vec Elem)
+    (if (null nw) out (put-elems (vec-set out i (car nw)) (cdr nw) (fx+ i 1))))
+
+  ;; Stable splice into a fresh vector; nw is nonempty for a validated insert.
+  (def- splice-elems ((old (vec Elem)) (off i64) (nw (list Elem)) (k i64)) -> (vec Elem)
+    (let ((n (len old)))
+      (copy-elems (put-elems (copy-elems (vec-make (fx+ n k) (car nw)) old 0 off 0) nw off) old off n (fx+ off k))))
+
   ;; d with the new elements nw inserted at position p (an empty document takes chunk 0, block 0, offset 0).
   (def- insert-at ((d RgaText) (p Pos) (nw (list Elem))) -> RgaText
     (let* ((cs (rgatext-chunks d))
@@ -387,7 +402,7 @@
         (let ((cut (cut-blocks (apply vec nw) 0 1)))
           (relayout d2 (apply vec (regroup (car cut) nil 0 nil)) (car cut) (cdr cut)))
         (let* ((c (vec-ref cs (pos-ci p))) (b (vec-ref (chunk-blks c) (pos-bi p))) (old (blk-els b))
-               (els (apply vec (els-range old 0 (pos-off p) (append nw (els-range old (pos-off p) (len old) nil))))))
+               (els (splice-elems old (pos-off p) nw k)))
           (if (fx<= (len els) (bmax))
             (rgatext-with-where
               (rgatext-with-chunks d2 (put-blk cs p (make-blk (blk-serial b) (splice-ids (blk-ids b) (pos-off p) nw) els (fx+ (blk-vis b) k)) k))

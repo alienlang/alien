@@ -622,45 +622,49 @@
   (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
 
 ;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-;; (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
-;; (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
-(def xa-dw-rt-entries (s i n acc)
+;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+;; (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+;; definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+(def xa-dw-rt-entries (s i n a64 acc)
   (let* ((r (string-find s "routine \"" i))
-         (l (string-find s "(label \"" i))
+         (l (if a64 -1 (string-find s "(label \"" i)))
+         (a (if a64 (string-find s "\n    (list 'lbl \"" i) -1))
+         (c (if a64 (string-find s "(cons '(lbl \"" i) -1))
          (d (string-find s "(def rt_" i))
          (u (string-find s "(defun " i))
          (k (string-find s "(defun-local " i))
-         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) d) (xa-dw-min-pos u k))))
+         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) (xa-dw-min-pos a c))
+                           (xa-dw-min-pos d (xa-dw-min-pos u k)))))
     (cond
       ((fx< j 0) (reverse acc))
       ((or (fx= j d) (fx= j u) (fx= j k))
        (let* ((b (fx+ j (cond ((fx= j d) 5) ((fx= j u) 7) (t 13))))
               (e (if (fx< b n) (xa-std-scan-atom s (fx+ b 1) n) b)))
-         (xa-dw-rt-entries s e n
+         (xa-dw-rt-entries s e n a64
            (if (or (fx>= b n) (xa-std-is-delim (char-code-at s b))) acc (cons (cons (substring s b e) j) acc)))))
       (t
        (let* ((q (fx+ (string-find s "\"" j) 1))
-              (e (string-find s "\"" q)))
+              (e (string-find s "\"" q))
+              (off (if (fx= j a) (fx+ j 1) j)))
          (if (fx< e 0)
            (reverse acc)
-           (xa-dw-rt-entries s (fx+ e 1) n (cons (cons (substring s q e) j) acc))))))))
+           (xa-dw-rt-entries s (fx+ e 1) n a64 (cons (cons (substring s q e) off) acc))))))))
 
-;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
-;; replaces an earlier one, as `xa-dw-lines-map` adds them).
-(def xa-dw-scan-rt-source (s file m)
-  (let* ((ents (xa-dw-rt-entries s 0 (string-length s) nil))
+;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+;; (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+(def xa-dw-scan-rt-source (s file m a64)
+  (let* ((ents (xa-dw-rt-entries s 0 (string-length s) a64 nil))
          (offs (xa-dw-ents-offs ents nil))
          (lm (xa-dw-off-line-map offs (xa-dw-offs-lines s offs 0 1 nil) (map))))
     (xa-dw-lines-map (xa-dw-ents-names ents nil) (xa-dw-ents-lines ents lm nil) file m)))
 
-;; Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map.
-(def xa-dw-scan-rt-sources (paths file m) (!fs-ro !try)
+;; Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
+(def xa-dw-scan-rt-sources (paths file m a64) (!fs-ro !try)
   (if (null paths)
     m
     (let* ((r (xa-try (lambda () (read-file (car paths)))))
            (txt (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil)))
-      (xa-dw-scan-rt-sources (cdr paths) (fx+ file 1) (if (null txt) m (xa-dw-scan-rt-source txt file m))))))
+      (xa-dw-scan-rt-sources (cdr paths) (fx+ file 1) (if (null txt) m (xa-dw-scan-rt-source txt file m a64)) a64))))
 
 ;; ---------------------------------------------------------------------------
 ;; Displayed paths (`--debug-prefix-map`)
@@ -1153,7 +1157,7 @@
          (sc (xa-dw-scan-sources usrcs))
          (ctx (vec lmap (xa-dw-fid-names (if (null funs) nil (map-keys funs)) funs (map))
                    (xa-dw-lam-owners (map-keys tbl) (map)) (at sc 0) (at sc 1)
-                   (xa-dw-scan-rt-sources rsrcs 1 (map)) (fx+ (length rsrcs) 1)))
+                   (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) hi ctx nil) (at sc 2)))
          (frames (xa-dwc-debug-frame (substring img codeoff (at parts 2)) lo (xa-dw-cfi-funcs fs lo nil) a64))
          (disp (xa-dw-display dbg))

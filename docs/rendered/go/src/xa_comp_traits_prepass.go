@@ -2213,6 +2213,8 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-alloc-buf") ||
 				alEqual(nm, "ffi-free-buf") ||
 				alEqual(nm, "ffi-read-u8") ||
+				alEqual(nm, "ffi-state-get") ||
+				alEqual(nm, "ffi-state-set") ||
 				alEqual(nm, "ffi-secret-alloc") ||
 				alEqual(nm, "ffi-zeroize!") ||
 				alEqual(nm, "ffi-write-u8") ||

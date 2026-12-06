@@ -1830,10 +1830,8 @@ def _time_cell_steps(
         diag_mem_bytes = max(parity.diagnostic_peak_mem_bytes, peak_mem_bytes)
         diag_reserved_bytes = max(parity.diagnostic_peak_reserved_bytes, peak_reserved_bytes)
         props = torch.cuda.get_device_properties(ctx.device)
-        if "A100" in props.name:
-            gpu_name = "NVIDIA A100-40GB" if props.total_memory < 60 * (1 << 30) else "NVIDIA A100-80GB"
-        else:
-            gpu_name = "other CUDA device"
+        gpu_name = _a100_label(props.name, (props.major, props.minor), int(props.total_memory),
+                               int(props.multi_processor_count))
     else:
         for _ in range(trials):
             t0 = time.perf_counter()
@@ -2203,6 +2201,107 @@ def _check_full_parity_tensors(
         }
 
     return fields, ok_grads, ok_params
+
+
+@contextlib.contextmanager
+def _diag_numerics(gold: bool) -> Any:
+    """Keeps RMSNorm and RoPE in the model dtype (FP64) for the gold reference instead of casting to FP32."""
+    if not gold:
+        yield
+        return
+    saved = globals()["rmsnorm_f32"], globals()["apply_neox_rope"]
+
+    def rms(x: torch.Tensor, w: torch.Tensor, eps: float = NORM_EPS) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps) * w
+
+    def rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+    globals()["rmsnorm_f32"], globals()["apply_neox_rope"] = rms, rope
+    try:
+        yield
+    finally:
+        globals()["rmsnorm_f32"], globals()["apply_neox_rope"] = saved
+
+
+def _diag_reference_grads(cfg: CellConfig, cell_dir: str, device: torch.device,
+                          gold: bool) -> Tuple[float, List[torch.Tensor]]:
+    """Unclipped batch-1 gradients from the pristine init: eager PyTorch with the cell's precision policy (BF16
+    autocast + FlashAttention, or strict FP32) or an FP64 no-autocast gold reference with exact math attention.
+    Returns (loss, host FP32 logical grads)."""
+    model = CausalLM(cfg, use_native_gqa=True).to(device)
+    load_params_from_chunks_inplace(cell_dir, model.ordered_params(), cfg.n_params, logical_vocab=cfg.V)
+    for name in ("cos", "sin"):
+        tab = np.fromfile(os.path.join(cell_dir, f"{name}.f32"), dtype="<f4").reshape(1, 1, cfg.S, cfg.dh // 2)
+        getattr(model, f"rope_{name}").copy_(torch.from_numpy(tab.copy()))
+    if gold:
+        model = model.double()
+    model.use_ckpt = False
+    xp, yp = _batch_paths(cell_dir, 1)
+    x = torch.from_numpy(np.fromfile(xp, dtype="<i8").reshape(cfg.B, cfg.S).copy()).to(device)
+    y = torch.from_numpy(np.fromfile(yp, dtype="<i8").reshape(cfg.B, cfg.S).copy()).to(device)
+    bf16 = cfg.dtype == "bf16" and not gold
+    backend = SDPBackend.FLASH_ATTENTION if bf16 else SDPBackend.MATH
+    amp = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16, cache_enabled=False)
+    with _diag_numerics(gold), sdpa_kernel(backend), amp:
+        logits = model(x)
+        loss = F.cross_entropy(logits.reshape(-1, cfg.V).to(logits.dtype if gold else torch.float32),
+                               y.view(-1), ignore_index=IGNORE_INDEX)
+    loss.backward()
+    grads = [g.detach().float().cpu() for g in model.logical_grad_views()]
+    out = float(loss.item())
+    del model, logits, loss
+    gc.collect()
+    torch.cuda.empty_cache()
+    return out, grads
+
+
+def _diag_flat_grads(path: str, cfg: CellConfig) -> List[torch.Tensor]:
+    """Splits a flat FP32 gradient dump (ref_grads.f32 / alien_grads.f32) into logical tensors (memory-mapped)."""
+    flat = np.memmap(path, dtype="<f4", mode="r", shape=(cfg.n_params,))
+    out, off = [], 0
+    for _, shape, _, _ in param_specs(cfg):
+        n = int(np.prod(shape))
+        out.append(torch.from_numpy(np.asarray(flat[off:off + n])))
+        off += n
+    return out
+
+
+def _diag_pair(a: Sequence[torch.Tensor], b: Sequence[torch.Tensor], device: torch.device) -> Dict[str, Any]:
+    """Global cosine / relative L2 of a against reference b plus the per-tensor 1 - cosine."""
+    dot = sq_a = sq_b = sq_d = 0.0
+    per: List[float] = []
+    for ta, tb in zip(a, b):
+        xa, xb = ta.to(device).double().flatten(), tb.to(device).double().flatten()
+        d, na, nb, dd = float(xa @ xb), float(xa @ xa), float(xb @ xb), float(((xa - xb) ** 2).sum())
+        per.append(1.0 - _cosine(d, nb, na))
+        dot, sq_a, sq_b, sq_d = dot + d, sq_a + na, sq_b + nb, sq_d + dd
+    return {"cosine": _cosine(dot, sq_b, sq_a), "rel_l2_diff": math.sqrt(sq_d) / max(math.sqrt(sq_b), 1e-30),
+            "per_tensor_one_minus_cosine": per}
+
+
+def run_step1_diag(data_root: str, cfg: CellConfig, device: torch.device) -> Dict[str, Any]:
+    """Step-1 gradient diagnostic: Alien, PyTorch compiled (ref_grads.f32) and PyTorch eager against each
+    other and against an FP64 gold reference, globally and per tensor."""
+    cell_dir = os.path.join(data_root, cfg.cell)
+    _configure_strict_fp32(device)
+    sets: Dict[str, List[torch.Tensor]] = {}
+    losses: Dict[str, float] = {}
+    for arm, path in (("pytorch_compiled", "ref_grads.f32"), ("alien", "alien_grads.f32")):
+        if not os.path.exists(os.path.join(cell_dir, path)):
+            raise FileNotFoundError(f"{path} missing in {cell_dir}: run both arms with full parity first")
+        sets[arm] = _diag_flat_grads(os.path.join(cell_dir, path), cfg)
+    losses["pytorch_eager"], sets["pytorch_eager"] = _diag_reference_grads(cfg, cell_dir, device, gold=False)
+    losses["fp64_gold"], sets["fp64_gold"] = _diag_reference_grads(cfg, cell_dir, device, gold=True)
+    pairs = [("alien", "pytorch_compiled"), ("pytorch_eager", "pytorch_compiled"),
+             ("alien", "fp64_gold"), ("pytorch_compiled", "fp64_gold"), ("pytorch_eager", "fp64_gold")]
+    report = {"cell": cfg.cell, "losses": losses, "tensors": [n for n, _, _, _ in param_specs(cfg)],
+              "pairs": {f"{a}~{b}": _diag_pair(sets[a], sets[b], device) for a, b in pairs}}
+    for key, val in report["pairs"].items():
+        print(f"STEP1 {cfg.cell} {key:<34} cos={val['cosine']:.8f} rel_l2={val['rel_l2_diff']:.4e}", flush=True)
+    return report
 
 
 def check_cell_parity(
@@ -2655,18 +2754,31 @@ def _selftest_audit_and_collector(cpu_dev: torch.device) -> None:
         }
         aln_mock = {
             **base_ok, "impl": "alien", "xent": "fused", "adamw": "flat-fused", "attention": "flash",
-            "matched_bf16_grad": True, "round_attn_grad": False, "round_weight_grad": False,
+            "matched_bf16_grad": True, "round_attn_grad": False, "round_weight_grad": False, "flash_bwd": "fused",
         }
         assert _provenance_ok(gpt_bf16, "pytorch", pt_mock)
         assert _provenance_ok(gpt_bf16, "alien", aln_mock)
         assert _provenance_ok(gpt_bf16, "alien", {**aln_mock, "gpu_name": "NVIDIA A100-PCIE-40GB"})
         assert _provenance_ok(gpt_bf16, "pytorch", {**pt_mock, "gpu_name": "NVIDIA A100-SXM4-40GB"})
+        assert _provenance_ok(gpt_bf16, "pytorch", {**pt_mock, "gpu_name": "NVIDIA A100-SXM4-80GB"})
+        assert _a100_label("Board X", (8, 0), 80 << 30) == "NVIDIA A100-80GB"
+        assert _a100_label("Board X", (9, 0), 80 << 30) == "other CUDA device"
+        assert _a100_label("Board X", (8, 0), 24 << 30) == "other CUDA device"
+        assert _a100_label("Board X", (8, 0), 80 << 30, 56) == "other CUDA device"
         gpt_f32 = CELLS["gpt-f32"]
-        f32_mock = {**aln_mock, "cell": gpt_f32.cell, "dtype": "f32", "attention": "bmm-stripe-strict-f32"}
+        f32_mock = {**aln_mock, "cell": gpt_f32.cell, "dtype": "f32", "attention": "bmm-stripe-strict-f32",
+                    "flash_bwd": "none"}
         stripe128 = {**f32_mock, "attn_stripe": 128}
         stripe64 = {**f32_mock, "attn_stripe": 64}
         assert _provenance_ok(gpt_f32, "alien", stripe128)
         assert _provenance_ok(gpt_f32, "alien", stripe64)
+        ieee_mock = {**f32_mock, "attention": "flash-strict-f32", "attn_stripe": 0, "flash_bwd": "ieee"}
+        assert _provenance_ok(gpt_f32, "alien", ieee_mock)
+        assert not _provenance_ok(gpt_f32, "alien", {**ieee_mock, "attn_stripe": 128})
+        assert not _provenance_ok(gpt_f32, "alien", {**ieee_mock, "flash_bwd": "legacy"})
+        assert not _provenance_ok(gpt_bf16, "alien", {**aln_mock, "flash_bwd": "ieee"})
+        assert _process_config("alien", {**aln_mock, "flash_bwd": "fused"}) != _process_config(
+            "alien", {**aln_mock, "flash_bwd": "legacy"})
         assert _process_config("alien", stripe128) != _process_config("alien", stripe64)
         for width in (-1, 0, True, 63, 1024, "128"):
             assert not _provenance_ok(gpt_f32, "alien", {**f32_mock, "attn_stripe": width})
@@ -2676,7 +2788,7 @@ def _selftest_audit_and_collector(cpu_dev: torch.device) -> None:
         for arm, mock in (("pytorch", pt_mock), ("alien", aln_mock)):
             for bad_upd in (
                 {"parity_batch_count": 1}, {"timed_batch": 5}, {"full_parity_dumped": False},
-                {"gpu_name": "NVIDIA A100-80GB"}, {"gpu_name": "NVIDIA H100"}, {"V_padded": gpt_bf16.V - 1},
+                {"gpu_name": "NVIDIA A100-80GB MIG 3g.40gb"}, {"gpu_name": "NVIDIA H100"}, {"V_padded": gpt_bf16.V - 1},
             ):
                 assert not _provenance_ok(gpt_bf16, arm, {**mock, **bad_upd})
             for drop_k in ("parity_batch_count", "gpu_name", "full_parity_dumped", "V_padded"):
@@ -2778,15 +2890,32 @@ def _report_digest(result: Optional[Dict[str, Any]]) -> Optional[str]:
     return hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+A100_LABELS = ("NVIDIA A100-40GB", "NVIDIA A100-80GB")
+
+
+def _a100_label(name: str, capability: Tuple[int, int], total_bytes: int, sms: int = 108) -> str:
+    """Labels a full (non-MIG) GA100 device (sm_80 with all 108 SMs, i.e. an A100 even when the driver reports a
+    board alias instead of the marketing name) by its HBM capacity band."""
+    if "MIG" in name or tuple(capability) != (8, 0) or sms != 108:
+        return "other CUDA device"
+    gib = total_bytes / float(1 << 30)
+    if 35.0 <= gib < 45.0:
+        return A100_LABELS[0]
+    if 70.0 <= gib < 85.0:
+        return A100_LABELS[1]
+    return "other CUDA device"
+
+
 def _normalize_gpu_name(raw: Any) -> str:
-    """Normalizes public A100-40GB device strings without assuming SXM4 vs PCIe form factor."""
+    """Normalizes public A100 device strings without assuming SXM4 vs PCIe form factor."""
     if not isinstance(raw, str):
         return ""
     s = raw.strip()
-    if s in ("NVIDIA A100-40GB", "NVIDIA A100-SXM4-40GB", "NVIDIA A100-PCIE-40GB", "NVIDIA A100 40GB"):
-        return "NVIDIA A100-40GB"
-    if "A100" in s and "40GB" in s and "80GB" not in s:
-        return "NVIDIA A100-40GB"
+    if "A100" not in s or "MIG" in s:
+        return s
+    for label, size in zip(A100_LABELS, ("40GB", "80GB")):
+        if s == label or (size in s and all(o not in s for o in ("40GB", "80GB") if o != size)):
+            return label
     return s
 
 
@@ -2804,22 +2933,36 @@ def _process_config(arm: str, result: Dict[str, Any]) -> Tuple[Any, ...]:
             "step5_grad_capture_mode",
         )
     else:
-        keys += ("attention", "attn_stripe", "xent", "adamw", "matched_bf16_grad", "round_attn_grad", "round_weight_grad")
+        keys += ("attention", "attn_stripe", "xent", "adamw", "matched_bf16_grad", "round_attn_grad", "round_weight_grad",
+                 "flash_bwd")
     return tuple(result.get(key) for key in keys)
 
 
 def _alien_attention_ok(cfg: CellConfig, result: Dict[str, Any]) -> bool:
-    """Qualifies only BF16 Flash or dense/striped IEEE FP32 BMM; TF32 controls never score."""
+    """Qualifies BF16 Flash, the strict-FP32 FFMA flash verbs, or dense/striped IEEE FP32 BMM; TF32 controls never
+    score."""
     attn, stripe = result.get("attention"), result.get("attn_stripe", 0)
     if type(stripe) is not int:
         return False
     if cfg.dtype == "bf16":
         return attn == "flash" and stripe == 0
+    if attn == "flash-strict-f32":
+        return stripe == 0
     if cfg.H != cfg.Hkv:
         return False
     if attn == "bmm-strict-f32":
         return stripe == 0
     return attn == "bmm-stripe-strict-f32" and 0 < stripe <= cfg.S and cfg.S % stripe == 0
+
+
+def _alien_flash_bwd_ok(result: Dict[str, Any]) -> bool:
+    """The recorded backward kernel family must match the attention mode (strict FP32 flash uses the IEEE pair)."""
+    attn, bwd = result.get("attention"), result.get("flash_bwd")
+    if attn == "flash-strict-f32":
+        return bwd == "ieee"
+    if attn == "flash":
+        return bwd in ("fused", "legacy")
+    return bwd == "none"
 
 
 def _provenance_ok(cfg: CellConfig, arm: str, result: Dict[str, Any]) -> bool:
@@ -2837,12 +2980,12 @@ def _provenance_ok(cfg: CellConfig, arm: str, result: Dict[str, Any]) -> bool:
             or result.get("parity_batch_count") != PARITY_STEPS
             or result.get("timed_batch") != 1
             or result.get("full_parity_dumped") is not True
-            or _normalize_gpu_name(result.get("gpu_name")) != "NVIDIA A100-40GB"
+            or _normalize_gpu_name(result.get("gpu_name")) not in A100_LABELS
             or result.get("cuda_graph_captured") is not True):
         return False
     if arm == "alien":
         return (result.get("xent") == "fused" and result.get("adamw") == "flat-fused"
-                and _alien_attention_ok(cfg, result))
+                and _alien_attention_ok(cfg, result) and _alien_flash_bwd_ok(result))
     sdpa = ("FLASH_ATTENTION",) if cfg.dtype == "bf16" else ("EFFICIENT_ATTENTION", "MATH")
     return (result.get("compile_mode") in ("default", "max-autotune-no-cudagraphs")
             and result.get("compile_fullgraph") is True
@@ -2880,7 +3023,7 @@ def _timing_summary(cfg: CellConfig, arm: str, samples: List[Dict[str, Any]]) ->
     else:
         item.update({"attention": samples[0]["attention"], "attn_stripe": samples[0].get("attn_stripe", 0)})
         item.update({k: [run.get(k, False) for run in samples]
-                     for k in ("matched_bf16_grad", "round_attn_grad", "round_weight_grad")})
+                     for k in ("matched_bf16_grad", "round_attn_grad", "round_weight_grad", "flash_bwd")})
     return item
 
 
@@ -2948,8 +3091,11 @@ def collect_processes(root: str, cells: Sequence[CellConfig]) -> Dict[str, Any]:
         reports = [(r.get("reports") or [{}])[0] if r else None for r in parity]
         row["parity"] = [_finite_json(r) for r in reports]
         timing_ok = all("ms_per_step" in row[arm] for arm in arms)
+        devices = {_normalize_gpu_name(r.get("gpu_name")) for arm, rs in manifests.items() for r in rs
+                   if r is not None and _provenance_ok(cfg, arm, r)}
+        row["device"] = sorted(devices)[0] if len(devices) == 1 else sorted(devices)
         vocab_pad_match = bool(
-            timing_ok and row["alien"]["padded_vocab"] == row["pytorch"]["padded_vocab"]
+            timing_ok and row["alien"]["padded_vocab"] == row["pytorch"]["padded_vocab"] and len(devices) == 1
         )
         row["vocab_pad_match"] = vocab_pad_match
         parity_ok = all(
@@ -2978,9 +3124,11 @@ def collect_processes(root: str, cells: Sequence[CellConfig]) -> Dict[str, Any]:
             row["status"] = "win" if speedup > 1.0 else "tie" if speedup == 1.0 else "loss"
             row["alien_speedup"] = speedup
         rows.append(row)
+    devices = {row["device"] for row in rows if isinstance(row["device"], str)}
+    mixed = any(isinstance(row["device"], list) and row["device"] for row in rows)
     return {
         "schema_version": 1,
-        "device": "NVIDIA A100-40GB",
+        "device": "mixed" if mixed or len(devices) > 1 else (devices.pop() if devices else "unknown"),
         "architecture": "Llama-style synthetic proxies",
         "method": {"processes_per_arm": 3, "warmup_replays": DEFAULT_WARMUP_REPLAYS,
                    "trials_per_process": DEFAULT_TRIALS, "replays_per_trial": DEFAULT_STEPS_PER_TRIAL,
@@ -3040,6 +3188,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     mode.add_argument("--collect", metavar="RUN_DIR", type=str,
                       help="Aggregate three independent --run/Alien/--check results in RUN_DIR/{1,2,3}/CELL/.")
     mode.add_argument("--self-test-cpu", action="store_true", help="Run zero-GPU CPU verification of all components.")
+    mode.add_argument("--diag-step1", metavar="DATA_DIR", type=str,
+                      help="Step-1 per-tensor gradient diagnostic (Alien, PyTorch compiled/eager, FP64 gold) for --cell.")
 
     ap.add_argument(
         "--cell",
@@ -3148,6 +3298,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.out_json:
             with open(args.out_json, "w", encoding="utf-8") as fh:
                 json.dump({"prepped": prepped}, fh, indent=2)
+                fh.write("\n")
+        return 0
+
+    if args.diag_step1:
+        diags = [run_step1_diag(args.diag_step1, cfg, torch.device(args.device)) for cfg in selected]
+        if args.out_json:
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                json.dump(_finite_json({"step1_diagnostics": diags}), fh, indent=2)
                 fh.write("\n")
         return 0
 

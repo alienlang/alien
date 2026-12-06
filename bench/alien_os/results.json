@@ -1,0 +1,734 @@
+{
+  "cpu_model": "AMD EPYC-Genoa Processor",
+  "cross_clang": "21.1.0",
+  "cross_gcc": "missing",
+  "gcc": "14.4.1",
+  "go": "go version go1.27.3 (Red Hat 1.27.3-1.el10) linux/amd64",
+  "host_isa": "x86-64",
+  "node": "v22.23.4",
+  "qemu": "qemu-aarch64 version 11.0.3",
+  "rounds": 7,
+  "schema": 2,
+  "thread_siblings_list": {
+    "140": "140",
+    "141": "141",
+    "142": "142",
+    "143": "143"
+  },
+  "workloads": [
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien ACR",
+          "median_ns": 14036657,
+          "samples_ns": [
+            14011600,
+            14265982,
+            13993052,
+            14036657,
+            14194314,
+            14017489,
+            14171570
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Go channel",
+          "median_ns": 37108289,
+          "samples_ns": [
+            37274298,
+            36995037,
+            37001028,
+            37288430,
+            37028779,
+            37189791,
+            37108289
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Node MessageChannel",
+          "median_ns": 1079435308,
+          "samples_ns": [
+            1069411145,
+            1086649161,
+            1093743465,
+            1059087858,
+            1058228625,
+            1079435308,
+            1086038873
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Linux pipe2",
+          "median_ns": 207471306,
+          "samples_ns": [
+            209194643,
+            205707651,
+            207282112,
+            207471306,
+            207337946,
+            208343081,
+            214222633
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Linux AF_UNIX",
+          "median_ns": 359616813,
+          "samples_ns": [
+            360449726,
+            353611930,
+            358415974,
+            367304650,
+            367930632,
+            355082955,
+            359616813
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Linux eventfd",
+          "median_ns": 198105064,
+          "samples_ns": [
+            198214449,
+            197563387,
+            198105064,
+            198682311,
+            197967835,
+            196901560,
+            201903753
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "C pthread + futex",
+          "median_ns": 188641012,
+          "samples_ns": [
+            191458806,
+            187365261,
+            188641012,
+            185434844,
+            186928754,
+            190362205,
+            190448874
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "ping",
+      "isa": "x86-64",
+      "iterations": 100000
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien ACR",
+          "median_ns": 25406969,
+          "samples_ns": [
+            25887202,
+            26712274,
+            25406969,
+            24585101,
+            22264246,
+            25277363,
+            26473555
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Go channels",
+          "median_ns": 37900362,
+          "samples_ns": [
+            36304209,
+            37942064,
+            37000707,
+            38154154,
+            37900362,
+            38477891,
+            35080055
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "C pthreads",
+          "median_ns": 248340130,
+          "samples_ns": [
+            248340130,
+            178305388,
+            262228063,
+            259429117,
+            259986817,
+            231500971,
+            245501244
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Node Workers",
+          "median_ns": 668094338,
+          "samples_ns": [
+            919842068,
+            635156028,
+            658529074,
+            844407196,
+            635172794,
+            668094338,
+            677226470
+          ]
+        }
+      ],
+      "cpu_list": "140,141,142,143",
+      "emulated": false,
+      "id": "fanout",
+      "isa": "x86-64",
+      "iterations": 262144
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien ACR supervisor",
+          "median_ns": 361213,
+          "samples_ns": [
+            364159,
+            354804,
+            352490,
+            361213,
+            366080,
+            352731,
+            363768
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Linux fork + waitpid",
+          "median_ns": 8413180,
+          "samples_ns": [
+            8426039,
+            8217323,
+            8723797,
+            7985024,
+            8346788,
+            8413180,
+            8962687
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Node Worker",
+          "median_ns": 3579130571,
+          "samples_ns": [
+            3594862141,
+            3530367983,
+            3555137863,
+            3535323586,
+            3608504433,
+            3579130571,
+            3623134675
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "recover",
+      "isa": "x86-64",
+      "iterations": 100
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien SDK native",
+          "median_ns": 2142057,
+          "samples_ns": [
+            2210047,
+            2055926,
+            2142057,
+            2117620,
+            2179923,
+            2060733,
+            2203287
+          ]
+        },
+        {
+          "execution": "v8-wasm",
+          "isa": "wasm32",
+          "label": "Alien SDK Wasm32",
+          "median_ns": 31962000,
+          "samples_ns": [
+            32104374,
+            33567176,
+            32505568,
+            31951014,
+            31560385,
+            31962000,
+            31394976
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "sdk",
+      "isa": "mixed",
+      "iterations": 100
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien-S",
+          "median_ns": 17842347,
+          "samples_ns": [
+            17703007,
+            17837952,
+            17989849,
+            17886054,
+            18097762,
+            17799704,
+            17842347
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "C -O3 reference",
+          "median_ns": 14963472,
+          "samples_ns": [
+            19387774,
+            15254280,
+            14963472,
+            14935460,
+            14889070,
+            14938154,
+            15104004
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "ring",
+      "isa": "x86-64",
+      "iterations": 2000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien-S",
+          "median_ns": 14921169,
+          "samples_ns": [
+            14900528,
+            14959898,
+            14971845,
+            15368552,
+            14921169,
+            14884072,
+            14869321
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "C -O3 reference",
+          "median_ns": 14248555,
+          "samples_ns": [
+            14443160,
+            13611216,
+            14269067,
+            13550585,
+            14361177,
+            13678689,
+            14248555
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "cap",
+      "isa": "x86-64",
+      "iterations": 2000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Alien-S",
+          "median_ns": 6824155,
+          "samples_ns": [
+            6793740,
+            6799729,
+            6824155,
+            6797144,
+            6832439,
+            7060812,
+            6861151
+          ]
+        },
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "C -O3 reference",
+          "median_ns": 6099625,
+          "samples_ns": [
+            6106705,
+            6178814,
+            6081157,
+            6095709,
+            6092104,
+            6099625,
+            6194799
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "frame",
+      "isa": "x86-64",
+      "iterations": 2000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Linux mmap + touch + munmap",
+          "median_ns": 212171514,
+          "samples_ns": [
+            216432491,
+            213017279,
+            212171514,
+            208503421,
+            207201350,
+            210996446,
+            213587456
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "mmap",
+      "isa": "x86-64",
+      "iterations": 100000
+    },
+    {
+      "arms": [
+        {
+          "execution": "native",
+          "isa": "x86-64",
+          "label": "Linux getpid syscall",
+          "median_ns": 63496095,
+          "samples_ns": [
+            62224590,
+            62350119,
+            67112129,
+            66372856,
+            64268277,
+            63496095,
+            63170545
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": false,
+      "id": "getpid",
+      "isa": "x86-64",
+      "iterations": 1000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Alien ACR",
+          "median_ns": 131634189,
+          "samples_ns": [
+            131846880,
+            130527923,
+            131144812,
+            135777558,
+            131634189,
+            130545169,
+            133834742
+          ]
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Linux pipe2",
+          "status": "skipped"
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Linux AF_UNIX",
+          "status": "skipped"
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Linux eventfd",
+          "status": "skipped"
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "C pthread + futex",
+          "status": "skipped"
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-ping",
+      "isa": "aarch64",
+      "iterations": 100000
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Alien ACR",
+          "median_ns": 289498095,
+          "samples_ns": [
+            296762324,
+            294747822,
+            290625734,
+            276094844,
+            289498095,
+            285805235,
+            282171973
+          ]
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "C pthreads",
+          "status": "skipped"
+        }
+      ],
+      "cpu_list": "140,141,142,143",
+      "emulated": true,
+      "id": "qemu-fanout",
+      "isa": "aarch64",
+      "iterations": 262144
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Alien ACR supervisor",
+          "median_ns": 5344618,
+          "samples_ns": [
+            5291008,
+            5352129,
+            5292128,
+            5344618,
+            5565151,
+            5464067,
+            5288053
+          ]
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Linux fork + waitpid",
+          "status": "skipped"
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-recover",
+      "isa": "aarch64",
+      "iterations": 100
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Alien-S",
+          "median_ns": 279565058,
+          "samples_ns": [
+            279565058,
+            279816216,
+            279218857,
+            279473830,
+            282484414,
+            278243388,
+            282166336
+          ]
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "C -O3 reference",
+          "median_ns": 174806869,
+          "samples_ns": [
+            176035460,
+            171125066,
+            173668897,
+            177577021,
+            172427267,
+            176380459,
+            174806869
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-ring",
+      "isa": "aarch64",
+      "iterations": 2000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Alien-S",
+          "median_ns": 261089487,
+          "samples_ns": [
+            259918094,
+            261089487,
+            261482560,
+            257211558,
+            261614417,
+            260772680,
+            261160504
+          ]
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "C -O3 reference",
+          "median_ns": 174213667,
+          "samples_ns": [
+            176891059,
+            173650218,
+            188476875,
+            173713454,
+            174213667,
+            176016571,
+            172778405
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-cap",
+      "isa": "aarch64",
+      "iterations": 2000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Alien-S",
+          "median_ns": 118068001,
+          "samples_ns": [
+            118182844,
+            118100199,
+            118061552,
+            117996033,
+            117916823,
+            118117114,
+            118068001
+          ]
+        },
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "C -O3 reference",
+          "median_ns": 67936572,
+          "samples_ns": [
+            67925515,
+            67949591,
+            67886505,
+            67936572,
+            67918985,
+            68034227,
+            68009921
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-frame",
+      "isa": "aarch64",
+      "iterations": 2000000
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Linux mmap + touch + munmap",
+          "median_ns": 432366100,
+          "samples_ns": [
+            432366100,
+            433322030,
+            442701335,
+            423104634,
+            430899533,
+            441788621,
+            425788015
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-mmap",
+      "isa": "aarch64",
+      "iterations": 100000
+    },
+    {
+      "arms": [
+        {
+          "execution": "qemu-user",
+          "isa": "aarch64",
+          "label": "Linux getpid syscall",
+          "median_ns": 166960305,
+          "samples_ns": [
+            166739131,
+            166332859,
+            166960305,
+            168200421,
+            166668394,
+            167847070,
+            174651186
+          ]
+        }
+      ],
+      "cpu_list": "140",
+      "emulated": true,
+      "id": "qemu-getpid",
+      "isa": "aarch64",
+      "iterations": 1000000
+    }
+  ]
+}

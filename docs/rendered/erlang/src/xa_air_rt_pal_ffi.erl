@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_scan_routines/0]).
+-export([xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_bmi2_nonx64_stubs/0, xa_air_rt_pal_ffi_scan_routines/0]).
 
 %% Enforce the foreign-memory capability gate and marshal scalar values.
 % local
@@ -2869,6 +2869,65 @@ xa_air_rt_pal_ffi_fd_buffers() ->
         ]
     ].
 
+%% GC-rooted single-instance FFI state cell (rt_ffi_state_root in rt_static_roots_start..end).
+% local
+xa_air_rt_pal_ffi_state() ->
+    [
+        [
+            routine,
+            "rt_ffi_state_get",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'if',
+                ['!=', ['tc-load', 'non-main'], 0],
+                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_state_thread"]], [ret, [nil]]]
+            ],
+            [ret, [load, val, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0]]
+        ],
+        [
+            routine,
+            "rt_ffi_state_set",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'if',
+                ['!=', ['tc-load', 'non-main'], 0],
+                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_state_thread"]], [ret, [nil]]]
+            ],
+            [
+                'let',
+                [[depth, i64, ['tc-load', 'arena-depth']]],
+                [
+                    'if',
+                    ['>', depth, 0],
+                    [
+                        'let',
+                        [[arr, i64, ['+', ['tc-load', base], 63424]], [i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, depth],
+                            [
+                                'let',
+                                [[ent, i64, ['+', arr, [shl, i, 5]]]],
+                                [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [store, val, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0, v],
+            [ret, v]
+        ]
+    ].
+
 %% Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 %% reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 %% Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
@@ -2877,21 +2936,22 @@ xa_air_rt_pal_ffi_fd_buffers() ->
 %% and the scalar marshalers only compute, compare or convert integers and floats.
 xa_air_rt_pal_ffi_routines() ->
     _Th1 = xa_air_rt_pal_ffi_fd_buffers(),
-    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_i32_and_fx_scalars(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th12),
-    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th13),
-    _Th15 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th14),
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th15).
+    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_state(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_i32_and_fx_scalars(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th13),
+    _Th15 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th14),
+    _Th16 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th15),
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th16).
 
 %% Scan the remaining JSON string with bounded word loads, then copy only after validation.
 % local
@@ -4077,9 +4137,87 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                             ]
                         ]
                     ],
+                    [
+                        'if',
+                        ['u<=', n, 32],
+                        [
+                            'let',
+                            [[p1, ptr, ['i64->ptr', a1]], [p2, ptr, ['i64->ptr', a2]]],
+                            [
+                                'if',
+                                ['u<=', n, 16],
+                                [
+                                    ret,
+                                    [
+                                        'if',
+                                        [
+                                            '==',
+                                            [
+                                                'or',
+                                                ['xor', [load, i64, p1, 0], [load, i64, p2, 0]],
+                                                ['xor', [load, i64, p1, ['-', n, 8]], [load, i64, p2, ['-', n, 8]]]
+                                            ],
+                                            0
+                                        ],
+                                        [true],
+                                        [nil]
+                                    ]
+                                ],
+                                [
+                                    ret,
+                                    [
+                                        'if',
+                                        [
+                                            '==',
+                                            [
+                                                'or',
+                                                [
+                                                    'or',
+                                                    ['xor', [load, i64, p1, 0], [load, i64, p2, 0]],
+                                                    ['xor', [load, i64, p1, 8], [load, i64, p2, 8]]
+                                                ],
+                                                [
+                                                    'or',
+                                                    ['xor', [load, i64, p1, ['-', n, 16]], [load, i64, p2, ['-', n, 16]]],
+                                                    ['xor', [load, i64, p1, ['-', n, 8]], [load, i64, p2, ['-', n, 8]]]
+                                                ]
+                                            ],
+                                            0
+                                        ],
+                                        [true],
+                                        [nil]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
                     [tailcall, "rt_w1d_eq_bytes_val", a1, n, a2, n]
                 ]
             ]
+        ]
+    ].
+
+%% Portable stubs for the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaves on non-x86-64-SysV targets.
+xa_air_rt_pal_ffi_bmi2_nonx64_stubs() ->
+    [
+        [routine, "rt_ffi_bmi2_probe", [[dummy, i64]], '->', [i64], [attrs, noguard], [ret, 2]],
+        [
+            routine,
+            "rt_ffi_leb128_dec_bmi2",
+            [[s, i64], [pos, i64], ['end', i64], [dst, i64], [mc, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [ret, ['fix-word', -8]]
+        ],
+        [
+            routine,
+            "rt_ffi_leb128_enc_bmi2",
+            [[src, i64], [mc, i64], [out, i64], [pos, i64], [cap, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [ret, ['fix-word', -8]]
         ]
     ].
 
@@ -4094,6 +4232,23 @@ xa_air_rt_pal_ffi_leb128_read_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            [
+                'let*',
+                [
+                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                    [bf, i64, [load, i64, fp, 0]]
+                ],
+                [
+                    'if',
+                    ['==', bf, 0],
+                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                ],
+                [
+                    'if',
+                    ['==', bf, 1],
+                    [tailcall, "rt_ffi_leb128_dec_bmi2", s, pos, 'end', out, ['if', ['==', zz, 0], -1, -2]]
+                ]
+            ],
             ['if', ['>=', pos, 'end'], [ret, ['fix-word', -8]]],
             [
                 'let',
@@ -4248,6 +4403,19 @@ xa_air_rt_pal_ffi_leb128_read_routines() ->
                     [tailcall, "rt_ffi_read_leb128_slow", sv, pv, ev, ov, ofv, 0]
                 ],
                 [
+                    'if',
+                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    [
+                        tailcall,
+                        "rt_ffi_leb128_dec_bmi2",
+                        [shr, ws, 3],
+                        [shr, wp, 3],
+                        [shr, we, 3],
+                        ['+', [shr, wo, 3], [sar, wf, 3]],
+                        -1
+                    ]
+                ],
+                [
                     tailcall,
                     "rt_ffi_read_leb128_core",
                     [shr, ws, 3],
@@ -4289,6 +4457,19 @@ xa_air_rt_pal_ffi_leb128_read_routines() ->
                     [tailcall, "rt_ffi_read_leb128_slow", sv, pv, ev, ov, ofv, 1]
                 ],
                 [
+                    'if',
+                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    [
+                        tailcall,
+                        "rt_ffi_leb128_dec_bmi2",
+                        [shr, ws, 3],
+                        [shr, wp, 3],
+                        [shr, we, 3],
+                        ['+', [shr, wo, 3], [sar, wf, 3]],
+                        -2
+                    ]
+                ],
+                [
                     tailcall,
                     "rt_ffi_read_leb128_core",
                     [shr, ws, 3],
@@ -4312,6 +4493,19 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            [
+                'let*',
+                [
+                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                    [bf, i64, [load, i64, fp, 0]]
+                ],
+                [
+                    'if',
+                    ['==', bf, 0],
+                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                ],
+                ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_enc_bmi2", u, -1, out, pos, cap]]
+            ],
             ['if', ['>=', pos, cap], [ret, ['fix-word', -8]]],
             [
                 'if',
@@ -4428,6 +4622,11 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
                     ],
                     [tailcall, "rt_ffi_write_leb128_slow", ov, pv, cv, vv, 0]
                 ],
+                [
+                    'if',
+                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    [tailcall, "rt_ffi_leb128_enc_bmi2", [shr, wv, 3], -1, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                ],
                 [tailcall, "rt_ffi_write_leb128_core", [shr, wo, 3], [shr, wp, 3], [shr, wc, 3], [shr, wv, 3]]
             ]
         ],
@@ -4461,6 +4660,11 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
                 [
                     'let',
                     [[v, i64, [sar, wv, 3]]],
+                    [
+                        'if',
+                        ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                        [tailcall, "rt_ffi_leb128_enc_bmi2", v, -2, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                    ],
                     [
                         tailcall,
                         "rt_ffi_write_leb128_core",
@@ -4550,6 +4754,11 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
                     'let',
                     [[v, i64, [load, i64, ['i64->ptr', ['+', [shr, ws, 3], [sar, wsf, 3]]], 0]]],
                     [
+                        'if',
+                        ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                        [tailcall, "rt_ffi_leb128_enc_bmi2", v, -2, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                    ],
+                    [
                         tailcall,
                         "rt_ffi_write_leb128_core",
                         [shr, wo, 3],
@@ -4562,10 +4771,10 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
         ]
     ].
 
-%% Bulk frameless non-overlapping ZigZag LEB128 array decoder/encoder (`ffi-read-zigzag-array`, `ffi-write-zigzag-array`).
+%% Bulk frameless non-overlapping ZigZag LEB128 array decoder (`ffi-read-zigzag-array`).
 %% Source and destination buffers must not overlap (same contract as `ffi-memcpy` / `ffi-copy-at`).
 % local
-xa_air_rt_pal_ffi_leb128_array_routines() ->
+xa_air_rt_pal_ffi_leb128_read_array_routines() ->
     [
         [
             routine,
@@ -4574,6 +4783,19 @@ xa_air_rt_pal_ffi_leb128_array_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            [
+                'let*',
+                [
+                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                    [bf, i64, [load, i64, fp, 0]]
+                ],
+                [
+                    'if',
+                    ['==', bf, 0],
+                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                ],
+                ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_dec_bmi2", s, pos, 'end', dst, cnt]]
+            ],
             [
                 'let',
                 [[p, i64, pos], [d, i64, dst], ['rem', i64, cnt], [safe, i64, ['-', 'end', 10]]],
@@ -4761,6 +4983,19 @@ xa_air_rt_pal_ffi_leb128_array_routines() ->
                     [tailcall, "rt_ffi_read_zigzag_arr_slow", sv, pv, ev, dv, cv]
                 ],
                 [
+                    'if',
+                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    [
+                        tailcall,
+                        "rt_ffi_leb128_dec_bmi2",
+                        [shr, ws, 3],
+                        [shr, wp, 3],
+                        [shr, we, 3],
+                        [shr, wd, 3],
+                        [shr, wc, 3]
+                    ]
+                ],
+                [
                     tailcall,
                     "rt_ffi_read_zigzag_arr_core",
                     [shr, ws, 3],
@@ -4770,7 +5005,13 @@ xa_air_rt_pal_ffi_leb128_array_routines() ->
                     [shr, wc, 3]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Bulk frameless non-overlapping ZigZag LEB128 array encoder (`ffi-write-zigzag-array`).
+% local
+xa_air_rt_pal_ffi_leb128_write_array_routines() ->
+    [
         [
             routine,
             "rt_ffi_write_zigzag_arr_core",
@@ -4778,6 +5019,19 @@ xa_air_rt_pal_ffi_leb128_array_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            [
+                'let*',
+                [
+                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                    [bf, i64, [load, i64, fp, 0]]
+                ],
+                [
+                    'if',
+                    ['==', bf, 0],
+                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                ],
+                ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_enc_bmi2", src, cnt, out, pos, cap]]
+            ],
             [
                 'let',
                 [[s, i64, src], ['rem', i64, cnt], [p, i64, pos]],
@@ -4897,6 +5151,19 @@ xa_air_rt_pal_ffi_leb128_array_routines() ->
                         ['u>', wcap, 2147483648]
                     ],
                     [tailcall, "rt_ffi_write_zigzag_arr_slow", sv, cv, ov, pv, capv]
+                ],
+                [
+                    'if',
+                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    [
+                        tailcall,
+                        "rt_ffi_leb128_enc_bmi2",
+                        [shr, ws, 3],
+                        [shr, wc, 3],
+                        [shr, wo, 3],
+                        [shr, wp, 3],
+                        [shr, wcap, 3]
+                    ]
                 ],
                 [
                     tailcall,
@@ -5226,15 +5493,16 @@ xa_air_rt_pal_ffi_scan_routines() ->
             ]
         ],
         begin
-            _Th1 = xa_air_rt_pal_ffi_leb128_array_routines(),
-            _Th2 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), _Th1),
-            _Th3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), _Th2),
-            _Th4 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), _Th3),
-            _Th5 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), _Th4),
-            _Th6 = xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), _Th5),
-            _Th7 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _Th6),
-            _Th8 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), _Th7),
-            xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), _Th8)
+            _Th1 = xa_air_rt_pal_ffi_leb128_write_array_routines(),
+            _Th2 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), _Th1),
+            _Th3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), _Th2),
+            _Th4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), _Th3),
+            _Th5 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), _Th4),
+            _Th6 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), _Th5),
+            _Th7 = xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), _Th6),
+            _Th8 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _Th7),
+            _Th9 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), _Th8),
+            xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), _Th9)
         end
     ).
 

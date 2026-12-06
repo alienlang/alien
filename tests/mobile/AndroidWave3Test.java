@@ -193,6 +193,12 @@ public final class AndroidWave3Test {
         check(stretch.dwQ4 == 1600 && stretch.dhQ4 == 800 && stretch.dxQ4 == 0 && stretch.dyQ4 == 0,
             "stretch fills frame");
         check(AlienImageLruCache.computeDrawRect(0, 100, 100, 100, 0).isEmpty(), "zero frame empty");
+        /* Regression: large COVER draw rect must stay exact i64 without int32 overflow */
+        AlienImageLruCache.DrawRect bigCover = AlienImageLruCache.computeDrawRect(
+            1000000, 1000000, 4096, 1, AlienImageLruCache.IMAGE_FIT_COVER);
+        check(!bigCover.isEmpty() && bigCover.dwQ4 == 4096000000L && bigCover.dhQ4 == 1000000L
+            && bigCover.dxQ4 == -2047500000L && bigCover.dyQ4 == 0L,
+            "large COVER draw rect stays exact i64");
 
         check(AlienImageLruCache.isAcceptableSourceSize(4096, 4096), "4096x4096 max source");
         check(!AlienImageLruCache.isAcceptableSourceSize(4097, 100), "4097 axis reject");
@@ -213,8 +219,23 @@ public final class AndroidWave3Test {
         check(cache.cancelInFlight(k2), "cancel k2 in flight");
         check(cache.snapshot().activeJobs == 2 && cache.snapshot().decodedBytesUsed == 2 * 1024 * 1024,
             "cancelled worker still holds bytes until completion");
+        /* MED-1: uncancelInFlight re-activates a cancelled in-flight job without double-accounting */
+        check(cache.uncancelInFlight(k2, 999L), "uncancel k2 in flight");
+        check(cache.snapshot().activeJobs == 2 && cache.snapshot().totalReservations == 2,
+            "uncancel preserves exact reservation count");
+        check(cache.cancelInFlight(k2), "re-cancel k2 in flight");
         check(!cache.releaseInFlight(k2, true, "ignored"), "cancelled job does not commit to cache");
         check(cache.getCached(k2) == null && cache.snapshot().activeJobs == 1, "cancelled bytes released once");
+        check(!cache.uncancelInFlight(k2, 1000L), "uncancel absent key returns false");
+
+        /* Re-test uncancelInFlight commits cleanly when not re-cancelled */
+        check(cache.reserveInFlight(k2, 1024 * 1024, 512), "reserve k2 again");
+        check(cache.cancelInFlight(k2), "cancel k2 before re-request");
+        check(cache.uncancelInFlight(k2, 1001L), "uncancel k2 on new waiter");
+        check(cache.releaseInFlight(k2, true, "bmpB"), "uncancelled k2 commits to cache");
+        check(cache.getCached(k2) != null && "bmpB".equals(cache.getCached(k2).payload),
+            "uncancelled k2 payload resident");
+        check(cache.releaseCacheEntry(k2), "drop unpinned k2 before 64-entry test");
 
         /* Commit k1 to cache & pin it */
         check(cache.releaseInFlight(k1, true, "bmpA"), "commit k1");
@@ -232,6 +253,21 @@ public final class AndroidWave3Test {
         check(cache.releaseInFlight(k65, true, "p65"), "commit 65th");
         check(cache.snapshot().cachedEntries == 64, "cache never exceeds 64");
         check(cache.getCached(k1) != null, "pinned k1 survived eviction");
+
+        /* Regression: 64 pinned cached entries must NOT allow a 65th live buffer via reserveInFlight(k1) */
+        AlienImageLruCache fullCache = new AlienImageLruCache();
+        AlienImageLruCache.Key fk0 = null;
+        for (int i = 0; i < 64; i++) {
+            AlienImageLruCache.Key fk = new AlienImageLruCache.Key("bundle://full_" + i, 32, 1);
+            if (i == 0) fk0 = fk;
+            check(fullCache.reserveInFlight(fk, 1024, 0), "fullCache reserve " + i);
+            check(fullCache.releaseInFlight(fk, true, "p" + i), "fullCache commit " + i);
+            check(fullCache.pin(fk), "fullCache pin " + i);
+        }
+        check(!fullCache.reserveInFlight(fk0, 1024, 0),
+            "64 pinned cached entries reject duplicate-key reserveInFlight (strict 64-slot cap)");
+        check(fullCache.tearDown() == 64 && fullCache.snapshot().totalReservations == fullCache.snapshot().totalReleases,
+            "fullCache teardown accounting exact");
 
         /* Waiting queue bounded at 64 distinct entries */
         for (int i = 0; i < 70; i++) {
@@ -334,6 +370,20 @@ public final class AndroidWave3Test {
         }, null, null, rf, AlienGestureClassifier.NativeScrollAxis.NONE, 16, false).kind
             == AlienGestureClassifier.Kind.NONE, "refresh rejected at nonzero logical scroll");
 
+        /* Regression: vertical scroll container allows REFRESH at offset 0 AND blocks vertical SWIPE at offset > 0 */
+        AlienGestureClassifier.Result rVertRef = AlienGestureClassifier.classify(new AlienGestureClassifier.Sample[]{
+            new AlienGestureClassifier.Sample(0, 0, 0, 100, false, false),
+            new AlienGestureClassifier.Sample(0, 0, 1200, 250, true, false)
+        }, null, sw, rf, AlienGestureClassifier.NativeScrollAxis.VERTICAL, 0, false);
+        check(rVertRef.kind == AlienGestureClassifier.Kind.REFRESH && rVertRef.arg0 == 1200,
+            "vertical scroll container admits REFRESH at logical offset 0");
+        check(AlienGestureClassifier.classify(new AlienGestureClassifier.Sample[]{
+            new AlienGestureClassifier.Sample(0, 0, 0, 100, false, false),
+            new AlienGestureClassifier.Sample(0, 0, 1200, 250, true, false)
+        }, null, sw, rf, AlienGestureClassifier.NativeScrollAxis.VERTICAL, 16, false).kind
+            == AlienGestureClassifier.Kind.NONE,
+            "vertical scroll container with REFRESH bound still blocks vertical SWIPE at offset > 0");
+
         check(AlienGestureClassifier.accessibilityRefresh(rf).arg0 == 1024, "a11y refresh pull=1024");
         check(AlienGestureClassifier.isSwipeRecordValid(-768, 0, 1, 1), "swipe wire valid left");
         check(!AlienGestureClassifier.isSwipeRecordValid(-768, 0, 2, 1), "swipe wire sign mismatch");
@@ -422,6 +472,22 @@ public final class AndroidWave3Test {
         tracker.markEnvGenFaulted(1L, 1L);
         check(tracker.isEnvGenFaulted(1L, 1L) && !tracker.isEnvGenFaulted(1L, 2L)
             && !tracker.isEnvGenFaulted(2L, 1L), "faulted pair quiescence scoped to (codeEpoch, gen)");
+
+        /* Regression: font-change bump MUST advance measureEnvGen even when geometry is unchanged */
+        long fontGen = tracker.bumpGenerationForFontChange();
+        tracker.setPendingFromAbsolutes(32, 6000, 12000, 100, 100, 0, 0, 2400);
+        check(tracker.getPending().measureEnvGen == fontGen && fontGen > c1.measureEnvGen,
+            "font-change bump advances pending gen on identical geometry");
+        AlienInsetsTracker.Env c2 = tracker.commitTuple();
+        check(c2.measureEnvGen == fontGen, "font-change bump commits new gen on identical geometry");
+
+        /* Regression: syncMinimumGen keeps insetsTracker aligned with hostMeasureEnvGen */
+        tracker.syncMinimumGen(fontGen + 5L);
+        tracker.setPendingFromAbsolutes(32, 6000, 12000, 100, 100, 0, 0, 2400);
+        check(tracker.getPending().measureEnvGen == fontGen + 5L,
+            "syncMinimumGen advances pending gen to host floor");
+        check(tracker.commitTuple().measureEnvGen == fontGen + 5L,
+            "syncMinimumGen commits at host floor");
     }
 
     /* ===================================================================== */
@@ -448,9 +514,16 @@ public final class AndroidWave3Test {
         check(!q.retireHead(999L), "mismatched retireHead no-op");
         check(q.retireHead(head.ingressId) && q.size() == 15, "exact head retired");
 
+        /* Regression: dropFaultedHead clears a trapped head entry without head-of-line blocking */
+        AlienDeepLinkQueue.Entry trapped = q.peekDrainable();
+        check(trapped != null && "/item_1".equals(trapped.route), "second entry at head");
+        check(!q.dropFaultedHead(999L) && q.size() == 15, "mismatched dropFaultedHead no-op");
+        check(q.dropFaultedHead(trapped.ingressId) && q.size() == 14, "trapped head dropped cleanly");
+        check("/item_2".equals(q.peekDrainable().route), "queue advances past trapped head");
+
         /* Code epoch advance immediately dequeues stale entries; rejects regressed epoch */
         q.onCodeEpochAdvanced(2L);
-        check(q.size() == 0 && q.staleEpochDropCount() == 15L, "stale entries dequeued immediately");
+        check(q.size() == 0 && q.staleEpochDropCount() == 14L, "stale entries dequeued immediately");
         expectIAE(() -> q.onCodeEpochAdvanced(1L), "regressed codeEpoch reject");
         expectIAE(() -> q.onCodeEpochAdvanced(0L), "zero codeEpoch reject");
 
@@ -689,6 +762,108 @@ public final class AndroidWave3Test {
                 .build(AmProtocol.AMBP_FLAG_FULL_RESET, 1, 1),
             "legacy rejects PROP_IMAGE_FIT");
 
+        /* Regression: shared in-flight image key survives destroying one sibling VIEW_IMAGE node */
+        HeadlessAndroidBackend shareBackend = new HeadlessAndroidBackend();
+        shareBackend.setProfile(AmProtocol.PROFILE_WAVE3_V1);
+        shareBackend.createView(1, AmProtocol.VIEW_BOX);
+        shareBackend.createView(2, AmProtocol.VIEW_IMAGE);
+        shareBackend.createView(3, AmProtocol.VIEW_IMAGE);
+        shareBackend.setRoot(1);
+        shareBackend.insertChild(1, 2, 0);
+        shareBackend.insertChild(1, 3, 1);
+        shareBackend.setFrame(2, 0, 0, 1024, 1024);
+        shareBackend.setFrame(3, 0, 0, 1024, 1024);
+        shareBackend.setPropString(2, AmProtocol.PROP_ASSET_ID, "shared_icon");
+        shareBackend.setPropString(3, AmProtocol.PROP_ASSET_ID, "shared_icon");
+        shareBackend.onCommitPublished(1L, 1L, 1L);
+        AlienImageLruCache.Key sharedKey = shareBackend.getNode(2).committedImageKey;
+        check(shareBackend.getImageCache().isInFlight(sharedKey), "shared key admitted once");
+        shareBackend.destroyView(3);
+        check(shareBackend.getImageCache().isInFlight(sharedKey),
+            "destroying sibling node 3 must NOT cancel shared in-flight job needed by node 2");
+        check(shareBackend.completeHeadlessImageJob(2, sharedKey, shareBackend.getNode(2).imageRequestGen, true),
+            "surviving node 2 completes shared image job cleanly");
+        shareBackend.clearAll();
+
+        /* MED-2 headless regression: 4 pinned 1024px (16 MiB) + 5th waiting -> unpin/destroy drains waiting queue */
+        HeadlessAndroidBackend drainBackend = new HeadlessAndroidBackend();
+        drainBackend.setProfile(AmProtocol.PROFILE_WAVE3_V1);
+        drainBackend.createView(1, AmProtocol.VIEW_BOX);
+        drainBackend.setRoot(1);
+        for (int i = 1; i <= 4; i++) {
+            long nid = 100 + i;
+            drainBackend.createView(nid, AmProtocol.VIEW_IMAGE);
+            drainBackend.insertChild(1, nid, i - 1);
+            drainBackend.setFrame(nid, 0, 0, 1024 * 16, 1024 * 16);
+            drainBackend.setPropString(nid, AmProtocol.PROP_ASSET_ID, "big_" + i);
+        }
+        drainBackend.onCommitPublished(1L, 1L, 1L);
+        /* Complete the 4 jobs in batches of 2 workers (completion automatically drains the next 2) */
+        for (int pass = 0; pass < 4; pass++) {
+            for (int i = 1; i <= 4; i++) {
+                HeadlessAndroidBackend.HeadlessNode hn = drainBackend.getNode(100 + i);
+                if (drainBackend.getImageCache().isInFlight(hn.committedImageKey)) {
+                    check(drainBackend.completeHeadlessImageJob(hn.id, hn.committedImageKey, hn.imageRequestGen, true),
+                        "complete big_" + i);
+                }
+            }
+        }
+        AlienImageLruCache.Snapshot full4 = drainBackend.getImageCache().snapshot();
+        check(full4.cachedEntries == 4 && full4.decodedBytesUsed == AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES
+                && full4.activeJobs == 0 && full4.queuedWaiting == 0,
+            "4 pinned 1024px fill exact 16 MiB budget");
+        /* 5th 1024px image waits */
+        drainBackend.createView(105, AmProtocol.VIEW_IMAGE);
+        drainBackend.insertChild(1, 105, 4);
+        drainBackend.setFrame(105, 0, 0, 1024 * 16, 1024 * 16);
+        drainBackend.setPropString(105, AmProtocol.PROP_ASSET_ID, "big_5");
+        drainBackend.onCommitPublished(1L, 1L, 2L);
+        AlienImageLruCache.Key k5 = drainBackend.getNode(105).committedImageKey;
+        check(drainBackend.getImageCache().isWaiting(k5) && drainBackend.getImageCache().snapshot().activeJobs == 0,
+            "5th 1024px waits while 16 MiB is fully pinned");
+        /* Destroying node 101 unpins big_1 -> waiting queue drains IMMEDIATELY and admits big_5 */
+        drainBackend.destroyView(101);
+        check(drainBackend.getImageCache().isInFlight(k5) && !drainBackend.getImageCache().isWaiting(k5),
+            "MED-2: unpinning big_1 via destroyView immediately admits waiting big_5");
+        check(drainBackend.completeHeadlessImageJob(105, k5, drainBackend.getNode(105).imageRequestGen, true),
+            "big_5 completes and publishes cleanly");
+
+        /* MED-2 FIFO priority: newer small request must NOT jump ahead of older waiting large request */
+        drainBackend.destroyView(102); /* frees 4 MiB (12 MiB pinned) */
+        drainBackend.createView(106, AmProtocol.VIEW_IMAGE);
+        drainBackend.insertChild(1, 106, 0);
+        drainBackend.setFrame(106, 0, 0, 512 * 16, 512 * 16); /* 1 MiB -> 13 MiB pinned, 3 MiB free */
+        drainBackend.setPropString(106, AmProtocol.PROP_ASSET_ID, "med_1");
+        drainBackend.onCommitPublished(1L, 1L, 3L);
+        HeadlessAndroidBackend.HeadlessNode n106 = drainBackend.getNode(106);
+        check(drainBackend.completeHeadlessImageJob(106, n106.committedImageKey, n106.imageRequestGen, true),
+            "pin med_1 (13 MiB used, 3 MiB free)");
+        /* Enqueue big_6 (4 MiB -> waits) then small_1 (16 KiB -> must queue behind big_6!) */
+        drainBackend.createView(107, AmProtocol.VIEW_IMAGE);
+        drainBackend.insertChild(1, 107, 1);
+        drainBackend.setFrame(107, 0, 0, 1024 * 16, 1024 * 16);
+        drainBackend.setPropString(107, AmProtocol.PROP_ASSET_ID, "big_6");
+        drainBackend.onCommitPublished(1L, 1L, 4L);
+        AlienImageLruCache.Key k6 = drainBackend.getNode(107).committedImageKey;
+        check(drainBackend.getImageCache().isWaiting(k6), "big_6 queued when only 3 MiB free");
+
+        drainBackend.createView(108, AmProtocol.VIEW_IMAGE);
+        drainBackend.insertChild(1, 108, 2);
+        drainBackend.setFrame(108, 0, 0, 64 * 16, 64 * 16);
+        drainBackend.setPropString(108, AmProtocol.PROP_ASSET_ID, "small_1");
+        drainBackend.onCommitPublished(1L, 1L, 5L);
+        AlienImageLruCache.Key kSmall = drainBackend.getNode(108).committedImageKey;
+        check(!drainBackend.getImageCache().isInFlight(kSmall) && drainBackend.getImageCache().isWaiting(kSmall),
+            "MED-2 FIFO: newer small_1 must NOT jump ahead of older waiting big_6");
+        /* Cancelling head waiter big_6 via destroyView(107) immediately drains small_1 */
+        drainBackend.destroyView(107);
+        check(drainBackend.getImageCache().isInFlight(kSmall) && !drainBackend.getImageCache().isWaiting(kSmall),
+            "MED-2 cancel-head: removing big_6 immediately admits waiting small_1");
+        AlienImageLruCache drainCacheBeforeClear = drainBackend.getImageCache();
+        drainBackend.clearAll();
+        check(drainCacheBeforeClear.snapshot().totalReservations == drainCacheBeforeClear.snapshot().totalReleases,
+            "drainBackend clearAll accounting exact");
+
         /* Teardown releases every reservation exactly once */
         AlienImageLruCache beforeClear = backend.getImageCache();
         backend.clearAll();
@@ -745,6 +920,19 @@ public final class AndroidWave3Test {
                 check(threw, "RELEASE omits nativeHotReload");
             }
             check(AlienJniBridge.nativeDestroy(h) == AmProtocol.AM_OK, "destroy Wave 3 handle");
+        }
+
+        /* Regression: AlienMobileHost.invalidateMeasureEnv() keeps insetsTracker gen >= hostMeasureEnvGen */
+        HeadlessAndroidBackend invBackend = new HeadlessAndroidBackend();
+        AlienMobileHost invHost = new AlienMobileHost(
+            0x1F, invBackend, AlienJniBridge.SLAB_TIER_FEED, AmProtocol.PROFILE_WAVE3_V1);
+        try {
+            check(invHost.invalidateMeasureEnv() == AmProtocol.AM_OK, "pre-layout invalidateMeasureEnv ok");
+            invHost.getInsetsTracker().setPendingFromAbsolutes(32, 6400, 12800, 400, 200, 0, 0, 0);
+            check(invHost.getInsetsTracker().getPending().measureEnvGen >= invHost.getMeasureEnvGen(),
+                "insetsTracker staged gen stays synchronized with hostMeasureEnvGen");
+        } finally {
+            invHost.close();
         }
 
         /* Golden paired VIEWPORT(1) + INSETS(13) AMEV encoding (108 bytes) */

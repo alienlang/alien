@@ -38,13 +38,17 @@
   ;; Encoding
   ;; ---------------------------------------------------------------------------
 
-  ;; LEB128 size of a non-negative fixnum.
+  ;; LEB128 size of a non-negative fixnum, consuming two base-128 digits at a time.
   (def- uv-size ((x i64)) -> i64
-    (if (fx< x 128) 1 (fx+ 1 (uv-size (fxshr x 7)))))
+    (cond ((fx< x 128) 1) ((fx< x 16384) 2) (t (fx+ 2 (uv-size (fxshr x 14))))))
 
-  ;; Appends x as LEB128.
+  ;; Appends x as LEB128, using one little-endian store for each pair of digits.
   (def- push-uv ((sb !strbuf) (x i64)) -> !strbuf
-    (if (fx< x 128) (strbuf-push-byte! sb x) (push-uv (strbuf-push-byte! sb (fxor 128 (fxand x 127))) (fxshr x 7))))
+    (cond
+      ((fx< x 128) (strbuf-push-byte! sb x))
+      ((fx< x 16384) (strbuf-push-u16! sb (fxor (fxor 128 (fxand x 127)) (fxshl (fxshr x 7) 8))))
+      (t (let ((pair (fxor 32896 (fxor (fxand x 127) (fxshl (fxand (fxshr x 7) 127) 8)))))
+           (push-uv (strbuf-push-u16! sb pair) (fxshr x 14))))))
 
   ;; Encoded size of one op.
   (def- op-size ((op rga/RgaOp)) -> i64
@@ -125,30 +129,38 @@
           ((fx>= sh 56) nil)
           (t (read-uv s (fx+ i 1) e (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh))))))))
 
-  ;; Reads n LEB128 fields from i onto acc (reversed), or nil.
-  (def- read-fields ((s str) (i i64) (e i64) (n i64) (acc (list i64))) -> (? (pair (list i64) i64))
-    (if (fx<= n 0)
-      (cons (reverse acc) i)
-      (let ((x (read-uv s i e 0 0)))
-        (if (null x) nil (read-fields s (rd-at x) e (fx- n 1) (cons (rd-v x) acc))))))
+  ;; Decode one insert after its fixed fields; validate length before slicing the text.
+  (def- read-insert ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (r i64) (seq i64) (l i64) (o i64))
+    -> (or str (pair rga/RgaOp i64))
+    (let ((ln (read-uv s i e 0 0)))
+      (cond
+        ((null ln) "crdt: malformed text length")
+        ((fx> (rd-v ln) (fx- e (rd-at ln))) "crdt: text length past the frame")
+        ((fx> (rd-v ln) (rga/crdtlimits-max-op-bytes lim)) "crdt: insert op text exceeds max-op-bytes")
+        (t (let ((end (fx+ (rd-at ln) (rd-v ln))))
+             (cons (rga/RgaIns r seq l o (sub s (rd-at ln) end)) end))))))
+
+  ;; Construct an op without allocating a temporary field list.
+  (def- read-op-fields ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (tag i64)) -> (or str (pair rga/RgaOp i64))
+    (let* ((a (read-uv s i e 0 0))
+           (b (if (null a) nil (read-uv s (rd-at a) e 0 0)))
+           (c (if (null b) nil (read-uv s (rd-at b) e 0 0)))
+           (d (if (null c) nil (read-uv s (rd-at c) e 0 0))))
+      (cond
+        ((or (null a) (null b) (null c) (null d)) "crdt: malformed op field")
+        ((fx= tag 2)
+         (cons (rga/RgaDel (rd-v a) (rd-v b) (rd-v c) (rd-v d)) (rd-at d)))
+        (t
+         (read-insert lim s (rd-at d) e (rd-v a) (rd-v b) (rd-v c) (rd-v d))))))
 
   ;; One op at i (end e) and the offset after it, or an Err text.
   (def- read-op ((lim rga/CrdtLimits) (s str) (i i64) (e i64)) -> (or str (pair rga/RgaOp i64))
     (if (fx>= i e)
       "crdt: frame truncated"
-      (let* ((tag (byte s i)) (fs (read-fields s (fx+ i 1) e 4 nil)))
-        (cond
-          ((not (or (fx= tag 1) (fx= tag 2))) "crdt: unknown op tag")
-          ((null fs) "crdt: malformed op field")
-          ((fx= tag 2) (cons (rga/RgaDel (nth 0 (car fs)) (nth 1 (car fs)) (nth 2 (car fs)) (nth 3 (car fs))) (cdr fs)))
-          (t (let ((ln (read-uv s (cdr fs) e 0 0)))
-               (cond
-                 ((null ln) "crdt: malformed text length")
-                 ((fx> (rd-v ln) (fx- e (rd-at ln))) "crdt: text length past the frame")
-                 ((fx> (rd-v ln) (rga/crdtlimits-max-op-bytes lim)) "crdt: insert op text exceeds max-op-bytes")
-                 (t (cons (rga/RgaIns (nth 0 (car fs)) (nth 1 (car fs)) (nth 2 (car fs)) (nth 3 (car fs))
-                                      (sub s (rd-at ln) (fx+ (rd-at ln) (rd-v ln))))
-                          (fx+ (rd-at ln) (rd-v ln)))))))))))
+      (let ((tag (byte s i)))
+        (if (or (fx= tag 1) (fx= tag 2))
+          (read-op-fields lim s (fx+ i 1) e tag)
+          "crdt: unknown op tag"))))
 
   ;; Reads n ops from i (end e) onto acc, checking each, then requires the body to end exactly at e.
   (def- read-ops ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (n i64) (acc (list rga/RgaOp))) -> (res/Result (list rga/RgaOp) str)
@@ -215,5 +227,4 @@
                        ((res/Err e) (res/Err e))
                        ((res/Ok d1) (if (fx> (rga/rga-pending-count d1) 0)
                                       (res/Err "crdt: state has unresolved dependencies")
-                                      (res/Ok d1))))))))))))))
-  )
+                                      (res/Ok d1)))))))))))))))

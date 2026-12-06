@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -196,12 +196,45 @@ fn xa_acr_p_val_rets_p(rets: Val) -> Val {
     }
 }
 
-/// Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
-/// a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
-/// rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+/// Runtime capabilities required by hook triple hk under a module `--caps` allowlist: TCP/TCP6/UDP hooks
+/// perform socket I/O and require `net` in addition to the stub's declared `!io` / `!fs-ro` capabilities.
+// local
+fn xa_acr_p_hook_mod_caps(hk: Val) -> Val {
+    let rt = nth(0, hk);
+    let sc = nth(1, hk);
+    if (rt == "rt_acr_tcp_sendfile") {
+        vec!["io", "net", "fs-ro"]
+    } else if (al_truthy(&(xa_acr_p_starts_with_p(rt, "rt_acr_tcp"))) ||
+        al_truthy(&(xa_acr_p_starts_with_p(rt, "rt_acr_udp")))) {
+        vec!["io", "net"]
+    } else if pairp(sc) {
+        sc
+    } else {
+        vec![sc]
+    }
+}
+
+/// First capability in cs not permitted by `--caps` allowlist allowed, or nil when every capability holds.
+// local
+fn xa_acr_p_first_missing_cap(cs: Val, allowed: Val) -> Val {
+    if cs.is_none() {
+        None
+    } else if (xa_cap_allowed_p(head(cs), allowed)).is_none() {
+        head(cs)
+    } else {
+        xa_acr_p_first_missing_cap(tail(cs), allowed)
+    }
+}
+
+/// Fail closed unless a direct call/tailcall of hook hk passes the module `--caps` allowlist, passes exactly
+/// hk's arity of `val` operands and (for a call) binds at most one `val` (for a tailcall dsts-ok-p says the
+/// caller returns one `val`), so the rt_acr_* routine never bypasses `--caps`, reads an unset argument register,
+/// or returns into the wrong register class.
 // local
 fn xa_acr_p_check_hook_site(hk: Val, tgt: Val, ops: Val, dsts_ok_p: Val, valtbl: Val, fn_name: Val, opstr: Val) -> Val {
-    if (!(xa_list_len(ops) == nth(2, hk))) {
+    if pairp(tail(tail(tail(hk)))) {
+        panic!("{}", concat("Capability error in ", fn_name, ": ", tgt, " requires capability ", nth(3, hk)));
+    } else if (!(xa_list_len(ops) == nth(2, hk))) {
         panic!("{}", concat("acr-pass: hook stub ", tgt, " called with ", xa_list_len(ops).to_string(), " argument(s) in ", fn_name, " (", opstr, "), expected ", (nth(2, hk)).to_string()));
     } else if (!(al_truthy(&(xa_acr_p_all_val_ops_p(ops, valtbl))))) {
         panic!("{}", concat("acr-pass: hook stub ", tgt, " called with a non-val argument in ", fn_name, " (", opstr, ")"));
@@ -332,7 +365,7 @@ fn xa_acr_p_forbidden_sym_p(nm: Val) -> Val {
     }
 }
 
-/// Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+/// Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 // local
 fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
     if (nm == "rt_b_self") {
@@ -345,6 +378,8 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_recv"
     } else if (nm == "rt_b_recv_timeout") {
         "rt_acr_recv_timeout"
+    } else if (nm == "rt_b_recv_deadline") {
+        "rt_acr_recv_deadline"
     } else if (nm == "rt_b_recv_mbox_raw") {
         "rt_acr_recv_mbox_raw"
     } else if (nm == "rt_b_monitor") {
@@ -419,6 +454,8 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
         "rt_acr_node_connect"
     } else if (nm == "rt_b_shm_ring_call") {
         "rt_acr_io_shm_ring_call"
+    } else if (nm == "rt_b_sys_time_ns") {
+        "rt_acr_sys_time_ns"
     } else {
         None
     }
@@ -870,10 +907,10 @@ fn xa_acr_p_check_hook_stub(fn_: Val, hk: Val) -> Val {
 }
 
 /// Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
-/// supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+/// supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity[, denied-cap]) tuple once
 /// xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
 // local
-fn xa_acr_p_fn_name_set(fns: Val, acc: Val) -> Val {
+fn xa_acr_p_fn_name_set(fns: Val, mod_caps: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -881,10 +918,16 @@ fn xa_acr_p_fn_name_set(fns: Val, acc: Val) -> Val {
         let nm = xa_air_fn_name(fn_);
         let hk = xa_acr_p_hook_info(nm);
         if hk.is_none() {
-            xa_acr_p_fn_name_set(tail(fns), xa_sb_put(nm, true, acc))
+            xa_acr_p_fn_name_set(tail(fns), mod_caps, xa_sb_put(nm, true, acc))
         } else {
             let _ok = xa_acr_p_check_hook_stub(fn_, hk);
-            xa_acr_p_fn_name_set(tail(fns), xa_sb_put(nm, hk, acc))
+            let miss = if mod_caps.is_none() {
+                None
+            } else {
+                xa_acr_p_first_missing_cap(xa_acr_p_hook_mod_caps(hk), tail(mod_caps))
+            };
+            let entry = (if miss.is_none() { hk } else { vec![nth(0, hk), nth(1, hk), nth(2, hk), miss] });
+            xa_acr_p_fn_name_set(tail(fns), mod_caps, xa_sb_put(nm, entry, acc))
         }
     }
 }
@@ -1497,7 +1540,8 @@ pub fn xa_acr_audit_and_rewrite_mod(lmod: Val, cmod0b: Val, bclo_refs0: Val, pre
     };
     let bclo_new = xa_acr_p_filter_bclo_refs(bclo_refs0, None);
     let fns0 = xa_air_mod_funcs(lmod);
-    let user_fns = xa_acr_p_fn_name_set(fns0, HashMap::new());
+    let mod_caps = (if cmod0b.is_none() { None } else { xa_cmod_caps(cmod0b) });
+    let user_fns = xa_acr_p_fn_name_set(fns0, mod_caps, HashMap::new());
     let poll_inst = xa_acr_p_mk_poll_inst();
     let pr = xa_acr_p_proc_fns_par(fns0, user_fns, preempt_p, poll_inst);
     let fns1 = xa_air_l_fix_effects_opts(nth(0, pr), None);

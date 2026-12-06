@@ -57,7 +57,11 @@
          (run-driver-ok st-bin "xa-os-s-emit-put32-probe" (cat "(\"" arch "\" 4294967296 " qelf ")"))
          (run-elf-expect elf runner (cat arch " put-u32! val=2^32 trap") 99)
          (run-driver-ok st-bin "xa-os-s-emit-put32-probe" (cat "(\"" arch "\" -1 " qelf ")"))
-         (run-elf-expect elf runner (cat arch " put-u32! val=-1 trap") 99))))
+         (run-elf-expect elf runner (cat arch " put-u32! val=-1 trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-bounded-probe" (cat "(\"" arch "\" 1 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " bounded index last word") 42)
+         (run-driver-ok st-bin "xa-os-s-emit-bounded-probe" (cat "(\"" arch "\" 2 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " bounded index past end trap") 99))))
 
 ;; Build combined compiler+test driver, run static S1 checks, and run native x86-64 + AArch64 suites.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)

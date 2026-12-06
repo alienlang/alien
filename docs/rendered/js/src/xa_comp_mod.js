@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 188 fns, 0 structs | 15 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1682,8 +1682,8 @@ function xaAirPoolRawData(xs) {
   }
 }
 
-/** Assemble user data, optionally pooling native AOT runtime constants before relocation layout. */
-function xaBuildUserDataOpts(mod, poolP) {
+/** Assemble user data, optionally pooling native constants and appending the native backtrace extension. */
+function xaBuildUserDataOpts(mod, poolP, btblP) {
   const rbigs = reverse(xaCmodXcmbigord(mod));
   const rsyms = reverse(xaCmodXcmsymord(mod));
   const d0 = xaAsm(null, label("xa_user_globals_start"));
@@ -1705,25 +1705,30 @@ function xaBuildUserDataOpts(mod, poolP) {
   );
   const d9 = xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b);
   const d10 = xaAsm(d9, label("xa_exports_table"));
-  const expnames = xaExportNamesFor(mod);
-  const __th_1 = d10;
-  const __th_2 = xaEmitDataExportsBody(expnames, mod, __th_1);
-  const __th_3 = xaEmitExportsBtblTermOnto(__th_2);
-  const __th_4 = xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_3);
-  const __th_5 = xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_4);
-  const __th_6 = xaEmitExportsTermOnto(__th_5);
-  const __th_7 = xaEmitDataProfTable(mod, __th_6);
-  return reverse(__th_7);
+  const d11 = xaEmitDataExportsBody(xaExportNamesFor(mod), mod, d10);
+  const d12 = (al_truthy(btblP) ? xaEmitDataBtbl(mod, d11) : d11);
+  const __th_1 = d12;
+  const __th_2 = xaEmitExportsTermOnto(__th_1);
+  const __th_3 = xaEmitDataProfTable(mod, __th_2);
+  return reverse(__th_3);
+}
+
+/** Append the metadata used to symbolize native return addresses, after the public export entries. */
+function xaEmitDataBtbl(mod, acc) {
+  const __th_1 = acc;
+  const __th_2 = xaEmitExportsBtblTermOnto(__th_1);
+  const __th_3 = xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_2);
+  return xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_3);
 }
 
 /** Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool. */
 function xaBuildUserData(mod) {
-  return xaBuildUserDataOpts(mod, null);
+  return xaBuildUserDataOpts(mod, null, true);
 }
 
 /** Select pooling only for native AOT finalization; code and labels have all been collected at this point. */
 function xaBuildUserDataPooled(mod) {
-  return xaBuildUserDataOpts(mod, true);
+  return xaBuildUserDataOpts(mod, true, true);
 }
 
 /** Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list. */

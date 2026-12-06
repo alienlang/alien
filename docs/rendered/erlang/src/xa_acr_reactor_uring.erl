@@ -2345,7 +2345,7 @@ xa_acr_reactor_uring_entry_routines() ->
                                     [
                                         'let*',
                                         [
-                                            [now, i64, [call, "rt_w1s_now_ns"]],
+                                            [now, i64, [call, "rt_acr_now_ns"]],
                                             [sample, i64, ['if', ['<', now, 0], 9223372036854775807, now]]
                                         ],
                                         [
@@ -2407,7 +2407,7 @@ xa_acr_reactor_uring_entry_routines() ->
                                     ['and', ['!=', minc, 0], ['!=', next, 0]],
                                     [
                                         'let',
-                                        [[ns, i64, ['-', next, [call, "rt_w1s_now_ns"]]]],
+                                        [[ns, i64, ['-', next, [call, "rt_acr_now_ns"]]]],
                                         [
                                             'if',
                                             ['<=', ns, 0],
@@ -2659,7 +2659,7 @@ xa_acr_reactor_close_routines() ->
                     [
                         'if',
                         ['>=', i, 64],
-                        [progn, ['set!', now, [call, "rt_w1s_now_ns"]], ['if', ['==', t0, 0], ['set!', t0, now]]]
+                        [progn, ['set!', now, [call, "rt_acr_now_ns"]], ['if', ['==', t0, 0], ['set!', t0, now]]]
                     ],
                     [
                         'if',

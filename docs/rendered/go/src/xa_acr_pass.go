@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -304,12 +304,44 @@ func xaAcrPValRetsP(rets any) any {
 	)
 }
 
-// Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
-// a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
-// rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+// Runtime capabilities required by hook triple hk under a module `--caps` allowlist: TCP/TCP6/UDP hooks
+// perform socket I/O and require `net` in addition to the stub's declared `!io` / `!fs-ro` capabilities.
+// local
+func xaAcrPHookModCaps(hk any) any {
+	rt := nth(0, hk)
+	sc := nth(1, hk)
+	if alEqual(rt, "rt_acr_tcp_sendfile") {
+		return []any{"io", "net", "fs-ro"}
+	} else if (alTruthy(xaAcrPStartsWithP(rt, "rt_acr_tcp")) || alTruthy(xaAcrPStartsWithP(rt, "rt_acr_udp"))) {
+		return []any{"io", "net"}
+	} else if pairp(sc) {
+		return sc
+	} else {
+		return []any{sc}
+	}
+}
+
+// First capability in cs not permitted by `--caps` allowlist allowed, or nil when every capability holds.
+// local
+func xaAcrPFirstMissingCap(cs any, allowed any) any {
+	if (cs == nil) {
+		return nil
+	} else if (xaCapAllowedP(alHead(cs), allowed) == nil) {
+		return alHead(cs)
+	} else {
+		return xaAcrPFirstMissingCap(alTail(cs), allowed)
+	}
+}
+
+// Fail closed unless a direct call/tailcall of hook hk passes the module `--caps` allowlist, passes exactly
+// hk's arity of `val` operands and (for a call) binds at most one `val` (for a tailcall dsts-ok-p says the
+// caller returns one `val`), so the rt_acr_* routine never bypasses `--caps`, reads an unset argument register,
+// or returns into the wrong register class.
 // local
 func xaAcrPCheckHookSite(hk any, tgt any, ops any, dstsOkP any, valtbl any, fnName any, opstr any) any {
-	if (!(xaListLen(ops) == nth(2, hk))) {
+	if pairp(alTail(alTail(alTail(hk)))) {
+		panic(alCat("Capability error in ", fnName, ": ", tgt, " requires capability ", nth(3, hk)))
+	} else if (!(xaListLen(ops) == nth(2, hk))) {
 		panic(alCat("acr-pass: hook stub ", tgt, " called with ", alStr(xaListLen(ops)), " argument(s) in ", fnName, " (", opstr, "), expected ", alStr(nth(2, hk))))
 	} else if (!(alTruthy(xaAcrPAllValOpsP(ops, valtbl)))) {
 		panic(alCat("acr-pass: hook stub ", tgt, " called with a non-val argument in ", fnName, " (", opstr, ")"))
@@ -427,7 +459,7 @@ func xaAcrPForbiddenSymP(nm any) any {
 	)
 }
 
-// Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+// Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 // local
 func xaAcrPRewriteActorRt(nm any) any {
 	if alEqual(nm, "rt_b_self") {
@@ -440,6 +472,8 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_recv"
 	} else if alEqual(nm, "rt_b_recv_timeout") {
 		return "rt_acr_recv_timeout"
+	} else if alEqual(nm, "rt_b_recv_deadline") {
+		return "rt_acr_recv_deadline"
 	} else if alEqual(nm, "rt_b_recv_mbox_raw") {
 		return "rt_acr_recv_mbox_raw"
 	} else if alEqual(nm, "rt_b_monitor") {
@@ -514,6 +548,8 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_node_connect"
 	} else if alEqual(nm, "rt_b_shm_ring_call") {
 		return "rt_acr_io_shm_ring_call"
+	} else if alEqual(nm, "rt_b_sys_time_ns") {
+		return "rt_acr_sys_time_ns"
 	} else {
 		return nil
 	}
@@ -905,10 +941,10 @@ func xaAcrPCheckHookStub(fn any, hk any) any {
 }
 
 // Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
-// supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+// supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity[, denied-cap]) tuple once
 // xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
 // local
-func xaAcrPFnNameSet(fns any, acc any) any {
+func xaAcrPFnNameSet(fns any, modCaps any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
@@ -916,10 +952,12 @@ func xaAcrPFnNameSet(fns any, acc any) any {
 		nm := xaAirFnName(fn)
 		hk := xaAcrPHookInfo(nm)
 		if (hk == nil) {
-			return xaAcrPFnNameSet(alTail(fns), xaSbPut(nm, true, acc))
+			return xaAcrPFnNameSet(alTail(fns), modCaps, xaSbPut(nm, true, acc))
 		} else {
 			_ok := xaAcrPCheckHookStub(fn, hk)
-			return xaAcrPFnNameSet(alTail(fns), xaSbPut(nm, hk, acc))
+			miss := func() any { if (modCaps == nil) { return nil }; return xaAcrPFirstMissingCap(xaAcrPHookModCaps(hk), alTail(modCaps)) }()
+			entry := func() any { if (miss == nil) { return hk }; return []any{nth(0, hk), nth(1, hk), nth(2, hk), miss} }()
+			return xaAcrPFnNameSet(alTail(fns), modCaps, xaSbPut(nm, entry, acc))
 		}
 	}
 }
@@ -1625,7 +1663,8 @@ func xaAcrAuditAndRewriteMod(lmod any, cmod0b any, bcloRefs0 any, preemptP any) 
 	_d2 := func() any { if (cmod0b == nil) { return true }; return xaAcrPAuditSexpStk([]any{xaCmodXcmquos(cmod0b)}, "cmod-quotes") }()
 	bcloNew := xaAcrPFilterBcloRefs(bcloRefs0, nil)
 	fns0 := xaAirModFuncs(lmod)
-	userFns := xaAcrPFnNameSet(fns0, map[any]any{})
+	modCaps := func() any { if (cmod0b == nil) { return nil }; return xaCmodCaps(cmod0b) }()
+	userFns := xaAcrPFnNameSet(fns0, modCaps, map[any]any{})
 	pollInst := xaAcrPMkPollInst()
 	pr := xaAcrPProcFnsPar(fns0, userFns, preemptP, pollInst)
 	fns1 := xaAirLFixEffectsOpts(nth(0, pr), nil)

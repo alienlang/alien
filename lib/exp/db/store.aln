@@ -343,7 +343,17 @@
              (res/Err (dbt/DbErrRange "tx_id or lsn u60 exhausted")))
             ((and (fx> max-r 0) (not had-old) (fx>= (total-rows-loop tables (map-keys tables) 0) max-r))
              (res/Err (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
+            ((and had-old (idx-cols-same-p (tabledata-idx-cols td) (dbt/dbrow-vals old-row) vs))
+             (res/Ok (snap-put-hot snap tables td tid pk row ntx nlsn)))
             (t (res/Ok (snap-put-build snap tables td tid pk row vs old-row ntx nlsn))))))))
+
+  ;; Snapshot for a HOT overwrite (pk present, no indexed column changed): one functional update of the PK row map
+  ;; (dropping any ColSegment), sharing every secondary index and the PK order tree.
+  (def- snap-put-hot ((snap DbSnap) (tables (map i64 TableData)) (td TableData) (tid i64) (pk i64) (row dbt/DbRow)
+                      (ntx i64) (nlsn i64)) -> DbSnap
+    (let* ((td1 (tabledata-with-rows td (put (tabledata-rows td) pk row)))
+           (td2 (if (fx= (len (tabledata-col-segs td)) 0) td1 (tabledata-with-col-segs td1 (map)))))
+      (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn (put tables tid td2) (dbsnap-name-to-id snap))))
 
   ;; Build the snapshot for a validated put of row (values vs) at pk into table td, stamped ntx/nlsn. An overwrite
   ;; whose indexed columns are all unchanged (HOT) keeps every secondary index and the PK order tree as they are.

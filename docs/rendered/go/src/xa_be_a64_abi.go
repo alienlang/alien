@@ -596,7 +596,9 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				return -1
 			}
 		case 16:
-			if (alEqual(rtName, "rt_arena_exit_mv") || alEqual(rtName, "rt_b_sys_time_ns")) {
+			if (alEqual(rtName, "rt_arena_exit_mv") ||
+				alEqual(rtName, "rt_b_sys_time_ns") ||
+				alEqual(rtName, "rt_ffi_state_get")) {
 				return 0
 			} else if (alEqual(rtName, "rt_b_f32_vec_len") ||
 				alEqual(rtName, "rt_b_f32_vec_sum") ||
@@ -610,6 +612,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				alEqual(rtName, "rt_b_sys_readdir") ||
 				alEqual(rtName, "rt_b_unix_accept") ||
 				alEqual(rtName, "rt_b_unix_listen") ||
+				alEqual(rtName, "rt_ffi_state_set") ||
 				alEqual(rtName, "rt_unwind_return")) {
 				return 1
 			} else if (alEqual(rtName, "rt_b_append_file") ||

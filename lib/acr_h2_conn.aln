@@ -767,16 +767,17 @@
   ;; After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
   ;; stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
   ;; swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
-  (def srv-worker-verdict ((coord (pid H2SrvCoordMsg)) (deadline-ns i64)) -> bool (!io !actors)
-    (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
-      (if (fx<= rem 0)
-        nil
-        (recv-match
-          ((H2WkPooled) t)
-          ((H2WkStop) nil)
-          ((list 'down p _) :when (equal p coord) nil)
-          (_ (srv-worker-verdict coord deadline-ns))
-          ((:after rem) nil)))))
+  ;; rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
+  ;; stray message costs another clock read.
+  (def srv-worker-verdict ((coord (pid H2SrvCoordMsg)) (deadline-ns i64) (rem-ms i64)) -> bool (!io !actors)
+    (if (fx<= rem-ms 0)
+      nil
+      (recv-match
+        ((H2WkPooled) t)
+        ((H2WkStop) nil)
+        ((list 'down p _) :when (equal p coord) nil)
+        (_ (srv-worker-verdict coord deadline-ns (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+        ((:after rem-ms) nil))))
 
   ;; Send a stop to each worker in ws.
   (def- stop-worker-list ((ws (list (pid H2WorkerMsg)))) -> bool !actors
