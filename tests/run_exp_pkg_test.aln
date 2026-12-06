@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot] ...
 ;;;   (default: all)
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, and 56,000 bounded edge trials per heap mode.
@@ -76,6 +76,7 @@
 ;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s), and the 16 MB pathological-input and
 ;;;         deep-sibling format heap bound (tests/exp_toml_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB, -O1/-O2).
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
+;;;   graph_comm Pure graph analytics oracles, exact SHA-256 parity and 51,200 malformed cases per native heap mode.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), unclosed-fence list item regressions (tests/exp_markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/exp_markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
@@ -4437,6 +4438,60 @@
       (list "--strict-types" "--caps" "none") "WAVELET_EDGE_OK trials=56000 raises=0" 67108864 (list 'o2 'o2gc))
     (run-wavelet-edge-a64 repo-dir alien tmp-dir)))
 
+;; Pins the full raw-lane transcript across compiler, collector, core-count and ISA modes.
+(def- graph-analytics-marker () -> str
+  "GRAPH_ANALYTICS_OK sha256=32aa87ed785b220dcf36048824c033cb28bd8684b0e5ea28e206def0df1baaf1")
+
+;; Exercises the same serial/eight-source oracle under one and eight actual CPU affinities.
+(def- graph-analytics-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((ts (sh/which "taskset")) (bin (sh/path-join tmp-dir "graph-analytics-cores"))
+         (available (and ts (fx= 0 (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0)))))
+    (if (not available)
+      (progn (print "[SKIP] graph analytics core parity: taskset or CPUs 0-7 unavailable") tally)
+      (->> tally
+        (run-marker-check repo-dir "graph analytics core parity build"
+          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_graph_comm_test.aln" "--bin" bin) nil nil)
+        (run-marker-check repo-dir "graph analytics parity on 1 CPU" (list ts "-c" "0" bin "--call" "main") nil (graph-analytics-marker))
+        (run-marker-check repo-dir "graph analytics parity on 8 CPUs" (list ts "-c" "0-7" bin "--call" "main") nil (graph-analytics-marker))))))
+
+;; Strict pure module builds, mathematical oracles, and a memory- and time-bounded validation campaign.
+(def- run-graph-analytics ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((flags (list "--strict-types" "--caps" "none")) (file "tests/exp_graph_comm_test.aln"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir (list "graph_comm" "graph_cent" "graph_spectral"))
+      (run-modes repo-dir alien "graph analytics independent oracles" file flags (graph-analytics-marker) (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_graph_analytics" file (graph-analytics-marker))
+      (run-modes repo-dir alien "graph analytics review regressions" "tests/exp_graph_comm_review_test.aln"
+        flags "GRAPH_REVIEW_OK" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_graph_review" "tests/exp_graph_comm_review_test.aln" "GRAPH_REVIEW_OK")
+      (run-graph-analytics-quality repo-dir alien tmp-dir)
+      (graph-analytics-cores repo-dir alien tmp-dir)
+      (graph-analytics-edge repo-dir alien tmp-dir))))
+
+;; Measures both live heap and process RSS under the default and 64 KiB nurseries.
+(def- graph-analytics-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "graph-analytics-edge")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "graph analytics validation build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_graph_comm_edge_test.aln" "--bin" bin) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (limits (vec 8388608 134217728 (if tm 32768 0) 30)) (marker "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0"))
+    (if tm nil (print "[SKIP] graph analytics validation RSS: GNU time not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "graph analytics validation -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "graph analytics validation -O2 GC64K" "main" marker limits))
+      built)))
+
+;; Runs the planted community oracle even on hosts without CPU affinity tools.
+(def- run-graph-analytics-quality ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((bin (sh/path-join tmp-dir "graph-analytics-quality")))
+    (->> tally
+      (run-marker-check repo-dir "graph analytics community oracle build"
+        (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_graph_comm_test.aln" "--bin" bin) nil nil)
+      (run-marker-check repo-dir "graph analytics planted and Karate community oracles" (list bin "--call" "main-quality") nil "GRAPH_QUALITY_OK"))))
+
 ;; Section sparse_direct: strict zero-caps compiles of exp.sparse_{amd,direct,eigen}, exact linear-algebra
 ;; oracles with pinned SHA-256 parity across -O1/-O2/GC64K/AArch64, and 52,000 hostile & wide-int trials.
 (def- run-sparse-direct ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4508,7 +4563,8 @@
          (t15 (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14))
          (t16 (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15))
          (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16))
-         (t18 (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17))
+         (t17b (if (or all-p (equal section "graph_comm")) (run-graph-analytics repo-dir alien tmp-dir t17) t17))
+         (t18 (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17b) t17b))
          (t19 (if (or all-p (equal section "datetime")) (run-datetime repo-dir alien tmp-dir t18) t18))
          (t20 (if (or all-p (equal section "markdown")) (run-markdown repo-dir alien tmp-dir t19) t19))
          (t21 (if (or all-p (equal section "semver")) (run-semver repo-dir alien tmp-dir t20) t20))
@@ -4907,7 +4963,7 @@
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
   (list "ot" "all" "pkg" "fs" "pure" "cfd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
-        "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
+        "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "autodiff" "geom3d" "delaunay" "ann" "ddg" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
@@ -4989,7 +5045,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
