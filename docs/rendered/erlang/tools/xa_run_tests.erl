@@ -2774,6 +2774,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
         "bench/scicomp/bench_scicomp.aln",
+        "bench/fem/run.aln",
+        "bench/fem/alien.aln",
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
@@ -2992,6 +2994,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
         "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_fem_test.aln",
+        "tests/exp_fem_edge_test.aln",
         "tests/exp_raytrace_test.aln",
         "tests/exp_raytrace_hostile_test.aln",
         "tests/exp_raytrace_regress_test.aln",
@@ -3847,6 +3851,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-scicomp-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["scicomp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-fem-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fem"]),
             EnvS,
             Wd,
             nil
