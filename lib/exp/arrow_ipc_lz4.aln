@@ -1,0 +1,84 @@
+;;; exp.arrow_ipc_lz4: the LZ4 encoder behind exp.arrow_ipc_write. A greedy block encoder with a one-probe hash
+;;; table and LZ4's skip acceleration (the step grows after every 64 missed probes, so incompressible input streams
+;;; through at close to copy speed), and the LZ4 frame writer used for LZ4_FRAME bodies. Output follows the LZ4
+;;; block rules (matches start at least 12 bytes and end at least 5 bytes before the block end) and decodes with
+;;; exp.lz4 and liblz4.
+(module exp.arrow_ipc_lz4
+  (import result :as r)
+  (import exp.lz4 :as lz4)
+  (export fast-block frame frame-bound)
+
+  ;; Hash of the four bytes at p into 2^bits slots (multiplicative, as LZ4 computes it on 32-bit words).
+  (def- hash4 ((s str) (p i64) (bits i64)) -> i64
+    (fxand (fxshr (fx* (bytes-u32-at s p) 2654435761) (fx- 32 bits)) (fx- (fxshl 1 bits) 1)))
+
+  ;; Appends a length extension: 255 bytes while at least 255 remains, then the remainder.
+  (def- ext! ((out !strbuf) (n i64)) -> !strbuf
+    (if (fx< n 255) (strbuf-push-byte! out n) (ext! (strbuf-push-byte! out 255) (fx- n 255))))
+
+  ;; Appends one sequence: token, literal run [anchor, ip), offset and match length (at least 4).
+  (def- emit-seq! ((s str) (anchor i64) (ip i64) (off i64) (mlen i64) (out !strbuf)) -> !strbuf
+    (let* ((lit (fx- ip anchor)) (m (fx- mlen 4))
+           ((o1 !strbuf) (strbuf-push-byte! out (fxor (fxshl (if (fx< lit 15) lit 15) 4) (if (fx< m 15) m 15))))
+           ((o2 !strbuf) (if (fx< lit 15) o1 (ext! o1 (fx- lit 15))))
+           ((o3 !strbuf) (if (fx= lit 0) o2 (strbuf-push-slice! o2 s anchor ip)))
+           ((o4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! o3 (fxand off 255)) (fxshr off 8))))
+      (if (fx< m 15) o4 (ext! o4 (fx- m 15)))))
+
+  ;; Appends the final literal-only sequence [anchor, n).
+  (def- finish! ((s str) (n i64) (anchor i64) (out !strbuf)) -> !strbuf
+    (let* ((lit (fx- n anchor)) ((o1 !strbuf) (strbuf-push-byte! out (fxshl (if (fx< lit 15) lit 15) 4)))
+           ((o2 !strbuf) (if (fx< lit 15) o1 (ext! o1 (fx- lit 15)))))
+      (if (fx= lit 0) o2 (strbuf-push-slice! o2 s anchor n))))
+
+  ;; End of the match starting at a and b: four bytes at a time, then single bytes, never past lim.
+  (def- fwd ((s str) (a i64) (b i64) (lim i64)) -> i64
+    (cond ((and (fx<= (fx+ a 4) lim) (fx= (bytes-u32-at s a) (bytes-u32-at s b))) (fwd s (fx+ a 4) (fx+ b 4) lim))
+          ((and (fx< a lim) (fx= (byte s a) (byte s b))) (fwd s (fx+ a 1) (fx+ b 1) lim))
+          (t a)))
+
+  ;; How far a match at ip/ref extends backwards without crossing the anchor or the block start.
+  (def- back ((s str) (ip i64) (ref i64) (anchor i64) (k i64)) -> i64
+    (if (and (fx> (fx- ip k) anchor) (fx> (fx- ref k) 0) (fx= (byte s (fx- (fx- ip k) 1)) (byte s (fx- (fx- ref k) 1))))
+      (back s ip ref anchor (fx+ k 1))
+      k))
+
+  ;; Probes for a match at ip; search counts misses (step = search >> 6, starting at 1).
+  (def- scan ((s str) (n i64) (ip i64) (anchor i64) (search i64) (bits i64) (tab !i32-vec) (out !strbuf)) -> !strbuf
+    (if (fx> ip (fx- n 12)) (finish! s n anchor out)
+      (let* ((h (hash4 s ip bits)) (ref (i32-vec-ref tab h)) ((t2 !i32-vec) (i32-vec-set tab h ip)))
+        (if (and (fx>= ref 0) (fx< (fx- ip ref) 65536) (fx= (bytes-u32-at s ref) (bytes-u32-at s ip)))
+          (let* ((k (back s ip ref anchor 0)) (start (fx- ip k)) (end (fwd s (fx+ ip 4) (fx+ ref 4) (fx- n 5)))
+                 ((o2 !strbuf) (emit-seq! s anchor start (fx- ip ref) (fx- end start) out)))
+            (if (fx> end (fx- n 12)) (finish! s n end o2)
+              (scan s n end end 64 bits (i32-vec-set t2 (hash4 s (fx- end 2) bits) (fx- end 2)) o2)))
+          (scan s n (fx+ ip (fxshr search 6)) anchor (fx+ search 1) bits t2 out)))))
+
+  ;; Largest block output for n input bytes (literal-only worst case).
+  (def- block-bound ((n i64)) -> i64 (fx+ (fx+ n (fx/ n 255)) 16))
+
+  ;; Encodes s[0, n) as one raw LZ4 block (n at most 4 MiB).
+  (def fast-block ((s str)) -> str
+    (let ((n (len s)) (bits (if (fx< (len s) 65536) 12 16)))
+      (strbuf-to-str (scan s n 0 0 64 bits (i32-vec-make (fxshl 1 bits) -1) (strbuf-new (block-bound n))))))
+
+  ;; Largest frame for n input bytes: header, 4 MiB blocks with their size words, end mark.
+  (def frame-bound ((n i64)) -> i64 (fx+ (fx+ n 32) (fx* 8 (fx+ 1 (fx/ n 4194304)))))
+
+  ;; Appends independent blocks of at most 4 MiB (each stored raw when encoding does not shrink it) and the end
+  ;; mark, tracking the frame size so far; returns nil once the frame would pass the 64 MiB string limit.
+  (def- blocks ((s str) (p i64) (size i64) (acc (list str))) -> (? (list str))
+    (cond ((fx> size 67108864) nil)
+          ((fx>= p (len s)) (reverse (cons (bytes-u32 0) acc)))
+          (t (let* ((q (if (fx> (fx- (len s) p) 4194304) (fx+ p 4194304) (len s))) (chunk (if (and (fx= p 0) (fx= q (len s))) s (sub s p q)))
+                    (z (fast-block chunk)) (small (fx< (len z) (len chunk))) (stored (if small (len z) (len chunk))))
+               (blocks s q (fx+ size (fx+ 4 stored))
+                       (if small (cons z (cons (bytes-u32 (len z)) acc)) (cons chunk (cons (bytes-u32 (fxor (len chunk) 2147483648)) acc))))))))
+
+  ;; Encodes s as one LZ4 frame: independent 4 MiB blocks, content size recorded, no checksums; refuses a frame
+  ;; that would pass the 64 MiB string limit (only possible for nearly incompressible input of about 64 MiB).
+  (def frame ((s str)) -> (r/Result str str)
+    (let* ((desc (cat (bytes-byte 104) (bytes-byte 112) (bytes-u64 (len s)))) (hc (fxand (fxshr (lz4/xxh32 desc) 8) 255))
+           (bs (blocks s 0 19 nil)))
+      (if (null bs) (r/Err "arrow: LZ4 frame exceeds the 64 MiB string limit")
+        (r/Ok (bytes-concat (cons (bytes-u32 407708164) (cons desc (cons (bytes-byte hc) bs)))))))))
