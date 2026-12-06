@@ -758,7 +758,9 @@
           (progn
             (while (< i 4096)
               ;; Slot +8 packs fd + 1 (bits 0..16), CLOSING (bit 17) and the reference count (bits 20..).
-              (let ((fd1 i64 (and (load i64 (i64->ptr (+ tbl (shl i 6))) 8) 131071)))
+              (let* ((slot i64 (+ tbl (shl i 6)))
+                     (fd1 i64 (and (load i64 (i64->ptr slot) 8) 131071)))
+                (call-void "rt_acr_upb_spill_drop" slot)
                 (if (> fd1 0) (sys-void close (- fd1 1))))
               (set! i (+ i 1)))
             (call-void "rt_pal_munmap_raw" tbl 262144)))

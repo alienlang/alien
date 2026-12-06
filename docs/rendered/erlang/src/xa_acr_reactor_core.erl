@@ -105,17 +105,53 @@ xa_acr_reactor_core_shard_routines() ->
             [i64],
             [attrs, noguard],
             [
-                while,
-                ['==', 1, 1],
+                'let',
+                [[hp, i64, [call, "rt_acr_reactor_fdsh_ptr", fd]]],
                 [
-                    'let',
-                    [[sp, i64, [call, "rt_acr_reactor_shard_ptr", fd]]],
-                    ['call-void', "rt_spin_lock", sp],
-                    ['if', ['==', [call, "rt_acr_reactor_shard_ptr", fd], sp], [ret, sp]],
-                    ['call-void', "rt_spin_unlock", sp]
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let',
+                        [[sp, i64, [call, "rt_acr_reactor_shard_ptr", fd]]],
+                        ['call-void', "rt_spin_lock", sp],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['==', [call, "rt_acr_reactor_shard_ptr", fd], sp],
+                                [
+                                    'or',
+                                    ['!=', [load, i64, ['i64->ptr', sp], 64], 0],
+                                    ['!=', [call, "rt_acr_reactor_claim_fallback", hp], 0]
+                                ]
+                            ],
+                            [ret, sp]
+                        ],
+                        ['call-void', "rt_spin_unlock", sp]
+                    ]
                 ]
             ],
             [ret, 0]
+        ],
+        [
+            routine,
+            "rt_acr_reactor_claim_fallback",
+            [[hp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', hp, 0], [ret, 1]],
+            [
+                'let',
+                [[cell, i64, ['load-acq', i64, ['i64->ptr', hp], 0]]],
+                ['if', ['!=', cell, 0], [ret, ['if', ['==', ['and', cell, 255], 0], 1, 0]]]
+            ],
+            [
+                'let-mv',
+                [['_seen', i64], [ok, b1]],
+                [cas, i64, ['i64->ptr', hp], 0, 0, 65536],
+                [ret, ['if', ok, 1, 0]]
+            ]
         ],
         [
             routine,
@@ -164,7 +200,7 @@ xa_acr_reactor_core_shard_routines() ->
                     ],
                     [
                         'if',
-                        ['and', ['!=', wt, 0], ['!=', want, 0], ['<', [shr, cell, 8], 1]],
+                        ['and', ['!=', wt, 0], ['!=', want, 0], ['==', ['and', cell, 65280], 0]],
                         [progn, ['store-rel', i64, ['i64->ptr', hp], 0, ['+', cell, 256]], [ret, 0]]
                     ],
                     ['if', ['and', ['!=', wt, 0], ['!=', [call, "rt_acr_uring_forget_locked", sp, fd], 0]], [ret, 3]],
@@ -202,7 +238,11 @@ xa_acr_reactor_core_shard_routines() ->
                             ]
                         ]
                     ],
-                    ['if', ['!=', wt, 0], [progn, ['store-rel', i64, ['i64->ptr', hp], 0, want], [ret, 1]]],
+                    [
+                        'if',
+                        ['!=', wt, 0],
+                        [progn, ['store-rel', i64, ['i64->ptr', hp], 0, ['if', ['==', want, 0], 65536, want]], [ret, 1]]
+                    ],
                     [
                         'if',
                         ['==', ['and', st, 128], 0],
@@ -212,7 +252,7 @@ xa_acr_reactor_core_shard_routines() ->
                             [
                                 'if',
                                 ['or', ['==', want, 0], ['<=', nws, 1]],
-                                [progn, ['store-rel', i64, ['i64->ptr', hp], 0, want], [ret, 1]]
+                                [progn, ['store-rel', i64, ['i64->ptr', hp], 0, ['if', ['==', want, 0], 65536, want]], [ret, 1]]
                             ],
                             [
                                 'store-rel',
@@ -226,7 +266,7 @@ xa_acr_reactor_core_shard_routines() ->
                     ],
                     [
                         'if',
-                        ['and', ['!=', want, 0], ['<', [shr, cell, 8], 1]],
+                        ['and', ['!=', want, 0], ['==', ['and', cell, 65280], 0]],
                         [progn, ['store-rel', i64, ['i64->ptr', hp], 0, ['+', cell, 256]], [ret, 0]]
                     ],
                     [
@@ -262,7 +302,7 @@ xa_acr_reactor_core_shard_routines() ->
                             [call, "rt_acr_sys_epoll_ctl", [load, i64, ['i64->ptr', sp], 8], 2, fd, 0],
                             [store, i32, ['i64->ptr', stp], 0, [trunc, i32, ['or', [shl, gen, 8], ['and', st, 255]]]]
                         ],
-                        ['store-rel', i64, ['i64->ptr', hp], 0, want],
+                        ['store-rel', i64, ['i64->ptr', hp], 0, ['if', ['==', want, 0], 65536, want]],
                         ['call-void', "rt_spin_unlock", nsb],
                         [ret, 1]
                     ]
@@ -294,6 +334,37 @@ xa_acr_reactor_core_heap_routines() ->
                     [moves, i64, 0]
                 ],
                 [
+                    'if',
+                    ['and', ['!=', cw, 0], ['!=', hp, 0], ['==', ['load-acq', i64, ['i64->ptr', hp], 0], 0]],
+                    [
+                        'let*',
+                        [
+                            [want, i64, ['+', [load, i64, ['i64->ptr', cw], 72], 1]],
+                            [shs, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]]
+                        ],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', shs, 0],
+                                ['<=', want, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]]
+                            ],
+                            [
+                                'let',
+                                [[sp, i64, ['+', shs, [shl, ['-', want, 1], 7]]]],
+                                ['call-void', "rt_spin_lock", sp],
+                                [
+                                    'let-mv',
+                                    [['_seen', i64], [ok, b1]],
+                                    [cas, i64, ['i64->ptr', hp], 0, 0, want],
+                                    ['if', ok, [ret, sp]]
+                                ],
+                                ['call-void', "rt_spin_unlock", sp]
+                            ]
+                        ]
+                    ]
+                ],
+                [
                     while,
                     ['==', 1, 1],
                     [
@@ -317,6 +388,11 @@ xa_acr_reactor_core_heap_routines() ->
                             ]
                         ],
                         ['call-void', "rt_spin_lock", sp],
+                        [
+                            'if',
+                            ['and', ['==', tag, 0], ['==', [call, "rt_acr_reactor_claim_fallback", hp], 0]],
+                            [progn, ['call-void', "rt_spin_unlock", sp], [continue]]
+                        ],
                         [
                             'let',
                             [[cell, i64, ['if', ['==', hp, 0], 0, ['load-acq', i64, ['i64->ptr', hp], 0]]]],
@@ -716,8 +792,16 @@ xa_acr_reactor_core_link_routines() ->
                             ],
                             [
                                 'if',
-                                ['and', ['!=', ring, 0], ['==', [load, i64, ['i64->ptr', ring], 280], w]],
-                                [store, i64, ['i64->ptr', ring], 280, nxt]
+                                ['!=', ring, 0],
+                                [
+                                    progn,
+                                    ['if', ['==', [load, i64, ['i64->ptr', ring], 280], w], [store, i64, ['i64->ptr', ring], 280, nxt]],
+                                    [
+                                        'if',
+                                        ['==', [load, i64, ['i64->ptr', w], 112], 6],
+                                        ['store-rel', i64, ['i64->ptr', ring], 4200, 1]
+                                    ]
+                                ]
                             ],
                             ['if', ['==', remaining, 0], ['store-rel', i64, ['i64->ptr', sb], 80, 0]],
                             ['store-rel', i64, ['i64->ptr', sb], 32, remaining]
