@@ -2747,7 +2747,7 @@ xav_amir_shape_err(Fents) ->
                 true -> nil;
                 false -> case (not (is_number(Ngc) andalso (Ngc >= 0) andalso (Ngc =< 2147483647))) of
                     true -> (al_str(al_nth(0, Fe)) ++ ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " ++ al_str(Ngc));
-                    false -> Ie = xav_ir_shape_err(al_nth(4, Fe), 0, al_str(al_nth(0, Fe)), 179),
+                    false -> Ie = xav_ir_shape_err(al_nth(4, Fe), 0, al_str(al_nth(0, Fe)), 181),
                     case (not (Ie =:= nil orelse Ie =:= [])) of
                         true -> Ie;
                         false -> case (Flen =:= 6) of

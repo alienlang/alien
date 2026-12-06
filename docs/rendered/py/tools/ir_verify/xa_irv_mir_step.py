@@ -2172,7 +2172,7 @@ def xav_amir_shape_err(fents):
         e = (None if (not al_truthy(ok_ent)) else ((str(nth(0, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + str(ngc)) if (not (numberp(ngc) and (ngc >= 0) and (ngc <= 2147483647))) else (
             lambda ie:
                 (ie if (not (ie is None)) else (xav_amir_jtbls_shape_err(nth(5, fe), str(nth(0, fe))) if al_num_eq(flen, 6) else None))
-        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 179))))
+        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 181))))
         if (e is None):
             return xav_amir_shape_err(tail(fents))
         else:
