@@ -1477,23 +1477,23 @@ function xalStA64LinkAndRelocs() {
           const p2Off = xalReadU64At(elf, al_wrap((120n + 8n)));
           const p2Va = xalReadU64At(elf, al_wrap((120n + 16n)));
           const p2Align = xalReadU64At(elf, al_wrap((120n + 48n)));
-          const wBl = xalReadU32At(elf, 176n);
-          const wB = xalReadU32At(elf, 180n);
-          const wAdrp = xalReadU32At(elf, 184n);
-          const wAdd = xalReadU32At(elf, 188n);
-          const vAbs64 = xalReadU64At(elf, 192n);
-          const wPad1 = xalReadU32At(elf, 200n);
-          const wLocAdrp = xalReadU32At(elf, 212n);
-          const wLocAdd = xalReadU32At(elf, 216n);
-          const wPad2 = xalReadU32At(elf, 228n);
-          const wInit0 = xalReadU32At(elf, 240n);
-          const wInit1 = xalReadU32At(elf, 244n);
-          const wInit2 = xalReadU32At(elf, 248n);
-          const wInit3 = xalReadU32At(elf, 252n);
-          const wInitBl = xalReadU32At(elf, 256n);
-          const wInit4 = xalReadU32At(elf, 260n);
-          const wInit5 = xalReadU32At(elf, 264n);
-          const wInit6 = xalReadU32At(elf, 268n);
+          const wBl = xalReadU32At(elf, 192n);
+          const wB = xalReadU32At(elf, 196n);
+          const wAdrp = xalReadU32At(elf, 200n);
+          const wAdd = xalReadU32At(elf, 204n);
+          const vAbs64 = xalReadU64At(elf, 208n);
+          const wPad1 = xalReadU32At(elf, 216n);
+          const wLocAdrp = xalReadU32At(elf, 228n);
+          const wLocAdd = xalReadU32At(elf, 232n);
+          const wPad2 = xalReadU32At(elf, 244n);
+          const wInit0 = xalReadU32At(elf, 256n);
+          const wInit1 = xalReadU32At(elf, 260n);
+          const wInit2 = xalReadU32At(elf, 264n);
+          const wInit3 = xalReadU32At(elf, 268n);
+          const wInitBl = xalReadU32At(elf, 272n);
+          const wInit4 = xalReadU32At(elf, 276n);
+          const wInit5 = xalReadU32At(elf, 280n);
+          const wInit6 = xalReadU32At(elf, 284n);
           const vCrel64 = xalReadU64At(elf, 65552n);
           if ((!(emach === 183n))) {
             return ("a64 ELF64 e_machine expected 183, got " + al_str(emach));
@@ -1520,7 +1520,7 @@ function xalStA64LinkAndRelocs() {
             (wInit5 === 2831252477n) &&
             (wInit6 === 3596551104n)))) {
             return "a64 xa_init_program stub mismatch";
-          } else if ((!(vCrel64 === 4194516n))) {
+          } else if ((!(vCrel64 === 4194532n))) {
             return "a64 CDATA_REL64 mismatch";
           } else {
             return null;
@@ -1602,14 +1602,14 @@ function xalStA64VeneerAndGuards() {
       } else {
         const elf = readFile(elfPath);
         xalRmTempDir(td);
-        const tva = 4194576n;
-        const wFarBl = xalReadU32At(elf, 176n);
-        const wFarB = xalReadU32At(elf, 180n);
-        const wNearBl = xalReadU32At(elf, 184n);
-        const v0 = xalReadU32At(elf, 192n);
-        const v1 = xalReadU32At(elf, 196n);
-        const v2 = xalReadU32At(elf, 200n);
-        const v3 = xalReadU32At(elf, 204n);
+        const tva = 4194592n;
+        const wFarBl = xalReadU32At(elf, 192n);
+        const wFarB = xalReadU32At(elf, 196n);
+        const wNearBl = xalReadU32At(elf, 200n);
+        const v0 = xalReadU32At(elf, 208n);
+        const v1 = xalReadU32At(elf, 212n);
+        const v2 = xalReadU32At(elf, 216n);
+        const v3 = xalReadU32At(elf, 220n);
         const expV0 = (3531603984n | al_wrap(((tva & 65535n) << 5n)));
         const expV1 = (4070572048n | al_wrap((((tva >> 16n) & 65535n) << 5n)));
         const expV2 = (4072669200n | al_wrap((((tva >> 32n) & 65535n) << 5n)));
@@ -1626,7 +1626,7 @@ function xalStA64VeneerAndGuards() {
           return ("a64 near direct bl mismatch: " + al_str(wNearBl));
         } else if ((!((v0 === expV0) && (v1 === expV1) && (v2 === expV2) && (v3 === expV3)))) {
           return "a64 x16 veneer instruction words mismatch";
-        } else if ((!(xalReadU64At(elf, al_wrap((64n + 32n))) === 316n))) {
+        } else if ((!(xalReadU64At(elf, al_wrap((64n + 32n))) === 348n))) {
           return "a64 veneer island codeend / deduplication mismatch";
         } else if (al_equal(kX64, kA64)) {
           return "cache key collided between x86_64-linux and aarch64-linux";
@@ -1722,16 +1722,16 @@ function xalStA64FwdVeneerAndGuards() {
     } else {
       const elf = readFile(elfPath);
       xalRmTempDir(td);
-      const pc = 4194480n;
-      const veneerVa = 4194496n;
-      const obj1Va = 4194512n;
-      const tva = 4194672n;
-      const initEndVa = 4194704n;
-      const wBl = xalReadU32At(elf, 176n);
-      const v0 = xalReadU32At(elf, 192n);
-      const v1 = xalReadU32At(elf, 196n);
-      const v2 = xalReadU32At(elf, 200n);
-      const v3 = xalReadU32At(elf, 204n);
+      const pc = 4194496n;
+      const veneerVa = 4194512n;
+      const obj1Va = 4194528n;
+      const tva = 4194688n;
+      const initEndVa = 4194748n;
+      const wBl = xalReadU32At(elf, 192n);
+      const v0 = xalReadU32At(elf, 208n);
+      const v1 = xalReadU32At(elf, 212n);
+      const v2 = xalReadU32At(elf, 216n);
+      const v3 = xalReadU32At(elf, 220n);
       const expV0 = (3531603984n | al_wrap(((tva & 65535n) << 5n)));
       const expV1 = (4070572048n | al_wrap((((tva >> 16n) & 65535n) << 5n)));
       const expV2 = (4072669200n | al_wrap((((tva >> 32n) & 65535n) << 5n)));
@@ -2195,11 +2195,11 @@ function xalStBtblAndXao7() {
                               const bx = readFile(elfX64);
                               const ba = readFile(elfA64);
                               xalRmTempDir(td);
-                              const cx = xalStCheckBtblElf(bx, 4184n, 4198400n, 4194480n, 4194508n, "x86-64 btbl");
+                              const cx = xalStCheckBtblElf(bx, 4184n, 4198400n, 4194496n, 4194540n, "x86-64 btbl");
                               if (al_truthy(cx)) {
                                 return cx;
                               } else {
-                                return xalStCheckBtblElf(ba, 65624n, 4259840n, 4194480n, 4194508n, "a64 btbl");
+                                return xalStCheckBtblElf(ba, 65624n, 4259840n, 4194496n, 4194540n, "a64 btbl");
                               }
                             }
                           }

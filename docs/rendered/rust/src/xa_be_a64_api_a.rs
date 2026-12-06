@@ -800,7 +800,8 @@ pub fn xa_be_a64_rcs_blk_live_out(succ_lbls: Val, exit_live: Val, ft_p: Val, nex
         } else if al_truthy(&(xa_be_a64_peep_noreturn_trap_p(l))) {
             (m0 | 469762049)
         } else if ((!call_use_m.is_none()) && call_use_m.contains_key(l)) {
-            (m0 | ((536346624 | call_use_m.get(l)) & (536870911 ^ cs_mask)))
+            let v = call_use_m.get(l);
+            (m0 | ((536346624 | (if pairp(v) { head(v) } else { v })) & (536870911 ^ cs_mask)))
         } else {
             (m0 | (536870911 & (536870911 ^ cs_mask)))
         }

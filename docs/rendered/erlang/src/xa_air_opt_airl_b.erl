@@ -5436,7 +5436,7 @@ xa_air_opt_l_fn(Fn0) ->
 %% The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 %% (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
 xa_air_opt_l_fn_core(Fn0) ->
-    Fn = xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(Fn0)),
+    Fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(Fn0))),
     Blocks0 = xa_air_fn_blocks(Fn),
     Valtbl0 = xa_air_fn_valtbl(Fn),
     Blkidx0 = xa_air_fn_blkidx(Fn),

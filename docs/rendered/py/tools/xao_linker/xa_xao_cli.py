@@ -1235,23 +1235,23 @@ def xal_st_a64_link_and_relocs():
                     p2_off = xal_read_u64_at(elf, al_wrap((120 + 8)))
                     p2_va = xal_read_u64_at(elf, al_wrap((120 + 16)))
                     p2_align = xal_read_u64_at(elf, al_wrap((120 + 48)))
-                    w_bl = xal_read_u32_at(elf, 176)
-                    w_b = xal_read_u32_at(elf, 180)
-                    w_adrp = xal_read_u32_at(elf, 184)
-                    w_add = xal_read_u32_at(elf, 188)
-                    v_abs64 = xal_read_u64_at(elf, 192)
-                    w_pad1 = xal_read_u32_at(elf, 200)
-                    w_loc_adrp = xal_read_u32_at(elf, 212)
-                    w_loc_add = xal_read_u32_at(elf, 216)
-                    w_pad2 = xal_read_u32_at(elf, 228)
-                    w_init0 = xal_read_u32_at(elf, 240)
-                    w_init1 = xal_read_u32_at(elf, 244)
-                    w_init2 = xal_read_u32_at(elf, 248)
-                    w_init3 = xal_read_u32_at(elf, 252)
-                    w_init_bl = xal_read_u32_at(elf, 256)
-                    w_init4 = xal_read_u32_at(elf, 260)
-                    w_init5 = xal_read_u32_at(elf, 264)
-                    w_init6 = xal_read_u32_at(elf, 268)
+                    w_bl = xal_read_u32_at(elf, 192)
+                    w_b = xal_read_u32_at(elf, 196)
+                    w_adrp = xal_read_u32_at(elf, 200)
+                    w_add = xal_read_u32_at(elf, 204)
+                    v_abs64 = xal_read_u64_at(elf, 208)
+                    w_pad1 = xal_read_u32_at(elf, 216)
+                    w_loc_adrp = xal_read_u32_at(elf, 228)
+                    w_loc_add = xal_read_u32_at(elf, 232)
+                    w_pad2 = xal_read_u32_at(elf, 244)
+                    w_init0 = xal_read_u32_at(elf, 256)
+                    w_init1 = xal_read_u32_at(elf, 260)
+                    w_init2 = xal_read_u32_at(elf, 264)
+                    w_init3 = xal_read_u32_at(elf, 268)
+                    w_init_bl = xal_read_u32_at(elf, 272)
+                    w_init4 = xal_read_u32_at(elf, 276)
+                    w_init5 = xal_read_u32_at(elf, 280)
+                    w_init6 = xal_read_u32_at(elf, 284)
                     v_crel64 = xal_read_u64_at(elf, 65552)
                     if (not al_num_eq(emach, 183)):
                         return ("a64 ELF64 e_machine expected 183, got " + str(emach))
@@ -1281,7 +1281,7 @@ def xal_st_a64_link_and_relocs():
                         al_num_eq(w_init5, 2831252477) and
                         al_num_eq(w_init6, 3596551104))):
                         return "a64 xa_init_program stub mismatch"
-                    elif (not al_num_eq(v_crel64, 4194516)):
+                    elif (not al_num_eq(v_crel64, 4194532)):
                         return "a64 CDATA_REL64 mismatch"
                     else:
                         return None
@@ -1357,14 +1357,14 @@ def xal_st_a64_veneer_and_guards():
             else:
                 elf = read_file(elf_path)
                 xal_rm_temp_dir(td)
-                tva = 4194576
-                w_far_bl = xal_read_u32_at(elf, 176)
-                w_far_b = xal_read_u32_at(elf, 180)
-                w_near_bl = xal_read_u32_at(elf, 184)
-                v0 = xal_read_u32_at(elf, 192)
-                v1 = xal_read_u32_at(elf, 196)
-                v2 = xal_read_u32_at(elf, 200)
-                v3 = xal_read_u32_at(elf, 204)
+                tva = 4194592
+                w_far_bl = xal_read_u32_at(elf, 192)
+                w_far_b = xal_read_u32_at(elf, 196)
+                w_near_bl = xal_read_u32_at(elf, 200)
+                v0 = xal_read_u32_at(elf, 208)
+                v1 = xal_read_u32_at(elf, 212)
+                v2 = xal_read_u32_at(elf, 216)
+                v3 = xal_read_u32_at(elf, 220)
                 exp_v0 = (3531603984 | al_wrap(((tva & 65535) << 5)))
                 exp_v1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)))
                 exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)))
@@ -1384,7 +1384,7 @@ def xal_st_a64_veneer_and_guards():
                     al_num_eq(v2, exp_v2) and
                     al_num_eq(v3, exp_v3))):
                     return "a64 x16 veneer instruction words mismatch"
-                elif (not al_num_eq(xal_read_u64_at(elf, al_wrap((64 + 32))), 316)):
+                elif (not al_num_eq(xal_read_u64_at(elf, al_wrap((64 + 32))), 348)):
                     return "a64 veneer island codeend / deduplication mismatch"
                 elif al_equal(k_x64, k_a64):
                     return "cache key collided between x86_64-linux and aarch64-linux"
@@ -1475,16 +1475,16 @@ def xal_st_a64_fwd_veneer_and_guards():
         else:
             elf = read_file(elf_path)
             xal_rm_temp_dir(td)
-            pc = 4194480
-            veneer_va = 4194496
-            obj1_va = 4194512
-            tva = 4194672
-            init_end_va = 4194704
-            w_bl = xal_read_u32_at(elf, 176)
-            v0 = xal_read_u32_at(elf, 192)
-            v1 = xal_read_u32_at(elf, 196)
-            v2 = xal_read_u32_at(elf, 200)
-            v3 = xal_read_u32_at(elf, 204)
+            pc = 4194496
+            veneer_va = 4194512
+            obj1_va = 4194528
+            tva = 4194688
+            init_end_va = 4194748
+            w_bl = xal_read_u32_at(elf, 192)
+            v0 = xal_read_u32_at(elf, 208)
+            v1 = xal_read_u32_at(elf, 212)
+            v2 = xal_read_u32_at(elf, 216)
+            v3 = xal_read_u32_at(elf, 220)
             exp_v0 = (3531603984 | al_wrap(((tva & 65535) << 5)))
             exp_v1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)))
             exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)))
@@ -1925,9 +1925,9 @@ def xal_st_btbl_and_xao7():
                                                                                                                                         (
                                                                                                                                             cx
                                                                                                                                             if al_truthy(cx)
-                                                                                                                                            else xal_st_check_btbl_elf(ba, 65624, 4259840, 4194480, 4194508, "a64 btbl")
+                                                                                                                                            else xal_st_check_btbl_elf(ba, 65624, 4259840, 4194496, 4194540, "a64 btbl")
                                                                                                                                         )
-                                                                                                                                )(xal_st_check_btbl_elf(bx, 4184, 4198400, 4194480, 4194508, "x86-64 btbl")))[-1]
+                                                                                                                                )(xal_st_check_btbl_elf(bx, 4184, 4198400, 4194496, 4194540, "x86-64 btbl")))[-1]
                                                                                                                         )(read_file(elf_x64), read_file(elf_a64))
                                                                                                                     )
                                                                                                             )(*(xal_link_xao_objects([ra2, oa2], elf_a64, 65536, 1)))

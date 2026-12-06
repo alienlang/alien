@@ -37,7 +37,11 @@ xa_be_a64_peep_blk_live_out(SuccLbls, ExitLive, FtP, NextBid, LblM, LinM, TrapLi
                 false -> case al_truthy(xa_be_a64_peep_noreturn_trap_p(L)) of
                     true -> (M0 bor TrapLive);
                     false -> case ((not (CallUseM =:= nil orelse CallUseM =:= [])) andalso maps:is_key(L, CallUseM)) of
-                        true -> (M0 bor (536346624 bor maps:get(L, CallUseM, nil)));
+                        true -> V = maps:get(L, CallUseM, nil),
+                        (M0 bor (536346624 bor case (is_list(V) andalso V =/= []) of
+    true -> al_car(V);
+    false -> V
+end));
                         false -> 536870911
                     end
                 end
@@ -111,7 +115,11 @@ xa_be_a64_peep_live_prep(RevBlks, LblM, TrapLive, CallUseM, Acc) ->
                 false -> case al_truthy(xa_be_a64_peep_noreturn_trap_p(Sl)) of
                     true -> (ExitLive bor TrapLive);
                     false -> case ((not (CallUseM =:= nil orelse CallUseM =:= [])) andalso maps:is_key(Sl, CallUseM)) of
-                        true -> (ExitLive bor (536346624 bor maps:get(Sl, CallUseM, nil)));
+                        true -> V = maps:get(Sl, CallUseM, nil),
+                        (ExitLive bor (536346624 bor case (is_list(V) andalso V =/= []) of
+    true -> al_car(V);
+    false -> V
+end));
                         false -> 536870911
                     end
                 end
@@ -3053,6 +3061,7 @@ xa_be_a64_peep_loop_latch(Xs, Hdr, ExitLbl, Fuel, RevBody) ->
                 true -> al_cons(RevBody, Rest);
                 false -> case ((Op =:= align8) orelse
                     (Op =:= align16) orelse
+                    (Op =:= align32) orelse
                     (Op =:= zeros) orelse
                     (Op =:= 'u64-lbl') orelse
                     (Op =:= addr) orelse
@@ -3561,12 +3570,15 @@ xa_be_a64_fn_layout_loop_ext(Forms, Pos, Vbase, Pending, Ltbl, FnGtbl, Sdefs, Fn
                     Sdefs,
                     FnStrLbls
                 );
-                false -> case ((Op =:= align8) orelse (Op =:= align16)) of
+                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= align32)) of
                     true -> Pad = xa_be_a64_align_pad(
                         Pos,
-                        case (Op =:= align16) of
-                            true -> 16;
-                            false -> 8
+                        case (Op =:= align32) of
+                            true -> 32;
+                            false -> case (Op =:= align16) of
+                                true -> 16;
+                                false -> 8
+                            end
                         end
                     ),
                     xa_be_a64_fn_layout_loop_ext(
@@ -3666,12 +3678,15 @@ xa_be_a64_fn_layout_loop(Forms, Pos, Vbase, Pending, Ltbl, FnGtbl, Sdefs) ->
                     FnGtbl,
                     Sdefs
                 );
-                false -> case ((Op =:= align8) orelse (Op =:= align16)) of
+                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= align32)) of
                     true -> Pad = xa_be_a64_align_pad(
                         Pos,
-                        case (Op =:= align16) of
-                            true -> 16;
-                            false -> 8
+                        case (Op =:= align32) of
+                            true -> 32;
+                            false -> case (Op =:= align16) of
+                                true -> 16;
+                                false -> 8
+                            end
                         end
                     ),
                     xa_be_a64_fn_layout_loop(al_cdr(Forms), al_wrap((Pos + Pad)), Vbase, Pending, Ltbl, FnGtbl, Sdefs);
@@ -3879,11 +3894,14 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
             Op = al_car(Form),
             case Op of
                 lbl -> xa_be_a64_fn_encode_loop_env(al_cdr(Forms), Pos, Fenv, Acc, Rels, Widx);
-                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
+                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                     Pos,
-                    case (Op =:= align16) of
-                        true -> 16;
-                        false -> 8
+                    case (Op =:= align32) of
+                        true -> 32;
+                        false -> case (Op =:= align16) of
+                            true -> 16;
+                            false -> 8
+                        end
                     end
                 ),
                 Nw = (Pad bsr 2),
@@ -4310,11 +4328,11 @@ xa_be_a64_stream_add_fn_ir(Forms, Vbase, Sst) ->
             [EndPos, Gtbl1, al_nth(0, Enc_1), al_nth(1, Enc_1), al_nth(2, Enc_1), Sdefs1]
     end.
 
-%% Pad a streaming code chunk to 16-byte alignment with NOPs and pack its words into an `i64-vec`.
+%% Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`.
 xa_be_a64_stream_finish_chunk(Sst) ->
     Cpos0 = al_nth(0, Sst),
     Acc0 = al_nth(2, Sst),
-    Cpad = xa_be_a64_align_pad(Cpos0, 16),
+    Cpad = xa_be_a64_align_pad(Cpos0, 32),
     Nw = al_div(Cpad, 4),
     Cpos = (Cpos0 + Cpad),
     Acc1 = xa_be_a64_push_nop_words(Nw, Acc0),
@@ -4484,7 +4502,7 @@ xa_be_a64_par_merge_packed_parts(CodeChunks, DataForms, BssSize, JitNoteP, RtBss
     Vbase = 4194304,
     CodeOff = case al_truthy(JitNoteP) of
         true -> xa_elf_air_jit_code_off();
-        false -> 176
+        false -> xa_elf_code_off()
     end,
     Sh = xa_be_a64_shift_chunks_loop(CodeChunks, CodeOff, Vbase, #{}, nil),
     CodeEnd = al_nth(0, Sh),
@@ -4520,14 +4538,23 @@ xa_be_a64_par_merge_packed_parts(CodeChunks, DataForms, BssSize, JitNoteP, RtBss
     ),
     R1 = xa_be_a64_push_phdr(5, 0, Vbase, CodeEnd, CodeEnd, 65536, R0),
     R2 = xa_be_a64_push_phdr(6, DataOff, DataVaddr, DataSz, Dmemsz, 65536, R1),
-    R2b = case al_truthy(JitNoteP) of
-        true -> xa_push_air_jit_note_raw(Vbase, ("A64_AIR_" ++ "JIT_V01"), R2);
-        false -> R2
-    end,
+    R2b = xa_push_zeros_raw(
+        xa_elf_hdr_pad(
+            CodeOff,
+            case al_truthy(JitNoteP) of
+                true -> 272;
+                false -> 176
+            end
+        ),
+        case al_truthy(JitNoteP) of
+            true -> xa_push_air_jit_note_raw(Vbase, ("A64_AIR_" ++ "JIT_V01"), R2);
+            false -> R2
+        end
+    ),
     R3 = xa_be_a64_push_resolved_chunks(Placed, Tbl3, R2b),
     Gap = (DataOff - CodeEnd),
     R4 = xa_push_zeros_raw(Gap, R3),
-    R5 = xa_be_a64_encode_loop(DataForms, 0, DataVaddr, Tbl3, R4),
+    R5 = xa_be_a64_encode_loop_ex(DataForms, 0, DataVaddr, Tbl3, nil, R4),
     TotBytes = (DataOff + DataSz),
     al_vec([
         al_cons(TotBytes, lists:reverse(R5)),

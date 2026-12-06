@@ -1126,7 +1126,7 @@
          (st (xa-dw-symtab syms 1 1 (list (xa-dw-zeros 24)) (list (xa-dw-u8 0)))))
     (list
       (xa-dw-sec "" 0 0 0 0 0 0 0 0 0 nil)
-      (xa-dw-sec ".text" 1 6 (fx+ vb codeoff) codeoff (fx- (at lay 1) codeoff) 0 0 16 0 nil)
+      (xa-dw-sec ".text" 1 6 (fx+ vb codeoff) codeoff (fx- (at lay 1) codeoff) 0 0 32 0 nil)
       (xa-dw-sec ".data" 1 3 dva dataoff datasz 0 0 16 0 nil)
       (xa-dw-sec ".bss" 8 3 (fx+ dva datasz) (fx+ dataoff datasz) (fx- (at lay 4) datasz) 0 0 16 0 nil)
       (xa-dw-sec ".debug_abbrev" 1 0 0 0 0 0 0 1 0 (xa-dw-abbrev))
@@ -1150,7 +1150,7 @@
          (rsrcs (nth 2 dbg))
          (img (xa-dw-flatten (cdr (at parts 0)) nil 0 nil))
          (tbl (at parts 1))
-         (codeoff (if (at parts 6) (xa-elf-air-jit-code-off) 176))
+         (codeoff (if (at parts 6) (xa-elf-air-jit-code-off) (xa-elf-code-off)))
          (lo (fx+ 4194304 codeoff))
          (hi (fx+ 4194304 (at parts 2)))
          (lmap (xa-dw-code-labels (map-keys tbl) tbl lo hi (map)))

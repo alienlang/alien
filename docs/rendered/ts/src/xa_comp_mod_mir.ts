@@ -152,10 +152,10 @@ export function xaDumpAirLeanCore(forms: unknown, o2: unknown): unknown {
   const code = xaAirLeanConcatRev(xaAirLeanCodeLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, null), null);
   const sets = xaAirLeanLabelSets(code, new Map(), new Map());
   const seed = xaAirLeanSeedExt(mapKeys(head(sets)), tail(sets), 71303168n, null);
-  const rel = xaRelaxCodeChunk(code, 176n, 4194304n, seed);
+  const rel = xaRelaxCodeChunk(code, xaElfCodeOff(), 4194304n, seed);
   const tbl = nth(1n, rel);
   const __th_1 = null;
-  const __th_2 = xaLeanCollectIrRaw(nth(2n, rel), 176n, 4194304n, tbl, __th_1);
+  const __th_2 = xaLeanCollectIrRaw(nth(2n, rel), xaElfCodeOff(), 4194304n, tbl, __th_1);
   const __th_3 = reverse(__th_2);
   return xaLeanFormatLiveIr(__th_3);
 }

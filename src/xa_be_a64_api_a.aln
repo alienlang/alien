@@ -554,7 +554,8 @@
              (fxor m0 (if (null v) 0 v))))
           ((xa-be-a64-peep-noreturn-trap-p l) (fxor m0 469762049))
           ((and (not (null call-use-m)) (has call-use-m l))
-           (fxor m0 (fxand (fxor 536346624 (get call-use-m l)) (fxxor 536870911 cs-mask))))
+           (let ((v (get call-use-m l)))
+             (fxor m0 (fxand (fxor 536346624 (if (pairp v) (car v) v)) (fxxor 536870911 cs-mask)))))
           (t (fxor m0 (fxand 536870911 (fxxor 536870911 cs-mask)))))))))
 
 ;; Perform one backward sweep updating `lin-m` for callee-saved interference liveness.

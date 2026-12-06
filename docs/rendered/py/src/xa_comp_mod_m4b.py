@@ -2187,7 +2187,7 @@ def xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p
         else xa_stream_add_ir(
             xa_air_m4b_trampoline_ir_opts(cli_main_p),
             4194304,
-            xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
+            xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else xa_elf_code_off()), None)
         )
     )
     sst1 = (
@@ -2916,7 +2916,11 @@ def xa_air_m4b_rt_prep_index(task, index):
     compact_p = al_bool((not al_truthy(nth(3, task))))
     li = xa_air_m4b_tmpl_standalone_link_info(index, compact_p)
     return [
-        xa_stream_add_ir(xa_air_m4b_trampoline_ir_opts(cli_main_p), 4194304, xa_stream_new(176, None)),
+        xa_stream_add_ir(
+            xa_air_m4b_trampoline_ir_opts(cli_main_p),
+            4194304,
+            xa_stream_new(xa_elf_code_off(), None)
+        ),
         xa_air_rt_static_data_items(
             xa_air_rt_full_data_forms_pal(pal),
             xa_air_m4b_static_pal_labels(pal),
@@ -3003,7 +3007,7 @@ def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, i
             ))
     )
     jit_note_p = xa_air_m4b_jit_note_p(True, cmodp)
-    sst0 = xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
+    sst0 = xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else xa_elf_code_off()), None)
     sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0)
     sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a)
     rpos0 = head(sst1)

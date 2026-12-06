@@ -1604,7 +1604,7 @@ pub fn xal_collect_top_syms(init_syms: Val, sym_va: Val, acc: Val) -> Val {
 /// Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 pub fn xal_p1_text(iobjs: Vec<XalIdxobjpair>, cur_off: i64, sym_va: XalIntmap, toffs_map: XalIdxintmap, init_syms_rev: XalStrlist, rt_rev: Vec<XalIdxobjpair>, nonrt_rev: Vec<XalIdxobjpair>, is_a64: bool, ven_counts: Val) -> Vec<Val> {
     if iobjs.is_none() {
-        let pad = xal_align_pad(cur_off, 16);
+        let pad = xal_align_pad(cur_off, 32);
         let init_off = al_wrap((cur_off + pad));
         let base_init_syms = reverse(init_syms_rev);
         let top_syms = xal_collect_top_syms(base_init_syms, sym_va, None);
@@ -1687,7 +1687,7 @@ pub fn xal_p1_text(iobjs: Vec<XalIdxobjpair>, cur_off: i64, sym_va: XalIntmap, t
                 0
             ]
         } else {
-            let pad = xal_align_pad(cur_off, 16);
+            let pad = xal_align_pad(cur_off, 32);
             let obj_off = al_wrap((cur_off + pad));
             let (sym_va2, err) = xal_reg_defs(tdefs, al_wrap((4194304 + obj_off)), tlen, vec![obj_id, "TEXT_DEF"], sym_va);
             if al_truthy(&(err)) {
@@ -1709,7 +1709,7 @@ pub fn xal_p1_text(iobjs: Vec<XalIdxobjpair>, cur_off: i64, sym_va: XalIntmap, t
     }
 }
 
-/// Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
+/// Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
 pub fn xal_p1_text_start(iobjs: Vec<XalIdxobjpair>, is_a64: bool, ven_counts: Val) -> Vec<Val> {
     xal_p1_text(iobjs, 176, HashMap::new(), HashMap::new(), None, None, None, is_a64, ven_counts)
 }

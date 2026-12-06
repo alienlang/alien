@@ -839,39 +839,48 @@ def xav_disasm_elf(objdump: str, elf_path: str):
                     (
                         lambda rlen:
                             (
-                                (None, None, "ELF binary smaller than 176 bytes")
-                                if (rlen < 176)
+                                (None, None, "ELF binary smaller than 192 bytes")
+                                if (rlen < 192)
                                 else (
-                                    lambda code_end:
+                                    lambda entry:
                                         (
-                                            (None, None, ("invalid ELF PT_LOAD[0] filesz=" + str(code_end)))
-                                            if ((code_end < 176) or (code_end > rlen))
-                                            else xav_bind_ok(
-                                                xav_fail3,
-                                                (ok2(out2)(
-                                                    xav_run_cmd(
-                                                        [
-                                                            objdump,
-                                                            "-D",
-                                                            "-b",
-                                                            "binary",
-                                                            "-m",
-                                                            "i386:x86-64",
-                                                            "-M",
-                                                            "intel",
-                                                            "--no-show-raw-insn",
-                                                            "--start-address=176",
-                                                            ("--stop-address=" + str(code_end)),
-                                                            elf_path
-                                                        ],
-                                                        "objdump binary ELF"
-                                                    ),
-                                                    out2
-                                                ))(),
-                                                xav_parse_objdump(xav_split_lines(out2))
-                                            )
-                                        )
-                                )(bytes_u64_at(raw, 96))
+                                            lambda code_off:
+                                                (
+                                                    lambda code_end:
+                                                        (
+                                                            (None, None, ("invalid ELF entry/PT_LOAD[0] code-off=" + str(code_off) + " filesz=" + str(code_end)))
+                                                            if ((code_off < 176) or
+                                                                (not al_num_eq((code_off & 31), 0)) or
+                                                                (code_end < code_off) or
+                                                                (code_end > rlen))
+                                                            else xav_bind_ok(
+                                                                xav_fail3,
+                                                                (ok2(out2)(
+                                                                    xav_run_cmd(
+                                                                        [
+                                                                            objdump,
+                                                                            "-D",
+                                                                            "-b",
+                                                                            "binary",
+                                                                            "-m",
+                                                                            "i386:x86-64",
+                                                                            "-M",
+                                                                            "intel",
+                                                                            "--no-show-raw-insn",
+                                                                            ("--start-address=" + str(code_off)),
+                                                                            ("--stop-address=" + str(code_end)),
+                                                                            elf_path
+                                                                        ],
+                                                                        "objdump binary ELF"
+                                                                    ),
+                                                                    out2
+                                                                ))(),
+                                                                xav_parse_objdump(xav_split_lines(out2))
+                                                            )
+                                                        )
+                                                )(bytes_u64_at(raw, 96))
+                                        )((entry - 4194304))
+                                )(bytes_u64_at(raw, 24))
                             )
                     )(al_len(raw))
             )(read_file(elf_path))
@@ -926,12 +935,14 @@ def xav_check_compact_encoding(comp: str, td: str) -> tuple[bool, str]:
         return (None, msg)
     else:
         raw = read_file(path)
-        if ((al_len(raw) >= 738) and
-            al_num_eq(bytes_u64_at(raw, 96), 738) and
-            al_truthy(xav_enc_hex_at_p(raw, 176, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0)) and
-            al_truthy(xav_enc_hex_at_p(raw, 342, "0f8480000000", 0)) and
-            al_truthy(xav_enc_hex_at_p(raw, 602, "eb80", 0)) and
-            al_truthy(xav_enc_hex_at_p(raw, 731, "0f857bffffffc3", 0))):
+        if ((al_len(raw) >= 754) and
+            al_num_eq(bytes_u64_at(raw, 24), 4194496) and
+            al_num_eq(bytes_u64_at(raw, 96), 754) and
+            al_truthy(xav_enc_hex_at_p(raw, 176, "00000000000000000000000000000000", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 192, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 358, "0f8480000000", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 618, "eb80", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 747, "0f857bffffffc3", 0))):
             return (True, "compact_bytes=OK")
         else:
             return (None, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")

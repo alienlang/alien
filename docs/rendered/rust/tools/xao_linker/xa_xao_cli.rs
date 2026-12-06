@@ -1447,23 +1447,23 @@ pub fn xal_st_a64_link_and_relocs() -> Val {
                     let p2_off = xal_read_u64_at(elf, al_wrap((120 + 8)));
                     let p2_va = xal_read_u64_at(elf, al_wrap((120 + 16)));
                     let p2_align = xal_read_u64_at(elf, al_wrap((120 + 48)));
-                    let w_bl = xal_read_u32_at(elf, 176);
-                    let w_b = xal_read_u32_at(elf, 180);
-                    let w_adrp = xal_read_u32_at(elf, 184);
-                    let w_add = xal_read_u32_at(elf, 188);
-                    let v_abs64 = xal_read_u64_at(elf, 192);
-                    let w_pad1 = xal_read_u32_at(elf, 200);
-                    let w_loc_adrp = xal_read_u32_at(elf, 212);
-                    let w_loc_add = xal_read_u32_at(elf, 216);
-                    let w_pad2 = xal_read_u32_at(elf, 228);
-                    let w_init0 = xal_read_u32_at(elf, 240);
-                    let w_init1 = xal_read_u32_at(elf, 244);
-                    let w_init2 = xal_read_u32_at(elf, 248);
-                    let w_init3 = xal_read_u32_at(elf, 252);
-                    let w_init_bl = xal_read_u32_at(elf, 256);
-                    let w_init4 = xal_read_u32_at(elf, 260);
-                    let w_init5 = xal_read_u32_at(elf, 264);
-                    let w_init6 = xal_read_u32_at(elf, 268);
+                    let w_bl = xal_read_u32_at(elf, 192);
+                    let w_b = xal_read_u32_at(elf, 196);
+                    let w_adrp = xal_read_u32_at(elf, 200);
+                    let w_add = xal_read_u32_at(elf, 204);
+                    let v_abs64 = xal_read_u64_at(elf, 208);
+                    let w_pad1 = xal_read_u32_at(elf, 216);
+                    let w_loc_adrp = xal_read_u32_at(elf, 228);
+                    let w_loc_add = xal_read_u32_at(elf, 232);
+                    let w_pad2 = xal_read_u32_at(elf, 244);
+                    let w_init0 = xal_read_u32_at(elf, 256);
+                    let w_init1 = xal_read_u32_at(elf, 260);
+                    let w_init2 = xal_read_u32_at(elf, 264);
+                    let w_init3 = xal_read_u32_at(elf, 268);
+                    let w_init_bl = xal_read_u32_at(elf, 272);
+                    let w_init4 = xal_read_u32_at(elf, 276);
+                    let w_init5 = xal_read_u32_at(elf, 280);
+                    let w_init6 = xal_read_u32_at(elf, 284);
                     let v_crel64 = xal_read_u64_at(elf, 65552);
                     if (!(emach == 183)) {
                         concat("a64 ELF64 e_machine expected 183, got ", emach.to_string())
@@ -1490,7 +1490,7 @@ pub fn xal_st_a64_link_and_relocs() -> Val {
                         (w_init5 == 2831252477) &&
                         (w_init6 == 3596551104))) {
                         "a64 xa_init_program stub mismatch"
-                    } else if (!(v_crel64 == 4194516)) {
+                    } else if (!(v_crel64 == 4194532)) {
                         "a64 CDATA_REL64 mismatch"
                     } else {
                         None
@@ -1572,14 +1572,14 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
             } else {
                 let elf = read_file(elf_path);
                 xal_rm_temp_dir(td);
-                let tva = 4194576;
-                let w_far_bl = xal_read_u32_at(elf, 176);
-                let w_far_b = xal_read_u32_at(elf, 180);
-                let w_near_bl = xal_read_u32_at(elf, 184);
-                let v0 = xal_read_u32_at(elf, 192);
-                let v1 = xal_read_u32_at(elf, 196);
-                let v2 = xal_read_u32_at(elf, 200);
-                let v3 = xal_read_u32_at(elf, 204);
+                let tva = 4194592;
+                let w_far_bl = xal_read_u32_at(elf, 192);
+                let w_far_b = xal_read_u32_at(elf, 196);
+                let w_near_bl = xal_read_u32_at(elf, 200);
+                let v0 = xal_read_u32_at(elf, 208);
+                let v1 = xal_read_u32_at(elf, 212);
+                let v2 = xal_read_u32_at(elf, 216);
+                let v3 = xal_read_u32_at(elf, 220);
                 let exp_v0 = (3531603984 | al_wrap(((tva & 65535) << 5)));
                 let exp_v1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)));
                 let exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)));
@@ -1596,7 +1596,7 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                     concat("a64 near direct bl mismatch: ", w_near_bl.to_string())
                 } else if (!((v0 == exp_v0) && (v1 == exp_v1) && (v2 == exp_v2) && (v3 == exp_v3))) {
                     "a64 x16 veneer instruction words mismatch"
-                } else if (!(xal_read_u64_at(elf, al_wrap((64 + 32))) == 316)) {
+                } else if (!(xal_read_u64_at(elf, al_wrap((64 + 32))) == 348)) {
                     "a64 veneer island codeend / deduplication mismatch"
                 } else if (k_x64 == k_a64) {
                     "cache key collided between x86_64-linux and aarch64-linux"
@@ -1692,16 +1692,16 @@ pub fn xal_st_a64_fwd_veneer_and_guards() -> Val {
         } else {
             let elf = read_file(elf_path);
             xal_rm_temp_dir(td);
-            let pc = 4194480;
-            let veneer_va = 4194496;
-            let obj1_va = 4194512;
-            let tva = 4194672;
-            let init_end_va = 4194704;
-            let w_bl = xal_read_u32_at(elf, 176);
-            let v0 = xal_read_u32_at(elf, 192);
-            let v1 = xal_read_u32_at(elf, 196);
-            let v2 = xal_read_u32_at(elf, 200);
-            let v3 = xal_read_u32_at(elf, 204);
+            let pc = 4194496;
+            let veneer_va = 4194512;
+            let obj1_va = 4194528;
+            let tva = 4194688;
+            let init_end_va = 4194748;
+            let w_bl = xal_read_u32_at(elf, 192);
+            let v0 = xal_read_u32_at(elf, 208);
+            let v1 = xal_read_u32_at(elf, 212);
+            let v2 = xal_read_u32_at(elf, 216);
+            let v3 = xal_read_u32_at(elf, 220);
             let exp_v0 = (3531603984 | al_wrap(((tva & 65535) << 5)));
             let exp_v1 = (4070572048 | al_wrap((((tva >> 16) & 65535) << 5)));
             let exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)));
@@ -2173,11 +2173,11 @@ pub fn xal_st_btbl_and_xao7() -> Val {
                                                     let bx = read_file(elf_x64);
                                                     let ba = read_file(elf_a64);
                                                     xal_rm_temp_dir(td);
-                                                    let cx = xal_st_check_btbl_elf(bx, 4184, 4198400, 4194480, 4194508, "x86-64 btbl");
+                                                    let cx = xal_st_check_btbl_elf(bx, 4184, 4198400, 4194496, 4194540, "x86-64 btbl");
                                                     if al_truthy(&(cx)) {
                                                         cx
                                                     } else {
-                                                        xal_st_check_btbl_elf(ba, 65624, 4259840, 4194480, 4194508, "a64 btbl")
+                                                        xal_st_check_btbl_elf(ba, 65624, 4259840, 4194496, 4194540, "a64 btbl")
                                                     }
                                                 }
                                             }
