@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -4238,7 +4238,7 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 /// (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
 pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
-    let fn_ = xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(fn0));
+    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(fn0)));
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);

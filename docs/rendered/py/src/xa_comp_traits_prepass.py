@@ -266,7 +266,8 @@ def xa_scan_pre_ho_loop(stk, best):
                 elif (al_equal(hn, "funcall") or
                     al_equal(hn, "pfold") or
                     al_equal(hn, "pmap") or
-                    al_equal(hn, "pmap-vec")):
+                    al_equal(hn, "pmap-vec") or
+                    al_equal(hn, "map-fold")):
                     return xa_scan_pre_ho_loop(xa_scan_pre_push_lex(args, lex, rem), (2 if (best < 2) else best))
                 elif (not (xa_sb_has_p(str(hd), lex) is None)):
                     return xa_scan_pre_ho_loop(xa_scan_pre_push_lex(args, lex, rem), (2 if (best < 2) else best))

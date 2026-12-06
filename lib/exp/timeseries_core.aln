@@ -3,7 +3,8 @@
   (import result :as res)
   (import exp.stats_num :as num)
   (export TsLimits make-tslimits tslimits-max-elems tslimits-max-work ts-default-limits limits? fits?
-    series? probability? copy-into window ts-rolling-mean ts-rolling-std ts-ewma ts-ewm-var ts-diff ts-undiff)
+    series? probability? copy-into window pow2-scale unscale2 max-mag data-scale ts-rolling-mean ts-rolling-std ts-ewma ts-ewm-var
+    ts-diff ts-undiff)
 
   ;; Bounds aggregate numeric workspace (lanes) and algorithm-specific work units per call.
   (struct TsLimits (max-elems i64) (max-work i64))
@@ -35,6 +36,49 @@
   ;; Collects an already validated window in a new packed vector.
   (def window ((xs f64-vec) (start i64) (length i64)) -> f64-vec
     (copy-into (f64-vec-make length 0.0) xs 0 start length))
+
+  ;; Moves m * s into [2^-400, 2^480] in exact 2^32 steps (zero and the range itself keep s).
+  (def- pow2-step ((m f64) (s f64)) -> f64
+    (let ((v (f64* m s)))
+      (cond ((f64> v 3.1217485503159922e+144) (pow2-step m (f64* s 2.3283064365386963e-10)))
+            ((and (f64< v 3.8725919148493183e-121) (f64> v 0.0)) (pow2-step m (f64* s 4294967296.0)))
+            (t s))))
+
+  ;; Exact power-of-two factor for a magnitude m: 1.0 when m is 0, not finite or inside [2^-400, 2^480], else the
+  ;; 2^(32k) that moves m just inside, so squares of values up to m (and sums of 2^25 of them) stay normal and finite
+  ;; while values far below m keep as much range as one factor allows. Typical data takes the 1.0 path unchanged.
+  (def pow2-scale ((m f64)) -> f64
+    (if (num/finite? m) (pow2-step m 1.0) 1.0))
+
+  ;; Undoes a pow2-scale factor s applied to both factors of a squared quantity v.
+  (def unscale2 ((v f64) (s f64)) -> f64
+    (if (f64= s 1.0) v (let ((r (f64/ 1.0 s))) (f64* (f64* v r) r))))
+
+  ;; Largest |x[i]| over lanes i..n-1, as a call-free loop.
+  (def- max-mag-loop ((x f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m
+      (let* ((v (f64-vec-ref x i)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (max-mag-loop x (fx+ i 1) n (if (f64> a m) a m)))))
+
+  ;; Largest magnitude in x (0.0 when empty), the input of pow2-scale.
+  (def max-mag ((x f64-vec)) -> f64 (max-mag-loop x 0 (f64-vec-len x) 0.0))
+
+  ;; max(x) - min(x) over lanes i.. (inf when it overflows).
+  (def- spread ((x f64-vec) (i i64) (lo f64) (hi f64)) -> f64
+    (if (fx>= i (f64-vec-len x)) (f64- hi lo)
+      (let ((v (f64-vec-ref x i))) (spread x (fx+ i 1) (if (f64< v lo) v lo) (if (f64> v hi) v hi)))))
+
+  ;; pow2-scale factor for a validated series: 1.0 without a scalar pass when one SIMD sum of squares q puts max |x|
+  ;; in (2^-357, 2^450) (q in (2^-690, 2^900), as max^2 <= q <= 2^25 max^2), where squared deviations are normal
+  ;; and finite; otherwise from the exact spread (when spread? is set) or largest magnitude. A spread past the
+  ;; f64 range (lanes near both -max and +max) falls back to the largest magnitude, which then exceeds half of it.
+  (def data-scale ((x f64-vec) (spread? bool)) -> f64
+    (let ((q (f64-vec-dot x x)))
+      (cond ((and (f64> q 1.9467177638862437e-208) (f64< q 8.452712498170644e+270)) 1.0)
+            ((fx= (f64-vec-len x) 0) 1.0)
+            (spread? (let ((sp (spread x 0 (f64-vec-ref x 0) (f64-vec-ref x 0))))
+                       (pow2-scale (if (num/finite? sp) sp (max-mag x)))))
+            (t (pow2-scale (max-mag x))))))
 
   ;; Anchors the running mean so large common offsets do not consume the precision of small updates.
   (def- seed-mean ((xs f64-vec) (start i64) (w i64) (k i64) (anchor f64) (mu f64)) -> f64
@@ -99,7 +143,190 @@
                   (mu2 (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64 r) n))))))
              (std-range xs base end next w ddof a b mu2 s suffix dst))))))
 
-  ;; Returns full-window standard deviations with bounded scratch and no subtraction of squared deviations.
+  ;; Exact power-of-two factor for x - a, falling back to max(|x|, |a|) when the difference itself overflows.
+  (def- diff-scale ((x f64) (a f64)) -> f64
+    (let ((d (f64- x a)))
+      (if (f64= (f64- d d) 0.0)
+        (pow2-scale (if (f64< d 0.0) (f64- 0.0 d) d))
+        (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)) (aa (if (f64< a 0.0) (f64- 0.0 a) a)))
+          (pow2-scale (if (f64> ax aa) ax aa))))))
+
+  ;; Builds a right-to-left stack of per-suffix power-of-two scaled Welford moments (mu, m2, scale) for one full block.
+  (def- suffix-moments-scaled ((xs f64-vec) (base i64) (end i64) (i i64) (anchor f64) (sc f64) (mu f64) (m2 f64)
+                               (out !f64-vec)) -> !f64-vec
+    (if (fx< i base) out
+      (let* ((x (f64-vec-ref xs i)) (n (f64 (fx- end i))) (j (fx* 3 (fx- i base))))
+        (cond
+          ((f64= m2 0.0)
+           (if (f64= x anchor)
+             (suffix-moments-scaled xs base end (fx- i 1) anchor sc 0.0 0.0
+               (f64-vec-set (f64-vec-set (f64-vec-set out j 0.0) (fx+ j 1) 0.0) (fx+ j 2) sc))
+             (let* ((sc2 (diff-scale x anchor)) (d (f64- (f64* sc2 x) (f64* sc2 anchor)))
+                    (next (f64/ d n)) (s (f64* d (f64* d (f64/ (f64- n 1.0) n)))))
+               (suffix-moments-scaled xs base end (fx- i 1) anchor sc2 next s
+                 (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc2)))))
+          (t
+           (let* ((sx (f64* sc x)) (sa (f64* sc anchor)) (raw (f64- sx sa))
+                  (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
+             (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sa sa) 0.0) (f64= (f64- raw raw) 0.0)
+                   (not (f64> araw 6.243497100631985e+144)))
+               (let* ((d (f64- raw mu)) (next (f64+ mu (f64/ d n)))
+                      (s (f64+ m2 (f64* d (f64* d (f64/ (f64- n 1.0) n))))))
+                 (suffix-moments-scaled xs base end (fx- i 1) anchor sc next s
+                   (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc)))
+               (let* ((sc0 (diff-scale x anchor)) (sc2 (if (f64< sc0 sc) sc0 sc)) (k (f64/ sc2 sc))
+                      (mu0 (f64* mu k)) (m20 (f64* (f64* m2 k) k))
+                      (d (f64- (f64- (f64* sc2 x) (f64* sc2 anchor)) mu0))
+                      (next (f64+ mu0 (f64/ d n))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64- n 1.0) n))))))
+                 (suffix-moments-scaled xs base end (fx- i 1) anchor sc2 next s
+                   (f64-vec-set (f64-vec-set (f64-vec-set out j next) (fx+ j 1) s) (fx+ j 2) sc2))))))))))
+
+  ;; Computes one full-series window [0, n) with adaptive power-of-two scaling, needing no suffix scratch.
+  (def- single-std-scaled ((xs f64-vec) (n i64) (i i64) (anchor f64) (sc f64) (mu f64) (m2 f64) (denom f64)) -> f64
+    (if (fx< i 0) (if (f64= m2 0.0) 0.0 (f64/ (f64sqrt (f64/ m2 denom)) sc))
+      (let* ((x (f64-vec-ref xs i)) (cnt (f64 (fx- n i))))
+        (cond
+          ((f64= m2 0.0)
+           (if (f64= x anchor)
+             (single-std-scaled xs n (fx- i 1) anchor sc 0.0 0.0 denom)
+             (let* ((sc2 (diff-scale x anchor)) (d (f64- (f64* sc2 x) (f64* sc2 anchor))))
+               (single-std-scaled xs n (fx- i 1) anchor sc2 (f64/ d cnt)
+                 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))) denom))))
+          (t
+           (let* ((sx (f64* sc x)) (sa (f64* sc anchor)) (raw (f64- sx sa))
+                  (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
+             (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sa sa) 0.0) (f64= (f64- raw raw) 0.0)
+                   (not (f64> araw 6.243497100631985e+144)))
+               (let* ((d (f64- raw mu)) (next (f64+ mu (f64/ d cnt)))
+                      (s (f64+ m2 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
+                 (single-std-scaled xs n (fx- i 1) anchor sc next s denom))
+               (let* ((sc0 (diff-scale x anchor)) (sc2 (if (f64< sc0 sc) sc0 sc)) (k (f64/ sc2 sc))
+                      (mu0 (f64* mu k)) (m20 (f64* (f64* m2 k) k))
+                      (d (f64- (f64- (f64* sc2 x) (f64* sc2 anchor)) mu0))
+                      (next (f64+ mu0 (f64/ d cnt))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64- cnt 1.0) cnt))))))
+                 (single-std-scaled xs n (fx- i 1) anchor sc2 next s denom)))))))))
+
+  ;; Merges scaled left suffix and right prefix moments into one window standard deviation without overflow or underflow.
+  (def- merge-scaled ((a f64) (lsc f64) (lmu f64) (lm2 f64) (b f64) (rsc f64) (rmu f64) (rm2 f64)
+                      (w i64) (r i64) (denom f64)) -> f64
+    (cond
+      ((fx= r 0) (if (f64= lm2 0.0) 0.0 (f64/ (f64sqrt (f64/ lm2 denom)) lsc)))
+      ((and (f64= lm2 0.0) (f64= rm2 0.0))
+       (if (f64= a b) 0.0
+         (let* ((sw (diff-scale b a)) (d (f64- (f64* sw b) (f64* sw a)))
+                (weight (f64* (f64 (fx- w r)) (f64/ (f64 r) (f64 w)))))
+           (f64/ (f64sqrt (f64/ (f64* d (f64* d weight)) denom)) sw))))
+      (t
+       (let* ((sbase (cond ((f64= lm2 0.0) rsc) ((f64= rm2 0.0) lsc) ((f64< lsc rsc) lsc) (t rsc)))
+              (sb (f64* sbase b)) (sa (f64* sbase a)) (ab (f64- sb sa))
+              (kl0 (if (f64= lm2 0.0) 0.0 (f64/ sbase lsc)))
+              (kr0 (if (f64= rm2 0.0) 0.0 (f64/ sbase rsc)))
+              (d0 (f64+ ab (f64- (f64* kr0 rmu) (f64* kl0 lmu))))
+              (ad0 (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+              (weight (f64* (f64 (fx- w r)) (f64/ (f64 r) (f64 w)))))
+         (if (and (f64= (f64- sb sb) 0.0) (f64= (f64- sa sa) 0.0) (f64= (f64- ab ab) 0.0)
+               (f64= (f64- d0 d0) 0.0) (not (f64> ad0 1.248699420126397e+145)))
+           (let* ((lw (f64* (f64* lm2 kl0) kl0)) (rw (f64* (f64* rm2 kr0) kr0))
+                  (tot (f64+ (f64+ lw rw) (f64* d0 (f64* d0 weight)))))
+             (f64/ (f64sqrt (f64/ tot denom)) sbase))
+           (let* ((sw (if (and (f64= (f64- sb sb) 0.0) (f64= (f64- sa sa) 0.0)
+                            (f64= (f64- ab ab) 0.0) (f64= (f64- d0 d0) 0.0))
+                        (f64* sbase (pow2-scale ad0))
+                        (let ((sd (diff-scale b a))) (if (f64< sd sbase) sd sbase))))
+                  (kl (if (f64= lm2 0.0) 0.0 (f64/ sw lsc)))
+                  (kr (if (f64= rm2 0.0) 0.0 (f64/ sw rsc)))
+                  (d (f64+ (f64- (f64* sw b) (f64* sw a)) (f64- (f64* kr rmu) (f64* kl lmu))))
+                  (lw (f64* (f64* lm2 kl) kl)) (rw (f64* (f64* rm2 kr) kr))
+                  (tot (f64+ (f64+ lw rw) (f64* d (f64* d weight)))))
+             (f64/ (f64sqrt (f64/ tot denom)) sw)))))))
+
+  ;; Prepares the next full left block using per-suffix power-of-two scaled Welford moments.
+  (def- std-block-scaled ((xs f64-vec) (base i64) (w i64) (ddof i64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
+           (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0)))
+      (std-range-scaled xs base end base w ddof a b 1.0 0.0 0.0
+        (suffix-moments-scaled xs base end last a 1.0 0.0 0.0 suffix) out)))
+
+  ;; Slides across one block merging per-suffix and per-prefix scaled moments via Chan's formula in linear time.
+  (def- std-range-scaled ((xs f64-vec) (base i64) (end i64) (i i64) (w i64) (ddof i64) (a f64) (b f64)
+                          (rsc f64) (rmu f64) (rm2 f64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((r (fx- i base)) (j (fx* 3 r))
+           (v (merge-scaled a (f64-vec-ref suffix (fx+ j 2)) (f64-vec-ref suffix j) (f64-vec-ref suffix (fx+ j 1))
+                b rsc rmu rm2 w r (f64 (fx- w ddof))))
+           (next (fx+ i 1)) ((dst !f64-vec) (f64-vec-set out i v)))
+      (cond
+        ((fx= next (f64-vec-len dst)) dst)
+        ((fx= next end) (std-block-scaled xs end w ddof suffix dst))
+        ((fx= r 0) (std-range-scaled xs base end next w ddof a b 1.0 0.0 0.0 suffix dst))
+        (t
+         (let* ((x (f64-vec-ref xs (fx+ end r))) (n (f64 (fx+ r 1))))
+           (cond
+             ((f64= rm2 0.0)
+              (if (f64= x b)
+                (std-range-scaled xs base end next w ddof a b rsc 0.0 0.0 suffix dst)
+                (let* ((sc2 (diff-scale x b)) (d (f64- (f64* sc2 x) (f64* sc2 b))))
+                  (std-range-scaled xs base end next w ddof a b sc2 (f64/ d n)
+                    (f64* d (f64* d (f64/ (f64 r) n))) suffix dst))))
+             (t
+              (let* ((sx (f64* rsc x)) (sb (f64* rsc b)) (raw (f64- sx sb))
+                     (araw (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
+                (if (and (f64= (f64- sx sx) 0.0) (f64= (f64- sb sb) 0.0) (f64= (f64- raw raw) 0.0)
+                      (not (f64> araw 6.243497100631985e+144)))
+                  (let* ((d (f64- raw rmu)) (mu2 (f64+ rmu (f64/ d n)))
+                         (s (f64+ rm2 (f64* d (f64* d (f64/ (f64 r) n))))))
+                    (std-range-scaled xs base end next w ddof a b rsc mu2 s suffix dst))
+                  (let* ((sc0 (diff-scale x b)) (sc2 (if (f64< sc0 rsc) sc0 rsc)) (k (f64/ sc2 rsc))
+                         (mu0 (f64* rmu k)) (m20 (f64* (f64* rm2 k) k))
+                         (d (f64- (f64- (f64* sc2 x) (f64* sc2 b)) mu0))
+                         (mu2 (f64+ mu0 (f64/ d n))) (s (f64+ m20 (f64* d (f64* d (f64/ (f64 r) n))))))
+                    (std-range-scaled xs base end next w ddof a b sc2 mu2 s suffix dst)))))))))))
+
+  ;; Recomputes rolling standard deviations with per-window scaled Chan moments when any unscaled window overflows
+  ;; or underflows below 2^-480 on non-constant data.
+  (def- std-rescale ((xs f64-vec) (w i64) (ddof i64) (lim TsLimits) (count i64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= count 1)
+       (let* ((n (f64-vec-len xs))
+              (v (single-std-scaled xs n (fx- n 1) (f64-vec-ref xs (fx- n 1)) 1.0 0.0 0.0 (f64 (fx- w ddof)))))
+         (if (num/finite? v) (res/Ok (f64-vec-make 1 v)) (res/Err "rolling: numerical overflow"))))
+      ((not (fits? w 3 (fx- (tslimits-max-elems lim) count)))
+       (res/Err "rolling: workspace exceeded"))
+      (t
+       (let ((v (std-block-scaled xs 0 w ddof (f64-vec-make (fx* w 3) 0.0) (f64-vec-make count 0.0))))
+         (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow"))))))
+
+  ;; Returns the first lane index of out that is non-finite or below 2^-480, or count when every lane is normal.
+  (def- std-bad-idx ((out f64-vec) (i i64) (count i64)) -> i64
+    (if (fx>= i count) count
+      (let ((v (f64-vec-ref out i)))
+        (if (and (f64= (f64- v v) 0.0) (not (f64< v 3.2033329522929615e-145)))
+          (std-bad-idx out (fx+ i 1) count)
+          i))))
+
+  ;; Advances j past the maximal constant run equal to target starting at j.
+  (def- eq-run ((xs f64-vec) (target f64) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (f64= (f64-vec-ref xs j) target))
+      (eq-run xs target (fx+ j 1) n)
+      j))
+
+  ;; Inspects lanes from the first candidate index, verifying constant windows in O(n) total work via a monotone run
+  ;; end and falling back to per-window scaled Chan moments on any non-finite or non-constant underflowing window.
+  (def- std-check-slow ((xs f64-vec) (out f64-vec) (w i64) (ddof i64) (lim TsLimits) (i i64) (count i64) (n i64)
+                        (run-end i64)) -> (res/Result f64-vec str)
+    (if (fx>= i count) (res/Ok out)
+      (let ((v (f64-vec-ref out i)))
+        (cond
+          ((not (f64= (f64- v v) 0.0)) (std-rescale xs w ddof lim count))
+          ((f64< v 3.2033329522929615e-145)
+           (let ((end (if (fx< i run-end) run-end (eq-run xs (f64-vec-ref xs i) (fx+ i 1) n))))
+             (if (fx< end (fx+ i w)) (std-rescale xs w ddof lim count)
+               (std-check-slow xs out w ddof lim (fx+ i 1) count n end))))
+          (t (std-check-slow xs out w ddof lim (fx+ i 1) count n run-end))))))
+
+  ;; Returns full-window standard deviations with bounded scratch and no subtraction of squared deviations. Runs the
+  ;; unscaled linear-time block pass first so typical data takes the unchanged path; when any window overflows or falls
+  ;; below 2^-480 on non-constant data, recomputes in linear time with per-window power-of-two scaled Chan moments so
+  ;; extreme outliers never crush ordinary windows and squared deviations neither overflow nor underflow to zero.
   (def ts-rolling-std ((xs f64-vec) (w i64) (ddof i64) (lim TsLimits)) -> (res/Result f64-vec str)
     (let ((n (f64-vec-len xs)))
       (if (not (and (fx>= ddof 0) (fx> w ddof) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
@@ -107,9 +334,12 @@
         (let ((count (fx+ (fx- n w) 1)))
           (cond
             ((fx= w 1) (res/Ok (f64-vec-make n 0.0)))
-            ((not (fits? w 2 (fx- (tslimits-max-elems lim) count))) (res/Err "rolling: workspace exceeded"))
-            (t (let ((v (std-block xs 0 w ddof (f64-vec-make (fx* w 2) 0.0) (f64-vec-make count 0.0))))
-                 (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))))
+            ((not (fits? w 2 (fx- (tslimits-max-elems lim) count)))
+             (res/Err "rolling: workspace exceeded"))
+            (t (let* ((v0 (std-block xs 0 w ddof (f64-vec-make (fx* w 2) 0.0) (f64-vec-make count 0.0)))
+                      (bad (std-bad-idx v0 0 count)))
+                 (if (fx= bad count) (res/Ok v0)
+                   (std-check-slow xs v0 w ddof lim bad count n 0)))))))))
 
   ;; Updates the exponentially weighted population central moment without subtracting raw squares.
   (def- ew-loop ((xs f64-vec) (i i64) (alpha f64) (mu f64) (v f64) (variance? bool)

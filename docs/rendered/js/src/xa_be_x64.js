@@ -976,7 +976,7 @@ function xaBeX64RtFixedArityBHi(rtName, c5) {
         al_equal(rtName, "rt_b_member") ||
         al_equal(rtName, "rt_b_make_pid"))) {
         return 2n;
-      } else if (al_equal(rtName, "rt_b_map_put")) {
+      } else if ((al_equal(rtName, "rt_b_map_put") || al_equal(rtName, "rt_b_map_fold"))) {
         return 3n;
       } else if ((al_equal(rtName, "rt_b_mapp") ||
         al_equal(rtName, "rt_b_map_len") ||
@@ -1190,6 +1190,8 @@ function xaBeX64RtFixedArity1(rtName) {
     return 1n;
   } else if (al_truthy(xaWordRtArity4P(rtName))) {
     return 4n;
+  } else if (al_truthy(xaWordRtArity3P(rtName))) {
+    return 3n;
   } else if (((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))) {
     return xaBeX64RtFixedArityB(rtName);
   } else {

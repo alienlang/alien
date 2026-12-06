@@ -544,7 +544,8 @@
          (and (equal argc 2) (equal hn "f64-beam-pop")) (and (equal argc 3) (equal hn "f64-beam-sort"))
          (and (equal argc 10) (equal hn "f32-vec-rng-select"))
          (and (equal argc 10) (equal hn "f32-beam-step"))
-         (and (equal argc 10) (equal hn "f32-beam-search")))
+         (and (equal argc 10) (equal hn "f32-beam-search"))
+         (and (equal argc 4) (equal hn "i64-vec-ntt")))
      0)
     (t -1)))
 
@@ -562,7 +563,7 @@
          (targ (nth tidx args))
          (bs (xa-uq-collect-ro-borrows ro env nil))
          (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
-         (k2 (cons (list 'ro-upd-done env (if (equal hn "f32-vec-rng-select") "i32-vec" "f64-vec")) k3)))
+         (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn)) k3)))
     (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
 
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`

@@ -1011,6 +1011,14 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
         return (fnName + "@" + al_str(idx) + ": unexpected operand on nullary op");
       }
     }
+    case sym("align32"):
+    {
+      if (((n === 1n) && (idx === 0n))) {
+        return "";
+      } else {
+        return (fnName + "@" + al_str(idx) + ": align32 is only allowed at function entry (index 0)");
+      }
+    }
     case sym("brk"):
     {
       if (((n === 2n) && al_truthy(xavA64FxP(nth(1n, ins))) && (nth(1n, ins) === 0n))) {
@@ -1361,6 +1369,7 @@ function xavA64GprWriteMask(ins) {
     case sym("br"):
     case sym("ret"):
     case sym("nop"):
+    case sym("align32"):
     case sym("dmb-ish"):
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
@@ -1600,6 +1609,7 @@ function xavA64GprValReadMask(ins) {
     case sym("bcond"):
     case sym("ret"):
     case sym("nop"):
+    case sym("align32"):
     case sym("dmb-ish"):
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
@@ -4136,7 +4146,9 @@ function xavA64VerifyFn(fent, fnEntries, strictP) {
     } else {
       const imap = vec(...insts);
       const i0 = al_at(imap, 0n);
-      if ((!(pairp(i0) && al_eq(head(i0), sym("lbl")) && al_equal(nth(1n, i0), fnName)))) {
+      const hasAlign = (pairp(i0) && (al_eq(head(i0), sym("align32")) && al_bool((n > 1n))));
+      const entryIns = (al_truthy(hasAlign) ? al_at(imap, 1n) : i0);
+      if ((!(pairp(entryIns) && al_eq(head(entryIns), sym("lbl")) && al_equal(nth(1n, entryIns), fnName)))) {
         return [null, (fnName + ": AArch64 function must start with (lbl \"" + fnName + "\")"), 0n];
       } else {
         const pe = xavA64PrecheckLoop(imap, 0n, n, null, fnName);

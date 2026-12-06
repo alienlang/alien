@@ -479,28 +479,50 @@
       wl
       (push-fmt-kids ch (fx- i 1) (cons (FLit " ") (cons (FNode (vec-ref ch i)) wl)))))
 
-  ;; Iteratively renders a PegNode tree into a canonical S-expression string using O(1) native stack.
-  (def- fmt-ast-loop ((wl (list FmtItem)) (sb !strbuf)) -> str
+  ;; Byte budget of peg-format-ast: the 64 MiB string limit less the 3-byte "..." truncation marker.
+  (def- fmt-ast-room () -> i64 67108861)
+
+  ;; Exact size esc-str-loop gives s[i..n) (acc counts the two quotes).
+  (def- esc-len ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (byte s i)))
+        (esc-len s (fx+ i 1) n (fx+ acc (if (or (fx= b 34) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9)) 2 1))))))
+
+  ;; Ends a rendering that would pass the budget with the "..." marker.
+  (def- fmt-ast-trunc ((sb !strbuf)) -> str (strbuf-to-str (strbuf-push-str! sb "...")))
+
+  ;; Renders one leaf (" " quoted escaped text ")") within room bytes, or truncates. Escaping at most doubles the
+  ;; text, so the exact size is counted only when that bound does not fit.
+  (def- fmt-leaf ((txt str) (wl (list FmtItem)) (room i64) (sb !strbuf)) -> str
+    (if (and (fx> (fx+ (fx* 2 (len txt)) 4) room) (fx> (fx+ (esc-len txt 0 (len txt) 2) 2) room))
+      (fmt-ast-trunc sb)
+      (let ((q (esc-str-loop txt 0 (len txt) (strbuf-push-byte! (strbuf-new (fx+ (len txt) 2)) 34))))
+        (fmt-ast-loop wl (fx- room (fx+ 2 (len q))) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 32) q) 41)))))
+
+  ;; Iteratively renders a PegNode tree into a canonical S-expression string using O(1) native stack. Output stops at
+  ;; room bytes with a trailing "...", so a rendering never reaches the 64 MiB string limit (names and texts of
+  ;; caller-built nodes are unbounded).
+  (def- fmt-ast-loop ((wl (list FmtItem)) (room i64) (sb !strbuf)) -> str
     (if (null wl)
       (strbuf-to-str sb)
       (match (car wl)
-        ((FLit s) (fmt-ast-loop (cdr wl) (strbuf-push-str! sb s)))
+        ((FLit s) (if (fx> (len s) room) (fmt-ast-trunc sb) (fmt-ast-loop (cdr wl) (fx- room (len s)) (strbuf-push-str! sb s))))
         ((FNode nd)
          (let* ((rnm (syn/pegnode-rule nd))
                 (lbl (if (fx= (len rnm) 0) "_" rnm))
                 (ch (syn/pegnode-children nd))
-                (nch (vec-len ch))
-                (txt (syn/pegnode-text nd))
-                ((sb1 !strbuf) (strbuf-push-str! sb (cat "(" lbl " " (str (syn/pegnode-start nd)) ".." (str (syn/pegnode-end nd))))))
-           (if (fx= nch 0)
-             (let (((sb2 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb1 32)
-                                    (esc-str-loop txt 0 (len txt) (strbuf-push-byte! (strbuf-new (fx+ (len txt) 2)) 34)))))
-               (fmt-ast-loop (cdr wl) (strbuf-push-byte! sb2 41)))
-             (fmt-ast-loop (push-fmt-kids ch (fx- nch 1) (cons (FLit ")") (cdr wl))) sb1)))))))
+                (nch (vec-len ch)))
+           (if (fx> (fx+ (len lbl) 48) room) (fmt-ast-trunc sb)
+             (let* ((hd (cat "(" lbl " " (str (syn/pegnode-start nd)) ".." (str (syn/pegnode-end nd))))
+                    ((sb1 !strbuf) (strbuf-push-str! sb hd)))
+               (if (fx= nch 0)
+                 (fmt-leaf (syn/pegnode-text nd) (cdr wl) (fx- room (len hd)) sb1)
+                 (fmt-ast-loop (push-fmt-kids ch (fx- nch 1) (cons (FLit ")") (cdr wl))) (fx- room (len hd)) sb1)))))))))
 
-  ;; Formats a PegNode tree as a compact canonical S-expression string (O(1) native stack).
+  ;; Formats a PegNode tree as a compact canonical S-expression string (O(1) native stack). A rendering that would pass
+  ;; 67,108,861 bytes is cut before that point and ends in "...".
   (def peg-format-ast ((nd PegNode)) -> str
-    (fmt-ast-loop (list (FNode nd)) (strbuf-new 64)))
+    (fmt-ast-loop (list (FNode nd)) (fmt-ast-room) (strbuf-new 64)))
 
   ;; Mixes a 60-bit FNV-1a-style hash step cleanly within fixnum range.
   (def- fnv-step ((h i64) (v i64)) -> i64

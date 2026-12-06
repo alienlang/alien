@@ -2544,7 +2544,7 @@
          (cmod-out (nth 2 res))
          (start-ir '((0 "_start") (4 0 158) (4 7 4097) (15 6 "tc_stub") (53)
                      (9 "xfn_main") (1 7 0) (4 0 231) (53)))
-         (sst (xa-stream-add-ir (xa-append-fast start-ir fn-ir) 4194304 (xa-stream-new 176 nil)))
+         (sst (xa-stream-add-ir (xa-append-fast start-ir fn-ir) 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (udata (xa-append-fast (reverse (xa-cmod-xcmdata cmod-out)) '((50) (0 "tc_stub") (49 4096))))
          (elf (xa-stream-finish-elf-opts sst nil udata 0 nil)))
     (xa-obj-write-file out-path (xa-chunks-to-bytes (cdr elf)))

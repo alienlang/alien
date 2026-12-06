@@ -650,19 +650,21 @@
      ((pok1 ins1 err1) (xav-parse-objdump (xav-split-lines out1))))
     (if (not (null ins1))
       (values t ins1 nil)
-      ;; Sectionless ELF64 (e_shnum == 0): read PT_LOAD[0] p_filesz at offset 96
+      ;; Sectionless ELF64 (e_shnum == 0): read e_entry (offset 24) and PT_LOAD[0] p_filesz (offset 96).
       (let* ((raw (read-file elf-path))
              (rlen (len raw)))
-        (if (fx< rlen 176)
-          (values nil nil "ELF binary smaller than 176 bytes")
-          (let ((code-end (bytes-u64-at raw 96)))
-            (if (or (< code-end 176) (> code-end rlen))
-              (values nil nil (cat "invalid ELF PT_LOAD[0] filesz=" (str code-end)))
+        (if (fx< rlen 192)
+          (values nil nil "ELF binary smaller than 192 bytes")
+          (let* ((entry (bytes-u64-at raw 24))
+                 (code-off (- entry 4194304))
+                 (code-end (bytes-u64-at raw 96)))
+            (if (or (< code-off 176) (not (fx= (fxand code-off 31) 0)) (< code-end code-off) (> code-end rlen))
+              (values nil nil (cat "invalid ELF entry/PT_LOAD[0] code-off=" (str code-off) " filesz=" (str code-end)))
               (xav-bind-ok xav-fail3
                 (((ok2 out2)
                   (xav-run-cmd
                     (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel"
-                          "--no-show-raw-insn" "--start-address=176"
+                          "--no-show-raw-insn" (cat "--start-address=" (str code-off))
                           (cat "--stop-address=" (str code-end)) elf-path)
                     "objdump binary ELF")
                   out2))
@@ -702,12 +704,13 @@
       (if (null ok)
         (values nil msg)
         (let ((raw (read-file path)))
-          (if (and (fx>= (len raw) 738) (= (bytes-u64-at raw 96) 738)
-                   (xav-enc-hex-at-p raw 176
+          (if (and (fx>= (len raw) 754) (= (bytes-u64-at raw 24) 4194496) (= (bytes-u64-at raw 96) 754)
+                   (xav-enc-hex-at-p raw 176 "00000000000000000000000000000000" 0)
+                   (xav-enc-hex-at-p raw 192
                      (cat "4883f87f483d8000000049d1e531c0" "6548890425e0000000" "6548c70425e000000000000000eb7f") 0)
-                   (xav-enc-hex-at-p raw 342 "0f8480000000" 0)  ;; +128: near JE
-                   (xav-enc-hex-at-p raw 602 "eb80" 0)          ;; -128: short JMP
-                   (xav-enc-hex-at-p raw 731 "0f857bffffffc3" 0)) ;; -129 as rel8: near JNE
+                   (xav-enc-hex-at-p raw 358 "0f8480000000" 0)  ;; +128: near JE
+                   (xav-enc-hex-at-p raw 618 "eb80" 0)          ;; -128: short JMP
+                   (xav-enc-hex-at-p raw 747 "0f857bffffffc3" 0)) ;; -129 as rel8: near JNE
             (values t "compact_bytes=OK")
             (values nil "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")))))))
 

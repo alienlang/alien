@@ -210,6 +210,7 @@ def xar_erl_helper_names():
         "al_vec",
         "al_at",
         "al_map_get_or",
+        "al_map_fold",
         "al_vec_get_or",
         "al_list_head_or",
         "al_try_parse_lisp",
@@ -2710,6 +2711,7 @@ def xar_erl_render_collection_call(hn: str, args, n: int, env, stbl, lvl: int, k
             )(*(xar_erl_expr(head(args), env, stbl, None, 0)))
         ),
         "al_map_get_or"(3, "map-get-or", "get-or"),
+        "al_map_fold"(3, "map-fold"),
         "al_vec_get_or"(3, "vec-get-or", "pvec-get-or"),
         "al_list_head_or"(2, "list-head-or"),
         "al_try_parse_lisp"(1, "try-parse-lisp"),

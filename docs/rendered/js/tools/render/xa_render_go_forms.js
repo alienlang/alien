@@ -2005,6 +2005,15 @@ function xarGoPreludeRuntime(used) {
       "\treturn d\n",
       "}\n"
     ),
+    "alMapFold"(
+      "func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {\n",
+      "\tacc := init\n",
+      "\tfor k, v := range m {\n",
+      "\t\tacc = fn(acc, k, v)\n",
+      "\t}\n",
+      "\treturn acc\n",
+      "}\n"
+    ),
     "alPut"(
       "func alPut(m any, k, v any) any {\n",
       "\tif mp, ok := m.(map[any]any); ok {\n",

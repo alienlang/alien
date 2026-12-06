@@ -941,7 +941,7 @@
          (r1 (xa-be-a64-encode-loop wcode 0 jitvbase tbl2 nil))
          (padlen (- dataoff codeend))
          (r2 (xa-push-zeros-raw padlen r1))
-         (r3 (xa-be-a64-encode-loop data-forms2 0 datavaddr tbl2 r2))
+         (r3 (xa-be-a64-encode-loop-ex data-forms2 0 datavaddr tbl2 nil r2))
          (chunks (reverse r3))
          (totbytes (+ dataoff datasz)))
     (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
@@ -1190,8 +1190,8 @@
          (let ((nm (nth 1 form)))
            (xa-be-a64-enc-data-xao-loop rem pos chs
              (if (stringp nm) (cons (cons nm pos) defs) defs) rel64s)))
-        ((align8 align16)
-         (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
+        ((align8 align16 align32)
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
            (xa-be-a64-enc-data-xao-loop rem (+ pos pad) (xa-push-zeros-raw pad chs) defs rel64s)))
         (zeros
          (let ((cnt (nth 1 form)))

@@ -789,14 +789,15 @@ xca_step_cmp(C, St, Ins, Idx) ->
         end
     )
 ), 0, nil};
-                false -> {values, C, xcb_set_flags_x(
+                false -> {values, C, xcb_set_flags_xk(
     St,
     Fs,
     xcb_cmp_src(A, B, Same),
     case (Va =:= nil orelse Va =:= []) of
         true -> nil;
         false -> al_cons(Va, xct_nn(B))
-    end
+    end,
+    xcb_small_k(B)
 ), 0, nil}
             end
         end
@@ -1285,26 +1286,27 @@ xca_pure_tail_p(C, I, N) ->
 
 %% Control result of a conditional branch given its decision (local edge, noreturn abort, or external tail).
 % -spec xca_cond_out(xai_cfg_map(), any(), integer(), integer(), any()) -> any().
-xca_cond_out(C, St, Idx, Dec, Tgt) ->
+xca_cond_out(C, Sts, Idx, Dec, Tgt) ->
     Local = maps:is_key(Tgt, maps:get("lmap", C, nil)),
+    St = al_car(Sts),
     case (Dec =:= 0) of
         true -> {values, C, St, 0, nil};
-        false -> case al_truthy(Local) of
-            true -> {values, C, St, case (Dec =:= 1) of
-    true -> 2;
-    false -> 1
-end, maps:get(Tgt, maps:get("lmap", C, nil), nil)};
-            false -> case (is_list(Tgt) andalso (xct_rt_kind(Tgt) =:= "abort")) of
-                true -> {values, C, St, case (Dec =:= 1) of
+        false -> case (al_truthy(Local) andalso (Dec =:= 1)) of
+            true -> {values, C, al_cdr(Sts), 2, maps:get(Tgt, maps:get("lmap", C, nil), nil)};
+            false -> case al_truthy(Local) of
+                true -> {values, xcb_propagate(C, maps:get(Tgt, maps:get("lmap", C, nil), nil), al_cdr(Sts)), St, 0, nil};
+                false -> case (is_list(Tgt) andalso (xct_rt_kind(Tgt) =:= "abort")) of
+                    true -> {values, C, St, case (Dec =:= 1) of
     true -> 3;
     false -> 0
 end, nil};
-                false -> case is_list(Tgt) of
-                    true -> {values, xca_tail(C, St, Tgt, Idx), St, case (Dec =:= 1) of
+                    false -> case is_list(Tgt) of
+                        true -> {values, xca_tail(C, St, Tgt, Idx), St, case (Dec =:= 1) of
     true -> 3;
     false -> 0
 end, nil};
-                    false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": branch to unknown label " ++ al_str(Tgt))), St, 3, nil}
+                        false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": branch to unknown label " ++ al_str(Tgt))), St, 3, nil}
+                    end
                 end
             end
         end
@@ -1402,11 +1404,11 @@ end, Ins),
             )
         end
     end,
-    St1 = case al_truthy(Bc) of
-        true -> xcb_fall_facts(St, xca_cc(al_nth(1, Ins)), Fl);
-        false -> St
+    Sts = case al_truthy(Bc) of
+        true -> xcb_edge_states(St, xca_cc(al_nth(1, Ins)), Fl);
+        false -> al_cons(St, St)
     end,
-    xca_cond_out(C1, St1, Idx, Dec, Tgt).
+    xca_cond_out(C1, Sts, Idx, Dec, Tgt).
 
 %% Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every
 %% target of the function's jump-table manifest, blr and secret targets (fail closed), brk (trap stop).
@@ -1670,6 +1672,9 @@ al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);

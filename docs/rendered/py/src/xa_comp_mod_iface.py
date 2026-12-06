@@ -2442,9 +2442,10 @@ def xa_check_enc_sizes_loop(insts, pos, codeend, tbl, idx):
 # Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 def xa_check_enc_sizes(codeinsts):
     ninsts = xa_norm_insts(codeinsts)
-    rel = xa_relax_code_chunk(ninsts, 176, 4194304, None)
+    codeoff = xa_elf_code_off()
+    rel = xa_relax_code_chunk(ninsts, codeoff, 4194304, None)
     codeend = head(rel)
     tbl1 = nth(1, rel)
     rcode = nth(2, rel)
-    return xa_check_enc_sizes_loop(rcode, 176, codeend, tbl1, 0)
+    return xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
 

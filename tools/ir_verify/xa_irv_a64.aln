@@ -263,6 +263,9 @@
        "" (cat fn-name "@" (str idx) ": invalid indirect branch operand")))
     ((ret nop dmb-ish dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex)
      (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on nullary op")))
+    (align32
+     (if (and (fx= n 1) (fx= idx 0))
+       "" (cat fn-name "@" (str idx) ": align32 is only allowed at function entry (index 0)")))
     (brk
      (if (and (fx= n 2) (xav-a64-fx-p (nth 1 ins)) (fx= (nth 1 ins) 0))
        "" (cat fn-name "@" (str idx) ": invalid brk immediate")))
@@ -399,7 +402,7 @@
 (def- xav-a64-gpr-write-mask ((ins list)) -> i64
   (let ((op (car ins)))
     (case op
-      ((lbl b bcond cbz cbnz tbz tbnz br ret nop dmb-ish dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex brk
+      ((lbl b bcond cbz cbnz tbz tbnz br ret nop align32 dmb-ish dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex brk
             cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i cmp-i12 cmn-i cmn-i12
             ccmp-i tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
             str-x str-w str-h str-b str-d str-s str-q stur-x stur-w stur-h stur-b stur-d stur-s stur-q
@@ -445,7 +448,7 @@
 (def- xav-a64-gpr-val-read-mask ((ins list)) -> i64
   (let ((op (car ins)))
     (case op
-      ((lbl b bl bcond ret nop dmb-ish dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex brk movz movn cset
+      ((lbl b bl bcond ret nop align32 dmb-ish dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex brk movz movn cset
             adr-lbl adr-lbl-add adr-ldr-x
             ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
             ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
@@ -1772,8 +1775,10 @@
         (if (fx<= n 0)
           (values nil (cat fn-name ": empty or dotted AArch64 instruction list") 0)
           (let* ((imap (apply vec insts))
-                 (i0 (at imap 0)))
-            (if (not (and (pairp i0) (eq (car i0) 'lbl) (equal (nth 1 i0) fn-name)))
+                 (i0 (at imap 0))
+                 (has-align (and (pairp i0) (eq (car i0) 'align32) (fx> n 1)))
+                 (entry-ins (if has-align (at imap 1) i0)))
+            (if (not (and (pairp entry-ins) (eq (car entry-ins) 'lbl) (equal (nth 1 entry-ins) fn-name)))
               (values nil (cat fn-name ": AArch64 function must start with (lbl \"" fn-name "\")") 0)
               (let ((pe (xav-a64-precheck-loop imap 0 n nil fn-name)))
                 (if (not (equal pe ""))

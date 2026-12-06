@@ -2491,7 +2491,7 @@ xal_collect_top_syms(InitSyms, SymVa, Acc) ->
 xal_p1_text(Iobjs, CurOff, SymVa, ToffsMap, InitSymsRev, RtRev, NonrtRev, IsA64, VenCounts) ->
     case (Iobjs =:= nil orelse Iobjs =:= []) of
         true ->
-            Pad = xal_align_pad(CurOff, 16),
+            Pad = xal_align_pad(CurOff, 32),
             InitOff = al_wrap((CurOff + Pad)),
             BaseInitSyms = lists:reverse(InitSymsRev),
             TopSyms = xal_collect_top_syms(BaseInitSyms, SymVa, nil),
@@ -2577,7 +2577,7 @@ xal_p1_text(Iobjs, CurOff, SymVa, ToffsMap, InitSymsRev, RtRev, NonrtRev, IsA64,
                         ("Object " ++ ObjId ++ ": AArch64 .text + veneers exceeds 134217724 bytes"),
                         0
                     ]);
-                    false -> Pad_1 = xal_align_pad(CurOff, 16),
+                    false -> Pad_1 = xal_align_pad(CurOff, 32),
                     ObjOff = al_wrap((CurOff + Pad_1)),
                     {values, SymVa2_1, Err} = xal_reg_defs(Tdefs, al_wrap((4194304 + ObjOff)), Tlen, al_vec([ObjId, "TEXT_DEF"]), SymVa),
                     case al_truthy(Err) of
@@ -2614,7 +2614,7 @@ xal_p1_text(Iobjs, CurOff, SymVa, ToffsMap, InitSymsRev, RtRev, NonrtRev, IsA64,
             end
     end.
 
-%% Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers.
+%% Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0).
 % -spec xal_p1_text_start(list(xal_idxobjpair()), boolean(), any()) -> list().
 xal_p1_text_start(Iobjs, IsA64, VenCounts) ->
     xal_p1_text(Iobjs, 176, #{}, #{}, nil, nil, nil, IsA64, VenCounts).

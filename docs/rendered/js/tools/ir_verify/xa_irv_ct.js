@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 108 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 113 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -104,6 +104,58 @@ function xcbSetFlags(st, s, src) {
 /** Replace the flags, recording compare operand facts x. */
 function xcbSetFlagsX(st, s, src, x) {
   return [al_at(st, 0n), [s, src, x], al_at(st, 2n), al_at(st, 3n)];
+}
+
+/** Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`). */
+function xcbSetFlagsXk(st, s, src, x, k) {
+  return [al_at(st, 0n), [s, src, x, k], al_at(st, 2n), al_at(st, 3n)];
+}
+
+/** Known right operand value recorded by the last compare, or nil. */
+function xcbFlagsK(fl) {
+  if ((al_len(fl) > 3n)) {
+    return al_at(fl, 3n);
+  } else {
+    return null;
+  }
+}
+
+/** Value of b when it is a known public scalar constant below 2^16, else nil. */
+function xcbSmallK(b) {
+  if ((al_truthy(xctKnownP(b)) && (!al_truthy(xctS(b))) && (xctRs(b) === null))) {
+    return xctKo(b);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
+ * register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
+ */
+/** @param {boolean} holds */
+function xcbUbRefine(st, fl, holds) {
+  const x = al_at(fl, 2n);
+  if (((!al_truthy(holds)) || (!pairp(x)) || (xcbFlagsK(fl) === null))) {
+    return st;
+  } else {
+    return xavListFold(
+      ((acc, r) => {
+        if ((numberp(r) && al_equal(((al_at(acc, 3n)).get(r) ?? null), head(x)))) {
+          const v = xcbReg(acc, r);
+          if ((al_truthy(xctNn(v)) && (xctRs(v) === null) && (xctSo(v) === null))) {
+            return xcbSetVn(acc, r, xctWithNn(xctMk(xctS(v), xctKz(v), xctKo(v), true, true, null, null)), head(x));
+          } else {
+            return acc;
+          }
+        } else {
+          return acc;
+        }
+      }),
+      st,
+      mapKeys(al_at(st, 3n))
+    );
+  }
 }
 
 /** Current rsp offset relative to the entry rsp, or nil when untracked. */
@@ -703,7 +755,7 @@ function xcbStepCmp(c, st, ins, idx) {
   );
   const s = al_or(xctS(a), () => xctS(b));
   if (((op === 10n) || (op === 22n))) {
-    return [c, xcbSetFlagsX(st, s, xcbCmpSrc(a, b, same), ((va === null) ? null : cons(va, xctNn(b)))), 0n, null];
+    return [c, xcbSetFlagsXk(st, s, xcbCmpSrc(a, b, same), ((va === null) ? null : cons(va, xctNn(b))), xcbSmallK(b)), 0n, null];
   } else {
     return [c, xcbSetFlags(st, s, xcbLogicSrc((al_truthy(same) ? a : xctAnd(a, b)))), 0n, null];
   }
@@ -1427,7 +1479,19 @@ function xcbStepJcc(c, st, ins, idx) {
       )
       : c
   );
-  return xcbJccOut(c, c1, xcbFallFacts(st, xcbCc(nth(1n, ins)), fl), ins, idx, dec, tgt, local);
+  return xcbJccOut(c, c1, xcbEdgeStates(st, xcbCc(nth(1n, ins)), fl), ins, idx, dec, tgt, local);
+}
+
+/**
+ * (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
+ * fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+ */
+/** @param {string} cc */
+function xcbEdgeStates(st, cc, fl) {
+  return cons(
+    xcbUbRefine(xcbFallFacts(st, cc, fl), fl, (al_equal(cc, "ge") || al_equal(cc, "g"))),
+    xcbUbRefine(st, fl, (al_equal(cc, "l") || al_equal(cc, "le")))
+  );
 }
 
 /** Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is. */
@@ -1441,14 +1505,17 @@ function xcbFallFacts(st, cc, fl) {
   }
 }
 
-/** Control result of a conditional jump given its decision. */
+/** Control result of a conditional jump given its decision and its (fallthrough . taken) edge states. */
 /** @param {XaiCfgMap} c0 @param {XaiCfgMap} c1 @param {bigint} idx @param {bigint} dec */
-function xcbJccOut(c0, c1, st, ins, idx, dec, tgt, local) {
+function xcbJccOut(c0, c1, sts, ins, idx, dec, tgt, local) {
   const c = c0;
+  const st = head(sts);
   if ((dec === 0n)) {
     return [c1, st, 0n, null];
+  } else if ((al_truthy(local) && (dec === 1n))) {
+    return [c1, tail(sts), 2n, ((c.get("lmap") ?? null).get(tgt) ?? null)];
   } else if (al_truthy(local)) {
-    return [c1, st, ((dec === 1n) ? 2n : 1n), ((c.get("lmap") ?? null).get(tgt) ?? null)];
+    return [xcbPropagate(c1, ((c.get("lmap") ?? null).get(tgt) ?? null), tail(sts)), st, 0n, null];
   } else if ((stringp(tgt) && al_equal(xctRtKind(tgt), "abort"))) {
     return [c1, st, ((dec === 1n) ? 3n : 0n), null];
   } else if (stringp(tgt)) {

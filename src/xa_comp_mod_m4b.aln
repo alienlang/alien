@@ -1527,7 +1527,7 @@
          (sst1a (if (and (not (null prep)) (not jit-note-p) (equal cli-main-p (at prep 6)))
                   (at prep 0)
                   (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304
-                    (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) 176) nil))))
+                    (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil))))
          (sst1 (if uses-jit-p
                  (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
                  (let ((stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw))))
@@ -1998,7 +1998,7 @@
          (pal (xa-air-rt-pal-data))
          (compact-p (not (nth 3 task)))
          (li (xa-air-m4b-tmpl-standalone-link-info index compact-p)))
-    (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304 (xa-stream-new 176 nil))
+    (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304 (xa-stream-new (xa-elf-code-off) nil))
          (xa-air-rt-static-data-items (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) bclo-tbl nil)
          (if (null cmodp) nil (xa-air-rt-collect-bclo-refs nil cmodp))
          (if (null md) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos md bclo-tbl (map) nil))))
@@ -2054,7 +2054,7 @@
                                 (xa-air-list-to-vec (xa-append-fast all-list (list (cons 'tychk chk)))))))
                       (xa-air-vec-from-loop rv 0 (fx- (vec-len rv) 1) nil))))
          (jit-note-p (xa-air-m4b-jit-note-p t cmodp))
-         (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) 176) nil))
+         (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil))
          (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 sst0))
          (sst1 (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a))
          (rpos0 (car sst1))

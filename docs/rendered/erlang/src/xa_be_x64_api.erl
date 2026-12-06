@@ -2414,11 +2414,14 @@ end, al_nth(1, ColdFirst), true);
     ),
     SwRes = xa_be_x64_shrink_wrap_ex(al_car(CcwRes), AirLFn, Fr, FnLbl, NoguardP, SvM, UseCntM, al_cdr(CcwRes)),
     FxRes = xa_be_x64_fix_ext_jcc(al_car(SwRes), Fr, al_cdr(SwRes), (not (IrRcs =:= IrPeep))),
-    al_cons(xa_dws_x64_label(
-    xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(al_car(FxRes), nil), al_cdr(FxRes)),
-    DbgM,
-    FnLbl
-), xa_dws_x64_reset(al_cdr(FxRes))).
+    IrClean = xa_be_x64_compact_raw_frame(
+        xa_be_x64_drop_dead_blks(al_car(FxRes), nil),
+        AirLFn,
+        Fr,
+        NoguardP,
+        HasFpGet
+    ),
+    al_cons(xa_dws_x64_label(xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)), DbgM, FnLbl), xa_dws_x64_reset(al_cdr(FxRes))).
 
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
 xa_be_x64_emit_fn_body_sv(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap, FnLbl, EntryAliases, NoguardP, BlkLblMap, Bmap, UseCntM, BjoinM, EmitOrd, Target, CloSelfVids, Cmod1, SvM) ->

@@ -1913,6 +1913,39 @@ func xaBeA64LowerFusedBr(bid any, lastIns any, term any, nextBid any, airFn any,
 				return nil
 			}
 		}()
+		uinfo := func() any {
+			if ((!(zarg == nil)) || (!(sinfo == nil))) {
+				return nil
+			} else if ((alEqual(lop, "l.ugt") || alEqual(lop, "l.ule")) &&
+				alEq(xaAirVOpTag(la1), alSym("imm-i")) &&
+				alEqual(alStr(xaAirVOpType(la0, valtbl)), "i64")) {
+				k := xaAirVOpArg1(la1)
+				if alEqual(k, 4294967295) {
+					return []any{func() any { if alEqual(lop, "l.ugt") { return "ne" }; return "eq" }(), la0, 32}
+				} else if alEqual(k, 65535) {
+					return []any{func() any { if alEqual(lop, "l.ugt") { return "ne" }; return "eq" }(), la0, 16}
+				} else if alEqual(k, 255) {
+					return []any{func() any { if alEqual(lop, "l.ugt") { return "ne" }; return "eq" }(), la0, 8}
+				} else {
+					return nil
+				}
+			} else if ((alEqual(lop, "l.ult") || alEqual(lop, "l.uge")) &&
+				alEq(xaAirVOpTag(la0), alSym("imm-i")) &&
+				alEqual(alStr(xaAirVOpType(la1, valtbl)), "i64")) {
+				k := xaAirVOpArg1(la0)
+				if alEqual(k, 4294967295) {
+					return []any{func() any { if alEqual(lop, "l.ult") { return "ne" }; return "eq" }(), la1, 32}
+				} else if alEqual(k, 65535) {
+					return []any{func() any { if alEqual(lop, "l.ult") { return "ne" }; return "eq" }(), la1, 16}
+				} else if alEqual(k, 255) {
+					return []any{func() any { if alEqual(lop, "l.ult") { return "ne" }; return "eq" }(), la1, 8}
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}()
 		if (!(zarg == nil)) {
 			zcc := alHead(zarg)
 			zop := alTail(zarg)
@@ -1926,6 +1959,17 @@ func xaBeA64LowerFusedBr(bid any, lastIns any, term any, nextBid any, airFn any,
 			sreg := func() any { if (sg >= 0) { return sg }; return 16 }()
 			st1 := func() any { if (sg >= 0) { return st }; return xaBeA64LoadOpGpr(sarg, 16, locMap, vmap, fr, nil, dataMap, st) }()
 			return xaBeA64EmitZBr(alHead(sinfo), alCons(sreg, 63), bid, tbref, fbref, nextBid, airFn, ctx, st1)
+		} else if (!(uinfo == nil)) {
+			ucc := nth(0, uinfo)
+			uop := nth(1, uinfo)
+			ush := nth(2, uinfo)
+			ug := func() any { if alEq(xaAirVOpTag(uop), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(uop), locMap, vmap, fr)) }; return -1 }()
+			ureg := func() any { if (ug >= 0) { return ug }; return 16 }()
+			st1 := func() any {
+				__th_1 := func() any { if (ug >= 0) { return st }; return xaBeA64LoadOpGpr(uop, 16, locMap, vmap, fr, nil, dataMap, st) }()
+				return xaBeA64Emit([]any{alSym("ubfm"), 16, ureg, ush, 63}, __th_1)
+			}()
+			return xaBeA64EmitZBr(ucc, 16, bid, tbref, fbref, nextBid, airFn, ctx, st1)
 		} else {
 			cres := xaBeA64EmitCmpFlagsCc(xaBeA64CmpOpCc(lop), nil, la0, la1, locMap, vmap, fr, dataMap, st)
 			return xaBeA64EmitCcBr(alHead(cres), bid, tbref, fbref, nextBid, airFn, ctx, alTail(cres))
@@ -3921,7 +3965,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid single-reg operand at #", alStr(idx)), errs)
 		}
-	case alSym("ret"), alSym("nop"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dmb-ishld"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"):
+	case alSym("ret"), alSym("nop"), alSym("align8"), alSym("align16"), alSym("align32"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dmb-ishld"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"):
 		return errs
 	case alSym("svc"), alSym("brk"):
 		if (alTruthy(xaBeA64ChkFxP(nth(1, ins))) && (nth(1, ins) >= 0) && (nth(1, ins) <= 65535)) {

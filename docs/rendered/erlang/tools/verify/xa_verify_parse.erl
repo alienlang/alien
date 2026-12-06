@@ -920,6 +920,7 @@ xan_impure_op_p(Sym) ->
                 (S =:= "catch-return") orelse
                 (S =:= "apply") orelse
                 (S =:= "funcall") orelse
+                (S =:= "map-fold") orelse
                 (S =:= "sys-argv") orelse
                 (S =:= "sys-stat") orelse
                 (S =:= "sys-lstat") orelse

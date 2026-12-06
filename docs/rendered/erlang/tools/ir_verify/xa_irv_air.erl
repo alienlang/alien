@@ -1917,6 +1917,7 @@ xav_air_builtin_clo_names() ->
         "make-pid",
         "map",
         "map-del",
+        "map-fold",
         "map-from-pairs",
         "map-get",
         "map-has",

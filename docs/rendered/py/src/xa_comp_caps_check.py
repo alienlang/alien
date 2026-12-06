@@ -790,7 +790,8 @@ def xa_uq_ro_upd_idx(hn, argc):
         (al_equal(argc, 3) and al_equal(hn, "f64-beam-sort")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-vec-rng-select")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-beam-step")) or
-        (al_equal(argc, 10) and al_equal(hn, "f32-beam-search"))):
+        (al_equal(argc, 10) and al_equal(hn, "f32-beam-search")) or
+        (al_equal(argc, 4) and al_equal(hn, "i64-vec-ntt"))):
         return 0
     else:
         return -1
@@ -811,10 +812,7 @@ def xa_uq_eval_ro_upd(hn, args, tidx, env, dead, uid, kstk, state):
     targ = nth(tidx, args)
     bs = xa_uq_collect_ro_borrows(ro, env, None)
     k3 = (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk))
-    k2 = cons(
-        [sym("ro-upd-done"), env, ("i32-vec" if al_equal(hn, "f32-vec-rng-select") else "f64-vec")],
-        k3
-    )
+    k2 = cons([sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn)], k3)
     return xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state)
 
 # Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`

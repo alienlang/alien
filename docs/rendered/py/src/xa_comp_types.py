@@ -1528,7 +1528,8 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                         (al_equal(idx, 0) and al_truthy(xa_str_in(hn, "map-get", "get", "map-has", "map-del", "del"))))) or
                 (al_equal(argc, 3) and
                     al_equal(idx, 0) and
-                    al_truthy(xa_str_in(hn, "map-put", "map-get-or", "get-or")))):
+                    al_truthy(xa_str_in(hn, "map-put", "map-get-or", "get-or"))) or
+                (al_equal(argc, 3) and al_equal(idx, 2) and al_equal(hn, "map-fold"))):
                 return "map"
             else:
                 return 0

@@ -1081,7 +1081,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_concat") or
             al_equal(nm, "rt_b_bytes_crc32c") or
             al_equal(nm, "rt_b_bytes_ascii_upcase") or
-            al_equal(nm, "rt_b_bytes_ascii_downcase")):
+            al_equal(nm, "rt_b_bytes_ascii_downcase") or
+            al_equal(nm, "rt_b_bytes_keccak_f1600")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
             al_equal(nm, "rt_b_bytes_u64_at") or
@@ -1107,7 +1108,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_to_i64_vec") or
             al_equal(nm, "rt_b_bytes_to_f64_vec") or
             al_equal(nm, "rt_b_bytes_to_i32_vec") or
-            al_equal(nm, "rt_b_bytes_to_f32_vec")):
+            al_equal(nm, "rt_b_bytes_to_f32_vec") or
+            al_equal(nm, "rt_b_bytes_keccak_absorb")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
             al_equal(nm, "rt_b_bytes_xxh32") or
@@ -1118,7 +1120,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_aes256_gcm_seal") or
             al_equal(nm, "rt_b_bytes_aes256_gcm_open") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") or
-            al_equal(nm, "rt_b_bytes_chacha20_poly1305_open")):
+            al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") or
+            al_equal(nm, "rt_b_bytes_keccak_sponge")):
             return 4
         else:
             return -1
@@ -1202,6 +1205,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             return 1
         elif (al_equal(nm, "rt_b_i64_vec_set") or al_equal(nm, "rt_b_i32_vec_set")):
             return 3
+        elif al_equal(nm, "rt_b_i64_vec_ntt"):
+            return 4
         elif (al_truthy(xav_str_starts_with_p(nm, "rt_b_i64_vec_")) or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_i32_vec_"))):
             return 2
@@ -1226,7 +1231,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 0
         elif al_equal(nm, "rt_b_monotonic_ns"):
             return 0
-        elif al_equal(nm, "rt_b_map_put"):
+        elif (al_equal(nm, "rt_b_map_put") or al_equal(nm, "rt_b_map_fold")):
             return 3
         elif (al_equal(nm, "rt_b_mapp") or
             al_equal(nm, "rt_b_map_len") or

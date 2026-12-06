@@ -1217,6 +1217,10 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     {
       return xaeBPfold(argVals, genv);
     }
+    case sym("map-fold"):
+    {
+      return xaeBMapFold(argVals, genv);
+    }
     case sym("force"):
     {
       return xaeBForce(argVals, genv);
@@ -1511,6 +1515,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("slice-eq"),
     sym("map-from-pairs"),
     sym("map-merge"),
+    sym("map-fold"),
     sym("f64-vec-from-list"),
     sym("f64-vec-len"),
     sym("f64-vec-ref"),

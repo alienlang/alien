@@ -1284,7 +1284,8 @@ function xaBeA64RcsBlkLiveOut(succLbls, exitLive, ftP, nextBid, lblM, linM, csMa
     } else if (al_truthy(xaBeA64PeepNoreturnTrapP(l))) {
       return (m0 | 469762049n);
     } else if (((!(callUseM === null)) && callUseM.has(l))) {
-      return (m0 | ((536346624n | (callUseM.get(l) ?? null)) & (536870911n ^ csMask)));
+      const v = (callUseM.get(l) ?? null);
+      return (m0 | ((536346624n | (pairp(v) ? head(v) : v)) & (536870911n ^ csMask)));
     } else {
       return (m0 | (536870911n & (536870911n ^ csMask)));
     }
