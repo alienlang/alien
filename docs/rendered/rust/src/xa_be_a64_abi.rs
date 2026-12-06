@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -105,9 +105,85 @@ pub fn xa_be_a64_rt_variadic_p(rt_name: String) -> bool {
     }
 }
 
+/// Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
+/// omit safepoint flags and avoid forcing counted GC frames.
+// local
+fn xa_be_a64_ffi_nogc_p(nm: Val) -> Val {
+    (
+        (nm == "rt_ffi_find_json_special") ||
+        (
+            (nm == "rt_ffi_skip_json_ws") ||
+            (
+                (nm == "rt_ffi_span_eq") ||
+                (
+                    (nm == "rt_ffi_memeq") ||
+                    (
+                        (nm == "rt_ffi_copy_at") ||
+                        (
+                            (nm == "rt_ffi_memcpy") ||
+                            (
+                                (nm == "rt_ffi_memset") ||
+                                (
+                                    (nm == "rt_ffi_read_u8") ||
+                                    (
+                                        (nm == "rt_ffi_write_u8") ||
+                                        (
+                                            (nm == "rt_ffi_read_i64_fx") ||
+                                            (
+                                                (nm == "rt_ffi_read_i32") ||
+                                                (
+                                                    (nm == "rt_ffi_read_u32") ||
+                                                    (
+                                                        (nm == "rt_ffi_write_i32") ||
+                                                        (
+                                                            (nm == "rt_ffi_write_i64") ||
+                                                            (
+                                                                (nm == "rt_ffi_write_f64") ||
+                                                                (
+                                                                    (nm == "rt_ffi_scan_copy_json_str") ||
+                                                                    (
+                                                                        (nm == "rt_ffi_parse_i64_to") ||
+                                                                        (
+                                                                            (nm == "rt_ffi_parse_f64_to") ||
+                                                                            (
+                                                                                (nm == "rt_ffi_read_leb128_to") ||
+                                                                                (
+                                                                                    (nm == "rt_ffi_read_zigzag_to") ||
+                                                                                    (
+                                                                                        (nm == "rt_ffi_read_zigzag_array") ||
+                                                                                        (
+                                                                                            (nm == "rt_ffi_write_leb128") ||
+                                                                                            (
+                                                                                                (nm == "rt_ffi_write_zigzag") ||
+                                                                                                ((nm == "rt_ffi_write_zigzag_from") || (nm == "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
-    if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
+    if (al_truthy(&(xa_word_rt_nogc_p(rt_name))) || al_truthy(&(xa_be_a64_ffi_nogc_p(rt_name)))) {
         true
     } else {
         match rt_name.len() {

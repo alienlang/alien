@@ -7978,37 +7978,44 @@ fn xa_air_rt_pal_ffi_leb128_read_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("let*"),
+                sym("impl"),
                 vec![
+                    sym("x86-64"),
                     vec![
-                        sym("fp"),
-                        sym("ptr"),
-                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
-                    ],
-                    vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("fp"),
+                                sym("ptr"),
+                                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
+                            ],
+                            vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 0],
+                            vec![
+                                sym("progn"),
+                                vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 1],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                sym("s"),
+                                sym("pos"),
+                                sym("end"),
+                                sym("out"),
+                                vec![sym("if"), vec![sym("=="), sym("zz"), 0], -1, -2]
+                            ]
+                        ]
                     ]
                 ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 1],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        sym("s"),
-                        sym("pos"),
-                        sym("end"),
-                        sym("out"),
-                        vec![sym("if"), vec![sym("=="), sym("zz"), 0], -1, -2]
-                    ]
-                ]
+                vec![sym("portable"), vec![sym("progn")]]
             ],
             vec![
                 sym("if"),
@@ -8326,26 +8333,33 @@ fn xa_air_rt_pal_ffi_leb128_read_routines() -> Val {
                     ]
                 ],
                 vec![
-                    sym("if"),
+                    sym("impl"),
                     vec![
-                        sym("=="),
+                        sym("x86-64"),
                         vec![
-                            sym("load"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            vec![
+                                sym("=="),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                vec![sym("shr"), sym("ws"), 3],
+                                vec![sym("shr"), sym("wp"), 3],
+                                vec![sym("shr"), sym("we"), 3],
+                                vec![sym("+"), vec![sym("shr"), sym("wo"), 3], vec![sym("sar"), sym("wf"), 3]],
+                                -1
+                            ]
+                        ]
                     ],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        vec![sym("shr"), sym("ws"), 3],
-                        vec![sym("shr"), sym("wp"), 3],
-                        vec![sym("shr"), sym("we"), 3],
-                        vec![sym("+"), vec![sym("shr"), sym("wo"), 3], vec![sym("sar"), sym("wf"), 3]],
-                        -1
-                    ]
+                    vec![sym("portable"), vec![sym("progn")]]
                 ],
                 vec![
                     sym("tailcall"),
@@ -8420,26 +8434,33 @@ fn xa_air_rt_pal_ffi_leb128_read_routines() -> Val {
                     ]
                 ],
                 vec![
-                    sym("if"),
+                    sym("impl"),
                     vec![
-                        sym("=="),
+                        sym("x86-64"),
                         vec![
-                            sym("load"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            vec![
+                                sym("=="),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                vec![sym("shr"), sym("ws"), 3],
+                                vec![sym("shr"), sym("wp"), 3],
+                                vec![sym("shr"), sym("we"), 3],
+                                vec![sym("+"), vec![sym("shr"), sym("wo"), 3], vec![sym("sar"), sym("wf"), 3]],
+                                -2
+                            ]
+                        ]
                     ],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        vec![sym("shr"), sym("ws"), 3],
-                        vec![sym("shr"), sym("wp"), 3],
-                        vec![sym("shr"), sym("we"), 3],
-                        vec![sym("+"), vec![sym("shr"), sym("wo"), 3], vec![sym("sar"), sym("wf"), 3]],
-                        -2
-                    ]
+                    vec![sym("portable"), vec![sym("progn")]]
                 ],
                 vec![
                     sym("tailcall"),
@@ -8472,29 +8493,36 @@ fn xa_air_rt_pal_ffi_leb128_write_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("let*"),
+                sym("impl"),
                 vec![
+                    sym("x86-64"),
                     vec![
-                        sym("fp"),
-                        sym("ptr"),
-                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
-                    ],
-                    vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("fp"),
+                                sym("ptr"),
+                                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
+                            ],
+                            vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 0],
+                            vec![
+                                sym("progn"),
+                                vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 1],
+                            vec![sym("tailcall"), "rt_ffi_leb128_enc_bmi2", sym("u"), -1, sym("out"), sym("pos"), sym("cap")]
+                        ]
                     ]
                 ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 1],
-                    vec![sym("tailcall"), "rt_ffi_leb128_enc_bmi2", sym("u"), -1, sym("out"), sym("pos"), sym("cap")]
-                ]
+                vec![sym("portable"), vec![sym("progn")]]
             ],
             vec![
                 sym("if"),
@@ -8699,26 +8727,33 @@ fn xa_air_rt_pal_ffi_leb128_write_routines() -> Val {
                     vec![sym("tailcall"), "rt_ffi_write_leb128_slow", sym("ov"), sym("pv"), sym("cv"), sym("vv"), 0]
                 ],
                 vec![
-                    sym("if"),
+                    sym("impl"),
                     vec![
-                        sym("=="),
+                        sym("x86-64"),
                         vec![
-                            sym("load"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            vec![
+                                sym("=="),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_enc_bmi2",
+                                vec![sym("shr"), sym("wv"), 3],
+                                -1,
+                                vec![sym("shr"), sym("wo"), 3],
+                                vec![sym("shr"), sym("wp"), 3],
+                                vec![sym("shr"), sym("wc"), 3]
+                            ]
+                        ]
                     ],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_enc_bmi2",
-                        vec![sym("shr"), sym("wv"), 3],
-                        -1,
-                        vec![sym("shr"), sym("wo"), 3],
-                        vec![sym("shr"), sym("wp"), 3],
-                        vec![sym("shr"), sym("wc"), 3]
-                    ]
+                    vec![sym("portable"), vec![sym("progn")]]
                 ],
                 vec![
                     sym("tailcall"),
@@ -8778,26 +8813,33 @@ fn xa_air_rt_pal_ffi_leb128_write_routines() -> Val {
                     sym("let"),
                     vec![vec![sym("v"), sym("i64"), vec![sym("sar"), sym("wv"), 3]]],
                     vec![
-                        sym("if"),
+                        sym("impl"),
                         vec![
-                            sym("=="),
+                            sym("x86-64"),
                             vec![
-                                sym("load"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                                0
-                            ],
-                            1
+                                sym("if"),
+                                vec![
+                                    sym("=="),
+                                    vec![
+                                        sym("load"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                        0
+                                    ],
+                                    1
+                                ],
+                                vec![
+                                    sym("tailcall"),
+                                    "rt_ffi_leb128_enc_bmi2",
+                                    sym("v"),
+                                    -2,
+                                    vec![sym("shr"), sym("wo"), 3],
+                                    vec![sym("shr"), sym("wp"), 3],
+                                    vec![sym("shr"), sym("wc"), 3]
+                                ]
+                            ]
                         ],
-                        vec![
-                            sym("tailcall"),
-                            "rt_ffi_leb128_enc_bmi2",
-                            sym("v"),
-                            -2,
-                            vec![sym("shr"), sym("wo"), 3],
-                            vec![sym("shr"), sym("wp"), 3],
-                            vec![sym("shr"), sym("wc"), 3]
-                        ]
+                        vec![sym("portable"), vec![sym("progn")]]
                     ],
                     vec![
                         sym("tailcall"),
@@ -8962,26 +9004,33 @@ fn xa_air_rt_pal_ffi_leb128_write_routines() -> Val {
                         ]
                     ],
                     vec![
-                        sym("if"),
+                        sym("impl"),
                         vec![
-                            sym("=="),
+                            sym("x86-64"),
                             vec![
-                                sym("load"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                                0
-                            ],
-                            1
+                                sym("if"),
+                                vec![
+                                    sym("=="),
+                                    vec![
+                                        sym("load"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                        0
+                                    ],
+                                    1
+                                ],
+                                vec![
+                                    sym("tailcall"),
+                                    "rt_ffi_leb128_enc_bmi2",
+                                    sym("v"),
+                                    -2,
+                                    vec![sym("shr"), sym("wo"), 3],
+                                    vec![sym("shr"), sym("wp"), 3],
+                                    vec![sym("shr"), sym("wc"), 3]
+                                ]
+                            ]
                         ],
-                        vec![
-                            sym("tailcall"),
-                            "rt_ffi_leb128_enc_bmi2",
-                            sym("v"),
-                            -2,
-                            vec![sym("shr"), sym("wo"), 3],
-                            vec![sym("shr"), sym("wp"), 3],
-                            vec![sym("shr"), sym("wc"), 3]
-                        ]
+                        vec![sym("portable"), vec![sym("progn")]]
                     ],
                     vec![
                         sym("tailcall"),
@@ -9016,37 +9065,44 @@ fn xa_air_rt_pal_ffi_leb128_read_array_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("let*"),
+                sym("impl"),
                 vec![
+                    sym("x86-64"),
                     vec![
-                        sym("fp"),
-                        sym("ptr"),
-                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
-                    ],
-                    vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("fp"),
+                                sym("ptr"),
+                                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
+                            ],
+                            vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 0],
+                            vec![
+                                sym("progn"),
+                                vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 1],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                sym("s"),
+                                sym("pos"),
+                                sym("end"),
+                                sym("dst"),
+                                sym("cnt")
+                            ]
+                        ]
                     ]
                 ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 1],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        sym("s"),
-                        sym("pos"),
-                        sym("end"),
-                        sym("dst"),
-                        sym("cnt")
-                    ]
-                ]
+                vec![sym("portable"), vec![sym("progn")]]
             ],
             vec![
                 sym("let"),
@@ -9408,26 +9464,33 @@ fn xa_air_rt_pal_ffi_leb128_read_array_routines() -> Val {
                     ]
                 ],
                 vec![
-                    sym("if"),
+                    sym("impl"),
                     vec![
-                        sym("=="),
+                        sym("x86-64"),
                         vec![
-                            sym("load"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            vec![
+                                sym("=="),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                vec![sym("shr"), sym("ws"), 3],
+                                vec![sym("shr"), sym("wp"), 3],
+                                vec![sym("shr"), sym("we"), 3],
+                                vec![sym("shr"), sym("wd"), 3],
+                                vec![sym("shr"), sym("wc"), 3]
+                            ]
+                        ]
                     ],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        vec![sym("shr"), sym("ws"), 3],
-                        vec![sym("shr"), sym("wp"), 3],
-                        vec![sym("shr"), sym("we"), 3],
-                        vec![sym("shr"), sym("wd"), 3],
-                        vec![sym("shr"), sym("wc"), 3]
-                    ]
+                    vec![sym("portable"), vec![sym("progn")]]
                 ],
                 vec![
                     sym("tailcall"),
@@ -9461,37 +9524,44 @@ fn xa_air_rt_pal_ffi_leb128_write_array_routines() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("let*"),
+                sym("impl"),
                 vec![
+                    sym("x86-64"),
                     vec![
-                        sym("fp"),
-                        sym("ptr"),
-                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
-                    ],
-                    vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("fp"),
+                                sym("ptr"),
+                                vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]]
+                            ],
+                            vec![sym("bf"), sym("i64"), vec![sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 0],
+                            vec![
+                                sym("progn"),
+                                vec![sym("set!"), sym("bf"), vec![sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                vec![sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("bf"), 1],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_enc_bmi2",
+                                sym("src"),
+                                sym("cnt"),
+                                sym("out"),
+                                sym("pos"),
+                                sym("cap")
+                            ]
+                        ]
                     ]
                 ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("bf"), 1],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_enc_bmi2",
-                        sym("src"),
-                        sym("cnt"),
-                        sym("out"),
-                        sym("pos"),
-                        sym("cap")
-                    ]
-                ]
+                vec![sym("portable"), vec![sym("progn")]]
             ],
             vec![
                 sym("let"),
@@ -9724,26 +9794,33 @@ fn xa_air_rt_pal_ffi_leb128_write_array_routines() -> Val {
                     ]
                 ],
                 vec![
-                    sym("if"),
+                    sym("impl"),
                     vec![
-                        sym("=="),
+                        sym("x86-64"),
                         vec![
-                            sym("load"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            vec![
+                                sym("=="),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_ffi_leb128_enc_bmi2",
+                                vec![sym("shr"), sym("ws"), 3],
+                                vec![sym("shr"), sym("wc"), 3],
+                                vec![sym("shr"), sym("wo"), 3],
+                                vec![sym("shr"), sym("wp"), 3],
+                                vec![sym("shr"), sym("wcap"), 3]
+                            ]
+                        ]
                     ],
-                    vec![
-                        sym("tailcall"),
-                        "rt_ffi_leb128_enc_bmi2",
-                        vec![sym("shr"), sym("ws"), 3],
-                        vec![sym("shr"), sym("wc"), 3],
-                        vec![sym("shr"), sym("wo"), 3],
-                        vec![sym("shr"), sym("wp"), 3],
-                        vec![sym("shr"), sym("wcap"), 3]
-                    ]
+                    vec![sym("portable"), vec![sym("progn")]]
                 ],
                 vec![
                     sym("tailcall"),

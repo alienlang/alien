@@ -926,7 +926,8 @@ function xaTgtLookup(rawName) {
       ];
     } else if ((al_equal(s, "aarch64-apple-darwin") ||
       al_equal(s, "arm64-apple-darwin") ||
-      al_equal(s, "arm64-macos"))) {
+      al_equal(s, "arm64-macos") ||
+      al_equal(s, "aarch64-darwin"))) {
       return [
         "aarch64-apple-darwin",
         "aarch64",
@@ -960,6 +961,7 @@ function xaTgtLookup(rawName) {
         ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
       ];
     } else if ((al_equal(s, "aarch64-linux-android") ||
+      al_equal(s, "aarch64-android") ||
       al_equal(s, "arm64-android") ||
       al_equal(s, "android-arm64"))) {
       return [
