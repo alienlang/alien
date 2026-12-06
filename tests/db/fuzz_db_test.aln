@@ -96,6 +96,86 @@
 (def- thrash-delete ((tr bt/IntOrdTree) (i i64) (n i64)) -> bt/IntOrdTree
   (if (fx>= i n) tr (thrash-delete (bt/iord-delete tr (fx- (fxmod (fx* i 37) 257) 128) i) (fx+ i 1) n)))
 
+;; Use extrema and repeated adjacent keys to stress separator ties after borrowing.
+(def- bulk-key ((pk i64) (salt i64)) -> i64
+  (case (fxmod (fx+ pk (fx/ salt 37)) 9)
+    ((0) (dbt/DB-I61-MIN)) ((8) (dbt/DB-I61-MAX))
+    (else (fx- (fxmod (fx+ pk (fx/ salt 37)) 9) 4))))
+
+;; Visit a permutation in either direction, keeping arithmetic in the small PK domain.
+(def- bulk-edit ((tr bt/IntOrdTree) (n i64) (pk i64) (left i64) (step i64)
+                 (salt i64) (insertp bool)) -> bt/IntOrdTree
+  (if (fx= left 0)
+    tr
+    (let* ((k (bulk-key pk salt))
+           (next (fxmod (fx+ pk step) n))
+           (out (if insertp (bt/iord-insert tr k pk) (bt/iord-delete tr k pk))))
+      (bulk-edit out n next (fx- left 1) step salt insertp))))
+
+;; Emit one reference bucket by scanning the dense PK domain, without querying the tree.
+(def- bulk-ref-bucket ((pk i64) (n i64) (salt i64) (key i64) (start i64) (gone i64)
+                       (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx= pk n)
+    acc
+    (let ((deleted (fx< (fxmod (fx+ (fx- start pk) n) n) gone)))
+      (bulk-ref-bucket (fx+ pk 1) n salt key start gone
+        (if (and (not deleted) (fx= (bulk-key pk salt) key)) (cons (cons key pk) acc) acc)))))
+
+;; Build the sorted reference by prepending ascending key buckets and PKs.
+(def- bulk-ref ((keys (list i64)) (n i64) (salt i64) (start i64) (gone i64)
+                (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null keys)
+    acc
+    (bulk-ref (cdr keys) n salt start gone (bulk-ref-bucket 0 n salt (car keys) start gone acc))))
+
+;; Check full order, a bounded prefix, and inclusive ranges including both i61 boundaries.
+(def- bulk-check ((tr bt/IntOrdTree) (n i64) (salt i64) (start i64) (gone i64)) -> bool
+  (let* ((lo (dbt/DB-I61-MIN)) (hi (dbt/DB-I61-MAX))
+         (ref (bulk-ref (list lo -3 -2 -1 0 1 2 3 hi) n salt start gone nil))
+         (limit (fxmod salt (fx+ n 1)))
+         (edge (if (fx= (fxmod salt 2) 0) lo -2))
+         (end (if (fx= (fxmod salt 3) 0) hi 2)))
+    (and (fx= (bt/iord-size tr) (len ref))
+         (equal (bt/iord-top-desc tr n) (ref-top ref n nil))
+         (equal (bt/iord-top-desc tr limit) (ref-top ref limit nil))
+         (equal (bt/iord-range-desc tr edge end n) (ref-range ref edge end n nil)))))
+
+;; Replace every surviving PK's secondary key without emptying the current tree first.
+(def- bulk-move ((tr bt/IntOrdTree) (pk i64) (left i64) (n i64) (salt i64) (shift i64)) -> bt/IntOrdTree
+  (if (fx= left 0)
+    tr
+    (let ((out (bt/iord-insert (bt/iord-delete tr (bulk-key pk salt) pk) (bulk-key pk shift) pk)))
+      (bulk-move out (fxmod (fx+ pk (fx- n 1)) n) (fx- left 1) n salt shift))))
+
+;; Delete a random-sized tranche, migrate surviving keys, drain the tree, and reinsert.
+(def- bulk-case ((seed i64) (n i64)) -> bool
+  (let* ((start (fxmod seed n))
+         (gone (fxmod (rng-next seed) (fx+ n 1)))
+         (prime (if (fx= (fxmod seed 2) 0) 17 31))
+         (stride (if (fx= (fxmod n prime) 0) 1 prime))
+         (shift (fx+ seed 37))
+         (full (bulk-edit (bt/iord-empty) n start n stride seed t))
+         (small (bulk-edit full n start gone (fx- n 1) seed nil))
+         (next (fxmod (fx- (fx+ start n) gone) n))
+         (moved (bulk-move small next (fx- n gone) n seed shift))
+         (empty (bulk-edit moved n next (fx- n gone) (fx- n 1) shift nil))
+         (refilled (bulk-edit empty n next n stride shift t)))
+    (and (bulk-check full n seed start 0)
+         (bulk-check small n seed start gone)
+         (bulk-check moved n shift start gone)
+         (fx= (bt/iord-size empty) 0)
+         (null (bt/iord-top-desc empty 1))
+         (bulk-check refilled n shift start 0))))
+
+;; Sample shallow trees densely and include multi-level contraction at the maximum size.
+(def- fuzz-bulk ((seed i64) (left i64)) -> bool !io
+  (if (fx= left 0)
+    t
+    (let ((n (case left ((200) 5000) ((199) 1) ((198) 1025)
+                       (else (fx+ 1 (fxmod seed 352))))))
+      (and (check (cat "bulk tree seed=" (str seed) " n=" (str n)) (bulk-case seed n))
+           (fuzz-bulk (rng-next seed) (fx- left 1))))))
+
 ;; Differentially exercise OrdTree duplicate, overwrite-equivalent, range, and deletion behavior.
 (def- fuzz-ord-loop ((i i64) (n i64) (tr bt/OrdTree) (ref (list (pair i64 i64)))) -> bool
   (if (fx>= i n)
@@ -122,15 +202,19 @@
          (fx= (bt/iord-size full) 1400)
          (fuzz-ord-loop 0 3000 (bt/ord-empty) nil))))
 
-;; Build the fuzz table schema with both hash and ordered secondary indexes.
-(def- fuzz-schema () -> dbt/TableSchema
-  (dbt/make-tableschema 1 "fuzz_rows" 1 "id"
+;; Build either fuzz table with identical hash and ordered secondary indexes.
+(def- schema-for ((tid i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid name 1 "id"
     (list (dbt/make-coldef "id" 'i64 nil "")
           (dbt/make-coldef "bucket" 'i64 nil "")
           (dbt/make-coldef "name" 'str t ""))
     (list (dbt/make-indexdef "idx_bucket_hash" "bucket" nil)
           (dbt/make-indexdef "idx_bucket_ord" "bucket" t))
     'wal))
+
+;; Keep the existing fixture name and ID for SQL and WAL tests.
+(def- fuzz-schema () -> dbt/TableSchema
+  (schema-for 1 "fuzz_rows"))
 
 ;; Construct one deterministic row used by SI, WAL, and index-coherence fuzzing.
 (def- fuzz-row ((pk i64) (bucket i64)) -> dbt/DbRow
@@ -297,6 +381,158 @@
     t
     (and (si-case seed) (fuzz-si-loop (rng-next seed) (fx- left 1)))))
 
+;; A naive table/PK edit log uses -1 for a tombstone, never an index or a snapshot.
+(struct FuzzEdit (tid i64) (pk i64) (bucket i64))
+
+;; Find the latest write to a row, or model the absent row as a tombstone.
+(def- oracle-value ((edits (list FuzzEdit)) (tid i64) (pk i64)) -> i64
+  (cond
+    ((null edits) -1)
+    ((and (fx= tid (fuzzedit-tid (car edits))) (fx= pk (fuzzedit-pk (car edits))))
+     (fuzzedit-bucket (car edits)))
+    (t (oracle-value (cdr edits) tid pk))))
+
+;; Scan PKs in descending order and prepend matches to get ascending expected rows.
+(def- oracle-pks ((edits (list FuzzEdit)) (tid i64) (pk i64) (bucket i64)
+                  (acc (list i64))) -> (list i64)
+  (if (fx< pk 0)
+    acc
+    (let ((v (oracle-value edits tid pk)))
+      (oracle-pks edits tid (fx- pk 1) bucket
+        (if (and (fx>= v 0) (or (fx= bucket -1) (fx= v bucket))) (cons pk acc) acc)))))
+
+;; Compare buckets with cardinality and membership so duplicate or stale entries cannot pass.
+(def- oracle-indexes ((snap st/DbSnap) (edits (list FuzzEdit)) (tid i64) (bucket i64)) -> bool
+  (if (fx< bucket 0)
+    t
+    (let* ((want (oracle-pks edits tid 7 bucket nil))
+           (key (dbt/DbInt bucket))
+           (hash (st/db-index-eq snap tid "idx_bucket_hash" key))
+           (ord (st/db-index-range snap tid "idx_bucket_ord" key key -1)))
+      (and (fx= (len hash) (len want)) (all-present-p want (row-pks hash nil))
+           (equal (row-pks ord nil) want)
+           (oracle-rows hash edits tid) (oracle-rows ord edits tid)
+           (oracle-indexes snap edits tid (fx- bucket 1))))))
+
+;; Compare values, not just keys, to catch stale overwrite results.
+(def- oracle-rows ((rows (list dbt/DbRow)) (edits (list FuzzEdit)) (tid i64)) -> bool
+  (if (null rows)
+    t
+    (let* ((row (car rows)) (pk (dbt/dbrow-pk row)))
+      (and (equal (dbt/dbrow-vals row) (dbt/dbrow-vals (fuzz-row pk (oracle-value edits tid pk))))
+           (oracle-rows (cdr rows) edits tid)))))
+
+;; Validate scans and every bucket on both tables against the same independent model.
+(def- oracle-snap ((snap st/DbSnap) (edits (list FuzzEdit)) (tid i64)) -> bool
+  (if (fx= tid 0)
+    t
+    (let ((rows (st/db-snap-all-rows snap tid)))
+      (and (equal (row-pks rows nil) (oracle-pks edits tid 7 -1 nil))
+           (oracle-rows rows edits tid)
+           (oracle-indexes snap edits tid 2)
+           (null (st/db-index-range snap tid "idx_bucket_ord" (dbt/DbInt 0) (dbt/DbInt 2) 0))
+           (oracle-snap snap edits (fx- tid 1))))))
+
+;; Stage a single model edit, including repeated deletes and reinsertions.
+(def- stage-edit ((tx st/DbTxn) (e FuzzEdit)) -> (res/Result st/DbTxn dbt/DbErr)
+  (let ((tid (fuzzedit-tid e)) (pk (fuzzedit-pk e)) (bucket (fuzzedit-bucket e)))
+    (if (fx< bucket 0) (st/db-txn-del tx tid pk) (st/db-txn-put tx tid (fuzz-row pk bucket)))))
+
+;; Check the public transaction read against the model, including an exact not-found result.
+(def- txn-read-p ((tx st/DbTxn) (es (list FuzzEdit)) (tid i64) (pk i64)) -> bool
+  (let ((want (oracle-value es tid pk)))
+    (match (st/db-txn-get tx tid pk)
+      ((res/Ok p) (and (fx>= want 0) (equal (dbt/dbrow-vals (cdr p)) (dbt/dbrow-vals (fuzz-row pk want)))))
+      ((res/Err (dbt/DbErrNotFound _)) (fx< want 0))
+      (_ nil))))
+
+;; Check whether the second log writes the same table and PK as this edit.
+(def- oracle-writes ((a FuzzEdit) (bs (list FuzzEdit))) -> bool
+  (and (not (null bs))
+       (or (and (fx= (fuzzedit-tid a) (fuzzedit-tid (car bs)))
+                (fx= (fuzzedit-pk a) (fuzzedit-pk (car bs))))
+           (oracle-writes a (cdr bs)))))
+
+;; Check FCW conflicts regardless of whether the overlapping edits changed the final value.
+(def- oracle-conflict ((as (list FuzzEdit)) (bs (list FuzzEdit))) -> bool
+  (and (not (null as)) (or (oracle-writes (car as) bs) (oracle-conflict (cdr as) bs))))
+
+;; Publish or abort the second writer and check rollback or replay against the oracle.
+(def- finish-writers ((eng st/DbEngine) (a st/DbTxn) (as (list FuzzEdit))
+                      (b st/DbTxn) (bs (list FuzzEdit)) (base (list FuzzEdit)) (abortp bool)) -> bool
+  (match (st/db-commit-si eng a 200)
+    ((res/Err _) nil)
+    ((res/Ok pr)
+     (let* ((ea (car pr)) (snap-a (st/dbengine-snap ea)) (want-a (append as base)))
+       (and (oracle-snap snap-a want-a 2)
+            (oracle-snap (st/dbtxn-base-snap b) base 2)
+            (oracle-snap (st/dbtxn-staging-snap b) (append bs base) 2)
+            (if abortp
+              (let ((released (st/db-release-lease ea (st/dbtxn-lease-id b))))
+                (and (oracle-snap (st/dbengine-snap released) want-a 2)
+                     (match (st/db-commit-si released b 200) ((res/Err (dbt/DbErrLeaseExpired _)) t) (_ nil))))
+              (let ((conflict (oracle-conflict as bs)))
+                (match (st/db-commit-si ea b 200)
+                  ((res/Ok out) (and (not conflict) (oracle-snap (st/dbengine-snap (car out)) (append bs want-a) 2)))
+                  ((res/Err (dbt/DbErrConflict _)) conflict)
+                  (_ nil)))))))))
+
+;; Alternate edits on concurrent leases, deliberately mixing independent and overlapping keys.
+(def- interleave-writes ((eng st/DbEngine) (a st/DbTxn) (as (list FuzzEdit))
+                          (b st/DbTxn) (bs (list FuzzEdit)) (base (list FuzzEdit))
+                          (seed i64) (mode i64) (left i64)) -> bool
+  (if (fx= left 0)
+    (if (fx= (fxmod seed 2) 0)
+      (finish-writers eng a as b bs base (fx= mode 0))
+      (finish-writers eng b bs a as base (fx= mode 0)))
+    (let* ((s (rng-next seed))
+           (tid (fx+ 1 (fxmod (fx/ left 2) 2)))
+           (pk (fx+ (if (and (fx= mode 1) (fx= (fxmod left 2) 1)) 4 0) (fxmod s 4)))
+           (v (fx- (fxmod (rng-next s) 4) 1))
+           (e (make-fuzzedit tid pk v)))
+      (match (stage-edit a e)
+        ((res/Err _) nil)
+        ((res/Ok out)
+         (let ((as1 (cons e as)))
+           (and (txn-read-p out (append as1 base) tid pk)
+                (txn-read-p b (append bs base) tid pk)
+                (interleave-writes eng b bs out as1 base s mode (fx- left 1)))))))))
+
+;; Seed both tables with duplicate index buckets while leaving holes for inserts.
+(def- seed-writers ((tx st/DbTxn) (es (list FuzzEdit))) -> (res/Result st/DbTxn dbt/DbErr)
+  (if (null es)
+    (res/Ok tx)
+    (match (stage-edit tx (car es))
+      ((res/Ok out) (seed-writers out (cdr es)))
+      ((res/Err e) (res/Err e)))))
+
+;; Run a seed against two tables with the same secondary index names and shared PK domains.
+(def- multi-si-case ((snap st/DbSnap) (base (list FuzzEdit)) (seed i64)) -> bool
+  (let* ((eng (st/make-dbengine snap nil 0 (map) 1 nil 1000))
+         (a (st/db-begin-si eng 100 1000))
+         (b (st/db-begin-si (car a) 120 1000)))
+    (interleave-writes (car b) (cdr a) nil (cdr b) nil base seed (fxmod seed 4) 16)))
+
+;; Run 200 reproducible schedules, reporting the exact failing seed.
+(def- multi-si-loop ((snap st/DbSnap) (base (list FuzzEdit)) (seed i64) (left i64)) -> bool !io
+  (if (fx= left 0)
+    t
+    (and (check (cat "multi-table SI seed=" (str seed)) (multi-si-case snap base seed))
+         (multi-si-loop snap base (rng-next seed) (fx- left 1)))))
+
+;; Create the shared initial snapshot and independently validate it before running schedules.
+(def- fuzz-multi-si () -> bool !io
+  (match (st/db-create-table (base-snap) (schema-for 2 "fuzz_other"))
+    ((res/Err _) nil)
+    ((res/Ok snap)
+     (let ((base (list (make-fuzzedit 1 0 1) (make-fuzzedit 1 1 1) (make-fuzzedit 1 4 0)
+                       (make-fuzzedit 2 0 0) (make-fuzzedit 2 1 0) (make-fuzzedit 2 4 1))))
+       (match (seed-writers (st/db-txn-begin snap 0 0) base)
+         ((res/Err _) nil)
+         ((res/Ok tx)
+          (and (oracle-snap (st/dbtxn-staging-snap tx) base 2)
+               (multi-si-loop (st/dbtxn-staging-snap tx) base 1907 200))))))))
+
 ;; Execute one serial transaction to cover the single-writer lane beside SI schedules.
 (def- serial-put ((eng st/DbEngine)) -> (res/Result (tuple st/DbEngine bool (list st/TxnOp)) dbt/DbErr)
   (st/db-exec-txn eng
@@ -367,6 +603,61 @@
 (def- fuzz-sql-loop ((snap st/DbSnap) (i i64) (n i64)) -> bool !try
   (if (fx>= i n) t (and (sql-case snap i) (fuzz-sql-loop snap (fx+ i 1) n))))
 
+;; Assemble raw and independently escaped identifier bytes from a fixed token alphabet.
+(def- hostile-ident ((seed i64) (left i64) (raw str) (escaped str)) -> (pair str str)
+  (if (fx= left 0)
+    (cons raw (cat "\"" escaped "\""))
+    (let* ((s (rng-next seed))
+           (token (at (vec "'" "\"" ";" "--" "/*" "\\" "雪" "$1" "a") (fxmod s 9))))
+      (hostile-ident s (fx- left 1) (cat raw token)
+        (cat escaped (if (equal token "\"") "\"\"" token))))))
+
+;; Assert exact SQL and bind ordering for both dialects without interpolating any value.
+(def- render-matches ((d sr/SqlDialect) (q sr/QueryAst) (sql str) (params (list dbt/DbVal))) -> bool
+  (match (sr/db-render-query d q)
+    ((res/Ok r) (and (equal (sr/renderedsql-sql r) sql) (equal (sr/renderedsql-params r) params)))
+    (_ nil)))
+
+;; Render literals only through the DDL CHECK path: numeric boundaries pass, string ASTs fail closed.
+(def- literal-cases ((d sr/SqlDialect) (n i64) (text str)) -> bool
+  (let* ((expr (cat "(>= id " (str n) ")"))
+         (numeric (dbt/make-tableschema 1 "nums" 1 "id" (list (dbt/make-coldef "id" 'i64 nil expr)) nil 'wal))
+         (bad (dbt/make-tableschema 1 "nums" 1 "id" (list (dbt/make-coldef "id" 'i64 nil text)) nil 'wal))
+         (kind (match d (sr/DialectPostgres "BIGINT") (sr/DialectSqlite "INTEGER"))))
+    (and (match (sr/db-render-ddl d numeric)
+           ((res/Ok ddl)
+            (equal ddl (cat "-- AlienDB: table nums v1\nCREATE TABLE nums (\n  id " kind
+                            " PRIMARY KEY NOT NULL CHECK (id >= " (str n) ")\n);")))
+           (_ nil))
+         (match (sr/db-render-ddl d bad) ((res/Err (dbt/DbErrSql _)) t) (_ nil)))))
+
+;; Exercise generated identifiers, NUL-bearing binds, and exact i61 literal output.
+(def- quote-case ((seed i64)) -> bool
+  (let* ((p (hostile-ident seed (fx+ 1 (fxmod seed 20)) "x " "x "))
+         (id (car p)) (quoted (cdr p))
+         (text (dbt/DbText (cat id (bytes-byte 0) "';--/*\\")))
+         (lo (dbt/DbInt (dbt/DB-I61-MIN))) (hi (dbt/DbInt (dbt/DB-I61-MAX)))
+         (params (list text lo hi))
+         (q (sr/make-queryast "" id (list "id")
+              (sr/PredAnd (sr/PredEq "name" text) (sr/PredBetween "id" lo hi)) nil 0 (sr/AggNone) ""))
+         (prefix (cat "SELECT id FROM " quoted " WHERE (name = "))
+         (numeric (if (fx= (fxmod seed 2) 0) (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
+         (literal (format-sexp (list '>= 'id (cat id "';--/*\\")))))
+    (and (match (sr/sql-quote-ident (cat id (bytes-byte 0))) ((res/Err (dbt/DbErrSql _)) t) (_ nil))
+         (render-matches (sr/DialectPostgres) q (cat prefix "$1 AND id BETWEEN $2 AND $3) LIMIT 0;") params)
+         (render-matches (sr/DialectSqlite) q (cat prefix "?1 AND id BETWEEN ?2 AND ?3) LIMIT 0;") params)
+         (literal-cases (sr/DialectPostgres) numeric literal)
+         (literal-cases (sr/DialectSqlite) numeric literal))))
+
+;; Report the seed if the renderer fails its exact-output oracle or traps.
+(def- fuzz-quoting ((seed i64) (left i64)) -> bool (!io !try)
+  (if (fx= left 0)
+    t
+    (let ((out (xa-try (lambda () -> bool (quote-case seed)))))
+      (and (check (cat "SQL quoting seed=" (str seed) " result=" (str out))
+                  (and (eq (at out 0) 'ok) (eq (at out 1) t)))
+           (fuzz-quoting (rng-next seed) (fx- left 1))))))
+
 ;; Populate a SQL fuzz snapshot with negative values, duplicates, and nullable-looking text.
 (def- sql-snap-loop ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
   (if (fx>= i n)
@@ -408,6 +699,28 @@
            (tao-invariant-p s2 b inv ty)
            (tao-loop s2 s1 (fx- left 1))))))
 
+;; A self-inverse self-loop is one physical edge and consumes one version per mutation.
+(def- tao-self-loop-p ((base tao/TaoStore)) -> bool
+  (let* ((id (dbt/DB-I61-MIN))
+         (added (tao/tao-assoc-add base id 'friend id (dbt/DB-I61-MAX) "first"))
+         (updated (tao/tao-assoc-add added id 'friend id (dbt/DB-I61-MIN) "updated"))
+         (removed (tao/tao-assoc-delete updated id 'friend id))
+         (tomb (tao/tao-edge-state removed id 'friend id))
+         (replay (tao/tao-assoc-apply-versioned removed id 'friend id 2 nil 0 "stale"))
+         (two-kinds (tao/tao-assoc-add base id 'follows id 0 "pair")))
+    (and (fx= (tao/taostore-op-seq added) 1)
+         (fx= (tao/tao-list-version added id 'friend) 1)
+         (fx= (tao/tao-list-version updated id 'friend) 2)
+         (fx= (tao/tao-list-version removed id 'friend) 3)
+         (not (null tomb)) (tao/taoedgestate-tombstone tomb) (fx= (tao/taoedgestate-ver tomb) 3)
+         (fx= (tao/tao-assoc-count updated id 'friend) 1)
+         (null (tao/tao-assoc-time-range updated id 'friend (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) 1))
+         (fx= (len (tao/tao-assoc-time-range updated id 'friend (dbt/DB-I61-MIN) (dbt/DB-I61-MIN) 1)) 1)
+         (null (tao/tao-assoc-range updated id 'friend (dbt/DB-I61-MAX) (dbt/DB-I61-MAX)))
+         (fx= (tao/tao-assoc-count replay id 'friend) 0)
+         (fx= (tao/tao-assoc-count two-kinds id 'follows) 1)
+         (fx= (tao/tao-assoc-count two-kinds id 'followed_by) 1))))
+
 ;; Exercise monotonic refill fences and stale replicated edge rejection.
 (def- fuzz-tao () -> bool
   (let* ((s0 (tao/tao-register-inverse (tao/tao-register-inverse (tao/tao-empty) 'friend 'friend)
@@ -416,6 +729,7 @@
          (s2 (tao/tao-assoc-apply-versioned s1 1 'follows 2 6 t 0 ""))
          (s3 (tao/tao-assoc-apply-versioned s2 1 'follows 2 7 t 0 "")))
     (and (tao-loop s0 31337 200)
+         (tao-self-loop-p s0)
          (tao/tao-refill-fence-accept 7 7)
          (tao/tao-refill-fence-accept 8 7)
          (not (tao/tao-refill-fence-accept 6 7))
@@ -425,12 +739,15 @@
 ;; Execute every deterministic fuzz phase and return zero only when all invariants hold.
 (def main () -> i64 (!io !try)
   (let* ((bt-ok (check "B+Tree and OrdTree differential oracle" (fuzz-btrees)))
+         (bulk-ok (check "bulk tree deletion and refill" (fuzz-bulk 4283 200)))
          (bin-ok (check "WAL, manifest, checkpoint corruption boundary" (fuzz-binary)))
          (si-ok (check "MVCC FCW-SI schedules and indexes"
                         (and (fuzz-si-loop 19 200) (fuzz-si-adversarial))))
+         (multi-ok (check "multi-table SI differential" (fuzz-multi-si)))
          (sql-snap (sql-snap-loop (base-snap) 0 25))
          (sql-ok (check "SQL renderer and compatibility validation" (fuzz-sql-loop sql-snap 0 200)))
+         (quote-ok (check "SQL dialect quoting and bind ordering" (fuzz-quoting 27183 200)))
          (tao-ok (check "TAO graph and refill fence differential" (fuzz-tao))))
-    (if (and bt-ok bin-ok si-ok sql-ok tao-ok)
+    (if (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok tao-ok)
       (progn (print "[OK] db-fuzz: all deterministic invariants") 0)
       1)))
