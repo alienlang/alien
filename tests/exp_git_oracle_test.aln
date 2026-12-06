@@ -285,7 +285,54 @@
       (check (res/ok-p r-list-loop) "M2 list-refs survives loop->. and ELOOP symlinks")
       (check (res/err-p r-eloop-ref) "M2 resolve-ref on ELOOP returns Err")
       (check (res/err-p r-bad-gd) "LOW gitdir: /etc rejected")
-      (test-r58-loose-overhead git-bin r2))))
+      (test-r58-loose-overhead git-bin r2)
+      (test-r61-deep-repack-oracle git-bin td))))
+
+;; Commit n sequential one-line edits to a 64 KiB file in dir, returning blob hex OIDs newest-first.
+(def- commit-deep-edits ((git-bin str) (dir str) (base str) (i i64) (n i64) (oids (list str)))
+  -> (list str) (!io !fs !exec !try)
+  (if (fx>= i n)
+    oids
+    (let* ((body (cat "rev=" (str i) "\n" base))
+           (_w (write-file (sh/path-join dir "deep.txt") body))
+           (_a (git-cmd git-bin dir (list "add" "deep.txt") (str (fx+ 1700001000 i)) ""))
+           (_c (git-cmd git-bin dir (list "commit" "-q" "-m" (cat "e" (str i))) (str (fx+ 1700001000 i)) ""))
+           (oid (chomp (git-cmd git-bin dir (list "rev-parse" "HEAD:deep.txt") "1700001100" ""))))
+      (commit-deep-edits git-bin dir base (fx+ i 1) n (cons oid oids)))))
+
+;; Verify all hex OIDs read identically cold and warm-cached (both orders) against repo under lim.
+(def- check-revs-cold-and-warm ((repo gfs/GitFsRepo) (warm gfs/GitFsRepo) (hexes (list str)))
+  -> bool (!io !fs-ro !try)
+  (if (null hexes)
+    t
+    (let ((oid (match (obj/oid-from-hex (car hexes)) ((res/Ok v) v) ((res/Err m) (error m)))))
+      (match (gfs/git-fs-read-object repo oid)
+        ((res/Err _) nil)
+        ((res/Ok oc)
+         (match (gfs/git-fs-read-object-cached warm oid)
+           ((res/Err _) nil)
+           ((res/Ok pr)
+            (and (equal (obj/gitobject-data oc) (obj/gitobject-data (car pr)))
+                 (check-revs-cold-and-warm repo (cdr pr) (cdr hexes))))))))))
+
+;; R59 HIGH-1/MED-2 live git oracle: 20 revisions of a 64 KiB file repacked with --depth=50 --window=250
+;; must read cleanly cold and warm-cached (both orders) under max-decompressed-bytes = max-object-bytes = 128 KiB.
+(def- test-r61-deep-repack-oracle ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r3 (sh/path-join td "repo_deep"))
+         (_mk (sh/mkdir-p r3))
+         (_init (git-cmd git-bin r3 (list "init" "-q") "1700000900" ""))
+         (base (repeat-byte-str 65 65000 (strbuf-new 65000)))
+         (oids (commit-deep-edits git-bin r3 base 0 20 nil))
+         (_rp (git-cmd git-bin r3 (list "repack" "-a" "-d" "-f" "--window=250" "--depth=50" "-q") "1700001200" ""))
+         (lim (obj/limits-with-max-decompressed-bytes
+                (obj/limits-with-max-object-bytes (g/default-limits) 131072) 131072))
+         (repo-a (match (gfs/git-open-repo-with r3 lim) ((res/Ok r) r) ((res/Err m) (error m))))
+         (repo-b (match (gfs/git-open-repo-with r3 lim) ((res/Ok r) r) ((res/Err m) (error m)))))
+    (and
+      (check (check-revs-cold-and-warm repo-a repo-a oids)
+             "R59 HIGH1/MED2 20-rev deep repack reads cleanly cold and warm newest-first")
+      (check (check-revs-cold-and-warm repo-b repo-b (reverse oids))
+             "R59 HIGH1/MED2 20-rev deep repack reads cleanly cold and warm oldest-first"))))
 
 ;; Append stored DEFLATE blocks of at most step bytes covering raw[pos..n) into sb.
 (def- push-stored-blocks ((raw str) (pos i64) (n i64) (step i64) (sb !strbuf)) -> !strbuf
