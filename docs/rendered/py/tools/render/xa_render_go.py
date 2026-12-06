@@ -287,6 +287,7 @@ def xar_go_helper_names() -> XarStrlist:
         "alList",
         "alGet",
         "alMapGetOr",
+        "alMapFold",
         "alPut",
         "alHas",
         "alDel",
@@ -1796,7 +1797,7 @@ def xar_go_render_builtin_expr(expr, env, stbl):
         "f32-vec-from-list",
         "i32-vec-from-list",
         "u8-vec-from-list"
-    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (al_bool(al_num_eq(n, 2)) if al_truthy(xar_str_eq2(hn, "map-get", "get")) else None)(xar_t15_go_render_map_read(hn, args, env, stbl)), (al_bool(al_num_eq(n, 3)) if al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) else None)(xar_t15_go_render_map_read(hn, args, env, stbl)), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
+    ), "alVecSum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (al_bool(al_num_eq(n, 2)) if al_truthy(xar_str_eq2(hn, "map-get", "get")) else None)(xar_t15_go_render_map_read(hn, args, env, stbl)), (al_bool(al_num_eq(n, 3)) if al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) else None)(xar_t15_go_render_map_read(hn, args, env, stbl)), "alVecGetOr"(3, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2, "list-head-or"), "alHas"(2, "map-has", "has"), "alMapFold"(3, "map-fold"), "alPut"(3, "map-put", "put"), "alDel"(2, "map-del", "del"), "alSub"(3, "slice", "substring", "sub"), "alLen"(
         1,
         "string-length",
         "vec-len",

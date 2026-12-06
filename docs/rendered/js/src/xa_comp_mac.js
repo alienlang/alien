@@ -1405,6 +1405,8 @@ function xaBuiltinInfoM(name) {
     return [1n, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"];
   } else if (al_equal(name, "map-merge")) {
     return [2n, "rt_b_map_merge", "rt_clo_map_merge"];
+  } else if (al_equal(name, "map-fold")) {
+    return [3n, "rt_b_map_fold", "rt_clo_map_fold"];
   } else if (al_equal(name, "monitor")) {
     return [1n, "rt_b_monitor", "rt_clo_monitor"];
   } else if (al_equal(name, "mmap-file")) {

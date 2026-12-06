@@ -1227,6 +1227,8 @@ def xa_builtin_info_m(name):
         return [1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"]
     elif al_equal(name, "map-merge"):
         return [2, "rt_b_map_merge", "rt_clo_map_merge"]
+    elif al_equal(name, "map-fold"):
+        return [3, "rt_b_map_fold", "rt_clo_map_fold"]
     elif al_equal(name, "monitor"):
         return [1, "rt_b_monitor", "rt_clo_monitor"]
     elif al_equal(name, "mmap-file"):

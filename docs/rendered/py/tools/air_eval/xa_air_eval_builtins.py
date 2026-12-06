@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 85 fns, 0 structs | 34 effectful]
+# [Alien pure view (python) | 88 fns, 0 structs | 39 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -540,6 +540,8 @@ def xaire_builtin_rt_alias(bname: str) -> str | None:
             return "rt_b_map_from_pairs"
         case "map-merge":
             return "rt_b_map_merge"
+        case "map-fold":
+            return "rt_b_map_fold"
         case "str":
             return "rt_b_str"
         case "format-sexp":
@@ -791,6 +793,7 @@ def xaire_restore_try_st(tf: XaaeAnyList, outer_cstk: XaaeAnyList, nastk: XaaeAr
     ]
 
 # Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
+# !caps: (!io !try)
 def xaire_unwind_trap_frame(trap_res: XaaeAnyList, tf: XaaeAnyList, outer_cstk: XaaeAnyList, st: XaaeState):
     ua = xaire_unwind_arenas_to(xaire_st_astk(st), nth(11, tf), xaire_st_dgen(st))
     nastk = head(ua)
@@ -800,6 +803,7 @@ def xaire_unwind_trap_frame(trap_res: XaaeAnyList, tf: XaaeAnyList, outer_cstk: 
     return xaire_return_rvals([err_vec], nth(7, tf), nth(9, tf), st_out)
 
 # Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
+# !caps: (!io !try)
 def xaire_unwind_trap(res: XaaeAnyList, st: XaaeState):
     if (pairp(res) and al_eq(head(res), sym("trap")) and (not al_equal(nth(1, res), "fuel"))):
         tf, outer_cstk = xaire_find_try_frame(xaire_st_cstk(st))
@@ -812,6 +816,7 @@ def xaire_unwind_trap(res: XaaeAnyList, st: XaaeState):
 
 # Delivers runtime/builtin return values to the current call's destinations, or directly
 # to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
+# !caps: (!io !try)
 def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     fn = xaire_st_fn(st)
     blk = xaire_st_blk(st)
@@ -856,6 +861,14 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
                     v0 = (head(rvals1) if pairp(rvals1) else None)
                     ok_vec = xaire_wrap_arena([sym("ok"), v0], nastk)
                     return xaire_return_rvals([ok_vec], nth(7, fr), nth(9, fr), st_out)
+            elif al_eq(head(fr), sym("fold-frame")):
+                st_out = xaire_restore_try_st(fr, tail(cstk), xaire_st_astk(st), dgen, st)
+                acc_v = (head(rvals1) if pairp(rvals1) else None)
+                rem_es = nth(13, fr)
+                if (rem_es is None):
+                    return xaire_return_rvals([acc_v], nth(7, fr), nth(9, fr), st_out)
+                else:
+                    return xaire_step_map_fold(nth(12, fr), acc_v, rem_es, nth(7, fr), nth(9, fr), st_out)
             elif (okrg is None):
                 return xaire_unwind_trap(rvals1, st)
             elif al_eq(head(fr), sym("root-rg")):
@@ -971,7 +984,7 @@ def xaire_raw_struct_set(addr: Any, hk: int, idx_v: Any, rep_v: Any, opname: str
 
 # Executes rt_b_vec_set / rt_fbip_vec_set / rt_b_put with virtual-heap state updates for raw-struct hrefs,
 # delegating all other receivers to xaire-call-rt.
-# !caps: !try
+# !caps: (!io !try)
 def xaire_exec_vec_set_or_put(rname: str, vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     if al_num_eq(xaire_list_len(vals), 3):
         okd, dv = xaire_deref_live_href(nth(0, vals), xaire_st_dgen(st), xaire_st_agen(st))
@@ -1008,7 +1021,7 @@ def xaire_exec_vec_set_or_put(rname: str, vals: XaaeAnyList, dsts: XaaeAnyList, 
             return xaire_return_rvals(rvals, dsts, is_tail, st)
 
 # Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
-# !caps: !io
+# !caps: (!io !try)
 def xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     if (not al_num_eq(xaire_list_len(vals), 1)):
         return (None, [sym("trap"), "arity", "rt_b_write_stdout expects 1 arg"])
@@ -1091,6 +1104,91 @@ def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: X
                 return (True, res)
             else:
                 return xaire_unwind_trap(res, st_try)
+
+# Unboxes `(orig-key . val)` entry pairs from a host map for `rt_b_map_fold`.
+# local
+def xaire_map_fold_orig_pairs(es: XaaePairList[Any, Any], acc: XaaePairList[Any, Any]) -> XaaePairList[Any, Any]:
+    if (es is None):
+        return reverse(acc)
+    else:
+        e = head(es)
+        return xaire_map_fold_orig_pairs(tail(es), cons(cons(xaire_mkv_key(head(e), tail(e)), xaire_mkv_val(tail(e))), acc))
+
+# Pushes a `'fold-frame` continuation for remaining entries and invokes `(fn acc k v)` on the head entry.
+# local
+# !caps: (!io !try)
+def xaire_step_map_fold(clo_v: Any, acc_v: Any, entries: XaaePairList[Any, Any], dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
+    e = head(entries)
+    nfid = xaire_st_nfid(st)
+    astk = xaire_st_astk(st)
+    ff = [
+        sym("fold-frame"),
+        xaire_st_fn(st),
+        xaire_st_blk(st),
+        xaire_st_pc(st),
+        xaire_st_env(st),
+        xaire_st_cfid(st),
+        xaire_st_cur_clo(st),
+        dsts,
+        None,
+        is_tail,
+        xaire_st_kstk(st),
+        xaire_list_len(astk),
+        clo_v,
+        tail(entries)
+    ]
+    st_fold = [
+        xaire_st_fn(st),
+        xaire_st_blk(st),
+        xaire_st_pc(st),
+        xaire_st_env(st),
+        cons(ff, xaire_st_cstk(st)),
+        xaire_st_kstk(st),
+        astk,
+        xaire_st_ngen(st),
+        xaire_st_dgen(st),
+        xaire_st_agen(st),
+        xaire_st_mem(st),
+        xaire_st_hp(st),
+        xaire_st_tc(st),
+        xaire_st_fuel(st),
+        xaire_st_cyc(st),
+        xaire_st_data(st),
+        xaire_st_fmap(st),
+        xaire_st_chkf(st),
+        (nfid + 1),
+        nfid,
+        xaire_st_asize(st),
+        xaire_st_cur_clo(st)
+    ]
+    return xaire_exec_clo_call(clo_v, [acc_v, head(e), tail(e)], None, True, st_fold)
+
+# Executes `rt_b_map_fold` / `__xa_b_map-fold`: validates closure and map before folding entries via `'fold-frame`.
+# !caps: (!io !try)
+def xaire_exec_map_fold(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
+    if (not al_num_eq(xaire_list_len(vals), 3)):
+        return (None, [sym("trap"), "arity", "rt_b_map_fold expects 3 args"])
+    else:
+        clo_v = nth(0, vals)
+        init_v = nth(1, vals)
+        map_v = nth(2, vals)
+        okc, dc = xaire_deref(clo_v, xaire_st_dgen(st))
+        if (okc is None):
+            return (None, dc)
+        elif (not al_truthy(xaire_tag_head_p(dc, sym("xaire-clo")))):
+            return (None, [sym("trap"), "type", "Expected function"])
+        else:
+            okm, dm = xaire_deref_mem(map_v, xaire_st_dgen(st), xaire_st_mem(st))
+            if (okm is None):
+                return (None, dm)
+            elif (not mapp(dm)):
+                return (None, [sym("trap"), "type", "Expected map\n"])
+            else:
+                entries = xaire_map_fold_orig_pairs(xaire_map_entries(dm), None)
+                if (entries is None):
+                    return xaire_return_rvals([init_v], dsts, is_tail, st)
+                else:
+                    return xaire_step_map_fold(clo_v, init_v, entries, dsts, is_tail, st)
 
 # Evaluates `rt_b_force` by invoking the future's wrapped closure thunk in either tail or non-tail position.
 # !caps: (!io !try)
@@ -1204,6 +1302,8 @@ def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, i
                 return xaire_exec_write_stdout(bargs, dsts, is_tail, st)
             elif al_equal(cname, "xa-try"):
                 return xaire_exec_xa_try(bargs, dsts, is_tail, st)
+            elif al_equal(cname, "map-fold"):
+                return xaire_exec_map_fold(bargs, dsts, is_tail, st)
             elif al_equal(cname, "force"):
                 return xaire_exec_force(bargs, dsts, is_tail, st)
             elif al_equal(cname, "vec-set"):
@@ -2607,7 +2707,7 @@ def xaire_exec_h_calls(inst: XaaeAnyList, st: XaaeState):
                                 lambda oka, fargs:
                                     ((None, fargs) if (oka is None) else xaire_exec_clo_call(head(vals), fargs, dsts, None, st))
                             )(*(xaire_flatten_apply_args(tail(vals), dgen, mem, None)))
-                        ) if al_equal(rname, "rt_b_apply") else (xaire_exec_write_stdout(vals, dsts, None, st) if al_equal(rname, "rt_b_write_stdout") else (xaire_exec_xa_try(vals, dsts, None, st) if al_equal(rname, "rt_b_xa_try") else (xaire_exec_force(vals, dsts, None, st) if al_equal(rname, "rt_b_force") else (xaire_exec_vec_set_or_put(rname, vals, dsts, None, st) if (al_equal(rname, "rt_b_vec_set") or
+                        ) if al_equal(rname, "rt_b_apply") else (xaire_exec_write_stdout(vals, dsts, None, st) if al_equal(rname, "rt_b_write_stdout") else (xaire_exec_xa_try(vals, dsts, None, st) if al_equal(rname, "rt_b_xa_try") else (xaire_exec_map_fold(vals, dsts, None, st) if al_equal(rname, "rt_b_map_fold") else (xaire_exec_force(vals, dsts, None, st) if al_equal(rname, "rt_b_force") else (xaire_exec_vec_set_or_put(rname, vals, dsts, None, st) if (al_equal(rname, "rt_b_vec_set") or
                             al_equal(rname, "rt_fbip_vec_set") or
                             al_equal(rname, "rt_b_put")) else (
                             lambda okr, rvals:
@@ -2623,7 +2723,7 @@ def xaire_exec_h_calls(inst: XaaeAnyList, st: XaaeState):
                                             )
                                     )(*(xaire_bind_dsts_loop(dsts, rvals, env, facts, chkf, dgen, mem, nth(1, fn))))
                                 )
-                        )(*(xaire_call_rt(rname, vals, st)))))))))))
+                        )(*(xaire_call_rt(rname, vals, st))))))))))))
                 )(*(xaire_eval_ops(tail(args), env, mdata, vt)))
         )(nth(1, nth(0, args)), fmap.get(nth(1, nth(0, args))))
     ) if al_equal(__xar_k, sym("call.rt")) else ((
@@ -3601,7 +3701,7 @@ def xaire_term_ret(term: XaaeAnyList, st: XaaeState):
                                                                 lambda rgs:
                                                                     (
                                                                         xaire_return_rvals(rvals, None, True, st)
-                                                                        if al_eq(head(fr), sym("try-frame"))
+                                                                        if (al_eq(head(fr), sym("try-frame")) or al_eq(head(fr), sym("fold-frame")))
                                                                         else (
                                                                             lambda okrg, rvals1:
                                                                                 ((None, rvals1) if (okrg is None) else ((None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None))) if al_eq(head(fr), sym("root-rg")) else (
@@ -3728,12 +3828,12 @@ def xaire_term_tailcall_rt(term: XaaeAnyList, st: XaaeState):
                                             lambda oka, fargs:
                                                 ((None, fargs) if (oka is None) else xaire_exec_clo_call(head(vals), fargs, None, True, st1))
                                         )(*(xaire_flatten_apply_args(tail(vals), dgen, mem, None)))
-                                    ) if al_equal(rname, "rt_b_apply") else (xaire_exec_write_stdout(vals, None, True, st1) if al_equal(rname, "rt_b_write_stdout") else (xaire_exec_xa_try(vals, None, True, st1) if al_equal(rname, "rt_b_xa_try") else (xaire_exec_force(vals, None, True, st1) if al_equal(rname, "rt_b_force") else (xaire_exec_vec_set_or_put(rname, vals, None, True, st1) if (al_equal(rname, "rt_b_vec_set") or
+                                    ) if al_equal(rname, "rt_b_apply") else (xaire_exec_write_stdout(vals, None, True, st1) if al_equal(rname, "rt_b_write_stdout") else (xaire_exec_xa_try(vals, None, True, st1) if al_equal(rname, "rt_b_xa_try") else (xaire_exec_map_fold(vals, None, True, st1) if al_equal(rname, "rt_b_map_fold") else (xaire_exec_force(vals, None, True, st1) if al_equal(rname, "rt_b_force") else (xaire_exec_vec_set_or_put(rname, vals, None, True, st1) if (al_equal(rname, "rt_b_vec_set") or
                                         al_equal(rname, "rt_fbip_vec_set") or
                                         al_equal(rname, "rt_b_put")) else (
                                         lambda okr, rvals:
                                             ((None, rvals) if (okr is None) else xaire_return_rvals(rvals, None, True, st1))
-                                    )(*(xaire_call_rt(rname, vals, st1)))))))))))
+                                    )(*(xaire_call_rt(rname, vals, st1))))))))))))
                             )(*(xaire_eval_ops(tail(args), env, mdata, vt)))
                     )(nth(1, nth(0, args)), fmap.get(nth(1, nth(0, args))), xaire_push_tail_rg(rg, st))
                 )

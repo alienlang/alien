@@ -1181,7 +1181,18 @@ fn xa_air_rt_w1d_poly_part_03() -> Val {
                                 sym("if"),
                                 vec![sym("=="), vec![sym("load"), sym("i64"), sym("op"), 8], 0],
                                 vec![sym("ret"), 1],
-                                vec![sym("tailcall"), "rt_w1d_has_nan_eq", sym("w")]
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("r"),
+                                            sym("i64"),
+                                            vec![sym("call"), "rt_w1d_hnode_no_nan", vec![sym("load"), sym("val"), sym("op"), 16]]
+                                        ]
+                                    ],
+                                    vec![sym("if"), vec![sym("!="), sym("r"), 2], vec![sym("ret"), sym("r")]],
+                                    vec![sym("tailcall"), "rt_w1d_has_nan_eq", sym("w")]
+                                ]
                             ]
                         ],
                         vec![
@@ -2474,18 +2485,18 @@ fn xa_air_rt_w1d_eq_rec_piece_2() -> Val {
                     vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
                     vec![
                         sym("tailcall"),
-                        "rt_w1d_hnode_subset_sb",
+                        "rt_w1d_hnode_eq_sb",
                         vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("pa_i")], 16],
-                        sym("cb"),
+                        vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("pb_i")], 16],
                         sym("nrem"),
                         sym("slim")
                     ]
                 ],
                 vec![
                     sym("tailcall"),
-                    "rt_w1d_hnode_subset",
+                    "rt_w1d_hnode_eq",
                     vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("pa_i")], 16],
-                    sym("cb"),
+                    vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("pb_i")], 16],
                     sym("nrem"),
                     sym("slim")
                 ]

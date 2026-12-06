@@ -325,6 +325,7 @@
     (xa-try (xae-b-xa-try arg-vals genv))
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
     (pfold (xae-b-pfold arg-vals genv))
+    (map-fold (xae-b-map-fold arg-vals genv))
     (force (xae-b-force arg-vals genv))
     ((strbuf-new strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
       strbuf-push-i64! strbuf-push-backref! strbuf-to-str strbuf-clear! strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
@@ -390,7 +391,7 @@
                  strbuf-new strbufp strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
                  strbuf-push-i64! strbuf-push-backref! strbuf-to-str strbuf-clear!
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
-                 map-from-pairs map-merge
+                 map-from-pairs map-merge map-fold
                  f64-vec-from-list f64-vec-len f64-vec-ref f64-vec-set f64-vec-dot
                  f64-vec-add f64-vec-mul f64-vec-scale f64-vec-sum f64-vecp f64-vec-axpy
                  i64-vec-make i64-vec-from-list i64-vec-len i64-vec-ref i64-vec-set

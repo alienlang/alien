@@ -218,7 +218,7 @@
     ("map-put" "rt_b_map_put") ("put" "rt_b_put") ("len" "rt_b_len") ("at" "rt_b_at") ("elt" "rt_b_elt")
     ("append" "rt_b_append") ("assoc" "rt_b_assoc") ("member" "rt_b_member")
     ("map-keys" "rt_b_map_keys") (("del" "map-del") "rt_b_map_del")
-    ("map-from-pairs" "rt_b_map_from_pairs") ("map-merge" "rt_b_map_merge")
+    ("map-from-pairs" "rt_b_map_from_pairs") ("map-merge" "rt_b_map_merge") ("map-fold" "rt_b_map_fold")
     ("str" "rt_b_str") ("format-sexp" "rt_b_format_sexp") ("format-program" "rt_b_format_program")
     ("parse-lisp" "rt_b_parse_lisp") ("number-to-string" "rt_b_number_to_string")
     ("symbol-to-string" "rt_b_symbol_to_string") ("sha256" "rt_b_sha256") ("hmac-sha256" "rt_b_hmac_sha256")
@@ -359,7 +359,7 @@
         (xaire-st-asize st) (nth 6 tf)))
 
 ;; Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
-(def xaire-unwind-trap-frame ((trap-res xaae-any-list) (tf xaae-any-list) (outer-cstk xaae-any-list) (st xaae-state))
+(def xaire-unwind-trap-frame ((trap-res xaae-any-list) (tf xaae-any-list) (outer-cstk xaae-any-list) (st xaae-state)) (!io !try)
   (let* ((ua (xaire-unwind-arenas-to (xaire-st-astk st) (nth 11 tf) (xaire-st-dgen st)))
          (nastk (car ua))
          (ndgen (cdr ua))
@@ -368,7 +368,7 @@
     (xaire-return-rvals (list err-vec) (nth 7 tf) (nth 9 tf) st-out)))
 
 ;; Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
-(def xaire-unwind-trap ((res xaae-any-list) (st xaae-state))
+(def xaire-unwind-trap ((res xaae-any-list) (st xaae-state)) (!io !try)
   (if (and (pairp res) (eq (car res) 'trap) (not (equal (nth 1 res) "fuel")))
     (bind (tf outer-cstk) (xaire-find-try-frame (xaire-st-cstk st))
       (if (null tf)
@@ -378,7 +378,7 @@
 
 ;; Delivers runtime/builtin return values to the current call's destinations, or directly
 ;; to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
-(def xaire-return-rvals ((rvals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state))
+(def xaire-return-rvals ((rvals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
   (let ((fn (xaire-st-fn st))
         (blk (xaire-st-blk st))
         (pc (xaire-st-pc st))
@@ -411,6 +411,13 @@
                           (v0 (if (pairp rvals1) (car rvals1) nil))
                           (ok-vec (xaire-wrap-arena (vec 'ok v0) nastk)))
                      (xaire-return-rvals (list ok-vec) (nth 7 fr) (nth 9 fr) st-out))))
+                ((eq (car fr) 'fold-frame)
+                 (let* ((st-out (xaire-restore-try-st fr (cdr cstk) (xaire-st-astk st) dgen st))
+                        (acc-v (if (pairp rvals1) (car rvals1) nil))
+                        (rem-es (nth 13 fr)))
+                   (if (null rem-es)
+                     (xaire-return-rvals (list acc-v) (nth 7 fr) (nth 9 fr) st-out)
+                     (xaire-step-map-fold (nth 12 fr) acc-v rem-es (nth 7 fr) (nth 9 fr) st-out))))
                 ((null okrg) (xaire-unwind-trap rvals1 st))
                 ((eq (car fr) 'root-rg)
                  (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
@@ -480,7 +487,7 @@
 
 ;; Executes rt_b_vec_set / rt_fbip_vec_set / rt_b_put with virtual-heap state updates for raw-struct hrefs,
 ;; delegating all other receivers to xaire-call-rt.
-(def xaire-exec-vec-set-or-put ((rname str) (vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) !try
+(def xaire-exec-vec-set-or-put ((rname str) (vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
   (if (= (xaire-list-len vals) 3)
     (bind (okd dv) (xaire-deref-live-href (nth 0 vals) (xaire-st-dgen st) (xaire-st-agen st))
       (cond
@@ -500,7 +507,7 @@
       (if (null okr) (values nil rvals) (xaire-return-rvals rvals dsts is-tail st)))))
 
 ;; Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
-(def xaire-exec-write-stdout ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) !io
+(def xaire-exec-write-stdout ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
   (if (not (= (xaire-list-len vals) 1))
     (values nil (list 'trap "arity" "rt_b_write_stdout expects 1 arg"))
     (bind (okd dv) (xaire-deref (nth 0 vals) (xaire-st-dgen st))
@@ -561,6 +568,56 @@
                (if (not (null okc))
                  (values t res)
                  (xaire-unwind-trap res st-try))))))))))
+
+;; Unboxes `(orig-key . val)` entry pairs from a host map for `rt_b_map_fold`.
+(def- xaire-map-fold-orig-pairs ((es (xaae-pair-list any any)) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
+  (if (null es)
+    (reverse acc)
+    (let ((e (car es)))
+      (xaire-map-fold-orig-pairs (cdr es)
+        (cons (cons (xaire-mkv-key (car e) (cdr e)) (xaire-mkv-val (cdr e))) acc)))))
+
+;; Pushes a `'fold-frame` continuation for remaining entries and invokes `(fn acc k v)` on the head entry.
+(def- xaire-step-map-fold ((clo-v any) (acc-v any) (entries (xaae-pair-list any any))
+                           (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (let* ((e (car entries))
+         (nfid (xaire-st-nfid st))
+         (astk (xaire-st-astk st))
+         (ff (list 'fold-frame
+                   (xaire-st-fn st) (xaire-st-blk st) (xaire-st-pc st) (xaire-st-env st)
+                   (xaire-st-cfid st) (xaire-st-cur-clo st) dsts nil is-tail
+                   (xaire-st-kstk st) (xaire-list-len astk) clo-v (cdr entries)))
+         (st-fold (vec (xaire-st-fn st) (xaire-st-blk st) (xaire-st-pc st) (xaire-st-env st)
+                       (cons ff (xaire-st-cstk st)) (xaire-st-kstk st) astk
+                       (xaire-st-ngen st) (xaire-st-dgen st) (xaire-st-agen st)
+                       (xaire-st-mem st) (xaire-st-hp st) (xaire-st-tc st)
+                       (xaire-st-fuel st) (xaire-st-cyc st)
+                       (xaire-st-data st) (xaire-st-fmap st) (xaire-st-chkf st)
+                       (+ nfid 1) nfid (xaire-st-asize st) (xaire-st-cur-clo st))))
+    (xaire-exec-clo-call clo-v (list acc-v (car e) (cdr e)) nil t st-fold)))
+
+;; Executes `rt_b_map_fold` / `__xa_b_map-fold`: validates closure and map before folding entries via `'fold-frame`.
+(def xaire-exec-map-fold ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 3))
+    (values nil (list 'trap "arity" "rt_b_map_fold expects 3 args"))
+    (let ((clo-v (nth 0 vals))
+          (init-v (nth 1 vals))
+          (map-v (nth 2 vals)))
+      (bind (okc dc) (xaire-deref clo-v (xaire-st-dgen st))
+        (cond
+          ((null okc) (values nil dc))
+          ((not (xaire-tag-head-p dc 'xaire-clo))
+           (values nil (list 'trap "type" "Expected function")))
+          (t
+           (bind (okm dm) (xaire-deref-mem map-v (xaire-st-dgen st) (xaire-st-mem st))
+             (cond
+               ((null okm) (values nil dm))
+               ((not (mapp dm)) (values nil (list 'trap "type" "Expected map\n")))
+               (t
+                (let ((entries (xaire-map-fold-orig-pairs (xaire-map-entries dm) nil)))
+                  (if (null entries)
+                    (xaire-return-rvals (list init-v) dsts is-tail st)
+                    (xaire-step-map-fold clo-v init-v entries dsts is-tail st))))))))))))
 
 ;; Evaluates `rt_b_force` by invoking the future's wrapped closure thunk in either tail or non-tail position.
 (def xaire-exec-force ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
@@ -650,6 +707,7 @@
              (cond
                ((equal cname "write-stdout") (xaire-exec-write-stdout bargs dsts is-tail st))
                ((equal cname "xa-try") (xaire-exec-xa-try bargs dsts is-tail st))
+               ((equal cname "map-fold") (xaire-exec-map-fold bargs dsts is-tail st))
                ((equal cname "force") (xaire-exec-force bargs dsts is-tail st))
                ((equal cname "vec-set") (xaire-exec-vec-set-or-put "rt_b_vec_set" bargs dsts is-tail st))
                ((equal cname "put") (xaire-exec-vec-set-or-put "rt_b_put" bargs dsts is-tail st))
@@ -1418,6 +1476,8 @@
                 (xaire-exec-write-stdout vals dsts nil st))
                ((equal rname "rt_b_xa_try")
                 (xaire-exec-xa-try vals dsts nil st))
+               ((equal rname "rt_b_map_fold")
+                (xaire-exec-map-fold vals dsts nil st))
                ((equal rname "rt_b_force")
                 (xaire-exec-force vals dsts nil st))
                ((or (equal rname "rt_b_vec_set") (equal rname "rt_fbip_vec_set") (equal rname "rt_b_put"))
@@ -2003,7 +2063,7 @@
             (values nil (cons 'done (xaire-reify-mem-list rvals mem dgen nil)))
             (let* ((fr (car cstk))
                    (rgs (nth 8 fr)))
-              (if (eq (car fr) 'try-frame)
+              (if (or (eq (car fr) 'try-frame) (eq (car fr) 'fold-frame))
                 (xaire-return-rvals rvals nil t st)
                 (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
                   (cond
@@ -2071,6 +2131,8 @@
                  (xaire-exec-write-stdout vals nil t st1))
                 ((equal rname "rt_b_xa_try")
                  (xaire-exec-xa-try vals nil t st1))
+                ((equal rname "rt_b_map_fold")
+                 (xaire-exec-map-fold vals nil t st1))
                 ((equal rname "rt_b_force")
                  (xaire-exec-force vals nil t st1))
                 ((or (equal rname "rt_b_vec_set") (equal rname "rt_fbip_vec_set") (equal rname "rt_b_put"))

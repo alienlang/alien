@@ -1348,7 +1348,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return 0
 		} else if alEqual(nm, "rt_b_monotonic_ns") {
 			return 0
-		} else if alEqual(nm, "rt_b_map_put") {
+		} else if (alEqual(nm, "rt_b_map_put") || alEqual(nm, "rt_b_map_fold")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_mapp") ||
 			alEqual(nm, "rt_b_map_len") ||

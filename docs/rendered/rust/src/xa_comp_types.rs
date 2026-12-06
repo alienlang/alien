@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1756,7 +1756,8 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                     ((argc == 2) &&
                         ((hn == "map-merge") ||
                             ((idx == 0) && al_truthy(&(xa_str_in(hn, "map-get", "get", "map-has", "map-del", "del")))))) ||
-                    ((argc == 3) && (idx == 0) && al_truthy(&(xa_str_in(hn, "map-put", "map-get-or", "get-or"))))) {
+                    ((argc == 3) && (idx == 0) && al_truthy(&(xa_str_in(hn, "map-put", "map-get-or", "get-or")))) ||
+                    ((argc == 3) && (idx == 2) && (hn == "map-fold"))) {
                     "map"
                 } else {
                     0

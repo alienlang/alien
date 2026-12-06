@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 63 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,13 +40,105 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def xa_gtyp_eval_ho_bi(hn, argc, args_orig, arg_vals, env, state, dyn):
     return xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn))
 
+# Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
+# enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+# local
+def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
+    gid = tail(dyn)
+    uk = ["uv", gid]
+    uv = ["uv", (gid + 1)]
+    uacc = ["uv", (gid + 2)]
+    uret = ["uv", (gid + 3)]
+    fexp = ["fn", [uacc, uk, uv], uret]
+    dyn0 = cons(head(dyn), (gid + 4))
+    tm = xa_gtyp_vn_unindex(xa_gtyp_deref(nth(2, arg_vals), head(dyn0)))
+    is_gmap = (
+        pairp(tm) and
+        ((al_equal(head(tm), "g") or al_equal(head(tm), "m")) and al_equal(nth(1, tm), "map"))
+    )
+    is_unk_m = (
+        True
+        if (tm is None)
+        else (
+            True
+            if al_equal(tm, "map")
+            else (True if (pairp(tm) and al_equal(head(tm), "uv")) else xa_gtrec_term_p(tm))
+        )
+    )
+    dyn1 = (cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, head(dyn0))), tail(dyn0)) if al_truthy(is_unk_m) else (dyn0 if (al_truthy(is_gmap) or al_equal(tm, "__err__")) else raise_err(("Type error in " + (state[0] + (": argument to map-fold expected map, got " + xa_gtyp_fmt_eval(tm, head(dyn0), None)))))))
+    mexp = (["g", "map", [uk, uv]] if al_truthy(is_gmap) else None)
+    exps = [fexp, uacc, mexp]
+    dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1)
+    _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2)
+    dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2)
+    ft = xa_gtyp_deref(nth(0, arg_vals), head(dyn3))
+    _efok = (
+        xa_gtyp_chk_call_eff_allowed(hn, xa_gtyp_fn_eff(ft), state)
+        if (pairp(ft) and al_equal(head(ft), "fn"))
+        else True
+    )
+    tinit = xa_gtyp_own_uv_or_nil(xa_gtyp_resolve_eval(uacc, head(dyn3), None), (gid + 2))
+    tret = xa_gtyp_own_uv_or_nil(xa_gtyp_resolve_eval(uret, head(dyn3), None), (gid + 3))
+    dyn4 = (
+        (
+            lambda gid4:
+                (
+                    lambda uret2:
+                        (
+                            lambda rk:
+                                (
+                                    lambda rv:
+                                        (
+                                            lambda fexp2:
+                                                (
+                                                    lambda f0:
+                                                        (
+                                                            lambda dyn4a:
+                                                                (
+                                                                    xa_gtyp_refine_lambda_args(hn, [f0], [nth(0, arg_vals)], [fexp2], env, state, dyn4a)
+                                                                    if (pairp(f0) and symbolp(head(f0)) and al_equal(str(head(f0)), "lambda"))
+                                                                    else xa_gtyp_chk_arg_pairs(hn, [nth(0, arg_vals)], [fexp2], state, dyn4a)
+                                                                )
+                                                        )(cons(head(dyn3), (gid4 + 1)))
+                                                )(nth(0, args_orig))
+                                        )(["fn", [tret, rk, rv], uret2])
+                                )(xa_gtyp_resolve_eval(uv, head(dyn3), None))
+                        )(xa_gtyp_resolve_eval(uk, head(dyn3), None))
+                )(["uv", gid4])
+        )(tail(dyn3))
+        if ((not (tret is None)) and (not al_equal(tret, "__err__")))
+        else dyn3
+    )
+    if al_equal(tinit, "__err__"):
+        return cons(tret, dyn4)
+    elif al_equal(tret, "__err__"):
+        return cons(tinit, dyn4)
+    elif (tinit is None):
+        return cons((None if al_truthy(xa_gtyp_claim_bot_p([tret], head(dyn4))) else tret), dyn4)
+    elif (tret is None):
+        return cons((None if al_truthy(xa_gtyp_claim_bot_p([tinit], head(dyn4))) else tinit), dyn4)
+    else:
+        ur = xa_gtyp_unify_one(tinit, tret, dyn4)
+        if al_truthy(head(ur)):
+            dyn5 = tail(ur)
+            return cons(xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5)
+        else:
+            ur2 = xa_gtyp_unify_one(tret, tinit, dyn4)
+            if al_truthy(head(ur2)):
+                dyn5 = tail(ur2)
+                return cons(xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5)
+            else:
+                return cons(["u", tinit, tret], dyn4)
+
 # Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-# `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
+# `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 # `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 # effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 # its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
 def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
-    if (al_equal(hn, "funcall") and pairp(arg_vals)):
+    if (al_equal(hn, "map-fold") and al_equal(argc, 3)):
+        return xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn)
+    elif (al_equal(hn, "funcall") and pairp(arg_vals)):
         _sl0 = (xa_gtyp_chk_strict_lam_args([head(args_orig)], None, state, dyn) if pairp(args_orig) else True)
         return xa_gtyp_call_fn_type(
             "funcall",

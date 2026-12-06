@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 22 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -8123,6 +8123,123 @@ def xa_air_rt_w1d_hamt_part_35():
         ]
     ]
 
+# Part 36 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-map-routines:
+# `rt_w1d_hnode_fold` and `rt_b_map_fold` (unordered zero-allocation HAMT traversal).
+# local
+def xa_air_rt_w1d_hamt_part_36():
+    return [
+        [
+            sym("routine"),
+            "rt_w1d_hnode_fold",
+            [[sym("hn"), sym("val")], [sym("fn"), sym("val")], [sym("acc"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("ns"),
+                        sym("i64"),
+                        [
+                            sym("shr"),
+                            [
+                                sym("-"),
+                                [
+                                    sym("shr"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5]], 0],
+                                    8
+                                ],
+                                16
+                            ],
+                            3
+                        ]
+                    ],
+                    [sym("cur"), sym("val"), sym("acc")],
+                    [sym("i"), sym("i64"), 0]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("ns"), 1]]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("ns")],
+                    [
+                        sym("let*"),
+                        [
+                            [
+                                sym("el"),
+                                sym("val"),
+                                [
+                                    sym("loadx"),
+                                    sym("val"),
+                                    [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5]],
+                                    sym("i"),
+                                    8,
+                                    16
+                                ]
+                            ],
+                            [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("and"), sym("ew"), 7], 1],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("pp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("ew"), 1]]],
+                                    [sym("k"), sym("val"), [sym("load"), sym("val"), sym("pp"), 8]],
+                                    [sym("v"), sym("val"), [sym("load"), sym("val"), sym("pp"), 16]]
+                                ],
+                                [sym("set!"), sym("cur"), [sym("call-clo"), sym("fn"), sym("cur"), sym("k"), sym("v")]]
+                            ],
+                            [sym("set!"), sym("cur"), [sym("call"), "rt_w1d_hnode_fold", sym("el"), sym("fn"), sym("cur")]]
+                        ]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ],
+                [sym("ret"), sym("cur")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_map_fold",
+            [[sym("fn"), sym("val")], [sym("init"), sym("val")], [sym("m"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("fn")], 7], 4],
+                [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [None]]]
+            ],
+            [
+                sym("let"),
+                [[sym("wm"), sym("i64"), [sym("val->i64"), sym("m")]]],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("wm"), 7], 5],
+                    [sym("progn"), [sym("call-void"), "rt_err_not_map"], [sym("ret"), [None]]]
+                ],
+                [
+                    sym("let"),
+                    [[sym("mp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("wm"), 5]]]],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), [sym("load"), sym("i64"), sym("mp"), 0], 248], 168],
+                        [sym("progn"), [sym("call-void"), "rt_err_not_map"], [sym("ret"), [None]]]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("root"), sym("val"), [sym("load"), sym("val"), sym("mp"), 16]]],
+                        [sym("if"), [sym("=="), [sym("val->i64"), sym("root")], 7], [sym("ret"), sym("init")]],
+                        [sym("tailcall"), "rt_w1d_hnode_fold", sym("root"), sym("fn"), sym("init")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
 # Returns Wave 1 Data persistent 32-way HAMT map routines, structural hashing,
 # FBIP in-place map updates, and total-order key sorting/range-lookup primitives.
 def xa_air_rt_w1d_map_routines():
@@ -8149,7 +8266,8 @@ def xa_air_rt_w1d_map_routines():
             xa_air_rt_w1d_hamt_part_32(),
             xa_air_rt_w1d_hamt_part_33(),
             xa_air_rt_w1d_hamt_part_34(),
-            xa_air_rt_w1d_hamt_part_35()
+            xa_air_rt_w1d_hamt_part_35(),
+            xa_air_rt_w1d_hamt_part_36()
         ]
     )
 

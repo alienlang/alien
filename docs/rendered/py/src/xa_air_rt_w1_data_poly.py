@@ -1112,7 +1112,18 @@ def xa_air_rt_w1d_poly_part_03():
                                 sym("if"),
                                 [sym("=="), [sym("load"), sym("i64"), sym("op"), 8], 0],
                                 [sym("ret"), 1],
-                                [sym("tailcall"), "rt_w1d_has_nan_eq", sym("w")]
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("r"),
+                                            sym("i64"),
+                                            [sym("call"), "rt_w1d_hnode_no_nan", [sym("load"), sym("val"), sym("op"), 16]]
+                                        ]
+                                    ],
+                                    [sym("if"), [sym("!="), sym("r"), 2], [sym("ret"), sym("r")]],
+                                    [sym("tailcall"), "rt_w1d_has_nan_eq", sym("w")]
+                                ]
                             ]
                         ],
                         [
@@ -2285,18 +2296,18 @@ def xa_air_rt_w1d_eq_rec_piece_2():
                     [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
                     [
                         sym("tailcall"),
-                        "rt_w1d_hnode_subset_sb",
+                        "rt_w1d_hnode_eq_sb",
                         [sym("load"), sym("val"), [sym("i64->ptr"), sym("pa_i")], 16],
-                        sym("cb"),
+                        [sym("load"), sym("val"), [sym("i64->ptr"), sym("pb_i")], 16],
                         sym("nrem"),
                         sym("slim")
                     ]
                 ],
                 [
                     sym("tailcall"),
-                    "rt_w1d_hnode_subset",
+                    "rt_w1d_hnode_eq",
                     [sym("load"), sym("val"), [sym("i64->ptr"), sym("pa_i")], 16],
-                    sym("cb"),
+                    [sym("load"), sym("val"), [sym("i64->ptr"), sym("pb_i")], 16],
                     sym("nrem"),
                     sym("slim")
                 ]

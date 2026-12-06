@@ -282,6 +282,7 @@ xar_go_helper_names() ->
         "alList",
         "alGet",
         "alMapGetOr",
+        "alMapFold",
         "alPut",
         "alHas",
         "alDel",
@@ -1577,7 +1578,7 @@ xar_go_render_builtin_expr(Expr, Env, Stbl) ->
                 true -> xar_go_render_iife(Expr, Env, Stbl);
                 false -> ("func() any { if " ++ C ++ " { return " ++ Th ++ " }; return " ++ El ++ " }()")
             end
-        end), ("alAt")(2, "at", "char-code-at", "byte"), ("alVecRef")(2, "vec-ref", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"), ("alVecFromList")(1, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"), ("alVecSum")(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (case al_truthy(xar_str_eq2(Hn, "map-get", "get")) of true -> (N =:= 2); false -> nil end)(xar_t15_go_render_map_read(Hn, Args, Env, Stbl)), (case al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) of true -> (N =:= 3); false -> nil end)(xar_t15_go_render_map_read(Hn, Args, Env, Stbl)), ("alVecGetOr")(3, "vec-get-or", "pvec-get-or"), ("alListHeadOr")(2, "list-head-or"), ("alHas")(2, "map-has", "has"), ("alPut")(3, "map-put", "put"), ("alDel")(2, "map-del", "del"), ("alSub")(3, "slice", "substring", "sub"), ("alLen")(1, "string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"), (xar_str_eq2(Hn, "string-append", "cat"))(begin
+        end), ("alAt")(2, "at", "char-code-at", "byte"), ("alVecRef")(2, "vec-ref", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"), ("alVecFromList")(1, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"), ("alVecSum")(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (case al_truthy(xar_str_eq2(Hn, "map-get", "get")) of true -> (N =:= 2); false -> nil end)(xar_t15_go_render_map_read(Hn, Args, Env, Stbl)), (case al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) of true -> (N =:= 3); false -> nil end)(xar_t15_go_render_map_read(Hn, Args, Env, Stbl)), ("alVecGetOr")(3, "vec-get-or", "pvec-get-or"), ("alListHeadOr")(2, "list-head-or"), ("alHas")(2, "map-has", "has"), ("alMapFold")(3, "map-fold"), ("alPut")(3, "map-put", "put"), ("alDel")(2, "map-del", "del"), ("alSub")(3, "slice", "substring", "sub"), ("alLen")(1, "string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"), (xar_str_eq2(Hn, "string-append", "cat"))(begin
             Vals_2 = xar_go_render_expr_list(Args, Env, Stbl, nil),
             case (Vals_2 =:= nil orelse Vals_2 =:= []) of
                 true -> "\"\"";

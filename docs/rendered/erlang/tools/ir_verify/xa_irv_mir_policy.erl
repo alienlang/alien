@@ -1202,7 +1202,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
             true -> 0;
             false -> case (Nm =:= "rt_b_monotonic_ns") of
                 true -> 0;
-                false -> case (Nm =:= "rt_b_map_put") of
+                false -> case ((Nm =:= "rt_b_map_put") orelse (Nm =:= "rt_b_map_fold")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_mapp") orelse
                         (Nm =:= "rt_b_map_len") orelse

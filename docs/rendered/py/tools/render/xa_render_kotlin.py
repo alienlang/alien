@@ -1313,6 +1313,13 @@ def xar_kt_render_std_builtin(hn: str, args, n: int, env, stbl):
         return ("(" + xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + " + (" + xar_kt_render_expr(head(tail(args)), env, stbl) + " to " + xar_kt_render_expr(head(tail(tail(args))), env, stbl) + "))")
     elif (al_truthy(xar_str_eq2(hn, "del", "map-del")) and al_num_eq(n, 2)):
         return ("(" + xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + " - " + xar_kt_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_equal(hn, "map-fold") and al_num_eq(n, 3)):
+        fn_nm, e1 = xar_kt_env_alloc(sym("mf_fn"), env)
+        init_nm, e2 = xar_kt_env_alloc(sym("mf_init"), e1)
+        map_nm, e3 = xar_kt_env_alloc(sym("mf_map"), e2)
+        acc_nm, e4 = xar_kt_env_alloc(sym("mf_acc"), e3)
+        kv_nm, _e5 = xar_kt_env_alloc(sym("mf_kv"), e4)
+        return ("run { val " + fn_nm + " = " + xar_kt_render_expr(head(args), env, stbl) + "; val " + init_nm + " = " + xar_kt_render_expr(head(tail(args)), env, stbl) + "; val " + map_nm + " = " + xar_kt_render_expr(head(tail(tail(args))), env, stbl) + "; " + map_nm + ".entries.fold(" + init_nm + ") { " + acc_nm + ", " + kv_nm + " -> " + fn_nm + "(" + acc_nm + ", " + kv_nm + ".key, " + kv_nm + ".value) } }")
     elif (al_equal(hn, "string-length") and al_num_eq(n, 1)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".length")
     elif (al_equal(hn, "len") and al_num_eq(n, 1)):

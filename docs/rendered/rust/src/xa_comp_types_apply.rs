@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 63 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -20,13 +20,94 @@ pub fn xa_gtyp_eval_ho_bi(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env
     xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn_))
 }
 
+/// Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
+/// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+// local
+fn xa_gtyp_apply_map_fold(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
+    let gid = tail(dyn_);
+    let uk = vec!["uv", gid];
+    let uv = vec!["uv", (gid + 1)];
+    let uacc = vec!["uv", (gid + 2)];
+    let uret = vec!["uv", (gid + 3)];
+    let fexp = vec!["fn", vec![uacc, uk, uv], uret];
+    let dyn0 = cons(head(dyn_), (gid + 4));
+    let tm = xa_gtyp_vn_unindex(xa_gtyp_deref(nth(2, arg_vals), head(dyn0)));
+    let is_gmap = (pairp(tm) && (((head(tm) == "g") || (head(tm) == "m")) && (nth(1, tm) == "map")));
+    let is_unk_m = if tm.is_none() {
+        true
+    } else {
+        if (tm == "map") {
+            true
+        } else {
+            (if (pairp(tm) && (head(tm) == "uv")) { true } else { xa_gtrec_term_p(tm) })
+        }
+    };
+    let dyn1 = (if al_truthy(&(is_unk_m)) { cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, head(dyn0))), tail(dyn0)) } else { (if (al_truthy(&(is_gmap)) || (tm == "__err__")) { dyn0 } else { panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to map-fold expected map, got ", xa_gtyp_fmt_eval(tm, head(dyn0), None))))) }) });
+    let mexp = (if al_truthy(&(is_gmap)) { vec!["g", "map", vec![uk, uv]] } else { None });
+    let exps = vec![fexp, uacc, mexp];
+    let dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1);
+    let _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2);
+    let dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2);
+    let ft = xa_gtyp_deref(nth(0, arg_vals), head(dyn3));
+    let _efok = if (pairp(ft) && (head(ft) == "fn")) {
+        xa_gtyp_chk_call_eff_allowed(hn, xa_gtyp_fn_eff(ft), state)
+    } else {
+        true
+    };
+    let tinit = xa_gtyp_own_uv_or_nil(xa_gtyp_resolve_eval(uacc, head(dyn3), None), (gid + 2));
+    let tret = xa_gtyp_own_uv_or_nil(xa_gtyp_resolve_eval(uret, head(dyn3), None), (gid + 3));
+    let dyn4 = if ((!tret.is_none()) && (!(tret == "__err__"))) {
+        {
+            let gid4 = tail(dyn3);
+            let uret2 = vec!["uv", gid4];
+            let rk = xa_gtyp_resolve_eval(uk, head(dyn3), None);
+            let rv = xa_gtyp_resolve_eval(uv, head(dyn3), None);
+            let fexp2 = vec!["fn", vec![tret, rk, rv], uret2];
+            let f0 = nth(0, args_orig);
+            let dyn4a = cons(head(dyn3), (gid4 + 1));
+            if (pairp(f0) && symbolp(head(f0)) && (head(f0).to_string() == "lambda")) {
+                xa_gtyp_refine_lambda_args(hn, vec![f0], vec![nth(0, arg_vals)], vec![fexp2], env, state, dyn4a)
+            } else {
+                xa_gtyp_chk_arg_pairs(hn, vec![nth(0, arg_vals)], vec![fexp2], state, dyn4a)
+            }
+        }
+    } else {
+        dyn3
+    };
+    if (tinit == "__err__") {
+        cons(tret, dyn4)
+    } else if (tret == "__err__") {
+        cons(tinit, dyn4)
+    } else if tinit.is_none() {
+        cons((if al_truthy(&(xa_gtyp_claim_bot_p(vec![tret], head(dyn4)))) { None } else { tret }), dyn4)
+    } else if tret.is_none() {
+        cons((if al_truthy(&(xa_gtyp_claim_bot_p(vec![tinit], head(dyn4)))) { None } else { tinit }), dyn4)
+    } else {
+        let ur = xa_gtyp_unify_one(tinit, tret, dyn4);
+        if al_truthy(&(head(ur))) {
+            let dyn5 = tail(ur);
+            cons(xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5)
+        } else {
+            let ur2 = xa_gtyp_unify_one(tret, tinit, dyn4);
+            if al_truthy(&(head(ur2))) {
+                let dyn5 = tail(ur2);
+                cons(xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5)
+            } else {
+                cons(vec!["u", tinit, tret], dyn4)
+            }
+        }
+    }
+}
+
 /// Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-/// `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
+/// `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 /// `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 /// effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 /// its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
 pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
-    if ((hn == "funcall") && pairp(arg_vals)) {
+    if ((hn == "map-fold") && (argc == 3)) {
+        xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn_)
+    } else if ((hn == "funcall") && pairp(arg_vals)) {
         let _sl0 = if pairp(args_orig) {
             xa_gtyp_chk_strict_lam_args(vec![head(args_orig)], None, state, dyn_)
         } else {

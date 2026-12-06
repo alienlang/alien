@@ -976,7 +976,7 @@ function xaBeX64RtFixedArityBHi(rtName, c5) {
         al_equal(rtName, "rt_b_member") ||
         al_equal(rtName, "rt_b_make_pid"))) {
         return 2n;
-      } else if (al_equal(rtName, "rt_b_map_put")) {
+      } else if ((al_equal(rtName, "rt_b_map_put") || al_equal(rtName, "rt_b_map_fold"))) {
         return 3n;
       } else if ((al_equal(rtName, "rt_b_mapp") ||
         al_equal(rtName, "rt_b_map_len") ||

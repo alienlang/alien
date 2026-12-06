@@ -570,7 +570,7 @@
           (equal s "__xa_recv_deadline") (equal s "__xa_recv_mbox_raw")
           (equal s "xa-write-elf-raw") (equal s "xa-try")
           (equal s "error") (equal s "return-val") (equal s "catch-return")
-          (equal s "apply") (equal s "funcall")
+          (equal s "apply") (equal s "funcall") (equal s "map-fold")
           (equal s "sys-argv") (equal s "sys-stat") (equal s "sys-lstat")
           (equal s "sys-readlink") (equal s "sys-getcwd") (equal s "sys-mkdir")
           (equal s "sys-rename") (equal s "sys-unlink") (equal s "sys-time-ns")
