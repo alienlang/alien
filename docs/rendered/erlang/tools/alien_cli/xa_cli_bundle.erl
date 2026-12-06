@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 159 fns, 0 structs | 57 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
 -export([xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1]).
@@ -589,7 +589,7 @@ xac_macro_context(Opts, Compiler) ->
 xac_macro_key(Ctx, Kind, Src) ->
     xac_macro_digest(
         (case (Kind =:= "prog") of
-            true -> "alien-macro-cache-v4\n";
+            true -> "alien-macro-cache-v7\n";
             false -> "alien-macro-cache-v5\n"
         end ++ Kind ++ "\n" ++ al_cdr(Ctx) ++ "\n" ++ Src)
     ).
@@ -826,13 +826,11 @@ xac_macro_run_snapshot(Runner, Entry, Src) ->
         false -> [1, "", al_cdr(St)]
     end.
 
-%% Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
-%% compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
-%% so a later build compiles the original source instead of reusing privacy-losing text.
+%% Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 % local
 % !caps: (!fs !exec !try)
-% -spec xac_macro_program(any(), any(), string(), string()) -> any().
-xac_macro_program(Runner, Ctx, Path, Src) ->
+% -spec xac_macro_program(any(), any(), string(), string(), boolean()) -> any().
+xac_macro_program(Runner, Ctx, Path, Src, Required) ->
     case (Ctx =:= nil orelse Ctx =:= []) of
         true -> xac_macro_run(Runner, "xa-expand-program-source", Path);
         false ->
@@ -841,20 +839,25 @@ xac_macro_program(Runner, Ctx, Path, Src) ->
             case is_list(Hit) of
                 true -> [0, Hit, ""];
                 false ->
-                    R = xac_macro_run_snapshot(Runner, "xa-expand-program-source", Src),
-                    case ((al_nth(0, R) =:= 0) andalso (not al_truthy(xac_macro_nocache_p(al_nth(1, R))))) of
-                        true -> xac_macro_publish(Ctx, Entry, al_nth(1, R));
-                        false -> nil
+                    Skip = xac_macro_entry(Ctx, "skip", xac_macro_key(Ctx, "prog-skip", Src)),
+                    R = case (xac_macro_read(Skip) =:= "skip") of
+                        true -> [1, "", ""];
+                        false -> xac_macro_run_snapshot(Runner, "xa-expand-program-source-cacheable", Src)
                     end,
-                    R
+                    case ((al_nth(0, R) =:= 0) andalso (not al_truthy(string_eq_at(al_nth(1, R), 0, ";; xa-nocache:")))) of
+                        true -> xac_macro_publish(Ctx, Entry, al_nth(1, R)),
+                        R;
+                        false -> case (al_nth(0, R) =:= 0) of
+                            true -> xac_macro_publish(Ctx, Skip, "skip");
+                            false -> nil
+                        end,
+                        case al_truthy(Required) of
+                            true -> xac_macro_run_snapshot(Runner, "xa-expand-program-source", Src);
+                            false -> [1, "", ""]
+                        end
+                    end
             end
     end.
-
-%% Whether an expansion carries the compiler's non-cacheable marker line.
-% local
-% -spec xac_macro_nocache_p(string()) -> boolean().
-xac_macro_nocache_p(Txt) ->
-    string_eq_at(Txt, 0, ";; xa-mod-flat:").
 
 %% Release the staging snapshot of an expansion. It never points at a cache entry.
 % !caps: (!fs !exec !try)
@@ -905,11 +908,9 @@ xac_expand_macro_input(Opts, Runner, SrcPath, Src, Bundle, Required) ->
     end,
     case (al_truthy(Ctx) orelse al_truthy(Required)) of
         true ->
-            R = xac_macro_program(Runner, Ctx, SrcPath, Src),
+            R = xac_macro_program(Runner, Ctx, SrcPath, Src, Required),
             case (al_nth(0, R) =:= 0) of
-                true -> case ((not al_truthy(Required)) andalso
-                    (al_truthy(xac_expanded_has_defmacro_p(al_nth(1, R))) orelse
-                        al_truthy(xac_macro_nocache_p(al_nth(1, R))))) of
+                true -> case ((not al_truthy(Required)) andalso al_truthy(xac_expanded_has_defmacro_p(al_nth(1, R)))) of
                     true -> al_cons(direct, SrcPath);
                     false ->
                         xac_let_ok_with(
@@ -1102,7 +1103,7 @@ xac_do_expand_macros(Opts, SelfDir, T0) ->
                                     false -> nil
                                 end
                             end,
-                            xac_macro_program(al_cons(nil, compiler), Ctx, 'work-path', Src) end),
+                            xac_macro_program(al_cons(nil, compiler), Ctx, 'work-path', Src, true) end),
                                     Ex = case (al_at(Probe, 0) =:= ok) of
                                         true -> al_at(Probe, 1);
                                         false -> [1, "", format_sexp(al_at(Probe, 1))]

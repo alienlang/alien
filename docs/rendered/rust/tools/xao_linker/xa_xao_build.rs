@@ -368,7 +368,7 @@ pub fn xal_unit_needs_mexp_p(src: Val, pmset: Val) -> Val {
 pub fn xal_xme_path(cache_dir: String, comp_key: String, idx: i64, src_sha: String, pre_sha: String) -> String {
     xal_path_join(
         cache_dir,
-        concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme3", idx.to_string(), src_sha, pre_sha]), ".xme")
+        concat("xme_", xal_sha256_multi_hex(vec![comp_key, "xme4", idx.to_string(), src_sha, pre_sha]), ".xme")
     )
 }
 
