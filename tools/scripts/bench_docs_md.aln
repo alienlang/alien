@@ -127,10 +127,10 @@
       (if (null rt-wins)
         (cat "- **Fast Compilation & Native Speed**: " comp-part
              ", with an `-O2` optimizing tier for native steady-state workloads"
-             " ([compile & runtime benchmarks](#compile-time--runtime)).")
+             " ([compile & runtime benchmarks](#1-language)).")
         (cat "- **Fast Compilation & Native Speed**: " comp-part
              "; in steady-state runtime, `-O2` beats " (join-comma-and rt-wins)
-             " ([compile & runtime benchmarks](#compile-time--runtime))."))))
+             " ([compile & runtime benchmarks](#1-language))."))))
 
   ;; Collects positive integer metric values for all non-Alien languages in a list.
   (def- collect-other-code-ints (results langs primary fallback acc)
@@ -186,13 +186,13 @@
            (cat "- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **"
                 (fmt-ratio-span-1 sys-ratios) " fewer LLM tokens** than " cmp-names
                 fewest-note comp-part-ing
-                " ([token charts](#verifiability--token-efficiency), [compile benchmarks](#compile-time--runtime)).")))
+                " ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint), [compile benchmarks](#1-language)).")))
         ((pos-int-p a-tok)
          (cat "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs keep `mini_alien` to **`"
               (s/fmt-commas a-tok) "` est. LLM tokens** with zero ownership boilerplate" comp-part-fin
-              " ([token charts](#verifiability--token-efficiency))."))
+              " ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint))."))
         (t
-         "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate ([token charts](#verifiability--token-efficiency))."))))
+         "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs, polymorphic defaults, and GC avoid parser ceremony and ownership boilerplate ([token charts](docs/benchmarks.md#7-token-efficiency-code--binary-footprint))."))))
 
   ;; Formats one millisecond cell with 1 decimal and "ms", or "n/a".
   (def- single-ms-1 (v)
@@ -1484,7 +1484,7 @@
                                (if (pos-f64-p fn-kpa) (cat " at **" (fmt2 fn-kpa) " KB/actor**") ""))
                           nil))))
            (m-paren (conc-fmt-paren nil m-parts))
-           (tail "unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust)).")
+           (tail "unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#1-language)).")
            (lead
              (cond
                ((and (> tot 0) (= wins tot))
@@ -2026,7 +2026,7 @@
                    (ml-headline-item al-st pt-st "MiniGPT train step")
                    (ml-headline-item al-c1 pt-c1 "cold graph-plan compile")))))
         (if (null items)
-          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#alien-ml-vs-pytorch)).")
-          (cat lead " " (string-join items ", ") " ([details](#alien-ml-vs-pytorch)).")))))
+          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#5-machine-learning-alien-ml)).")
+          (cat lead " " (string-join items ", ") " ([details](#5-machine-learning-alien-ml)).")))))
 
 )

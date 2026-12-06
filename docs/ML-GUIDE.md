@@ -1427,6 +1427,8 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 The Phase 2 GPU stack integrates **11 self-contained built-in CUDA PTX 7.0/7.1 modules (157 kernel entries, all `ptxas`-verified at `0` bytes spill on both `sm_80` and `sm_90`)** alongside 15 zero-`!dyn` Alien GPU modules under `lib/exp/ml/` and 8 GPU certification/fuzz/stress suites under `tests/ml/`:
 
+![Alien-ML vs. PyTorch on NVIDIA A100-80GB](assets/bench-ml-a100.svg)
+
 | Subsystem | C11 Runtime Header (`ext/ml/`) | Alien Module (`lib/exp/ml/`) | Capabilities |
 | :--- | :--- | :--- | :--- |
 | **cuBLASLt Tensor Core Epilogues** | `rt_cublaslt.h` | [`cuda_cublaslt.aln`](../lib/exp/ml/cuda_cublaslt.aln) | Heuristic-cached BF16/F16/F32 GEMM + bias/GELU/ReLU epilogue fusion |
