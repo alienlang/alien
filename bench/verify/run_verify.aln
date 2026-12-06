@@ -1397,6 +1397,15 @@
       (equal tok "variable") (equal tok "attribute") (equal tok "export") (equal tok "deriving")
       (equal tok "protected") (equal tok "noncomputable") (equal tok "recall")))
 
+;; True when tok ends a header or block lookahead: a command-only keyword or an `inductive` / `coinductive`
+;; command, the only keywords that can never continue a type header, a `where` block or a `let rec` block. `open`,
+;; `set_option`, `namespace`, `private`, `local`, `scoped` and `where` are deliberately absent: `set_option opt v in
+;; e` and `open N in e` are Lean 4 term and tactic prefixes, so a lookahead that stopped on them ended at the first
+;; one and skipped the rest of the header or block (opus1-rev-r47 CRIT-1: `class Bad : set_option linter.x false in
+;; Type extends LT Nat` hid its `extends`, and a `set_option ... in` default hid every field after it).
+(def rv-lookahead-stop-kw-p (tok)
+  (or (rv-command-only-kw-p tok) (equal tok "inductive") (equal tok "coinductive")))
+
 ;; Next inductive state after the whole token tok is dispatched (see `rv-scan-decls-loop`): `inductive` and
 ;; `coinductive` start a constructor list ('ctor), a command-only keyword ends any inductive (nil), and a tactic
 ;; opener inside a constructor list makes a later `|` ambiguous ('tac) until one of those two follows.
@@ -1979,7 +1988,7 @@
              ((fx> depth 0) (rv-class-header-has-extends-p code ed n depth))
              ((equal tok "extends") t)
              ((equal tok "where") nil)
-             ((rv-lean-command-kw-p tok) nil)
+             ((rv-lookahead-stop-kw-p tok) nil)
              (t (rv-class-header-has-extends-p code ed n depth)))))
         (t (rv-class-header-has-extends-p code (fx+ p 1) n depth))))))
 
@@ -2215,7 +2224,7 @@
         ((fx> (rv-lean-id-first-len code p n) 0)
          (let* ((ed (rv-lean-ident-end code p n))
                 (tok (sub code p ed)))
-           (if (and (fx= depth 0) (or (equal tok "where") (rv-lean-command-kw-p tok)))
+           (if (and (fx= depth 0) (or (equal tok "where") (rv-lookahead-stop-kw-p tok)))
              nil
              (rv-header-assign-p code ed n depth))))
         (t (rv-header-assign-p code (fx+ p 1) n depth))))))
@@ -2225,21 +2234,66 @@
 (def rv-legacy-fields-msg (kw nm)
   (cat "forbidden deprecated '" kw " " nm " := ...' field list: declare the fields after 'where'"))
 
+;; True when the next token after p is a `:` that is not `:=`, the shape Lean's `structParent` reads as a renamed
+;; parent projection (`extends <name> : <Parent>`).
+(def rv-proj-name-colon-p (code p n)
+  (let ((q (rv-skip-ws code p n)))
+    (and (fx< q n) (fx= (byte code q) 58)
+         (not (and (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 61))))))
+
+;; Walk a `structure` header from p to its `where`, `:=`, `|` or next command at bracket depth 0, checking every
+;; renamed parent projection `<name> :` inside its `extends` clause (in-ext) like a field. Lean 4 declares
+;; `<Struct>.<name>` for each with no `where` entry at all (opus1-rev-r47 HIGH-2: `structure T extends False : S`
+;; made `(False ⟨⟨True⟩⟩).p` provable inside `namespace T`, live with no axioms; `extends max : S` and `extends id :
+;; S` likewise). Returns the first rejection message, or nil.
+(def rv-struct-extends-scan (code p n comps depth in-ext)
+  (if (fx>= p n)
+    nil
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-struct-extends-scan code (fx+ p 1) n comps (fx+ depth 1) in-ext))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0) nil (rv-struct-extends-scan code (fx+ p 1) n comps (fx- depth 1) in-ext)))
+        ((rv-utf8-brace-open-p code p n) (rv-struct-extends-scan code (fx+ p 3) n comps (fx+ depth 1) in-ext))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0) nil (rv-struct-extends-scan code (fx+ p 3) n comps (fx- depth 1) in-ext)))
+        ((fx> depth 0) (rv-struct-extends-scan code (fx+ p 1) n comps depth in-ext))
+        ((and (fx= c 58) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)) nil)
+        ((fx= c 124) nil)
+        ((rv-digit-p c) (rv-struct-extends-scan code (rv-scan-lean-numeral code p n) n comps depth in-ext))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-struct-extends-scan code (rv-lean-ident-end code de n) n comps depth in-ext)
+             (rv-struct-extends-scan code de n comps depth in-ext))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (cond
+             ((or (equal tok "where") (rv-lookahead-stop-kw-p tok)) nil)
+             ((equal tok "extends") (rv-struct-extends-scan code ed n comps depth t))
+             ((and in-ext (rv-proj-name-colon-p code ed n))
+              (rv-first-reason (rv-entry-reason tok comps "extends")
+                               (rv-struct-extends-scan code ed n comps depth in-ext)))
+             (t (rv-struct-extends-scan code ed n comps depth in-ext)))))
+        (t (rv-struct-extends-scan code (fx+ p 1) n comps depth in-ext))))))
+
 ;; Validate a `structure`, `inductive`, or `coinductive` name against core-name shadowing and capture, reject a
-;; deprecated `structure T := ...` field list, record the type as nominal and make it the owner of its fields or
-;; constructors.
+;; deprecated `structure T := ...` field list and any forbidden renamed parent projection in an `extends` clause,
+;; record the type as nominal and make it the owner of its fields or constructors.
 (def rv-scan-type-decl (code i n st ind pub prv aud dmaps kw)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
          (comps (rv-ns-components-loop st nil))
          (full (rv-qualify-name comps nm))
+         (hdr (if (and (fx> ed p) (equal kw "structure"))
+                (rv-first-reason (if (rv-header-assign-p code ed n 0) (rv-legacy-fields-msg kw nm) nil)
+                                 (rv-struct-extends-scan code ed n comps 0 nil))
+                nil))
          (why (if (fx> ed p)
                 (rv-first-reason (rv-decl-shadow-reason nm comps kw)
-                                 (rv-first-reason (rv-decl-capture-reason kw nm comps full dmaps)
-                                                  (if (and (equal kw "structure") (rv-header-assign-p code ed n 0))
-                                                    (rv-legacy-fields-msg kw nm)
-                                                    nil)))
+                                 (rv-first-reason (rv-decl-capture-reason kw nm comps full dmaps) hdr))
                 nil)))
     (if (not (null why))
       (cons 'err why)
@@ -2378,7 +2432,10 @@
       chk
       (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps))))
 
-;; True when code[p..n) starts a top-level Lean command that terminates a `where` or `let rec` block.
+;; True when code[p..n) starts a top-level Lean command that terminates a `where` or `let rec` block. Only a keyword
+;; that can never continue a declaration body ends the block (rv-lookahead-stop-kw-p): `private`, `protected` and
+;; `noncomputable` modify the next entry, and `open ... in` / `set_option ... in` prefix an entry's default or body
+;; (opus1-rev-r47 CRIT-1: stopping there skipped every field and helper after such an entry).
 (def rv-where-stop-at-p (code p n)
   (cond
     ((fx>= p n) t)
@@ -2387,8 +2444,7 @@
      t)
     ((fx> (rv-lean-id-first-len code p n) 0)
      (let ((tok (sub code p (rv-lean-ident-end code p n))))
-       (and (rv-lean-command-kw-p tok)
-            (not (equal tok "private"))
+       (and (rv-lookahead-stop-kw-p tok)
             (not (equal tok "protected"))
             (not (equal tok "noncomputable")))))
     (t nil)))
@@ -2409,9 +2465,20 @@
            q)))
       (t q))))
 
+;; True when the token at q may continue a `where`, `let rec` or structure entry head onto a new line: the `:` of a
+;; type ascription, a `|` match alternative, a bracketed binder group (`(`, `{`, `[`, `⦃`) or a `.{u}` universe list.
+;; Anything else (a bare parameter, an operator, a numeral) belongs to the previous entry's body, so its head ends.
+(def rv-where-head-cont-p (code q n)
+  (let ((c (byte code q)))
+    (or (fx= c 58) (fx= c 124) (fx= c 40) (fx= c 123) (fx= c 91)
+        (rv-utf8-brace-open-p code q n)
+        (and (fx= c 46) (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 123)))))
+
 ;; True when a `where` or `let rec` candidate name ending at p is followed (after optional `.{...}`, bracketed
 ;; binders, or same-line bare parameters) by `:` or `:=` (across whitespace) or same-line `|`, identifying a field
-;; or local helper declaration rather than an ordinary expression.
+;; or local helper declaration rather than an ordinary expression. A head may also continue onto the next line
+;; (opus1-rev-r47 HIGH-2: `False` then an indented `(_ : Nat) : Prop := True`, or `max` then an indented `| ...`,
+;; declared a field or helper the scan skipped), which rv-where-head-cont-p admits for a binder, `:` or `|` alone.
 (def rv-where-entry-head-p (code p n depth)
   (if (fx>= p n)
     nil
@@ -2421,7 +2488,7 @@
         ((fx= c 13) (rv-where-entry-head-p code (fx+ p 1) n depth))
         ((and (fx= depth 0) (fx= c 10))
          (let ((q (rv-skip-ws code (fx+ p 1) n)))
-           (and (fx< q n) (fx= (byte code q) 58))))
+           (and (fx< q n) (rv-where-head-cont-p code q n) (rv-where-entry-head-p code q n 0))))
         ((and (fx> depth 0) (fx= c 10)) (rv-where-entry-head-p code (fx+ p 1) n depth))
         ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-where-entry-head-p code (fx+ p 1) n (fx+ depth 1)))
         ((or (fx= c 41) (fx= c 93) (fx= c 125))
@@ -2499,10 +2566,18 @@
        (rv-check-entry-names (reverse names) comps kw))
       (t (cons 'ok t)))))
 
+;; True when the same field list continues at q after a binder group: not the end of the file, of the line (`\n`),
+;; of the entry (`;`) or of the block (a command keyword), so a modifier, another group or a bare field follows.
+(def rv-field-list-continues-p (code q n)
+  (and (fx< q n) (not (fx= (byte code q) 10)) (not (fx= (byte code q) 59))
+       (not (rv-where-stop-at-p code q n))))
+
 ;; Check the field names of the binder group opening at q (`(a b : T)`, `{a : T}`, `[a : C]`, each accepted by Lean
-;; 4.36 in a structure or class field list) and of every further group on the same line (`(a : Nat) (False : Prop)`):
-;; `structure T where (False : Prop)` then `theorem bad : False ⟨True⟩ := trivial` in `namespace T` passed, live with
-;; no axioms (opus1-rev-r45 HIGH-3).
+;; 4.36 in a structure or class field list) and of whatever follows it on the same line, through
+;; rv-check-one-where-entry, so a further group, a `private` / `@[...]` modifier or a bare field is checked the same
+;; way: `structure T where (False : Prop)` then `theorem bad : False ⟨True⟩ := trivial` in `namespace T` passed, live
+;; with no axioms (opus1-rev-r45 HIGH-3), as did `(a : Nat) private (False : Prop)` and `(a : Nat) False : Prop`
+;; (opus1-rev-r47 HIGH-2).
 (def rv-check-field-groups (code q n comps kw)
   (let ((r (rv-check-group-names code (rv-skip-ws code (fx+ q 1) n) n comps kw nil)))
     (if (not (eq (car r) 'ok))
@@ -2511,8 +2586,8 @@
         (if (fx< ce 0)
           (cons 'ok t)
           (let ((q2 (rv-skip-htab code ce n)))
-            (if (rv-field-group-open-p code q2 n)
-              (rv-check-field-groups code q2 n comps kw)
+            (if (rv-field-list-continues-p code q2 n)
+              (rv-check-one-where-entry code q2 n comps kw)
               (cons 'ok t))))))))
 
 ;; Scan subsequent entries of a `where` (or comma-separated mutual `let rec`) block at bracket depth 0 up to the
@@ -2964,14 +3039,23 @@
 ;; tokens and then `..` or one lone `.` (no longer dot token exists), so an identifier after `..` / `...` is a fresh
 ;; token (`Nat.add 1 2 ..theorem hidden` declares `hidden`), while one glued to a lone `.` (also the last dot of
 ;; `x....private`) is read by Lean's `rawIdent` as the dot-identifier `.end`, the projection `(x).private` or `|>.f`,
-;; and is never a command. In a tactic block it follows the focusing dot instead, and the only declaration keyword
-;; that is also a tactic is `set_option`, so `.set_option` is still checked; any other glued name is an identifier.
+;; and is never a command. In a tactic block it follows the focusing dot instead, so every keyword that is ALSO a
+;; Lean 4.36 tactic is still dispatched: `set_option ... in`, `open ... in` and `let` / `let rec` (opus1-rev-r47
+;; HIGH-1: `.open T in`, `.open Nat in` and `.let rec False : Prop := True` each slipped past their scanners). No
+;; other dispatched keyword is a tactic: `namespace`, `section`, `end`, `mutual`, `private`, `export`, `include`,
+;; `import`, `variable`, `universe`, `attribute`, `macro`, `notation`, `deriving`, `where` and every declaration
+;; keyword are commands, and a focusing dot can hold none of them, while `.end`, `(x).private` and `.export` are
+;; ordinary projections or dot-identifiers that must not open, close or privatize a scope. A tactic form Lean reads
+;; as one identifier (`.let_fun`, `.have`, `.show`, `.suffices`, `.calc`) declares nothing in the environment.
 (def rv-scan-decls-dots (code i de n st ind pub prv aud dcl)
   (if (and (fx= (fxmod (fx- de i) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-    (let ((ed (rv-lean-ident-end code de n)))
-      (if (and (fx= (fx- ed de) 10) (string-eq-at code de "set_option"))
-        (rv-scan-set-option code ed n st nil ind pub prv aud dcl)
-        (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl)))
+    (let* ((ed (rv-lean-ident-end code de n))
+           (tok (sub code de ed)))
+      (cond
+        ((equal tok "set_option") (rv-scan-set-option code ed n st nil ind pub prv aud dcl))
+        ((equal tok "open") (rv-scan-open code ed n st ind pub prv aud dcl))
+        ((equal tok "let") (rv-scan-let code ed n st ind pub prv aud dcl))
+        (t (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl))))
     (rv-scan-decls-loop code de n st nil ind pub prv aud dcl)))
 
 ;; Token-stream scanner over stripped Lean 4 code tracking `namespace` / `section` / `mutual` scopes, so every
