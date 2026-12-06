@@ -2350,7 +2350,7 @@ export function xarRenderProgramWithCases(forms0: unknown, lang: unknown, annota
   return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap);
 }
 
-/** Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer. */
+/** Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer. */
 export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate: unknown, cases: unknown, docmap: unknown): unknown {
   if (al_equal(lang, "compact")) {
     return xarRenderCompact(forms, "", (al_truthy(annotate) ? mapPut(new Map(), "annotate", true) : new Map()));
@@ -2360,6 +2360,10 @@ export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate
     return xarRenderErlProgramDocs(forms, annotate, cases, docmap);
   } else if (al_equal(lang, "cpp")) {
     return xarRenderCppProgramFull(forms, annotate, cases, docmap);
+  } else if (al_equal(lang, "swift")) {
+    return xarRenderSwiftProgramFull(forms, annotate, cases, docmap);
+  } else if (al_equal(lang, "kotlin")) {
+    return xarRenderKotlinProgramFull(forms, annotate, cases, docmap);
   } else {
     const r = (() => {
       const [forms_2, info] = xarT11Prepare(forms, lang);

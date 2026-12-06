@@ -5,20 +5,20 @@
 %% Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
 % !caps: !io
 xar_print_help() ->
-    print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Compact Alien Pure Code-Review Renderer"),
+    print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Swift / Kotlin / Compact Alien Pure Code-Review Renderer"),
     print(""),
     print("Usage: alien-render [options] [<in.aln>]"),
     print("  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)"),
-    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|compact|alien (default: py)"),
+    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)"),
     print("  --out <out-file>     Output file path (default: stdout)"),
     print("  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs"),
     print("  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)"),
-    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++ & compact self-test suite"),
+    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++, Swift, Kotlin & compact self-test suite"),
     print("  --help, -h           Show this help message"),
     0.
 
 %% Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
-%% `rs`->`rust`, `c++`/`cxx`->`cpp`, `alien`->`compact`).
+%% `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
 xar_norm_lang(Raw) ->
     Low = string:lowercase(Raw),
     case al_truthy(xar_str_eq2(Low, "py", "python")) of
@@ -35,9 +35,15 @@ xar_norm_lang(Raw) ->
                             true -> "erl";
                             false -> case ((Low =:= "cpp") orelse (Low =:= "c++") orelse (Low =:= "cxx")) of
                                 true -> "cpp";
-                                false -> case al_truthy(xar_str_eq2(Low, "compact", "alien")) of
-                                    true -> "compact";
-                                    false -> nil
+                                false -> case (Low =:= "swift") of
+                                    true -> "swift";
+                                    false -> case al_truthy(xar_str_eq2(Low, "kotlin", "kt")) of
+                                        true -> "kotlin";
+                                        false -> case al_truthy(xar_str_eq2(Low, "compact", "alien")) of
+                                            true -> "compact";
+                                            false -> nil
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -216,8 +222,8 @@ xa_cli_main() ->
                 true -> xar_err(("invalid --st-case index: " ++ Sidx));
                 false ->
                     Idx = al_int(Sidx),
-                    case ((Idx < 1) orelse (Idx > 49)) of
-                        true -> xar_err(("invalid --st-case index (expected 1..49): " ++ Sidx));
+                    case ((Idx < 1) orelse (Idx > 51)) of
+                        true -> xar_err(("invalid --st-case index (expected 1..51): " ++ Sidx));
                         false -> case al_truthy(xar_st_run_one(Idx, al_nth(2, Args))) of
                             true -> 0;
                             false -> 1

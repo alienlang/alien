@@ -2245,7 +2245,7 @@ pub fn xar_render_program_with_cases(forms0: Val, lang: Val, annotate: Val, case
     xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 }
 
-/// Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
+/// Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.
 pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: Val, docmap: Val) -> Val {
     if (lang == "compact") {
         xar_render_compact(forms, "", if al_truthy(&(annotate)) {
@@ -2259,6 +2259,10 @@ pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: 
         xar_render_erl_program_docs(forms, annotate, cases, docmap)
     } else if (lang == "cpp") {
         xar_render_cpp_program_full(forms, annotate, cases, docmap)
+    } else if (lang == "swift") {
+        xar_render_swift_program_full(forms, annotate, cases, docmap)
+    } else if (lang == "kotlin") {
+        xar_render_kotlin_program_full(forms, annotate, cases, docmap)
     } else {
         let r = {
             let (forms_2, info) = xar_t11_prepare(forms, lang);

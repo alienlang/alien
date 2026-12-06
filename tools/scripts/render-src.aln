@@ -28,7 +28,7 @@
           "Options:"
           "  -j, --jobs <N>         Parallel render workers (default: 4, or $RENDER_JOBS)"
           "  --langs \"<list>\"       Space/comma-separated target list from:"
-          "                         py js ts rust go erlang cpp (default: py js ts rust go erlang)"
+          "                         py js ts rust go erlang cpp swift kotlin (default: py js ts rust go erlang)"
           "  --out-dir <dir>        Output root directory (default: docs/rendered, or $OUT_DIR)"
           "  --stamp-dir <dir>      Incremental stamp cache directory"
           "                         (default: .build_cache/render-stamps, or $STAMP_DIR)"
@@ -64,15 +64,17 @@
     ((or (equal tok "go") (equal tok "golang")) "go")
     ((or (equal tok "erlang") (equal tok "erl")) "erlang")
     ((or (equal tok "cpp") (equal tok "c++") (equal tok "cxx")) "cpp")
+    ((equal tok "swift") "swift")
+    ((or (equal tok "kotlin") (equal tok "kt")) "kotlin")
     (t nil)))
 
 ;; Maps a canonical language name to the --lang flag accepted by alien-render.
 (def rs-lang-flag (lang)
-  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rust" "go" "go" "erlang" "erl" "cpp" "cpp") lang nil))
+  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rust" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kotlin") lang nil))
 
 ;; Maps a canonical language name to its rendered output file extension without leading dot.
 (def rs-lang-ext (lang)
-  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp") lang nil))
+  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kt") lang nil))
 
 ;; Tests whether an ASCII byte code is a valid --langs delimiter (space, comma, or tab).
 (def rs-lang-sep-p (b)
@@ -110,7 +112,7 @@
            (canon (rs-lang-canon tok)))
       (cond
         ((null canon)
-         (cli/err (cat "unsupported language in --langs: '" tok "' (expected py, js, ts, rust, go, erlang, cpp)")))
+         (cli/err (cat "unsupported language in --langs: '" tok "' (expected py, js, ts, rust, go, erlang, cpp, swift, kotlin)")))
         ((has seen canon)
          (rs-parse-langs-loop (cdr toks) seen acc))
         (t

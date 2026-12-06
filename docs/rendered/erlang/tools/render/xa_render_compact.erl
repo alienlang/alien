@@ -2550,7 +2550,7 @@ xar_render_program_with_cases(Forms0, Lang, Annotate, Cases, Docmap) ->
     end,
     xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap).
 
-%% Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
+%% Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.
 xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
     case (Lang =:= "compact") of
         true -> xar_render_compact(
@@ -2567,45 +2567,51 @@ xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap) ->
                 true -> xar_render_erl_program_docs(Forms, Annotate, Cases, Docmap);
                 false -> case (Lang =:= "cpp") of
                     true -> xar_render_cpp_program_full(Forms, Annotate, Cases, Docmap);
-                    false -> R = begin
-                        % with-arena
-                        {values, Forms_1, Info} = xar_t11_prepare(Forms, Lang),
-                        Stats = xar_prescan_with_cases(Forms_1, Cases),
-                        Stbl00 = xar_fix_pascal_collisions(al_put(al_at(Stats, 7), ("__kw_" ++ Lang), xar_build_mangle(Forms_1, Lang, al_at(Stats, 7)))),
-                        Stbl0 = xar_t11_stbl(Stbl00, Info, Lang),
-                        Stbl = case (Lang =:= "ts") of
-                            true -> xar_ts_prescan_imports(Forms_1, Stbl0);
-                            false -> Stbl0
-                        end,
-                        Banner0 = xar_render_banner(Stats, Lang),
-                        Body = xar_render_top_loop_env(
-                            Forms_1,
-                            Stbl,
-                            Lang,
-                            Annotate,
-                            xar_env_seed_top_defs_in(Forms_1, xar_env_empty_s(Lang, Stbl), Stbl, Lang),
-                            Docmap,
-                            "t:",
-                            0,
-                            nil
-                        ),
-                        Banner = case ((Lang =:= "py") andalso
-                            (not al_truthy(xar_str_contains_p(Banner0, "from __future__ import annotations"))) andalso
-                            al_truthy(xar_py_needs_future_ann_p(Body, Stbl))) of
-                            true -> (Banner0 ++ "from __future__ import annotations\n");
-                            false -> Banner0
-                        end,
-                        Prelude = (xar_t11_num_prelude(Lang, Stbl) ++ xar_render_prelude(Body, Lang)),
-                        Out = xar_fix_bytes(
-                            case (al_len(Body) =:= 0) of
-                                true -> Banner;
-                                false -> (Banner ++ Prelude ++ "\n" ++ Body)
+                    false -> case (Lang =:= "swift") of
+                        true -> xar_render_swift_program_full(Forms, Annotate, Cases, Docmap);
+                        false -> case (Lang =:= "kotlin") of
+                            true -> xar_render_kotlin_program_full(Forms, Annotate, Cases, Docmap);
+                            false -> R = begin
+                                % with-arena
+                                {values, Forms_1, Info} = xar_t11_prepare(Forms, Lang),
+                                Stats = xar_prescan_with_cases(Forms_1, Cases),
+                                Stbl00 = xar_fix_pascal_collisions(al_put(al_at(Stats, 7), ("__kw_" ++ Lang), xar_build_mangle(Forms_1, Lang, al_at(Stats, 7)))),
+                                Stbl0 = xar_t11_stbl(Stbl00, Info, Lang),
+                                Stbl = case (Lang =:= "ts") of
+                                    true -> xar_ts_prescan_imports(Forms_1, Stbl0);
+                                    false -> Stbl0
+                                end,
+                                Banner0 = xar_render_banner(Stats, Lang),
+                                Body = xar_render_top_loop_env(
+                                    Forms_1,
+                                    Stbl,
+                                    Lang,
+                                    Annotate,
+                                    xar_env_seed_top_defs_in(Forms_1, xar_env_empty_s(Lang, Stbl), Stbl, Lang),
+                                    Docmap,
+                                    "t:",
+                                    0,
+                                    nil
+                                ),
+                                Banner = case ((Lang =:= "py") andalso
+                                    (not al_truthy(xar_str_contains_p(Banner0, "from __future__ import annotations"))) andalso
+                                    al_truthy(xar_py_needs_future_ann_p(Body, Stbl))) of
+                                    true -> (Banner0 ++ "from __future__ import annotations\n");
+                                    false -> Banner0
+                                end,
+                                Prelude = (xar_t11_num_prelude(Lang, Stbl) ++ xar_render_prelude(Body, Lang)),
+                                Out = xar_fix_bytes(
+                                    case (al_len(Body) =:= 0) of
+                                        true -> Banner;
+                                        false -> (Banner ++ Prelude ++ "\n" ++ Body)
+                                    end,
+                                    Lang
+                                ),
+                                al_vec([Out, al_at(Stats, 0), al_at(Stats, 1), al_at(Stats, 2), xar_count_lines(Out)])
                             end,
-                            Lang
-                        ),
-                        al_vec([Out, al_at(Stats, 0), al_at(Stats, 1), al_at(Stats, 2), xar_count_lines(Out)])
-                    end,
-                    {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3), al_at(R, 4)}
+                            {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3), al_at(R, 4)}
+                        end
+                    end
                 end
             end
         end
