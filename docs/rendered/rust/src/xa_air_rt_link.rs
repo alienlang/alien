@@ -570,7 +570,11 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["fd_mmap_read_f64_vec", 3],
         vec!["uring_probe", 0],
         vec!["uring_batch_pwrite_sync", 4],
-        vec!["uring_batch_pread_u8", 3]
+        vec!["uring_batch_pread_u8", 3],
+        vec!["uring_open", 1],
+        vec!["uring_close", 1],
+        vec!["uring_ring_pwrite_sync", 5],
+        vec!["uring_ring_pread_u8", 4]
     ], m2);
     let m4 = xa_air_rt_bclo_add_specs(vec![
         vec!["bytes_u16_at", 2],
@@ -1972,7 +1976,8 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_proc_tab",
         "rt_has_avx2_fma",
         "rt_has_sha_ni",
-        "rt_mmap_tab"
+        "rt_mmap_tab",
+        "rt_uring_tab"
     ];
     let all = xa_append_fast(
         xa_air_rt_jit_filter_keys(map_keys(lmap), None),

@@ -1777,6 +1777,14 @@ func xaBuiltinInfoU(name any) any {
 		return []any{4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"}
 	} else if alEqual(name, "uring-batch-pread-u8") {
 		return []any{3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"}
+	} else if alEqual(name, "uring-open") {
+		return []any{1, "rt_b_uring_open", "rt_clo_uring_open"}
+	} else if alEqual(name, "uring-close") {
+		return []any{1, "rt_b_uring_close", "rt_clo_uring_close"}
+	} else if alEqual(name, "uring-ring-pwrite-sync") {
+		return []any{5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"}
+	} else if alEqual(name, "uring-ring-pread-u8") {
+		return []any{4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"}
 	} else {
 		return xaBuiltinInfoU8(name)
 	}

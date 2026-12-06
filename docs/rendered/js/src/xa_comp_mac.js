@@ -1703,6 +1703,14 @@ function xaBuiltinInfoU(name) {
     return [4n, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
   } else if (al_equal(name, "uring-batch-pread-u8")) {
     return [3n, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
+  } else if (al_equal(name, "uring-open")) {
+    return [1n, "rt_b_uring_open", "rt_clo_uring_open"];
+  } else if (al_equal(name, "uring-close")) {
+    return [1n, "rt_b_uring_close", "rt_clo_uring_close"];
+  } else if (al_equal(name, "uring-ring-pwrite-sync")) {
+    return [5n, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"];
+  } else if (al_equal(name, "uring-ring-pread-u8")) {
+    return [4n, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"];
   } else {
     return xaBuiltinInfoU8(name);
   }

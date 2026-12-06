@@ -1731,7 +1731,19 @@ xa_builtin_info_u(Name) ->
                                             true -> [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
                                             false -> case (Name =:= "uring-batch-pread-u8") of
                                                 true -> [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
-                                                false -> xa_builtin_info_u8(Name)
+                                                false -> case (Name =:= "uring-open") of
+                                                    true -> [1, "rt_b_uring_open", "rt_clo_uring_open"];
+                                                    false -> case (Name =:= "uring-close") of
+                                                        true -> [1, "rt_b_uring_close", "rt_clo_uring_close"];
+                                                        false -> case (Name =:= "uring-ring-pwrite-sync") of
+                                                            true -> [5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"];
+                                                            false -> case (Name =:= "uring-ring-pread-u8") of
+                                                                true -> [4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"];
+                                                                false -> xa_builtin_info_u8(Name)
+                                                            end
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end

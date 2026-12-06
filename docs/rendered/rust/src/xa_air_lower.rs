@@ -3134,6 +3134,14 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"]
     } else if (hn == "uring-batch-pread-u8") {
         vec![3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"]
+    } else if (hn == "uring-open") {
+        vec![1, 1, "rt_b_uring_open", "fs-ro"]
+    } else if (hn == "uring-close") {
+        vec![1, 1, "rt_b_uring_close", "fs-ro"]
+    } else if (hn == "uring-ring-pwrite-sync") {
+        vec![5, 5, "rt_b_uring_ring_pwrite_sync", "fs-rw"]
+    } else if (hn == "uring-ring-pread-u8") {
+        vec![4, 4, "rt_b_uring_ring_pread_u8", "fs-ro"]
     } else {
         None
     }

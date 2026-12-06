@@ -305,6 +305,8 @@ def xa_be_a64_rt_data_globals_base():
         [sym("zeros"), 2048],
         [sym("lbl"), "rt_mmap_tab"],
         [sym("zeros"), 8208],
+        [sym("lbl"), "rt_uring_tab"],
+        [sym("zeros"), 8208],
         [sym("lbl"), "rt_opt_sbworker"],
         [sym("u64"), 0],
         [sym("lbl"), "a64_opt_call_cstr"],

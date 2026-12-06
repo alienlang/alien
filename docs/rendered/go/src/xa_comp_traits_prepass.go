@@ -2330,9 +2330,13 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "unix-write-bounded") ||
 				alEqual(nm, "unix-close")) {
 				return "net"
-			} else if (alEqual(nm, "uring-probe") || alEqual(nm, "uring-batch-pread-u8")) {
+			} else if (alEqual(nm, "uring-probe") ||
+				alEqual(nm, "uring-batch-pread-u8") ||
+				alEqual(nm, "uring-open") ||
+				alEqual(nm, "uring-close") ||
+				alEqual(nm, "uring-ring-pread-u8")) {
 				return "fs-ro"
-			} else if alEqual(nm, "uring-batch-pwrite-sync") {
+			} else if (alEqual(nm, "uring-batch-pwrite-sync") || alEqual(nm, "uring-ring-pwrite-sync")) {
 				return "fs-rw"
 			} else {
 				return nil

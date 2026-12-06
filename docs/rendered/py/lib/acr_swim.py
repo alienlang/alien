@@ -1,7 +1,9 @@
-# [Alien pure view (python) | 83 fns, 8 structs | 27 effectful]
+# [Alien pure view (python) | 86 fns, 8 structs | 29 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated
+from typing import Literal
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -39,27 +41,42 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_swim
 
-# export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
+# export: swimconfig, swimmember, swimrumor, swimmsg, swimreply, swimpid, swimstate, swimstatus, swimphase, swimping, swimack, swimpingreq, swimindirectping, swimindirectack, swimgossip, swimjoinhello, make-swimconfig, make-swimrumor, swimmember-id, swimmember-node-pid, swimmember-status, swimmember-incarnation, swimmember-since-ns, swim-default-config, swim-start, swim-start-opts, swim-join, swim-members, swim-alive-members, swim-gossip-state, swim-get-state, swim-inject-suspect, swim-crash-node, swim-stop, swim-incarnation-max, swim-dead-cap, swim-relay-cap, swim-dead-retention-ns, swim-state-new, swim-state-handle, swim-state-tick, swim-state-members, swim-state-member, swim-state-incarnation, swim-state-probe-phase, swim-state-probe-target, swim-state-probe-seq, swim-state-relay-count, swim-state-next-tick-ns
 
 import acr_crdt as crdt
+
+# Membership state of one node; a closed union so member dispatch is exhaustive and typo-proof.
+type AcrSwim__SwimStatus = Literal["alive", "suspect", "dead"]
+
+# Failure-detector probe phase: no probe in flight, awaiting a direct ACK, or awaiting an indirect ACK.
+type AcrSwim__SwimPhase = Literal["idle", "direct", "indirect"]
+
+# Positive protocol timing in milliseconds (a zero period or timeout would spin the detector).
+type AcrSwim__SwimMs = Annotated[int, "refine ms: (> ms 0)"]
+
+# Non-negative peer count for indirect-probe helpers and gossip fanout.
+type AcrSwim__SwimFanout = Annotated[int, "refine k: (>= k 0)"]
+
+# Admissible incarnation number in [0, 2^60 - 1] (see swim-incarnation-max).
+type AcrSwim__SwimInc = Annotated[int, "refine n: (and (>= n 0) (<= n 1152921504606846975))"]
 
 # Tunable SWIM failure-detector and gossip protocol timings (milliseconds and fanout counts).
 @dataclass(frozen=True)
 class AcrSwim__SwimConfig:
-    period_ms: int
-    ack_timeout_ms: int
-    indirect_timeout_ms: int
-    suspect_timeout_ms: int
-    indirect_k: int
-    gossip_fanout: int
+    period_ms: AcrSwim__SwimMs
+    ack_timeout_ms: AcrSwim__SwimMs
+    indirect_timeout_ms: AcrSwim__SwimMs
+    suspect_timeout_ms: AcrSwim__SwimMs
+    indirect_k: AcrSwim__SwimFanout
+    gossip_fanout: AcrSwim__SwimFanout
 
 # Membership table record; since-ns is when it entered SUSPECT or DEAD (0 while ALIVE).
 @dataclass(frozen=True)
 class AcrSwim__SwimMember:
     id: str
     node_pid: Pid[AcrSwim__SwimMsg]
-    status: str
-    incarnation: int
+    status: AcrSwim__SwimStatus
+    incarnation: AcrSwim__SwimInc
     since_ns: int
 
 # Compact membership rumor piggybacked on SWIM protocol messages.
@@ -70,10 +87,10 @@ class AcrSwim__SwimRumor:
     status: str
     incarnation: int
 
-# Active failure-detector probe tracking (phase is 'idle, 'direct, or 'indirect).
+# Active failure-detector probe tracking for the current probe phase.
 @dataclass(frozen=True)
 class AcrSwim__SwimProbe:
-    phase: str
+    phase: AcrSwim__SwimPhase
     seq: int
     target_id: str
     target_pid: Pid[AcrSwim__SwimMsg] | None
@@ -328,17 +345,31 @@ def acr_swim__hash_str_loop(s: str, i: int, n: int, acc: int) -> int:
     else:
         return acr_swim__hash_str_loop(s, al_wrap((i + 1)), n, (al_wrap((al_wrap((acc * 33)) + al_at(s, i))) & 2147483647))
 
-# Map SWIM member status symbol to precedence rank (alive < suspect < dead), -1 if unknown.
+# Narrow a wire rumor status into SwimStatus, or nil for an unknown status (such rumors are ignored).
 # local
-def acr_swim__status_rank(st: str) -> int:
-    if al_eq(st, sym("dead")):
-        return 2
-    elif al_eq(st, sym("suspect")):
-        return 1
-    elif al_eq(st, sym("alive")):
-        return 0
+def acr_swim__rumor_status(st: str) -> AcrSwim__SwimStatus | None:
+    __xar_case_k = st
+    if al_equal(__xar_case_k, sym("alive")):
+        return sym("alive")
+    elif al_equal(__xar_case_k, sym("suspect")):
+        return sym("suspect")
+    elif al_equal(__xar_case_k, sym("dead")):
+        return sym("dead")
     else:
-        return -1
+        return None
+
+# Precedence rank of a member status (alive < suspect < dead) for equal-incarnation merges.
+# local
+def acr_swim__status_rank(st: AcrSwim__SwimStatus) -> int:
+    __xar_case_k = st
+    if al_equal(__xar_case_k, sym("alive")):
+        return 0
+    elif al_equal(__xar_case_k, sym("suspect")):
+        return 1
+    elif al_equal(__xar_case_k, sym("dead")):
+        return 2
+    else:
+        return None
 
 # Convert milliseconds to nanoseconds.
 # local
@@ -527,14 +558,21 @@ def acr_swim__refute_self(st: AcrSwim__SwimState, rinc: int) -> AcrSwim__SwimSta
 # local
 # !caps: !actors
 def acr_swim__apply_rumor(st: AcrSwim__SwimState, r: AcrSwim__SwimRumor, now: int) -> AcrSwim__SwimState:
+    rst = acr_swim__rumor_status(acr_swim__swimrumor_status(r))
+    rinc = acr_swim__swimrumor_incarnation(r)
+    if ((rst is None) or (rinc < 0) or (rinc > acr_swim__swim_incarnation_max())):
+        return st
+    else:
+        return acr_swim__apply_known_rumor(st, r, rst, rinc, now)
+
+# Merge a rumor whose status and incarnation were already validated by apply-rumor.
+# local
+# !caps: !actors
+def acr_swim__apply_known_rumor(st: AcrSwim__SwimState, r: AcrSwim__SwimRumor, rst: AcrSwim__SwimStatus, rinc: AcrSwim__SwimInc, now: int) -> AcrSwim__SwimState:
     my_id = acr_swim__swimstate_id(st)
     rid = acr_swim__swimrumor_id(r)
     rpid = acr_swim__swimrumor_node_pid(r)
-    rst = acr_swim__swimrumor_status(r)
-    rinc = acr_swim__swimrumor_incarnation(r)
-    if ((rinc < 0) or (rinc > acr_swim__swim_incarnation_max()) or (acr_swim__status_rank(rst) < 0)):
-        return st
-    elif al_equal(rid, my_id):
+    if al_equal(rid, my_id):
         if ((not al_eq(rst, sym("alive"))) and
             (rinc >= acr_swim__swimstate_incarnation(st)) and
             (rinc < acr_swim__swim_incarnation_max())):
@@ -703,43 +741,57 @@ def acr_swim__expire_relays(st: AcrSwim__SwimState, now: int) -> AcrSwim__SwimSt
     else:
         return acr_swim__with_relays(st, acr_swim__live_relays(acr_swim__swimstate_relays(st), now, None))
 
+# Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
+# target at once when no helper (or no target pid) is available.
+# local
+# !caps: !actors
+def acr_swim__escalate_direct_probe(st: AcrSwim__SwimState, pr: AcrSwim__SwimProbe, now: int) -> AcrSwim__SwimState:
+    tid = acr_swim__swimprobe_target_id(pr)
+    tpid = acr_swim__swimprobe_target_pid(pr)
+    cfg = acr_swim__swimstate_cfg(st)
+    helpers = acr_swim__collect_peers_loop(map_keys(acr_swim__swimstate_members(st)), acr_swim__swimstate_members(st), acr_swim__swimstate_id(st), tid, True, None)
+    picked = acr_swim__pick_k_members(helpers, acr_swim__swimconfig_indirect_k(cfg), acr_swim__swimstate_rng(st), None)
+    chosen = head(picked)
+    if ((chosen is None) or (tpid is None)):
+        return acr_swim__with_probe(acr_swim__mark_suspect(st, tid, now), acr_swim__idle_probe())
+    else:
+        acr_swim__send_to_members(chosen, AcrSwim__SwimPingReq(
+            acr_swim__swimprobe_seq(pr),
+            tid,
+            tpid,
+            acr_swim__swimstate_me(st),
+            acr_swim__state_rumors(st)
+        ))
+        return acr_swim__with_rng(acr_swim__with_probe(st, acr_swim__make_swimprobe(
+            sym("indirect"),
+            acr_swim__swimprobe_seq(pr),
+            tid,
+            tpid,
+            al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_indirect_timeout_ms(cfg))))
+        )), tail(picked))
+
 # Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
 # target is already SUSPECT, DEAD, or retired, so failure detection can never stall.
 # local
 # !caps: !actors
 def acr_swim__check_probe_timeout(st: AcrSwim__SwimState, now: int) -> AcrSwim__SwimState:
     pr = acr_swim__swimstate_probe(st)
-    ph = acr_swim__swimprobe_phase(pr)
-    if al_eq(ph, sym("idle")):
+    pending = al_bool((now < acr_swim__swimprobe_deadline_ns(pr)))
+    __xar_case_k = acr_swim__swimprobe_phase(pr)
+    if al_equal(__xar_case_k, sym("idle")):
         return st
-    elif (now < acr_swim__swimprobe_deadline_ns(pr)):
-        return st
-    elif al_eq(ph, sym("direct")):
-        tid = acr_swim__swimprobe_target_id(pr)
-        tpid = acr_swim__swimprobe_target_pid(pr)
-        cfg = acr_swim__swimstate_cfg(st)
-        helpers = acr_swim__collect_peers_loop(map_keys(acr_swim__swimstate_members(st)), acr_swim__swimstate_members(st), acr_swim__swimstate_id(st), tid, True, None)
-        picked = acr_swim__pick_k_members(helpers, acr_swim__swimconfig_indirect_k(cfg), acr_swim__swimstate_rng(st), None)
-        chosen = head(picked)
-        if ((chosen is None) or (tpid is None)):
-            return acr_swim__with_probe(acr_swim__mark_suspect(st, tid, now), acr_swim__idle_probe())
+    elif al_equal(__xar_case_k, sym("direct")):
+        if al_truthy(pending):
+            return st
         else:
-            acr_swim__send_to_members(chosen, AcrSwim__SwimPingReq(
-                acr_swim__swimprobe_seq(pr),
-                tid,
-                tpid,
-                acr_swim__swimstate_me(st),
-                acr_swim__state_rumors(st)
-            ))
-            return acr_swim__with_rng(acr_swim__with_probe(st, acr_swim__make_swimprobe(
-                sym("indirect"),
-                acr_swim__swimprobe_seq(pr),
-                tid,
-                tpid,
-                al_wrap((now + acr_swim__ms_to_ns(acr_swim__swimconfig_indirect_timeout_ms(cfg))))
-            )), tail(picked))
+            return acr_swim__escalate_direct_probe(st, pr, now)
+    elif al_equal(__xar_case_k, sym("indirect")):
+        if al_truthy(pending):
+            return st
+        else:
+            return acr_swim__with_probe(acr_swim__mark_suspect(st, acr_swim__swimprobe_target_id(pr), now), acr_swim__idle_probe())
     else:
-        return acr_swim__with_probe(acr_swim__mark_suspect(st, acr_swim__swimprobe_target_id(pr), now), acr_swim__idle_probe())
+        return None
 
 # Compare two strings bytewise starting at index i; returns t iff a < b.
 # local
@@ -1031,7 +1083,7 @@ def acr_swim__swim_state_incarnation(st: AcrSwim__SwimState) -> int:
     return acr_swim__swimstate_incarnation(st)
 
 # Phase of the active probe in st ('idle, 'direct, or 'indirect).
-def acr_swim__swim_state_probe_phase(st: AcrSwim__SwimState) -> str:
+def acr_swim__swim_state_probe_phase(st: AcrSwim__SwimState) -> AcrSwim__SwimPhase:
     return acr_swim__swimprobe_phase(acr_swim__swimstate_probe(st))
 
 # Target id of the active probe in st ("" when idle).

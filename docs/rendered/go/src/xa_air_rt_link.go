@@ -664,6 +664,10 @@ func xaAirRtBcloTable() any {
 			[]any{"uring_probe", 0},
 			[]any{"uring_batch_pwrite_sync", 4},
 			[]any{"uring_batch_pread_u8", 3},
+			[]any{"uring_open", 1},
+			[]any{"uring_close", 1},
+			[]any{"uring_ring_pwrite_sync", 5},
+			[]any{"uring_ring_pread_u8", 4},
 		},
 		m2,
 	)
@@ -2095,6 +2099,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_has_avx2_fma",
 		"rt_has_sha_ni",
 		"rt_mmap_tab",
+		"rt_uring_tab",
 	}
 	all := xaAppendFast(
 		xaAirRtJitFilterKeys(mapKeys(lmap), nil),
