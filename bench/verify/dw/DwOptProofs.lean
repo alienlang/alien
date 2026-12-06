@@ -955,16 +955,104 @@ theorem lakehouse_gc_protects_live_and_meta (allKeys liveKeys : List String)
   simp only [planGcModel, List.mem_filter, Bool.and_eq_true, Bool.not_eq_true'] at hmem
   exact ⟨hmem.2.1.1, hmem.2.1.2, hmem.2.2⟩
 
--- 52. Wave 5B HLL register-wise max merge forms a commutative, associative, idempotent monoid!
+-- 52. Wave 5B HLL register-wise max merge forms a commutative, associative, idempotent monoid.
 theorem hll_register_max_monoid (a b c : Nat) :
     Nat.max a b = Nat.max b a ∧
     Nat.max (Nat.max a b) c = Nat.max a (Nat.max b c) ∧
     Nat.max a a = a := by
   refine ⟨Nat.max_comm a b, Nat.max_assoc a b c, Nat.max_self a⟩
 
+/-!
+## 11. Wave 6A-6D Formal Proofs: Iceberg v2 Transforms & Deletes, Grace Spill Join, K-Way Merge, PGWire & Multi-GPU Radix Striping
+-/
+
+-- 54. Wave 6D Apache Iceberg v2 Euclidean truncate[W](v) exactness across ALL signed integers (positive and negative).
+def iceTruncateEuclid (v w : Int) : Int :=
+  v - v.emod w
+
+theorem iceberg_truncate_euclid_exact (v w : Int) (hw : 0 < w) :
+    iceTruncateEuclid v w ≤ v ∧
+    v < iceTruncateEuclid v w + w ∧
+    w ∣ iceTruncateEuclid v w := by
+  unfold iceTruncateEuclid
+  have h1 : 0 ≤ v.emod w := Int.emod_nonneg v (by omega)
+  have h2 : v.emod w < w := Int.emod_lt_of_pos v hw
+  refine ⟨by omega, by omega, ?_⟩
+  refine ⟨v.ediv w, ?_⟩
+  have hd : w * v.ediv w + v.emod w = v := Int.mul_ediv_add_emod v w
+  omega
+
+-- 55. Wave 6D Apache Iceberg v2 Murmur3 bucket[N] output lies strictly in [0, N).
+theorem iceberg_bucket_in_range (h n : Nat) (hn : 0 < n) :
+    (h % 2147483648) % n < n :=
+  Nat.mod_lt _ hn
+
+-- 56. Wave 6D Apache Iceberg v2 sequence-number delete causality (BOTH rules per spec):
+--   - Positional deletes apply iff dataSeq <= delSeq (same-commit RowDelta deletes apply!)
+--   - Equality deletes apply iff dataSeq < delSeq (same-commit & newer appends are never retroactively deleted!)
+def icePosDeleted (dataSeq delSeq : Nat) : Bool :=
+  decide (dataSeq ≤ delSeq)
+
+def iceEqDeleted (dataSeq delSeq : Nat) : Bool :=
+  decide (dataSeq < delSeq)
+
+theorem iceberg_delete_seq_causality (dataSeq delSeq : Nat) :
+    (icePosDeleted dataSeq delSeq = true ↔ dataSeq ≤ delSeq) ∧
+    (iceEqDeleted dataSeq delSeq = true ↔ dataSeq < delSeq) ∧
+    (delSeq ≤ dataSeq → iceEqDeleted dataSeq delSeq = false) := by
+  unfold icePosDeleted iceEqDeleted
+  refine ⟨by simp, by simp, ?_⟩
+  intro h
+  simp [Nat.not_lt.mpr h]
+
+-- 57. Wave 6D Disk-Spilling Grace Hash-Join partition completeness:
+-- for any hash h and P > 0, every matching join pair (l, r) in L x R with l.1 = r.1
+-- appears in partition p = h l.1 % P of (L_p, R_p), so partitioned join union covers the full join.
+def partFilter {V : Type} (h : Int → Nat) (P p : Nat) (xs : List (Int × V)) : List (Int × V) :=
+  xs.filter (fun row => decide (h row.1 % P = p))
+
+theorem grace_hash_partition_exact {VL VR : Type} (h : Int → Nat) (P : Nat) (hp : 0 < P)
+    (L : List (Int × VL)) (R : List (Int × VR)) (l : Int × VL) (r : Int × VR)
+    (hl : l ∈ L) (hr : r ∈ R) (heq : l.1 = r.1) :
+    ∃ p < P, l ∈ partFilter h P p L ∧ r ∈ partFilter h P p R := by
+  refine ⟨h l.1 % P, Nat.mod_lt _ hp, ?_, ?_⟩
+  · simp [partFilter, hl]
+  · simp [partFilter, hr, heq]
+
+-- 58. Wave 6D External K-Way Merge-Sort heap invariant:
+-- if the popped minimum m <= every remaining run head and each run is monotonic, m <= next minimum.
+theorem kway_merge_preserves_sorted (m nextHead : Int) (others : List Int)
+    (hnext : m ≤ nextHead) (hoth : ∀ x ∈ others, m ≤ x) :
+    ∀ y ∈ (nextHead :: others), m ≤ y := by
+  intro y hy
+  rcases List.mem_cons.mp hy with rfl | hmem
+  · exact hnext
+  · exact hoth y hmem
+
+-- 59. Wave 6C PostgreSQL v3.0 big-endian unsigned 32-bit encode/decode bit-exact round-trip.
+def pgBe32Roundtrip (u : Nat) : Nat :=
+  let b0 := (u / 16777216) % 256
+  let b1 := (u / 65536) % 256
+  let b2 := (u / 256) % 256
+  let b3 := u % 256
+  b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+
+theorem pgwire_be32_roundtrip (u : Nat) (hu : u < 4294967296) :
+    pgBe32Roundtrip u = u := by
+  unfold pgBe32Roundtrip
+  dsimp only
+  omega
+
+-- 60. Wave 6B 64-way bank-striped GPU radix histogram slot index lies strictly within [0, 16384).
+theorem gpu_radix_stripe_in_bounds (bid b : Nat) :
+    (bid % 64) * 256 + (b % 256) < 16384 := by
+  have h1 : bid % 64 < 64 := Nat.mod_lt bid (by decide)
+  have h2 : b % 256 < 256 := Nat.mod_lt b (by decide)
+  omega
+
 end AlienDwProofs
 
--- Strict axiom audit across all 52 theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
+-- Strict axiom audit across all 60 theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
 #print axioms AlienDwProofs.zm_skip_lt_notnull
 #print axioms AlienDwProofs.zm_skip_le_notnull
 #print axioms AlienDwProofs.zm_skip_eq_notnull
@@ -1018,3 +1106,10 @@ end AlienDwProofs
 #print axioms AlienDwProofs.lakehouse_gc_prefix_disjoint
 #print axioms AlienDwProofs.lakehouse_gc_protects_live_and_meta
 #print axioms AlienDwProofs.hll_register_max_monoid
+#print axioms AlienDwProofs.iceberg_truncate_euclid_exact
+#print axioms AlienDwProofs.iceberg_bucket_in_range
+#print axioms AlienDwProofs.iceberg_delete_seq_causality
+#print axioms AlienDwProofs.grace_hash_partition_exact
+#print axioms AlienDwProofs.kway_merge_preserves_sorted
+#print axioms AlienDwProofs.pgwire_be32_roundtrip
+#print axioms AlienDwProofs.gpu_radix_stripe_in_bounds

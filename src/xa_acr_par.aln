@@ -356,7 +356,9 @@
           (call-void "rt_rem_slot" (+ fp 8) (val->i64 thunk))
           (ret (i64->val (or fp 5)))))
       (call-void "rt_acr_ensure_sched")
-      (call-void "rt_w2p_fut_drain_dead" (tc-load base))
+      ;; The trigger rt_b_future runs: a creator that drops or hands off its futures and allocates little would
+      ;; otherwise never collect them, so every result image would stay mapped.
+      (call-void "rt_w2p_fut_gc_pressure")
       (let* ((fp0 i64 (call "rt_alloc" 24))
              (fval val (i64->val (or fp0 5))))
         (store i64 (i64->ptr fp0) 0 6320)

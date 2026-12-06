@@ -828,7 +828,7 @@ def xa_acr_par_future_abi():
                 ]
             ],
             [sym("call-void"), "rt_acr_ensure_sched"],
-            [sym("call-void"), "rt_w2p_fut_drain_dead", [sym("tc-load"), sym("base")]],
+            [sym("call-void"), "rt_w2p_fut_gc_pressure"],
             [
                 sym("let*"),
                 [

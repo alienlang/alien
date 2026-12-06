@@ -88,6 +88,10 @@ All AlienDB library code lives under `lib/exp/db/` as opt-in modules, split clea
 | `lib/exp/db/acr_raft_tcp.aln` | `!actors !net !fs !fs-ro !try` | Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner. |
 | `lib/exp/db/acr_pg_srv.aln` | `!actors !net !fs !try` | Loopback (`127.0.0.1`) PostgreSQL v3.0 Simple + Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`) TCP server with DML (`INSERT`/`UPDATE`/`DELETE`) and SI `BEGIN`/`COMMIT`/`ROLLBACK` (`40001` conflict detection). |
 | `lib/exp/db/pg_w7_dispatch.aln` | `!actors !io !try` | Wave 7 unified dispatch for `acr_pg_srv`: window functions and subqueries (`sql_win`), pgvector DDL and k-NN (`vector_sql`), BM25 FTS (`fts`), JSONB operators (`jsonb`), cost-based `EXPLAIN [ANALYZE]` (`sql_plan`), `FOREIGN KEY` / `CHECK` enforcement, and the server-level `SERIALIZABLE` SSI coordinator (`ssi`). |
+| `lib/exp/db/pg_w8_ext.aln` | `!actors !io !net !try` | Wave 8 PG v3 server extensions: transactional `LISTEN`/`UNLISTEN`/`NOTIFY` (`'A'` wire frames, rollback/40001 silence, 20 ms async idle push), server-side incremental HNSW & BM25 cache (`W8Hub`, `0.18-0.21 ms` HNSW / `0.25-0.30 ms` BM25 p50 across 5k-row live TCP queries), WAL-replicated `ALTER TABLE ADD/DROP COLUMN` & `CREATE [OR REPLACE] VIEW`, and `DISTINCT ON`. |
+| `lib/exp/db/acr_dist_sql.aln` | `!actors !io !fs !fs-ro !try` | Distributed multi-shard SQL router & scatter-gather coordinator: range-partitioned ACR shard actors, epoch-fenced routing, 1-shard PK/range pruning, cross-shard atomic 2PC over durable `acr_2pc` journal, parallel partial-aggregate/GROUP BY/ORDER BY LIMIT reduction, zero-downtime live online splits (`SELECT aliendb_split(k)`), and optional `acr_elastic` follower reads. |
+| `lib/exp/db/acr_dist_pg.aln` | `!actors !io !net !try` | Loopback PostgreSQL v3.0 Simple + Extended Query TCP frontend (`dist-sql-pg-serve`) serving `acr_dist_sql` clusters directly to external `pg8000` & Node.js clients. |
+| `lib/exp/db/pitr.aln` | `!fs !fs-ro !io !try` | Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments), exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`), and unified tombstone vacuum across HNSW, FTS, and `DiskDb` WAL epochs. |
 | `lib/exp/db/graph_acr.aln` | `!actors` | Distributed 2-tier ACR `GraphLeader` / `GraphFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `GraphFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair. |
 | `lib/exp/db/embed_c.aln` | Pure (`--caps none`, `--lib`) | Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64. |
 | `lib/exp/db/tier25.aln` | `!fs !fs-ro !try !actors` | Tier 2.5 Larger-than-RAM engine: `ACOL` mmap cold columnar segments + zone maps, `ACZ4` LZ4 checkpoints (>5x ratio), `ADLT` incremental deltas, and async ACR background compactor. |
@@ -452,14 +456,17 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 **1,000,000 rows, fixed 16 MiB buffer pool (`bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp`, 5 interleaved runs, identical checksums):**
 
-| Engine | Load 1M (ms) | Point Get 1M (ms) | Range Scan 10k x 100 (ms) | Random Update 200k (ms) |
-|---|---:|---:|---:|---:|
-| **AlienDB `pager.aln` (16 MiB CLOCK pool, B*-redist)** | **1,264-1,309** | **675-730** | **13.9-16.0** | **234-251** |
-| SQLite3 (16 MiB cache) | 1,685-1,794 | 1,223-1,288 | 70.2-82.1 | 953-1,026 |
-| LMDB (whole-file mmap) | 1,465-1,491 | 529-597 | 19 | 515-532 |
-| RocksDB (16 MiB cache + 16 MiB memtable) | 688-731 | 2,602-2,892 | 142-149 | 153-162 |
+| Engine | Load 1M (ms) | Point Get 1M (ms) | Range Scan 10k x 100 (ms) | Random Update 200k (ms) | Sorted Bulk Load 1M (ms) |
+|---|---:|---:|---:|---:|---:|
+| **AlienDB `pager.aln` (16 MiB CLOCK pool, interp + B*-redist)** | **963-1,004** | **480-503** | **11.6-12.5** | **190-203** | **37.5-38.9** (+38 ms ckpt) |
+| SQLite3 (16 MiB cache) | 1,685-1,794 | 1,223-1,288 | 70.2-82.1 | 953-1,026 | -- |
+| LMDB (whole-file mmap) | 1,465-1,491 | 529-597 | 19 | 515-532 | -- |
+| RocksDB (16 MiB cache + 16 MiB memtable) | 688-731 | 2,602-2,892 | 142-149 | 153-162 | -- |
 
-- **Larger-than-pool scaling (`--run scale`, fixed 16 MiB pool)**: **2M rows** (`2.2x` pool: load `5.63 s` = `355k puts/s`, get `1.87 s` = `535k gets/s`, scan `32.1 ms`, update `947 ms`, `fd 3->3, err=0`) and **5M rows** (`5.5x` pool: `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan, `fd 3->3, err=0`). Hardened by 45-check mutation-tested `tests/db/pager_chaos_test.aln`.
+- **Larger-than-pool scaling (`--run scale`, fixed 16 MiB pool)**: **2M rows** (`2.2x` pool: load `5.63 s` = `355k puts/s`, get `1.87 s` = `535k gets/s`, scan `32.1 ms`, update `947 ms`, `fd 3->3, err=0`) and **5M rows** (`5.5x` pool: `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan, `fd 3->3, err=0`). Hardened by 45-check mutation-tested `tests/db/pager_chaos_test.aln` + 48-check `tests/db/w8_wal_pager_test.aln`.
+- **Distributed Multi-Shard SQL (`bench/db/bench_dist_sql.aln`, 16 clients, 1 -> 4 -> 8 shards)**: Point reads **77k -> 193k -> 247k ops/s**, single-shard updates **87k -> 238k -> 270k ops/s**, cross-shard durable 2PC transfers (`3x fdatasync` journal) **1.07k ops/s**, parallel scatter-gather aggregates **449 -> 1,390 ops/s**; 2 live zero-downtime online shard splits under concurrent OLTP verified (`0` errors, `480/480` rows exact).
+- **Live PG v3 Incremental Server Cache (`tests/db/pg_w8_live_probe.py`, 5k-row live `pg8000` TCP)**: HNSW `<->` k-NN **70.2 ms cold -> 0.18-0.21 ms p50** across connections; BM25 `fts_match` **13.7 ms cold -> 0.25-0.30 ms p50** (0 stale rows under 4w/4r stress).
+- **Bit-Exact SQLite 3.46.1 Differential Oracle (`tests/db/run_sql_diff_oracle.py`)**: **1,000/1,000** exact row-for-row matches (0 mismatches).
 
 **Live `pgbench`-style OLTP (`bench/db/bench_pgbench_alndb.py`, real `pg8000` 1.31.8 over loopback TCP + `DurableTier2Sync` per-shard group commit vs in-process SQLite3 WAL FULL, 200 txns/client):**
 - **1 client**: AlienDB **1,440.60 TPS** (p50 `0.674 ms`, 0 retries) vs SQLite3 `1,208.05 TPS` (**1.19x**).
@@ -479,4 +486,4 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
   - `W7` AlienGraph 200k edges (full load + G1 + G2 + G3): **16.46 ms**; `embed_reactive.aln` (`214 KiB` `.o`) verified live with Apple `clang -O3`.
 - **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64, `425 KiB` AlienGraph / `679 KiB` Vector / `902 KiB` FTS binaries)**:
   - `W3` 1M SIMD col agg **0.96 ms**, `W4b` 2k single-txn WAL **2.91 ms** (Tier 2 `fdatasync` **4.09 ms**, group-commit `gc50` **2.26 ms**), `W7` AlienGraph load **22.03 ms**, 2-hop **3.77 ms**.
-  - **Live Android 15 Wave 6 FTS + JSONB + Vector**: 20k-doc FTS build **109.28 ms**, 1-term BM25 **1.92 ms (260,630 QPS)**, 2-term AND **3.14 ms (159,275 QPS)**, 3-term OR **15.62 ms (32,010 QPS)**, JSONB GIN `@>` **27.41 ms (36,489 QPS)**, Hybrid HNSW+BM25 RRF **58.03 ms (8,616 QPS)**, IVF-SQ8 (Recall 1.0) **19,735 QPS**, filtered HNSW **10,500 QPS**.
+  - **Live Android 15 Wave 6-8 Pager + PITR + FTS + JSONB + Vector (`460 KiB` pager ELF)**: 1M-row 16 MiB pool random Load **1,178 ms**, Point Get **695.9 ms (1.44M/s)**, Range Scan **16.19 ms** (beats desktop LMDB!), Update 200k **256.2 ms**, 1M WAL-logged sorted bulk load **47.02 ms (21.3M rows/s)** + `25.0 ms` ckpt; 36/36 `pitr_test` PASS; 20k-doc FTS build **109.28 ms**, 1-term BM25 **1.92 ms (260,630 QPS)**, 2-term AND **3.14 ms (159,275 QPS)**, 3-term OR **15.62 ms (32,010 QPS)**, JSONB GIN `@>` **27.41 ms (36,489 QPS)**, Hybrid HNSW+BM25 RRF **58.03 ms (8,616 QPS)**, IVF-SQ8 (Recall 1.0) **19,735 QPS**, filtered HNSW **10,500 QPS**.

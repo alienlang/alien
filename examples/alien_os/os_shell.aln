@@ -2,10 +2,13 @@
 ;;; Parses commands over `OsState`, dispatches pure kernel transitions, and returns `(vec new-state output)`.
 
 (module os_shell
-  (export os-exec-cmd)
+  (export os-exec-cmd os-exec-cmd-fx os-run-app)
 
   (import exp.str :as s)
+  (import exp.os :as os)
   (import os_kernel :as k)
+  (import os_app_driver :as drv)
+  (import os_apps :as apps)
 
   ;; Parse non-negative base-10 integer string `sv`, clamping safely to <= 10^12 to prevent fixnum overflow.
   (def- parse-uint-loop ((sv str) (i i64) (n i64) (acc i64) (defv i64)) -> i64
@@ -149,6 +152,42 @@
            (st4 (at r4 0)))
       (vec st4 (cat "1. " (at r1 1) "\n2. " (at r2 1) "\n3. " (at r3 1) "\n4. " (at r4 1)))))
 
+  ;; Listing of registered SDK apps with roles and help.
+  (def- apps-text () -> str
+    (cat "SDK APPS (Tier 1 exp.os, run with loader-derived caps over the AlienOS driver):\n"
+         (string-join (apps-lines (apps/os-app-specs) nil) "\n")))
+
+  ;; Format one line per registered app.
+  (def- apps-lines ((xs (list os/AppSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((a (car xs)))
+        (apps-lines (cdr xs) (cons (cat "  " (s/pad-right (os/appspec-name a) 12 " ") " roles=" (string-join (os/appspec-roles a) ",")
+                                        "  " (os/appspec-doc a)) acc)))))
+
+  ;; Revoke every active slot minted since `from` (the app's launch-derived authority) after a run.
+  (def- revoke-since ((st (map str any)) (i i64) (end i64)) -> (map str any)
+    (if (fx>= i end) st
+      (let ((cid (cat "c" (str i))))
+        (revoke-since (if (and (has (get st "caps") cid) (at (k/os-cap-check st cid 0) 0)) (at (k/os-cap-revoke-slot st cid) 0) st)
+                      (fx+ i 1) end))))
+
+  ;; Run SDK app `name` over the AlienOS demo driver: `(vec new-state output)`; launch-derived slots are revoked afterwards.
+  (def os-run-app ((st (map str any)) (name str) (args (list str))) -> (vec any)
+    (let ((r (run-app-fx st name args))) (vec (at r 0) (at r 1))))
+
+  ;; Run an app and also return its effects and exit code: `(vec new-state output effects code)`.
+  (def- run-app-fx ((st (map str any)) (name str) (args (list str))) -> (vec any)
+    (let ((spec (apps/os-app-find name)))
+      (if (null spec) (vec st (cat "ERR_ARG: unknown app " name " (type 'apps')") (vec) 1)
+        (let* ((d (drv/aod-driver)) (start (k/os-as-i64 (get st "next_cap") 8))
+               (la (os/os-launch d (drv/aod-wrap st (list "shell" "ramfs")) (drv/aod-launch-rows st (os/appspec-roles spec)))))
+          (if (not (at la 1)) (vec st (cat "LAUNCH DENIED: " (at la 2)) (vec) 1)
+            (let* ((out (os/os-run d (at la 0) (at la 2) spec args 2000))
+                   (st1 (drv/aod-unwrap (os/runout-kst out)))
+                   (st2 (revoke-since st1 start (k/os-as-i64 (get st1 "next_cap") 8))))
+              (vec st2 (cat (os/runout-console out) "[exit " (str (os/runout-code out)) "] " (os/runout-msg out))
+                   (os/runout-effects out) (os/runout-code out))))))))
+
   ;; Help text summarizing available interactive AlienOS shell commands.
   (def- help-text () -> str
     (cat "AlienOS Interactive Microkernel Shell (pure --caps none core)\n"
@@ -164,6 +203,7 @@
          "  ls | cat <path> [dom] | write <path> <dom> <text>\n"
          "  crash <dom>                   Inject fault + Layer-0 reclaim + init supervisor restart\n"
          "  mir-demo [case]               Simulate Phase V1 alien-ir-verify MIR policy checks\n"
+         "  apps | run <app> [args]       List / run SDK apps (exp.os, injected caps only)\n"
          "  tick [n] | reset | help"))
 
   ;; Dispatch parsed command tokens `toks` against `st` and return `(vec new-state output)`.
@@ -208,6 +248,8 @@
          (let ((fs (get-or st "fs" (map))))
            (vec st (cat "RAMFS (/):\n  " (string-join (map-keys fs) "\n  ")))))
         ((equal cmd "uam-demo") (run-uam-demo st))
+        ((equal cmd "apps") (vec st (apps-text)))
+        ((and (equal cmd "run") (fx>= na 1)) (os-run-app st (car args) (cdr args)))
         ((equal cmd "mir-demo") (vec st (run-mir-demo (if (fx>= na 1) (car args) ""))))
         ((equal cmd "tick") (k/os-tick st (if (fx>= na 1) (parse-uint (car args) 1) 1)))
         ((and (equal cmd "grant") (fx>= na 3))
@@ -229,6 +271,25 @@
         ((and (equal cmd "write") (fx>= na 3))
          (k/os-fs-write st (nth 1 args) (nth 0 args) (string-join (cdr (cdr args)) " ")))
         (t (vec st (cat "Unknown or incomplete command: " cmd " (type 'help')"))))))
+
+;; Structured host effects implied by one executed command (section 11.4 of docs/ALIEN-OS-API.md).
+  (def- cmd-effects ((toks (list str)) (out str)) -> (vec any)
+    (let ((cmd (car toks)) (na (len (cdr toks))))
+      (cond ((and (equal cmd "crash") (fx>= na 1) (s/starts-with out "CRASH+RECOVERY OK"))
+             (vec (map "kind" "crash_domain" "dom" (nth 1 toks)) (map "kind" "respawn_domain" "dom" (nth 1 toks))))
+            ((and (equal cmd "write") (fx>= na 3) (s/starts-with out "RAMFS WRITE OK")) (vec (map "kind" "vfs_write" "path" (nth 1 toks))))
+            ((equal cmd "reset") (vec (map "kind" "reboot")))
+            (t (vec)))))
+
+  ;; Execute one command and also return its structured effects (`run` forwards the app's own effects).
+  (def os-exec-cmd-fx ((st (map str any)) (line str)) -> (vec any)
+    (let* ((trimmed (s/trim line))
+           (toks (split-ws-loop trimmed 0 (len trimmed) -1 nil)))
+      (cond ((null toks) (vec st "" (vec)))
+            ((and (equal (car toks) "run") (fx>= (len toks) 2))
+             (let ((r (run-app-fx st (nth 1 toks) (cdr (cdr toks))))) (vec (at r 0) (at r 1) (at r 2))))
+            (t (let ((r (dispatch-cmd st toks)))
+                 (vec (at r 0) (at r 1) (cmd-effects toks (at r 1))))))))
 
   ;; Execute one interactive command line against `st`, returning `(vec new-state output)`.
   (def os-exec-cmd ((st (map str any)) (line str)) -> (vec any)

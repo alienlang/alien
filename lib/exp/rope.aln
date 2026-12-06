@@ -90,11 +90,18 @@
   (def rope-leaf-count ((r Rope)) -> i64
     (match r ((RLeaf _s _c _l) 1) ((RNode a b _h _n _c _l) (fx+ (rope-leaf-count a) (rope-leaf-count b)))))
 
+  ;; Build a node from metrics unpacked once per child, rather than matching each child for every accessor.
+  (def- node-left ((a Rope) (b Rope) (ha i64) (na i64) (ca i64) (la i64)) -> Rope
+    (match b
+      ((RLeaf s cb lb) (RNode a b (fx+ ha 1) (fx+ na (len s)) (fx+ ca cb) (fx+ la lb)))
+      ((RNode _x _y hb nb cb lb)
+       (RNode a b (fx+ 1 (if (fx> ha hb) ha hb)) (fx+ na nb) (fx+ ca cb) (fx+ la lb)))))
+
   ;; Node over a and b with cached metrics (no balancing).
   (def- node ((a Rope) (b Rope)) -> Rope
-    (let ((ha (rope-height a)) (hb (rope-height b)))
-      (RNode a b (fx+ 1 (if (fx> ha hb) ha hb)) (fx+ (rope-len a) (rope-len b)) (fx+ (rope-char-len a) (rope-char-len b))
-             (fx+ (nls a) (nls b)))))
+    (match a
+      ((RLeaf s c l) (node-left a b 1 (len s) c l))
+      ((RNode _x _y h n c l) (node-left a b h n c l))))
 
   ;; ---------------------------------------------------------------------------
   ;; Byte scanning helpers
@@ -147,17 +154,31 @@
   (def rope-valid-utf8-p ((s str)) -> bool
     (utf8-from s 0 (len s)))
 
-  ;; Byte offset of the ci-th char start in valid UTF-8 s from char boundary i (len s when ci reaches the end): ASCII
-  ;; runs are skipped with the SIMD scanner, multi-byte chars by their lead byte.
-  (def- char-off ((s str) (i i64) (ci i64)) -> i64
-    (if (fx>= i (len s))
-      (len s)
-      (let ((k (bytes-find-non-ascii s i)))
-        (cond
-          ((fx>= (fx- k i) ci) (if (fx> (fx+ i ci) (len s)) (len s) (fx+ i ci)))
-          ((fx>= k (len s)) (len s))
-          (t (let ((n (seq-len (byte s k))))
-               (char-off s (fx+ k (if (fx< n 1) 1 n)) (fx- ci (fx+ (fx- k i) 1)))))))))
+  ;; Count UTF-8 continuation bytes in seven packed lanes. Only the low 56 bits of the wrapping sum matter.
+  (def- conts-word ((w i64)) -> i64
+    ;; High bits of each byte lane, then one in each byte lane for the horizontal sum.
+    (let ((lsbs (fxshr (fxand w (fxand (fxxor (fxshl w 1) -1) 36170086419038336)) 7)))
+      (fxand (fxshr (fx* lsbs 282578800148737) 48) 255)))
+
+  ;; Byte offset of char ci when a UTF-8 leaf is scanned from the left.
+  (def- char-off ((s str) (i i64) (n i64) (ci i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((and (fx>= ci 7) (fx<= (fx+ i 7) n))
+       (char-off s (fx+ i 7) n (fx- ci (fx- 7 (conts-word (bytes-u56-at s i))))))
+      ((cont-p (byte s i)) (char-off s (fx+ i 1) n ci))
+      ((fx= ci 0) i)
+      (t (char-off s (fx+ i 1) n (fx- ci 1)))))
+
+  ;; Byte offset of the k-th char start before i, for 1 <= k <= chars before i.
+  (def- char-off-back ((s str) (i i64) (k i64)) -> i64
+    (let ((j (fx- i 1)))
+      (cond
+        ((and (fx> k 7) (fx>= i 7))
+         (char-off-back s (fx- i 7) (fx- k (fx- 7 (conts-word (bytes-u56-at s (fx- i 7)))))))
+        ((cont-p (byte s j)) (char-off-back s j k))
+        ((fx= k 1) j)
+        (t (char-off-back s j (fx- k 1))))))
 
   ;; Offset just past the k-th newline (k >= 1) of s at or after i, or -1.
   (def- nl-after ((s str) (i i64) (k i64)) -> i64
@@ -335,9 +356,15 @@
   ;; Byte offset of char ci (0 <= ci <= chars) plus acc.
   (def- c2b ((r Rope) (ci i64) (acc i64)) -> i64
     (match r
-      ((RLeaf s _c _l) (fx+ acc (char-off s 0 ci)))
+      ((RLeaf s c _l)
+       (let ((n (len s)))
+         (fx+ acc (cond ((fx= c n) ci)
+                       ((fx= ci c) n)
+                       ((fx<= ci (fxshr c 1)) (char-off s 0 n ci))
+                       (t (char-off-back s n (fx- c ci)))))))
       ((RNode a b _h _n _c _l)
-       (if (fx< ci (rope-char-len a)) (c2b a ci acc) (c2b b (fx- ci (rope-char-len a)) (fx+ acc (rope-len a)))))))
+       (let ((ca (rope-char-len a)))
+         (if (fx< ci ca) (c2b a ci acc) (c2b b (fx- ci ca) (fx+ acc (rope-len a))))))))
 
   ;; Chars before byte offset i plus acc.
   (def- b2c ((r Rope) (i i64) (acc i64)) -> i64

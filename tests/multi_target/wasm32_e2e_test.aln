@@ -29,7 +29,10 @@
        "(def product (f x) (apply f (list (* x x) (* x x) (* x x))))\n"
        "(def tail-arena (f) (with-arena (invoke f (cons 42 nil) nil)))\n"
        "(def build-list (n acc) (if (= n 0) acc (build-list (- n 1) (cons (cat \"v\" (str n)) acc))))\n"
+       "(def named-for-wasm () 1)\n"
+       "(def- unnamed-for-wasm () 2)\n"
        "(def xa-cli-main () !io\n"
+       "  (print (list named-for-wasm unnamed-for-wasm))\n"
        "  (print (sum-to 1000000 0)) (print (even-n 100001))\n"
        "  (print (ping pong 100000)) (print (ping pong 1000000))\n"
        "  (print (invoke (funcall (make-adder 10) 20) 30 40)) (print (use-rest 10 7 8))\n"
@@ -56,6 +59,10 @@
        "(def nogc-mix ((n i64)) -> i64\n"
        "  (let* ((a (list n (+ n 1) (+ n 2))) (s (nogc-sum a 0)) (b (cons s a)) (c (cons (nogc-sum b 0) b)))\n"
        "    (+ (car c) (nogc-sum (cdr c) 0) (len c))))\n"
+       "(def roots-across-join ((choose bool) (n i64)) -> i64\n"
+       "  (let* ((left (list n (+ n 1))) (right (list (+ n 2) (+ n 3)))\n"
+       "         (pair (if choose (cons left right) (cons right left))) (more (list pair (car pair))))\n"
+       "    (+ (* 10 (car (car (car more)))) (car (cdr (car more))))))\n"
        "(def reenter-cstr ((s str)) -> i64 !ffi (host-reenter s))\n"
        "(def trap-big-cstr ((n i64)) -> i64 !ffi\n"
        "  (let* ((a (cat \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"))\n"
@@ -70,6 +77,7 @@
        "(export-c \"trap_in_arena\" trap-in-arena () -> i64)\n"
        "(export-c \"alloc_after\" alloc-after ((n i64)) -> i64)\n"
        "(export-c \"nogc_mix\" nogc-mix ((n i64)) -> i64)\n"
+       "(export-c \"roots_across_join\" roots-across-join ((choose bool) (n i64)) -> i64)\n"
        "(export-c \"reenter_cstr\" reenter-cstr ((s c-str)) -> i64)\n"
        "(export-c \"trap_big_cstr\" trap-big-cstr ((n i64)) -> i64)\n"))
 
@@ -328,6 +336,15 @@
        "  assert.equal(Buffer.from(WebAssembly.Module.customSections(mod,'alien.fixture')[0]).toString(),'encoder');\n"
        "  process.exit(0);\n"
        "}\n"
+       "if (mode === 'optimizer') {\n"
+       "  const e = new WebAssembly.Instance(mod).exports;\n"
+       "  assert.equal(e.forward(1, 40n, 2n), 38n); assert.equal(e.forward(0, 40n, 2n), -38n);\n"
+       "  assert.equal(e.dispatch(-1n), 6n); assert.equal(e.dispatch(0n), 4n);\n"
+       "  assert.equal(e.dispatch(2n), -4n); assert.equal(e.dispatch(3n), 4n);\n"
+       "  assert.equal(e.entry_loop(1000n, 7n), 500507n);\n"
+       "  const want = new Uint8Array(40); want[2] = 5; want[18] = 9; want[35] = 7;\n"
+       "  assert.deepEqual(new Uint8Array(e.memory.buffer, 4096, want.length), want); process.exit(0);\n"
+       "}\n"
        "const wasiMode = mode.startsWith('wasi');\n"
        "const lib = mode.endsWith('lib');\n"
        "const clockFail = mode === 'wasi-clock-error';\n"
@@ -429,6 +446,9 @@
        "  assert.equal(e.alloc_after(41n), 42n);\n"
        "  assert(e.alien_wasm_gc_stress_count() > gcBefore);\n"
        "  for (let i=0n; i<200n; i++) assert.equal(e.nogc_mix(i), 12n*i+17n);\n"
+       "  const beforeJoin = e.alien_wasm_gc_stress_count();\n"
+       "  assert.equal(e.roots_across_join(1, 7n), 79n); assert.equal(e.roots_across_join(0, 7n), 97n);\n"
+       "  assert(e.alien_wasm_gc_stress_count() > beforeJoin);\n"
        "  assert.equal(e.nbytes(p,q),5n); assert(e.alien_wasm_gc_stress_count()>0n);\n"
        "} else {\n"
        "  if (wasiMode) {\n"
@@ -491,6 +511,7 @@
     (if (null engine)
       (progn (print (cat "[SKIP] wasm32 e2e: " name " not found")) 0)
       (+ (w3-run-case engine js "encoder" (cat dir "/encoder.wasm") nil)
+         (w3-run-case engine js "optimizer" (cat dir "/optimizer.wasm") nil)
          (w3-run-case engine js "web" (cat dir "/web-O1.wasm") want)
          (w3-run-case engine js "web-stress" (cat dir "/web-O2.wasm") want)
          (w3-run-case engine js "wasi" (cat dir "/wasi-O1.wasm") want)
@@ -563,6 +584,8 @@
     (write-file unsupported-try "(def xa-cli-main () !try (xa-try (lambda () (error \"no wasm try\"))) 0)")
     (write-file js (w3-js))
     (w3-ok "encoder build" (sys-exec (list "./build/alien-compiler" "--call" "xa-obj-wasm-selftest-cli" "--" (cat dir "/encoder.wasm")) ""))
+    (w3-ok "optimizer fixture build"
+      (sys-exec (list "./build/alien-compiler" "--call" "xa-be-wasm-opt-selftest-cli" "--" (cat dir "/optimizer.wasm")) ""))
     (print (w3-ok "post-pass self-test" (sys-exec (list "./build/alien-compiler" "--call" "xa-obj-wasm-pp-selftest-cli") "")))
     (w3-ok "native O1 build" (sys-exec (list "./build/alien" "--file" src "-O1" "--out-elf" native1) ""))
     (w3-ok "native O2 build" (sys-exec (list "./build/alien" "--file" src "-O2" "--out-elf" native2) ""))
@@ -609,5 +632,5 @@
              (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)
-        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 46 checks)))))
+        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 48 checks)))))
       0)))
