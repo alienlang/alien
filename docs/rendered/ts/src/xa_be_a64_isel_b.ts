@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 88 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -812,9 +812,42 @@ export function xaBeA64EmitFcmp(dstXloc: unknown, args: unknown, valtbl: unknown
   return xaBeA64StoreGpr(dstXloc, rD, s1);
 }
 
-/** Return `mt-opts` with slot 6 (`a64-lse-p`) set when `lse-p` is non-nil; otherwise return `mo` unchanged. */
-export function xaBeA64MtOptsWithLse(mo: unknown, lseP: unknown): unknown {
-  if ((lseP === null)) {
+/** Parse leading decimal digits from `s` starting at `i` until `.` or end of string. */
+// local
+function xaBeA64ParseMajorLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaBeA64ParseMajorLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+    } else {
+      return acc;
+    }
+  }
+}
+
+/** Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17). */
+// local
+function xaBeA64MinosMajor(v: unknown): unknown {
+  if ((v === null)) {
+    return 17n;
+  } else if (numberp(v)) {
+    if ((v > 0n)) {
+      return (v >> 16n);
+    } else {
+      return 17n;
+    }
+  } else if ((stringp(v) && (al_len(v) > 0n))) {
+    return xaBeA64ParseMajorLoop(v, 0n, al_len(v), 0n);
+  } else {
+    return 17n;
+  }
+}
+
+/** Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged. */
+export function xaBeA64MtOptsWithLse(mo: unknown, lseMode: unknown): unknown {
+  if ((lseMode === null)) {
     return mo;
   } else {
     return [
@@ -824,56 +857,73 @@ export function xaBeA64MtOptsWithLse(mo: unknown, lseP: unknown): unknown {
       (pairp(mo) ? xaNthSafe(3n, mo) : ""),
       (pairp(mo) ? xaNthSafe(4n, mo) : 0n),
       (pairp(mo) ? xaNthSafe(5n, mo) : 0n),
-      true
+      (al_eq(lseMode, sym("off")) ? sym("off") : sym("on"))
     ];
   }
 }
 
-/** Return `cmod` with ARMv8.1-A LSE atomics enabled in `mt-opts` slot 6 when `lse-p` is non-nil. */
-export function xaBeA64CmodWithLse(cmod: unknown, lseP: unknown): unknown {
-  if (((lseP === null) || (cmod === null))) {
+/** Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil. */
+export function xaBeA64CmodWithLse(cmod: unknown, lseMode: unknown): unknown {
+  if (((lseMode === null) || (cmod === null))) {
     return cmod;
   } else {
     const cf = xaCmodCflags(cmod);
-    const mo1 = xaBeA64MtOptsWithLse(xaCmodMtOpts(cmod), true);
+    const mo1 = xaBeA64MtOptsWithLse(xaCmodMtOpts(cmod), lseMode);
     return xaCmodSetCflags(cmod, xaCflagsWithMt(cf, mo1));
   }
 }
 
-/** Return true when `cmod` should emit ARMv8.1-A LSE atomics (Apple Silicon targets or explicit `--a64-lse`). */
+/**
+ * Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
+ * Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
+ */
 export function xaBeA64UseLseP(cmod: unknown): unknown {
   if ((cmod === null)) {
     return null;
   } else {
     const mo = xaCmodMtOpts(cmod);
-    return (
-      (pairp(mo) && (!(xaNthSafe(6n, mo) === null)))
-        ? true
-        : (() => {
-          const td = xaCmodTargetDesc(cmod);
-          return ((!(td === null)) ? xaTgtAppleP(td) : null);
-        })()
-    );
-  }
-}
-
-/** Scan argv tail for `--a64-lse` after `--` (so native runtime flag validation never rejects it). */
-export function xaBeA64CliLseAfterDdP(argv: unknown, seenDd: unknown): unknown {
-  if ((!pairp(argv))) {
-    return null;
-  } else {
-    const a = head(argv);
-    if ((al_truthy(seenDd) && al_equal(a, "--a64-lse"))) {
+    const mode = (pairp(mo) ? xaNthSafe(6n, mo) : null);
+    if (al_eq(mode, sym("off"))) {
+      return null;
+    } else if ((!(mode === null))) {
       return true;
-    } else if (al_equal(a, "--")) {
-      return xaBeA64CliLseAfterDdP(tail(argv), true);
     } else {
-      return xaBeA64CliLseAfterDdP(tail(argv), seenDd);
+      const td = xaCmodTargetDesc(cmod);
+      if ((td === null)) {
+        return null;
+      } else {
+        const os = xaTgtOs(td);
+        if ((al_equal(os, "darwin") || al_equal(os, "ios-sim"))) {
+          return true;
+        } else if (al_equal(os, "ios")) {
+          return al_bool((xaBeA64MinosMajor((pairp(mo) ? xaNthSafe(4n, mo) : null)) >= 16n));
+        } else {
+          return null;
+        }
+      }
     }
   }
 }
 
-/** Return true when `--a64-lse` (after `--`) is present in the compiler process argv (Stage-0 safe). */
+/** Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`. */
+export function xaBeA64CliLseAfterDdP(argv: unknown, seenDd: unknown, mode: unknown): unknown {
+  if ((!pairp(argv))) {
+    return mode;
+  } else {
+    const a = head(argv);
+    if ((al_truthy(seenDd) && al_equal(a, "--a64-lse"))) {
+      return xaBeA64CliLseAfterDdP(tail(argv), true, sym("on"));
+    } else if ((al_truthy(seenDd) && al_equal(a, "--no-a64-lse"))) {
+      return xaBeA64CliLseAfterDdP(tail(argv), true, sym("off"));
+    } else if (al_equal(a, "--")) {
+      return xaBeA64CliLseAfterDdP(tail(argv), true, mode);
+    } else {
+      return xaBeA64CliLseAfterDdP(tail(argv), seenDd, mode);
+    }
+  }
+}
+
+/** Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv. */
 /** @caps (!io !try) */
 export function xaBeA64CliLseP(): unknown {
   const r = xaTry(
@@ -882,7 +932,7 @@ export function xaBeA64CliLseP(): unknown {
     })
   );
   if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && pairp(al_vec_ref(r, 1n)))) {
-    return xaBeA64CliLseAfterDdP(tail(al_vec_ref(r, 1n)), null);
+    return xaBeA64CliLseAfterDdP(tail(al_vec_ref(r, 1n)), null, null);
   } else {
     return null;
   }

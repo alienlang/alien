@@ -21756,13 +21756,13 @@ func xaObjA64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, raTgt an
 }
 
 // Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
-func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, acc any) any {
+func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, acc any) any {
 	if (exps == nil) {
 		return xaObjFlattenIrsRev(reverse(acc), nil)
 	} else {
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-		tir := xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP)
+		tir := xaBeA64EmitExportCTrampLblOptsLse(d, libPfx, tgtDesc, flbl, libP, lseP)
 		return xaObjA64EmitTrampsIndexed(
 			alTail(exps),
 			libPfx,
@@ -21770,6 +21770,7 @@ func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, 
 			fnLblMap,
 			libP,
 			idx,
+			lseP,
 			alCons(xaBeA64LeafTramp(d, flbl, idx, tir), acc),
 		)
 	}
@@ -21777,7 +21778,17 @@ func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, 
 
 // Preserve the general entry at call sites without matched AIR and MIR bodies.
 func xaObjA64EmitTrampsOpts(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, acc any) any {
-	return xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, nil, acc)
+	return xaObjA64EmitTrampsIndexed(
+		exps,
+		libPfx,
+		tgtDesc,
+		fnLblMap,
+		libP,
+		nil,
+		((!(tgtDesc == nil)) &&
+			(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim"))),
+		acc,
+	)
 }
 
 // Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
@@ -22162,8 +22173,17 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		alTail(pswap),
 	)
 	expIdx := func() any { if (alTruthy(libP) && pairp(exps)) { return xaBeA64LeafIndex(xaAirModFuncs(lmod), uIrs, map[any]any{}) }; return nil }()
-	expIr := xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, nil)
-	cbIr := xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap)
+	expIr := xaObjA64EmitTrampsIndexed(
+		exps,
+		libPfx,
+		tgtDesc,
+		fnLblMap,
+		libP,
+		expIdx,
+		xaBeA64UseLseP(cmod0),
+		nil,
+	)
+	cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0))
 	saP := xaObjSaAnchorP(libP, exps, cbs)
 	mainIr0 := func() any {
 		if alTruthy(libP) {
@@ -22448,7 +22468,7 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
+	mtOpts := xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
 	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
@@ -22633,6 +22653,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
 		} else if alEqual(a, "--eval-host") {
 			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
+		} else if (alEqual(a, "--a64-lse") || alEqual(a, "--no-a64-lse")) {
+			return xaObjCliParse(rest, alPut(opts, "a64-lse", alEqual(a, "--a64-lse")))
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {

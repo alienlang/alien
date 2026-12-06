@@ -1184,8 +1184,17 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 xa_obj_a64_rt_tramps(pthread_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
                 tail(pswap)
             )
-            exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None)
-            cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map)
+            exp_ir = xa_obj_a64_emit_tramps_indexed(
+                exps,
+                pfx,
+                td1,
+                fn_lbl_map,
+                lib_p1,
+                None,
+                xa_be_a64_use_lse_p(cmod0b),
+                None
+            )
+            cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p1, td1, fn_lbl_map, xa_be_a64_use_lse_p(cmod0b))
             sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs)
             main_ir0 = (None if al_truthy(lib_p1) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
             entry_ir = (xa_acr_lib_shutdown_gate_a64(True, xa_be_a64_emit_lib_lifecycle_wrappers(pfx), None) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
