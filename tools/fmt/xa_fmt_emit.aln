@@ -170,12 +170,21 @@
         (xaf-emit-inline-args src (cdr items) (+ col 1 (len s))
           (cons (cat " " s) acc))))))
 
+;; Compute the ending column of the final line of a rendered string that starts at `start-col`.
+(def- xaf-last-line-col ((s str) (start-col i64)) -> i64
+  (let ((nl (xaf-find-last-nl s (fx- (len s) 1))))
+    (if (fx< nl 0)
+      (fx+ start-col (len s))
+      (fx- (fx- (len s) nl) 1))))
+
 ;; Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
 (def xaf-emit-defun-hdr (src hdr col hdr-col)
   (if (null hdr)
     ""
     (let ((hs (xaf-emit-inline-args src hdr hdr-col nil)))
-      (if (not (null hs))
+      (if (and (not (null hs))
+               (or (fx<= (fx+ hdr-col (len hs)) 88)
+                   (not (eq (vec-get-or (xaf-item-node (car hdr)) 7 nil) 't12-ret))))
         hs
         (let* ((hcol (fx+ col 2))
                (a-it (car hdr)))
@@ -293,9 +302,7 @@
            (ps-col (if nm-ml (fx+ col 2) (fx+ (fx+ nm-col (len nm-s)) 1)))
            (ps-sep (if nm-ml (cat "\n" (xaf-spaces ps-col)) " "))
            (ps-s (xaf-emit-item-body src (cadr args) ps-col))
-           (hdr-col (if (xaf-has-nl ps-s)
-                      (fx+ col 2)
-                      (fx+ (fx+ ps-col (len ps-s)) 1)))
+           (hdr-col (fx+ (xaf-last-line-col ps-s ps-col) 1))
            (hdr-s (xaf-emit-defun-hdr src hdr col hdr-col))
            (b-s (xaf-emit-lines-loop src body (fx+ col 2) nil)))
       (xaf-emit-close (cat "(" hd-s " " nm-s ps-sep ps-s hdr-s "\n" b-s) trail (fx+ col 2)))))
@@ -315,13 +322,14 @@
                      (xaf-emit-item-body src pr-it (fx+ col 2)) "\n"))))
     (xaf-emit-close (cat hdr b-s) trail (fx+ col 2))))
 
-;; Pretty-print a general call list inline when <= 80 cols, else with one arg per line.
-(def- xaf-emit-list-default (src hd-s args trail col)
-  (let ((inl (if (and (null trail) (not (xaf-has-nl hd-s)))
-               (xaf-emit-inline-args src args (+ col 1 (len hd-s)) nil)
-               nil)))
+;; Pretty-print a general call list inline when within budget (88 cols for tagged type-position singleton unions, 80 otherwise), else one arg per line.
+(def- xaf-emit-list-default (src nd hd-s args trail col)
+  (let* ((budget (if (eq (vec-get-or nd 6 nil) 'type-or) 88 80))
+         (inl (if (and (null trail) (not (xaf-has-nl hd-s)))
+                (xaf-emit-inline-args src args (+ col 1 (len hd-s)) nil)
+                nil)))
     (cond
-      ((and (not (null inl)) (fx<= (+ col 2 (len hd-s) (len inl)) 80))
+      ((and (not (null inl)) (fx<= (+ col 2 (len hd-s) (len inl)) budget))
        (cat "(" hd-s inl ")"))
       ((null args)
        (xaf-emit-close (cat "(" hd-s) trail (fx+ col 2)))
@@ -390,9 +398,7 @@
            (bind (lhdr lbody) (xaf-skip-lambda-header (cdr args))
              (let* ((ps-col (+ col (len hn) 2))
                     (ps-s (xaf-emit-item-body src (car args) ps-col))
-                    (hdr-col (if (xaf-has-nl ps-s)
-                               (fx+ col 2)
-                               (fx+ (fx+ ps-col (len ps-s)) 1)))
+                    (hdr-col (fx+ (xaf-last-line-col ps-s ps-col) 1))
                     (hdr-s (xaf-emit-defun-hdr src lhdr col hdr-col))
                     (rest-s (if (null lbody) "" (cat "\n" (xaf-emit-lines-loop src lbody (fx+ col 2) nil)))))
                (xaf-emit-close (cat "(" hd-s " " ps-s hdr-s rest-s) trail (fx+ col 2)))))
@@ -422,7 +428,7 @@
                       (fx<= (+ col 3 (len hd-s) (len a0-s)) 76))
                (xaf-emit-close (cat "(" hd-s " " a0-s "\n" rest-s) trail (fx+ col 2))
                (xaf-emit-close (cat "(" hd-s "\n" (xaf-emit-lines-loop src args (fx+ col 2) nil)) trail (fx+ col 2)))))
-          (t (xaf-emit-list-default src hd-s args trail col)))))))
+          (t (xaf-emit-list-default src nd hd-s args trail col)))))))
 
 ;; Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
 (def xaf-emit-node (src nd col)
@@ -758,7 +764,8 @@
                      (t
                       (let ((nd (xaf-item-node it)))
                         (if (equal (xaf-list-head-low nd) "type")
-                          (vec 'ok next-pos next-ls)
+                          (bind (chg _nd2) (xaf-xform-type-decl-node nd b0 flags)
+                            (vec (if chg 'changed 'ok) next-pos next-ls))
                           (bind (chg _nd2) (xaf-xform-node nd b0 flags)
                             (vec (if chg 'changed 'ok) next-pos next-ls)))))))))
          (st (at step 0)))
@@ -772,7 +779,8 @@
 (def- xaf-format-parsed ((src str) (flags vec) items trail)
   (let* ((sb-pfx (sub src 0 (xaf-shebang-end src)))
          (has-uq (xaf-items-have-uq-or-imp-loop items nil))
-         (init-b (if has-uq (put (map) "__xaf_uq_file__" t) (map))))
+         (init-b0 (put (map) "__xaf_src__" src))
+         (init-b (if has-uq (put init-b0 "__xaf_uq_file__" t) init-b0)))
     (bind (b0 mmods mexports) (xaf-collect-macros-with-mods items init-b)
       (if (vec-get-or flags 4 nil)
         (let* ((fctx0 (xaf-build-fold-ctx-init items nil nil))
@@ -799,6 +807,22 @@
       (values nil (cat "internal reader disagreement (parse-lisp accepts this source): " items) nil)
       (xaf-format-parsed src flags items trail))))
 
+;; Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
+;; by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
+(def- xaf-stabilize-out ((orig str) (cur str) (flags vec) (rem i64))
+  (if (or (fx<= rem 0) (vec-get-or flags 5 nil))
+    (values t (not (equal orig cur)) cur)
+    (let ((res (with-arena
+                 (bind (ok items trail) (xaf-parse-cst cur)
+                   (if (null ok)
+                     (vec 'err items nil)
+                     (bind (fok chg out) (xaf-format-parsed cur flags items trail)
+                       (vec fok chg out)))))))
+      (cond
+        ((or (eq (at res 0) 'err) (null (at res 0))) (values nil (at res 1) nil))
+        ((null (at res 1)) (values t (not (equal orig cur)) cur))
+        (t (xaf-stabilize-out orig (at res 2) flags (fx- rem 1)))))))
+
 ;; Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
 (def- xaf-format-full ((src str) (flags vec))
   (let ((res (with-arena
@@ -807,12 +831,15 @@
                    (vec 'parse-err items nil)
                    (bind (fok chg out) (xaf-format-parsed src flags items trail)
                      (vec fok chg out)))))))
-    (if (eq (at res 0) 'parse-err)
-      (let ((ref (xaf-ref-parse src)))
-        (if (car ref)
-          (values nil (cat "internal reader disagreement (parse-lisp accepts this source): " (at res 1)) nil)
-          (values nil (cdr ref) nil)))
-      (values (at res 0) (at res 1) (at res 2)))))
+    (cond
+      ((eq (at res 0) 'parse-err)
+       (let ((ref (xaf-ref-parse src)))
+         (if (car ref)
+           (values nil (cat "internal reader disagreement (parse-lisp accepts this source): " (at res 1)) nil)
+           (values nil (cdr ref) nil))))
+      ((and (at res 0) (at res 1))
+       (xaf-stabilize-out src (at res 2) flags 3))
+      (t (values (at res 0) (at res 1) (at res 2))))))
 
 ;; Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
 (def xaf-checked-out ((sb-pfx str) (out str))
@@ -840,7 +867,8 @@
             ((eq pst 'fallback) (xaf-format-full src flags))
             (t
              (let* ((has-uq (or has-uq0 (xaf-items-have-uq-or-imp-loop decls nil)))
-                    (init-b0 (if has-uq (put (map) "__xaf_uq_file__" t) (map)))
+                    (init-b00 (put (map) "__xaf_src__" src))
+                    (init-b0 (if has-uq (put init-b00 "__xaf_uq_file__" t) init-b00))
                     (init-b (if (fx> (map-len ldefs) 0) (put init-b0 "__xaf_ldef_set__" ldefs) init-b0)))
                (bind (b0 _mm _me) (xaf-collect-macros-with-mods decls init-b)
                  (let ((res (xaf-stream-check-loop src start n sb-end b0 flags)))

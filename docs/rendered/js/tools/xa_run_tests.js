@@ -1642,7 +1642,7 @@ function xrtStage0VmSelftest(repoRoot, ccCmd, augPath) {
   }
 }
 
-/** Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES. */
+/** Canonical ordered list of the 101 compiler modules matching Makefile COMPILER_MODULES. */
 function xrtCompilerModules() {
   return [
     "src/xa_ir_asm.aln",
@@ -1743,6 +1743,9 @@ function xrtCompilerModules() {
     "src/xa_comp_caps.aln",
     "src/xa_comp_caps_check.aln",
     "src/xa_comp_effclaim.aln",
+    "src/xa_comp_sym.aln",
+    "src/xa_comp_vecn.aln",
+    "src/xa_comp_refine.aln",
     "src/xa_comp_mod.aln",
     "src/xa_comp_modscope.aln",
     "src/xa_acr_driver.aln",

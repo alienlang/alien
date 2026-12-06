@@ -543,7 +543,9 @@ pub fn xar_go_fmt_params(pnames: Val, ptypes: Val, has_rest: Val, acc: Val) -> V
 /// Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 pub fn xar_go_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) -> Val {
     let (_fn_sym, fn_raw, tparams0) = xar_split_fn_hdr(head(tail(form)));
-    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let (tparams_all, evars) = xar_partition_tparams(tparams0);
+    let lenvs = xar_t12_len_tparams(form, tparams_all);
+    let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
     let params = head(tail(tail(form)));
     let rest = tail(tail(tail(form)));
     let kw = xar_env_kw(env0);
@@ -555,7 +557,8 @@ pub fn xar_go_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) -
         base_fn
     };
     let mod_ctx = xar_env_to_mod_ctx(env0);
-    let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
+    let (tvars, tpset0) = xar_disambig_tparams(tparams, kw, true);
+    let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
     let tdecl = xar_go_fmt_tparams_decl(tvars, None);
     let req_note = if al_truthy(&(xar_any_bounds_p(bounds))) {

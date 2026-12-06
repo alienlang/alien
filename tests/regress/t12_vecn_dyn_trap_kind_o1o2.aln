@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12: a symbolic-length parameter still enforces its VECTOR KIND at entry; only the exact count
+;; is deferred to the shared-length equality guard.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def (isum N) ((a (i64-vec N)) (b (i64-vec N))) -> i64 (fx+ (i64-vec-ref a 0) (i64-vec-ref b 0)))
+(def hide (x) x)
+(def main () !try
+  (list (rt-msg (xa-try (lambda () (isum (hide (f64-vec-from-list (list 1.0 2.0)))
+                                         (hide (i64-vec-from-list (list 1 2)))))))
+        (isum (hide (i64-vec-from-list (list 7 8))) (hide (i64-vec-from-list (list 9 10))))))

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 150 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_nonfix_typed_p/2, xao_var_is_num_typed_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_exact_int_safe_law_p/1, xao_expr_has_nonfix_typed_p/2, xao_expr_has_num_typed_p/2, xao_expr_taint_kind/3, xao_scrutinee_pvar_kind/4, xao_intvars_put_syms/3, xao_intvars_bind_pat_vars/3, xao_env_has_nonfix_typed_p/3, xao_law_exact_int_blocked_p/4, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/5, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/4, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_vstep_let/9, xao_vstep_letstar/9, xao_vstep_lambda/9, xao_vstep_mv_bind/9, xao_vstep_case/9, xao_vstep_match/10, xao_vstep_cond/9, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, al_toplevel/0]).
+-export([xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_nonfix_typed_p/2, xao_var_is_num_typed_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_exact_int_safe_law_p/1, xao_expr_has_nonfix_typed_p/2, xao_expr_has_num_typed_p/2, xao_expr_taint_kind/3, xao_scrutinee_pvar_kind/4, xao_intvars_put_syms/3, xao_intvars_bind_pat_vars/3, xao_env_has_nonfix_typed_p/3, xao_law_exact_int_blocked_p/4, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/5, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/5, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_vstep_let/9, xao_vstep_letstar/9, xao_vstep_lambda/9, xao_vstep_mv_bind/9, xao_vstep_case/9, xao_vstep_match/10, xao_vstep_cond/9, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, al_toplevel/0]).
 
 %% Recursively compile each argument pattern of an operator application pattern.
 xao_compile_pat_args(Args, Vars, Acc) ->
@@ -1656,7 +1656,7 @@ xao_bind_mv_values_loop(Vars, Vals, Shadow, EvalIv, TargetIv, Tctx) ->
             V = al_car(Vars),
             Ps = xao_param_sym(V),
             Pt = xao_param_type(V),
-            Dk = xao_declared_type_kind(Pt),
+            Dk = xao_declared_type_kind_al(Pt, xao_tctx_aliases(Tctx)),
             HasVal = (is_list(Vals) andalso Vals =/= []),
             Tk = case al_truthy(HasVal) of
                 true -> xao_expr_taint_kind(al_car(Vals), Shadow, EvalIv);
@@ -1687,17 +1687,17 @@ xao_bind_mv_values_loop(Vars, Vals, Shadow, EvalIv, TargetIv, Tctx) ->
 
 %% Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
 %% with declared `int` and `num` binders keeping their own fail-closed kind.
-% -spec xao_bind_mv_single_loop(any(), boolean(), any(), any()) -> any().
-xao_bind_mv_single_loop(Vars, RhsNi, RhsTk, TargetIv) ->
+% -spec xao_bind_mv_single_loop(any(), boolean(), any(), any(), any()) -> any().
+xao_bind_mv_single_loop(Vars, RhsNi, RhsTk, TargetIv, Aliases) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> TargetIv;
         false ->
             V = al_car(Vars),
             Ps = xao_param_sym(V),
             Pt = xao_param_type(V),
-            Dk = xao_declared_type_kind(Pt),
+            Dk = xao_declared_type_kind_al(Pt, Aliases),
             case (Ps =:= nil orelse Ps =:= []) of
-                true -> xao_bind_mv_single_loop(al_cdr(Vars), RhsNi, RhsTk, TargetIv);
+                true -> xao_bind_mv_single_loop(al_cdr(Vars), RhsNi, RhsTk, TargetIv, Aliases);
                 false ->
                     Iv1 = case (not (Dk =:= nil orelse Dk =:= [])) of
                         true -> al_put(TargetIv, Ps, Dk);
@@ -1709,7 +1709,7 @@ xao_bind_mv_single_loop(Vars, RhsNi, RhsTk, TargetIv) ->
                             end
                         end
                     end,
-                    xao_bind_mv_single_loop(al_cdr(Vars), RhsNi, RhsTk, Iv1)
+                    xao_bind_mv_single_loop(al_cdr(Vars), RhsNi, RhsTk, Iv1, Aliases)
             end
     end.
 
@@ -1725,7 +1725,8 @@ xao_bind_update_mv_intvars(Vars, Rhs, Shadow, EvalIv, TargetIv, Tctx) ->
                 Vars,
                 xao_expr_may_be_non_int_ctx_p(Rhs, Shadow, EvalIv, Tctx),
                 xao_expr_taint_kind(Rhs, Shadow, EvalIv),
-                TargetIv
+                TargetIv,
+                xao_tctx_aliases(Tctx)
             )
     end.
 
@@ -2079,7 +2080,7 @@ xao_bind_update_intvars_into_ctx(B, Shadow, EvalIv, TargetIv, Tctx) ->
         false ->
             HasRhs = case (is_list(B) andalso B =/= []) of true -> xao_list_len_eq(B, 2); false -> nil end,
             Bt = xao_bind_var_type(B),
-            Dk = xao_declared_type_kind(Bt),
+            Dk = xao_declared_type_kind_al(Bt, xao_tctx_aliases(Tctx)),
             Tk = case al_truthy(HasRhs) of
                 true -> xao_expr_taint_kind(al_car(al_cdr(B)), Shadow, EvalIv);
                 false -> nil
@@ -2448,7 +2449,10 @@ xao_vstep_lambda(From, To, RuleName, Dir, LawMap, ImpureFns, Shadow, IntVars, Tc
                 false ->
                     Psh = xao_shadow_add_params(Ps1, Shadow),
                     Muts = xao_collect_setq_vars_list(Body1, nil),
-                    Piv = xao_intvars_del_mut_syms(Muts, xao_intvars_update_binder_params(Ps1, IntVars)),
+                    Piv = xao_intvars_del_mut_syms(
+                        Muts,
+                        xao_intvars_update_binder_params_al(Ps1, IntVars, xao_tctx_aliases(Tctx))
+                    ),
                     D = xao_find_single_diff_prefix(Body1, Body2, Piv, nil),
                     case (not (D =:= nil orelse D =:= [])) of
                         true ->

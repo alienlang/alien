@@ -1,5 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,eval
-;; N-16 control: vec-set on a plain struct with a well-typed slot value keeps the struct type.
+;; N-16 control: a well-typed slot update through the generated `<T>-with-<field>` updater keeps the struct
+;; type (Wave-T12 seals the direct `vec-set` this case used to make).
 (struct Pt (x i64) (y str))
-(def bump ((p Pt)) -> Pt (vec-set p 1 42))
+(def bump ((p Pt)) -> Pt (pt-with-x p 42))
 (def main () (let ((p (bump (make-pt 41 "a")))) (list (pt-x p) (pt-y p))))

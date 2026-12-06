@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: symbolic lengths on the packed `i32-vec` family.
+(def (ssum N) ((a (i32-vec N)) (b (i32-vec N))) -> i64
+  (fx+ (i32-vec-ref a 1) (i32-vec-ref b 0)))
+(def main () -> i64 (ssum (i32-vec-from-list (list 5 6)) (i32-vec-from-list (list 7 8))))

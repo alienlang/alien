@@ -208,7 +208,8 @@ xan_ids_key(Ids, Acc) ->
     end.
 
 %% Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind.
-xan_st_app(St, OpKey, Op, ArgIds, Kind) ->
+xan_st_app(St, OpKey, Op, ArgIds, Kind0) ->
+    Kind = xan_t12_term_kind_view(Kind0),
     Key = (OpKey ++ ":" ++ format_sexp(Kind) ++ "(" ++ xan_ids_key(ArgIds, nil) ++ ")"),
     xan_st_alloc_cached(St, Key, al_vec([app, Op, ArgIds, Kind])).
 
@@ -868,8 +869,9 @@ xan_bind_tparams(Tps, Ks, M) ->
 
 %% Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
 %% binds through its validated shape; trust is tracked on values, never inside type arguments).
-xan_unify_one(Fty, Ak0, TpSet, Bind) ->
+xan_unify_one(Fty0, Ak0, TpSet, Bind) ->
     Ak = xan_strip_utd(Ak0),
+    Fty = xan_t12_fty_base(Fty0),
     case (is_atom(Fty) andalso maps:is_key(Fty, TpSet)) of
         true -> case maps:is_key(Fty, Bind) of
             true ->
@@ -1668,56 +1670,59 @@ xan_kind_decidable_eq_p(K, Smap, Dmap, Seen) ->
         (K =:= i32vec) orelse
         (K =:= u8vec)) of
         true -> true;
-        false -> case ((K =:= float) orelse
-            (K =:= num) orelse
-            (K =:= f32vec) orelse
-            (K =:= f64vec) orelse
-            (K =:= vec) orelse
-            (K =:= map) orelse
-            (K =:= list)) of
-            true -> nil;
-            false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= list)) of
-                true -> xan_kind_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
-                false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= opt)) of
+        false -> case al_truthy(xan_t12_symset_k_p(K)) of
+            true -> true;
+            false -> case ((K =:= float) orelse
+                (K =:= num) orelse
+                (K =:= f32vec) orelse
+                (K =:= f64vec) orelse
+                (K =:= vec) orelse
+                (K =:= map) orelse
+                (K =:= list)) of
+                true -> nil;
+                false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= list)) of
                     true -> xan_kind_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
-                    false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= union)) of
-                        true -> xan_kind_list_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
-                        false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= pair)) of
-                            true -> case al_truthy(xan_kind_decidable_eq_p(al_car(al_cdr(K)), Smap, Dmap, Seen)) of
-                                true ->
-                                    xan_kind_decidable_eq_p(al_cdr(al_cdr(K)), Smap, Dmap, Seen);
-                                false -> nil
-                            end;
-                            false -> case ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= tuple) orelse (al_car(K) =:= values))) of
-                                true -> xan_kind_list_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
-                                false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= struct)) of
-                                    true -> Key = al_str(K),
-                                    case maps:is_key(Key, Seen) of
-                                        true -> true;
-                                        false -> case (not maps:is_key(al_car(al_cdr(K)), Smap)) of
-                                            true -> nil;
-                                            false -> Srec = maps:get(al_car(al_cdr(K)), Smap, nil),
-                                            TpBind = xan_bind_tparams(al_at(Srec, 0), al_cdr(al_cdr(K)), #{}),
-                                            Fkr = xan_vc_field_kinds(al_at(Srec, 1), Smap, Dmap, TpBind, nil),
-                                            case al_truthy(al_car(Fkr)) of
-                                                true ->
-                                                    xan_kind_list_decidable_eq_p(al_cdr(Fkr), Smap, Dmap, al_put(Seen, Key, true));
-                                                false -> nil
-                                            end
-                                        end
-                                    end;
-                                    false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= data)) of
-                                        true -> Key_1 = al_str(K),
-                                        case maps:is_key(Key_1, Seen) of
+                    false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= opt)) of
+                        true -> xan_kind_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
+                        false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= union)) of
+                            true -> xan_kind_list_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
+                            false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= pair)) of
+                                true -> case al_truthy(xan_kind_decidable_eq_p(al_car(al_cdr(K)), Smap, Dmap, Seen)) of
+                                    true ->
+                                        xan_kind_decidable_eq_p(al_cdr(al_cdr(K)), Smap, Dmap, Seen);
+                                    false -> nil
+                                end;
+                                false -> case ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= tuple) orelse (al_car(K) =:= values))) of
+                                    true -> xan_kind_list_decidable_eq_p(al_cdr(K), Smap, Dmap, Seen);
+                                    false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= struct)) of
+                                        true -> Key = al_str(K),
+                                        case maps:is_key(Key, Seen) of
                                             true -> true;
-                                            false -> case (not maps:is_key(al_car(al_cdr(K)), Dmap)) of
+                                            false -> case (not maps:is_key(al_car(al_cdr(K)), Smap)) of
                                                 true -> nil;
-                                                false -> Drec = maps:get(al_car(al_cdr(K)), Dmap, nil),
-                                                TpBind_1 = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(K)), #{}),
-                                                xan_data_variants_decidable_eq_p(al_at(Drec, 1), TpBind_1, Smap, Dmap, al_put(Seen, Key_1, true))
+                                                false -> Srec = maps:get(al_car(al_cdr(K)), Smap, nil),
+                                                TpBind = xan_bind_tparams(al_at(Srec, 0), al_cdr(al_cdr(K)), #{}),
+                                                Fkr = xan_vc_field_kinds(al_at(Srec, 1), Smap, Dmap, TpBind, nil),
+                                                case al_truthy(al_car(Fkr)) of
+                                                    true ->
+                                                        xan_kind_list_decidable_eq_p(al_cdr(Fkr), Smap, Dmap, al_put(Seen, Key, true));
+                                                    false -> nil
+                                                end
                                             end
                                         end;
-                                        false -> nil
+                                        false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= data)) of
+                                            true -> Key_1 = al_str(K),
+                                            case maps:is_key(Key_1, Seen) of
+                                                true -> true;
+                                                false -> case (not maps:is_key(al_car(al_cdr(K)), Dmap)) of
+                                                    true -> nil;
+                                                    false -> Drec = maps:get(al_car(al_cdr(K)), Dmap, nil),
+                                                    TpBind_1 = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(K)), #{}),
+                                                    xan_data_variants_decidable_eq_p(al_at(Drec, 1), TpBind_1, Smap, Dmap, al_put(Seen, Key_1, true))
+                                                end
+                                            end;
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
@@ -1734,13 +1739,27 @@ xan_kind_runtime_equal_p(K) ->
     case xan_int_k_p(K) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            ((K =:= bool) orelse
-                (K =:= str) orelse
-                (K =:= sym) orelse
-                (K =:= 'empty-list') orelse
-                (K =:= i64vec) orelse
-                (K =:= i32vec) orelse
-                (K =:= u8vec))
+            case (K =:= bool) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (K =:= str) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (K =:= sym) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (K =:= 'empty-list') of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case xan_t12_symset_k_p(K) of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    ((K =:= i64vec) orelse (K =:= i32vec) orelse (K =:= u8vec))
+                                            end
+                                    end
+                            end
+                    end
+            end
     end.
 
 %% Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
@@ -1810,7 +1829,7 @@ xan_vc_cond_eq_brs(Brs, Tacc, Facc) ->
                     )
                 );
                 false -> case ((((Ka =:= bool) orelse (Ka =:= null)) andalso ((Kb =:= bool) orelse (Kb =:= null))) orelse
-                    ((Ka =:= sym) andalso (Kb =:= sym))) of
+                    ((xan_t12_sym_view(Ka) =:= sym) andalso (xan_t12_sym_view(Kb) =:= sym))) of
                     true -> xan_vc_cond_eq_brs(
                         al_cdr(Brs),
                         al_cons(xan_st_add_teq(St0, A, V2), Tacc),
@@ -1833,68 +1852,71 @@ xan_all_nonnull_validated_p(Ks) ->
 
 %% Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 xan_nonnull_validated_kind_p(K) ->
-    case (al_truthy(xan_int_k_p(K)) orelse
-        (K =:= num) orelse
-        (K =:= float) orelse
-        (K =:= str) orelse
-        (K =:= sym) orelse
-        (K =:= slice) orelse
-        (K =:= pid) orelse
-        (K =:= i64vec) orelse
-        (K =:= i32vec) orelse
-        (K =:= u8vec) orelse
-        (K =:= f32vec) orelse
-        (K =:= f64vec) orelse
-        (K =:= vec) orelse
-        (K =:= pvec) orelse
-        (K =:= map) orelse
-        (K =:= pair) orelse
-        (K =:= fn)) of
+    case al_truthy(xan_t12_symset_k_p(K)) of
         true -> true;
-        false -> case (is_list(K) andalso K =/= []) of
-            true -> Tag = al_car(K),
-            case (Tag =:= vec) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case (Tag =:= pvec) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case (Tag =:= map) of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                _ ->
-                                    case (Tag =:= pair) of
-                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                        _ ->
-                                            case (Tag =:= pid) of
-                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                                _ ->
-                                                    case (Tag =:= fn) of
-                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                                        _ ->
-                                                            case (Tag =:= 'fn-eff') of
-                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                                _ ->
-                                                                    case (Tag =:= tuple) of
-                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                                                        _ ->
-                                                                            case (Tag =:= struct) of
-                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
-                                                                                _ ->
-                                                                                    case (Tag =:= data) of
-                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
-                                                                                        _ ->
-                                                                                            case (Tag =:= union) of true -> xan_all_nonnull_validated_p(al_cdr(K)); false -> nil end
-                                                                                    end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end
-                            end
-                    end
-            end;
-            false -> nil
+        false -> case (al_truthy(xan_int_k_p(K)) orelse
+            (K =:= num) orelse
+            (K =:= float) orelse
+            (K =:= str) orelse
+            (K =:= sym) orelse
+            (K =:= slice) orelse
+            (K =:= pid) orelse
+            (K =:= i64vec) orelse
+            (K =:= i32vec) orelse
+            (K =:= u8vec) orelse
+            (K =:= f32vec) orelse
+            (K =:= f64vec) orelse
+            (K =:= vec) orelse
+            (K =:= pvec) orelse
+            (K =:= map) orelse
+            (K =:= pair) orelse
+            (K =:= fn)) of
+            true -> true;
+            false -> case (is_list(K) andalso K =/= []) of
+                true -> Tag = al_car(K),
+                case (Tag =:= vec) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case (Tag =:= pvec) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                case (Tag =:= map) of
+                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                    _ ->
+                                        case (Tag =:= pair) of
+                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                            _ ->
+                                                case (Tag =:= pid) of
+                                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                    _ ->
+                                                        case (Tag =:= fn) of
+                                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                            _ ->
+                                                                case (Tag =:= 'fn-eff') of
+                                                                    AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                    _ ->
+                                                                        case (Tag =:= tuple) of
+                                                                            AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                            _ ->
+                                                                                case (Tag =:= struct) of
+                                                                                    AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                    _ ->
+                                                                                        case (Tag =:= data) of
+                                                                                            AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                            _ ->
+                                                                                                case (Tag =:= union) of true -> xan_all_nonnull_validated_p(al_cdr(K)); false -> nil end
+                                                                                        end
+                                                                                end
+                                                                        end
+                                                                end
+                                                        end
+                                                end
+                                        end
+                                end
+                        end
+                end;
+                false -> nil
+            end
         end
     end.
 
@@ -2008,9 +2030,12 @@ xan_pred_kind_match(Op, K) ->
                             false -> case (Op =:= symbolp) of
                                 true -> case (K =:= sym) of
                                     true -> yes;
-                                    false -> case (K =:= bool) of
-                                        true -> 'maybe';
-                                        false -> no
+                                    false -> case al_truthy(xan_t12_symset_k_p(K)) of
+                                        true -> yes;
+                                        false -> case (K =:= bool) of
+                                            true -> 'maybe';
+                                            false -> no
+                                        end
                                     end
                                 end;
                                 false -> case (Op =:= pidp) of
@@ -2166,38 +2191,41 @@ xan_kind_disjoint_tag(K) ->
             true -> 2;
             false -> case (K =:= sym) of
                 true -> 3;
-                false -> case (K =:= float) of
-                    true -> 4;
-                    false -> case al_truthy(xan_pid_kind_p(K)) of
-                        true -> 5;
-                        false -> case (K =:= slice) of
-                            true -> 6;
-                            false -> case ((K =:= map) orelse ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= map))) of
-                                true -> 7;
-                                false -> case ((K =:= fn) orelse
-                                    ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= fn) orelse (al_car(K) =:= 'fn-eff')))) of
-                                    true -> 8;
-                                    false -> case (K =:= i64vec) of
-                                        true -> 9;
-                                        false -> case (K =:= i32vec) of
-                                            true -> 10;
-                                            false -> case (K =:= u8vec) of
-                                                true -> 11;
-                                                false -> case (K =:= f32vec) of
-                                                    true -> 12;
-                                                    false -> case (K =:= f64vec) of
-                                                        true -> 13;
-                                                        false -> case ((K =:= null) orelse (K =:= 'empty-list')) of
-                                                            true -> 14;
-                                                            false -> case ((K =:= pair) orelse ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= pair))) of
-                                                                true -> 15;
-                                                                false -> case (al_truthy(xan_vec_kind_p(K)) orelse
-                                                                    al_truthy(xan_tuple_kind_p(K)) orelse
-                                                                    (K =:= pvec) orelse
-                                                                    ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= pvec)) orelse
-                                                                    ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= struct) orelse (al_car(K) =:= data)))) of
-                                                                    true -> 16;
-                                                                    false -> nil
+                false -> case al_truthy(xan_t12_symset_k_p(K)) of
+                    true -> 3;
+                    false -> case (K =:= float) of
+                        true -> 4;
+                        false -> case al_truthy(xan_pid_kind_p(K)) of
+                            true -> 5;
+                            false -> case (K =:= slice) of
+                                true -> 6;
+                                false -> case ((K =:= map) orelse ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= map))) of
+                                    true -> 7;
+                                    false -> case ((K =:= fn) orelse
+                                        ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= fn) orelse (al_car(K) =:= 'fn-eff')))) of
+                                        true -> 8;
+                                        false -> case (K =:= i64vec) of
+                                            true -> 9;
+                                            false -> case (K =:= i32vec) of
+                                                true -> 10;
+                                                false -> case (K =:= u8vec) of
+                                                    true -> 11;
+                                                    false -> case (K =:= f32vec) of
+                                                        true -> 12;
+                                                        false -> case (K =:= f64vec) of
+                                                            true -> 13;
+                                                            false -> case ((K =:= null) orelse (K =:= 'empty-list')) of
+                                                                true -> 14;
+                                                                false -> case ((K =:= pair) orelse ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= pair))) of
+                                                                    true -> 15;
+                                                                    false -> case (al_truthy(xan_vec_kind_p(K)) orelse
+                                                                        al_truthy(xan_tuple_kind_p(K)) orelse
+                                                                        (K =:= pvec) orelse
+                                                                        ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= pvec)) orelse
+                                                                        ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= struct) orelse (al_car(K) =:= data)))) of
+                                                                        true -> 16;
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -3681,7 +3709,7 @@ xan_vc_alloc_adt_fields(Pats, Fks, St, Acc) ->
         true -> al_cons(lists:reverse(Acc), St);
         false ->
             Fk = al_car(Fks),
-            Ar = xan_st_alloc_fresh(St, al_vec([var, "__adt_f", Fk])),
+            Ar = xan_st_alloc_fresh(St, al_vec([var, "__adt_f", xan_t12_term_kind_view(Fk)])),
             xan_vc_alloc_adt_fields(al_cdr(Pats), al_cdr(Fks), al_cdr(Ar), al_cons(al_car(Ar), Acc))
     end.
 

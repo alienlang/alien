@@ -1,0 +1,48 @@
+;; regress: modes=o1,noa64
+;; Wave-T12 merge review Core-H6 live gate: the regress harness cannot pass `--check-contracts` to a case,
+;; so this case drives `./build/alien` itself. A refined RETURN on an `impl` method and on a `trait` default
+;; method used to be dropped on the floor: `xa-ref-rw-members` rewrote parameters only. It now lowers the
+;; refinement to a leading `ensures`, which keeps the member's declared return type byte-identical for the
+;; trait/impl signature comparison (the `(T pred)` return slot would read as the type application
+;; `(Port pred)` and fail alias expansion) while reaching the same contract lowering a top-level definition
+;; reaches. A plain `-> i64` member must stay untouched, and an unchecked build must keep no contract.
+(def- t12r-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(struct Svc (n i64))"
+      "(trait (HasPort a) (get-port ((x a)) -> i64))"
+      "(impl (HasPort Svc) (def get-port ((x Svc)) -> Port (Svc-n x)))"
+      "(trait (Plain a) (plain-port ((x a)) -> i64))"
+      "(impl (Plain Svc) (def plain-port ((x Svc)) -> i64 (Svc-n x)))"
+      "(trait (Dflt a) (other ((x a)) -> i64) (def dflt-port ((x a)) -> Port 70000))"
+      "(struct Any1 (n i64))"
+      "(impl (Dflt Any1) (def other ((x Any1)) -> i64 1))"
+      "(def ok () -> (list i64) (list (get-port (make-Svc 80)) (plain-port (make-Svc 7))))"
+      "(def bad-impl-ret () -> i64 (get-port (make-Svc 70000)))"
+      "(def bad-dflt-ret () -> i64 (dflt-port (make-Any1 1)))")
+    "\n"))
+
+;; stdout plus stderr of one `./build/alien --file <path> <extra...> --run <fn>` build and run.
+(def- t12r-run ((path str) (extra (list str)) (fn str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--run" fn))) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- t12r-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Writes the program once and checks the synthesized `ensures` of an `impl` method and of a trait default
+;; method at `--check-contracts`, that satisfying calls and a plain member still run, and that an unchecked
+;; build keeps no contract at all.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_t12_rev_impl_ret_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (t12r-src)))
+         (cc (list "--check-contracts"))
+         (res (list
+                (t12r-has (t12r-run path cc "ok") "(80 7)")
+                (t12r-has (t12r-run path cc "bad-impl-ret") "Contract violation: ensures")
+                (t12r-has (t12r-run path cc "bad-dflt-ret") "Contract violation: ensures")
+                (t12r-has (t12r-run path nil "bad-impl-ret") "70000")))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))

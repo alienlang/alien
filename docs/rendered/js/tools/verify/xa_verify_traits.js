@@ -4025,7 +4025,11 @@ function xanPrepareForms(rawForms0) {
       threaded(xanExpandThreadForms(flat)),
       forms(xanT9cDesugar(threaded)),
       tav(xanCollectTypeArities(forms, new Map(), new Map(), null, new Map())),
-      normAmap(xanValidateAndNormAliases(al_at(tav, 2n), al_at(tav, 0n), al_at(tav, 1n))),
+      rr(xanT12CollectRefines(al_at(tav, 2n), al_at(tav, 0n), al_at(tav, 1n), new Map())),
+      rawmap(xanT12InheritRefines(al_at(tav, 2n), xanT12MaxRefDepth(), tail(rr), head(rr))),
+      _ar(xanT12CheckAliasRefines(al_at(tav, 2n), tail(rr), rawmap)),
+      namap0(xanValidateAndNormAliases(al_at(tav, 2n), al_at(tav, 0n), tail(rr))),
+      normAmap(xanT12AttachRefines(al_at(tav, 2n), rawmap, namap0, new Map())),
       dv(
         xanCollectDecls(
           forms,
@@ -4108,24 +4112,28 @@ function xanVerifyForms(rawForms) {
       const tmap = al_at(p, 10n);
       const normAmap = al_at(p, 11n);
       return xanLetOk(
-        (vd(
-          xanVerifyAllDefuns(
-            defuns,
-            smap,
-            dmap,
-            vmap,
-            fnmap,
-            tsigs,
-            cg,
-            sopmap,
-            al_at(p, 9n),
-            tmap,
-            normAmap,
-            0n,
-            0n,
-            0n
-          )
-        ))(vl(xanVerifyAllLaws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, normAmap, 0n, 0n, 0n))),
+        (_cv(xanT12CheckCallVlens(defuns, fnmap)))(
+          _ec(xanT12CheckEffCtors(defuns, sopmap, vmap)),
+          vd(
+            xanVerifyAllDefuns(
+              defuns,
+              smap,
+              dmap,
+              vmap,
+              fnmap,
+              tsigs,
+              cg,
+              sopmap,
+              al_at(p, 9n),
+              tmap,
+              normAmap,
+              0n,
+              0n,
+              0n
+            )
+          ),
+          vl(xanVerifyAllLaws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, normAmap, 0n, 0n, 0n))
+        ),
         cons(
           true,
           [
