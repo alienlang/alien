@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 93 fns, 2 structs | 21 effectful]
+// [Alien pure view (rust) | 92 fns, 2 structs | 21 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -18,13 +18,22 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_parse {
-    // export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
     use acr_net as net;
 
     use acr_tls as tls;
 
     use acr_http_tls_buf::*;
+
+    /// Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
+    pub type HttpHeaders = HashMap<String, AlienVal<(String, Vec<String>)>>;
+
+    /// Per-server HTTP/1.1 connection and framing configuration.
+    pub type HttpCfg = HashMap<Val, Val> /* record {:max-body-bytes: i64, :max-header-bytes: i64, :max-keep-alive-requests: i64, :read-timeout-ms: i64, :write-timeout-ms: i64} */;
+
+    /// Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers.
+    pub type HttpParseReq = HashMap<Val, Val> /* record {:body: String, :fd: i64, :headers: HttpHeaders, :keep-alive: bool, :method: String, :path: String, :query: String, :tls-conn?: tls::Tlsconnection, :version: String, :write-timeout-ms: i64} */;
 
     /// Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
     /// detail), and rest the bytes already buffered past them.
@@ -672,16 +681,17 @@ pub mod acr_http_parse {
     /// Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
     /// a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
     // local
-    fn merge_dups_loop<V>(acc0: HashMap<String, V>, dups: HashMap<String, Vec<String>>, keys: Vec<String>) -> HashMap<String, V> {
-        let acc = (if (0 == 1) { sym("acc") } else { acc0 });
+    fn merge_dups_loop(acc: HttpHeaders, dups: HashMap<String, Vec<String>>, keys: Vec<String>) -> HttpHeaders {
         if keys.is_none() {
             acc
         } else {
             let k = head(keys);
+            let cur = acc.get(k);
+            let first = (if stringp(cur) { cur } else { "" });
             let nv = if (k == "set-cookie") {
-                cons(acc.get(k), reverse(dups.get(k)))
+                cons(first, reverse(dups.get(k)))
             } else {
-                bytes_concat(cons(acc.get(k), dup_chunks_loop(dups.get(k), None)))
+                bytes_concat(cons(first, dup_chunks_loop(dups.get(k), None)))
             };
             merge_dups_loop(map_put(acc, k, nv), dups, tail(keys))
         }
@@ -693,7 +703,7 @@ pub mod acr_http_parse {
     /// non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
     /// rejects duplicate Host fields on requests.
     // local
-    fn parse_headers_loop(raw: String, pos: i64, n: i64, acc: HashMap<String, String>, dups: HashMap<String, Vec<String>>, ndups: i64, reject_dup_host: bool) -> Option<HashMap<String, String>> {
+    fn parse_headers_loop(raw: String, pos: i64, n: i64, acc: HttpHeaders, dups: HashMap<String, Vec<String>>, ndups: i64, reject_dup_host: bool) -> Option<HttpHeaders> {
         if (pos >= n) {
             if (ndups == 0) {
                 acc
@@ -897,8 +907,9 @@ pub mod acr_http_parse {
 
     /// Determines whether an HTTP connection should be kept alive given version and lowercased headers.
     // local
-    fn should_keep_alive_p(version: String, headers: HashMap<String, String>) -> bool {
-        let conn = (if headers.contains_key("connection") { headers.get("connection") } else { "" });
+    fn should_keep_alive_p(version: String, headers: HttpHeaders) -> bool {
+        let conn0 = (if headers.contains_key("connection") { headers.get("connection") } else { "" });
+        let conn = (if stringp(conn0) { conn0 } else { "" });
         if (conn.len() == 0) {
             (!(version == "HTTP/1.0"))
         } else if ((conn == "keep-alive") || (conn == "Keep-Alive")) {
@@ -1091,10 +1102,14 @@ pub mod acr_http_parse {
     /// Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
     /// may carry an explicitly empty value. The header parser has already removed outer OWS.
     // local
-    fn request_host_ok_p(version: String, method: String, path: String, headers: HashMap<String, String>) -> bool {
+    fn request_host_ok_p(version: String, method: String, path: String, headers: HttpHeaders) -> bool {
         let host = headers.get("host");
-        if host.is_none() {
-            (version == "HTTP/1.0")
+        if (!stringp(host)) {
+            if host.is_none() {
+                (version == "HTTP/1.0")
+            } else {
+                None
+            }
         } else {
             let n = host.len();
             if (n == 0) {
@@ -1759,7 +1774,7 @@ pub mod acr_http_parse {
     }
 
     /// Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
-    pub fn http_should_keep_alive_p(version: String, headers: HashMap<String, String>) -> bool {
+    pub fn http_should_keep_alive_p(version: String, headers: HttpHeaders) -> bool {
         should_keep_alive_p(version, headers)
     }
 
@@ -1769,7 +1784,7 @@ pub mod acr_http_parse {
     }
 
     /// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
-    pub fn http_parse_headers(raw: String, pos: i64, n: i64) -> Option<HashMap<String, String>> {
+    pub fn http_parse_headers(raw: String, pos: i64, n: i64) -> Option<HttpHeaders> {
         parse_headers_loop(raw, pos, n, HashMap::new(), HashMap::new(), 0, None)
     }
 
@@ -1785,20 +1800,12 @@ pub mod acr_http_parse {
         read_chunked_loop(fd, buf, max_body, timeout_ms, 0, None)
     }
 
-    /// Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-    /// to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-    // local
-    fn hrec<U, V>(m: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
-        let e = (if (0 == 1) { sym("hrec") } else { m });
-        e
-    }
-
     /// Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-    pub type TcpReq<V> = (Symbol, String, Option<HashMap<Symbol, V>>, String, i64, bool);
+    pub type TcpReq = (Symbol, String, Option<HttpParseReq>, String, i64, bool);
 
     /// Reports a framing failure without retaining the rejected input.
     // local
-    fn tcp_req_error<V>(tag: Symbol, detail: String) -> TcpReq<V> {
+    fn tcp_req_error(tag: Symbol, detail: String) -> TcpReq {
         vec![tag, detail, None, "", 0, None]
     }
 
@@ -1831,7 +1838,7 @@ pub mod acr_http_parse {
     /// Validates a delimited head and copies the unread suffix only for a framed body.
     // local
     // !caps: !io
-    fn parse_tcp_request<V>(fd: i64, raw: String, base: i64, end: i64, rd_tmo: i64, cfg: HashMap<Symbol, i64>) -> TcpReq<V> {
+    fn parse_tcp_request(fd: i64, raw: String, base: i64, end: i64, rd_tmo: i64, cfg: HttpCfg) -> TcpReq {
         let rline_end = string_find(raw, "\r\n", base);
         let rl = parse_request_line_range(raw, base, rline_end);
         let headers = if al_eq(al_at(rl, 0), sym("ok")) {
@@ -1848,14 +1855,16 @@ pub mod acr_http_parse {
         } else {
             let method = al_at(rl, 1);
             let version = al_at(rl, 4);
-            let te = headers.get("transfer-encoding");
+            let te0 = headers.get("transfer-encoding");
+            let te = (if stringp(te0) { te0 } else { None });
             let has_te = (!te.is_none());
             let ka = if (al_truthy(&(has_te)) && (version == "HTTP/1.0")) {
                 None
             } else {
                 should_keep_alive_p(version, headers)
             };
-            let cl = headers.get("content-length");
+            let cl0 = headers.get("content-length");
+            let cl = (if stringp(cl0) { cl0 } else { None });
             let framed = (if al_truthy(&(has_te)) { has_te } else { (!cl.is_none()) });
             let next = al_wrap((end + 4));
             let br = if al_truthy(&(framed)) {
@@ -1873,7 +1882,7 @@ pub mod acr_http_parse {
                 vec![
                     sym("ok"),
                     "",
-                    hrec(HashMap::from([
+                    HashMap::from([
                         (sym(":method"), method),
                         (sym(":path"), al_at(rl, 2)),
                         (sym(":query"), al_at(rl, 3)),
@@ -1883,7 +1892,7 @@ pub mod acr_http_parse {
                         (sym(":fd"), fd),
                         (sym(":keep-alive"), ka),
                         (sym(":write-timeout-ms"), cfg.get(sym(":write-timeout-ms")))
-                    ])),
+                    ]),
                     (if br.is_none() { raw } else { al_at(br, 2) }),
                     (if br.is_none() { next } else { 0 }),
                     if (!al_truthy(&(framed))) {
@@ -1908,7 +1917,7 @@ pub mod acr_http_parse {
 
     /// Delimits the current request and dispatches it to the strict parser without copying the head.
     // !caps: !io
-    pub fn read_http_request<V>(fd: i64, buf: String, start: i64, cfg: HashMap<Symbol, i64>) -> TcpReq<V> {
+    pub fn read_http_request(fd: i64, buf: String, start: i64, cfg: HttpCfg) -> TcpReq {
         let rd_tmo = cfg.get(sym(":read-timeout-ms"));
         let hr = read_header_range(fd, buf, start, cfg.get(sym(":max-header-bytes")), rd_tmo, start);
         if al_eq(al_at(hr, 0), sym("ok")) {
@@ -1921,7 +1930,7 @@ pub mod acr_http_parse {
     /// Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
     /// or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
     // !caps: !io
-    pub fn tls_read_http_request<V>(conn: tls::Tlsconnection, buf: String, cfg: HashMap<Symbol, i64>) -> (Symbol, String, Option<HashMap<Symbol, V>>, String, tls::Tlsconnection) {
+    pub fn tls_read_http_request(conn: tls::Tlsconnection, buf: String, cfg: HttpCfg) -> (Symbol, String, Option<HttpParseReq>, String, tls::Tlsconnection) {
         let max_hdr = cfg.get(sym(":max-header-bytes"));
         let max_body = cfg.get(sym(":max-body-bytes"));
         let rd_tmo = cfg.get(sym(":read-timeout-ms"));
@@ -1962,7 +1971,8 @@ pub mod acr_http_parse {
                     } else {
                         should_keep_alive_p(version, headers)
                     };
-                    let te = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
+                    let te0 = (if al_truthy(&(has_te)) { headers.get("transfer-encoding") } else { "" });
+                    let te = (if stringp(te0) { te0 } else { "" });
                     let has_cl = headers.contains_key("content-length");
                     if (al_truthy(&(has_te)) && al_truthy(&(has_cl))) {
                         vec![sym("bad-request"), "conflicting transfer-encoding and content-length", None, "", c1]
@@ -1981,7 +1991,7 @@ pub mod acr_http_parse {
                                     vec![
                                         sym("ok"),
                                         "",
-                                        hrec(HashMap::from([
+                                        HashMap::from([
                                             (sym(":method"), method),
                                             (sym(":path"), path),
                                             (sym(":query"), query),
@@ -1992,7 +2002,7 @@ pub mod acr_http_parse {
                                             (sym(":tls-conn"), c2),
                                             (sym(":keep-alive"), ka),
                                             (sym(":write-timeout-ms"), wr_tmo)
-                                        ])),
+                                        ]),
                                         rest1,
                                         c2
                                     ]
@@ -2000,7 +2010,8 @@ pub mod acr_http_parse {
                             }
                         }
                     } else if al_truthy(&(has_cl)) {
-                        let cl = parse_nonneg_int(headers.get("content-length"));
+                        let cl0 = headers.get("content-length");
+                        let cl = (if stringp(cl0) { parse_nonneg_int(cl0) } else { -1 });
                         if (cl < 0) {
                             vec![sym("bad-request"), "invalid content-length", None, "", c1]
                         } else if (cl > max_body) {
@@ -2017,7 +2028,7 @@ pub mod acr_http_parse {
                                     vec![
                                         sym("ok"),
                                         "",
-                                        hrec(HashMap::from([
+                                        HashMap::from([
                                             (sym(":method"), method),
                                             (sym(":path"), path),
                                             (sym(":query"), query),
@@ -2028,7 +2039,7 @@ pub mod acr_http_parse {
                                             (sym(":tls-conn"), c2),
                                             (sym(":keep-alive"), ka),
                                             (sym(":write-timeout-ms"), wr_tmo)
-                                        ])),
+                                        ]),
                                         rest1,
                                         c2
                                     ]
@@ -2039,7 +2050,7 @@ pub mod acr_http_parse {
                         vec![
                             sym("ok"),
                             "",
-                            hrec(HashMap::from([
+                            HashMap::from([
                                 (sym(":method"), method),
                                 (sym(":path"), path),
                                 (sym(":query"), query),
@@ -2050,7 +2061,7 @@ pub mod acr_http_parse {
                                 (sym(":tls-conn"), c1),
                                 (sym(":keep-alive"), ka),
                                 (sym(":write-timeout-ms"), wr_tmo)
-                            ])),
+                            ]),
                             rest0,
                             c1
                         ]

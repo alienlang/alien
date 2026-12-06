@@ -1,6 +1,9 @@
-# [Alien pure view (python) | 111 fns, 4 structs | 11 effectful]
+# [Alien pure view (python) | 112 fns, 4 structs | 11 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated, Any
+def map_put(m, k, v): return {**m, k: v}
+def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -57,7 +60,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_msg
 
-# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
 
 import acr_net
 
@@ -1405,9 +1408,51 @@ def acr_tls_msg__http_acc_push(a: AcrTlsMsg__HttpAcc, data: str, max_len: int) -
                 else:
                     return acr_tls_msg__make_httpacc([buf], total, "", bs, al_wrap((bs + cl)))
 
-# Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+# Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+type AcrTlsMsg__TlsHttpReq = Annotated[dict[_AlSym, Any], "record :body str, :method str, :path str, :query str"]
+
+# Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+type AcrTlsMsg__TlsHttpResp = Annotated[dict[Any, Any], "record \":body\"?: str, \":content-type\"?: str, \":status\"?: int | str open"]
+
+# Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+# local
+def acr_tls_msg__to_tls_resp[R](m: dict[str, R]) -> AcrTlsMsg__TlsHttpResp:
+    st_ok = (
+        True
+        if (not (sym(":status") in m))
+        else (lambda s: ((numberp(s) and al_bool((not f64p(s)))) or stringp(s)))(m.get(sym(":status")))
+    )
+    b_ok = (al_bool((not (sym(":body") in m))) or stringp(m.get(sym(":body"))))
+    ct_ok = (al_bool((not (sym(":content-type") in m))) or stringp(m.get(sym(":content-type"))))
+    if (not (al_truthy(st_ok) and al_truthy(b_ok) and al_truthy(ct_ok))):
+        return {sym(":status"): -1}
+    else:
+        r0 = (
+            (
+                lambda s:
+                    ({sym(":status"): s} if stringp(s) else ({sym(":status"): al_int(s)} if (numberp(s) and (not f64p(s)) and (s >= 100) and (s <= 999)) else {sym(":status"): -1}))
+            )(m.get(sym(":status")))
+            if (sym(":status") in m)
+            else {sym(":status"): 200}
+        )
+        r1 = (
+            (lambda b: (map_put(r0, sym(":body"), b) if stringp(b) else r0))(m.get(sym(":body")))
+            if (sym(":body") in m)
+            else r0
+        )
+        r2 = (
+            (
+                lambda c:
+                    (map_put(r1, sym(":content-type"), c) if stringp(c) else r1)
+            )(m.get(sym(":content-type")))
+            if (sym(":content-type") in m)
+            else r1
+        )
+        return r2
+
+# Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
 # !caps: !e
-def acr_tls_msg__call_http_handler[R](handler: Callable[[dict[str, str]], dict[str, R]], data: str) -> dict[str, R]:
+def acr_tls_msg__call_http_handler[R](handler: Callable[[AcrTlsMsg__TlsHttpReq], dict[str, R]], data: str) -> AcrTlsMsg__TlsHttpResp:
     nl = string_find(data, "\r\n", 0)
     line = ("" if (nl < 0) else al_sub(data, 0, nl))
     sp1 = bytes_find_byte(line, 0, 32)
@@ -1419,7 +1464,7 @@ def acr_tls_msg__call_http_handler[R](handler: Callable[[dict[str, str]], dict[s
     query = ("" if (qpos < 0) else al_sub(fpath, al_wrap((qpos + 1)), al_len(fpath)))
     start = acr_tls_msg__find_http_body_start(data, 0)
     body = ("" if (start < 0) else al_sub(data, start, al_len(data)))
-    return handler({sym(":method"): method, sym(":path"): path, sym(":query"): query, sym(":body"): body})
+    return acr_tls_msg__to_tls_resp(handler({sym(":method"): method, sym(":path"): path, sym(":query"): query, sym(":body"): body}))
 
 # Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
 # local
@@ -1489,22 +1534,18 @@ def acr_tls_msg__http_reason(code: int) -> str:
 def acr_tls_msg__http_resp_wire(code: int, ct: str, body: str) -> str:
     return ("HTTP/1.1 " + acr_tls_msg__number_to_string(code) + " " + acr_tls_msg__http_reason(code) + "\r\n" + "Content-Type: " + ct + "\r\n" + "Content-Length: " + acr_tls_msg__number_to_string(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body)
 
-# Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-# that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-# request data can never split the response or inject headers.
-def acr_tls_msg__build_http_resp[V](resp: dict[str, V]) -> str:
+# Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+# that is not one header field value becomes a 500, so handler output that echoes request data can never
+# split the response or inject headers.
+def acr_tls_msg__build_http_resp(resp: AcrTlsMsg__TlsHttpResp) -> str:
     status = (resp.get(sym(":status")) if (sym(":status") in resp) else 200)
     body = (resp.get(sym(":body")) if (sym(":body") in resp) else "")
     ct = (resp.get(sym(":content-type")) if (sym(":content-type") in resp) else "text/plain")
-    code = (al_int(status) if (numberp(status) and (status >= 100) and (status <= 999)) else (al_int(status) if (stringp(status) and
+    code = (status if (numberp(status) and (status >= 100) and (status <= 999)) else (decimal_at(status, 0, 0) if (stringp(status) and
         al_num_eq(al_len(status), 3) and
         al_truthy(acr_tls_msg__http_digits_ok(status, 0)) and
         (not al_num_eq(al_at(status, 0), 48))) else -1))
-    if ((code > 0) and
-        stringp(body) and
-        stringp(ct) and
-        (al_len(ct) > 0) and
-        al_truthy(acr_tls_msg__http_value_ok(ct, 0))):
+    if ((code > 0) and (al_len(ct) > 0) and al_truthy(acr_tls_msg__http_value_ok(ct, 0))):
         return acr_tls_msg__http_resp_wire(code, ct, body)
     else:
         return acr_tls_msg__http_resp_wire(500, "text/plain", "Internal Server Error")

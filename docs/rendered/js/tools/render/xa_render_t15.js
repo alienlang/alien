@@ -1273,7 +1273,11 @@ function xarT15WantSubst(ty, vars, bs) {
   if (symbolp(ty)) {
     const k = xarT15BindKey(ty);
     if (vars.has(k)) {
-      return (bs.get(k) ?? null);
+      if (mapp(bs)) {
+        return (bs.get(k) ?? null);
+      } else {
+        return null;
+      }
     } else {
       return ty;
     }
@@ -1313,7 +1317,9 @@ function xarT15WalkArgs(xs, fs, vars, bs, st, whole, want, i, ea, ta) {
         : xarT15CtorWant(xarT15Head(whole), tail(whole), want, i)
     );
     const [e, ty] = xarT15Expr(head(xs), rawWant, st);
-    return xarT15WalkArgs(tail(xs), (pairp(fs) ? tail(fs) : null), vars, (al_truthy(formal) ? xarT15Match(formal, ty, vars, bs, st) : bs), st, whole, want, al_wrap((i + 1n)), cons(e, ea), cons(ty, ta));
+    const bs1 = (al_truthy(formal) ? xarT15Match(formal, ty, vars, bs, st) : bs);
+    const bs2 = (mapp(bs1) ? bs1 : bs);
+    return xarT15WalkArgs(tail(xs), (pairp(fs) ? tail(fs) : null), vars, bs2, st, whole, want, al_wrap((i + 1n)), cons(e, ea), cons(ty, ta));
   }
 }
 

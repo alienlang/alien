@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 93 fns, 2 structs | 21 effectful]
+// [Alien pure view (ts) | 92 fns, 2 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -69,7 +71,16 @@ import * as tls from "./acr_tls";
 import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http_parse {
-  // export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+
+  /** Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list. */
+  export type HttpHeaders = ReadonlyMap<string, string | readonly string[]>;
+
+  /** Per-server HTTP/1.1 connection and framing configuration. */
+  export type HttpCfg = AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>;
+
+  /** Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers. */
+  export type HttpParseReq = AlRecord<{ ":body": string; ":fd": bigint; ":headers": HttpHeaders; ":keep-alive": boolean; ":method": string; ":path": string; ":query": string; ":tls-conn"?: tls.Tlsconnection | null; ":version": string; ":write-timeout-ms": bigint }>;
 
   /**
    * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -770,16 +781,17 @@ export namespace acr_http_parse {
    * a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
    */
   // local
-  function mergeDupsLoop<V>(acc0: ReadonlyMap<string, V>, dups: ReadonlyMap<string, readonly string[]>, keys: readonly string[]): ReadonlyMap<string, V> {
-    const acc = ((0n === 1n) ? sym("acc") : acc0);
+  function mergeDupsLoop(acc: HttpHeaders, dups: ReadonlyMap<string, readonly string[]>, keys: readonly string[]): HttpHeaders {
     if ((keys === null)) {
       return acc;
     } else {
       const k = head(keys);
+      const cur = (acc.get(k) ?? null);
+      const first = (stringp(cur) ? cur : "");
       const nv = (
         al_equal(k, "set-cookie")
-          ? cons((acc.get(k) ?? null), reverse((dups.get(k) ?? null)))
-          : bytesConcat(cons((acc.get(k) ?? null), dupChunksLoop((dups.get(k) ?? null), null)))
+          ? cons(first, reverse((dups.get(k) ?? null)))
+          : bytesConcat(cons(first, dupChunksLoop((dups.get(k) ?? null), null)))
       );
       return mergeDupsLoop(mapPut(acc, k, nv), dups, tail(keys));
     }
@@ -793,7 +805,7 @@ export namespace acr_http_parse {
    * rejects duplicate Host fields on requests.
    */
   // local
-  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>, dups: ReadonlyMap<string, readonly string[]>, ndups: bigint, rejectDupHost: boolean): ReadonlyMap<string, string> | null {
+  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: HttpHeaders, dups: ReadonlyMap<string, readonly string[]>, ndups: bigint, rejectDupHost: boolean): HttpHeaders | null {
     if ((pos >= n)) {
       if ((ndups === 0n)) {
         return acc;
@@ -987,8 +999,9 @@ export namespace acr_http_parse {
 
   /** Determines whether an HTTP connection should be kept alive given version and lowercased headers. */
   // local
-  function shouldKeepAliveP(version: string, headers: ReadonlyMap<string, string>): boolean {
-    const conn = (headers.has("connection") ? (headers.get("connection") ?? null) : "");
+  function shouldKeepAliveP(version: string, headers: HttpHeaders): boolean {
+    const conn0 = (headers.has("connection") ? (headers.get("connection") ?? null) : "");
+    const conn = (stringp(conn0) ? conn0 : "");
     if ((al_len(conn) === 0n)) {
       return al_bool((!(al_equal(version, "HTTP/1.0"))));
     } else if ((al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive"))) {
@@ -1184,10 +1197,14 @@ export namespace acr_http_parse {
    * may carry an explicitly empty value. The header parser has already removed outer OWS.
    */
   // local
-  function requestHostOkP(version: string, method: string, path: string, headers: ReadonlyMap<string, string>): boolean {
+  function requestHostOkP(version: string, method: string, path: string, headers: HttpHeaders): boolean {
     const host = (headers.get("host") ?? null);
-    if ((host === null)) {
-      return al_equal(version, "HTTP/1.0");
+    if ((!stringp(host))) {
+      if ((host === null)) {
+        return al_equal(version, "HTTP/1.0");
+      } else {
+        return null;
+      }
     } else {
       const n = al_len(host);
       if ((n === 0n)) {
@@ -1854,7 +1871,7 @@ export namespace acr_http_parse {
   }
 
   /** Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p). */
-  export function httpShouldKeepAliveP(version: string, headers: ReadonlyMap<string, string>): boolean {
+  export function httpShouldKeepAliveP(version: string, headers: HttpHeaders): boolean {
     return shouldKeepAliveP(version, headers);
   }
 
@@ -1864,7 +1881,7 @@ export namespace acr_http_parse {
   }
 
   /** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers. */
-  export function httpParseHeaders(raw: string, pos: bigint, n: bigint): ReadonlyMap<string, string> | null {
+  export function httpParseHeaders(raw: string, pos: bigint, n: bigint): HttpHeaders | null {
     return parseHeadersLoop(raw, pos, n, new Map(), new Map(), 0n, null);
   }
 
@@ -1880,22 +1897,12 @@ export namespace acr_http_parse {
     return readChunkedLoop(fd, buf, maxBody, timeoutMs, 0n, null);
   }
 
-  /**
-   * Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-   * to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-   */
-  // local
-  function hrec<U, V>(m: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
-    const e = ((0n === 1n) ? sym("hrec") : m);
-    return e;
-  }
-
   /** Request result carries a cursor into the unread buffer and whether the complete head can be reused. */
-  export type TcpReq<V> = [string, string, ReadonlyMap<string, V> | null, string, bigint, boolean];
+  export type TcpReq = [string, string, HttpParseReq | null, string, bigint, boolean];
 
   /** Reports a framing failure without retaining the rejected input. */
   // local
-  function tcpReqError<V>(tag: string, detail: string): TcpReq<V> {
+  function tcpReqError(tag: string, detail: string): TcpReq {
     return [tag, detail, null, "", 0n, null];
   }
 
@@ -1928,7 +1935,7 @@ export namespace acr_http_parse {
   /** Validates a delimited head and copies the unread suffix only for a framed body. */
   // local
   /** @caps !io */
-  function parseTcpRequest<V>(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, cfg: ReadonlyMap<string, bigint>): TcpReq<V> {
+  function parseTcpRequest(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, cfg: HttpCfg): TcpReq {
     const rlineEnd = stringFind(raw, "\r\n", base);
     const rl = parseRequestLineRange(raw, base, rlineEnd);
     const headers = (
@@ -1945,19 +1952,21 @@ export namespace acr_http_parse {
     } else {
       const method = al_at(rl, 1n);
       const version = al_at(rl, 4n);
-      const te = (headers.get("transfer-encoding") ?? null);
+      const te0 = (headers.get("transfer-encoding") ?? null);
+      const te = (stringp(te0) ? te0 : null);
       const hasTe = al_bool((!(te === null)));
       const ka = (
         (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
           ? null
           : shouldKeepAliveP(version, headers)
       );
-      const cl = (headers.get("content-length") ?? null);
+      const cl0 = (headers.get("content-length") ?? null);
+      const cl = (stringp(cl0) ? cl0 : null);
       const framed = (al_truthy(hasTe) ? hasTe : al_bool((!(cl === null))));
       const next = al_wrap((end + 4n));
       const br = (
         al_truthy(framed)
-          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, (cfg.get(sym(":max-body-bytes")) ?? null), rdTmo)
+          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, alRecec62ae6dGetMaxBodyBytes(cfg), rdTmo)
           : null
       );
       if (((!(br === null)) && (!(al_eq(al_at(br, 0n), sym("ok")))))) {
@@ -1966,7 +1975,7 @@ export namespace acr_http_parse {
         return [
           sym("ok"),
           "",
-          hrec(new Map<any, any>([
+          new Map<any, any>([
             [sym(":method"), method],
             [sym(":path"), al_at(rl, 2n)],
             [sym(":query"), al_at(rl, 3n)],
@@ -1975,8 +1984,8 @@ export namespace acr_http_parse {
             [sym(":body"), ((br === null) ? "" : al_at(br, 1n))],
             [sym(":fd"), fd],
             [sym(":keep-alive"), ka],
-            [sym(":write-timeout-ms"), (cfg.get(sym(":write-timeout-ms")) ?? null)]
-          ])),
+            [sym(":write-timeout-ms"), alRec425a5874GetWriteTimeoutMs(cfg)]
+          ]),
           ((br === null) ? raw : al_at(br, 2n)),
           ((br === null) ? next : 0n),
           (
@@ -2004,9 +2013,9 @@ export namespace acr_http_parse {
 
   /** Delimits the current request and dispatches it to the strict parser without copying the head. */
   /** @caps !io */
-  export function readHttpRequest<V>(fd: bigint, buf: string, start: bigint, cfg: ReadonlyMap<string, bigint>): TcpReq<V> {
-    const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
-    const hr = readHeaderRange(fd, buf, start, (cfg.get(sym(":max-header-bytes")) ?? null), rdTmo, start);
+  export function readHttpRequest(fd: bigint, buf: string, start: bigint, cfg: HttpCfg): TcpReq {
+    const rdTmo = alRec74b8636dGetReadTimeoutMs(cfg);
+    const hr = readHeaderRange(fd, buf, start, alRecd206b326GetMaxHeaderBytes(cfg), rdTmo, start);
     if (al_eq(al_at(hr, 0n), sym("ok"))) {
       return parseTcpRequest(fd, al_at(hr, 1n), al_at(hr, 3n), al_at(hr, 2n), rdTmo, cfg);
     } else {
@@ -2019,11 +2028,11 @@ export namespace acr_http_parse {
    * or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
    */
   /** @caps !io */
-  export function tlsReadHttpRequest<V>(conn: tls.Tlsconnection, buf: string, cfg: ReadonlyMap<string, bigint>): [string, string, ReadonlyMap<string, V> | null, string, tls.Tlsconnection] {
-    const maxHdr = (cfg.get(sym(":max-header-bytes")) ?? null);
-    const maxBody = (cfg.get(sym(":max-body-bytes")) ?? null);
-    const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
-    const wrTmo = (cfg.get(sym(":write-timeout-ms")) ?? null);
+  export function tlsReadHttpRequest(conn: tls.Tlsconnection, buf: string, cfg: HttpCfg): [string, string, HttpParseReq | null, string, tls.Tlsconnection] {
+    const maxHdr = alRecd206b326GetMaxHeaderBytes(cfg);
+    const maxBody = alRecec62ae6dGetMaxBodyBytes(cfg);
+    const rdTmo = alRec74b8636dGetReadTimeoutMs(cfg);
+    const wrTmo = alRec425a5874GetWriteTimeoutMs(cfg);
     const __xar_m = tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0n);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrErr")) {
       const c1 = __xar_m.conn;
@@ -2066,7 +2075,8 @@ export namespace acr_http_parse {
             ? null
             : shouldKeepAliveP(version, headers)
         );
-        const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+        const te0 = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+        const te = (stringp(te0) ? te0 : "");
         const hasCl = al_bool(headers.has("content-length"));
         if ((al_truthy(hasTe) && al_truthy(hasCl))) {
           return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, "", c1];
@@ -2092,7 +2102,7 @@ export namespace acr_http_parse {
               return [
                 sym("ok"),
                 "",
-                hrec(new Map<any, any>([
+                new Map<any, any>([
                   [sym(":method"), method],
                   [sym(":path"), path],
                   [sym(":query"), query],
@@ -2103,7 +2113,7 @@ export namespace acr_http_parse {
                   [sym(":tls-conn"), c2],
                   [sym(":keep-alive"), ka],
                   [sym(":write-timeout-ms"), wrTmo]
-                ])),
+                ]),
                 rest1,
                 c2
               ];
@@ -2111,7 +2121,8 @@ export namespace acr_http_parse {
             return null;
           }
         } else if (al_truthy(hasCl)) {
-          const cl = parseNonnegInt((headers.get("content-length") ?? null));
+          const cl0 = (headers.get("content-length") ?? null);
+          const cl = (stringp(cl0) ? parseNonnegInt(cl0) : -1n);
           if ((cl < 0n)) {
             return [sym("bad-request"), "invalid content-length", null, "", c1];
           } else if ((cl > maxBody)) {
@@ -2135,7 +2146,7 @@ export namespace acr_http_parse {
               return [
                 sym("ok"),
                 "",
-                hrec(new Map<any, any>([
+                new Map<any, any>([
                   [sym(":method"), method],
                   [sym(":path"), path],
                   [sym(":query"), query],
@@ -2146,7 +2157,7 @@ export namespace acr_http_parse {
                   [sym(":tls-conn"), c2],
                   [sym(":keep-alive"), ka],
                   [sym(":write-timeout-ms"), wrTmo]
-                ])),
+                ]),
                 rest1,
                 c2
               ];
@@ -2157,7 +2168,7 @@ export namespace acr_http_parse {
           return [
             sym("ok"),
             "",
-            hrec(new Map<any, any>([
+            new Map<any, any>([
               [sym(":method"), method],
               [sym(":path"), path],
               [sym(":query"), query],
@@ -2168,7 +2179,7 @@ export namespace acr_http_parse {
               [sym(":tls-conn"), c1],
               [sym(":keep-alive"), ka],
               [sym(":write-timeout-ms"), wrTmo]
-            ])),
+            ]),
             rest0,
             c1
           ];
@@ -2178,5 +2189,21 @@ export namespace acr_http_parse {
     return null;
   }
 
+}
+
+function alRecec62ae6dGetMaxBodyBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":max-body-bytes")) as bigint;
+}
+
+function alRec425a5874GetWriteTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":write-timeout-ms")) as bigint;
+}
+
+function alRec74b8636dGetReadTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":read-timeout-ms")) as bigint;
+}
+
+function alRecd206b326GetMaxHeaderBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":max-header-bytes")) as bigint;
 }
 

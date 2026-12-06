@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 2 structs | 21 effectful]
+// [Alien pure view (go) | 92 fns, 2 structs | 21 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -156,16 +156,47 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_http_parse
 
-// export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 // import acr_net as net
 
 // import acr_tls as tls
 
 // import acr_http_tls_buf
+
+// Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list.
+type HttpHeaders = map[string]any /* string | []string */
+
+// Per-server HTTP/1.1 connection and framing configuration.
+type HttpCfg = map[any]any /* record {:max-body-bytes int64; :max-header-bytes int64; :max-keep-alive-requests int64; :read-timeout-ms int64; :write-timeout-ms int64} */
+
+// Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers.
+type HttpParseReq = map[any]any /* record {:body string; :fd int64; :headers HttpHeaders; :keep-alive bool; :method string; :path string; :query string; :tls-conn?: tls.Tlsconnection; :version string; :write-timeout-ms int64} */
 
 // Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 // detail), and rest the bytes already buffered past them.
@@ -765,13 +796,14 @@ func dupChunksLoop(revExtras []string, acc []string) []string {
 // Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
 // a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
 // local
-func mergeDupsLoop[V any](acc0 map[string]V, dups map[string][]string, keys []string) map[string]V {
-	acc := func() any { if (0 == 1) { return alSym("acc") }; return acc0 }()
+func mergeDupsLoop(acc HttpHeaders, dups map[string][]string, keys []string) HttpHeaders {
 	if (keys == nil) {
 		return acc
 	} else {
 		k := alHead(keys)
-		nv := func() any { if alEqual(k, "set-cookie") { return alCons(alGet(acc, k), reverse(dups[k])) }; return bytesConcat(alCons(alGet(acc, k), dupChunksLoop(dups[k], nil))) }()
+		cur := alGet(acc, k)
+		first := func() any { if stringp(cur) { return cur }; return "" }()
+		nv := func() any { if alEqual(k, "set-cookie") { return alCons(first, reverse(dups[k])) }; return bytesConcat(alCons(first, dupChunksLoop(dups[k], nil))) }()
 		return mergeDupsLoop(alPut(acc, k, nv), dups, alTail(keys))
 	}
 }
@@ -782,7 +814,7 @@ func mergeDupsLoop[V any](acc0 map[string]V, dups map[string][]string, keys []st
 // non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
 // rejects duplicate Host fields on requests.
 // local
-func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dups map[string][]string, ndups int64, rejectDupHost bool) *map[string]string {
+func parseHeadersLoop(raw string, pos int64, n int64, acc HttpHeaders, dups map[string][]string, ndups int64, rejectDupHost bool) *HttpHeaders {
 	if (pos >= n) {
 		if (ndups == 0) {
 			return acc
@@ -977,8 +1009,9 @@ func headerHasTokenCiP(val string, targetLower string) bool {
 
 // Determines whether an HTTP connection should be kept alive given version and lowercased headers.
 // local
-func shouldKeepAliveP(version string, headers map[string]string) bool {
-	conn := func() any { if alHas(headers, "connection") { return headers["connection"] }; return "" }()
+func shouldKeepAliveP(version string, headers HttpHeaders) bool {
+	conn0 := func() any { if alHas(headers, "connection") { return alGet(headers, "connection") }; return "" }()
+	conn := func() any { if stringp(conn0) { return conn0 }; return "" }()
 	if (alLen(conn) == 0) {
 		return (!(alEqual(version, "HTTP/1.0")))
 	} else if (alEqual(conn, "keep-alive") || alEqual(conn, "Keep-Alive")) {
@@ -1131,10 +1164,14 @@ func targetAuthorityP(method string, path string) bool {
 // Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
 // may carry an explicitly empty value. The header parser has already removed outer OWS.
 // local
-func requestHostOkP(version string, method string, path string, headers map[string]string) bool {
-	host := headers["host"]
-	if (host == nil) {
-		return alEqual(version, "HTTP/1.0")
+func requestHostOkP(version string, method string, path string, headers HttpHeaders) bool {
+	host := alGet(headers, "host")
+	if (!stringp(host)) {
+		if (host == nil) {
+			return alEqual(version, "HTTP/1.0")
+		} else {
+			panic("non-exhaustive")
+		}
 	} else {
 		n := alLen(host)
 		if (n == 0) {
@@ -1820,7 +1857,7 @@ func httpHeaderHasTokenCiP(val string, targetLower string) bool {
 }
 
 // Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
-func httpShouldKeepAliveP(version string, headers map[string]string) bool {
+func httpShouldKeepAliveP(version string, headers HttpHeaders) bool {
 	return shouldKeepAliveP(version, headers)
 }
 
@@ -1830,7 +1867,7 @@ func httpHeadFramingOkP(blk string) bool {
 }
 
 // Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
-func httpParseHeaders(raw string, pos int64, n int64) *map[string]string {
+func httpParseHeaders(raw string, pos int64, n int64) *HttpHeaders {
 	return parseHeadersLoop(raw, pos, n, map[any]any{}, map[any]any{}, 0, nil)
 }
 
@@ -1846,20 +1883,12 @@ func httpReadChunked(fd int64, buf string, maxBody int64, timeoutMs int64) RdRes
 	return readChunkedLoop(fd, buf, maxBody, timeoutMs, 0, nil)
 }
 
-// Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-// to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-// local
-func hrec[U any, V any](m map[AlSym]U) map[AlSym]V {
-	e := func() any { if (0 == 1) { return alSym("hrec") }; return m }()
-	return e
-}
-
 // Request result carries a cursor into the unread buffer and whether the complete head can be reused.
-type TcpReq[V any] = []any
+type TcpReq = []any
 
 // Reports a framing failure without retaining the rejected input.
 // local
-func tcpReqError[V any](tag AlSym, detail string) TcpReq[V] {
+func tcpReqError(tag AlSym, detail string) TcpReq {
 	return []any{tag, detail, nil, "", 0, nil}
 }
 
@@ -1892,7 +1921,7 @@ func readTcpRequestBody(fd int64, rest string, te *string, cl *string, maxBody i
 // Validates a delimited head and copies the unread suffix only for a framed body.
 // local
 // !caps: !io
-func parseTcpRequest[V any](fd int64, raw string, base int64, end int64, rdTmo int64, cfg map[AlSym]int64) TcpReq[V] {
+func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, cfg HttpCfg) TcpReq {
 	rlineEnd := stringFind(raw, "\r\n", base)
 	rl := parseRequestLineRange(raw, base, rlineEnd)
 	headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(raw, alWrap((rlineEnd + 2)), end, map[any]any{}, map[any]any{}, 0, true) }; return nil }()
@@ -1905,13 +1934,28 @@ func parseTcpRequest[V any](fd int64, raw string, base int64, end int64, rdTmo i
 	} else {
 		method := alAt(rl, 1)
 		version := alAt(rl, 4)
-		te := alGet(headers, "transfer-encoding")
+		te0 := alGet(headers, "transfer-encoding")
+		te := func() any { if stringp(te0) { return te0 }; return nil }()
 		hasTe := (!(te == nil))
 		ka := func() any { if (alTruthy(hasTe) && alEqual(version, "HTTP/1.0")) { return nil }; return shouldKeepAliveP(version, headers) }()
-		cl := alGet(headers, "content-length")
+		cl0 := alGet(headers, "content-length")
+		cl := func() any { if stringp(cl0) { return cl0 }; return nil }()
 		framed := alOr(hasTe, func() any { return (!(cl == nil)) })
 		next := alWrap((end + 4))
-		br := func() any { if alTruthy(framed) { return readTcpRequestBody(fd, afterHeader(raw, end), te, cl, cfg[alSym(":max-body-bytes")], rdTmo) }; return nil }()
+		br := func() any {
+			if alTruthy(framed) {
+				return readTcpRequestBody(
+					fd,
+					afterHeader(raw, end),
+					te,
+					cl,
+					alNarrow[int64](alGet(cfg, alSym(":max-body-bytes"))),
+					rdTmo,
+				)
+			} else {
+				return nil
+			}
+		}()
 		if ((!(br == nil)) && (!(alEq(alAt(br, 0), alSym("ok"))))) {
 			return tcpReqError(
 				func() any { if alEq(alAt(br, 0), alSym("body-too-large")) { return alSym("body-too-large") }; return alSym("bad-request") }(),
@@ -1921,19 +1965,17 @@ func parseTcpRequest[V any](fd int64, raw string, base int64, end int64, rdTmo i
 			return []any{
 				alSym("ok"),
 				"",
-				hrec(
-					map[any]any{
-						alSym(":method"): method,
-						alSym(":path"): alAt(rl, 2),
-						alSym(":query"): alAt(rl, 3),
-						alSym(":version"): version,
-						alSym(":headers"): headers,
-						alSym(":body"): func() any { if (br == nil) { return "" }; return alAt(br, 1) }(),
-						alSym(":fd"): fd,
-						alSym(":keep-alive"): ka,
-						alSym(":write-timeout-ms"): cfg[alSym(":write-timeout-ms")],
-					},
-				),
+				map[any]any{
+					alSym(":method"): method,
+					alSym(":path"): alAt(rl, 2),
+					alSym(":query"): alAt(rl, 3),
+					alSym(":version"): version,
+					alSym(":headers"): headers,
+					alSym(":body"): func() any { if (br == nil) { return "" }; return alAt(br, 1) }(),
+					alSym(":fd"): fd,
+					alSym(":keep-alive"): ka,
+					alSym(":write-timeout-ms"): alNarrow[int64](alGet(cfg, alSym(":write-timeout-ms"))),
+				},
 				func() any { if (br == nil) { return raw }; return alAt(br, 2) }(),
 				func() any { if (br == nil) { return next }; return 0 }(),
 				alAnd(
@@ -1958,9 +2000,16 @@ func parseTcpRequest[V any](fd int64, raw string, base int64, end int64, rdTmo i
 
 // Delimits the current request and dispatches it to the strict parser without copying the head.
 // !caps: !io
-func readHttpRequest[V any](fd int64, buf string, start int64, cfg map[AlSym]int64) TcpReq[V] {
-	rdTmo := cfg[alSym(":read-timeout-ms")]
-	hr := readHeaderRange(fd, buf, start, cfg[alSym(":max-header-bytes")], rdTmo, start)
+func readHttpRequest(fd int64, buf string, start int64, cfg HttpCfg) TcpReq {
+	rdTmo := alNarrow[int64](alGet(cfg, alSym(":read-timeout-ms")))
+	hr := readHeaderRange(
+		fd,
+		buf,
+		start,
+		alNarrow[int64](alGet(cfg, alSym(":max-header-bytes"))),
+		rdTmo,
+		start,
+	)
 	if alEq(alAt(hr, 0), alSym("ok")) {
 		return parseTcpRequest(fd, alAt(hr, 1), alAt(hr, 3), alAt(hr, 2), rdTmo, cfg)
 	} else {
@@ -1971,11 +2020,11 @@ func readHttpRequest[V any](fd int64, buf string, start int64, cfg map[AlSym]int
 // Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
 // or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
 // !caps: !io
-func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym]int64) []any {
-	maxHdr := cfg[alSym(":max-header-bytes")]
-	maxBody := cfg[alSym(":max-body-bytes")]
-	rdTmo := cfg[alSym(":read-timeout-ms")]
-	wrTmo := cfg[alSym(":write-timeout-ms")]
+func tlsReadHttpRequest(conn tls.Tlsconnection, buf string, cfg HttpCfg) []any {
+	maxHdr := alNarrow[int64](alGet(cfg, alSym(":max-header-bytes")))
+	maxBody := alNarrow[int64](alGet(cfg, alSym(":max-body-bytes")))
+	rdTmo := alNarrow[int64](alGet(cfg, alSym(":read-timeout-ms")))
+	wrTmo := alNarrow[int64](alGet(cfg, alSym(":write-timeout-ms")))
 	__xar_m := tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0)
 	if __xar_v, ok := __xar_m.(TlsHdrErr); ok {
 		c1 := __xar_v.Conn
@@ -2012,7 +2061,8 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 			version := alAt(rl, 4)
 			hasTe := alHas(headers, "transfer-encoding")
 			ka := func() any { if (alTruthy(hasTe) && alEqual(version, "HTTP/1.0")) { return nil }; return shouldKeepAliveP(version, headers) }()
-			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			te0 := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			te := func() any { if stringp(te0) { return te0 }; return "" }()
 			hasCl := alHas(headers, "content-length")
 			if (alTruthy(hasTe) && alTruthy(hasCl)) {
 				return []any{alSym("bad-request"), "conflicting transfer-encoding and content-length", nil, "", c1}
@@ -2045,20 +2095,18 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 						return []any{
 							alSym("ok"),
 							"",
-							hrec(
-								map[any]any{
-									alSym(":method"): method,
-									alSym(":path"): path,
-									alSym(":query"): query,
-									alSym(":version"): version,
-									alSym(":headers"): headers,
-									alSym(":body"): body,
-									alSym(":fd"): -1,
-									alSym(":tls-conn"): c2,
-									alSym(":keep-alive"): ka,
-									alSym(":write-timeout-ms"): wrTmo,
-								},
-							),
+							map[any]any{
+								alSym(":method"): method,
+								alSym(":path"): path,
+								alSym(":query"): query,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): body,
+								alSym(":fd"): -1,
+								alSym(":tls-conn"): c2,
+								alSym(":keep-alive"): ka,
+								alSym(":write-timeout-ms"): wrTmo,
+							},
 							rest1,
 							c2,
 						}
@@ -2066,7 +2114,8 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 					panic("non-exhaustive")
 				}
 			} else if alTruthy(hasCl) {
-				cl := parseNonnegInt(alGet(headers, "content-length"))
+				cl0 := alGet(headers, "content-length")
+				cl := func() any { if stringp(cl0) { return parseNonnegInt(cl0) }; return -1 }()
 				if (cl < 0) {
 					return []any{alSym("bad-request"), "invalid content-length", nil, "", c1}
 				} else if (cl > maxBody) {
@@ -2097,20 +2146,18 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 						return []any{
 							alSym("ok"),
 							"",
-							hrec(
-								map[any]any{
-									alSym(":method"): method,
-									alSym(":path"): path,
-									alSym(":query"): query,
-									alSym(":version"): version,
-									alSym(":headers"): headers,
-									alSym(":body"): body,
-									alSym(":fd"): -1,
-									alSym(":tls-conn"): c2,
-									alSym(":keep-alive"): ka,
-									alSym(":write-timeout-ms"): wrTmo,
-								},
-							),
+							map[any]any{
+								alSym(":method"): method,
+								alSym(":path"): path,
+								alSym(":query"): query,
+								alSym(":version"): version,
+								alSym(":headers"): headers,
+								alSym(":body"): body,
+								alSym(":fd"): -1,
+								alSym(":tls-conn"): c2,
+								alSym(":keep-alive"): ka,
+								alSym(":write-timeout-ms"): wrTmo,
+							},
 							rest1,
 							c2,
 						}
@@ -2121,20 +2168,18 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 				return []any{
 					alSym("ok"),
 					"",
-					hrec(
-						map[any]any{
-							alSym(":method"): method,
-							alSym(":path"): path,
-							alSym(":query"): query,
-							alSym(":version"): version,
-							alSym(":headers"): headers,
-							alSym(":body"): "",
-							alSym(":fd"): -1,
-							alSym(":tls-conn"): c1,
-							alSym(":keep-alive"): ka,
-							alSym(":write-timeout-ms"): wrTmo,
-						},
-					),
+					map[any]any{
+						alSym(":method"): method,
+						alSym(":path"): path,
+						alSym(":query"): query,
+						alSym(":version"): version,
+						alSym(":headers"): headers,
+						alSym(":body"): "",
+						alSym(":fd"): -1,
+						alSym(":tls-conn"): c1,
+						alSym(":keep-alive"): ka,
+						alSym(":write-timeout-ms"): wrTmo,
+					},
 					rest0,
 					c1,
 				}

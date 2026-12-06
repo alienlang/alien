@@ -19,7 +19,7 @@
     tls-client-identity tls-cv-context tls-ee-alpn tls-parse-cert-request tls-finished-ok tls-opt-flag
     tls-empty-cert-msg tls-max-client-chain tls-max-peer-chain tls-ticket-ok tls-ph-split HttpsWorkerMsg
     TlsHttpsReaperMsg acr-https-accept-loop HttpAcc httpacc-total httpacc-want http-acc-new http-acc-bytes
-    http-acc-push call-http-handler build-http-resp find-http-body-start parse-http-content-length
+    TlsHttpReq TlsHttpResp http-acc-push call-http-handler build-http-resp find-http-body-start parse-http-content-length
     https-wire-atom-p https-self-check https-host-header TLSPostHs
     tls-group-x25519 tls-group-hybrid tls-groups-opt tls-kem-client-share tls-kem-server-encaps tls-kem-client-decaps
     tls-record-limit tls-seq-count tls-kex-self-check tls-client-trust-ok tls-system-ca-pem tls-hello-share
@@ -812,8 +812,42 @@
                     ((fx> (fx+ bs cl) max-len) nil)
                     (t (make-httpacc (list buf) total "" bs (fx+ bs cl)))))))))))))
 
-  ;; Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
-  (def (call-http-handler r !e) ((handler (fn ((map sym str)) (map sym r) !e)) (data str)) -> (map sym r) !e
+  ;; Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+  (type TlsHttpReq (record (:method str) (:path str) (:query str) (:body str)))
+
+  ;; Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+  (type TlsHttpResp
+    (record (:status :opt (or i64 str))
+            (:body :opt str)
+            (:content-type :opt str)
+            &open))
+
+  ;; Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+  (def- (to-tls-resp r) ((m (map sym r))) -> TlsHttpResp
+    (let* ((st-ok (or (not (has m ':status))
+                      (let ((s (get m ':status)))
+                        (or (and (numberp s) (not (f64p s))) (stringp s)))))
+           (b-ok (or (not (has m ':body)) (stringp (get m ':body))))
+           (ct-ok (or (not (has m ':content-type)) (stringp (get m ':content-type)))))
+      (if (not (and st-ok b-ok ct-ok))
+        (map ':status -1)
+        (let* ((r0 (if (has m ':status)
+                     (let ((s (get m ':status)))
+                       (cond
+                         ((stringp s) (map ':status s))
+                         ((and (numberp s) (not (f64p s)) (>= s 100) (<= s 999)) (map ':status (int s)))
+                         (t (map ':status -1))))
+                     (map ':status 200)))
+               (r1 (if (has m ':body)
+                     (let ((b (get m ':body))) (if (stringp b) (put r0 ':body b) r0))
+                     r0))
+               (r2 (if (has m ':content-type)
+                     (let ((c (get m ':content-type))) (if (stringp c) (put r1 ':content-type c) r1))
+                     r1)))
+          r2))))
+
+  ;; Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
+  (def (call-http-handler r !e) ((handler (fn (TlsHttpReq) (map sym r) !e)) (data str)) -> TlsHttpResp !e
     (let* ((nl (string-find data "\r\n" 0))
            (line (if (fx< nl 0) "" (sub data 0 nl)))
            (sp1 (bytes-find-byte line 0 32))
@@ -825,7 +859,7 @@
            (query (if (fx< qpos 0) "" (sub fpath (fx+ qpos 1) (len fpath))))
            (start (find-http-body-start data 0))
            (body (if (fx< start 0) "" (sub data start (len data)))))
-      (funcall handler (map ':method method ':path path ':query query ':body body))))
+      (to-tls-resp (funcall handler (map ':method method ':path path ':query query ':body body)))))
 
   ;; Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
   (def- http-value-ok ((s str) (i i64)) -> bool
@@ -852,18 +886,18 @@
          "Content-Length: " (number-to-string (len body)) "\r\n"
          "Connection: close\r\n\r\n" body))
 
-  ;; Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-  ;; that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-  ;; request data can never split the response or inject headers.
-  (def (build-http-resp v) ((resp (map sym v))) -> str
+  ;; Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+  ;; that is not one header field value becomes a 500, so handler output that echoes request data can never
+  ;; split the response or inject headers.
+  (def build-http-resp ((resp TlsHttpResp)) -> str
     (let* ((status (if (has resp ':status) (get resp ':status) 200))
            (body (if (has resp ':body) (get resp ':body) ""))
            (ct (if (has resp ':content-type) (get resp ':content-type) "text/plain"))
-           (code (cond ((and (numberp status) (>= status 100) (<= status 999)) (int status))
+           (code (cond ((and (numberp status) (fx>= status 100) (fx<= status 999)) status)
                        ((and (stringp status) (fx= (len status) 3) (http-digits-ok status 0)
-                             (not (fx= (byte status 0) 48))) (int status))
+                             (not (fx= (byte status 0) 48))) (decimal-at status 0 0))
                        (t -1))))
-      (if (and (fx> code 0) (stringp body) (stringp ct) (fx> (len ct) 0) (http-value-ok ct 0))
+      (if (and (fx> code 0) (fx> (len ct) 0) (http-value-ok ct 0))
         (http-resp-wire code ct body)
         (http-resp-wire 500 "text/plain" "Internal Server Error"))))
 
