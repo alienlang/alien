@@ -1,0 +1,184 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Opus-1 round-48 seal of the Lean 4.36.0 proof gate (`bench/verify/run_verify.aln`) against header, focusing-dot and
+;; field-list bypasses (opus1-rev-r47; every fixture below passed the round-46 gate AND live Lean 4.36.0 with exit 0,
+;; 0 warnings and 0 axioms through `--verify-acr-file`):
+;; CRIT-1: `set_option opt v in e` and `open N in e` are Lean 4 term and tactic prefixes, so placing one in a type
+;; header or in a field default stopped the depth-0 lookahead scanners (`rv-class-header-has-extends-p`,
+;; `rv-header-assign-p`, `rv-where-stop-at-p` / `rv-scan-where-rest`) on the first such keyword: a `class ... extends
+;; LT Nat` proved `(5 : Nat) < 3` at root scope, a deprecated `structure T := (False : Prop)` field list passed, and
+;; every field or helper after such a default went unchecked.
+;; HIGH-1: a focusing dot glues the next tactic to the `.`, and only `.set_option` was dispatched, so `.open T in`,
+;; `.open Nat in` and `.let rec False : Prop := True` bypassed the open and `let rec` scanners entirely.
+;; HIGH-2: a `where`, structure or `let rec` entry head continued onto the next line (`False` then an indented
+;; `(_ : Nat) : Prop := True`, `max` then an indented `| ...`), a same-line modifier or bare field after a binder
+;; group (`(a : Nat) private (False : Prop)`, `(a : Nat) False : Prop`) and a renamed parent projection
+;; (`structure T extends False : S`, which declares `T.False` with no `where` entry at all) each skipped the
+;; core-name check. Every fixture is decided by the static scan (the live cases run `--verify-acr-file`, which
+;; rejects them before Lean starts), so no host lean is needed. `noa64`: drives host toolchain binaries.
+
+;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
+(def gate-repo-root () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                           (cat "d=$PWD; i=0; while [ $i -lt 6 ]; do "
+                                "if [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -x \"$d/build/alien-run\" ]; "
+                                "then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1"))
+                     "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Write one Lean fixture into dir and return the exit code the gate mode flag gives it.
+(def gate-run (root dir flag name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (car (sys-exec (list (cat root "/build/alien-run") (cat root "/bench/verify/run_verify.aln") flag p)
+                             ""))))
+      (sys-unlink p)
+      rc)))
+
+;; Write one Lean fixture into dir and return the exit code `--audit-lean-file` gives it.
+(def gate-audit (root dir name body) (!fs-rw !exec)
+  (gate-run root dir "--audit-lean-file" name body))
+
+;; CRIT-1 fixture: a `set_option ... in` inside a class header hides its `extends`, auto-registering a parent
+;; coercion that proves `(5 : Nat) < 3` with no axioms.
+(def fx-class-setopt ()
+  (cat "class Bad : set_option linter.unusedVariables false in Type extends LT Nat where\n"
+       "instance : Bad where\n  lt _ _ := True\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+
+;; CRIT-1 fixture: a `set_option ... in` inside a `where` default hides every field after it.
+(def fx-field-setopt ()
+  (cat "structure T where\n  a : Nat := set_option linter.unusedVariables false in 0\n  False : Prop\n"
+       "namespace T\ntheorem bad : False \u27e80, True\u27e9 := trivial\n#print axioms bad\nend T\n"))
+
+;; HIGH-1 fixture: the focusing dot glues `open Nat` to `.`, re-opening a core namespace inside a tactic block.
+(def fx-dot-open-core ()
+  "theorem bad : True := by\n  .open Nat in exact trivial\n#print axioms bad\n")
+
+;; HIGH-2 fixture: a renamed parent projection declares `T.False` with no `where` entry.
+(def fx-extends-false ()
+  (cat "structure S where\n  p : Prop\nstructure T extends False : S\n"
+       "namespace T\ntheorem bad : (False \u27e8\u27e8True\u27e9\u27e9).p := trivial\n#print axioms bad\nend T\n"))
+
+;; CRIT-1: `set_option ... in` / `open ... in` inside a class header, a `structure` / `class` header, a structure
+;; field default, a `def ... where` helper body and a `let rec` binding: each must be rejected (exit 1).
+(def crit1-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "cls_setopt" (fx-class-setopt))
+    (gate-audit root dir "cls_open"
+      (cat "namespace U\nend U\nclass Bad : open U in Type extends LT Nat where\n"
+           "instance : Bad where\n  lt _ _ := True\ntheorem bad : (5 : Nat) < 3 := trivial\n#print axioms bad\n"))
+    (gate-audit root dir "legacy_setopt"
+      (cat "set_option linter.deprecated false\n"
+           "structure T : set_option linter.unusedVariables false in Type := (False : Prop)\n"
+           "namespace T\ntheorem bad : False \u27e8True\u27e9 := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "legacy_open"
+      (cat "set_option linter.deprecated false\nnamespace U\nend U\n"
+           "structure T : open U in Type := (False : Prop)\n"
+           "namespace T\ntheorem bad : False \u27e8True\u27e9 := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "field_setopt" (fx-field-setopt))
+    (gate-audit root dir "field_open"
+      (cat "namespace U\nend U\nstructure T where\n  a : Nat := open U in 0\n  False : Prop\n"
+           "namespace T\ntheorem bad : False \u27e80, True\u27e9 := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "where_setopt"
+      (cat "def g : Nat := h 0\nwhere\n"
+           "  h (_ : Nat) : Nat := by set_option linter.unusedVariables false in exact 0\n"
+           "  False : Prop := True\nnamespace g\ntheorem bad : False := trivial\n#print axioms bad\nend g\n"))
+    (gate-audit root dir "letrec_open"
+      (cat "namespace U\nend U\ndef f : Nat :=\n  let rec a : Nat := open U in 0,\n    False : Prop := True\n  0\n"
+           "namespace f\ntheorem bad : False := trivial\n#print axioms bad\nend f\n"))))
+
+;; HIGH-1: focusing-dot `.open` (file-local and core namespaces), `.let rec` (a core type and a core method name)
+;; and the still-checked `.set_option`: each must be rejected (exit 1).
+(def high1-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "dot_open_local"
+      (cat "def T.id (_ _ : Nat) : Nat := 0\ntheorem bad : (by .open T in exact (id 5 6 = 0)) := rfl\n"
+           "#print axioms bad\n"))
+    (gate-audit root dir "dot_open_core" (fx-dot-open-core))
+    (gate-audit root dir "dot_letrec_false"
+      (cat "def f : Nat := by\n  .let rec False : Prop := True\n   exact 0\n"
+           "namespace f\ntheorem bad : False := trivial\n#print axioms bad\nend f\n"))
+    (gate-audit root dir "dot_letrec_id"
+      (cat "def f : Nat := by\n  .let rec id (_ : Nat) : Prop := True\n   exact 0\n"
+           "namespace f\ntheorem bad : id 5 := trivial\n#print axioms bad\nend f\n"))
+    (gate-audit root dir "dot_setopt"
+      "theorem bad : True := by\n  .set_option debug.skipKernelTC true in exact trivial\n#print axioms bad\n")))
+
+;; HIGH-2: multiline `where`, structure and `let rec` entry heads, a same-line modifier or bare field after a binder
+;; group, and renamed parent projections in an `extends` clause: each must be rejected (exit 1).
+(def high2-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "ml_where_false"
+      (cat "def f : Nat := 0\nwhere\n  False\n    (_ : Nat) : Prop := True\n"
+           "namespace f\ntheorem bad : False 0 := trivial\n#print axioms bad\nend f\n"))
+    (gate-audit root dir "ml_where_bar"
+      (cat "def f : Nat := 0\nwhere\n  max\n    | (_ : Nat), (_ : Nat) => (0 : Nat)\n"
+           "namespace f\ntheorem bad : max 3 5 = 0 := rfl\n#print axioms bad\nend f\n"))
+    (gate-audit root dir "ml_field"
+      (cat "structure T where\n  False\n    (_ : Nat) : Prop\n"
+           "namespace T\ntheorem bad : False \u27e8fun _ => True\u27e9 0 := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "ml_letrec"
+      (cat "def f : Nat :=\n  let rec a : Nat := 0,\n  False\n    (_ : Nat) : Prop := True\n  0\n"
+           "namespace f\ntheorem bad : False 0 := trivial\n#print axioms bad\nend f\n"))
+    (gate-audit root dir "group_private"
+      (cat "structure T where\n  (a : Nat) private (False : Prop)\n"
+           "namespace T\ntheorem bad : False \u27e80, True\u27e9 := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "group_bare"
+      (cat "structure T where\n  (a : Nat) False : Prop\n"
+           "namespace T\ntheorem bad : False \u27e80, True\u27e9 := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "ext_false" (fx-extends-false))
+    (gate-audit root dir "ext_max"
+      (cat "structure S where\n  p : Prop\nstructure T extends max : S\n"
+           "namespace T\ntheorem bad : (max \u27e8\u27e8True\u27e9\u27e9).p := trivial\n#print axioms bad\nend T\n"))
+    (gate-audit root dir "ext_id_where"
+      (cat "structure S where\n  p : Prop\nstructure T extends id : S where\n  q : Nat\n"
+           "namespace T\ntheorem bad : (id \u27e8\u27e8True\u27e9, 0\u27e9).p := trivial\n#print axioms bad\nend T\n"))))
+
+;; Round-48 controls that must stay accepted (exit 0): an allowlisted `set_option ... in` and `open ... in` inside a
+;; field default and a `where` helper, a multiline application in a field default, binder-group fields beside a
+;; `(max 1 2)` continuation, anonymous and cleanly renamed `extends` parents, a focusing-dot `open` of a file-local
+;; namespace, and a `where` block followed by `namespace` / `set_option` commands before its theorem.
+(def control-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-audit root dir "ctl_ml_app"
+      (cat "namespace S\nstructure P where\n  a : Nat := 0\n  m : Nat :=\n    Nat.max\n      (1) 2\n"
+           "theorem ok : ({ a := 1 } : P).m = 2 := rfl\n#print axioms ok\nend S\n"))
+    (gate-audit root dir "ctl_field_setopt"
+      (cat "namespace S\nstructure T where\n  a : Nat := set_option linter.unusedVariables false in 0\n  b : Prop\n"
+           "theorem ok : ({ b := True } : T).a = 0 := rfl\n#print axioms ok\nend S\n"))
+    (gate-audit root dir "ctl_where_open"
+      (cat "namespace U\ndef helper : Nat := 1\nend U\ndef f : Nat := 0\nwhere\n  g : Nat := open U in helper\n"
+           "namespace P\nset_option linter.unusedVariables false\ntheorem ok : f = 0 := rfl\n#print axioms ok\nend P\n"))
+    (gate-audit root dir "ctl_extends"
+      (cat "namespace S\nstructure Base where\n  p : Prop\nstructure Chld extends Base where\n  q : Nat\n"
+           "structure Named extends base : Base where\n  r : Nat\n"
+           "theorem ok : ({ p := True, q := 0 } : Chld).p := trivial\n#print axioms ok\nend S\n"))
+    (gate-audit root dir "ctl_dot_open"
+      (cat "namespace U\ndef helper : Prop := True\nend U\ntheorem ok : True := by\n  .open U in exact trivial\n"
+           "#print axioms ok\n"))
+    (gate-audit root dir "ctl_paren_cont"
+      (cat "namespace S\nstructure P where\n  (a b : Nat)\n  {c : Nat}\n  m : Nat :=\n    (max 1 2)\n"
+           "theorem ok : ({ a := 1, b := 2, c := 3 } : P).m = 2 := rfl\n#print axioms ok\nend S\n"))
+    (gate-audit root dir "ctl_where_then_ns"
+      (cat "def f : Nat := 0\nwhere\n  g : Nat := 1\nnamespace P\ntheorem ok : f = 0 := rfl\n#print axioms ok\nend P\n"))))
+
+;; Live gate path (`--verify-acr-file`, as `make verify-acr` / `verify-ml` run it): each bypass is rejected by the
+;; static stage before Lean starts, with or without a host lean (exit 1).
+(def live-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-run root dir "--verify-acr-file" "live_cls_setopt" (fx-class-setopt))
+    (gate-run root dir "--verify-acr-file" "live_field_setopt" (fx-field-setopt))
+    (gate-run root dir "--verify-acr-file" "live_dot_open" (fx-dot-open-core))
+    (gate-run root dir "--verify-acr-file" "live_ext_false" (fx-extends-false))))
+
+;; Run every case in a private temp directory, cleaning it up before returning the exit codes: the CRIT-1 header and
+;; block-prefix group, the HIGH-1 focusing-dot group, the HIGH-2 field and projection group, then controls and live.
+(def main () (!io !fs-ro !fs-rw !exec)
+  (let ((root (gate-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let ((dir (cat "/tmp/alien_opus1_r47_gate_" (str (sys-time-ns)))))
+        (sys-mkdir dir)
+        (let ((rcs (list (crit1-cases root dir) (high1-cases root dir) (high2-cases root dir)
+                         (control-cases root dir) (live-cases root dir))))
+          (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+          rcs)))))
