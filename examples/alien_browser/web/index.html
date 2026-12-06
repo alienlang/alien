@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AlienBrowser Playground (WebAssembly)</title>
+  <link rel="stylesheet" href="browser_demo.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">AlienBrowser <span class="badge">Wasm + AlienOS</span></div>
+    <input id="url-input" type="text" value="https://playground.alien.dev/" aria-label="URL bar" />
+    <button id="btn-audit-url" type="button">Audit URL</button>
+    <select id="mode-select" aria-label="Mode">
+      <option value="aml">Tier-1 AML (S-expr)</option>
+      <option value="reader">Safe Reader (HTML -> Tier 0)</option>
+      <option value="html">Tier-2 Legacy HTML5+CSS4</option>
+    </select>
+    <button id="btn-render" class="primary" type="button">Audit &amp; Render</button>
+  </header>
+
+  <main class="workspace">
+    <section class="pane editor-pane">
+      <div class="pane-head">
+        <span>Document Source</span>
+        <div class="presets">
+          <button type="button" data-preset="dashboard">AML Dashboard</button>
+          <button type="button" data-preset="ssrf">Attack: IPv6 SSRF</button>
+          <button type="button" data-preset="svgxss">Attack: SVG XSS</button>
+          <button type="button" data-preset="autofetch">Attack: Tier-0 Leak</button>
+          <button type="button" data-preset="legacy">Legacy HTML + Eval</button>
+        </div>
+      </div>
+      <textarea id="source-editor" spellcheck="false"></textarea>
+    </section>
+
+    <section class="pane viewport-pane">
+      <div class="pane-head">
+        <span>Compositor Viewport (640x360 RGBA from alien_browser.wasm)</span>
+        <span id="render-time">Ready</span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="viewport-canvas" width="640" height="360"></canvas>
+      </div>
+      <div class="inspector">
+        <div class="inspector-head">
+          <span>Security Inspector &amp; AlienOS Topology</span>
+          <span id="tier-pill" class="pill">Tier -</span>
+        </div>
+        <pre id="inspector-log">Loading alien_browser.wasm...</pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="browser_demo.mjs"></script>
+</body>
+</html>

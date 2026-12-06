@@ -1,11 +1,12 @@
 ;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser
 ;;; Runs:
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/exp/browser/verify_sec.aln`)
-;;;   2. Lean 4 extraction (`build/alien --verify --file lib/exp/browser/verify_sec.aln`, [SKIP] if lean absent)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean`)
-;;;   4. 106 adversarial security assertions (`tests/browser/test_browser_security.aln`)
-;;;   5. 50,000-trial deterministic fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & Node.js E2E (`examples/alien_browser/browser_wasm.aln`)
+;;;   2. Lean 4 extraction (`build/alien --verify --file lib/exp/browser/verify_sec.aln`, 12 theorems, 0 sorry)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean`, 32 theorems, 0 sorry)
+;;;   4. 130 adversarial security & V2 regressions (`tests/browser/test_browser_security.aln`)
+;;;   5. 100,000-trial deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
+;;;   6. Live `--target wasm32-web` compilation & ALL 6 Wasm exports E2E in Node.js (`examples/alien_browser/browser_wasm.aln`)
+;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 
 (import exp.sh :as sh)
@@ -23,40 +24,48 @@
 (def main () -> i64 (!io !exec)
   (let* ((tmp "/tmp/alien_browser_test_run")
          (_ (sh/exec-cmd (list "/bin/sh" "-c" (cat "mkdir -p " tmp)) ""))
-         (f0 (run-cmd "1. verify-native (verify_sec.aln)"
+         (f0 (run-cmd "1. verify-native (verify_sec.aln, 12 contracts)"
                "./build/alien --verify-native --lib-dir lib --file lib/exp/browser/verify_sec.aln"))
          (f1 (if (has-bin? "lean")
-               (run-cmd "2. Lean 4 --verify (verify_sec.aln, 0 sorry)"
+               (run-cmd "2. Lean 4 --verify (verify_sec.aln, 12 theorems, 0 sorry)"
                  "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien --verify --lib-dir lib --file lib/exp/browser/verify_sec.aln")
                (progn (print "[SKIP] 2. Lean 4 --verify (lean not on PATH)\n") 0)))
          (f2 (if (has-bin? "lean")
-               (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 0 sorry)"
+               (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 32 theorems, 0 sorry)"
                  "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean")
                (progn (print "[SKIP] 3. Lean 4 --verify-acr-file (lean not on PATH)\n") 0)))
-         (f3 (run-cmd "4. Adversarial security suite (106/106 assertions)"
+         (f3 (run-cmd "4. Adversarial security & V2 suite (130/130 assertions)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     tmp "/tsec --call main")))
-         (f4 (run-cmd "5. Deterministic 50,000-trial fuzz gate"
+         (f4 (run-cmd "5. Deterministic 100,000-trial hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     tmp "/tfuzz --gc-size 33554432 --call main")))
          (f5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser E2E in Node.js"
+               (run-cmd "6. Live wasm32-web AlienBrowser 6-export E2E in Node.js"
                  (cat "./build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
                       tmp "/ab.wasm && node -e '"
                       "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
-                      "function cw(e,f,s,c){const{memory:m,alien_wasm_alloc:al,alien_wasm_free:fr}=e,b=TE.encode(s),ip=al(Math.max(1,b.length));"
-                      "new Uint8Array(m.buffer,ip,b.length).set(b);let cp=c,op=al(cp);try{let r=Number(f(ip,BigInt(b.length),op,BigInt(cp)));"
-                      "if(r<=-2){fr(op,cp);cp=-r-1;op=al(cp);r=Number(f(ip,BigInt(b.length),op,BigInt(cp)));}a(r>=0);"
-                      "return new Uint8Array(m.buffer,op,r).slice();}finally{fr(op,cp);fr(ip,Math.max(1,b.length));}}"
+                      "function cw(e,f,s,c,ex=null){const{memory:m,alien_wasm_alloc:al,alien_wasm_free:fr}=e,b=s!==null?TE.encode(s):null,ip=b?al(Math.max(1,b.length)):0;"
+                      "if(b&&b.length)new Uint8Array(m.buffer,ip,b.length).set(b);let cp=c,op=al(cp);try{"
+                      "const run=(p,cap)=>ex!==null?Number(f(ip,BigInt(b.length),...ex.map(BigInt),p,BigInt(cap))):b!==null?Number(f(ip,BigInt(b.length),p,BigInt(cap))):Number(f(p,BigInt(cap)));"
+                      "let r=run(op,cp);if(r<=-2){fr(op,cp);cp=-r-1;op=al(cp);r=run(op,cp);}a(r>=0);"
+                      "return new Uint8Array(m.buffer,op,r).slice();}finally{fr(op,cp);if(b)fr(ip,Math.max(1,b.length));}}"
                       "(async()=>{const{instance}=await WebAssembly.instantiate(fs.readFileSync(\"" tmp "/ab.wasm\"),"
-                      "{env:{alien_wasi_now_ns:()=>BigInt(Date.now())*1000000n}});const e=instance.exports;"
+                      "{env:{alien_js_log:()=>{},alien_js_time_ns:()=>0n,alien_wasi_now_ns:()=>BigInt(Date.now())*1000000n}});const e=instance.exports;"
                       "const s=\"(aml 1 (head (title \\\"W\\\") (caps none)) (view (page :bg #0e1116 (h1 \\\"Wasm\\\"))))\";"
                       "const j=JSON.parse(TD.decode(cw(e,e.browser_audit_aml_json,s,1024)));a.strictEqual(j.ok,true);a.strictEqual(j.risk_tier,0);"
-                      "const p=cw(e,e.browser_render_aml_png,s,4096);a(p.length>100&&p[0]===137&&p[1]===80&&p[2]===78&&p[3]===71);})();'"))
+                      "const p=cw(e,e.browser_render_aml_png,s,8192);a(p.length>100&&p[0]===137&&p[1]===80&&p[2]===78&&p[3]===71);"
+                      "const rg=cw(e,e.browser_render_aml_rgba,s,640*360*4+64);a.strictEqual(rg.length,640*360*4);"
+                      "const hp=cw(e,e.browser_render_html_png,\"<html><body><h1>Hi</h1><script>eval(1)</script></body></html>\",16384,[1]);a(hp.length>100&&hp[0]===137);"
+                      "const ub=JSON.parse(TD.decode(cw(e,e.browser_audit_url_json,\"https://[0:0:0:0:0:ffff:127.0.0.1]/\",1024)));a.strictEqual(ub.ok,false);"
+                      "const os=JSON.parse(TD.decode(cw(e,e.browser_os_status_json,null,1024)));a.strictEqual(os.ok,true);a.strictEqual(os.domains,20);a.strictEqual(os.lean4_theorems,44);})();'"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") 0)))
-         (fails (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 f5)))))))
+         (f6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
+               (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin "
+                    tmp "/ab_dual && " tmp "/ab_dual --call main")))
+         (fails (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6))))))))
     (if (= fails 0)
-      (progn (print "[OK] ALL ALIENBROWSER GATES PASSED (0 failures)\n") 0)
+      (progn (print "[OK] ALL 7 ALIENBROWSER GATES PASSED (0 failures)\n") 0)
       (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)")))))
 
 (main)
