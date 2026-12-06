@@ -1389,4 +1389,300 @@ theorem superseded_worker_rejected {j expected now} (h : expected < j.leaseEpoch
   simp [workerWrite, hn]
 
 end MigrationStreamJobFencingSafety
+
+-- =============================================================================
+-- M7: Universal Capability Attenuation, Touch Mask Separation & Route Bounds
+-- =============================================================================
+namespace UniversalCapRouteSafety
+
+def CAP_ALL : Nat := 1023
+def CAP_DB_READ : Nat := 1
+def CAP_DB_WRITE : Nat := 2
+def CAP_NET_SYNC : Nat := 4
+def CAP_DISPLAY : Nat := 8
+def CAP_HAPTIC : Nat := 16
+def CAP_SHARE : Nat := 32
+def CAP_CLIPBOARD : Nat := 64
+def CAP_OPEN_URL : Nat := 128
+def CAP_TIMER : Nat := 256
+def CAP_CONSOLE : Nat := 512
+
+def AM_CAP_TIMER : Nat := 1
+def AM_CAP_LOG : Nat := 2
+def AM_CAP_HAPTIC : Nat := 4
+def AM_CAP_NET : Nat := 8
+def AM_CAP_STORAGE : Nat := 16
+def AM_CAP_NATIVE : Nat := 32
+
+def capAttenuate (parent allow : Nat) : Nat :=
+  (parent &&& (allow &&& CAP_ALL))
+
+def hasBit (m b : Nat) : Bool :=
+  (m &&& b) != 0
+
+def capsToTouchMask (caps hostPolicy : Nat) : Nat :=
+  let b0 := if hasBit caps CAP_TIMER then AM_CAP_TIMER else 0
+  let b1 := if hasBit caps CAP_CONSOLE then AM_CAP_LOG else 0
+  let b2 := if hasBit caps CAP_HAPTIC then AM_CAP_HAPTIC else 0
+  let b3 := if hasBit caps CAP_NET_SYNC then AM_CAP_NET else 0
+  let b4 := if hasBit caps CAP_DB_WRITE then AM_CAP_STORAGE else 0
+  let natReq := CAP_SHARE ||| CAP_CLIPBOARD ||| CAP_OPEN_URL
+  let b5 := if hasBit caps natReq then AM_CAP_NATIVE else 0
+  let translated := b0 ||| b1 ||| b2 ||| b3 ||| b4 ||| b5
+  translated &&& hostPolicy
+
+def SYNC_MAX_ID : Nat := 4503599627370495
+
+def validCrossPlatformId (n : Nat) : Bool :=
+  decide (n ≤ SYNC_MAX_ID)
+
+theorem attenuate_never_widens (parent allow : Nat) :
+    (capAttenuate parent allow &&& parent) = capAttenuate parent allow := by
+  unfold capAttenuate
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp [Nat.testBit_and]
+  cases parent.testBit i <;> simp
+
+theorem attenuate_idempotent (parent allow : Nat) :
+    capAttenuate (capAttenuate parent allow) allow = capAttenuate parent allow := by
+  unfold capAttenuate
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp [Nat.testBit_and]
+
+theorem attenuate_zero_denies_all (parent : Nat) :
+    capAttenuate parent 0 = 0 := by
+  simp [capAttenuate]
+
+theorem read_only_never_grants_touch_storage (hostPolicy : Nat) :
+    hasBit (capsToTouchMask CAP_DB_READ hostPolicy) AM_CAP_STORAGE = false := by
+  simp [capsToTouchMask, hasBit, CAP_DB_READ, CAP_TIMER, CAP_CONSOLE, CAP_HAPTIC,
+        CAP_NET_SYNC, CAP_DB_WRITE, CAP_SHARE, CAP_CLIPBOARD, CAP_OPEN_URL, AM_CAP_STORAGE]
+
+theorem touch_mask_bounded_by_host_policy (caps hostPolicy : Nat) :
+    (capsToTouchMask caps hostPolicy &&& hostPolicy) = capsToTouchMask caps hostPolicy := by
+  unfold capsToTouchMask
+  dsimp only
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp [Nat.testBit_and]
+
+theorem cross_platform_id_within_js_and_imob (n : Nat) (h : validCrossPlatformId n = true) :
+    n ≤ 9007199254740991 ∧ n ≤ 288230376151711743 := by
+  have h1 : n ≤ SYNC_MAX_ID := of_decide_eq_true h
+  unfold SYNC_MAX_ID at h1
+  omega
+
+theorem cross_platform_id_rejects_2_52 :
+    validCrossPlatformId 4503599627370496 = false := by
+  decide
+
+end UniversalCapRouteSafety
+
+-- =============================================================================
+-- M8: Universal 3-State Generation-Qualified SyncCursor Safety
+-- =============================================================================
+namespace UniversalSyncCursorSafety
+
+def SYNC_MAX_SEQ : Nat := 4503599627370495
+
+inductive SyncState where
+  | live
+  | needsResync (targetGen minSeq : Nat)
+  | revoked
+  deriving DecidableEq
+
+structure SyncCursor where
+  channel : String
+  lastSeq : Nat
+  dbGen : Nat
+  state : SyncState
+  deriving DecidableEq
+
+inductive SyncEv where
+  | keepalive
+  | revoked
+  | invalid
+  | resync (ch : String) (minGen minSeq : Nat)
+  | delta (ch : String) (gen seq : Nat)
+
+def resyncMax (g1 s1 g2 s2 : Nat) : SyncState :=
+  if g2 > g1 then .needsResync g2 s2
+  else if g2 = g1 then .needsResync g1 (if s2 > s1 then s2 else s1)
+  else .needsResync g1 s1
+
+def advance (c : SyncCursor) (ev : SyncEv) : SyncCursor × Bool :=
+  match ev with
+  | .keepalive => (c, false)
+  | .revoked => ({ c with state := .revoked }, false)
+  | .invalid =>
+    match c.state with
+    | .live => ({ c with state := .needsResync c.dbGen c.lastSeq }, false)
+    | _ => (c, false)
+  | .resync ch mg ms =>
+    if ch ≠ c.channel then (c, false)
+    else match c.state with
+      | .revoked => (c, false)
+      | .live => ({ c with state := resyncMax c.dbGen c.lastSeq mg ms }, false)
+      | .needsResync tg ts => ({ c with state := resyncMax tg ts mg ms }, false)
+  | .delta ch eg es =>
+    if ch ≠ c.channel then (c, false)
+    else match c.state with
+      | .live =>
+        if eg < c.dbGen then ({ c with state := .needsResync c.dbGen c.lastSeq }, false)
+        else if eg > c.dbGen then ({ c with state := .needsResync eg es }, false)
+        else if es ≤ c.lastSeq then (c, false)
+        else if c.lastSeq < SYNC_MAX_SEQ ∧ es = c.lastSeq + 1 then
+          ({ c with lastSeq := es, state := .live }, true)
+        else ({ c with state := .needsResync c.dbGen es }, false)
+      | _ => (c, false)
+
+def applySnapshot (c : SyncCursor) (snapCh : String) (dbGen snapSeq : Nat) : Option SyncCursor :=
+  if snapCh ≠ c.channel ∨ dbGen < 1 ∨ dbGen > SYNC_MAX_SEQ ∨ snapSeq > SYNC_MAX_SEQ then none
+  else match c.state with
+    | .revoked => none
+    | .live =>
+      if dbGen < c.dbGen then none
+      else if dbGen = c.dbGen ∧ snapSeq < c.lastSeq then none
+      else some { c with lastSeq := snapSeq, dbGen := dbGen, state := .live }
+    | .needsResync tg ts =>
+      let reqGen := if tg > c.dbGen then tg else c.dbGen
+      let effFloor := if reqGen = c.dbGen then (if c.lastSeq > ts then c.lastSeq else ts) else ts
+      if dbGen < reqGen then none
+      else if dbGen = reqGen ∧ snapSeq < effFloor then none
+      else some { c with lastSeq := snapSeq, dbGen := dbGen, state := .live }
+
+def reauthorize (c : SyncCursor) (snapCh : String) (dbGen snapSeq : Nat) : Option SyncCursor :=
+  if snapCh ≠ c.channel ∨ dbGen < 1 ∨ dbGen > SYNC_MAX_SEQ ∨ snapSeq > SYNC_MAX_SEQ then none
+  else match c.state with
+    | .revoked =>
+      if dbGen < c.dbGen then none
+      else if dbGen = c.dbGen ∧ snapSeq < c.lastSeq then none
+      else some { c with lastSeq := snapSeq, dbGen := dbGen, state := .live }
+    | _ => none
+
+theorem revoked_blocks_delta (c : SyncCursor) (ch : String) (eg es : Nat)
+    (hr : c.state = .revoked) :
+    (advance c (.delta ch eg es)).2 = false ∧ (advance c (.delta ch eg es)).1.state = .revoked := by
+  simp [advance, hr]
+
+theorem revoked_blocks_snapshot (c : SyncCursor) (ch : String) (dg ss : Nat)
+    (hr : c.state = .revoked) :
+    applySnapshot c ch dg ss = none := by
+  unfold applySnapshot
+  split
+  · rfl
+  · simp [hr]
+
+theorem applied_delta_is_contiguous (c c1 : SyncCursor) (ch : String) (eg es : Nat)
+    (h : advance c (.delta ch eg es) = (c1, true)) :
+    ch = c.channel ∧ c.state = .live ∧ eg = c.dbGen ∧ es = c.lastSeq + 1 ∧
+    c1.lastSeq = es ∧ c1.dbGen = c.dbGen ∧ c1.state = .live := by
+  unfold advance at h
+  dsimp only at h
+  split at h
+  · simp at h
+  · rename_i hch
+    have hcheq : ch = c.channel := Classical.not_not.mp hch
+    cases hs : c.state with
+    | live =>
+      simp only [hs] at h
+      split at h
+      · simp at h
+      · split at h
+        · simp at h
+        · split at h
+          · simp at h
+          · split at h
+            · rename_i hlt hgt hle hok
+              simp only [Prod.mk.injEq, and_true] at h
+              rw [← h]
+              exact ⟨hcheq, rfl, by omega, hok.2, rfl, rfl, rfl⟩
+            · simp at h
+    | needsResync _ _ => simp [hs] at h
+    | revoked => simp [hs] at h
+
+theorem duplicate_delta_dropped (c : SyncCursor) (es : Nat)
+    (hl : c.state = .live) (hdup : es ≤ c.lastSeq) :
+    advance c (.delta c.channel c.dbGen es) = (c, false) := by
+  simp [advance, hl, hdup]
+
+theorem corrupt_tail_does_not_stall_past_last_seq (c : SyncCursor) (hl : c.state = .live) :
+    advance c .invalid = ({ c with state := .needsResync c.dbGen c.lastSeq }, false) := by
+  simp [advance, hl]
+
+theorem live_resync_always_honored (c : SyncCursor) (mg ms : Nat) (hl : c.state = .live) :
+    (advance c (.resync c.channel mg ms)).1.state = resyncMax c.dbGen c.lastSeq mg ms := by
+  simp [advance, hl]
+
+theorem snapshot_never_rolls_back_same_gen (c c1 : SyncCursor) (ch : String) (dg ss : Nat)
+    (h : applySnapshot c ch dg ss = some c1) :
+    dg ≥ c.dbGen ∧ (dg = c.dbGen → ss ≥ c.lastSeq) ∧ c1.state = .live := by
+  unfold applySnapshot at h
+  split at h
+  · contradiction
+  · cases hs : c.state with
+    | revoked => simp [hs] at h
+    | live =>
+      simp only [hs] at h
+      split at h
+      · contradiction
+      · split at h
+        · contradiction
+        · rename_i hbad hlt hfl
+          simp only [Option.some.injEq] at h
+          rw [← h]
+          refine ⟨by omega, ?_, rfl⟩
+          intro heq
+          have hns : ¬ ss < c.lastSeq := fun hss => hfl ⟨heq, hss⟩
+          omega
+    | needsResync tg ts =>
+      simp only [hs] at h
+      by_cases htg : tg > c.dbGen
+      · have hne : tg ≠ c.dbGen := by omega
+        simp only [htg, hne, ↓reduceIte] at h
+        by_cases hlt : dg < tg
+        · simp [hlt] at h
+        · by_cases hfl : dg = tg ∧ ss < ts
+          · simp [hfl] at h
+          · simp only [hlt, hfl, ↓reduceIte, Option.some.injEq] at h
+            rw [← h]
+            exact ⟨by omega, fun heq => by omega, rfl⟩
+      · simp only [htg, ↓reduceIte] at h
+        by_cases hlt : dg < c.dbGen
+        · simp [hlt] at h
+        · by_cases hfl : dg = c.dbGen ∧ ss < (if c.lastSeq > ts then c.lastSeq else ts)
+          · simp [hfl] at h
+          · simp only [hlt, hfl, ↓reduceIte, Option.some.injEq] at h
+            rw [← h]
+            refine ⟨by omega, ?_, rfl⟩
+            intro heq
+            have hns : ¬ ss < (if c.lastSeq > ts then c.lastSeq else ts) := fun hss => hfl ⟨heq, hss⟩
+            by_cases hcs : c.lastSeq > ts <;> simp only [hcs, ↓reduceIte] at hns <;> omega
+
+theorem reauth_monotonic (c c1 : SyncCursor) (ch : String) (dg ss : Nat)
+    (h : reauthorize c ch dg ss = some c1) :
+    c.state = .revoked ∧ dg ≥ c.dbGen ∧ (dg = c.dbGen → ss ≥ c.lastSeq) ∧ c1.state = .live := by
+  unfold reauthorize at h
+  split at h
+  · contradiction
+  · cases hs : c.state with
+    | live => simp [hs] at h
+    | needsResync _ _ => simp [hs] at h
+    | revoked =>
+      simp only [hs] at h
+      split at h
+      · contradiction
+      · split at h
+        · contradiction
+        · rename_i hbad hlt hfl
+          simp only [Option.some.injEq] at h
+          rw [← h]
+          refine ⟨rfl, by omega, ?_, rfl⟩
+          intro heq
+          have hns : ¬ ss < c.lastSeq := fun hss => hfl ⟨heq, hss⟩
+          omega
+
+end UniversalSyncCursorSafety
 end AlienMvcSafety

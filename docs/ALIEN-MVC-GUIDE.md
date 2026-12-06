@@ -8,9 +8,9 @@
 
 # AlienMVC User Guide (`exp.mvc`)
 
-**AlienMVC (`lib/exp/mvc/`, 17 modules)** is a compile-time full-stack MVC framework built directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), and [ACR](ACR.md). Hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`) expand at compile time into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies. On the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
+**AlienMVC (`lib/exp/mvc/`, 24 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS built directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](EXP-TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md). Hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`) expand at compile time into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies. On the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
 
-AlienMVC's pure state-transition invariants are modeled and checked by **128 public Lean 4.36.0 theorems** ([`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)) with zero `sorry`, zero `admit`, and zero custom axioms (proving properties over abstract state-transition models, not extracted Alien code; escaping, decoding, authentication, atomic DB commits, and broker mailbox serialization are explicit boundary assumptions). For architectural rationale and threat models, see the [AlienMVC Design Specification](ALIEN-MVC-DESIGN.md).
+AlienMVC's pure state-transition invariants are modeled and checked by **143 public Lean 4.36.0 theorems** across 8 abstract models ([`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)) with zero `sorry`, zero `admit`, and zero custom axioms (proving properties over abstract state-transition models, not extracted Alien code; escaping, decoding, authentication, atomic DB commits, and broker mailbox serialization are explicit boundary assumptions). For a top-level overview of building apps in Alien, start with the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**; for architectural rationale and threat models, see [AlienMVC Design](ALIEN-MVC-DESIGN.md) and [Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md).
 
 ---
 
@@ -371,18 +371,57 @@ If a process pauses or drops the in-memory `stream-publish` call after committin
 
 ---
 
-## 9. Mobile & WebAssembly Reuse
+## 9. Universal AlienMVC: AlienTouch, Web PWA, Native Desktop & AlienOS
 
-Because `exp.mvc.core`, `exp.mvc.changeset`, `exp.mvc.schema`, and `exp.mvc.router` are 100% pure (`--caps none --strict-types`) with zero `exp.web.*` or `acr_*` imports:
+AlienMVC is a **compile-time universal application framework**: you define your pure models (`defschema` / `TableSchema`), `Changeset` validators, strong parameters, canonical routes, capability-explicit effects, and authoritative sync deltas **once** (`--caps none --strict-types`), then compile to target-native view and runtime backends with zero runtime widget abstraction tax. See the [Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md) and [Universal AlienMVC Design Spec](ALIEN-MVC-UNIVERSAL-DESIGN.md) for the full contract.
 
-- **Native, iOS/Android AOT (`--out-obj`) & `wasm32`**: import `exp.mvc.core`, `exp.mvc.changeset`, `exp.mvc.schema`, and `exp.mvc.router` directly to share validation, structs, and typed URL paths across Web SSR, Wasm clients, and mobile AOT targets.
+### 9.1 Universal Pure Core (`exp.mvc.universal`)
+
+[`lib/exp/mvc/universal.aln`](../lib/exp/mvc/universal.aln) (`--caps none --strict-types`, compiles to Native and `wasm32-web`) provides four shared primitives:
+
+- **Targets & monotonic capability attenuation**: `MvcTarget` (`TargetWeb`, `TargetTouch`, `TargetDesktop`, `TargetAlienOs`), `AppCapSet` (`cap-attenuate` bitwise-AND monotonic), fail-closed `mvc-gate-effects` (including strict `https://` LDH-host URL validation), and explicit `mvc-caps->touch-mask` translation (`CAP-DB-READ` alone NEVER grants `AM-CAP-STORAGE`; only `CAP-DB-WRITE` does).
+- **Canonical cross-platform routes (`RouteSeg`, `UniversalRoute`)**: one `LitSeg`/`ParamStr`/`ParamI64` AST bounded to `[0, 2^52 - 1]` (`4503599627370495`, exact across AlienOS, JS, AlienTouch `I_MOB`, and Web). Lowers to Web `RouteDoc` + non-overlapping `BearerScopeTable` (with single-decode `universal-web-preflight-path` blocking `%` in literal prefixes and `%2f`/`%5c`/`%00`), AlienTouch deep-link patterns (`exp.touch.codec/deep-link-route-valid?`), and AlienOS `app://<expected-app>/...` authority-bound paths.
+- **Unified compile-time App View (`defui-view` / `ui-node`)**: flat `:keyword` S-expression DSL (`:vstack`, `:hstack`, `:text`, `:button`, `:input` with `:field-id`, `:image`, `:scroll-view`, `:lazy-list`, `:toggle`, `:native`, plus layout-neutral `:when` child splicing) lowering directly at macro time to `exp.touch.ui/VNode` (`AM_PROFILE_UI_V1 = 2`).
+
+### 9.2 Authenticated Multi-Platform Live Sync (`exp.mvc.sync` & `exp.mvc.sync_broker`)
+
+- **[`lib/exp/mvc/sync.aln`](../lib/exp/mvc/sync.aln)** (`--caps none --strict-types`, `wasm32-web` ready): defines authoritative replay-idempotent `SyncDelta` (`'put | 'delete | 'set-state`; never `'toggle`), strict `mvc-delta-v1` SSE framing (watermark namespace `"v1/sync/<channel>"` disjoint from HTML `mvc-op`, depth `<= 16` pre-scan + `exp.json/parse-unique` + zero raw/escaped `\u0000`), a 3-state generation-qualified `SyncCursor` (`SyncLive | SyncNeedsResync(target-gen, min-seq) | SyncRevoked`), and a principal-bound, target-budgeted `SyncOutbox` (Desktop/Touch `256` entries / `256 KiB`; AlienOS `16` entries / `8 KiB`) persisting `expected-ver` with universal `client-session-gen` callback fencing.
+- **[`lib/exp/mvc/sync_broker.aln`](../lib/exp/mvc/sync_broker.aln)** (`--acr --strict-types`): additive serialized `!actors` pub/sub broker supporting both session cookie `sid` and Bearer `"jwt:" + jti` `SyncAttachGrant` tickets, generation-qualified Cases A-D attach replay, periodic credential-expiry disconnection, generation-first watermark sweeps (`db-gen < broker-gen` fails closed), and synchronous revocation.
+
+### 9.3 AlienTouch (iOS/Android) & Web PWA Reuse
+
+- **Native, iOS/Android AOT (`--out-obj`) & `wasm32-web`**: import `exp.mvc.{core,changeset,schema,router,universal,sync}` (and shared `exp.db.store` modules) directly to share domain structs, validation, routes, and `SyncCursor` logic verbatim across Web SSR, Wasm clients, and AlienTouch AOT builds.
 - **`.ambc` AlienTouch Pure Profile (`lib/exp/touch/`)**: because `.ambc` bytecode disallows `(module ...)`, `(import ...)`, generic structs/ADTs, user `defmacro`, unordered `map` ops, floats, and `!strbuf`, use `build/alien-mvc gen touch-schema` to emit standalone monomorphic `.aln` source:
 
 ```bash
 ./build/alien-mvc gen touch-schema Post title:str body:str views:i64 --table-id 10 > post_touch.aln
 ```
 
-The emitted file flattens `Post`, `PostChangeset`, `MobileBeforeOutcome`, `FieldErr`, `MobilePath`, required/length/range/inclusion/custom validators, and typed route helpers into self-contained `.ambc`-ready Alien code.
+The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldErr`, `TouchPath`, required/length/range/inclusion/custom validators, and typed route helpers into self-contained `.ambc`-ready Alien code.
+
+### 9.4 Native Desktop (`exp.mvc.desktop` & `ext/touch/desktop/`)
+
+- **Pure-Alien Offline-First Desktop Host ([`lib/exp/mvc/desktop.aln`](../lib/exp/mvc/desktop.aln) + [`lib/exp/mvc/display.aln`](../lib/exp/mvc/display.aln))**: runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`), lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `exp.browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
+- **Freestanding C11 `AMBP v1` Desktop Host ([`ext/touch/desktop/`](../ext/touch/desktop/am_desktop_host.h))**: zero-dependency C11 host driving `ext/touch/core/am_runtime.h` (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets) and a headless RGBA/PPM test fixture verified under GCC `-Werror` and Clang ASan+UBSan.
+
+### 9.5 AlienOS Capability-Isolated Domains (`exp.mvc.os`)
+
+[`lib/exp/mvc/os.aln`](../lib/exp/mvc/os.aln) (`--caps none`) runs Universal AlienMVC apps on unmodified `exp.os` + `exp.os_ref` + `exp.os_ref_life`:
+
+- **Disjoint `os-run` isolation**: launches untrusted `app` (`rights = 3` R|W on `/app`, zero `G`/`K` revoke right, send-only `TxCap` to `compositor`) and `compositor` (recv-only `RxCap`, zero VFS caps) in **separate `os-run` invocations**, blocking `os-switch-role` escalation (`ERR_ARG`).
+- **Capability-scoped AlienDB persistence & linear IPC frames**: persists compact AlienDB snapshots (`<= 65,536 B`) via `FileCap` CAS (`os-mvc-save-state` / `os-mvc-load-state`), encodes viewport-windowed `CompactDisplayFrame` payloads (`<= 48` cmds, `<= 3,900 B`), moves them zero-copy via `os-send-move` (trapping re-read/re-send with `ERR_MOVED`), and executes 2-phase `(frame-seq, hit-idx)` click round-trips via `os-mvc-step`.
+
+### 9.6 Multi-Platform AlienPic Reference App (`examples/alienpic/mvc/`)
+
+[`examples/alienpic/mvc/`](../examples/alienpic/mvc/README.md) demonstrates one shared domain schema ([`alienpic_schema.aln`](../examples/alienpic/mvc/alienpic_schema.aln)) and one shared AlienDB store ([`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln)) running across all four platforms:
+
+```bash
+./build/alien --lib-dir lib --acr --strict-types --call main --file examples/alienpic/mvc/web_app.aln --out-elf /tmp/ap_web && /tmp/ap_web
+./build/alien --lib-dir lib --strict-types --call main --file examples/alienpic/mvc/touch_app.aln --out-elf /tmp/ap_touch && /tmp/ap_touch
+./build/alien --lib-dir lib --strict-types --call main --file examples/alienpic/mvc/desktop_app.aln --out-elf /tmp/ap_desk && /tmp/ap_desk
+./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/alienos_app.aln --out-elf /tmp/ap_os && /tmp/ap_os
+./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
+```
 
 ---
 
@@ -416,7 +455,7 @@ make test-mvc
 
 ### Formal Verification (`make verify-mvc`)
 
-[`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) proves **128 public Lean 4.36.0 theorems** (Init core only; `0` `sorry`, `0` `admit`, `0` custom axioms) over **six abstract executable state-transition models** (not extracted Alien code; escaping, decoding, authentication, atomic DB commits, and broker mailbox serialization are explicit boundary assumptions, complemented by the live unit, adversarial, and crash-injection test suites):
+[`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean) proves **143 public Lean 4.36.0 theorems** (Init core only; `0` `sorry`, `0` `admit`, `0` custom axioms) over **eight abstract executable state-transition models** (not extracted Alien code; escaping, decoding, authentication, atomic DB commits, and broker mailbox serialization are explicit boundary assumptions, complemented by the live unit, adversarial, and crash-injection test suites):
 
 | Model | Verified Invariants |
 |---|---|
@@ -426,6 +465,8 @@ make test-mvc
 | **Lean Model 4 `BeforeActionFailClosed`** | For any inline `before-action` chain over `(BeforeOutcome ctx resp)`, a `BeforeHalt r` short-circuits all subsequent hooks and the action |
 | **Lean Model 5 `ChangesetRedirectNonceSafety`** | Changeset validity iff `errors == []` and irreversible once invalid; local redirect safety (`1..4096 B`, single `/`, no `\` or C0/DEL); lexicographic 96-bit AEAD nonce uniqueness under a non-rollback `(boot-epoch, worker-slot, seal-seq)` allocator |
 | **Lean Model 6 `MigrationStreamJobFencingSafety`** | Forward-only migration monotonicity/idempotence/checksum rejection; `StreamBroker` duplicate drop, subscriber sync invariant across attach/receive/sweep/revoke, bounded resync floor progression, revocation fencing; job claim `attempts < max-attempts` DLQ routing and immediate expiry-checked `lease-epoch` fencing |
+| **Lean Model 7 `UniversalCapRouteSafety`** | Capability attenuation monotonicity, idempotence, and zero-denial; read-only `CAP-DB-READ` never grants `AM-CAP-STORAGE`; translated AlienTouch cap mask bounded by `host_policy_mask`; `[0, 2^52 - 1]` ID bound fits losslessly in JS & `I_MOB` and rejects `2^52` |
+| **Lean Model 8 `UniversalSyncCursorSafety`** | Terminal `SyncRevoked` blocks both deltas and snapshots; applied deltas are strictly contiguous (`seq == lastSeq + 1`, matching gen & channel); duplicate deltas drop idempotently; corrupt tail recovers at `lastSeq` without stalling; live server resync always honored; snapshots and reauthorization never roll back same-generation sequence |
 
 ```bash
 make verify-mvc
