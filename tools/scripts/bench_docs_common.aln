@@ -18,9 +18,10 @@
           conc-checksums-verified-count conc-checksums-verified-p conc-fmt-ns conc-fmt-us
           conc-fmt-rps conc-beats-p conc-min-pos conc-max-pos conc-near-p get-ml-meta-str
           get-ml-meta-int-opt get-ml-train-f64 get-ml-train-int bytes-to-mib get-ml-inf-mode
-          get-ml-inf-f64 get-ml-inf-int ml-zero-leaks-p ml-exact-parity-p ml-fmt-ms-num
-          ml-fmt-ms ml-fmt-mib ml-fmt-kib ml-fmt-x ml-fmt-x2 ml-fmt-tps ml-pairs-ratios
-          ml-fmt-pct-range ml-fmt-ratio-range ml-p2-tally-loop)
+          get-ml-inf-f64 get-ml-inf-int get-ml-inf-trials ml-zero-leaks-p ml-exact-parity-p
+          ml-fmt-ms-num ml-fmt-ms ml-fmt-mib ml-fmt-kib ml-fmt-x ml-fmt-x2 ml-fmt-tps
+          ml-pairs-ratios ml-fmt-pct-range ml-fmt-ratio-range ml-fmt-ratio-range-2
+          ml-p2-tally-loop)
   (import exp.str :as s)
   (import exp.sjson :as j)
 
@@ -627,7 +628,7 @@
         (t
          (let ((pct (f64* (f64/ (f64- b-val t-val) b-val) 100.0)))
            (cond
-             ((f64-ge pct 99.95) ">99%")
+             ((f64-ge pct 99.95) ">99.9%")
              ((f64-ge pct 99.5) (cat (fmt1 pct) "%"))
              (t
               (let ((rounded (round-even-int pct)))
@@ -1255,6 +1256,11 @@
            (subm (j/jget-map inf subkey (map))))
       (valid-nonneg-int (jget-raw subm fkey))))
 
+  ;; Reads the positive per-mode trial count ml.inference.model.n_trials, or returns nil when absent.
+  (def get-ml-inf-trials (ml)
+    (let ((v (get-ml-inf-int ml "model" "n_trials")))
+      (if (pos-int-p v) v nil)))
+
   ;; Checks that every Alien training workload present in ws explicitly reports active_handles == 0.
   (def- ml-wl-handles-zero-loop (ws keys)
     (if (null keys)
@@ -1364,7 +1370,6 @@
         (cond
           ((null lo-p) "")
           ((or (null hi-p) (equal lo-p hi-p)) lo-p)
-          ((and (equal lo-p "99%") (equal hi-p ">99%")) "99%")
           ((s/starts-with hi-p ">") (cat lo-p " to " hi-p))
           (t (cat lo-p (u-ndash) hi-p))))))
 
@@ -1372,6 +1377,12 @@
   (def ml-fmt-ratio-range (rs)
     (let ((lo (ml-fmt-x (list-min-f64 rs)))
           (hi (ml-fmt-x (list-max-f64 rs))))
+      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+
+  ;; Formats a 2-decimal multiplier range like "1.17x-3.50x" or single "1.17x" from non-empty ratio list rs.
+  (def ml-fmt-ratio-range-2 (rs)
+    (let ((lo (ml-fmt-x2 (list-min-f64 rs)))
+          (hi (ml-fmt-x2 (list-max-f64 rs))))
       (if (equal lo hi) lo (cat lo (u-ndash) hi))))
 
   ;; Tallies Panel 2 compile pairs into #(total wins losses ties win-pairs) using conc-beats-p.
