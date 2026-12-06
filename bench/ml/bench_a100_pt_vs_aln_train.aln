@@ -7,8 +7,10 @@
 ;;; bf16 cells keep f32 master weights, grads, Adam moments, residual stream and norm statistics, run
 ;;; every GEMM on a bf16 shadow written by the AdamW kernel, emit bf16 logits (as autocast does) whose
 ;;; cross-entropy runs in f32 math, and use FlashAttention.
-;;; f32 cells use strict-FP32 attention (cuBLAS f32 GEMMs without TF32 + causal softmax).
-;;; The bmm-stripe mode skips key/value tiles strictly above the causal diagonal.
+;;; f32 cells use strict-FP32 attention: the fused FLASH_ATTN_IEEE_FWD / FLASH_ATTN_IEEE_BWD kernels (FFMA dot
+;;; products, no tensor cores or TF32; the default) or cuBLAS f32 GEMMs without TF32 + causal softmax (bmm).
+;;; The bmm-stripe mode skips key/value tiles strictly above the causal diagonal. bf16 cells run the fused
+;;; FLASH_ATTN_TRAIN_BWD backward (--flash-bwd fused, default) or the two-kernel FLASH_ATTN_BWD (legacy).
 ;;; The explicit flash-tf32x3-ablation mode uses three-term TF32 MMA and cannot qualify as strict FP32.
 ;;; Checkpointed cells save only each block input and recompute the block forward in backward.
 ;;; SwiGLU and residual-RMSNorm backward go through CUDA_SWIGLU_BWD / CUDA_RMSNORM_RESIDUAL_BWD. The
@@ -24,7 +26,8 @@
 ;;; alien_result.json; the PyTorch `--check` mode compares them against its ref_* files.
 ;;;
 ;;; Usage: bench_a100_pt_vs_aln_train --call main -- --data DIR --cell CELL|all [--rt PATH]
-;;;        [--xent auto|fused|legacy] [--attn auto|flash|bmm|bmm-stripe|flash-tf32x3-ablation]
+;;;        [--xent auto|fused|legacy] [--attn auto|flash|flash-ieee|bmm|bmm-stripe|flash-tf32x3-ablation]
+;;;        [--flash-bwd fused|legacy]
 ;;;        [--stripe 128] [--pad-vocab 1|0] [--full-parity 0|1]
 ;;;        [--matched-bf16-grad 1|0] [--round-attn-grad 0|1] [--round-weight-grad 0|1]
 ;;;        [--trials 5] [--reps 20] [--device 0]
@@ -219,6 +222,16 @@
             (ta bool) (tb bool)) -> any (!io !net !try)
   (must (xf/xf-gemm! sess a b c 1 m n k ta tb -1 -1 -1 -1 -1 -1 1.0 0.0) "gemm"))
 
+;; Input-gradient GEMM C[M, N] = A[M, K] @ B[K, N] (no transposes). Strict-FP32 cells with even M issue it as
+;; a 2-way strided batch over the row halves of A and C sharing B (B stride 0): on A100 the SGEMM kernels
+;; for M/2 rows ran 6-10% faster than the full-M kernels on these N = D shapes (no gain measured for BF16).
+(def dx-gemm! ((sess rt/RtSession) (ctx (map str any)) (a any) (b any) (c any) (m i64) (n i64) (k i64))
+  -> any (!io !net !try)
+  (if (or (get ctx "bf16") (not (fx= (fxmod m 2) 0)))
+    (gemm! sess a b c m n k nil nil)
+    (let ((h (fx/ m 2)))
+      (must (xf/xf-gemm! sess a b c 2 h n k nil nil k n n (fx* h k) 0 (fx* h n) 1.0 0.0) "dx-gemm"))))
+
 ;; Strided-batched row-major GEMM C = alpha * op(A) @ op(B) over packed [batch, rows, cols] operands.
 (def bgemm! ((sess rt/RtSession) (a any) (b any) (c any) (batch i64) (m i64) (n i64) (k i64)
              (ta bool) (tb bool) (alpha f64)) -> any (!io !net !try)
@@ -396,8 +409,9 @@
 (def attention-label ((ctx (map str any)) (mode str)) -> str !io
   (let* ((bf16 (get ctx "bf16"))
          (label (cond
-                  ((equal mode "auto") (if bf16 "flash" "bmm-strict-f32"))
+                  ((equal mode "auto") (if bf16 "flash" "flash-strict-f32"))
                   ((and bf16 (equal mode "flash")) "flash")
+                  ((and (not bf16) (equal mode "flash-ieee")) "flash-strict-f32")
                   ((and (not bf16) (equal mode "bmm")) "bmm-strict-f32")
                   ((and (not bf16) (equal mode "bmm-stripe")) "bmm-stripe-strict-f32")
                   ((and (not bf16) (equal mode "flash-tf32x3-ablation")) "flash-tf32x3-ablation")
@@ -485,8 +499,25 @@
        (bgemm! sess (get cur "q") (get cur "k") pp bh s-len s-len dh nil t scale)
        (must (xf/xf-softmax-fwd! sess pp pp (fx* bh s-len) s-len 1.0 t s-len nil 0) "softmax")
        (bgemm! sess pp (get cur "v") (get cur "o") bh s-len dh s-len nil nil 1.0))
+      ((equal (get ctx "attention") "flash-strict-f32")
+       (must (flash-call! sess "FLASH_ATTN_IEEE_FWD"
+                          (list (get cur "q") (get cur "k") (get cur "v") (get cur "o") (get cur "lse") (get cur "norm"))
+                          (list b h kv s-len s-len dh) scale) "flash-ieee-fwd"))
       (t (must (fa/flash-attn-fwd! sess (get cur "q") (get cur "k") (get cur "v") (get cur "o") (get cur "lse")
                                    (get cur "norm") b h kv s-len s-len dh scale t) "flash-fwd")))))
+
+;; Issues a training FlashAttention verb over whole-slot handles with B Hq Hkv Sq Sk D, scale and causal = 1.
+(def flash-call! ((sess rt/RtSession) (verb str) (slots (list any)) (dims (list i64)) (scale f64))
+  -> (pair sym any) (!io !net !try)
+  (xf/xf-call! sess verb (append (slot-toks slots nil) (append (int-toks dims nil) (list (str scale) "1")))))
+
+;; Whole-slot handle tokens of slots, in order.
+(def slot-toks ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (slot-toks (cdr xs) (cons (xf-tok-h (car xs)) acc))))
+
+;; Decimal tokens of integers, in order.
+(def int-toks ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-toks (cdr xs) (cons (str (car xs)) acc))))
 
 ;; Attention backward from dO (BHSD) into f32 dq / dk / dv (BHSD).
 (def attn-core-bwd! ((sess rt/RtSession) (ctx (map str any)) (cur (map str i64)) (scale f64)) -> any (!io !net !try)
@@ -501,6 +532,11 @@
        (must (xf/xf-softmax-bwd! sess pp dp dp (fx* bh s-len) s-len scale) "softmax-bwd")
        (bgemm! sess dp (get cur "k") (gi ctx "dq") bh s-len dh s-len nil nil 1.0)
        (bgemm! sess dp (get cur "q") (gi ctx "dk") bh s-len dh s-len t nil 1.0))
+      ((or (equal (get ctx "attention") "flash-strict-f32") (get ctx "fused_bwd"))
+       (must (flash-call! sess (if (get ctx "bf16") "FLASH_ATTN_TRAIN_BWD" "FLASH_ATTN_IEEE_BWD")
+                          (list (get cur "q") (get cur "k") (get cur "v") (get cur "o") d-o (get cur "norm")
+                                (gi ctx "delta") (gi ctx "dq") (gi ctx "dk") (gi ctx "dv"))
+                          (list b h kv s-len s-len dh) scale) "flash-train-bwd"))
       (t (must (fa/flash-attn-bwd! sess (get cur "q") (get cur "k") (get cur "v") (get cur "o") d-o (get cur "norm")
                                    (gi ctx "delta") (gi ctx "dq") (gi ctx "dk") (gi ctx "dv")
                                    b h kv s-len s-len dh scale t) "flash-bwd")))))
@@ -605,7 +641,7 @@
     (gemm! sess dxl (weight-at ctx (off-wdown ctx l)) da m ff d nil nil)
     (wgrad! sess ctx dxl (get cur "a") (off-wdown ctx l) d ff m)
     (must (swiglu-bwd! sess gu (xat gu ff) da dgu (xat dgu ff) m ff (fx* 2 ff) (fx* 2 ff)) "swiglu-bwd")
-    (gemm! sess dgu (weight-at ctx (off-wgu ctx l)) (get ctx "dhid") m d (fx* 2 ff) nil nil)
+    (dx-gemm! sess ctx dgu (weight-at ctx (off-wgu ctx l)) (get ctx "dhid") m d (fx* 2 ff))
     (wgrad! sess ctx dgu (get cur "h2") (off-wgu ctx l) (fx* 2 ff) d m)
     (must (rms-res-bwd! sess (get ctx "dhid") (get cur "x1") (xat p (off-norm2 ctx l)) (get cur "inv2")
                           dx dx (if (get ctx "bf16") dxl nil) (xat g (off-norm2 ctx l)) m d nil) "rms2-bwd")))
@@ -648,7 +684,7 @@
     (attn-core-bwd! sess ctx cur scale)
     (if (get ctx "rattn") (round-attn-grads! sess ctx) nil)
     (qkv-rope-bwd! sess ctx)
-    (gemm! sess dqkv (weight-at ctx (off-wqkv ctx l)) (get ctx "dhid") m d qn nil nil)
+    (dx-gemm! sess ctx dqkv (weight-at ctx (off-wqkv ctx l)) (get ctx "dhid") m d qn)
     (wgrad! sess ctx dqkv (get cur "h1") (off-wqkv ctx l) qn d m)
     (must (rms-res-bwd! sess (get ctx "dhid") (get cur "x") (xat p (off-norm1 ctx l)) (get cur "inv1")
                           dx dx (if (get ctx "bf16") dxl nil) (xat g (off-norm1 ctx l)) m d nil) "rms1-bwd")))
@@ -690,7 +726,7 @@
          (p (gi ctx "P")) (head (weight-at ctx (off-lm ctx))) (g (gi ctx "G")) (dlog (gi ctx "dlog")))
     (gemm! sess (get ctx "hf") head (get ctx "logits") m v d nil t)
     (xent! sess ctx)
-    (gemm! sess dlog head (get ctx "dhid") m d v nil nil)
+    (dx-gemm! sess ctx dlog head (get ctx "dhid") m d v)
     (wgrad! sess ctx dlog (get ctx "hf") (off-lm ctx) v d m)
     (must (rms-res-bwd! sess (get ctx "dhid") (get ctx "xL") (xat p (off-lnf ctx)) (get ctx "invf") nil
                           (get ctx "dx") (if (get ctx "bf16") (get ctx "dxl") nil) (xat g (off-lnf ctx))
@@ -808,15 +844,26 @@
   (if (null xs) (reverse acc)
     (pair-col (cdr xs) first (cons (if first (car (car xs)) (cdr (car xs))) acc))))
 
-;; Normalizes full A100 devices by capacity without recording vendor-specific names.
+;; Normalizes full (non-MIG) A100 devices by capacity without recording vendor-specific names; an sm_80
+;; device without the marketing name (a board alias) is recognized by its A100 HBM capacity band.
 (def gpu-label ((info (map str any))) -> str
   (let ((name (or (get info "device_name") ""))
+        (sm80 (equal (or (get info "sm_arch") "") "sm_80"))
         (total (or (s/parse-int-strict (or (get info "vram_total") "0")) 0)))
     (cond
-      ((or (not (s/contains name "A100")) (s/contains name "MIG")) "unrecognized")
+      ((or (not (or sm80 (s/contains name "A100"))) (s/contains name "MIG")) "unrecognized")
       ((and (fx>= total 37580963840) (fx< total 48318382080)) "NVIDIA A100-40GB")
       ((and (fx>= total 75161927680) (fx< total 91268055040)) "NVIDIA A100-80GB")
       (t "unrecognized"))))
+
+;; Backward kernel family of the attention label: none (bmm modes), ieee (strict FP32 flash), fused (BF16
+;; FLASH_ATTN_TRAIN_BWD) or legacy (FLASH_ATTN_BWD, including the TF32x3 ablation).
+(def flash-bwd-label ((c (map str any))) -> str
+  (let ((attn (get c "attention")))
+    (cond ((bmm-attention? attn) "none")
+          ((equal attn "flash-strict-f32") "ieee")
+          ((and (equal attn "flash") (get c "fused_bwd")) "fused")
+          (t "legacy"))))
 
 ;; Shape and provenance fields of the result JSON.
 (def result-head ((c (map str any))) -> str
@@ -830,6 +877,7 @@
        (if (and (get c "bf16") (get c "matched")) "true" "false")
        ",\"round_attn_grad\":" (if (get c "rattn") "true" "false")
        ",\"round_weight_grad\":" (if (get c "rwgrad") "true" "false")
+       ",\"flash_bwd\":\"" (flash-bwd-label c) "\""
        ",\"parity_batch_count\":" (str (parity-batches)) ",\"timed_batch\":1,\"full_parity_dumped\":"
        (if (get c "full") "true" "false") ",\"gpu_name\":\"" (get c "gpu_name") "\""))
 
@@ -896,6 +944,7 @@
          (full (or (get opts "full") (s/starts-with (get cfg "cell") "gpt-")))
          (mc (put-all cfg (list (cons "matched" (get opts "matched")) (cons "stripe" stripe)
                                 (cons "rattn" (and (get cfg "bf16") (get opts "rattn")))
+                                (cons "fused_bwd" (and (get cfg "bf16") (get opts "fused_bwd")))
                                 (cons "rwgrad" (and (get cfg "bf16") (get opts "rwgrad"))))))
          (xc (setup-xent! sess mc (get opts "xent") (get opts "pad")))
          (st (put (alloc-state! sess xc dir) "batches" (reverse (load-batches! sess dir 1 nil))))
@@ -937,7 +986,8 @@
                        (cons "pad" (not (equal (argv-opt "--pad-vocab" "1") "0")))
                        (cons "matched" (not (equal (argv-opt "--matched-bf16-grad" "1") "0")))
                        (cons "rattn" (equal (argv-opt "--round-attn-grad" "0") "1"))
-                       (cons "rwgrad" (equal (argv-opt "--round-weight-grad" "0") "1")))))
+                       (cons "rwgrad" (equal (argv-opt "--round-weight-grad" "0") "1"))
+                       (cons "fused_bwd" (not (equal (argv-opt "--flash-bwd" "fused") "legacy"))))))
 
 ;; Entry point.
 (def main () (!io !fs !fs-ro !net !exec !try)
