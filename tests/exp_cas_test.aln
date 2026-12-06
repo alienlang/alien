@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/exp_cas_test.aln -- Deterministic suite for exp.decimal, exp.rational and exp.cas.
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/exp_cas_test.aln --run main
 ;;;
