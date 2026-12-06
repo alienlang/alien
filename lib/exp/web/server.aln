@@ -1,0 +1,747 @@
+;;; lib/exp/web/server.aln -- Unified multi-acceptor SO_REUSEPORT ACR HTTP/1.1 & HTTPS server
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Enforces RFC 9112 anti-smuggling rules, TRACE -> 405, coordinated SocketBudget admission,
+;;; single-!strbuf one-write response serialization, 5-variant safe HTML sink policy,
+;;; incomplete-drain close enforcement, and zero-copy sendfile(2) manifest asset serving.
+
+(module exp.web.server
+  (export
+    WebServerOpts make-webserveropts webserveropts-acceptors webserveropts-max-ka-reqs
+    webserveropts-header-timeout-ms webserveropts-idle-timeout-ms webserveropts-body-timeout-ms
+    webserveropts-max-body-bytes webserveropts-budget webserveropts-assets
+    default-web-opts web-opts-with-assets
+    WebServer make-webserver webserver-port webserver-stop-pids
+    H1Head h1head-method h1head-path h1head-raw-query h1head-version h1head-authority h1head-headers
+    h1head-content-len h1head-has-cl h1head-chunked h1head-keep-alive h1head-expect-100 h1head-body-start
+    web-wall-clock-offset-s web-parse-h1-request web-serialize-h1-response
+    web-server-start web-server-start-opts web-server-port web-server-stop)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import exp.web.html :as html)
+  (import exp.web.types :as wt)
+
+  ;; Server runtime configuration options (all limits fail closed; startup assets map is operator-owned).
+  (struct WebServerOpts
+    (acceptors i64)
+    (max-ka-reqs i64)
+    (header-timeout-ms i64)
+    (idle-timeout-ms i64)
+    (body-timeout-ms i64)
+    (max-body-bytes i64)
+    (budget wt/SocketBudget)
+    (assets (map str wt/VerifiedAsset)))
+
+  ;; Handle to a running supervised multi-acceptor AlienWeb server.
+  (struct WebServer
+    (port i64)
+    (stop-pids (list (pid sym)))
+    (lfds (list i64)))
+
+  ;; Parsed HTTP/1.1 request head before body extraction.
+  (struct H1Head
+    (method str)
+    (path str)
+    (raw-query str)
+    (version str)
+    (authority str)
+    (headers (list (pair str str)))
+    (content-len i64)
+    (has-cl bool)
+    (chunked bool)
+    (keep-alive bool)
+    (expect-100 bool)
+    (body-start i64))
+
+  ;; Default hardened options (4 SO_REUSEPORT acceptors, 10k keep-alive, 5s header, 30s idle/body, 1 MiB body, empty asset manifest).
+  (def default-web-opts () -> WebServerOpts
+    (make-webserveropts 4 10000 5000 30000 30000 (wt/WEB-DEFAULT-BODY-BYTES) (wt/default-socket-budget) (map)))
+
+  ;; Return a copy of opts with an operator-owned static VerifiedAsset manifest map.
+  (def web-opts-with-assets ((opts WebServerOpts) (assets (map str wt/VerifiedAsset))) -> WebServerOpts
+    (make-webserveropts (webserveropts-acceptors opts) (webserveropts-max-ka-reqs opts)
+      (webserveropts-header-timeout-ms opts) (webserveropts-idle-timeout-ms opts)
+      (webserveropts-body-timeout-ms opts) (webserveropts-max-body-bytes opts)
+      (webserveropts-budget opts) assets))
+
+  ;; Write all bytes of data to fd within timeout-ms, looping on partial writes.
+  (def- write-all-loop ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
+    (if (fx>= off n)
+      t
+      (let* ((chunk (if (fx= off 0) data (sub data off n)))
+             (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
+        (if (or (null w) (fx<= w 0))
+          nil
+          (write-all-loop fd data (fx+ off w) n timeout-ms)))))
+
+  ;; Zero-allocation case-insensitive ASCII comparison between s[lo..hi) and lowercase literal lit.
+  (def- slice-eq-ci-loop ((s str) (lo i64) (lit str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((b (byte s (fx+ lo i)))
+             (lc (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (if (fx= lc (byte lit i))
+          (slice-eq-ci-loop s lo lit (fx+ i 1) n)
+          nil))))
+
+  ;; True iff s[lo..hi) equals lowercase ASCII literal lit case-insensitively (zero allocations).
+  (def- slice-eq-ci-p ((s str) (lo i64) (hi i64) (lit str)) -> bool
+    (let ((n (len lit)))
+      (if (not (fx= (fx- hi lo) n))
+        nil
+        (slice-eq-ci-loop s lo lit 0 n))))
+
+  ;; Zero-allocation RFC 9110 tchar token check over s[i..end).
+  (def- slice-tchar-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (wt/ascii-tchar-p (byte s i))) nil)
+      (t (slice-tchar-loop s (fx+ i 1) end))))
+
+  ;; Zero-allocation header value safety check over s[i..end) (rejects CR, LF, NUL, C0/DEL CTL).
+  (def- slice-hval-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
+          (slice-hval-loop s (fx+ i 1) end)
+          nil))))
+
+  ;; SIMD-accelerated header value check over s[i..end): also rejects DEL (0x7f) before any JSON-special byte!
+  (def- slice-hval-fast ((s str) (i i64) (end i64)) -> bool
+    (let ((js (bytes-find-json-special s i end)))
+      (if (fx>= js end)
+        (let ((d (bytes-find-byte s i 127)))
+          (or (fx< d 0) (fx>= d end)))
+        (let ((d (bytes-find-byte s i 127)))
+          (and (or (fx< d 0) (fx>= d js)) (slice-hval-loop s js end))))))
+
+  ;; Validate Host authority slice s[i..end) (RFC 9110 host[:port]: alnum, '.', '-', '_', ':', '[', ']', '%').
+  (def- valid-host-slice-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 46) (fx= b 45) (fx= b 95) (fx= b 58) (fx= b 91) (fx= b 93) (fx= b 37))
+          (valid-host-slice-loop s (fx+ i 1) end)
+          nil))))
+
+  ;; Fast-path check for common canonical lowercase response header names (avoids per-byte tchar loop on hot headers).
+  (def- fast-hdr-name-ok-p ((k str) (kn i64)) -> bool
+    (cond
+      ((and (fx= kn 12) (equal k "content-type")) t)
+      ((and (fx= kn 22) (equal k "x-content-type-options")) t)
+      ((and (fx= kn 15) (equal k "x-frame-options")) t)
+      ((and (fx= kn 4) (equal k "vary")) t)
+      ((and (fx= kn 4) (equal k "etag")) t)
+      ((and (fx= kn 13) (equal k "cache-control")) t)
+      (t (and (fx> kn 0) (fx<= kn 256) (slice-tchar-loop k 0 kn)))))
+
+  ;; Incremental O(N) header reader: scans only 3-byte overlap tail + new chunk, concatenating chunks ONCE at delimiter.
+  (def- read-head-chunks ((fd i64) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
+    -> (res/Result (pair str i64) i64) !io
+    (if (fx>= tot max-bytes)
+      (res/Err 431)
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (res/Err 408)
+          (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
+            (if (or (null chunk) (fx= (len chunk) 0))
+              (res/Err 0)
+              (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
+                     (phit (string-find probe "\r\n\r\n" 0))
+                     (chunks1 (cons chunk chunks))
+                     (tot1 (fx+ tot (len chunk))))
+                (if (fx>= phit 0)
+                  (let* ((full (bytes-concat (reverse chunks1)))
+                         (hend (fx+ (fx- tot (len tail)) phit)))
+                    (if (fx> hend max-bytes) (res/Err 431) (res/Ok (cons full hend))))
+                  (let* ((plen (len probe))
+                         (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
+                    (read-head-chunks fd chunks1 ntail tot1 max-bytes dl-ns))))))))))
+
+  ;; Fast-path header read: 1-read zero-copy when whole head arrives in 1 packet, O(N) chunked under 1 absolute deadline otherwise.
+  (def- read-head-fast ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64))
+    -> (res/Result (pair str i64) i64) !io
+    (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
+      (if (fx>= hit0 0)
+        (if (fx> hit0 max-bytes) (res/Err 431) (res/Ok (cons buf hit0)))
+        (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000)))
+               (chunk (net/acr-tcp-read-opt fd 4096 timeout-ms)))
+          (if (or (null chunk) (fx= (len chunk) 0))
+            (res/Err 0)
+            (let* ((next-buf (if (fx= (len buf) 0) chunk (cat buf chunk)))
+                   (hit1 (string-find next-buf "\r\n\r\n" 0)))
+              (if (fx>= hit1 0)
+                (if (fx> hit1 max-bytes) (res/Err 431) (res/Ok (cons next-buf hit1)))
+                (let* ((nlen (len next-buf))
+                       (tail (if (fx>= nlen 3) (sub next-buf (fx- nlen 3) nlen) next-buf)))
+                  (read-head-chunks fd (list next-buf) tail nlen max-bytes dl-ns)))))))))
+
+  ;; Parse non-negative ASCII integer starting at offset i in s (used once at startup for /proc/stat btime).
+  (def- parse-dec-at ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          acc))))
+
+  ;; Compute startup Unix-epoch offset (btime + uptime - mono_sec) once so per-request wall-clock Unix time is O(1).
+  (def web-wall-clock-offset-s () -> i64 (!io !fs-ro)
+    (let* ((mono-s (fx/ (net/acr-monotonic-ns) 1000000000))
+           (st (if (null (sys-stat "/proc/stat")) "" (read-file "/proc/stat")))
+           (up (if (null (sys-stat "/proc/uptime")) "" (read-file "/proc/uptime")))
+           (bt-pos (string-find st "btime " 0)))
+      (if (or (fx< bt-pos 0) (fx= (len up) 0))
+        0
+        (let* ((btime (parse-dec-at st (fx+ bt-pos 6) (len st) 0))
+               (up-s (parse-dec-at up 0 (len up) 0)))
+          (fx- (fx+ btime up-s) mono-s)))))
+
+  ;; Verify request target bytes s[i..end) are visible ASCII (33..126), rejecting CR, LF, NUL, spaces, and controls.
+  (def- valid-target-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 33) (fx<= b 126))
+          (valid-target-loop s (fx+ i 1) end)
+          nil))))
+
+  ;; Read exact target-len bytes into chunks linearly (O(N) via bytes-concat) under absolute deadline-ns.
+  (def- read-exact-body-chunks ((fd i64) (chunks (list str)) (tot i64) (target-len i64) (deadline-ns i64))
+    -> (res/Result str i64) !io
+    (if (fx>= tot target-len)
+      (res/Ok (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))))
+      (let* ((now (net/acr-monotonic-ns))
+             (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+        (if (fx<= rem-ms 0)
+          (res/Err 408)
+          (let* ((want (fx- target-len tot))
+                 (rd-cap (if (fx> want 4096) 4096 want))
+                 (chunk (net/acr-tcp-read-opt fd rd-cap rem-ms)))
+            (if (or (null chunk) (fx= (len chunk) 0))
+              (res/Err 400)
+              (read-exact-body-chunks fd (cons chunk chunks) (fx+ tot (len chunk)) target-len deadline-ns)))))))
+
+  ;; Read exact target-len bytes starting from initial buffer raw.
+  (def- read-exact-body ((fd i64) (buf str) (target-len i64) (deadline-ns i64))
+    -> (res/Result str i64) !io
+    (read-exact-body-chunks fd (list buf) (len buf) target-len deadline-ns))
+
+  ;; Trim leading and trailing ASCII spaces/tabs from slice s[a..b).
+  (def- trim-slice-left ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (trim-slice-left s (fx+ i 1) end)
+      i))
+
+  ;; Find trimmed right boundary of slice s[a..b).
+  (def- trim-slice-right ((s str) (start i64) (j i64)) -> i64
+    (if (and (fx> j start) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9)))
+      (trim-slice-right s start (fx- j 1))
+      j))
+
+  ;; Parse HTTP/1.1 header lines strictly in wire order, validating Host syntax, duplicate Authorization, and Expect.
+  (def- parse-h1-hdrs-loop ((buf str) (pos i64) (hdr-end i64) (ver str) (cnt i64)
+                            (acc (list (pair str str))) (has-cl bool) (cl i64)
+                            (chunked bool) (host str) (has-host bool) (conn-close bool) (conn-ka bool)
+                            (has-auth bool) (exp-100 bool))
+    -> (res/Result (tuple (list (pair str str)) bool i64 bool str bool bool bool bool) i64)
+    (cond
+      ((fx>= pos hdr-end)
+       (cond
+         ((and (equal ver "HTTP/1.1") (not has-host)) (res/Err 400))
+         ((and has-cl chunked) (res/Err 400))
+         (t (res/Ok (vec (reverse acc) has-cl cl chunked host has-host conn-close conn-ka exp-100)))))
+      ((fx>= cnt (wt/WEB-MAX-HEADERS)) (res/Err 431))
+      (t
+       (let* ((eol0 (string-find buf "\r\n" pos))
+              (eol (if (or (fx< eol0 0) (fx> eol0 hdr-end)) hdr-end eol0)))
+         (cond
+           ((and (fx= (fx- eol pos) 22) (string-eq-at buf pos "Connection: keep-alive"))
+            (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+              (cons (cons "connection" "keep-alive") acc) has-cl cl chunked host has-host conn-close t has-auth exp-100))
+           ((and (fx> (fx- eol pos) 6) (string-eq-at buf pos "Host: "))
+            (if has-host
+              (res/Err 400)
+              (let* ((vs (trim-slice-left buf (fx+ pos 6) eol))
+                     (ve (trim-slice-right buf vs eol)))
+                (if (or (fx>= vs ve) (fx> (fx- ve vs) 256) (not (valid-host-slice-loop buf vs ve)))
+                  (res/Err 400)
+                  (let ((v (sub buf vs ve)))
+                    (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                      (cons (cons "host" v) acc) has-cl cl chunked v t conn-close conn-ka has-auth exp-100))))))
+           (t
+            (let ((colon (bytes-find-byte buf pos 58)))
+              (cond
+                ((or (fx= pos eol) (fx= (byte buf pos) 32) (fx= (byte buf pos) 9)) (res/Err 400))
+                ((or (fx<= colon pos) (fx>= colon eol) (fx> (fx- colon pos) 256)) (res/Err 400))
+                ((not (slice-tchar-loop buf pos colon)) (res/Err 400))
+                (t
+                 (let* ((vs (trim-slice-left buf (fx+ colon 1) eol))
+                        (ve (trim-slice-right buf vs eol)))
+                   (cond
+                     ((or (fx> (fx- ve vs) 8192) (not (slice-hval-fast buf vs ve))) (res/Err 400))
+                     ((slice-eq-ci-p buf pos colon "host")
+                      (if (or has-host (fx>= vs ve) (fx> (fx- ve vs) 256) (not (valid-host-slice-loop buf vs ve)))
+                        (res/Err 400)
+                        (let ((v (sub buf vs ve)))
+                          (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                            (cons (cons "host" v) acc) has-cl cl chunked v t conn-close conn-ka has-auth exp-100))))
+                     ((slice-eq-ci-p buf pos colon "authorization")
+                      (if has-auth
+                        (res/Err 400)
+                        (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                          (cons (cons "authorization" (if (fx>= vs ve) "" (sub buf vs ve))) acc)
+                          has-cl cl chunked host has-host conn-close conn-ka t exp-100)))
+                     ((slice-eq-ci-p buf pos colon "expect")
+                      (if (slice-eq-ci-p buf vs ve "100-continue")
+                        (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                          (cons (cons "expect" "100-continue") acc)
+                          has-cl cl chunked host has-host conn-close conn-ka has-auth t)
+                        (res/Err 417)))
+                     ((slice-eq-ci-p buf pos colon "connection")
+                      (cond
+                        ((slice-eq-ci-p buf vs ve "keep-alive")
+                         (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                           (cons (cons "connection" "keep-alive") acc) has-cl cl chunked host has-host conn-close t has-auth exp-100))
+                        ((slice-eq-ci-p buf vs ve "close")
+                         (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                           (cons (cons "connection" "close") acc) has-cl cl chunked host has-host t conn-ka has-auth exp-100))
+                        (t
+                         (let* ((v (if (fx>= vs ve) "" (sub buf vs ve)))
+                                (cc (or conn-close (fx>= (string-find (wt/ascii-lower v) "close" 0) 0))))
+                           (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                             (cons (cons "connection" v) acc) has-cl cl chunked host has-host cc conn-ka has-auth exp-100)))))
+                     ((slice-eq-ci-p buf pos colon "content-length")
+                      (let* ((v (if (fx>= vs ve) "" (sub buf vs ve)))
+                             (pv (wt/parse-nonneg-i64-strict v)))
+                        (if (or has-cl (null pv))
+                          (res/Err 400)
+                          (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                            (cons (cons "content-length" v) acc) t pv chunked host has-host conn-close conn-ka has-auth exp-100))))
+                     ((slice-eq-ci-p buf pos colon "transfer-encoding")
+                      (if (or (not (equal ver "HTTP/1.1")) chunked (not (slice-eq-ci-p buf vs ve "chunked")))
+                        (res/Err 400)
+                        (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                          (cons (cons "transfer-encoding" "chunked") acc) has-cl cl t host has-host conn-close conn-ka has-auth exp-100)))
+                     (t
+                      (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
+                        (cons (cons (wt/ascii-lower (sub buf pos colon)) (if (fx>= vs ve) "" (sub buf vs ve))) acc)
+                        has-cl cl chunked host has-host conn-close conn-ka has-auth exp-100)))))))))))))
+
+  ;; Intern common HTTP methods without allocating a substring.
+  (def- intern-method ((buf str) (sp1 i64)) -> str
+    (cond
+      ((and (fx= sp1 3) (string-eq-at buf 0 "GET")) "GET")
+      ((and (fx= sp1 4) (string-eq-at buf 0 "POST")) "POST")
+      ((and (fx= sp1 3) (string-eq-at buf 0 "PUT")) "PUT")
+      ((and (fx= sp1 4) (string-eq-at buf 0 "HEAD")) "HEAD")
+      ((and (fx= sp1 6) (string-eq-at buf 0 "DELETE")) "DELETE")
+      ((and (fx= sp1 7) (string-eq-at buf 0 "OPTIONS")) "OPTIONS")
+      ((and (fx= sp1 5) (string-eq-at buf 0 "PATCH")) "PATCH")
+      ((and (fx= sp1 5) (string-eq-at buf 0 "TRACE")) "TRACE")
+      (t (sub buf 0 sp1))))
+
+  ;; Parse HTTP/1.1 request line + headers from buf[0..hdr-end), rejecting TRACE (405) and malformed framing.
+  (def web-parse-h1-request ((buf str) (hdr-end i64)) -> (res/Result H1Head i64)
+    (let ((line-end (string-find buf "\r\n" 0)))
+      (cond
+        ((or (fx< line-end 0) (fx> line-end hdr-end) (fx> line-end (wt/WEB-MAX-REQ-LINE))) (res/Err 414))
+        (t
+         (let* ((sp1 (bytes-find-byte buf 0 32))
+                (sp2 (if (fx>= sp1 0) (bytes-find-byte buf (fx+ sp1 1) 32) -1)))
+           (if (or (fx<= sp1 0) (fx<= sp2 (fx+ sp1 1)) (fx>= sp2 line-end))
+             (res/Err 400)
+             (let* ((ver-len (fx- line-end (fx+ sp2 1)))
+                    (ver (cond
+                           ((and (fx= ver-len 8) (string-eq-at buf (fx+ sp2 1) "HTTP/1.1")) "HTTP/1.1")
+                           ((and (fx= ver-len 8) (string-eq-at buf (fx+ sp2 1) "HTTP/1.0")) "HTTP/1.0")
+                           (t "")))
+                    (method (intern-method buf sp1)))
+               (cond
+                 ((fx= (len ver) 0) (res/Err 505))
+                 ((not (wt/valid-header-name-p method)) (res/Err 400))
+                 ((equal method "TRACE") (res/Err 405))
+                 ((or (not (fx= (byte buf (fx+ sp1 1)) 47)) (not (valid-target-loop buf (fx+ sp1 1) sp2))) (res/Err 400))
+                 (t
+                  (let* ((tstart (fx+ sp1 1))
+                         (qpos0 (bytes-find-byte buf tstart 63))
+                         (has-q (and (fx>= qpos0 tstart) (fx< qpos0 sp2)))
+                         (path (sub buf tstart (if has-q qpos0 sp2)))
+                         (raw-q (if has-q (sub buf (fx+ qpos0 1) sp2) "")))
+                    (match (parse-h1-hdrs-loop buf (fx+ line-end 2) hdr-end ver 0 nil nil 0 nil "" nil nil nil nil nil)
+                      ((res/Err st) (res/Err st))
+                      ((res/Ok hinfo)
+                       (let* ((hdrs (at hinfo 0))
+                              (has-cl (at hinfo 1))
+                              (cl (at hinfo 2))
+                              (ch (at hinfo 3))
+                              (host (at hinfo 4))
+                              (cc (at hinfo 6))
+                              (ck (at hinfo 7))
+                              (exp100 (at hinfo 8))
+                              (ka (if (equal ver "HTTP/1.1") (not cc) (and ck (not cc)))))
+                         (res/Ok (make-h1head method path raw-q ver host hdrs cl has-cl ch ka exp100 (fx+ hdr-end 4))))))))))))))))
+
+  ;; Append validated response headers (dropping caller framing & x-content-type-options overrides) into !strbuf.
+  (def- emit-resp-hdrs! ((hs (list (pair str str))) (sb !strbuf)) -> !strbuf
+    (if (null hs)
+      sb
+      (let* ((kv (car hs))
+             (k (car kv))
+             (v (cdr kv))
+             (lk (wt/ascii-lower k)))
+        (if (or (equal lk "content-length") (equal lk "transfer-encoding")
+                (equal lk "connection") (equal lk "x-content-type-options"))
+          (emit-resp-hdrs! (cdr hs) sb)
+          (let* (((sb1 !strbuf) (strbuf-push-str! sb k))
+                 ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
+                 ((sb3 !strbuf) (strbuf-push-str! sb2 v))
+                 ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
+            (emit-resp-hdrs! (cdr hs) sb4))))))
+
+  ;; Validate and stream response headers into !strbuf; enforces single valid Content-Type & canonical nosniff.
+  (def- emit-checked-hdrs-parts! ((hs (list (pair str str))) (allow-html bool) (need-ct bool) (ct-cnt i64)
+                                  (st i64) (cl-len i64) (no-body bool) (keep-alive bool) (body-bytes str) (sb !strbuf))
+    -> (res/Result (pair str str) str)
+    (if (null hs)
+      (cond
+        ((fx> ct-cnt 1) (res/Err "duplicate Content-Type header"))
+        ((and need-ct (fx= ct-cnt 0)) (res/Err "non-empty RespBytes requires explicit Content-Type header"))
+        (t
+         (let* (((sb0 !strbuf) (strbuf-push-str! sb "x-content-type-options: nosniff\r\n"))
+                ((sb1 !strbuf) (if (wt/resp-status-bodyless-p st)
+                                 sb0
+                                 (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb0 "content-length: ") (str cl-len)) "\r\n")))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 (if keep-alive "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))))
+           (cond
+             ((or no-body (fx= cl-len 0)) (res/Ok (cons (strbuf-to-str sb2) "")))
+             ((fx>= cl-len 4096) (res/Ok (cons (strbuf-to-str sb2) body-bytes)))
+             (t (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb2 body-bytes)) "")))))))
+      (let* ((kv (car hs))
+             (k (car kv))
+             (v (cdr kv))
+             (kn (len k))
+             (b0 (if (fx> kn 0) (byte k 0) 0))
+             (maybe-ct (or (fx= b0 99) (fx= b0 67)))
+             (maybe-te (or (fx= b0 116) (fx= b0 84)))
+             (is-ct (and maybe-ct (fx= kn 12) (slice-eq-ci-p k 0 kn "content-type")))
+             (is-ns (and (fx= kn 22) (slice-eq-ci-p k 0 kn "x-content-type-options"))))
+        (cond
+          ((not (fast-hdr-name-ok-p k kn))
+           (res/Err (cat "invalid response header name: " k)))
+          ((or (fx> (len v) 8192) (not (slice-hval-fast v 0 (len v))))
+           (res/Err (cat "invalid response header value for: " k)))
+          ((or is-ns
+               (and maybe-ct (or (and (fx= kn 14) (slice-eq-ci-p k 0 kn "content-length"))
+                                 (and (fx= kn 10) (slice-eq-ci-p k 0 kn "connection"))))
+               (and maybe-te (fx= kn 17) (slice-eq-ci-p k 0 kn "transfer-encoding")))
+           (emit-checked-hdrs-parts! (cdr hs) allow-html need-ct ct-cnt st cl-len no-body keep-alive body-bytes sb))
+          ((and is-ct (not (wt/valid-media-type-p v)))
+           (res/Err (cat "malformed Content-Type value: " v)))
+          ((and is-ct (not allow-html) (wt/forbidden-html-mime-p v))
+           (res/Err "active HTML/XML/SVG Content-Type requires RespHtml or explicit resp-raw-html-unsafe"))
+          (t
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb k))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
+                  ((sb3 !strbuf) (strbuf-push-str! sb2 v))
+                  ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
+             (emit-checked-hdrs-parts! (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt)
+               st cl-len no-body keep-alive body-bytes sb4)))))))
+
+  ;; Serialize an HTTP/1.1 response into (head . tail) where tail is "" for <4 KiB or large body for zero-copy 2-part write.
+  (def- serialize-h1-parts ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result (pair str str) str)
+    (let* ((st (wt/webresp-status resp))
+           (allow-html (match (wt/webresp-body resp)
+                         ((wt/RespHtml _) t)
+                         ((wt/RespAssetId _) nil)
+                         ((wt/RespEmpty) t)
+                         ((wt/RespBytes _) (wt/webresp-raw-html-unsafe resp))))
+           (body-bytes (match (wt/webresp-body resp)
+                         ((wt/RespEmpty) "")
+                         ((wt/RespBytes b) b)
+                         ((wt/RespHtml doc) (html/safehtml-bytes doc))
+                         ((wt/RespAssetId _) "")))
+           (need-ct (match (wt/webresp-body resp)
+                      ((wt/RespBytes b) (fx> (len b) 0))
+                      (_ nil)))
+           (no-body (or is-head (wt/resp-status-bodyless-p st)))
+           (cl-len (len body-bytes))
+           (init-cap (if (or no-body (fx>= cl-len 4096)) 256 (fx+ 224 cl-len)))
+           ((sb0 !strbuf) (strbuf-new init-cap))
+           ((sb1 !strbuf) (if (fx= st 200)
+                            (strbuf-push-str! sb0 "HTTP/1.1 200 OK\r\n")
+                            (strbuf-push-str!
+                              (strbuf-push-str!
+                                (strbuf-push-str!
+                                  (strbuf-push-str! sb0 "HTTP/1.1 ") (str st)) " ")
+                              (cat (wt/http-status-reason st) "\r\n")))))
+      (emit-checked-hdrs-parts! (wt/webresp-headers resp) allow-html need-ct 0 st cl-len no-body keep-alive body-bytes sb1)))
+
+  ;; Single authoritative HTTP/1.1 response serializer returning one flat wire string.
+  (def web-serialize-h1-response ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result str str)
+    (match (serialize-h1-parts resp is-head keep-alive)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ps)
+       (if (fx= (len (cdr ps)) 0)
+         (res/Ok (car ps))
+         (res/Ok (cat (car ps) (cdr ps)))))))
+
+  ;; Emit a minimal fail-closed error response and close the connection.
+  (def- write-err-close ((fd i64) (st i64) (msg str)) -> bool !io
+    (let* ((resp (if (fx= st 405)
+                   (wt/resp-with-header (wt/resp-text 405 msg) "allow" "GET, HEAD, OPTIONS")
+                   (wt/resp-text st msg))))
+      (match (web-serialize-h1-response resp nil nil)
+        ((res/Ok wire) (write-all-loop fd wire 0 (len wire) 5000))
+        ((res/Err _) nil))))
+
+  ;; Emit a startup-manifest VerifiedAsset over plain TCP via zero-copy sendfile(2): validates ALL handler & manifest
+  ;; headers via wt/validate-asset-resp-headers BEFORE writing any bytes, enforces canonical nosniff & bodyless statuses.
+  (def- send-asset-h1 ((fd i64) (resp wt/WebResp) (asset wt/VerifiedAsset) (is-head bool) (ka bool) (timeout-ms i64))
+    -> bool (!io !fs-ro)
+    (let ((r-asset (wt/resp-with-header
+                     (wt/resp-with-header resp "content-type" (wt/verifiedasset-content-type asset))
+                     "etag" (wt/verifiedasset-etag asset))))
+      (match (wt/validate-asset-resp-headers r-asset asset)
+        ((res/Err _) (write-err-close fd 500 "Internal Server Error") nil)
+        ((res/Ok _)
+         (let* ((st (wt/webresp-status r-asset))
+                (bodyless (wt/resp-status-bodyless-p st))
+                (sz (wt/verifiedasset-size asset))
+                ((sb0 !strbuf) (strbuf-new 256))
+                ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n")))
+                ((sb2 !strbuf) (emit-resp-hdrs! (wt/webresp-headers r-asset) sb1))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 "x-content-type-options: nosniff\r\n"))
+                ((sb4 !strbuf) (if bodyless sb3 (strbuf-push-str! sb3 (cat "content-length: " (str sz) "\r\n"))))
+                ((sb5 !strbuf) (strbuf-push-str! sb4 (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n")))
+                (head (strbuf-to-str sb5)))
+           (if (or is-head bodyless)
+             (and (write-all-loop fd head 0 (len head) timeout-ms) ka)
+             (let ((sent (net/acr-net-sendfile-with-head fd head (wt/verifiedasset-file-path asset) 0 sz timeout-ms)))
+               (and (not (null sent)) (fx= sent (fx+ (len head) sz)) ka))))))))
+
+  ;; Execute one HTTP/1.1 connection's keep-alive loop with Expect: 100-continue & fail-closed wall-clock time.
+  (def- (conn-loop !e) ((fd i64) (buf str) (handled i64) (wall-off-s i64) (opts WebServerOpts)
+                        (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
+    (let* ((max-ka (webserveropts-max-ka-reqs opts))
+           (to-ms (if (fx= handled 0) (webserveropts-header-timeout-ms opts) (webserveropts-idle-timeout-ms opts))))
+      (match (read-head-fast fd buf (wt/WEB-MAX-HEADER-BYTES) to-ms)
+        ((res/Err st)
+         (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil)
+         nil)
+        ((res/Ok hp)
+          (let ((raw (car hp))
+                (hend (cdr hp)))
+            (match (web-parse-h1-request raw hend)
+              ((res/Err st)
+               (write-err-close fd st (wt/http-status-reason st))
+               nil)
+              ((res/Ok hd)
+                (let* ((bstart (h1head-body-start hd))
+                       (cl (h1head-content-len hd))
+                       (max-b (webserveropts-max-body-bytes opts)))
+                  (cond
+                    ((h1head-chunked hd)
+                     (write-err-close fd 411 "Chunked upload requires streaming route")
+                     nil)
+                    ((fx> cl max-b)
+                     (write-err-close fd 413 "Payload Too Large")
+                     nil)
+                    (t
+                     (let* ((need-total (fx+ bstart cl))
+                            (cont-ok (if (and (h1head-expect-100 hd) (fx> cl 0) (fx< (len raw) need-total))
+                                       (write-all-loop fd "HTTP/1.1 100 Continue\r\n\r\n" 0 25 5000)
+                                       t)))
+                       (if (not cont-ok)
+                         nil
+                         (let ((full-res (if (fx<= need-total (len raw))
+                                           (res/Ok raw)
+                                           (read-exact-body fd raw need-total
+                                             (fx+ (net/acr-monotonic-ns) (fx* (webserveropts-body-timeout-ms opts) 1000000))))))
+                           (match full-res
+                             ((res/Err st)
+                              (write-err-close fd st (wt/http-status-reason st))
+                              nil)
+                             ((res/Ok full)
+                               (let* ((body-s (if (fx= cl 0) "" (sub full bstart need-total)))
+                                      (leftover (if (fx> (len full) need-total) (sub full need-total (len full)) ""))
+                                      (is-head (equal (h1head-method hd) "HEAD"))
+                                      (ka (and (h1head-keep-alive hd) (fx< (fx+ handled 1) max-ka)))
+                                      (req (wt/make-webreq (wt/ProtoH1) (h1head-method hd) (h1head-path hd)
+                                             (h1head-raw-query hd) (h1head-authority hd) (h1head-headers hd)
+                                             #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s))
+                                             "" "" 0 ""))
+                                      (mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
+                                      (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
+                                      (env (wt/make-reqenv now-u mono-ms "" nil "" ""))
+                                      (resp (funcall handler req env)))
+                                 (match (wt/webresp-body resp)
+                                   ((wt/RespAssetId aid)
+                                     (let ((a (get (webserveropts-assets opts) aid)))
+                                       (cond
+                                         ((null a)
+                                          (progn (write-err-close fd 404 "Asset Not Found") nil))
+                                         ((send-asset-h1 fd resp a is-head ka (webserveropts-body-timeout-ms opts))
+                                          (conn-loop fd leftover (fx+ handled 1) wall-off-s opts handler))
+                                         (t nil))))
+                                   (_
+                                    (match (serialize-h1-parts resp is-head ka)
+                                      ((res/Err _)
+                                       (write-err-close fd 500 "Internal Server Error")
+                                       nil)
+                                      ((res/Ok ps)
+                                       (let* ((p0 (car ps))
+                                              (p1 (cdr ps))
+                                              (tmo (webserveropts-body-timeout-ms opts))
+                                              (w-ok (and (write-all-loop fd p0 0 (len p0) tmo)
+                                                         (or (fx= (len p1) 0) (write-all-loop fd p1 0 (len p1) tmo)))))
+                                         (if (and w-ok ka)
+                                           (conn-loop fd leftover (fx+ handled 1) wall-off-s opts handler)
+                                           nil))))))))))))))))))))))
+
+  ;; Drain pending connection DOWN notices non-blockingly, closing cfd as fallback if the connection actor crashed!
+  (def- drain-downs ((active-map (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
+    (recv-match
+      ((list 'down from reason)
+       (let ((cfd (get active-map from)))
+         (if (and (not (null cfd)) (not (eq reason 'normal)))
+           (net/acr-tcp-close cfd)
+           nil)
+         (drain-downs (del active-map from))))
+      ((:after 0) active-map)))
+
+  ;; Terminate all active worker actors on shutdown and wait for their DOWN notices so no FDs are orphaned.
+  (def- kill-active-workers ((ks (list (pid sym)))) -> bool !actors
+    (if (null ks)
+      t
+      (progn (sup/exit-actor (car ks) 'kill) (kill-active-workers (cdr ks)))))
+
+  ;; Close any remaining FDs if shutdown drain times out.
+  (def- close-remaining-fds ((ks (list (pid sym))) (am (map (pid sym) i64))) -> bool !io
+    (if (null ks)
+      t
+      (let ((cfd (get am (car ks))))
+        (if (not (null cfd)) (net/acr-tcp-close cfd) nil)
+        (close-remaining-fds (cdr ks) am))))
+
+  ;; Drain active connection workers cleanly during acceptor shutdown.
+  (def- shutdown-drain-workers ((am (map (pid sym) i64)) (dl-ns i64)) -> bool (!io !actors)
+    (if (fx= (len (map-keys am)) 0)
+      t
+      (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          (close-remaining-fds (map-keys am) am)
+          (recv-match
+            ((list 'down from reason)
+             (let ((cfd (get am from)))
+               (if (and (not (null cfd)) (not (eq reason 'normal))) (net/acr-tcp-close cfd) nil)
+               (shutdown-drain-workers (del am from) dl-ns)))
+            ((:after rem-ms) (close-remaining-fds (map-keys am) am)))))))
+
+  ;; Check non-blockingly whether a stop signal arrived at this acceptor actor.
+  (def- stop-requested-p () -> bool !actors
+    (recv-match
+      ('stop t)
+      ((:after 0) nil)))
+
+  ;; Acceptor loop enforcing per-acceptor SocketBudget slice, crash-safe FD close, and clean worker drain on stop.
+  (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (cap i64) (wall-off-s i64) (opts WebServerOpts)
+                            (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !actors !e)
+    (let ((am1 (drain-downs active-map)))
+      (if (stop-requested-p)
+        (progn
+          (net/acr-tcp-close lfd)
+          (kill-active-workers (map-keys am1))
+          (shutdown-drain-workers am1 (fx+ (net/acr-monotonic-ns) 1000000000)))
+        (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
+          (cond
+            ((null cfd) (acceptor-loop lfd am1 cap wall-off-s opts handler))
+            ((fx>= (len (map-keys am1)) cap)
+             (net/acr-tcp-close cfd)
+             (acceptor-loop lfd am1 cap wall-off-s opts handler))
+            (t
+             (let (((p (pid sym))
+                    (spawn (lambda ()
+                             (conn-loop cfd "" 0 wall-off-s opts handler)
+                             (net/acr-tcp-close cfd))
+                           nil)))
+               (monitor p)
+               (acceptor-loop lfd (put am1 p cfd) cap wall-off-s opts handler))))))))
+
+  ;; Close a list of unbound/rolled-back listener FDs cleanly (single-owner close before any acceptor spawns).
+  (def- close-lfds ((lfds (list i64))) -> bool !io
+    (if (null lfds) t (progn (net/acr-tcp-close (car lfds)) (close-lfds (cdr lfds)))))
+
+  ;; Phase 1 startup: bind ALL n SO_REUSEPORT listeners first (preserving negative-port wildcard mode), zero acceptors yet.
+  (def- bind-all-lfds ((port i64) (i i64) (n i64) (lfds (list i64)) (bound-port i64))
+    -> (res/Result (pair i64 (list i64)) str) !io
+    (if (fx>= i n)
+      (res/Ok (cons bound-port (reverse lfds)))
+      (let* ((want-port (cond ((fx= i 0) port) ((fx< port 0) (fx- 0 bound-port)) (t bound-port)))
+             (lp (net/acr-tcp-listen-reuseport-opt want-port)))
+        (if (null lp)
+          (progn (close-lfds lfds) (res/Err "web-server: acr-tcp-listen-reuseport-opt failed"))
+          (bind-all-lfds port (fx+ i 1) n (cons (car lp) lfds) (if (fx= i 0) (cdr lp) bound-port))))))
+
+  ;; Phase 2 startup: spawn one acceptor actor per already-bound listener FD.
+  (def- (spawn-bound-acceptors !e) ((lfds (list i64)) (per-cap i64) (wall-off-s i64) (opts WebServerOpts)
+                                    (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                                    (pids (list (pid sym)))) -> (list (pid sym)) (!io !fs-ro !actors !e)
+    (if (null lfds)
+      (reverse pids)
+      (let* ((lfd (car lfds))
+             ((ap (pid sym)) (spawn (lambda () (acceptor-loop lfd (map) per-cap wall-off-s opts handler)) nil)))
+        (spawn-bound-acceptors (cdr lfds) per-cap wall-off-s opts handler (cons ap pids)))))
+
+  ;; Start a multi-acceptor SO_REUSEPORT AlienWeb HTTP/1.1 server enforcing SocketBudget (including listeners) & hard body cap.
+  (def (web-server-start-opts !e) ((port i64) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                                   (opts WebServerOpts))
+    -> (res/Result WebServer str) (!io !fs-ro !actors !e)
+    (match (wt/validate-socket-budget (webserveropts-budget opts))
+      ((res/Err e) (res/Err e))
+      ((res/Ok b)
+       (let* ((max-fds (wt/socketbudget-web-max-fds b))
+              (max-acc (if (fx> max-fds 1) (fx- max-fds 1) 1))
+              (n0 (webserveropts-acceptors opts))
+              (n1 (cond ((fx< n0 1) 1) ((fx> n0 16) 16) (t n0)))
+              (n (if (fx> n1 max-acc) max-acc n1))
+              (per-cap (fx/ (fx- max-fds n) n))
+              (raw-mb (webserveropts-max-body-bytes opts))
+              (clamped-mb (cond ((fx< raw-mb 0) 0) ((fx> raw-mb (wt/WEB-HARD-BODY-BYTES)) (wt/WEB-HARD-BODY-BYTES)) (t raw-mb)))
+              (opts1 (make-webserveropts n (webserveropts-max-ka-reqs opts)
+                       (webserveropts-header-timeout-ms opts) (webserveropts-idle-timeout-ms opts)
+                       (webserveropts-body-timeout-ms opts) clamped-mb b (webserveropts-assets opts))))
+         (if (fx< per-cap 1)
+           (res/Err "web-server: SocketBudget too small for listeners + connections")
+           (match (bind-all-lfds port 0 n nil port)
+             ((res/Err e) (res/Err e))
+             ((res/Ok bp-lfds)
+              (let* ((bp (car bp-lfds))
+                     (lfds (cdr bp-lfds))
+                     (wall-off-s (web-wall-clock-offset-s))
+                     (pids (spawn-bound-acceptors lfds per-cap wall-off-s opts1 handler nil)))
+                (res/Ok (make-webserver bp pids lfds))))))))))
+
+  ;; Start an AlienWeb HTTP/1.1 server with default hardened options.
+  (def (web-server-start !e) ((port i64) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (res/Result WebServer str) (!io !fs-ro !actors !e)
+    (web-server-start-opts port handler (default-web-opts)))
+
+  ;; Return the TCP port bound by srv.
+  (def web-server-port ((srv WebServer)) -> i64
+    (webserver-port srv))
+
+  ;; Signal all acceptor actors to stop cleanly and close listeners.
+  (def- stop-pids-loop ((ps (list (pid sym)))) -> bool !actors
+    (if (null ps)
+      t
+      (progn (send (car ps) 'stop) (stop-pids-loop (cdr ps)))))
+
+  ;; Stop a running WebServer cleanly.
+  (def web-server-stop ((srv WebServer)) -> bool !actors
+    (stop-pids-loop (webserver-stop-pids srv))))

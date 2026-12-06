@@ -1770,7 +1770,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
         } else if ((al_equal(argc, 1n) && al_equal(hn, "symbol-to-string"))) {
           return "sym";
         } else if ((al_equal(argc, 1n) && al_equal(hn, "number-to-string"))) {
-          return "num";
+          return "int";
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "send"))) {
           return "pid";
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "has"))) {
@@ -2193,14 +2193,14 @@ export function xaTypPairpEnvLoop(stk: unknown, env: unknown, state: unknown): u
 }
 
 /**
- * Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+ * Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
  * `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
  */
 export function xaTypChkBiArgs(hn: unknown, argc: unknown, args: unknown, idx: unknown, env: unknown, state: unknown): unknown {
   if ((args === null)) {
     return true;
   } else {
-    const tk = xaTypBuiltinArgType(hn, argc, idx);
+    const tk = xaTypBiArgk(hn, argc, args, idx, env, state);
     if ((!(al_equal(tk, 0n)))) {
       const ta = xaTypInferVal(head(args), env, state);
       const ok = (
@@ -6434,6 +6434,8 @@ export function xaGtypEvScan(stk: unknown, tbl: unknown, bad: unknown, n: unknow
       ), n1);
     } else if (((pairp(x) === null) || (xaProperListP(x) === null))) {
       return xaGtypEvScan(rem, tbl, bad, n1);
+    } else if (al_truthy(xaEffListTargP(x))) {
+      return xaGtypEvScan(xaGtypEvPush(x, pol, rem), tbl, bad, n1);
     } else if ((symbolp(head(x)) === null)) {
       return xaGtypEvScan(xaGtypEvPush(x, sym("inv"), rem), tbl, bad, n1);
     } else {
@@ -6497,12 +6499,12 @@ export function xaGtypEvPass(decls: unknown, tbl: unknown, changed: unknown): un
 }
 
 /**
- * Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
- * reaches a stable table.
+ * Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+ * (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
  */
 export function xaGtypEvFix(decls: unknown, tbl: unknown, rounds: unknown): unknown {
   if ((rounds <= 0n)) {
-    return tbl;
+    return null;
   } else {
     const r = xaGtypEvPass(decls, tbl, null);
     if (al_truthy(head(r))) {
@@ -6534,7 +6536,7 @@ export function xaGtypEffvarTbl(keys: unknown, st0: unknown): unknown {
     if ((decls === null)) {
       return null;
     } else {
-      return xaGtypEvFix(decls, xaGtypEvSeed(decls, null), (xaListLen(decls) + 1n));
+      return xaGtypEvFix(decls, xaGtypEvSeed(decls, null), (xaGtypEvNparams(decls, 0n) + 1n));
     }
   }
 }
@@ -8104,9 +8106,9 @@ export function xaGtypMemberKind(m: unknown): unknown {
 
 /**
  * Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
- * conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
- * empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
- * union narrowing sound.
+ * conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+ * vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+ * are what keeps false-branch union narrowing sound.
  */
 export function xaGtypPredKindMustP(bn: unknown, k: unknown): unknown {
   if ((k === null)) {
@@ -8119,8 +8121,6 @@ export function xaGtypPredKindMustP(bn: unknown, k: unknown): unknown {
     return (al_equal(k, "i64") || al_equal(k, "int"));
   } else if (al_equal(bn, "integerp")) {
     return (al_equal(k, "i64") || al_equal(k, "int"));
-  } else if (al_equal(bn, "fixnump")) {
-    return al_equal(k, "i64");
   } else if (al_equal(bn, "symbolp")) {
     return al_equal(k, "sym");
   } else if (al_equal(bn, "slicep")) {
@@ -15773,10 +15773,10 @@ export function xaGtypApplyCallVal(hn: unknown, args_orig: unknown, arg_vals0: u
                   dyn1
                 );
               } else if (al_truthy(xaStrIn(hn_2, "+", "-", "*", "/"))) {
-                const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
+                const dyn2 = xaGtypChkNumOps(hn_2, arg_vals, state, dyn1);
                 return cons(((argc > 0n) ? xaGtypNumResType(arg_vals, head(dyn2), "i64") : "i64"), dyn2);
-              } else if (al_truthy(xaStrIn(hn_2, "<", "<=", ">", ">="))) {
-                const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
+              } else if (al_truthy(xaStrIn(hn_2, "<", "<=", ">", ">=", "="))) {
+                const dyn2 = xaGtypChkNumOps(hn_2, arg_vals, state, dyn1);
                 return cons("bool", dyn2);
               } else {
                 return cons(xaGtypNormBase(xaTypBuiltinRet(hn_2, argc)), dyn1);

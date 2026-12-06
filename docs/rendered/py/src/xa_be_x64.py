@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 992 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 1002 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -330,6 +330,36 @@ def xa_be_x64_rt_variadic_p(rt_name: str) -> bool:
         else:
             return None
 
+# Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
+# do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+# local
+def xa_be_x64_ffi_nogc_p(nm):
+    return (
+        al_equal(nm, "rt_ffi_find_json_special") or
+        (
+            al_equal(nm, "rt_ffi_skip_json_ws") or
+            (
+                al_equal(nm, "rt_ffi_span_eq") or
+                (
+                    al_equal(nm, "rt_ffi_copy_at") or
+                    (
+                        al_equal(nm, "rt_ffi_memcpy") or
+                        (
+                            al_equal(nm, "rt_ffi_memset") or
+                            (
+                                al_equal(nm, "rt_ffi_read_u8") or
+                                (
+                                    al_equal(nm, "rt_ffi_write_u8") or
+                                    (al_equal(nm, "rt_ffi_write_i64") or al_equal(nm, "rt_ffi_write_f64"))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 # safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
 def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
@@ -346,7 +376,22 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                     al_equal(rt_name, "rt_b_bytes_u32_at") or
                     (
                         al_equal(rt_name, "rt_b_bytes_find_byte") or
-                        (al_equal(rt_name, "rt_b_bytes_find_non_ascii") or al_equal(rt_name, "rt_b_bytes_skip_ws"))
+                        (
+                            al_equal(rt_name, "rt_b_bytes_find_non_ascii") or
+                            (
+                                al_equal(rt_name, "rt_b_bytes_skip_ws") or
+                                (
+                                    al_equal(rt_name, "rt_b_bytes_find_byte_in") or
+                                    (
+                                        al_equal(rt_name, "rt_b_bytes_scan_atom") or
+                                        (
+                                            al_equal(rt_name, "rt_b_bytes_find_json_special") or
+                                            al_equal(rt_name, "rt_b_bytes_skip_json_ws")
+                                        )
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -551,7 +596,11 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
         elif al_equal(__xar_case_k, 101):
             return (al_equal(rt_name, "rt_equal_bool") or al_equal(rt_name, "rt_el_core"))
         elif al_equal(__xar_case_k, 102):
-            return (al_equal(rt_name, "rt_f64_unbox") or al_equal(rt_name, "rt_f64_both"))
+            return (
+                True
+                if al_equal(rt_name, "rt_f64_unbox")
+                else (True if al_equal(rt_name, "rt_f64_both") else xa_be_x64_ffi_nogc_p(rt_name))
+            )
         elif al_equal(__xar_case_k, 109):
             return al_equal(rt_name, "rt_map_get_str_range")
         elif al_equal(__xar_case_k, 114):
@@ -3093,11 +3142,11 @@ def xa_be_x64_mir_inst(ins, vmap, vrep_m, target, all_caller_clobs):
     op0 = xa_air_inst_op(ins)
     opstr = (op0 if stringp(op0) else str(op0))
     c0 = (al_at(opstr, 0) if (al_len(opstr) > 0) else 0)
-    return xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs)
+    return xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs, None)
 
 # Lower an instruction using the opcode already decoded by the MIR block walk.
 # local
-def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs):
+def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns):
     raw_args = xa_air_inst_args(ins)
     dsts = xa_air_inst_dsts(ins)
     def_vids = (None if (dsts is None) else ((
@@ -3185,31 +3234,53 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         nogc_call_p = (
             ext_raw_p
             if al_truthy(ext_raw_p)
-            else (
+            else al_or(
                 (
-                    (al_bool((attrs is None)) or al_bool((xa_air_v_has_attr_p(attrs, "safepoint") is None)))
-                    if al_truthy((
-                        True
-                        if (not al_truthy(rt_gc_p))
-                        else (
-                            (
-                                lambda ng_attr:
-                                    (
-                                        al_bool((not (ng_attr is None))) and
+                    (
+                        (al_bool((attrs is None)) or al_bool((xa_air_v_has_attr_p(attrs, "safepoint") is None)))
+                        if al_truthy((
+                            True
+                            if (not al_truthy(rt_gc_p))
+                            else (
+                                (
+                                    lambda ng_attr:
                                         (
-                                            al_bool((not (tail(ng_attr) is None))) and
-                                            al_bool(al_num_eq((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28), 0))
+                                            al_bool((not (ng_attr is None))) and
+                                            (
+                                                al_bool((not (tail(ng_attr) is None))) and
+                                                al_bool(al_num_eq((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28), 0))
+                                            )
                                         )
-                                    )
-                            )(xa_air_v_get_attr(attrs, "nogc"))
-                            if pairp(attrs)
+                                )(xa_air_v_get_attr(attrs, "nogc"))
+                                if pairp(attrs)
+                                else None
+                            )
+                        ))
+                        else None
+                    )
+                    if al_truthy(rt_call_p)
+                    else None
+                ),
+                lambda: (
+                    (
+                        (
+                            (
+                                (
+                                    lambda callee:
+                                        (al_bool((callee in nogc_fns)) if al_truthy(callee) else None)
+                                )(xa_air_v_callee_name(raw_args))
+                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "safepoint")))
+                                else None
+                            )
+                            if al_truthy(xa_air_v_call_op_p(opstr))
                             else None
                         )
-                    ))
+                        if al_truthy(call_p)
+                        else None
+                    )
+                    if al_truthy(nogc_fns)
                     else None
                 )
-                if al_truthy(rt_call_p)
-                else None
             )
         )
         arena_enter_p = (al_bool(al_num_eq(c0, 104)) and al_equal(opstr, "h.arena.enter"))
@@ -3282,7 +3353,7 @@ def xa_be_x64_mir_insts_loop(insts, i, n, vmap, vrep_m, target, all_caller_clobs
 # Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 # Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
 # local
-def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs, acc, fmask, clo_rev):
+def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, acc, fmask, clo_rev):
     if (i >= n):
         return [acc, fmask, clo_rev]
     else:
@@ -3290,7 +3361,7 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
         op0 = xa_air_inst_op(ins)
         op = (op0 if stringp(op0) else str(op0))
         c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
-        mi = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs)
+        mi = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns)
         extra = (512 if (al_num_eq(c0, 104) and al_equal(op, "h.case")) else (1024 if (al_num_eq(c0, 99) and
             al_num_eq((fmask & 3072), 0) and
             (al_equal(op, "call.rt") or al_equal(op, "call") or al_equal(op, "call.u")) and
@@ -3300,7 +3371,7 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
             if (al_num_eq(c0, 108) and al_equal(op, "l.clo.self"))
             else clo_rev
         )
-        return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+        return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
 
 # Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
 # layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
@@ -3335,7 +3406,7 @@ def xa_be_x64_noreturn_rt_p(nm):
 # Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 # Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 # local
-def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_rev, blk_acc, sp_p, catch_p):
+def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, clo_rev, blk_acc, sp_p, catch_p):
     if (i >= n):
         clo_vids = reverse(clo_rev)
         blks = xa_air_list_to_vec(reverse(blk_acc))
@@ -3357,7 +3428,7 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         cold_seed = (1024 if (pairp(battrs) and al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) else (2048 if al_num_eq(i, 0) else 0))
         handler_p = (xa_air_v_has_attr_p(battrs, "handler") if pairp(battrs) else None)
         params = al_vec_ref(bpvids, i)
-        mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, None, cold_seed, clo_rev)
+        mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev)
         minsts_rev = mi_res[0]
         body_fmask = mi_res[1]
         cold_p = al_bool((not al_num_eq((body_fmask & 1024), 0)))
@@ -3429,11 +3500,12 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
                 norm_succs
             )
         )
-        return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, mi_res[2], cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
+        return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
 
 # Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 # vreg list needed to drive register allocation.
-def xa_be_x64_build_mir(air_fn, target):
+# local
+def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
     blocks = xa_air_fn_blocks(air_fn)
     nblks = xa_air_v_nblks(blocks)
     valtbl = xa_air_fn_valtbl(air_fn)
@@ -3458,7 +3530,7 @@ def xa_be_x64_build_mir(air_fn, target):
         )
     )
     mir_vrep_m = (vrep_m if al_truthy(xa_be_x64_vregs_has_fp_p(vregs, 0, al_len(vregs))) else None)
-    bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, None, None, None, None)
+    bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None)
     return [
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),
@@ -3473,6 +3545,10 @@ def xa_be_x64_build_mir(air_fn, target):
         bmap,
         nth(3, bres)
     ]
+
+# Build MIR for a single function without assuming anything about direct callees.
+def xa_be_x64_build_mir(air_fn, target):
+    return xa_be_x64_build_mir_nogc(air_fn, target, None)
 
 # Emit prologue + entry parameter setup
 # Push `cnt` tagged-nil (7) qwords in a counted prologue to zero-initialize GC spill/staging slots.
@@ -23907,18 +23983,90 @@ def xa_be_x64_compute_sv_lbls(funcs, fn_lbl_map):
     else:
         return xa_be_x64_sv_fixpoint(tail(ir), head(ir))
 
-# Compile one AIR-L function to x86-64 IR with optional module-wide single-value map `sv-m`.
-def xa_be_x64_compile_fn_with_tgt_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
+# Classify a call for transitive GC analysis. Only explicit, audited runtime
+# entries qualify; an instruction-level `nogc` hint is not a transitive proof.
+# local
+def xa_be_x64_nogc_call_deps(op, args, attrs, deps):
+    callee = xa_air_v_callee_name(args)
+    if ((callee is None) or al_truthy(xa_air_v_has_attr_p(attrs, "safepoint"))):
+        return None
+    elif al_truthy(xa_air_v_call_op_p(op)):
+        return cons(callee, (None if al_eq(deps, True) else deps))
+    elif (al_truthy(xa_be_x64_rt_nogc_p(callee)) and
+        (not al_truthy(string_eq_at(callee, 0, "rt_arena_"))) and
+        (not (al_equal(op, "tailcall.rt") and al_truthy(xa_be_x64_rt_variadic_p(callee))))):
+        return deps
+    else:
+        return None
+
+# Scan one block's instructions. Dependencies are t (none yet), a nonempty
+# list of callees, or nil for a locally unproved function.
+# local
+def xa_be_x64_nogc_inst_deps(insts, i, n, deps):
+    if ((deps is None) or (i >= n)):
+        return deps
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        d1 = (xa_be_x64_nogc_call_deps(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins), deps) if (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "call.rt")) else (deps if (al_equal(op, "h.const") or al_equal(op, "h.refine")) else (deps if al_truthy(string_eq_at(op, 0, "v.")) else (deps if (al_truthy(string_eq_at(op, 0, "l.")) and
+            (not (al_equal(op, "l.alloc") or
+                al_equal(op, "l.alloc.fill") or
+                al_equal(op, "l.gc.poll") or
+                al_equal(op, "l.sys") or
+                al_equal(op, "l.store.wb")))) else None))))
+        return xa_be_x64_nogc_inst_deps(insts, al_wrap((i + 1)), n, d1)
+
+# Scan every block, including cold overflow paths and tail jumps that leave
+# no MIR safepoint in this frame but can still allocate in the destination.
+# local
+def xa_be_x64_nogc_blk_deps(blocks, i, n, deps):
+    if ((deps is None) or (i >= n)):
+        return deps
+    else:
+        blk = xa_air_v_blk_at(blocks, i)
+        ins = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        op = str(xa_air_term_op(tm))
+        args = xa_air_term_args(tm)
+        d1 = (None if al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) else (xa_be_x64_nogc_call_deps(op, args, xa_air_term_attrs(tm), deps) if (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "tailcall.rt")) else (deps if (al_equal(op, "ret") or
+            al_equal(op, "jump") or
+            al_equal(op, "br") or
+            al_equal(op, "switch") or
+            al_equal(op, "unreachable")) else (deps if (al_equal(op, "trap") and (not al_equal(str(xa_air_v_op_arg1(head(args))), "user"))) else None))))
+        return xa_be_x64_nogc_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_x64_nogc_inst_deps(ins, 0, xa_air_v_ninsts(ins), d1))
+
+# Collect optimistic candidates and edges. Calls to missing or GC-capable
+# functions are rejected by pruning, while closed recursive cycles survive.
+# local
+def xa_be_x64_nogc_init(funcs, candidates, edges):
+    if (funcs is None):
+        return cons(candidates, edges)
+    else:
+        fn = head(funcs)
+        nm = xa_air_fn_name(fn)
+        blocks = xa_air_fn_blocks(fn)
+        deps = xa_be_x64_nogc_blk_deps(blocks, 0, xa_air_v_nblks(blocks), True)
+        return xa_be_x64_nogc_init(tail(funcs), (map_put(candidates, nm, True) if al_truthy(deps) else candidates), (cons(cons(nm, deps), edges) if pairp(deps) else edges))
+
+# Prove transitive no-GC over the functions actually supplied to this backend
+# invocation. External callees (including other XAO shards) remain unknown.
+def xa_be_x64_compute_nogc_fns(funcs):
+    init = xa_be_x64_nogc_init(funcs, {}, None)
+    return xa_be_x64_map_or_nil(xa_be_x64_sv_fixpoint(tail(init), head(init)))
+
+# Compile one AIR-L function with optional module-wide single-value and GC facts.
+# local
+def xa_be_x64_compile_fn_with_facts(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns):
     wide_site = xa_be_x64_wide_abi_site(air_l_fn)
     if (wide_site is None):
-        return xa_be_x64_compile_fn_ra_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m)
+        return xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, nogc_fns)
     else:
         return xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wide_site + (" in " + str(xa_air_fn_name(air_l_fn))))))
 
 # Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
 # a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
 def xa_be_x64_compile_fn_with_tgt(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target):
-    return xa_be_x64_compile_fn_with_tgt_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None)
+    return xa_be_x64_compile_fn_with_facts(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None, None)
 
 # An empty map as nil, so the boolean-join consumers (all nil-guarded) skip their per-branch lookups.
 def xa_be_x64_map_or_nil(m):
@@ -23928,8 +24076,8 @@ def xa_be_x64_map_or_nil(m):
         return m
 
 # Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-def xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, td):
-    mir_res = xa_be_x64_build_mir(air_l_fn, target)
+def xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, td, nogc_fns):
+    mir_res = xa_be_x64_build_mir_nogc(air_l_fn, target, nogc_fns)
     mfn = nth(0, mir_res)
     vmap = nth(1, mir_res)
     vrep_m = nth(2, mir_res)
@@ -23995,7 +24143,7 @@ def xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_
 
 # Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 def xa_be_x64_compile_fn_ra_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
-    return xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None)
+    return xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, None)
 
 # Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
 # emission with automatic framed retry on negative-rbp access, and IR check.
@@ -24030,19 +24178,24 @@ def xa_be_x64_data_quote(kind, lbl, payload, cm):
     else:
         return xa_cmod_add_quote(xa_be_x64_norm_qval(payload), cm)
 
-# Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
-def xa_be_x64_compile_mod_loop_tgt_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, acc):
+# Compile each function with the same module facts, while threading updated intern tables.
+# local
+def xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, acc):
     if (funcs is None):
         return xa_air_ok([reverse(acc), cmod])
     else:
-        res = xa_be_x64_compile_fn_with_tgt_sv(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m)
+        res = xa_be_x64_compile_fn_with_facts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns)
         if al_truthy(xa_air_err_p(res)):
             return res
         else:
             payload = tail(res)
             fn_ir = nth(0, payload)
             cmod1 = nth(1, payload)
-            return xa_be_x64_compile_mod_loop_tgt_sv(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, cons(fn_ir, acc))
+            return xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, cons(fn_ir, acc))
+
+# Compute the GC facts once for all functions supplied to the module backend.
+def xa_be_x64_compile_mod_loop_tgt_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, acc):
+    return xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), acc)
 
 # Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
 def xa_be_x64_compile_mod_loop_tgt(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, acc):
@@ -24072,6 +24225,23 @@ def xa_be_x64_compile_mod_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allow_pri
 # Public entry point to verify and compile a standard (non-privileged) AIR-L module to x86-64 IR.
 def xa_be_x64_compile_mod(air_l_mod, fn_lbl_map, cmod, fast_ra_p):
     return xa_be_x64_compile_mod_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, None)
+
+# Emit a verified AIR-L fixture as ELF64 so tests can inspect the module
+# backend (exercising module-wide nogc propagation).
+# !caps: (!io !fs-rw)
+def xa_be_x64_nogc_fixture_cli():
+    args = xa_obj_cli_after_dd(sys_argv())
+    parsed = xa_air_parse_str(read_file(head(args)))
+    md = (raise_err(tail(parsed)) if al_truthy(xa_air_err_p(parsed)) else tail(parsed))
+    cm = xa_cmod_new()
+    r = xa_be_x64_compile_mod_opts(md, {}, cm, None, True)
+    irs = (raise_err(tail(r)) if al_truthy(xa_air_err_p(r)) else head(tail(r)))
+    code = xa_norm_insts(xa_obj_flatten_irs_rev(irs, None))
+    defs = xa_obj_x64_collect_defs(code, {})
+    exts = xa_obj_x64_collect_exts(code, defs, {}, None)
+    obj = xa_emit_x64_obj_bundle(code, None, 0, None, exts, None)
+    xa_obj_write_file(head(tail(args)), xa_obj_elf_emit(obj))
+    return 0
 
 # Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
 def xa_be_x64_jit_ext_tbl(symalist, tbl):
@@ -24391,11 +24561,11 @@ def xa_be_x64_jit_init_program_ir(cmod, top_fn, fn_lbl_map):
 
 # Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 # non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-def xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, acc):
+def xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, nogc_fns, acc):
     if (funcs is None):
         return cons(reverse(acc), cmod)
     else:
-        res = xa_be_x64_compile_fn_with_tgt(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target)
+        res = xa_be_x64_compile_fn_with_facts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None, nogc_fns)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
@@ -24403,7 +24573,7 @@ def xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, 
             cmod1 = xa_be_x64_cmod_reset_hot(nth(1, payload))
             ir = nth(0, payload)
             opt = (xa_peephole_o2(ir) if al_truthy(o2_peep_p) else xa_peephole_for_mod(ir, cmod1))
-            return xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, cons(opt, acc))
+            return xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, nogc_fns, cons(opt, acc))
 
 # Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
 # labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
@@ -24429,7 +24599,7 @@ def xa_be_x64_jit_par_cmod(mod, base_id):
 # fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
 # what the chunk added (newest first).
 def xa_be_x64_jit_par_chunk(task):
-    r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), None)
+    r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), al_at(task, 8), None)
     cm = tail(r)
     return [
         head(r),
@@ -24444,12 +24614,12 @@ def xa_be_x64_jit_par_chunk(task):
     ]
 
 # Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-def xa_be_x64_jit_par_tasks(chunks, k, id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, acc):
+def xa_be_x64_jit_par_tasks(chunks, k, id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, nogc_fns, acc):
     if (chunks is None):
         return xa_air_list_to_vec(reverse(acc))
     else:
         base = al_wrap((id0 + al_wrap((al_wrap((k + 1)) * xa_be_x64_jit_par_span()))))
-        return xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, cons(
+        return xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, nogc_fns, cons(
             [
                 base,
                 head(chunks),
@@ -24458,7 +24628,8 @@ def xa_be_x64_jit_par_tasks(chunks, k, id0, cmod, fn_lbl_map, data_map, fast_ra_
                 data_map,
                 fast_ra_p,
                 check_p,
-                o2_peep_p
+                o2_peep_p,
+                nogc_fns
             ],
             acc
         ))
@@ -24609,7 +24780,7 @@ def xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod0, fast_ra
     ws = xa_be_x64_jit_fn_weights(funcs, None)
     k = xa_be_x64_jit_par_nchunks(n)
     chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None)
-    tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, None)
+    tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, xa_be_x64_compute_nogc_fns(funcs), None)
     res_vec = pmap_vec(xa_be_x64_jit_par_chunk, tasks)
     return xa_be_x64_jit_par_merge(res_vec, 0, cmod, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod), xa_cmod_xcmcold(cmod), None)
 
@@ -24631,7 +24802,7 @@ def xa_be_x64_jit_compile_irs(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, chec
     if (n >= 24):
         return xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p)
     else:
-        return xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, acc)
+        return xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, xa_be_x64_compute_nogc_fns(funcs), acc)
 
 # Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 # sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
@@ -29420,12 +29591,16 @@ def xa_be_x64_emit_x64_c_main(entry_fn_lbl, nursery_bytes):
     return xa_append_fast(a1, a2)
 
 # Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-def xa_be_x64_compile_fn_td(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td):
+def xa_be_x64_compile_fn_td_nogc(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, nogc_fns):
     wide_site = xa_be_x64_wide_abi_site(fn)
     if (wide_site is None):
-        return xa_be_x64_compile_fn_ra_sv_td(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, None, td)
+        return xa_be_x64_compile_fn_ra_sv_td(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, None, td, nogc_fns)
     else:
         return xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wide_site + (" in " + str(xa_air_fn_name(fn))))))
+
+# Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+def xa_be_x64_compile_fn_td(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td):
+    return xa_be_x64_compile_fn_td_nogc(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, None)
 
 # Extract FFI type string from a parameter entry (supporting (name . ty), (name ty), or bare ty).
 def xa_be_x64_param_fty(p):

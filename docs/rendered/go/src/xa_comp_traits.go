@@ -2435,20 +2435,33 @@ func xaTrTraitMeta(tlow any, ctx any) any {
 	}
 }
 
-// Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
-// contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
-// trait another unit declares still publishes its impl in its own isolated interface pass.
-func xaTrImplMeta(f any, tlow any, tylow any) any {
-	ms := func() any { if (tylow == nil) { return nil }; return xaTrImplMetaMethods(alTail(alTail(f)), tlow, tylow, nil) }()
+// Metadata record of one impl the unit provides, naming each method it defines under the shared mangling contract,
+// read from the impl block itself rather than the trait table. A parameterized impl passes its type-parameter list as `bp`: its record names the target CONSTRUCTOR, lists the `__xat_bimpl_` templates and carries a fifth constraint slot, so the linker rejects two units implementing one trait for one whole constructor.
+func xaTrImplMeta(f any, tlow any, tylow any, bp any) any {
+	ms := func() any {
+		if (tylow == nil) {
+			return nil
+		} else {
+			return xaTrImplMetaMethods(
+				func() any { if alTruthy(bp) { return alTail(alTail(alTail(f))) }; return alTail(alTail(f)) }(),
+				tlow,
+				tylow,
+				bp,
+				nil,
+			)
+		}
+	}()
 	if (ms == nil) {
 		return nil
+	} else if alTruthy(bp) {
+		return []any{alSym("__xa_impl_meta"), tlow, tylow, ms, xaTrBimplCons(bp, nil)}
 	} else {
 		return []any{alSym("__xa_impl_meta"), tlow, tylow, ms}
 	}
 }
 
 // Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
-func xaTrImplMetaMethods(ds any, tlow any, tylow any, acc any) any {
+func xaTrImplMetaMethods(ds any, tlow any, tylow any, bp any, acc any) any {
 	if (pairp(ds) == nil) {
 		return reverse(acc)
 	} else {
@@ -2468,7 +2481,17 @@ func xaTrImplMetaMethods(ds any, tlow any, tylow any, acc any) any {
 			alTail(ds),
 			tlow,
 			tylow,
-			func() any { if (nm == nil) { return acc }; return alCons([]any{nm, xaTrImplName(tlow, tylow, nm)}, acc) }(),
+			bp,
+			func() any {
+				if (nm == nil) {
+					return acc
+				} else {
+					return alCons([]any{
+						nm,
+						func() any { if alTruthy(bp) { return xaTrBimplName(tlow, xaTrZenc(tylow), nm) }; return xaTrImplName(tlow, tylow, nm) }(),
+					}, acc)
+				}
+			}(),
 		)
 	}
 }
@@ -2485,15 +2508,14 @@ func xaTrMetasLoop(forms any, ctx any, acc any) any {
 			hn := stringDowncase(alStr(alHead(f)))
 			hdr := nth(1, f)
 			hok := (pairp(hdr) && symbolp(alHead(hdr)))
-			tlow := func() any { if alTruthy(hok) { return stringDowncase(alStr(alHead(hdr))) }; return nil }()
 			if (alEqual(hn, "trait") && alTruthy(hok)) {
-				return xaTrMetasLoop(alTail(forms), ctx, xaTrConsMeta(xaTrTraitMeta(tlow, ctx), acc))
-			} else if (alEqual(hn, "impl") && alTruthy(hok) && pairp(alTail(hdr))) {
 				return xaTrMetasLoop(
 					alTail(forms),
 					ctx,
-					xaTrConsMeta(xaTrImplMeta(f, tlow, xaTrTyname(nth(1, hdr))), acc),
+					xaTrConsMeta(xaTrTraitMeta(stringDowncase(alStr(alHead(hdr))), ctx), acc),
 				)
+			} else if alEqual(hn, "impl") {
+				return xaTrMetasLoop(alTail(forms), ctx, xaTrConsMeta(xaTrImplAnyMeta(f, hdr), acc))
 			} else {
 				return xaTrMetasLoop(alTail(forms), ctx, acc)
 			}
@@ -2583,11 +2605,11 @@ func xaTrSeedMethods(ms any, tp any, acc any) any {
 	}
 }
 
-// Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
-// name a plain type, so the mangled component is that name's own z-encoding.
+// Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
+// plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
 func xaTrSeedImpl(f any, ctx any) any {
 	trhit := xaAvlGet(alCat("t:", nth(1, f)), ctx)
-	if (trhit == nil) {
+	if ((trhit == nil) || alEqual(xaListLen(f), 5)) {
 		return ctx
 	} else {
 		return xaTrRegImplMethods(
@@ -2769,18 +2791,33 @@ func xaTrValidMetaP(m any) any {
 			xaProperListP(m),
 			func() any {
 				return alAnd(
-					alEqual(xaListLen(m), 4),
+					(xaListLen(m) >= 4),
 					func() any {
 						return alAnd(
-							xaTrMetaStrP(nth(1, m)),
+							(xaListLen(m) <= 5),
 							func() any {
 								return alAnd(
-									xaTrMetaStrP(nth(2, m)),
+									xaTrMetaStrP(nth(1, m)),
 									func() any {
 										return alAnd(
-											pairp(nth(3, m)),
+											xaTrMetaStrP(nth(2, m)),
 											func() any {
-												return alAnd(xaProperListP(nth(3, m)), func() any { return xaTrValidImplMethodsP(nth(3, m)) })
+												return alAnd(
+													pairp(nth(3, m)),
+													func() any {
+														return alAnd(
+															xaProperListP(nth(3, m)),
+															func() any {
+																return alAnd(
+																	xaTrValidImplMethodsP(nth(3, m)),
+																	func() any {
+																		return alOr(alEqual(xaListLen(m), 4), func() any { return xaTrValidImplConsP(nth(4, m)) })
+																	},
+																)
+															},
+														)
+													},
+												)
 											},
 										)
 									},

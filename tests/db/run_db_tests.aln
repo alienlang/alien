@@ -417,10 +417,9 @@
          (chk "quoted-table-sum-falls-back" (= quoted-sum 500))
          (chk "native-vs-sql-parity" (and (= nat-sum 1100) (= sql-sum 1100))))))
 
-;; 6. Test real host-disk Tier 1 persistence, auto-checkpointing, and torn-tail reopen rollover.
-(def- test-host-storage () -> bool (!io !fs !fs-ro !try)
-  (let* ((dir (cat "/tmp/alndb_t1_test_" (str (sys-time-ns))))
-         (uuid "9988776655443322")
+;; 6. Test real host-disk Tier 1 persistence, auto-checkpointing, and torn-tail reopen rollover under dir.
+(def- host-storage-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "9988776655443322")
          (sc (account-schema))
          (r0 (stor/disk-db-create dir uuid (stor/DurableWalBuffered) 10000 200)))
     (match r0
@@ -455,6 +454,33 @@
                         (chk "disk-torn-reopen-rollover" ep3)
                         (chk "disk-data-preserved" row-ok)))))))))))))
 
+;; Private mktemp -d scratch directory for one host-disk test, or "" when mktemp fails: unique per run and per user,
+;; unlike the fixed and time-stamped /tmp paths it replaces, which were never removed and leaked on every run.
+(def- storage-scratch-dir ((label str)) -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/aliendb_m0_" label ".XXXXXXXX")) ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed "")))
+
+;; Run cases in a fresh scratch directory that is always removed, failing label when the directory cannot be created,
+;; the cases raise, or the directory survives removal, so repeat runs pass and no host-disk test leaks a directory.
+(def- (in-storage-scratch !e) ((label str) (cases (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (let ((work (storage-scratch-dir label)))
+    (if (fx= (len work) 0)
+      (chk (cat label "-scratch-dir") nil)
+      (let* ((tr (xa-try (lambda () (funcall cases work))))
+             (_rm (sys-exec (list "rm" "-rf" "--" work) ""))
+             (gone (null (sys-lstat work))))
+        (cond
+          ((not (eq (at tr 0) 'ok)) (chk (cat label "-cases raised: " (str (at tr 1))) nil))
+          ((not gone) (chk (cat label "-scratch-cleanup: " work) nil))
+          (t (at tr 1)))))))
+
+;; Run the Tier 1 storage cases in a nested database directory under a fresh scratch directory.
+(def- test-host-storage () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "disk" (lambda ((work str)) (host-storage-cases (cat work "/tier1/test_stor_db")))))
+
 ;; 7. Test CRDT LWW merge helper with synchronous secondary index update.
 (def- test-crdt-merge () -> bool !io
   (let* ((sc (dbt/make-tableschema 2 "notes" 1 "id"
@@ -470,11 +496,9 @@
     (and (chk "crdt-lww-newer-wins" (equal (crdt/lww-get m) "cloud-edit"))
          (chk "crdt-lww-ts" (= (crdt/lww-ts m) 25)))))
 
-;; 8. Test all fd-* builtins: open, pread, pwrite, size, fdatasync, ftruncate, fsync-dir, flock, pread-u8, pwrite-u8.
-(def- test-fd-builtins () -> bool (!io !fs !fs-ro !try)
-  (let* ((dir (cat "/tmp/alndb_fd_test_" (str (sys-time-ns))))
-         (_ (xa-try (lambda () (sys-mkdir dir))))
-         (path (cat dir "/fd_test.bin"))
+;; 8. Test all fd-* builtins under dir: open, pread, pwrite, size, fdatasync, ftruncate, fsync-dir, flock, pread-u8, pwrite-u8.
+(def- fd-builtin-cases ((dir str)) -> bool (!io !fs !fs-ro)
+  (let* ((path (cat dir "/fd_test.bin"))
          ;; O_CREAT|O_RDWR|O_TRUNC = 4|2|16 = 22
          (fd (fd-open path 22 420))
          (fd-ok (>= fd 0))
@@ -526,10 +550,13 @@
          (chk "fd-pwrite-u8" u8w-ok) (chk "fd-pread-u8" u8r-ok)
          (chk "fd-content-verify" content-ok))))
 
-;; 9. Test Tier 2 DurableTier2Sync: create, write, reopen, recover, and lock contention.
-(def- test-tier2-storage () -> bool (!io !fs !fs-ro !try)
-  (let* ((dir (cat "/tmp/alndb_t2_test_" (str (sys-time-ns))))
-         (uuid "aabbccddeeff1122")
+;; Run the fd-* builtin cases in a fresh scratch directory.
+(def- test-fd-builtins () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "fd" (lambda ((work str)) (fd-builtin-cases work))))
+
+;; 9. Test Tier 2 DurableTier2Sync under dir: create, write, reopen, recover, and lock contention.
+(def- tier2-storage-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "aabbccddeeff1122")
          (sc (account-schema))
          (r0 (stor/disk-db-create dir uuid (stor/DurableTier2Sync) 10000 200)))
     (match r0
@@ -564,8 +591,72 @@
                         (chk "t2-data-survives" val-ok)
                         (chk "t2-concurrent-conflict" conflict-ok)))))))))))))
 
+;; Run the Tier 2 storage cases in a nested database directory under a fresh scratch directory.
+(def- test-tier2-storage () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "t2" (lambda ((work str)) (tier2-storage-cases (cat work "/tier2/test_stor_db")))))
+
+;; Compare a u8-vec byte-for-byte against a string of equal length.
+(def- u8-eq-str-loop ((u u8-vec) (s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref u i) (at s i)) (u8-eq-str-loop u s (fx+ i 1) n))
+    (t nil)))
+
+;; 10. Test compact WAL-F-SINGLE-OP frames (PUT, DEL, SCHEMA-REG, mixed stream, u8 parity, mid-txn reject, salvage).
+(def- test-wal-single-op () -> bool !io
+  (let* ((uuid "0123456789abcdef")
+         (sc (account-schema))
+         (tbl (dbt/crc32c-make-table))
+         (s0 (st/db-empty-snap uuid))
+         (wh (res/result-unwrap-or (wal/wal-header-encode uuid 1) ""))
+         (f1 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s0 1 1 (list (st/TxnSchemaReg sc))) ""))
+         (s1 (res/result-unwrap-or (st/db-create-table s0 sc) s0))
+         (r1 (account->dbrow (make-account 10 "alice" 500 1)))
+         (r2 (account->dbrow (make-account 20 "bob" 700 2)))
+         (r3 (account->dbrow (make-account 30 "carol" 900 3)))
+         (f2 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 2 2 (list (st/TxnPut 1 10 r1))) ""))
+         (u2 (res/result-unwrap-or (wal/wal-encode-txn-u8 tbl s1 2 2 (list (st/TxnPut 1 10 r1))) (u8-vec-make 0 0)))
+         (u8-ok (and (fx= (u8-vec-len u2) (len f2)) (u8-eq-str-loop u2 f2 0 (len f2))))
+         (f3 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 3 3
+                                     (list (st/TxnPut 1 20 r2) (st/TxnPut 1 30 r3))) ""))
+         (f4 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 7 4 (list (st/TxnDel 1 20))) ""))
+         (stream (cat wh f1 f2 f3 f4))
+         (rep-ok (match (wal/wal-replay s0 1 stream)
+                   ((res/Ok rec)
+                    (let ((rs (wal/walrecovery-snap rec)))
+                      (and (fx= (st/dbsnap-tx-id rs) 4)
+                           (fx= (st/dbsnap-lsn rs) 7)
+                           (fx= (st/db-snap-count rs 1) 2)
+                           (match (st/db-snap-get rs 1 10) ((res/Ok _) t) (_ nil))
+                           (match (st/db-snap-get rs 1 20) ((res/Err _) t) (_ nil))
+                           (match (st/db-snap-get rs 1 30) ((res/Ok _) t) (_ nil)))))
+                   (_ nil)))
+         ;; Mid-txn WAL-F-SINGLE-OP must fail closed.
+         (begin-f (sub f3 0 36))
+         (mid-bad (cat wh f1 f2 begin-f f4))
+         (mid-rej (match (wal/wal-replay s0 1 mid-bad)
+                    ((res/Err (dbt/DbErrCorruptWal _ _)) t)
+                    (_ nil)))
+         ;; Corrupted trailing SINGLE_OP frame fails strict replay and salvages committed prefix.
+         (bad-f4 (cat (sub f4 0 10) "X" (sub f4 11 (len f4))))
+         (corrupt-stream (cat wh f1 f2 f3 bad-f4))
+         (strict-rej (match (wal/wal-replay s0 1 corrupt-stream)
+                       ((res/Err (dbt/DbErrCorruptWal _ _)) t)
+                       (_ nil)))
+         (salv-ok (match (wal/wal-salvage s0 1 corrupt-stream)
+                    ((res/Ok rec)
+                     (and (fx= (st/dbsnap-tx-id (wal/walrecovery-snap rec)) 3)
+                          (fx= (st/dbsnap-lsn (wal/walrecovery-snap rec)) 6)
+                          (wal/walrecovery-needs-rollover rec)))
+                    (_ nil))))
+    (and (chk "single-op-u8-str-parity" u8-ok)
+         (chk "single-op-mixed-replay" rep-ok)
+         (chk "single-op-mid-txn-rejected" mid-rej)
+         (chk "single-op-corrupt-strict-reject" strict-rej)
+         (chk "single-op-corrupt-salvage-prefix" salv-ok))))
+
 ;; Run full AlienDB M0+Tier2 test suite, printing summary and returning 0 on pass or 1 on failure.
-(def main () -> i64 (!io !fs !fs-ro !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t1 (test-types-and-codecs))
          (t2 (test-btree))
          (t2b (test-iord-btree-stress))
@@ -576,7 +667,8 @@
          (t7 (test-crdt-merge))
          (t8 (test-fd-builtins))
          (t9 (test-tier2-storage))
-         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9)))
+         (t10 (test-wal-single-op))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10)))
     (if all
       (progn (print "[PASS] AlienDB M0+Tier2 core/btree/mvcc/si/chaos-100/sql-render/sql-compat/storage/crdt/fd/tier2 ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB M0+Tier2 suite had failures") 1))))
