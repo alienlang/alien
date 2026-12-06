@@ -226,6 +226,20 @@ public final class AlienDeepLinkQueue {
     }
 
     /**
+     * Dequeue and drop the exact submitted head token after a terminal
+     * deterministic app trap on an admitted turn, preventing head-of-line
+     * spin without counting as a commit-based retirement.
+     */
+    public boolean dropFaultedHead(long ingressId) {
+        if (tornDown) return false;
+        Entry head = fifo.peekFirst();
+        if (head == null || head.ingressId != ingressId) return false;
+        fifo.pollFirst();
+        diag.onDrop("app-trap", head.route, head.ingressId);
+        return true;
+    }
+
+    /**
      * Permanently tear down this queue, releasing all pending entries.
      * Late OS callbacks after teardown are ignored.
      */

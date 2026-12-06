@@ -174,7 +174,6 @@ public final class AlienGestureClassifier {
         if (refreshBinding != null && refreshBinding.isEligible()
             && !refreshOutstanding
             && logicalScrollYQ4 == 0L
-            && scrollAxisOwner != NativeScrollAxis.VERTICAL
             && dy >= REFRESH_MIN_PX_Q4
             && dy <= AmProtocol.AM_Q4_COORD_MAX
             && dy >= 2L * adx) {
