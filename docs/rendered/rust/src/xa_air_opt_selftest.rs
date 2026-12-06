@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1440,6 +1440,29 @@ fn xa_air_opt_st_mv_inline_p(rets: Val, dests: Val, guard: Val, calls: Val) -> V
     }
 }
 
+/// Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+/// into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+// local
+fn xa_air_opt_st_ffi_cap_isolated_p() -> Val {
+    let src = concat("(air-module t (attrs)\n", "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n", "    (block entry ((p val) (lo val) (hi val))\n", "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))\n", "      (ret r)))\n", "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((p val) (lo val) (hi val))\n", "      (= (r val) (call (sym f_leaf) p lo hi))\n", "      (ret r)))\n", "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n", "    (block entry ((p val) (lo val) (hi val))\n", "      (= (r val) (call (sym f_leaf) p lo hi))\n", "      (ret r))))\n");
+    let p = xa_air_parse_str(src);
+    let m = (if al_truthy(&(xa_air_err_p(p))) { None } else { xa_air_opt_h_inline_mod(tail(p)) });
+    let fp = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "pure_caller") });
+    let ff = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "ffi_caller") });
+    if al_truthy(&(fp)) {
+        if al_truthy(&(ff)) {
+            (
+                (xa_air_opt_st_count_op(fp, "call") == 1) &&
+                ((xa_air_opt_st_count_op(ff, "call") == 0) && (xa_air_opt_st_count_op(ff, "call.rt") == 1))
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 // local
 fn xa_air_opt_st_ffi_mv_checks() -> Val {
@@ -1449,6 +1472,17 @@ fn xa_air_opt_st_ffi_mv_checks() -> Val {
         xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.gt", "", 1), "ffi-guards-clean-diamond"),
         xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.ge", "", 1), "ffi-guards-nonnegative"),
         xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.gt", "(call.rt (sym rt_sandbox_tick))", 2), "ffi-guard-call-diamond"),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.gt", "(call.rt (sym rt_ffi_find_json_special) x x x)", 2), "ffi-guard-leaf-rt-call-diamond"),
+        xa_air_opt_st_check(xa_air_opt_gvn_key_mem_p("l.load:var:0:i64:p"), "gvn-mem-l-load"),
+        xa_air_opt_st_check(xa_air_opt_gvn_key_mem_p("l.loadx:var:0:i64:p"), "gvn-mem-l-loadx"),
+        xa_air_opt_st_check(xa_air_opt_gvn_key_mem_p("l.tc.load:sandbox"), "gvn-mem-tc-load"),
+        xa_air_opt_st_check((!al_truthy(&(xa_air_opt_gvn_key_mem_p("l.gt:i0:wp")))), "gvn-pure-l-gt"),
+        xa_air_opt_st_check((!al_truthy(&(xa_air_opt_gvn_key_mem_p("l.and:7:wp")))), "gvn-pure-l-and"),
+        xa_air_opt_st_check((!al_truthy(&(xa_air_opt_gvn_key_mem_p("l.load.imm:data:0:val:cst")))), "gvn-pure-l-load-imm"),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_cap_isolated_p(), "ffi-inline-cap-isolated"),
+        xa_air_opt_st_check(xa_air_opt_h_inline_leaf_rt_p("rt_ffi_find_json_special"), "h-inline-leaf-rt-ffi"),
+        xa_air_opt_st_check((!al_truthy(&(xa_air_opt_h_inline_leaf_rt_p("rt_sandbox_tick")))), "h-inline-leaf-rt-not-tick"),
+        xa_air_opt_st_check((!al_truthy(&(xa_air_opt_h_inline_leaf_rt_p("rt_b_char_code_at")))), "h-inline-leaf-rt-not-non-ffi"),
         xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2), "ffi-guard-store-diamond"),
         xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2), "ffi-guard-tc-store-diamond"),
         xa_air_opt_st_check(xa_air_opt_st_ffi_sandbox_abnormal_p(), "ffi-guard-handler-loop"),
