@@ -74,6 +74,7 @@
           (xa-air-rt-w1d-data)
           (xa-air-rt-w1s-data)
           (xa-air-rt-w1f-data)
+          (xa-air-rt-w1u-data)
           (xa-air-rt-w2s-data)
           (xa-air-rt-w2p-data)
           pal)
@@ -87,6 +88,7 @@
                               (xa-air-rt-w1d-routines)
                               (xa-air-rt-w1s-routines)
                               (xa-air-rt-w1f-routines)
+                              (xa-air-rt-w1u-routines)
                               (xa-air-rt-w2s-routines)
                               (xa-air-rt-w2p-routines)
                               (xa-air-rt-pal-routines)))
@@ -116,6 +118,7 @@
                             (xa-air-rt-w1d-data)
                             (xa-air-rt-w1s-data)
                             (xa-air-rt-w1f-data)
+                            (xa-air-rt-w1u-data)
                             (xa-air-rt-w2s-data)
                             (xa-air-rt-w2p-data)
                             (xa-air-rt-pal-data)
@@ -125,6 +128,7 @@
                                 (xa-air-rt-w1d-routines)
                                 (xa-air-rt-w1s-routines)
                                 (xa-air-rt-w1f-routines)
+                                (xa-air-rt-w1u-routines)
                                 (xa-air-rt-w2s-routines)
                                 (xa-air-rt-w2p-routines)
                                 (xa-air-rt-pal-routines)
@@ -281,7 +285,12 @@
                  ("fd_pread" 3) ("fd_pwrite" 3) ("fd_write_append" 2)
                  ("fd_pread_u8" 3) ("fd_pwrite_u8" 5)
                  ("fd_fdatasync" 1) ("fd_ftruncate" 2)
-                 ("fd_fsync_dir" 1) ("fd_flock" 2))
+                 ("fd_fsync_dir" 1) ("fd_flock" 2)
+                 ("fd_mmap_ro" 3) ("fd_munmap" 1) ("fd_mmap_len" 1)
+                 ("fd_mmap_read_u8" 3) ("fd_mmap_read_i64" 2)
+                 ("fd_mmap_read_i64_vec" 3) ("fd_mmap_read_f64_vec" 3)
+                 ("uring_probe" 0) ("uring_batch_pwrite_sync" 4)
+                 ("uring_batch_pread_u8" 3))
                m2)))
     m3))
 
@@ -1156,7 +1165,7 @@
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
-                        "rt_has_avx2_fma" "rt_has_sha_ni"))
+                        "rt_has_avx2_fma" "rt_has_sha_ni" "rt_mmap_tab"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
                 (xa-append-fast tramps
                   (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))
