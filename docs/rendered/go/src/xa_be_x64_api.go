@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1258,13 +1258,13 @@ func xaBeX64RtcMvClearP(ins any) any {
 func xaBeX64RtcEpi(xs any, k any, acc any) any {
 	if (xs == nil) {
 		return nil
-	} else if ((k < 3) &&
+	} else if ((k < 5) &&
 		(alHead(alHead(xs)) == 2) &&
 		(nth(2, alHead(xs)) == 5) &&
 		(nth(3, alHead(xs)) < 0) &&
 		alTruthy(func() any {
 			r := nth(1, alHead(xs))
-			return ((r == 3) || (r == 14) || (r == 15))
+			return ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15))
 		}())) {
 		return xaBeX64RtcEpi(alTail(xs), alWrap((k + 1)), alCons(alHead(xs), acc))
 	} else if (alTruthy(xaBeX64RtcIns3P(alHead(xs), 1, 4, 5)) &&
@@ -2748,12 +2748,182 @@ func xaBeX64ComputeNogcFns(funcs any) any {
 	return xaBeX64MapOrNil(xaBeX64SvFixpoint(alTail(init), alHead(init)))
 }
 
-// Compile one AIR-L function with optional module-wide single-value and GC facts.
+// Whitelist non-allocating runtime entries that never read/write `r12`/`r13` (neither inline nor out-of-line)
+// and never require GC-rooted argv staging.
+func xaBeX64RtNhrP(callee any) any {
+	return alAnd(
+		xaBeX64RtNogcP(callee),
+		func() any {
+			return ((!(alTruthy(stringEqAt(callee, 0, "rt_arena_")))) &&
+				(!alTruthy(xaBeX64RtVariadicP(callee))) &&
+				(!(alEqual(callee, "rt_rem_slot"))) &&
+				(!(alEqual(callee, "rt_b_recv_stash_put"))) &&
+				(!(alEqual(callee, "rt_ffi_memset"))) &&
+				(!(alEqual(callee, "rt_fatal_str"))) &&
+				(!(alEqual(callee, "rt_w1d_in_nursery"))) &&
+				(!(alEqual(callee, "rt_w1d_vec_writable"))) &&
+				(!(alEqual(callee, "rt_b_fx_add"))) &&
+				(!(alEqual(callee, "rt_b_fx_sub"))) &&
+				(!(alEqual(callee, "rt_b_fx_mul"))) &&
+				(!(alEqual(callee, "rt_b_fx_div"))) &&
+				(!(alEqual(callee, "rt_b_fx_mod"))))
+		},
+	)
+}
+
+// Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
+// and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
 // local
-func xaBeX64CompileFnWithFacts(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any) any {
+func xaBeX64NhrCallDeps(op any, args any, attrs any, deps any) any {
+	callee := xaAirVCalleeName(args)
+	if ((callee == nil) || alTruthy(xaAirVHasAttrP(attrs, "safepoint"))) {
+		return nil
+	} else if alTruthy(xaAirVCallOpP(op)) {
+		return alCons(callee, func() any { if alEq(deps, true) { return nil }; return deps }())
+	} else if alTruthy(xaBeX64RtNhrP(callee)) {
+		return deps
+	} else {
+		return nil
+	}
+}
+
+// Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
+// local
+func xaBeX64NhrInstDeps(insts any, i any, n any, deps any) any {
+	if ((deps == nil) || (i >= n)) {
+		return deps
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		d1 := func() any {
+			if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "call.rt")) {
+				return xaBeX64NhrCallDeps(op, xaAirInstArgs(ins), xaAirInstAttrs(ins), deps)
+			} else if (alEqual(op, "h.const") || alEqual(op, "h.refine")) {
+				return deps
+			} else if alTruthy(stringEqAt(op, 0, "v.")) {
+				return deps
+			} else if (alTruthy(stringEqAt(op, 0, "l.")) &&
+				(!(alEqual(op, "l.alloc") ||
+					alEqual(op, "l.alloc.fill") ||
+					alEqual(op, "l.gc.poll") ||
+					alEqual(op, "l.sys") ||
+					alEqual(op, "l.store.wb") ||
+					alEqual(op, "l.fp.get") ||
+					alEqual(op, "l.hp.get") ||
+					alEqual(op, "l.hp.set") ||
+					alEqual(op, "l.hl.get") ||
+					alEqual(op, "l.hl.set")))) {
+				return deps
+			} else {
+				return nil
+			}
+		}()
+		return xaBeX64NhrInstDeps(insts, alWrap((i + 1)), n, d1)
+	}
+}
+
+// Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
+// local
+func xaBeX64NhrBlkDeps(blocks any, i any, n any, deps any) any {
+	if ((deps == nil) || (i >= n)) {
+		return deps
+	} else {
+		blk := xaAirVBlkAt(blocks, i)
+		ins := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		op := alStr(xaAirTermOp(tm))
+		args := xaAirTermArgs(tm)
+		d1 := func() any {
+			if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) {
+				return nil
+			} else if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "tailcall.rt")) {
+				return xaBeX64NhrCallDeps(op, args, xaAirTermAttrs(tm), deps)
+			} else if (alEqual(op, "ret") ||
+				alEqual(op, "jump") ||
+				alEqual(op, "br") ||
+				alEqual(op, "switch") ||
+				alEqual(op, "unreachable")) {
+				return deps
+			} else if (alEqual(op, "trap") && (!(alEqual(alStr(xaAirVOpArg1(alHead(args))), "user")))) {
+				return deps
+			} else {
+				return nil
+			}
+		}()
+		return xaBeX64NhrBlkDeps(blocks, alWrap((i + 1)), n, xaBeX64NhrInstDeps(ins, 0, xaAirVNinsts(ins), d1))
+	}
+}
+
+// Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
+// local
+func xaBeX64NhrInit(funcs any, candidates any, edges any) any {
+	if (funcs == nil) {
+		return alCons(candidates, edges)
+	} else {
+		fn := alHead(funcs)
+		nm := xaAirFnName(fn)
+		blocks := xaAirFnBlocks(fn)
+		deps := xaBeX64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true)
+		return xaBeX64NhrInit(
+			alTail(funcs),
+			func() any { if alTruthy(deps) { return alPut(candidates, nm, true) }; return candidates }(),
+			func() any { if pairp(deps) { return alCons(alCons(nm, deps), edges) }; return edges }(),
+		)
+	}
+}
+
+// Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
+// directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
+func xaBeX64ComputeNhrFns(funcs any) any {
+	init := xaBeX64NhrInit(funcs, map[any]any{}, nil)
+	return xaBeX64MapOrNil(xaBeX64SvFixpoint(alTail(init), alHead(init)))
+}
+
+// Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies).
+func xaBeX64MkNhrCtx(funcs any, target any) any {
+	if ((target == nil) || (!(alEqual(xaAirRaTgtName(target), "x86-64")))) {
+		return nil
+	} else {
+		nhr := xaBeX64ComputeNhrFns(funcs)
+		if (nhr == nil) {
+			return nil
+		} else {
+			return alCons(nhr, xaAirRaTargetX64ForNhr(target))
+		}
+	}
+}
+
+// True when every callee name in `deps` equals `self-nm` (for single-function self-only no-heap-regs checks).
+// local
+func xaBeX64NhrAllSelfP(deps any, selfNm any) any {
+	if (deps == nil) {
+		return true
+	} else if alEqual(alHead(deps), selfNm) {
+		return xaBeX64NhrAllSelfP(alTail(deps), selfNm)
+	} else {
+		return nil
+	}
+}
+
+// Single-function no-heap-regs check for callers without module-wide facts: succeeds on leaf, RT-nhr-only,
+// or purely self-recursive functions.
+func xaBeX64FnLocalNhrP(airFn any) any {
+	blocks := xaAirFnBlocks(airFn)
+	deps := xaBeX64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true)
+	if (deps == nil) {
+		return nil
+	} else if alEq(deps, true) {
+		return true
+	} else {
+		return xaBeX64NhrAllSelfP(deps, xaAirFnName(airFn))
+	}
+}
+
+// Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
+func xaBeX64CompileFnWithFactsNhr(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any) any {
 	wideSite := xaBeX64WideAbiSite(airLFn)
 	if (wideSite == nil) {
-		return xaBeX64CompileFnRaSvTd(
+		return xaBeX64CompileFnRaSvTdNhr(
 			airLFn,
 			fnLblMap,
 			dataMap,
@@ -2764,10 +2934,28 @@ func xaBeX64CompileFnWithFacts(airLFn any, fnLblMap any, dataMap any, cmod any, 
 			svM,
 			nil,
 			nogcFns,
+			nhrCtx,
 		)
 	} else {
 		return xaAirErr(alCat("x64 SIMD: 256-bit vector crosses a function boundary as ", alCat(wideSite, alCat(" in ", alStr(xaAirFnName(airLFn))))))
 	}
+}
+
+// Compile one AIR-L function with optional module-wide single-value and GC facts (using local no-heap-regs check).
+// local
+func xaBeX64CompileFnWithFacts(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any) any {
+	return xaBeX64CompileFnWithFactsNhr(
+		airLFn,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		svM,
+		nogcFns,
+		alSym("local"),
+	)
 }
 
 // Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
@@ -2807,9 +2995,49 @@ func xaBeX64RaRemat(airFn0 any, fastRaP any, checkP any, target any, nogcFns any
 	}
 }
 
-// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-func xaBeX64CompileFnRaSvTd(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, td any, nogcFns any) any {
-	rm := xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, nogcFns)
+// Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
+// `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
+func xaBeX64CompileFnRaSvTdNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any) any {
+	fn0Name := xaAirFnName(airLFn0)
+	nhrTag := func() any { if pairp(nhrCtx) { return alHead(nhrCtx) }; return nhrCtx }()
+	nhrTgt := func() any { if pairp(nhrCtx) { return alTail(nhrCtx) }; return nil }()
+	isNhr := alAnd(
+		(!alTruthy(fastRaP)),
+		func() any {
+			return alAnd(
+				(!alTruthy(xaCmodSandboxP(cmod))),
+				func() any {
+					return alAnd(
+						alEqual(xaAirRaTgtName(target0), "x86-64"),
+						func() any {
+							return func() any {
+								if alEq(nhrTag, alSym("local")) {
+									return xaBeX64FnLocalNhrP(airLFn0)
+								} else if (nhrTag == nil) {
+									return nil
+								} else {
+									return alHas(nhrTag, fn0Name)
+								}
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+	target := func() any { if alTruthy(isNhr) { return func() any { if (nhrTgt == nil) { return xaAirRaTargetX64ForNhr(target0) }; return nhrTgt }() }; return target0 }()
+	effNogc := func() any {
+		if (!alTruthy(isNhr)) {
+			return nogcFns
+		} else if (nogcFns == nil) {
+			return alPut(map[any]any{}, fn0Name, true)
+		} else if alHas(nogcFns, fn0Name) {
+			return nogcFns
+		} else {
+			return alPut(nogcFns, fn0Name, true)
+		}
+	}()
+	rm := xaBeX64RaRemat(airLFn0, fastRaP, checkP, target, effNogc)
 	airLFn := nth(0, rm)
 	mirRes := nth(1, rm)
 	mfn := nth(0, mirRes)
@@ -2906,6 +3134,23 @@ func xaBeX64CompileFnRaSvTd(airLFn0 any, fnLblMap any, dataMap any, cmod any, fa
 	}
 }
 
+// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
+func xaBeX64CompileFnRaSvTd(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, td any, nogcFns any) any {
+	return xaBeX64CompileFnRaSvTdNhr(
+		airLFn0,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		target,
+		svM,
+		td,
+		nogcFns,
+		alSym("local"),
+	)
+}
+
 // Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 func xaBeX64CompileFnRaSv(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
 	return xaBeX64CompileFnRaSvTd(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nil, nil)
@@ -2957,11 +3202,11 @@ func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
 
 // Compile each function with the same module facts, while threading updated intern tables.
 // local
-func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, acc any) any {
+func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nogcFns any, nhrCtx any, acc any) any {
 	if (funcs == nil) {
 		return xaAirOk([]any{reverse(acc), cmod})
 	} else {
-		res := xaBeX64CompileFnWithFacts(
+		res := xaBeX64CompileFnWithFactsNhr(
 			alHead(funcs),
 			fnLblMap,
 			dataMap,
@@ -2971,6 +3216,7 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 			target,
 			svM,
 			nogcFns,
+			nhrCtx,
 		)
 		if alTruthy(xaAirErrP(res)) {
 			return res
@@ -2988,13 +3234,14 @@ func xaBeX64CompileModLoopFacts(funcs any, fnLblMap any, dataMap any, cmod any, 
 				target,
 				svM,
 				nogcFns,
+				nhrCtx,
 				alCons(fnIr, acc),
 			)
 		}
 	}
 }
 
-// Compute the GC facts once for all functions supplied to the module backend.
+// Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, acc any) any {
 	return xaBeX64CompileModLoopFacts(
 		funcs,
@@ -3006,6 +3253,7 @@ func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, 
 		target,
 		svM,
 		xaBeX64ComputeNogcFns(funcs),
+		xaBeX64MkNhrCtx(funcs, target),
 		acc,
 	)
 }
@@ -3497,11 +3745,11 @@ func xaBeX64JitInitProgramIr(cmod any, topFn any, fnLblMap any) any {
 
 // Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 // non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, nogcFns any, acc any) any {
+func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, nogcFns any, nhrCtx any, acc any) any {
 	if (funcs == nil) {
 		return alCons(reverse(acc), cmod)
 	} else {
-		res := xaBeX64CompileFnWithFacts(
+		res := xaBeX64CompileFnWithFactsNhr(
 			alHead(funcs),
 			fnLblMap,
 			dataMap,
@@ -3511,6 +3759,7 @@ func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fas
 			target,
 			nil,
 			nogcFns,
+			nhrCtx,
 		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
@@ -3529,6 +3778,7 @@ func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fas
 				o2PeepP,
 				target,
 				nogcFns,
+				nhrCtx,
 				alCons(opt, acc),
 			)
 		}
@@ -3562,6 +3812,7 @@ func xaBeX64JitParChunk(task any) any {
 		alAt(task, 7),
 		xaAirRaTargetX64(),
 		alAt(task, 8),
+		alAt(task, 9),
 		nil,
 	)
 	cm := alTail(r)
@@ -3579,7 +3830,7 @@ func xaBeX64JitParChunk(task any) any {
 }
 
 // Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, o2PeepP any, nogcFns any, acc any) any {
+func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, o2PeepP any, nogcFns any, nhrCtx any, acc any) any {
 	if (chunks == nil) {
 		return xaAirListToVec(reverse(acc))
 	} else {
@@ -3595,6 +3846,7 @@ func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, data
 			checkP,
 			o2PeepP,
 			nogcFns,
+			nhrCtx,
 			alCons([]any{
 				base,
 				alHead(chunks),
@@ -3605,6 +3857,7 @@ func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, data
 				checkP,
 				o2PeepP,
 				nogcFns,
+				nhrCtx,
 			}, acc),
 		)
 	}
@@ -3840,6 +4093,7 @@ func xaBeX64JitParCompileIrs(funcs any, n any, fnLblMap any, dataMap any, cmod0 
 		checkP,
 		o2PeepP,
 		xaBeX64ComputeNogcFns(funcs),
+		xaBeX64MkNhrCtx(funcs, xaAirRaTargetX64()),
 		nil,
 	)
 	resVec := pmapVec(xaBeX64JitParChunk, tasks)
@@ -3890,6 +4144,7 @@ func xaBeX64JitCompileIrs(funcs any, fnLblMap any, dataMap any, cmod any, fastRa
 			o2PeepP,
 			target,
 			xaBeX64ComputeNogcFns(funcs),
+			xaBeX64MkNhrCtx(funcs, target),
 			acc,
 		)
 	}

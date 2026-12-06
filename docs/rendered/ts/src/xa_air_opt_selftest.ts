@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 93 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1707,6 +1707,71 @@ function xaAirOptStW9aUnknownNoFoldP(): unknown {
   );
 }
 
+/**
+ * W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
+ * passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+ */
+// local
+function xaAirOptStW10bJoinDiamondP(): unknown {
+  const src = ("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) " + "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) " + "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) " + "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) " + "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) " + "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))");
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.eq") === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
+/**
+ * W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
+ * folds the loop param's fixnum tag test to true.
+ */
+// local
+function xaAirOptStW10bJoinLoopP(): unknown {
+  const src = ("(air-module w10b_lp (func f ((n i64)) -> (i64) (attrs (effects read trap)) " + "(block entry ((n i64)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) " + "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) " + "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) " + "(block step () (= (k1 i64) (l.sub k (i 1))) (= (e b1) (l.eq k1 (i 1))) " + "(= (p1 val) (l.fix.word (i 8))) (br e (hdr k1 p) (hdr k1 p1))) " + "(block done () (ret (i 1))) (block cold () (ret (i 0)))))");
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.and") === 0n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
+/**
+ * W10B negative: a loop header with a fixnum preheader but an unproven backedge MUST keep its fixnum tag check
+ * (verifying stale loop-header facts from sweep 1 are cleared on non-fix backedges).
+ */
+// local
+function xaAirOptStW10bBadBackedgeP(): unknown {
+  const src = ("(air-module w10b_neg1 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) " + "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) " + "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) " + "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) " + "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 u))) " + "(block done () (ret (i 1))) (block cold () (ret (i 0)))))");
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.eq") === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
+/** W10B negative: a loop header with swapped params (p1, p0) from (fix, unknown) MUST keep its fixnum tag check. */
+// local
+function xaAirOptStW10bSwapParamsP(): unknown {
+  const src = ("(air-module w10b_neg2 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) " + "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z u))) " + "(block hdr ((k i64) (p0 val) (p1 val)) (= (pb i64) (l.val.bits p0)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) " + "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) " + "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 p1 p0))) " + "(block done () (ret (i 1))) (block cold () (ret (i 0)))))");
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.eq") === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
 /** Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls. */
 // local
 function xaAirOptStFfiMvChecks(): unknown {
@@ -1744,7 +1809,11 @@ function xaAirOptStFfiMvChecks(): unknown {
     xaAirOptStCheck(xaAirOptStW9aNzUnconditionalP(), "w9a-nz-unconditional"),
     xaAirOptStCheck(xaAirOptStW9aFixTagFoldP(), "w9a-fix-tag-fold"),
     xaAirOptStCheck(xaAirOptStW9aNfixTagFoldP(), "w9a-nfix-tag-fold"),
-    xaAirOptStCheck(xaAirOptStW9aUnknownNoFoldP(), "w9a-unknown-no-fold")
+    xaAirOptStCheck(xaAirOptStW9aUnknownNoFoldP(), "w9a-unknown-no-fold"),
+    xaAirOptStCheck(xaAirOptStW10bJoinDiamondP(), "w10b-join-diamond-fix"),
+    xaAirOptStCheck(xaAirOptStW10bJoinLoopP(), "w10b-join-loop-fix"),
+    xaAirOptStCheck(xaAirOptStW10bBadBackedgeP(), "w10b-bad-backedge-kept"),
+    xaAirOptStCheck(xaAirOptStW10bSwapParamsP(), "w10b-swap-params-kept")
   ];
 }
 

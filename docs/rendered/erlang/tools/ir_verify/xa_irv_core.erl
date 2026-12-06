@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 13 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
--export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/3, xav_rslots_merge/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_amir_collect_code_lbls/2, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_collect_labels_loop/2, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
+-export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/3, xav_rslots_merge/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_amir_collect_code_lbls/2, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_collect_labels_loop/2, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_inst_vec/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -867,7 +867,14 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_bytes_u16be_at",
             "rt_b_bytes_u32be_at",
             "rt_b_fxmulhi",
+            "rt_b_bytes_byte",
+            "rt_b_bytes_find_non_ascii",
+            "rt_b_bytes_find_byte_in",
+            "rt_b_bytes_find_json_special",
+            "rt_b_bytes_skip_json_ws",
             "rt_w1d_strbuf_writable",
+            "rt_w1d_in_nursery",
+            "rt_w1d_vec_writable",
             "rt_b_i32_vec_ref",
             "rt_b_u8_vec_ref",
             "rt_b_u8_vec_find",
@@ -875,17 +882,41 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_nth",
             "rt_b_assoc",
             "rt_b_member",
+            "rt_b_map_get",
+            "rt_b_map_has",
             "rt_b_map_get_raw",
             "rt_b_map_has_raw",
+            "rt_b_map_get_sym_raw",
             "rt_b_map_has_sym_raw",
             "rt_map_get_str_range",
             "rt_b_string_eq_at",
             "rt_b_string_find",
+            "rt_b_slice_ref",
             "rt_b_slice_eq",
             "rt_str_range_eq",
             "rt_b_f64_eq",
             "rt_b_f64_lt",
             "rt_b_f64_gt",
+            "rt_f64_unbox",
+            "rt_f64_both",
+            "rt_big_cmp_abs",
+            "rt_crc32c_hw",
+            "rt_el_core",
+            "rt_ryu_ent_mv",
+            "rt_slice_chk",
+            "rt_sha256_blocks_shani",
+            "rt_ffi_find_json_special",
+            "rt_ffi_skip_json_ws",
+            "rt_ffi_span_eq",
+            "rt_ffi_copy_at",
+            "rt_ffi_memcpy",
+            "rt_ffi_read_u8",
+            "rt_ffi_write_u8",
+            "rt_ffi_write_i64",
+            "rt_ffi_write_f64",
+            "rt_ffi_scan_copy_json_str",
+            "rt_ffi_parse_i64_to",
+            "rt_ffi_parse_f64_to",
             "rt_val_to_i64",
             "rt_val_to_raw_i64",
             "rt_rem_slot",
@@ -898,6 +929,26 @@ xav_rt_strict_noalloc_set() ->
         ],
         #{}
     ).
+
+%% Decode an uncounted no-heap-regs `[rbp - 8]` tag `0x5A5A5A00 | (q12 << 4) | q13` into its 8-bit `(q12<<4)|q13`
+%% payload (with `q12`/`q13` in `{0, 2..6}`, at least one non-zero and distinct), or `0` for any other immediate.
+% -spec xav_amir_nhr_hdr_meta(integer()) -> integer().
+xav_amir_nhr_hdr_meta(Imm) ->
+    case (not ((Imm bsr 8) =:= 5921370)) of
+        true -> 0;
+        false ->
+            Q12 = ((Imm bsr 4) band 15),
+            Q13 = (Imm band 15),
+            Ok12 = ((Q12 =:= 0) orelse ((Q12 >= 2) andalso (Q12 =< 6))),
+            Ok13 = ((Q13 =:= 0) orelse ((Q13 >= 2) andalso (Q13 =< 6))),
+            case (al_truthy(Ok12) andalso
+                al_truthy(Ok13) andalso
+                ((Q12 > 0) orelse (Q13 > 0)) andalso
+                ((Q12 =:= 0) orelse (Q13 =:= 0) orelse (not (Q12 =:= Q13)))) of
+                true -> (Imm band 255);
+                false -> 0
+            end
+    end.
 
 %% Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
 % -spec xav_rt_rax_only_set() -> xai_str_set().

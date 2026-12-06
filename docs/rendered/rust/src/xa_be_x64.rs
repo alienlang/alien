@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1724,6 +1724,55 @@ pub fn xa_be_x64_map_saved_regs(regs: XaBeX64StrList, base_pos: i64, acc: XaBeX6
     }
 }
 
+/// Scan uncounted `(reg-name . rbp-off)` pairs to collect qword slot indices `q12`/`q13` (`(-off)/8` in 2..6).
+// local
+fn xa_be_x64_nhr_hdr_scan(pairs: Val, q12: Val, q13: Val) -> Val {
+    if pairs.is_none() {
+        if ((q12 == 0) && (q13 == 0)) {
+            0
+        } else {
+            (1515870720 | (al_wrap((q12 << 4)) | q13))
+        }
+    } else {
+        let p = head(pairs);
+        let rn = head(p);
+        let q = (al_wrap((0 - tail(p))) >> 3);
+        if (rn == "r12") {
+            if ((q >= 2) && (q <= 6)) {
+                xa_be_x64_nhr_hdr_scan(tail(pairs), q, q13)
+            } else {
+                panic!("{}", "x64: r12 save slot out of compact no-heap-regs range");
+            }
+        } else if (rn == "r13") {
+            if ((q >= 2) && (q <= 6)) {
+                xa_be_x64_nhr_hdr_scan(tail(pairs), q12, q)
+            } else {
+                panic!("{}", "x64: r13 save slot out of compact no-heap-regs range");
+            }
+        } else {
+            xa_be_x64_nhr_hdr_scan(tail(pairs), q12, q13)
+        }
+    }
+}
+
+/// Compute the uncounted `[rbp - 8]` header immediate: `0` normally, or `0x5A5A5A00 | (q12 << 4) | q13` when `r12`/`r13`
+/// are saved (skipped by GC since `>= 65536`; walked and cleared by `rt_restore_heap_regs` on error traps).
+pub fn xa_be_x64_nhr_hdr_tag(saved_raw_offs: Val) -> Val {
+    xa_be_x64_nhr_hdr_scan(saved_raw_offs, 0, 0)
+}
+
+/// True when a register name list contains either nursery heap register (`r12` or `r13`).
+// local
+fn xa_be_x64_has_heap_reg_p(regs: Val) -> Val {
+    if regs.is_none() {
+        None
+    } else if ((head(regs) == "r12") || (head(regs) == "r13")) {
+        true
+    } else {
+        xa_be_x64_has_heap_reg_p(tail(regs))
+    }
+}
+
 /// Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
 pub fn xa_be_x64_count_params_kinds(params: Val, gcnt: i64, fcnt: i64) -> XaBeX64I64Pair {
     if params.is_none() {
@@ -2402,6 +2451,11 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let saved_roots = xa_be_x64_extract_root_regs(xa_air_ra_res_saved_roots(ra_res), None);
     let k_roots = xa_list_len(saved_roots);
     let eff_counted = (if al_truthy(&(ra_counted)) { ra_counted } else { (max_stage > 0) });
+    let _nhr_chk = if (al_truthy(&(eff_counted)) && al_truthy(&(xa_be_x64_has_heap_reg_p(saved_roots)))) {
+        panic!("{}", "x64: r12/r13 cannot be allocated in a counted GC frame")
+    } else {
+        None
+    };
     let eff_ngc_ra = if al_truthy(&(eff_counted)) {
         (if al_truthy(&(ra_counted)) { ra_ngc } else { k_roots })
     } else {
@@ -2466,23 +2520,23 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let top_used = al_wrap((8 * al_wrap((1 + n_tot))));
     let saved_raw_regs = (if al_truthy(&(eff_counted)) { None } else { saved_roots });
     let n_saved_raw = xa_list_len(saved_raw_regs);
+    let saved_raw_offs = xa_be_x64_map_saved_regs(saved_raw_regs, top_used, None);
+    let pos_after_saved = al_wrap((top_used + al_wrap((8 * n_saved_raw))));
     let pos_after_16 = if (n16 > 0) {
         {
-            let first16 = xa_be_x64_align_up(top_used, 16);
+            let first16 = xa_be_x64_align_up(pos_after_saved, 16);
             al_wrap((first16 + al_wrap((16 * n16))))
         }
     } else {
-        top_used
+        pos_after_saved
     };
     let rmap0 = if (n16 > 0) {
-        xa_be_x64_map_16b_slots(s16, xa_be_x64_align_up(top_used, 16), HashMap::new())
+        xa_be_x64_map_16b_slots(s16, xa_be_x64_align_up(pos_after_saved, 16), HashMap::new())
     } else {
         HashMap::new()
     };
-    let saved_raw_offs = xa_be_x64_map_saved_regs(saved_raw_regs, pos_after_16, None);
-    let pos_after_saved = al_wrap((pos_after_16 + al_wrap((8 * n_saved_raw))));
-    let rmap1 = xa_be_x64_map_8b_slots(s8, pos_after_saved, rmap0);
-    let pos_after_8 = al_wrap((pos_after_saved + al_wrap((8 * n8))));
+    let rmap1 = xa_be_x64_map_8b_slots(s8, pos_after_16, rmap0);
+    let pos_after_8 = al_wrap((pos_after_16 + al_wrap((8 * n8))));
     let prof_off = (if prof_fid.is_none() { 0 } else { al_wrap((0 - al_wrap((pos_after_8 + 8)))) });
     let pos_after_prof = (if prof_fid.is_none() { pos_after_8 } else { al_wrap((pos_after_8 + 8)) });
     let tmp_base = xa_be_x64_align_up(pos_after_prof, 16);

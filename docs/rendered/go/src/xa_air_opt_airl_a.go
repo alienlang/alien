@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -124,6 +124,11 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alDel(m map[any]any, k any) map[any]any {
+	out := make(map[any]any, len(m))
+	for mk, mv := range m { if mk != k { out[mk] = mv } }
+	return out
+}
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Tag-0 & constant-i64 helpers
@@ -4646,39 +4651,118 @@ func xaAirOptLSbposRtFixRetP(rtn any) any {
 		alEqual(rtn, "rt_ffi_skip_json_ws"))
 }
 
+// True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
+// treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
+func xaAirOptLSbposOpIsFixP(opnd any, ptype any, fixV any) any {
+	return (alEq(xaAirVOpTag(opnd), alSym("var")) && alHas(fixV, xaAirVOpArg1(opnd)))
+}
+
 // True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
-// instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
-// runtime routine proven to always return a tagged fixnum on normal return.
-func xaAirOptLSbposDefAddsFixP(op any, ins any) any {
-	return alOr(
-		alEqual(op, "l.fix.word"),
-		func() any {
-			return alOr(
-				xaAirVHasFactP(xaAirInstFacts(ins), "fix"),
-				func() any {
-					return alAnd(
-						alEqual(op, "call.rt"),
-						func() any {
-							return func() any {
-								a0 := alHead(xaAirInstArgs(ins))
+// instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
+// or single-dst `call.rt` to a runtime routine proven to always return a tagged fixnum on normal return.
+func xaAirOptLSbposDefAddsFixP(op any, ins any, fixV any) any {
+	if alEqual(op, "l.fix.word") {
+		return true
+	} else if alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "fix")) {
+		return true
+	} else if alEqual(op, "h.const") {
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		return alAnd(
+			pairp(dsts),
+			func() any {
+				return alAnd(
+					(alTail(dsts) == nil),
+					func() any {
+						return alAnd(
+							pairp(args),
+							func() any {
 								return alAnd(
-									(!(a0 == nil)),
+									(alTail(args) == nil),
 									func() any {
 										return alAnd(
-											alEq(xaAirVOpTag(a0), alSym("imm-sym")),
+											alEqual(alStr(xaAirVDstType(alHead(dsts))), "val"),
 											func() any {
-												return xaAirOptLSbposRtFixRetP(alStr(xaAirVOpArg1(a0)))
+												return alAnd(
+													alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")),
+													func() any {
+														return xaAirLFixnumFits(xaAirVOpArg1(alHead(args)))
+													},
+												)
 											},
 										)
 									},
 								)
-							}()
-						},
-					)
-				},
-			)
-		},
-	)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if (alEqual(op, "h.refine") || alEqual(op, "h.copy") || alEqual(op, "l.copy")) {
+		args := xaAirInstArgs(ins)
+		return (pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+			alHas(fixV, xaAirVOpArg1(alHead(args))))
+	} else if alEqual(op, "l.select") {
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		return alAnd(
+			pairp(dsts),
+			func() any {
+				return alAnd(
+					(alTail(dsts) == nil),
+					func() any {
+						return alAnd(
+							pairp(args),
+							func() any {
+								return alAnd(
+									pairp(alTail(args)),
+									func() any {
+										return alAnd(
+											pairp(alTail(alTail(args))),
+											func() any {
+												return func() any {
+													dty := xaAirVDstType(alHead(dsts))
+													return alAnd(
+														alEqual(alStr(dty), "val"),
+														func() any {
+															return alAnd(
+																xaAirOptLSbposOpIsFixP(nth(1, args), dty, fixV),
+																func() any {
+																	return xaAirOptLSbposOpIsFixP(nth(2, args), dty, fixV)
+																},
+															)
+														},
+													)
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if alEqual(op, "call.rt") {
+		args := xaAirInstArgs(ins)
+		a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		return alAnd(
+			(!(a0 == nil)),
+			func() any {
+				return alAnd(
+					alEq(xaAirVOpTag(a0), alSym("imm-sym")),
+					func() any {
+						return xaAirOptLSbposRtFixRetP(alStr(xaAirVOpArg1(a0)))
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
 }
 
 // Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
@@ -4884,7 +4968,7 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
 		args := xaAirInstArgs(ins)
 		attrs := xaAirInstAttrs(ins)
-		fixV_2 := func() any { if ((!(d0 == nil)) && alTruthy(xaAirOptLSbposDefAddsFixP(op, ins))) { return alPut(fixV, d0, true) }; return fixV }()
+		fixV_2 := func() any { if ((!(d0 == nil)) && alTruthy(xaAirOptLSbposDefAddsFixP(op, ins, fixV))) { return alPut(fixV, d0, true) }; return fixV }()
 		if ((!(d0 == nil)) &&
 			alEqual(op, "call.rt") &&
 			pairp(args) &&
@@ -4996,72 +5080,225 @@ func xaAirOptLSbposXferInsts(insts any, i any, n any, sb any, posM any, posV any
 	}
 }
 
-// Refines a predecessor's exit state along the branch edge `p -> dst-b` when `bt != bf`.
-func xaAirOptLSbposEdgeState(outPair any, term any, blkidx any, info any, dstB any) any {
-	st := alHead(outPair)
-	sbEq2s := alTail(outPair)
-	if ((term == nil) || (!(alEqual(alStr(xaAirTermOp(term)), "br")))) {
+// Removes all block-parameter names in `params` from `fix-v` (conservative fallback for unmatched/mismatched edges).
+func xaAirOptLSbposDelParams(params any, fixV any) any {
+	if (params == nil) {
+		return fixV
+	} else {
+		pn := xaAirVParamName(alHead(params))
+		return xaAirOptLSbposDelParams(
+			alTail(params),
+			func() any { if alHas(fixV, pn) { return alDel(fixV, pn) }; return fixV }(),
+		)
+	}
+}
+
+// Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
+// clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
+func xaAirOptLSbposBindParamsLoop(params any, eargs any, oldFix any, curFix any) any {
+	if (params == nil) {
+		return curFix
+	} else {
+		p := alHead(params)
+		pn := xaAirVParamName(p)
+		pt := xaAirVParamType(p)
+		ok := alOr(
+			xaAirVHasFactP(xaAirVParamFacts(p), "fix"),
+			func() any {
+				return xaAirOptLSbposOpIsFixP(alHead(eargs), pt, oldFix)
+			},
+		)
+		nf := func() any { if alTruthy(ok) { return alPut(curFix, pn, true) }; return func() any { if alHas(curFix, pn) { return alDel(curFix, pn) }; return curFix }() }()
+		return xaAirOptLSbposBindParamsLoop(alTail(params), alTail(eargs), oldFix, nf)
+	}
+}
+
+// Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
+func xaAirOptLSbposWithEdgeParams(st any, bparams any, eargs any) any {
+	if (bparams == nil) {
 		return st
 	} else {
-		targs := xaAirTermArgs(term)
-		cOp := func() any { if pairp(targs) { return nth(0, targs) }; return nil }()
-		btOp := func() any { if (pairp(targs) && pairp(alTail(targs))) { return nth(1, targs) }; return nil }()
-		bfOp := func() any { if (pairp(targs) && pairp(alTail(targs)) && pairp(alTail(alTail(targs)))) { return nth(2, targs) }; return nil }()
-		bt := func() any { if alEq(xaAirVOpTag(btOp), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(btOp)) }; return nil }()
-		bf := func() any { if alEq(xaAirVOpTag(bfOp), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(bfOp)) }; return nil }()
-		if ((!(alEq(xaAirVOpTag(cOp), alSym("var")))) || (bt == nil) || (bf == nil) || (bt == bf)) {
-			return st
-		} else {
-			cn := xaAirVOpArg1(cOp)
-			sb := nth(0, st)
-			posM := nth(1, st)
-			posV := nth(2, st)
-			nzV := nth(3, st)
-			fixV := nth(4, st)
-			vbM := nth(2, info)
-			fixM := nth(3, info)
-			gt0M := nth(5, info)
-			if (dstB == bf) {
-				if alHas(sbEq2s, cn) {
-					return []any{true, posM, posV, nzV, fixV}
-				} else {
-					return st
-				}
-			} else if (dstB == bt) {
-				gv := alGet(gt0M, cn)
-				gp := func() any { if (gv == nil) { return nil }; return alGet(vbM, gv) }()
-				pos1 := func() any { if (gv == nil) { return posM }; return alPut(posM, gv, true) }()
-				pv1 := func() any { if (gp == nil) { return posV }; return alPut(posV, gp, true) }()
-				nz1 := func() any { if (gp == nil) { return nzV }; return alPut(nzV, gp, true) }()
-				fp := alGet(fixM, cn)
-				fx1 := func() any { if (fp == nil) { return fixV }; return alPut(fixV, fp, true) }()
-				return []any{sb, pos1, pv1, nz1, fx1}
-			} else {
-				return st
-			}
+		oldFx := nth(4, st)
+		newFx := func() any { if (xaListLen(bparams) == xaListLen(eargs)) { return xaAirOptLSbposBindParamsLoop(bparams, eargs, oldFx, oldFx) }; return xaAirOptLSbposDelParams(bparams, oldFx) }()
+		return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), newFx}
+	}
+}
+
+// Conservatively clears all `bparams` from `st`'s `fix-v` when no matching edge-argument list is available.
+func xaAirOptLSbposClearEdgeParams(st any, bparams any) any {
+	if (bparams == nil) {
+		return st
+	} else {
+		return []any{
+			nth(0, st),
+			nth(1, st),
+			nth(2, st),
+			nth(3, st),
+			xaAirOptLSbposDelParams(bparams, nth(4, st)),
 		}
 	}
 }
 
+// Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`.
+func xaAirOptLSbposBrArmState(outPair any, cOp any, isTrueP any, bt any, bf any, info any) any {
+	st := alHead(outPair)
+	sbEq2s := alTail(outPair)
+	if ((!(alEq(xaAirVOpTag(cOp), alSym("var")))) || (bt == nil) || (bf == nil) || (bt == bf)) {
+		return st
+	} else {
+		cn := xaAirVOpArg1(cOp)
+		sb := nth(0, st)
+		posM := nth(1, st)
+		posV := nth(2, st)
+		nzV := nth(3, st)
+		fixV := nth(4, st)
+		vbM := nth(2, info)
+		fixM := nth(3, info)
+		gt0M := nth(5, info)
+		if (!alTruthy(isTrueP)) {
+			if alHas(sbEq2s, cn) {
+				return []any{true, posM, posV, nzV, fixV}
+			} else {
+				return st
+			}
+		} else {
+			gv := alGet(gt0M, cn)
+			gp := func() any { if (gv == nil) { return nil }; return alGet(vbM, gv) }()
+			pos1 := func() any { if (gv == nil) { return posM }; return alPut(posM, gv, true) }()
+			pv1 := func() any { if (gp == nil) { return posV }; return alPut(posV, gp, true) }()
+			nz1 := func() any { if (gp == nil) { return nzV }; return alPut(nzV, gp, true) }()
+			fp := alGet(fixM, cn)
+			fx1 := func() any { if (fp == nil) { return fixV }; return alPut(fixV, fp, true) }()
+			return []any{sb, pos1, pv1, nz1, fx1}
+		}
+	}
+}
+
+// Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
+func xaAirOptLSbposMeetSwEdges(sargs any, st any, blkidx any, dstB any, bparams any, acc any, hitP any) any {
+	if (sargs == nil) {
+		return alCons(acc, hitP)
+	} else {
+		a := alHead(sargs)
+		tag := xaAirVOpTag(a)
+		bref := func() any {
+			if alEq(tag, alSym("blk-ref")) {
+				return a
+			} else if alEq(tag, alSym("sw-arm")) {
+				return xaAirVOpArg2(a)
+			} else {
+				return nil
+			}
+		}()
+		if ((!(bref == nil)) &&
+			alEq(xaAirVOpTag(bref), alSym("blk-ref")) &&
+			alEqual(alGet(blkidx, xaAirVOpArg1(bref)), dstB)) {
+			return xaAirOptLSbposMeetSwEdges(
+				alTail(sargs),
+				st,
+				blkidx,
+				dstB,
+				bparams,
+				xaAirOptLSbposMeet(acc, xaAirOptLSbposWithEdgeParams(st, bparams, xaAirVOpArg2(bref))),
+				true,
+			)
+		} else {
+			return xaAirOptLSbposMeetSwEdges(alTail(sargs), st, blkidx, dstB, bparams, acc, hitP)
+		}
+	}
+}
+
+// Meets every outgoing CFG edge from one predecessor `term` targeting `dst-b`, refining branch guards before
+// binding `bparams` from each edge's argument list (handling multi-edge `br`/`switch` joins soundly).
+func xaAirOptLSbposMeetPredEdges(outPair any, term any, blkidx any, info any, dstB any, bparams any, acc any) any {
+	st := alHead(outPair)
+	top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	if (alEqual(top, "jump") &&
+		pairp(targs) &&
+		alEq(xaAirVOpTag(alHead(targs)), alSym("blk-ref")) &&
+		alEqual(alGet(blkidx, xaAirVOpArg1(alHead(targs))), dstB)) {
+		return xaAirOptLSbposMeet(acc, xaAirOptLSbposWithEdgeParams(st, bparams, xaAirVOpArg2(alHead(targs))))
+	} else if (alEqual(top, "br") && pairp(targs) && pairp(alTail(targs)) && pairp(alTail(alTail(targs)))) {
+		cOp := nth(0, targs)
+		btOp := nth(1, targs)
+		bfOp := nth(2, targs)
+		bt := func() any { if alEq(xaAirVOpTag(btOp), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(btOp)) }; return nil }()
+		bf := func() any { if alEq(xaAirVOpTag(bfOp), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(bfOp)) }; return nil }()
+		hitT := alEqual(bt, dstB)
+		hitF := alEqual(bf, dstB)
+		acc1 := func() any {
+			if alTruthy(hitT) {
+				return xaAirOptLSbposMeet(
+					acc,
+					xaAirOptLSbposWithEdgeParams(
+						xaAirOptLSbposBrArmState(outPair, cOp, true, bt, bf, info),
+						bparams,
+						xaAirVOpArg2(btOp),
+					),
+				)
+			} else {
+				return acc
+			}
+		}()
+		acc2 := func() any {
+			if alTruthy(hitF) {
+				return xaAirOptLSbposMeet(
+					acc1,
+					xaAirOptLSbposWithEdgeParams(
+						xaAirOptLSbposBrArmState(outPair, cOp, nil, bt, bf, info),
+						bparams,
+						xaAirVOpArg2(bfOp),
+					),
+				)
+			} else {
+				return acc1
+			}
+		}()
+		if (alTruthy(hitT) || alTruthy(hitF)) {
+			return acc2
+		} else {
+			return xaAirOptLSbposMeet(acc, xaAirOptLSbposClearEdgeParams(st, bparams))
+		}
+	} else if (alEqual(top, "switch") && pairp(targs)) {
+		r := xaAirOptLSbposMeetSwEdges(alTail(targs), st, blkidx, dstB, bparams, acc, nil)
+		if alTruthy(alTail(r)) {
+			return alHead(r)
+		} else {
+			return xaAirOptLSbposMeet(acc, xaAirOptLSbposClearEdgeParams(st, bparams))
+		}
+	} else {
+		return xaAirOptLSbposMeet(acc, xaAirOptLSbposClearEdgeParams(st, bparams))
+	}
+}
+
 // Meets incoming edge states from predecessor list `ps` into accumulator `acc` (`'top` until a visited pred is seen).
-func xaAirOptLSbposMeetPreds(ps any, dstB any, blocks any, outM any, blkidx any, info any, acc any) any {
+func xaAirOptLSbposMeetPreds(ps any, dstB any, bparams any, blocks any, outM any, blkidx any, info any, acc any) any {
 	if (ps == nil) {
 		return acc
 	} else {
 		p := alHead(ps)
 		op := alGet(outM, p)
 		if (op == nil) {
-			return xaAirOptLSbposMeetPreds(alTail(ps), dstB, blocks, outM, blkidx, info, acc)
+			return xaAirOptLSbposMeetPreds(alTail(ps), dstB, bparams, blocks, outM, blkidx, info, acc)
 		} else {
-			es := xaAirOptLSbposEdgeState(op, xaAirBlkTerm(alVecRef(blocks, p)), blkidx, info, dstB)
 			return xaAirOptLSbposMeetPreds(
 				alTail(ps),
 				dstB,
+				bparams,
 				blocks,
 				outM,
 				blkidx,
 				info,
-				xaAirOptLSbposMeet(acc, es),
+				xaAirOptLSbposMeetPredEdges(
+					op,
+					xaAirBlkTerm(alVecRef(blocks, p)),
+					blkidx,
+					info,
+					dstB,
+					bparams,
+					acc,
+				),
 			)
 		}
 	}
@@ -5080,11 +5317,12 @@ func xaAirOptLSbposSolveRpo(rpo any, blocks any, preds any, blkidx any, info any
 	} else {
 		b := alHead(rpo)
 		ps := alGet(preds, b)
+		bparams := func() any { if (b == 0) { return nil }; return xaAirBlkParams(alVecRef(blocks, b)) }()
 		stIn0 := func() any {
 			if ((b == 0) || alEq(ps, alSym("handler")) || (ps == nil)) {
 				return initBot
 			} else {
-				m := xaAirOptLSbposMeetPreds(ps, b, blocks, outM, blkidx, info, alSym("top"))
+				m := xaAirOptLSbposMeetPreds(ps, b, bparams, blocks, outM, blkidx, info, alSym("top"))
 				if alEq(m, alSym("top")) {
 					return initBot
 				} else {
@@ -5092,7 +5330,6 @@ func xaAirOptLSbposSolveRpo(rpo any, blocks any, preds any, blkidx any, info any
 				}
 			}
 		}()
-		bparams := func() any { if (b == 0) { return nil }; return xaAirBlkParams(alVecRef(blocks, b)) }()
 		stIn := func() any {
 			if (bparams == nil) {
 				return stIn0
@@ -5142,7 +5379,7 @@ func xaAirOptLSbposSolveRpo(rpo any, blocks any, preds any, blkidx any, info any
 	}
 }
 
-// Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
+// Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
 func xaAirOptLSbposFixpoint(iter any, maxIter any, rpo any, blocks any, preds any, blkidx any, info any, initBot any, inM any, outM any) any {
 	if (iter >= maxIter) {
 		return nil
@@ -5199,7 +5436,7 @@ func xaAirOptLSbposRwInsts(insts any, i any, n any, sb any, posM any, posV any, 
 		attrs := xaAirInstAttrs(ins)
 		zeroM := nth(1, info)
 		vbM := nth(2, info)
-		fixV_2 := func() any { if ((!(d0 == nil)) && alTruthy(xaAirOptLSbposDefAddsFixP(op, ins))) { return alPut(fixV, d0, true) }; return fixV }()
+		fixV_2 := func() any { if ((!(d0 == nil)) && alTruthy(xaAirOptLSbposDefAddsFixP(op, ins, fixV))) { return alPut(fixV, d0, true) }; return fixV }()
 		if ((!(d0 == nil)) &&
 			alTruthy(sb) &&
 			alEqual(op, "l.eq") &&
@@ -5458,7 +5695,7 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 				initBot := xaAirOptLSbposBotInit(initFixV)
 				inM := xaAirOptLSbposFixpoint(
 					0,
-					8,
+					12,
 					rpo,
 					blocks,
 					preds,

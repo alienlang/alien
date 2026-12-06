@@ -8498,6 +8498,153 @@ function xavAirNegGroup38() {
       [1n, 0n, 7n],
       [182n, 0n, 33n],
       [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w10-nhr-unsaved-r12",
+      "xfn_w10_677",
+      0n,
+      true,
+      [0n, "xfn_w10_677"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1515870755n],
+      [12n, 4n, 24n],
+      [4n, 12n, 42n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w10-nhr-wrong-slot",
+      "xfn_w10_678",
+      0n,
+      true,
+      [0n, "xfn_w10_678"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1515870800n],
+      [12n, 4n, 40n],
+      [3n, 5n, -16n, 12n],
+      [4n, 12n, 42n],
+      [2n, 12n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w10-nhr-dirty-r12-ret",
+      "xfn_w10_679",
+      0n,
+      true,
+      [0n, "xfn_w10_679"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1515870755n],
+      [12n, 4n, 24n],
+      [3n, 5n, -16n, 12n],
+      [4n, 12n, 42n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w10-nhr-dirty-r13-ret",
+      "xfn_w10_680",
+      0n,
+      true,
+      [0n, "xfn_w10_680"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1515870755n],
+      [12n, 4n, 24n],
+      [3n, 5n, -24n, 13n],
+      [4n, 13n, 99n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w10-nhr-alloc-call",
+      "xfn_w10_681",
+      0n,
+      true,
+      [0n, "xfn_w10_681"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1515870755n],
+      [12n, 4n, 24n],
+      [3n, 5n, -16n, 12n],
+      [3n, 5n, -24n, 13n],
+      [4n, 12n, 42n],
+      [9n, "rt_alloc"],
+      [2n, 12n, 5n, -16n],
+      [2n, 13n, 5n, -24n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    cons(
+      "air-mir-neg-w10-nhr-user-call",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w10_682",
+            0n,
+            32n,
+            true,
+            [
+              [0n, "xfn_w10_682"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870755n],
+              [12n, 4n, 24n],
+              [3n, 5n, -16n, 12n],
+              [3n, 5n, -24n, 13n],
+              [4n, 12n, 42n],
+              [9n, "xfn_w10_alloc"],
+              [2n, 12n, 5n, -16n],
+              [2n, 13n, 5n, -24n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_w10_alloc",
+            1n,
+            32n,
+            true,
+            [
+              [0n, "xfn_w10_alloc"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1n],
+              [20n, 7n],
+              [4n, 7n, 24n],
+              [9n, "rt_alloc"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w10-nhr-trap-before-save",
+      "xfn_w10_683",
+      0n,
+      true,
+      [0n, "xfn_w10_683"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1515870755n],
+      [12n, 4n, 24n],
+      [9n, "rt_err_type"]
     )
   ];
 }

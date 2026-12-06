@@ -250,17 +250,18 @@ xa_be_x64_emit_prologue_opts(FnLbl, Aliases, NoguardP, Fr, St) ->
                 false -> St4
             end,
             xa_be_x64_emit_prof_entry(Fr, St5);
-            false -> St2_1 = begin
+            false -> Sraw = xa_be_x64_fr_saved_raw_offs(Fr),
+            St2_1 = begin
                 _Th1_1 = St1,
                 _Th2_1 = xa_be_x64_emit([18, 5], _Th1_1),
                 _Th3_1 = xa_be_x64_emit([1, 5, 4], _Th2_1),
-                xa_be_x64_emit([20, 0], _Th3_1)
+                xa_be_x64_emit([20, xa_be_x64_nhr_hdr_tag(Sraw)], _Th3_1)
             end,
             _Th1_2 = case (RawSub > 0) of
                 true -> xa_be_x64_emit([12, 4, RawSub], St2_1);
                 false -> St2_1
             end,
-            _Th2_2 = xa_be_x64_save_raw_roots(xa_be_x64_fr_saved_raw_offs(Fr), _Th1_2),
+            _Th2_2 = xa_be_x64_save_raw_roots(Sraw, _Th1_2),
             xa_be_x64_emit_prof_entry(Fr, _Th2_2)
         end
     end.

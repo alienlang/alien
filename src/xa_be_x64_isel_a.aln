@@ -210,12 +210,13 @@
                      st4)))
          (xa-be-x64-emit-prof-entry fr st5)))
       (t
-       (let ((st2 (->> st1
-                    (xa-be-x64-emit (list 18 5))
-                    (xa-be-x64-emit (list 1 5 4))
-                    (xa-be-x64-emit (list 20 0)))))
+       (let* ((sraw (xa-be-x64-fr-saved-raw-offs fr))
+              (st2 (->> st1
+                     (xa-be-x64-emit (list 18 5))
+                     (xa-be-x64-emit (list 1 5 4))
+                     (xa-be-x64-emit (list 20 (xa-be-x64-nhr-hdr-tag sraw))))))
          (->> (if (fx> raw-sub 0) (xa-be-x64-emit (list 12 4 raw-sub) st2) st2)
-           (xa-be-x64-save-raw-roots (xa-be-x64-fr-saved-raw-offs fr))
+           (xa-be-x64-save-raw-roots sraw)
            (xa-be-x64-emit-prof-entry fr)))))))
 
 ;; Emit the standard guarded prologue with no extra entry aliases.

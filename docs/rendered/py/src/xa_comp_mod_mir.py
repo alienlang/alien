@@ -1,5 +1,11 @@
-# [Alien pure view (python) | 71 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 72 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -128,20 +134,24 @@ def xa_dump_air_lean_o2_to(forms, out_path):
     _ = write_file(out_path, src)
     return "OK"
 
-# Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
-def xa_air_compile_fns_tgt_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst, target):
+# Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`.
+# local
+def xa_air_compile_fns_tgt_facts_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst, target, nogc_fns, nhr_ctx):
     if (funcs is None):
         return cons(cmod, sst)
     else:
         afn = head(funcs)
-        res = xa_be_x64_compile_fn_with_tgt(
+        res = xa_be_x64_compile_fn_with_facts_nhr(
             afn,
             fn_lbl_map,
             data_map,
             cmod,
             fast_ra_p,
             al_bool((not (xa_cmod_sandbox_p(cmod) is None))),
-            target
+            target,
+            None,
+            nogc_fns,
+            nhr_ctx
         )
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
@@ -151,26 +161,33 @@ def xa_air_compile_fns_tgt_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, ss
             new_cmod = nth(1, payload)
             opt = xa_peephole_for_mod(ir_list, new_cmod)
             nsst = xa_stream_add_fn_ir(opt, 4194304, sst)
-            return xa_air_compile_fns_tgt_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, fast_ra_p, nsst, target)
+            return xa_air_compile_fns_tgt_facts_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, fast_ra_p, nsst, target, nogc_fns, nhr_ctx)
+
+# Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
+def xa_air_compile_fns_tgt_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst, target):
+    return xa_air_compile_fns_tgt_facts_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst, target, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, target))
 
 # Sequentially compile AIR-L functions using the default x86-64 RA target.
 def xa_air_compile_fns_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst):
     return xa_air_compile_fns_tgt_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst, xa_air_ra_target_x64())
 
 # Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list.
-def xa_air_par_compile_chunk_loop(funcs, fn_lbl_map, data_map, mod, fast_ra_p, sst, sdefs, target):
+def xa_air_par_compile_chunk_loop(funcs, fn_lbl_map, data_map, mod, fast_ra_p, sst, sdefs, target, nogc_fns, nhr_ctx):
     if (funcs is None):
         return [mod, sst, sdefs]
     else:
         afn = head(funcs)
-        res = xa_be_x64_compile_fn_with_tgt(
+        res = xa_be_x64_compile_fn_with_facts_nhr(
             afn,
             fn_lbl_map,
             data_map,
             mod,
             fast_ra_p,
             al_bool((not (xa_cmod_sandbox_p(mod) is None))),
-            target
+            target,
+            None,
+            nogc_fns,
+            nhr_ctx
         )
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
@@ -186,7 +203,7 @@ def xa_air_par_compile_chunk_loop(funcs, fn_lbl_map, data_map, mod, fast_ra_p, s
             streamed = xa_par_stream_fn(opt, sst, sdefs)
             nsst = head(streamed)
             nsdefs = tail(streamed)
-            return xa_air_par_compile_chunk_loop(tail(funcs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), fast_ra_p, nsst, nsdefs, target)
+            return xa_air_par_compile_chunk_loop(tail(funcs), fn_lbl_map, data_map, xa_par_reset_code(new_mod), fast_ra_p, nsst, nsdefs, target, nogc_fns, nhr_ctx)
 
 # Parallel x86-64 AIR codegen worker producing a 16-byte-aligned packed `i64-vec` chunk, relocations, and interned literals.
 def xa_air_par_compile_chunk(task):
@@ -196,6 +213,9 @@ def xa_air_par_compile_chunk(task):
     fn_lbl_map = nth(3, task)
     data_map = nth(4, task)
     fast_ra_p = nth(5, task)
+    facts = nth(6, task)
+    nogc_fns = (head(facts) if pairp(facts) else None)
+    nhr_ctx = (tail(facts) if pairp(facts) else sym("local"))
     m0 = xa_cmod_upd(
         mod1b,
         _code,
@@ -218,7 +238,7 @@ def xa_air_par_compile_chunk(task):
         None
     )
     target = xa_air_ra_target_x64()
-    res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target)
+    res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target, nogc_fns, nhr_ctx)
     mf = head(res)
     csst = nth(1, res)
     sdefs = nth(2, res)
@@ -284,7 +304,9 @@ def xa_air_par_compile_fns(funcs, mod_data, fn_lbl_map, data_map, cmod, fast_ra_
         cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
         nworkers = 8
         id0 = xa_cmod_xcmid(cmodp)
-        tasks = xa_air_split_chunks_rr(funcs, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, fast_ra_p, None)
+        tgt0 = xa_air_ra_target_x64()
+        facts = cons(xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, tgt0))
+        tasks = xa_air_split_chunks_rr(funcs, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, fast_ra_p, facts)
         res_vec = pmap_vec(xa_air_par_compile_chunk, tasks)
         pos0 = head(sst0)
         pad0 = xa_align16_pad(pos0)

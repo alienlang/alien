@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
@@ -673,14 +676,42 @@ func xaBeX64EmitX64CMain(entryFnLbl any, nurseryBytes any) any {
 	return xaAppendFast(a1, a2)
 }
 
-// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-func xaBeX64CompileFnTdNogc(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any, nogcFns any) any {
+// Compile one AIR-L function to x86-64 IR with explicit RA target, target descriptor td, nogc set, and no-heap-regs context.
+func xaBeX64CompileFnTdNhr(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any, nogcFns any, nhrCtx any) any {
 	wideSite := xaBeX64WideAbiSite(fn)
 	if (wideSite == nil) {
-		return xaBeX64CompileFnRaSvTd(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt, nil, td, nogcFns)
+		return xaBeX64CompileFnRaSvTdNhr(
+			fn,
+			fnLblMap,
+			dataMap,
+			cmod,
+			fastRaP,
+			checkP,
+			raTgt,
+			nil,
+			td,
+			nogcFns,
+			nhrCtx,
+		)
 	} else {
 		return xaAirErr(alCat("x64 SIMD: 256-bit vector crosses a function boundary as ", alCat(wideSite, alCat(" in ", alStr(xaAirFnName(fn))))))
 	}
+}
+
+// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+func xaBeX64CompileFnTdNogc(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any, nogcFns any) any {
+	return xaBeX64CompileFnTdNhr(
+		fn,
+		fnLblMap,
+		dataMap,
+		cmod,
+		fastRaP,
+		checkP,
+		raTgt,
+		td,
+		nogcFns,
+		alSym("local"),
+	)
 }
 
 // Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.

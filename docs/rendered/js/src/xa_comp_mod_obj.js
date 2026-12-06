@@ -422,23 +422,23 @@ function xaObjPickEntryLbl(fnLblMap) {
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod. */
 // local
-function xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, nogc, acc) {
+function xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, nogc, nhrCtx, acc) {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnTdNogc(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td, nogc);
+    const res = xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td, nogc, nhrCtx);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
-      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, nogc, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
+      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, nogc, nhrCtx, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
     }
   }
 }
 
-/** Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts. */
+/** Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts. */
 function xaObjX64CompileFnsTd(funcs, fnLblMap, dataMap, cmod, raTgt, td, acc) {
-  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, xaBeX64ComputeNogcFns(funcs), acc);
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), acc);
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */

@@ -2543,6 +2543,7 @@ xa_air_rt_core_vec_io_part_4() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             [
                 'let',
                 [[av, i64, ['ptr->i64', argv]], [i, i64, 0]],
