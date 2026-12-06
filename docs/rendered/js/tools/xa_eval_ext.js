@@ -3566,6 +3566,7 @@ function xaeDispatchBuiltinD(bname, argVals, genv, d) {
       return [xaeBMapPut(argVals, genv), genv];
     }
     case sym("numberp"):
+    case sym("integerp"):
     {
       return [xaeBNumberp(argVals, genv), genv];
     }
@@ -28158,6 +28159,7 @@ function xaeDispatchPure1(bname, argVals, genv) {
       return xaeBStringp(argVals, genv);
     }
     case sym("numberp"):
+    case sym("integerp"):
     {
       return xaeBNumberp(argVals, genv);
     }
@@ -28802,6 +28804,7 @@ function xaeMakeEnvEx(isChild) {
     sym("symbolp"),
     sym("stringp"),
     sym("numberp"),
+    sym("integerp"),
     sym("fixnump"),
     sym("functionp"),
     sym("eq"),

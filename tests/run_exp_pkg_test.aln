@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -22,9 +22,11 @@
 ;;;   prop  exp.prop property-testing suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
 ;;;         compile checks of exp.prop and its JSON/xa-try adapters, and the live tools/scripts/alien-prop.aln smoke
 ;;;         test (tests/exp_prop_cli_test.aln).
-;;;   regex exp.regex suite (--strict-types --caps none), its AArch64 -O2 build under qemu-aarch64 ([SKIP] without it),
-;;;         the ReDoS wall-clock guard (tests/exp_regex_redos_test.aln, --caps io) and the replace-all/escape heap
-;;;         bound (tests/exp_regex_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB)
+;;;   regex exp.regex suite and the differential corpus suite pinned to the previous engine's results
+;;;         (tests/exp_regex_diff_test.aln) (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64,
+;;;         [SKIP] without it), the ReDoS and DFA throughput wall-clock guards (tests/exp_regex_redos_test.aln,
+;;;         tests/exp_regex_perf_time.aln, --caps io) and the replace-all/escape heap bound
+;;;         (tests/exp_regex_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB)
 ;;;   deflate  exp.deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), a zero-caps compile check of exp.deflate, compression ratios on real files passed with
 ;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/exp_deflate_bomb_time.aln, < 5 ms).
@@ -81,6 +83,8 @@
 ;;;   sketch   exp.sketch strict pure suite, AArch64 and native throughput/size rejection gates.
 ;;;   mime     exp.mime pure media types, Accept, Content-Disposition, multipart/form-data and Quoted-Printable suite
 ;;;         (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the native 50k-op and bomb gates.
+;;;   cron     exp.cron pure Vixie/Quartz cron and RFC 5545 RRULE engine (--strict-types --caps none), AArch64 -O2 under
+;;;         qemu-aarch64, and the 100k pair, <1 ms bomb, <30 ms per-search budget and <600 ms 100k-listing gates.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -575,31 +579,38 @@
     (run-marker-check repo-dir "exp_prop_cli live tools/scripts/alien-prop.aln smoke"
       (list alien "-O1" "--lib-dir" "lib" "--file" "tests/exp_prop_cli_test.aln" "--run" "main") nil "PROP_CLI_TESTS_PASSED ")))
 
-;; Builds the exp.regex suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
-(def run-regex-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+;; Builds the exp.regex suite file (reported as label, passing on marker) for AArch64 at -O2 and runs it under
+;; qemu-aarch64, or prints [SKIP] without qemu.
+(def run-regex-a64 (repo-dir alien tmp-dir label file marker tally) (!io !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
       (progn
-        (print "[SKIP] exp_regex aarch64 -O2: qemu-aarch64 not found")
+        (print (cat "[SKIP] " label " aarch64 -O2: qemu-aarch64 not found"))
         tally)
-      (let* ((bin (sh/path-join tmp-dir "exp_regex_a64"))
-             (t1 (run-marker-check repo-dir "exp_regex build aarch64 -O2"
+      (let* ((bin (sh/path-join tmp-dir (cat label "_a64")))
+             (t1 (run-marker-check repo-dir (cat label " build aarch64 -O2")
                    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-                         "tests/exp_regex_test.aln" "--bin" bin)
+                         file "--bin" bin)
                    nil nil tally)))
         (if (sh/file-p bin)
-          (run-marker-check repo-dir "exp_regex aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
-            "ALL_TESTS_PASSED" t1)
+          (run-marker-check repo-dir (cat label " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
+            marker t1)
           t1)))))
 
-;; Section regex: the exp.regex suite in every mode and on AArch64, plus the ReDoS timing guard in every mode.
+;; Section regex: the exp.regex suite and the differential corpus suite in every mode and on AArch64, the ReDoS and
+;; throughput timing guards in every mode, and the replacement and escaping heap bounds.
 (def run-regex (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "exp_regex --strict-types --caps none" "tests/exp_regex_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-regex-a64 repo-dir alien tmp-dir)
+    (run-regex-a64 repo-dir alien tmp-dir "exp_regex" "tests/exp_regex_test.aln" "ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "exp_regex_diff --strict-types --caps none" "tests/exp_regex_diff_test.aln"
+      (list "--strict-types" "--caps" "none") "REGEX_DIFF_OK" (all-modes))
+    (run-regex-a64 repo-dir alien tmp-dir "exp_regex_diff" "tests/exp_regex_diff_test.aln" "REGEX_DIFF_OK")
     (run-modes repo-dir alien "exp_regex_redos --strict-types --caps io" "tests/exp_regex_redos_test.aln"
       (list "--strict-types" "--caps" "io") "REDOS_OK" (all-modes))
+    (run-modes repo-dir alien "exp_regex_perf --strict-types --caps io" "tests/exp_regex_perf_time.aln"
+      (list "--strict-types" "--caps" "io") "REGEX_PERF_OK" (all-modes))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_regex_mem" "tests/exp_regex_mem_test.aln"
       (list "--strict-types" "--caps" "none") (regex-mem-cases) "REGEX_MEM_OK" 100663296 (list 'o1 'o2))))
 
@@ -1163,7 +1174,10 @@
         "--bin" (sh/path-join tmp-dir "xml_core")) nil nil)
     (run-modes repo-dir alien "exp_xml --strict-types --caps none" "tests/exp_xml_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_xml r50 VersionNum 1.x and attribute node budget" "tests/exp_xml_r50_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "XML_R50_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_xml" "tests/exp_xml_test.aln")
+    (run-pure-a64 repo-dir alien tmp-dir "exp_xml_r50" "tests/exp_xml_r50_regress_test.aln")
     (run-modes-call repo-dir alien "exp_xml hard allocation ceilings" "tests/exp_xml_test.aln"
       (list "--strict-types" "--caps" "none") "main-caps" nil "XML_CAPS_OK" (list 'o2))
     (run-modes repo-dir alien "exp_xml 100k elements in <100 ms" "tests/exp_xml_scale_test.aln"
@@ -1333,6 +1347,19 @@
     (run-modes repo-dir alien "exp_mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/exp_mime_scale_test.aln"
       (list "--strict-types" "--caps" "io") "MIME_SCALE_OK" (list 'o2))))
 
+;; Section cron: zero-caps compile check of exp.cron, its pure suite across all modes and AArch64, and the scale gate
+;; (100k cron-next + 100k rrule-next, impossible-date / huge-interval / 64 MiB bombs < 1 ms, step-budget worst cases).
+(def run-cron ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.cron compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/cron.aln"
+            "--bin" (sh/path-join tmp-dir "cron_core")) nil nil)
+    (run-modes repo-dir alien "exp_cron --strict-types --caps none" "tests/exp_cron_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_cron" "tests/exp_cron_test.aln")
+    (run-modes repo-dir alien "exp_cron_scale 100k pairs <300 ms, bombs <1 ms, budget cases <30 ms, 100k listings <600 ms" "tests/exp_cron_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "CRON_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1373,8 +1400,9 @@
          (t34 (if (or all-p (equal section "dns")) (run-dns repo-dir alien tmp-dir t33) t33))
          (t35 (if (or all-p (equal section "graphql")) (run-graphql repo-dir alien tmp-dir t34) t34))
          (t36 (if (or all-p (equal section "asn1")) (run-asn1 repo-dir alien tmp-dir t35) t35))
-         (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36) t36)))
-    (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37)))
+         (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36) t36))
+         (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37)))
+    (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t38) t38)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1382,9 +1410,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 9 structs | 106 effectful]
+// [Alien pure view (rust) | 189 fns, 9 structs | 102 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -26,6 +26,8 @@ pub mod acr_http {
     use acr_supervisor as sup;
 
     use acr_tls as tls;
+
+    use acr_http_tls_buf::*;
 
     /// Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
     /// detail), and rest the bytes already buffered past them.
@@ -1472,70 +1474,24 @@ pub mod acr_http {
         }
     }
 
-    /// Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
+    /// Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
     // local
-    // !caps: !io
-    fn tls_chunk_deadline(timeout_ms: i64) -> i64 {
-        if (timeout_ms < 0) {
-            -1
+    fn tls_header_split(conn: tls::Tlsconnection, buf: String, idx: i64, max_bytes: i64) -> TlsHdrRes {
+        if (idx > max_bytes) {
+            acr_http::TlsHdrRes::TlsHdrErr(conn, sym("too-large"), "header too large")
         } else {
-            al_wrap((sys_time_ns() + al_wrap(((if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) * 1000000))))
-        }
-    }
-
-    /// Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
-    // local
-    // !caps: !io
-    fn tls_chunk_ms_left(deadline_ns: i64) -> i64 {
-        if (deadline_ns < 0) {
-            -1
-        } else {
-            let left = al_wrap((deadline_ns - sys_time_ns()));
-            if (left <= 0) {
-                0
-            } else {
-                al_wrap((al_wrap(al_div(left, 1000000)) + 1))
-            }
-        }
-    }
-
-    /// Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-    /// inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-    /// stream, so it must keep the reader going rather than close the request like an authenticated
-    /// close_notify would.
-    // local
-    // !caps: !io
-    fn tls_read_chunk_loop(conn: tls::Tlsconnection, deadline_ns: i64, rem_empty: i64) -> P {
-        let result = {
-            let rd = tls::acr_tls_read(conn, tls_chunk_ms_left(deadline_ns));
-            if rd.is_none() {
-                None
-            } else if al_eq(tail(rd), sym("eof")) {
-                cons(head(rd), "")
-            } else if (!stringp(tail(rd))) {
-                None
-            } else if (tail(rd).len() == 0) {
-                if (rem_empty <= 0) {
-                    None
+            let after = al_wrap((idx + 4));
+            let blen = buf.len();
+            acr_http::TlsHdrRes::TlsHdrOk(
+                conn,
+                (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                if (after == blen) {
+                    ""
                 } else {
-                    tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))
+                    (&buf[after..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 }
-            } else {
-                cons(head(rd), tail(rd))
-            }
-        };
-        debug_assert!(al_truthy(&(pair(tls::tlsconnection, str))));
-        result
-    }
-
-    /// Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-    /// means authenticated close_notify EOF (never an empty record).
-    // local
-    // !caps: !io
-    fn tls_read_chunk(conn: tls::Tlsconnection, timeout_ms: i64) -> P {
-        let result = tls_read_chunk_loop(conn, tls_chunk_deadline(timeout_ms), 16);
-        debug_assert!(al_truthy(&(pair(tls::tlsconnection, str))));
-        result
+            )
+        }
     }
 
     /// Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
@@ -1543,45 +1499,33 @@ pub mod acr_http {
     // !caps: !io
     fn tls_read_header_block(conn: tls::Tlsconnection, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> TlsHdrRes {
         let blen = buf.len();
-        if (blen == 0) {
-            let rd = tls_read_chunk(conn, timeout_ms);
-            if rd.is_none() {
-                acr_http::TlsHdrRes::TlsHdrErr(conn, sym("timeout"), "header read timeout")
-            } else if (tail(rd).len() == 0) {
-                acr_http::TlsHdrRes::TlsHdrErr(head(rd), sym("eof"), "clean eof")
-            } else {
-                tls_read_header_block(head(rd), tail(rd), max_bytes, timeout_ms, 0)
-            }
+        let idx = (if (blen == 0) { -1 } else { string_find(buf, "\r\n\r\n", scan_from) });
+        if (idx >= 0) {
+            tls_header_split(conn, buf, idx, max_bytes)
+        } else if (blen >= al_wrap((max_bytes + 4))) {
+            acr_http::TlsHdrRes::TlsHdrErr(conn, sym("too-large"), "header too large")
         } else {
-            let idx = string_find(buf, "\r\n\r\n", scan_from);
-            if (idx >= 0) {
-                if (idx > max_bytes) {
-                    acr_http::TlsHdrRes::TlsHdrErr(conn, sym("too-large"), "header too large")
-                } else {
-                    let after = al_wrap((idx + 4));
-                    acr_http::TlsHdrRes::TlsHdrOk(
-                        conn,
-                        (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                        if (after == blen) {
-                            ""
-                        } else {
-                            (&buf[after..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                        }
-                    )
-                }
-            } else if (blen >= al_wrap((max_bytes + 4))) {
-                acr_http::TlsHdrRes::TlsHdrErr(conn, sym("too-large"), "header too large")
+            let g = tls_gather_delim(
+                conn,
+                (if (blen == 0) { None } else { vec![buf] }),
+                blen,
+                tls_tail(buf, 3),
+                "\r\n\r\n",
+                al_wrap((max_bytes + 4)),
+                timeout_ms
+            );
+            let tag = al_at(g, 0);
+            let c1 = al_at(g, 1);
+            if al_eq(tag, sym("ok")) {
+                tls_header_split(c1, al_at(g, 2), al_at(g, 3), max_bytes)
+            } else if al_eq(tag, sym("cap")) {
+                acr_http::TlsHdrRes::TlsHdrErr(c1, sym("too-large"), "header too large")
+            } else if al_eq(tag, sym("timeout")) {
+                acr_http::TlsHdrRes::TlsHdrErr(c1, sym("timeout"), "header read timeout")
+            } else if (al_at(g, 3) == 0) {
+                acr_http::TlsHdrRes::TlsHdrErr(c1, sym("eof"), "clean eof")
             } else {
-                let rd = tls_read_chunk(conn, timeout_ms);
-                if rd.is_none() {
-                    acr_http::TlsHdrRes::TlsHdrErr(conn, sym("timeout"), "header read timeout")
-                } else if (tail(rd).len() == 0) {
-                    acr_http::TlsHdrRes::TlsHdrErr(head(rd), sym("eof-partial"), "unexpected eof in headers")
-                } else {
-                    let next_buf = concat(buf, tail(rd));
-                    let next_scan = (if (blen > 3) { al_wrap((blen - 3)) } else { 0 });
-                    tls_read_header_block(head(rd), next_buf, max_bytes, timeout_ms, next_scan)
-                }
+                acr_http::TlsHdrRes::TlsHdrErr(c1, sym("eof-partial"), "unexpected eof in headers")
             }
         }
     }
@@ -1634,36 +1578,50 @@ pub mod acr_http {
         }
     }
 
+    /// Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+    // local
+    fn tls_line_split(conn: tls::Tlsconnection, buf: String, idx: i64, max_line: i64) -> TlsBufRes {
+        if (idx > max_line) {
+            acr_http::TlsBufRes::TlsBufErr(conn, "line too long")
+        } else {
+            acr_http::TlsBufRes::TlsBufOk(
+                conn,
+                (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&buf[al_wrap((idx + 2))..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            )
+        }
+    }
+
     /// Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
     // local
     // !caps: !io
     fn tls_read_line_crlf(conn: tls::Tlsconnection, buf: String, max_line: i64, timeout_ms: i64, scan_from: i64) -> TlsBufRes {
         let idx = string_find(buf, "\r\n", scan_from);
+        let blen = buf.len();
         if (idx >= 0) {
-            if (idx > max_line) {
-                acr_http::TlsBufRes::TlsBufErr(conn, "line too long")
-            } else {
-                acr_http::TlsBufRes::TlsBufOk(
-                    conn,
-                    (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    (&buf[al_wrap((idx + 2))..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                )
-            }
+            tls_line_split(conn, buf, idx, max_line)
+        } else if (blen >= al_wrap((max_line + 2))) {
+            acr_http::TlsBufRes::TlsBufErr(conn, "line too long")
         } else {
-            let blen = buf.len();
-            if (blen >= al_wrap((max_line + 2))) {
-                acr_http::TlsBufRes::TlsBufErr(conn, "line too long")
+            let g = tls_gather_delim(
+                conn,
+                (if (blen == 0) { None } else { vec![buf] }),
+                blen,
+                tls_tail(buf, 1),
+                "\r\n",
+                al_wrap((max_line + 2)),
+                timeout_ms
+            );
+            let tag = al_at(g, 0);
+            let c1 = al_at(g, 1);
+            if al_eq(tag, sym("ok")) {
+                tls_line_split(c1, al_at(g, 2), al_at(g, 3), max_line)
+            } else if al_eq(tag, sym("cap")) {
+                acr_http::TlsBufRes::TlsBufErr(c1, "line too long")
+            } else if al_eq(tag, sym("timeout")) {
+                acr_http::TlsBufRes::TlsBufErr(c1, "unexpected eof or timeout reading line")
             } else {
-                let rd = tls_read_chunk(conn, timeout_ms);
-                if rd.is_none() {
-                    acr_http::TlsBufRes::TlsBufErr(conn, "unexpected eof or timeout reading line")
-                } else if (tail(rd).len() == 0) {
-                    acr_http::TlsBufRes::TlsBufErr(head(rd), "unexpected eof reading line")
-                } else {
-                    let next_buf = (if (blen == 0) { tail(rd) } else { concat(buf, tail(rd)) });
-                    let next_scan = (if (blen > 1) { al_wrap((blen - 1)) } else { 0 });
-                    tls_read_line_crlf(head(rd), next_buf, max_line, timeout_ms, next_scan)
-                }
+                acr_http::TlsBufRes::TlsBufErr(c1, "unexpected eof reading line")
             }
         }
     }

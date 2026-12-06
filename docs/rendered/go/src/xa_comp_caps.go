@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 315 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 326 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -86,6 +86,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -8208,6 +8209,151 @@ func xaChkTraitArgs(args any, rem any) any {
 			_dok := xaChkDeclLoop([]any{it})
 			return xaChkTraitArgs(alTail(args), rem)
 		}
+	}
+}
+
+// Counts the `!`-prefixed effect parameters of one declaration's type-parameter list.
+func xaGtypEvNeff(tps any, n any) any {
+	if (pairp(tps) == nil) {
+		return n
+	} else {
+		return xaGtypEvNeff(
+			alTail(tps),
+			func() any { if (stringp(alHead(tps)) && (alLen(alHead(tps)) > 1) && (alAt(alHead(tps), 0) == 33)) { return (n + 1) }; return n }(),
+		)
+	}
+}
+
+// Total effect parameters across every variance declaration: each changing fixpoint pass demotes at least one of
+// them, so this count plus one bounds `xa-gtyp-ev-fix` without ever truncating a converging iteration.
+func xaGtypEvNparams(decls any, n any) any {
+	if (decls == nil) {
+		return n
+	} else {
+		return xaGtypEvNparams(alTail(decls), xaGtypEvNeff(nth(1, alHead(decls)), n))
+	}
+}
+
+// Folds one normalized operand base into the exactness class of an arithmetic or comparison call: `exact` while
+// every known operand is `i64`/`int`, `f64` while every one is `f64`, nil while none is known, and `bad` on a
+// `num` operand or an exact-with-float mix, both of which the runtime, `alien-verify` and Lean 4 reject.
+func xaNumExactJoin(acc any, t0 any) any {
+	if alEq(acc, alSym("bad")) {
+		return alSym("bad")
+	} else if alEqual(t0, "num") {
+		return alSym("bad")
+	} else if (alEqual(t0, "i64") || alEqual(t0, "int")) {
+		if ((acc == nil) || alEq(acc, alSym("exact"))) {
+			return alSym("exact")
+		} else {
+			return alSym("bad")
+		}
+	} else if alEqual(t0, "f64") {
+		if ((acc == nil) || alEq(acc, alSym("f64"))) {
+			return alSym("f64")
+		} else {
+			return alSym("bad")
+		}
+	} else {
+		return acc
+	}
+}
+
+// The one diagnostic both passes raise when an arithmetic or comparison call mixes exactness.
+func xaNumExactErr(fname any, hn any) any {
+	panic(alCat("Type error in ", alCat(fname, alCat(": operands of ", alCat(hn, " must be all exact integers or all f64")))))
+}
+
+// Exactness class of a generic-pass builtin call's already-inferred argument types.
+func xaGtypNumFold(args any, subst any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		return xaGtypNumFold(alTail(args), subst, xaNumExactJoin(acc, xaGtypDeref(alHead(args), subst)))
+	}
+}
+
+// Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric
+// check (`=` keeps its gradual argument contract and is held only to exactness).
+func xaGtypChkNumOps(hn any, args any, state any, dyn any) any {
+	_x := func() any { if alEq(xaGtypNumFold(args, alHead(dyn), nil), alSym("bad")) { return xaNumExactErr(alVecRef(state, 0), hn) }; return true }()
+	if alEqual(hn, "=") {
+		return dyn
+	} else {
+		return xaGtypChkNumArgs(hn, args, state, dyn)
+	}
+}
+
+// Exactness class of a Pass A builtin call's operands, read through the generic checker's base normalization.
+func xaTypNumFold(args any, env any, state any, acc any) any {
+	if (pairp(args) == nil) {
+		return acc
+	} else {
+		return xaTypNumFold(
+			alTail(args),
+			env,
+			state,
+			xaNumExactJoin(acc, xaGtypNormBase(xaTypInferVal(alHead(args), env, state))),
+		)
+	}
+}
+
+// Expected argument type at position `idx` of a builtin call, gated by the all-operand exactness rule of the
+// arithmetic and comparison builtins: at position 0 a `num` operand or an exact-with-float mix is rejected
+// before any single position is checked, because the runtime traps on both.
+func xaTypBiArgk(hn any, argc any, args any, idx any, env any, state any) any {
+	_x := func() any {
+		if (alEqual(idx, 0) &&
+			alTruthy(xaStrIn(hn, "+", "-", "*", "/", "<", "<=", ">", ">=", "=")) &&
+			alEq(xaTypNumFold(args, env, state, nil), alSym("bad"))) {
+			return xaNumExactErr(alHead(state), hn)
+		} else {
+			return true
+		}
+	}()
+	return xaTypBuiltinArgType(hn, argc, idx)
+}
+
+// Lowercase names of a symbol list, dropping every element that is not a symbol.
+func xaTrLows(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return reverse(acc)
+	} else {
+		return xaTrLows(
+			alTail(xs),
+			func() any { if symbolp(alHead(xs)) { return alCons(stringDowncase(alStr(alHead(xs))), acc) }; return acc }(),
+		)
+	}
+}
+
+// Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
+// parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+func xaTrBimplCons(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return reverse(acc)
+	} else {
+		e := func() any { if (pairp(alHead(xs)) && alTruthy(xaProperListP(alHead(xs)))) { return xaTrLows(alHead(xs), nil) }; return nil }()
+		return xaTrBimplCons(
+			alTail(xs),
+			func() any { if (xaListLen(e) >= 2) { return alCons(e, acc) }; return acc }(),
+		)
+	}
+}
+
+// Validates the optional constraint slot of a seeded `__xa_impl_meta` record, mirroring
+// `xal-xif-impl-constraints-p` in `tools/xa_xao_linker.aln` so both ends accept the same records.
+func xaTrValidImplConsP(cs any) any {
+	if (cs == nil) {
+		return true
+	} else if (pairp(cs) == nil) {
+		return nil
+	} else if (pairp(alHead(cs)) &&
+		alTruthy(xaProperListP(alHead(cs))) &&
+		(xaListLen(alHead(cs)) >= 2) &&
+		alTruthy(xaTrValidSupersP(alHead(cs)))) {
+		return xaTrValidImplConsP(alTail(cs))
+	} else {
+		return nil
 	}
 }
 

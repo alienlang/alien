@@ -1462,7 +1462,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             elif (al_equal(argc, 1) and al_equal(hn, "symbol-to-string")):
                 return "sym"
             elif (al_equal(argc, 1) and al_equal(hn, "number-to-string")):
-                return "num"
+                return "int"
             elif (al_equal(argc, 2) and al_equal(idx, 0) and al_equal(hn, "send")):
                 return "pid"
             elif (al_equal(argc, 2) and al_equal(idx, 0) and al_equal(hn, "has")):
@@ -1809,13 +1809,13 @@ def xa_typ_pairp_env_loop(stk, env, state):
         else:
             return xa_typ_pairp_env_loop(rem, env, state)
 
-# Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+# Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 # `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 def xa_typ_chk_bi_args(hn, argc, args, idx, env, state):
     if (args is None):
         return True
     else:
-        tk = xa_typ_builtin_arg_type(hn, argc, idx)
+        tk = xa_typ_bi_argk(hn, argc, args, idx, env, state)
         if (not al_equal(tk, 0)):
             ta = xa_typ_infer_val(head(args), env, state)
             ok = (
@@ -5340,6 +5340,8 @@ def xa_gtyp_ev_scan(stk, tbl, bad, n):
             ), n1)
         elif ((pairp(x) is None) or (xa_proper_list_p(x) is None)):
             return xa_gtyp_ev_scan(rem, tbl, bad, n1)
+        elif al_truthy(xa_eff_list_targ_p(x)):
+            return xa_gtyp_ev_scan(xa_gtyp_ev_push(x, pol, rem), tbl, bad, n1)
         elif (symbolp(head(x)) is None):
             return xa_gtyp_ev_scan(xa_gtyp_ev_push(x, sym("inv"), rem), tbl, bad, n1)
         else:
@@ -5391,11 +5393,11 @@ def xa_gtyp_ev_pass(decls, tbl, changed):
         else:
             return xa_gtyp_ev_pass(tail(decls), xa_avl_put(nm, nf, tbl), True)
 
-# Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
-# reaches a stable table.
+# Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+# (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
 def xa_gtyp_ev_fix(decls, tbl, rounds):
     if (rounds <= 0):
-        return tbl
+        return None
     else:
         r = xa_gtyp_ev_pass(decls, tbl, None)
         if al_truthy(head(r)):
@@ -5420,7 +5422,7 @@ def xa_gtyp_effvar_tbl(keys, st0):
         if (decls is None):
             return None
         else:
-            return xa_gtyp_ev_fix(decls, xa_gtyp_ev_seed(decls, None), (xa_list_len(decls) + 1))
+            return xa_gtyp_ev_fix(decls, xa_gtyp_ev_seed(decls, None), (xa_gtyp_ev_nparams(decls, 0) + 1))
 
 # True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
 # narrower effect set may flow into it and two branches may union there.
@@ -6747,9 +6749,9 @@ def xa_gtyp_member_kind(m):
         return None
 
 # Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
-# conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
-# empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
-# union narrowing sound.
+# conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+# vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+# are what keeps false-branch union narrowing sound.
 def xa_gtyp_pred_kind_must_p(bn, k):
     if (k is None):
         return None
@@ -6761,8 +6763,6 @@ def xa_gtyp_pred_kind_must_p(bn, k):
         return (al_equal(k, "i64") or al_equal(k, "int"))
     elif al_equal(bn, "integerp"):
         return (al_equal(k, "i64") or al_equal(k, "int"))
-    elif al_equal(bn, "fixnump"):
-        return al_equal(k, "i64")
     elif al_equal(bn, "symbolp"):
         return al_equal(k, "sym")
     elif al_equal(bn, "slicep"):
@@ -13299,10 +13299,10 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
                                     dyn1
                                 )
                             elif al_truthy(xa_str_in(hn_2, "+", "-", "*", "/")):
-                                dyn2 = xa_gtyp_chk_num_args(hn_2, arg_vals, state, dyn1)
+                                dyn2 = xa_gtyp_chk_num_ops(hn_2, arg_vals, state, dyn1)
                                 return cons((xa_gtyp_num_res_type(arg_vals, head(dyn2), "i64") if (argc > 0) else "i64"), dyn2)
-                            elif al_truthy(xa_str_in(hn_2, "<", "<=", ">", ">=")):
-                                dyn2 = xa_gtyp_chk_num_args(hn_2, arg_vals, state, dyn1)
+                            elif al_truthy(xa_str_in(hn_2, "<", "<=", ">", ">=", "=")):
+                                dyn2 = xa_gtyp_chk_num_ops(hn_2, arg_vals, state, dyn1)
                                 return cons("bool", dyn2)
                             else:
                                 return cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn_2, argc)), dyn1)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -686,6 +686,134 @@ func xaAirOptGvnPrefix(insts any, i any, end any, acc any) any {
 	}
 }
 
+// True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+// `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+// classified by their underlying expression key so complementary branch facts stay consistent.
+func xaAirOptGvnKeyMemP(key string) any {
+	if (!stringp(key)) {
+		return nil
+	} else {
+		n := alLen(key)
+		off := func() any { if ((n > 0) && (alAt(key, 0) == 63)) { return 1 }; return 0 }()
+		return alAnd(
+			(n >= alWrap((off + 7))),
+			func() any {
+				return alAnd(
+					(alAt(key, off) == 108),
+					func() any {
+						return alAnd(
+							(alAt(key, alWrap((off + 1))) == 46),
+							func() any {
+								return alOr(
+									alAnd(
+										(alAt(key, alWrap((off + 2))) == 108),
+										func() any {
+											return alAnd(
+												(alAt(key, alWrap((off + 3))) == 111),
+												func() any {
+													return alAnd(
+														(alAt(key, alWrap((off + 4))) == 97),
+														func() any {
+															return alAnd(
+																(alAt(key, alWrap((off + 5))) == 100),
+																func() any {
+																	return func() any {
+																		c6 := alAt(key, alWrap((off + 6)))
+																		return ((c6 == 58) ||
+																			((c6 == 120) && (n >= alWrap((off + 8))) && (alAt(key, alWrap((off + 7))) == 58)))
+																	}()
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									),
+									func() any {
+										return ((n >= alWrap((off + 10))) &&
+											(alAt(key, alWrap((off + 2))) == 116) &&
+											(alAt(key, alWrap((off + 3))) == 99) &&
+											(alAt(key, alWrap((off + 4))) == 46) &&
+											(alAt(key, alWrap((off + 5))) == 108) &&
+											(alAt(key, alWrap((off + 6))) == 111) &&
+											(alAt(key, alWrap((off + 7))) == 97) &&
+											(alAt(key, alWrap((off + 8))) == 100) &&
+											(alAt(key, alWrap((off + 9))) == 58))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+// AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+// are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+// dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+func xaAirOptGvnEntrySafeAcrossCallP(ent any) any {
+	return alAnd(
+		pairp(ent),
+		func() any {
+			return alAnd(
+				pairp(alTail(ent)),
+				func() any {
+					return func() any {
+						ty := nth(1, ent)
+						return (alEqual(ty, "val") || alEqual(ty, "b1"))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+// whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+// are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+func xaAirOptGvnFilterKeys(keys any, src any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		k := alHead(keys)
+		h := xaSbGet(k, src)
+		ent := func() any { if (h == nil) { return nil }; return alTail(h) }()
+		keep := alAnd(
+			(!(ent == nil)),
+			func() any {
+				return alAnd(
+					(!alTruthy(xaAirOptGvnKeyMemP(k))),
+					func() any {
+						return xaAirOptGvnEntrySafeAcrossCallP(ent)
+					},
+				)
+			},
+		)
+		return xaAirOptGvnFilterKeys(
+			alTail(keys),
+			src,
+			func() any { if alTruthy(keep) { return xaAirOptPmapPut(acc, k, ent) }; return acc }(),
+		)
+	}
+}
+
+// Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+// (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+// survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+// Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+func xaAirOptGvnFilterPure(pm any) any {
+	m := alVecRef(pm, 0)
+	if (alLen(m) == 0) {
+		return pm
+	} else {
+		return xaAirOptGvnFilterKeys(mapKeys(m), m, xaAirOptPmapEmpty())
+	}
+}
+
 // Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 // invalidate it (including raw stores that may alias TC), and joins require a common definition.
 func xaAirOptGvnSandboxKey(args any, attrs any) any {
@@ -761,7 +889,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 		}()
 		subChg := alOr(chg, func() any { return (!(alEq(orig, ins))) })
 		if (key == nil) {
-			next := func() any { if (alTruthy(avNonempty) && alTruthy(xaAirOptGvnBarrierP(op, attrs))) { return xaAirOptPmapEmpty() }; return av }()
+			next := func() any { if (alTruthy(avNonempty) && alTruthy(xaAirOptGvnBarrierP(op, attrs))) { return xaAirOptGvnFilterPure(av) }; return av }()
 			nacc := func() any {
 				if alTruthy(chg) {
 					return alCons(ins, acc)

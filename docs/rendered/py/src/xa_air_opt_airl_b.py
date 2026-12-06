@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -496,6 +496,128 @@ def xa_air_opt_gvn_prefix(insts, i, end, acc):
     else:
         return xa_air_opt_gvn_prefix(insts, al_wrap((i + 1)), end, cons(al_vec_ref(insts, i), acc))
 
+# True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+# `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+# classified by their underlying expression key so complementary branch facts stay consistent.
+def xa_air_opt_gvn_key_mem_p(key: str):
+    if (not stringp(key)):
+        return None
+    else:
+        n = al_len(key)
+        off = (1 if ((n > 0) and al_num_eq(al_at(key, 0), 63)) else 0)
+        return (
+            (
+                (
+                    al_or(
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            lambda c6:
+                                                (
+                                                    al_bool(al_num_eq(c6, 58)) or
+                                                    (
+                                                        al_bool(al_num_eq(c6, 120)) and
+                                                        (al_bool((n >= al_wrap((off + 8)))) and al_bool(al_num_eq(al_at(key, al_wrap((off + 7))), 58)))
+                                                    )
+                                                )
+                                        )(al_at(key, al_wrap((off + 6))))
+                                        if al_num_eq(al_at(key, al_wrap((off + 5))), 100)
+                                        else None
+                                    )
+                                    if al_num_eq(al_at(key, al_wrap((off + 4))), 97)
+                                    else None
+                                )
+                                if al_num_eq(al_at(key, al_wrap((off + 3))), 111)
+                                else None
+                            )
+                            if al_num_eq(al_at(key, al_wrap((off + 2))), 108)
+                            else None
+                        ),
+                        lambda: (
+                            al_bool((n >= al_wrap((off + 10)))) and
+                            (
+                                al_bool(al_num_eq(al_at(key, al_wrap((off + 2))), 116)) and
+                                (
+                                    al_bool(al_num_eq(al_at(key, al_wrap((off + 3))), 99)) and
+                                    (
+                                        al_bool(al_num_eq(al_at(key, al_wrap((off + 4))), 46)) and
+                                        (
+                                            al_bool(al_num_eq(al_at(key, al_wrap((off + 5))), 108)) and
+                                            (
+                                                al_bool(al_num_eq(al_at(key, al_wrap((off + 6))), 111)) and
+                                                (
+                                                    al_bool(al_num_eq(al_at(key, al_wrap((off + 7))), 97)) and
+                                                    (
+                                                        al_bool(al_num_eq(al_at(key, al_wrap((off + 8))), 100)) and
+                                                        al_bool(al_num_eq(al_at(key, al_wrap((off + 9))), 58))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    if al_num_eq(al_at(key, al_wrap((off + 1))), 46)
+                    else None
+                )
+                if al_num_eq(al_at(key, off), 108)
+                else None
+            )
+            if (n >= al_wrap((off + 7)))
+            else None
+        )
+
+# True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+# AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+# are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+# dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+def xa_air_opt_gvn_entry_safe_across_call_p(ent):
+    return (
+        (
+            (lambda ty: (al_equal(ty, "val") or al_equal(ty, "b1")))(nth(1, ent))
+            if pairp(tail(ent))
+            else None
+        )
+        if pairp(ent)
+        else None
+    )
+
+# Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+# whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+# are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+def xa_air_opt_gvn_filter_keys(keys, src, acc):
+    if (keys is None):
+        return acc
+    else:
+        k = head(keys)
+        h = xa_sb_get(k, src)
+        ent = (None if (h is None) else tail(h))
+        keep = (
+            (
+                xa_air_opt_gvn_entry_safe_across_call_p(ent)
+                if (not al_truthy(xa_air_opt_gvn_key_mem_p(k)))
+                else None
+            )
+            if (not (ent is None))
+            else None
+        )
+        return xa_air_opt_gvn_filter_keys(tail(keys), src, (xa_air_opt_pmap_put(acc, k, ent) if al_truthy(keep) else acc))
+
+# Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+# (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+# survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+# Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+def xa_air_opt_gvn_filter_pure(pm):
+    m = pm[0]
+    if al_num_eq(al_len(m), 0):
+        return pm
+    else:
+        return xa_air_opt_gvn_filter_keys(map_keys(m), m, xa_air_opt_pmap_empty())
+
 # Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 # invalidate it (including raw stores that may alias TC), and joins require a common definition.
 def xa_air_opt_gvn_sandbox_key(args, attrs):
@@ -556,7 +678,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
         sub_chg = (chg if al_truthy(chg) else al_bool((not al_eq(orig, ins))))
         if (key is None):
             next = (
-                xa_air_opt_pmap_empty()
+                xa_air_opt_gvn_filter_pure(av)
                 if (al_truthy(av_nonempty) and al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)))
                 else av
             )

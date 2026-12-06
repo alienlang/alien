@@ -4,6 +4,6 @@
 ;; generic pass read the declared `int`, and the two passes rejected each other.
 (def f () (let (((x int) 5)) x))
 (def g () (let (((x num) 1.5)) x))
-(def h () (let* (((x num) 1) ((y num) 2)) (+ x y)))
+(def h () (let* (((x int) 1) ((y int) 2)) (+ x y)))
 
 (def main () -> (list any) (list (f) (g) (h)))
