@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 300" width="390" height="300" role="img" aria-label="Alien-ML vs PyTorch: Graph Compile">
+  <title>Alien-ML vs PyTorch: Graph Compile</title>
+  <desc>Alien-ML vs PyTorch CPU graph plan compile latency.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="296.0" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">Alien-ML vs PyTorch: Graph Compile</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">Gaps too large to show on a linear chart · Lower is better</text>
+  <text x="16.0" y="70.0" font-size="10.2" font-weight="600" fill="#f0f6fc">Cold Plan (1st)</text>
+  <text x="370.0" y="70.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.119 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">84.4 ms</tspan></text>
+  <text x="16.0" y="86.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 708x faster · gap too large to show on a linear chart</text>
+  <text x="16.0" y="132.0" font-size="10.2" font-weight="600" fill="#f0f6fc">Cold Plan (median)</text>
+  <text x="370.0" y="132.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.044 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">80.3 ms</tspan></text>
+  <text x="16.0" y="148.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 1,835x faster · gap too large to show on a linear chart</text>
+  <text x="16.0" y="194.0" font-size="10.2" font-weight="600" fill="#f0f6fc">Fused Block Compile</text>
+  <text x="370.0" y="194.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.124 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">5,329 ms</tspan></text>
+  <text x="16.0" y="210.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 42,900x faster · gap too large to show on a linear chart</text>
+  <rect x="16.0" y="268.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
+  <text x="193.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">708x–42,900x faster plan compile</text>
+</svg>
