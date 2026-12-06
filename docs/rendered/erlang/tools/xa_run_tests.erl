@@ -2793,7 +2793,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/spice/alien_arm.aln",
         "bench/spice/run.aln",
         "bench/quant/alien_arm.aln",
-        "bench/quant/run.aln"
+        "bench/quant/run.aln",
+        "bench/html5/alien_arm.aln",
+        "bench/html5/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -3025,7 +3027,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_spice_review_test.aln",
         "tests/exp_quant_test.aln",
         "tests/exp_quant_hostile_test.aln",
-        "tests/exp_quant_regress_test.aln"
+        "tests/exp_quant_regress_test.aln",
+        "tests/exp_html5_test.aln",
+        "tests/exp_html5_hostile_test.aln",
+        "tests/exp_html5_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3940,17 +3945,17 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
-            "exp-prob-test",
+            "exp-quant-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prob"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["quant"]),
             EnvS,
             Wd,
             nil
         ),
         xrt_cmd_job(
-            "exp-quant-test",
+            "exp-html5-test",
             "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["quant"]),
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["html5"]),
             EnvS,
             Wd,
             nil
