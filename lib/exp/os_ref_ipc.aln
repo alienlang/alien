@@ -11,6 +11,7 @@
 
   (import exp.os_sys :as y)
   (import exp.os_ref :as r)
+  (import exp.os_ref_index :as ci)
 
   ;; Numeric part of an `f<n>` frame id, or -1.
   (def- frame-num ((fid str)) -> i64
@@ -136,7 +137,9 @@
 
   ;; Count queue entries plus reservations on channel `oid`.
   (def- chan-load ((st (map str any)) (oid str)) -> i64
-    (fx+ (len (get-or (get st "queues") oid (vec))) (xfer-count (map-keys (get st "xfers")) (get st "xfers") oid 0)))
+    (let ((idx (ci/current st)))
+      (fx+ (len (get-or (get st "queues") oid (vec)))
+           (if (null idx) (xfer-count (map-keys (get st "xfers")) (get st "xfers") oid 0) (ci/chan-count idx oid)))))
 
   ;; Count reservations on a channel.
   (def- xfer-count ((ks (list str)) (xs (map str any)) (oid str) (n i64)) -> i64
@@ -145,7 +148,10 @@
   ;; True when `dst` is RUNNING and holds a valid durable V slot on channel `oid`.
   (def- dst-recv-p ((st (map str any)) (dst str) (oid str)) -> bool
     (let ((d (r/ref-dom st dst)))
-      (and (mapp d) (equal (get d "state") "RUNNING") (recv-loop (map-keys (get st "caps")) st dst oid))))
+      (and (mapp d) (equal (get d "state") "RUNNING")
+           (let ((idx (ci/current st)))
+             (if (null idx) (recv-loop (map-keys (get st "caps")) st dst oid)
+               (fx> (ci/recv-count idx dst oid) 0))))))
 
   ;; Search the slot table for a durable receive slot.
   (def- recv-loop ((ks (list str)) (st (map str any)) (dst str) (oid str)) -> bool
@@ -234,7 +240,7 @@
                       (x (map "xfer" xid "fid" (get fr "id") "src" (y/principal-dom p) "src_gen" (y/principal-gen p) "dst" dst
                               "dst_gen" (get (r/ref-dom st dst) "gen") "chan" (get o "id") "chan_epoch" (get o "epoch")
                               "slot" (get c "id") "slot_epoch" (get c1 "slot_epoch")))
-                      (st2 (put-frame (put st1 "xfers" (put (get st1 "xfers") xid x)) (put fr "state" "staged")))
+                      (st2 (put-frame (ci/add-xfer st1 x) (put fr "state" "staged")))
                       (st3 (r/ref-push-effect st2 "ipc_transfer" (list "xfer" xid "frame" (get fr "id") "src" (y/principal-dom p) "dst" dst))))
                  (vec (r/ref-audit st3 (cat "IPC RESERVE " xid " -> " dst)) t xid))))))
 
@@ -266,7 +272,7 @@
             ((not (r/ref-effect-room-p st 1)) (y/os-fail st "ERR_LIMIT" "effect queue full"))
             ((fx>= (get st "next_ipc") (y/os-ctr-max)) (y/os-fail st "ERR_LIMIT" "ipc sequence exhausted"))
             (t (let* ((x (at xc 1)) (fr (get (get st "frames") (get x "fid"))) (e (commit-err st x))
-                      (st0 (put st "xfers" (del (get st "xfers") (get x "xfer")))))
+                      (st0 (ci/drop-xfer st x)))
                  (if (equal e "")
                    (let* ((st1 (put-frame st0 (put (put (put fr "owner" (get x "dst")) "state" "queued") "moves" (fx+ (get fr "moves") 1))))
                           (q (enqueue st1 (get x "chan") (get fr "id") (get x "dst"))))
@@ -281,7 +287,7 @@
     (let ((xc (xfer-check st p args)))
       (if (not (at xc 0)) (vec st nil (at xc 1))
         (let* ((x (at xc 1)) (fr (get (get st "frames") (get x "fid"))) (k (fx+ (get fr "moves") 1))
-               (st1 (put-frame (put st "xfers" (del (get st "xfers") (get x "xfer"))) (put (put fr "state" "owned") "moves" k))))
+               (st1 (put-frame (ci/drop-xfer st x) (put (put fr "state" "owned") "moves" k))))
           (y/os-ok (r/ref-audit st1 (cat "IPC ABORT " (get x "xfer"))) (y/os-handle-id (get fr "id") k))))))
 
   ;; Reclaim one frame into kernel custody.
@@ -296,8 +302,10 @@
         (crash-frames (cdr ks) (if hit (put frames (car ks) (reclaim fr)) frames) xfers dom (if hit (cons (car ks) hits) hits)))))
 
   ;; Drop reservations sent by `dom` (their frames were reclaimed).
-  (def- crash-xfers ((ks (list str)) (xs (map str any)) (dom str)) -> (map str any)
-    (if (null ks) xs (crash-xfers (cdr ks) (if (equal (get (get xs (car ks)) "src") dom) (del xs (car ks)) xs) dom)))
+  (def- crash-xfers ((ks (list str)) (st (map str any)) (dom str)) -> (map str any)
+    (if (null ks) st
+      (let ((x (get (get st "xfers") (car ks))))
+        (crash-xfers (cdr ks) (if (equal (get x "src") dom) (ci/drop-xfer st x) st) dom))))
 
   ;; Drop queue entries addressed to `dom` on every channel.
   (def- crash-queues ((ks (list str)) (qs (map str any)) (dom str)) -> (map str any)
@@ -312,6 +320,6 @@
   ;; Section 6.4 crash handling for frames, reservations and queues (IRQ registrations die by generation check).
   (def ipc-crash-cleanup ((st (map str any)) (dom str)) -> (map str any)
     (let* ((fr (crash-frames (map-keys (get st "frames")) (get st "frames") (get st "xfers") dom nil))
-           (xfers (crash-xfers (map-keys (get st "xfers")) (get st "xfers") dom))
+           (next (crash-xfers (map-keys (get st "xfers")) st dom))
            (queues (crash-queues (map-keys (get st "queues")) (get st "queues") dom)))
-      (evq-add-all (put (put (put st "frames" (at fr 0)) "xfers" xfers) "queues" queues) (at fr 1)))))
+      (evq-add-all (put (put next "frames" (at fr 0)) "queues" queues) (at fr 1)))))

@@ -11,18 +11,15 @@
   (import exp.os_sys :as y)
   (import exp.os_ref :as r)
   (import exp.os_ref_ipc :as i)
+  (import exp.os_ref_index :as ci)
 
   ;; Principal as a JSON-ready map.
   (def ref-principal-map ((st (map str any)) (dom str)) -> (map str any)
     (map "boot_id" (get st "boot_id") "dom" dom "gen" (get (r/ref-dom st dom) "gen")))
 
-  ;; Store a domain record.
-  (def- put-dom ((st (map str any)) (d (map str any))) -> (map str any)
-    (put st "doms" (put (get st "doms") (get d "name") d)))
-
   ;; Transition to FAILED with section 6.4 cleanup and a `fail_domain` effect (room checked by callers).
   (def- to-failed ((st (map str any)) (d (map str any)) (why str)) -> (map str any)
-    (let ((st1 (i/ipc-crash-cleanup (put-dom st (put d "state" "FAILED")) (get d "name"))))
+    (let ((st1 (i/ipc-crash-cleanup (ci/set-domain st (put d "state" "FAILED")) (get d "name"))))
       (r/ref-audit (r/ref-push-effect st1 "fail_domain" (list "dom" (get d "name") "reason" why))
                    (cat "FAILED: " (get d "name") " (" why ")"))))
 
@@ -39,7 +36,7 @@
             ((not (r/ref-effect-room-p st 1)) (y/os-fail st "ERR_LIMIT" "effect queue full"))
             ((not (equal s "RUNNING")) (y/os-ok (to-failed st d "crash during recovery") (map "outcome" "FAILED")))
             ((fx< ng 0) (y/os-ok (to-failed st d "generation exhausted") (map "outcome" "FAILED")))
-            (t (let* ((st1 (i/ipc-crash-cleanup (put-dom st (put (put d "state" "QUIESCING") "gen" ng)) (get d "name")))
+            (t (let* ((st1 (i/ipc-crash-cleanup (ci/set-domain st (put (put d "state" "QUIESCING") "gen" ng)) (get d "name")))
                       (st2 (r/ref-push-effect st1 "crash_domain" (list "dom" (get d "name") "gen" ng))))
                  (y/os-ok (r/ref-audit st2 (cat "CRASH: " (get d "name") " -> QUIESCING gen " (str ng))) (map "outcome" "QUIESCING")))))))
 
@@ -77,7 +74,7 @@
         (let ((d (at g 1)))
           (if (fx>= (get d "restarts") (get st "restart_budget"))
             (y/os-ok (to-failed st d "restart budget exhausted") (map "outcome" "FAILED"))
-            (let ((st1 (r/ref-mint-defaults (put-dom st (put d "state" "RECOVERING")) (get st "dcaps") 0 (get d "name"))))
+            (let ((st1 (r/ref-mint-defaults (ci/set-domain st (put d "state" "RECOVERING")) (get st "dcaps") 0 (get d "name"))))
               (if (null st1) (y/os-fail st "ERR_LIMIT" "slot table full during hydration")
                 (y/os-ok (r/ref-audit st1 (cat "RECOVERING: " (get d "name") " hydrated")) (map "outcome" "RECOVERING")))))))))
 
@@ -87,7 +84,7 @@
       (if (not (at g 0)) (vec st nil (at g 1))
         (let* ((d (at g 1)) (nr (y/os-ctr-next (get d "restarts"))))
           (if (fx< nr 0) (y/os-ok (to-failed st d "restart counter exhausted") (map "outcome" "FAILED"))
-            (let* ((st1 (put-dom st (put (put d "state" "RUNNING") "restarts" nr)))
+            (let* ((st1 (ci/set-domain st (put (put d "state" "RUNNING") "restarts" nr)))
                    (st2 (r/ref-push-effect st1 "respawn_domain" (list "dom" (get d "name") "gen" (get d "gen")))))
               (y/os-ok (r/ref-audit st2 (cat "RESPAWN: " (get d "name") " restart #" (str nr)))
                        (ref-principal-map st2 (get d "name")))))))))
@@ -105,7 +102,7 @@
             ((not (or (r/ref-operator-p p) (equal (get caller "role") "supervisor"))) (y/os-fail st "ERR_PERM" "caller is not a supervisor"))
             ((not (null (r/ref-dom st name))) (y/os-fail st "ERR_EXIST" (cat "domain " name " exists")))
             ((fx>= (map-len (get st "doms")) 64) (y/os-fail st "ERR_LIMIT" "domain table full"))
-            (t (let ((st1 (put-dom st (map "name" name "sup" (y/principal-dom p) "role" role "state" "RUNNING" "gen" 1 "restarts" 0))))
+            (t (let ((st1 (ci/set-domain st (map "name" name "sup" (y/principal-dom p) "role" role "state" "RUNNING" "gen" 1 "restarts" 0))))
                  (y/os-ok (r/ref-audit st1 (cat "SPAWN: " name " under " (y/principal-dom p))) (ref-principal-map st1 name)))))))
 
   ;; latch_ro: operator-only, irreversible within the boot (idempotent once set).

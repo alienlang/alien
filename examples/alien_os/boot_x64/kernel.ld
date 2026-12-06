@@ -22,7 +22,9 @@ SECTIONS {
         __bss_end = .;
     } :data
     ASSERT(__bss_end <= 0x400000, "bootstrap data overlaps Alien-S leaves")
-    .alien.leaves 0x4000b0 : { *(.alien.leaves) } :leaves
+    /* Match the original VMA used to resolve the verified machine-code blob. */
+    ASSERT(__alien_leaves_vma == 0x4000b0 || __alien_leaves_vma == 0x4000c0, "unexpected Alien-S leaves VMA")
+    .alien.leaves __alien_leaves_vma : { *(.alien.leaves) } :leaves
     __image_end = .;        /* kernel_main requires boot RAM to cover [0x100000, here). */
     ASSERT(. <= 0x800000, "guest image exceeds minimum RAM")
     /DISCARD/ : { *(.comment .eh_frame* .note.GNU-stack .note.gnu.build-id .note.gnu.property) }
