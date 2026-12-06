@@ -1668,6 +1668,19 @@ function xaireEvalLFloat(op, args, d0ty) {
         )
       );
     }
+    case "l.fmin":
+    case "l.fmax":
+    {
+      return xaireReqMinArity(
+        2n,
+        op,
+        args,
+        xaireOkStar(
+          (a(xaireReqF64(nth(0n, args), op)))(b(xaireReqF64(nth(1n, args), op))),
+          [true, xaireMkF64((al_truthy(xaireFcmp((al_equal(op, "l.fmin") ? "olt" : "ogt"), a, b)) ? a : b))]
+        )
+      );
+    }
     case "l.fsqrt":
     {
       return xaireReqMinArity(

@@ -1,5 +1,7 @@
-# [Alien pure view (python) | 8 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 7 fns, 0 structs | 6 effectful]
 from __future__ import annotations
+from typing import Annotated, Any
+def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -40,7 +42,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_client
 
-# export: format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+# export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
 
 import acr_net as net
 
@@ -48,12 +50,8 @@ import acr_tls as tls
 
 import acr_http_parse
 
-# Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-# to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-# local
-def acr_http_client__hrec[U, V](m: dict[str, U]) -> dict[str, V]:
-    e = (sym("hrec") if al_num_eq(0, 1) else m)
-    return e
+# Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
+type AcrHttpClient__HttpClientResp = Annotated[dict[_AlSym, Any], "record :body str, :headers (map str (or str (list str))), :reason str, :status i64, :version str"]
 
 # Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
 # Suppresses Content-Length when Transfer-Encoding is already supplied.
@@ -93,7 +91,7 @@ def acr_http_client__format_http_request_wire[K, U](host: str, port: int, method
 # Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
 # responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
 # !caps: !io
-def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, timeout_ms: int, rem_1xx: int) -> tuple[dict[str, V] | None, bool]:
+def acr_http_client__read_http_response_loop(fd: int, buf: str, method: str, timeout_ms: int, rem_1xx: int) -> tuple[AcrHttpClient__HttpClientResp | None, bool]:
     hr = read_header_block(fd, buf, 65536, timeout_ms, 0)
     if (not al_eq(al_at(hr, 0), sym("ok"))):
         return cons(None, None)
@@ -118,7 +116,8 @@ def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, 
             headers0 = http_parse_headers(hdr_block, hdr_start, hblen)
             headers = ({} if (headers0 is None) else headers0)
             has_te = al_bool(("transfer-encoding" in headers))
-            te = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
+            te0 = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
+            te = (te0 if stringp(te0) else "")
             has_cl = al_bool(("content-length" in headers))
             is_interim = (
                 al_bool((status >= 100)) and
@@ -145,19 +144,20 @@ def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, 
                     return acr_http_client__read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
             elif al_truthy(no_body):
                 return cons(
-                    acr_http_client__hrec({
+                    {
                         sym(":status"): status,
                         sym(":reason"): reason,
                         sym(":version"): version,
                         sym(":headers"): headers,
                         sym(":body"): ""
-                    }),
+                    },
                     None
                 )
             elif (al_truthy(has_te) and al_truthy(has_cl)):
                 return cons(None, None)
             else:
-                cl = (http_parse_nonneg_int(headers.get("content-length")) if al_truthy(has_cl) else -1)
+                cl0 = (headers.get("content-length") if al_truthy(has_cl) else "")
+                cl = (http_parse_nonneg_int(cl0) if (al_truthy(has_cl) and stringp(cl0)) else -1)
                 br = ((
                     http_read_chunked(fd, rest0, 16777216, timeout_ms)
                     if al_equal(http_ascii_lower(http_trim_ows(te)), "chunked")
@@ -171,13 +171,13 @@ def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, 
                     return cons(None, None)
                 else:
                     return cons(
-                        acr_http_client__hrec({
+                        {
                             sym(":status"): status,
                             sym(":reason"): reason,
                             sym(":version"): version,
                             sym(":headers"): headers,
                             sym(":body"): al_at(br, 1)
-                        }),
+                        },
                         (
                             (
                                 (
@@ -193,15 +193,15 @@ def acr_http_client__read_http_response_loop[V](fd: int, buf: str, method: str, 
                         )
                     )
 
-# Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+# Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil.
 # local
 # !caps: !io
-def acr_http_client__read_http_response[V](fd: int, method: str, timeout_ms: int) -> dict[str, V] | None:
+def acr_http_client__read_http_response(fd: int, method: str, timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
     return head(acr_http_client__read_http_response_loop(fd, "", method, timeout_ms, 16))
 
 # Validates the request target and performs the request for acr-http-request, returning the response or nil.
 # !caps: !io
-def acr_http_client__http_request_impl[K, U, V](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> dict[str, V] | None:
+def acr_http_client__http_request_impl[K, U](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
     req_path = (path if (stringp(path) and (al_len(path) > 0)) else "/")
     if (not (stringp(method) and
         al_truthy(http_token_range_p(method, 0, al_len(method))) and
@@ -214,7 +214,7 @@ def acr_http_client__http_request_impl[K, U, V](host: str, port: int, method: st
 # Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
 # local
 # !caps: !io
-def acr_http_client__acr_http_send_request[K, U, V](host: str, port: int, method: str, req_path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> dict[str, V] | None:
+def acr_http_client__acr_http_send_request[K, U](host: str, port: int, method: str, req_path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
     fd = net.acr_tcp_connect_opt(host, port, timeout_ms)
     if (fd is None):
         return None
@@ -230,10 +230,10 @@ def acr_http_client__acr_http_send_request[K, U, V](host: str, port: int, method
             return resp
 
 # Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-# (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+# (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
 # or #('err nil "" conn1).
 # !caps: !io
-def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf: str, method: str, timeout_ms: int, rem_1xx: int) -> tuple[str, dict[str, V] | None, str, tls.Tlsconnection]:
+def acr_http_client__tls_read_http_response_loop(conn: tls.Tlsconnection, buf: str, method: str, timeout_ms: int, rem_1xx: int) -> tuple[str, AcrHttpClient__HttpClientResp | None, str, tls.Tlsconnection]:
     __xar_m = tls_read_header_block(conn, buf, 65536, timeout_ms, 0)
     if False:
         return [sym("err"), None, "", c1]
@@ -256,7 +256,8 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
             headers0 = http_parse_headers(hdr_block, hdr_start, hblen)
             headers = ({} if (headers0 is None) else headers0)
             has_te = al_bool(("transfer-encoding" in headers))
-            te = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
+            te0 = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
+            te = (te0 if stringp(te0) else "")
             has_cl = al_bool(("content-length" in headers))
             is_interim = (
                 al_bool((status >= 100)) and
@@ -284,13 +285,13 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
             elif al_truthy(no_body):
                 return [
                     sym("ok"),
-                    acr_http_client__hrec({
+                    {
                         sym(":status"): status,
                         sym(":reason"): reason,
                         sym(":version"): version,
                         sym(":headers"): headers,
                         sym(":body"): ""
-                    }),
+                    },
                     rest0,
                     c1
                 ]
@@ -308,20 +309,21 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
                     elif False:
                         return [
                             sym("ok"),
-                            acr_http_client__hrec({
+                            {
                                 sym(":status"): status,
                                 sym(":reason"): reason,
                                 sym(":version"): version,
                                 sym(":headers"): headers,
                                 sym(":body"): body
-                            }),
+                            },
                             rest1,
                             c2
                         ]
                     else:
                         return None
             elif al_truthy(has_cl):
-                cl = http_parse_nonneg_int(headers.get("content-length"))
+                cl0 = headers.get("content-length")
+                cl = (http_parse_nonneg_int(cl0) if stringp(cl0) else -1)
                 if ((cl < 0) or (cl > 16777216)):
                     return [sym("err"), None, "", c1]
                 else:
@@ -333,13 +335,13 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
                     elif False:
                         return [
                             sym("ok"),
-                            acr_http_client__hrec({
+                            {
                                 sym(":status"): status,
                                 sym(":reason"): reason,
                                 sym(":version"): version,
                                 sym(":headers"): headers,
                                 sym(":body"): body
-                            }),
+                            },
                             rest1,
                             c2
                         ]
@@ -359,13 +361,13 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
                 elif False:
                     return [
                         sym("ok"),
-                        acr_http_client__hrec({
+                        {
                             sym(":status"): status,
                             sym(":reason"): reason,
                             sym(":version"): version,
                             sym(":headers"): headers,
                             sym(":body"): body
-                        }),
+                        },
                         rest1,
                         c2
                     ]
@@ -374,9 +376,9 @@ def acr_http_client__tls_read_http_response_loop[V](conn: tls.Tlsconnection, buf
     else:
         return None
 
-# Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+# Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
 # !caps: (!io !fs-ro)
-def acr_http_client__https_fetch_pinned_impl[K, U, V](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, expected_pub: str, timeout_ms: int) -> dict[str, V] | None:
+def acr_http_client__https_fetch_pinned_impl[K, U](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, expected_pub: str, timeout_ms: int) -> AcrHttpClient__HttpClientResp | None:
     req_path = (path if (stringp(path) and (al_len(path) > 0)) else "/")
     if (not (stringp(method) and
         al_truthy(http_token_range_p(method, 0, al_len(method))) and

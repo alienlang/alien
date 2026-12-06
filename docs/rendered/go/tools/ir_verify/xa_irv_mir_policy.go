@@ -1221,6 +1221,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_xxh64_low") ||
 			alEqual(nm, "rt_b_bytes_aes128_gcm_seal") ||
 			alEqual(nm, "rt_b_bytes_aes128_gcm_open") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_seal") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_open") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open")) {
 			return 4

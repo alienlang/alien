@@ -1001,7 +1001,7 @@
       (equal opstr "l.sub.ovf") (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
       (equal opstr "h.fx.and") (equal opstr "h.fx.or") (equal opstr "h.fx.xor")
       (equal opstr "l.fadd") (equal opstr "l.fsub") (equal opstr "l.fmul")
-      (equal opstr "l.fdiv")))
+      (equal opstr "l.fdiv") (equal opstr "l.fmin") (equal opstr "l.fmax")))
 
 ;; Resolves an AIR instruction's destination names to their MIR vreg IDs.
 (def xa-air-ra-bridge-dst-vids (dsts vmap acc)
@@ -1127,7 +1127,8 @@
                           catch-enter-p
                           catch-exit-p
                           (xa-air-ra-bridge-is-h-gc-op-p opstr)))
-         (flag-def-p (or in-nurs-p (xa-air-ra-bridge-is-flag-def-op-p opstr)))
+         ;; The inline probe (in-nurs-p) materializes a 0/1 result and clobbers RFLAGS: no flag def (see clobbers).
+         (flag-def-p (xa-air-ra-bridge-is-flag-def-op-p opstr))
          (flag-use-p (equal opstr "l.select"))
          (f0 (if safepoint-p 1 0))
          (f1 (if call-p (fxor f0 2) f0))
@@ -1148,7 +1149,7 @@
               (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-root target)))
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
-             (in-nurs-p (list "r10"))
+             (in-nurs-p (list "r10" "flags"))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))

@@ -250,7 +250,7 @@ def xa_inst_size(ins, pos):
             return al_wrap((4 + tl))
         else:
             return al_wrap((3 + tl))
-    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181):
+    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 5
         else:
@@ -805,9 +805,9 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 181):
         return xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 184):
-        raise RuntimeError("xa-enc-inst-raw: op 184 is reserved/unsupported")
+        return xa_enc_xx_raw(242, 93, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 185):
-        raise RuntimeError("xa-enc-inst-raw: op 185 is reserved/unsupported")
+        return xa_enc_xx_raw(242, 95, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 186):
         return xa_enc_fence_raw(nth(1, ins), acc)
     elif al_equal(__xar_case_k, 187):

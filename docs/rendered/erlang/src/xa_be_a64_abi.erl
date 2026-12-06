@@ -70,7 +70,7 @@ xa_be_a64_rt_variadic_p(RtName) ->
 %% Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 % -spec xa_be_a64_rt_nogc_p(string()) -> boolean().
 xa_be_a64_rt_nogc_p(RtName) ->
-    case al_truthy(xa_word_rt_nogc_p(RtName)) of
+    case (al_truthy(xa_word_rt_nogc_p(RtName)) orelse al_truthy(xa_air_ffi_nogc_p(RtName))) of
         true -> true;
         false ->
             case al_len(RtName) of

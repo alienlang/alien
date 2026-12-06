@@ -698,9 +698,12 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
     let sink = concat(ord_plain, sh_plain, " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))", " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))", " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))");
     let lst_top = " (def top ((w (list i64))) -> i64 (bad w))";
     let ordb2 = concat(ord_plain, " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))", sh_plain);
-    let launder_srcs = xan_st_t9c_traits_constrained_generics_launder_srcs(sink, lst_top);
+    let launder_srcs = xan_append_fast(
+        xan_st_t9c_traits_constrained_generics_launder_srcs(sink, lst_top),
+        xan_st_t9c_r55_launder_srcs(sink)
+    );
     let launder_r = xan_st_all_rejected_with(launder_srcs, "Unconstrained", 0);
-    let launder_ok_r = xan_st_all_rejected_not(
+    let launder_ok_srcs = xan_append_fast(
         vec![
             concat(sink, " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
             concat(sink, " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))", " (def top ((w (list i64))) -> i64 (good 5 w))"),
@@ -709,13 +712,24 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
             concat(ordb2, " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))", " (def top () -> i64 (good 1 2))"),
             concat(ordb2, " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))", " (def top ((w (list i64))) -> i64 (good w))")
         ],
-        0
+        xan_st_t9c_r55_ok_srcs(sink)
     );
+    let launder_ok_r = xan_st_all_rejected_not(launder_ok_srcs, 0);
+    let bomb_r = xan_st_all_rejected_with(xan_st_t9c_r63_bomb_srcs(sink), "size limit exceeded", 0);
+    let cs_bomb_r = xan_st_all_rejected_with(xan_st_t9c_r65_callsub_bomb_srcs(sink), "type size budget", 0);
     let ok = if al_truthy(&(head(ok_r))) {
         if al_truthy(&(head(str_r))) {
             if al_truthy(&(head(bad_r))) {
                 if eq_fail.is_none() {
-                    (if al_truthy(&(head(launder_r))) { head(launder_ok_r) } else { None })
+                    if al_truthy(&(head(launder_r))) {
+                        if al_truthy(&(head(launder_ok_r))) {
+                            (if al_truthy(&(head(bomb_r))) { head(cs_bomb_r) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -731,7 +745,7 @@ pub fn xan_st_t9c_traits_constrained_generics() -> Val {
     xan_st_report(
         "t9c-traits-constrained-generics",
         ok,
-        (if al_truthy(&(ok)) { concat("positive=ok defuns=", (al_at(tail(ok_r), 0)).to_string(), " kernel_certs=", (al_at(tail(ok_r), 4)).to_string(), " struct_adt_container_positive=ok defuns=", (al_at(tail(str_r), 0)).to_string(), " kernel_certs=", (al_at(tail(str_r), 4)).to_string(), " ", xan_st_rej_count(bad_r, bad_srcs), xan_st_equiv_counts(eq_good, eq_bad), " launder_rejected=", tail(launder_r).to_string(), "/", xan_proper_list_len(launder_srcs).to_string(), " launder_controls_ok=", tail(launder_ok_r).to_string(), "/6") } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r).to_string()) } else { (if head(str_r).is_none() { concat("struct/ADT/container suite failed: ", tail(str_r).to_string()) } else { (if head(bad_r).is_none() { tail(bad_r) } else { (if head(launder_r).is_none() { tail(launder_r) } else { (if head(launder_ok_r).is_none() { tail(launder_ok_r) } else { eq_fail }) }) }) }) }) })
+        (if al_truthy(&(ok)) { concat("positive=ok defuns=", (al_at(tail(ok_r), 0)).to_string(), " kernel_certs=", (al_at(tail(ok_r), 4)).to_string(), " struct_adt_container_positive=ok defuns=", (al_at(tail(str_r), 0)).to_string(), " kernel_certs=", (al_at(tail(str_r), 4)).to_string(), " ", xan_st_rej_count(bad_r, bad_srcs), xan_st_equiv_counts(eq_good, eq_bad), " launder_rejected=", tail(launder_r).to_string(), "/", xan_proper_list_len(launder_srcs).to_string(), " launder_controls_ok=", tail(launder_ok_r).to_string(), "/", xan_proper_list_len(launder_ok_srcs).to_string()) } else { (if head(ok_r).is_none() { concat("positive suite failed: ", tail(ok_r).to_string()) } else { (if head(str_r).is_none() { concat("struct/ADT/container suite failed: ", tail(str_r).to_string()) } else { (if head(bad_r).is_none() { tail(bad_r) } else { (if head(launder_r).is_none() { tail(launder_r) } else { (if head(launder_ok_r).is_none() { tail(launder_ok_r) } else { (if head(bomb_r).is_none() { tail(bomb_r) } else { (if head(cs_bomb_r).is_none() { tail(cs_bomb_r) } else { eq_fail }) }) }) }) }) }) }) })
     )
 }
 

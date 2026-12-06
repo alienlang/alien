@@ -13,6 +13,7 @@
   (import exp.mobile.ui :as ui)
   (import exp.mobile.dsl :as dsl)
   (import exp.mobile.codec :as cod)
+  (import exp.json :as json)
   (import exp.mvc.core :as mvcc)
   (import exp.mvc.changeset :as mvcs)
   (import exp.mvc.schema :as mvcsch)
@@ -27,6 +28,15 @@
           mobileroute-pres-kind mobileroute-nav-transition mobileroute-title
           RouteMatch make-routematch routematch-p routematch-route routematch-params
           match-mobile-route route-param-str route-param-i64 build-route-path
+          MobileSyncEvent SyncOp SyncResync SyncRevoked SyncKeepalive SyncInvalid
+          MobileSyncCursor make-mobilesynccursor mobilesynccursor-p
+          mobilesynccursor-channel mobilesynccursor-last-seq mobilesynccursor-db-gen
+          mobilesynccursor-needs-resync sync-cursor-init sync-cursor-advance
+          parse-mvc-sse-frame
+          AlienPicDelta make-alienpicdelta alienpicdelta-p
+          alienpicdelta-kind alienpicdelta-photo-id alienpicdelta-user-id
+          alienpicdelta-value alienpicdelta-body
+          encode-alienpic-delta decode-alienpic-delta
           mvc__build-node mvc-node defmobile-view)
 
   ;; ---------------------------------------------------------------------------
@@ -267,7 +277,260 @@
     (build-segs (split-segs pattern 0 (len pattern) 0 nil) params nil))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Flat :keyword S-Expression View Macro (aligned with exp.mvc.view §3.1)
+  ;; 4. Pure AlienMVC StreamBroker SSE & Delta Sync (exp.mvc.stream wire-exact)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed live stream event parsed from exp.mvc.stream SSE wire frames.
+  (data MobileSyncEvent
+    (SyncOp (channel str) (seq i64) (gen i64) (action str) (target str) (payload str))
+    (SyncResync (channel str) (min-seq i64))
+    (SyncRevoked)
+    (SyncKeepalive)
+    (SyncInvalid (reason str)))
+
+  ;; Monotonic subscriber cursor enforcing Lean M6 SubSyncInv gap detection.
+  (struct MobileSyncCursor
+    (channel str)
+    (last-seq i64)
+    (db-gen i64)
+    (needs-resync bool))
+
+  ;; Canonical real-time AlienPic domain delta shared across iOS, Android & Web.
+  (struct AlienPicDelta
+    (kind str)
+    (photo-id i64)
+    (user-id i64)
+    (value i64)
+    (body str))
+
+  ;; Initialize a clean mobile sync cursor at (channel, after-seq, db-gen).
+  (def sync-cursor-init ((channel str) (after-seq i64) (db-gen i64)) -> MobileSyncCursor
+    (make-mobilesynccursor channel after-seq db-gen nil))
+
+  ;; Advance cursor with one incoming MobileSyncEvent.
+  ;; Returns (new-cursor . should-apply-op?):
+  ;;   - contiguous seq == last-seq + 1 on matching channel & gen >= db-gen -> apply (t)
+  ;;   - duplicate seq <= last-seq -> idempotent drop (nil)
+  ;;   - gap seq > last-seq + 1, db-gen regression, SyncResync, or SyncRevoked -> fail-closed resync (nil)
+  (def sync-cursor-advance ((cur MobileSyncCursor) (ev MobileSyncEvent)) -> (pair MobileSyncCursor bool)
+    (let ((ch (mobilesynccursor-channel cur))
+          (last (mobilesynccursor-last-seq cur))
+          (gen (mobilesynccursor-db-gen cur)))
+      (match ev
+        ((SyncKeepalive) (cons cur nil))
+        ((SyncInvalid _) (cons cur nil))
+        ((SyncRevoked) (cons (make-mobilesynccursor ch last gen t) nil))
+        ((SyncResync rch _)
+         (if (equal rch ch)
+           (cons (make-mobilesynccursor ch last gen t) nil)
+           (cons cur nil)))
+        ((SyncOp ech seq egen _ _ _)
+         (cond
+           ((not (equal ech ch)) (cons cur nil))
+           ((mobilesynccursor-needs-resync cur) (cons cur nil))
+           ((or (< egen gen) (> seq (+ last 1)))
+            (cons (make-mobilesynccursor ch last gen t) nil))
+           ((<= seq last) (cons cur nil))
+           (t (cons (make-mobilesynccursor ch seq egen nil) t)))))))
+
+  ;; True iff src begins with prefix pfx.
+  (def- str-starts-with? ((src str) (pfx str)) -> bool
+    (let ((ns (len src))
+          (np (len pfx)))
+      (and (>= ns np) (equal (sub src 0 np) pfx))))
+
+  ;; Trim leading ASCII space (0x20) and trailing CR (0x0D) from one SSE line.
+  (def- trim-sse-val ((s str)) -> str
+    (let* ((n (len s))
+           (e (if (and (> n 0) (= (byte s (- n 1)) 13)) (- n 1) n))
+           (b (if (and (> e 0) (= (byte s 0) 32)) 1 0)))
+      (sub s b e)))
+
+  ;; Split raw SSE block into lines on LF (0x0A).
+  (def- split-lines ((src str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((>= i n)
+       (let ((acc1 (if (> i start) (cons (sub src start i) acc) acc)))
+         (reverse acc1)))
+      ((= (byte src i) 10)
+       (split-lines src (+ i 1) n (+ i 1) (cons (sub src start i) acc)))
+      (t (split-lines src (+ i 1) n start acc))))
+
+  (struct SseScan
+    (ev str)
+    (data str)
+    (cmt bool))
+
+  ;; Extract (event-name, data-lines, saw-comment?) from SSE frame lines.
+  (def- scan-sse-lines ((ls (list str)) (ev-nm str) (datas (list str)) (saw-cmt bool)) -> SseScan
+    (if (null ls)
+      (make-ssescan ev-nm (if (null datas) "" (bytes-concat (reverse datas))) saw-cmt)
+      (let* ((line (car ls))
+             (n (len line))
+             (e (if (and (> n 0) (= (byte line (- n 1)) 13)) (- n 1) n))
+             (clean (sub line 0 e)))
+        (cond
+          ((= (len clean) 0) (scan-sse-lines (cdr ls) ev-nm datas saw-cmt))
+          ((= (byte clean 0) 58) (scan-sse-lines (cdr ls) ev-nm datas t))
+          ((str-starts-with? clean "event:")
+           (scan-sse-lines (cdr ls) (trim-sse-val (sub clean 6 (len clean))) datas saw-cmt))
+          ((str-starts-with? clean "data:")
+           (let* ((v (trim-sse-val (sub clean 5 (len clean))))
+                  (d1 (if (null datas) (list v) (cons v (cons "\n" datas)))))
+             (scan-sse-lines (cdr ls) ev-nm d1 saw-cmt)))
+          (t (scan-sse-lines (cdr ls) ev-nm datas saw-cmt))))))
+
+  ;; Unescape a JSON string token value from a flat JSON object field ("key":"..." or "key":123).
+  (def- find-sub-from ((hay str) (needle str) (i i64)) -> i64
+    (let ((nh (len hay))
+          (nn (len needle)))
+      (cond
+        ((> (+ i nn) nh) -1)
+        ((equal (sub hay i (+ i nn)) needle) i)
+        (t (find-sub-from hay needle (+ i 1))))))
+
+  ;; Extract a JSON string value starting at opening quote index q, unescaping \", \\, \n, \r, \t.
+  (def- unescape-json-str ((s str) (i i64) (n i64) (acc (list str))) -> (res/Option str)
+    (if (>= i n)
+      (res/None)
+      (let ((b (byte s i)))
+        (cond
+          ((= b 34) (res/Some (bytes-concat (reverse acc))))
+          ((and (= b 92) (< (+ i 1) n))
+           (let ((nx (byte s (+ i 1))))
+             (cond
+               ((= nx 34) (unescape-json-str s (+ i 2) n (cons "\"" acc)))
+               ((= nx 92) (unescape-json-str s (+ i 2) n (cons "\\" acc)))
+               ((= nx 110) (unescape-json-str s (+ i 2) n (cons "\n" acc)))
+               ((= nx 114) (unescape-json-str s (+ i 2) n (cons "\r" acc)))
+               ((= nx 116) (unescape-json-str s (+ i 2) n (cons "\t" acc)))
+               (t (unescape-json-str s (+ i 2) n (cons (sub s (+ i 1) (+ i 2)) acc))))))
+          (t (unescape-json-str s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))))
+
+  ;; Read signed base-10 integer from JSON scalar starting at index i.
+  (def- parse-json-i64-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> (res/Option i64)
+    (if (>= i n)
+      (if (> digits 0) (res/Some acc) (res/None))
+      (let ((b (byte s i)))
+        (cond
+          ((and (>= b 48) (<= b 57))
+           (parse-json-i64-loop s (+ i 1) n (+ (* acc 10) (- b 48)) (+ digits 1)))
+          ((> digits 0) (res/Some acc))
+          (t (res/None))))))
+
+  (def- parse-json-i64-at ((s str) (i i64)) -> (res/Option i64)
+    (let ((n (len s)))
+      (if (and (< i n) (= (byte s i) 45))
+        (match (parse-json-i64-loop s (+ i 1) n 0 0)
+          ((res/None) (res/None))
+          ((res/Some v) (res/Some (- 0 v))))
+        (parse-json-i64-loop s i n 0 0))))
+
+  ;; Extract flat string field "k" from canonical JSON object emitted by exp.mvc.stream.
+  (def- jfield-str ((raw str) (key str)) -> (res/Option str)
+    (let* ((pat (cat "\"" key "\":\""))
+           (idx (find-sub-from raw pat 0)))
+      (if (< idx 0)
+        (res/None)
+        (unescape-json-str raw (+ idx (len pat)) (len raw) nil))))
+
+  ;; Extract flat i64 field "k" from canonical JSON object emitted by exp.mvc.stream.
+  (def- jfield-i64 ((raw str) (key str)) -> (res/Option i64)
+    (let* ((pat (cat "\"" key "\":"))
+           (idx (find-sub-from raw pat 0)))
+      (if (< idx 0)
+        (res/None)
+        (parse-json-i64-at raw (+ idx (len pat))))))
+
+  ;; Parse one SSE frame produced by exp.mvc.stream (mvc-op, mvc-resync, mvc-revoked, keepalive).
+  (def parse-mvc-sse-frame ((raw str)) -> MobileSyncEvent
+    (let* ((ls (split-lines raw 0 (len raw) 0 nil))
+           (sc (scan-sse-lines ls "" nil nil))
+           (ev (ssescan-ev sc))
+           (data (ssescan-data sc))
+           (cmt (ssescan-cmt sc)))
+      (cond
+        ((and (equal ev "") (equal data "") cmt) (SyncKeepalive))
+        ((equal ev "mvc-revoked") (SyncRevoked))
+        ((equal ev "mvc-resync")
+         (match (jfield-str data "ch")
+           ((res/None) (SyncInvalid "missing ch"))
+           ((res/Some ch)
+            (match (jfield-i64 data "min_seq")
+              ((res/None) (SyncInvalid "missing min_seq"))
+              ((res/Some ms) (SyncResync ch ms))))))
+        ((equal ev "mvc-op")
+         (match (jfield-str data "ch")
+           ((res/None) (SyncInvalid "missing ch"))
+           ((res/Some ch)
+            (match (jfield-i64 data "seq")
+              ((res/None) (SyncInvalid "missing seq"))
+              ((res/Some sq)
+               (match (jfield-i64 data "gen")
+                 ((res/None) (SyncInvalid "missing gen"))
+                 ((res/Some gn)
+                  (match (jfield-str data "a")
+                    ((res/None) (SyncInvalid "missing a"))
+                    ((res/Some act)
+                     (match (jfield-str data "t")
+                       ((res/None) (SyncInvalid "missing t"))
+                       ((res/Some tgt)
+                        (match (jfield-str data "h")
+                          ((res/None) (SyncInvalid "missing h"))
+                          ((res/Some pl) (SyncOp ch sq gn act tgt pl))))))))))))))
+        (t (SyncInvalid (cat "unknown sse event " ev))))))
+
+  ;; Encode one canonical AlienPic real-time domain delta JSON payload.
+  (def encode-alienpic-delta ((d AlienPicDelta)) -> str
+    (cat "{\"k\":" (json/quote-str (alienpicdelta-kind d))
+         ",\"p\":" (str (alienpicdelta-photo-id d))
+         ",\"u\":" (str (alienpicdelta-user-id d))
+         ",\"v\":" (str (alienpicdelta-value d))
+         ",\"b\":" (json/quote-str (alienpicdelta-body d)) "}"))
+
+  ;; Unescape HTML entities (&quot;, &amp;, &lt;, &gt;, &#39;) from exp.mvc.stream SafeHtmlFragment text.
+  (def- unescape-html-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (cond
+      ((>= i n) (bytes-concat (reverse acc)))
+      ((= (byte s i) 38)
+       (cond
+         ((and (<= (+ i 6) n) (equal (sub s i (+ i 6)) "&quot;"))
+          (unescape-html-loop s (+ i 6) n (cons "\"" acc)))
+         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&amp;"))
+          (unescape-html-loop s (+ i 5) n (cons "&" acc)))
+         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&lt;"))
+          (unescape-html-loop s (+ i 4) n (cons "<" acc)))
+         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&gt;"))
+          (unescape-html-loop s (+ i 4) n (cons ">" acc)))
+         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&#39;"))
+          (unescape-html-loop s (+ i 5) n (cons "'" acc)))
+         (t (unescape-html-loop s (+ i 1) n (cons "&" acc)))))
+      (t (unescape-html-loop s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))
+
+  ;; Decode one AlienPic domain delta JSON payload from a StreamOp SafeHtmlFragment body.
+  (def decode-alienpic-delta ((payload str)) -> (res/Option AlienPicDelta)
+    (let ((raw (unescape-html-text payload)))
+      (match (jfield-str raw "k")
+        ((res/None) (res/None))
+        ((res/Some k)
+         (match (jfield-i64 raw "p")
+           ((res/None) (res/None))
+           ((res/Some pid)
+            (match (jfield-i64 raw "u")
+              ((res/None) (res/None))
+              ((res/Some uid)
+               (match (jfield-i64 raw "v")
+                 ((res/None) (res/None))
+                 ((res/Some v)
+                  (match (jfield-str raw "b")
+                    ((res/None) (res/None))
+                    ((res/Some body) (res/Some (make-alienpicdelta k pid uid v body))))))))))))))
+
+  (def- unescape-html-text ((s str)) -> str
+    (unescape-html-loop s 0 (len s) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Flat :keyword S-Expression View Macro (aligned with exp.mvc.view §3.1)
   ;; ---------------------------------------------------------------------------
 
   ;; Exported macro-support node constructor invoked by expanded (mvc-node ...) forms.

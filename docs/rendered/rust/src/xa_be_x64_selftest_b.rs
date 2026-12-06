@@ -1911,8 +1911,10 @@ pub fn xa_be_x64_mmio_selftest() -> Val {
         (xa_be_x64_chk_one_inst(vec![186, 1], 0, None)).is_none() &&
         (xa_be_x64_chk_one_inst(vec![186, 2], 0, None)).is_none() &&
         (!(xa_be_x64_chk_one_inst(vec![186, 3], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![184, 0, 1], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![185, 0, 1], 0, None)).is_none())) {
+        (xa_be_x64_chk_one_inst(vec![184, 0, 1], 0, None)).is_none() &&
+        (xa_be_x64_chk_one_inst(vec![185, 8, 1], 0, None)).is_none() &&
+        (xa_inst_size(vec![184, 0, 1], 0) == 4) &&
+        (xa_inst_size(vec![185, 8, 1], 0) == 5)) {
         true
     } else {
         panic!("{}", "x64 selftest: MMIO volatile load/store and op 186 fence regression");

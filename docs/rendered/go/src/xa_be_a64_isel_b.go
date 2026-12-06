@@ -3760,6 +3760,8 @@ func xaBeA64LowerInstOpG4(ins any, st any, opstr any, args any, dsts any, dataMa
 			)
 		} else if alEqual(opstr, "l.fcmp") {
 			return xaBeA64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+		} else if (alEqual(opstr, "l.fmin") || alEqual(opstr, "l.fmax")) {
+			return xaBeA64EmitFminmax(opstr, d0Xloc, nth(0, args), nth(1, args), locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "l.fence") {
 			ioOrd := xaAirVIoFenceOrd(args, xaAirInstAttrs(ins))
 			if alEqual(ioOrd, "io-acq") {
