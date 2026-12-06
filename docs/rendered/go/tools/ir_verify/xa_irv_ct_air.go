@@ -1066,7 +1066,7 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_fbip_strbuf_push_u16") ||
 		alEqual(name, "rt_fbip_strbuf_push_byte")) {
 		return "sbpush"
-	} else if alEqual(name, "rt_b_strbuf_to_str") {
+	} else if (alEqual(name, "rt_b_strbuf_to_str") || alEqual(name, "rt_fbip_strbuf_to_str")) {
 		return "sbstr"
 	} else if (alEqual(name, "rt_w1d_vec_writable") ||
 		alEqual(name, "rt_w1d_strbuf_writable") ||
@@ -1077,6 +1077,7 @@ func xctRtKind(name string) any {
 	} else if (alEqual(name, "rt_prim_oob") ||
 		alEqual(name, "rt_b_error") ||
 		alEqual(name, "rt_sb_stack_err") ||
+		alEqual(name, "rt_div_zero") ||
 		alTruthy(xavStrStartsWithP(name, "rt_err_"))) {
 		return "abort"
 	} else {
@@ -1186,7 +1187,14 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		c1 := xctNeedPub(c, a0, alCat("buffer pointer passed to ", name), where)
 		ms, _ := xctRgReadLoop(c1, xctBaseIds(a0), 8, nil, true)
 		cs, _ := xctRgReadLoop(c1, xctBaseIds(a0), 24, nil, true)
-		return alValues(xctRgPut(c1, site, ms, cs, nil, "str"), xctPtrAv(site, "str"))
+		return alValues(xctRgPut(
+			func() any { if alTruthy(ms) { return xctViol(c1, alCat(where, ": secret buffer length passed to ", name, " (length-dependent copy)")) }; return c1 }(),
+			site,
+			ms,
+			cs,
+			nil,
+			"str",
+		), xctPtrAv(site, "str"))
 	}
 }
 
@@ -2589,9 +2597,14 @@ func xctGetParsed(c XaiCfgMap, name string) (any, any) {
 	}
 }
 
-// Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+// Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+// once a function has many contexts, bounding recursion: the widened values range over a finite set.
 func xctWiden(v any) any {
-	return xctMk(xctS(v), (xctKz(v) & 7), (xctKo(v) & 7), nil, xctFx(v), xctRs(v), xctSo(v))
+	p := xctPo(v)
+	return xctWithPo(
+		xctMk(xctS(v), (xctKz(v) & 7), (xctKo(v) & 7), nil, xctFx(v), xctRs(v), xctSo(v)),
+		func() any { if (numberp(p) && (p >= 0) && (p < 8)) { return p }; return nil }(),
+	)
 }
 
 // Serialize an argument list into a context key suffix.

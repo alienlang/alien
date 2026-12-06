@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 107 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -574,7 +574,8 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
         dec = xcb_decide(nth(1, ins), al_at(fl, 1))
         old = xcb_reg(st, d)
         bit = (xct_mk(fs, 0, 0, None, None, None, None) if (dec < 0) else xct_const(dec))
-        return (c, xcb_set(st, d, xct_mk(
+        vn = xcb_fresh(idx)
+        st1 = xcb_set_vn(st, d, xct_mk(
             al_or(xct_s(old), lambda: xct_s(bit)),
             (xct_kz(old) & 65280),
             (xct_ko(old) & 65280),
@@ -582,7 +583,13 @@ def xcb_step_flag_use(c: XaiCfgMap, st, ins, idx: int):
             None,
             None,
             None
-        )), 0, None)
+        ), vn)
+        return (c, [
+            al_at(st1, 0),
+            al_at(st1, 1),
+            al_at(st1, 2),
+            map_put(al_at(st1, 3), ("lb" + str(d)), cons(vn, bit))
+        ], 0, None)
 
 # mov/lea/movzx/movsx register forms.
 def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
@@ -612,11 +619,20 @@ def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
         sum_2 = xct_addsub(xct_addsub(xcb_reg(st, nth(2, ins)), ixv, None), xct_const(nth(5, ins)), None)
         return (c, xcb_set(st, nth(1, ins), xct_with_rs(sum_2, xct_rs_union(xct_rs(xcb_reg(st, nth(2, ins))), xct_rs(sum_2)), xct_so(sum_2))), 0, None)
     elif al_num_eq(op, 141):
-        return (c, xcb_set(st, nth(1, ins), xct_zext(xcb_reg(st, nth(1, ins)), 8)), 0, None)
+        return (c, xcb_set(st, nth(1, ins), xcb_movzx8(st, nth(1, ins))), 0, None)
     elif al_num_eq(op, 145):
         return (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(xcb_reg(st, nth(3, ins))), 0, 0, None, al_bool((nth(1, ins) <= 32)), None, None)), 0, None)
     else:
         return (c, xcb_set(st, nth(1, ins), xct_data([xcb_reg(st, nth(2, ins))])), 0, None)
+
+# movzx r32, r8 of register d: when the low byte is still the setcc result recorded for d's current value number,
+# the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
+def xcb_movzx8(st, d: int):
+    e = (al_at(st, 3)).get(("lb" + str(d)))
+    if (pairp(e) and (not (xcb_vn(st, d) is None)) and al_equal(head(e), xcb_vn(st, d))):
+        return xct_zext(tail(e), 1)
+    else:
+        return xct_zext(xcb_reg(st, d), 8)
 
 # Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
@@ -651,7 +667,7 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     elif al_num_eq(op, 69):
         a = xcb_reg(st, nth(2, ins))
         return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, True, True, None, None)), xct_s(a), None), 0, None)
-    elif (al_num_eq(op, 78) or al_num_eq(op, 189) or al_num_eq(op, 139)):
+    elif (al_num_eq(op, 78) or al_num_eq(op, 139)):
         a = xcb_reg(st, nth(2, ins))
         old = xcb_reg(st, nth(1, ins))
         r = (
@@ -688,7 +704,7 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 1, None)
     elif al_num_eq(op, 42):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, None)
-    elif (al_num_eq(op, 44) or al_num_eq(op, 187)):
+    elif al_num_eq(op, 44):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
     elif al_num_eq(op, 120):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, True)
@@ -708,29 +724,12 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 1, xcb_reg(st, nth(3, ins)))
     elif al_num_eq(op, 43):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 4, xcb_reg(st, nth(3, ins)))
-    elif (al_num_eq(op, 45) or al_num_eq(op, 188)):
+    elif al_num_eq(op, 45):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 8, xcb_reg(st, nth(3, ins)))
     elif al_truthy(xcb_xmm_store_w(op)):
         return xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), xcb_xmm_store_w(op), xcb_reg(st, al_wrap((16 + nth(3, ins)))))
-    elif al_num_eq(op, 190):
-        return xcb_step_rmw(c, st, ins, idx)
     else:
         return xcb_step_stack(c, st, ins, idx)
-
-# `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
-# add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
-def xcb_step_rmw(c: XaiCfgMap, st, ins, idx: int):
-    if (not (al_truthy(fixnump(nth(5, ins))) and (nth(5, ins) >= 23) and (nth(5, ins) <= 27))):
-        return (xct_viol(
-            c,
-            (xcb_where(c, idx) + ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)")
-        ), st, 3, None)
-    else:
-        c2, av = xcb_load(c, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, None, idx)
-        b = xcb_reg(st, nth(3, ins))
-        r, src = xcb_alu(nth(5, ins), av, b)
-        c3, st3 = xcb_store(c2, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, r, idx)
-        return (c3, xcb_set_flags(st3, al_or(xct_s(av), lambda: xct_s(b)), src), 0, None)
 
 # Byte width of an XMM/YMM load opcode, or nil when op is not one.
 def xcb_xmm_load_w(op: int):
@@ -993,17 +992,19 @@ def xcb_rebase(m: XctAmap, delta: int, floor) -> XctAmap:
         map_keys(m)
     )
 
-# Call a module MIR function (direct call or tail jump) from state st with the callee entry rsp at caller offset
-# entry-off: (values c caller-state-after-or-nil).
+# Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
+# offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
+# (rsp = 4 on x86-64, sp = 31 on AArch64).
 def xcb_user_call(c: XaiCfgMap, st, lbl: str, entry_off: int, tail_p: bool, idx: int):
+    spk = al_map_get_or(c, "spreg", 4)
     cregs = xcb_rebase(al_at(st, 0), al_wrap((0 - entry_off)), None)
-    cst = [map_put(cregs, 4, xct_mk(None, 0, 0, None, None, None, 0)), [True, None, None], {}, {}]
+    cst = [map_put(cregs, spk, xct_mk(None, 0, 0, None, None, None, 0)), [True, None, None], {}, {}]
     c2, ex = xcb_call_fn(c, lbl, cst)
     if (ex is None):
         return (c2, None)
     else:
-        back = xcb_rebase(al_at(ex, 0), entry_off, (None if al_truthy(tail_p) else xcb_sp(st)))
-        regs = (back if al_truthy(tail_p) else map_put(back, 4, xcb_reg(st, 4)))
+        back = xcb_rebase(al_at(ex, 0), entry_off, (None if al_truthy(tail_p) else xct_so(xcb_reg(st, spk))))
+        regs = (back if al_truthy(tail_p) else map_put(back, spk, xcb_reg(st, spk)))
         return (c2, xcb_after_call(c2, [regs, [True, None, None], al_at(st, 2), {}]))
 
 # Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
@@ -1135,7 +1136,8 @@ def xcb_jcc_out(c0: XaiCfgMap, c1: XaiCfgMap, st, ins, idx: int, dec: int, tgt, 
     else:
         return (xct_viol(c1, (xcb_where(c, idx) + ": jcc to unknown label " + str(tgt))), st, 3, None)
 
-# Jump-table targets of the current function as instruction indices (nil when any is unresolved).
+# Jump-table targets (local label names, numeric labels or digit strings) of the current function as instruction
+# indices ('bad when any is unresolved).
 def xcb_jtbl_idxs(c: XaiCfgMap):
     tgts = xav_list_fold(
         (lambda acc, jt: xav_append_fast((tail(jt) if pairp(jt) else None), acc)),
@@ -1150,7 +1152,7 @@ def xcb_jtbl_idxs(c: XaiCfgMap):
                     if (al_eq(acc, sym("bad")) or (k is None) or (not (k in c.get("lmap"))))
                     else cons(c.get("lmap").get(k), acc)
                 )
-        )((tg if numberp(tg) else (xcb_digits(tg, 0, 0) if (stringp(tg) and (al_len(tg) > 0) and al_truthy(xav_all_digits_p(tg, 0, al_len(tg)))) else None)))),
+        )((tg if numberp(tg) else (tg if (stringp(tg) and (tg in c.get("lmap"))) else (xcb_digits(tg, 0, 0) if (stringp(tg) and (al_len(tg) > 0) and al_truthy(xav_all_digits_p(tg, 0, al_len(tg)))) else None))))),
         None,
         tgts
     )
@@ -1229,7 +1231,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_mov(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
+        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 137, 138, 139]
     )):
         return xcb_step_unary(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
@@ -1247,10 +1249,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
             42,
             43,
             44,
-            187,
             45,
-            188,
-            190,
             81,
             95,
             96,
@@ -1286,7 +1285,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_call(c, st, ins, idx)
     elif al_truthy(xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [7, 8, 21, 59, 60])):
         return xcb_step_jmp(c, st, ins, idx)
-    elif (al_num_eq(op, 75) or al_num_eq(op, 105) or al_num_eq(op, 51) or al_num_eq(op, 191)):
+    elif (al_num_eq(op, 75) or al_num_eq(op, 105)):
         return (c, st, 0, None)
     elif al_truthy(xcb_simd_op_p(op)):
         return xcb_step_simd(c, st, ins, idx)
@@ -1307,12 +1306,21 @@ def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
     iv = c.get("iv")
     if (i >= al_len(iv)):
         return xct_viol(c, ("[B] " + c.get("fnname") + ": control falls off the end of the function"))
-    elif ((i > start) and numberp(nth(0, al_at(iv, i))) and al_num_eq(nth(0, al_at(iv, i)), 0)):
+    elif ((i > start) and al_truthy(xcb_lbl_p(al_at(iv, i)))):
         return xcb_propagate(c, i, st)
     elif (al_num_eq(i, start) and al_num_eq(xav_list_len(map_keys(al_at(st, 3))), 0)):
-        return xcb_walk(c, [al_at(st, 0), al_at(st, 1), al_at(st, 2), xcb_entry_vns(start, 0, {})], i, start)
+        return xcb_walk(c, [
+            al_at(st, 0),
+            al_at(st, 1),
+            al_at(st, 2),
+            xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), {})
+        ], i, start)
     else:
-        c2, st2, ctl, tgt = xcb_step(c, st, al_at(iv, i), i)
+        c2, st2, ctl, tgt = (
+    xca_step(c, st, al_at(iv, i), i)
+    if al_equal(c.get("arch"), "a64")
+    else xcb_step(c, st, al_at(iv, i), i)
+)
         if al_num_eq(ctl, 0):
             return xcb_walk(c2, st2, al_wrap((i + 1)), start)
         elif al_num_eq(ctl, 1):
@@ -1322,12 +1330,19 @@ def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
         else:
             return c2
 
-# Block-entry value numbers: every register gets a value number unique to this block execution.
-def xcb_entry_vns(start: int, r: int, m: XctAmap) -> XctAmap:
-    if (r >= 32):
+# Block-entry value numbers: every register key below n gets a value number unique to this block execution.
+def xcb_entry_vns(start: int, r: int, n: int, m: XctAmap) -> XctAmap:
+    if (r >= n):
         return m
     else:
-        return xcb_entry_vns(start, al_wrap((r + 1)), map_put(m, r, ("e" + str(start) + "r" + str(r))))
+        return xcb_entry_vns(start, al_wrap((r + 1)), n, map_put(m, r, ("e" + str(start) + "r" + str(r))))
+
+# True for a local label instruction: (0 lbl) in x86-64 MIR, (lbl x) in AArch64 MIR.
+def xcb_lbl_p(ins) -> bool:
+    return (
+        pairp(ins) and
+        ((numberp(head(ins)) and al_bool(al_num_eq(head(ins), 0))) or al_eq(head(ins), sym("lbl")))
+    )
 
 # Drain the worklist (bounded; failing to converge is a violation).
 def xcb_work_loop(c: XaiCfgMap, n: int) -> XaiCfgMap:
@@ -1357,7 +1372,7 @@ def xcb_check_pass(c: XaiCfgMap) -> XaiCfgMap:
 def xcb_index_labels(iv: Any, i: int, m: XctAmap) -> XctAmap:
     if (i >= al_len(iv)):
         return m
-    elif (pairp(al_at(iv, i)) and numberp(nth(0, al_at(iv, i))) and al_num_eq(nth(0, al_at(iv, i)), 0)):
+    elif al_truthy(xcb_lbl_p(al_at(iv, i))):
         return xcb_index_labels(iv, al_wrap((i + 1)), map_put(m, nth(1, al_at(iv, i)), i))
     else:
         return xcb_index_labels(iv, al_wrap((i + 1)), m)
@@ -1481,8 +1496,9 @@ def xcb_index_mir(mir: list[Any], lnames: list[Any], m: XaiCfgMap, nm: XaiCfgMap
             return xcb_index_mir(tail(mir), (tail(lnames) if pairp(lnames) else None), map_put(m, lbl, e), (map_put(nm, lbl, head(lnames)) if pairp(lnames) else nm), cons(lbl, labels))
 
 # Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
-# AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars.
-def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap, declass: list[Any], rt_tbls: list[Any]):
+# AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
+# "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
+def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap, declass: list[Any], rt_tbls: list[Any], arch: str):
     okf, fns, lnames, errf = xct_index_funcs((tail(lmod) if pairp(lmod) else None), {}, None)
     mfns, mnames, labels = xcb_index_mir(mir, (lnames if al_truthy(okf) else None), {}, {}, None)
     by_air, rerr = (
@@ -1501,15 +1517,22 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         return (None, (("MIR function not found: " + want) if (rerr is None) else rerr), None)
     elif ((not (by_air is None)) and (not al_num_eq(xav_list_len(labels), xav_list_len(lnames)))):
         return (None, ("AIR-L/MIR function count mismatch (" + str(xav_list_len(lnames)) + " vs " + str(xav_list_len(labels)) + "): cannot map " + want + " to its MIR label"), None)
-    elif al_truthy(xav_list_any_p((lambda i: al_bool((i >= 6))), idxs)):
-        return (None, (want + ": secret parameter index >= 6 (stack-passed arguments are not modeled at Level B)"), None)
+    elif al_truthy(xav_list_any_p((lambda i: al_bool((i >= (8 if al_equal(arch, "a64") else 6)))), idxs)):
+        return (None, (want + ": secret parameter index >= " + ("8" if al_equal(arch, "a64") else "6") + " (stack-passed arguments are not modeled at Level B)"), None)
     elif al_truthy(xav_list_any_p((lambda i: al_bool((i >= xav_list_len(kinds)))), idxs)):
         return (None, (want + ": secret parameter index out of range"), None)
     else:
-        c0 = map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {})
+        c0 = xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {}), arch)
         c1, avs = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None)
-        viols = reverse((xcb_rounds(c1, lbl, xcb_entry_state(avs), 0)).get("viol"))
+        viols = reverse((xcb_rounds(c1, lbl, (xca_entry_state(avs) if al_equal(arch, "a64") else xcb_entry_state(avs)), 0)).get("viol"))
         return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols)
+
+# Record the target architecture in a Level B context: AArch64 keys sp as register 31 and V0..V31 as 32..63.
+def xcb_arch_ctx(c: XaiCfgMap, arch: str) -> XaiCfgMap:
+    if al_equal(arch, "a64"):
+        return map_put(map_put(map_put(c, "arch", "a64"), "spreg", 31), "nregs", 64)
+    else:
+        return map_put(c, "arch", "x64")
 
 # Decimal value of the digit string s from i.
 def xcb_digits(s: str, i: int, acc: int) -> int:
@@ -1548,21 +1571,24 @@ def xcb_read_dump(path: str):
             else:
                 return (True, head(al_at(pr, 1)), None)
 
-# Split a dump form into (values ok lmod mir err): an (xa-air-mir-dump ...) or a bare (air-module ...).
+# Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
+# (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
 def xcb_split_dump(form):
     if (not pairp(form)):
-        return (None, None, None, "dump root must be a list")
+        return (None, None, None, "dump root must be a list", "x64")
     elif al_equal(xav_air_id(head(form)), "air-module"):
-        return (True, form, None, None)
+        return (True, form, None, None, "x64")
     elif (al_equal(xav_air_id(head(form)), "xa-air-mir-dump") and al_num_eq(xav_list_len(form), 5)):
-        return (True, nth(3, form), nth(4, form), None)
+        return (True, nth(3, form), nth(4, form), None, "x64")
+    elif (al_equal(xav_air_id(head(form)), "xa-air-a64-mir-dump") and al_num_eq(xav_list_len(form), 5)):
+        return (True, nth(3, form), nth(4, form), None, "a64")
     else:
-        return (None, None, None, "unknown dump head (expected xa-air-mir-dump or air-module)")
+        return (None, None, None, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 
 # Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
 def xcb_check_form(form, spec: str, tag: str, level: str, declass: list[Any], rt_tbls: list[Any]):
     oks, fname, idxs, ovr, serr = xct_parse_spec(spec)
-    okd, lmod, mir, derr = xcb_split_dump(form)
+    okd, lmod, mir, derr, arch = xcb_split_dump(form)
     if (oks is None):
         return (None, [serr])
     elif (okd is None):
@@ -1576,7 +1602,7 @@ def xcb_check_form(form, spec: str, tag: str, level: str, declass: list[Any], rt
     else (True, "skipped", None, fname)
 )
         okb, msgb, vb = (
-    xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls)
+    xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls, arch)
     if ((not al_equal(level, "a")) and (not (mir is None)))
     else (True, "skipped", None)
 )
@@ -1623,28 +1649,48 @@ def xcb_run_dump(path: str, specs: list[Any], tag: str, level: str, declass: lis
         )
 
 # CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+# With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 # !caps: (!io !fs-ro !exec !try)
-def xcb_run_file(comp: str, src: str, td: str, specs: list[Any], level: str, declass: list[Any]):
+def xcb_run_file(comp: str, src: str, td: str, specs: list[Any], level: str, declass: list[Any], a64_p: bool):
     rt_tbls = xav_make_rt_tables()
-    p1 = xav_path_join(td, "ct_o1.airdump")
-    p2 = xav_path_join(td, "ct_o2.airdump")
+    pre = ("a64-" if al_truthy(a64_p) else "")
+    t1 = (pre + "O1")
+    t2 = (pre + "O2")
+    p1 = xav_path_join(td, (pre + "ct_o1.airdump"))
+    p2 = xav_path_join(td, (pre + "ct_o2.airdump"))
     ok1, m1 = xav_run_cmd(
-    [comp, "--call", "xa-dump-air-mir-to", "--aln-file-arg", src, "--arg", p1],
-    "dump-air -O1"
+    [
+        comp,
+        "--call",
+        ("xa-dump-air-a64-mir-to" if al_truthy(a64_p) else "xa-dump-air-mir-to"),
+        "--aln-file-arg",
+        src,
+        "--arg",
+        p1
+    ],
+    ("dump-air " + t1)
 )
     if (ok1 is None):
-        print(("CT-CHECK FAIL [O1] " + m1))
+        print(("CT-CHECK FAIL [" + t1 + "] " + m1))
         return None
     else:
         ok2, m2 = xav_run_cmd(
-    [comp, "--call", "xa-dump-air-mir-o2-to", "--aln-file-arg", src, "--arg", p2],
-    "dump-air -O2"
+    [
+        comp,
+        "--call",
+        ("xa-dump-air-a64-mir-o2-to" if al_truthy(a64_p) else "xa-dump-air-mir-o2-to"),
+        "--aln-file-arg",
+        src,
+        "--arg",
+        p2
+    ],
+    ("dump-air " + t2)
 )
         if (ok2 is None):
-            print(("CT-CHECK FAIL [O2] " + m2))
+            print(("CT-CHECK FAIL [" + t2 + "] " + m2))
             return None
         else:
-            r1 = xcb_run_dump(p1, specs, "O1", level, declass, rt_tbls)
-            r2 = xcb_run_dump(p2, specs, "O2", level, declass, rt_tbls)
+            r1 = xcb_run_dump(p1, specs, t1, level, declass, rt_tbls)
+            r2 = xcb_run_dump(p2, specs, t2, level, declass, rt_tbls)
             return (r2 if al_truthy(r1) else None)
 

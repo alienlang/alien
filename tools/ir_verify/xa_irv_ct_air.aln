@@ -468,10 +468,10 @@
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
          (equal name "rt_fbip_strbuf_push_byte")) "sbpush")
-    ((equal name "rt_b_strbuf_to_str") "sbstr")
+    ((or (equal name "rt_b_strbuf_to_str") (equal name "rt_fbip_strbuf_to_str")) "sbstr")
     ((or (equal name "rt_w1d_vec_writable") (equal name "rt_w1d_strbuf_writable") (equal name "rt_w1d_in_nursery")) "meta0")
     ((equal name "rt_b_fxmulhi") "mulhi")
-    ((or (equal name "rt_prim_oob") (equal name "rt_b_error") (equal name "rt_sb_stack_err")
+    ((or (equal name "rt_prim_oob") (equal name "rt_b_error") (equal name "rt_sb_stack_err") (equal name "rt_div_zero")
          (xav-str-starts-with-p name "rt_err_")) "abort")
     (t nil)))
 
@@ -530,7 +530,9 @@
        (let ((c1 (xct-need-pub c a0 (cat "buffer pointer passed to " name) where)))
          (bind (ms mfx) (xct-rg-read-loop c1 (xct-base-ids a0) 8 nil t)
            (bind (cs cfx) (xct-rg-read-loop c1 (xct-base-ids a0) 24 nil t)
-             (values (xct-rg-put c1 site ms cs nil "str") (xct-ptr-av site "str")))))))))
+             (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret buffer length passed to " name " (length-dependent copy)")) c1)
+                                 site ms cs nil "str")
+                     (xct-ptr-av site "str")))))))))
 
 ;; Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 ;; Helpers without a summary fail closed when any input (or anything it points to) is secret.
@@ -1256,9 +1258,12 @@
       (let ((pf (xct-parse-func (get (get c "fns") name))))
         (values (put c "pfs" (put (get c "pfs") name pf)) pf)))))
 
-;; Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+;; Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+;; once a function has many contexts, bounding recursion: the widened values range over a finite set.
 (def xct-widen (v)
-  (xct-mk (xct-s v) (fxand (xct-kz v) 7) (fxand (xct-ko v) 7) nil (xct-fx v) (xct-rs v) (xct-so v)))
+  (let ((p (xct-po v)))
+    (xct-with-po (xct-mk (xct-s v) (fxand (xct-kz v) 7) (fxand (xct-ko v) 7) nil (xct-fx v) (xct-rs v) (xct-so v))
+                 (if (and (numberp p) (fx>= p 0) (fx< p 8)) p nil))))
 
 ;; Serialize an argument list into a context key suffix.
 (def xct-ser-list ((avs list)) -> str
