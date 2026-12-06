@@ -1216,7 +1216,8 @@
 ;; then take the fused parallel fast path for parallel-size programs, replaying the canonical front half on any
 ;; fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
 (def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
-  (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+  (let* ((cmod00 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+         (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod00) cmod00))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))

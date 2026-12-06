@@ -1934,7 +1934,8 @@ function xaAcrFrSeq(cmod0, topFn, fnLblMap0, parP, preemptP, jitMsg) {
  */
 /** @caps (!jit !io !try) */
 function xaAcrFront(forms, o2P, preemptP, jitMsg) {
-  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const cmod00 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);

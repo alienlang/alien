@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -532,6 +532,32 @@ func xaCflagsWithMt(cflags any, mtOpts any) any {
 			mtOpts,
 		}
 	}
+}
+
+// Report whether ACR preemption is active on `mod` (`cflags` slot 10).
+func xaCmodAcrPreemptP(mod any) any {
+	return (!(xaNthSafe(10, xaCmodCflags(mod)) == nil))
+}
+
+// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+func xaCmodWithAcrPreempt(mod any) any {
+	cf := xaCmodCflags(mod)
+	return xaCmodSetCflags(
+		mod,
+		[]any{
+			xaNthSafe(0, cf),
+			xaNthSafe(1, cf),
+			xaNthSafe(2, cf),
+			xaNthSafe(3, cf),
+			xaNthSafe(4, cf),
+			xaNthSafe(5, cf),
+			xaNthSafe(6, cf),
+			xaNthSafe(7, cf),
+			xaNthSafe(8, cf),
+			xaNthSafe(9, cf),
+			true,
+		},
+	)
 }
 
 // Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.

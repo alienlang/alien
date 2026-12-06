@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 16 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1865,7 +1865,12 @@ def xa_air_m4b_stage1_user(forms, caps_str, shk, pure, o2):
 # `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
 # !caps: (!jit !io !try)
 def xa_air_m4b_stage1_user_mt(forms, caps_str, shk, pure, o2, mt_opts):
-    cmod0 = (
+    return xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, None)
+
+# `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+# !caps: (!jit !io !try)
+def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, preempt_p):
+    cmod00 = (
         xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True)
         if (mt_opts is None)
         else xa_air_prep_cmod_core(
@@ -1884,6 +1889,7 @@ def xa_air_m4b_stage1_user_mt(forms, caps_str, shk, pure, o2, mt_opts):
             mt_opts
         )
     )
+    cmod0 = (xa_cmod_with_acr_preempt(cmod00) if al_truthy(preempt_p) else cmod00)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)

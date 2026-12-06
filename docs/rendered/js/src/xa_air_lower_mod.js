@@ -4502,24 +4502,25 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
 }
 
 /**
- * Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
- * up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+ * Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
+ * (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
  */
 function xaAirLLoopOptApply(sd, cmod) {
   if ((!al_truthy(xaCmodO2P(cmod)))) {
     return sd;
   } else {
-    return cons(nth(0n, sd), cons(xaAirLLoopOptDefs(nth(1n, sd), null), tail(tail(sd))));
+    const tag = (al_truthy(xaTgtWasmP(xaCmodTargetDesc(cmod))) ? sym("no-vec") : (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true));
+    return cons(nth(0n, sd), cons(xaAirLLoopOptDefs(nth(1n, sd), tag, null), tail(tail(sd))));
   }
 }
 
 /** Tail-recursive definition loop of xa-air-l-loop-opt-apply. */
-function xaAirLLoopOptDefs(defs, acc) {
+function xaAirLLoopOptDefs(defs, tag, acc) {
   if ((defs === null)) {
     return reverse(acc);
   } else {
     const d = head(defs);
-    return xaAirLLoopOptDefs(tail(defs), cons(append(xaDwsPad13(d, 0n, ((xaListLen(d) > 13n) ? nth(13n, d) : null), null), [true]), acc));
+    return xaAirLLoopOptDefs(tail(defs), tag, cons(append(xaDwsPad13(d, 0n, ((xaListLen(d) > 13n) ? nth(13n, d) : null), null), [tag]), acc));
   }
 }
 

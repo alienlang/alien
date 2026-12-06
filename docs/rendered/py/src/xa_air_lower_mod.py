@@ -3814,21 +3814,22 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
         else:
             return xa_air_ok(xa_air_l_loop_opt_apply(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod), cmod))
 
-# Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
-# up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+# Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
+# (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
 def xa_air_l_loop_opt_apply(sd, cmod):
     if (not al_truthy(xa_cmod_o2_p(cmod))):
         return sd
     else:
-        return cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), None), tail(tail(sd))))
+        tag = (sym("no-vec") if al_truthy(xa_tgt_wasm_p(xa_cmod_target_desc(cmod))) else (sym("acr-preempt") if al_truthy(xa_cmod_acr_preempt_p(cmod)) else True))
+        return cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
 
 # Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-def xa_air_l_loop_opt_defs(defs, acc):
+def xa_air_l_loop_opt_defs(defs, tag, acc):
     if (defs is None):
         return reverse(acc)
     else:
         d = head(defs)
-        return xa_air_l_loop_opt_defs(tail(defs), cons(append(xa_dws_pad13(d, 0, (nth(13, d) if (xa_list_len(d) > 13) else None), None), [True]), acc))
+        return xa_air_l_loop_opt_defs(tail(defs), tag, cons(append(xa_dws_pad13(d, 0, (nth(13, d) if (xa_list_len(d) > 13) else None), None), [tag]), acc))
 
 # Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 # checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the
