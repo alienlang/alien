@@ -456,7 +456,13 @@ function xaBeX64FfiNogcP(nm: unknown): unknown {
                 al_equal(nm, "rt_ffi_read_u8") ||
                 (
                   al_equal(nm, "rt_ffi_write_u8") ||
-                  (al_equal(nm, "rt_ffi_write_i64") || al_equal(nm, "rt_ffi_write_f64"))
+                  (
+                    al_equal(nm, "rt_ffi_write_i64") ||
+                    (
+                      al_equal(nm, "rt_ffi_write_f64") ||
+                      (al_equal(nm, "rt_ffi_scan_copy_json_str") || al_equal(nm, "rt_ffi_parse_i64_to"))
+                    )
+                  )
                 )
               )
             )

@@ -1200,6 +1200,8 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-skip-json-ws") ||
 			alEqual(s, "ffi-span-eq") ||
 			alEqual(s, "ffi-copy-at") ||
+			alEqual(s, "ffi-scan-copy-json-str") ||
+			alEqual(s, "ffi-parse-i64-to") ||
 			alEqual(s, "ffi-read-f64-vec") ||
 			alEqual(s, "ffi-read-f64-vec-into!") ||
 			alEqual(s, "ffi-write-f64-vec") ||

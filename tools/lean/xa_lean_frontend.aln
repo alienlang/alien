@@ -529,7 +529,7 @@
           (equal s "ffi-read-i64") (equal s "ffi-write-i64")
           (equal s "ffi-read-f64") (equal s "ffi-write-f64")
           (equal s "ffi-read-u8") (equal s "ffi-write-u8")
-          (equal s "ffi-memcpy") (equal s "ffi-memset") (equal s "ffi-find-json-special") (equal s "ffi-skip-json-ws") (equal s "ffi-span-eq") (equal s "ffi-copy-at")
+          (equal s "ffi-memcpy") (equal s "ffi-memset") (equal s "ffi-find-json-special") (equal s "ffi-skip-json-ws") (equal s "ffi-span-eq") (equal s "ffi-copy-at") (equal s "ffi-scan-copy-json-str") (equal s "ffi-parse-i64-to")
           (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
           (equal s "ffi-write-f64-vec")
           (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")

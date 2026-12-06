@@ -28076,6 +28076,8 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("ffi-memset"):
     case sym("ffi-span-eq"):
     case sym("ffi-copy-at"):
+    case sym("ffi-scan-copy-json-str"):
+    case sym("ffi-parse-i64-to"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -29056,6 +29058,8 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
     sym("ffi-copy-at"),
+    sym("ffi-scan-copy-json-str"),
+    sym("ffi-parse-i64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -29161,6 +29165,8 @@ function xaeMakePureEnv() {
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
     sym("ffi-copy-at"),
+    sym("ffi-scan-copy-json-str"),
+    sym("ffi-parse-i64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
