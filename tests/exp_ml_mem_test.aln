@@ -83,6 +83,24 @@
   (let ((s (bc/u8-vec-to-bytes (u8-vec-make 33554432 7))))
     (verdict (and (fx= (len s) 33554432) (fx= (byte s 0) 7) (fx= (byte s 33554431) 7)) "u8-vec-to-bytes 32 MB")))
 
+;; Repeats string x k times by doubling.
+(def- rep ((x str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) x)
+    ((fx= (fxand k 1) 0) (rep (cat x x) (fxshr k 1)))
+    (t (cat x (rep (cat x x) (fxshr k 1))))))
+
+;; safetensors-decode of an escape-heavy 4 MB metadata string (2M \n escapes into one strbuf).
+(def ml-json-escapes () -> str !fs-ro
+  (let* ((hdr (cat "{\"__metadata__\":{\"k\":\"" (rep "\\n" 2000000) "\"}}"))
+         (pad (fxand (fx- 0 (len hdr)) 7))
+         (h2 (cat hdr (sub "       " 0 pad)))
+         (raw (cat (bytes-u32 (len h2)) (bytes-u32 0) h2))
+         (res (ck/safetensors-decode raw))
+         (ok (and (eq (car res) 'ok) (fx= (len (map-get (cdr (cdr res)) "k")) 2000000))))
+    (verdict ok "safetensors json 2M escapes")))
+
 ;; The first failing case's message among results, or ML_MEM_OK when every case passed.
 (def- first-fail ((results (list str))) -> str
   (cond
@@ -92,4 +110,4 @@
 
 ;; Runs every case in one process (bounds are checked per case by tests/run_exp_pkg_test.aln).
 (def main () -> str !fs-ro
-  (first-fail (list (ml-f64) (ml-i64) (ml-i32) (ml-f16) (ml-bf16) (ml-u8) (ml-bool) (ml-u8-bytes))))
+  (first-fail (list (ml-f64) (ml-i64) (ml-i32) (ml-f16) (ml-bf16) (ml-u8) (ml-bool) (ml-u8-bytes) (ml-json-escapes))))

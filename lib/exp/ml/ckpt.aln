@@ -174,45 +174,50 @@
            (let ((next (utf8-next raw pos n b)))
              (if (fx< next 0) -1 (json-plain-end raw next n))))))))
 
-  ;; Loops over JSON string runs and escapes after the opening quote.
-  (def- json-parse-str-loop ((raw str) (pos i64) (n i64) (acc (list str))) -> (pair sym any)
+  ;; Copies plain runs and decoded JSON escapes from pos into out until the closing quote.
+  (def- json-parse-str-buf ((raw str) (pos i64) (n i64) (out !strbuf)) -> (pair sym any)
     (if (fx>= pos n)
       (err "json: unterminated string")
       (let ((b (byte raw pos)))
         (cond
-          ((fx= b 34) (ok (cons (bytes-concat (reverse acc)) (fx+ pos 1))))
+          ((fx= b 34) (ok (cons (strbuf-to-str out) (fx+ pos 1))))
           ((fx< b 32) (err "json: unescaped control character in string"))
           ((fx= b 92)
            (if (fx>= (fx+ pos 1) n)
              (err "json: truncated escape sequence")
              (let ((e (byte raw (fx+ pos 1))))
                (cond
-                 ((fx= e 34) (json-parse-str-loop raw (fx+ pos 2) n (cons "\"" acc)))
-                 ((fx= e 92) (json-parse-str-loop raw (fx+ pos 2) n (cons "\\" acc)))
-                 ((fx= e 47) (json-parse-str-loop raw (fx+ pos 2) n (cons "/" acc)))
-                 ((fx= e 98) (json-parse-str-loop raw (fx+ pos 2) n (cons (bytes-byte 8) acc)))
-                 ((fx= e 102) (json-parse-str-loop raw (fx+ pos 2) n (cons (bytes-byte 12) acc)))
-                 ((fx= e 110) (json-parse-str-loop raw (fx+ pos 2) n (cons (bytes-byte 10) acc)))
-                 ((fx= e 114) (json-parse-str-loop raw (fx+ pos 2) n (cons (bytes-byte 13) acc)))
-                 ((fx= e 116) (json-parse-str-loop raw (fx+ pos 2) n (cons (bytes-byte 9) acc)))
+                 ((or (fx= e 34) (fx= e 92) (fx= e 47)) (json-parse-str-buf raw (fx+ pos 2) n (strbuf-push-byte! out e)))
+                 ((fx= e 98) (json-parse-str-buf raw (fx+ pos 2) n (strbuf-push-byte! out 8)))
+                 ((fx= e 102) (json-parse-str-buf raw (fx+ pos 2) n (strbuf-push-byte! out 12)))
+                 ((fx= e 110) (json-parse-str-buf raw (fx+ pos 2) n (strbuf-push-byte! out 10)))
+                 ((fx= e 114) (json-parse-str-buf raw (fx+ pos 2) n (strbuf-push-byte! out 13)))
+                 ((fx= e 116) (json-parse-str-buf raw (fx+ pos 2) n (strbuf-push-byte! out 9)))
                  ((fx= e 117)
                   (let ((ur (json-parse-u4 raw (fx+ pos 2) n)))
                     (if (not (ok-p ur))
                       ur
                       (let ((p (cdr ur)))
-                        (json-parse-str-loop raw (cdr p) n (cons (car p) acc))))))
+                        (json-parse-str-buf raw (cdr p) n (strbuf-push-str! out (car p)))))))
                  (t (err "json: invalid escape sequence"))))))
           (t
            (let ((end (json-plain-end raw pos n)))
              (if (fx< end 0)
                (err "json: invalid UTF-8 in string")
-               (json-parse-str-loop raw end n (cons (sub raw pos end) acc)))))))))
+               (json-parse-str-buf raw end n (strbuf-push-slice! out raw pos end)))))))))
 
-  ;; Parses a JSON string starting at the opening quote at pos.
+  ;; Parses a JSON string starting at the opening quote at pos (zero-copy slice when unescaped).
   (def- json-parse-string ((raw str) (pos i64) (n i64)) -> (pair sym any)
     (if (or (fx>= pos n) (not (fx= (byte raw pos) 34)))
       (err "json: expected string")
-      (json-parse-str-loop raw (fx+ pos 1) n nil)))
+      (let* ((start (fx+ pos 1))
+             (end (json-plain-end raw start n)))
+        (cond
+          ((fx< end 0) (err "json: invalid UTF-8 in string"))
+          ((fx>= end n) (err "json: unterminated string"))
+          ((fx= (byte raw end) 34) (ok (cons (sub raw start end) (fx+ end 1))))
+          ((fx< (byte raw end) 32) (err "json: unescaped control character in string"))
+          (t (json-parse-str-buf raw end n (strbuf-push-slice! (strbuf-new (fx+ (fx- end start) 64)) raw start end)))))))
 
   ;; Scans zero or more ASCII digits starting at pos, returning the first non-digit index.
   (def- scan-digits ((raw str) (pos i64) (n i64)) -> i64
@@ -430,10 +435,12 @@
   (def- json-int-array ((xs (list i64))) -> str
     (json-int-array-loop xs t nil))
 
-  ;; Formats sorted string-to-string metadata entries as a JSON object string.
-  (def- json-str-map-loop ((keys (list str)) (m (map str any)) (first bool) (acc (list str))) -> (pair sym any)
+  ;; Formats sorted string-to-string metadata entries as a JSON object string, failing cleanly over 64 MiB.
+  (def- json-str-map-loop ((keys (list str)) (m (map str any)) (first bool) (nbytes i64) (acc (list str))) -> (pair sym any)
     (if (null keys)
-      (ok (cat "{" (cat (bytes-concat (reverse acc)) "}")))
+      (if (fx> (fx+ nbytes 2) (max-header-bytes))
+        (err "safetensors-encode: header exceeds 64 MiB limit")
+        (ok (cat "{" (cat (bytes-concat (reverse acc)) "}"))))
       (let* ((k (car keys))
              (v (map-get m k)))
         (cond
@@ -442,8 +449,11 @@
           ((not (utf8-valid-loop v 0 (len v)))
            (err (cat "safetensors-encode: metadata value must be UTF-8 for key " k)))
           (t
-           (let ((entry (cat (if first "" ",") (cat (json-quote k) (cat ":" (json-quote v))))))
-             (json-str-map-loop (cdr keys) m nil (cons entry acc))))))))
+           (let* ((entry (cat (if first "" ",") (cat (json-quote k) (cat ":" (json-quote v)))))
+                  (nb (fx+ nbytes (len entry))))
+             (if (fx> (fx+ nb 2) (max-header-bytes))
+               (err "safetensors-encode: header exceeds 64 MiB limit")
+               (json-str-map-loop (cdr keys) m nil nb (cons entry acc)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dtype and little-endian byte packing/unpacking helpers
@@ -613,9 +623,12 @@
   (def- pack-bool-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
     (pack-byte-words-body pack-bool-pvec t))
 
-  ;; Reads a contiguous tensor view directly from the backing pvec, even at a nonzero offset.
+  ;; Reads a contiguous tensor view directly from the backing pvec (materializing non-contiguous pure views first).
   (def- pack-tensor-bytes ((dt sym) (tval ten/Tensor)) -> str
-    (let ((real (if (ten/tensor-is-pure-p tval) tval (ten/ml-eval-pure tval))))
+    (let* ((real0 (if (ten/tensor-is-pure-p tval) tval (ten/ml-eval-pure tval)))
+           (real (if (and (ten/tensor-is-pure-p real0) (not (ten/tensor-contiguous-p real0)))
+                   (ten/ml-eval-pure (ten/t-contiguous real0))
+                   real0)))
       (if (and (ten/tensor-is-pure-p real) (ten/tensor-contiguous-p real))
         (let* ((pv (car (cdr (ten/tensor-storage real))))
                (n (ten/tensor-numel real))
@@ -637,27 +650,29 @@
   ;; safetensors-encode
   ;; ---------------------------------------------------------------------------
 
-  ;; Looks for runtime storage in a lazy DAG; materialized host tensors terminate the walk.
-  (def- runtime-dependency-p ((todo (list ten/Tensor)) (seen (map (pair i64 i64) bool))) -> bool
+  ;; Walks a lazy DAG for runtime or symbolic leaves; returns 'rt, 'sym, or nil when purely evaluable.
+  (def- non-pure-dependency ((todo (list ten/Tensor)) (seen (map (pair i64 i64) bool))) -> (? sym)
     (if (null todo)
       nil
       (let* ((x (car todo))
              (rest (cdr todo)))
         (cond
-          ((ten/tensor-is-rt-p x) t)
-          ((ten/tensor-is-pure-p x) (runtime-dependency-p rest seen))
+          ((ten/tensor-is-rt-p x) 'rt)
+          ((ten/tensor-is-symbolic-p x) 'sym)
+          ((ten/tensor-is-pure-p x) (non-pure-dependency rest seen))
           (t
            (let* ((id (ten/tensor-id x))
                   (node (ten/tensor-node x)))
              (cond
-               ((or (has seen id) (not (pairp node))) (runtime-dependency-p rest seen))
+               ((or (has seen id) (not (pairp node))) (non-pure-dependency rest seen))
                ((eq (car node) 'op)
-                (runtime-dependency-p (append (car (cdr (cdr node))) rest) (put seen id t)))
+                (non-pure-dependency (append (car (cdr (cdr node))) rest) (put seen id t)))
                ((eq (car node) 'tag-leaf)
-                (runtime-dependency-p (cons (cadr node) rest) (put seen id t)))
-               (t (runtime-dependency-p rest seen)))))))))
+                (non-pure-dependency (cons (cadr node) rest) (put seen id t)))
+               (t (non-pure-dependency rest seen)))))))))
 
-  ;; Encodes sorted tensor entries into JSON header fragments and binary payload chunks.
+  ;; Encodes sorted tensor entries into JSON header fragments, binary payload chunks, and total data bytes,
+  ;; failing fast before packing when total encoded output would exceed the 64 MiB string ceiling.
   (def- encode-tensors-loop ((keys (list str))
                              (tmap (map str any))
                              (off i64)
@@ -665,7 +680,7 @@
                              (bin-acc (list str)))
     -> (pair sym any)
     (if (null keys)
-      (ok (cons (reverse hdr-acc) (reverse bin-acc)))
+      (ok (list (reverse hdr-acc) (reverse bin-acc) off))
       (let* ((k (car keys))
              (tval (map-get tmap k)))
         (cond
@@ -675,27 +690,48 @@
            (err "safetensors-encode: tensor name cannot be __metadata__"))
           ((not (ten/tensor-p tval))
            (err (cat "safetensors-encode: value is not a Tensor for key " k)))
-          ((and (not (ten/tensor-is-pure-p tval)) (runtime-dependency-p (list tval) (map)))
-           (err (cat "safetensors-encode: evaluate and download runtime-backed tensor before encoding key " k)))
-          ((fx> (ten/tensor-rank tval) (max-tensor-rank))
-           (err (cat "safetensors-encode: tensor rank exceeds 8 for key " k)))
-          (t
-           (let* ((dt (ten/tensor-dtype tval))
-                  (dstr (dtype-sym->str dt)))
-             (if (equal dstr "")
-               (err (cat "safetensors-encode: unsupported dtype for key " k))
-               (let* ((shape (ten/tensor-shape tval))
-                      (bstr (pack-tensor-bytes dt tval))
-                      (blen (len bstr))
-                      (end (fx+ off blen))
-                      (entry (cat (json-quote k)
-                                  (cat ":{\"dtype\":"
-                                       (cat (json-quote dstr)
-                                            (cat ",\"shape\":"
-                                                 (cat (json-int-array shape)
-                                                      (cat ",\"data_offsets\":"
-                                                           (cat (json-int-array (list off end)) "}")))))))))
-                 (encode-tensors-loop (cdr keys) tmap end (cons entry hdr-acc) (cons bstr bin-acc))))))))))
+          ((not (ten/tensor-is-pure-p tval))
+           (let ((dep (non-pure-dependency (list tval) (map))))
+             (cond
+               ((eq dep 'rt)
+                (err (cat "safetensors-encode: evaluate and download runtime-backed tensor before encoding key " k)))
+               ((eq dep 'sym)
+                (err (cat "safetensors-encode: cannot encode symbolic tensor for key " k)))
+               (t (encode-one-tensor k tval keys tmap off hdr-acc bin-acc)))))
+          (t (encode-one-tensor k tval keys tmap off hdr-acc bin-acc))))))
+
+  ;; Validates rank, dtype, and 64 MiB budget for one tensor entry, then packs its payload and continues the loop.
+  (def- encode-one-tensor ((k str) (tval ten/Tensor) (keys (list str)) (tmap (map str any)) (off i64)
+                           (hdr-acc (list str)) (bin-acc (list str))) -> (pair sym any)
+    (if (fx> (ten/tensor-rank tval) (max-tensor-rank))
+      (err (cat "safetensors-encode: tensor rank exceeds 8 for key " k))
+      (let* ((dt (ten/tensor-dtype tval))
+             (dstr (dtype-sym->str dt))
+             (ebytes (dtype-str-elem-bytes dstr)))
+        (if (fx= ebytes 0)
+          (err (cat "safetensors-encode: unsupported dtype for key " k))
+          (let* ((numel (ten/tensor-numel tval))
+                 (rem (fx- (fx- (max-header-bytes) 8) off)))
+            (if (or (fx< rem 0) (fx> numel (fx/ rem ebytes)))
+              (err "safetensors-encode: output exceeds 64 MiB limit")
+              (let* ((shape (ten/tensor-shape tval))
+                     (bstr (pack-tensor-bytes dt tval))
+                     (blen (len bstr))
+                     (end (fx+ off blen))
+                     (entry (cat (json-quote k)
+                                 (cat ":{\"dtype\":"
+                                      (cat (json-quote dstr)
+                                           (cat ",\"shape\":"
+                                                (cat (json-int-array shape)
+                                                     (cat ",\"data_offsets\":"
+                                                          (cat (json-int-array (list off end)) "}")))))))))
+                (encode-tensors-loop (cdr keys) tmap end (cons entry hdr-acc) (cons bstr bin-acc)))))))))
+
+  ;; Sums the byte length of comma-joined header entries (without surrounding braces), saturating above 64 MiB.
+  (def- entries-wire-len ((xs (list str)) (first bool) (acc i64)) -> i64
+    (cond
+      ((or (null xs) (fx> acc (max-header-bytes))) acc)
+      (t (entries-wire-len (cdr xs) nil (fx+ acc (fx+ (len (car xs)) (if first 0 1)))))))
 
   ;; Joins a list of strings with a single comma separator.
   (def- join-comma-loop ((xs (list str)) (first bool) (acc (list str))) -> str
@@ -713,10 +749,10 @@
       (t
        (let ((keys (map-keys metadata)))
          (if (json-key-list-p keys)
-           (json-str-map-loop (s/sort-strings keys) metadata t nil)
+           (json-str-map-loop (s/sort-strings keys) metadata t 0 nil)
            (err "safetensors-encode: metadata keys must be UTF-8 strings"))))))
 
-  ;; Encodes tensor-map and metadata-map into a canonical .safetensors byte string.
+  ;; Encodes tensor-map and metadata-map into a canonical .safetensors byte string under the 64 MiB limit.
   (def safetensors-encode ((tensor-map any) (metadata-map any)) -> (pair sym any)
     (if (not (mapp tensor-map))
       (err "safetensors-encode: tensor-map must be a map")
@@ -729,19 +765,26 @@
               (let ((enc-res (encode-tensors-loop (s/sort-strings tkeys) tensor-map 0 nil nil)))
                 (if (not (ok-p enc-res))
                   enc-res
-                  (let* ((hdr-entries (car (cdr enc-res)))
-                         (bin-chunks (cdr (cdr enc-res)))
+                  (let* ((enc-parts (cdr enc-res))
+                         (hdr-entries (car enc-parts))
+                         (bin-chunks (car (cdr enc-parts)))
+                         (data-bytes (car (cdr (cdr enc-parts))))
                          (meta-json (cdr meta-res))
                          (all-entries (if (null meta-json)
                                         hdr-entries
                                         (cons (cat "\"__metadata__\":" meta-json) hdr-entries)))
-                         (hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}")))
-                         (padding (fxand (fx- 0 (len hdr-str)) 7))
-                         (hlen (fx+ (len hdr-str) padding)))
-                    (if (fx> hlen (max-header-bytes))
-                      (err "safetensors-encode: header exceeds 64 MiB limit")
-                      (ok (bytes-concat (cons (pack-u64-len-le hlen)
-                                              (cons hdr-str (cons (sub "       " 0 padding) bin-chunks)))))))))))))))
+                         (raw-hlen (fx+ (entries-wire-len all-entries t 0) 2))
+                         (padding (fxand (fx- 0 raw-hlen) 7))
+                         (hlen (fx+ raw-hlen padding)))
+                    (cond
+                      ((fx> hlen (max-header-bytes))
+                       (err "safetensors-encode: header exceeds 64 MiB limit"))
+                      ((fx> (fx+ (fx+ 8 hlen) data-bytes) (max-header-bytes))
+                       (err "safetensors-encode: output exceeds 64 MiB limit"))
+                      (t
+                       (let ((hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}"))))
+                         (ok (bytes-concat (cons (pack-u64-len-le hlen)
+                                                 (cons hdr-str (cons (sub "       " 0 padding) bin-chunks)))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; safetensors-decode validation and unpacking
@@ -921,22 +964,23 @@
   (def- hash-shape ((h (pair i64 i64)) (shape (list i64))) -> (pair i64 i64)
     (hash-shape-loop (num/hash120-mix-int h (length shape)) shape))
 
-  ;; Emit the halfword decoder: store the decoded value, but hash the original bits.
-  (defmacro unpack-halfwords-body (loop-name from-bits)
+  ;; Emit the halfword decoder: store the decoded value, and hash canonical NaN bits like unpack-f32-pvec.
+  (defmacro unpack-halfwords-body (loop-name from-bits exp-mask qnan-bits)
     `(if (fx>= i n)
        (cons pv h)
        (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
               (v (,from-bits bits))
-              (h1 (num/hash120-mix-int h bits)))
+              (cbits (if (fx> (fxand bits 32767) ,exp-mask) ,qnan-bits bits))
+              (h1 (num/hash120-mix-int h cbits)))
          (,loop-name raw off n (fx+ i 1) (pvec-push pv v) h1))))
 
   ;; Unpacks n little-endian f16 values from raw starting at off into a pvec and 120-bit content hash.
   (def- unpack-f16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (unpack-halfwords-body unpack-f16-pvec bc/bits-to-f16))
+    (unpack-halfwords-body unpack-f16-pvec bc/bits-to-f16 31744 32256))
 
   ;; Unpacks n little-endian bf16 values from raw starting at off into a pvec and 120-bit content hash.
   (def- unpack-bf16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
-    (unpack-halfwords-body unpack-bf16-pvec bc/bits-to-bf16))
+    (unpack-halfwords-body unpack-bf16-pvec bc/bits-to-bf16 32640 32704))
 
   ;; Unpacks n little-endian i32 values directly into a pvec and bit-identical 120-bit content hash.
   (def- unpack-i32-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))

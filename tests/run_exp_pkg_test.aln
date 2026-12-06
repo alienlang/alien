@@ -1081,25 +1081,47 @@
 (def markdown-mem-cases ()
   (list "md-lt" "md-escapes" "md-entities" "md-brackets" "md-bracket-tail" "md-images"))
 
-;; Case functions of tests/exp_http1_mem_test.aln: 8 MB through http-encode-chunked with 1- and 16-byte chunks.
+;; Case functions of tests/exp_http1_mem_test.aln: 8 MB through http-encode-chunked with 1- and 16-byte chunks and
+;; 500k trailers through http-format-response-obj.
 (def http1-mem-cases ()
-  (list "h1-chunk-1" "h1-chunk-16-trailers"))
+  (list "h1-chunk-1" "h1-chunk-16-trailers" "h1-fmt-trailers"))
 
 ;; Case functions of tests/exp_lsp_mem_test.aln: 8 MB of percent escapes through pct-decode and uri-to-path.
 (def lsp-mem-cases ()
   (list "lsp-pct-decode" "lsp-uri-to-path"))
 
-;; Case functions of tests/exp_ml_mem_test.aln: safetensors packers per dtype and the 32 MB u8-vec byte packer. The
-;; 8M-element u8 and bool cases also hold the 8M-element tensor itself, so they get a higher live and RSS bound.
+;; Case functions of tests/exp_ml_mem_test.aln: safetensors packers per dtype, the 32 MB u8-vec byte packer, and
+;; escape-heavy metadata decoding. The 8M-element u8 and bool cases also hold the 8M-element tensor itself, so they get
+;; a higher live and RSS bound.
 (def ml-mem-cases ()
   (list "ml-f64" "ml-i64" "ml-i32" "ml-f16" "ml-bf16" (cons "ml-u8" (mem-limits 134217728 6442450944 229376))
-        (cons "ml-bool" (mem-limits 134217728 6442450944 229376)) "ml-u8-bytes"))
+        (cons "ml-bool" (mem-limits 134217728 6442450944 229376)) "ml-u8-bytes" "ml-json-escapes"))
 
-;; Section ml: the exp.ml checkpoint (safetensors) packer and u8-vec byte packer heap bound (each
+;; Builds tests/exp_ml_ckpt_r59_test.aln for AArch64 at -O2 and runs it under qemu-aarch64 when available.
+(def run-ml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_ml_ckpt_r59 aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_ml_ckpt_r59_a64"))
+             (t1 (run-marker-check repo-dir "exp_ml_ckpt_r59 build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+                         "tests/exp_ml_ckpt_r59_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_ml_ckpt_r59 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section ml: exp.ml.ckpt audit R59 regressions (all modes + AArch64) and the checkpoint/u8-vec heap bounds (each
 ;; tests/exp_ml_mem_test.aln case in its own process; default caps, since exp.ml.ckpt imports exp.sh).
 (def run-ml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (run-peak-live-cases repo-dir alien tmp-dir "exp_ml_mem" "tests/exp_ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
-    (mem-limits 100663296 6442450944 163840) (list 'o1 'o2) tally))
+  (->> tally
+    (run-modes repo-dir alien "exp_ml_ckpt_r59" "tests/exp_ml_ckpt_r59_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+    (run-ml-a64 repo-dir alien tmp-dir)
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_ml_mem" "tests/exp_ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
+      (mem-limits 100663296 6442450944 163840) (list 'o1 'o2))))
 
 ;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
