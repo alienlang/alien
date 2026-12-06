@@ -34,8 +34,7 @@ fn xa_acr_reactor_concat_rev(groups: Val, acc: Val) -> Val {
 }
 
 /// Flatten a list of Alien-S v2 form groups preserving declaration order.
-// local
-fn xa_acr_reactor_concat(groups: Val) -> Val {
+pub fn xa_acr_reactor_concat(groups: Val) -> Val {
     reverse(xa_acr_reactor_concat_rev(groups, None))
 }
 

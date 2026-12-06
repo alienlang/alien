@@ -258593,7 +258593,7 @@ zE U2 ^ !zE0 #AA
       (xa-acr-reactor-rev-prepend (car groups) acc))))
 
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
-(def- xa-acr-reactor-concat (groups)
+(def xa-acr-reactor-concat (groups)
   (reverse (xa-acr-reactor-concat-rev groups nil)))
 
 ;;; ============================================================================
@@ -260669,7 +260669,7 @@ zE U2 ^ !zE0 #AA
 ;; +272 spin credit, +288/+296 cancel tickets taken/drained, +304 stalled-owner mark (drained ticket + 1),
 ;; +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
 ;; +384 first queue block (229 entries, ending at +4064).
-(def- xa-acr-reactor-uring-routines ()
+(def xa-acr-reactor-uring-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-uring-setup-routines)
       (xa-acr-reactor-uring-queue-routines)
@@ -260682,7 +260682,7 @@ zE U2 ^ !zE0 #AA
       (xa-acr-reactor-uring-entry-routines))))
 
 ;; Return the close-release routines: a ring owner's multishot poll pins its socket until that owner runs the cancel.
-(def- xa-acr-reactor-close-routines ()
+(def xa-acr-reactor-close-routines ()
   '(
     ;; Publish cancel ticket tk (+296) once its polls released their files: at once without DEFER_TASKRUN, else on
     ;; a closer's request (+312), entering while task work is pending (a capped batch each, bounded by live polls).
@@ -262147,7 +262147,7 @@ zE U2 ^ !zE0 #AA
     ))
 
 ;; Return Alien-S v2 routines shared by the sharded reactor threads.
-(def- xa-acr-reactor-core-routines ()
+(def xa-acr-reactor-core-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-core-shard-routines)
       (xa-acr-reactor-core-heap-routines)
@@ -262162,7 +262162,7 @@ zE U2 ^ !zE0 #AA
       (xa-acr-reactor-core-publish-routines))))
 
 ;; Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
-(def- xa-acr-reactor-wait-routines ()
+(def xa-acr-reactor-wait-routines ()
   '(
     ;; Link a stack-pinned waiter on its routed shard and consume its completion before returning.
     ;; persist0 bit 0 selects the permanent owned-handle registration; bits 1.. carry an optional drain
@@ -262723,7 +262723,7 @@ zE U2 ^ !zE0 #AA
     ))
 
 ;; Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
-(def- xa-acr-reactor-unix-routines ()
+(def xa-acr-reactor-unix-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-unix-listen-routines)
       (xa-acr-reactor-unix-connect-routines)
@@ -263511,7 +263511,7 @@ zE U2 ^ !zE0 #AA
     ))
 
 ;; Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
-(def- xa-acr-reactor-tcp-routines ()
+(def xa-acr-reactor-tcp-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-tcp-table-routines)
       (xa-acr-reactor-tcp-ref-routines)
@@ -263992,7 +263992,7 @@ zE U2 ^ !zE0 #AA
     ))
 
 ;; Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
-(def- xa-acr-reactor-v6-udp-routines ()
+(def xa-acr-reactor-v6-udp-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-v6-parse-routines)
       (xa-acr-reactor-v6-fmt-routines)
@@ -264021,7 +264021,7 @@ zE U2 ^ !zE0 #AA
 ;;; dedicated OS thread per authenticated connection, exactly as in the stock runtime.
 
 ;; Return additional static .data forms for distributed node diagnostics and ALNODE02 handshake labels.
-(def- xa-acr-reactor-node-data-forms ()
+(def xa-acr-reactor-node-data-forms ()
   '((data "acr_d_node_msg_cookie" "string" "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n")
     (data "acr_d_node_msg_net_err" "string" "ACR node network error\n")
     (data "acr_d_node_msg_no_peer" "string" "send: no node-connect connection to the destination node\n")
@@ -265454,7 +265454,7 @@ zE U2 ^ !zE0 #AA
     ))
 
 ;; Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
-(def- xa-acr-reactor-node-routines ()
+(def xa-acr-reactor-node-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-node-hs-routines)
       (xa-acr-reactor-node-dial-routines)
