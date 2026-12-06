@@ -12519,7 +12519,7 @@ pub fn xat_pg_fixtures_script() -> Val {
     string_join(
         vec![
             "lkb=$1; clb=$2; d=$3",
-            "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/xa_cli.aln",
+            "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
             "[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
             "set -eu",
             "export PATH=/usr/bin:/bin",
@@ -12583,7 +12583,7 @@ pub fn xat_sec_pg_fixtures(linker: Val, cli: Val, td: Val) -> Val {
     if (!(head(mk) == 0)) {
         "pgsafe fixtures: cannot create temp dir"
     } else if (head(res) == 77) {
-        xat_skip("tools/xa_xao_linker.aln and tools/xa_cli.aln sources", "XAO private-group pgsafe fixture tests", td);
+        xat_skip("tools/xa_xao_linker.aln and tools/alien_cli/xa_cli_compile.aln sources", "XAO private-group pgsafe fixture tests", td);
         None
     } else if (head(res) == 0) {
         None

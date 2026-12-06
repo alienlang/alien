@@ -239,27 +239,42 @@
         (chk st4 (and ok-x ok-a)
              "readelf -h -S -s -r validates 40 MiB / 60k+ sym+reloc synthetic x86-64 and aarch64 ELF .o")))))
 
-;; Check 2: real multi-MB compiler .o builds on fixed-size tools/xa_cli.aln for both x86-64-linux and aarch64-linux.
+;; Resolve or assemble the concatenated CLI source unit for multi-MB ELF object checks.
+(def- ensure-cli-all-src ((tdir str)) -> str (!fs)
+  (if (sh/file-p "build/xa_cli_all.aln")
+    "build/xa_cli_all.aln"
+    (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
+           (parts (list "tools/alien_cli/xa_cli_core.aln"
+                        "tools/alien_cli/xa_cli_daemon_jit.aln"
+                        "tools/alien_cli/xa_cli_compile.aln"
+                        "tools/alien_cli/xa_cli_bundle.aln"
+                        "tools/alien_cli/xa_cli_verify.aln"
+                        "tools/xa_cli.aln"))
+           (_w (write-file out (string-join (map read-file parts) "\n"))))
+      out)))
+
+;; Check 2: real multi-MB compiler .o builds on fixed-size build/xa_cli_all.aln for both x86-64-linux and aarch64-linux.
 (def run-real-cli-elf-checks ((st (vec i64)) (alien str) (tdir str)) -> (vec i64) (!io !fs !exec !try)
-  (let* ((x64-o (sh/path-join tdir "xa_cli_x64.o"))
+  (let* ((cli-src (ensure-cli-all-src tdir))
+         (x64-o (sh/path-join tdir "xa_cli_x64.o"))
          (a64-o (sh/path-join tdir "xa_cli_a64.o"))
-         (rx (sh/exec-cmd (list "timeout" "120" alien "--target" "x86-64-linux" "--out-obj" x64-o "--file" "tools/xa_cli.aln") ""))
+         (rx (sh/exec-cmd (list "timeout" "120" alien "--target" "x86-64-linux" "--out-obj" x64-o "--file" cli-src) ""))
          (xsz (if (sh/file-p x64-o) (len (read-file x64-o)) 0))
          (st1 (chk st (and (ok-p rx) (fx> xsz 1000000) (valid-elf-rel-p x64-o 62))
-                   (cat "x86-64-linux real multi-MB ELF .o (tools/xa_cli.aln) builds with 0 OOM (size=" (str xsz) " B)"
+                   (cat "x86-64-linux real multi-MB ELF .o (xa_cli_all.aln) builds with 0 OOM (size=" (str xsz) " B)"
                         (if (ok-p rx) "" (cat ": " (s/trim (s/trunc (combined-out rx) 240 "...")))))))
-         (ra (sh/exec-cmd (list "timeout" "180" alien "--target" "aarch64-linux" "--out-obj" a64-o "--file" "tools/xa_cli.aln") ""))
+         (ra (sh/exec-cmd (list "timeout" "180" alien "--target" "aarch64-linux" "--out-obj" a64-o "--file" cli-src) ""))
          (asz (if (sh/file-p a64-o) (len (read-file a64-o)) 0))
          (st2 (chk st1 (and (ok-p ra) (fx> asz 1000000) (valid-elf-rel-p a64-o 183))
-                   (cat "aarch64-linux real multi-MB ELF .o (tools/xa_cli.aln) builds with 0 OOM (size=" (str asz) " B)"
+                   (cat "aarch64-linux real multi-MB ELF .o (xa_cli_all.aln) builds with 0 OOM (size=" (str asz) " B)"
                         (if (ok-p ra) "" (cat ": " (s/trim (s/trunc (combined-out ra) 240 "...")))))))
          (readelf (find-opt-tool "readelf" (list "/usr/bin/readelf"))))
     (if (null readelf)
-      (skip st2 "readelf -h -S -s -r validates real tools/xa_cli.aln x86-64 and aarch64 ELF .o" "readelf not found")
+      (skip st2 "readelf -h -S -s -r validates real xa_cli_all.aln x86-64 and aarch64 ELF .o" "readelf not found")
       (let ((ok-x (readelf-full-ok-p readelf x64-o (list ".rela.text" ".symtab" ".strtab")))
             (ok-a (readelf-full-ok-p readelf a64-o (list ".rela.text" ".symtab" ".strtab"))))
         (chk st2 (and ok-x ok-a)
-             "readelf -h -S -s -r validates real tools/xa_cli.aln x86-64 and aarch64 ELF .o")))))
+             "readelf -h -S -s -r validates real xa_cli_all.aln x86-64 and aarch64 ELF .o")))))
 
 ;; Check 3: xa-acr-compile-a64-obj-cli rejects Android targets fail-closed and writes no .o, while valid targets still succeed.
 (def run-acr-android-reject-checks ((st (vec i64)) (comp str) (tdir str)) -> (vec i64) (!io !fs !exec !try)

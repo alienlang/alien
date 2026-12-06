@@ -564,6 +564,66 @@
                         (chk "t2-data-survives" val-ok)
                         (chk "t2-concurrent-conflict" conflict-ok)))))))))))))
 
+;; Compare a u8-vec byte-for-byte against a string of equal length.
+(def- u8-eq-str-loop ((u u8-vec) (s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref u i) (at s i)) (u8-eq-str-loop u s (fx+ i 1) n))
+    (t nil)))
+
+;; 10. Test compact WAL-F-SINGLE-OP frames (PUT, DEL, SCHEMA-REG, mixed stream, u8 parity, mid-txn reject, salvage).
+(def- test-wal-single-op () -> bool !io
+  (let* ((uuid "0123456789abcdef")
+         (sc (account-schema))
+         (tbl (dbt/crc32c-make-table))
+         (s0 (st/db-empty-snap uuid))
+         (wh (res/result-unwrap-or (wal/wal-header-encode uuid 1) ""))
+         (f1 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s0 1 1 (list (st/TxnSchemaReg sc))) ""))
+         (s1 (res/result-unwrap-or (st/db-create-table s0 sc) s0))
+         (r1 (account->dbrow (make-account 10 "alice" 500 1)))
+         (r2 (account->dbrow (make-account 20 "bob" 700 2)))
+         (r3 (account->dbrow (make-account 30 "carol" 900 3)))
+         (f2 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 2 2 (list (st/TxnPut 1 10 r1))) ""))
+         (u2 (res/result-unwrap-or (wal/wal-encode-txn-u8 tbl s1 2 2 (list (st/TxnPut 1 10 r1))) (u8-vec-make 0 0)))
+         (u8-ok (and (fx= (u8-vec-len u2) (len f2)) (u8-eq-str-loop u2 f2 0 (len f2))))
+         (f3 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 3 3
+                                     (list (st/TxnPut 1 20 r2) (st/TxnPut 1 30 r3))) ""))
+         (f4 (res/result-unwrap-or (wal/wal-encode-txn-with-table tbl s1 7 4 (list (st/TxnDel 1 20))) ""))
+         (stream (cat wh f1 f2 f3 f4))
+         (rep-ok (match (wal/wal-replay s0 1 stream)
+                   ((res/Ok rec)
+                    (let ((rs (wal/walrecovery-snap rec)))
+                      (and (fx= (st/dbsnap-tx-id rs) 4)
+                           (fx= (st/dbsnap-lsn rs) 7)
+                           (fx= (st/db-snap-count rs 1) 2)
+                           (match (st/db-snap-get rs 1 10) ((res/Ok _) t) (_ nil))
+                           (match (st/db-snap-get rs 1 20) ((res/Err _) t) (_ nil))
+                           (match (st/db-snap-get rs 1 30) ((res/Ok _) t) (_ nil)))))
+                   (_ nil)))
+         ;; Mid-txn WAL-F-SINGLE-OP must fail closed.
+         (begin-f (sub f3 0 36))
+         (mid-bad (cat wh f1 f2 begin-f f4))
+         (mid-rej (match (wal/wal-replay s0 1 mid-bad)
+                    ((res/Err (dbt/DbErrCorruptWal _ _)) t)
+                    (_ nil)))
+         ;; Corrupted trailing SINGLE_OP frame fails strict replay and salvages committed prefix.
+         (bad-f4 (cat (sub f4 0 10) "X" (sub f4 11 (len f4))))
+         (corrupt-stream (cat wh f1 f2 f3 bad-f4))
+         (strict-rej (match (wal/wal-replay s0 1 corrupt-stream)
+                       ((res/Err (dbt/DbErrCorruptWal _ _)) t)
+                       (_ nil)))
+         (salv-ok (match (wal/wal-salvage s0 1 corrupt-stream)
+                    ((res/Ok rec)
+                     (and (fx= (st/dbsnap-tx-id (wal/walrecovery-snap rec)) 3)
+                          (fx= (st/dbsnap-lsn (wal/walrecovery-snap rec)) 6)
+                          (wal/walrecovery-needs-rollover rec)))
+                    (_ nil))))
+    (and (chk "single-op-u8-str-parity" u8-ok)
+         (chk "single-op-mixed-replay" rep-ok)
+         (chk "single-op-mid-txn-rejected" mid-rej)
+         (chk "single-op-corrupt-strict-reject" strict-rej)
+         (chk "single-op-corrupt-salvage-prefix" salv-ok))))
+
 ;; Run full AlienDB M0+Tier2 test suite, printing summary and returning 0 on pass or 1 on failure.
 (def main () -> i64 (!io !fs !fs-ro !try)
   (let* ((t1 (test-types-and-codecs))
@@ -576,7 +636,8 @@
          (t7 (test-crdt-merge))
          (t8 (test-fd-builtins))
          (t9 (test-tier2-storage))
-         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9)))
+         (t10 (test-wal-single-op))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10)))
     (if all
       (progn (print "[PASS] AlienDB M0+Tier2 core/btree/mvcc/si/chaos-100/sql-render/sql-compat/storage/crdt/fd/tier2 ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB M0+Tier2 suite had failures") 1))))
