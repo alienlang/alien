@@ -2,7 +2,7 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves eight core database invariants using only Lean 4 core Init (zero Mathlib, zero sorry,
+  Proves nine core database invariants using only Lean 4 core Init (zero Mathlib, zero sorry,
   zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -30,13 +30,24 @@
     8. Delta Checkpoint + WAL Replay Equivalence & LZ4 Fail-Closed Safety: multi-key
        snapshots, multi-entry deltas, applyDelta/replayWal by structural induction on
        arbitrary lists, diffKeys round-trip, identity, and LZ4 frame validation proofs.
+    9. Abstract Serializable Snapshot Isolation (SSI, Cahill et al. 2009) Model: formal
+       concurrency, point/range/table SIREAD predicate locks (`SsiPred`), rw-antidependency,
+       First-Committer-Wins ww-conflict rejection, dangerous-structure (pivot) abort,
+       2-txn write-skew and phantom range/table write-skew impossibility, 2-doctor on-call
+       invariant, 3-txn read-only anomaly prevention, zero false aborts on disjoint and
+       one-way rw histories, arbitrary-length serializability acyclicity over (wr, ww, rw)
+       dependency paths via a strict potential function, and explicit summarized-flag SIREAD
+       GC (`ssiGcStep`) preserving sticky `hasOutConflict`/`hasInConflict` across pruning.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
       is assumed to implement finite-map semantics and checked via differential tests).
     * WAL frames are abstract typed records parameterized on an integrity predicate `valid`
       (covering both CRC32C and HMAC); byte-level LE framing is tested by ChaosDisk.
-    * Isolation proves First-Committer-Wins Snapshot Isolation (SI), explicitly not SSI.
+    * Section 3 proves First-Committer-Wins Snapshot Isolation (SI); Section 9 proves
+      abstract SSI serializability, predicate-lock phantom detection, and sticky-flag GC
+      soundness over an abstract history model (imperative map/HAMT implementation details
+      in lib/exp/db/ssi.aln are checked via tests/db/ssi_test.aln).
     * Relational rewrites cover pure total predicates without ORDER BY / LIMIT / float NaN.
 -/
 
@@ -1170,6 +1181,419 @@ theorem lz4_accepts_valid (f : Lz4Frame) (cap : Nat)
     decodeLz4Frame f cap f.crc f.xxh = some f.payload := by
   simp [decodeLz4Frame, hcap]
 
+/-! ## 9. Abstract Serializable Snapshot Isolation (SSI, Cahill et al. 2009) Model -/
+
+/-- SIREAD predicate lock covering a point key, inclusive PK range, or full table scan. -/
+inductive SsiPred where
+  | key (tableId : Nat) (pk : Nat)
+  | range (tableId : Nat) (loPk : Nat) (hiPk : Nat)
+  | table (tableId : Nat)
+  deriving DecidableEq, Repr
+
+/-- Predicate match between a SIREAD lock and a write target `(tableId, pk)`. -/
+def predMatches (p : SsiPred) (tableId pk : Nat) : Bool :=
+  match p with
+  | .key t k => t == tableId && k == pk
+  | .range t lo hi => t == tableId && decide (lo ≤ pk) && decide (pk ≤ hi)
+  | .table t => t == tableId
+
+/-- True when any SIREAD predicate lock in `ps` matches write target `(tableId, pk)`. -/
+def predsMatchKey (ps : List SsiPred) (tableId pk : Nat) : Bool :=
+  ps.any (fun p => predMatches p tableId pk)
+
+/-- Abstract SSI transaction descriptor with predicate locks and sticky summarized conflict flags. -/
+structure SsiTxnRec where
+  id : Nat
+  snapVer : Nat
+  commitVer : Nat
+  committed : Bool
+  readPreds : List SsiPred
+  writeKeys : Nat → Nat → Bool
+  hasInConflict : Bool
+  hasOutConflict : Bool
+
+/-- Two distinct transactions are concurrent iff neither committed before the other started. -/
+def ssiConcurrent (t1 t2 : SsiTxnRec) : Prop :=
+  t1.id ≠ t2.id ∧
+  (t2.committed = false ∨ t1.snapVer < t2.commitVer) ∧
+  (t1.committed = false ∨ t2.snapVer < t1.commitVer)
+
+/-- Read-write antidependency edge `t1 --rw--> t2`: concurrent `t1` holds a SIREAD predicate
+    matching a `(tableId, pk)` written by `t2`. -/
+def ssiRwEdge (t1 t2 : SsiTxnRec) : Prop :=
+  ssiConcurrent t1 t2 ∧
+  ∃ tid pk, predsMatchKey t1.readPreds tid pk = true ∧ t2.writeKeys tid pk = true
+
+/-- Write-write dependency edge `t1 --ww--> t2`: committed `t1` commits before committed `t2` on a shared key. -/
+def ssiWwEdge (t1 t2 : SsiTxnRec) : Prop :=
+  t1.id ≠ t2.id ∧ t1.committed = true ∧ t2.committed = true ∧
+  t1.commitVer < t2.commitVer ∧ ∃ tid pk, t1.writeKeys tid pk = true ∧ t2.writeKeys tid pk = true
+
+/-- Write-read dependency edge `t1 --wr--> t2`: `t2` reads from a snapshot at or after `t1`'s commit. -/
+def ssiWrEdge (t1 t2 : SsiTxnRec) : Prop :=
+  t1.id ≠ t2.id ∧ t1.committed = true ∧ t1.commitVer ≤ t2.snapVer ∧
+  ∃ tid pk, t1.writeKeys tid pk = true ∧ predsMatchKey t2.readPreds tid pk = true
+
+/-- Combined serialization graph edge over `wr`, `ww`, and `rw` dependencies. -/
+def ssiDepEdge (t1 t2 : SsiTxnRec) : Prop :=
+  ssiWrEdge t1 t2 ∨ ssiWwEdge t1 t2 ∨ ssiRwEdge t1 t2
+
+/-- A dangerous structure is two consecutive rw-edges `t1 --rw--> t2 --rw--> t3` among committed txns. -/
+def ssiHasDangerousStructure (H : List SsiTxnRec) : Prop :=
+  ∃ t1 t2 t3, t1 ∈ H ∧ t2 ∈ H ∧ t3 ∈ H ∧
+    t1.committed = true ∧ t2.committed = true ∧ t3.committed = true ∧
+    ssiRwEdge t1 t2 ∧ ssiRwEdge t2 t3
+
+/-- A First-Committer-Wins ww-conflict is two concurrent committed txns writing a shared key. -/
+def ssiHasWwConflict (H : List SsiTxnRec) : Prop :=
+  ∃ t1 t2, t1 ∈ H ∧ t2 ∈ H ∧ t1.committed = true ∧ t2.committed = true ∧
+    ssiConcurrent t1 t2 ∧ ∃ tid pk, t1.writeKeys tid pk = true ∧ t2.writeKeys tid pk = true
+
+/-- Validity invariant enforced on every committed SSI history. -/
+def SsiValidHistory (H : List SsiTxnRec) : Prop :=
+  (∀ t ∈ H, t.committed = true → t.snapVer < t.commitVer) ∧
+  ¬ ssiHasWwConflict H ∧
+  ¬ ssiHasDangerousStructure H
+
+/-- Non-empty directed path in the serialization graph restricted to committed transactions in H. -/
+inductive SsiDepPath (H : List SsiTxnRec) : SsiTxnRec → SsiTxnRec → Prop where
+  | single {a b : SsiTxnRec} :
+      a ∈ H → b ∈ H → a.committed = true → b.committed = true →
+      ssiDepEdge a b → SsiDepPath H a b
+  | step {a b c : SsiTxnRec} :
+      a ∈ H → b ∈ H → a.committed = true → b.committed = true →
+      ssiDepEdge a b → SsiDepPath H b c → SsiDepPath H a c
+
+/-- Strict potential function proving global serializability (acyclicity) of every valid SSI history. -/
+noncomputable def ssiPotential (H : List SsiTxnRec) (t : SsiTxnRec) : Nat :=
+  letI := Classical.propDecidable (∃ u ∈ H, u.committed = true ∧ ssiRwEdge t u)
+  if ∃ u ∈ H, u.committed = true ∧ ssiRwEdge t u then
+    2 * t.snapVer + 1
+  else
+    2 * t.commitVer
+
+/-- Prunable predicate matching lib/exp/db/ssi.aln `gc-prunable-p`. -/
+def ssiGcPrunable (minActiveSnap : Nat) (t : SsiTxnRec) : Bool :=
+  t.committed && decide (t.commitVer ≤ minActiveSnap)
+
+/-- Retain `t` across SIREAD GC, keeping summarized conflict flags monotonically sticky. -/
+def ssiGcRetain (t : SsiTxnRec) (prunedIn prunedOut : Bool) : SsiTxnRec :=
+  { t with
+    hasInConflict := t.hasInConflict || prunedIn
+    hasOutConflict := t.hasOutConflict || prunedOut }
+
+/-- Explicit SIREAD GC transition: removes committed txns with `commitVer <= minActiveSnap`
+    while preserving sticky `hasInConflict` / `hasOutConflict` flags on all retained txns. -/
+def ssiGcStep (minActiveSnap : Nat) (H : List SsiTxnRec) : List SsiTxnRec :=
+  H.filterMap (fun t =>
+    if ssiGcPrunable minActiveSnap t then none
+    else some (ssiGcRetain t false false))
+
+/-- Record an incoming rw-edge onto `t` (sets `hasInConflict := true`, preserves `hasOutConflict`). -/
+def ssiRecordInConflict (t : SsiTxnRec) : SsiTxnRec :=
+  { t with hasInConflict := true }
+
+/-- Dangerous-structure pivot check using sticky summarized conflict flags. -/
+def ssiIsPivotFlag (t : SsiTxnRec) : Bool :=
+  t.hasInConflict && t.hasOutConflict
+
+/-- 1. Concurrency is symmetric. -/
+theorem ssi_concurrent_symm (t1 t2 : SsiTxnRec) (h : ssiConcurrent t1 t2) :
+    ssiConcurrent t2 t1 := by
+  rcases h with ⟨hne, h1, h2⟩
+  exact ⟨hne.symm, h2, h1⟩
+
+/-- 2. A transaction is never concurrent with itself. -/
+theorem ssi_no_self_concurrent (t : SsiTxnRec) : ¬ ssiConcurrent t t := by
+  intro h
+  exact h.1 rfl
+
+/-- 3. A transaction that committed at or before t2's snapshot is not concurrent with t2. -/
+theorem ssi_committed_before_snap_not_concurrent (t1 t2 : SsiTxnRec)
+    (hc1 : t1.committed = true) (hle : t1.commitVer ≤ t2.snapVer) :
+    ¬ ssiConcurrent t1 t2 := by
+  intro h
+  rcases h with ⟨_, _, h2⟩
+  rcases h2 with hfalse | hlt
+  · rw [hc1] at hfalse
+    cases hfalse
+  · exact Nat.not_lt_of_ge hle hlt
+
+/-- 4. Every rw-antidependency requires the two transactions to be concurrent. -/
+theorem ssi_rw_requires_concurrent (t1 t2 : SsiTxnRec) (hrw : ssiRwEdge t1 t2) :
+    ssiConcurrent t1 t2 := hrw.1
+
+/-- 5. In a valid SSI history, no committed transaction can be a pivot with committed rw-in and rw-out neighbors. -/
+theorem ssi_dangerous_structure_aborts_pivot (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 p t3 : SsiTxnRec) (hm1 : t1 ∈ H) (hmp : p ∈ H) (hm3 : t3 ∈ H)
+    (hc1 : t1.committed = true) (hcp : p.committed = true) (hc3 : t3.committed = true)
+    (hin : ssiRwEdge t1 p) (hout : ssiRwEdge p t3) : False :=
+  hval.2.2 ⟨t1, p, t3, hm1, hmp, hm3, hc1, hcp, hc3, hin, hout⟩
+
+/-- 6. Classic 2-txn write skew (`t1 --rw--> t2 --rw--> t1`) is impossible in any valid SSI history. -/
+theorem ssi_write_skew_2txn_impossible (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true)
+    (hrw12 : ssiRwEdge t1 t2) (hrw21 : ssiRwEdge t2 t1) : False :=
+  hval.2.2 ⟨t1, t2, t1, hm1, hm2, hm1, hc1, hc2, hc1, hrw12, hrw21⟩
+
+/-- Concrete 2-doctor on-call state: doctor 1 and doctor 2 on-call booleans. -/
+def doctorOnCallAfter (c1 c2 : Bool) : Bool × Bool :=
+  (!c1, !c2)
+
+/-- 7. Under SSI, both concurrent doctors trying to go off-call cannot both commit, preserving >= 1 on call. -/
+theorem ssi_doctor_oncall_invariant_preserved (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H)
+    (hconc : ssiConcurrent t1 t2) (tid : Nat)
+    (hr1 : SsiPred.key tid 2 ∈ t1.readPreds) (hw1 : t1.writeKeys tid 1 = true)
+    (hr2 : SsiPred.key tid 1 ∈ t2.readPreds) (hw2 : t2.writeKeys tid 2 = true) :
+    (doctorOnCallAfter t1.committed t2.committed).1 = true ∨
+    (doctorOnCallAfter t1.committed t2.committed).2 = true := by
+  cases hc1 : t1.committed with
+  | false =>
+    left
+    simp [doctorOnCallAfter]
+  | true =>
+    cases hc2 : t2.committed with
+    | false =>
+      right
+      simp [doctorOnCallAfter]
+    | true =>
+      exfalso
+      have hm12 : predsMatchKey t1.readPreds tid 2 = true := by
+        unfold predsMatchKey
+        rw [List.any_eq_true]
+        exact ⟨SsiPred.key tid 2, hr1, by simp [predMatches]⟩
+      have hm21 : predsMatchKey t2.readPreds tid 1 = true := by
+        unfold predsMatchKey
+        rw [List.any_eq_true]
+        exact ⟨SsiPred.key tid 1, hr2, by simp [predMatches]⟩
+      have hrw12 : ssiRwEdge t1 t2 := ⟨hconc, tid, 2, hm12, hw2⟩
+      have hrw21 : ssiRwEdge t2 t1 := ⟨ssi_concurrent_symm t1 t2 hconc, tid, 1, hm21, hw1⟩
+      exact ssi_write_skew_2txn_impossible H hval t1 t2 hm1 hm2 hc1 hc2 hrw12 hrw21
+
+/-- 8. Phantom range write skew: inserting a new key inside a concurrent `PredRange` scan
+    creates an rw-edge and prevents both concurrent transactions from committing. -/
+theorem ssi_pred_range_phantom_detected (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true)
+    (hconc : ssiConcurrent t1 t2) (tid lo hi pk1 pk2 : Nat)
+    (hr1 : SsiPred.range tid lo hi ∈ t1.readPreds)
+    (hr2 : SsiPred.range tid lo hi ∈ t2.readPreds)
+    (hb1 : lo ≤ pk1 ∧ pk1 ≤ hi) (hb2 : lo ≤ pk2 ∧ pk2 ≤ hi)
+    (hw1 : t1.writeKeys tid pk1 = true) (hw2 : t2.writeKeys tid pk2 = true) : False := by
+  have hm12 : predsMatchKey t1.readPreds tid pk2 = true := by
+    unfold predsMatchKey
+    rw [List.any_eq_true]
+    exact ⟨SsiPred.range tid lo hi, hr1, by simp [predMatches, hb2.1, hb2.2]⟩
+  have hm21 : predsMatchKey t2.readPreds tid pk1 = true := by
+    unfold predsMatchKey
+    rw [List.any_eq_true]
+    exact ⟨SsiPred.range tid lo hi, hr2, by simp [predMatches, hb1.1, hb1.2]⟩
+  have hrw12 : ssiRwEdge t1 t2 := ⟨hconc, tid, pk2, hm12, hw2⟩
+  have hrw21 : ssiRwEdge t2 t1 := ⟨ssi_concurrent_symm t1 t2 hconc, tid, pk1, hm21, hw1⟩
+  exact ssi_write_skew_2txn_impossible H hval t1 t2 hm1 hm2 hc1 hc2 hrw12 hrw21
+
+/-- 8b. Phantom table write skew: inserting any key into a table scanned with `PredTable`
+    creates an rw-edge and prevents both concurrent transactions from committing. -/
+theorem ssi_pred_table_phantom_detected (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true)
+    (hconc : ssiConcurrent t1 t2) (tid pk1 pk2 : Nat)
+    (hr1 : SsiPred.table tid ∈ t1.readPreds)
+    (hr2 : SsiPred.table tid ∈ t2.readPreds)
+    (hw1 : t1.writeKeys tid pk1 = true) (hw2 : t2.writeKeys tid pk2 = true) : False := by
+  have hm12 : predsMatchKey t1.readPreds tid pk2 = true := by
+    unfold predsMatchKey
+    rw [List.any_eq_true]
+    exact ⟨SsiPred.table tid, hr1, by simp [predMatches]⟩
+  have hm21 : predsMatchKey t2.readPreds tid pk1 = true := by
+    unfold predsMatchKey
+    rw [List.any_eq_true]
+    exact ⟨SsiPred.table tid, hr2, by simp [predMatches]⟩
+  have hrw12 : ssiRwEdge t1 t2 := ⟨hconc, tid, pk2, hm12, hw2⟩
+  have hrw21 : ssiRwEdge t2 t1 := ⟨ssi_concurrent_symm t1 t2 hconc, tid, pk1, hm21, hw1⟩
+  exact ssi_write_skew_2txn_impossible H hval t1 t2 hm1 hm2 hc1 hc2 hrw12 hrw21
+
+/-- 9. Fekete et al. 3-txn read-only anomaly (`t3 --rw--> t2 --rw--> t1`, with `t3` read-only) is prevented. -/
+theorem ssi_read_only_anomaly_prevented (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 t3 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H) (hm3 : t3 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true) (hc3 : t3.committed = true)
+    (_hro3 : ∀ tid k, t3.writeKeys tid k = false)
+    (hrw32 : ssiRwEdge t3 t2) (hrw21 : ssiRwEdge t2 t1) : False :=
+  hval.2.2 ⟨t3, t2, t1, hm3, hm2, hm1, hc3, hc2, hc1, hrw32, hrw21⟩
+
+/-- 10. First-Committer-Wins ww-conflict is rejected in every valid SSI history. -/
+theorem ssi_fcw_ww_conflict_rejected (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true)
+    (hconc : ssiConcurrent t1 t2) (tid pk : Nat)
+    (hw1 : t1.writeKeys tid pk = true) (hw2 : t2.writeKeys tid pk = true) : False :=
+  hval.2.1 ⟨t1, t2, hm1, hm2, hc1, hc2, hconc, tid, pk, hw1, hw2⟩
+
+/-- 11. Two disjoint single-key transactions form a valid SSI history (zero false aborts, equivalent to SI). -/
+theorem ssi_disjoint_single_key_zero_false_abort (t1 t2 : SsiTxnRec)
+    (h1 : t1.snapVer < t1.commitVer) (h2 : t2.snapVer < t2.commitVer)
+    (hdisj_rw12 : ∀ tid k, predsMatchKey t1.readPreds tid k = true → t2.writeKeys tid k = false)
+    (hdisj_rw21 : ∀ tid k, predsMatchKey t2.readPreds tid k = true → t1.writeKeys tid k = false)
+    (hdisj_ww : ∀ tid k, t1.writeKeys tid k = true → t2.writeKeys tid k = false) :
+    SsiValidHistory [t1, t2] := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro t ht _
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl <;> assumption
+  · rintro ⟨a, b, ha, hb, _, _, hconc, tid, k, hwa, hwb⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
+    rcases ha with rfl | rfl <;> rcases hb with rfl | rfl
+    · exact hconc.1 rfl
+    · have := hdisj_ww tid k hwa; rw [hwb] at this; cases this
+    · have := hdisj_ww tid k hwb; rw [hwa] at this; cases this
+    · exact hconc.1 rfl
+  · rintro ⟨a, b, c, ha, hb, _, _, _, _, hab, _⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
+    rcases hab with ⟨hconc, tid, k, hra, hwb⟩
+    rcases ha with rfl | rfl <;> rcases hb with rfl | rfl
+    · exact hconc.1 rfl
+    · have := hdisj_rw12 tid k hra; rw [hwb] at this; cases this
+    · have := hdisj_rw21 tid k hra; rw [hwb] at this; cases this
+    · exact hconc.1 rfl
+
+/-- 12. Two concurrent txns with only a one-way rw-edge (`t1 --rw--> t2`) commit with zero false aborts. -/
+theorem ssi_one_way_rw_no_false_abort (t1 t2 : SsiTxnRec)
+    (h1 : t1.snapVer < t1.commitVer) (h2 : t2.snapVer < t2.commitVer)
+    (hno_rw21 : ∀ tid k, predsMatchKey t2.readPreds tid k = true → t1.writeKeys tid k = false)
+    (hno_ww : ∀ tid k, t1.writeKeys tid k = true → t2.writeKeys tid k = false) :
+    SsiValidHistory [t1, t2] := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro t ht _
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl <;> assumption
+  · rintro ⟨a, b, ha, hb, _, _, hconc, tid, k, hwa, hwb⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
+    rcases ha with rfl | rfl <;> rcases hb with rfl | rfl
+    · exact hconc.1 rfl
+    · have := hno_ww tid k hwa; rw [hwb] at this; cases this
+    · have := hno_ww tid k hwb; rw [hwa] at this; cases this
+    · exact hconc.1 rfl
+  · rintro ⟨a, b, c, ha, hb, hc, _, _, _, hab, hbc⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb hc
+    rcases hab with ⟨hconc1, tid1, k1, hra, hwb⟩
+    rcases hbc with ⟨hconc2, tid2, k2, hrb, hwc⟩
+    rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> rcases hc with rfl | rfl
+    · exact hconc1.1 rfl
+    · exact hconc1.1 rfl
+    · have := hno_rw21 tid2 k2 hrb; rw [hwc] at this; cases this
+    · exact hconc2.1 rfl
+    · exact hconc2.1 rfl
+    · have := hno_rw21 tid1 k1 hra; rw [hwb] at this; cases this
+    · exact hconc1.1 rfl
+    · exact hconc1.1 rfl
+
+/-- 13. No three committed transactions in a valid SSI history can form a 3-cycle of rw-edges. -/
+theorem ssi_committed_rw_graph_no_3cycle (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (t1 t2 t3 : SsiTxnRec) (hm1 : t1 ∈ H) (hm2 : t2 ∈ H) (hm3 : t3 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true) (hc3 : t3.committed = true)
+    (h12 : ssiRwEdge t1 t2) (h23 : ssiRwEdge t2 t3) (_h31 : ssiRwEdge t3 t1) : False :=
+  hval.2.2 ⟨t1, t2, t3, hm1, hm2, hm3, hc1, hc2, hc3, h12, h23⟩
+
+/-- 14. Every dependency edge (`wr`, `ww`, or `rw`) in a valid SSI history strictly increases `ssiPotential`. -/
+theorem ssi_potential_strict_mono (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (a b : SsiTxnRec) (hma : a ∈ H) (hmb : b ∈ H)
+    (hca : a.committed = true) (hcb : b.committed = true)
+    (hedge : ssiDepEdge a b) :
+    ssiPotential H a < ssiPotential H b := by
+  have hsa : a.snapVer < a.commitVer := hval.1 a hma hca
+  have hsb : b.snapVer < b.commitVer := hval.1 b hmb hcb
+  unfold ssiPotential
+  rcases hedge with hwr | hww | hrw
+  · have hle : a.commitVer ≤ b.snapVer := hwr.2.2.1
+    split <;> split <;> omega
+  · rcases hww with ⟨hne, _, _, hlt, tid, k, hwa, hwb⟩
+    have hle : a.commitVer ≤ b.snapVer := by
+      by_cases hcmp : a.commitVer ≤ b.snapVer
+      · exact hcmp
+      · exfalso
+        have hgt : b.snapVer < a.commitVer := Nat.lt_of_not_ge hcmp
+        have hconc : ssiConcurrent a b :=
+          ⟨hne, Or.inr (Nat.lt_trans hsa hlt), Or.inr hgt⟩
+        exact hval.2.1 ⟨a, b, hma, hmb, hca, hcb, hconc, tid, k, hwa, hwb⟩
+    split <;> split <;> omega
+  · have ha_out : ∃ u ∈ H, u.committed = true ∧ ssiRwEdge a u := ⟨b, hmb, hcb, hrw⟩
+    have hb_no_out : ¬ ∃ u ∈ H, u.committed = true ∧ ssiRwEdge b u := by
+      rintro ⟨u, hmu, hcu, hbu⟩
+      exact hval.2.2 ⟨a, b, u, hma, hmb, hmu, hca, hcb, hcu, hrw, hbu⟩
+    have hlt : a.snapVer < b.commitVer := by
+      rcases hrw.1.2.1 with hfalse | hlt'
+      · rw [hcb] at hfalse; cases hfalse
+      · exact hlt'
+    simp only [ha_out, hb_no_out, ↓reduceIte]
+    omega
+
+/-- 15. Global Serializability (Acyclicity): no valid SSI history contains any directed cycle over (wr, ww, rw). -/
+theorem ssi_serializability_acyclic (H : List SsiTxnRec) (hval : SsiValidHistory H)
+    (a : SsiTxnRec) (hpath : SsiDepPath H a a) : False := by
+  have hmono : ∀ x y, SsiDepPath H x y → ssiPotential H x < ssiPotential H y := by
+    intro x y hp
+    induction hp with
+    | single hx hy hcx hcy hedge =>
+      exact ssi_potential_strict_mono H hval _ _ hx hy hcx hcy hedge
+    | step hx hy hcx hcy hedge _ ih =>
+      exact Nat.lt_trans (ssi_potential_strict_mono H hval _ _ hx hy hcx hcy hedge) ih
+  exact Nat.lt_irrefl (ssiPotential H a) (hmono a a hpath)
+
+/-- 16. Safe SIREAD GC: any committed txn with `commitVer <= minActiveSnap` has zero concurrency with active/future txns. -/
+theorem ssi_gc_safe_no_concurrent_active (tc ta : SsiTxnRec) (minActiveSnap : Nat)
+    (hcc : tc.committed = true) (hold : tc.commitVer ≤ minActiveSnap)
+    (hactive : minActiveSnap ≤ ta.snapVer) :
+    ¬ ssiConcurrent tc ta ∧ ¬ ssiConcurrent ta tc := by
+  have hle : tc.commitVer ≤ ta.snapVer := Nat.le_trans hold hactive
+  have h1 : ¬ ssiConcurrent tc ta :=
+    ssi_committed_before_snap_not_concurrent tc ta hcc hle
+  have h2 : ¬ ssiConcurrent ta tc := fun h => h1 (ssi_concurrent_symm ta tc h)
+  exact ⟨h1, h2⟩
+
+/-- 17. Summarized-flag SIREAD GC soundness: pruning `T3` with `commitVer <= minActiveSnap`
+    drops `T3` from `ssiGcStep` while NEVER clearing `T2.hasOutConflict`, so any subsequent
+    active `T1` forming `T1 --rw--> T2` still triggers pivot detection and aborts. -/
+theorem ssi_gc_preserves_sticky_out_conflict (H : List SsiTxnRec) (minActiveSnap : Nat)
+    (t2 t3 : SsiTxnRec) (hm2 : t2 ∈ H)
+    (hc3 : t3.committed = true) (hold3 : t3.commitVer ≤ minActiveSnap)
+    (hkeep2 : minActiveSnap < t2.commitVer) (hout2 : t2.hasOutConflict = true) :
+    (∀ u ∈ ssiGcStep minActiveSnap H, u.committed = true → minActiveSnap < u.commitVer) ∧
+    ssiGcPrunable minActiveSnap t3 = true ∧
+    ∃ t2' ∈ ssiGcStep minActiveSnap H,
+      t2'.id = t2.id ∧
+      t2'.hasOutConflict = true ∧
+      ssiIsPivotFlag (ssiRecordInConflict t2') = true := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro u hu hcu
+    unfold ssiGcStep at hu
+    rw [List.mem_filterMap] at hu
+    rcases hu with ⟨x, _, hx⟩
+    split at hx
+    · cases hx
+    · rename_i hnp
+      injection hx with hxu
+      subst hxu
+      simp only [ssiGcRetain] at hcu
+      simp only [ssiGcPrunable, hcu, Bool.true_and, decide_eq_true_eq] at hnp
+      exact Nat.lt_of_not_ge hnp
+  · simp [ssiGcPrunable, hc3, hold3]
+  · refine ⟨ssiGcRetain t2 false false, ?_, rfl, ?_, ?_⟩
+    · unfold ssiGcStep
+      rw [List.mem_filterMap]
+      refine ⟨t2, hm2, ?_⟩
+      have hnp : ssiGcPrunable minActiveSnap t2 = false := by
+        unfold ssiGcPrunable
+        cases t2.committed with
+        | false => rfl
+        | true =>
+          have hnotle : ¬ (t2.commitVer ≤ minActiveSnap) := Nat.not_le_of_gt hkeep2
+          simp [hnotle]
+      simp [hnp]
+    · simp [ssiGcRetain, hout2]
+    · simp [ssiIsPivotFlag, ssiRecordInConflict, ssiGcRetain, hout2]
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -1238,5 +1662,23 @@ theorem lz4_accepts_valid (f : Lz4Frame) (cap : Nat)
 #print axioms lz4_rejects_bad_crc
 #print axioms lz4_rejects_bad_xxh
 #print axioms lz4_accepts_valid
+#print axioms ssi_concurrent_symm
+#print axioms ssi_no_self_concurrent
+#print axioms ssi_committed_before_snap_not_concurrent
+#print axioms ssi_rw_requires_concurrent
+#print axioms ssi_dangerous_structure_aborts_pivot
+#print axioms ssi_write_skew_2txn_impossible
+#print axioms ssi_doctor_oncall_invariant_preserved
+#print axioms ssi_pred_range_phantom_detected
+#print axioms ssi_pred_table_phantom_detected
+#print axioms ssi_read_only_anomaly_prevented
+#print axioms ssi_fcw_ww_conflict_rejected
+#print axioms ssi_disjoint_single_key_zero_false_abort
+#print axioms ssi_one_way_rw_no_false_abort
+#print axioms ssi_committed_rw_graph_no_3cycle
+#print axioms ssi_potential_strict_mono
+#print axioms ssi_serializability_acyclic
+#print axioms ssi_gc_safe_no_concurrent_active
+#print axioms ssi_gc_preserves_sticky_out_conflict
 
 end AlienDbSafety
