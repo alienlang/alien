@@ -206,9 +206,16 @@
   ;; Byte-swaps a 16-bit value (strbuf-push-u16! writes little-endian).
   (def- swap16 ((v i64)) -> i64 (fxor (fxshl (fxand v 255) 8) (fxand (fxshr v 8) 255)))
 
-  ;; Encodes UTF-8 text as a PDF text string: PDFDocEncoding when every character fits, else UTF-16BE with a BOM.
+  ;; True when text starts with U+00FE U+00FF or U+00FF U+00FE, whose PDFDocEncoding bytes would read back as a
+  ;; UTF-16 byte-order mark.
+  (def- bom-prefix? ((cps (list i64))) -> bool
+    (and (not (null cps)) (not (null (cdr cps)))
+         (or (and (fx= (car cps) 254) (fx= (car (cdr cps)) 255)) (and (fx= (car cps) 255) (fx= (car (cdr cps)) 254)))))
+
+  ;; Encodes UTF-8 text as a PDF text string: PDFDocEncoding when every character fits and the bytes cannot be taken
+  ;; for a byte-order mark, else UTF-16BE with a BOM.
   (def encode-text-string ((s str)) -> str
     (let ((cps (utf8-cps s)))
-      (if (all-pdfdoc? cps) (strbuf-to-str (pdfdoc-into (strbuf-new (len s)) cps))
+      (if (and (all-pdfdoc? cps) (not (bom-prefix? cps))) (strbuf-to-str (pdfdoc-into (strbuf-new (len s)) cps))
         (strbuf-to-str (utf16be-into (strbuf-push-u16! (strbuf-new (fx+ (fx* 2 (len s)) 2)) (swap16 65279)) cps)))))
   )
