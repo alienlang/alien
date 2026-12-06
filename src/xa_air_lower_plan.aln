@@ -1511,8 +1511,9 @@
                    ;; Reserve slot names in used0
                    (eu (xa-air-l-seed-param-env params (map) (map)))
                    (used0 (cdr eu))
-                   (st-lam1 (xa-air-l-st-mk-lam st lam-name (xa-list-len params) retcnt
-                              fn-sigs0 rguards self-tgt (if has-pguards pguards nil) nlam-id sq root0 used0))
+                   (st-lam1 (xa-air-l-st-inherit-uret st
+                              (xa-air-l-st-mk-lam st lam-name (xa-list-len params) retcnt
+                                fn-sigs0 rguards self-tgt (if has-pguards pguards nil) nlam-id sq root0 used0)))
                    (st-ent0 (xa-air-l-open-blk "entry" params nil st-lam1))
                    (cap-res (if (null caps)
                               (cons (map) st-ent0)

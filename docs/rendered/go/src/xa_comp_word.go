@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 34 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -664,31 +664,54 @@ func xaAirH2lWordStrGuards(sOp any, idxOp any, knownStr any, idxKnown any, sblk 
 	}
 }
 
-// Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
-// "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
-// index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+// Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
+// reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
 func xaAirH2lEmitStrWord(sOp any, idxOp any, isI64Idx any, knownStr any, knownFixIdx any, constK any, ty any, rtn any, dst any, st any) any {
 	src := xaAirH2lStSrc(st)
 	hasConstK := (!(constK == nil))
+	span := xaAirH2lWordSpan(ty)
 	mem := xaAirH2lWordMem(ty)
-	brf := xaAirH2lFreshBlk(st)
-	fblk := alHead(brf)
-	brs := xaAirH2lFreshBlk(alTail(brf))
-	sblk := alHead(brs)
-	brj := xaAirH2lFreshBlk(alTail(brs))
-	jblk := alHead(brj)
-	st4 := xaAirH2lWordStrGuards(
-		sOp,
-		idxOp,
-		knownStr,
-		alOr(isI64Idx, func() any { return alOr(knownFixIdx, func() any { return hasConstK }) }),
-		sblk,
-		src,
-		alTail(brj),
-	)
+	idxKnown := alOr(isI64Idx, func() any { return alOr(knownFixIdx, func() any { return hasConstK }) })
+	brg := xaAirH2lFreshBlk(st)
+	brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(brg))
+	st4 := xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, alHead(brg), src, alTail(brt))
 	uir := xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
-	uiOp := alHead(uir)
-	st6 := xaAirH2lWordBounds(sOp, uiOp, xaAirH2lWordSpan(ty), fblk, sblk, src, alTail(uir))
+	lr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, sOp, []any{alSym("imm-i"), 6}},
+		alTail(uir),
+	)
+	cr := xaAirH2lWordBoundsTr(
+		alHead(uir),
+		alHead(lr),
+		span,
+		((span == 1) && (!alTruthy(hasConstK))),
+		alHead(brt),
+		src,
+		alTail(lr),
+	)
+	st5 := func() any {
+		__th_1 := alTail(alTail(cr))
+		__th_2 := xaAirH2lFinishLocalTrapBlk("bounds", alHead(brt), src, __th_1)
+		return xaAirH2lWordGuardTrap(
+			alAnd(knownStr, func() any { return idxKnown }),
+			alHead(brg),
+			sOp,
+			idxOp,
+			isI64Idx,
+			rtn,
+			src,
+			__th_2,
+		)
+	}()
+	st6 := xaAirH2lOpenBlk(
+		alHead(cr),
+		func() any { if (nth(1, cr) == nil) { return nil }; return []any{[]any{nth(1, cr), "i64", nil}} }(),
+		nil,
+		st5,
+	)
+	uiOp := func() any { if (nth(1, cr) == nil) { return alHead(uir) }; return []any{alSym("var"), nth(1, cr)} }()
 	b8r := func() any {
 		if alTruthy(hasConstK) {
 			return xaAirH2lEmitFresh(
@@ -719,24 +742,93 @@ func xaAirH2lEmitStrWord(sOp any, idxOp any, isI64Idx any, knownStr any, knownFi
 		[]any{[]any{alSym("var"), alHead(zr)}, []any{alSym("imm-i"), 3}},
 		alTail(zr),
 	)
-	fwr := xaAirH2lEmitFreshAttrs(
+	return xaAirH2lEmitDst(
+		dst,
 		"val",
 		"l.fix.word",
 		[]any{[]any{alSym("var"), alHead(shr)}},
 		[]any{[]any{"tag0", true}},
 		alTail(shr),
 	)
-	st7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr)}, src), alTail(fwr))
-	st8 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st7)
-	boxr := func() any { if alTruthy(isI64Idx) { return xaAirH2lBoxI64Idx(idxOp, st8) }; return alCons(idxOp, st8) }()
-	svr := xaAirH2lEmitFresh(
-		"val",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), rtn}, sOp, alHead(boxr)},
-		alTail(boxr),
-	)
-	st9 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr))
-	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st9)
+}
+
+// Check untagged `ui-op` (first byte, then a word's last) against length `n` into a fresh load block, else `tblk`;
+// `rebase` re-enters a negative index plus `n` from a cold block. Returns `(load-blk index-param-or-nil . st)`.
+func xaAirH2lWordBoundsTr(uiOp any, n any, span any, rebase any, tblk any, src any, st any) any {
+	brl := xaAirH2lFreshBlk(st)
+	pr := func() any { if alTruthy(rebase) { return xaAirH2lFreshVal(alTail(brl)) }; return alCons(nil, alTail(brl)) }()
+	st1 := func() any {
+		if (alTruthy(rebase) && (!(alEq(xaAirVOpTag(uiOp), alSym("var"))))) {
+			ar := xaAirH2lEmitFresh("i64", "l.add", []any{[]any{alSym("var"), n}, uiOp}, alTail(pr))
+			c2 := xaAirH2lEmitFresh(
+				"b1",
+				"l.ult",
+				[]any{[]any{alSym("var"), alHead(ar)}, []any{alSym("var"), n}},
+				alTail(ar),
+			)
+			return xaAirH2lCloseBlk(
+				xaAirH2lBrTerm(alHead(c2), alHead(brl), []any{alHead(ar)}, tblk, nil, src),
+				alTail(c2),
+			)
+		} else if alTruthy(rebase) {
+			c1 := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), n}}, alTail(pr))
+			brn := xaAirH2lFreshBlk(alTail(c1))
+			s0 := func() any {
+				__th_1 := alTail(brn)
+				__th_2 := xaAirH2lCloseBlk(
+					xaAirH2lBrTerm(alHead(c1), alHead(brl), []any{xaAirVOpArg1(uiOp)}, alHead(brn), nil, src),
+					__th_1,
+				)
+				return xaAirH2lOpenBlk(alHead(brn), nil, []any{"cold"}, __th_2)
+			}()
+			ar := xaAirH2lEmitFresh("i64", "l.add", []any{uiOp, []any{alSym("var"), n}}, s0)
+			c2 := xaAirH2lEmitFresh(
+				"b1",
+				"l.ult",
+				[]any{[]any{alSym("var"), alHead(ar)}, []any{alSym("var"), n}},
+				alTail(ar),
+			)
+			return xaAirH2lCloseBlk(
+				xaAirH2lBrTerm(alHead(c2), alHead(brl), []any{alHead(ar)}, tblk, nil, src),
+				alTail(c2),
+			)
+		} else {
+			c1 := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), n}}, alTail(pr))
+			more := xaAirH2lFreshBlk(alTail(c1))
+			c2 := func() any {
+				if (span == 1) {
+					return alCons(alHead(c1), alTail(more))
+				} else {
+					s0 := func() any {
+						__th_1 := alTail(more)
+						__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(c1), alHead(more), nil, tblk, nil, src), __th_1)
+						return xaAirH2lOpenBlk(alHead(more), nil, nil, __th_2)
+					}()
+					last := xaAirH2lEmitFresh("i64", "l.add", []any{uiOp, []any{alSym("imm-i"), alWrap((span - 1))}}, s0)
+					return xaAirH2lEmitFresh(
+						"b1",
+						"l.ult",
+						[]any{[]any{alSym("var"), alHead(last)}, []any{alSym("var"), n}},
+						alTail(last),
+					)
+				}
+			}()
+			return xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(c2), alHead(brl), nil, tblk, nil, src), alTail(c2))
+		}
+	}()
+	return alCons(alHead(brl), alCons(alHead(pr), st1))
+}
+
+// Unless `skip`, emit the cold block `gblk` of a failed string or index guard: `rtn` on the original operands (a raw
+// i64 index boxed, saturating) raises the exact error.
+func xaAirH2lWordGuardTrap(skip any, gblk any, sOp any, idxOp any, isI64Idx any, rtn any, src any, st any) any {
+	if alTruthy(skip) {
+		return st
+	} else {
+		st1 := xaAirH2lOpenBlk(gblk, nil, []any{"cold"}, st)
+		boxr := func() any { if alTruthy(isI64Idx) { return xaAirH2lBoxI64Idx(idxOp, st1) }; return alCons(idxOp, st1) }()
+		return xaAirH2lCloseTrapCall(rtn, sOp, alHead(boxr), src, alTail(boxr))
+	}
 }
 
 // Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum
