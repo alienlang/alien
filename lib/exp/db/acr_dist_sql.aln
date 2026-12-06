@@ -412,12 +412,18 @@
   ;; True when token i can name a function: an identifier, or a quoted one ("count"(*) is the same aggregate).
   (def- fn-tok-p ((ts (vec se/WTok)) (i i64)) -> bool (or (fx= (tk ts i) 1) (fx= (tk ts i) 2)))
 
-  ;; Index where a select item's expression ends, stripping an AS alias or a bare trailing alias.
+  ;; Keywords that take an operand on their right, so `NOT g` or `a AND b` never ends in a bare alias.
+  (def- operand-words () -> (list str)
+    (list "not" "and" "or" "is" "in" "like" "glob" "regexp" "match" "between" "escape" "collate" "case" "when" "then"
+          "else" "distinct" "all" "exists" "as"))
+
+  ;; Index where a select item's expression ends, stripping an AS alias or a bare trailing alias (after an identifier,
+  ;; a literal or `)`, never after an operator keyword, and never a value keyword such as NULL or a postfix ISNULL).
   (def- item-expr-end ((ts (vec se/WTok)) (a i64) (b i64)) -> i64
     (cond ((and (fx>= (fx- b a) 3) (kw ts (fx- b 2) "as")) (fx- b 2))
-          ((and (fx>= (fx- b a) 2) (or (fx= (tk ts (fx- b 1)) 1) (fx= (tk ts (fx- b 1)) 2))
-                (or (fx= (tk ts (fx- b 2)) 1) (fx= (tk ts (fx- b 2)) 2) (pu ts (fx- b 2) ")"))
-                (not (member (tt ts (fx- b 1)) (list "end" "null" "true" "false"))))
+          ((and (fx>= (fx- b a) 2) (fn-tok-p ts (fx- b 1)) (or (member (tk ts (fx- b 2)) (list 1 2 3 4)) (pu ts (fx- b 2) ")"))
+                (not (and (fx= (tk ts (fx- b 1)) 1) (member (tt ts (fx- b 1)) (list "end" "null" "true" "false" "isnull" "notnull"))))
+                (not (and (fx= (tk ts (fx- b 2)) 1) (member (tt ts (fx- b 2)) (operand-words)))))
            (fx- b 1))
           (t b)))
 
@@ -426,15 +432,18 @@
     (if (null ti) "" (let ((i (index-of (tinfo-lcols ti) (string-downcase name) 0))) (if (fx< i 0) "" (nth i (tinfo-cols ti))))))
 
   ;; Parse one select-list item over tokens [a, b). Output names follow the shard engine (an alias as written, a bare
-  ;; column's declared name, else the source text); MIN/MAX with several arguments are row-wise scalar functions.
-  (def- parse-item ((sql str) (ts (vec se/WTok)) (a i64) (b i64) (ti (? TInfo))) -> Item
+  ;; column's declared name, else the source text); MIN/MAX with several arguments are row-wise scalar functions, and
+  ;; one wrapping an aggregate (MIN(SUM(v), 10)) is 'bad. Only q.* naming the FROM qualifier q is a star item; any
+  ;; other x.* stays a plain item, so the shards report the unknown table exactly like one shard.
+  (def- parse-item ((sql str) (ts (vec se/WTok)) (a i64) (b i64) (ti (? TInfo)) (q str)) -> Item
     (let* ((e (item-expr-end ts a b))
            (alias (cond ((fx= e b) "") ((fx= (tk ts (fx- b 1)) 2) (tt ts (fx- b 1))) (t (span sql ts (fx- b 1) b))))
            (fn (string-downcase (tt ts a)))
            (agg (and (fn-tok-p ts a) (member fn (agg-words)) (pu ts (fx+ a 1) "(") (fx= (close-paren ts (fx+ a 1) 0) (fx- e 1))))
-           (scalar (and agg (member fn (list "min" "max")) (fx> (len (split-commas ts (fx+ a 2) (fx- e 1) (fx+ a 2) 0 nil)) 1)))
-           (kind (cond ((or (and (fx= (fx- b a) 1) (pu ts a "*")) (and (fx= (fx- b a) 3) (pu ts (fx+ a 1) ".") (pu ts (fx+ a 2) "*"))) 'star)
-                       (scalar 'none)
+           (scalar (and agg (scalar-minmax-p ts a)))
+           (kind (cond ((or (and (fx= (fx- b a) 1) (pu ts a "*"))
+                            (and (fx= (fx- b a) 3) (pu ts (fx+ a 1) ".") (pu ts (fx+ a 2) "*") (equal (string-downcase (tt ts a)) q))) 'star)
+                       (scalar (if (agg-call-p ts (fx+ a 2) (fx- e 1)) 'bad 'none))
                        ((and agg (or (kw ts (fx+ a 2) "distinct") (equal fn "group_concat"))) 'bad)
                        (agg (sym fn))
                        ((agg-call-p ts a e) 'bad)
@@ -445,10 +454,17 @@
       (make-item (span sql ts a e) (norm ts a e nil) kind (if (and agg (not scalar)) (span sql ts (fx+ a 2) (fx- e 1)) "") name
                  (span sql ts a b))))
 
-  ;; True when [i, e) calls an aggregate inside a larger expression (COUNT(*) + 1), which shards cannot partial.
+  ;; True when [i, e) calls an aggregate inside a larger expression (COUNT(*) + 1), which shards cannot partial. A
+  ;; several-argument MIN/MAX is the engine's row-wise scalar function, so only its arguments are searched.
   (def- agg-call-p ((ts (vec se/WTok)) (i i64) (e i64)) -> bool
     (and (fx< i e)
-         (or (and (fn-tok-p ts i) (member (string-downcase (tt ts i)) (agg-words)) (pu ts (fx+ i 1) "(")) (agg-call-p ts (fx+ i 1) e))))
+         (or (and (fn-tok-p ts i) (member (string-downcase (tt ts i)) (agg-words)) (pu ts (fx+ i 1) "(") (not (scalar-minmax-p ts i)))
+             (agg-call-p ts (fx+ i 1) e))))
+
+  ;; True when the call at i is MIN or MAX with more than one top-level argument (row-wise, not an aggregate).
+  (def- scalar-minmax-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (let ((c (close-paren ts (fx+ i 1) 0)))
+      (and (member (string-downcase (tt ts i)) (list "min" "max")) (fx> c i) (fx> (len (split-commas ts (fx+ i 2) c (fx+ i 2) 0 nil)) 1))))
 
   ;; Replace a bare * (or t.*) with the table's columns so ORDER BY can resolve names.
   (def- expand-star ((items (list Item)) (ti (? TInfo)) (acc (list Item))) -> (list Item)
@@ -471,18 +487,21 @@
         (if (fx< (find-kw ts a b (list "nulls") 0) b) nil
           (parse-order sql ts (cdr spans) (cons (make-okey (norm ts a e nil) (span sql ts a e) (kw ts (fx- b 1) "desc")) acc))))))
 
-  ;; GROUP BY expressions as shard-evaluable text: ordinals and output aliases become the item's expression.
-  (def- group-texts ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (items (list Item)) (acc (list str))) -> (list str)
+  ;; GROUP BY expressions as shard-evaluable text: ordinals and output aliases become the item's expression, but a name
+  ;; that is a column of the table groups by that column even when an alias shadows it (the engine's precedence).
+  (def- group-texts ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (items (list Item)) (ti (? TInfo)) (acc (list str)))
+      -> (list str)
     (if (null spans) (reverse acc)
       (let* ((a (car (car spans))) (b (cdr (car spans))) (ord (int-lit ts a b))
-             (i (if (null ord) (find-item items (make-okey (norm ts a b nil) "" nil) 0) (fx- ord 1))))
-        (group-texts sql ts (cdr spans) items
+             (col (and (fx= (fx- b a) 1) (fn-tok-p ts a) (not (equal (declared-col ti (tt ts a)) ""))))
+             (i (cond ((not (null ord)) (fx- ord 1)) (col -1) (t (find-item items (make-okey (norm ts a b nil) "" nil) 0)))))
+        (group-texts sql ts (cdr spans) items ti
           (cons (if (and (fx>= i 0) (fx< i (len items))) (item-text (nth i items)) (span sql ts a b)) acc)))))
 
-  ;; Parse the select-list items over [a, b).
-  (def- parse-items ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (ti (? TInfo)) (acc (list Item))) -> (list Item)
+  ;; Parse the select-list items over [a, b); q is the FROM qualifier that q.* may name.
+  (def- parse-items ((sql str) (ts (vec se/WTok)) (spans (list (pair i64 i64))) (ti (? TInfo)) (q str) (acc (list Item))) -> (list Item)
     (if (null spans) (reverse acc)
-      (parse-items sql ts (cdr spans) ti (cons (parse-item sql ts (car (car spans)) (cdr (car spans)) ti) acc))))
+      (parse-items sql ts (cdr spans) ti q (cons (parse-item sql ts (car (car spans)) (cdr (car spans)) ti q) acc))))
 
   ;; True when the FROM region [a, b) names exactly one table with an optional alias.
   (def- single-from ((ts (vec se/WTok)) (a i64) (b i64)) -> bool
@@ -521,13 +540,13 @@
            (oe (if has-o (find-kw ts (fx+ he 2) n (clause-words) 0) he))
            (lim (parse-limit ts oe nil nil))
            (order (if has-o (parse-order sql ts (split-commas ts (fx+ he 2) oe (fx+ he 2) 0 nil) nil) nil))
-           (items (expand-star (parse-items sql ts (split-commas ts i0 f i0 0 nil) ti nil) ti nil))
+           (items (expand-star (parse-items sql ts (split-commas ts i0 f i0 0 nil) ti (string-downcase (tt ts (fx- fe 1))) nil) ti nil))
            (local (and (not (any-kw ts 1 (list "select" "join" "union" "intersect" "except"))) (single-from ts (fx+ f 1) fe))))
       (make-sel (and (fx< f n) (not (null ti)) local (fx= (at lim 2) n) (not (any-kw ts 1 (list "over")))
                      (or (not has-o) (not (null order))) (items-ok items)) local
         (if (fx< f n) table "") (span sql ts (fx+ f 1) fe) items (if has-w (span sql ts (fx+ fe 1) we) "")
         (if has-w (where-range ts (fx+ fe 1) we pk) (cons (KMIN) (KMAX)))
-        (if has-g (group-texts sql ts (split-commas ts (fx+ we 2) ge (fx+ we 2) 0 nil) items nil) nil) has-h
+        (if has-g (group-texts sql ts (split-commas ts (fx+ we 2) ge (fx+ we 2) 0 nil) items ti nil) nil) has-h
         (if (null order) nil order) (if has-o (span sql ts (fx+ he 2) oe) "") (or-int (at lim 0) -1) (or-int (at lim 1) 0) dist
         (limit-err (at lim 0) (at lim 1)))))
 
@@ -868,14 +887,19 @@
            (if (not (ops-owned (st/dbengine-snap (at r 0)) lo hi (at r 2))) (let ((_ (send to (DErr ref (foreign-write))))) s1)
              (let* ((s2 (adopt s1 (at r 0) (at r 2))) (_ (send to (DRes ref (at r 1))))) s2)))))))
 
-  ;; Stage pre-statements (an open transaction's buffered writes) and statements without committing anything.
+  ;; Stage pre-statements (an open transaction's buffered writes) and statements without committing anything. The
+  ;; staged writes pass the same data-level ownership fence as a commit, so a write inside BEGIN that would move a row
+  ;; to another shard fails at once (foreign-write) instead of staging rows this shard does not own.
   (def- on-query ((s Shard) (lo i64) (hi i64) (pre (list str)) (stmts (list str)) (to (pid DMsg)) (ref i64)) -> Shard !actors
     (let ((s1 (shard-with-hits s (fx+ 1 (shard-hits s)))))
       (if (not (range-ok s1 lo hi)) (let ((_ (send to (DErr ref (wrong-epoch))))) s1)
         (let ((tx (st/db-txn-begin (st/dbengine-snap (shard-eng s1)) 0 0)))
           (match (stage-list tx (append pre stmts) nil)
             ((res/Err e) (let ((_ (send to (DErr ref (dbt/db-err-msg e))))) s1))
-            ((res/Ok pr) (let ((_ (send to (DRes ref (drop (cdr pr) (len pre)))))) s1)))))))
+            ((res/Ok pr)
+             (let ((_ (send to (if (ops-owned (st/dbtxn-staging-snap (car pr)) lo hi (st/dbtxn-ops (car pr)))
+                                 (DRes ref (drop (cdr pr) (len pre))) (DErr ref (foreign-write))))))
+               s1)))))))
 
   ;; Table metadata of every user table in snap.
   (def- snap-schema ((snap st/DbSnap)) -> (map str TInfo)
@@ -1169,19 +1193,26 @@
 
   ;; Spawn N equal-width shards over [lo, hi) and run the router.
   (def- router-entry ((n i64) (lo i64) (hi i64) (m (? Mirror)) (gs (list raft/RaftCluster))) -> bool (!actors !io)
-    (router-loop (make-rstate 1 (spawn-shards 0 n lo hi m nil) (map) 0 n nil m t gs)))
+    (router-loop (make-rstate 1 (spawn-shards 0 n lo (range-width lo hi n) hi m nil) (map) 0 n nil m t gs)))
 
-  ;; Width of each of n ranges tiling [lo, hi); a span past the fixnum range (hi - lo above 2^60 - 1) is divided
-  ;; piecewise instead of wrapping.
+  ;; Width of each of n ranges tiling [lo, hi) (the last one also takes the remainder); a span past the fixnum range
+  ;; (hi - lo above 2^60 - 1) is divided piecewise instead of wrapping, and a single range needs no width at all.
   (def- range-width ((lo i64) (hi i64) (n i64)) -> i64
-    (if (and (fx< lo 0) (fx> hi (fx+ (KMAX) lo))) (fx- (fx/ hi n) (fx/ lo n)) (fx/ (fx- hi lo) n)))
+    (cond ((fx<= n 1) 0)
+          ((and (fx< lo 0) (fx> hi (fx+ (KMAX) lo))) (fx- (fx/ hi n) (fx/ lo n)))
+          (t (fx/ (fx- hi lo) n))))
 
-  ;; Spawn shard i of n.
-  (def- spawn-shards ((i i64) (n i64) (lo i64) (hi i64) (m (? Mirror)) (acc (list Route))) -> (list Route) (!actors !io)
+  ;; True when [lo, hi) holds at least n keys, so every shard owns a non-empty range; no step can wrap (hi - n stays
+  ;; above -257 when hi >= 0, and lo + n stays below 256 once lo < hi < 0).
+  (def- span-fits ((lo i64) (hi i64) (n i64)) -> bool
+    (and (fx< lo hi) (if (fx>= hi 0) (fx<= lo (fx- hi n)) (fx>= hi (fx+ lo n)))))
+
+  ;; Spawn shards i..n-1: shard i owns [a, a + w), the last one [a, hi); each start is the previous end, so no
+  ;; product i * w is ever formed.
+  (def- spawn-shards ((i i64) (n i64) (a i64) (w i64) (hi i64) (m (? Mirror)) (acc (list Route))) -> (list Route) (!actors !io)
     (if (fx= i n) (reverse acc)
-      (let* ((w (range-width lo hi n)) (a (fx+ lo (fx* i w))) (b (if (fx= i (fx- n 1)) hi (fx+ a w)))
-             (p (spawn shard-entry (list (new-shard i a b m (self))))))
-        (spawn-shards (fx+ i 1) n lo hi m (cons (make-route i a b p) acc)))))
+      (let* ((b (if (fx= i (fx- n 1)) hi (fx+ a w))) (p (spawn shard-entry (list (new-shard i a b m (self))))))
+        (spawn-shards (fx+ i 1) n b w hi m (cons (make-route i a b p) acc)))))
 
   ;; Wait for one tagged reply with a timeout.
   (def- await-tag ((ref i64) (ms i64)) -> bool !actors
@@ -1567,7 +1598,8 @@
            (fx= (len (sel-items sel)) 1) (eq (item-agg (car (sel-items sel))) 'none)
            (equal (item-norm (car (sel-items sel))) (string-downcase (mirror-col m))))))
 
-  ;; Route a SELECT: follower read, single-shard pass-through (point or range pruned), or scatter-gather.
+  ;; Route a SELECT: follower read, single-shard pass-through (point or range pruned; a key range no shard owns cannot
+  ;; match any row, so one shard evaluates it exactly, constants of an aggregate included), or scatter-gather.
   (def- exec-select ((s DistSession) (sql str) (ts (vec se/WTok))) -> (pair DistSession (res/Result Out str)) (!actors !io)
     (retry s (lambda ((x DistSession)) -> (res/Result Out str)
       (let* ((topo (distsession-topo x)) (sel (parse-select topo sql ts)) (m (distsqlcluster-mirror (distsession-cl x)))
@@ -1578,7 +1610,7 @@
           ((equal (sel-table sel) "") (pass-through x (car (topo-routes topo)) sql ""))
           ((null (tinfo topo (sel-table sel))) (res/Err (cat "relation \"" (sel-table sel) "\" does not exist")))
           ((not (null (cdr (topo-routes topo))))
-           (cond ((and (not (null rs)) (null (cdr rs)) (sel-local sel)) (pass-through x (car rs) sql (sel-table sel)))
+           (cond ((and (or (null rs) (null (cdr rs))) (sel-local sel)) (pass-through x (if (null rs) (car (topo-routes topo)) (car rs)) sql (sel-table sel)))
                  ((not (sel-ok sel)) (res/Err "unsupported distributed query: use a single-table SELECT without joins or subqueries"))
                  ((sel-having sel) (res/Err "HAVING is not supported in a multi-shard aggregate"))
                  ((agg-plan-p sel) (scatter-agg x sel))
@@ -1771,7 +1803,7 @@
     (let* ((n (distsqlconfig-shards cfg)) (lo (distsqlconfig-lo cfg)) (hi (distsqlconfig-hi cfg)) (dir (distsqlconfig-journal-dir cfg))
            (cs (if (equal dir "") nil (pc/coord-open dir))))
       (cond
-        ((or (fx< n 1) (fx> n 256) (fx< lo (KMIN)) (fx> hi (KMAX)) (fx> lo (fx- hi n))) (res/Err "invalid shard count or key range"))
+        ((or (fx< n 1) (fx> n 256) (fx< lo (KMIN)) (fx> hi (KMAX)) (not (span-fits lo hi n))) (res/Err "invalid shard count or key range"))
         ((and (not (null cs)) (fx< (pc/coordstate-log-fd cs) 0)) (res/Err "2PC journal is corrupt or cannot be opened"))
         (t (let* ((g (if (equal (distsqlconfig-mirror-table cfg) "") nil (raft/raft-cluster-start 3)))
                   (ec (if (null g) nil (el/elastic-start lo hi g))))

@@ -1,11 +1,11 @@
 ;;; lib/exp/db/acr_dist_pg.aln -- Loopback PostgreSQL v3.0 frontend for the exp.db.acr_dist_sql cluster
 ;;; Compile with: build/alien --acr --lib-dir lib ...
-;;; Serves a DistSqlCluster over PG v3.0 on 127.0.0.1 with trust auth: Simple Query (a multi-statement DML batch is one
-;;; implicit transaction; batches with DDL or transaction control run statement by statement, stopping at the first
-;;; error) and Extended Query (Parse / Bind / Describe / Execute / Close / Sync, text results; binary parameters
-;;; decode by type OID: int2/int4/int8, float4/float8, bool, text and bytea). Every connection owns one dist-sql session,
-;;; so BEGIN..COMMIT spans messages as in PostgreSQL. At most 64 connections run at once (FATAL 53300 beyond) and the
-;;; startup handshake must finish within 10 s.
+;;; Serves a DistSqlCluster over PG v3.0 on 127.0.0.1 with trust auth: Simple Query (a multi-statement batch is one
+;;; implicit transaction; batches with DDL, transaction control or an admin call run statement by statement, stopping
+;;; at the first error) and Extended Query (Parse / Bind / Describe / Execute / Close / Sync, text results; binary
+;;; parameters decode by type OID: int2/int4/int8, float4/float8, bool, text and bytea; declared integer text parameters
+;;; parse strictly). Every connection owns one dist-sql session, so BEGIN..COMMIT spans messages as in PostgreSQL. At
+;;; most 64 connections run at once (FATAL 53300 beyond) and the startup handshake must finish within 10 s.
 
 (module exp.db.acr_dist_pg
   (export DistPgServer distpgserver-port dist-sql-pg-serve dist-sql-pg-stop)
@@ -96,6 +96,7 @@
     (cond ((fx>= (string-find e "aborted:" 0) 0) "40001") ((fx>= (string-find e "in doubt" 0) 0) "40003")
           ((fx>= (string-find e "current transaction is aborted" 0) 0) "25P02")
           ((fx>= (string-find e "does not exist" 0) 0) "42P01") ((fx>= (string-find e "unsupported" 0) 0) "0A000")
+          ((fx>= (string-find e "not supported" 0) 0) "0A000")
           ((fx= (string-find e "LIMIT must not be negative" 0) 0) "2201W")
           ((fx= (string-find e "OFFSET must not be negative" 0) 0) "2201X")
           ((fx>= (string-find e "out of range" 0) 0) "22003") ((fx>= (string-find e "cannot be run" 0) 0) "55000")
@@ -141,16 +142,20 @@
   (def- real-stmts ((qs (list str)) (acc (list str))) -> (list str)
     (cond ((null qs) (reverse acc)) ((fx= (len (se/sql-w7-lex (car qs))) 0) (real-stmts (cdr qs) acc)) (t (real-stmts (cdr qs) (cons (car qs) acc)))))
 
-  ;; True for a statement that may run inside a distributed transaction block (no DDL, transaction control or admin call).
+  ;; True for a statement that may run inside a distributed transaction block: anything but DDL, transaction control
+  ;; and admin calls, so a typo or an unsupported statement fails inside the block and rolls the whole batch back.
   (def- txn-safe-p ((q str)) -> bool
-    (and (member (ds/dist-sql-lead-word q) (list "select" "insert" "update" "delete" "set" "show")) (equal (ds/dist-sql-admin-col q) "")))
+    (let* ((ts (se/sql-w7-lex q)) (w (ds/dist-sql-lead-word q)) (w2 (if (or (null ts) (null (cdr ts))) "" (se/wtok-text (car (cdr ts))))))
+      (not (or (member w (list "create" "drop" "begin" "commit" "end" "rollback" "abort")) (and (equal w "start") (equal w2 "transaction"))
+               (not (equal (ds/dist-sql-admin-col q) ""))))))
 
   ;; True when every statement is transaction-safe.
   (def- all-txn-safe ((qs (list str))) -> bool (or (null qs) (and (txn-safe-p (car qs)) (all-txn-safe (cdr qs)))))
 
   ;; Simple Query as PostgreSQL runs it: outside a transaction block, two or more statements form one implicit
   ;; transaction, committed when every statement succeeds and rolled back at the first error (no partial batch is
-  ;; left applied); batches with DDL or transaction control keep per-statement execution.
+  ;; left applied, a typo or unsupported statement included); batches with DDL, transaction control or an admin call
+  ;; keep per-statement execution.
   (def- simple-query ((c PgC) (qs (list str))) -> PgC (!actors !io)
     (let ((rs (real-stmts qs nil)))
       (if (or (fx< (len rs) 2) (not (equal (ds/dist-sql-txn-status (pgc-s c)) "I")) (not (all-txn-safe rs))) (simple-loop c rs)
@@ -180,24 +185,56 @@
            (es (if (and e (fx< (fx+ b 1) n) (or (fx= (byte s (fx+ b 1)) 43) (fx= (byte s (fx+ b 1)) 45))) (fx+ b 2) (fx+ b 1))))
       (and (or (fx> a i0) (fx> b (fx+ a 1))) (fx= (if e (digits-end s es) b) n) (or (not e) (fx> (digits-end s es) es)))))
 
-  ;; s without leading and trailing ASCII spaces, tabs and newlines (PostgreSQL trims numeric and boolean input).
+  ;; s without leading and trailing ASCII whitespace (space, tab, LF, VT, FF, CR), as PostgreSQL trims numeric and
+  ;; boolean input.
   (def- trim-ws ((s str)) -> str
     (let* ((n (len s)) (a (ws-fwd s 0 n)) (b (ws-bwd s a n))) (sub s a b)))
 
+  ;; True for an ASCII whitespace byte.
+  (def- ws-p ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
   ;; First non-whitespace offset at or after i.
   (def- ws-fwd ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (member (byte s i) (list 32 9 10 13))) (ws-fwd s (fx+ i 1) n) i))
+    (if (and (fx< i n) (ws-p (byte s i))) (ws-fwd s (fx+ i 1) n) i))
 
   ;; End offset once trailing whitespace before n is dropped.
   (def- ws-bwd ((s str) (a i64) (n i64)) -> i64
-    (if (and (fx> n a) (member (byte s (fx- n 1)) (list 32 9 10 13))) (ws-bwd s a (fx- n 1)) n))
+    (if (and (fx> n a) (ws-p (byte s (fx- n 1)))) (ws-bwd s a (fx- n 1)) n))
 
-  ;; Typed value of one text parameter (OID 0 guesses integer, else text). Float and boolean text that PostgreSQL would
-  ;; reject (22P02) is an error, never a silent 0.0 or FALSE; non-finite floats have no SQL literal here and are refused.
+  ;; PostgreSQL name of an integer type OID.
+  (def- int-type ((oid i64)) -> str (cond ((fx= oid 21) "smallint") ((fx= oid 23) "integer") ((fx= oid 26) "oid") (t "bigint")))
+
+  ;; Inclusive value range of an integer type OID (int8 is limited to the engine's 61-bit integers, like binary int8).
+  (def- int-range ((oid i64)) -> (pair i64 i64)
+    (cond ((fx= oid 21) (cons -32768 32767)) ((fx= oid 23) (cons -2147483648 2147483647)) ((fx= oid 26) (cons 0 4294967295))
+          (t (cons -1152921504606846976 1152921504606846975))))
+
+  ;; Fold the digits [i, n) into acc, giving up (nil) as soon as the value would leave [-2^60, 2^60 - 1]: negatives
+  ;; fold downward (so -2^60 fits) and the bound is checked without division (fx/ floors), so no step can wrap.
+  (def- int-acc ((s str) (i i64) (n i64) (neg bool) (acc i64)) -> (? i64)
+    (if (fx= i n) acc
+      (let ((d (fx- (byte s i) 48)) (m (if neg -115292150460684697 115292150460684697)))
+        (if (or (if neg (fx< acc m) (fx> acc m)) (and (fx= acc m) (fx> d (if neg 6 5)))) nil
+          (int-acc s (fx+ i 1) n neg (if neg (fx- (fx* acc 10) d) (fx+ (fx* acc 10) d)))))))
+
+  ;; Declared int2 / int4 / int8 / oid text parameter as PostgreSQL reads it: surrounding whitespace, one optional sign
+  ;; and 1+ ASCII digits inside the type's range. Bad syntax is 22P02 and an out-of-range value 22003, never TEXT.
+  (def- int-param ((raw str) (oid i64) (k i64)) -> (res/Result dbt/DbVal str)
+    (let* ((b (trim-ws raw)) (n (len b)) (neg (and (fx> n 0) (fx= (byte b 0) 45)))
+           (i0 (if (and (fx> n 0) (or neg (fx= (byte b 0) 43))) 1 0)) (ok (and (fx< i0 n) (fx= (digits-end b i0) n)))
+           (v (if ok (int-acc b i0 n neg 0) nil)) (r (int-range oid)))
+      (cond ((not ok) (res/Err (cat "invalid input syntax for type " (int-type oid) " in parameter $" (str k))))
+            ((or (null v) (fx< v (car r)) (fx> v (cdr r))) (res/Err (cat "parameter $" (str k) " is out of range for type " (int-type oid))))
+            (t (res/Ok (dbt/DbInt v))))))
+
+  ;; Typed value of one text parameter: declared integer types parse strictly, untyped (OID 0) digits are guessed as
+  ;; an integer and anything else is text. Float and boolean text that PostgreSQL would reject (22P02) is an error,
+  ;; never a silent 0.0 or FALSE; non-finite floats have no SQL literal here and are refused.
   (def- param-val ((raw str) (oid i64) (k i64)) -> (res/Result dbt/DbVal str)
     (let* ((neg (and (fx> (len raw) 1) (fx= (byte raw 0) 45))) (body (if neg (sub raw 1 (len raw)) raw))
            (lb (string-downcase (trim-ws raw))))
-      (cond ((and (member oid (list 0 20 21 23 26)) (digits-p body 0)) (res/Ok (dbt/DbInt (if neg (fx- 0 (int body)) (int body)))))
+      (cond ((member oid (list 20 21 23 26)) (int-param raw oid k))
+            ((and (fx= oid 0) (digits-p body 0)) (res/Ok (dbt/DbInt (if neg (fx- 0 (int body)) (int body)))))
             ((and (member oid (list 700 701 1700)) (not (float-text-p lb)))
              (res/Err (cat "invalid input syntax for type double precision in parameter $" (str k))))
             ((member oid (list 700 701 1700))
@@ -218,6 +255,12 @@
         (res/Err (cat "binary int8 parameter $" (str k) " is out of range for a 61-bit integer"))
         (res/Ok (dbt/DbInt (fx+ (fx* hi 4294967296) (bytes-u32be-at raw 4)))))))
 
+  ;; A decoded binary float4 / float8 parameter. NaN and the infinities have no SQL literal here (they would be stored
+  ;; as NULL), so they fail with 22003 exactly like a non-finite text float.
+  (def- bin-float ((r f64) (k i64)) -> (res/Result dbt/DbVal str)
+    (if (dbt/db-f64-finite-p r) (res/Ok (dbt/DbReal r))
+      (res/Err (cat "binary float parameter $" (str k) " is out of range for type double precision"))))
+
   ;; Typed value of one binary-format parameter by declared type OID (OID 0 reads 2/4/8 bytes as an integer); any
   ;; other type or length is an error, never a reinterpretation of the bytes.
   (def- bin-param ((raw str) (oid i64) (k i64)) -> (res/Result dbt/DbVal str)
@@ -227,8 +270,8 @@
         ((and (fx= n 4) (member oid (list 0 23))) (res/Ok (dbt/DbInt (s32be raw 0))))
         ((and (fx= n 4) (fx= oid 26)) (res/Ok (dbt/DbInt (bytes-u32be-at raw 0))))
         ((and (fx= n 8) (member oid (list 0 20))) (bin-int8 raw k))
-        ((and (fx= n 8) (fx= oid 701)) (res/Ok (dbt/DbReal (bytes-f64be-at raw 0))))
-        ((and (fx= n 4) (fx= oid 700)) (res/Ok (dbt/DbReal (bytes-f32-at (cat (sub raw 3 4) (sub raw 2 3) (sub raw 1 2) (sub raw 0 1)) 0))))
+        ((and (fx= n 8) (fx= oid 701)) (bin-float (bytes-f64be-at raw 0) k))
+        ((and (fx= n 4) (fx= oid 700)) (bin-float (bytes-f32-at (cat (sub raw 3 4) (sub raw 2 3) (sub raw 1 2) (sub raw 0 1)) 0) k))
         ((and (fx= n 1) (fx= oid 16)) (res/Ok (dbt/DbBool (not (fx= (byte raw 0) 0)))))
         ((member oid (list 25 1043 1042 19 705)) (res/Ok (dbt/DbText raw)))
         ((fx= oid 17) (res/Ok (dbt/DbBytes raw)))
@@ -251,37 +294,47 @@
                       (t (res/Err (cat "unsupported format code " (str f) " for parameter $" (str (fx+ i 1))))))))
         (match v ((res/Err e) (res/Err e)) ((res/Ok x) (rd-params b end n fmts oids (fx+ i 1) (cons x acc)))))))
 
-  ;; True when every requested result-column format is text (binary results are not produced, so they are refused).
-  (def- text-results-p ((b str) (pos i64)) -> bool
-    (let ((nr (if (fx<= (fx+ pos 2) (len b)) (bytes-u16be-at b pos) 0)))
-      (null (filter-nonzero (car (rd-ints b (fx+ pos 2) nr 2 nil)) nil))))
+  ;; An Int16 count at pos followed by that many big-endian values of width w: (values . next), or nil when the count
+  ;; or any value is cut off (PostgreSQL's "insufficient data left in message", 08P01).
+  (def- rd-counted ((b str) (pos i64) (w i64)) -> (? (pair (list i64) i64))
+    (if (fx> (fx+ pos 2) (len b)) nil
+      (let ((n (bytes-u16be-at b pos))) (if (fx> (fx+ (fx+ pos 2) (fx* n w)) (len b)) nil (rd-ints b (fx+ pos 2) n w nil)))))
+
+  ;; Bind parameter values after the parameter format codes fm = (codes . next): (values . next) or the first error.
+  (def- bind-params ((b str) (fm (pair (list i64) i64)) (oids (list i64))) -> (res/Result (pair (list dbt/DbVal) i64) str)
+    (let ((pos (cdr fm)))
+      (if (fx> (fx+ pos 2) (len b)) (res/Err "insufficient data left in Bind message")
+        (rd-params b (fx+ pos 2) (bytes-u16be-at b pos) (car fm) oids 0 nil))))
 
   ;; Non-zero elements of xs.
   (def- filter-nonzero ((xs (list i64)) (acc (list i64))) -> (list i64)
     (cond ((null xs) (reverse acc)) ((fx= (car xs) 0) (filter-nonzero (cdr xs) acc)) (t (filter-nonzero (cdr xs) (cons (car xs) acc)))))
 
-  ;; Parse: remember the statement.
-  (def- on-parse ((c PgC) (b str)) -> PgC
-    (let* ((nm (rd-cstr b 0)) (q (rd-cstr b (cdr nm))) (np (if (fx<= (fx+ (cdr q) 2) (len b)) (bytes-u16be-at b (cdr q)) 0))
-           (oids (car (rd-ints b (fx+ (cdr q) 2) np 4 nil))))
-      (emit (pgc-with-stmts c (put (pgc-stmts c) (car nm) (make-pstmt (car q) oids nil))) (msg "1" ""))))
+  ;; Parse: remember the statement; a parameter-type array cut short fails with 08P01 instead of being truncated.
+  (def- on-parse ((c PgC) (b str)) -> (pair PgC bool)
+    (let* ((nm (rd-cstr b 0)) (q (rd-cstr b (cdr nm))) (oids (rd-counted b (cdr q) 4)))
+      (if (null oids) (cons (emit c (err-msg "insufficient data left in Parse message")) nil)
+        (cons (emit (pgc-with-stmts c (put (pgc-stmts c) (car nm) (make-pstmt (car q) (car oids) nil))) (msg "1" "")) t))))
 
   ;; Bind: decode the parameters by format and type, refuse binary result formats, inline the parameters into the SQL.
+  ;; A frame cut short anywhere (format codes, parameter count or values, result formats) fails with 08P01.
   (def- on-bind ((c PgC) (b str)) -> (pair PgC bool)
-    (let* ((pn (rd-cstr b 0)) (sn (rd-cstr b (cdr pn))) (st2 (get-or (pgc-stmts c) (car sn) nil))
-           (nf (bytes-u16be-at b (cdr sn))) (fm (rd-ints b (fx+ (cdr sn) 2) nf 2 nil)) (np (bytes-u16be-at b (cdr fm)))
-           (pr (rd-params b (fx+ (cdr fm) 2) np (car fm) (if (null st2) nil (pstmt-oids st2)) 0 nil)))
+    (let* ((pn (rd-cstr b 0)) (sn (rd-cstr b (cdr pn))) (st2 (get-or (pgc-stmts c) (car sn) nil)) (fm (rd-counted b (cdr sn) 2))
+           (pr (if (null fm) (res/Err "insufficient data left in Bind message") (bind-params b fm (if (null st2) nil (pstmt-oids st2))))))
       (cond
         ((null st2) (cons (emit c (err-msg "prepared statement does not exist")) nil))
         (t (match pr
              ((res/Err e) (cons (emit c (err-msg e)) nil))
              ((res/Ok ps)
-              (if (not (text-results-p b (cdr ps)))
-                (cons (emit c (err-msg "unsupported: binary result format; request text (format code 0) results")) nil)
-                (match (se/sql-w7-inline-params (pstmt-sql st2) (car ps))
-                  ((res/Err e) (cons (emit c (err-msg e)) nil))
-                  ((res/Ok sql)
-                   (cons (emit (pgc-with-portals c (put (pgc-portals c) (car pn) (make-portal sql (car sn) nil nil))) (msg "2" "")) t))))))))))
+              (let ((rf (rd-counted b (cdr ps) 2)))
+                (cond
+                  ((null rf) (cons (emit c (err-msg "insufficient data left in Bind message")) nil))
+                  ((not (null (filter-nonzero (car rf) nil)))
+                   (cons (emit c (err-msg "unsupported: binary result format; request text (format code 0) results")) nil))
+                  (t (match (se/sql-w7-inline-params (pstmt-sql st2) (car ps))
+                       ((res/Err e) (cons (emit c (err-msg e)) nil))
+                       ((res/Ok sql)
+                        (cons (emit (pgc-with-portals c (put (pgc-portals c) (car pn) (make-portal sql (car sn) nil nil))) (msg "2" "")) t))))))))))))
 
   ;; True when a statement returns rows.
   (def- rowish-p ((sql str)) -> bool (let ((w (ds/dist-sql-lead-word sql))) (or (equal w "select") (equal w "show"))))
@@ -304,16 +357,21 @@
   (def- desc-oids ((oids (list i64)) (n i64) (acc (list str))) -> (list str)
     (if (fx<= n 0) (reverse acc) (desc-oids (if (null oids) nil (cdr oids)) (fx- n 1) (cons (be32 (if (or (null oids) (fx= (car oids) 0)) 25 (car oids))) acc))))
 
-  ;; Describe a portal: execute row-returning portals now and cache the result for Execute.
+  ;; Describe a portal: a row-returning portal runs now and caches its result for Execute. An admin call is described
+  ;; without running (only Execute may split or recover), and a finished portal is re-read for its columns, never
+  ;; cached again.
   (def- describe-portal ((c PgC) (name str)) -> (pair PgC bool) (!actors !io)
-    (let ((p (get-or (pgc-portals c) name nil)))
+    (let* ((p (get-or (pgc-portals c) name nil)) (sql (if (null p) "" (portal-sql p))) (adm (ds/dist-sql-admin-col sql)))
       (cond ((null p) (cons (emit c (err-msg "portal does not exist")) nil))
-            ((not (rowish-p (portal-sql p))) (cons (emit c (msg "n" "")) t))
-            (t (let* ((pr (ds/dist-sql-exec (pgc-s c) (portal-sql p))) (c1 (pgc-with-s c (car pr))))
+            ((not (equal adm "")) (cons (emit c (row-desc (list adm) (list 20) nil)) t))
+            ((not (rowish-p sql)) (cons (emit c (msg "n" "")) t))
+            (t (let* ((pr (ds/dist-sql-exec (pgc-s c) sql)) (c1 (pgc-with-s c (car pr))))
                  (match (cdr pr)
                    ((res/Err e) (cons (emit c1 (err-msg e)) nil))
-                   ((res/Ok r) (cons (emit (pgc-with-portals c1 (put (pgc-portals c1) name (portal-with-res p (cdr pr))))
-                                           (row-desc (ds/distresult-cols r) (ds/distresult-oids r) nil)) t))))))))
+                   ((res/Ok r)
+                    (cons (emit (if (portal-done p) c1 (pgc-with-portals c1 (put (pgc-portals c1) name (portal-with-res p (cdr pr)))))
+                                (row-desc (ds/distresult-cols r) (ds/distresult-oids r) nil))
+                          t))))))))
 
   ;; Execute a portal (no RowDescription: Describe sent it). A finished row portal returns no more rows and a finished
   ;; command portal fails, so a repeated Execute never re-applies a write.
@@ -343,9 +401,11 @@
         ((pgc-skip c) c)
         ((fx= tag 81) (let ((q (car (rd-cstr b 0))))
                         (flush (ready (if (fx= (len (se/sql-w7-lex q)) 0) (emit c (msg "I" "")) (simple-query c (split-stmts q (se/sql-w7-lex q) 0 nil)))))))
-        ((fx= tag 80) (on-parse c b))
+        ((fx= tag 80) (funcall ext (on-parse c b)))
         ((fx= tag 66) (funcall ext (on-bind c b)))
-        ((fx= tag 68) (funcall ext (if (fx= (byte b 0) 83) (describe-stmt c (car (rd-cstr b 1))) (describe-portal c (car (rd-cstr b 1))))))
+        ((fx= tag 68) (funcall ext (cond ((fx< (len b) 2) (cons (emit c (err-msg "insufficient data left in Describe message")) nil))
+                                         ((fx= (byte b 0) 83) (describe-stmt c (car (rd-cstr b 1))))
+                                         (t (describe-portal c (car (rd-cstr b 1)))))))
         ((fx= tag 69) (funcall ext (on-execute c (car (rd-cstr b 0)))))
         ((fx= tag 72) (flush c))
         ((fx= tag 67) (emit (on-close c b) (msg "3" "")))

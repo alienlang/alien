@@ -191,11 +191,30 @@
          (f7 (check (and (cod/utf8-valid? js) (no-ctl-p js 0)) "cs-errors->json of hostile field and message bytes is valid UTF-8 with no raw control bytes")))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 f7))))))))
 
+;; A run of n "a" bytes appended to acc.
+(def- a-run ((n i64) (acc str)) -> str
+  (if (<= n 0) acc (a-run (- n 1) (cat acc "a"))))
+
+;; Sol-2 R113 regression: build-route-path validates the assembled path, so parameters that are each one canonical
+;; segment cannot add up to a path past the 2048-byte deep-link limit (match-mobile-route refuses such a path).
+(def- test-r113-audit () -> i64 !io
+  (let* ((routes (list (mvc/make-mobileroute "pair" "/a/:x/:y" 4 1 2 "Pair")))
+         (pair (lambda ((nx i64) (ny i64)) -> str (mvc/build-route-path "/a/:x/:y" (list (cons "x" (a-run nx "")) (cons "y" (a-run ny ""))))))
+         (f1 (check (and (equal (funcall pair 1500 1500) "") (equal (funcall pair 1022 1023) ""))
+                    "build-route-path refuses an assembled path past 2048 bytes (1500 + 1500 and 1022 + 1023 byte segments)"))
+         (edge (funcall pair 1022 1022))
+         (f2 (check (and (= (len edge) 2048) (cod/deep-link-route-valid? edge)
+                         (match (mvc/match-mobile-route routes edge)
+                           ((res/None) nil)
+                           ((res/Some rm) (= (len (mvc/route-param-str rm "y" "")) 1022))))
+                    "an assembled path of exactly 2048 bytes still builds and matches")))
+    (+ f1 f2)))
+
 ;; Entry point invoked by run_mobile_tests.aln --call main.
 (def main () -> i64 !io
   (let ((fails (+ (test-shared-schema-and-changeset)
                  (+ (test-before-actions)
-                   (+ (test-routes) (+ (test-view-macro) (test-r111-audit)))))))
+                   (+ (test-routes) (+ (test-view-macro) (+ (test-r111-audit) (test-r113-audit))))))))
     (if (= fails 0)
       (progn (print "[PASS] test_mobile_mvc: unified exp.mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_mobile_mvc: " (cat (str fails) " failure(s)"))))))

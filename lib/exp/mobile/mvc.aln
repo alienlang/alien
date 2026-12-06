@@ -270,9 +270,11 @@
              (ok (or (not ph) (and (canon-seg? seg) (or (not typed) (res/some-p (parse-uint seg)))))))
         (if ok (build-segs (cdr pats) params (cons (cat "/" seg) acc)) ""))))
 
-  ;; Build a canonical route path string from pattern and named params ("" when any parameter is invalid).
+  ;; Build a canonical route path string from pattern and named params ("" when any parameter is invalid or the
+  ;; assembled path is not itself a valid deep link, e.g. longer than 2048 bytes, so it could never match).
   (def build-route-path ((pattern str) (params (list (pair str str)))) -> str
-    (build-segs (split-segs pattern 0 (len pattern) 0 nil) params nil))
+    (let ((out (build-segs (split-segs pattern 0 (len pattern) 0 nil) params nil)))
+      (if (cod/deep-link-route-valid? out) out "")))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Flat :keyword S-Expression View Macro (aligned with exp.mvc.view §3.1)
