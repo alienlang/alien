@@ -8,7 +8,7 @@
 
 (module exp.sparse_iter
   (export SolveOpts solveopts-p make-solveopts solveopts-rtol solveopts-atol solveopts-maxiter solveopts-restart
-          SolveResult solveresult-p solveresult-x solveresult-iterations solveresult-residual solveresult-status
+          SolveResult solveresult-p make-solveresult solveresult-x solveresult-iterations solveresult-residual solveresult-status
           solve-opts solve-status-name sparse-cg sparse-pcg sparse-bicgstab sparse-gmres)
 
   (import result :as res)
