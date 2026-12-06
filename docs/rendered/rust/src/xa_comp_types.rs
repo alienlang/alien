@@ -1682,7 +1682,7 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                 } else if ((argc == 1) && (hn == "symbol-to-string")) {
                     "sym"
                 } else if ((argc == 1) && (hn == "number-to-string")) {
-                    "num"
+                    "int"
                 } else if ((argc == 2) && (idx == 0) && (hn == "send")) {
                     "pid"
                 } else if ((argc == 2) && (idx == 0) && (hn == "has")) {
@@ -2070,13 +2070,13 @@ pub fn xa_typ_pairp_env_loop(stk: Val, env: Val, state: Val) -> Val {
     }
 }
 
-/// Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+/// Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 /// `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 pub fn xa_typ_chk_bi_args(hn: Val, argc: Val, args: Val, idx: Val, env: Val, state: Val) -> Val {
     if args.is_none() {
         true
     } else {
-        let tk = xa_typ_builtin_arg_type(hn, argc, idx);
+        let tk = xa_typ_bi_argk(hn, argc, args, idx, env, state);
         if (!(tk == 0)) {
             let ta = xa_typ_infer_val(head(args), env, state);
             let ok = if ((hn == "symbol-to-string") && (argc == 1)) {
@@ -6156,6 +6156,8 @@ pub fn xa_gtyp_ev_scan(stk: Val, tbl: Val, bad: Val, n: Val) -> Val {
             }, n1)
         } else if (pairp(x).is_none() || xa_proper_list_p(x).is_none()) {
             xa_gtyp_ev_scan(rem, tbl, bad, n1)
+        } else if al_truthy(&(xa_eff_list_targ_p(x))) {
+            xa_gtyp_ev_scan(xa_gtyp_ev_push(x, pol, rem), tbl, bad, n1)
         } else if symbolp(head(x)).is_none() {
             xa_gtyp_ev_scan(xa_gtyp_ev_push(x, sym("inv"), rem), tbl, bad, n1)
         } else {
@@ -6217,11 +6219,11 @@ pub fn xa_gtyp_ev_pass(decls: Val, tbl: Val, changed: Val) -> Val {
     }
 }
 
-/// Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
-/// reaches a stable table.
+/// Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+/// (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
 pub fn xa_gtyp_ev_fix(decls: Val, tbl: Val, rounds: Val) -> Val {
     if (rounds <= 0) {
-        tbl
+        None
     } else {
         let r = xa_gtyp_ev_pass(decls, tbl, None);
         if al_truthy(&(head(r))) {
@@ -6251,7 +6253,7 @@ pub fn xa_gtyp_effvar_tbl(keys: Val, st0: Val) -> Val {
         if decls.is_none() {
             None
         } else {
-            xa_gtyp_ev_fix(decls, xa_gtyp_ev_seed(decls, None), (xa_list_len(decls) + 1))
+            xa_gtyp_ev_fix(decls, xa_gtyp_ev_seed(decls, None), (xa_gtyp_ev_nparams(decls, 0) + 1))
         }
     }
 }
@@ -7712,9 +7714,9 @@ pub fn xa_gtyp_member_kind(m: Val) -> Val {
 }
 
 /// Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
-/// conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
-/// empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
-/// union narrowing sound.
+/// conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+/// vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+/// are what keeps false-branch union narrowing sound.
 pub fn xa_gtyp_pred_kind_must_p(bn: Val, k: Val) -> Val {
     if k.is_none() {
         None
@@ -7726,8 +7728,6 @@ pub fn xa_gtyp_pred_kind_must_p(bn: Val, k: Val) -> Val {
         ((k == "i64") || (k == "int"))
     } else if (bn == "integerp") {
         ((k == "i64") || (k == "int"))
-    } else if (bn == "fixnump") {
-        (k == "i64")
     } else if (bn == "symbolp") {
         (k == "sym")
     } else if (bn == "slicep") {
@@ -15099,10 +15099,10 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals0: Val, env: Val,
                                     dyn1
                                 )
                             } else if al_truthy(&(xa_str_in(hn_2, "+", "-", "*", "/"))) {
-                                let dyn2 = xa_gtyp_chk_num_args(hn_2, arg_vals, state, dyn1);
+                                let dyn2 = xa_gtyp_chk_num_ops(hn_2, arg_vals, state, dyn1);
                                 cons((if (argc > 0) { xa_gtyp_num_res_type(arg_vals, head(dyn2), "i64") } else { "i64" }), dyn2)
-                            } else if al_truthy(&(xa_str_in(hn_2, "<", "<=", ">", ">="))) {
-                                let dyn2 = xa_gtyp_chk_num_args(hn_2, arg_vals, state, dyn1);
+                            } else if al_truthy(&(xa_str_in(hn_2, "<", "<=", ">", ">=", "="))) {
+                                let dyn2 = xa_gtyp_chk_num_ops(hn_2, arg_vals, state, dyn1);
                                 cons("bool", dyn2)
                             } else {
                                 cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn_2, argc)), dyn1)
