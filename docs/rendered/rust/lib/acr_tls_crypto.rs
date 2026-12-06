@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 81 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 75 fns, 2 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -118,6 +118,10 @@ pub mod acr_tls_crypto {
     use exp::crypto_field25519::*;
 
     use exp::crypto_scalar25519::*;
+
+    use result as r;
+
+    use exp::x509_crypto as x509c;
 
     /// Accumulate differences in four lanes where possible; the trip count depends only on length.
     // local
@@ -723,12 +727,12 @@ pub mod acr_tls_crypto {
                 }
             } else {
                 let h = al_mod((u2 - u1), pp);
-                let r = al_mod((s2 - s1), pp);
+                let r_2 = al_mod((s2 - s1), pp);
                 let hh = al_mod((h * h), pp);
                 let hhh = al_mod((h * hh), pp);
                 let v = al_mod((u1 * hh), pp);
-                let nx = al_mod((((r * r) - hhh) - (2 * v)), pp);
-                let ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
+                let nx = al_mod((((r_2 * r_2) - hhh) - (2 * v)), pp);
+                let ny = al_mod(((r_2 * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
                 let nz = al_mod((h * (pz * qz)), pp);
                 make_p256point(nx.to_string(), ny.to_string(), nz.to_string())
             }
@@ -806,15 +810,15 @@ pub mod acr_tls_crypto {
             (sig.len() >= 128)) {
             None
         } else {
-            let r = der_positive_integer(sig, 2, sig.len());
-            if r.is_none() {
+            let r_2 = der_positive_integer(sig, 2, sig.len());
+            if r_2.is_none() {
                 None
             } else {
-                let s = der_positive_integer(sig, tail(r), sig.len());
+                let s = der_positive_integer(sig, tail(r_2), sig.len());
                 if (s.is_none() || (!(tail(s) == sig.len()))) {
                     None
                 } else {
-                    cons(head(r), head(s))
+                    cons(head(r_2), head(s))
                 }
             }
         }
@@ -828,103 +832,46 @@ pub mod acr_tls_crypto {
             None
         } else {
             let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-            let r = (head(rs) as i64);
+            let r_2 = (head(rs) as i64);
             let s = (tail(rs) as i64);
-            if ((r <= 0) || (r >= pn) || (s <= 0) || (s >= pn)) {
+            if ((r_2 <= 0) || (r_2 >= pn) || (s <= 0) || (s >= pn)) {
                 None
             } else {
                 let w = ((mod_pow_loop((al_mod(s, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64);
                 let z = ((be_to_decimal_loop(sha256(msg), 0, "0")) as i64);
                 let u1 = al_mod((z * w), pn);
-                let u2 = al_mod((r * w), pn);
+                let u2 = al_mod((r_2 * w), pn);
                 let g = make_p256point(
                     "48439561293906451759052585252797914202762949526041747995844080717082404635286",
                     "36134250956749795798585127919587881956611106672985015071877198253568414405109",
                     "1"
                 );
                 let rpoint = p256_add(p256_mul_loop(u1.to_string(), g, p256_infinity()), p256_mul_loop(u2.to_string(), q, p256_infinity()));
-                ((!((p256point_z(rpoint) as i64) == 0)) && (al_mod((p256_affine_x(rpoint) as i64), pn) == r))
+                ((!((p256point_z(rpoint) as i64) == 0)) && (al_mod((p256_affine_x(rpoint) as i64), pn) == r_2))
             }
         }
     }
 
-    /// The NIST P-256 base point G in Jacobian form.
-    // local
-    fn p256_generator() -> P256Point {
-        make_p256point(
-            "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-            "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-            "1"
-        )
-    }
-
-    /// Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-    /// Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-    // local
-    fn p256_ladder(kb: String, i: i64, r0: P256Point, r1: P256Point) -> P256Point {
-        if (i < 0) {
-            r0
-        } else {
-            let bit = ((al_at(kb, al_wrap((32 - (i >> 3)))) >> ((i & 7) & 63)) & 1);
-            let sum_2 = p256_add(r0, r1);
-            let dbl = p256_double((if (bit == 1) { r1 } else { r0 }));
-            if (bit == 1) {
-                p256_ladder(kb, al_wrap((i - 1)), sum_2, dbl)
-            } else {
-                p256_ladder(kb, al_wrap((i - 1)), dbl, sum_2)
-            }
-        }
-    }
-
-    /// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-    /// congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-    // local
-    fn p256_mul_base_secret(kb: String) -> P256Point {
-        let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-        let k1 = (((be_to_decimal_loop(kb, 0, "0")) as i64) + pn);
-        let k2 = if (k1 < compile_error!("Alien integer literal 115792089237316195423570985008687907853269984665640564039457584007913129639936 exceeds the Rust view's i128 range")) {
-            (k1 + pn)
-        } else {
-            k1
-        };
-        p256_ladder(int_string_to_be_loop(k2.to_string(), 33, None), 255, p256_generator(), p256_double(p256_generator()))
-    }
-
-    /// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-    // local
-    fn p256_encode_affine(p: P256Point) -> String {
-        let pp = compile_error!("Alien integer literal 115792089210356248762697446949407573530086143415290314195533631308867097853951 exceeds the Rust view's i128 range");
-        let zi = ((mod_pow_loop((al_mod((p256point_z(p) as i64), pp)).to_string(), (pp - 2).to_string(), pp.to_string(), "1")) as i64);
-        let zi2 = al_mod((zi * zi), pp);
-        let zi3 = al_mod((zi2 * zi), pp);
-        concat(bytes_byte(4), int_string_to_be_loop((al_mod(((p256point_x(p) as i64) * zi2), pp)).to_string(), 32, None), int_string_to_be_loop((al_mod(((p256point_y(p) as i64) * zi3), pp)).to_string(), 32, None))
-    }
-
-    /// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+    /// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+    /// radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
     pub fn p256_scalar_ok(d: String) -> bool {
-        if (d.len() == 32) {
-            {
-                let v = ((be_to_decimal_loop(d, 0, "0")) as i64);
-                (
-                    (v > 0) &&
-                    (v < compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range"))
-                )
-            }
-        } else {
-            None
-        }
+        x509c::p256_scalar_ok_p(d)
     }
 
-    /// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+    /// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+    /// with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
     pub fn ecdsa_p256_public_key_impl(private_key: String) -> Option<String> {
-        if (!al_truthy(&(p256_scalar_ok(private_key)))) {
+        let __xar_m = x509c::p256_public_key(private_key);
+        if false {
+            pub_
+        } else if false {
             None
         } else {
-            p256_encode_affine(p256_mul_base_secret(private_key))
+            None
         }
     }
 
-    /// Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+    /// Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
     // local
     fn der_uint32_bytes(v: String, i: i64) -> String {
         if ((i < 31) && (al_at(v, i) == 0)) {
@@ -936,53 +883,16 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-    // local
-    fn ecdsa_p256_sign_with(d_bytes: String, z_bytes: String, kb: String) -> Option<String> {
-        let pn = compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range");
-        let d = ((be_to_decimal_loop(d_bytes, 0, "0")) as i64);
-        let z = ((be_to_decimal_loop(z_bytes, 0, "0")) as i64);
-        let k = ((be_to_decimal_loop(kb, 0, "0")) as i64);
-        let r = al_mod((p256_affine_x(p256_mul_base_secret(kb)) as i64), pn);
-        let s = al_mod((((mod_pow_loop((al_mod(k, pn)).to_string(), (pn - 2).to_string(), pn.to_string(), "1")) as i64) * (z + (r * d))), pn);
-        if ((r == 0) || (s == 0)) {
-            None
-        } else {
-            der_seq(concat(der_uint32_bytes(int_string_to_be_loop(r.to_string(), 32, None), 0), der_uint32_bytes(int_string_to_be_loop(s.to_string(), 32, None), 0)))
-        }
-    }
-
-    /// RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-    /// nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-    // local
-    fn ecdsa_rfc6979_loop(d: String, z: String, kk: String, v0: String, tries: i64) -> Option<String> {
-        if (tries <= 0) {
-            None
-        } else {
-            let v = hmac_sha256(kk, v0);
-            let sig = (if al_truthy(&(p256_scalar_ok(v))) { ecdsa_p256_sign_with(d, z, v) } else { None });
-            if (!sig.is_none()) {
-                sig
-            } else {
-                let kk2 = hmac_sha256(kk, concat(v, bytes_byte(0)));
-                ecdsa_rfc6979_loop(d, z, kk2, hmac_sha256(kk2, v), al_wrap((tries - 1)))
-            }
-        }
-    }
-
-    /// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-    /// outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+    /// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+    /// 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
     pub fn ecdsa_p256_sign_impl(private_key: String, msg: String) -> Option<String> {
-        if (!al_truthy(&(p256_scalar_ok(private_key)))) {
+        let __xar_m = x509c::p256_sign(private_key, msg);
+        if false {
+            der_seq(concat(der_uint32_bytes(head(rs), 0), der_uint32_bytes(tail(rs), 0)))
+        } else if false {
             None
         } else {
-            let h1 = int_string_to_be_loop((al_mod(((be_to_decimal_loop(sha256(msg), 0, "0")) as i64), compile_error!("Alien integer literal 115792089210356248762697446949407573529996955224135760342422259061068512044369 exceeds the Rust view's i128 range"))).to_string(), 32, None);
-            let one = bytes_u64(72340172838076673);
-            let v0 = concat(one, one, one, one);
-            let k1 = hmac_sha256(zero_bytes(32), concat(v0, bytes_byte(0), private_key, h1));
-            let v1 = hmac_sha256(k1, v0);
-            let k2 = hmac_sha256(k1, concat(v1, bytes_byte(1), private_key, h1));
-            ecdsa_rfc6979_loop(private_key, h1, k2, hmac_sha256(k2, v1), 64)
+            None
         }
     }
 
