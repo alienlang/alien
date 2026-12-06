@@ -2682,7 +2682,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/gif_webp/run.aln",
     "bench/gif_webp/alien_arm.aln",
     "bench/raft/run.aln",
-    "bench/raft/driver.aln"
+    "bench/raft/driver.aln",
+    "bench/crypto_proto/alien_arm.aln",
+    "bench/crypto_proto/run.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2736,6 +2738,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_compression_mutations_test.aln",
     "tests/exp_crypto_test.aln",
     "tests/exp_crypto_mem_test.aln",
+    "tests/exp_crypto_proto_test.aln",
+    "tests/exp_crypto_proto_hostile_test.aln",
     "tests/exp_webauth_test.aln",
     "tests/exp_wasm_test.aln",
     "tests/exp_wasm_e2e_test.aln",
@@ -2992,7 +2996,8 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-x509-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["x509"]), envS, wd, null),
     xrtCmdJob("exp-gif-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["gif"]), envS, wd, null),
     xrtCmdJob("exp-automata-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["automata"]), envS, wd, null),
-    xrtCmdJob("exp-raft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raft"]), envS, wd, null)
+    xrtCmdJob("exp-raft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raft"]), envS, wd, null),
+    xrtCmdJob("exp-cryptoproto-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cryptoproto"]), envS, wd, null)
   ];
 }
 
