@@ -621,7 +621,7 @@ def xa_o2_lin_finalize(names, funs, rawtbl, out):
             else:
                 return xa_o2_lin_finalize(tail(names), funs, rawtbl, out)
 
-# Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+# Verifies an external argument expression allocates a fresh, unaliased vector (`vec`,
 # `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
 def xa_o2_fresh_vec_p(expr, shad, mod):
     uexpr = (
@@ -643,15 +643,6 @@ def xa_o2_fresh_vec_p(expr, shad, mod):
             argc = xa_list_len(tail(uexpr))
             if al_equal(hn, "vec"):
                 return True
-            elif (al_equal(hn, "apply") and (argc >= 2) and symbolp(nth(1, uexpr))):
-                fnm = str(nth(1, uexpr))
-                return (
-                    al_equal(fnm, "__xa_b_vec") or
-                    (
-                        al_equal(fnm, "vec") and
-                        (al_bool((xa_sb_has_p(fnm, shad) is None)) and al_bool((xa_sb_get(fnm, funs) is None)))
-                    )
-                )
             elif al_equal(argc, 1):
                 return xa_str_in(
                     hn,
@@ -664,7 +655,6 @@ def xa_o2_fresh_vec_p(expr, shad, mod):
             elif al_equal(argc, 2):
                 return xa_str_in(
                     hn,
-                    "vec-make",
                     "i64-vec-make",
                     "f64-vec-make",
                     "f64-vec-add",

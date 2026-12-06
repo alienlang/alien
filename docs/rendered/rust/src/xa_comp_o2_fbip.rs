@@ -695,7 +695,7 @@ pub fn xa_o2_lin_finalize(names: Val, funs: Val, rawtbl: Val, out: Val) -> Val {
     }
 }
 
-/// Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+/// Verifies an external argument expression allocates a fresh, unaliased vector (`vec`,
 /// `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
 pub fn xa_o2_fresh_vec_p(expr: Val, shad: Val, mod_: Val) -> Val {
     let uexpr = if (pairp(expr) &&
@@ -717,12 +717,6 @@ pub fn xa_o2_fresh_vec_p(expr: Val, shad: Val, mod_: Val) -> Val {
             let argc = xa_list_len(tail(uexpr));
             if (hn == "vec") {
                 true
-            } else if ((hn == "apply") && (argc >= 2) && symbolp(nth(1, uexpr))) {
-                let fnm = (nth(1, uexpr)).to_string();
-                (
-                    (fnm == "__xa_b_vec") ||
-                    ((fnm == "vec") && ((xa_sb_has_p(fnm, shad)).is_none() && (xa_sb_get(fnm, funs)).is_none()))
-                )
             } else if (argc == 1) {
                 xa_str_in(
                     hn,
@@ -735,7 +729,6 @@ pub fn xa_o2_fresh_vec_p(expr: Val, shad: Val, mod_: Val) -> Val {
             } else if (argc == 2) {
                 xa_str_in(
                     hn,
-                    "vec-make",
                     "i64-vec-make",
                     "f64-vec-make",
                     "f64-vec-add",

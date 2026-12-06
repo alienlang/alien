@@ -769,7 +769,7 @@ xa_o2_lin_finalize(Names, Funs, Rawtbl, Out) ->
             end
     end.
 
-%% Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+%% Verifies an external argument expression allocates a fresh, unaliased vector (`vec`,
 %% `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
 xa_o2_fresh_vec_p(Expr, Shad, Mod) ->
     Uexpr = case ((is_list(Expr) andalso Expr =/= []) andalso
@@ -790,48 +790,42 @@ xa_o2_fresh_vec_p(Expr, Shad, Mod) ->
                     Argc = xa_list_len(al_cdr(Uexpr)),
                     case (Hn =:= "vec") of
                         true -> true;
-                        false -> case ((Hn =:= "apply") andalso (Argc >= 2) andalso is_atom(al_nth(1, Uexpr))) of
-                            true -> Fnm = al_str(al_nth(1, Uexpr)),
-                            ((Fnm =:= "__xa_b_vec") orelse
-                                ((Fnm =:= "vec") andalso al_null(xa_sb_has_p(Fnm, Shad)) andalso al_null(xa_sb_get(Fnm, Funs))));
-                            false -> case (Argc =:= 1) of
+                        false -> case (Argc =:= 1) of
+                            true -> xa_str_in(
+                                Hn,
+                                "i64-vec-from-list",
+                                "f64-vec-from-list",
+                                "f32-vec-from-list",
+                                "i32-vec-from-list",
+                                "u8-vec-from-list"
+                            );
+                            false -> case (Argc =:= 2) of
                                 true -> xa_str_in(
                                     Hn,
-                                    "i64-vec-from-list",
-                                    "f64-vec-from-list",
-                                    "f32-vec-from-list",
-                                    "i32-vec-from-list",
-                                    "u8-vec-from-list"
+                                    "i64-vec-make",
+                                    "f64-vec-make",
+                                    "f64-vec-add",
+                                    "f64-vec-mul",
+                                    "f64-vec-scale",
+                                    "f32-vec-make",
+                                    "f32-vec-add",
+                                    "f32-vec-scale",
+                                    "i32-vec-make",
+                                    "i32-vec-add",
+                                    "u8-vec-make"
                                 );
-                                false -> case (Argc =:= 2) of
+                                false -> case (Argc =:= 3) of
                                     true -> xa_str_in(
                                         Hn,
-                                        "vec-make",
-                                        "i64-vec-make",
-                                        "f64-vec-make",
-                                        "f64-vec-add",
-                                        "f64-vec-mul",
-                                        "f64-vec-scale",
-                                        "f32-vec-make",
-                                        "f32-vec-add",
-                                        "f32-vec-scale",
-                                        "i32-vec-make",
-                                        "i32-vec-add",
-                                        "u8-vec-make"
+                                        "i64-vec-set",
+                                        "vec-set",
+                                        "f64-vec-set",
+                                        "f64-vec-axpy",
+                                        "f32-vec-set",
+                                        "i32-vec-set",
+                                        "u8-vec-set"
                                     );
-                                    false -> case (Argc =:= 3) of
-                                        true -> xa_str_in(
-                                            Hn,
-                                            "i64-vec-set",
-                                            "vec-set",
-                                            "f64-vec-set",
-                                            "f64-vec-axpy",
-                                            "f32-vec-set",
-                                            "i32-vec-set",
-                                            "u8-vec-set"
-                                        );
-                                        false -> nil
-                                    end
+                                    false -> nil
                                 end
                             end
                         end

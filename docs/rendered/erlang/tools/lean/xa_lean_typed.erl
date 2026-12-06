@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_vt_add_cmp_bounds/5, xal_vt_get_fix61_fns/1, xal_vt_is_fix61_call_p/2, xal_fix61_expr_list_p/2, xal_fix61_expr_p/2, xal_vt_add_nz_from_not_or/2, xal_vt_add_nz_from_preds/2, xal_vt_add_nz_from_pred/2, xal_div_divisor_safe_p/3, xal_vec_len_arg_safe_p/3, xal_i64_val_safe_p/2, xal_i32_val_safe_p/2, xal_u8_val_safe_p/2, xal_f32_args_safe_p/2, xal_f32_val_safe_p/2, xal_vec_elems_safe_p/4, xal_vec_from_list_safe_p/4, xal_t12_lt_vlen_peer_p/4, xal_vec_idx_safe_p/3, xal_i64vec_idx_safe_p/3, xal_vec_start_safe_p/3, xal_vec_safe_op_p/1, xal_vec_safe_p/3, xal_i64vec_safe_p/3, xal_typed_param_kinds/4, xal_make_tp_env/3, xal_field_kinds_list_in/5, xal_field_kinds_list/4, xal_unify_typelist/6, xal_unify_type_term/6, xal_resolve_targs_from_map/3, xal_typed_infer_ctor_args/8, xal_contract_infer_ctor_args/8, xal_taint_kind/1, xal_utd_p/1, xal_strip_utd/1, xal_utd_kind/1, xal_utd_int_p/1, xal_kind_boundary_ok_p/3, xal_kind_join/2, xal_int_operand_pair_ok_p/3, xal_int_arith_kind/1, xal_utd_arith_fold/3, xal_int_arith_term/3, xal_int_kinds_loop/1, xal_boolish_p/1, xal_real_bool_head_p/2, xal_taint_result/3, xal_kinds_all_real_p/1, xal_last_kind/1, xal_andor_kind/2, xal_typed_bool_operands/6, xal_contract_bool_operands/5, xal_typed_bind_vars/5, xal_fmt_typed_params_loop/3, xal_typed_arith_op/1, xal_typed_cmp_op/1, xal_typed_expr_list/6, xal_int_args_typed/6, xal_typed_call_args/6, xal_collect_let_bound_set/2, xal_typed_let_binds_in/9, xal_typed_let_binds/8, xal_typed_let_star_emit/3, xal_typed_progn/5, xal_typed_cond_default_p/3, xal_typed_cond/5, xal_typed_case_one_key/3, xal_typed_case_keys_cond/4, xal_typed_case_clauses/8, xal_typed_case/6, xal_pat_list_irrefutable_p/2, xal_pat_catch_all_like_p/2, xal_pat_irrefutable_p/2, xal_pat_top_ctor_covered/2, xal_all_variants_covered_p/2, xal_clauses_have_fallback_p/2, xal_clauses_collect_top_ctors/3, xal_filter_missing_unguarded/3, xal_typed_match_subpats/6, xal_typed_match_pat/6, xal_literal_pat_p/1, xal_typed_match_pat_core/7, xal_pat_bool_lit/1, xal_match_cov_complete_p/4, xal_pat_wild_or_p/2, xal_pats_any_wild_or_p/2, xal_pat_ctor_refut_p/2, xal_pats_any_ctor_refut_p/2, xal_prescan_nested_pat/3, xal_prescan_ctor_arg/4, xal_prescan_arg_or/4, xal_prescan_ctor_args/5, xal_prescan_top_pat/3, xal_prescan_top_or/3, xal_match_has_unsafe_nested_catchall_p/3, xal_eta_field_kinds/4, xal_eta_flat_binders/4, xal_typed_match_ctor_eta/6, xal_syms_to_map/2, xal_expr_mentions_any_sym_work/2, xal_match_clauses_have_guard_p/1, xal_match_clauses_bind_sym_p/3, xal_repeat_pat/3, xal_map_car_pats/2, xal_first_adt_in_pats/2, xal_any_all_irref_row_p/2, xal_spec_rows_ctor/5, xal_filter_irref_col0/3, xal_all_variants_rows_cov_p/4, xal_subpat_rows_exhaustive_p/3, xal_pats_to_rows/2, xal_adt_pats_exhaustive_p/3, xal_typed_match_wrap_acc/7, xal_typed_match_guard_alts/11, xal_typed_match_rem_expr/10, xal_typed_match_clauses_with/15, xal_typed_match/6, xal_typed_vec_len_kind_p/1, xal_opt_coerce_res/2, xal_opt_if_var/2, xal_typed_as_float/4, xal_typed_float_list/5, xal_typed_int_list/6, xal_expr_has_tsigs_call_p/2, xal_typed_and_dep/4, xal_typed_or_dep/4, xal_emit_par_let_rebinds/3, xal_emit_par_let_temps/5, xal_typed_expr/6, xal_typed_expr_core/6, xal_contract_arith_op/1]).
+-export([xal_vt_add_cmp_bounds/5, xal_vt_get_fix61_fns/1, xal_vt_is_fix61_call_p/2, xal_fix61_expr_list_p/2, xal_fix61_expr_p/2, xal_vt_add_nz_from_not_or/2, xal_vt_add_nz_from_preds/2, xal_vt_add_nz_from_pred/2, xal_div_divisor_safe_p/3, xal_vec_len_arg_safe_p/3, xal_i64_val_safe_p/2, xal_i32_val_safe_p/2, xal_u8_val_safe_p/2, xal_f32_args_safe_p/2, xal_f32_val_safe_p/2, xal_vec_elems_safe_p/4, xal_vec_from_list_safe_p/4, xal_t12_lt_vlen_peer_p/4, xal_vec_idx_safe_p/3, xal_i64vec_idx_safe_p/3, xal_vec_start_safe_p/3, xal_vec_safe_op_p/1, xal_vec_safe_p/3, xal_i64vec_safe_p/3, xal_typed_param_kinds/4, xal_make_tp_env/3, xal_field_kinds_list_in/5, xal_field_kinds_list/4, xal_unify_typelist/6, xal_unify_type_term/6, xal_resolve_targs_from_map/3, xal_typed_infer_ctor_args/8, xal_contract_infer_ctor_args/8, xal_taint_kind/1, xal_utd_p/1, xal_strip_utd/1, xal_utd_kind/1, xal_utd_int_p/1, xal_kind_boundary_ok_p/3, xal_kind_join/2, xal_int_operand_pair_ok_p/3, xal_int_arith_kind/1, xal_utd_arith_fold/3, xal_int_arith_term/3, xal_int_kinds_loop/1, xal_boolish_p/1, xal_real_bool_head_p/2, xal_taint_result/3, xal_kinds_all_real_p/1, xal_last_kind/1, xal_andor_kind/2, xal_typed_bool_operands/6, xal_contract_bool_operands/5, xal_typed_bind_vars/5, xal_fmt_typed_params_loop/3, xal_typed_arith_op/1, xal_typed_cmp_op/1, xal_typed_expr_list/6, xal_int_args_typed/6, xal_typed_call_args/6, xal_collect_let_bound_set/2, xal_typed_let_binds_in/9, xal_typed_let_binds/8, xal_typed_let_star_emit/3, xal_typed_progn/5, xal_typed_cond_default_p/3, xal_typed_cond/5, xal_typed_case_one_key/3, xal_typed_case_keys_cond/4, xal_typed_case_clauses/8, xal_typed_case/6, xal_pat_list_irrefutable_p/2, xal_pat_catch_all_like_p/2, xal_pat_irrefutable_p/2, xal_pat_top_ctor_covered/2, xal_all_variants_covered_p/2, xal_clauses_have_fallback_p/2, xal_clauses_collect_top_ctors/3, xal_filter_missing_unguarded/3, xal_typed_match_subpats/6, xal_typed_match_pat/6, xal_literal_pat_p/1, xal_typed_match_pat_core/7, xal_pat_bool_lit/1, xal_match_cov_complete_p/4, xal_pat_wild_or_p/2, xal_pats_any_wild_or_p/2, xal_pat_ctor_refut_p/2, xal_pats_any_ctor_refut_p/2, xal_prescan_nested_pat/3, xal_prescan_ctor_arg/4, xal_prescan_arg_or/4, xal_prescan_ctor_args/5, xal_prescan_top_pat/3, xal_prescan_top_or/3, xal_match_has_unsafe_nested_catchall_p/3, xal_eta_field_kinds/4, xal_eta_flat_binders/4, xal_typed_match_ctor_eta/6, xal_syms_to_map/2, xal_expr_mentions_any_sym_work/2, xal_match_clauses_have_guard_p/1, xal_match_clauses_bind_sym_p/3, xal_repeat_pat/3, xal_map_car_pats/2, xal_first_adt_in_pats/2, xal_any_all_irref_row_p/2, xal_spec_rows_ctor/5, xal_filter_irref_col0/3, xal_all_variants_rows_cov_p/4, xal_subpat_rows_exhaustive_p/3, xal_pats_to_rows/2, xal_adt_pats_exhaustive_p/3, xal_typed_match_wrap_acc/7, xal_typed_match_guard_alts/11, xal_typed_match_rem_expr/10, xal_typed_match_clauses_with/15, xal_typed_match/6, xal_typed_vec_len_kind_p/1, xal_typed_as_float/4, xal_typed_float_list/5, xal_typed_int_list/6, xal_expr_has_tsigs_call_p/2, xal_typed_and_dep/4, xal_typed_or_dep/4, xal_emit_par_let_rebinds/3, xal_emit_par_let_temps/5, xal_typed_expr/6, xal_typed_expr_core/6, xal_contract_arith_op/1]).
 
 %% Refines integer intervals, vector minimum/exact lengths, and `<`/`<=`/`=` vector relations from a comparison branch.
 xal_vt_add_cmp_bounds(Hd, A, B, IsFx, Vt) ->
@@ -240,37 +240,34 @@ xal_vt_add_nz_from_pred(Pred, Vt) ->
                                 true -> xal_vt_add_nz_from_pred(al_car(Iargs), Vt);
                                 false -> case (Ihd =:= 'or') of
                                     true -> xal_vt_add_nz_from_not_or(Iargs, Vt);
-                                    false -> case (((Ihd =:= eq) orelse (Ihd =:= equal)) andalso (Ilen =:= 2)) of
-                                        true -> xal_t12_vt_narrow_sym_eq(al_nth(0, Iargs), al_nth(1, Iargs), nil, Vt);
-                                        false -> case (((Ihd =:= '=') orelse (Ihd =:= 'fx=')) andalso (Ilen =:= 2)) of
-                                            true -> A = al_nth(0, Iargs),
-                                            B = al_nth(1, Iargs),
-                                            IsFx = (Ihd =:= 'fx='),
-                                            case (is_atom(A) andalso al_truthy(xal_zero_lit_p(B, IsFx))) of
-                                                true -> xal_vt_mark_nz(Vt, A, IsFx);
-                                                false -> case (is_atom(B) andalso al_truthy(xal_zero_lit_p(A, IsFx))) of
-                                                    true -> xal_vt_mark_nz(Vt, B, IsFx);
-                                                    false -> Vt
-                                                end
-                                            end;
-                                            false -> case ((Ihd =:= '<=') andalso (Ilen =:= 2)) of
-                                                true -> xal_vt_add_nz_from_pred(['>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                false -> case ((Ihd =:= 'fx<=') andalso (Ilen =:= 2)) of
-                                                    true -> xal_vt_add_nz_from_pred(['fx>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                    false -> case ((Ihd =:= '>=') andalso (Ilen =:= 2)) of
-                                                        true -> xal_vt_add_nz_from_pred(['<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                        false -> case ((Ihd =:= 'fx>=') andalso (Ilen =:= 2)) of
-                                                            true -> xal_vt_add_nz_from_pred(['fx<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                            false -> case ((Ihd =:= '<') andalso (Ilen =:= 2)) of
-                                                                true -> xal_vt_add_nz_from_pred(['>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                false -> case ((Ihd =:= 'fx<') andalso (Ilen =:= 2)) of
-                                                                    true -> xal_vt_add_nz_from_pred(['fx>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                    false -> case ((Ihd =:= '>') andalso (Ilen =:= 2)) of
-                                                                        true -> xal_vt_add_nz_from_pred(['<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                        false -> case ((Ihd =:= 'fx>') andalso (Ilen =:= 2)) of
-                                                                            true -> xal_vt_add_nz_from_pred(['fx<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                            false -> Vt
-                                                                        end
+                                    false -> case (((Ihd =:= '=') orelse (Ihd =:= 'fx=')) andalso (Ilen =:= 2)) of
+                                        true -> A = al_nth(0, Iargs),
+                                        B = al_nth(1, Iargs),
+                                        IsFx = (Ihd =:= 'fx='),
+                                        case (is_atom(A) andalso al_truthy(xal_zero_lit_p(B, IsFx))) of
+                                            true -> xal_vt_mark_nz(Vt, A, IsFx);
+                                            false -> case (is_atom(B) andalso al_truthy(xal_zero_lit_p(A, IsFx))) of
+                                                true -> xal_vt_mark_nz(Vt, B, IsFx);
+                                                false -> Vt
+                                            end
+                                        end;
+                                        false -> case ((Ihd =:= '<=') andalso (Ilen =:= 2)) of
+                                            true -> xal_vt_add_nz_from_pred(['>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                            false -> case ((Ihd =:= 'fx<=') andalso (Ilen =:= 2)) of
+                                                true -> xal_vt_add_nz_from_pred(['fx>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                false -> case ((Ihd =:= '>=') andalso (Ilen =:= 2)) of
+                                                    true -> xal_vt_add_nz_from_pred(['<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                    false -> case ((Ihd =:= 'fx>=') andalso (Ilen =:= 2)) of
+                                                        true -> xal_vt_add_nz_from_pred(['fx<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                        false -> case ((Ihd =:= '<') andalso (Ilen =:= 2)) of
+                                                            true -> xal_vt_add_nz_from_pred(['>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                            false -> case ((Ihd =:= 'fx<') andalso (Ilen =:= 2)) of
+                                                                true -> xal_vt_add_nz_from_pred(['fx>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                false -> case ((Ihd =:= '>') andalso (Ilen =:= 2)) of
+                                                                    true -> xal_vt_add_nz_from_pred(['<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                    false -> case ((Ihd =:= 'fx>') andalso (Ilen =:= 2)) of
+                                                                        true -> xal_vt_add_nz_from_pred(['fx<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                        false -> Vt
                                                                     end
                                                                 end
                                                             end
@@ -327,10 +324,7 @@ xal_vt_add_nz_from_pred(Pred, Vt) ->
                                                     false -> Vt
                                                 end
                                             end;
-                                            false -> case ((Hd =:= eq) orelse (Hd =:= equal)) of
-                                                true -> xal_t12_vt_narrow_sym_eq(A_1, B_1, true, Vt);
-                                                false -> Vt
-                                            end
+                                            false -> Vt
                                         end
                                     end
                                 end
@@ -3356,55 +3350,13 @@ xal_typed_match(Scrut, Clauses, Vt, Tsigs, Tenv, ExpectedK) ->
             end
     end.
 
-%% Identifies typed packed-vector and length-indexed boxed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`.
+%% Identifies typed packed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`.
 xal_typed_vec_len_kind_p(K) ->
     ((K =:= i64vec) orelse
         (K =:= f64vec) orelse
         (K =:= f32vec) orelse
         (K =:= i32vec) orelse
-        (K =:= u8vec) orelse
-        (K =:= bvec)).
-
-%% Wraps a translated non-optional value of kind `ik` into `(some ...)` when expected kind is `(opt ik)`.
-xal_opt_coerce_res(R, ExpK) ->
-    case (R =:= nil orelse R =:= []) of
-        true -> nil;
-        false -> case (al_truthy(xal_opt_kind_p(ExpK)) andalso
-            (not al_truthy(xal_opt_kind_p(xal_strip_utd(al_car(R))))) andalso
-            al_truthy(xal_kind_boundary_ok_p(al_car(R), al_car(al_cdr(ExpK)), nil))) of
-            true -> al_cons(ExpK, ("(some " ++ al_cdr(R) ++ ")"));
-            false -> R
-        end
-    end.
-
-%% Recognizes an `if` condition testing nullness of an `(opt ik)` variable in `vt`, returning `(vec var ik null-is-then)` or nil.
-xal_opt_if_var(CondE, Vt) ->
-    case (is_atom(CondE) andalso
-        (not (CondE =:= nil orelse CondE =:= [])) andalso
-        maps:is_key(CondE, Vt) andalso
-        al_truthy(xal_opt_kind_p(maps:get(CondE, Vt, nil)))) of
-        true -> al_vec([CondE, al_car(al_cdr(maps:get(CondE, Vt, nil))), nil]);
-        false -> case ((is_list(CondE) andalso CondE =/= []) andalso
-            al_truthy(xal_proper_list_p(CondE)) andalso
-            (xal_proper_list_len(CondE) =:= 2) andalso
-            (al_car(CondE) =:= null) andalso
-            is_atom(al_car(al_cdr(CondE))) andalso
-            maps:is_key(al_car(al_cdr(CondE)), Vt) andalso
-            al_truthy(xal_opt_kind_p(maps:get(al_car(al_cdr(CondE)), Vt, nil)))) of
-            true -> al_vec([al_car(al_cdr(CondE)), al_car(al_cdr(maps:get(al_car(al_cdr(CondE)), Vt, nil))), true]);
-            false -> case ((is_list(CondE) andalso CondE =/= []) andalso
-                al_truthy(xal_proper_list_p(CondE)) andalso
-                (xal_proper_list_len(CondE) =:= 2) andalso
-                (al_car(CondE) =:= 'not')) of
-                true -> In = xal_opt_if_var(al_car(al_cdr(CondE)), Vt),
-                case (In =:= nil orelse In =:= []) of
-                    true -> nil;
-                    false -> al_vec([al_at(In, 0), al_at(In, 1), (not al_truthy(al_at(In, 2)))])
-                end;
-                false -> nil
-            end
-        end
-    end.
+        (K =:= u8vec)).
 
 %% Translates an f32 operation's input, rounding integers to f32 before widening for the typed model.
 xal_typed_as_float(Expr, Vt, Tsigs, Tenv) ->
@@ -3548,10 +3500,10 @@ xal_emit_par_let_temps(Pnames, Vstrs, Bstr, Idx, Tnames) ->
 
 %% Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
 xal_typed_expr(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
-    Ek = xal_strip_utd(ExpectedK),
-    xal_opt_coerce_res(
-        xal_taint_result(Expr, Tsigs, xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, Ek)),
-        Ek
+    xal_taint_result(
+        Expr,
+        Tsigs,
+        xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, xal_strip_utd(ExpectedK))
     ).
 
 %% Verify argument kinds and emit the selected ADT constructor.
@@ -4160,38 +4112,25 @@ xal_typed_expr_u8_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, Vm
 xal_typed_expr_control(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, Vmap, Sop, Smap, Dmap) ->
     case ((Hd =:= null) andalso (Len =:= 1)) of
         true -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, nil),
-        case (R =:= nil orelse R =:= []) of
-            true -> nil;
-            false -> case al_truthy(xal_list_kind_p(al_car(R))) of
-                true -> Em = ("(" ++ al_cdr(R) ++ ").isEmpty"),
+        case ((not (R =:= nil orelse R =:= [])) andalso al_truthy(xal_list_kind_p(al_car(R)))) of
+            true ->
+                Em = ("(" ++ al_cdr(R) ++ ").isEmpty"),
                 al_cons(bool, case al_truthy(PropCtx) of
     true -> (Em ++ " = true");
     false -> Em
 end);
-                false -> case al_truthy(xal_opt_kind_p(al_car(R))) of
-                    true -> Em_1 = ("(" ++ al_cdr(R) ++ ").isNone"),
-                    al_cons(bool, case al_truthy(PropCtx) of
-    true -> (Em_1 ++ " = true");
-    false -> Em_1
-end);
-                    false -> nil
-                end
-            end
+            false -> nil
         end;
-        false -> case (((Hd =:= length) orelse (Hd =:= len) orelse (Hd =:= 'string-length') orelse (Hd =:= 'vec-len')) andalso
-            (Len =:= 1)) of
+        false -> case (((Hd =:= length) orelse (Hd =:= len) orelse (Hd =:= 'string-length')) andalso (Len =:= 1)) of
             true -> R_1 = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, nil),
             case (R_1 =:= nil orelse R_1 =:= []) of
                 true -> nil;
                 false -> case (al_truthy(xaln_tag_p(R_1, str)) andalso ((Hd =:= len) orelse (Hd =:= 'string-length'))) of
                     true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").utf8ByteSize)"));
-                    false -> case ((Hd =:= 'vec-len') andalso (al_car(R_1) =:= bvec)) of
+                    false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_1)))) orelse
+                        ((Hd =:= len) andalso al_truthy(xal_typed_vec_len_kind_p(al_car(R_1))))) of
                         true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
-                        false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_1)))) orelse
-                            ((Hd =:= len) andalso al_truthy(xal_typed_vec_len_kind_p(al_car(R_1))))) of
-                            true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
-                            false -> nil
-                        end
+                        false -> nil
                     end
                 end
             end;
@@ -4235,70 +4174,31 @@ end);
                     end;
                     false -> case ((Hd =:= 'if') andalso (Len =:= 3)) of
                         true -> CondE = al_nth(0, Args),
-                        Ov = xal_opt_if_var(CondE, Vt),
-                        case (not (Ov =:= nil orelse Ov =:= [])) of
-                            true ->
-                                V = al_at(Ov, 0),
-                                Ik = al_at(Ov, 1),
-                                NullThen = al_at(Ov, 2),
-                                Lv = xal_lean_var(V),
-                                ENone = case al_truthy(NullThen) of
-                                    true -> al_nth(1, Args);
-                                    false -> al_nth(2, Args)
-                                end,
-                                ESome = case al_truthy(NullThen) of
-                                    true -> al_nth(2, Args);
-                                    false -> al_nth(1, Args)
-                                end,
-                                VtSome = al_put(Vt, V, Ik),
-                                Rn0 = xal_typed_expr(ENone, Vt, Tsigs, Tenv, nil, ExpectedK),
-                                ExpS = case (not (ExpectedK =:= nil orelse ExpectedK =:= [])) of
-                                    true -> ExpectedK;
-                                    false -> case (Rn0 =:= nil orelse Rn0 =:= []) of
-                                        true -> nil;
-                                        false -> al_car(Rn0)
-                                    end
-                                end,
-                                Rs = xal_typed_expr(ESome, VtSome, Tsigs, Tenv, nil, ExpS),
-                                Rn = case ((Rn0 =:= nil orelse Rn0 =:= []) andalso
-                                    (not (Rs =:= nil orelse Rs =:= [])) andalso
-                                    (ExpectedK =:= nil orelse ExpectedK =:= [])) of
-                                    true -> xal_typed_expr(ENone, Vt, Tsigs, Tenv, nil, al_car(Rs));
-                                    false -> Rn0
-                                end,
-                                case ((not (Rn =:= nil orelse Rn =:= [])) andalso
-                                    (not (Rs =:= nil orelse Rs =:= [])) andalso
-                                    (not al_null(xal_kind_join(al_car(Rn), al_car(Rs))))) of
-                                    true -> al_cons(xal_kind_join(al_car(Rn), al_car(Rs)), ("(match " ++ Lv ++ " with | none => " ++ al_cdr(Rn) ++ " | some " ++ Lv ++ " => " ++ al_cdr(Rs) ++ ")"));
-                                    false -> nil
-                                end;
-                            false ->
-                                Rc = xal_typed_expr(CondE, Vt, Tsigs, Tenv, true, bool),
-                                VtT = xal_vt_add_nz_from_pred(CondE, Vt),
-                                VtF = xal_vt_add_nz_from_pred(['not', CondE], Vt),
-                                Rt0 = xal_typed_expr(al_nth(1, Args), VtT, Tsigs, Tenv, nil, ExpectedK),
-                                ExpB = case (not (ExpectedK =:= nil orelse ExpectedK =:= [])) of
-                                    true -> ExpectedK;
-                                    false -> case (Rt0 =:= nil orelse Rt0 =:= []) of
-                                        true -> nil;
-                                        false -> al_car(Rt0)
-                                    end
-                                end,
-                                Rf = xal_typed_expr(al_nth(2, Args), VtF, Tsigs, Tenv, nil, ExpB),
-                                Rt = case ((Rt0 =:= nil orelse Rt0 =:= []) andalso
-                                    (not (Rf =:= nil orelse Rf =:= [])) andalso
-                                    (ExpectedK =:= nil orelse ExpectedK =:= [])) of
-                                    true -> xal_typed_expr(al_nth(1, Args), VtT, Tsigs, Tenv, nil, al_car(Rf));
-                                    false -> Rt0
-                                end,
-                                case ((not (Rc =:= nil orelse Rc =:= [])) andalso
-                                    (not (Rt =:= nil orelse Rt =:= [])) andalso
-                                    (not (Rf =:= nil orelse Rf =:= [])) andalso
-                                    al_truthy(xal_boolish_p(Rc)) andalso
-                                    (not al_null(xal_kind_join(al_car(Rt), al_car(Rf))))) of
-                                    true -> al_cons(xal_kind_join(al_car(Rt), al_car(Rf)), ("(if _h : " ++ al_cdr(Rc) ++ " then " ++ al_cdr(Rt) ++ " else " ++ al_cdr(Rf) ++ ")"));
-                                    false -> nil
-                                end
+                        Rc = xal_typed_expr(CondE, Vt, Tsigs, Tenv, true, bool),
+                        VtT = xal_vt_add_nz_from_pred(CondE, Vt),
+                        VtF = xal_vt_add_nz_from_pred(['not', CondE], Vt),
+                        Rt0 = xal_typed_expr(al_nth(1, Args), VtT, Tsigs, Tenv, nil, ExpectedK),
+                        ExpB = case (not (ExpectedK =:= nil orelse ExpectedK =:= [])) of
+                            true -> ExpectedK;
+                            false -> case (Rt0 =:= nil orelse Rt0 =:= []) of
+                                true -> nil;
+                                false -> al_car(Rt0)
+                            end
+                        end,
+                        Rf = xal_typed_expr(al_nth(2, Args), VtF, Tsigs, Tenv, nil, ExpB),
+                        Rt = case ((Rt0 =:= nil orelse Rt0 =:= []) andalso
+                            (not (Rf =:= nil orelse Rf =:= [])) andalso
+                            (ExpectedK =:= nil orelse ExpectedK =:= [])) of
+                            true -> xal_typed_expr(al_nth(1, Args), VtT, Tsigs, Tenv, nil, al_car(Rf));
+                            false -> Rt0
+                        end,
+                        case ((not (Rc =:= nil orelse Rc =:= [])) andalso
+                            (not (Rt =:= nil orelse Rt =:= [])) andalso
+                            (not (Rf =:= nil orelse Rf =:= [])) andalso
+                            al_truthy(xal_boolish_p(Rc)) andalso
+                            (not al_null(xal_kind_join(al_car(Rt), al_car(Rf))))) of
+                            true -> al_cons(xal_kind_join(al_car(Rt), al_car(Rf)), ("(if _h : " ++ al_cdr(Rc) ++ " then " ++ al_cdr(Rt) ++ " else " ++ al_cdr(Rf) ++ ")"));
+                            false -> nil
                         end;
                         false -> case ((Hd =:= progn) orelse (Hd =:= 'with-arena')) of
                             true -> xal_typed_progn(Args, Vt, Tsigs, Tenv, ExpectedK);
@@ -4379,10 +4279,7 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
         false -> case (Expr =:= true) of
             true -> al_cons(bool, "true");
             false -> case (Expr =:= nil orelse Expr =:= []) of
-                true -> case al_truthy(xal_opt_kind_p(ExpectedK)) of
-                    true -> al_cons(ExpectedK, ("(none : " ++ xal_kind_lean_type(ExpectedK) ++ ")"));
-                    false -> al_cons(bool, "false")
-                end;
+                true -> al_cons(bool, "false");
                 false -> case is_list(Expr) of
                     true -> al_cons(str, xal_lean_str(Expr));
                     false -> case (not al_null(xal_t12_symlit_name(Expr))) of
@@ -4546,9 +4443,8 @@ end);
                                                                 end,
                                                                 case ((not (R0_1 =:= nil orelse R0_1 =:= [])) andalso
                                                                     (not (R1_1 =:= nil orelse R1_1 =:= [])) andalso
-                                                                    (al_truthy(xal_t12_sym_cmp_ok_p(al_car(R0_1), al_car(R1_1))) orelse
-                                                                        ((al_car(R0_1) =:= al_car(R1_1)) andalso
-                                                                            al_truthy(xal_comparison_kind_p(Hd, al_car(R0_1), Tenv))))) of
+                                                                    (al_car(R0_1) =:= al_car(R1_1)) andalso
+                                                                    al_truthy(xal_comparison_kind_p(Hd, al_car(R0_1), Tenv))) of
                                                                     true ->
                                                                         Cmp_1 = (al_cdr(R0_1) ++ " = " ++ al_cdr(R1_1)),
                                                                         al_cons(bool, case al_truthy(PropCtx) of

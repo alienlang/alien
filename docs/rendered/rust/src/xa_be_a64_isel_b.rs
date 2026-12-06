@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -818,7 +818,8 @@ fn xa_be_a64_parse_major_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
-pub fn xa_be_a64_minos_major(v: Val) -> Val {
+// local
+fn xa_be_a64_minos_major(v: Val) -> Val {
     if v.is_none() {
         17
     } else if numberp(v) {
@@ -1539,12 +1540,52 @@ pub fn xa_be_a64_simd_lane_loop(opstr: Val, idx: Val, lanes: Val, tmp0: Val, tmp
     }
 }
 
-/// Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
-/// keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
+/// Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`.
+// local
+fn xa_be_a64_simd_cmpgt_step(ety: Val, off: Val, tmp0: Val, tmp1: Val, t0: Val, st: Val) -> Val {
+    let d_a = al_wrap((tmp0 + off));
+    let d_b = al_wrap((tmp1 + off));
+    if ((ety == "f32") || (ety == "f64")) {
+        let f32_p = (ety == "f32");
+        let fk = (if al_truthy(&(f32_p)) { sym("s") } else { sym("d") });
+        let fc = (if al_truthy(&(f32_p)) { sym("fcmp-s") } else { sym("fcmp-d") });
+        let sk = (if al_truthy(&(f32_p)) { sym("w") } else { sym("x") });
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit_load_off(fk, 30, 29, d_a, 17, __th_1);
+        let __th_3 = xa_be_a64_emit_load_off(fk, 31, 29, d_b, 17, __th_2);
+        let __th_4 = xa_be_a64_emit(vec![fc, 30, 31], __th_3);
+        let __th_5 = xa_be_a64_emit(vec![sym("csinv"), 16, 31, 31, "le"], __th_4);
+        xa_be_a64_emit_store_off(sk, 16, 29, d_a, 17, __th_5)
+    } else {
+        let lk = (if (ety == "i8") { sym("sb") } else { (if (ety == "i16") { sym("sh") } else { (if (ety == "i32") { sym("sw") } else { sym("x") }) }) });
+        let sk = (if (ety == "i8") { sym("b") } else { (if (ety == "i16") { sym("h") } else { (if (ety == "i32") { sym("w") } else { sym("x") }) }) });
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit_load_off(lk, 16, 29, d_a, 17, __th_1);
+        let __th_3 = xa_be_a64_emit_load_off(lk, t0, 29, d_b, 17, __th_2);
+        let __th_4 = xa_be_a64_emit(vec![sym("cmp-r"), 16, t0], __th_3);
+        let __th_5 = xa_be_a64_emit(vec![sym("csinv"), 16, 31, 31, "le"], __th_4);
+        xa_be_a64_emit_store_off(sk, 16, 29, d_a, 17, __th_5)
+    }
+}
+
+/// Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`).
+// local
+fn xa_be_a64_simd_cmpgt_loop(ety: Val, eb: Val, idx: Val, lanes: Val, tmp0: Val, tmp1: Val, t0: Val, st: Val) -> Val {
+    if (idx >= lanes) {
+        st
+    } else {
+        xa_be_a64_simd_cmpgt_loop(ety, eb, al_wrap((idx + 1)), lanes, tmp0, tmp1, t0, xa_be_a64_simd_cmpgt_step(ety, al_wrap((idx * eb)), tmp0, tmp1, t0, st))
+    }
+}
+
+/// Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
+/// in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 pub fn xa_be_a64_emit_v_lane_op(opstr: Val, d0_xloc: Val, vty: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let vi = xa_be_a64_vec_info(vty);
     let ety = nth(0, vi);
-    let chk = if (ety == "i64") {
+    let eb = nth(2, vi);
+    let cmpgt_p = (opstr == "v.cmpgt");
+    let chk = if (al_truthy(&(cmpgt_p)) || (ety == "i64")) {
         true
     } else {
         panic!("{}", concat("xa_be_a64: no lane emulation for ", opstr, " on ", ety))
@@ -1571,7 +1612,11 @@ pub fn xa_be_a64_emit_v_lane_op(opstr: Val, d0_xloc: Val, vty: Val, op_a: Val, o
         }
     };
     let s2a = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp3, 17, s1);
-    let s2b = xa_be_a64_simd_lane_loop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, s2a);
+    let s2b = if al_truthy(&(cmpgt_p)) {
+        xa_be_a64_simd_cmpgt_loop(ety, eb, 0, nth(1, vi), tmp0, tmp1, t0, s2a)
+    } else {
+        xa_be_a64_simd_lane_loop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, s2a)
+    };
     let s2 = xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp3, 17, s2b);
     let dx = xa_be_a64_op_fpr_id(d0_xloc);
     if (dx >= 0) {
@@ -1651,11 +1696,7 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
             sym("v-cmeq")
         }
     } else if (opstr == "v.cmpgt") {
-        if al_truthy(&(fl)) {
-            sym("v-fcmgt")
-        } else {
-            sym("v-cmgt")
-        }
+        None
     } else if (opstr == "v.fma") {
         if al_truthy(&(fl)) {
             sym("v-fmla")

@@ -1605,7 +1605,7 @@ pub fn xa_builtin_info_v(name: Val) -> Val {
     } else if (name == "vecp") {
         vec![1, "rt_b_vecp", "rt_clo_vecp"]
     } else {
-        xa_word_builtin_info(name)
+        None
     }
 }
 
@@ -3029,10 +3029,9 @@ pub fn xa_norm_opt_type_in(inner: Val, stbl: Val, isstypes: Val, tpset: Val, all
     }
 }
 
-/// Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
-/// (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
+/// Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
 pub fn xa_norm_or_desc_p(c: Val) -> Val {
-    (pairp(c) && (al_eq(head(c), sym("or")) || al_eq(head(c), sym("or-inf"))))
+    (pairp(c) && al_eq(head(c), sym("or")))
 }
 
 /// Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
@@ -3274,9 +3273,9 @@ pub fn xa_typ_name(typ: Val) -> Val {
     }
 }
 
-/// Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
+/// Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
 pub fn xa_typ_desc_name(typ: Val) -> Val {
-    if (al_eq(head(typ), sym("or")) || al_eq(head(typ), sym("or-inf"))) {
+    if al_eq(head(typ), sym("or")) {
         concat("(or", concat(xa_typ_name_join(tail(typ), ""), ")"))
     } else if al_eq(head(typ), sym("opt")) {
         concat("(? ", concat(xa_typ_name(tail(typ)), ")"))

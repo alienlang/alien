@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 67 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1030,51 +1030,6 @@ fn xal_t12_last_as_else(cls: Val, acc: Vec<Val>) -> Val {
         xal_rev_append(acc, vec![cons(sym("else"), tail(head(cls)))])
     } else {
         xal_t12_last_as_else(tail(cls), cons(head(cls), acc))
-    }
-}
-
-/// Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing.
-pub fn xal_t12_drop_member(nm: String, xs: Vec<String>, acc: Vec<String>) -> Vec<String> {
-    if xs.is_none() {
-        reverse(acc)
-    } else if (head(xs) == nm) {
-        xal_t12_drop_member(nm, tail(xs), acc)
-    } else {
-        xal_t12_drop_member(nm, tail(xs), cons(head(xs), acc))
-    }
-}
-
-/// Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity.
-pub fn xal_t12_vt_narrow_sym_eq(a: Val, b: Val, truth: bool, vt: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    let an = xal_t12_symlit_name(a);
-    let bn = xal_t12_symlit_name(b);
-    let v = (if (symbolp(a) && (!bn.is_none())) { a } else { (if (symbolp(b) && (!an.is_none())) { b } else { None }) });
-    let nm = (if an.is_none() { bn } else { an });
-    if (v.is_none() || nm.is_none() || (!vt.contains_key(v))) {
-        vt
-    } else {
-        let k = vt.get(v);
-        if al_truthy(&(xal_t12_symset_kind_p(k))) {
-            let ms = xal_t12_symset_members(k);
-            if al_truthy(&(truth)) {
-                if al_truthy(&(xal_t12_member_p(nm, ms))) {
-                    map_put(vt, v, vec![sym("symset"), nm])
-                } else {
-                    vt
-                }
-            } else {
-                let rest = xal_t12_drop_member(nm, ms, None);
-                if rest.is_none() {
-                    vt
-                } else {
-                    map_put(vt, v, cons(sym("symset"), rest))
-                }
-            }
-        } else if (al_truthy(&(truth)) && al_eq(k, sym("sym"))) {
-            map_put(vt, v, vec![sym("symset"), nm])
-        } else {
-            vt
-        }
     }
 }
 

@@ -8,7 +8,6 @@
   (import result :as res)
   (import exp.bpe_pretok :as pre)
   (import exp.bpe_short :as short)
-  (import exp.bpe_rank :as long)
   (import exp.bpe_special :as special)
   (import exp.unicode_utf8 :as utf)
 
@@ -35,7 +34,7 @@
   ;; Modes 0/1/2 are rank BPE, explicit-pair BPE, and explicit-pair BPE with ignore_merges.
   ;; Each ID's decode span occupies two adjacent i32 lanes, with -1 for an unassigned slot.
   (struct BpeModel (limits BpeLimits) (pattern pre/Pattern) (mode i64) (ranks (map str i64))
-    (rules (map i64 i64)) (initial i32-vec) (short i64-vec) (long i64-vec) (maximum i64) (bytes str) (spans i32-vec)
+    (rules (map i64 i64)) (initial i32-vec) (short i64-vec) (maximum i64) (bytes str) (spans i32-vec)
     (specials (map str i64)) (machine special/Machine))
 
   ;; Packs two bounded token IDs as a fixed-width pair key for explicit merge lookup.
@@ -98,13 +97,12 @@
           (res/Err "bpe: invalid or duplicate merge rule")
           (index-rules (cdr xs) (fx+ i 1) r ids (put out key (fxor (fxshl i 20) id)) limit cap)))))
 
-  ;; Resolves a byte range without constructing temporary strings on the normal probe path.
+  ;; Resolves a byte range without constructing temporary strings for short merge candidates.
   (def rank-at ((m BpeModel) (s str) (i i64) (j i64)) -> i64
     (let ((n (fx- j i)))
       (cond ((fx= n 1) (i32-vec-ref (bpemodel-initial m) (byte s i)))
             ((or (fx<= n 0) (fx> n (bpemodel-maximum m))) -1)
-            (t (let ((id (if (fx<= n 7) (short/short-rank (bpemodel-short m) s i j)
-                           (long/long-rank (bpemodel-long m) (bpemodel-bytes m) (bpemodel-spans m) s i j))))
+            (t (let ((id (if (fx<= n 7) (short/short-rank (bpemodel-short m) s i j) -2)))
                  (if (fx= id -2) (get-or (bpemodel-ranks m) (sub s i j) -1) id))))))
 
   ;; Isolates dense storage creation from all allocation-budget and duplicate checks.
@@ -114,8 +112,7 @@
       (if (and (fx= mode 0) (not (complete? initial 0))) (res/Err "bpe: tiktoken vocabulary lacks a byte token")
         (bind ((bytes str) (spans i32-vec))
           (flatten (tables-ids tb) 0 count (strbuf-new size) (i32-vec-make (fx* 2 count) -1))
-          (res/Ok (make-bpemodel l p mode r rules initial (short/short-index entries) (long/long-index entries)
-                    maxlen bytes spans (tables-special tb) (special/build specials)))))))
+          (res/Ok (make-bpemodel l p mode r rules initial (short/short-index entries) maxlen bytes spans (tables-special tb) (special/build specials)))))))
 
   ;; Validates normalized entries, builds the rank/merge indexes and freezes the packed decode table.
   (def build-model ((entries (list (pair str i64))) (specials (list (pair str i64))) (merges (list (tuple i64 i64 i64)))

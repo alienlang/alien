@@ -859,26 +859,12 @@
       ((ModStop) 'stopped)
       (_ (mod-actor-loop spec))))
 
-  ;; Startup handshake from a newly spawned module actor after trap-exit is armed.
-  (data (ModActorReady s q r k x)
-    (ModReadyAck (who (ModActorPid s q r k x))))
-
   ;; Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
   ;; servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
   ;; dispatcher (and with it every other server on the version) down; the exit notices are discarded.
-  ;; Waits for ModReadyAck so no server can link and kill the dispatcher before trap-exit is armed.
   (def- (spawn-mod-actor s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (ModActorPid s q r k x)
                                        (!io !actors !try !e)
-    (let* (((caller (pid (ModActorReady s q r k x))) (self))
-           (mp (spawn (lambda ()
-                        (sup/trap-exit t)
-                        (let (((me (ModActorPid s q r k x)) (self)))
-                          (send caller (ModReadyAck me)))
-                        (mod-actor-loop spec))
-                      nil)))
-      (recv-match
-        ((ModReadyAck who) :when (equal who mp) mp)
-        ((:after 5000) mp))))
+    (spawn (lambda () (sup/trap-exit t) (mod-actor-loop spec)) nil))
 
   ;; ==========================================================================
   ;; 4. Versioned Code Registry Actor (Built on acr_otp GenServer)

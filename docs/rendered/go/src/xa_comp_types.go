@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -268,14 +268,8 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 			args := alTail(test)
 			if ((alTruthy(truth) && alEqual(hn, "and")) || ((truth == nil) && alEqual(hn, "or"))) {
 				return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc)
-			} else if (!(xaSymMonoEqFact(hn, args, env, funs, mset, truth) == nil)) {
-				return xaTypF64TestVars(
-					rem,
-					env,
-					funs,
-					mset,
-					alCons(xaSymMonoEqFact(hn, args, env, funs, mset, truth), acc),
-				)
+			} else if (alTruthy(truth) && (!(xaSymMonoEqFact(hn, args, env, funs, mset) == nil))) {
+				return xaTypF64TestVars(rem, env, funs, mset, alCons(xaSymMonoEqFact(hn, args, env, funs, mset), acc))
 			} else if (pairp(args) && (alTail(args) == nil)) {
 				name := xaBiName(hn)
 				isnot := alEqual(name, "not")
@@ -311,8 +305,12 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 // A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 // narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 func xaTypPredRefineOne(tp any, tgt any) any {
-	if (alTruthy(xaSymLitP(tgt)) || (pairp(tgt) && alEq(alHead(tgt), alSym("sym-not")))) {
-		return xaSymMonoRefine(tp, tgt)
+	if alTruthy(xaSymLitP(tgt)) {
+		if ((tp == nil) || alEqual(tp, 0) || alEqual(tp, "sym") || alEqual(tp, "__err__")) {
+			return tgt
+		} else {
+			return tp
+		}
 	} else if alEqual(tgt, "f64") {
 		if (alEqual(tp, 1) ||
 			(stringp(tp) &&
@@ -1973,7 +1971,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 					return 0
 				}
 			} else {
-				return xaWordArgType(hn, argc, idx)
+				return 0
 			}
 		case 97:
 			if (alEqual(argc, 2) && alEqual(idx, 1) && alEqual(hn, "at")) {
@@ -2760,9 +2758,8 @@ func xaGtypOrAddList(ms any, acc any) any {
 	}
 }
 
-// Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
-// or their nullable `("?" ...)` wrapper.
-func xaGtypMkOrFinK(rs any, optp any, inf any) any {
+// Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+func xaGtypMkOrFin(rs any, optp any) any {
 	if (rs == nil) {
 		if alTruthy(optp) {
 			return "nil"
@@ -2776,7 +2773,7 @@ func xaGtypMkOrFinK(rs any, optp any, inf any) any {
 			return alHead(rs)
 		}
 	} else {
-		u := func() any { if alTruthy(inf) { return []any{"or", rs, alSym("inf")} }; return []any{"or", rs} }()
+		u := []any{"or", rs}
 		if alTruthy(optp) {
 			return xaGtypMkOpt(u)
 		} else {
@@ -2785,20 +2782,15 @@ func xaGtypMkOrFinK(rs any, optp any, inf any) any {
 	}
 }
 
-// Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
-func xaGtypMkOrFin(rs any, optp any) any {
-	return xaGtypMkOrFinK(rs, optp, nil)
-}
-
 // Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
 // runs for union subtyping.
 func xaGtypOrLim() any {
 	return 32
 }
 
-// Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
-// `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
-func xaGtypMkOrK(ms any, inf any) any {
+// Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+// `"nil"` members hoisted into a surrounding `("?" ...)`.
+func xaGtypMkOr(ms any) any {
 	acc := xaGtypOrAddList(ms, alCons(nil, nil))
 	if alEq(acc, alSym("any")) {
 		return nil
@@ -2807,15 +2799,9 @@ func xaGtypMkOrK(ms any, inf any) any {
 		if (xaListLen(rs) > xaGtypOrLim()) {
 			panic("Type error: closed union exceeds the member type budget")
 		} else {
-			return xaGtypMkOrFinK(rs, alTail(acc), inf)
+			return xaGtypMkOrFin(rs, alTail(acc))
 		}
 	}
-}
-
-// Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
-// `"nil"` members hoisted into a surrounding `("?" ...)`.
-func xaGtypMkOr(ms any) any {
-	return xaGtypMkOrK(ms, nil)
 }
 
 // Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
@@ -3610,12 +3596,7 @@ func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
 		return xaGtypResolveEv(alHead(ts), subst, alCons([]any{5, nil, alTail(ts), expl}, kstk), (n + 1))
 	} else if alTruthy(xaGtypOrP(d)) {
 		ms := nth(1, d)
-		return xaGtypResolveEv(
-			alHead(ms),
-			subst,
-			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, d)}, kstk),
-			(n + 1),
-		)
+		return xaGtypResolveEv(alHead(ms), subst, alCons([]any{9, nil, alTail(ms)}, kstk), (n + 1))
 	} else if (pairp(d) && alEqual(alHead(d), "?")) {
 		return xaGtypResolveEv(nth(1, d), subst, alCons([]any{6, xaNthSafe(2, d)}, kstk), (n + 1))
 	} else if (pairp(d) && alEqual(alHead(d), "fn")) {
@@ -3731,11 +3712,10 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 		} else if alEqual(kind, 9) {
 			ndone := alCons(val, nth(1, fr))
 			todo := nth(2, fr)
-			inf := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypResolveCont(xaGtypMkOrK(reverse(ndone), inf), subst, rem, n)
+				return xaGtypResolveCont(xaGtypMkOr(reverse(ndone)), subst, rem, n)
 			} else {
-				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{9, ndone, alTail(todo), inf}, rem), n)
+				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{9, ndone, alTail(todo)}, rem), n)
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypResolveCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n)

@@ -1434,10 +1434,6 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word((237030400 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-fcmeq"):
 		return xaBeA64Dproc2Word((237036544 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
-	case alSym("v-cmgt"):
-		return xaBeA64Dproc2Word((236991488 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
-	case alSym("v-fcmgt"):
-		return xaBeA64Dproc2Word((782296064 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-orr"):
 		return xaBeA64Dproc2Word(
 			(245373952 | func() any {
@@ -1543,24 +1539,6 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc3Word(524320768, a1, a2, a3, a4)
 	case alSym("fmsub-s"):
 		return xaBeA64Dproc3Word(520126464, a1, a2, a3, a4)
-	case alSym("crc32cb"):
-		return xaBeA64Dproc2Word(448811008, a1, a2, a3)
-	case alSym("crc32ch"):
-		return xaBeA64Dproc2Word(448812032, a1, a2, a3)
-	case alSym("crc32cw"):
-		return xaBeA64Dproc2Word(448813056, a1, a2, a3)
-	case alSym("crc32cx"):
-		return xaBeA64Dproc2Word(2596297728, a1, a2, a3)
-	case alSym("v-rev32"):
-		return xaBeA64Dproc2Word(1847592960, a1, a2, 0)
-	case alSym("v-sha256h"):
-		return xaBeA64Dproc2Word(1577074688, a1, a2, a3)
-	case alSym("v-sha256h2"):
-		return xaBeA64Dproc2Word(1577078784, a1, a2, a3)
-	case alSym("v-sha256su0"):
-		return xaBeA64Dproc2Word(1579689984, a1, a2, 0)
-	case alSym("v-sha256su1"):
-		return xaBeA64Dproc2Word(1577082880, a1, a2, a3)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}

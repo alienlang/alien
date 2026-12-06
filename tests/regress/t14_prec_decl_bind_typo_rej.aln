@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T14-6: a typed `bind` binder with a declared closed symbol union catches typo arms under a catch-all.
-(def f (x) -> i64
-  (bind ((m (or 'get 'post))) (values x)
-    (case m ((get) 1) ((geet) 2) (else 0))))
-(def main () -> i64 (f 'get))

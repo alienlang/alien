@@ -1287,18 +1287,8 @@
                  (cons 'ok (cons (cdr rd) (cdr ro)))))))))))
 
   ;; Executes one coalesced micro-batch of packing sources (embedding rankers) or PredictRequests (HSTU) on the
-  ;; smallest fitting bucket. Returns (ok . (flat-outputs eng' bucket b)) with n-tasks values per item, or (err . msg)
-  ;; after freeing the output handle when any output is NaN or infinite (sg-predict-reqs! rejects per request).
+  ;; smallest fitting bucket. Returns (ok . (flat-outputs eng' bucket b)) with n-tasks values per item.
   (def sg-run-batch! ((eng GpuEngine) (reqs (list any))) -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((r (run-batch-raw! eng reqs)))
-      (if (or (eq (car r) 'err) (all-finite-p (nth 0 (cdr r))))
-        r
-        (progn (sg-free! (gpuengine-sess eng) (gpuengine-last-out (nth 1 (cdr r))))
-               (cons 'err "model produced non-finite outputs")))))
-
-  ;; Runs a micro-batch on the smallest fitting bucket and records the run whatever the output values (its output
-  ;; handle becomes the next run's donation); returns (ok . (flat-outputs eng' bucket b)) or (err . msg).
-  (def- run-batch-raw! ((eng GpuEngine) (reqs (list any))) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((m (gpuengine-model eng)))
       (if (eq (gpumodel-model-type m) 'hstu_jagged)
         (run-hstu! eng (collect-items reqs nil))
@@ -1314,12 +1304,15 @@
                    (r (run-plan! eng (nth-i64 (gpumodel-plans m) bi) dense csr "f32")))
               (if (eq (car r) 'err)
                 r
-                (raw-result eng (rs/unpack-f32-prefix (car (cdr r)) (fx* b (gpumodel-n-tasks m))) (cdr (cdr r)) bi bkt b))))))))
+                (finite-result eng (rs/unpack-f32-prefix (car (cdr r)) (fx* b (gpumodel-n-tasks m))) (cdr (cdr r)) bi bkt b))))))))
 
-  ;; Successful run result (ok . (outs eng' bucket b)) with the output handle recorded as the next donation. The
-  ;; callers keep every NaN or infinite output out of HTTP 200 replies (sg-run-batch!, sg-predict-reqs!).
-  (def- raw-result ((eng GpuEngine) (outs (list f64)) (out-h i64) (bi i64) (bkt i64) (b i64)) -> (pair sym any)
-    (cons 'ok (list outs (record-run eng out-h bi (fx- bkt b)) bkt b)))
+  ;; Successful run result (ok . (outs eng' bucket b)), or (err . msg) after freeing the output handle when any
+  ;; output is NaN or infinite, so a non-finite logit never reaches an HTTP 200 reply.
+  (def- finite-result ((eng GpuEngine) (outs (list f64)) (out-h i64) (bi i64) (bkt i64) (b i64)) -> (pair sym any)
+    (!io !net !try)
+    (if (all-finite-p outs)
+      (cons 'ok (list outs (record-run eng out-h bi (fx- bkt b)) bkt b))
+      (progn (sg-free! (gpuengine-sess eng) out-h) (cons 'err "model produced non-finite outputs"))))
 
   ;; True when every value is finite (NaN fails both comparisons; every finite f32 is below 1e300).
   (def- all-finite-p ((xs (list f64))) -> bool
@@ -1353,7 +1346,7 @@
                (r (run-plan! eng (nth-i64 (gpumodel-plans m) bi) (car pk) (cdr pk) "i64")))
           (if (eq (car r) 'err)
             r
-            (raw-result eng (pick-rows (car (cdr r)) (hstu-last-rows items)) (cdr (cdr r)) bi bkt b))))))
+            (finite-result eng (pick-rows (car (cdr r)) (hstu-last-rows items)) (cdr (cdr r)) bi bkt b))))))
 
   ;; f32 values of raw at the given row indices.
   (def- pick-rows ((raw str) (rows (list i64))) -> (list f64)
@@ -1361,19 +1354,14 @@
                               (pick-rows raw (cdr rows)))))
 
   ;; Executes requests (each a PredictRequest or validated wire body) in one bucket and splits per request.
-  ;; Returns (ok . (per-request eng' bucket b)) or (err . msg). A request whose own outputs hold a NaN or an infinity
-  ;; gets 'non-finite instead of its outputs: one request's overflow never fails the requests coalesced with it.
+  ;; Returns (ok . (per-request-outputs eng' bucket b)) or (err . msg).
   (def sg-predict-reqs! ((eng GpuEngine) (reqs (list any))) -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((r (run-batch-raw! eng reqs)))
+    (let ((r (sg-run-batch! eng reqs)))
       (if (eq (car r) 'err)
         r
         (let ((nt (gpumodel-n-tasks (gpuengine-model eng))))
-          (cons 'ok (list (mark-non-finite (rs/split-predict-outputs (nth 0 (cdr r)) (req-splits reqs nt nil)))
-                          (nth 1 (cdr r)) (nth 2 (cdr r)) (nth 3 (cdr r))))))))
-
-  ;; Per-request outputs with every list that holds a NaN or an infinity replaced by 'non-finite.
-  (def- mark-non-finite ((outs (list (list f64)))) -> (list any)
-    (if (null outs) nil (cons (if (all-finite-p (car outs)) (car outs) 'non-finite) (mark-non-finite (cdr outs)))))
+          (cons 'ok (list (rs/split-predict-outputs (nth 0 (cdr r)) (req-splits reqs nt nil)) (nth 1 (cdr r))
+                          (nth 2 (cdr r)) (nth 3 (cdr r))))))))
 
   ;; Output counts (items * n-tasks) of each request.
   (def- req-splits ((reqs (list any)) (nt i64) (acc (list i64))) -> (list i64)
@@ -1447,32 +1435,22 @@
   ;; Engine actor and dynamic micro-batcher
   ;; ---------------------------------------------------------------------------
 
-  ;; Engine actor loop. Messages: (predict from ref req items nnz t0-ns), (metrics from ref), (health from ref),
-  ;; (stop from ref). A predict opens a micro-batch that absorbs every queued predict (selective receive, then up to
-  ;; window-ms more milliseconds; 0 drains the queue without waiting) while the coalesced rows and ids still fit the
-  ;; largest bucket; replies are (pred-ok ref outputs bucket batch-size lat-us) or (pred-err ref status msg). A daemon
-  ;; transport failure closes the engine (fail-closed, as serve_recsys): later predicts get 503 at once and health
-  ;; replies (health-ok ref failure) instead of (health-ok ref ""). stop frees everything and replies
-  ;; (stopped ref active-handles-after-cleanup).
+  ;; Engine actor loop. Messages: (predict from ref req items nnz t0-ns), (metrics from ref), (stop from ref).
+  ;; A predict opens a micro-batch that absorbs every queued predict (selective receive, then up to window-ms more
+  ;; milliseconds; 0 drains the queue without waiting) while the coalesced rows and ids still fit the largest bucket; replies are
+  ;; (pred-ok ref outputs bucket batch-size lat-us) or (pred-err ref status msg). stop frees everything and
+  ;; replies (stopped ref active-handles-after-cleanup).
   (def sg-engine-loop ((eng GpuEngine) (window-ms i64)) -> sym (!io !fs !fs-ro !net !actors !try)
-    (engine-loop eng window-ms ""))
-
-  ;; sg-engine-loop with dead = "" while the daemon transport works, else the failure that closed the engine.
-  (def- engine-loop ((eng GpuEngine) (window-ms i64) (dead str)) -> sym (!io !fs !fs-ro !net !actors !try)
     (let ((msg (recv)))
       (cond
-        ((and (pairp msg) (eq (car msg) 'predict) (fx> (len dead) 0))
-         (progn (send (nth 1 msg) (list 'pred-err (nth 2 msg) 503 dead)) (engine-loop eng window-ms dead)))
         ((and (pairp msg) (eq (car msg) 'predict))
-         (let ((r (exec-batch! eng (collect-batch eng (list msg) (nth 4 msg) (nth 5 msg)
-                                                  (fx+ (sys-time-ns) (fx* window-ms 1000000))))))
-           (engine-loop (car r) window-ms (cdr r))))
-        ((and (pairp msg) (eq (car msg) 'health))
-         (progn (send (nth 1 msg) (list 'health-ok (nth 2 msg) dead)) (engine-loop eng window-ms dead)))
+         (sg-engine-loop (exec-batch! eng (collect-batch eng (list msg) (nth 4 msg) (nth 5 msg)
+                                                          (fx+ (sys-time-ns) (fx* window-ms 1000000))))
+                         window-ms))
         ((and (pairp msg) (eq (car msg) 'metrics))
          (let ((r (xa-try (lambda () (sg-metrics-json! eng)))))
            (send (nth 1 msg) (list 'metrics-ok (nth 2 msg) (if (eq (at r 0) 'ok) (at r 1) "{}")))
-           (engine-loop eng window-ms dead)))
+           (sg-engine-loop eng window-ms)))
         ((and (pairp msg) (eq (car msg) 'stop))
          (let* ((sess (gpuengine-sess eng))
                 (_o (if (fx> (gpuengine-last-out eng) 0) (sg-free! sess (gpuengine-last-out eng)) nil))
@@ -1481,7 +1459,7 @@
                 (live (strx/parse-int-strict (map-get-or info "active_handles" "-1"))))
            (send (nth 1 msg) (list 'stopped (nth 2 msg) (if (null live) -1 live)))
            'stopped))
-        (t (engine-loop eng window-ms dead)))))
+        (t (sg-engine-loop eng window-ms)))))
 
   ;; Absorbs queued predicts (in arrival order) while the batch fits the largest bucket's rows and ids; waits for new
   ;; arrivals until deadline rounded up to whole ms (recv-match timeouts are in ms), never past it once it has passed.
@@ -1499,47 +1477,32 @@
            (collect-batch eng (cons (list 'predict f r q n k t0) acc) (fx+ items n) (fx+ nnz k) deadline))
           ((:after wait) (reverse acc))))))
 
-  ;; Runs a collected batch and replies to every request: a failed run answers 500 to the whole batch, a request whose
-  ;; own outputs are not finite gets 500 alone. Returns (eng' . dead): dead names a daemon transport failure (the
-  ;; session is out of step or poisoned, as sg-load-bundle! reports it), else "".
-  (def- exec-batch! ((eng GpuEngine) (batch (list any))) -> (pair GpuEngine str) (!io !fs !fs-ro !net !actors !try)
+  ;; Runs a collected batch and replies to every request; failures reply 500 to the whole batch.
+  (def- exec-batch! ((eng GpuEngine) (batch (list any))) -> GpuEngine (!io !fs !fs-ro !net !actors !try)
     (let* ((reqs (batch-reqs batch))
            (r (xa-try (lambda () (sg-predict-reqs! eng reqs))))
            (res (if (eq (at r 0) 'ok) (at r 1) (cons 'err (str (at r 1))))))
       (if (eq (car res) 'err)
-        (let ((emsg (str (cdr res))))
-          (reply-errs batch emsg)
+        (progn
+          (reply-errs batch (str (cdr res)))
           (if (fx> (gpuengine-last-out eng) 0) (sg-free! (gpuengine-sess eng) (gpuengine-last-out eng)) nil)
-          (cons (gpuengine-with-last-out (gpuengine-with-telem eng (rs/telemetry-record-error (gpuengine-telem eng))) 0)
-                (if (strx/contains emsg "call failed or timed out") (cat "daemon transport failure: " emsg) "")))
+          (gpuengine-with-last-out (gpuengine-with-telem eng (rs/telemetry-record-error (gpuengine-telem eng))) 0))
         (let* ((now (sys-time-ns))
-               (outs (nth 0 (cdr res)))
-               (lats (reply-oks batch outs (nth 2 (cdr res)) (nth 3 (cdr res)) now nil)))
-          (cons (telem-errors (telem-batch (nth 1 (cdr res)) (len batch) (nth 3 (cdr res)) lats) outs) "")))))
-
-  ;; Records one telemetry error per request answered 'non-finite.
-  (def- telem-errors ((eng GpuEngine) (outs (list any))) -> GpuEngine
-    (cond
-      ((null outs) eng)
-      ((eq (car outs) 'non-finite)
-       (telem-errors (gpuengine-with-telem eng (rs/telemetry-record-error (gpuengine-telem eng))) (cdr outs)))
-      (t (telem-errors eng (cdr outs)))))
+               (lats (reply-oks batch (nth 0 (cdr res)) (nth 2 (cdr res)) (nth 3 (cdr res)) now nil)))
+          (telem-batch (nth 1 (cdr res)) (len batch) (nth 3 (cdr res)) lats)))))
 
   ;; Request payloads of a batch.
   (def- batch-reqs ((batch (list any))) -> (list any)
     (if (null batch) nil (cons (nth 3 (car batch)) (batch-reqs (cdr batch)))))
 
-  ;; Replies pred-ok to each request with its outputs (pred-err 500 for one answered 'non-finite); returns the
-  ;; latency samples (us).
-  (def- reply-oks ((batch (list any)) (outs (list any)) (bkt i64) (b i64) (now i64) (lats (list i64)))
+  ;; Replies pred-ok to each request with its outputs; returns the latency samples (us).
+  (def- reply-oks ((batch (list any)) (outs (list (list f64))) (bkt i64) (b i64) (now i64) (lats (list i64)))
     -> (list i64) (!io !actors)
     (if (null batch)
       lats
       (let* ((msg (car batch))
              (lat (fx/ (fx- now (nth 6 msg)) 1000)))
-        (send (nth 1 msg) (if (eq (car outs) 'non-finite)
-                            (list 'pred-err (nth 2 msg) 500 "model produced non-finite outputs")
-                            (list 'pred-ok (nth 2 msg) (car outs) bkt b lat)))
+        (send (nth 1 msg) (list 'pred-ok (nth 2 msg) (car outs) bkt b lat))
         (reply-oks (cdr batch) (cdr outs) bkt b now (cons lat lats)))))
 
   ;; Replies pred-err 500 to each request of a failed batch.
@@ -1569,9 +1532,8 @@
              (let ((items (rs/predictrequest-items (cdr r))))
                (cons 'ok (list (cdr r) (len items) (items-nnz items 0))))))))))
 
-  ;; Routes one request: POST /v1/predict (JSON or application/x-alien-recsys), GET /healthz (503 once a daemon
-  ;; transport failure closed the engine), GET /metrics; another method on a known path is 405.
-  ;; info = #(schema max-items n-tasks version max-ids). Returns #(status ctype body).
+  ;; Routes one request: POST /v1/predict (JSON or application/x-alien-recsys), GET /healthz, GET /metrics; another
+  ;; method on a known path is 405. info = #(schema max-items n-tasks version max-ids). Returns #(status ctype body).
   (def sg-http-handle ((eng pid) (info (vec any)) (method str) (path str) (ctype str) (body str))
     -> (tuple i64 str str) (!io !actors)
     (cond
@@ -1579,25 +1541,13 @@
        (if (equal method "POST") (handle-predict eng info ctype body) (vec 405 "application/json" (rs/format-error-response "use POST"))))
       ((not (member-str path (list "/healthz" "/metrics"))) (vec 404 "application/json" (rs/format-error-response "not found")))
       ((not (equal method "GET")) (vec 405 "application/json" (rs/format-error-response "use GET")))
-      ((equal path "/healthz") (health-reply eng))
+      ((equal path "/healthz") (vec 200 "application/json" "{\"status\":\"ok\"}"))
       (t
        (let ((ref (sys-time-ns)))
          (send eng (list 'metrics (self) ref))
          (recv-match
            ((list 'metrics-ok r j) :when (fx= r ref) (vec 200 "application/json" j))
            ((:after 10000) (vec 504 "application/json" (rs/format-error-response "metrics timeout"))))))))
-
-  ;; GET /healthz over the engine actor: 200 while its daemon transport works, 503 once a transport failure closed
-  ;; the engine or when it does not answer within 10 s.
-  (def- health-reply ((eng pid)) -> (tuple i64 str str) (!io !actors)
-    (let ((ref (sys-time-ns)))
-      (send eng (list 'health (self) ref))
-      (recv-match
-        ((list 'health-ok r dead) :when (fx= r ref)
-         (if (fx= (len dead) 0)
-           (vec 200 "application/json" "{\"status\":\"ok\"}")
-           (vec 503 "application/json" (rs/format-error-response dead))))
-        ((:after 10000) (vec 503 "application/json" (rs/format-error-response "engine timeout"))))))
 
   ;; Opt-in shutdown route: 404 unless the server was started with a token file, 405 for another method than POST,
   ;; 403 for a missing or wrong x-alien-shutdown-token header, else 200 (the caller then stops the server).

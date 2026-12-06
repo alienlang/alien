@@ -469,9 +469,7 @@
               (if (or (not (fx= (len parts) 4))
                       (not (equal (car parts) "READY")))
                 (let ((_reap (cleanup-failed-proc ph)))
-                  (cons 'err (if (s/starts-with line "ERR_NO_VULKAN UNAVAILABLE:")
-                               line
-                               (cat "rt-start: malformed READY handshake: " line))))
+                  (cons 'err (cat "rt-start: malformed READY handshake: " line)))
                 (let* ((sock-path (nth 1 parts))
                        (sess-dir (nth 2 parts))
                        (actual-be (nth 3 parts))
@@ -500,7 +498,7 @@
       (cons 'err (cat "rt-start-device: device-id must be in 0..2147483647, got " (str device-id)))
       (rt-start-args rt-bin backend device-id)))
 
-  ;; Opens a cpu, cuda, metal, vulkan or auto session and reports the actual backend from READY.
+  ;; Spawns alien-ml-rt for backend without --device (respecting ALIEN_ML_DEVICE_ID) and returns (ok . RtSession).
   (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
     (rt-start-args rt-bin backend nil))
 

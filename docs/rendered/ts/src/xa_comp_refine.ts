@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 89 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -612,33 +612,11 @@ export function xaRefAliasPred(nm: unknown, to: unknown, rtab: unknown): unknown
   }
 }
 
-/** Peels outer nullable `(? ...)` wrappers off `rawt`, returning `(inner . depth)` tail-recursively. */
-export function xaRefUnwrapOpt(rawt: unknown, depth: unknown): unknown {
-  if ((pairp(rawt) &&
-    al_truthy(xaProperListP(rawt)) &&
-    al_equal(xaListLen(rawt), 2n) &&
-    symbolp(head(rawt)) &&
-    al_equal(xaRefLow(head(rawt)), "?"))) {
-    return xaRefUnwrapOpt(nth(1n, rawt), (depth + 1n));
-  } else {
-    return cons(rawt, depth);
-  }
-}
-
-/** Re-applies `depth` nullable `(? ...)` type wrappers around `base` tail-recursively. */
-export function xaRefRewrapOpt(base: unknown, depth: unknown): unknown {
-  if ((depth <= 0n)) {
-    return base;
-  } else {
-    return xaRefRewrapOpt([sym("?"), base], (depth - 1n));
-  }
-}
-
 /**
- * Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
- * name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
+ * Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
+ * refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
  */
-export function xaRefTypePredBase(rawt: unknown, to: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
+export function xaRefTypePred(rawt: unknown, to: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((symbolp(rawt) && (!(rawt === null)))) {
     const p = xaRefAliasPred(xaRefLow(rawt), to, rtab);
     if ((p === null)) {
@@ -657,22 +635,6 @@ export function xaRefTypePredBase(rawt: unknown, to: unknown, rtab: unknown, tna
       const outer = (symbolp(base) ? xaRefAliasPred(xaRefLow(base), to, rtab) : null);
       return cons(base, xaRefConj(outer, inner));
     }
-  }
-}
-
-/**
- * Splits a type annotation into `(base-type . predicate-for-target)`, including nullable `(? T)` wrappers
- * whose predicate is guarded by `(if (null to) t <pred>)`; nil when unrefined.
- */
-export function xaRefTypePred(rawt: unknown, to: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
-  const uw = xaRefUnwrapOpt(rawt, 0n);
-  const r = xaRefTypePredBase(head(uw), to, rtab, tnames, tpset, ctx);
-  if ((r === null)) {
-    return null;
-  } else if ((tail(uw) > 0n)) {
-    return cons(xaRefRewrapOpt(head(r), tail(uw)), [sym("if"), [sym("null"), to], true, tail(r)]);
-  } else {
-    return r;
   }
 }
 
@@ -711,8 +673,8 @@ export function xaRefRwBinders(ps: unknown, rtab: unknown, tnames: unknown, tpse
 }
 
 /**
- * Rewrites a `->` return annotation so a refined return type (including nullable `(? Port)`) becomes the
- * `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
+ * Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
+ * lowering already turns into an `ensures` over `result`.
  */
 export function xaRefRwRet(rawret: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((symbolp(rawret) && (!(rawret === null)))) {
@@ -722,12 +684,15 @@ export function xaRefRwRet(rawret: unknown, rtab: unknown, tnames: unknown, tpse
     } else {
       return [rawret, p];
     }
-  } else if ((pairp(rawret) && al_truthy(xaProperListP(rawret)) && al_equal(xaListLen(rawret), 2n))) {
-    const r = xaRefTypePred(head(rawret), sym("result"), rtab, tnames, tpset, ctx);
-    if ((r === null)) {
+  } else if ((pairp(rawret) &&
+    al_truthy(xaProperListP(rawret)) &&
+    al_equal(xaListLen(rawret), 2n) &&
+    symbolp(head(rawret)))) {
+    const p = xaRefAliasPred(xaRefLow(head(rawret)), sym("result"), rtab);
+    if ((p === null)) {
       return xaRefRwRetSpec(rawret, rtab, tnames, tpset, ctx);
     } else {
-      return [head(r), xaRefConj(tail(r), nth(1n, rawret))];
+      return [head(rawret), xaRefConj(p, nth(1n, rawret))];
     }
   } else {
     return xaRefRwRetSpec(rawret, rtab, tnames, tpset, ctx);
@@ -745,42 +710,8 @@ export function xaRefRwRetSpec(rawret: unknown, rtab: unknown, tnames: unknown, 
 }
 
 /**
- * Rewrites each slot of a `-> (values T0 T1 ...)` return type into `(base-values . ensures-forms)`, binding
- * slot `idx` to `result` / `__xa_cr<idx>` to match `xa-contract-result-names`.
- */
-export function xaRefRwValuesSlots(slots: unknown, idx: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, bacc: unknown, eacc: unknown): unknown {
-  if ((pairp(slots) === null)) {
-    return cons(cons(sym("values"), reverse(bacc)), reverse(eacc));
-  } else {
-    const rsym = (al_equal(idx, 0n) ? sym("result") : stringToSymbol(("__xa_cr" + al_str(idx))));
-    const r = xaRefTypePred(head(slots), rsym, rtab, tnames, tpset, ctx);
-    if ((r === null)) {
-      return xaRefRwValuesSlots(tail(slots), (idx + 1n), rtab, tnames, tpset, ctx, cons(head(slots), bacc), eacc);
-    } else {
-      return xaRefRwValuesSlots(tail(slots), (idx + 1n), rtab, tnames, tpset, ctx, cons(head(r), bacc), cons([sym("ensures"), tail(r)], eacc));
-    }
-  }
-}
-
-/** True when `rawret` is a multi-value `(values T0 ...)` return annotation. */
-export function xaRefValuesRetP(rawret: unknown): unknown {
-  return (
-    pairp(rawret)
-      ? (
-        al_truthy(xaProperListP(rawret))
-          ? (
-            al_bool((xaListLen(rawret) >= 2n)) &&
-            (symbolp(head(rawret)) && al_equal(xaRefLow(head(rawret)), "values"))
-          )
-          : null
-      )
-      : null
-  );
-}
-
-/**
- * Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement
- * (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities and body intact.
+ * Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
+ * the capability annotation and body left exactly as written.
  */
 export function xaRefRwDef(f: unknown, rtab: unknown, tnames: unknown): unknown {
   const hdr = nth(1n, f);
@@ -790,20 +721,8 @@ export function xaRefRwDef(f: unknown, rtab: unknown, tnames: unknown): unknown 
   const nps = xaRefRwBinders(nth(2n, f), rtab, tnames, tpset, ctx, null);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
   const hasret = nth(0n, sig);
-  const rawret = (al_truthy(hasret) ? nth(1n, sig) : null);
-  const isvals = (al_truthy(hasret) ? xaRefValuesRetP(rawret) : null);
-  const vr = (
-    al_truthy(isvals)
-      ? xaRefRwValuesSlots(tail(rawret), 0n, rtab, tnames, tpset, ctx, null, null)
-      : null
-  );
-  const nret = (al_truthy(isvals) ? head(vr) : (al_truthy(hasret) ? xaRefRwRet(rawret, rtab, tnames, tpset, ctx) : null));
-  const body = (
-    (al_truthy(isvals) && (!(tail(vr) === null)))
-      ? xaAppendFast(tail(vr), nth(4n, sig))
-      : nth(4n, sig)
-  );
-  const withcap = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), body) : body);
+  const nret = (al_truthy(hasret) ? xaRefRwRet(nth(1n, sig), rtab, tnames, tpset, ctx) : null);
+  const withcap = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), nth(4n, sig)) : nth(4n, sig));
   const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(nret, withcap)) : withcap);
   return cons(head(f), cons(hdr, cons(nps, nrest)));
 }
@@ -1019,177 +938,22 @@ export function xaRefRwLam(x: unknown, rtab: unknown, tnames: unknown): unknown 
 }
 
 /**
- * Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
- * check under `--check-contracts` and erased to `nil` otherwise.
- */
-export function xaRefMkAssert(pred: unknown, who: unknown, nm: unknown): unknown {
-  return [
-    sym("__xa_contract_assert"),
-    pred,
-    ("Contract violation: " + (who + (" binder " + (al_str(nm) + " failed refinement check"))))
-  ];
-}
-
-/**
- * Rewrites one parallel `let`/`par-let` binding list, checking each refined binding inside its own initializer
- * expression `(let (((nm Base) init)) (__xa_contract_assert ...) nm)` so parallel sibling bindings cannot
- * capture top-level function calls in the refinement predicate. Returns `(rewritten-bnds . changed-p)`.
- */
-export function xaRefRwLetBnds(bnds: unknown, who: unknown, rtab: unknown, tnames: unknown, bacc: unknown, chg: unknown): unknown {
-  if ((pairp(bnds) === null)) {
-    return cons(reverse(bacc), chg);
-  } else {
-    const b = head(bnds);
-    if ((pairp(b) &&
-      al_truthy(xaProperListP(b)) &&
-      al_equal(xaListLen(b), 2n) &&
-      pairp(head(b)) &&
-      al_truthy(xaProperListP(head(b))) &&
-      al_equal(xaListLen(head(b)), 2n) &&
-      symbolp(head(head(b))) &&
-      (!(head(head(b)) === null)))) {
-      const nm = head(head(b));
-      const r = xaRefTypePred(nth(1n, head(b)), nm, rtab, tnames, null, who);
-      if ((r === null)) {
-        return xaRefRwLetBnds(tail(bnds), who, rtab, tnames, cons(b, bacc), chg);
-      } else {
-        const wrapped = [sym("let"), [[[nm, head(r)], nth(1n, b)]], xaRefMkAssert(tail(r), who, nm), nm];
-        return xaRefRwLetBnds(tail(bnds), who, rtab, tnames, cons([[nm, head(r)], wrapped], bacc), true);
-      }
-    } else {
-      return xaRefRwLetBnds(tail(bnds), who, rtab, tnames, cons(b, bacc), chg);
-    }
-  }
-}
-
-/**
- * Wraps sequential `let*` bindings from right to left so each refined binder's assertion runs immediately after
- * its own binding, before any subsequent initializer can read it.
- */
-export function xaRefFoldLetstar(rbnds: unknown, body: unknown, rtab: unknown, tnames: unknown): unknown {
-  if ((rbnds === null)) {
-    return body;
-  } else {
-    const b = head(rbnds);
-    const g = (
-      (pairp(b) &&
-        al_truthy(xaProperListP(b)) &&
-        al_equal(xaListLen(b), 2n) &&
-        pairp(head(b)) &&
-        al_truthy(xaProperListP(head(b))) &&
-        al_equal(xaListLen(head(b)), 2n) &&
-        symbolp(head(head(b))) &&
-        (!(head(head(b)) === null)))
-        ? (() => {
-          const nm = head(head(b));
-          const r = xaRefTypePred(nth(1n, head(b)), nm, rtab, tnames, null, "let*");
-          if ((r === null)) {
-            return null;
-          } else {
-            return cons([[nm, head(r)], nth(1n, b)], xaRefMkAssert(tail(r), "let*", nm));
-          }
-        })()
-        : null
-    );
-    const nb = ((g === null) ? b : head(g));
-    const nbody = (
-      (g === null)
-        ? [cons(sym("let"), cons([nb], body))]
-        : [cons(sym("let"), cons([nb], cons(tail(g), body)))]
-    );
-    return xaRefFoldLetstar(tail(rbnds), nbody, rtab, tnames);
-  }
-}
-
-/** Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim. */
-export function xaRefRwLetForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown): unknown {
-  if (((xaProperListP(node) === null) ||
-    (xaListLen(node) < 3n) ||
-    (pairp(nth(1n, node)) === null) ||
-    (xaProperListP(nth(1n, node)) === null))) {
-    return node;
-  } else {
-    const r = xaRefRwLetBnds(nth(1n, node), hn, rtab, tnames, null, null);
-    if ((tail(r) === null)) {
-      return node;
-    } else if (al_equal(hn, "let*")) {
-      return head(xaRefFoldLetstar(reverse(nth(1n, node)), tail(tail(node)), rtab, tnames));
-    } else {
-      return cons(head(node), cons(head(r), tail(tail(node))));
-    }
-  }
-}
-
-/** Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`. */
-export function xaRefRwBindVars(vars: unknown, who: unknown, rtab: unknown, tnames: unknown, vacc: unknown, gacc: unknown): unknown {
-  if ((pairp(vars) === null)) {
-    return cons(reverse(vacc), reverse(gacc));
-  } else {
-    const v = head(vars);
-    if ((pairp(v) &&
-      al_truthy(xaProperListP(v)) &&
-      al_equal(xaListLen(v), 2n) &&
-      symbolp(head(v)) &&
-      (!(head(v) === null)))) {
-      const nm = head(v);
-      const r = xaRefTypePred(nth(1n, v), nm, rtab, tnames, null, who);
-      if ((r === null)) {
-        return xaRefRwBindVars(tail(vars), who, rtab, tnames, cons(v, vacc), gacc);
-      } else {
-        return xaRefRwBindVars(tail(vars), who, rtab, tnames, cons([nm, head(r)], vacc), cons(xaRefMkAssert(tail(r), who, nm), gacc));
-      }
-    } else {
-      return xaRefRwBindVars(tail(vars), who, rtab, tnames, cons(v, vacc), gacc);
-    }
-  }
-}
-
-/** Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim. */
-export function xaRefRwBindForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown): unknown {
-  if (((xaProperListP(node) === null) ||
-    (xaListLen(node) < 4n) ||
-    (pairp(nth(1n, node)) === null) ||
-    (xaProperListP(nth(1n, node)) === null))) {
-    return node;
-  } else {
-    const r = xaRefRwBindVars(nth(1n, node), hn, rtab, tnames, null, null);
-    if ((tail(r) === null)) {
-      return node;
-    } else {
-      return cons(head(node), cons(head(r), cons(nth(2n, node), xaAppendFast(tail(r), tail(tail(tail(node)))))));
-    }
-  }
-}
-
-/**
- * Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
- * own children are done, so guards this pass synthesizes are never walked again.
+ * Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
+ * this pass synthesizes is never walked again.
  */
 export function xaRefLamFix(node: unknown, rtab: unknown, tnames: unknown): unknown {
   if (al_truthy(xaRefLamFormP(node))) {
     return xaRefRwLam(node, rtab, tnames);
-  } else if ((pairp(node) && symbolp(head(node)))) {
-    const hn = xaRefLow(head(node));
-    if (al_truthy(xaStrIn(hn, "let", "let*", "par-let"))) {
-      return xaRefRwLetForm(node, hn, rtab, tnames);
-    } else if (al_truthy(xaStrIn(hn, "bind", "mv-let"))) {
-      return xaRefRwBindForm(node, hn, rtab, tnames);
-    } else {
-      return node;
-    }
   } else {
     return node;
   }
 }
 
-/**
- * Explicit-stack post-order walk rewriting every `lambda` and refined `let`/`bind` reachable in an expression
- * tree, skipping quoted and quasiquoted data/templates.
- */
+/** Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data. */
 export function xaRefLamEval(x: unknown, rtab: unknown, tnames: unknown, kstk: unknown): unknown {
   if ((pairp(x) === null)) {
     return xaRefLamCont(x, rtab, tnames, kstk);
-  } else if ((symbolp(head(x)) && al_truthy(xaStrIn(xaRefLow(head(x)), "quote", "quasiquote")))) {
+  } else if ((symbolp(head(x)) && al_equal(xaRefLow(head(x)), "quote"))) {
     return xaRefLamCont(x, rtab, tnames, kstk);
   } else {
     return xaRefLamEval(head(x), rtab, tnames, cons([0n, tail(x)], kstk));
@@ -1320,7 +1084,7 @@ export function xaRefLamRefinedP(stk: unknown): unknown {
     const x = head(stk);
     const rem = tail(stk);
     const hs = xaRefLow2(head(x));
-    if (al_truthy(xaStrIn(hs, "quote", "quasiquote"))) {
+    if (al_equal(hs, "quote")) {
       return xaRefLamRefinedP(rem);
     } else if ((al_equal(hs, "lambda") &&
       pairp(tail(x)) &&
@@ -1449,32 +1213,24 @@ export function xaRefRwMemberDef(f: unknown, rtab: unknown, tnames: unknown): un
   const ctx = (xaRefLow(head(f)) + (" " + al_str(xaDefHdrName(hdr))));
   const nps = xaRefRwBinders(nth(2n, f), rtab, tnames, tpset, ctx, null);
   const sig = xaSplitDefunSig(tail(tail(tail(f))));
-  const hasret = nth(0n, sig);
-  const rawret = (al_truthy(hasret) ? nth(1n, sig) : null);
-  const isvals = (al_truthy(hasret) ? xaRefValuesRetP(rawret) : null);
-  const vr = (
-    al_truthy(isvals)
-      ? xaRefRwValuesSlots(tail(rawret), 0n, rtab, tnames, tpset, ctx, null, null)
-      : null
-  );
-  const nr = ((al_truthy(hasret) && (isvals === null)) ? xaRefRwRet(rawret, rtab, tnames, tpset, ctx) : null);
+  const rawret = (al_truthy(nth(0n, sig)) ? nth(1n, sig) : null);
+  const nr = (al_truthy(nth(0n, sig)) ? xaRefRwRet(rawret, rtab, tnames, tpset, ctx) : null);
   const refined = (
-    al_truthy(hasret)
+    al_truthy(nth(0n, sig))
       ? (
-        (isvals === null)
-          ? (
-            (al_equal(nr, rawret) === null)
-              ? (pairp(nr) ? (al_truthy(xaProperListP(nr)) ? al_equal(xaListLen(nr), 2n) : null) : null)
-              : null
-          )
+        (al_equal(nr, rawret) === null)
+          ? (pairp(nr) ? (al_truthy(xaProperListP(nr)) ? al_equal(xaListLen(nr), 2n) : null) : null)
           : null
       )
       : null
   );
-  const body = ((al_truthy(isvals) && (!(tail(vr) === null))) ? xaAppendFast(tail(vr), nth(4n, sig)) : (al_truthy(refined) ? cons([sym("ensures"), nth(1n, nr)], nth(4n, sig)) : nth(4n, sig)));
+  const body = (al_truthy(refined) ? cons([sym("ensures"), nth(1n, nr)], nth(4n, sig)) : nth(4n, sig));
   const withcap = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), body) : body);
-  const nret = (al_truthy(isvals) ? head(vr) : (al_truthy(refined) ? head(nr) : rawret));
-  const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(nret, withcap)) : withcap);
+  const nrest = (
+    al_truthy(nth(0n, sig))
+      ? cons(sym("->"), cons((al_truthy(refined) ? head(nr) : rawret), withcap))
+      : withcap
+  );
   return cons(head(f), cons(hdr, cons(nps, nrest)));
 }
 
@@ -1744,76 +1500,6 @@ export function xaTaSubEff(eff: unknown, submap: unknown): unknown {
     } else {
       throw new Error("Type error: a type alias effect parameter needs an effect argument");
     }
-  }
-}
-
-/** Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker. */
-export function xaRefHasAssertP(stk: unknown): unknown {
-  if ((stk === null)) {
-    return null;
-  } else if ((pairp(head(stk)) === null)) {
-    return xaRefHasAssertP(tail(stk));
-  } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if ((symbolp(head(x)) && al_truthy(xaStrIn(xaRefLow(head(x)), "quote", "quasiquote")))) {
-      return xaRefHasAssertP(rem);
-    } else if ((symbolp(head(x)) && al_equal(al_str(head(x)), "__xa_contract_assert"))) {
-      return true;
-    } else {
-      return xaRefHasAssertP(cons(head(x), cons(tail(x), rem)));
-    }
-  }
-}
-
-/**
- * Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
- * `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
- */
-export function xaRefLowerAssertEv(x: unknown, checkP: unknown, kstk: unknown): unknown {
-  if ((pairp(x) === null)) {
-    return xaRefLowerAssertCont(x, checkP, kstk);
-  } else if ((symbolp(head(x)) && al_truthy(xaStrIn(xaRefLow(head(x)), "quote", "quasiquote")))) {
-    return xaRefLowerAssertCont(x, checkP, kstk);
-  } else {
-    return xaRefLowerAssertEv(head(x), checkP, cons([0n, tail(x)], kstk));
-  }
-}
-
-/** Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` nodes. */
-export function xaRefLowerAssertCont(val: unknown, checkP: unknown, kstk: unknown): unknown {
-  if ((kstk === null)) {
-    return val;
-  } else {
-    const fr = head(kstk);
-    const rem = tail(kstk);
-    if (al_equal(head(fr), 0n)) {
-      return xaRefLowerAssertEv(nth(1n, fr), checkP, cons([1n, val], rem));
-    } else {
-      const node = cons(nth(1n, fr), val);
-      const out = (
-        (symbolp(head(node)) &&
-          al_equal(al_str(head(node)), "__xa_contract_assert") &&
-          pairp(tail(node)) &&
-          pairp(tail(tail(node))))
-          ? (
-            al_truthy(checkP)
-              ? [sym("if"), nth(1n, node), null, [sym("__xa_contract_fail"), nth(2n, node)]]
-              : null
-          )
-          : node
-      );
-      return xaRefLowerAssertCont(out, checkP, rem);
-    }
-  }
-}
-
-/** Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one. */
-export function xaRefLowerAsserts(x: unknown, checkP: unknown): unknown {
-  if (al_truthy(xaRefHasAssertP([x]))) {
-    return xaRefLowerAssertEv(x, checkP, null);
-  } else {
-    return x;
   }
 }
 

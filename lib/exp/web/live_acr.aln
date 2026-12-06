@@ -435,57 +435,40 @@
     (let ((r (xa-try (lambda () -> bool (progn (send spid ev) t)))))
       (and (vecp r) (eq (at r 0) 'ok))))
 
-  ;; Per-commit constants of one fan-out pass, built once per CdcPublish instead of once per slot: the shared
-  ;; CdcBatch event, the batch's shard, tx and prev-tx, the table capacity, and the slot-0 indexes of the shard
-  ;; column's last-sent row and of the credits row (slot s adds s to both).
-  (struct CdcFan
-    (ev CdcEvent)
-    (sh i64)
-    (tx i64)
-    (prev i64)
-    (cap i64)
-    (ls0 i64)
-    (cr0 i64))
-
-  ;; Fan-out constants for batch b over shard column k of a table with capacity cap.
-  (def- make-fan ((b DbCommitBatch) (k i64) (cap i64)) -> CdcFan
-    (make-cdcfan (CdcBatch b) (dbcommitbatch-shard b) (dbcommitbatch-tx b) (dbcommitbatch-prev-tx b) cap
-      (col-at cap k 0 0) (fx+ 1 cap)))
-
   ;; Deliver one batch to slot s in place, enforcing monotonic tx AND prev-tx contiguity (even from ls = 0);
   ;; non-contiguous batches or exhausted credits raise one sticky CdcGap, and a failed send marks the slot dead.
-  (def- fan-slot ((s i64) (f CdcFan) (st !i64-vec) (p (pid CdcEvent))) -> !i64-vec (!actors !try)
-    (let* ((cap (cdcfan-cap f))
-           (tx (cdcfan-tx f))
-           (i-ls (fx+ (cdcfan-ls0 f) s))
-           (i-cr (fx+ (cdcfan-cr0 f) s))
+  (def- fan-slot ((s i64) (k i64) (b DbCommitBatch) (ev CdcEvent) (cap i64) (st !i64-vec) (p (pid CdcEvent)))
+    -> !i64-vec (!actors !try)
+    (let* ((sh (dbcommitbatch-shard b))
+           (tx (dbcommitbatch-tx b))
+           (i-ls (col-at cap k 0 s))
+           (i-cr (fx+ (fx+ 1 cap) s))
            (ls (i64-vec-ref st i-ls))
            (gp (not (fx= (i64-vec-ref st (fx+ i-ls cap)) 0)))
            (gt (i64-vec-ref st (fx+ i-ls (fx* 2 cap))))
            (cr (i64-vec-ref st i-cr)))
       (cond
         ((fx<= tx ls) st)
-        ((or gp (not (fx= (cdcfan-prev f) ls)) (fx<= cr 0))
+        ((or gp (not (fx= (dbcommitbatch-prev-tx b) ls)) (fx<= cr 0))
          (let ((tgt (if (fx> tx gt) tx gt)))
            (cond
              (gp (i64-vec-set st (fx+ i-ls (fx* 2 cap)) tgt))
-             ((safe-send-cdc p (CdcGap (cdcfan-sh f) ls tgt)) (set-gap st cap i-ls 1 tgt tgt))
+             ((safe-send-cdc p (CdcGap sh ls tgt)) (set-gap st cap i-ls 1 tgt tgt))
              (t (mark-dead st i-cr)))))
-        ((safe-send-cdc p (cdcfan-ev f))
+        ((safe-send-cdc p ev)
          (let (((s1 !i64-vec) (i64-vec-set st i-cr (fx- cr 1))))
            (i64-vec-set s1 i-ls tx)))
         (t (mark-dead st i-cr)))))
 
-  ;; Fan one commit out over dense slots [s, n) with the pass constants f, then reap dead slots and resume the loop.
-  ;; Every slot is sent the same CdcBatch value f carries.
-  (def- fanout ((s i64) (n i64) (f CdcFan) (ix CdcIx) (st !i64-vec) (spids (pvec (? (pid CdcEvent)))))
-    -> bool (!actors !try)
-    (if (fx>= s n)
+  ;; Fan one commit out over dense slots [s, n) of shard column k, then reap dead slots and resume the loop.
+  (def- fanout ((s i64) (k i64) (b DbCommitBatch) (ev CdcEvent) (ix CdcIx) (st !i64-vec)
+                (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
+    (if (fx>= s (cdcix-n ix))
       (cdc-reap 0 ix st spids)
       (let ((p (pvec-ref spids s)))
         (if (null p)
-          (fanout (fx+ s 1) n f ix st spids)
-          (fanout (fx+ s 1) n f ix (fan-slot s f st p) spids)))))
+          (fanout (fx+ s 1) k b ev ix st spids)
+          (fanout (fx+ s 1) k b ev ix (fan-slot s k b ev (cdcix-cap ix) st p) spids)))))
 
   ;; Watermark-sweep slot s: re-advertise CdcGap whenever the required target exceeds gap-adv (zero stuck resync!).
   (def- sweep-slot ((s i64) (k i64) (sh i64) (head-tx i64) (cap i64) (st !i64-vec) (p (pid CdcEvent)))
@@ -577,7 +560,7 @@
                   (cdcix-nxt ix0))))
       (if (null b)
         (sweep 0 k sh head-tx ix1 s1 spids)
-        (fanout 0 (cdcix-n ix1) (make-fan b k (cdcix-cap ix1)) ix1 s1 spids))))
+        (fanout 0 k b (CdcBatch b) ix1 s1 spids))))
 
   ;; Index after evicting column v: its shard leaves the column map, the shard's cells m become its saved cells, and
   ;; the eviction pointer advances.
@@ -676,7 +659,7 @@
        (let ((k (get-or (cdcix-shs ix) (dbcommitbatch-shard b) -1)))
          (if (fx< k 0)
            (cdc-open-col (dbcommitbatch-shard b) b 0 ix st spids)
-           (fanout 0 (cdcix-n ix) (make-fan b k (cdcix-cap ix)) ix st spids))))
+           (fanout 0 k b (CdcBatch b) ix st spids))))
       ((CdcAckCredits sid caller add-c)
        (let* ((slot (get-or (cdcix-idx ix) sid -1))
               (p (if (fx< slot 0) nil (pvec-ref spids slot))))

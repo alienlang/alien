@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; vec-make must not replicate a `!T` fill: every slot would alias one unique handle, so a later in-place update
-;; through any alias would be visible through all the others.
-(def- f () -> (vec any)
-  (let (((u (!vec i64)) (vec 1 2))) (vec-make 3 u)))
-(def main () (f))

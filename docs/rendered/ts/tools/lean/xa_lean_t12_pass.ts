@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 90 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -240,6 +240,8 @@ function xalT12ResolveRefine(ty: unknown, amap: ReadonlyMap<unknown, unknown>, t
     const own = tail(tail(ty));
     if (active.has(base)) {
       return xalT12Err(("Type error: cyclic refinement type alias involving " + al_str(base)));
+    } else if (al_eq(base, binder)) {
+      return xalT12Err(("Type error: refinement type alias " + al_str(base) + " refines itself; its base may not be its own name"));
     } else if ((amap.has(base) && al_eq(head(amap.get(base)), sym("refine")))) {
       const inner = xalT12ResolveRefine(tail(amap.get(base)), amap, tmap, mapPut(active, base, true), al_wrap((depth - 1n)));
       if ((head(inner) === null)) {
@@ -313,30 +315,6 @@ function xalT12RwType(ty: unknown, subject: unknown, amap: ReadonlyMap<unknown, 
         sym("ok"),
         head(tail(r)),
         xalT12Conj(xalT12SubstList(tail(tail(r)), head(tail(tail(al))), subject, null))
-      ];
-    }
-  } else if ((pairp(ty) &&
-    al_truthy(xalProperListP(ty)) &&
-    (xalProperListLen(ty) === 2n) &&
-    symbolp(head(ty)) &&
-    al_equal(stringDowncase(al_str(head(ty))), "?") &&
-    (!(xalT12LookupAlias(head(tail(ty)), amap, tmap) === null)) &&
-    al_eq(head(xalT12LookupAlias(head(tail(ty)), amap, tmap)), sym("refine")))) {
-    const inner = head(tail(ty));
-    const ial = xalT12LookupAlias(inner, amap, tmap);
-    const r = xalT12ResolveRefine(tail(ial), amap, tmap, mapPut(new Map(), inner, true), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
-    } else {
-      return [
-        sym("ok"),
-        [sym("?"), head(tail(r))],
-        [
-          sym("if"),
-          [sym("null"), subject],
-          true,
-          xalT12Conj(xalT12SubstList(tail(tail(r)), head(tail(tail(ial))), subject, null))
-        ]
       ];
     }
   } else if ((!(xalT12SymsetKind(ty) === null))) {
@@ -425,26 +403,6 @@ function xalT12RwFieldType(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tma
       return [null, tail(r)];
     } else {
       return [sym("ok"), head(tail(r)), head(tail(tail(al))), tail(tail(r))];
-    }
-  } else if ((pairp(ty) &&
-    al_truthy(xalProperListP(ty)) &&
-    (xalProperListLen(ty) === 2n) &&
-    symbolp(head(ty)) &&
-    al_equal(stringDowncase(al_str(head(ty))), "?") &&
-    (!(xalT12LookupAlias(head(tail(ty)), amap, tmap) === null)) &&
-    al_eq(head(xalT12LookupAlias(head(tail(ty)), amap, tmap)), sym("refine")))) {
-    const inner = head(tail(ty));
-    const ial = xalT12LookupAlias(inner, amap, tmap);
-    const r = xalT12ResolveRefine(tail(ial), amap, tmap, mapPut(new Map(), inner, true), 32n);
-    if ((head(r) === null)) {
-      return [null, tail(r)];
-    } else {
-      return [
-        sym("ok"),
-        [sym("?"), head(tail(r))],
-        head(tail(tail(ial))),
-        [[sym("if"), [sym("null"), head(tail(tail(ial)))], true, xalT12Conj(tail(tail(r)))]]
-      ];
     }
   } else if ((!(xalT12SymsetKind(ty) === null))) {
     return [sym("ok"), ty, b, [xalT12SymsetFact(xalT12SymsetMembers(xalT12SymsetKind(ty)), b, null)]];
@@ -1140,15 +1098,12 @@ function xalT12FirstUncovered(members: unknown, seen: ReadonlyMap<string, boolea
 }
 
 /**
- * Checks one `case` whose scrutinee is a symbol-kinded local: a closed union must be covered by its arms
- * or by a catch-all, and a plain `sym` scrutinee always needs a catch-all. A narrowed closed union (`inf` = t)
- * stays open under a catch-all while enforcing exact coverage without one.
+ * Checks one `case` whose scrutinee is a symbol-kinded parameter: a closed union must be covered
+ * by its arms or by a catch-all, and a plain `sym` scrutinee always needs a catch-all.
  */
 // local
-function xalT12CheckOneCase(e: unknown, members: unknown, closed: boolean, inf: boolean): string | null {
-  const hasdef = xalT12CaseHasDefaultP(tail(tail(e)));
-  const strictKeys = (al_truthy(closed) ? al_bool((!(al_truthy(hasdef) && al_truthy(inf)))) : null);
-  const r = xalT12CaseArms(tail(tail(e)), members, strictKeys, new Map(), null);
+function xalT12CheckOneCase(e: unknown, members: unknown, closed: boolean): string | null {
+  const r = xalT12CaseArms(tail(tail(e)), members, closed, new Map(), null);
   if ((head(r) === null)) {
     return tail(r);
   } else if (al_truthy(tail(tail(r)))) {
@@ -1165,227 +1120,23 @@ function xalT12CheckOneCase(e: unknown, members: unknown, closed: boolean, inf: 
   }
 }
 
-/** True when any clause of a `case` form is a `t`/`else` catch-all. */
+/** Validates every `case` in a body whose scrutinee is a parameter of symbol or closed-union kind. */
 // local
-function xalT12CaseHasDefaultP(cls: unknown): boolean {
-  if ((!pairp(cls))) {
-    return null;
-  } else if ((pairp(head(cls)) && (al_eq(head(head(cls)), true) || al_eq(head(head(cls)), sym("else"))))) {
-    return true;
-  } else {
-    return xalT12CaseHasDefaultP(tail(cls));
-  }
-}
-
-/** Narrows `symof` (mapping local -> `(vec closed-p members inf-p)`) under a branch condition and polarity. */
-// local
-function xalT12NarrowSymof(condE: unknown, pol: boolean, symof: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
-  if ((!(pairp(condE) && al_truthy(xalProperListP(condE)) && symbolp(head(condE))))) {
-    return symof;
-  } else {
-    const hd = head(condE);
-    const args = tail(condE);
-    const n = xalProperListLen(tail(condE));
-    if ((al_eq(hd, sym("not")) && (n === 1n))) {
-      return xalT12NarrowSymof(head(args), al_bool((!al_truthy(pol))), symof);
-    } else if ((al_eq(hd, sym("and")) && al_truthy(pol))) {
-      return xalT12NarrowSymofList(args, true, symof);
-    } else if ((al_eq(hd, sym("or")) && (!al_truthy(pol)))) {
-      return xalT12NarrowSymofList(args, null, symof);
-    } else if (((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) && (n === 2n))) {
-      const a = nth(0n, args);
-      const b = nth(1n, args);
-      const an = xalT12SymlitName(a);
-      const bn = xalT12SymlitName(b);
-      const v = ((symbolp(a) && (!(bn === null))) ? a : ((symbolp(b) && (!(an === null))) ? b : null));
-      const nm = ((an === null) ? bn : an);
-      if (((v === null) || (nm === null) || (!symof.has(v)))) {
-        return symof;
-      } else {
-        const ent = symof.get(v);
-        if ((al_at(ent, 0n) === null)) {
-          if (al_truthy(pol)) {
-            return mapPut(symof, v, [true, [nm], true]);
-          } else {
-            return symof;
-          }
-        } else {
-          const ms = al_at(ent, 1n);
-          if (al_truthy(pol)) {
-            if (al_truthy(xalT12MemberP(nm, ms))) {
-              return mapPut(symof, v, [true, [nm], true]);
-            } else {
-              return symof;
-            }
-          } else {
-            const rest = xalT12DropMember(nm, ms, null);
-            if ((rest === null)) {
-              return symof;
-            } else {
-              return mapPut(symof, v, [true, rest, true]);
-            }
-          }
-        }
-      }
-    } else {
-      return symof;
-    }
-  }
-}
-
-/** Folds `xal-t12-narrow-symof` across a list of conjuncts or negated disjuncts. */
-// local
-function xalT12NarrowSymofList(cs: unknown, pol: boolean, symof: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
-  if ((!pairp(cs))) {
-    return symof;
-  } else {
-    return xalT12NarrowSymofList(tail(cs), pol, xalT12NarrowSymof(head(cs), pol, symof));
-  }
-}
-
-/** Walks an expression list validating every `case` with flow-sensitive `symof` narrowing. */
-// local
-function xalT12CheckCasesList(es: unknown, symof: ReadonlyMap<unknown, unknown>): string | null {
-  if ((!pairp(es))) {
+function xalT12CheckCases(nodes: readonly unknown[], symof: ReadonlyMap<unknown, unknown>): string | null {
+  if ((nodes === null)) {
     return null;
   } else {
-    const m = xalT12CheckCasesExpr(head(es), symof);
-    if ((m === null)) {
-      return xalT12CheckCasesList(tail(es), symof);
+    const e = head(nodes);
+    if ((!(al_truthy(xalT12CaseFormP(e)) && symbolp(head(tail(e))) && symof.has(head(tail(e)))))) {
+      return xalT12CheckCases(tail(nodes), symof);
     } else {
-      return m;
-    }
-  }
-}
-
-/** Walks `cond` clauses sequentially, propagating negated test narrowings to subsequent clauses. */
-// local
-function xalT12CheckCasesCond(cls: unknown, symof: ReadonlyMap<unknown, unknown>): string | null {
-  if ((!pairp(cls))) {
-    return null;
-  } else {
-    const cl = head(cls);
-    if ((!pairp(cl))) {
-      return xalT12CheckCasesCond(tail(cls), symof);
-    } else {
-      const test = head(cl);
-      const m1 = xalT12CheckCasesExpr(test, symof);
-      if ((!(m1 === null))) {
-        return m1;
+      const ent = symof.get(head(tail(e)));
+      const msg = xalT12CheckOneCase(e, tail(ent), head(ent));
+      if ((msg === null)) {
+        return xalT12CheckCases(tail(nodes), symof);
       } else {
-        const m2 = xalT12CheckCasesList(tail(cl), xalT12NarrowSymof(test, true, symof));
-        if ((!(m2 === null))) {
-          return m2;
-        } else {
-          return xalT12CheckCasesCond(tail(cls), xalT12NarrowSymof(test, null, symof));
-        }
+        return msg;
       }
-    }
-  }
-}
-
-/** Walks `case` clause bodies without descending into datum key lists. */
-// local
-function xalT12CheckCasesCls(cls: unknown, symof: ReadonlyMap<unknown, unknown>): string | null {
-  if ((!pairp(cls))) {
-    return null;
-  } else {
-    const cl = head(cls);
-    if ((pairp(cl) && pairp(tail(cl)))) {
-      const m = xalT12CheckCasesList(tail(cl), symof);
-      if ((m === null)) {
-        return xalT12CheckCasesCls(tail(cls), symof);
-      } else {
-        return m;
-      }
-    } else {
-      return xalT12CheckCasesCls(tail(cls), symof);
-    }
-  }
-}
-
-/** Walks `match` clause guards and bodies, skipping patterns. */
-// local
-function xalT12CheckCasesMatch(cls: unknown, symof: ReadonlyMap<unknown, unknown>): string | null {
-  if ((!pairp(cls))) {
-    return null;
-  } else {
-    const sr = xalSplitMatchClause(head(cls));
-    if ((al_at(sr, 0n) === null)) {
-      return xalT12CheckCasesMatch(tail(cls), symof);
-    } else {
-      const m1 = (al_truthy(al_at(sr, 2n)) ? xalT12CheckCasesExpr(al_at(sr, 3n), symof) : null);
-      if ((!(m1 === null))) {
-        return m1;
-      } else {
-        const m2 = xalT12CheckCasesList(al_at(sr, 4n), symof);
-        if ((m2 === null)) {
-          return xalT12CheckCasesMatch(tail(cls), symof);
-        } else {
-          return m2;
-        }
-      }
-    }
-  }
-}
-
-/** Flow-sensitive `case` audit over one expression, narrowing `symof` across `if`, `cond`, `and` and `or`. */
-// local
-function xalT12CheckCasesExpr(e: unknown, symof: ReadonlyMap<unknown, unknown>): string | null {
-  if ((!(pairp(e) && al_truthy(xalProperListP(e))))) {
-    return null;
-  } else {
-    const hd = head(e);
-    const args = tail(e);
-    if ((!symbolp(hd))) {
-      return xalT12CheckCasesList(e, symof);
-    } else if (al_eq(hd, sym("quote"))) {
-      return null;
-    } else if ((al_eq(hd, sym("if")) && (xalProperListLen(args) >= 2n))) {
-      const c = nth(0n, args);
-      const m1 = xalT12CheckCasesExpr(c, symof);
-      if ((!(m1 === null))) {
-        return m1;
-      } else {
-        const m2 = xalT12CheckCasesExpr(nth(1n, args), xalT12NarrowSymof(c, true, symof));
-        if ((!(m2 === null))) {
-          return m2;
-        } else if ((xalProperListLen(args) >= 3n)) {
-          return xalT12CheckCasesExpr(nth(2n, args), xalT12NarrowSymof(c, null, symof));
-        } else {
-          return null;
-        }
-      }
-    } else if (al_eq(hd, sym("cond"))) {
-      return xalT12CheckCasesCond(args, symof);
-    } else if (al_truthy(xalT12CaseFormP(e))) {
-      const m1 = xalT12CheckCasesExpr(head(tail(e)), symof);
-      if ((!(m1 === null))) {
-        return m1;
-      } else {
-        const m2 = (
-          (symbolp(head(tail(e))) && symof.has(head(tail(e))))
-            ? (() => {
-              const ent = symof.get(head(tail(e)));
-              return xalT12CheckOneCase(e, al_at(ent, 1n), al_at(ent, 0n), al_at(ent, 2n));
-            })()
-            : null
-        );
-        if ((!(m2 === null))) {
-          return m2;
-        } else {
-          return xalT12CheckCasesCls(tail(tail(e)), symof);
-        }
-      }
-    } else if (al_truthy(xalT12MatchFormP(e))) {
-      const m1 = xalT12CheckCasesExpr(head(tail(e)), symof);
-      if ((m1 === null)) {
-        return xalT12CheckCasesMatch(tail(tail(e)), symof);
-      } else {
-        return m1;
-      }
-    } else {
-      return xalT12CheckCasesList(args, symof);
     }
   }
 }
@@ -1505,8 +1256,8 @@ function xalT12TypeEnv(names: unknown, types: unknown, acc: ReadonlyMap<unknown,
 }
 
 /**
- * Resolves one parameter's symbol-kind entry: `(vec t members nil)` for a closed singleton symbol
- * union, `(vec nil nil nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
+ * Resolves one parameter's symbol-kind entry: `(t . members)` for a closed singleton symbol
+ * union, `(nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
  */
 // local
 function xalT12SymEntry(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: unknown): unknown {
@@ -1514,14 +1265,14 @@ function xalT12SymEntry(ty: unknown, amap: ReadonlyMap<unknown, unknown>, tmap: 
   const eff = (((!(al === null)) && al_eq(head(al), sym("symset"))) ? tail(al) : ty);
   const k = xalT12SymsetKind(eff);
   if ((!(k === null))) {
-    return [true, xalT12SymsetMembers(k), null];
+    return cons(true, xalT12SymsetMembers(k));
   } else if ((symbolp(ty) &&
     (!(ty === null)) &&
     al_truthy((() => {
       const s = xalUnbangTypeStr(ty);
       return (al_equal(s, "sym") || al_equal(s, "symbol"));
     })()))) {
-    return [null, null, null];
+    return cons(null, null);
   } else {
     return null;
   }
@@ -1563,12 +1314,12 @@ function xalT12ContractForms(kw: string, xs: unknown, acc: readonly unknown[]): 
 }
 
 /**
- * Runs the three body audits of one function: flow-sensitive `case` well-formedness over symbol scrutinees,
+ * Runs the three body audits of one function: `case` well-formedness over symbol scrutinees,
  * the raw positional write guard, and static call-site length agreement.
  */
 // local
-function xalT12BodyAudits(bforms: unknown, nodes: readonly unknown[], symof: ReadonlyMap<unknown, unknown>, tyof: ReadonlyMap<unknown, unknown>, decls: ReadonlyMap<unknown, boolean>, lvsigs: ReadonlyMap<unknown, unknown>, tparams: unknown, denv: ReadonlyMap<unknown, unknown>): string | null {
-  const m1 = xalT12CheckCasesList(bforms, symof);
+function xalT12BodyAudits(nodes: readonly unknown[], symof: ReadonlyMap<unknown, unknown>, tyof: ReadonlyMap<unknown, unknown>, decls: ReadonlyMap<unknown, boolean>, lvsigs: ReadonlyMap<unknown, unknown>, tparams: unknown, denv: ReadonlyMap<unknown, unknown>): string | null {
+  const m1 = xalT12CheckCases(nodes, symof);
   if ((!(m1 === null))) {
     return m1;
   } else {
@@ -1638,7 +1389,7 @@ function xalT12RwDefunIn(f: unknown, hr: unknown, praw: unknown, tparams: unknow
     const tyof = xalT12ScopeEnv(xalT12TypeEnv(names, types, new Map()), counts, als, 4n);
     const denv = xalT12ScopeEnv(xalT12DeclEnv(names, types, new Map()), counts, als, 4n);
     const symof = xalT12ScopeEnv(xalT12SymEnv(names, types, amap, tmap, new Map()), counts, als, 4n);
-    const audit = xalT12BodyAudits(bforms, nodes, symof, tyof, decls, lvsigs, tparams, denv);
+    const audit = xalT12BodyAudits(nodes, symof, tyof, decls, lvsigs, tparams, denv);
     const ctor = ((audit === null) ? xalT12CollectCtorEns(nodes, crefs, pset, null) : cons(true, null));
     if ((!(audit === null))) {
       return xalT12Err(audit);
@@ -2014,8 +1765,8 @@ function xalT12ScopeEnvLoop(env: ReadonlyMap<unknown, unknown>, als: ReadonlyMap
 }
 
 /**
- * Names a refinement binder may not shadow: declared nominal `struct`/`data` names plus every
- * `data` variant name. Type aliases are per-declaration and do not block binders in sibling aliases.
+ * Names a refinement binder may not shadow: every declared type, struct and ADT name plus every
+ * data variant name.  Builtin operations are tested separately, from the operator tables.
  */
 // local
 function xalT12CollectBlocked(forms: unknown, acc: ReadonlyMap<unknown, boolean>): ReadonlyMap<unknown, boolean> {
@@ -2025,7 +1776,10 @@ function xalT12CollectBlocked(forms: unknown, acc: ReadonlyMap<unknown, boolean>
     const f = head(forms);
     const hn = xalT12HeadName(f);
     if ((!((xalProperListLen(f) >= 2n) &&
-      (al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))))) {
+      (al_equal(hn, "type") ||
+        al_equal(hn, "struct") ||
+        al_equal(hn, "defstruct") ||
+        al_equal(hn, "data"))))) {
       return xalT12CollectBlocked(tail(forms), acc);
     } else {
       const hdr = xalParseTypeHeader(head(tail(f)));

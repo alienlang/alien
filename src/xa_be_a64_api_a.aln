@@ -375,8 +375,7 @@
       fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-      v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
-      v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
+      v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
       v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
      t)
@@ -669,8 +668,7 @@
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-        v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
-        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+        v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        ins)
       (mov-rr
@@ -704,7 +702,7 @@
       ((and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
        (list op (xa-be-a64-rcs-r (nth 1 ins) remap-m) (xa-be-a64-rcs-r (nth 2 ins) remap-m) (nth 3 ins) (nth 4 ins)))
       ((add-r sub-r adds-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r
-        mul smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
+        mul smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32
         stlxr-x stlxr-w stlxr-h stlxr-b
         casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
         swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
@@ -763,8 +761,7 @@
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-        v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
-        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+        v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        nil)
       ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 add-ext sub-ext)

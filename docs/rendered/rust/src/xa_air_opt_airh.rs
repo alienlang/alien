@@ -451,7 +451,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_vec_make")) {
         vec!["kind", "f64-vec"]
     } else {
-        xa_word_rt_kind_fact(rtn)
+        None
     }
 }
 

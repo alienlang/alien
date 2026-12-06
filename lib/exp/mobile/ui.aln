@@ -39,7 +39,6 @@
           vnode-with-props-i32 vnode-with-props-str vnode-with-binds
           vnode-with-children vnode-with-scroll-spec
           vnode-get-i32 vnode-get-str vnode-get-field-id vnode-get-list-id
-          style-ok?
           make-present-entry make-view-tree)
 
   ;; ---------------------------------------------------------------------------
@@ -605,25 +604,6 @@
         ((res/None) 0)
         ((res/Some sp) (LazySpec-list-id sp)))
       0))
-
-  ;; ---------------------------------------------------------------------------
-  ;; am_vm.c vn_parse_style admission (a profile-independent am_rt_mk_vnode rule)
-  ;; ---------------------------------------------------------------------------
-
-  ;; True iff every Style field is in the range am_vm.c vn_parse_style admits (else the node is INVALID): sizes in
-  ;; [0, 2^29-1] (AM_Q4_COORD_MAX), with -1 (auto) also allowed for w, h and basis, flex weights in [0, 4096],
-  ;; align-items 0..3, justify 0..5, and align-self 0..3 or auto (255 as in C, or -1, which layout also accepts).
-  ;; One destructuring match reads every field; the nine plain sizes are in range iff their bitwise OR has no bit
-  ;; at or above bit 29 set.
-  (def style-ok? ((s Style)) -> bool
-    (match s
-      ((Style w h mnw mnh mxw mxh g k b gp pt pr pb pl a j sf)
-       (and (fx= (fxand (fxor (fxor (fxor mnw mnh) (fxor mxw mxh)) (fxor (fxor pt pr) (fxor (fxor pb pl) gp)))
-                        -536870912)
-                 0)
-            (fx>= w -1) (fx<= w 536870911) (fx>= h -1) (fx<= h 536870911) (fx>= b -1) (fx<= b 536870911)
-            (fx>= g 0) (fx<= g 4096) (fx>= k 0) (fx<= k 4096) (fx>= a 0) (fx<= a 3) (fx>= j 0) (fx<= j 5)
-            (or (fx= sf 255) (and (fx>= sf -1) (fx<= sf 3)))))))
 
   ;; Construct a presentation stack entry.
   (def make-present-entry ((screen-id i64) (root VNode) (pres-kind i64) (title str)) -> PresentEntry

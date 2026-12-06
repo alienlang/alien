@@ -7,9 +7,7 @@
 ;;; KV cache, O-proj, residual, RMSNorm, SwiGLU FFN, residual], final RMSNorm, LM head) with
 ;;; FP32, FP16, Q8_0 or Q4_G32 weights entirely on the device: only token ids go up and only
 ;;; the final logits come back per step. On hosts without Metal, mtl-open returns
-;;; (err . "ERR_NO_METAL: ..."). The device verb wrappers also accept Vulkan sessions
-;;; opened with rt-start; supported FP32/Q8_0 kernels stage through Vulkan, and other
-;;; verbs use the host implementation.
+;;; (err . "ERR_NO_METAL: ...").
 
 (module exp.ml.metal_rt
   (import exp.str :as s)

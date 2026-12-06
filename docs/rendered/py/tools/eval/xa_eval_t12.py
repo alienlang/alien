@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -407,26 +407,13 @@ def xae_t12_refine_of(texpr, smap, tpset):
         else:
             return None
 
-# Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, `result`,
-# or a nullable `(? T)` wrapper (enforced whenever the value is non-nil).
+# Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
 def xae_t12_preds_for(texpr, smap, tpset, to):
-    if (pairp(texpr) and
-        symbolp(head(texpr)) and
-        (not (head(texpr) is None)) and
-        al_equal(string_downcase(str(head(texpr))), "?") and
-        pairp(tail(texpr)) and
-        (tail(tail(texpr)) is None)):
-        inner = xae_t12_preds_for(head(tail(texpr)), smap, tpset, to)
-        if (inner is None):
-            return None
-        else:
-            return [[sym("if"), [sym("null"), to], True, xae_t12_conj(inner)]]
+    r = xae_t12_refine_of(texpr, smap, tpset)
+    if (r is None):
+        return None
     else:
-        r = xae_t12_refine_of(texpr, smap, tpset)
-        if (r is None):
-            return None
-        else:
-            return xae_t12_subst_preds(tail(r), head(r), to, None)
+        return xae_t12_subst_preds(tail(r), head(r), to, None)
 
 # Conjoins a refinement's predicates into one expression (implicit conjunction), or nil when there are none.
 def xae_t12_conj(ps):
@@ -437,81 +424,17 @@ def xae_t12_conj(ps):
     else:
         return cons(sym("and"), ps)
 
-# Collects refinement predicates for every slot of a multi-value `(values T0 T1 ...)` return annotation.
-def xae_t12_values_ret_preds(slots, idx: int, smap, tpset, acc):
-    if (not pairp(slots)):
-        return reverse(acc)
-    else:
-        rsym = (sym("result") if al_num_eq(idx, 0) else string_to_symbol(("__xa_cr" + str(idx))))
-        ps = xae_t12_preds_for(head(slots), smap, tpset, rsym)
-        return xae_t12_values_ret_preds(tail(slots), al_wrap((idx + 1)), smap, tpset, xae_rev_append(ps, acc))
-
-# Splits a refinement return annotation (`-> Port`, `-> (? Port)`, `-> (values Port ...)`, or inline) into its
-# base type and the conjunction of its predicates over `result` / `__xa_cr<k>`; nil when unrefined.
+# Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
+# conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
 def xae_t12_ret_refine(rawret, smap, tpset):
-    if (pairp(rawret) and
-        symbolp(head(rawret)) and
-        (not (head(rawret) is None)) and
-        al_equal(string_downcase(str(head(rawret))), "values") and
-        pairp(tail(rawret))):
-        vps = xae_t12_values_ret_preds(tail(rawret), 0, smap, tpset, None)
-        if (vps is None):
-            return None
-        else:
-            return cons(rawret, xae_t12_conj(vps))
+    ps = xae_t12_preds_for(rawret, smap, tpset, sym("result"))
+    if (ps is None):
+        return None
     else:
-        ps = xae_t12_preds_for(rawret, smap, tpset, sym("result"))
-        if (ps is None):
-            return None
-        else:
-            return cons(
-                (head(rawret) if al_truthy(xae_t12_refine_p(rawret, smap, tpset)) else rawret),
-                xae_t12_conj(ps)
-            )
-
-# Enforces a typed `let` / `let*` / `bind` binder's refinement predicate under `--check-contracts`.
-# !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_t12_check_typed_binder(lhs, lenv: XaeLenv, genv, who: str):
-    if (al_truthy(xae_genv_ctr(genv)) and
-        pairp(lhs) and
-        symbolp(head(lhs)) and
-        (not (head(lhs) is None)) and
-        pairp(tail(lhs)) and
-        (tail(tail(lhs)) is None)):
-        smap = xae_genv_structs(genv)
-        tsent = xae_lenv_find(sym("__xa_tscope"), lenv)
-        tpset = ({} if (tsent is None) else head(tail(tsent)))
-        ps = xae_t12_preds_for(head(tail(lhs)), smap, tpset, head(lhs))
-        if (ps is None):
-            return (True, genv)
-        else:
-            return xae_check_contract_list(ps, lenv, genv, who, who)
-    else:
-        return (True, genv)
-
-# Enforces every refined typed binder of a `bind` / `mv-let` binder list under `--check-contracts`.
-# !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_t12_check_bind_list(raw_vars, lenv: XaeLenv, genv, who: str):
-    if ((not al_truthy(xae_genv_ctr(genv))) or (not pairp(raw_vars))):
-        return (True, genv)
-    else:
-        _ok, ng = xae_t12_check_typed_binder(head(raw_vars), lenv, genv, who)
-        return xae_t12_check_bind_list(tail(raw_vars), lenv, ng, who)
-
-# Binds single or multi-value return slots (`result`, `__xa_cr1`, ...) into `call-lenv` for `ensures` checking.
-def xae_t12_bind_ens_results(res, call_lenv: XaeLenv) -> XaeLenv:
-    if al_truthy(xae_mvp(res)):
-        return xae_t12_bind_ens_slots(tail(res), 0, call_lenv)
-    else:
-        return cons(cons(sym("result"), xae_single(res)), call_lenv)
-
-# Helper binding positional multi-value slots into `env` for `ensures` evaluation.
-def xae_t12_bind_ens_slots(vals, idx: int, env: XaeLenv) -> XaeLenv:
-    if (not pairp(vals)):
-        return env
-    else:
-        rsym = (sym("result") if al_num_eq(idx, 0) else string_to_symbol(("__xa_cr" + str(idx))))
-        return xae_t12_bind_ens_slots(tail(vals), al_wrap((idx + 1)), cons(cons(rsym, head(vals)), env))
+        return cons(
+            (head(rawret) if al_truthy(xae_t12_refine_p(rawret, smap, tpset)) else rawret),
+            xae_t12_conj(ps)
+        )
 
 # Constructor `requires` clauses for a declaration's fields: each refined field's predicates rewritten onto that
 # field's own constructor parameter, in field order.
@@ -576,8 +499,7 @@ def xae_t12_singleton_members(ms, acc):
         else:
             return xae_t12_singleton_members(tail(ms), cons(nm, acc))
 
-# Static type of one annotation for the T12 audits: a declared closed singleton union (`syms`), a nullable
-# wrapper (`opt`), a container element (`cont`/`pair`), a declared struct/ADT (`nom`), or nil.
+# Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil.
 def xae_t12_static_ty(texpr, smap, tpset, noms):
     et = xae_expand_type(texpr, smap, tpset, {}, {})
     if al_truthy(xae_t12_quote_type_p(et)):
@@ -586,42 +508,19 @@ def xae_t12_static_ty(texpr, smap, tpset, noms):
             return None
         else:
             return cons(sym("syms"), [nm])
-    elif (pairp(et) and symbolp(head(et)) and (not (head(et) is None))):
-        hd = string_downcase(str(head(et)))
-        if al_equal(hd, "or"):
-            ms = xae_t12_singleton_members(tail(et), None)
-            if (ms is None):
-                nm = xae_t12_union_nom(tail(et), noms)
-                if (nm is None):
-                    return None
-                else:
-                    return cons(sym("nom"), nm)
-            else:
-                return cons(sym("syms"), ms)
-        elif (al_equal(hd, "?") and pairp(tail(et)) and (tail(tail(et)) is None)):
-            in_ = xae_t12_static_ty(head(tail(et)), smap, tpset, noms)
-            if (in_ is None):
+    elif (pairp(et) and
+        symbolp(head(et)) and
+        (not (head(et) is None)) and
+        al_equal(string_downcase(str(head(et))), "or")):
+        ms = xae_t12_singleton_members(tail(et), None)
+        if (ms is None):
+            nm = xae_t12_union_nom(tail(et), noms)
+            if (nm is None):
                 return None
             else:
-                return cons(sym("opt"), in_)
-        elif ((al_equal(hd, "list") or al_equal(hd, "vec") or al_equal(hd, "pvec")) and pairp(tail(et))):
-            el = xae_t12_static_ty(head(tail(et)), smap, tpset, noms)
-            if (el is None):
-                return None
-            else:
-                return cons(sym("cont"), el)
-        elif (al_equal(hd, "pair") and
-            pairp(tail(et)) and
-            pairp(tail(tail(et))) and
-            (tail(tail(tail(et))) is None)):
-            a = xae_t12_static_ty(head(tail(et)), smap, tpset, noms)
-            b = xae_t12_static_ty(nth(2, et), smap, tpset, noms)
-            if ((a is None) and (b is None)):
-                return None
-            else:
-                return cons(sym("pair"), cons(a, b))
+                return cons(sym("nom"), nm)
         else:
-            return None
+            return cons(sym("syms"), ms)
     elif (symbolp(et) and (not (et is None)) and (string_downcase(str(et)) in noms)):
         return cons(sym("nom"), string_downcase(str(et)))
     else:
@@ -693,11 +592,11 @@ def xae_t12_key_names(keys, acc):
         return xae_t12_key_names(tail(keys), cons(string_downcase(str(head(keys))), acc))
 
 # Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-# absorbs the remaining members. Declared 2+ member unions (`inf` = nil) keep reachability under a catch-all,
-# while narrowed/inferred unions (`inf` = t) and lone singletons get the open scan.
-def xae_t12_chk_case_arms(mems, cls, inf: bool):
+# absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+# (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
+def xae_t12_chk_case_arms(mems, cls):
     keys, dflt = xae_t12_case_keys(cls, None, None)
-    xae_t12_chk_case_keys(keys, mems, {}, ((inf if al_truthy(inf) else al_bool((not pairp(tail(mems))))) if al_truthy(dflt) else None))
+    xae_t12_chk_case_keys(keys, mems, {}, (al_bool((not pairp(tail(mems)))) if al_truthy(dflt) else None))
     if al_truthy(dflt):
         return True
     else:
@@ -714,229 +613,11 @@ def xae_t12_env_ty(x, env):
     else:
         return None
 
-# Drops one member name from a closed singleton member list.
-def xae_t12_drop_mem(nm: str, mems, acc):
-    if (not pairp(mems)):
-        return reverse(acc)
-    elif al_equal(head(mems), nm):
-        return xae_t12_drop_mem(nm, tail(mems), acc)
-    else:
-        return xae_t12_drop_mem(nm, tail(mems), cons(head(mems), acc))
-
-# Extracts `(var-key . sym-name)` from an `(eq x 's)` / `(equal 's x)` test, else nil.
-def xae_t12_eq_pair(args):
-    if (not (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None))):
-        return None
-    else:
-        a = head(args)
-        b = head(tail(args))
-        an = (xae_t12_singleton_name(a) if al_truthy(xae_t12_quote_type_p(a)) else None)
-        bn = (xae_t12_singleton_name(b) if al_truthy(xae_t12_quote_type_p(b)) else None)
-        if ((an is None) and (not (bn is None)) and symbolp(a) and (not (a is None))):
-            return cons(string_downcase(str(a)), bn)
-        elif ((bn is None) and (not (an is None)) and symbolp(b) and (not (b is None))):
-            return cons(string_downcase(str(b)), an)
-        else:
-            return None
-
-# Narrows a closed singleton union (or optional wrapper around one) under an equality test and branch polarity.
-def xae_t12_narrow_sym_ty(ty, nm: str, pol: bool):
-    if (not pairp(ty)):
-        return ty
-    elif al_eq(head(ty), sym("opt")):
-        in_ = xae_t12_narrow_sym_ty(tail(ty), nm, pol)
-        if al_truthy(pol):
-            return in_
-        elif (in_ is None):
-            return None
-        else:
-            return cons(sym("opt"), in_)
-    elif (al_eq(head(ty), sym("syms")) or al_eq(head(ty), sym("syms-inf"))):
-        ms = tail(ty)
-        if al_truthy(pol):
-            if al_truthy(xae_t12_mem_p(nm, ms)):
-                return cons(sym("syms-inf"), [nm])
-            else:
-                return ty
-        else:
-            rest = xae_t12_drop_mem(nm, ms, None)
-            if (rest is None):
-                return ty
-            else:
-                return cons(sym("syms-inf"), rest)
-    else:
-        return ty
-
-# Applies flow-sensitive narrowing for unshadowed `if` / `cond` / `and` / `or` / `not` / `null` / `eq` / `equal` to `env`.
-def xae_t12_narrow_env(cond_e, pol: bool, env):
-    if (symbolp(cond_e) and (not (cond_e is None))):
-        k = string_downcase(str(cond_e))
-        ty = env.get(k)
-        if (al_truthy(pol) and pairp(ty) and al_eq(head(ty), sym("opt"))):
-            return map_put(env, k, tail(ty))
-        else:
-            return env
-    elif (not (pairp(cond_e) and symbolp(head(cond_e)) and (not (head(cond_e) is None)))):
-        return env
-    else:
-        hn = string_downcase(str(head(cond_e)))
-        args = tail(cond_e)
-        if (hn in env):
-            return env
-        elif (al_equal(hn, "not") and pairp(args) and (tail(tail(cond_e)) is None)):
-            return xae_t12_narrow_env(head(args), al_bool((not al_truthy(pol))), env)
-        elif (al_equal(hn, "and") and al_truthy(pol)):
-            return xae_t12_narrow_list(args, True, env)
-        elif (al_equal(hn, "or") and (not al_truthy(pol))):
-            return xae_t12_narrow_list(args, None, env)
-        elif (al_equal(hn, "null") and
-            pairp(args) and
-            (tail(args) is None) and
-            symbolp(head(args)) and
-            (not (head(args) is None))):
-            k = string_downcase(str(head(args)))
-            ty = env.get(k)
-            if ((not al_truthy(pol)) and pairp(ty) and al_eq(head(ty), sym("opt"))):
-                return map_put(env, k, tail(ty))
-            else:
-                return env
-        elif (al_equal(hn, "eq") or al_equal(hn, "equal")):
-            pr = xae_t12_eq_pair(args)
-            if (pr is None):
-                return env
-            else:
-                ty = env.get(head(pr))
-                if (ty is None):
-                    return env
-                else:
-                    return map_put(env, head(pr), xae_t12_narrow_sym_ty(ty, tail(pr), pol))
-        else:
-            return env
-
-# Folds `xae-t12-narrow-env` across a conjunction or negated disjunction of tests.
-def xae_t12_narrow_list(cs, pol: bool, env):
-    if (not pairp(cs)):
-        return env
-    else:
-        return xae_t12_narrow_list(tail(cs), pol, xae_t12_narrow_env(head(cs), pol, env))
-
-# Finds the parameter index whose raw type equals generic type parameter `tp`, or -1.
-def xae_t12_find_tparam_idx(ptys, tp: str, idx: int) -> int:
-    if (not pairp(ptys)):
-        return -1
-    elif (symbolp(head(ptys)) and
-        (not (head(ptys) is None)) and
-        al_equal(string_downcase(str(head(ptys))), tp)):
-        return idx
-    else:
-        return xae_t12_find_tparam_idx(tail(ptys), tp, al_wrap((idx + 1)))
-
-# Resolves the audited static type of a scrutinee expression: a local variable, unshadowed container read,
-# or unshadowed annotated/generic call.
-def xae_t12_expr_ty(e, env, fsigs, smap, noms):
-    if (symbolp(e) and (not (e is None))):
-        return env.get(string_downcase(str(e)))
-    elif (not (pairp(e) and symbolp(head(e)) and (not (head(e) is None)))):
-        return None
-    else:
-        hn = string_downcase(str(head(e)))
-        args = tail(e)
-        if (hn in env):
-            return None
-        elif (al_equal(hn, "car") and pairp(args) and (tail(args) is None)):
-            ct = xae_t12_expr_ty(head(args), env, fsigs, smap, noms)
-            if (pairp(ct) and al_eq(head(ct), sym("cont"))):
-                return tail(ct)
-            elif (pairp(ct) and al_eq(head(ct), sym("pair"))):
-                return head(tail(ct))
-            else:
-                return None
-        elif (al_equal(hn, "cdr") and pairp(args) and (tail(args) is None)):
-            ct = xae_t12_expr_ty(head(args), env, fsigs, smap, noms)
-            if (pairp(ct) and al_eq(head(ct), sym("pair"))):
-                return tail(tail(ct))
-            else:
-                return None
-        elif ((al_equal(hn, "vec-ref") or al_equal(hn, "pvec-ref") or al_equal(hn, "at")) and pairp(args)):
-            ct = xae_t12_expr_ty(head(args), env, fsigs, smap, noms)
-            if (pairp(ct) and al_eq(head(ct), sym("cont"))):
-                return tail(ct)
-            else:
-                return None
-        elif (al_equal(hn, "nth") and pairp(args) and pairp(tail(args))):
-            ct = xae_t12_expr_ty(head(tail(args)), env, fsigs, smap, noms)
-            if (pairp(ct) and al_eq(head(ct), sym("cont"))):
-                return tail(ct)
-            else:
-                return None
-        elif (hn in fsigs):
-            sig = fsigs.get(hn)
-            tpset = al_at(sig, 0)
-            ptys = al_at(sig, 1)
-            rty = al_at(sig, 2)
-            if (rty is None):
-                return None
-            elif (symbolp(rty) and (string_downcase(str(rty)) in tpset)):
-                ix = xae_t12_find_tparam_idx(ptys, string_downcase(str(rty)), 0)
-                if ((ix >= 0) and (ix < xae_proper_list_len_loop(args, 0))):
-                    return xae_t12_expr_ty(nth(ix, args), env, fsigs, smap, noms)
-                else:
-                    return None
-            else:
-                return xae_t12_static_ty(rty, smap, tpset, noms)
-        else:
-            return None
-
-# Collects raw parameter/return types of top-level function definitions for call-return auditing.
-def xae_t12_collect_fsigs(forms, acc):
-    if (not pairp(forms)):
-        return acc
-    else:
-        f = head(forms)
-        if (not (pairp(f) and symbolp(head(f)) and (not (head(f) is None)))):
-            return xae_t12_collect_fsigs(tail(forms), acc)
-        else:
-            hn = string_downcase(str(head(f)))
-            if ((al_equal(hn, "progn") or al_equal(hn, "module")) and al_truthy(xae_proper_list_p(f))):
-                return xae_t12_collect_fsigs(tail(forms), xae_t12_collect_fsigs(tail(f), acc))
-            elif (al_equal(hn, "__xa_mod_top") and (xae_proper_list_len_loop(f, 0) >= 3)):
-                return xae_t12_collect_fsigs(tail(forms), xae_t12_collect_fsigs([nth(2, f)], acc))
-            elif ((al_equal(hn, "def") or
-                    al_equal(hn, "def-") or
-                    al_equal(hn, "defun") or
-                    al_equal(hn, "defun-local")) and
-                pairp(tail(f)) and
-                pairp(tail(tail(f)))):
-                hinfo = xae_parse_fn_hdr(head(tail(f)))
-                fnm = string_downcase(str(al_at(hinfo, 0)))
-                tpset = al_at(hinfo, 2)
-                ptys = xae_t12_raw_param_tys(nth(2, f), None)
-                rest = tail(tail(tail(f)))
-                rty = (
-                    head(tail(rest))
-                    if (pairp(rest) and
-                        symbolp(head(rest)) and
-                        al_equal(string_downcase(str(head(rest))), "->") and
-                        pairp(tail(rest)))
-                    else None
-                )
-                return xae_t12_collect_fsigs(tail(forms), map_put(acc, fnm, [tpset, ptys, rty]))
-            else:
-                return xae_t12_collect_fsigs(tail(forms), acc)
-
-# Extracts raw parameter type expressions (nil for untyped params) in positional order.
-def xae_t12_raw_param_tys(ps, acc):
-    if (not pairp(ps)):
-        return reverse(acc)
-    else:
-        p = head(ps)
-        return xae_t12_raw_param_tys(tail(ps), cons((head(tail(p)) if (pairp(p) and pairp(tail(p))) else None), acc))
-
 # Walks a list of expressions for the T12 static audits.
-def xae_t12_walk_list(xs, env, noms, smap, fsigs):
+def xae_t12_walk_list(xs, env, noms, smap):
     if pairp(xs):
-        xae_t12_walk(head(xs), env, noms, smap, fsigs)
-        return xae_t12_walk_list(tail(xs), env, noms, smap, fsigs)
+        xae_t12_walk(head(xs), env, noms, smap)
+        return xae_t12_walk_list(tail(xs), env, noms, smap)
     else:
         return True
 
@@ -957,53 +638,39 @@ def xae_t12_bind_params(ps, env, noms, smap, tpset):
         return xae_t12_bind_params(tail(ps), xae_t12_bind_one(head(ps), env, noms, smap, tpset), noms, smap, tpset)
 
 # Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters.
-def xae_t12_walk_def(args, env, noms, smap, fsigs):
+def xae_t12_walk_def(args, env, noms, smap):
     if ((not pairp(args)) or (not pairp(tail(args)))):
         return True
     else:
         hinfo = xae_parse_fn_hdr(head(args))
         tpset = al_at(hinfo, 2)
-        return xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(tail(args)), env, noms, smap, tpset), noms, smap, fsigs)
+        return xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(tail(args)), env, noms, smap, tpset), noms, smap)
 
 # Audits a `lambda` body under a scope extended with its own binders.
-def xae_t12_walk_lambda(args, env, noms, smap, fsigs):
+def xae_t12_walk_lambda(args, env, noms, smap):
     if (not pairp(args)):
         return True
     else:
-        return xae_t12_walk_list(tail(args), xae_t12_bind_params(head(args), env, noms, smap, {}), noms, smap, fsigs)
+        return xae_t12_walk_list(tail(args), xae_t12_bind_params(head(args), env, noms, smap, {}), noms, smap)
 
-# Audits `let` / `let*` / `par-let`: sequential scope for `let*`, parallel scope for `let`/`par-let`.
-def xae_t12_walk_let(hn, args, env, noms, smap, fsigs):
+# Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one.
+def xae_t12_walk_let(args, env, noms, smap):
     if (not pairp(args)):
         return True
-    elif al_equal(hn, "let*"):
-        return xae_t12_walk_letstar_bnds(head(args), tail(args), env, noms, smap, fsigs)
     else:
-        xae_t12_walk_bnd_inits(head(args), env, noms, smap, fsigs)
-        return xae_t12_walk_list(tail(args), xae_t12_bind_bnds(head(args), env, noms, smap), noms, smap, fsigs)
-
-# Walks `let*` bindings sequentially so each binding's static type is visible to later initializers.
-def xae_t12_walk_letstar_bnds(bnds, body, env, noms, smap, fsigs):
-    if (not pairp(bnds)):
-        return xae_t12_walk_list(body, env, noms, smap, fsigs)
-    else:
-        b = head(bnds)
-        if pairp(b):
-            xae_t12_walk_list(tail(b), env, noms, smap, fsigs)
-        else:
-            True
-        return xae_t12_walk_letstar_bnds(tail(bnds), body, (xae_t12_bind_one(head(b), env, noms, smap, {}) if pairp(b) else env), noms, smap, fsigs)
+        xae_t12_walk_bnd_inits(head(args), env, noms, smap)
+        return xae_t12_walk_list(tail(args), xae_t12_bind_bnds(head(args), env, noms, smap), noms, smap)
 
 # Walks the initializer expressions of a binding list.
-def xae_t12_walk_bnd_inits(bnds, env, noms, smap, fsigs):
+def xae_t12_walk_bnd_inits(bnds, env, noms, smap):
     if (not pairp(bnds)):
         return True
     else:
         if pairp(head(bnds)):
-            xae_t12_walk_list(tail(head(bnds)), env, noms, smap, fsigs)
+            xae_t12_walk_list(tail(head(bnds)), env, noms, smap)
         else:
             True
-        return xae_t12_walk_bnd_inits(tail(bnds), env, noms, smap, fsigs)
+        return xae_t12_walk_bnd_inits(tail(bnds), env, noms, smap)
 
 # Extends a scope with every binding-list left-hand side, typed `(x T)` forms included.
 def xae_t12_bind_bnds(bnds, env, noms, smap):
@@ -1013,98 +680,58 @@ def xae_t12_bind_bnds(bnds, env, noms, smap):
         return xae_t12_bind_bnds(tail(bnds), (xae_t12_bind_one(head(head(bnds)), env, noms, smap, {}) if pairp(head(bnds)) else env), noms, smap)
 
 # Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one.
-def xae_t12_walk_bind(args, env, noms, smap, fsigs):
+def xae_t12_walk_bind(args, env, noms, smap):
     if ((not pairp(args)) or (not pairp(tail(args)))):
         return True
     else:
-        xae_t12_walk(head(tail(args)), env, noms, smap, fsigs)
-        return xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(args), env, noms, smap, {}), noms, smap, fsigs)
+        xae_t12_walk(head(tail(args)), env, noms, smap)
+        return xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(args), env, noms, smap, {}), noms, smap)
 
 # Walks only the bodies of clause lists whose binders this audit does not model, with a cleared scope so a
 # pattern variable can never be mistaken for an outer binding.
-def xae_t12_walk_cl_bodies(cls, env, noms, smap, fsigs, clear: bool):
+def xae_t12_walk_cl_bodies(cls, env, noms, smap, clear: bool):
     if (not pairp(cls)):
         return True
     else:
         if pairp(head(cls)):
-            xae_t12_walk_list(tail(head(cls)), ({} if al_truthy(clear) else env), noms, smap, fsigs)
+            xae_t12_walk_list(tail(head(cls)), ({} if al_truthy(clear) else env), noms, smap)
         else:
             True
-        return xae_t12_walk_cl_bodies(tail(cls), env, noms, smap, fsigs, clear)
-
-# Audits `if` with flow-sensitive narrowing on the true and false branches.
-def xae_t12_walk_if(args, env, noms, smap, fsigs):
-    if (not pairp(args)):
-        return True
-    else:
-        c = head(args)
-        xae_t12_walk(c, env, noms, smap, fsigs)
-        if pairp(tail(args)):
-            xae_t12_walk(head(tail(args)), xae_t12_narrow_env(c, True, env), noms, smap, fsigs)
-        else:
-            True
-        if pairp(tail(tail(args))):
-            return xae_t12_walk(nth(2, args), xae_t12_narrow_env(c, None, env), noms, smap, fsigs)
-        else:
-            return True
-
-# Audits `cond` clauses sequentially, propagating negated test narrowings to subsequent arms.
-def xae_t12_walk_cond(cls, env, noms, smap, fsigs):
-    if (not pairp(cls)):
-        return True
-    else:
-        cl = head(cls)
-        if (not pairp(cl)):
-            return xae_t12_walk_cond(tail(cls), env, noms, smap, fsigs)
-        else:
-            test = head(cl)
-            xae_t12_walk(test, env, noms, smap, fsigs)
-            xae_t12_walk_list(tail(cl), xae_t12_narrow_env(test, True, env), noms, smap, fsigs)
-            return xae_t12_walk_cond(tail(cls), xae_t12_narrow_env(test, None, env), noms, smap, fsigs)
+        return xae_t12_walk_cl_bodies(tail(cls), env, noms, smap, clear)
 
 # Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
 # every arm body.
-def xae_t12_walk_case(args, env, noms, smap, fsigs):
+def xae_t12_walk_case(args, env, noms, smap):
     if (not pairp(args)):
         return True
     else:
-        ty = xae_t12_expr_ty(head(args), env, fsigs, smap, noms)
-        xae_t12_walk(head(args), env, noms, smap, fsigs)
+        ty = xae_t12_env_ty(head(args), env)
+        xae_t12_walk(head(args), env, noms, smap)
         if (pairp(ty) and al_eq(head(ty), sym("syms"))):
-            xae_t12_chk_case_arms(tail(ty), tail(args), None)
-        elif (pairp(ty) and al_eq(head(ty), sym("syms-inf"))):
-            xae_t12_chk_case_arms(tail(ty), tail(args), True)
+            xae_t12_chk_case_arms(tail(ty), tail(args))
         else:
             True
-        return xae_t12_walk_cl_bodies(tail(args), env, noms, smap, fsigs, None)
+        return xae_t12_walk_cl_bodies(tail(args), env, noms, smap, None)
 
 # Statically rejects `(vec-set s i v)` / `(put s i v)` on a value whose static type is a declared struct or
 # ADT (a closed union with such a member included): structs are vectors at run time, so the write would reach
 # a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
 # `alien-verify` and `alien-lean`.
-def xae_t12_walk_store(op, args, env, noms, smap, fsigs):
+def xae_t12_walk_store(op, args, env, noms, smap):
     ty = (xae_t12_env_ty(head(args), env) if pairp(args) else None)
     if (pairp(ty) and al_eq(head(ty), sym("nom"))):
         xae_raise(("Type error: " + (op + (" on a value of struct or ADT type " + (tail(ty) + " is not allowed (it would bypass that type's declared field invariants)")))))
     else:
         True
-    return xae_t12_walk_list(args, env, noms, smap, fsigs)
-
-# Audits short-circuit `and` / `or` operands sequentially, propagating truthy or falsy narrowings forward.
-def xae_t12_walk_sc(args, pol: bool, env, noms, smap, fsigs):
-    if (not pairp(args)):
-        return True
-    else:
-        xae_t12_walk(head(args), env, noms, smap, fsigs)
-        return xae_t12_walk_sc(tail(args), pol, xae_t12_narrow_env(head(args), pol, env), noms, smap, fsigs)
+    return xae_t12_walk_list(args, env, noms, smap)
 
 # Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
 # closed singleton union or a declared struct/ADT.
-def xae_t12_walk(e, env, noms, smap, fsigs):
+def xae_t12_walk(e, env, noms, smap):
     if (not pairp(e)):
         return True
     elif (not (symbolp(head(e)) and (not (head(e) is None)))):
-        return xae_t12_walk_list(e, env, noms, smap, fsigs)
+        return xae_t12_walk_list(e, env, noms, smap)
     else:
         hn = string_downcase(str(head(e)))
         args = tail(e)
@@ -1114,35 +741,27 @@ def xae_t12_walk(e, env, noms, smap, fsigs):
             al_equal(hn, "def-") or
             al_equal(hn, "defun") or
             al_equal(hn, "defun-local")):
-            return xae_t12_walk_def(args, env, noms, smap, fsigs)
+            return xae_t12_walk_def(args, env, noms, smap)
         elif al_equal(hn, "lambda"):
-            return xae_t12_walk_lambda(args, env, noms, smap, fsigs)
+            return xae_t12_walk_lambda(args, env, noms, smap)
         elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
-            return xae_t12_walk_let(hn, args, env, noms, smap, fsigs)
+            return xae_t12_walk_let(args, env, noms, smap)
         elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
-            return xae_t12_walk_bind(args, env, noms, smap, fsigs)
-        elif al_equal(hn, "if"):
-            return xae_t12_walk_if(args, env, noms, smap, fsigs)
-        elif al_equal(hn, "cond"):
-            return xae_t12_walk_cond(args, env, noms, smap, fsigs)
-        elif (al_equal(hn, "and") and (not ("and" in env))):
-            return xae_t12_walk_sc(args, True, env, noms, smap, fsigs)
-        elif (al_equal(hn, "or") and (not ("or" in env))):
-            return xae_t12_walk_sc(args, None, env, noms, smap, fsigs)
+            return xae_t12_walk_bind(args, env, noms, smap)
         elif al_equal(hn, "case"):
-            return xae_t12_walk_case(args, env, noms, smap, fsigs)
+            return xae_t12_walk_case(args, env, noms, smap)
         elif al_equal(hn, "vec-set"):
-            return xae_t12_walk_store("vec-set", args, env, noms, smap, fsigs)
+            return xae_t12_walk_store("vec-set", args, env, noms, smap)
         elif al_equal(hn, "put"):
-            return xae_t12_walk_store("put", args, env, noms, smap, fsigs)
+            return xae_t12_walk_store("put", args, env, noms, smap)
         elif al_equal(hn, "match"):
             if pairp(args):
-                xae_t12_walk(head(args), env, noms, smap, fsigs)
+                xae_t12_walk(head(args), env, noms, smap)
             else:
                 True
-            return xae_t12_walk_cl_bodies(tail(args), env, noms, smap, fsigs, True)
+            return xae_t12_walk_cl_bodies(tail(args), env, noms, smap, True)
         elif al_equal(hn, "recv-match"):
-            return xae_t12_walk_cl_bodies(args, env, noms, smap, fsigs, True)
+            return xae_t12_walk_cl_bodies(args, env, noms, smap, True)
         elif (al_equal(hn, "struct") or
             al_equal(hn, "defstruct") or
             al_equal(hn, "data") or
@@ -1153,7 +772,7 @@ def xae_t12_walk(e, env, noms, smap, fsigs):
             al_equal(hn, "defmacro")):
             return True
         else:
-            return xae_t12_walk_list(args, env, noms, smap, fsigs)
+            return xae_t12_walk_list(args, env, noms, smap)
 
 # True when one field spec declares a refinement invariant, descending through grouped field lists and `data`
 # variant specs.
@@ -1453,5 +1072,5 @@ def xae_t12_chk_aliases(forms, smap, rtab):
 # every annotation has already been validated.
 def xae_t12_static_program(forms, smap):
     xae_t12_chk_aliases(forms, smap, xae_t12_collect_ref_aliases(forms, smap, {}))
-    return xae_t12_walk_list(forms, {}, xae_t12_collect_noms(forms, {}, smap), smap, xae_t12_collect_fsigs(forms, {}))
+    return xae_t12_walk_list(forms, {}, xae_t12_collect_noms(forms, {}, smap), smap)
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -297,20 +297,9 @@ func xanT12SymsetKind(names any) any {
 	}
 }
 
-// True for a singleton-symbol-union semantic kind: declared `(symset "a" ...)` or inferred/narrowed `(symset-inf "a" ...)`.
+// True for the singleton-symbol-union semantic kind (symset "a" "b" ...).
 func xanT12SymsetKP(k any) any {
-	return (pairp(k) &&
-		(alEq(alHead(k), alSym("symset")) || alEq(alHead(k), alSym("symset-inf"))) &&
-		pairp(alTail(k)) &&
-		stringp(alHead(alTail(k))))
-}
-
-// True when a singleton-symbol-union kind comes from inference or flow narrowing rather than a declared annotation.
-func xanT12SymsetInfP(k any) any {
-	return (pairp(k) &&
-		alEq(alHead(k), alSym("symset-inf")) &&
-		pairp(alTail(k)) &&
-		stringp(alHead(alTail(k))))
+	return (pairp(k) && alEq(alHead(k), alSym("symset")) && pairp(alTail(k)) && stringp(alHead(alTail(k))))
 }
 
 // A singleton-symbol-union value is exactly a symbol at runtime, so every runtime value-shape query views one as
@@ -323,11 +312,11 @@ func xanT12SymView(k any) any {
 	}
 }
 
-// Semantic kind of a quoted symbol literal VALUE: an inferred singleton set holding that symbol, so a literal
-// flows into a declared singleton or closed-union type while staying open under a catch-all `case`.
+// Semantic kind of a quoted symbol literal VALUE: the singleton set holding exactly that symbol, so a literal
+// flows into a declared singleton or closed-union type without widening to the open sym kind.
 func xanT12SymLitKind(qv any) any {
 	if alTruthy(xanNameSymP(qv)) {
-		return alCons(alSym("symset-inf"), []any{stringDowncase(alStr(qv))})
+		return alCons(alSym("symset"), []any{stringDowncase(alStr(qv))})
 	} else {
 		return alSym("sym")
 	}
@@ -534,24 +523,16 @@ func xanT12CaseMissing(names any, cov any) any {
 	}
 }
 
-// Enforce feature #4's case rules on a scrutinee of symbol kind: declared 2+ member unions keep the
-// unreachable-arm check even under a `t`/`else` catch-all, while inferred/narrowed unions (`symset-inf`) and
-// lone singletons stay open under a catch-all (still rejecting quoted keys and enforcing coverage without one).
+// Enforce feature #4's case rules on a scrutinee of symbol kind: no unreachable or never-matching key, and full
+// coverage of a closed union unless a t/else arm is present. A plain sym scrutinee keeps today's sound
+// fallthrough model (an unmatched case yields nil, which no contract can then silently satisfy).
 func xanT12CaseSymsetCheck(cls any, sk any) any {
 	k := xanStripUtd(sk)
 	if alTruthy(xanT12SymsetKP(k)) {
-		hasdef := xanT12CaseHasDefaultP(cls)
-		isopen := alAnd(
-			hasdef,
-			func() any {
-				return alOr(xanT12SymsetInfP(k), func() any { return (!pairp(alTail(alTail(k)))) })
-			},
-		)
-		chkNames := func() any { if alTruthy(isopen) { return nil }; return alTail(k) }()
 		return xanLetOk(
-			(cv(xanT12CaseScanClauses(cls, chkNames, nil)))(),
+			(cv(xanT12CaseScanClauses(cls, alTail(k), nil)))(),
 			func() any {
-				miss := func() any { if alTruthy(hasdef) { return nil }; return xanT12CaseMissing(alTail(k), cv) }()
+				miss := func() any { if alTruthy(xanT12CaseHasDefaultP(cls)) { return nil }; return xanT12CaseMissing(alTail(k), cv) }()
 				if (miss == nil) {
 					return alCons(true, nil)
 				} else {
@@ -563,113 +544,6 @@ func xanT12CaseSymsetCheck(cls any, sk any) any {
 		return xanT12CaseScanClauses(cls, nil, nil)
 	} else {
 		return alCons(true, nil)
-	}
-}
-
-// Drop one symbol name from a sorted symset member list, used by false-branch `(eq x 'nm)` narrowing.
-func xanT12DropSymName(ms any, nm any, acc any) any {
-	if (ms == nil) {
-		return reverse(acc)
-	} else if alEqual(alHead(ms), nm) {
-		return xanT12DropSymName(alTail(ms), nm, acc)
-	} else {
-		return xanT12DropSymName(alTail(ms), nm, alCons(alHead(ms), acc))
-	}
-}
-
-// Narrow one symbol-kinded variable binding under `(eq v 'nm)` / `(equal v 'nm)` and branch polarity.
-func xanT12NarrowSymKind(k any, nm any, polarity any) any {
-	utd := xanUtdP(k)
-	bk := xanStripUtd(k)
-	isopt := (pairp(bk) && alEq(alHead(bk), alSym("opt")))
-	in := func() any { if alTruthy(isopt) { return alTail(bk) }; return bk }()
-	if alTruthy(xanT12SymsetKP(in)) {
-		ms := alTail(in)
-		if alTruthy(polarity) {
-			if alTruthy(member(nm, ms)) {
-				nk := []any{alSym("symset-inf"), nm}
-				if alTruthy(utd) {
-					return alCons(alSym("utd"), nk)
-				} else {
-					return nk
-				}
-			} else {
-				return k
-			}
-		} else {
-			rest := xanT12DropSymName(ms, nm, nil)
-			if (rest == nil) {
-				return k
-			} else {
-				nk0 := alCons(alSym("symset-inf"), rest)
-				nk1 := func() any { if alTruthy(isopt) { return alCons(alSym("opt"), nk0) }; return nk0 }()
-				if alTruthy(utd) {
-					return alCons(alSym("utd"), nk1)
-				} else {
-					return nk1
-				}
-			}
-		}
-	} else if (alTruthy(polarity) && alEq(in, alSym("sym"))) {
-		nk := []any{alSym("symset-inf"), nm}
-		if alTruthy(utd) {
-			return alCons(alSym("utd"), nk)
-		} else {
-			return nk
-		}
-	} else {
-		return k
-	}
-}
-
-// Narrow a local variable in `(env . state)` pairs through an `(eq v 's)` / `(equal 's v)` test.
-func xanT12NarrowSymEqEsts(a any, b any, polarity any, ests any, acc any) any {
-	v := func() any {
-		if (symbolp(a) && alTruthy(xanT12SymlitP(b))) {
-			return a
-		} else if (symbolp(b) && alTruthy(xanT12SymlitP(a))) {
-			return b
-		} else {
-			return nil
-		}
-	}()
-	nm := func() any {
-		if (symbolp(a) && alTruthy(xanT12SymlitP(b))) {
-			return xanT12SymlitName(b)
-		} else if (symbolp(b) && alTruthy(xanT12SymlitP(a))) {
-			return xanT12SymlitName(a)
-		} else {
-			return nil
-		}
-	}()
-	if ((v == nil) || (nm == nil)) {
-		return ests
-	} else {
-		return xanT12NarrowSymEqLoop(v, nm, polarity, ests, acc)
-	}
-}
-
-// Worker rewriting `v`'s kind in each `(env . state)` pair.
-func xanT12NarrowSymEqLoop(v any, nm any, polarity any, ests any, acc any) any {
-	if (ests == nil) {
-		return reverse(acc)
-	} else {
-		es := alHead(ests)
-		env := alHead(es)
-		st := alTail(es)
-		if (!(alHas(env, v))) {
-			return xanT12NarrowSymEqLoop(v, nm, polarity, alTail(ests), alCons(es, acc))
-		} else {
-			bk := alGet(env, v)
-			nk := xanT12NarrowSymKind(alTail(bk), nm, polarity)
-			return xanT12NarrowSymEqLoop(
-				v,
-				nm,
-				polarity,
-				alTail(ests),
-				alCons(alCons(alPut(env, v, alCons(alHead(bk), nk)), st), acc),
-			)
-		}
 	}
 }
 
@@ -1362,7 +1236,7 @@ func xanT12RefineShapeP(ty any, tmap any) any {
 
 // Validate and split one refined alias target into its base type, binder and predicate list, rejecting the
 // parameterized and zero-predicate forms the grammar lock excludes.
-func xanT12SplitRefine(an any, tps any, ty any, tmap any, amap any) any {
+func xanT12SplitRefine(an any, tps any, ty any, tmap any) any {
 	bad := xanT12PredFreeBad(alTail(alTail(ty)), alHead(alTail(ty)))
 	if (!(tps == nil)) {
 		return alCons(nil, alCat("Refinement type alias '", alStr(an), "' cannot take type parameters"))
@@ -1370,7 +1244,7 @@ func xanT12SplitRefine(an any, tps any, ty any, tmap any, amap any) any {
 		return alCons(nil, alCat("Refinement type alias '", alStr(an), "' declares no predicate"))
 	} else if (xanProperListLen(alTail(alTail(ty))) > xanT12MaxRefPreds()) {
 		return alCons(nil, alCat("Refinement type alias '", alStr(an), "' declares more than ", alStr(xanT12MaxRefPreds()), " predicates"))
-	} else if alTruthy(xanT12BadBinderP(alHead(alTail(ty)), tmap, amap, an)) {
+	} else if alTruthy(xanT12BadBinderP(alHead(alTail(ty)), tmap, an)) {
 		return alCons(nil, alCat("Refinement binder '", alStr(alHead(alTail(ty))), "' of type alias '", alStr(an), "' shadows a declared type or a builtin operation"))
 	} else if (!(bad == nil)) {
 		return alCons(nil, alCat("Refinement type alias '", alStr(an), "' uses the free name '", alStr(bad), "' in its predicate; a refinement may only constrain its own binder '", alStr(alHead(alTail(ty))), "'"))
@@ -1416,7 +1290,7 @@ func xanT12CollectRefines(anames any, tmap any, amap any, rawmap any) any {
 			return xanT12CollectRefines(alTail(anames), tmap, amap, rawmap)
 		} else {
 			return xanLetOk(
-				(sp(xanT12SplitRefine(an, tps, tgt, tmap, amap)))(),
+				(sp(xanT12SplitRefine(an, tps, tgt, tmap)))(),
 				xanT12CollectRefines(
 					alTail(anames),
 					tmap,
@@ -1629,39 +1503,11 @@ func xanT12MentionsRefineLoop(stk any, normAmap any) any {
 	}
 }
 
-// The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one.
-func xanT12OptTypeRefine(ty any, normAmap any) any {
-	if (pairp(ty) &&
-		alTruthy(xanProperListP(ty)) &&
-		(xanProperListLen(ty) == 2) &&
-		symbolp(alHead(ty)) &&
-		alEqual(stringDowncase(alStr(alHead(ty))), "?")) {
-		return xanT12TypeRefine(alHead(alTail(ty)), normAmap)
-	} else {
-		return nil
-	}
-}
-
-// Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`.
-func xanT12OptWrapFacts(fs any, subj any) any {
-	if (fs == nil) {
-		return nil
-	} else if (alTail(fs) == nil) {
-		return []any{[]any{alSym("or"), []any{alSym("null"), subj}, alHead(fs)}}
-	} else {
-		return []any{[]any{alSym("or"), []any{alSym("null"), subj}, alCons(alSym("and"), fs)}}
-	}
-}
-
-// A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
-// of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
+// A refined alias is admitted only where the caller discharges its predicate: the whole type of a parameter or
+// of a def return type. Anywhere else (nested in a container, a let annotation, a field until field invariants
+// model it) the predicate would be silently dropped, so it fails closed.
 func xanT12CheckRefinePos(ty any, normAmap any, ctx any, allowTop any) any {
-	top := alAnd(
-		allowTop,
-		func() any {
-			return ((!(xanT12TypeRefine(ty, normAmap) == nil)) || (!(xanT12OptTypeRefine(ty, normAmap) == nil)))
-		},
-	)
+	top := alAnd(allowTop, func() any { return (!(xanT12TypeRefine(ty, normAmap) == nil)) })
 	if (alTruthy(top) || (!(alTruthy(xanT12MentionsRefineLoop([]any{ty}, normAmap))))) {
 		return alCons(true, ty)
 	} else {
@@ -1669,8 +1515,8 @@ func xanT12CheckRefinePos(ty any, normAmap any, ctx any, allowTop any) any {
 	}
 }
 
-// Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
-// reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
+// Collect the implicit requires a function's refined parameter types contribute, reading the RAW parameter
+// specs so the alias name, and therefore its predicate, is still visible before alias expansion.
 func xanT12RefineParamFacts(ps any, normAmap any, ctx any, acc any) any {
 	if (!pairp(ps)) {
 		return alCons(true, reverse(acc))
@@ -1683,24 +1529,13 @@ func xanT12RefineParamFacts(ps any, normAmap any, ctx any, acc any) any {
 			(xanProperListLen(p) >= 2) &&
 			alTruthy(xanNameSymP(alHead(p)))) {
 			ref := xanT12TypeRefine(alHead(alTail(p)), normAmap)
-			oref := xanT12OptTypeRefine(alHead(alTail(p)), normAmap)
-			if (!(ref == nil)) {
+			if (ref == nil) {
+				return xanT12RefineParamFacts(alTail(ps), normAmap, ctx, acc)
+			} else {
 				return xanLetOk(
 					(fs(xanT12RefineFacts(ref, alHead(p), ctx, nil)))(),
 					xanT12RefineParamFacts(alTail(ps), normAmap, ctx, xanRevAppend(fs, acc)),
 				)
-			} else if (!(oref == nil)) {
-				return xanLetOk(
-					(fs(xanT12RefineFacts(oref, alHead(p), ctx, nil)))(),
-					xanT12RefineParamFacts(
-						alTail(ps),
-						normAmap,
-						ctx,
-						xanRevAppend(xanT12OptWrapFacts(fs, alHead(p)), acc),
-					),
-				)
-			} else {
-				return xanT12RefineParamFacts(alTail(ps), normAmap, ctx, acc)
 			}
 		} else {
 			return xanT12RefineParamFacts(alTail(ps), normAmap, ctx, acc)
@@ -1708,20 +1543,14 @@ func xanT12RefineParamFacts(ps any, normAmap any, ctx any, acc any) any {
 	}
 }
 
-// The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
-// to satisfy the predicate instead of being assumed to.
+// The implicit ensures a refined def return type contributes, so the result is PROVEN to satisfy the predicate
+// instead of being assumed to.
 func xanT12RefineRetEns(ty any, normAmap any, ctx any) any {
 	ref := xanT12TypeRefine(ty, normAmap)
-	oref := xanT12OptTypeRefine(ty, normAmap)
-	if (!(ref == nil)) {
-		return xanT12RefineFacts(ref, alSym("result"), ctx, nil)
-	} else if (!(oref == nil)) {
-		return xanLetOk(
-			(fs(xanT12RefineFacts(oref, alSym("result"), ctx, nil)))(),
-			alCons(true, xanT12OptWrapFacts(fs, alSym("result"))),
-		)
-	} else {
+	if (ref == nil) {
 		return alCons(true, nil)
+	} else {
+		return xanT12RefineFacts(ref, alSym("result"), ctx, nil)
 	}
 }
 
@@ -1743,12 +1572,12 @@ func xanT12StructValuedP(a any, env any, smap any, dmap any) any {
 
 // Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
 // The distinguished head keeps a refined field unambiguous everywhere a field type is inspected.
-func xanT12MkRefinedField(base any, binder any, preds any, tmap any, amap any, tpSet any, ctx any) any {
+func xanT12MkRefinedField(base any, binder any, preds any, tmap any, tpSet any, ctx any) any {
 	if (preds == nil) {
 		return alCons(nil, alCat("Refined field in ", ctx, " declares no predicate"))
 	} else if (xanProperListLen(preds) > xanT12MaxRefPreds()) {
 		return alCons(nil, alCat("Refined field in ", ctx, " declares more than ", alStr(xanT12MaxRefPreds()), " predicates"))
-	} else if alTruthy(xanT12BadBinderP(binder, tmap, amap, nil)) {
+	} else if alTruthy(xanT12BadBinderP(binder, tmap, nil)) {
 		return alCons(nil, alCat("Refinement binder '", alStr(binder), "' in ", ctx, " shadows a declared type or a builtin operation"))
 	} else if (!(xanT12PredFreeBad(preds, binder) == nil)) {
 		return alCons(nil, alCat("Refined field in ", ctx, " uses the free name '", alStr(xanT12PredFreeBad(preds, binder)), "' in its predicate; a refinement may only constrain its own binder '", alStr(binder), "'"))
@@ -1762,27 +1591,16 @@ func xanT12MkRefinedField(base any, binder any, preds any, tmap any, amap any, t
 }
 
 // Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
-// accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
+// accessor may ASSUME it. A refined alias and an inline `(Base binder pred ...)` field are both admitted here,
+// and only here: every other position still fails closed.
 func xanT12ResolveFieldType(fty any, tmap any, normAmap any, tpSet any, ctx any) any {
 	ref := xanT12TypeRefine(fty, normAmap)
-	oref := xanT12OptTypeRefine(fty, normAmap)
 	if (!(ref == nil)) {
 		return xanT12MkRefinedField(
 			alAt(alGet(normAmap, fty), 1),
 			alAt(ref, 0),
 			alAt(ref, 1),
 			tmap,
-			normAmap,
-			tpSet,
-			ctx,
-		)
-	} else if (!(oref == nil)) {
-		return xanT12MkRefinedField(
-			[]any{alSym("?"), alAt(alGet(normAmap, alHead(alTail(fty))), 1)},
-			alAt(oref, 0),
-			xanT12OptWrapFacts(alAt(oref, 1), alAt(oref, 0)),
-			tmap,
-			normAmap,
 			tpSet,
 			ctx,
 		)
@@ -1792,7 +1610,7 @@ func xanT12ResolveFieldType(fty any, tmap any, normAmap any, tpSet any, ctx any)
 		} else {
 			return xanLetOk(
 				(base(xanResolveTypeExpr(alHead(fty), tmap, normAmap, tpSet, tpSet, ctx)))(),
-				xanT12MkRefinedField(base, alHead(alTail(fty)), alTail(alTail(fty)), tmap, normAmap, tpSet, ctx),
+				xanT12MkRefinedField(base, alHead(alTail(fty)), alTail(alTail(fty)), tmap, tpSet, ctx),
 			)
 		}
 	} else {
@@ -2016,19 +1834,14 @@ func xanT12CheckAliasRefines(anames any, amap any, rawmap any) any {
 	}
 }
 
-// Reject a refinement binder that shadows a declared nominal struct/ADT name or a builtin operation: the
-// predicate would then read as if it constrained that declaration rather than the refined value. Type aliases
-// (`amap`) are scoped per declaration and do not block binders in other aliases.
-func xanT12BadBinderP(b any, tmap any, amap any, own any) any {
+// Reject a refinement binder that shadows a declared type, struct or ADT name, or a builtin operation: the
+// predicate would then read as if it constrained that declaration rather than the refined value. The alias's
+// OWN name is exempt, because module flattening qualifies a binder and its alias to the same symbol.
+func xanT12BadBinderP(b any, tmap any, own any) any {
 	return alAnd(
 		(!(alEq(b, own))),
 		func() any {
-			return alOr(
-				((!(tmap == nil)) && alHas(tmap, b) && ((amap == nil) || (!(alHas(amap, b))))),
-				func() any {
-					return xanReservedOpP(b)
-				},
-			)
+			return alOr(((!(tmap == nil)) && alHas(tmap, b)), func() any { return xanReservedOpP(b) })
 		},
 	)
 }

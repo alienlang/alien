@@ -1,1 +1,0 @@
-COMPILE-ERROR: Uniqueness error: vec-make cannot replicate unique value !f64-vec

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 72 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -448,23 +448,15 @@ func xaSymMembersGen(tp any) any {
 	}
 }
 
-// Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`.
+// Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`.
 func xaSymMembersMono(tp any) any {
 	if alTruthy(xaSymLitP(tp)) {
 		return []any{tp}
-	} else if (pairp(tp) &&
-		(alEq(alHead(tp), alSym("or")) || alEq(alHead(tp), alSym("or-inf"))) &&
-		alTruthy(xaSymAllLitP(alTail(tp)))) {
+	} else if (pairp(tp) && alEq(alHead(tp), alSym("or")) && alTruthy(xaSymAllLitP(alTail(tp)))) {
 		return alTail(tp)
 	} else {
 		return nil
 	}
-}
-
-// Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
-// and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
-func xaSymOrInfP(tp any) any {
-	return (pairp(tp) && alEqual(alHead(tp), "or") && (!(xaNthSafe(2, tp) == nil)))
 }
 
 // Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
@@ -496,21 +488,13 @@ func xaSymSymishP(tp any) any {
 }
 
 // Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
-// to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
-// widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
+// to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
+// `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
 func xaSymJoinGen(d1 any, d2 any) any {
 	if (alEqual(d1, "sym") && alTruthy(xaSymSymishP(d2))) {
 		return "sym"
 	} else if (alEqual(d2, "sym") && alTruthy(xaSymSymishP(d1))) {
 		return "sym"
-	} else if (alTruthy(xaGtypOrP(d1)) &&
-		alTruthy(xaGtypOrP(d2)) &&
-		(xaSymOrInfP(d1) == nil) &&
-		(xaSymOrInfP(d2) == nil) &&
-		alTruthy(xaSymAllLitP(nth(1, d1))) &&
-		alTruthy(xaSymAllLitP(nth(1, d2))) &&
-		alTruthy(xaGtypOrSetEqP(nth(1, d1), nth(1, d2)))) {
-		return d1
 	} else {
 		a := xaSymMembersGen(d1)
 		b := xaSymMembersGen(d2)
@@ -523,7 +507,7 @@ func xaSymJoinGen(d1 any, d2 any) any {
 			} else if (alTail(ms) == nil) {
 				return alHead(ms)
 			} else {
-				return []any{"or", ms, alSym("inf")}
+				return []any{"or", ms}
 			}
 		}
 	}
@@ -652,8 +636,7 @@ func xaSymNarrowWide(cur any, nm any, truth any) any {
 }
 
 // Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
-// false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
-// narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
+// false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
 func xaSymNarrowIn(cur any, nm any, truth any) any {
 	ms := xaSymMembersGen(cur)
 	if (ms == nil) {
@@ -673,7 +656,7 @@ func xaSymNarrowIn(cur any, nm any, truth any) any {
 		} else if (alTail(rest) == nil) {
 			return alCons(true, alHead(rest))
 		} else {
-			return alCons(true, []any{"or", rest, alSym("inf")})
+			return alCons(true, []any{"or", rest})
 		}
 	}
 }
@@ -718,9 +701,8 @@ func xaSymEqTestPair(args any, mset any) any {
 }
 
 // Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
-// unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
-// branch, or `nil` when the test proves nothing.
-func xaSymMonoEqFact(hn any, args any, env any, funs any, mset any, truth any) any {
+// unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
+func xaSymMonoEqFact(hn any, args any, env any, funs any, mset any) any {
 	if (xaStrIn(xaBiName(hn), "eq", "equal") == nil) {
 		return nil
 	} else if ((xaBiAliasP(hn) == nil) && (alTruthy(xaSbHasP(hn, env)) || alTruthy(xaSbHasP(hn, funs)))) {
@@ -732,66 +714,7 @@ func xaSymMonoEqFact(hn any, args any, env any, funs any, mset any, truth any) a
 		if ((pr == nil) || (xaSbHasP(alHead(pr), env) == nil)) {
 			return nil
 		} else {
-			return alCons(alHead(pr), func() any { if alTruthy(truth) { return xaSymMk(alTail(pr)) }; return alCons(alSym("sym-not"), alTail(pr)) }())
-		}
-	}
-}
-
-// Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
-// subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
-func xaSymMonoRefine(tp any, tgt any) any {
-	isopt := (pairp(tp) && alEq(alHead(tp), alSym("opt")))
-	isoptS := alAnd(stringp(tp), func() any { return xaTypIsOptP(tp) })
-	inner := func() any {
-		if alTruthy(isopt) {
-			return alTail(tp)
-		} else if alTruthy(isoptS) {
-			return xaTypOptInner(tp)
-		} else {
-			return tp
-		}
-	}()
-	ms := xaSymMembersMono(inner)
-	if (pairp(tgt) && alEq(alHead(tgt), alSym("sym-not"))) {
-		if (ms == nil) {
-			return tp
-		} else {
-			rest := xaSymDropName(ms, alTail(tgt), nil)
-			if alEqual(xaListLen(rest), xaListLen(ms)) {
-				return tp
-			} else if (rest == nil) {
-				if (alTruthy(isopt) || alTruthy(isoptS)) {
-					return "nil"
-				} else {
-					return alSym("dead")
-				}
-			} else if (alTail(rest) == nil) {
-				if (alTruthy(isopt) || alTruthy(isoptS)) {
-					return alCat("opt:", alHead(rest))
-				} else {
-					return alHead(rest)
-				}
-			} else {
-				u := alCons(alSym("or-inf"), rest)
-				if (alTruthy(isopt) || alTruthy(isoptS)) {
-					return alCons(alSym("opt"), u)
-				} else {
-					return u
-				}
-			}
-		}
-	} else {
-		nm := xaSymLitName(tgt)
-		if (!(ms == nil)) {
-			if alTruthy(xaSymNameMemberP(nm, ms)) {
-				return tgt
-			} else {
-				return alSym("dead")
-			}
-		} else if ((inner == nil) || alEqual(inner, 0) || alEqual(inner, "sym") || alEqual(inner, "__err__")) {
-			return tgt
-		} else {
-			return tp
+			return alCons(alHead(pr), xaSymMk(alTail(pr)))
 		}
 	}
 }
@@ -1020,9 +943,10 @@ func xaSymCaseExhP(ms any, cls any) any {
 }
 
 // Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-// whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
-// two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
-// while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
+// whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
+// closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
+// rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
+// catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
 func xaSymCaseChkGen(scrut any, vt any, cls any, hasdef any) any {
 	if (xaSymCaseScrutOkP(scrut) == nil) {
 		return hasdef
@@ -1031,12 +955,7 @@ func xaSymCaseChkGen(scrut any, vt any, cls any, hasdef any) any {
 		if (ms == nil) {
 			return hasdef
 		} else {
-			return alOr(
-				xaSymCaseVerify(ms, cls, (pairp(alTail(ms)) && (xaSymOrInfP(vt) == nil))),
-				func() any {
-					return hasdef
-				},
-			)
+			return alOr(xaSymCaseVerify(ms, cls, nil), func() any { return hasdef })
 		}
 	}
 }
@@ -1069,20 +988,19 @@ func xaSymCaseChkEval(scrut any, vt any, cls any, hasdef any, isinf any) any {
 }
 
 // Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
-// multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
-// `(or-inf ...)` unions and lone singletons get the open scan.
+// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
+// pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
+// annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
+// (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
 func xaSymCaseExhMono(scrut any, cls any, env any, state any) any {
 	if (xaSymCaseScrutOkP(scrut) == nil) {
 		return nil
 	} else {
-		vt := xaTypInferVal(scrut, env, state)
-		ms := xaSymMembersMono(vt)
-		isinf := (pairp(vt) && alEq(alHead(vt), alSym("or-inf")))
+		ms := xaSymMembersMono(xaTypInferVal(scrut, env, state))
 		if (ms == nil) {
 			return nil
 		} else {
-			return xaSymCaseVerify(ms, cls, (pairp(alTail(ms)) && (isinf == nil)))
+			return xaSymCaseVerify(ms, cls, pairp(alTail(ms)))
 		}
 	}
 }

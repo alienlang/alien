@@ -9,7 +9,6 @@
 ;;; Exports:
 ;;;   (xa-air-rt-w1d-slice-routines)  -> Group C routine bundle
 ;;;   (xa-air-rt-w1d-crypto-routines) -> Group F routine bundle
-;;;   (xa-air-rt-w1d-vec-make-routines) -> boxed vec-make fill routines
 ;;; ============================================================================
 
 ;;; ----------------------------------------------------------------------------
@@ -1230,80 +1229,3 @@
         (xa-air-rt-w1d-crypto-part-02)
         (list (xa-air-rt-w1d-hmac-sha256-raw-form))
         (xa-air-rt-w1d-crypto-part-03)))))
-
-;;; ----------------------------------------------------------------------------
-;;; vec-make: a fresh boxed vector of n slots all holding one tagged fill value
-;;; ----------------------------------------------------------------------------
-
-;; Boxed `vec-make` routines: an inline nursery bump fill and a checked slow path that keeps the old-to-young write
-;; barrier for a heap fill stored into a vector the allocator placed outside the nursery (or inside an arena).
-(def xa-air-rt-w1d-vec-make-routines ()
-  '(
-    ;; Slow path of vec-make: sandbox fuel, a checked (possibly collecting) allocation, then plain stores. `init` is a
-    ;; rooted `val`, so its word is read only after rt_alloc returns (a collection may have moved it). rt_alloc's
-    ;; contract lets callers fill a block with plain stores as if it were young: a large old-gen block already carries
-    ;; a whole-object remembered-set entry and arena flag (rt_w2s_alloc_old_large). Outside the nursery, or inside an
-    ;; arena, one rt_rem_slot on slot 0 (re-storing the same word) still records the fill's arena escape bit, which is
-    ;; uniform across the slots; a per-slot remset entry would only duplicate the whole-object one.
-    (routine "rt_w1d_vec_make_slow" ((n i64) (init val)) -> (val)
-      (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
-      (let* ((totb i64 (+ 16 (shl n 3)))
-             (p i64 (call "rt_alloc" totb))
-             (pp ptr (i64->ptr p))
-             (wi i64 (val->i64 init))
-             (ns i64 (tc-load nursery-start))
-             (ne i64 (tc-load nursery-end))
-             (dp ptr (i64->ptr (+ p 16)))
-             (k i64 n))
-        (store i64 pp 0 (or (shl totb 8) 104))
-        (store i64 pp 8 n)
-        (while (> k 0)
-          (store i64 dp 0 wi)
-          (set! dp (ptr+ dp 8))
-          (set! k (- k 1)))
-        (if (and (> n 0) (u< (- (and wi 7) 1) 6)
-                 (or (!= (tc-load arena-depth) 0) (u>= (- p ns) (- ne ns))))
-          (call-void "rt_rem_slot" (+ p 16) wi))
-        (ret (i64->val (or p 5)))))
-
-    ;; vec of n slots (a fixnum 0..33554432, else "Expected integer" or the vector size error) all holding init.
-    ;; Outside the sandbox and arenas a nursery bump stores eight slots per iteration with no barrier; a full
-    ;; nursery, an arena or the sandbox takes the slow path. Always a fresh vector, n = 0 included.
-    (routine "rt_b_vec_make" ((n_v val) (init val)) -> (val)
-      (attrs noguard)
-      (let ((wn i64 (val->i64 n_v)))
-        (if (!= (and wn 7) 0) (tailcall "rt_w1d_err_not_num_val"))
-        (let ((n i64 (sar wn 3)))
-          (if (u> n 33554432) (tailcall "rt_w1d_err_vsz_val" 33554432))
-          (if (or (== (tc-load sandbox) 2) (!= (tc-load arena-depth) 0)) (tailcall "rt_w1d_vec_make_slow" n init))
-          (let* ((totb i64 (+ 16 (shl n 3)))
-                 (cur i64 (hp-get))
-                 (nxt i64 (+ cur totb))
-                 (ns i64 (tc-load nursery-start)))
-            (if (or (u< nxt cur) (u> nxt (hl-get)) (u>= (- cur ns) (- (tc-load nursery-end) ns)))
-              (tailcall "rt_w1d_vec_make_slow" n init))
-            (hp-set nxt)
-            (let ((pp ptr (i64->ptr cur))
-                  (dp ptr (i64->ptr (+ cur 16)))
-                  (wi i64 (val->i64 init))
-                  (k i64 (shr n 3)))
-              (store i64 pp 0 (or (shl totb 8) 104))
-              (store i64 pp 8 n)
-              (while (> k 0)
-                (store i64 dp 0 wi)
-                (store i64 dp 8 wi)
-                (store i64 dp 16 wi)
-                (store i64 dp 24 wi)
-                (store i64 dp 32 wi)
-                (store i64 dp 40 wi)
-                (store i64 dp 48 wi)
-                (store i64 dp 56 wi)
-                (set! dp (ptr+ dp 64))
-                (set! k (- k 1)))
-              (set! k (and n 7))
-              (while (> k 0)
-                (store i64 dp 0 wi)
-                (set! dp (ptr+ dp 8))
-                (set! k (- k 1)))
-              (ret (i64->val (or cur 5))))))))
-   ))

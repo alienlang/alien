@@ -550,8 +550,6 @@
           (if (eq hd 'fixnump)
             (xan-vc-narrow-fixnum-in-ests (car args) polarity ests nil)
             (xan-vc-narrow-var-pred-in-ests (car args) hd polarity ests nil)))
-         ((and (or (eq hd 'eq) (eq hd 'equal)) (fx= n 2) (not (has env0 hd)))
-          (xan-t12-narrow-sym-eq-ests (car args) (cadr args) polarity ests nil))
          (t ests))))))
 
 ;; Return true if any kind in a list is a multi-value (values ...) kind (nested values are forbidden).

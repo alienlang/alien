@@ -364,16 +364,6 @@ func xaireCallRtNumStr(rname string, vals XaaeAnyList, st XaaeState) any {
 				)
 			case "rt_b_vec":
 				return alValues(true, []any{xaireWrapArena(xaireListToVec(vals), astk)})
-			case "rt_b_vec_make":
-				return xaireReqArity(
-					2,
-					"rt_b_vec_make",
-					vals,
-					xaireOkStar(
-						(dn(xaireDerefMem(nth(0, vals), dgen, mem)))(),
-						xairePackedApply("rt_b_vec_make", vecMake, []any{dn, nth(1, vals)}, astk, mem),
-					),
-				)
 			case "rt_b_vec_len", "rt_b_length":
 				return xaireReqArity(
 					1,

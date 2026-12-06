@@ -244,7 +244,7 @@ export function xaGtypEraseUvsetEval(t0: unknown, uvset: unknown, kstk: unknown)
     return xaGtypEraseUvsetEval(nth(1n, t0), uvset, cons([6n], kstk));
   } else if (al_truthy(xaGtypOrP(t0))) {
     const ms = nth(1n, t0);
-    return xaGtypEraseUvsetEval(head(ms), uvset, cons([9n, null, tail(ms), xaNthSafe(2n, t0)], kstk));
+    return xaGtypEraseUvsetEval(head(ms), uvset, cons([9n, null, tail(ms)], kstk));
   } else if (al_equal(head(t0), "u")) {
     return xaGtypEraseUvsetEval(nth(1n, t0), uvset, cons([3n, nth(2n, t0)], kstk));
   } else if (al_equal(head(t0), "vn")) {
@@ -296,11 +296,10 @@ export function xaGtypEraseUvsetCont(val: unknown, uvset: unknown, kstk: unknown
     } else if (al_equal(kind, 9n)) {
       const ndone = cons(val, nth(1n, fr));
       const rest = nth(2n, fr);
-      const inf = nth(3n, fr);
       if ((rest === null)) {
-        return xaGtypEraseUvsetCont(xaGtypMkOrK(reverse(ndone), inf), uvset, rem);
+        return xaGtypEraseUvsetCont(xaGtypMkOr(reverse(ndone)), uvset, rem);
       } else {
-        return xaGtypEraseUvsetEval(head(rest), uvset, cons([9n, ndone, tail(rest), inf], rem));
+        return xaGtypEraseUvsetEval(head(rest), uvset, cons([9n, ndone, tail(rest)], rem));
       }
     } else if (al_equal(kind, 10n)) {
       return xaGtypEraseUvsetCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), uvset, rem);
@@ -1240,9 +1239,10 @@ function xaGtypApcvBi(hn: unknown, args_orig: unknown, arg_vals: unknown, env: u
       dyn
     );
     return xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn);
-  } else if ((al_equal(hn_2, "vec-make") && al_equal(argc, 2n))) {
+  } else if ((al_equal(hn_2, "vec-make") && al_equal(argc, 2n) && al_truthy(xaVecnLenOkP(head(args_orig))))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
-    return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn);
+    const dyn1 = xaGtypChkBiArgs(hn_2, argc, arg_vals, 0n, state, dyn);
+    return cons(xaGtypMkVnK("vec", null, head(args_orig), sym("inf")), dyn1);
   } else if (al_truthy(xaGtypPackedBiP(hn_2, argc))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
     const pres = xaGtypEvalPackedVecn(hn_2, argc, args_orig, arg_vals, env, state, dyn);

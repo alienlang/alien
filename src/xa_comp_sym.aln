@@ -208,17 +208,12 @@
     ((and (pairp tp) (equal (car tp) "or") (xa-sym-all-lit-p (nth 1 tp))) (nth 1 tp))
     (t nil)))
 
-;; Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`.
+;; Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`.
 (def xa-sym-members-mono (tp)
   (cond
     ((xa-sym-lit-p tp) (list tp))
-    ((and (pairp tp) (or (eq (car tp) 'or) (eq (car tp) 'or-inf)) (xa-sym-all-lit-p (cdr tp))) (cdr tp))
+    ((and (pairp tp) (eq (car tp) 'or) (xa-sym-all-lit-p (cdr tp))) (cdr tp))
     (t nil)))
-
-;; Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
-;; and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
-(def xa-sym-or-inf-p (tp)
-  (and (pairp tp) (equal (car tp) "or") (not (null (xa-nth-safe 2 tp)))))
 
 ;; Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
 ;; descriptors a long chain of symbol-returning branches can build.
@@ -241,17 +236,12 @@
   (or (equal tp "sym") (not (null (xa-sym-members-gen tp)))))
 
 ;; Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
-;; to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
-;; widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
+;; to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
+;; `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
 (def xa-sym-join-gen (d1 d2)
   (cond
     ((and (equal d1 "sym") (xa-sym-symish-p d2)) "sym")
     ((and (equal d2 "sym") (xa-sym-symish-p d1)) "sym")
-    ((and (xa-gtyp-or-p d1) (xa-gtyp-or-p d2)
-          (null (xa-sym-or-inf-p d1)) (null (xa-sym-or-inf-p d2))
-          (xa-sym-all-lit-p (nth 1 d1)) (xa-sym-all-lit-p (nth 1 d2))
-          (xa-gtyp-or-set-eq-p (nth 1 d1) (nth 1 d2)))
-     d1)
     (t
      (let ((a (xa-sym-members-gen d1))
            (b (xa-sym-members-gen d2)))
@@ -261,7 +251,7 @@
            (cond
              ((> (xa-list-len ms) (xa-sym-join-lim)) "sym")
              ((null (cdr ms)) (car ms))
-             (t (list "or" ms 'inf)))))))))
+             (t (list "or" ms)))))))))
 
 ;; Branch-join result for the generic join's union arm: the exact closed symbol union when both sides are
 ;; symbol types, else the ordinary `(or d1 d2)` descriptor.
@@ -363,8 +353,7 @@
     nil))
 
 ;; Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
-;; false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
-;; narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
+;; false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
 (def xa-sym-narrow-in (cur nm truth)
   (let ((ms (xa-sym-members-gen cur)))
     (cond
@@ -377,7 +366,7 @@
            ((equal (xa-list-len rest) (xa-list-len ms)) nil)
            ((null rest) (cons t "__err__"))
            ((null (cdr rest)) (cons t (car rest)))
-           (t (cons t (list "or" rest 'inf)))))))))
+           (t (cons t (list "or" rest)))))))))
 
 ;; Flow-sensitive narrowing of a local's generic type through a symbol equality test, carrying a nullable
 ;; `(? T)` wrapper into the false branch (the test says nothing about `nil` there).
@@ -407,9 +396,8 @@
       (cons (str v) nm))))
 
 ;; Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
-;; unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
-;; branch, or `nil` when the test proves nothing.
-(def xa-sym-mono-eq-fact (hn args env funs mset truth)
+;; unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
+(def xa-sym-mono-eq-fact (hn args env funs mset)
   (cond
     ((null (xa-str-in (xa-bi-name hn) "eq" "equal")) nil)
     ((and (null (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs))) nil)
@@ -418,32 +406,7 @@
      (let ((pr (xa-sym-eq-test-pair args mset)))
        (if (or (null pr) (null (xa-sb-has-p (car pr) env)))
          nil
-         (cons (car pr) (if truth (xa-sym-mk (cdr pr)) (cons 'sym-not (cdr pr)))))))))
-
-;; Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
-;; subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
-(def xa-sym-mono-refine (tp tgt)
-  (let* ((isopt (and (pairp tp) (eq (car tp) 'opt)))
-         (isopt-s (and (stringp tp) (xa-typ-is-opt-p tp)))
-         (inner (cond (isopt (cdr tp)) (isopt-s (xa-typ-opt-inner tp)) (t tp)))
-         (ms (xa-sym-members-mono inner)))
-    (if (and (pairp tgt) (eq (car tgt) 'sym-not))
-      (if (null ms)
-        tp
-        (let ((rest (xa-sym-drop-name ms (cdr tgt) nil)))
-          (cond
-            ((equal (xa-list-len rest) (xa-list-len ms)) tp)
-            ((null rest) (if (or isopt isopt-s) "nil" 'dead))
-            ((null (cdr rest))
-             (if (or isopt isopt-s) (cat "opt:" (car rest)) (car rest)))
-            (t
-             (let ((u (cons 'or-inf rest)))
-               (if (or isopt isopt-s) (cons 'opt u) u))))))
-      (let ((nm (xa-sym-lit-name tgt)))
-        (cond
-          ((not (null ms)) (if (xa-sym-name-member-p nm ms) tgt 'dead))
-          ((or (null inner) (equal inner 0) (equal inner "sym") (equal inner "__err__")) tgt)
-          (t tp))))))
+         (cons (car pr) (xa-sym-mk (cdr pr))))))))
 
 ;; Refines the flow environment of one branch of an `(eq x 'name)` / `(equal x 'name)` test, leaving it
 ;; untouched when the test names no unmutated local or the local's type learns nothing.
@@ -602,16 +565,15 @@
     (or (not (null (cdr sc))) (null (xa-sym-case-missing ms (car sc))))))
 
 ;; Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-;; whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
-;; two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
-;; while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
+;; whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
+;; closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
+;; rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
+;; catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
 (def xa-sym-case-chk-gen (scrut vt cls hasdef)
   (if (null (xa-sym-case-scrut-ok-p scrut))
     hasdef
     (let ((ms (xa-sym-members-gen vt)))
-      (if (null ms)
-        hasdef
-        (or (xa-sym-case-verify ms cls (and (pairp (cdr ms)) (null (xa-sym-or-inf-p vt)))) hasdef)))))
+      (if (null ms) hasdef (or (xa-sym-case-verify ms cls nil) hasdef)))))
 
 ;; Generic-pass inference entry: the non-raising exhaustiveness probe behind the exact `case` join.
 (def xa-sym-case-exh-gen (scrut vt cls hasdef)
@@ -631,16 +593,15 @@
     (xa-sym-case-exh-gen scrut vt cls hasdef)))
 
 ;; Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
-;; multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
-;; `(or-inf ...)` unions and lone singletons get the open scan.
+;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
+;; pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
+;; annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
+;; (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
 (def xa-sym-case-exh-mono (scrut cls env state)
   (if (null (xa-sym-case-scrut-ok-p scrut))
     nil
-    (let* ((vt (xa-typ-infer-val scrut env state))
-           (ms (xa-sym-members-mono vt))
-           (isinf (and (pairp vt) (eq (car vt) 'or-inf))))
-      (if (null ms) nil (xa-sym-case-verify ms cls (and (pairp (cdr ms)) (null isinf)))))))
+    (let ((ms (xa-sym-members-mono (xa-typ-infer-val scrut env state))))
+      (if (null ms) nil (xa-sym-case-verify ms cls (pairp (cdr ms)))))))
 
 ;;; ============================================================================
 ;;; 6. Mono-Pass Compatibility Helpers (relocated from `xa_comp_mac.aln`)

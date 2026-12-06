@@ -1136,8 +1136,7 @@ function xaeEvalBindD(hd: unknown, args: unknown, lenv: unknown, genv: unknown, 
     const mvals = (al_truthy(xaeMvp(prod)) ? tail(prod) : [prod]);
     const nlenv = xaeBindMvVars(vars, mvals, lenv);
     const ng2 = (((xaeGenvHotRedef(ng1) === 0n) && al_truthy(xaeAnyHotBiP(vars))) ? mapPut(ng1, 16n, 1n) : ng1);
-    const [_ok, ng3] = xaeT12CheckBindList(head(args), nlenv, ng2, stringDowncase(al_str(hd)));
-    return xaeEvalSeqD(body, nlenv, ng3, d);
+    return xaeEvalSeqD(body, nlenv, ng2, d);
   }
 }
 

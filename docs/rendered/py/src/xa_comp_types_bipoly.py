@@ -673,11 +673,10 @@ def xa_gtyp_fresh_uvs_cont(val, tmap, uvmap, kstk, gid):
         elif al_equal(kind, 9):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
-            inf = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), tmap, uvmap, rem, gid)
+                return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_or(reverse(ndone)), tmap, uvmap, rem, gid)
             else:
-                return xa_gtyp_fresh_uvs_eval(head(todo), tmap, uvmap, cons([9, ndone, tail(todo), inf], rem), gid)
+                return xa_gtyp_fresh_uvs_eval(head(todo), tmap, uvmap, cons([9, ndone, tail(todo)], rem), gid)
         elif al_equal(kind, 10):
             return xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), tmap, uvmap, rem, gid)
         else:
@@ -704,7 +703,7 @@ def xa_gtyp_fresh_uvs_eval(tp, tmap, uvmap, kstk, gid):
         return xa_gtyp_fresh_uvs_eval(head(ts), tmap, uvmap, cons([5, None, tail(ts), xa_nth_safe(2, tp)], kstk), gid)
     elif al_truthy(xa_gtyp_or_p(tp)):
         ms = nth(1, tp)
-        return xa_gtyp_fresh_uvs_eval(head(ms), tmap, uvmap, cons([9, None, tail(ms), xa_nth_safe(2, tp)], kstk), gid)
+        return xa_gtyp_fresh_uvs_eval(head(ms), tmap, uvmap, cons([9, None, tail(ms)], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "?")):
         return xa_gtyp_fresh_uvs_eval(nth(1, tp), tmap, uvmap, cons([6], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "fn")):
@@ -762,11 +761,10 @@ def xa_gtyp_inst_poly_cont(val, min_gid, uvmap, kstk, gid):
         elif al_equal(kind, 9):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
-            inf = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_inst_poly_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), min_gid, uvmap, rem, gid)
+                return xa_gtyp_inst_poly_cont(xa_gtyp_mk_or(reverse(ndone)), min_gid, uvmap, rem, gid)
             else:
-                return xa_gtyp_inst_poly_eval(head(todo), min_gid, uvmap, cons([9, ndone, tail(todo), inf], rem), gid)
+                return xa_gtyp_inst_poly_eval(head(todo), min_gid, uvmap, cons([9, ndone, tail(todo)], rem), gid)
         elif al_equal(kind, 10):
             return xa_gtyp_inst_poly_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), min_gid, uvmap, rem, gid)
         else:
@@ -790,7 +788,7 @@ def xa_gtyp_inst_poly_eval(tp, min_gid, uvmap, kstk, gid):
         return xa_gtyp_inst_poly_eval(head(ts), min_gid, uvmap, cons([5, None, tail(ts), xa_nth_safe(2, tp)], kstk), gid)
     elif al_truthy(xa_gtyp_or_p(tp)):
         ms = nth(1, tp)
-        return xa_gtyp_inst_poly_eval(head(ms), min_gid, uvmap, cons([9, None, tail(ms), xa_nth_safe(2, tp)], kstk), gid)
+        return xa_gtyp_inst_poly_eval(head(ms), min_gid, uvmap, cons([9, None, tail(ms)], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "?")):
         return xa_gtyp_inst_poly_eval(nth(1, tp), min_gid, uvmap, cons([6], kstk), gid)
     elif (pairp(tp) and al_equal(head(tp), "fn")):
@@ -1146,7 +1144,7 @@ def xa_gtyp_rw_eff_eval(ty, fneff, emap, mode, kstk):
             if (pairp(ms) is None):
                 return xa_gtyp_rw_eff_cont(ty, fneff, emap, mode, kstk)
             else:
-                return xa_gtyp_rw_eff_eval(head(ms), fneff, emap, mode, cons([5, None, tail(ms), xa_nth_safe(2, ty)], kstk))
+                return xa_gtyp_rw_eff_eval(head(ms), fneff, emap, mode, cons([5, None, tail(ms)], kstk))
         elif al_equal(tg, "u"):
             return xa_gtyp_rw_eff_eval(nth(1, ty), fneff, emap, mode, cons([6, nth(2, ty)], kstk))
         elif al_equal(tg, "eff"):
@@ -1187,11 +1185,10 @@ def xa_gtyp_rw_eff_cont(val, fneff, emap, mode, kstk):
         elif al_equal(k, 5):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
-            inf = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_rw_eff_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), fneff, emap, mode, rem)
+                return xa_gtyp_rw_eff_cont(xa_gtyp_mk_or(reverse(ndone)), fneff, emap, mode, rem)
             else:
-                return xa_gtyp_rw_eff_eval(head(todo), fneff, emap, mode, cons([5, ndone, tail(todo), inf], rem))
+                return xa_gtyp_rw_eff_eval(head(todo), fneff, emap, mode, cons([5, ndone, tail(todo)], rem))
         elif al_equal(k, 6):
             return xa_gtyp_rw_eff_eval(nth(1, fr), fneff, emap, mode, cons([7, val], rem))
         elif al_equal(k, 7):

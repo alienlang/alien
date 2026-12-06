@@ -150,23 +150,24 @@
 
   ;; Append unsigned 16-bit LE integer into !strbuf.
   (def abv-enc-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u16! sb v))
+    (let (((sb1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
+      (strbuf-push-byte! sb1 (fxand (fxshr v 8) 255))))
 
   ;; Append unsigned 32-bit LE integer into !strbuf.
   (def abv-enc-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u32! sb v))
+    (strbuf-push-str! sb (bytes-u32 (fxand v 4294967295))))
 
   ;; Append unsigned 60-bit LE integer (top 4 bits strictly 0) into !strbuf.
   (def abv-enc-u60! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u64! sb v))
+    (strbuf-push-str! sb (bytes-u64 v)))
 
   ;; Append signed 61-bit fixnum as 8-byte signed LE (bits 60..63 all equal sign bit) into !strbuf.
   (def abv-enc-i61! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u64! sb v))
+    (strbuf-push-str! sb (bytes-u64 v)))
 
   ;; Read unsigned 16-bit LE integer at off.
   (def- read-u16 ((s str) (off i64)) -> i64
-    (bytes-u16-at s off))
+    (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
 
   ;; Read unsigned 32-bit LE integer at off.
   (def- read-u32 ((s str) (off i64)) -> i64
@@ -174,13 +175,28 @@
 
   ;; Read unsigned 60-bit LE integer at off, failing closed if top 4 bits are nonzero.
   (def- read-u60 ((s str) (off i64)) -> (? i64)
-    (let ((v (bytes-u64-at s off)))
-      (if (fixnump v) v nil)))
+    (let ((b7 (byte s (fx+ off 7))))
+      (if (not (fx= (fxand b7 240) 0))
+        nil
+        (let ((lo (bytes-u32-at s off))
+              (hi (bytes-u32-at s (fx+ off 4))))
+          (fxor lo (fxshl hi 32))))))
 
   ;; Read signed 61-bit LE integer at off, failing closed unless bits 60..63 are all equal (0x00 or 0xF0).
   (def- read-i61 ((s str) (off i64)) -> (? i64)
-    (let ((v (bytes-i64-at s off)))
-      (if (fixnump v) v nil)))
+    (let* ((b7 (byte s (fx+ off 7)))
+           (top4 (fxand b7 240)))
+      (cond
+        ((fx= top4 0)
+         (let ((lo (bytes-u32-at s off))
+               (hi (bytes-u32-at s (fx+ off 4))))
+           (fxor lo (fxshl hi 32))))
+        ((fx= top4 240)
+         (let* ((lo (bytes-u32-at s off))
+                (hi28 (fxand (bytes-u32-at s (fx+ off 4)) 268435455))
+                (u60 (fxor lo (fxshl hi28 32))))
+           (fx+ u60 -1152921504606846976)))
+        (t nil))))
 
   ;; Multiply x < 2^60 by 30-bit prime 16777619 modulo 2^60 using split 30-bit limbs (zero 61-bit overflow across targets).
   (def- mul-mod60 ((x i64) (p i64)) -> i64
@@ -262,10 +278,10 @@
         ((fx> plen max-frame) (res/Err "alnr: payload exceeds max_frame_bytes"))
         (t
          (let* (((sb0 !strbuf) (strbuf-new (fx+ 16 plen)))
-                ((sb1 !strbuf) (strbuf-push-u32! sb0 1380863041))
-                ((sb2 !strbuf) (strbuf-push-u32! sb1 (fxor 1 (fxor (fxshl k 8) (fxshl fl 16)))))
-                ((sb5 !strbuf) (strbuf-push-u32! sb2 sid))
-                ((sb6 !strbuf) (strbuf-push-u32! sb5 plen))
+                ((sb1 !strbuf) (strbuf-push-str! sb0 "ALNR"))
+                ((sb2 !strbuf) (abv-enc-u32! sb1 (fxor 1 (fxor (fxshl k 8) (fxshl fl 16)))))
+                ((sb5 !strbuf) (abv-enc-u32! sb2 sid))
+                ((sb6 !strbuf) (abv-enc-u32! sb5 plen))
                 ((sb7 !strbuf) (strbuf-push-str! sb6 pl)))
            (res/Ok (strbuf-to-str sb7)))))))
 
@@ -680,56 +696,28 @@
 
   ;; Decode u16, u32, u60, i61, bool, UTF-8 str, bytes, and ctor tag with pre-allocation budgets.
   (def abv-dec-u16 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
-    (let ((off (decodebudget-off b))
-          (end (decodebudget-end b))
-          (rn (fx- (decodebudget-rem-nodes b) 1))
-          (ra (fx- (decodebudget-rem-alloc b) 8)))
-      (cond
-        ((fx> 2 (fx- end off)) (res/Err "abv1: unexpected EOF"))
-        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
-        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
-        (t (res/Ok (cons (bytes-u16-at s off) (make-decodebudget (fx+ off 2) end (decodebudget-depth b) rn ra)))))))
+    (match (budget-charge b 2 1 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b1) (res/Ok (cons (read-u16 s (decodebudget-off b)) b1)))))
 
   (def abv-dec-u32 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
-    (let ((off (decodebudget-off b))
-          (end (decodebudget-end b))
-          (rn (fx- (decodebudget-rem-nodes b) 1))
-          (ra (fx- (decodebudget-rem-alloc b) 8)))
-      (cond
-        ((fx> 4 (fx- end off)) (res/Err "abv1: unexpected EOF"))
-        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
-        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
-        (t (res/Ok (cons (bytes-u32-at s off) (make-decodebudget (fx+ off 4) end (decodebudget-depth b) rn ra)))))))
+    (match (budget-charge b 4 1 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b1) (res/Ok (cons (read-u32 s (decodebudget-off b)) b1)))))
 
   (def abv-dec-u60 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
-    (let ((off (decodebudget-off b))
-          (end (decodebudget-end b))
-          (rn (fx- (decodebudget-rem-nodes b) 1))
-          (ra (fx- (decodebudget-rem-alloc b) 8)))
-      (cond
-        ((fx> 8 (fx- end off)) (res/Err "abv1: unexpected EOF"))
-        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
-        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
-        (t
-         (let ((v (bytes-u64-at s off)))
-           (if (fixnump v)
-             (res/Ok (cons v (make-decodebudget (fx+ off 8) end (decodebudget-depth b) rn ra)))
-             (res/Err "abv1: u60 top 4 bits must be 0")))))))
+    (match (budget-charge b 8 1 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b1)
+       (let ((v (read-u60 s (decodebudget-off b))))
+         (if (null v) (res/Err "abv1: u60 top 4 bits must be 0") (res/Ok (cons v b1)))))))
 
   (def abv-dec-i61 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
-    (let ((off (decodebudget-off b))
-          (end (decodebudget-end b))
-          (rn (fx- (decodebudget-rem-nodes b) 1))
-          (ra (fx- (decodebudget-rem-alloc b) 8)))
-      (cond
-        ((fx> 8 (fx- end off)) (res/Err "abv1: unexpected EOF"))
-        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
-        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
-        (t
-         (let ((v (bytes-i64-at s off)))
-           (if (fixnump v)
-             (res/Ok (cons v (make-decodebudget (fx+ off 8) end (decodebudget-depth b) rn ra)))
-             (res/Err "abv1: i61 bits 60..63 mismatch (outside 61-bit fixnum)")))))))
+    (match (budget-charge b 8 1 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b1)
+       (let ((v (read-i61 s (decodebudget-off b))))
+         (if (null v) (res/Err "abv1: i61 bits 60..63 mismatch (outside 61-bit fixnum)") (res/Ok (cons v b1)))))))
 
   (def abv-dec-bool ((s str) (b DecodeBudget)) -> (res/Result (pair bool DecodeBudget) str)
     (match (budget-charge b 1 1 8)

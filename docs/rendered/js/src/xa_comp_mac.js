@@ -1647,7 +1647,7 @@ function xaBuiltinInfoV(name) {
   } else if (al_equal(name, "vecp")) {
     return [1n, "rt_b_vecp", "rt_clo_vecp"];
   } else {
-    return xaWordBuiltinInfo(name);
+    return null;
   }
 }
 
@@ -3105,12 +3105,9 @@ function xaNormOptTypeIn(inner, stbl, isstypes, tpset, allow_alltp) {
   }
 }
 
-/**
- * Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
- * (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
- */
+/** Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`. */
 function xaNormOrDescP(c) {
-  return (pairp(c) && (al_eq(head(c), sym("or")) || al_eq(head(c), sym("or-inf"))));
+  return (pairp(c) && al_eq(head(c), sym("or")));
 }
 
 /**
@@ -3361,9 +3358,9 @@ function xaTypName(typ) {
   }
 }
 
-/** Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics. */
+/** Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics. */
 function xaTypDescName(typ) {
-  if ((al_eq(head(typ), sym("or")) || al_eq(head(typ), sym("or-inf")))) {
+  if (al_eq(head(typ), sym("or"))) {
     return ("(or" + (xaTypNameJoin(tail(typ), "") + ")"));
   } else if (al_eq(head(typ), sym("opt"))) {
     return ("(? " + (xaTypName(tail(typ)) + ")"));

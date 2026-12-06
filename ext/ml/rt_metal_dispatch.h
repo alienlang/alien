@@ -55,10 +55,10 @@ static void rt_free_slot_idx(RtState *st, int slot);
  * 1. Session lifecycle and slot storage
  * ------------------------------------------------------------------------- */
 
-/* Parses named --device values; false for plain CUDA ordinals. */
-static bool rt_parse_device_name(const char *v, const char **backend, uint64_t *ordinal) {
-    static const char *const names[] = { "cpu", "auto", "cuda", "metal", "vulkan" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+/* Parses a named --device value (cpu, cuda, cuda:N, metal, metal:N); false for plain ordinals. */
+static bool rt_mtl_parse_device_name(const char *v, const char **backend, uint64_t *ordinal) {
+    static const char *const names[3] = { "cpu", "cuda", "metal" };
+    for (int i = 0; i < 3; ++i) {
         size_t n = strlen(names[i]);
         if (strncmp(v, names[i], n) != 0) continue;
         if (v[n] == '\0') {
@@ -67,7 +67,7 @@ static bool rt_parse_device_name(const char *v, const char **backend, uint64_t *
             return true;
         }
         uint64_t ord = 0;
-        if (i >= 2 && v[n] == ':' && rt_parse_u64(v + n + 1, &ord) && ord <= INT_MAX) {
+        if (i > 0 && v[n] == ':' && rt_parse_u64(v + n + 1, &ord) && ord <= INT_MAX) {
             *backend = names[i];
             *ordinal = ord;
             return true;
@@ -112,9 +112,6 @@ static int rt_mtl_fail_no_metal(RtState *st, const char *why) {
 
 /* Backend name for the READY handshake and INFO. */
 static const char *rt_mtl_backend_name(const RtState *st) {
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) return "vulkan";
-#endif
     return st->is_metal ? "metal" : (st->is_cuda ? "cuda" : "cpu");
 }
 
@@ -479,32 +476,6 @@ static bool rt_mtl_cpu_sdpa(const RtMtlSdpa *p, const float *Q, const float *K, 
 
 typedef bool (*RtMtlVerbFn)(RtState *st, char **a, uint64_t *out, RtMtlErr *e);
 
-#ifdef ALIEN_ML_WITH_VULKAN
-/* MTL_* is the existing destination-passing wire API. Reuse its shape and
- * alias checks before handing host slices to the Vulkan staging backend. */
-static RtVulkanInput rt_vk_input(const RtSlot *s, size_t offset, size_t count) {
-    if (!s) return (RtVulkanInput){0};
-    size_t es = rt_dtype_size(s->dtype);
-    return (RtVulkanInput){count ? (const char *)s->host_ptr + offset * es : NULL, count * es, true};
-}
-
-static bool rt_vk_execute(RtState *st, const RtVulkanJob *job, RtMtlErr *e) {
-    RtVulkanStatus rc = rt_vulkan_run_job(st->vulkan, job);
-    if (rc == RT_VULKAN_OK) return true;
-    const char *code = "ERR_VULKAN";
-    if (rc == RT_VULKAN_ERR_OOM) code = "ERR_OOM";
-    if (rc == RT_VULKAN_ERR_INVALID_ARG || rc == RT_VULKAN_ERR_OVERFLOW) code = "ERR_INVALID_ARG";
-    return rt_mtl_fail(e, code, "Vulkan operation failed (%d): %s", (int)rc, rt_vulkan_last_error(st->vulkan));
-}
-
-static bool rt_vk_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
-                        uint32_t m, uint32_t n, uint32_t k, bool ta, bool tb, RtMtlErr *e) {
-    RtVulkanJob job = { .op = RT_VK_GEMM, .in = {rt_vk_input(a, 0, (size_t)m*k), rt_vk_input(b, 0, (size_t)k*n)},
-        .out = c->host_ptr, .out_bytes = (size_t)m*n*sizeof(float), .m = m, .n = n, .k = k, .ta = ta, .tb = tb };
-    return rt_vk_execute(st, &job, e);
-}
-#endif
-
 /* MTL_GEMM dt A B C M N K ta tb */
 static bool rt_mtl_v_gemm(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
     RtDtype dt = DT_F32;
@@ -526,9 +497,6 @@ static bool rt_mtl_v_gemm(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                             C.s->metal_handle, M, N, K, ta, tb);
         return rt_mtl_status(st, ms, "MTL_GEMM", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan && dt == DT_F32) return rt_vk_gemm(st, A.s, B.s, C.s, M, N, K, ta, tb, e);
-#endif
     rt_mtl_cpu_gemm(A.s->host_ptr, B.s->host_ptr, C.s->host_ptr, dt == DT_F16, M, N, K, ta, tb);
     return true;
 }
@@ -553,13 +521,6 @@ static bool rt_mtl_v_gemv(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
             : rt_metal_gemv_f32(st->metal, A.s->metal_handle, B.s->metal_handle, Y.s->metal_handle, N, K, tb);
         return rt_mtl_status(st, ms, "MTL_GEMV", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan && dt == DT_F32) {
-        RtVulkanJob job = { .op = RT_VK_GEMV, .in = {rt_vk_input(A.s, 0, K), rt_vk_input(B.s, 0, (size_t)N*K)},
-            .out = Y.s->host_ptr, .out_bytes = (size_t)N*sizeof(float), .n = N, .k = K, .tb = tb };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     /* y[1,N] = a[1,K] op(B): a GEMM with M = 1 (B is [N,K] when tb). */
     rt_mtl_cpu_gemm(A.s->host_ptr, B.s->host_ptr, Y.s->host_ptr, dt == DT_F16, 1u, N, K, false, tb);
     return true;
@@ -582,14 +543,6 @@ static bool rt_mtl_v_q8(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                     S.s->metal_handle, Y.s->metal_handle, N, K),
                              "MTL_Q8_0_GEMV", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_Q8_GEMV,
-            .in = {rt_vk_input(A.s, 0, K), rt_vk_input(W.s, 0, (size_t)N*K), rt_vk_input(S.s, 0, N)},
-            .out = Y.s->host_ptr, .out_bytes = (size_t)N*sizeof(float), .n = N, .k = K };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     rt_mtl_cpu_q8((const float *)A.s->host_ptr, (const int8_t *)W.s->host_ptr, (const float *)S.s->host_ptr,
                   (float *)Y.s->host_ptr, N, K);
     return true;
@@ -643,14 +596,6 @@ static bool rt_mtl_v_rmsnorm(RtState *st, char **a, uint64_t *out, RtMtlErr *e) 
                                                       Y.s->metal_handle, rows, D, eps),
                              "MTL_RMSNORM", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t count = (size_t)rows*D;
-        RtVulkanJob job = { .op = RT_VK_RMSNORM, .in = {rt_vk_input(X.s, 0, count), rt_vk_input(W.s, 0, D)},
-            .out = Y.s->host_ptr, .out_bytes = count*sizeof(float), .m = rows, .n = D, .eps = eps };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     rt_mtl_cpu_rmsnorm((const float *)X.s->host_ptr, has_w ? (const float *)W.s->host_ptr : NULL,
                        (float *)Y.s->host_ptr, rows, D, eps);
     return true;
@@ -682,15 +627,6 @@ static bool rt_mtl_v_rope(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                       S.s->metal_handle, Y.s->metal_handle, rows, Sn, D, pos, bwd),
                              "MTL_ROPE", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t count = (size_t)rows*D, offset = (size_t)pos*(D/2), table = (size_t)Sn*(D/2);
-        RtVulkanJob job = { .op = RT_VK_ROPE,
-            .in = {rt_vk_input(X.s, 0, count), rt_vk_input(C.s, offset, table), rt_vk_input(S.s, offset, table)},
-            .out = Y.s->host_ptr, .out_bytes = count*sizeof(float), .m = rows, .n = D, .k = Sn, .tb = bwd };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     rt_mtl_cpu_rope((const float *)X.s->host_ptr, (const float *)C.s->host_ptr, (const float *)S.s->host_ptr,
                     (float *)Y.s->host_ptr, rows, Sn, D, pos, bwd);
     return true;
@@ -711,14 +647,6 @@ static bool rt_mtl_v_softmax(RtState *st, char **a, uint64_t *out, RtMtlErr *e) 
         return rt_mtl_status(st, rt_metal_softmax_f32(st->metal, X.s->metal_handle, Y.s->metal_handle, rows, D),
                              "MTL_SOFTMAX", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t count = (size_t)rows*D;
-        RtVulkanJob job = { .op = RT_VK_SOFTMAX, .in = {rt_vk_input(X.s, 0, count)},
-            .out = Y.s->host_ptr, .out_bytes = count*sizeof(float), .m = rows, .n = D };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     rt_mtl_cpu_softmax((const float *)X.s->host_ptr, (float *)Y.s->host_ptr, rows, D);
     return true;
 }
@@ -738,13 +666,6 @@ static bool rt_mtl_v_swiglu(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                      O.s->metal_handle, n),
                              "MTL_SWIGLU", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_SWIGLU, .in = {rt_vk_input(G.s, 0, n), rt_vk_input(U.s, 0, n)},
-            .out = O.s->host_ptr, .out_bytes = (size_t)n*sizeof(float), .n = n };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     rt_mtl_cpu_swiglu((const float *)G.s->host_ptr, (const float *)U.s->host_ptr, (float *)O.s->host_ptr, n);
     return true;
 }
@@ -800,13 +721,6 @@ static bool rt_mtl_v_add(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                   O.s->metal_handle, n),
                              "MTL_ADD", e);
     }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_ADD, .in = {rt_vk_input(A.s, 0, n), rt_vk_input(B.s, 0, n)},
-            .out = O.s->host_ptr, .out_bytes = (size_t)n*sizeof(float), .n = n };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
     const float *pa = (const float *)A.s->host_ptr, *pb = (const float *)B.s->host_ptr;
     float *po = (float *)O.s->host_ptr;
     for (uint64_t i = 0; i < n; ++i) po[i] = pa[i] + pb[i];
@@ -940,21 +854,7 @@ static bool rt_mtl_v_simdgroup(RtState *st, char **a, uint64_t *out, RtMtlErr *e
  * 5. Verb routing (handle_line and exec_compute_op hooks)
  * ------------------------------------------------------------------------- */
 
-#ifdef ALIEN_ML_WITH_VULKAN
-/* Append Vulkan accounting without changing the legacy INFO or MTL_INFO keys. */
-static void rt_vk_append_info(RtState *st, char *payload, size_t cap) {
-    if (!st->vulkan) return;
-    RtVulkanInfo info;
-    (void)rt_vulkan_info(st->vulkan, &info);
-    size_t n = strlen(payload);
-    snprintf(payload + n, cap - n,
-             " vulkan_active_handles=%" PRIu64 " vulkan_live_bytes=%" PRIu64 " vulkan_dispatches=%" PRIu64
-             " vulkan_available=%d vulkan_device_type=%u", info.active_handles, info.live_bytes, info.dispatches,
-             info.available, info.device_type);
-}
-#endif
-
-/* Formats the Metal INFO / MTL_INFO payload. */
+/* Formats the INFO / MTL_INFO payload for Metal and CPU sessions. */
 static void rt_mtl_send_info(RtState *st, int fd, uint64_t req_id) {
     char payload[PATH_MAX * 2 + 1024];
     RtMetalInfo mi;
@@ -966,18 +866,11 @@ static void rt_mtl_send_info(RtState *st, int fd, uint64_t req_id) {
              "metal_kernels=%d metal_active_handles=%" PRIu64 " metal_live_bytes=%" PRIu64 " "
              "metal_pool_bytes=%" PRIu64 " metal_dispatches=%" PRIu64 " active_handles=%d active_bytes=%zu "
              "peak_bytes=%zu epoch_depth=%d session_dir=%s cache_dir=%s",
-             rt_mtl_backend_name(st),
-#ifdef ALIEN_ML_WITH_VULKAN
-             st->vulkan ? st->device_name :
-#endif
-             (st->is_metal ? st->device_name : "cpu"), st->is_cuda ? 0 : 1,
+             rt_mtl_backend_name(st), st->is_metal ? st->device_name : "cpu", st->is_cuda ? 0 : 1,
              st->is_metal ? 1 : 0, mi.unified_memory ? 1 : 0, mi.max_buffer_bytes, mi.simdgroup_matrix ? 1 : 0,
              mi.simdgroup_enabled ? 1 : 0, rt_metal_kernel_count(), mi.active_handles, mi.live_bytes,
              mi.pool_cached_bytes, mi.dispatches, st->active_handles, st->active_bytes, st->peak_bytes,
              st->epoch_depth, st->session_dir, st->cache_dir);
-#ifdef ALIEN_ML_WITH_VULKAN
-    rt_vk_append_info(st, payload, sizeof(payload));
-#endif
     send_ok(fd, req_id, payload);
 }
 

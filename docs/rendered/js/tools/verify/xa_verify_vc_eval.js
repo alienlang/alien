@@ -874,8 +874,6 @@ function xanVcNarrowNonnullEsts(condE, polarity, ests) {
       } else {
         return xanVcNarrowVarPredInEsts(head(args), hd, polarity, ests, null);
       }
-    } else if (((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) && (n === 2n) && (!env0.has(hd)))) {
-      return xanT12NarrowSymEqEsts(head(args), head(tail(args)), polarity, ests, null);
     } else {
       return ests;
     }

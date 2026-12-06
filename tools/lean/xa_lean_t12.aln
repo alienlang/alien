@@ -609,34 +609,6 @@
     ((null (cdr cls)) (xal-rev-append acc (list (cons 'else (cdr (car cls))))))
     (t (xal-t12-last-as-else (cdr cls) (cons (car cls) acc)))))
 
-;; Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing.
-(def xal-t12-drop-member ((nm str) (xs (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null xs) (reverse acc))
-    ((equal (car xs) nm) (xal-t12-drop-member nm (cdr xs) acc))
-    (t (xal-t12-drop-member nm (cdr xs) (cons (car xs) acc)))))
-
-;; Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity.
-(def xal-t12-vt-narrow-sym-eq ((a any) (b any) (truth bool) (vt (map any any))) -> (map any any)
-  (let* ((an (xal-t12-symlit-name a))
-         (bn (xal-t12-symlit-name b))
-         (v (cond ((and (symbolp a) (not (null bn))) a)
-                  ((and (symbolp b) (not (null an))) b)
-                  (t nil)))
-         (nm (if (null an) bn an)))
-    (if (or (null v) (null nm) (not (has vt v)))
-      vt
-      (let ((k (get vt v)))
-        (cond
-          ((xal-t12-symset-kind-p k)
-           (let ((ms (xal-t12-symset-members k)))
-             (if truth
-               (if (xal-t12-member-p nm ms) (put vt v (list 'symset nm)) vt)
-               (let ((rest (xal-t12-drop-member nm ms nil)))
-                 (if (null rest) vt (put vt v (cons 'symset rest)))))))
-          ((and truth (eq k 'sym)) (put vt v (list 'symset nm)))
-          (t vt))))))
-
 ;; Turns the LAST arm of a `case` that is exhaustive over a closed singleton symbol union into the
 ;; final `else` branch.  Sound only because the audit pass statically enforces exhaustiveness and
 ;; the entry membership disjunction is a hypothesis on every theorem about the definition; the

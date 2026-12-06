@@ -363,22 +363,9 @@
 ;;; Parameter, return, field and alias rewriting
 ;;; ---------------------------------------------------------------------------
 
-;; Peels outer nullable `(? ...)` wrappers off `rawt`, returning `(inner . depth)` tail-recursively.
-(def xa-ref-unwrap-opt (rawt depth)
-  (if (and (pairp rawt) (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2)
-           (symbolp (car rawt)) (equal (xa-ref-low (car rawt)) "?"))
-    (xa-ref-unwrap-opt (nth 1 rawt) (+ depth 1))
-    (cons rawt depth)))
-
-;; Re-applies `depth` nullable `(? ...)` type wrappers around `base` tail-recursively.
-(def xa-ref-rewrap-opt (base depth)
-  (if (<= depth 0)
-    base
-    (xa-ref-rewrap-opt (list '? base) (- depth 1))))
-
-;; Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
-;; name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
-(def xa-ref-type-pred-base (rawt to rtab tnames tpset ctx)
+;; Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
+;; refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
+(def xa-ref-type-pred (rawt to rtab tnames tpset ctx)
   (cond
     ((and (symbolp rawt) (not (null rawt)))
      (let ((p (xa-ref-alias-pred (xa-ref-low rawt) to rtab)))
@@ -392,16 +379,6 @@
                 (inner (xa-ref-bind-pred (xa-ref-conj-list (cdr (cdr rawt))) (nth 1 rawt) to))
                 (outer (if (symbolp base) (xa-ref-alias-pred (xa-ref-low base) to rtab) nil)))
            (cons base (xa-ref-conj outer inner))))))))
-
-;; Splits a type annotation into `(base-type . predicate-for-target)`, including nullable `(? T)` wrappers
-;; whose predicate is guarded by `(if (null to) t <pred>)`; nil when unrefined.
-(def xa-ref-type-pred (rawt to rtab tnames tpset ctx)
-  (let* ((uw (xa-ref-unwrap-opt rawt 0))
-         (r (xa-ref-type-pred-base (car uw) to rtab tnames tpset ctx)))
-    (cond
-      ((null r) nil)
-      ((> (cdr uw) 0) (cons (xa-ref-rewrap-opt (car r) (cdr uw)) (list 'if (list 'null to) t (cdr r))))
-      (t r))))
 
 ;; Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
 ;; refinement slot; every other shape is kept verbatim for the existing parameter validation.
@@ -424,18 +401,16 @@
     (t (xa-ref-rw-binders (cdr ps) rtab tnames tpset ctx
          (cons (xa-ref-rw-binder (car ps) rtab tnames tpset ctx) acc)))))
 
-;; Rewrites a `->` return annotation so a refined return type (including nullable `(? Port)`) becomes the
-;; `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
+;; Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
+;; lowering already turns into an `ensures` over `result`.
 (def xa-ref-rw-ret (rawret rtab tnames tpset ctx)
   (cond
     ((and (symbolp rawret) (not (null rawret)))
      (let ((p (xa-ref-alias-pred (xa-ref-low rawret) 'result rtab)))
        (if (null p) rawret (list rawret p))))
-    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2))
-     (let ((r (xa-ref-type-pred (car rawret) 'result rtab tnames tpset ctx)))
-       (if (null r)
-         (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx)
-         (list (car r) (xa-ref-conj (cdr r) (nth 1 rawret))))))
+    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2) (symbolp (car rawret)))
+     (let ((p (xa-ref-alias-pred (xa-ref-low (car rawret)) 'result rtab)))
+       (if (null p) (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx) (list (car rawret) (xa-ref-conj p (nth 1 rawret))))))
     (t (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx))))
 
 ;; Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
@@ -443,25 +418,8 @@
   (let ((r (xa-ref-type-pred rawret 'result rtab tnames tpset ctx)))
     (if (null r) rawret (list (car r) (cdr r)))))
 
-;; Rewrites each slot of a `-> (values T0 T1 ...)` return type into `(base-values . ensures-forms)`, binding
-;; slot `idx` to `result` / `__xa_cr<idx>` to match `xa-contract-result-names`.
-(def xa-ref-rw-values-slots (slots idx rtab tnames tpset ctx bacc eacc)
-  (if (null (pairp slots))
-    (cons (cons 'values (reverse bacc)) (reverse eacc))
-    (let* ((rsym (if (equal idx 0) 'result (sym (cat "__xa_cr" (str idx)))))
-           (r (xa-ref-type-pred (car slots) rsym rtab tnames tpset ctx)))
-      (if (null r)
-        (xa-ref-rw-values-slots (cdr slots) (+ idx 1) rtab tnames tpset ctx (cons (car slots) bacc) eacc)
-        (xa-ref-rw-values-slots (cdr slots) (+ idx 1) rtab tnames tpset ctx
-          (cons (car r) bacc) (cons (list 'ensures (cdr r)) eacc))))))
-
-;; True when `rawret` is a multi-value `(values T0 ...)` return annotation.
-(def xa-ref-values-ret-p (rawret)
-  (and (pairp rawret) (xa-proper-list-p rawret) (>= (xa-list-len rawret) 2)
-    (symbolp (car rawret)) (equal (xa-ref-low (car rawret)) "values")))
-
-;; Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement
-;; (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities and body intact.
+;; Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
+;; the capability annotation and body left exactly as written.
 (def xa-ref-rw-def (f rtab tnames)
   (let* ((hdr (nth 1 f))
          (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
@@ -470,12 +428,8 @@
          (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (hasret (nth 0 sig))
-         (rawret (if hasret (nth 1 sig) nil))
-         (isvals (and hasret (xa-ref-values-ret-p rawret)))
-         (vr (if isvals (xa-ref-rw-values-slots (cdr rawret) 0 rtab tnames tpset ctx nil nil) nil))
-         (nret (cond (isvals (car vr)) (hasret (xa-ref-rw-ret rawret rtab tnames tpset ctx)) (t nil)))
-         (body (if (and isvals (not (null (cdr vr)))) (xa-append-fast (cdr vr) (nth 4 sig)) (nth 4 sig)))
-         (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
+         (nret (if hasret (xa-ref-rw-ret (nth 1 sig) rtab tnames tpset ctx) nil))
+         (withcap (if (nth 2 sig) (cons (nth 3 sig) (nth 4 sig)) (nth 4 sig)))
          (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
     (cons (car f) (cons hdr (cons nps nrest)))))
 
@@ -599,109 +553,16 @@
              (tail (if (nth 0 sig) (cons '-> (cons rett withcap)) withcap)))
         (cons (car x) (cons (car r) tail))))))
 
-;; Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
-;; check under `--check-contracts` and erased to `nil` otherwise.
-(def xa-ref-mk-assert (pred who nm)
-  (list '__xa_contract_assert pred
-    (cat "Contract violation: " (cat who (cat " binder " (cat (str nm) " failed refinement check"))))))
-
-;; Rewrites one parallel `let`/`par-let` binding list, checking each refined binding inside its own initializer
-;; expression `(let (((nm Base) init)) (__xa_contract_assert ...) nm)` so parallel sibling bindings cannot
-;; capture top-level function calls in the refinement predicate. Returns `(rewritten-bnds . changed-p)`.
-(def xa-ref-rw-let-bnds (bnds who rtab tnames bacc chg)
-  (if (null (pairp bnds))
-    (cons (reverse bacc) chg)
-    (let ((b (car bnds)))
-      (if (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
-               (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
-               (symbolp (car (car b))) (not (null (car (car b)))))
-        (let* ((nm (car (car b)))
-               (r (xa-ref-type-pred (nth 1 (car b)) nm rtab tnames nil who)))
-          (if (null r)
-            (xa-ref-rw-let-bnds (cdr bnds) who rtab tnames (cons b bacc) chg)
-            (let ((wrapped (list 'let (list (list (list nm (car r)) (nth 1 b)))
-                             (xa-ref-mk-assert (cdr r) who nm) nm)))
-              (xa-ref-rw-let-bnds (cdr bnds) who rtab tnames
-                (cons (list (list nm (car r)) wrapped) bacc) t))))
-        (xa-ref-rw-let-bnds (cdr bnds) who rtab tnames (cons b bacc) chg)))))
-
-;; Wraps sequential `let*` bindings from right to left so each refined binder's assertion runs immediately after
-;; its own binding, before any subsequent initializer can read it.
-(def xa-ref-fold-letstar (rbnds body rtab tnames)
-  (if (null rbnds)
-    body
-    (let* ((b (car rbnds))
-           (g (if (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
-                       (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
-                       (symbolp (car (car b))) (not (null (car (car b)))))
-                (let* ((nm (car (car b)))
-                       (r (xa-ref-type-pred (nth 1 (car b)) nm rtab tnames nil "let*")))
-                  (if (null r) nil (cons (list (list nm (car r)) (nth 1 b)) (xa-ref-mk-assert (cdr r) "let*" nm))))
-                nil))
-           (nb (if (null g) b (car g)))
-           (nbody (if (null g)
-                    (list (cons 'let (cons (list nb) body)))
-                    (list (cons 'let (cons (list nb) (cons (cdr g) body)))))))
-      (xa-ref-fold-letstar (cdr rbnds) nbody rtab tnames))))
-
-;; Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
-(def xa-ref-rw-let-form (node hn rtab tnames)
-  (if (or (null (xa-proper-list-p node)) (< (xa-list-len node) 3)
-          (null (pairp (nth 1 node))) (null (xa-proper-list-p (nth 1 node))))
-    node
-    (let ((r (xa-ref-rw-let-bnds (nth 1 node) hn rtab tnames nil nil)))
-      (cond
-        ((null (cdr r)) node)
-        ((equal hn "let*")
-         (car (xa-ref-fold-letstar (reverse (nth 1 node)) (cdr (cdr node)) rtab tnames)))
-        (t (cons (car node) (cons (car r) (cdr (cdr node)))))))))
-
-;; Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
-(def xa-ref-rw-bind-vars (vars who rtab tnames vacc gacc)
-  (if (null (pairp vars))
-    (cons (reverse vacc) (reverse gacc))
-    (let ((v (car vars)))
-      (if (and (pairp v) (xa-proper-list-p v) (equal (xa-list-len v) 2)
-               (symbolp (car v)) (not (null (car v))))
-        (let* ((nm (car v))
-               (r (xa-ref-type-pred (nth 1 v) nm rtab tnames nil who)))
-          (if (null r)
-            (xa-ref-rw-bind-vars (cdr vars) who rtab tnames (cons v vacc) gacc)
-            (xa-ref-rw-bind-vars (cdr vars) who rtab tnames
-              (cons (list nm (car r)) vacc)
-              (cons (xa-ref-mk-assert (cdr r) who nm) gacc))))
-        (xa-ref-rw-bind-vars (cdr vars) who rtab tnames (cons v vacc) gacc)))))
-
-;; Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
-(def xa-ref-rw-bind-form (node hn rtab tnames)
-  (if (or (null (xa-proper-list-p node)) (< (xa-list-len node) 4)
-          (null (pairp (nth 1 node))) (null (xa-proper-list-p (nth 1 node))))
-    node
-    (let ((r (xa-ref-rw-bind-vars (nth 1 node) hn rtab tnames nil nil)))
-      (if (null (cdr r))
-        node
-        (cons (car node) (cons (car r) (cons (nth 2 node) (xa-append-fast (cdr r) (cdr (cdr (cdr node)))))))))))
-
-;; Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-;; own children are done, so guards this pass synthesizes are never walked again.
+;; Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
+;; this pass synthesizes is never walked again.
 (def xa-ref-lam-fix (node rtab tnames)
-  (cond
-    ((xa-ref-lam-form-p node) (xa-ref-rw-lam node rtab tnames))
-    ((and (pairp node) (symbolp (car node)))
-     (let ((hn (xa-ref-low (car node))))
-       (cond
-         ((xa-str-in hn "let" "let*" "par-let") (xa-ref-rw-let-form node hn rtab tnames))
-         ((xa-str-in hn "bind" "mv-let") (xa-ref-rw-bind-form node hn rtab tnames))
-         (t node))))
-    (t node)))
+  (if (xa-ref-lam-form-p node) (xa-ref-rw-lam node rtab tnames) node))
 
-;; Explicit-stack post-order walk rewriting every `lambda` and refined `let`/`bind` reachable in an expression
-;; tree, skipping quoted and quasiquoted data/templates.
+;; Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data.
 (def xa-ref-lam-eval (x rtab tnames kstk)
   (cond
     ((null (pairp x)) (xa-ref-lam-cont x rtab tnames kstk))
-    ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
-     (xa-ref-lam-cont x rtab tnames kstk))
+    ((and (symbolp (car x)) (equal (xa-ref-low (car x)) "quote")) (xa-ref-lam-cont x rtab tnames kstk))
     (t (xa-ref-lam-eval (car x) rtab tnames (cons (list 0 (cdr x)) kstk)))))
 
 ;; Continuation machine of `xa-ref-lam-eval` rebuilding each visited cons cell and rewriting completed lambdas.
@@ -783,7 +644,7 @@
             (rem (cdr stk))
             (hs (xa-ref-low2 (car x))))
        (cond
-         ((xa-str-in hs "quote" "quasiquote") (xa-ref-lam-refined-p rem))
+         ((equal hs "quote") (xa-ref-lam-refined-p rem))
          ((and (equal hs "lambda") (pairp (cdr x))
             (or (xa-ref-binders-refined-p (nth 1 x))
                 (and (pairp (cdr (cdr x))) (xa-ref-ret-refined-p (cdr (cdr x))))))
@@ -853,6 +714,7 @@
         (xa-ref-chk-no-self (cdr names) rtab)
         (error (cat "Type error: refinement predicate of " (cat nm (cat " may not name the refined type alias " hit))))))))
 
+
 ;; Rewrites one `trait` or `impl` member definition. Parameter refinements are desugared exactly as on a
 ;; top-level definition. A refined RETURN becomes a leading `ensures` instead of the `(T pred)` return slot:
 ;; the slot changes the member's declared return type, which both the trait/impl signature comparison and
@@ -867,20 +729,13 @@
          (ctx (cat (xa-ref-low (car f)) (cat " " (str (xa-def-hdr-name hdr)))))
          (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-         (hasret (nth 0 sig))
-         (rawret (if hasret (nth 1 sig) nil))
-         (isvals (and hasret (xa-ref-values-ret-p rawret)))
-         (vr (if isvals (xa-ref-rw-values-slots (cdr rawret) 0 rtab tnames tpset ctx nil nil) nil))
-         (nr (if (and hasret (null isvals)) (xa-ref-rw-ret rawret rtab tnames tpset ctx) nil))
-         (refined (and hasret (null isvals) (null (equal nr rawret))
+         (rawret (if (nth 0 sig) (nth 1 sig) nil))
+         (nr (if (nth 0 sig) (xa-ref-rw-ret rawret rtab tnames tpset ctx) nil))
+         (refined (and (nth 0 sig) (null (equal nr rawret))
                     (pairp nr) (xa-proper-list-p nr) (equal (xa-list-len nr) 2)))
-         (body (cond
-                 ((and isvals (not (null (cdr vr)))) (xa-append-fast (cdr vr) (nth 4 sig)))
-                 (refined (cons (list 'ensures (nth 1 nr)) (nth 4 sig)))
-                 (t (nth 4 sig))))
+         (body (if refined (cons (list 'ensures (nth 1 nr)) (nth 4 sig)) (nth 4 sig)))
          (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
-         (nret (cond (isvals (car vr)) (refined (car nr)) (t rawret)))
-         (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+         (nrest (if (nth 0 sig) (cons '-> (cons (if refined (car nr) rawret) withcap)) withcap)))
     (cons (car f) (cons hdr (cons nps nrest)))))
 
 ;; Rewrites the member definitions of a `trait` or `impl` body, so an `impl` method and a trait default method
@@ -1065,51 +920,6 @@
       (if (xa-fn-eff-syntax-p r)
         r
         (error "Type error: a type alias effect parameter needs an effect argument")))))
-
-;; Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker.
-(def xa-ref-has-assert-p (stk)
-  (cond
-    ((null stk) nil)
-    ((null (pairp (car stk))) (xa-ref-has-assert-p (cdr stk)))
-    (t
-     (let ((x (car stk))
-           (rem (cdr stk)))
-       (cond
-         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-has-assert-p rem))
-         ((and (symbolp (car x)) (equal (str (car x)) "__xa_contract_assert")) t)
-         (t (xa-ref-has-assert-p (cons (car x) (cons (cdr x) rem)))))))))
-
-;; Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
-;; `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
-(def xa-ref-lower-assert-ev (x check-p kstk)
-  (cond
-    ((null (pairp x)) (xa-ref-lower-assert-cont x check-p kstk))
-    ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote"))
-     (xa-ref-lower-assert-cont x check-p kstk))
-    (t (xa-ref-lower-assert-ev (car x) check-p (cons (list 0 (cdr x)) kstk)))))
-
-;; Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` nodes.
-(def xa-ref-lower-assert-cont (val check-p kstk)
-  (if (null kstk)
-    val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk)))
-      (if (equal (car fr) 0)
-        (xa-ref-lower-assert-ev (nth 1 fr) check-p (cons (list 1 val) rem))
-        (let* ((node (cons (nth 1 fr) val))
-               (out (if (and (symbolp (car node)) (equal (str (car node)) "__xa_contract_assert")
-                             (pairp (cdr node)) (pairp (cdr (cdr node))))
-                      (if check-p
-                        (list 'if (nth 1 node) nil (list '__xa_contract_fail (nth 2 node)))
-                        nil)
-                      node)))
-          (xa-ref-lower-assert-cont out check-p rem))))))
-
-;; Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
-(def xa-ref-lower-asserts (x check-p)
-  (if (xa-ref-has-assert-p (list x))
-    (xa-ref-lower-assert-ev x check-p nil)
-    x))
 
 ;; Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
 (def xa-parse-uint-str (s idx acc)

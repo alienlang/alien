@@ -191,7 +191,7 @@ RT_FFI_API const char *alien_ml_ffi_last_error(void);
  * handles, so a client that saved either at create time detects a destroyed session. */
 RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *st);
 
-/* Creates the in-process runtime. backend: "cpu", "cuda", "vulkan" or "auto" (NULL = "auto"). threads caps the
+/* Creates the in-process runtime. backend: "cpu", "cuda" or "auto" (NULL = "auto"). threads caps the
  * kernel worker pool (<= 0 keeps the daemon default: min(ALIEN_ML_THREADS or 8, CPU budget)). Returns NULL
  * on failure (RT_FFI_E_BUSY / RT_FFI_E_INVAL / RT_FFI_E_INIT in alien_ml_ffi_last_error()). */
 RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads);
