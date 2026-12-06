@@ -52,8 +52,7 @@
   (struct PgSrvPortal
     (stmt-name str)
     (sql str)
-    (params (list dbt/DbVal))
-    (described bool))
+    (params (list dbt/DbVal)))
 
   ;; Immutable connection state threaded through the actor loop.
   (struct PgSrvConn
@@ -69,6 +68,12 @@
     (cols (list str))
     (rows (list (list dbt/DbVal)))
     (tag str))
+
+  ;; A failed SQL command: its error text and, when the failure already settled it (a failed shard COMMIT ended
+  ;; the block; an over-cap result aborted its post-statement state), the state to continue with; nil = caller aborts.
+  (struct PgSrvFail
+    (msg str)
+    (conn (? PgSrvConn)))
 
   ;; Constant-time byte-XOR equality helper over two strings (prevents timing leaks on password compare).
   (def- ct-str-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
@@ -259,29 +264,37 @@
             (fx>= (at s (fx+ i 1)) 49) (fx<= (at s (fx+ i 1)) 57))
        (let* ((pr (scan-param-index s (fx+ i 1) 0)) (p (car pr)))
          (if (or (fx> p 9999) (fx> p max-param))
-           (res/Err "parameter index exceeds Parse parameter count")
+           (res/Err "parameter placeholder exceeds the $9999 cap")
            (rewrite-params-loop s (cdr pr) quoted max-param (cons "?" acc) (cons p order)))))
       (t (rewrite-params-loop s (fx+ i 1) quoted max-param (cons (bytes-byte (at s i)) acc) order))))
 
-  ;; Parse a bounded signed decimal text parameter without exceptions.
+  ;; Parse a signed decimal bind parameter, accumulating toward negative so the DB's i61 minimum is
+  ;; representable; nil on empty input, a non-digit, or a value outside the signed 61-bit range (no wraparound).
   (def- decimal-loop ((s str) (i i64) (neg bool) (acc i64)) -> (? i64)
     (if (fx>= i (len s))
       (cond
         ((fx<= i (if neg 1 0)) nil)
-        (neg (fx* acc -1))
-        (t acc))
-      (let ((b (at s i)))
-        (if (or (fx< b 48) (fx> b 57) (fx> acc 230584300921369394))
+        (neg acc)
+        ((fx< acc (fx- 0 (dbt/DB-I61-MAX))) nil)
+        (t (fx- 0 acc)))
+      (let* ((d (fx- (at s i) 48))
+             (lim10 (fx- 0 (fx/ (dbt/DB-I61-MAX) 10))))
+        (if (or (fx< d 0) (fx> d 9) (fx< acc lim10)
+                (and (fx= acc lim10) (fx> d (fx- (fx* lim10 10) (dbt/DB-I61-MIN)))))
           nil
-          (decimal-loop s (fx+ i 1) neg (fx+ (fx* acc 10) (fx- b 48)))))))
+          (decimal-loop s (fx+ i 1) neg (fx- (fx* acc 10) d))))))
 
   ;; Decode one text bind value according to a common PostgreSQL parameter OID.
   (def- bind-text-val ((raw str) (oid i64)) -> (res/Result dbt/DbVal str)
     (cond
       ((or (fx= oid 20) (fx= oid 21) (fx= oid 23))
        (let* ((neg (and (fx> (len raw) 0) (fx= (at raw 0) 45)))
-              (n (decimal-loop raw (if neg 1 0) neg 0)))
-         (if (null n) (res/Err "invalid integer bind parameter") (res/Ok (dbt/DbInt n)))))
+              (n (decimal-loop raw (if neg 1 0) neg 0))
+              (hi (cond ((fx= oid 21) 32767) ((fx= oid 23) 2147483647) (t (dbt/DB-I61-MAX)))))
+         (cond
+           ((null n) (res/Err "invalid or out-of-range integer bind parameter"))
+           ((or (fx> n hi) (fx< n (fx- -1 hi))) (res/Err "integer bind parameter out of range for its type"))
+           (t (res/Ok (dbt/DbInt n))))))
       ((fx= oid 16)
        (cond ((or (equal raw "t") (equal raw "true") (equal raw "1")) (res/Ok (dbt/DbBool t)))
              ((or (equal raw "f") (equal raw "false") (equal raw "0")) (res/Ok (dbt/DbBool nil)))
@@ -324,6 +337,20 @@
                     (if (fx= (pgsrvconn-tx-status c) 84) 69 (pgsrvconn-tx-status c))
                     (pgsrvconn-txn c) t))
 
+  ;; End the connection's transaction block: release any pinned shard SI lease (rollback) and go idle.
+  (def- end-txn ((shard sh/DbShard) (c PgSrvConn)) -> PgSrvConn !actors
+    (let* ((tx (pgsrvconn-txn c))
+           (_ (if (null tx) nil (sh/db-shard-release-si shard tx))))
+      (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c) 73 nil (pgsrvconn-skip-until-sync c))))
+
+  ;; State after a failed statement (skipping to Sync): the state the failure settled, else, as in PostgreSQL,
+  ;; the block aborted until ROLLBACK, including for a COMMIT rejected before it ran (only a run COMMIT ends it).
+  (def- fail-stmt ((c PgSrvConn) (f PgSrvFail)) -> PgSrvConn
+    (let ((fc (pgsrvfail-conn f)))
+      (if (null fc)
+        (fail-conn c)
+        (make-pgsrvconn (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) t))))
+
   ;; Execute SELECT against the current transaction snapshot with row bounds.
   (def- exec-select ((c PgSrvConn) (snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
       -> (res/Result PgSrvExec str)
@@ -352,8 +379,8 @@
   ;; Execute one SQL statement against authoritative shard or connection-local transaction state.
   ;; Begin an explicit connection-local transaction from the authoritative shard snapshot.
   (def- exec-begin ((c PgSrvConn) (shard sh/DbShard) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
-    (if (not (fx= (pgsrvconn-tx-status c) 73))
-      (res/Err "transaction already active")
+    (if (fx= (pgsrvconn-tx-status c) 84)
+      (res/Ok (make-pgsrvexec c nil nil "BEGIN"))
       (let ((tx (sh/db-shard-begin-si shard tmo)))
         (if (null tx)
           (res/Err "shard snapshot unavailable")
@@ -361,109 +388,132 @@
                                     tx (pgsrvconn-skip-until-sync c))))
             (res/Ok (make-pgsrvexec c2 nil nil "BEGIN")))))))
 
-  ;; Atomically publish all staged operations for an explicit transaction.
-  (def- exec-commit ((c PgSrvConn) (shard sh/DbShard) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
+  ;; Atomically publish all staged operations for an explicit transaction. As in PostgreSQL, a COMMIT whose
+  ;; shard commit fails still ends the block: the lease is released and the failure carries the idle state.
+  (def- exec-commit ((c PgSrvConn) (shard sh/DbShard) (tmo i64)) -> (res/Result PgSrvExec PgSrvFail) (!actors !io)
     (if (not (fx= (pgsrvconn-tx-status c) 84))
-      (res/Err "no active transaction")
+      (res/Ok (make-pgsrvexec c nil nil "COMMIT"))
       (let ((tx (pgsrvconn-txn c)))
         (if (null tx)
-          (res/Err "transaction state unavailable")
+          (res/Err (make-pgsrvfail "transaction state unavailable" (end-txn shard c)))
           (match (sh/db-shard-commit-si shard tx tmo)
-            ((res/Err e) (res/Err e))
+            ((res/Err e) (res/Err (make-pgsrvfail e (end-txn shard c))))
             ((res/Ok _)
              (let ((c2 (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c) 73 nil
                                        (pgsrvconn-skip-until-sync c))))
                (res/Ok (make-pgsrvexec c2 nil nil "COMMIT")))))))))
 
-  ;; Stage DML locally or publish it immediately as one atomic shard transaction.
+  ;; Stage DML in the open transaction block, or run it as its own atomic autocommit transaction.
   (def- exec-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
                    (params (list dbt/DbVal)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
-    (let* ((in-tx (fx= (pgsrvconn-tx-status c) 84))
-           (snap (if in-tx nil (sh/db-shard-snap shard tmo)))
-           (tx (cond (in-tx (pgsrvconn-txn c))
-                     ((null snap) nil)
-                     (t (st/db-txn-begin snap 0 0)))))
+    (if (fx= (pgsrvconn-tx-status c) 84)
+      (let ((tx (pgsrvconn-txn c)))
+        (if (null tx) (res/Err "shard transaction unavailable") (stage-dml c tx kind sql params)))
+      (exec-autocommit-dml c shard kind sql params tmo 32)))
+
+  ;; Run autocommit DML as a one-statement shard SI transaction. A write-write conflict re-evaluates it on a
+  ;; fresh snapshot (bounded), so concurrent statements never lose updates, resurrect deleted rows or both win
+  ;; a duplicate-key insert; a statement still conflicting after the budget fails with SQLSTATE 40001.
+  (def- exec-autocommit-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
+                             (params (list dbt/DbVal)) (tmo i64) (tries i64)) -> (res/Result PgSrvExec str) (!actors !io)
+    (let ((tx (sh/db-shard-begin-si shard tmo)))
       (if (null tx)
         (res/Err "shard transaction unavailable")
         (match (stage-dml c tx kind sql params)
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (let ((_ (sh/db-shard-release-si shard tx))) (res/Err e)))
           ((res/Ok out)
-           (if in-tx
-             (res/Ok out)
-             (let ((otx (pgsrvconn-txn (pgsrvexec-conn out))))
-               (if (null otx) (res/Err "staged transaction unavailable")
-                 (match (sh/db-shard-apply-ops shard (reverse (st/dbtxn-ops otx)) tmo)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok _)
-                    (let ((c2 (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c) 73 nil
-                                              (pgsrvconn-skip-until-sync c))))
-                      (res/Ok (make-pgsrvexec c2 nil nil (pgsrvexec-tag out))))))))))))))
+           (let ((otx (pgsrvconn-txn (pgsrvexec-conn out))))
+             (if (null otx)
+               (let ((_ (sh/db-shard-release-si shard tx))) (res/Err "staged transaction unavailable"))
+               (match (sh/db-shard-commit-si shard otx tmo)
+                 ((res/Ok _) (res/Ok (make-pgsrvexec c nil nil (pgsrvexec-tag out))))
+                 ((res/Err e)
+                  (let ((_ (sh/db-shard-release-si shard otx)))
+                    (if (and (fx> tries 1) (fx= (string-find e "conflict:" 0) 0))
+                      (exec-autocommit-dml c shard kind sql params tmo (fx- tries 1))
+                      (res/Err e))))))))))))
+
+  ;; Wrap a statement result whose failure leaves the transaction block to the caller.
+  (def- lift-fail ((r (res/Result PgSrvExec str))) -> (res/Result PgSrvExec PgSrvFail)
+    (match r
+      ((res/Err e) (res/Err (make-pgsrvfail e nil)))
+      ((res/Ok out) (res/Ok out))))
 
   ;; Execute one SQL statement against authoritative shard or connection-local transaction state.
   (def- exec-sql ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (tmo i64))
-      -> (res/Result PgSrvExec str) (!actors !io)
+      -> (res/Result PgSrvExec PgSrvFail) (!actors !io)
     (let ((kind (sql-kind sql)))
       (cond
         ((or (fx= (len sql) 0) (fx> (len sql) (PG-SRV-MAX-QUERY)) (unquoted-semicolon-p sql 0 nil))
-         (res/Err "exactly one bounded SQL statement is required"))
+         (res/Err (make-pgsrvfail "exactly one bounded SQL statement is required" nil)))
+        ((and (fx= (pgsrvconn-tx-status c) 69) (equal kind "commit"))
+         (res/Ok (make-pgsrvexec (end-txn shard c) nil nil "ROLLBACK")))
         ((and (fx= (pgsrvconn-tx-status c) 69) (not (equal kind "rollback")))
-         (res/Err "current transaction is aborted, commands ignored until ROLLBACK"))
-        ((equal kind "begin") (exec-begin c shard tmo))
-        ((equal kind "rollback")
-         (let* ((tx (pgsrvconn-txn c))
-                (_ (if (null tx) nil (sh/db-shard-release-si shard tx)))
-                (c2 (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c) 73 nil
-                                    (pgsrvconn-skip-until-sync c))))
-           (res/Ok (make-pgsrvexec c2 nil nil "ROLLBACK"))))
+         (res/Err (make-pgsrvfail "current transaction is aborted, commands ignored until end of transaction block" nil)))
+        ((equal kind "begin") (lift-fail (exec-begin c shard tmo)))
+        ((equal kind "rollback") (res/Ok (make-pgsrvexec (end-txn shard c) nil nil "ROLLBACK")))
         ((equal kind "commit") (exec-commit c shard tmo))
         ((equal kind "select")
          (let* ((tx (pgsrvconn-txn c))
                 (snap (if (fx= (pgsrvconn-tx-status c) 84)
                         (if (null tx) nil (st/dbtxn-staging-snap tx))
                         (sh/db-shard-snap shard tmo))))
-           (if (null snap) (res/Err "shard snapshot unavailable") (exec-select c snap sql params))))
+           (lift-fail (if (null snap) (res/Err "shard snapshot unavailable") (exec-select c snap sql params)))))
         ((or (equal kind "insert") (equal kind "update") (equal kind "delete"))
-         (exec-dml c shard kind sql params tmo))
-        (t (res/Err "supported SQL is SELECT, INSERT, UPDATE, DELETE, BEGIN, COMMIT, or ROLLBACK")))))
+         (lift-fail (exec-dml c shard kind sql params tmo)))
+        (t (res/Err (make-pgsrvfail "supported SQL is SELECT, INSERT, UPDATE, DELETE, BEGIN, COMMIT, or ROLLBACK" nil))))))
 
-  ;; Encode a query result, optionally including RowDescription and ReadyForQuery.
-  (def- send-exec ((h i64) (out PgSrvExec) (with-desc bool) (with-ready bool) (tmo i64)) -> bool !io
+  ;; Encode a query result, optionally including RowDescription and ReadyForQuery; Err when a message or the
+  ;; whole response exceeds its 16 MiB cap (the caller then answers with an error instead of the result).
+  (def- encode-exec ((out PgSrvExec) (with-desc bool) (with-ready bool)) -> (res/Result str str)
     (let* ((cols (pgsrvexec-cols out))
            (rows (pgsrvexec-rows out))
            (rd-r (if (and with-desc (not (null cols)))
                    (pg/pg-encode-row-desc (make-col-descs cols 1 nil)) (res/Ok ""))))
       (match rd-r
-        ((res/Err _) nil)
+        ((res/Err e) (res/Err e))
         ((res/Ok rd)
           (match (encode-data-rows rows nil)
-            ((res/Err _) nil)
+            ((res/Err e) (res/Err e))
             ((res/Ok dr)
               (match (pg/pg-encode-cmd-complete (pgsrvexec-tag out))
-                ((res/Err _) nil)
+                ((res/Err e) (res/Err e))
                 ((res/Ok cc)
                   (let ((base (bytes-concat (list rd dr cc))))
                     (cond
-                      ((fx> (len base) (PG-SRV-MAX-RESP)) nil)
+                      ((fx> (len base) (PG-SRV-MAX-RESP)) (res/Err "PG response exceeds 16 MiB M0 cap"))
                       (with-ready
                        (match (pg/pg-encode-ready (pgsrvconn-tx-status (pgsrvexec-conn out)))
-                         ((res/Err _) nil) ((res/Ok rz) (write-all h (cat base rz) tmo))))
-                      (t (write-all h base tmo))))))))))))
+                         ((res/Err e) (res/Err e)) ((res/Ok rz) (res/Ok (cat base rz)))))
+                      (t (res/Ok base))))))))))))
 
-  ;; Map storage serialization conflicts to PostgreSQL's retryable SQLSTATE.
+  ;; Map a statement error to its SQLSTATE: storage serialization conflicts are PostgreSQL's retryable 40001,
+  ;; a result over the response cap is 54000 (program limit exceeded), anything else 42000.
   (def- exec-error-state ((msg str)) -> str
-    (if (fx= (string-find msg "conflict:" 0) 0) "40001" "42000"))
+    (cond
+      ((fx= (string-find msg "conflict:" 0) 0) "40001")
+      ((or (fx= (string-find msg "PG response exceeds" 0) 0) (fx= (string-find msg "limit:" 0) 0)) "54000")
+      (t "42000")))
 
-  ;; Handle one Simple Query and return next connection state.
+  ;; Handle one Simple Query and return next connection state. A result over the response cap is an error
+  ;; followed by ReadyForQuery, never silence; a failed write still keeps the new state.
   (def- handle-simple-query ((h i64) (shard sh/DbShard) (c PgSrvConn) (qstr str) (tmo i64))
       -> PgSrvConn (!actors !io)
     (match (exec-sql c shard qstr nil tmo)
-      ((res/Err m)
-       (let* ((fc (fail-conn c))
+      ((res/Err f)
+       (let* ((fc (fail-stmt c f))
+              (m (pgsrvfail-msg f))
               (_ (send-pg-error-status h (exec-error-state m) m (pgsrvconn-tx-status fc) t tmo)))
          (make-pgsrvconn (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc)
                          (pgsrvconn-txn fc) nil)))
       ((res/Ok out)
-       (let ((_ (send-exec h out t t tmo))) (pgsrvexec-conn out)))))
+       (match (encode-exec out t t)
+         ((res/Err e)
+          (let* ((fc (fail-conn (pgsrvexec-conn out)))
+                 (_ (send-pg-error-status h (exec-error-state e) e (pgsrvconn-tx-status fc) t tmo)))
+            (make-pgsrvconn (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc)
+                            (pgsrvconn-txn fc) nil)))
+         ((res/Ok bs) (let ((_ (write-all h bs tmo))) (pgsrvexec-conn out)))))))
 
   ;; Fetch a one-based bind value; Parse validation guarantees the index is present.
   (def- param-at ((vals (list dbt/DbVal)) (idx i64)) -> dbt/DbVal
@@ -491,13 +541,23 @@
                     ((and (not (has stmts name)) (fx>= (len stmts) (PG-SRV-MAX-OBJECTS)))
                      (res/Err "prepared statement limit exceeded"))
                     (t
-                     (let ((oids (parse-oids frame (fx+ pos 2) cnt nil)))
-                       (match (rewrite-params-loop sql 0 nil cnt nil nil)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok rewritten)
+                     (match (rewrite-params-loop sql 0 nil 9999 nil nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok rewritten)
+                        (let* ((nparams (max-index (cdr rewritten) cnt))
+                               (oids (pad-oids (reverse (parse-oids frame (fx+ pos 2) cnt nil)) cnt nparams)))
                           (res/Ok (make-pgsrvconn (put stmts name (make-pgsrvstmt (car rewritten) oids (cdr rewritten)))
                                                   (pgsrvconn-portals c) (pgsrvconn-tx-status c)
                                                   (pgsrvconn-txn c) (pgsrvconn-skip-until-sync c))))))))))))))))
+
+  ;; Return the largest placeholder index in order, or acc when larger (declared types count as parameters).
+  (def- max-index ((order (list i64)) (acc i64)) -> i64
+    (if (null order) acc (max-index (cdr order) (if (fx> (car order) acc) (car order) acc))))
+
+  ;; Extend reversed declared OIDs with unspecified (0, bound as text) entries up to n parameters.
+  ;; Parse may declare fewer types than placeholders (often zero), exactly as PostgreSQL allows.
+  (def- pad-oids ((rev (list i64)) (have i64) (n i64)) -> (list i64)
+    (if (fx>= have n) (reverse rev) (pad-oids (cons 0 rev) (fx+ have 1) n)))
 
   ;; Decode Parse parameter OIDs from a frame.
   (def- parse-oids ((s str) (pos i64) (n i64) (acc (list i64))) -> (list i64)
@@ -524,13 +584,16 @@
                                (if (fx> (fx+ p2 2) end) (res/Err "truncated Bind result formats")
                                  (let* ((nr (be-u16-at frame p2)) (p3 (skip-text-formats frame (fx+ p2 2) nr end)))
                                    (cond
+                                     ((not (fx= nv (length (pgsrvstmt-oids stmt))))
+                                      (res/Err (cat "bind message supplies " (str nv) " parameters, but prepared statement requires "
+                                                    (str (length (pgsrvstmt-oids stmt))))))
                                      ((not (fx= p3 end)) (res/Err "binary or malformed Bind result formats"))
                                      ((and (not (has portals pname)) (fx>= (len portals) (PG-SRV-MAX-OBJECTS)))
                                       (res/Err "portal limit exceeded"))
                                      (t (res/Ok (make-pgsrvconn (pgsrvconn-stmts c)
                                                    (put portals pname
                                                         (make-pgsrvportal (car sp) (pgsrvstmt-sql stmt)
-                                                                          (reorder-params (car vp) (pgsrvstmt-param-order stmt) nil) nil))
+                                                                          (reorder-params (car vp) (pgsrvstmt-param-order stmt) nil)))
                                                    (pgsrvconn-tx-status c) (pgsrvconn-txn c)
                                                    (pgsrvconn-skip-until-sync c))))))))))))))))))))))
 
@@ -547,7 +610,7 @@
              (if (null stmt) nil
                (write-all h (cat (backend-msg 116 (cat (enc-i16-be (len (pgsrvstmt-oids stmt)))
                                                        (encode-oids (pgsrvstmt-oids stmt) nil)))
-                                 (backend-empty 110)) tmo))))
+                                 (stmt-row-desc shard c stmt tmo)) tmo))))
           ((fx= kind 80)
            (let ((portal (get (pgsrvconn-portals c) (car np))))
              (cond
@@ -566,44 +629,63 @@
                          ((res/Err _) nil) ((res/Ok rd) (write-all h rd tmo)))))))))))
           (t nil)))))
 
-  ;; Encode a list of parameter OIDs.
+  ;; Encode a list of parameter OIDs, reporting unspecified (0) parameters as text (25) as Bind decodes them.
   (def- encode-oids ((oids (list i64)) (acc (list str))) -> str
-    (if (null oids) (bytes-concat (reverse acc)) (encode-oids (cdr oids) (cons (enc-i32-be (car oids)) acc))))
+    (if (null oids) (bytes-concat (reverse acc))
+      (encode-oids (cdr oids) (cons (enc-i32-be (if (fx= (car oids) 0) 25 (car oids))) acc))))
 
-  ;; Mark a successfully described portal so Execute does not repeat RowDescription.
-  (def- mark-described ((c PgSrvConn) (frame str) (end i64)) -> PgSrvConn
-    (if (or (fx<= end 6) (not (fx= (at frame 5) 80))) c
-      (let ((np (read-cstr-at frame 6 end)))
-        (if (or (null np) (not (fx= (cdr np) end))) c
-          (let ((portal (get (pgsrvconn-portals c) (car np))))
-            (if (null portal) c
-              (make-pgsrvconn (pgsrvconn-stmts c)
-                              (put (pgsrvconn-portals c) (car np)
-                                   (make-pgsrvportal (pgsrvportal-stmt-name portal) (pgsrvportal-sql portal)
-                                                     (pgsrvportal-params portal) t))
-                              (pgsrvconn-tx-status c) (pgsrvconn-txn c)
-                              (pgsrvconn-skip-until-sync c))))))))
+  ;; Build n bind values, each v.
+  (def- fill-params ((n i64) (v dbt/DbVal) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx<= n 0) acc (fill-params (fx- n 1) v (cons v acc))))
 
-  ;; Execute a named portal with a bounded row count.
+  ;; First result of a prepared SELECT with one probe value bound to every parameter, trying each in turn, or nil:
+  ;; NULL suits predicates, but LIMIT/OFFSET reject it, so 1 (a valid bound and divisor) and then 0 follow.
+  (def- probe-select ((snap st/DbSnap) (sql str) (n i64) (probes (list dbt/DbVal))) -> (? sqlc/SqlCompatResult)
+    (if (null probes)
+      nil
+      (match (sqlc/db-sql-query snap sql (fill-params n (car probes) nil))
+        ((res/Ok qr) qr)
+        ((res/Err _) (if (fx= n 0) nil (probe-select snap sql n (cdr probes)))))))
+
+  ;; RowDescription of a prepared SELECT for Describe(statement) from the first probe that evaluates, since Execute
+  ;; never sends one; NoData for other statements or when no probe determines the columns.
+  (def- stmt-row-desc ((shard sh/DbShard) (c PgSrvConn) (stmt PgSrvStmt) (tmo i64)) -> str (!actors !io)
+    (let* ((tx (pgsrvconn-txn c))
+           (snap (cond ((not (equal (sql-kind (pgsrvstmt-sql stmt)) "select")) nil)
+                       ((null tx) (sh/db-shard-snap shard tmo))
+                       (t (st/dbtxn-staging-snap tx))))
+           (qr (if (null snap)
+                 nil
+                 (probe-select snap (pgsrvstmt-sql stmt) (length (pgsrvstmt-param-order stmt))
+                               (list (dbt/DbNull) (dbt/DbInt 1) (dbt/DbInt 0))))))
+      (if (null qr)
+        (backend-empty 110)
+        (match (pg/pg-encode-row-desc (make-col-descs (sqlc/sqlcompatresult-cols qr) 1 nil))
+          ((res/Err _) (backend-empty 110))
+          ((res/Ok rd) rd)))))
+
+  ;; Execute a named portal with a bounded row count (an over-cap result is an error). An unwritable response still
+  ;; yields the post-statement state, so a transaction it opened stays tracked and the read loop's EOF releases it.
   (def- handle-execute ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64))
-      -> (res/Result PgSrvConn str) (!actors !io)
+      -> (res/Result PgSrvConn PgSrvFail) (!actors !io)
     (let ((np (read-cstr-at frame 5 end)))
-      (if (or (null np) (not (fx= (fx+ (cdr np) 4) end))) (res/Err "malformed Execute")
+      (if (or (null np) (not (fx= (fx+ (cdr np) 4) end))) (res/Err (make-pgsrvfail "malformed Execute" nil))
         (let ((portal (get (pgsrvconn-portals c) (car np))) (lim (be-i32-at frame (cdr np))))
           (cond
-            ((null portal) (res/Err "Execute references unknown portal"))
-            ((or (fx< lim 0) (fx> lim 10000)) (res/Err "Execute max-rows exceeds 10000"))
+            ((null portal) (res/Err (make-pgsrvfail "Execute references unknown portal" nil)))
+            ((or (fx< lim 0) (fx> lim 10000)) (res/Err (make-pgsrvfail "Execute max-rows exceeds 10000" nil)))
             (t
              (match (exec-sql c shard (pgsrvportal-sql portal) (pgsrvportal-params portal) tmo)
-               ((res/Err e) (res/Err e))
+               ((res/Err f) (res/Err f))
                ((res/Ok out)
                 (let* ((rows (pgsrvexec-rows out))
                        (rows2 (if (or (fx= lim 0) (fx>= lim (len rows))) rows (take-rows rows lim nil)))
                        (out2 (make-pgsrvexec (pgsrvexec-conn out) (pgsrvexec-cols out) rows2
                                              (if (equal (sql-kind (pgsrvportal-sql portal)) "select")
                                                (cat "SELECT " (str (len rows2))) (pgsrvexec-tag out)))))
-                  (if (send-exec h out2 (not (pgsrvportal-described portal)) nil tmo)
-                    (res/Ok (pgsrvexec-conn out2)) (res/Err "failed writing Execute response")))))))))))
+                  (match (encode-exec out2 nil nil)
+                    ((res/Err e) (res/Err (make-pgsrvfail e (fail-conn (pgsrvexec-conn out2)))))
+                    ((res/Ok bs) (let ((_ (write-all h bs tmo))) (res/Ok (pgsrvexec-conn out2))))))))))))))
 
   ;; Take at most n rows preserving order.
   (def- take-rows ((rows (list (list dbt/DbVal))) (n i64) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
@@ -635,11 +717,15 @@
        ((res/Err e) (let* ((fc (fail-conn c)) (_ (send-pg-error-status h "08P01" e (pgsrvconn-tx-status fc) nil tmo))) fc))
        ((res/Ok c2) (let ((_ (write-all h (backend-empty 50) tmo))) c2))))
     ((fx= mtype 68)
-     (if (handle-describe h shard c frame end tmo) (mark-described c frame end)
+     (if (handle-describe h shard c frame end tmo) c
        (let* ((fc (fail-conn c)) (_ (send-pg-error-status h "08P01" "malformed or unknown Describe target" (pgsrvconn-tx-status fc) nil tmo))) fc)))
     ((fx= mtype 69)
      (match (handle-execute h shard c frame end tmo)
-       ((res/Err e) (let* ((fc (fail-conn c)) (_ (send-pg-error-status h (exec-error-state e) e (pgsrvconn-tx-status fc) nil tmo))) fc))
+       ((res/Err f)
+        (let* ((fc (fail-stmt c f))
+               (m (pgsrvfail-msg f))
+               (_ (send-pg-error-status h (exec-error-state m) m (pgsrvconn-tx-status fc) nil tmo)))
+          fc))
        ((res/Ok c2) c2)))
     ((fx= mtype 67)
      (let ((np (if (fx> end 6) (read-cstr-at frame 6 end) nil)))
@@ -661,18 +747,24 @@
     (t (let* ((fc (fail-conn c)) (_ (send-pg-error-status h "0A000" "unsupported PG message type"
                                                               (pgsrvconn-tx-status fc) nil tmo))) fc))))
 
-  ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect.
+  ;; Release the connection's open transaction block (if any) when the session ends, returning ret;
+  ;; an abandoned SI lease would otherwise pin shard conflict history forever.
+  (def- conn-exit ((shard sh/DbShard) (c PgSrvConn) (ret bool)) -> bool !actors
+    (let ((_ (end-txn shard c))) ret))
+
+  ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect; every exit ends the block.
   (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io)
     (let ((b1 (read-at-least h buf 5 tmo)))
-      (if (null b1) nil
+      (if (null b1) (conn-exit shard c nil)
         (let* ((mtype (at b1 0)) (mlen (be-u32-at b1 1)) (total (fx+ 1 mlen)))
           (cond
             ((or (fx< mlen 4) (fx> total (PG-SRV-MAX-FRAME)))
-             (let ((_ (send-pg-error-status h "08P01" "invalid or oversized PG frame" (pgsrvconn-tx-status c) nil tmo))) nil))
-            ((fx= mtype 88) t)
+             (let ((_ (send-pg-error-status h "08P01" "invalid or oversized PG frame" (pgsrvconn-tx-status c) nil tmo)))
+               (conn-exit shard c nil)))
+            ((fx= mtype 88) (conn-exit shard c t))
             (t
              (let ((b2 (read-at-least h b1 total tmo)))
-               (if (null b2) nil
+               (if (null b2) (conn-exit shard c nil)
                  (let* ((next (process-frame h shard c b2 mtype total tmo))
                         (c2 (if (null next) c next))
                         (rem (sub b2 total (len b2))))

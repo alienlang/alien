@@ -2791,9 +2791,9 @@ fn xa_air_rt_w1d_bytes_part_06() -> Val {
                                 sym("let"),
                                 vec![
                                     vec![
-                                        sym("bias"),
+                                        sym("v32"),
                                         vec![sym("vec"), sym("i8"), 16],
-                                        vec![sym("vbcast"), vec![sym("vec"), sym("i8"), 16], 96]
+                                        vec![sym("vbcast"), vec![sym("vec"), sym("i8"), 16], 32]
                                     ],
                                     vec![
                                         sym("quote_v"),
@@ -2818,25 +2818,19 @@ fn xa_air_rt_w1d_bytes_part_06() -> Val {
                                                 vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("sp"), sym("pos")]
                                             ],
                                             vec![
-                                                sym("marked"),
-                                                vec![sym("vec"), sym("i8"), 16],
-                                                vec![
-                                                    sym("vor"),
-                                                    sym("w"),
-                                                    vec![
-                                                        sym("vor"),
-                                                        vec![sym("veq"), sym("w"), sym("quote_v")],
-                                                        vec![sym("veq"), sym("w"), sym("slash_v")]
-                                                    ]
-                                                ]
-                                            ],
-                                            vec![
                                                 sym("hit"),
                                                 sym("i64"),
                                                 vec![
-                                                    sym("or"),
-                                                    vec![sym("vmask"), sym("marked")],
-                                                    vec![sym("xor"), vec![sym("vmask"), vec![sym("vadd"), sym("w"), sym("bias")]], 65535]
+                                                    sym("vmask"),
+                                                    vec![
+                                                        sym("vor"),
+                                                        vec![sym("vgt"), sym("v32"), sym("w")],
+                                                        vec![
+                                                            sym("vor"),
+                                                            vec![sym("veq"), sym("w"), sym("quote_v")],
+                                                            vec![sym("veq"), sym("w"), sym("slash_v")]
+                                                        ]
+                                                    ]
                                                 ]
                                             ]
                                         ],
@@ -3282,9 +3276,9 @@ fn xa_air_rt_w1d_bytes_part_07() -> Val {
                                             vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("sp"), sym("lo")]
                                         ],
                                         vec![
-                                            sym("bias"),
+                                            sym("v32"),
                                             vec![sym("vec"), sym("i8"), 16],
-                                            vec![sym("vbcast"), vec![sym("vec"), sym("i8"), 16], 96]
+                                            vec![sym("vbcast"), vec![sym("vec"), sym("i8"), 16], 32]
                                         ],
                                         vec![
                                             sym("qv"),
@@ -3297,21 +3291,15 @@ fn xa_air_rt_w1d_bytes_part_07() -> Val {
                                             vec![sym("vbcast"), vec![sym("vec"), sym("i8"), 16], 92]
                                         ],
                                         vec![
-                                            sym("mk"),
-                                            vec![sym("vec"), sym("i8"), 16],
-                                            vec![
-                                                sym("vor"),
-                                                sym("w"),
-                                                vec![sym("vor"), vec![sym("veq"), sym("w"), sym("qv")], vec![sym("veq"), sym("w"), sym("sv")]]
-                                            ]
-                                        ],
-                                        vec![
                                             sym("hit"),
                                             sym("i64"),
                                             vec![
-                                                sym("or"),
-                                                vec![sym("vmask"), sym("mk")],
-                                                vec![sym("xor"), vec![sym("vmask"), vec![sym("vadd"), sym("w"), sym("bias")]], 65535]
+                                                sym("vmask"),
+                                                vec![
+                                                    sym("vor"),
+                                                    vec![sym("vgt"), sym("v32"), sym("w")],
+                                                    vec![sym("vor"), vec![sym("veq"), sym("w"), sym("qv")], vec![sym("veq"), sym("w"), sym("sv")]]
+                                                ]
                                             ]
                                         ]
                                     ],

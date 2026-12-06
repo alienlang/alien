@@ -1,0 +1,1665 @@
+// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Recognize any one-argument (quote X) form in type position so a non-symbol datum such as '3 or '(a b) is
+/// diagnosed as a bad singleton symbol type instead of falling through to the generic invalid-type message.
+/// Wave-T12 resource bounds. A closed symbol union is sorted by insertion and a refinement's predicates each
+/// become a contract clause, so both are quadratic in the pipeline downstream: cap them so a pathological
+/// annotation fails closed with a clear message instead of running the verifier out of time.
+pub fn xan_t12_max_union_arms() -> Val {
+    512
+}
+
+/// Longest chain of refinement aliases that may be closed over, matching the depth cap alien-lean and
+/// alien-opt already apply to alias chains.
+pub fn xan_t12_max_ref_depth() -> Val {
+    32
+}
+
+/// Most predicates one refinement may declare, each of which becomes its own implicit contract clause.
+pub fn xan_t12_max_ref_preds() -> Val {
+    64
+}
+
+pub fn xan_t12_quoted_p(x: Val) -> Val {
+    if pairp(x) {
+        if al_truthy(&(xan_proper_list_p(x))) {
+            (al_eq(head(x), sym("quote")) && (xan_proper_list_len(tail(x)) == 1))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// A singleton symbol literal type 'ok: a quoted real symbol with a non-empty name, never nil, t, a list, a
+/// string or a number, matching the Wave-T12 grammar lock.
+pub fn xan_t12_symlit_p(x: Val) -> Val {
+    if al_truthy(&(xan_t12_quoted_p(x))) {
+        if al_truthy(&(xan_name_sym_p(head(tail(x))))) {
+            (head(tail(x)).to_string().len() > 0)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Member name of a singleton symbol literal type, case-folded exactly as the reader interns symbols.
+pub fn xan_t12_symlit_name(x: Val) -> Val {
+    string_downcase(head(tail(x)).to_string())
+}
+
+/// True when at least one arm of a union is a quoted form, which switches the union onto the singleton-symbol path.
+pub fn xan_t12_any_quoted_p(xs: Val) -> Val {
+    if (!pairp(xs)) {
+        None
+    } else if al_truthy(&(xan_t12_quoted_p(head(xs)))) {
+        true
+    } else {
+        xan_t12_any_quoted_p(tail(xs))
+    }
+}
+
+/// True when every quoted arm of a union is a well-formed singleton symbol literal; non-quoted arms pass through.
+pub fn xan_t12_quoted_arms_ok_p(xs: Val) -> Val {
+    if (!pairp(xs)) {
+        true
+    } else if (al_truthy(&(xan_t12_quoted_p(head(xs)))) && (!al_truthy(&(xan_t12_symlit_p(head(xs)))))) {
+        None
+    } else {
+        xan_t12_quoted_arms_ok_p(tail(xs))
+    }
+}
+
+/// Collect the sorted de-duplicated member names of a type's singleton symbol arms, failing closed on a repeat so
+/// a union can never silently drop an arm.
+pub fn xan_t12_symlit_names(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        cons(true, acc)
+    } else if (xan_proper_list_len(acc) > xan_t12_max_union_arms()) {
+        cons(
+            None,
+            concat("Singleton symbol union exceeds the ", xan_t12_max_union_arms().to_string(), " arm cap")
+        )
+    } else if (!al_truthy(&(xan_t12_symlit_p(head(xs))))) {
+        xan_t12_symlit_names(tail(xs), acc)
+    } else {
+        let nm = xan_t12_symlit_name(head(xs));
+        if al_truthy(&(member(nm, acc))) {
+            cons(None, concat("Duplicate singleton symbol union arm '", nm, "'"))
+        } else {
+            xan_t12_symlit_names(tail(xs), xan_insert_str_sorted(nm, acc))
+        }
+    }
+}
+
+/// Drop the singleton symbol arms of a union so the pre-existing ordinary member validator sees only ordinary types.
+pub fn xan_t12_drop_quoted(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xan_t12_drop_quoted(tail(xs), (if al_truthy(&(xan_t12_quoted_p(head(xs)))) { acc } else { cons(head(xs), acc) }))
+    }
+}
+
+/// Gate the singleton symbol arms of a (or ...) type: every quoted arm must be a real symbol literal, the arms
+/// must be pairwise distinct, and they are only admitted where the caller discharges the membership fact
+/// (parameter, return, field and alias positions, never nested inside a container).
+pub fn xan_t12_or_symlits_ok_p(xs: Val, allow_symlit: Val) -> Val {
+    if (!al_truthy(&(xan_t12_any_quoted_p(xs)))) {
+        true
+    } else {
+        if (!allow_symlit.is_none()) {
+            if al_truthy(&(xan_t12_quoted_arms_ok_p(xs))) {
+                (!(head(xan_t12_symlit_names(xs, None))).is_none())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True for a type expression that is exactly a CLOSED singleton symbol union: 'ok, or an (or ...) whose arms are
+/// all singleton symbol literals. Only a closed union carries a membership fact and drives case exhaustiveness.
+pub fn xan_t12_closed_symset_type_p(ty: Val) -> Val {
+    if al_truthy(&(xan_t12_symlit_p(ty))) {
+        true
+    } else if (pairp(ty) &&
+        al_truthy(&(xan_proper_list_p(ty))) &&
+        symbolp(head(ty)) &&
+        (string_downcase(head(ty).to_string()) == "or") &&
+        (xan_proper_list_len(tail(ty)) >= 2)) {
+        if al_truthy(&(xan_t12_quoted_arms_ok_p(tail(ty)))) {
+            (
+                (xan_t12_drop_quoted(tail(ty), None)).is_none() &&
+                (!(head(xan_t12_symlit_names(tail(ty), None))).is_none())
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Sorted de-duplicated member names of a closed singleton symbol type, or nil when the type is not one.
+pub fn xan_t12_closed_symset_names(ty: Val) -> Val {
+    if al_truthy(&(xan_t12_symlit_p(ty))) {
+        vec![xan_t12_symlit_name(ty)]
+    } else if al_truthy(&(xan_t12_closed_symset_type_p(ty))) {
+        let r = xan_t12_symlit_names(tail(ty), None);
+        if head(r).is_none() {
+            None
+        } else {
+            tail(r)
+        }
+    } else {
+        None
+    }
+}
+
+/// Build the internal singleton-symbol-union kind from an already sorted de-duplicated member-name list.
+pub fn xan_t12_symset_kind(names: Val) -> Val {
+    if names.is_none() {
+        None
+    } else {
+        cons(sym("symset"), names)
+    }
+}
+
+/// True for the singleton-symbol-union semantic kind (symset "a" "b" ...).
+pub fn xan_t12_symset_k_p(k: Val) -> Val {
+    (pairp(k) && (al_eq(head(k), sym("symset")) && (pairp(tail(k)) && stringp(head(tail(k))))))
+}
+
+/// A singleton-symbol-union value is exactly a symbol at runtime, so every runtime value-shape query views one as
+/// a plain sym; the closed membership refinement rides on the implicit requires fact, never on the runtime shape.
+pub fn xan_t12_sym_view(k: Val) -> Val {
+    if al_truthy(&(xan_t12_symset_k_p(k))) {
+        sym("sym")
+    } else {
+        k
+    }
+}
+
+/// Semantic kind of a quoted symbol literal VALUE: the singleton set holding exactly that symbol, so a literal
+/// flows into a declared singleton or closed-union type without widening to the open sym kind.
+pub fn xan_t12_sym_lit_kind(qv: Val) -> Val {
+    if al_truthy(&(xan_name_sym_p(qv))) {
+        cons(sym("symset"), vec![string_downcase(qv.to_string())])
+    } else {
+        sym("sym")
+    }
+}
+
+/// True when every member of one sorted name list also appears in the other, the only direction along which a
+/// singleton symbol union flows into another.
+pub fn xan_t12_names_subset_p(as_: Val, bs: Val) -> Val {
+    if as_.is_none() {
+        true
+    } else if al_truthy(&(member(head(as_), bs))) {
+        xan_t12_names_subset_p(tail(as_), bs)
+    } else {
+        None
+    }
+}
+
+/// Collect the member names of every symset kind in a flattened union member list, merged and sorted.
+pub fn xan_t12_collect_symset_names(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else if al_truthy(&(xan_t12_symset_k_p(head(ks)))) {
+        xan_t12_collect_symset_names(tail(ks), xan_t12_merge_names(tail(head(ks)), acc))
+    } else {
+        xan_t12_collect_symset_names(tail(ks), acc)
+    }
+}
+
+/// Fold one sorted name list into another, keeping the result sorted and de-duplicated.
+pub fn xan_t12_merge_names(ns: Val, acc: Val) -> Val {
+    if ns.is_none() {
+        acc
+    } else {
+        xan_t12_merge_names(tail(ns), xan_insert_str_sorted(head(ns), acc))
+    }
+}
+
+/// Drop every symset member from a flattened union member list, preserving the order of the ordinary members.
+pub fn xan_t12_drop_symsets(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        xan_t12_drop_symsets(tail(ks), (if al_truthy(&(xan_t12_symset_k_p(head(ks)))) { acc } else { cons(head(ks), acc) }))
+    }
+}
+
+/// Merge every singleton-symbol member of a flattened union into ONE symset kind, so a closed union collapses to a
+/// single symset and a mixed union such as (or 'ok str) keeps exactly one symset member beside its ordinary ones.
+pub fn xan_t12_merge_symsets(ks: Val) -> Val {
+    let names = xan_t12_collect_symset_names(ks, None);
+    if names.is_none() {
+        ks
+    } else {
+        cons(cons(sym("symset"), names), xan_t12_drop_symsets(ks, None))
+    }
+}
+
+/// Build the eq test one union arm contributes to a subject's membership fact.
+pub fn xan_t12_sym_eq(subj: Val, nm: Val) -> Val {
+    vec![sym("eq"), subj, vec![sym("quote"), string_to_symbol(nm)]]
+}
+
+/// Build the per-arm eq tests of a closed union's membership fact, in sorted member order.
+pub fn xan_t12_sym_eqs(subj: Val, names: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        xan_t12_sym_eqs(subj, tail(names), cons(xan_t12_sym_eq(subj, head(names)), acc))
+    }
+}
+
+/// Build the membership fact a closed singleton symbol type asserts about a subject term: a single eq test, or the
+/// disjunction of the eq tests of the union's arms. This is the whole proof content of feature #4.
+pub fn xan_t12_symset_fact(subj: Val, names: Val) -> Val {
+    if names.is_none() {
+        None
+    } else if tail(names).is_none() {
+        xan_t12_sym_eq(subj, head(names))
+    } else {
+        cons(sym("or"), xan_t12_sym_eqs(subj, names, None))
+    }
+}
+
+/// Membership fact contributed by one declared type when it is a closed singleton symbol type, else nil.
+pub fn xan_t12_symset_type_fact(ty: Val, subj: Val) -> Val {
+    let ns = xan_t12_closed_symset_names(ty);
+    if ns.is_none() {
+        None
+    } else {
+        xan_t12_symset_fact(subj, ns)
+    }
+}
+
+/// Collect, in parameter order, the membership facts a pure function's singleton symbol parameter types assume,
+/// mirroring the literal length index: the entry guard establishes them, so assuming them is sound.
+pub fn xan_t12_symset_param_facts(names: Val, types: Val, acc: Val) -> Val {
+    if (names.is_none() || types.is_none()) {
+        reverse(acc)
+    } else {
+        let f = xan_t12_symset_type_fact(head(types), head(names));
+        xan_t12_symset_param_facts(tail(names), tail(types), (if f.is_none() { acc } else { cons(f, acc) }))
+    }
+}
+
+/// Build the membership obligation a singleton symbol return type adds, so the result is PROVEN to be a member of
+/// the declared union rather than assumed.
+pub fn xan_t12_symset_ret_ens(ty: Val) -> Val {
+    let f = xan_t12_symset_type_fact(ty, sym("result"));
+    if f.is_none() {
+        None
+    } else {
+        vec![f]
+    }
+}
+
+/// True for a case clause head that is the catch-all marker t or else, which always satisfies coverage.
+pub fn xan_t12_case_default_p(keys: Val) -> Val {
+    (al_eq(keys, sym("else")) || al_eq(keys, true))
+}
+
+/// Normalize one case clause head into its list of literal key datums, matching the reader's key-list form.
+pub fn xan_t12_case_key_list(keys: Val) -> Val {
+    if pairp(keys) {
+        keys
+    } else if keys.is_none() {
+        None
+    } else {
+        vec![keys]
+    }
+}
+
+/// True when any clause of a case is the t/else catch-all.
+pub fn xan_t12_case_has_default_p(cls: Val) -> Val {
+    if (!pairp(cls)) {
+        None
+    } else if (pairp(head(cls)) && al_truthy(&(xan_t12_case_default_p(head(head(cls)))))) {
+        true
+    } else {
+        xan_t12_case_has_default_p(tail(cls))
+    }
+}
+
+/// Reject every case key that can never match a symbol-kinded scrutinee. A quoted key is the two-element LIST
+/// (quote s) at runtime (case keys are unevaluated datums), so it never equals a symbol: it is named explicitly so
+/// the author writes the bare key instead of getting a vacuously unreachable arm.
+pub fn xan_t12_case_check_keys(ks: Val, names: Val) -> Val {
+    if (!pairp(ks)) {
+        cons(true, None)
+    } else if al_truthy(&(xan_t12_quoted_p(head(ks)))) {
+        cons(
+            None,
+            concat("Quoted-symbol case key ", head(ks).to_string(), " can never match a symbol scrutinee (case keys are literal datums, so it is the list (quote ", head(tail(head(ks))).to_string(), ")); write the bare key (", head(tail(head(ks))).to_string(), " ...)")
+        )
+    } else if (!symbolp(head(ks))) {
+        cons(None, concat("Case key ", head(ks).to_string(), " can never match a symbol scrutinee"))
+    } else if ((!names.is_none()) && (!(al_truthy(&(member(string_downcase(head(ks).to_string()), names)))))) {
+        cons(
+            None,
+            concat("Unreachable case arm: key '", head(ks).to_string(), "' is not a member of the closed symbol union of the scrutinee")
+        )
+    } else {
+        xan_t12_case_check_keys(tail(ks), names)
+    }
+}
+
+/// Validate every non-default clause of a case over a symbol-kinded scrutinee and accumulate the covered members.
+pub fn xan_t12_case_scan_clauses(cls: Val, names: Val, cov: Val) -> Val {
+    if (!pairp(cls)) {
+        cons(true, cov)
+    } else {
+        let cl = head(cls);
+        if ((!pairp(cl)) || al_truthy(&(xan_t12_case_default_p(head(cl))))) {
+            xan_t12_case_scan_clauses(tail(cls), names, cov)
+        } else {
+            xan_let_ok(
+                (_k(xan_t12_case_check_keys(xan_t12_case_key_list(head(cl)), names)))(),
+                xan_t12_case_scan_clauses(tail(cls), names, xan_t12_case_add_cov(xan_t12_case_key_list(head(cl)), cov))
+            )
+        }
+    }
+}
+
+/// Record the union members one clause's key list covers.
+pub fn xan_t12_case_add_cov(ks: Val, cov: Val) -> Val {
+    if (!pairp(ks)) {
+        cov
+    } else {
+        xan_t12_case_add_cov(tail(ks), (if symbolp(head(ks)) { cons(string_downcase(head(ks).to_string()), cov) } else { cov }))
+    }
+}
+
+/// Name the first member of a closed union no arm covers, or nil when the case is exhaustive.
+pub fn xan_t12_case_missing(names: Val, cov: Val) -> Val {
+    if names.is_none() {
+        None
+    } else if al_truthy(&(member(head(names), cov))) {
+        xan_t12_case_missing(tail(names), cov)
+    } else {
+        head(names)
+    }
+}
+
+/// Enforce feature #4's case rules on a scrutinee of symbol kind: no unreachable or never-matching key, and full
+/// coverage of a closed union unless a t/else arm is present. A plain sym scrutinee keeps today's sound
+/// fallthrough model (an unmatched case yields nil, which no contract can then silently satisfy).
+pub fn xan_t12_case_symset_check(cls: Val, sk: Val) -> Val {
+    let k = xan_strip_utd(sk);
+    if al_truthy(&(xan_t12_symset_k_p(k))) {
+        xan_let_ok(
+            (cv(xan_t12_case_scan_clauses(cls, tail(k), None)))(),
+            {
+                let miss = if al_truthy(&(xan_t12_case_has_default_p(cls))) {
+                    None
+                } else {
+                    xan_t12_case_missing(tail(k), cv)
+                };
+                if miss.is_none() {
+                    cons(true, None)
+                } else {
+                    cons(
+                        None,
+                        concat("Non-exhaustive case over closed symbol union: no arm covers '", miss, "' and there is no t/else arm")
+                    )
+                }
+            }
+        )
+    } else if al_eq(k, sym("sym")) {
+        xan_t12_case_scan_clauses(cls, None, None)
+    } else {
+        cons(true, None)
+    }
+}
+
+/// Every implicit entry assumption a pure function's parameter types contribute, in declaration order: the
+/// Wave-T9B literal length indexes first, then the Wave-T12 singleton symbol memberships.
+pub fn xan_t12_implicit_param_facts(names: Val, types: Val) -> Val {
+    xan_append_fast(
+        xan_tylen_param_facts(names, types, None),
+        xan_t12_symset_param_facts(names, types, None)
+    )
+}
+
+/// Every implicit return obligation a function's return type contributes, so each is PROVEN, never assumed.
+pub fn xan_t12_implicit_ret_ens(ty: Val) -> Val {
+    xan_append_fast(xan_tylen_ret_ens(ty), xan_t12_symset_ret_ens(ty))
+}
+
+/// Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union from the
+/// symbol kind it refines: the membership refinement lives in the path hypotheses, never in a term's runtime
+/// kind, so a symbol literal and a union-typed variable stay congruent.
+pub fn xan_t12_term_kind_view(k: Val) -> Val {
+    if al_truthy(&(xan_t12_symset_k_p(k))) {
+        sym("sym")
+    } else if (!pairp(k)) {
+        k
+    } else {
+        cons(xan_t12_term_kind_view(head(k)), xan_t12_term_kind_view(tail(k)))
+    }
+}
+
+/// A length slot the verifier admits in a validated type: today's literal index, or a Wave-T12 length VARIABLE
+/// bound by the enclosing generic def/def- header. A free symbol is rejected, so no length is ever unanchored.
+pub fn xan_t12_tylen_slot_p(x: Val, tp_set: Val) -> Val {
+    al_or(
+        xan_tylen_lit_p(x),
+        || if al_truthy(&(xan_name_sym_p(x))) {
+            ((!tp_set.is_none()) && tp_set.contains_key(x))
+        } else {
+            None
+        }
+    )
+}
+
+/// Length slot as seen when canonicalizing an ALREADY VALIDATED type into a kind, where the binding scope is no
+/// longer available: the length never enters the kind, so admitting any bound name here loses nothing.
+pub fn xan_t12_tylen_slot_k_p(x: Val) -> Val {
+    al_or(xan_tylen_lit_p(x), || xan_name_sym_p(x))
+}
+
+/// The top-level length index expression of a length-indexed vector type, or nil when the type carries none.
+pub fn xan_t12_tylen_index(ty: Val) -> Val {
+    if (!(pairp(ty) && al_truthy(&(xan_proper_list_p(ty))) && symbolp(head(ty)))) {
+        None
+    } else {
+        let bs = xan_unbang_type_str(head(ty));
+        let n = xan_proper_list_len(tail(ty));
+        if ((bs == "vec") && (n == 2)) {
+            nth(2, ty)
+        } else if (al_truthy(&(xan_packed_vec_base_p(bs))) && (n == 1)) {
+            head(tail(ty))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when a type's top-level length index is a literal, which keeps today's exact Wave-T9B behaviour and
+/// today's exact error messages (including the hard float-lane rejection).
+pub fn xan_t12_tylen_literal_index_p(ty: Val) -> Val {
+    xan_tylen_lit_p(xan_t12_tylen_index(ty))
+}
+
+/// The length VARIABLE a type's top-level index names, or nil when the index is literal, absent or unbound.
+pub fn xan_t12_tylen_var(ty: Val, tp_set: Val) -> Val {
+    let ix = xan_t12_tylen_index(ty);
+    if (al_truthy(&(xan_name_sym_p(ix))) && (!tp_set.is_none()) && tp_set.contains_key(ix)) {
+        ix
+    } else {
+        None
+    }
+}
+
+/// The length builtin modelling a length-indexed type's base, or nil for the unmodelled float lanes.
+pub fn xan_t12_tylen_op(ty: Val) -> Val {
+    if (pairp(ty) && symbolp(head(ty))) {
+        xan_tylen_len_op(xan_unbang_type_str(head(ty)))
+    } else {
+        None
+    }
+}
+
+/// Drop the top-level length index from a type so the remaining positions can be scanned for ordinary type
+/// parameter uses; this is how a header symbol used as BOTH a length and an element type is caught.
+pub fn xan_t12_strip_len_index(ty: Val) -> Val {
+    if (!(pairp(ty) && al_truthy(&(xan_proper_list_p(ty))) && symbolp(head(ty)))) {
+        ty
+    } else {
+        let bs = xan_unbang_type_str(head(ty));
+        let n = xan_proper_list_len(tail(ty));
+        if ((bs == "vec") && (n == 2)) {
+            vec![head(ty), head(tail(ty))]
+        } else if (al_truthy(&(xan_packed_vec_base_p(bs))) && (n == 1)) {
+            vec![head(ty)]
+        } else {
+            ty
+        }
+    }
+}
+
+/// Collect every bound type parameter a type expression mentions, with an explicit stack so deep types are safe.
+pub fn xan_t12_tvars_loop(stk: Val, tps: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if (symbolp(e) && (!(member(e, tps)).is_none())) {
+            xan_t12_tvars_loop(rem, tps, cons(e, acc))
+        } else if pairp(e) {
+            xan_t12_tvars_loop(cons(head(e), cons(tail(e), rem)), tps, acc)
+        } else {
+            xan_t12_tvars_loop(rem, tps, acc)
+        }
+    }
+}
+
+/// Collect the type parameters a signature uses in ordinary (non length-slot) positions.
+pub fn xan_t12_elem_tvars(tys: Val, tps: Val, acc: Val) -> Val {
+    if tys.is_none() {
+        acc
+    } else {
+        xan_t12_elem_tvars(tail(tys), tps, xan_t12_tvars_loop(vec![xan_t12_strip_len_index(head(tys))], tps, acc))
+    }
+}
+
+/// Name the first header parameter used BOTH as a vector length index and as an ordinary type parameter, which
+/// the Wave-T12 grammar forbids outright, or nil when the signature is clean.
+pub fn xan_t12_vlen_tvar_conflict(tys: Val, tps: Val, tp_set: Val) -> Val {
+    xan_t12_first_member(xan_t12_len_tvars(tys, tp_set, None), xan_t12_elem_tvars(tys, tps, None))
+}
+
+/// Collect the type parameters a signature uses as top-level vector length indexes.
+pub fn xan_t12_len_tvars(tys: Val, tp_set: Val, acc: Val) -> Val {
+    if tys.is_none() {
+        acc
+    } else {
+        let v = xan_t12_tylen_var(head(tys), tp_set);
+        xan_t12_len_tvars(tail(tys), tp_set, (if v.is_none() { acc } else { cons(v, acc) }))
+    }
+}
+
+/// First element of one list that also occurs in the other, or nil when the two are disjoint.
+pub fn xan_t12_first_member(xs: Val, ys: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (!(member(head(xs), ys)).is_none()) {
+        head(xs)
+    } else {
+        xan_t12_first_member(tail(xs), ys)
+    }
+}
+
+/// Collect, in declaration order, the (name . len-op) pairs of the parameters a length variable indexes on a base
+/// whose length the verifier models; float lanes are skipped because no fact about them could ever be discharged.
+pub fn xan_t12_vlen_anchors(names: Val, types: Val, nv: Val, tp_set: Val, acc: Val) -> Val {
+    if (names.is_none() || types.is_none()) {
+        reverse(acc)
+    } else {
+        let v = xan_t12_tylen_var(head(types), tp_set);
+        let op = xan_t12_tylen_op(head(types));
+        xan_t12_vlen_anchors(tail(names), tail(types), nv, tp_set, if ((!v.is_none()) && al_eq(v, nv) && (!op.is_none())) {
+            cons(cons(head(names), op), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Build the entry length-equality preconditions one length variable contributes: every later indexed parameter
+/// must have the same modelled length as the anchor. Only the RELATION is assumed, never an absolute length,
+/// which is exactly what the compiler's runtime entry guard establishes.
+pub fn xan_t12_vlen_eqs(anchor: Val, rest: Val, acc: Val) -> Val {
+    if rest.is_none() {
+        reverse(acc)
+    } else {
+        xan_t12_vlen_eqs(anchor, tail(rest), cons(
+            vec![sym("="), vec![tail(head(rest)), head(head(rest))], vec![tail(anchor), head(anchor)]],
+            acc
+        ))
+    }
+}
+
+/// Build the implicit requires and ensures one length variable of a signature contributes, failing closed when the
+/// variable reaches the return type with no modelled anchor parameter to discharge it against.
+pub fn xan_t12_vlen_one(names: Val, types: Val, ret_ty: Val, nv: Val, tp_set: Val, ctx: Val) -> Val {
+    let anchors = xan_t12_vlen_anchors(names, types, nv, tp_set, None);
+    let ret_v = xan_t12_tylen_var(ret_ty, tp_set);
+    let ret_op = xan_t12_tylen_op(ret_ty);
+    let ret_has = ((!ret_v.is_none()) && al_eq(ret_v, nv));
+    if (al_truthy(&(ret_has)) && anchors.is_none()) {
+        cons(
+            None,
+            concat("Length variable '", nv.to_string(), "' appears in the return type of ", ctx, " with no modelled anchor parameter to discharge it")
+        )
+    } else if (al_truthy(&(ret_has)) && ret_op.is_none()) {
+        cons(
+            None,
+            concat("Length variable '", nv.to_string(), "' appears in the return type of ", ctx, " on an unmodelled float lane, where no length obligation can be discharged")
+        )
+    } else {
+        cons(
+            true,
+            cons(
+                xan_t12_vlen_eqs(head(anchors), tail(anchors), None),
+                if (al_truthy(&(ret_has)) && (!ret_op.is_none())) {
+                    vec![vec![sym("="), vec![ret_op, sym("result")], vec![tail(head(anchors)), head(head(anchors))]]]
+                } else {
+                    None
+                }
+            )
+        )
+    }
+}
+
+/// Fold the implicit length contracts of every length variable of a signature into one (requires . ensures) pair.
+pub fn xan_t12_vlen_fold(names: Val, types: Val, ret_ty: Val, tps: Val, tp_set: Val, ctx: Val, reqs: Val, ens: Val) -> Val {
+    if tps.is_none() {
+        cons(true, cons(reverse(reqs), reverse(ens)))
+    } else {
+        xan_let_ok(
+            (r(xan_t12_vlen_one(names, types, ret_ty, head(tps), tp_set, ctx)))(),
+            xan_t12_vlen_fold(names, types, ret_ty, tail(tps), tp_set, ctx, xan_rev_append(head(r), reqs), xan_rev_append(tail(r), ens))
+        )
+    }
+}
+
+/// Whole-signature entry point for feature #5: reject a header symbol used as both a length index and an element
+/// type, then return the implicit length preconditions and the implicit length return obligation.
+pub fn xan_t12_vlen_sig_facts(names: Val, types: Val, ret_ty: Val, tps: Val, ctx: Val) -> Val {
+    if tps.is_none() {
+        cons(true, cons(None, None))
+    } else {
+        let tp_set = xan_mod_bind_syms(tps, HashMap::new());
+        let all_tys = (if ret_ty.is_none() { types } else { append(types, vec![ret_ty]) });
+        let bad = xan_t12_vlen_tvar_conflict(all_tys, tps, tp_set);
+        if (!bad.is_none()) {
+            cons(
+                None,
+                concat("Type parameter '", bad.to_string(), "' of ", ctx, " is used as both a vector length index and an element type")
+            )
+        } else {
+            xan_t12_vlen_fold(names, types, ret_ty, tps, tp_set, ctx, None, None)
+        }
+    }
+}
+
+/// Bind every length-only type parameter of a callee to a placeholder kind so signature instantiation resolves
+/// each formal: a length carries no value kind, and its agreement is enforced by the implicit entry precondition
+/// plus the static call-site length check, never by kind inference.
+pub fn xan_t12_bind_length_tps(ptypes: Val, ret_ty: Val, tps: Val, bind: Val) -> Val {
+    let tp_set = xan_mod_bind_syms(tps, HashMap::new());
+    xan_t12_bind_len_loop(xan_t12_len_tvars((if ret_ty.is_none() { ptypes } else { append(ptypes, vec![ret_ty]) }), tp_set, None), bind)
+}
+
+/// Seed one placeholder binding per length variable that unification left unconstrained.
+pub fn xan_t12_bind_len_loop(lvs: Val, bind: Val) -> Val {
+    if lvs.is_none() {
+        bind
+    } else {
+        xan_t12_bind_len_loop(tail(lvs), (if bind.contains_key(head(lvs)) { bind } else { map_put(bind, head(lvs), sym("int")) }))
+    }
+}
+
+/// Static length descriptor of one caller parameter: a literal length taken from its declared type, or a rigid
+/// length variable the caller's own header binds. Anything else stays UNKNOWN and is simply left to the ordinary
+/// proof obligation, so an unknown never makes a call pass vacuously.
+pub fn xan_t12_caller_descrs(names: Val, types: Val, tp_set: Val, acc: Val) -> Val {
+    if (names.is_none() || types.is_none()) {
+        acc
+    } else {
+        let ix = xan_t12_tylen_index(head(types));
+        let d = (if al_truthy(&(xan_tylen_lit_p(ix))) { cons(sym("lit"), ix) } else { (if (al_truthy(&(xan_name_sym_p(ix))) && (!tp_set.is_none()) && tp_set.contains_key(ix)) { cons(sym("rigid"), ix) } else { None }) });
+        xan_t12_caller_descrs(tail(names), tail(types), tp_set, (if d.is_none() { acc } else { map_put(acc, head(names), d) }))
+    }
+}
+
+/// Render a static length descriptor for a call-site mismatch message.
+pub fn xan_t12_descr_str(d: Val) -> Val {
+    if al_eq(head(d), sym("lit")) {
+        tail(d).to_string()
+    } else {
+        concat("rigid ", tail(d).to_string())
+    }
+}
+
+/// Collect the known static descriptors a call site binds to one callee length variable, in argument order.
+pub fn xan_t12_call_descrs(ptypes: Val, args: Val, nv: Val, tp_set: Val, denv: Val, acc: Val) -> Val {
+    if (ptypes.is_none() || args.is_none()) {
+        reverse(acc)
+    } else {
+        let v = xan_t12_tylen_var(head(ptypes), tp_set);
+        let d = if (symbolp(head(args)) && (!denv.is_none()) && denv.contains_key(head(args))) {
+            denv.get(head(args))
+        } else {
+            None
+        };
+        xan_t12_call_descrs(tail(ptypes), tail(args), nv, tp_set, denv, (if ((!v.is_none()) && al_eq(v, nv) && (!d.is_none())) { cons(d, acc) } else { acc }))
+    }
+}
+
+/// Reject a call that would instantiate one length variable two different ways; equality is transitive, so
+/// comparing consecutive descriptors is enough to force the whole list to agree.
+pub fn xan_t12_descrs_agree(ds: Val, nv: Val, fname: Val) -> Val {
+    if (ds.is_none() || tail(ds).is_none()) {
+        cons(true, None)
+    } else if (head(ds) == head(tail(ds))) {
+        xan_t12_descrs_agree(tail(ds), nv, fname)
+    } else {
+        cons(
+            None,
+            concat("Call to ", fname.to_string(), " instantiates length variable '", nv.to_string(), "' two different ways: ", xan_t12_descr_str(head(ds)), " and ", xan_t12_descr_str(head(tail(ds))))
+        )
+    }
+}
+
+/// Check every length variable one call instantiates.
+pub fn xan_t12_call_check_tps(tps: Val, ptypes: Val, args: Val, tp_set: Val, denv: Val, fname: Val) -> Val {
+    if tps.is_none() {
+        cons(true, None)
+    } else {
+        xan_let_ok(
+            (_u(xan_t12_call_float_check(head(tps), ptypes, args, tp_set, denv, fname)))(_r(xan_t12_descrs_agree(xan_t12_call_descrs(ptypes, args, head(tps), tp_set, denv, None), head(tps), fname))),
+            xan_t12_call_check_tps(tail(tps), ptypes, args, tp_set, denv, fname)
+        )
+    }
+}
+
+/// Count, for one callee length variable, how many argument positions it binds, how many of those sit on a base
+/// whose length the verifier models, and how many arguments have no statically known length descriptor.
+pub fn xan_t12_call_lane_stats(ptypes: Val, args: Val, nv: Val, tp_set: Val, denv: Val, total: Val, modelled: Val, unknown: Val) -> Val {
+    if (ptypes.is_none() || args.is_none()) {
+        vec![total, modelled, unknown]
+    } else {
+        let v = xan_t12_tylen_var(head(ptypes), tp_set);
+        if (v.is_none() || (!(al_eq(v, nv)))) {
+            xan_t12_call_lane_stats(tail(ptypes), tail(args), nv, tp_set, denv, total, modelled, unknown)
+        } else {
+            xan_t12_call_lane_stats(tail(ptypes), tail(args), nv, tp_set, denv, al_wrap((total + 1)), (if xan_t12_tylen_op(head(ptypes)).is_none() { modelled } else { al_wrap((modelled + 1)) }), if (symbolp(head(args)) && (!denv.is_none()) && denv.contains_key(head(args))) {
+                unknown
+            } else {
+                al_wrap((unknown + 1))
+            })
+        }
+    }
+}
+
+/// A length variable carried ONLY by unmodelled float lanes contributes no implicit precondition, so no proof
+/// obligation would catch a disagreement the static descriptors cannot see. Such a call therefore fails closed
+/// unless every argument bound to that variable has a statically known length.
+pub fn xan_t12_call_float_check(nv: Val, ptypes: Val, args: Val, tp_set: Val, denv: Val, fname: Val) -> Val {
+    let st = xan_t12_call_lane_stats(ptypes, args, nv, tp_set, denv, 0, 0, 0);
+    if ((al_at(st, 0) >= 2) && (al_at(st, 1) == 0) && (al_at(st, 2) > 0)) {
+        cons(
+            None,
+            concat("Call to ", fname.to_string(), " binds length variable '", nv.to_string(), "' only to unmodelled float lanes, where no length obligation exists, and cannot tell the", " argument lengths apart statically")
+        )
+    } else {
+        cons(true, None)
+    }
+}
+
+/// Last element of a non-empty proper list, which is a let binding's right-hand side under every spelling.
+pub fn xan_t12_last_of(xs: Val) -> Val {
+    if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xan_t12_last_of(tail(xs))
+    }
+}
+
+/// Right-hand sides of a let binding list, which are still scanned for calls under the OUTER environment.
+pub fn xan_t12_let_rhss(bnds: Val, acc: Val) -> Val {
+    if (!pairp(bnds)) {
+        reverse(acc)
+    } else {
+        let b = head(bnds);
+        xan_t12_let_rhss(tail(bnds), if (pairp(b) && al_truthy(&(xan_proper_list_p(b))) && (xan_proper_list_len(b) >= 2)) {
+            cons(xan_t12_last_of(b), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Extend the call-site descriptor environment with let-bound aliases of a parameter, so renaming a vector
+/// cannot hide a length disagreement from the static check. Every binding resolves against the OUTER
+/// environment, which is exact for `let` and conservative (more UNKNOWN, never less) for `let*`.
+pub fn xan_t12_let_denv(bnds: Val, denv: Val, acc: Val) -> Val {
+    if (!pairp(bnds)) {
+        acc
+    } else {
+        let b = head(bnds);
+        xan_t12_let_denv(tail(bnds), denv, if (pairp(b) &&
+                al_truthy(&(xan_proper_list_p(b))) &&
+                (xan_proper_list_len(b) >= 2) &&
+                al_truthy(&(xan_name_sym_p(head(b)))) &&
+                symbolp(xan_t12_last_of(b)) &&
+                (!denv.is_none()) &&
+                denv.contains_key(xan_t12_last_of(b))) {
+            map_put(acc, head(b), denv.get(xan_t12_last_of(b)))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Check one call form against the callee's length variables.
+pub fn xan_t12_check_one_call(hd: Val, args: Val, fnmap: Val, denv: Val) -> Val {
+    let d = fnmap.get(hd);
+    let tps = al_at(d, 10);
+    if tps.is_none() {
+        cons(true, None)
+    } else {
+        xan_t12_call_check_tps(tps, al_at(d, 2), args, xan_mod_bind_syms(tps, HashMap::new()), denv, hd)
+    }
+}
+
+/// Walk a caller's expressions for calls whose length variables the call site would instantiate two different
+/// ways. Quoted data is skipped so a datum never looks like a call.
+pub fn xan_t12_walk_calls(stk: Val, fnmap: Val, denv: Val) -> Val {
+    if stk.is_none() {
+        cons(true, None)
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if ((!pairp(e)) || (!al_truthy(&(xan_proper_list_p(e))))) {
+            xan_t12_walk_calls(rem, fnmap, denv)
+        } else if al_eq(head(e), sym("quote")) {
+            xan_t12_walk_calls(rem, fnmap, denv)
+        } else if (symbolp(head(e)) &&
+            (al_eq(head(e), sym("let")) || al_eq(head(e), sym("let*")) || al_eq(head(e), sym("par-let"))) &&
+            (xan_proper_list_len(e) >= 2) &&
+            al_truthy(&(xan_proper_list_p(head(tail(e)))))) {
+            xan_let_ok(
+                (_r(xan_t12_walk_calls(xan_t12_let_rhss(head(tail(e)), None), fnmap, denv)))(_b(xan_t12_walk_calls(tail(tail(e)), fnmap, xan_t12_let_denv(head(tail(e)), denv, denv)))),
+                xan_t12_walk_calls(rem, fnmap, denv)
+            )
+        } else if (symbolp(head(e)) && (!fnmap.is_none()) && fnmap.contains_key(head(e))) {
+            xan_let_ok(
+                (_c(xan_t12_check_one_call(head(e), tail(e), fnmap, denv)))(),
+                xan_t12_walk_calls(xan_append_fast(tail(e), rem), fnmap, denv)
+            )
+        } else {
+            xan_t12_walk_calls(xan_append_fast(e, rem), fnmap, denv)
+        }
+    }
+}
+
+/// Program-wide entry point for the static call-site length-agreement rule of feature #5.
+pub fn xan_t12_check_call_vlens(defuns: Val, fnmap: Val) -> Val {
+    if defuns.is_none() {
+        cons(true, None)
+    } else {
+        let d = head(defuns);
+        let denv = xan_t12_caller_descrs(al_at(d, 1), al_at(d, 2), xan_mod_bind_syms(al_at(d, 10), HashMap::new()), HashMap::new());
+        xan_let_ok(
+            (_b(xan_t12_walk_calls(al_at(d, 9), fnmap, denv)))(),
+            xan_t12_check_call_vlens(tail(defuns), fnmap)
+        )
+    }
+}
+
+/// Type heads that build a container, function or union type: a refinement's Base is never one of them, so this
+/// list is what keeps `(pair i64 (vec i64))` from being mistaken for `(Base binder pred)`.
+pub fn xan_t12_ctor_head_p(s: Val) -> Val {
+    if (s == "vec") {
+        true
+    } else {
+        if (s == "vector") {
+            true
+        } else {
+            if (s == "list") {
+                true
+            } else {
+                if (s == "pvec") {
+                    true
+                } else {
+                    if (s == "map") {
+                        true
+                    } else {
+                        if (s == "pair") {
+                            true
+                        } else {
+                            if (s == "fn") {
+                                true
+                            } else {
+                                if (s == "function") {
+                                    true
+                                } else {
+                                    if (s == "?") {
+                                        true
+                                    } else {
+                                        if (s == "or") {
+                                            true
+                                        } else {
+                                            if (s == "tuple") {
+                                                true
+                                            } else {
+                                                if (s == "values") {
+                                                    true
+                                                } else {
+                                                    if (s == "future") {
+                                                        true
+                                                    } else {
+                                                        if (s == "pid") {
+                                                            true
+                                                        } else {
+                                                            if (s == "struct") {
+                                                                true
+                                                            } else {
+                                                                if (s == "quote") {
+                                                                    true
+                                                                } else {
+                                                                    (if (s == "__xan_nom") { true } else { xan_packed_vec_base_p(s) })
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True when every element of a list is a pair, which is what a refinement's predicate tail must be.
+pub fn xan_t12_all_pairs_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!pairp(xs)) {
+        None
+    } else if (!pairp(head(xs))) {
+        None
+    } else {
+        xan_t12_all_pairs_p(tail(xs))
+    }
+}
+
+/// Recognize the Wave-T12 refinement shape `(Base binder pred1 pred2 ...)`: a proper list of length >= 3 whose
+/// head names an atomic or 0-arity type (never a container head and never a parameterized declared type), whose
+/// second element is a fresh binder symbol, and whose tail is one or more predicate pairs.
+pub fn xan_t12_refine_shape_p(ty: Val, tmap: Val) -> Val {
+    if pairp(ty) {
+        if al_truthy(&(xan_proper_list_p(ty))) {
+            if (xan_proper_list_len(ty) >= 3) {
+                if symbolp(head(ty)) {
+                    if (!head(ty).is_none()) {
+                        if (!(al_eq(head(ty), true))) {
+                            if (!al_truthy(&(xan_sym_bang_p(head(ty))))) {
+                                if (!al_truthy(&(xan_t12_ctor_head_p(xan_unbang_type_str(head(ty)))))) {
+                                    if (!((!tmap.is_none()) && tmap.contains_key(head(ty)) && (xan_tmap_arity(tmap, head(ty)) > 0))) {
+                                        if al_truthy(&(xan_name_sym_p(head(tail(ty))))) {
+                                            if (!al_truthy(&(xan_builtin_type_name_p(string_downcase(head(tail(ty)).to_string()))))) {
+                                                xan_t12_all_pairs_p(tail(tail(ty)))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validate and split one refined alias target into its base type, binder and predicate list, rejecting the
+/// parameterized and zero-predicate forms the grammar lock excludes.
+pub fn xan_t12_split_refine(an: Val, tps: Val, ty: Val, tmap: Val) -> Val {
+    let bad = xan_t12_pred_free_bad(tail(tail(ty)), head(tail(ty)));
+    if (!tps.is_none()) {
+        cons(None, concat("Refinement type alias '", an.to_string(), "' cannot take type parameters"))
+    } else if tail(tail(ty)).is_none() {
+        cons(None, concat("Refinement type alias '", an.to_string(), "' declares no predicate"))
+    } else if (xan_proper_list_len(tail(tail(ty))) > xan_t12_max_ref_preds()) {
+        cons(
+            None,
+            concat("Refinement type alias '", an.to_string(), "' declares more than ", xan_t12_max_ref_preds().to_string(), " predicates")
+        )
+    } else if al_truthy(&(xan_t12_bad_binder_p(head(tail(ty)), tmap, an))) {
+        cons(
+            None,
+            concat("Refinement binder '", head(tail(ty)).to_string(), "' of type alias '", an.to_string(), "' shadows a declared type or a builtin operation")
+        )
+    } else if (!bad.is_none()) {
+        cons(
+            None,
+            concat("Refinement type alias '", an.to_string(), "' uses the free name '", bad.to_string(), "' in its predicate; a refinement may only constrain its own binder '", head(tail(ty)).to_string(), "'")
+        )
+    } else {
+        cons(true, vec![head(tail(ty)), tail(tail(ty)), head(ty)])
+    }
+}
+
+/// Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
+/// quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
+/// refinement carrying one is refused rather than silently captured.
+pub fn xan_t12_pred_free_bad(stk: Val, binder: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if (pairp(e) && al_truthy(&(xan_proper_list_p(e))) && al_eq(head(e), sym("quote"))) {
+            xan_t12_pred_free_bad(rem, binder)
+        } else if pairp(e) {
+            xan_t12_pred_free_bad(xan_append_fast(tail(e), rem), binder)
+        } else if (!symbolp(e)) {
+            xan_t12_pred_free_bad(rem, binder)
+        } else if (e.is_none() || al_eq(e, true) || al_eq(e, binder)) {
+            xan_t12_pred_free_bad(rem, binder)
+        } else {
+            e
+        }
+    }
+}
+
+/// Walk every alias target, splitting the refined ones out into a raw refinement map and rewriting their alias
+/// entry to its plain base type, so the pre-existing alias normalizer, cycle detector and size cap still run.
+pub fn xan_t12_collect_refines(anames: Val, tmap: Val, amap: Val, rawmap: Val) -> Val {
+    if anames.is_none() {
+        cons(true, cons(rawmap, amap))
+    } else {
+        let an = head(anames);
+        let arec = amap.get(an);
+        let tps = al_at(arec, 0);
+        let tgt = al_at(arec, 1);
+        if (!(al_truthy(&(xan_t12_refine_shape_p(tgt, tmap))))) {
+            xan_t12_collect_refines(tail(anames), tmap, amap, rawmap)
+        } else {
+            xan_let_ok(
+                (sp(xan_t12_split_refine(an, tps, tgt, tmap)))(),
+                xan_t12_collect_refines(tail(anames), tmap, map_put(amap, an, vec![tps, al_at(sp, 2)]), map_put(rawmap, an, sp))
+            )
+        }
+    }
+}
+
+/// A plain alias whose target is a bare refined alias must INHERIT that refinement, or the predicate would be
+/// silently dropped: `(type A Port)` makes `A` an unprotected base type and `(type B (A q ...))` would then
+/// conjoin only its own predicate. The synthetic record carries no predicate of its own and chains through its
+/// base, so the closure in xan-t12-ref-close supplies the inherited ones.
+pub fn xan_t12_inherit_one(anames: Val, amap: Val, rawmap: Val, changed: Val) -> Val {
+    if anames.is_none() {
+        cons(changed, rawmap)
+    } else {
+        let an = head(anames);
+        let arec = amap.get(an);
+        let tgt = (if arec.is_none() { None } else { al_at(arec, 1) });
+        if (rawmap.contains_key(an) ||
+            arec.is_none() ||
+            (!(al_at(arec, 0)).is_none()) ||
+            (!symbolp(tgt)) ||
+            (!rawmap.contains_key(tgt))) {
+            xan_t12_inherit_one(tail(anames), amap, rawmap, changed)
+        } else {
+            xan_t12_inherit_one(tail(anames), amap, map_put(rawmap, an, vec![sym("__xan_refv"), None, tgt]), true)
+        }
+    }
+}
+
+/// Repeat the inheritance pass until it reaches a fixpoint, so a chain of plain aliases over a refined one keeps
+/// its predicate at every link. One sweep adds at least one record, so the alias count bounds the iteration.
+pub fn xan_t12_inherit_refines(anames: Val, fuel: Val, amap: Val, rawmap: Val) -> Val {
+    let r = xan_t12_inherit_one(anames, amap, rawmap, None);
+    if head(r).is_none() {
+        cons(true, tail(r))
+    } else if (fuel <= 0) {
+        cons(
+            None,
+            concat("Plain alias chain over a refinement type alias is deeper than ", xan_t12_max_ref_depth().to_string(), " links")
+        )
+    } else {
+        xan_t12_inherit_refines(anames, al_wrap((fuel - 1)), amap, tail(r))
+    }
+}
+
+/// Does a predicate mention a symbol anywhere outside a quoted datum? Used both to find the binder and to refuse
+/// a substitution that would capture a name the predicate already uses.
+pub fn xan_t12_pred_mentions_loop(stk: Val, s: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if al_eq(e, s) {
+            true
+        } else if (pairp(e) && al_truthy(&(xan_proper_list_p(e))) && al_eq(head(e), sym("quote"))) {
+            xan_t12_pred_mentions_loop(rem, s)
+        } else if pairp(e) {
+            xan_t12_pred_mentions_loop(cons(head(e), cons(tail(e), rem)), s)
+        } else {
+            xan_t12_pred_mentions_loop(rem, s)
+        }
+    }
+}
+
+/// Rewrite a refinement predicate's binder to the concrete subject, leaving quoted data untouched.
+pub fn xan_t12_subst_pred(p: Val, binder: Val, subj: Val) -> Val {
+    if al_eq(p, binder) {
+        subj
+    } else if (pairp(p) && al_truthy(&(xan_proper_list_p(p))) && al_eq(head(p), sym("quote"))) {
+        p
+    } else if pairp(p) {
+        cons(xan_t12_subst_pred(head(p), binder, subj), xan_t12_subst_pred(tail(p), binder, subj))
+    } else {
+        p
+    }
+}
+
+/// Instantiate every predicate of a refinement on a concrete subject. Substitution is capture-AVOIDING by
+/// refusing to capture: when the subject name already occurs in the predicate the contract would silently change
+/// meaning, so the whole annotation fails closed instead.
+pub fn xan_t12_refine_facts(ref_: Val, subj: Val, ctx: Val, acc: Val) -> Val {
+    let binder = al_at(ref_, 0);
+    let preds = al_at(ref_, 1);
+    if ((!(al_eq(subj, binder))) && al_truthy(&(xan_t12_pred_mentions_loop(preds, subj)))) {
+        cons(
+            None,
+            concat("Refinement predicate of ", ctx, " already mentions '", subj.to_string(), "', so binding it would capture that name (rename the parameter or the predicate)")
+        )
+    } else {
+        cons(true, xan_t12_subst_pred_list(preds, binder, subj, acc))
+    }
+}
+
+/// Substitute a refinement's binder across its whole predicate list.
+pub fn xan_t12_subst_pred_list(preds: Val, binder: Val, subj: Val, acc: Val) -> Val {
+    if preds.is_none() {
+        reverse(acc)
+    } else {
+        xan_t12_subst_pred_list(tail(preds), binder, subj, cons(xan_t12_subst_pred(head(preds), binder, subj), acc))
+    }
+}
+
+/// Close one refined alias over its base chain: a chained alias such as (type PrivPort (Port p (<= p 1023)))
+/// carries the CONJUNCTION of the base alias's predicates and its own, both expressed over its own binder. The
+/// visiting set rejects a refinement cycle exactly as the alias cycle detector does for ordinary aliases.
+pub fn xan_t12_ref_close(an: Val, rawmap: Val, visiting: Val, memo: Val, depth: Val) -> Val {
+    if (depth > xan_t12_max_ref_depth()) {
+        cons(
+            None,
+            concat("Refinement type alias chain deeper than ", xan_t12_max_ref_depth().to_string(), " at '", an.to_string(), "'")
+        )
+    } else if visiting.contains_key(an) {
+        cons(None, concat("Cyclic refinement type alias involving '", an.to_string(), "'"))
+    } else if memo.contains_key(an) {
+        cons(true, memo)
+    } else if (!rawmap.contains_key(an)) {
+        cons(true, memo)
+    } else {
+        let rec = rawmap.get(an);
+        let binder = al_at(rec, 0);
+        let preds = al_at(rec, 1);
+        let base = al_at(rec, 2);
+        if (!rawmap.contains_key(base)) {
+            cons(true, map_put(memo, an, vec![binder, preds]))
+        } else {
+            xan_let_ok(
+                (m1(xan_t12_ref_close(base, rawmap, map_put(visiting, an, true), memo, al_wrap((depth + 1)))))(),
+                {
+                    let brec = m1.get(base);
+                    if brec.is_none() {
+                        cons(true, map_put(m1, an, vec![binder, preds]))
+                    } else {
+                        xan_let_ok(
+                            (bf(xan_t12_refine_facts(brec, binder, concat("type alias '", an.to_string(), "'"), None)))(),
+                            cons(true, map_put(m1, an, vec![binder, xan_append_fast(bf, preds)]))
+                        )
+                    }
+                }
+            )
+        }
+    }
+}
+
+/// Close every refined alias over its base chain and attach the result to the normalized alias record, so the
+/// type resolver can find a refinement by alias name without changing any existing signature.
+pub fn xan_t12_attach_refines(anames: Val, rawmap: Val, norm_amap: Val, memo: Val) -> Val {
+    if anames.is_none() {
+        cons(true, norm_amap)
+    } else {
+        let an = head(anames);
+        if (!rawmap.contains_key(an)) {
+            xan_t12_attach_refines(tail(anames), rawmap, norm_amap, memo)
+        } else {
+            xan_let_ok(
+                (m1(xan_t12_ref_close(an, rawmap, HashMap::new(), memo, 0)))(),
+                {
+                    let rec = m1.get(an);
+                    let narec = norm_amap.get(an);
+                    if (rec.is_none() || narec.is_none()) {
+                        xan_t12_attach_refines(tail(anames), rawmap, norm_amap, m1)
+                    } else {
+                        xan_t12_attach_refines(tail(anames), rawmap, map_put(norm_amap, an, vec![al_at(narec, 0), al_at(narec, 1), rec]), m1)
+                    }
+                }
+            )
+        }
+    }
+}
+
+/// The refinement a raw type expression carries, or nil: today exactly a bare reference to a refined alias.
+pub fn xan_t12_type_refine(ty: Val, norm_amap: Val) -> Val {
+    if (symbolp(ty) && (!norm_amap.is_none()) && norm_amap.contains_key(ty)) {
+        let rec = norm_amap.get(ty);
+        if (rec.len() >= 3) {
+            al_at(rec, 2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Does a raw type expression mention a refined alias anywhere at all?
+pub fn xan_t12_mentions_refine_loop(stk: Val, norm_amap: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if (symbolp(e) && (!(xan_t12_type_refine(e, norm_amap)).is_none())) {
+            true
+        } else if pairp(e) {
+            xan_t12_mentions_refine_loop(cons(head(e), cons(tail(e), rem)), norm_amap)
+        } else {
+            xan_t12_mentions_refine_loop(rem, norm_amap)
+        }
+    }
+}
+
+/// A refined alias is admitted only where the caller discharges its predicate: the whole type of a parameter or
+/// of a def return type. Anywhere else (nested in a container, a let annotation, a field until field invariants
+/// model it) the predicate would be silently dropped, so it fails closed.
+pub fn xan_t12_check_refine_pos(ty: Val, norm_amap: Val, ctx: Val, allow_top: Val) -> Val {
+    let top = (if al_truthy(&(allow_top)) { (!(xan_t12_type_refine(ty, norm_amap)).is_none()) } else { None });
+    if (al_truthy(&(top)) || (!(al_truthy(&(xan_t12_mentions_refine_loop(vec![ty], norm_amap)))))) {
+        cons(true, ty)
+    } else {
+        cons(
+            None,
+            concat("Refinement type alias in ", ctx, " where nothing discharges its predicate: ", ty.to_string())
+        )
+    }
+}
+
+/// Collect the implicit requires a function's refined parameter types contribute, reading the RAW parameter
+/// specs so the alias name, and therefore its predicate, is still visible before alias expansion.
+pub fn xan_t12_refine_param_facts(ps: Val, norm_amap: Val, ctx: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        cons(true, reverse(acc))
+    } else {
+        let p = head(ps);
+        if (symbolp(p) && (string_downcase(p.to_string()) == "&rest")) {
+            cons(true, reverse(acc))
+        } else if (pairp(p) &&
+            al_truthy(&(xan_proper_list_p(p))) &&
+            (xan_proper_list_len(p) >= 2) &&
+            al_truthy(&(xan_name_sym_p(head(p))))) {
+            let ref_ = xan_t12_type_refine(head(tail(p)), norm_amap);
+            if ref_.is_none() {
+                xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, acc)
+            } else {
+                xan_let_ok(
+                    (fs(xan_t12_refine_facts(ref_, head(p), ctx, None)))(),
+                    xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, xan_rev_append(fs, acc))
+                )
+            }
+        } else {
+            xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, acc)
+        }
+    }
+}
+
+/// The implicit ensures a refined def return type contributes, so the result is PROVEN to satisfy the predicate
+/// instead of being assumed to.
+pub fn xan_t12_refine_ret_ens(ty: Val, norm_amap: Val, ctx: Val) -> Val {
+    let ref_ = xan_t12_type_refine(ty, norm_amap);
+    if ref_.is_none() {
+        cons(true, None)
+    } else {
+        xan_t12_refine_facts(ref_, sym("result"), ctx, None)
+    }
+}
+
+/// A raw positional write to a declared struct or ADT value could install a field violating a refinement
+/// invariant, so it is named explicitly rather than falling through to the generic unmodelled-op message.
+pub fn xan_t12_struct_valued_p(a: Val, env: Val, smap: Val, dmap: Val) -> Val {
+    if symbolp(a) {
+        if (!env.is_none()) {
+            (if env.contains_key(a) { xan_t12_kind_has_inv_p(tail(env.get(a)), smap, dmap) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
+/// The distinguished head keeps a refined field unambiguous everywhere a field type is inspected.
+pub fn xan_t12_mk_refined_field(base: Val, binder: Val, preds: Val, tmap: Val, tp_set: Val, ctx: Val) -> Val {
+    if preds.is_none() {
+        cons(None, concat("Refined field in ", ctx, " declares no predicate"))
+    } else if (xan_proper_list_len(preds) > xan_t12_max_ref_preds()) {
+        cons(
+            None,
+            concat("Refined field in ", ctx, " declares more than ", xan_t12_max_ref_preds().to_string(), " predicates")
+        )
+    } else if al_truthy(&(xan_t12_bad_binder_p(binder, tmap, None))) {
+        cons(
+            None,
+            concat("Refinement binder '", binder.to_string(), "' in ", ctx, " shadows a declared type or a builtin operation")
+        )
+    } else if (!(xan_t12_pred_free_bad(preds, binder)).is_none()) {
+        cons(
+            None,
+            concat("Refined field in ", ctx, " uses the free name '", (xan_t12_pred_free_bad(preds, binder)).to_string(), "' in its predicate; a refinement may only constrain its own binder '", binder.to_string(), "'")
+        )
+    } else if (!(al_truthy(&(xan_type_expr_expanded_p(base, tmap, tp_set, tp_set, None))))) {
+        cons(None, concat("Invalid base type of refined field in ", ctx, ": ", base.to_string()))
+    } else if (!(al_truthy(&(xan_tylen_free_loop(vec![base], tp_set))))) {
+        cons(
+            None,
+            concat("Refined field in ", ctx, " may not carry a vector length index: ", base.to_string())
+        )
+    } else {
+        cons(true, cons(sym("__xan_ref"), cons(base, cons(binder, preds))))
+    }
+}
+
+/// Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
+/// accessor may ASSUME it. A refined alias and an inline `(Base binder pred ...)` field are both admitted here,
+/// and only here: every other position still fails closed.
+pub fn xan_t12_resolve_field_type(fty: Val, tmap: Val, norm_amap: Val, tp_set: Val, ctx: Val) -> Val {
+    let ref_ = xan_t12_type_refine(fty, norm_amap);
+    if (!ref_.is_none()) {
+        xan_t12_mk_refined_field(al_at(norm_amap.get(fty), 1), al_at(ref_, 0), al_at(ref_, 1), tmap, tp_set, ctx)
+    } else if al_truthy(&(xan_t12_refine_shape_p(fty, tmap))) {
+        if (!(xan_t12_type_refine(head(fty), norm_amap)).is_none()) {
+            cons(
+                None,
+                concat("Inline refined field in ", ctx, " may not refine another refinement alias; name the chained refinement with (type ...)")
+            )
+        } else {
+            xan_let_ok(
+                (base(xan_resolve_type_expr(head(fty), tmap, norm_amap, tp_set, tp_set, ctx)))(),
+                xan_t12_mk_refined_field(base, head(tail(fty)), tail(tail(fty)), tmap, tp_set, ctx)
+            )
+        }
+    } else {
+        xan_let_ok(
+            (ef(xan_resolve_type_expr(fty, tmap, norm_amap, tp_set, tp_set, ctx)))(),
+            cons(true, xan_t12_wrap_symset_field(ef))
+        )
+    }
+}
+
+/// A struct or ADT field whose type is a CLOSED singleton symbol union carries its membership exactly like a
+/// feature #6 refinement: the constructor proves it and the accessor hands it downstream (SPEC feature #4).
+pub fn xan_t12_wrap_symset_field(ef: Val) -> Val {
+    let ns = xan_t12_closed_symset_names(ef);
+    if ns.is_none() {
+        ef
+    } else {
+        cons(
+            sym("__xan_ref"),
+            cons(ef, cons(sym("__xan_symv"), vec![xan_t12_symset_fact(sym("__xan_symv"), ns)]))
+        )
+    }
+}
+
+/// The (binder preds) refinement a canonical field type carries, or nil for an ordinary field.
+pub fn xan_t12_fty_ref(fty: Val) -> Val {
+    if (pairp(fty) &&
+        al_truthy(&(xan_proper_list_p(fty))) &&
+        al_eq(head(fty), sym("__xan_ref")) &&
+        (xan_proper_list_len(tail(fty)) >= 3)) {
+        vec![nth(2, fty), tail(tail(tail(fty)))]
+    } else {
+        None
+    }
+}
+
+/// Strip the refinement wrapper from a field type, leaving the plain base every ordinary type query wants.
+pub fn xan_t12_fty_base(fty: Val) -> Val {
+    if xan_t12_fty_ref(fty).is_none() {
+        fty
+    } else {
+        head(tail(fty))
+    }
+}
+
+/// Prove the field invariants a constructor's or updater's arguments must satisfy. The field binder is the
+/// predicate's only free name, so the argument term is bound to it directly and no substitution can capture.
+pub fn xan_t12_prove_field_invs(fspecs: Val, aids: Val, aks: Val, st: Val, genv: Val, ctx: Val) -> Val {
+    if (fspecs.is_none() || aids.is_none() || aks.is_none()) {
+        cons(true, st)
+    } else {
+        let ref_ = xan_t12_fty_ref(tail(head(fspecs)));
+        if ref_.is_none() {
+            xan_t12_prove_field_invs(tail(fspecs), tail(aids), tail(aks), st, genv, ctx)
+        } else {
+            xan_let_ok(
+                (s1(
+                    xan_vc_prove_preds_on_st(
+                        al_at(ref_, 1),
+                        map_put(HashMap::new(), al_at(ref_, 0), cons(head(aids), head(aks))),
+                        xan_st_ev_off(st),
+                        genv,
+                        concat("field invariant of ", ctx)
+                    )
+                ))(),
+                xan_t12_prove_field_invs(tail(fspecs), tail(aids), tail(aks), xan_st_ev_restore(s1, st), genv, ctx)
+            )
+        }
+    }
+}
+
+/// Assume a refined field's invariant on an accessor result, so downstream code may USE it. This is sound only
+/// because every constructor of the type proved the same predicate for that field.
+pub fn xan_t12_accessor_sts(fty: Val, gid: Val, rk: Val, st: Val, genv: Val) -> Val {
+    let ref_ = xan_t12_fty_ref(fty);
+    if ref_.is_none() {
+        cons(true, vec![st])
+    } else {
+        xan_let_ok(
+            (sts(
+                xan_vc_assume_preds(
+                    al_at(ref_, 1),
+                    map_put(HashMap::new(), al_at(ref_, 0), cons(gid, xan_strip_utd(rk))),
+                    vec![xan_st_ev_off(st)],
+                    genv
+                )
+            ))(),
+            cons(true, xan_st_ev_restore_list(sts, st, None))
+        )
+    }
+}
+
+/// True when any field spec of a struct or ADT variant carries a refinement invariant.
+pub fn xan_t12_fspecs_refined_p(fspecs: Val) -> Val {
+    if fspecs.is_none() {
+        None
+    } else if (!xan_t12_fty_ref(tail(head(fspecs))).is_none()) {
+        true
+    } else {
+        xan_t12_fspecs_refined_p(tail(fspecs))
+    }
+}
+
+/// True when any variant of an ADT carries a refined field.
+pub fn xan_t12_variants_refined_p(vs: Val) -> Val {
+    if vs.is_none() {
+        None
+    } else if al_truthy(&(xan_t12_fspecs_refined_p(tail(head(vs))))) {
+        true
+    } else {
+        xan_t12_variants_refined_p(tail(vs))
+    }
+}
+
+/// True when a semantic kind names a declared struct or ADT that carries at least one field invariant, which is
+/// exactly when a raw positional write could forge a value no constructor would have been allowed to build.
+pub fn xan_t12_kind_has_inv_p(k: Val, smap: Val, dmap: Val) -> Val {
+    let kk = xan_strip_utd(k);
+    if (!pairp(kk)) {
+        None
+    } else if (al_eq(head(kk), sym("struct")) && (!smap.is_none()) && smap.contains_key(head(tail(kk)))) {
+        xan_t12_fspecs_refined_p(al_at(smap.get(head(tail(kk))), 1))
+    } else if (al_eq(head(kk), sym("data")) && (!dmap.is_none()) && dmap.contains_key(head(tail(kk)))) {
+        xan_t12_variants_refined_p(al_at(dmap.get(head(tail(kk))), 1))
+    } else {
+        None
+    }
+}
+
+/// Does a call head construct or functionally update a value whose type declares a field invariant?
+pub fn xan_t12_inv_ctor_p(hd: Val, sopmap: Val, vmap: Val) -> Val {
+    if ((!sopmap.is_none()) && sopmap.contains_key(hd)) {
+        let d = sopmap.get(hd);
+        if (al_eq(al_at(d, 0), sym("make")) || al_eq(al_at(d, 0), sym("with"))) {
+            xan_t12_fspecs_refined_p(al_at(al_at(d, 2), 1))
+        } else {
+            None
+        }
+    } else if ((!vmap.is_none()) && vmap.contains_key(hd)) {
+        xan_t12_fspecs_refined_p(al_at(vmap.get(hd), 2))
+    } else {
+        None
+    }
+}
+
+/// Walk an effectful body for a construction the pure kernel never checks. An effectful body raises no proof
+/// obligations at all, so a field invariant built there would be ASSUMED later by every accessor without ever
+/// having been established: SPEC feature #6 requires every other forging path to fail closed, and this is one.
+pub fn xan_t12_walk_eff_ctors(stk: Val, sopmap: Val, vmap: Val, fname: Val) -> Val {
+    if stk.is_none() {
+        cons(true, None)
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if ((!pairp(e)) || (!al_truthy(&(xan_proper_list_p(e))))) {
+            xan_t12_walk_eff_ctors(rem, sopmap, vmap, fname)
+        } else if al_eq(head(e), sym("quote")) {
+            xan_t12_walk_eff_ctors(rem, sopmap, vmap, fname)
+        } else if (symbolp(head(e)) && al_truthy(&(xan_t12_inv_ctor_p(head(e), sopmap, vmap)))) {
+            cons(
+                None,
+                concat("Effectful function '", fname.to_string(), "' builds a value with '", head(e).to_string(), "', whose type declares a field invariant: an effectful body raises no proof", " obligations, so nothing could establish it (construct the value in a pure function)")
+            )
+        } else {
+            xan_t12_walk_eff_ctors(xan_append_fast(e, rem), sopmap, vmap, fname)
+        }
+    }
+}
+
+/// Program-wide guard: a declared field invariant may only be established where the kernel checks it.
+pub fn xan_t12_check_eff_ctors(defuns: Val, sopmap: Val, vmap: Val) -> Val {
+    if defuns.is_none() {
+        cons(true, None)
+    } else {
+        let d = head(defuns);
+        if al_eq(al_at(d, 4), sym("pure")) {
+            xan_t12_check_eff_ctors(tail(defuns), sopmap, vmap)
+        } else {
+            xan_let_ok(
+                (_r(xan_t12_walk_eff_ctors(al_at(d, 9), sopmap, vmap, al_at(d, 0))))(),
+                xan_t12_check_eff_ctors(tail(defuns), sopmap, vmap)
+            )
+        }
+    }
+}
+
+/// Does a raw alias target mention any refinement alias name anywhere inside it?
+pub fn xan_t12_raw_ref_loop(stk: Val, rawmap: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if (symbolp(e) && (!rawmap.is_none()) && rawmap.contains_key(e)) {
+            true
+        } else if pairp(e) {
+            xan_t12_raw_ref_loop(cons(head(e), cons(tail(e), rem)), rawmap)
+        } else {
+            xan_t12_raw_ref_loop(rem, rawmap)
+        }
+    }
+}
+
+/// An alias target that MENTIONS a refinement without being one would expand to the bare base and erase the
+/// predicate at every use of the alias, so it fails closed here beside the existing alias cycle and size checks.
+/// A bare alias to a refined alias is not caught: the inheritance pass already gave it its own refinement.
+pub fn xan_t12_check_alias_refines(anames: Val, amap: Val, rawmap: Val) -> Val {
+    if anames.is_none() {
+        cons(true, None)
+    } else {
+        let an = head(anames);
+        let arec = amap.get(an);
+        let tgt = (if arec.is_none() { None } else { al_at(arec, 1) });
+        if (rawmap.contains_key(an) ||
+            arec.is_none() ||
+            (!(al_truthy(&(xan_t12_raw_ref_loop(vec![tgt], rawmap)))))) {
+            xan_t12_check_alias_refines(tail(anames), amap, rawmap)
+        } else {
+            cons(
+                None,
+                concat("Type alias '", an.to_string(), "' mentions a refinement type alias where its predicate would be erased: ", tgt.to_string())
+            )
+        }
+    }
+}
+
+/// Reject a refinement binder that shadows a declared type, struct or ADT name, or a builtin operation: the
+/// predicate would then read as if it constrained that declaration rather than the refined value. The alias's
+/// OWN name is exempt, because module flattening qualifies a binder and its alias to the same symbol.
+pub fn xan_t12_bad_binder_p(b: Val, tmap: Val, own: Val) -> Val {
+    if (!(al_eq(b, own))) {
+        (if ((!tmap.is_none()) && tmap.contains_key(b)) { true } else { xan_reserved_op_p(b) })
+    } else {
+        None
+    }
+}
+

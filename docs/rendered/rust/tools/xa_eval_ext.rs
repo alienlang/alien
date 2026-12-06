@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1459 fns, 0 structs | 161 effectful]
+// [Alien pure view (rust) | 1447 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -353,9 +353,10 @@ pub fn xae_make_builtin(bname: Symbol) -> XaeCallable {
     })
 }
 
-/// Wraps an unboxed raw-struct constructor descriptor so user code cannot forge raw struct instances via vec.
-pub fn xae_make_raw_ctor(params: Val, tag: Symbol, rkind: Symbol, ptypes: Val, genv: Vec<Val>, name: Val) -> XaeCallable {
-    let desc = vec![sym("xae-raw-ctor"), params, tag, rkind, ptypes, genv, name];
+/// Wraps an unboxed raw-struct constructor descriptor so user code cannot forge raw struct instances via vec;
+/// `reqs` carries the declared field invariants, checked under --check-contracts like any other requires clause.
+pub fn xae_make_raw_ctor(params: Val, tag: Symbol, rkind: Symbol, ptypes: Val, genv: Vec<Val>, name: Val, reqs: Val) -> XaeCallable {
+    let desc = vec![sym("xae-raw-ctor"), params, tag, rkind, ptypes, genv, name, reqs];
     (|| {
         desc
     })
@@ -2308,7 +2309,15 @@ pub fn xae_snap_lenv(lenv: XaeLenv, depth: i64, acc: XaeLenv) -> XaeLenv {
                 xae_snap_lenv(tail(lenv), depth, cons(
                     cons(
                         sym_2,
-                        vec![sym("sraw"), al_at(desc, 1), al_at(desc, 2), al_at(desc, 3), al_at(desc, 4), al_at(desc, 6)]
+                        vec![
+                            sym("sraw"),
+                            al_at(desc, 1),
+                            al_at(desc, 2),
+                            al_at(desc, 3),
+                            al_at(desc, 4),
+                            al_at(desc, 6),
+                            al_at(desc, 7)
+                        ]
                     ),
                     acc
                 ))
@@ -2335,7 +2344,15 @@ pub fn xae_snap_fn(fn_: XaeCallable) -> Vec<Val> {
     if al_eq(al_at(desc, 0), sym("xae-builtin")) {
         vec![sym("sb"), al_at(desc, 1)]
     } else if al_eq(al_at(desc, 0), sym("xae-raw-ctor")) {
-        vec![sym("sraw"), al_at(desc, 1), al_at(desc, 2), al_at(desc, 3), al_at(desc, 4), al_at(desc, 6)]
+        vec![
+            sym("sraw"),
+            al_at(desc, 1),
+            al_at(desc, 2),
+            al_at(desc, 3),
+            al_at(desc, 4),
+            al_at(desc, 6),
+            al_at(desc, 7)
+        ]
     } else if al_eq(al_at(desc, 0), sym("xae-trait-disp")) {
         vec![sym("stdisp"), al_at(desc, 1), al_at(desc, 2), al_at(desc, 3), al_at(desc, 4)]
     } else {
@@ -2361,7 +2378,15 @@ pub fn xae_snap_genv_loop(m: XaeSymMap, ks: XaeSymList, acc: XaeSymMap) -> XaeSy
                     xae_snap_genv_loop(m, tail(ks), map_put(acc, sym_2, vec![sym("sb"), al_at(desc, 1)]))
                 }
             } else if al_eq(al_at(desc, 0), sym("xae-raw-ctor")) {
-                xae_snap_genv_loop(m, tail(ks), map_put(acc, sym_2, vec![sym("sraw"), al_at(desc, 1), al_at(desc, 2), al_at(desc, 3), al_at(desc, 4), al_at(desc, 6)]))
+                xae_snap_genv_loop(m, tail(ks), map_put(acc, sym_2, vec![
+                    sym("sraw"),
+                    al_at(desc, 1),
+                    al_at(desc, 2),
+                    al_at(desc, 3),
+                    al_at(desc, 4),
+                    al_at(desc, 6),
+                    al_at(desc, 7)
+                ]))
             } else if al_eq(al_at(desc, 0), sym("xae-trait-disp")) {
                 xae_snap_genv_loop(m, tail(ks), map_put(acc, sym_2, vec![sym("stdisp"), al_at(desc, 1), al_at(desc, 2), al_at(desc, 3), al_at(desc, 4)]))
             } else {
@@ -2410,7 +2435,7 @@ pub fn xae_restore_val(sval: Vec<Val>, genv: Vec<Val>) -> Val {
     } else if al_eq(tag, sym("sb")) {
         xae_genv_bindings(genv).get(al_at(sval, 1))
     } else if al_eq(tag, sym("sraw")) {
-        xae_make_raw_ctor(al_at(sval, 1), al_at(sval, 2), al_at(sval, 3), al_at(sval, 4), genv, al_at(sval, 5))
+        xae_make_raw_ctor(al_at(sval, 1), al_at(sval, 2), al_at(sval, 3), al_at(sval, 4), genv, al_at(sval, 5), al_vec_get_or(sval, 6, None))
     } else if al_eq(tag, sym("stdisp")) {
         xae_make_trait_disp(al_at(sval, 1), al_at(sval, 2), al_at(sval, 3), al_at(sval, 4))
     } else {
@@ -3199,7 +3224,7 @@ fn xae_apply_desc_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
             let ens = al_at(desc, 7);
             let decs = al_at(desc, 8);
             let ptypes = al_at(desc, 9);
-            let rt = al_at(desc, 10);
+            let rt = xae_t12_rt_lenvar(al_at(desc, 10), ptypes, arg_vals);
             let use_genv0 = if al_truthy(&(same_env)) {
                 genv
             } else {
@@ -3220,6 +3245,7 @@ fn xae_apply_desc_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
             let call_lenv = xae_bind_params_fast(params, eff_args, clenv, cname);
             if (!((flags & 2) == 0)) {
                 if ((flags & 8) == 0) {
+                    xae_t12_check_lenvars(ptypes, eff_args, cname);
                     xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname);
                 } else {
                     xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv));
@@ -3296,13 +3322,19 @@ fn xae_apply_desc_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
         let ptypes = al_at(desc, 4);
         let cgenv = al_at(desc, 5);
         let cname = al_at(desc, 6);
+        let reqs = al_at(desc, 7);
         let same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv));
         let smap = xae_genv_structs((if al_truthy(&(same_env)) { genv } else { cgenv }));
-        xae_bind_params_fast(params, arg_vals, None, cname);
+        let clenv = xae_bind_params_fast(params, arg_vals, None, cname);
         if (!ptypes.is_none()) {
             xae_check_ptypes(ptypes, arg_vals, smap, cname);
         }
-        (xae_make_raw_struct(rkind, apply(vec, cons(tag, arg_vals))), genv)
+        let (_rq, ng) = if (reqs.is_none() || xae_genv_ctr(genv).is_none()) {
+    (true, genv)
+} else {
+    xae_check_contract_list(reqs, clenv, genv, "requires", cname)
+};
+        (xae_make_raw_struct(rkind, apply(vec, cons(tag, arg_vals))), ng)
     } else if al_eq(kind, sym("xae-trait-disp")) {
         let tr = al_at(desc, 1);
         let m = al_at(desc, 2);
@@ -4381,7 +4413,12 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val, allow_val: V
             let isb = xae_sym_bang_p(hd);
             let s = (if al_truthy(&(isb)) { xae_check_bang_type(hd) } else { string_downcase(hd.to_string()) });
             let n = xae_proper_list_len_loop(args, 0);
-            if (al_truthy(&(isb)) && (!(al_eq(allow_bang, true)))) {
+            if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+                xae_t12_chk_singleton(texpr);
+                true
+            } else if al_truthy(&(xae_t12_refine_shape_p(texpr))) {
+                xae_validate_type_expr_bangs_in(head(texpr), None, None)
+            } else if (al_truthy(&(isb)) && (!(al_eq(allow_bang, true)))) {
                 xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
             } else if (al_truthy(&(isb)) && (s == "vec")) {
                 if (n == 1) {
@@ -4534,10 +4571,13 @@ pub fn xae_vec_len_max() -> i64 {
     1048576
 }
 
-/// Classifies a length-index argument of (vec T N) / (f64-vec N): t for a usable index, nil when the argument is not
-/// an integer at all (so the caller reports its own arity error), and a range error for an out-of-bounds integer.
+/// Classifies a length-index argument of (vec T N) / (f64-vec N): t for a usable index (an in-range integer or a
+/// Wave-T12 length variable), nil when the argument is not an index at all (so the caller reports its own arity
+/// error), and a range error for an out-of-bounds integer.
 pub fn xae_vec_len_index_p(x: Val, disp: String) -> bool {
-    if ((!numberp(x)) || f64p(x)) {
+    if al_truthy(&(xae_t12_len_sym_p(x))) {
+        true
+    } else if ((!numberp(x)) || f64p(x)) {
         None
     } else if ((x >= 0) && (x <= xae_vec_len_max())) {
         true
@@ -4548,7 +4588,10 @@ pub fn xae_vec_len_index_p(x: Val, disp: String) -> bool {
 
 /// Non-raising length-index predicate used by the shape-only type recognizers that must never abort a disambiguation.
 pub fn xae_vec_len_ok_p(x: Val) -> bool {
-    (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= xae_vec_len_max()))))
+    al_or(
+        xae_t12_len_sym_p(x),
+        || (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= xae_vec_len_max()))))
+    )
 }
 
 /// Recognizes the five unboxed typed-array heads that accept a length index, e.g. (f64-vec 4).
@@ -5010,6 +5053,8 @@ pub fn xae_alias_refs_list(xs: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeS
 }
 
 /// Walks a type expression collecting every referenced type alias name while ignoring bound type parameters.
+/// A Wave-T12 singleton contributes nothing and a refinement contributes only its base: the binder is a local
+/// binding and the predicates are ordinary value expressions, so neither names a type.
 pub fn xae_alias_refs_loop(texpr: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeStrList) -> XaeStrList {
     if texpr.is_none() {
         acc
@@ -5024,6 +5069,10 @@ pub fn xae_alias_refs_loop(texpr: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: X
                 cons(s, acc)
             }
         }
+    } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+        acc
+    } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
+        xae_alias_refs_loop(head(texpr), tpset, smap, acc)
     } else if (pairp(texpr) &&
         (xae_proper_list_len_loop(texpr, 0) >= 0) &&
         symbolp(head(texpr)) &&
@@ -5204,12 +5253,18 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
             let isb = xae_sym_bang_p(hd);
             let s = (if al_truthy(&(isb)) { xae_check_bang_type(hd) } else { string_downcase(hd.to_string()) });
             let n = xae_proper_list_len_loop(args, 0);
-            if (al_truthy(&(isb)) && al_truthy(&(intarg))) {
+            if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+                xae_t12_chk_singleton(texpr);
+                true
+            } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
+                xae_t12_validate_refine(texpr, smap, tpset, effset)
+            } else if (al_truthy(&(isb)) && al_truthy(&(intarg))) {
                 xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
             } else if (al_truthy(&(isb)) && (s == "vec")) {
                 if (n == 1) {
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else if al_truthy(&(xae_vec_len_form_p(args, n, "!vec"))) {
+                    xae_t12_chk_lenvar_scope(head(tail(args)), tpset, texpr);
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else {
                     xae_raise("Type error: !vec expects 1 type argument")
@@ -5222,7 +5277,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 }
             } else if (al_truthy(&(isb)) && al_truthy(&(xae_typed_vec_head_p(s)))) {
                 if al_truthy(&(xae_typed_vec_len_form_p(args, n, concat("!", s)))) {
-                    true
+                    xae_t12_chk_lenvar_scope(head(args), tpset, texpr)
                 } else {
                     xae_raise(concat("Type error: uniqueness annotation !", s, " cannot be parameterized"))
                 }
@@ -5232,13 +5287,14 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 if (n == 1) {
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else if al_truthy(&(xae_vec_len_form_p(args, n, "vec"))) {
+                    xae_t12_chk_lenvar_scope(head(tail(args)), tpset, texpr);
                     xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 } else {
                     xae_raise("Type error: vec expects 1 type argument")
                 }
             } else if al_truthy(&(xae_typed_vec_head_p(s))) {
                 if al_truthy(&(xae_typed_vec_len_form_p(args, n, s))) {
-                    true
+                    xae_t12_chk_lenvar_scope(head(args), tpset, texpr)
                 } else {
                     xae_raise(concat("Type error: type ", s, " expects 0 type arguments, got ", n.to_string()))
                 }
@@ -5531,6 +5587,11 @@ pub fn xae_expand_type_in(texpr: Val, smap: Val, tpset: Val, submap: Val, visiti
             let hs = string_downcase(hd.to_string());
             if (xae_proper_list_len_loop(args, 0) < 0) {
                 (texpr, 1, b0)
+            } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+                (texpr, 1, b0)
+            } else if al_truthy(&(xae_t12_refine_p(texpr, smap, tpset))) {
+                let (eb, bsz, b1) = xae_expand_type_in(head(texpr), smap, tpset, submap, visiting, b0);
+                (xae_t12_refine_merge(eb, head(tail(texpr)), tail(tail(texpr)), smap, tpset), al_wrap((bsz + 1)), b1)
             } else if ((hs == "fn") || (hs == "function")) {
                 if (!(pairp(args) && (xae_proper_list_len_loop(head(args), 0) >= 0))) {
                     (texpr, 1, b0)
@@ -5964,7 +6025,11 @@ pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
         let is_bang = xae_sym_bang_p(hd);
         let s = xae_unbang_type_str(hd);
         let n = xae_proper_list_len_loop(args, 0);
-        if (al_truthy(&(is_bang)) && (s == "vec")) {
+        if al_truthy(&(xae_t12_quote_type_p(expr))) {
+            (!xae_t12_singleton_name(expr).is_none())
+        } else if al_truthy(&(xae_t12_refine_p(expr, smap, tpset))) {
+            xae_type_expr_p(head(expr), smap, tpset)
+        } else if (al_truthy(&(is_bang)) && (s == "vec")) {
             if al_truthy(&(if (n == 1) {
                     true
                 } else {
@@ -6235,8 +6300,19 @@ pub fn xae_or_type_expr_p(p0: Val, smap: Val, tpset: Val) -> bool {
     }
 }
 
-/// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+/// Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
+/// refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
 pub fn xae_split_ret_refinement(rawret: Val, smap: Val, tpset: Val) -> Val {
+    let t12 = xae_t12_ret_refine(rawret, smap, tpset);
+    if t12.is_none() {
+        xae_split_ret_refinement_tp(rawret, smap, tpset)
+    } else {
+        t12
+    }
+}
+
+/// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
+pub fn xae_split_ret_refinement_tp(rawret: Val, smap: Val, tpset: Val) -> Val {
     if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
         let t0 = head(rawret);
         let p0 = head(tail(rawret));
@@ -6542,14 +6618,14 @@ pub fn xae_parse_params_with_reqs_loop(xs: Val, who: Val, smap: Val, tpset: Val,
             xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc, al_wrap((idx + 1)))
         } else if (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && tail(tail(p)).is_none()) {
             xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset));
-            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc, al_wrap((idx + 1)))
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), xae_rev_append(xae_t12_preds_for(head(tail(p)), smap, tpset, head(p)), racc), al_wrap((idx + 1)))
         } else if (pairp(p) &&
             symbolp(head(p)) &&
             pairp(tail(p)) &&
             pairp(tail(tail(p))) &&
             tail(tail(tail(p))).is_none()) {
             xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset));
-            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2, p), racc), al_wrap((idx + 1)))
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2, p), xae_rev_append(xae_t12_preds_for(head(tail(p)), smap, tpset, head(p)), racc)), al_wrap((idx + 1)))
         } else if (pairp(p) && (!al_truthy(&(xae_proper_list_p(p))))) {
             xae_raise("Malformed expression: improper argument list")
         } else {
@@ -6839,16 +6915,28 @@ pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
         }
     } else if (pairp(typ) && symbolp(head(typ))) {
         let hs = xae_unbang_type_str(head(typ));
-        if (hs == "vec") {
+        if al_truthy(&(xae_t12_quote_type_p(typ))) {
+            xae_t12_singleton_pt(typ)
+        } else if al_truthy(&(xae_t12_refine_p(typ, smap, tpset))) {
+            xae_norm_type(head(typ), tpset, smap)
+        } else if (hs == "vec") {
             let as_ = tail(typ);
-            if ((xae_proper_list_len_loop(as_, 0) == 2) && al_truthy(&(xae_vec_len_ok_p(head(tail(as_)))))) {
+            if (!(xae_proper_list_len_loop(as_, 0) == 2)) {
+                "vec"
+            } else if al_truthy(&(xae_t12_len_sym_p(head(tail(as_))))) {
+                xae_t12_lenvar_pt("vec", head(tail(as_)))
+            } else if al_truthy(&(xae_vec_len_ok_p(head(tail(as_))))) {
                 concat("vecn:", head(tail(as_)).to_string())
             } else {
                 "vec"
             }
         } else if al_truthy(&(xae_typed_vec_head_p(hs))) {
             let as_ = tail(typ);
-            if ((xae_proper_list_len_loop(as_, 0) == 1) && al_truthy(&(xae_vec_len_ok_p(head(as_))))) {
+            if (!(xae_proper_list_len_loop(as_, 0) == 1)) {
+                hs
+            } else if al_truthy(&(xae_t12_len_sym_p(head(as_)))) {
+                xae_t12_lenvar_pt(hs, head(as_))
+            } else if al_truthy(&(xae_vec_len_ok_p(head(as_)))) {
                 concat(xae_typed_vec_pfx(hs), head(as_).to_string())
             } else {
                 hs
@@ -7056,6 +7144,10 @@ pub fn xae_type_expected_name(pt: Val) -> String {
         concat("(? ", xae_type_expected_name(xae_opt_inner_pt(pt)), ")")
     } else if al_truthy(&(xae_str_pfx_p(pt, "tup:"))) {
         concat("(tuple ", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ")")
+    } else if al_truthy(&(xae_str_pfx_p(pt, "sym:"))) {
+        concat("'", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
+        xae_t12_lenvar_name(pt)
     } else if stringp(pt) {
         pt
     } else {
@@ -7200,6 +7292,10 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
     } else if al_truthy(&(xae_str_pfx_p(pt, "u8vn:"))) {
         let n = xae_parse_uint_loop(pt, 5, pt.len(), 0);
         ((n >= 0) && (u8_vecp(v) && (v.len() == n)))
+    } else if al_truthy(&(xae_str_pfx_p(pt, "sym:"))) {
+        xae_t12_singleton_ok_p(pt, v)
+    } else if al_truthy(&(xae_t12_lenvar_pt_p(pt))) {
+        xae_type_ok_p(xae_t12_lenvar_head(pt), v, smap)
     } else if (stringp(pt) &&
         (pt.len() > 4) &&
         ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) {
@@ -7230,6 +7326,12 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
     }
 }
 
+/// Recognizes the Wave-T12 descriptors (singleton symbol literals and length-indexed vectors) whose guard failure
+/// names the expected and the actual type, like a union, instead of the bare "Runtime type error".
+pub fn xae_t12_named_pt_p(pt: Val) -> bool {
+    al_or(xae_str_pfx_p(pt, "sym:"), || xae_t12_lenvar_pt_p(pt))
+}
+
 /// Recognizes the Wave-T11 exact-numeric descriptors (int, num and their nullable forms), whose guard failures report
 /// "Type error: expected <name>, got <name>" like a union instead of the bare "Runtime type error".
 pub fn xae_exact_num_pt_p(pt: Val) -> bool {
@@ -7255,7 +7357,9 @@ pub fn xae_check_ptypes(pts: Val, vals: Val, smap: Val, cname: Val) -> Val {
         } else {
             xae_raise(concat("Type error: expected i64, got ", xae_type_name(head(vals))))
         }
-    } else if (al_truthy(&(xae_union_pt_p(head(pts)))) || al_truthy(&(xae_exact_num_pt_p(head(pts))))) {
+    } else if (al_truthy(&(xae_union_pt_p(head(pts)))) ||
+        al_truthy(&(xae_exact_num_pt_p(head(pts)))) ||
+        al_truthy(&(xae_t12_named_pt_p(head(pts))))) {
         xae_raise(concat("Type error: expected ", xae_type_expected_name(head(pts)), ", got ", xae_type_name(head(vals))))
     } else {
         xae_raise("Runtime type error")
@@ -7344,7 +7448,9 @@ pub fn xae_check_rets(pend: Val, v: Val, smap: Val, cname: Val) -> Val {
                 } else {
                     xae_raise(concat("Type error: expected i64, got ", xae_type_name(sv)))
                 }
-            } else if (al_truthy(&(xae_union_pt_p(pt))) || al_truthy(&(xae_exact_num_pt_p(pt)))) {
+            } else if (al_truthy(&(xae_union_pt_p(pt))) ||
+                al_truthy(&(xae_exact_num_pt_p(pt))) ||
+                al_truthy(&(xae_t12_named_pt_p(pt)))) {
                 xae_raise(concat("Type error: expected ", xae_type_expected_name(pt), ", got ", xae_type_name(sv)))
             } else {
                 xae_raise("Runtime type error")
@@ -7592,8 +7698,9 @@ pub fn xae_chk_reserved_name(nm: Symbol) -> bool {
     }
 }
 
-/// Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope.
-pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pts: Val, cpts: Val, rawi64: Val) -> Val {
+/// Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
+/// `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
+pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pts: Val, cpts: Val, rawi64: Val, fupds: Val) -> Val {
     if fields.is_none() {
         genv
     } else {
@@ -7604,8 +7711,8 @@ pub fn xae_defstruct_fields_loop(nstr: Val, fields: Val, idx: Val, genv: Val, pt
         let _ru = xae_chk_reserved_name(updsym);
         let stpt = xae_struct_pt(nstr);
         let g1 = xae_env_define_global(accsym, xae_make_clo_t(vec![sym("v")], vec![vec![sym("__xae_b_vec-ref"), sym("v"), idx]], None, genv, accsym.to_string(), None, None, None, vec![stpt], (if al_truthy(&(rawi64)) { "i64raw" } else { head(pts) })), genv);
-        let g2 = xae_env_define_global(updsym, xae_make_clo_t(vec![sym("v"), sym("nv")], vec![vec![sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]], None, g1, updsym.to_string(), None, None, None, vec![stpt, head(cpts)], None), g1);
-        xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64)
+        let g2 = xae_env_define_global(updsym, xae_make_clo_t(vec![sym("v"), sym("nv")], vec![vec![sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]], None, g1, updsym.to_string(), (if pairp(fupds) { head(fupds) } else { None }), None, None, vec![stpt, head(cpts)], None), g1);
+        xae_defstruct_fields_loop(nstr, tail(fields), al_wrap((idx + 1)), g2, tail(pts), tail(cpts), rawi64, (if pairp(fupds) { tail(fupds) } else { None }))
     }
 }
 
@@ -7668,6 +7775,8 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
         let fields = xae_strip_param_types(raw_fields, "defstruct", smap0, tpset);
         let nf = xae_proper_list_len_loop(fields, 0);
         let pts = xae_field_pts(raw_fields, tpset, smap0);
+        let freqs = xae_t12_field_reqs(raw_fields, fields, smap0, tpset);
+        let fupds = xae_t12_field_upd_reqs(raw_fields, smap0, tpset);
         let rawi64 = if (ntparams == 0) {
             (if (nf >= 1) { (if (nf <= 6) { xae_all_i64_pts_p(pts) } else { None }) } else { None })
         } else {
@@ -7694,9 +7803,9 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
         };
         let g1 = xae_genv_with_structs(genv, smap1);
         let g2 = xae_env_define_global(mksym, if raw_kind.is_none() {
-            xae_make_clo_t(fields, vec![cons(sym("__xae_b_vec"), cons(vec![sym("quote"), tag], fields))], None, g1, mksym.to_string(), None, None, None, xae_opt_pts(cpts), None)
+            xae_make_clo_t(fields, vec![cons(sym("__xae_b_vec"), cons(vec![sym("quote"), tag], fields))], None, g1, mksym.to_string(), freqs, None, None, xae_opt_pts(cpts), None)
         } else {
-            xae_make_raw_ctor(fields, tag, raw_kind, xae_opt_pts(cpts), g1, mksym.to_string())
+            xae_make_raw_ctor(fields, tag, raw_kind, xae_opt_pts(cpts), g1, mksym.to_string(), freqs)
         }, g1);
         let g3 = xae_env_define_global(predsym, xae_make_clo(vec![sym("v")], vec![
             (if al_eq(raw_kind, sym("raw-f64")) { vec![sym("__xae_b_raw-f64-struct-p"), sym("v"), nf, vec![sym("quote"), tag]] } else { (if al_eq(raw_kind, sym("raw-i64")) { vec![sym("__xae_b_raw-i64-struct-p"), sym("v"), nf, vec![sym("quote"), tag]] } else { vec![
@@ -7709,7 +7818,7 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
                 ]
             ] }) })
         ], None, g2, predsym.to_string()), g2);
-        let g4 = xae_defstruct_fields_loop(nstr, fields, 1, g3, pts, cpts, rawi64);
+        let g4 = xae_defstruct_fields_loop(nstr, fields, 1, g3, pts, cpts, rawi64, fupds);
         (sname, g4)
     }
 }
@@ -7916,7 +8025,15 @@ pub fn xae_data_validate_loop(tstr: Val, variants: Val, k: Val, smap: Val, seen:
             } else {
                 let raw_fields = (if pairp(v) { tail(v) } else { None });
                 let fields = xae_strip_param_types(raw_fields, "data", smap, tpset);
-                xae_data_validate_loop(tstr, tail(variants), al_wrap((k + 1)), smap, map_put(seen, vlow, true), cons(vec![vsym, fields, xae_field_pts(raw_fields, tpset, smap)], acc), tpset)
+                xae_data_validate_loop(tstr, tail(variants), al_wrap((k + 1)), smap, map_put(seen, vlow, true), cons(
+                    vec![
+                        vsym,
+                        fields,
+                        xae_field_pts(raw_fields, tpset, smap),
+                        xae_t12_field_reqs(raw_fields, fields, smap, tpset)
+                    ],
+                    acc
+                ), tpset)
             }
         }
     }
@@ -7940,7 +8057,7 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
         let _rp = xae_chk_reserved_name(vpredsym);
         let g1 = xae_genv_with_structs(genv, map_put(xae_genv_structs(genv), string_to_symbol(concat("__dvar:", vlow)), cons(vtag, nf)));
         let ctor_body = (if (nf == 0) { vec![vtag] } else { cons(sym("__xae_b_vec"), cons(vtag, fields)) });
-        let g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, vec![ctor_body], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1);
+        let g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, vec![ctor_body], None, g1, vlow, al_at(spec, 3), None, None, xae_opt_pts(fpts), None), g1);
         let g3 = xae_env_define_global(vpredsym, xae_make_clo(vec![sym("v")], vec![
             vec![
                 sym("and"),
@@ -15975,6 +16092,7 @@ pub fn xae_mod_env_with_tpset(env: Vec<Val>, tpset: XaeStrSet) -> Vec<Val> {
 }
 
 /// Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact.
+/// A singleton type and a refinement's binder and predicates are not type references, so only a refinement's base is qualified.
 pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
     if texpr.is_none() {
         None
@@ -15985,6 +16103,11 @@ pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
         } else {
             xae_mod_rw_sym(texpr, tpset, true, env)
         }
+    } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+        texpr
+    } else if (al_truthy(&(xae_t12_refine_shape_p(texpr))) &&
+        al_truthy(&(xae_t12_mod_refine_base_p(head(texpr), tpset, env)))) {
+        cons(xae_mod_rw_type(head(texpr), tpset, env), tail(texpr))
     } else if (pairp(texpr) && (xae_proper_list_len_loop(texpr, 0) >= 0)) {
         let hd = head(texpr);
         let args = tail(texpr);
@@ -16962,6 +17085,11 @@ pub fn xae_mtp_rw_type(texpr: Val, mlex: Val, env: Val) -> Val {
         xae_mtp_hole(texpr, mlex, env)
     } else if symbolp(texpr) {
         xae_mod_rw_type(texpr, xae_mod_env_tpset(env), env)
+    } else if al_truthy(&(xae_t12_quote_type_p(texpr))) {
+        xae_mtp_opaque(texpr, mlex, env)
+    } else if (al_truthy(&(xae_t12_refine_shape_p(texpr))) &&
+        al_truthy(&(xae_t12_mod_refine_base_p(head(texpr), xae_mod_env_tpset(env), env)))) {
+        cons(xae_mtp_rw_type(head(texpr), mlex, env), xae_mtp_opaque(tail(texpr), mlex, env))
     } else if (pairp(texpr) && al_truthy(&(xae_proper_list_p(texpr)))) {
         let hd = head(texpr);
         let args = tail(texpr);
@@ -17956,6 +18084,11 @@ pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpse
                 }
             )
         )
+    } else if al_truthy(&(xae_t12_quote_type_p(expr))) {
+        (!xae_t12_singleton_name(expr).is_none())
+    } else if (al_truthy(&(xae_t12_refine_shape_p(expr))) &&
+        al_truthy(&(xae_t12_mod_refine_base_arity_p(head(expr), typs, aliases, modmap, tpset)))) {
+        true
     } else if (pairp(expr) &&
         (xae_proper_list_len_loop(expr, 0) >= 0) &&
         symbolp(head(expr)) &&
@@ -19685,7 +19818,8 @@ pub fn xae_pv_shape_form_c(hn: Val, args: Val) -> Val {
     }
 }
 
-/// declarations (type names, binder heads): every symbol is checked as a binder name, skipping normalized `(quote <f64>)` literals.
+/// declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
+/// (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
 pub fn xae_pv_decl(d: Val) -> Val {
     if symbolp(d) {
         if al_truthy(&(xae_pv_bad_bind_p(d.to_string(), None))) {
@@ -19693,11 +19827,7 @@ pub fn xae_pv_decl(d: Val) -> Val {
         } else {
             true
         }
-    } else if (pairp(d) &&
-        al_eq(head(d), sym("quote")) &&
-        pairp(tail(d)) &&
-        tail(tail(d)).is_none() &&
-        f64p(head(tail(d)))) {
+    } else if (pairp(d) && al_eq(head(d), sym("quote")) && pairp(tail(d)) && tail(tail(d)).is_none()) {
         true
     } else if pairp(d) {
         xae_pv_decl_list(d)
@@ -24815,6 +24945,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let smap1 = xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv));
     let _smv = xae_smv_program(expanded, smap1);
     let _tchk = xae_validate_top_types(expanded, smap1);
+    let _t12 = xae_t12_static_program(expanded, smap1);
     let smap1d = xae_xat_prescan_defs(expanded, smap1);
     let g1 = xae_genv_with_structs(genv, smap1d);
     let g2 = if al_eq(al_at(genv, 17), sym("check-maps")) {
@@ -26193,7 +26324,7 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-scan-copy-json-str") || __xar_case_k == sym("ffi-parse-i64-to") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-scan-copy-json-str") || __xar_case_k == sym("ffi-parse-i64-to") || __xar_case_k == sym("ffi-parse-f64-to") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else if __xar_case_k == sym("sys-fd-read-ptr") || __xar_case_k == sym("sys-fd-read-exact-ptr") || __xar_case_k == sym("sys-fd-write-ptr") || __xar_case_k == sym("sys-fd-read-bytes") || __xar_case_k == sym("sys-fd-write-bytes") {
         xae_raise(concat("IO error: cannot execute raw-fd I/O builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -26829,6 +26960,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-copy-at"),
         sym("ffi-scan-copy-json-str"),
         sym("ffi-parse-i64-to"),
+        sym("ffi-parse-f64-to"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),
@@ -26934,6 +27066,7 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-copy-at"),
         sym("ffi-scan-copy-json-str"),
         sym("ffi-parse-i64-to"),
+        sym("ffi-parse-f64-to"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),
@@ -28516,7 +28649,7 @@ pub fn xae_assert_impl_sig_rejects(label: String, tys: Val) -> Val {
     }
 }
 
-/// Dispatches a single built-in self-test suite by short name across all 17 verification suites.
+/// Dispatches a single built-in self-test suite by short name across all 18 verification suites.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_run_suite_by_name(nm: Val) -> Val {
     if (nm == "vec") {
@@ -28551,6 +28684,8 @@ pub fn xae_run_suite_by_name(nm: Val) -> Val {
         xae_test_t9c()
     } else if (nm == "t11") {
         xae_test_t11()
+    } else if (nm == "t12") {
+        xae_test_t12()
     } else if (nm == "parity") {
         xae_test_parity()
     } else {
@@ -30245,741 +30380,6 @@ pub fn xae_parity_t7_types() -> Val {
     }
 }
 
-/// Suite 17: Wave-T11 evaluator parity: the exact numeric types `int` (fixnum or BigInt) and `num` (any number) in
-/// every type position, covariant effect arguments, supertraits, default methods and parameterized impls.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11() -> Val {
-    if al_truthy(&(xae_test_t11_num())) {
-        if al_truthy(&(xae_test_t11_num_pos())) {
-            if al_truthy(&(xae_test_t11_num_trait())) {
-                if al_truthy(&(xae_test_t11_cov())) {
-                    if al_truthy(&(xae_test_t11_super())) {
-                        if al_truthy(&(xae_test_t11_dflt())) {
-                            if al_truthy(&(xae_test_t11_par())) {
-                                (if al_truthy(&(xae_test_t11_review())) { xae_test_t11_fix() } else { None })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 9 (Wave-T11 adversarial review fixes): the real `fixnump` builtin and its narrowing
-/// (Tools-H4), and inline refinement contracts on trait default and impl methods (Tools-H5).
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_fix() -> Val {
-    if al_truthy(&(xae_assert_run("t11-fix-fixnump-basics", "(list (fixnump 42) (fixnump 0) (fixnump -7)\n             (fixnump 1000000000000000000000000) (fixnump -1000000000000000000000000)\n             (fixnump 1.5) (fixnump \"42\") (fixnump 'k) (fixnump nil) (fixnump (list 1)))", vec![true, true, true, None, None, None, None, None, None, None], xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-fix-fixnump-boundaries", "(list (fixnump 1152921504606846975) (fixnump 1152921504606846976)\n             (fixnump -1152921504606846976) (fixnump -1152921504606846977))", vec![true, None, true, None], xae_make_env()))) {
-            if al_truthy(&(xae_assert_run("t11-fix-fixnump-narrowing", "(def f ((x int)) -> int (if (fixnump x) (fx+ x 1) 0))\n       (list (f 41) (f 1000000000000000000000000))", vec![42, 0], xae_make_env()))) {
-                if al_truthy(&(xae_assert_run("t11-fix-fixnump-shadowed-locally", "(let ((fixnump 7)) fixnump)", 7, xae_make_env()))) {
-                    if al_truthy(&(xae_assert_run("t11-fix-default-ret-refinement", "(trait (Ab a) (v ((x a)) -> i64)\n         (def absv ((x a)) -> (i64 (>= result 0))\n           (let ((n (v x))) (if (fx>= n 0) n (fx- 0 n)))))\n       (impl (Ab i64) (def v ((x i64)) -> i64 x))\n       (list (absv 5) (absv -5))", vec![5, 5], xae_make_env_ct()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-fix-default-ret-refinement-enforced", "(trait (Ab a) (v ((x a)) -> i64) (def absv ((x a)) -> (i64 (>= result 0)) -1))\n       (impl (Ab i64) (def v ((x i64)) -> i64 x))\n       (absv 5)", "Contract violation (ensures) in absv: (>= result 0)", xae_make_env_ct()))) {
-                            if al_truthy(&(xae_assert_run("t11-fix-impl-param-refinement", "(trait (Sc a) (sc ((x a) (y i64)) -> i64))\n       (impl (Sc i64) (def sc ((x i64) (y i64 (> y 0))) -> i64 (fx+ x y)))\n       (sc 1 2)", 3, xae_make_env_ct()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-fix-impl-param-refinement-enforced", "(trait (Sc a) (sc ((x a) (y i64)) -> i64))\n       (impl (Sc i64) (def sc ((x i64) (y i64 (> y 0))) -> i64 (fx+ x y)))\n       (sc 1 0)", "Contract violation (requires) in sc: (> y 0)", xae_make_env_ct()))) {
-                                    xae_assert_run("t11-fix-impl-ret-refinement", "(trait (Sc a) (sc ((x a)) -> i64))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)", 7, xae_make_env_ct())
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 1: the `int` and `num` runtime guards on def parameters and returns, with their error wording.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_num() -> Val {
-    if al_truthy(&(xae_assert_run("t11-int-accepts-fixnum-and-bigint", "(def f ((x int)) -> int x)\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (f 5) (f -7) (equal (f big) big) (equal (f (- 0 big)) (- 0 big))))", vec![5, -7, true, true], xae_make_env()))) {
-        if al_truthy(&(xae_assert_err_msg("t11-int-rejects-f64", "(def f ((x int)) x) (f 1.5)", "Type error: expected int, got f64", xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-int-rejects-str", "(def f ((x int)) x) (f \"7\")", "Type error: expected int, got string", xae_make_env()))) {
-                if al_truthy(&(xae_assert_err_msg("t11-int-rejects-sym", "(def f ((x int)) x) (f 'k)", "Type error: expected int, got symbol", xae_make_env()))) {
-                    if al_truthy(&(xae_assert_run("t11-num-accepts-all-number-kinds", "(def g ((x num)) -> num x)\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (g 1) (g 2.5) (equal (g big) big) (g -0.5)))", vec![1, 2.5, true, -0.5], xae_make_env()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-num-rejects-str", "(def g ((x num)) x) (g \"1\")", "Type error: expected num, got string", xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-num-rejects-nil", "(def g ((x num)) x) (g nil)", "Type error: expected num, got nil", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-int-return-rejects-f64", "(def h (x) -> int x) (h 2.5)", "Type error: expected int, got f64", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-num-return-rejects-str", "(def h (x) -> num x) (h \"s\")", "Type error: expected num, got string", xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_run("t11-int-widens-i64-annotations", "(def add ((a int) (b int)) -> int (+ a b))\n       (def via-i64 ((x i64)) -> int (add x x))\n       (list (via-i64 21) (equal (add (* 1000000000000 1000000000000) 0) (* 1000000000000 1000000000000)))", vec![42, true], xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_err_msg("t11-i64-overflow-message-kept", "(def f ((x i64)) x) (f (* 1000000000000 1000000000000))", "i64 overflow: value is outside the 61-bit i64 range", xae_make_env()))) {
-                                                if al_truthy(&(xae_assert_err_msg("t11-fixnum-overflow-message-kept", "(def f (x) -> fixnum x) (f (* 1000000000000 1000000000000))", "i64 overflow: value is outside the 61-bit i64 range", xae_make_env()))) {
-                                                    if al_truthy(&(xae_assert_run("t11-number-is-num-synonym", "(def f ((x number)) -> number x) (list (f 1) (f 1.5))", vec![1, 1.5], xae_make_env()))) {
-                                                        if al_truthy(&(xae_assert_run("t11-num-alias-shadows-builtin", "(type num i64) (def f ((k num)) -> num (+ k 1)) (f 41)", 42, xae_make_env()))) {
-                                                            if al_truthy(&(xae_assert_run("t11-num-alias-mixed-case-shadows-builtin", "(type Num i64) (def f ((k Num)) -> Num (+ k 1)) (f 41)", 42, xae_make_env()))) {
-                                                                xae_assert_err_msg("t11-num-alias-shadow-rejects-f64", "(type num i64) (def f ((k num)) -> num (+ k 1)) (f 1.5)", "Type error", xae_make_env())
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 2: `int` / `num` in lambda, binder, field, optional, union, container, fn, tuple, values, alias and
-/// effect-parameterized positions.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_num_pos() -> Val {
-    if al_truthy(&(xae_assert_run("t11-lambda-params-and-returns", "(let ((f (lambda ((x int) (y num)) -> num (if (f64p y) y (+ x y))))\n             (g (lambda ((x num)) -> int 3)))\n         (list (f 1 2) (f 1 0.5) (g 2.5)))", vec![3, 0.5, 3], xae_make_env()))) {
-        if al_truthy(&(xae_assert_err_msg("t11-lambda-int-param-rejects-f64", "((lambda ((x int)) x) 1.5)", "Type error: lambda parameter x failed runtime type check", xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-lambda-num-return-rejects-str", "((lambda (x) -> num x) \"s\")", "Type error: expected num, got string", xae_make_env()))) {
-                if al_truthy(&(xae_assert_run("t11-typed-binders", "(let (((a int) 1) ((b num) 2.5))\n         (let* (((c int) (+ a 1)) ((d (? int)) nil))\n           (bind ((x int) (y num)) (values 4 0.5)\n             (mv-let ((p int) (q num)) (values 5 6)\n               (list a b c d x y p q)))))", vec![1, 2.5, 2, None, 4, 0.5, 5, 6], xae_make_env()))) {
-                    if al_truthy(&(xae_assert_err_msg("t11-binder-type-validated", "(let (((a (list nope)) nil)) a)", "Type error: unknown type nope", xae_make_env()))) {
-                        if al_truthy(&(xae_assert_run("t11-struct-and-data-fields", "(struct Acct (id int) (bal num))\n       (data Amt (Whole (n int)) (Frac (x num)))\n       (let ((a (make-acct (* 1000000000000 1000000000000) 2.5)))\n         (list (acct-bal a) (equal (acct-id a) (* 1000000000000 1000000000000))\n               (whole-n (Whole 3)) (frac-x (Frac 0.25))))", vec![2.5, true, 3, 0.25], xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-struct-int-field-rejects-f64", "(struct Acct (id int)) (make-acct 1.5)", "Type error: expected int, got f64", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-data-num-field-rejects-str", "(data Amt (Frac (x num))) (Frac \"q\")", "Type error: expected num, got string", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_run("t11-optional-int", "(def f ((x (? int))) -> (? int) x) (list (f nil) (f 4) (equal (f (* 1000000000000 1000000000000)) (* 1000000000000 1000000000000)))", vec![None, 4, true], xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_err_msg("t11-optional-int-rejects-f64", "(def f ((x (? int))) x) (f 1.5)", "Type error: expected (? int), got f64", xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_err_msg("t11-optional-num-rejects-str", "(def f ((x (? num))) x) (f \"s\")", "Type error: expected (? num), got string", xae_make_env()))) {
-                                                if al_truthy(&(xae_assert_run("t11-union-int-str", "(def f ((x (or int str))) -> (or int str) x) (list (f 1) (f \"s\") (equal (f (* 1000000000000 1000000000000)) (* 1000000000000 1000000000000)))", vec![1, "s", true], xae_make_env()))) {
-                                                    if al_truthy(&(xae_assert_err_msg("t11-union-int-str-rejects-f64", "(def f ((x (or int str))) x) (f 1.5)", "Type error: expected int | str, got f64", xae_make_env()))) {
-                                                        if al_truthy(&(xae_assert_err_msg("t11-union-num-sym-rejects-str", "(def f ((x (or num sym))) x) (f \"s\")", "Type error: expected num | sym, got string", xae_make_env()))) {
-                                                            if al_truthy(&(xae_assert_run("t11-containers-fn-tuple-values", "(def l ((xs (list int))) -> (list num) xs)\n       (def v ((xs (vec num))) -> (vec num) xs)\n       (def m ((xs (map str int))) -> (map str int) xs)\n       (def p ((xs (pvec int))) -> (pvec int) xs)\n       (def ap ((f (fn (int) num)) (x int)) -> num (funcall f x))\n       (def tp ((x (tuple int num))) -> (tuple int num) x)\n       (def two ((x int)) -> (values int num) (values x 0.5))\n       (mv-let (a b) (two 7)\n         (list (l (list 1 2)) (len (v (vec 1 2.5))) (len (m (map))) (pvec-len (p (pvec-push (pvec-push (pvec-empty) 1) 2)))\n               (ap (lambda ((n int)) -> num (+ n n)) 4) (len (tp (vec 1 2.5))) a b))", vec![vec![1, 2], 2, 0, 2, 8, 2, 7, 0.5], xae_make_env()))) {
-                                                                if al_truthy(&(xae_assert_run("t11-alias-and-effect-parameterized", "(type I int)\n       (type (Cb !e) (fn (int) num !e))\n       (struct (Job !e) (cb (Cb !e)) (n int))\n       (def run ((j (Job !io)) (k I)) -> num (funcall (job-cb j) (+ k (job-n j))))\n       (run (make-job (lambda ((x int)) -> num x) 2) 3)", 5, xae_make_env()))) {
-                                                                    xae_assert_err_msg("t11-alias-int-rejects-f64", "(type I int) (def f ((x I)) x) (f 1.5)", "Type error: expected int, got f64", xae_make_env())
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 3: trait dispatch on `int` / `num` impls under the most-specific-impl rule.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_num_trait() -> Val {
-    if al_truthy(&(xae_assert_run("t11-impl-int-catches-fixnum-and-bigint", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show int) (def shw ((x int)) -> str \"int\"))\n       (impl (Show f64) (def shw ((x f64)) -> str \"f64\"))\n       (list (shw 1) (shw (* 1000000000000 1000000000000)) (shw 1.5))", vec!["int", "int", "f64"], xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-impl-num-catches-every-number", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (list (shw 1) (shw (* 1000000000000 1000000000000)) (shw 1.5))", vec!["num", "num", "num"], xae_make_env()))) {
-            if al_truthy(&(xae_assert_run("t11-most-specific-impl-wins", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (impl (Show int) (def shw ((x int)) -> str \"int\"))\n       (impl (Show i64) (def shw ((x i64)) -> str \"i64\"))\n       (list (shw 1) (shw (* 1000000000000 1000000000000)) (shw 1.5))", vec!["i64", "int", "num"], xae_make_env()))) {
-                if al_truthy(&(xae_assert_err_msg("t11-num-impl-does-not-catch-str", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (shw \"s\")", "Type error: type str does not implement trait show (calling trait method shw)", xae_make_env()))) {
-                    if al_truthy(&(xae_assert_run("t11-constrained-generic-on-int", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def wrap ((p int) (q int)) -> int (mx p q))\n       (list (mx 3 9) (equal (mx 3 (* 1000000000000 1000000000000)) (* 1000000000000 1000000000000)) (wrap 4 2))", vec![9, true, 4], xae_make_env()))) {
-                        if al_truthy(&(xae_assert_run("t11-constrained-generic-on-num", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord num) (def cmp ((x num) (y num)) -> i64 (if (f64p x) -1 1)))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def wrap ((p num) (q num)) -> num (mx p q))\n       (list (wrap 1 2.5) (wrap 3.5 2))", vec![1, 2], xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-int-impl-rejects-f64-generic-arg", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 0))\n       (def (mx (a Ord)) ((x a)) -> a x)\n       (def wrap ((p any)) (mx p))\n       (wrap 1.5)", "Type error: type f64 does not implement trait ord (required by type parameter a)", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-int-impl-param-rejects-f64-second-arg", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 0))\n       (def g ((p any) (q any)) (cmp p q))\n       (g 1 2.5)", "Type error: argument 2 of trait method cmp expects int but got f64", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-bigint-into-i64-impl-keeps-overflow-message", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show i64) (def shw ((x i64)) -> str \"i\"))\n       (def g ((v any)) (shw v))\n       (g (* 1000000000000 1000000000000))", "i64 overflow: value is outside the 61-bit i64 range", xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_run("t11-static-join-i64-into-int", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> i64 (if (< x y) -1 1)))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def w ((p int)) -> int (mx p 1))\n       (list (w 5) (w -5))", vec![5, 1], xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_err_msg("t11-static-i64-f64-impls-conflict", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl (Ord f64) (def cmp ((x f64) (y f64)) -> i64 0))\n       (def (mx (a Ord)) ((x a) (y a)) -> a x)\n       (def main () (mx 1 2.5))", "Type error: type parameter a is bound to both i64 and f64 in the same call", xae_make_env()))) {
-                                                if al_truthy(&(xae_assert_run("t11-static-i64-f64-join-under-num-impl", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord num) (def cmp ((x num) (y num)) -> i64 (if (f64p x) 1 -1)))\n       (def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (mx 1 2.5) (mx 2.5 1) (cmp 1 2.5) (cmp 2.5 1))", vec![2.5, 2.5, -1, 1], xae_make_env()))) {
-                                                    if al_truthy(&(xae_assert_err_msg("t11-static-int-arg-into-i64-impl", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (def g ((p int)) -> i64 (cmp 1 p))\n       1", "Type error: type int does not implement trait ord (calling trait method cmp)", xae_make_env()))) {
-                                                        xae_assert_run("t11-int-and-num-publish-impl-names", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show int) (def shw ((x int)) -> str \"int\"))\n       (impl (Show num) (def shw ((x num)) -> str \"num\"))\n       (list (__xat_impl_show_int_shw 1) (__xat_impl_show_num_shw 1.5))", vec!["int", "num"], xae_make_env())
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 4: covariant effect arguments in impl signatures (narrower flows into wider, never the reverse).
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_cov() -> Val {
-    if al_truthy(&(xae_assert_run("t11-cov-return-narrower-effects-accepted", "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router (!io !fs))))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router !io) (make-router (lambda ((n i64)) -> i64 (+ n x)))))\n       (funcall (router-h (mk 2)) 40)", 42, xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-cov-pure-flows-anywhere", "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router !pure) (make-router (lambda ((n i64)) -> i64 n))))\n       (funcall (router-h (mk 1)) 7)", 7, xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-cov-return-wider-effects-rejected", "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router (!io !fs)) (make-router (lambda ((n i64)) -> i64 n))))\n       1", "Impl error: method mk of trait mk for i64 must return (router !io), got (router (!io !fs))", xae_make_env()))) {
-                if al_truthy(&(xae_assert_run("t11-cov-param-wider-effects-accepted", "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Run a) (run ((x a) (r (Router !io))) -> i64))\n       (impl (Run i64) (def run ((x i64) (r (Router (!io !net)))) -> i64 (funcall (router-h r) x)))\n       (run 5 (make-router (lambda ((n i64)) -> i64 (* n 2))))", 10, xae_make_env()))) {
-                    if al_truthy(&(xae_assert_err_msg("t11-cov-param-narrower-effects-rejected", "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Run a) (run ((x a) (r (Router (!io !net)))) -> i64))\n       (impl (Run i64) (def run ((x i64) (r (Router !io))) -> i64 1))\n       1", "Impl error: parameter r of method run of trait run for i64 must have type (router (!io !net)), got (router !io)", xae_make_env()))) {
-                        if al_truthy(&(xae_assert_run("t11-cov-fn-effect-clause", "(trait (Mk a) (mk ((x a)) -> (fn (i64) i64 !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn (i64) i64) (lambda ((n i64)) -> i64 (+ n x))))\n       (funcall (mk 1) 2)", 3, xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-cov-fn-effect-clause-reverse-rejected", "(trait (Mk a) (mk ((x a)) -> (fn (i64) i64)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn (i64) i64 !io) (lambda ((n i64)) -> i64 n)))\n       1", "Impl error: method mk of trait mk for i64 must return (fn (i64) i64), got (fn (i64) i64 !io)", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-cov-impl-extra-effect-rejected", "(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 (!io !fs) x))\n       1", "Impl error: method emit of trait emit for i64 declares effects that differ from the trait", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-cov-pure-arg-into-pure-only-rejected", "(struct (Router !e) (h (fn (i64) i64 !e)))\n       (trait (Mk a) (mk ((x a)) -> (Router !pure)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Router !io) (make-router (lambda ((n i64)) -> i64 n))))\n       1", "Impl error: method mk of trait mk for i64 must return (router !pure), got (router !io)", xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_err_msg("t11-cov-impl-effect-subset-still-rejected", "(trait (Emit a) (emit ((x a)) -> i64 (!io !fs)))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 !fs (+ x 1)))\n       1", "Impl error: method emit of trait emit for i64 declares effects that differ from the trait", xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_err_msg("t11-cov-impl-dropped-effect-still-rejected", "(trait (Emit a) (emit ((x a)) -> i64 !io))\n       (impl (Emit i64) (def emit ((x i64)) -> i64 x))\n       1", "Impl error: method emit of trait emit for i64 declares effects that differ from the trait", xae_make_env()))) {
-                                                {
-                                                    let sm = map_put(map_put(map_put(HashMap::new(), xae_evar_key("router"), vec![sym("co")]), xae_evar_key("box"), vec![sym("inv"), sym("co")]), xae_evar_key("sink"), vec![sym("inv")]);
-                                                    if al_truthy(&(xae_assert_ok("t11-cov-flows-helper", vec![
-                                                            xae_ty_flows_p(vec![sym("router"), sym("!io")], vec![sym("router"), vec![sym("!io"), sym("!fs")]], sm),
-                                                            xae_ty_flows_p(vec![sym("router"), vec![sym("!io"), sym("!fs")]], vec![sym("router"), sym("!io")], sm),
-                                                            xae_ty_flows_p(vec![sym("router"), sym("!pure")], vec![sym("router"), sym("!io")], sm),
-                                                            xae_ty_flows_p(vec![sym("list"), vec![sym("router"), sym("!pure")]], vec![sym("list"), vec![sym("router"), sym("!io")]], sm),
-                                                            xae_ty_flows_p(vec![sym("box"), sym("i64"), sym("!io")], vec![sym("box"), sym("i64"), vec![sym("!io"), sym("!fs")]], sm),
-                                                            xae_ty_flows_p(vec![sym("box"), sym("i64"), sym("!io")], vec![sym("box"), sym("int"), sym("!io")], sm),
-                                                            xae_ty_flows_p(vec![
-                                                                sym("fn"),
-                                                                vec![vec![sym("router"), vec![sym("!io"), sym("!fs")]]],
-                                                                vec![sym("router"), sym("!pure")]
-                                                            ], vec![sym("fn"), vec![vec![sym("router"), sym("!io")]], vec![sym("router"), sym("!io")]], sm),
-                                                            xae_ty_flows_p(vec![sym("fn"), vec![vec![sym("router"), sym("!io")]], sym("i64")], vec![sym("fn"), vec![vec![sym("router"), vec![sym("!io"), sym("!fs")]]], sym("i64")], sm),
-                                                            xae_ty_flows_p(vec![sym("sink"), sym("!pure")], vec![sym("sink"), sym("!io")], sm),
-                                                            xae_ty_flows_p(vec![sym("sink"), vec![sym("!fs"), sym("!io")]], vec![sym("sink"), vec![sym("!io"), sym("!fs")]], sm),
-                                                            xae_ty_flows_p(vec![sym("undeclared"), sym("!pure")], vec![sym("undeclared"), sym("!io")], sm)
-                                                        ], vec![true, None, true, None, true, None, true, None, None, true, None]))) {
-                                                        xae_assert_ok("t11-cov-join-unions-effects", vec![
-                                                            string_downcase(xae_format_sexp(xae_ty_join(vec![sym("router"), sym("!io")], vec![sym("router"), sym("!fs")], sm))),
-                                                            string_downcase(xae_format_sexp(xae_ty_join(vec![sym("router"), sym("!pure")], vec![sym("router"), sym("!io")], sm))),
-                                                            string_downcase(xae_format_sexp(xae_ty_join(vec![sym("box"), sym("i64"), vec![sym("!io"), sym("!fs")]], vec![sym("box"), sym("i64"), sym("!net")], sm))),
-                                                            xae_ty_join(vec![sym("router"), sym("!io")], vec![sym("other"), sym("!io")], sm),
-                                                            xae_ty_join(vec![sym("box"), sym("i64"), sym("!io")], vec![sym("box"), sym("str"), sym("!io")], sm),
-                                                            xae_ty_join(vec![sym("list"), vec![sym("router"), sym("!io")]], vec![sym("list"), vec![sym("router"), sym("!fs")]], sm),
-                                                            xae_ty_join(vec![sym("sink"), sym("!io")], vec![sym("sink"), sym("!fs")], sm),
-                                                            string_downcase(xae_format_sexp(xae_ty_join(vec![sym("sink"), vec![sym("!io"), sym("!fs")]], vec![sym("sink"), vec![sym("!fs"), sym("!io")]], sm)))
-                                                        ], vec![
-                                                            "(router (!io !fs))",
-                                                            "(router !io)",
-                                                            "(box i64 (!io !fs !net))",
-                                                            sym("xae-no-join"),
-                                                            sym("xae-no-join"),
-                                                            sym("xae-no-join"),
-                                                            sym("xae-no-join"),
-                                                            "(sink (!io !fs))"
-                                                        ])
-                                                    } else {
-                                                        None
-                                                    }
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 5: supertraits (validation, cycles, required supertrait impls and transitive constraint grants).
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_super() -> Val {
-    if al_truthy(&(xae_assert_run("t11-super-transitive-grant", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Show a) (shw ((x a)) -> str))\n       (trait (Ord a) :super ((Eq a) (Show a)) (cmp ((x a) (y a)) -> i64))\n       (trait (Rank a) :super (Ord a) (rank ((x a)) -> i64))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (impl (Rank i64) (def rank ((x i64)) -> i64 x))\n       (def (desc (a Rank)) ((x a) (y a)) -> str\n         (cat (if (eqv x y) \"eq\" \"ne\") \":\" (shw x) \":\" (str (cmp x y)) \":\" (str (rank y))))\n       (list (desc 1 1) (desc 1 2))", vec!["eq:1:0:1", "ne:1:-1:2"], xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-super-declared-after-use", "(trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (impl (Eq str) (def eqv ((x str) (y str)) -> bool (equal x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n       (def (same (a Ord)) ((x a) (y a)) -> bool (eqv x y))\n       (list (same \"a\" \"a\") (same \"a\" \"b\"))", vec![true, None], xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-super-grant-excludes-unrelated-trait", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Hash a) (hsh ((x a)) -> i64))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (def (f (a Ord)) ((x a)) -> i64 (hsh x))\n       1", "Type error: type parameter a lacks required trait constraint hash", xae_make_env()))) {
-                if al_truthy(&(xae_assert_err_msg("t11-super-unknown", "(trait (Ord a) :super (Nope a) (cmp ((x a) (y a)) -> i64)) 1", "Trait error: unknown supertrait nope of trait ord", xae_make_env()))) {
-                    if al_truthy(&(xae_assert_err_msg("t11-super-cycle-two", "(trait (A x) :super (B x) (fa ((v x)) -> i64))\n       (trait (B x) :super (A x) (fb ((v x)) -> i64))\n       1", "Trait error: supertrait cycle: a -> b -> a", xae_make_env()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-super-cycle-three", "(trait (A x) :super (B x) (fa ((v x)) -> i64))\n       (trait (B x) :super (C x) (fb ((v x)) -> i64))\n       (trait (C x) :super (A x) (fc ((v x)) -> i64))\n       1", "Trait error: supertrait cycle: a -> b -> c -> a", xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-super-cycle-self", "(trait (A x) :super (A x) (fa ((v x)) -> i64)) 1", "Trait error: supertrait cycle: a -> a", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-super-cycle-behind-chain", "(trait (Top x) :super (A x) (ft ((v x)) -> i64))\n       (trait (A x) :super (B x) (fa ((v x)) -> i64))\n       (trait (B x) :super (A x) (fb ((v x)) -> i64))\n       1", "Trait error: supertrait cycle: a -> b -> a", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-super-impl-required", "(struct Pt (x i64))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))\n       1", "Impl error: impl of trait ord for pt requires an impl of supertrait eq for pt", xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_run("t11-super-impl-satisfied-by-wider-numeric-impl", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (impl (Eq num) (def eqv ((x num) (y num)) -> bool (= x y)))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))\n       (list (cmp 1 2) (eqv 2 2))", vec![-1, true], xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_err_msg("t11-super-wrong-type-parameter", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq b) (cmp ((x a) (y a)) -> i64))\n       1", "Trait error: supertrait eq of trait ord must be applied to type parameter a", xae_make_env()))) {
-                                                if al_truthy(&(xae_assert_err_msg("t11-super-duplicate", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super ((Eq a) (Eq a)) (cmp ((x a) (y a)) -> i64))\n       1", "Trait error: duplicate supertrait eq in trait ord", xae_make_env()))) {
-                                                    xae_assert_run("t11-super-only-marker-trait", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Show a) (shw ((x a)) -> str))\n       (trait (Both a) :super ((Eq a) (Show a)))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl (Both i64))\n       (def (f (a Both)) ((x a)) -> str (if (eqv x x) (shw x) \"?\"))\n       (f 9)", "9", xae_make_env())
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 6: default methods (inherited, overridden, calling own and supertrait methods, and their checks).
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_dflt() -> Val {
-    if al_truthy(&(xae_assert_run("t11-default-inherited-and-overridden", "(trait (Eq a)\n         (eqv ((x a) (y a)) -> bool)\n         (def neqv ((x a) (y a)) -> bool (not (eqv x y))))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Eq str)\n         (def eqv ((x str) (y str)) -> bool (equal x y))\n         (def neqv ((x str) (y str)) -> bool t))\n       (list (neqv 1 1) (neqv 1 2) (neqv \"a\" \"a\") (__xat_impl_eq_i64_neqv 3 4))", vec![None, true, true, true], xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-default-calls-supertrait-method", "(trait (Show a) (shw ((x a)) -> str))\n       (trait (Pretty a) :super (Show a)\n         (def pretty ((x a)) -> str (cat \"<\" (shw x) \">\"))\n         (def twice ((x a)) -> str (cat (pretty x) (pretty x))))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl (Pretty i64))\n       (impl (Show sym) (def shw ((x sym)) -> str (str x)))\n       (impl (Pretty sym) (def pretty ((x sym)) -> str \"S\"))\n       (list (pretty 5) (twice 6) (twice 'q))", vec!["<5>", "<6><6>", "SS"], xae_make_env()))) {
-            if al_truthy(&(xae_assert_run("t11-default-in-constrained-generic", "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool (not (eqv x y))))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (def (diff (a Eq)) ((x a) (y a)) -> bool (neqv x y))\n       (list (diff 1 2) (diff 3 3))", vec![true, None], xae_make_env()))) {
-                if al_truthy(&(xae_assert_err_msg("t11-default-unrelated-trait-call-rejected", "(trait (Hash a) (hsh ((x a)) -> i64))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool) (def h2 ((x a)) -> i64 (hsh x)))\n       1", "Type error: type parameter a lacks required trait constraint hash", xae_make_env()))) {
-                    if al_truthy(&(xae_assert_err_msg("t11-default-needs-body", "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool)) 1", "Trait error: default method neqv of trait eq has no body", xae_make_env()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-default-needs-return-type", "(trait (Eq a) (def neqv ((x a) (y a)) t)) 1", "Trait error: method neqv of trait eq must declare a return type", xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-default-needs-self-param", "(trait (Eq a) (def neqv ((x i64)) -> bool t)) 1", "Trait error: method neqv of trait eq must take a parameter of type a", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-default-duplicate-name", "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def eqv ((x a) (y a)) -> bool t)) 1", "Trait error: duplicate method eqv in trait eq", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-default-return-guard", "(trait (Show a) (def shw ((x a)) -> str 5))\n       (impl (Show i64))\n       (shw 1)", "Runtime type error", xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_err_msg("t11-non-default-still-required", "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool (not (eqv x y))))\n       (impl (Eq i64) (def neqv ((x i64) (y i64)) -> bool t))\n       1", "Impl error: impl of trait eq for i64 is missing method eqv", xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_err_msg("t11-empty-impl-needs-all-defaults", "(trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool t))\n       (impl (Eq i64))\n       1", "Impl error: impl of trait eq for i64 defines no methods", xae_make_env()))) {
-                                                xae_assert_run("t11-default-in-module-trait", "(module Cmp\n         (export Eq eqv neqv)\n         (trait (Eq a) (eqv ((x a) (y a)) -> bool) (def neqv ((x a) (y a)) -> bool (not (eqv x y)))))\n       (import Cmp)\n       (impl (Cmp/Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (list (Cmp/neqv 1 2) (Cmp/eqv 1 1))", vec![true, true], xae_make_env())
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 7: parameterized impls (recursive element dispatch, element constraints, empty containers,
-/// coherence and target validation), run as two halves in sequence.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_par() -> Val {
-    (if al_truthy(&(xae_test_t11_par_dispatch())) { xae_test_t11_par_coherence() } else { None })
-}
-
-/// First half of suite 17 part 7: recursive element dispatch over lists, pairs, vectors, generic structs and
-/// ADTs, plus the missing-element-impl constraint errors each of those shapes reports.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_par_dispatch() -> Val {
-    if al_truthy(&(xae_assert_run("t11-par-list-recursive-dispatch", "(struct Pt (x i64))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord Pt) (def cmp ((p Pt) (q Pt)) -> i64 (if (< (pt-x p) (pt-x q)) -1 (if (= (pt-x p) (pt-x q)) 0 1))))\n       (impl ((a Ord)) (Ord (list a))\n         (def cmp ((xs (list a)) (ys (list a))) -> i64\n           (cond\n             ((null xs) (if (null ys) 0 -1))\n             ((null ys) 1)\n             (t (let ((c (cmp (car xs) (car ys)))) (if (= c 0) (cmp (cdr xs) (cdr ys)) c))))))\n       (list (cmp (list (make-pt 1) (make-pt 2)) (list (make-pt 1) (make-pt 3)))\n             (cmp (list (make-pt 4)) (list (make-pt 4)))\n             (cmp (list (list (make-pt 2))) (list (list (make-pt 1))))\n             (cmp nil nil)\n             (cmp nil (list (make-pt 1))))", vec![-1, 0, 1, 0, -1], xae_make_env()))) {
-        if al_truthy(&(xae_assert_err_msg("t11-par-list-missing-element-impl", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 0))\n       (cmp (list \"s\") (list \"t\"))", "Type error: type str does not implement trait ord (required by type parameter a of impl ord for list)", xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-par-list-missing-impl-in-second-arg", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 0))\n       (cmp (list 1) (list 'k))", "Type error: type sym does not implement trait ord (required by type parameter a of impl ord for list)", xae_make_env()))) {
-                if al_truthy(&(xae_assert_run("t11-par-empty-list-vacuous", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 (len xs)))\n       (cmp nil nil)", 0, xae_make_env()))) {
-                    if al_truthy(&(xae_assert_run("t11-par-pair-and-vec", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (= x y) 0 1))))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n       (impl ((a Ord) (b Ord)) (Ord (pair a b))\n         (def cmp ((p (pair a b)) (q (pair a b))) -> i64\n           (let ((c (cmp (car p) (car q)))) (if (= c 0) (cmp (cdr p) (cdr q)) c))))\n       (impl ((a Ord)) (Ord (vec a))\n         (def cmp ((v (vec a)) (w (vec a))) -> i64 (if (= (len v) 0) 0 (cmp (at v 0) (at w 0)))))\n       (list (cmp (cons 1 \"x\") (cons 1 \"x\")) (cmp (cons 1 2) (cons 1 3)) (cmp (vec 5) (vec 4)) (cmp (vec) (vec)))", vec![0, -1, 1, 0], xae_make_env()))) {
-                        if al_truthy(&(xae_assert_run("t11-par-list-vs-pair-vs-bool", "(trait (Kind a) (kind ((x a)) -> str))\n       (impl (Kind bool) (def kind ((x bool)) -> str \"bool\"))\n       (impl ((a Kind)) (Kind (list a)) (def kind ((x (list a))) -> str \"list\"))\n       (impl ((a Kind) (b Kind)) (Kind (pair a b)) (def kind ((x (pair a b))) -> str \"pair\"))\n       (list (kind nil) (kind t) (kind (list t nil)) (kind (cons t t)) (kind (cons t (cons t t))))", vec!["bool", "bool", "list", "pair", "list"], xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-par-pair-missing-second-impl", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl ((a Ord) (b Ord)) (Ord (pair a b)) (def cmp ((p (pair a b)) (q (pair a b))) -> i64 0))\n       (cmp (cons 1 'k) (cons 1 'k))", "Type error: type sym does not implement trait ord (required by type parameter b of impl ord for pair)", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_run("t11-par-generic-struct-and-adt", "(struct (Box a) (v a))\n       (data (Opt a) (Some (v a)) (None))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl ((a Show)) (Show (Box a)) (def shw ((b (Box a))) -> str (cat \"[\" (shw (box-v b)) \"]\")))\n       (impl ((a Show)) (Show (Opt a))\n         (def shw ((o (Opt a))) -> str (if (some-p o) (cat \"Some \" (shw (some-v o))) \"None\")))\n       (list (shw (make-box (make-box 7))) (shw (Some (make-box 2))) (shw (None)) (__xat_impl_show_box_shw (make-box 1)))", vec!["[[7]]", "Some [2]", "None", "[1]"], xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-par-generic-struct-missing-impl", "(struct (Box a) (v a))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl ((a Show)) (Show (Box a)) (def shw ((b (Box a))) -> str \"box\"))\n       (shw (make-box \"s\"))", "Type error: type str does not implement trait show (required by type parameter a of impl show for box)", xae_make_env()))) {
-                                        xae_assert_err_msg("t11-par-adt-missing-impl", "(data (Opt a) (Some (v a)) (None))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl ((a Show)) (Show (Opt a)) (def shw ((o (Opt a))) -> str \"o\"))\n       (list (shw (None)) (shw (Some 1.5)))", "Type error: type f64 does not implement trait show (required by type parameter a of impl show for opt)", xae_make_env())
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Second half of suite 17 part 7: impl coherence (duplicate and overlapping impls), target-type validation,
-/// constraint and type-parameter well-formedness, supertrait requirements, trait defaults and module impls.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_par_coherence() -> Val {
-    if al_truthy(&(xae_assert_err_msg("t11-par-overlap-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((xs (list a)) (ys (list a))) -> i64 0))\n       (impl ((b Ord)) (Ord (list b)) (def cmp ((xs (list b)) (ys (list b))) -> i64 1))\n       1", "Impl error: duplicate impl of trait ord for list", xae_make_env()))) {
-        if al_truthy(&(xae_assert_err_msg("t11-par-overlaps-plain-generic-impl", "(struct (Box a) (v a))\n       (trait (Show a) (shw ((x a)) -> str))\n       (impl ((a Show)) (Show (Box a)) (def shw ((b (Box a))) -> str \"par\"))\n       (impl (Show Box) (def shw ((b Box)) -> str \"plain\"))\n       1", "Impl error: duplicate impl of trait show for box", xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-par-target-arity", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (pair a)) (def cmp ((p (pair a)) (q (pair a))) -> i64 0))\n       1", "Impl error: target type (pair a) of impl ord expects 2 type arguments", xae_make_env()))) {
-                if al_truthy(&(xae_assert_err_msg("t11-par-target-arg-not-a-parameter", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list i64)) (def cmp ((p (list i64)) (q (list i64))) -> i64 0))\n       1", "Impl error: type argument i64 of the target of impl ord for list must be a distinct type parameter of the impl", xae_make_env()))) {
-                    if al_truthy(&(xae_assert_err_msg("t11-par-unknown-constraint-trait", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Nope)) (Ord (list a)) (def cmp ((p (list a)) (q (list a))) -> i64 0))\n       1", "Impl error: unknown trait nope in constraint on type parameter a of impl ord for list", xae_make_env()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-par-unknown-constructor", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (Nope a)) (def cmp ((p (Nope a)) (q (Nope a))) -> i64 0))\n       1", "Impl error: invalid target type (nope a) for trait ord", xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-par-unused-type-parameter", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord) (b Ord)) (Ord (list a)) (def cmp ((p (list a)) (q (list a))) -> i64 0))\n       1", "Impl error: type parameter b of impl ord for list does not appear in its target type", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-par-super-impl-required", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64))\n       (impl ((a Ord)) (Ord (list a)) (def cmp ((p (list a)) (q (list a))) -> i64 0))\n       1", "Impl error: impl of trait ord for list requires an impl of supertrait eq for list", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_run("t11-par-generic-and-defaults", "(trait (Show a) (shw ((x a)) -> str) (def shw2 ((x a)) -> str (cat (shw x) (shw x))))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl ((a Show)) (Show (list a))\n         (def shw ((xs (list a))) -> str (if (null xs) \"\" (cat (shw (car xs)) \",\" (shw (cdr xs))))))\n       (def (both (a Show)) ((x a)) -> str (shw2 x))\n       (list (shw (list 1 2)) (both (list 3)) (both 4) (__xat_impl_show_list_shw2 (list 5)))", vec!["1,2,", "3,3,", "44", "5,5,"], xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_err_msg("t11-par-generic-arg-constraint", "(trait (Show a) (shw ((x a)) -> str))\n       (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n       (impl ((a Show)) (Show (list a)) (def shw ((xs (list a))) -> str \"l\"))\n       (def (f (a Show)) ((x a)) -> str (shw x))\n       (def g ((v any)) (f v))\n       (g (list \"s\" 1))", "Type error: type str does not implement trait show (required by type parameter a of impl show for list)", xae_make_env()))) {
-                                            xae_assert_run("t11-par-impl-in-module", "(module Sh\n         (export Show shw)\n         (trait (Show a) (shw ((x a)) -> str))\n         (impl (Show i64) (def shw ((x i64)) -> str (str x)))\n         (impl ((a Show)) (Show (list a))\n           (def shw ((xs (list a))) -> str (if (null xs) \".\" (cat (shw (car xs)) (shw (cdr xs)))))))\n       (import Sh)\n       (Sh/shw (list 1 2))", "12.", xae_make_env())
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Suite 17 part 8: regression cases for the Wave-T11 adversarial review (reserved type names, effect-parameter
-/// variance, order-independent supertrait audit and dispatch, element-constraint shapes and cost, impl type
-/// scopes), run as two halves in sequence.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_review() -> Val {
-    if al_truthy(&(xae_test_t11_review_names_eff())) {
-        xae_test_t11_review_constraints()
-    } else {
-        None
-    }
-}
-
-/// First half of suite 17 part 8: user declarations shadowing the `num`/`number` builtins, rejected type
-/// parameter names, effect-parameter variance, and the order-independent supertrait audit and dispatch.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_review_names_eff() -> Val {
-    if al_truthy(&(xae_assert_run("t11-h1-struct-num-shadows-builtin", "(struct Num (a i64)) (def f ((x Num)) -> i64 (num-a x)) (f (make-num 5))", 5, xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-h1-data-number-shadows-builtin", "(data Number (Lit (v i64))) (def f ((x Number)) -> i64 (match x ((Lit v) v))) (f (Lit 7))", 7, xae_make_env()))) {
-            if al_truthy(&(xae_assert_run("t11-h1-generic-struct-num-shadows-builtin", "(struct (Num a) (v a)) (def f ((x (Num i64))) -> i64 (num-v x)) (f (make-num 4))", 4, xae_make_env()))) {
-                if al_truthy(&(xae_assert_run("t11-h1-trait-num-shadows-builtin", "(trait (Num a) (f ((x a)) -> i64)) (impl (Num i64) (def f ((x i64)) -> i64 x)) (f 3)", 3, xae_make_env()))) {
-                    if al_truthy(&(xae_assert_run("t11-h1-undeclared-num-stays-builtin", "(def g ((x num)) -> num x) (list (g 1) (g 2.5))", vec![1, 2.5], xae_make_env()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-h3-trait-tyvar-num-rejected", "(trait (Ord num) (f ((x num)) -> i64)) 1", "Trait error: invalid type parameter num in trait ord", xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-h3-trait-tyvar-number-rejected", "(trait (Ord number) (f ((x number)) -> i64)) 1", "Trait error: invalid type parameter number in trait ord", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-h3-generic-tparam-num-rejected", "(def (pick (num Show)) ((x num)) -> i64 1) 1", "Type error: invalid type parameter num in pick", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_err_msg("t11-h3-param-impl-tparam-num-rejected", "(trait (Show a) (shw ((x a)) -> str))\n       (impl ((num Show)) (Show (list num)) (def shw ((x (list num))) -> str \"k\")) 1", "Type error: invalid type parameter num in impl show", xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_run("t11-h1-module-struct-num-kept", "(module M (export Num make-num num-val mk) (struct Num (val i64)) (def mk ((x i64)) -> Num (make-num x)))\n       (import M)\n       (M/num-val (M/mk 3))", 3, xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_run("t11-h1-older-shadowing-unchanged", "(struct int (val i64)) 7", 7, xae_make_env()))) {
-                                                if al_truthy(&(xae_assert_run("t11-h2-positive-only-widening-accepted", "(struct (Src !e) (h (fn (i64) i64 !e)) (k (list (fn () i64 !e))))\n       (trait (Mk a) (mk ((x a)) -> (Src !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Src !pure) (make-src (lambda ((n i64)) -> i64 (+ n x)) nil)))\n       (funcall (src-h (mk 1)) 2)", 3, xae_make_env()))) {
-                                                    if al_truthy(&(xae_assert_err_msg("t11-h2-negative-occurrence-widening-rejected", "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (trait (Mk a) (mk ((x a)) -> (Sink !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Sink !pure) (make-sink (lambda ((cb (fn (i64) i64))) -> i64 (funcall cb x)))))\n       1", "Impl error: method mk of trait mk for i64 must return (sink !io), got (sink !pure)", xae_make_env()))) {
-                                                        if al_truthy(&(xae_assert_err_msg("t11-h2-review-leak-program-rejected", "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (trait (Mk a) (mk ((x a)) -> (Sink !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Sink !pure) (make-sink (lambda ((cb (fn (i64) i64))) -> i64 (funcall cb x)))))\n       (def run-pure ((s (Sink !io))) -> i64\n         (funcall (sink-h s) (lambda ((n i64)) -> i64 (progn (print \"LEAKED-IO\") n))))\n       (run-pure (mk 1))", "Impl error: method mk of trait mk for i64 must return (sink !io), got (sink !pure)", xae_make_env()))) {
-                                                            if al_truthy(&(xae_assert_err_msg("t11-h2-mutable-container-invariant", "(struct (Bag !e) (v (vec (fn () i64 !e))))\n       (trait (Mk a) (mk ((x a)) -> (Bag !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Bag !pure) (make-bag (vec))))\n       1", "Impl error: method mk of trait mk for i64 must return (bag !io), got (bag !pure)", xae_make_env()))) {
-                                                                if al_truthy(&(xae_assert_err_msg("t11-h2-negative-via-nested-type-invariant", "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (data (Wrap !e) (W (s (Sink !e))))\n       (trait (Mk a) (mk ((x a)) -> (Wrap !io)))\n       (impl (Mk i64) (def mk ((x i64)) -> (Wrap !pure) (W (make-sink (lambda ((cb (fn (i64) i64))) -> i64 1)))))\n       1", "Impl error: method mk of trait mk for i64 must return (wrap !io), got (wrap !pure)", xae_make_env()))) {
-                                                                    if al_truthy(&(xae_assert_run("t11-h2-exact-match-under-invariance-accepted", "(struct (Sink !e) (h (fn ((fn (i64) i64 !e)) i64)))\n       (trait (Mk a) (mk ((x a)) -> (Sink (!io !fs))))\n       (impl (Mk i64) (def mk ((x i64)) -> (Sink (!fs !io)) (make-sink (lambda ((cb (fn (i64) i64 (!fs !io)))) -> i64 x))))\n       (sink-p (mk 1))", true, xae_make_env()))) {
-                                                                        if al_truthy(&(xae_assert_run("t11-m1-subtrait-impl-before-supertrait-impl", "(trait (B a) :super (A a) (fb ((x a)) -> i64))\n       (trait (A a) (fa ((x a)) -> i64))\n       (impl (B i64) (def fb ((x i64)) -> i64 2))\n       (impl (A i64) (def fa ((x i64)) -> i64 1))\n       (def (g (q B)) ((x q)) -> i64 (+ (fa x) (fb x)))\n       (g 1)", 3, xae_make_env()))) {
-                                                                            if al_truthy(&(xae_assert_run("t11-m1-supertrait-impl-first", "(trait (B a) :super (A a) (fb ((x a)) -> i64))\n       (trait (A a) (fa ((x a)) -> i64))\n       (impl (A i64) (def fa ((x i64)) -> i64 1))\n       (impl (B i64) (def fb ((x i64)) -> i64 2))\n       (def (g (q B)) ((x q)) -> i64 (+ (fa x) (fb x)))\n       (g 1)", 3, xae_make_env()))) {
-                                                                                if al_truthy(&(xae_assert_run("t11-m2-bigint-and-fixnum-either-order", "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"i64\"))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> str \"int\"))\n       (def id (x) x)\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (cmp (id big) (id 1)) (cmp (id 1) (id big)) (cmp (id 1) (id 2))))", vec!["int", "int", "i64"], xae_make_env()))) {
-                                                                                    if al_truthy(&(xae_assert_run("t11-m2-f64-and-fixnum-either-order", "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord num) (def cmp ((x num) (y num)) -> str \"num\"))\n       (impl (Ord f64) (def cmp ((x f64) (y f64)) -> str \"f64\"))\n       (def id (x) x)\n       (list (cmp (id 1) (id 2.5)) (cmp (id 2.5) (id 1)) (cmp (id 1.5) (id 2.5)))", vec!["num", "num", "f64"], xae_make_env()))) {
-                                                                                        if al_truthy(&(xae_assert_run("t11-m2-generic-binding-dispatches-on-join", "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord int) (def cmp ((x int) (y int)) -> str \"int\"))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"i64\"))\n       (def (g (a Ord)) ((x a) (y a)) -> str (cmp x y))\n       (let ((big (* 1000000000000 1000000000000 1000)))\n         (list (g 1 big) (g big 1) (g 1 2)))", vec!["int", "int", "i64"], xae_make_env()))) {
-                                                                                            xae_assert_err_msg("t11-m2-non-joining-args-still-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"i64\"))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> str \"str\"))\n       (def id (x) x)\n       (cmp (id \"s\") (id 1))", "Type error: argument 2 of trait method cmp expects str but got i64", xae_make_env())
-                                                                                        } else {
-                                                                                            None
-                                                                                        }
-                                                                                    } else {
-                                                                                        None
-                                                                                    }
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Second half of suite 17 part 8: the element constraint carried by every container-shaped field, supertrait
-/// impl constraints, lambdas typed with a trait or impl type parameter, dispatch cost, and signature errors.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_test_t11_review_constraints() -> Val {
-    if al_truthy(&(xae_assert_err_msg("t11-m3-review-box-all-shapes", "(trait (Ord a) (cmp ((x a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (struct (Box u) (v (vec u)) (m (map str u)) (o (? u)) (f (fn (u) u)) (p (pair u u)))\n       (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"box\"))\n       (cmp (make-box (vec \"s\") (put (map) \"k\" \"s\") \"s\" (lambda (q) q) (cons \"a\" \"b\")))", "Type error: type str does not implement trait ord (required by type parameter e of impl ord for box)", xae_make_env()))) {
-        if al_truthy(&(xae_assert_run("t11-m3-shapes-accepted-when-valid", "(trait (Ord a) (cmp ((x a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (struct (Box u) (v (vec u)) (m (map str u)) (o (? u)) (f (fn (u) u)) (p (pair u u)) (q (pvec u))\n         (t (tuple u str)) (n (list (list u))))\n       (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"box\"))\n       (list (cmp (make-box (vec 1) (put (map) \"k\" 2) nil (lambda (q) \"s\") (cons 3 4) (pvec-push (pvec-empty) 5)\n                            (vec 6 \"x\") (list (list 7))))\n             (cmp (make-box (vec) (map) 1 (lambda (q) q) (cons 1 2) (pvec-empty) (vec 1 \"y\") nil)))", vec!["box", "box"], xae_make_env()))) {
-            if al_truthy(&(xae_assert_err_msg("t11-m3-vec-field", "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (v (vec u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box (vec 'k)))", "Type error: type sym does not implement trait ord (required by type parameter e of impl ord for box)", xae_make_env()))) {
-                if al_truthy(&(xae_assert_err_msg("t11-m3-map-value-field", "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (m (map str u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box (put (map) \"k\" 1.5)))", "Type error: type f64 does not implement trait ord (required by type parameter e of impl ord for box)", xae_make_env()))) {
-                    if al_truthy(&(xae_assert_err_msg("t11-m3-optional-field", "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (o (? u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box \"s\"))", "Type error: type str does not implement trait ord (required by type parameter e of impl ord for box)", xae_make_env()))) {
-                        if al_truthy(&(xae_assert_err_msg("t11-m3-pair-cdr-field", "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (struct (Box u) (p (pair i64 u))) (impl ((e Ord)) (Ord (Box e)) (def cmp ((x (Box e))) -> str \"b\"))\n       (cmp (make-box (cons \"not-checked\" 'k)))", "Type error: type sym does not implement trait ord (required by type parameter e of impl ord for box)", xae_make_env()))) {
-                            if al_truthy(&(xae_assert_err_msg("t11-m3-nested-list-field", "(trait (Ord a) (cmp ((x a)) -> str)) (impl (Ord i64) (def cmp ((x i64)) -> str \"i\"))\n       (data (Tree u) (Node (kids (list (list u)))))\n       (impl ((e Ord)) (Ord (Tree e)) (def cmp ((x (Tree e))) -> str \"t\"))\n       (cmp (Node (list (list \"s\"))))", "Type error: type str does not implement trait ord (required by type parameter e of impl ord for tree)", xae_make_env()))) {
-                                if al_truthy(&(xae_assert_err_msg("t11-m4-supertrait-impl-constraints", "(trait (Show a) (sh ((x a)) -> str))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a)) -> str))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (impl ((e Show)) (Eq (list e)) (def eqv ((x (list e)) (y (list e))) -> bool t))\n       (impl ((e Ord)) (Ord (list e)) (def cmp ((x (list e))) -> str \"list\"))\n       (cmp (list 1))", "Type error: type i64 does not implement trait show (required by type parameter e of impl eq for list)", xae_make_env()))) {
-                                    if al_truthy(&(xae_assert_run("t11-m4-supertrait-impl-constraints-met", "(trait (Show a) (sh ((x a)) -> str))\n       (trait (Eq a) (eqv ((x a) (y a)) -> bool))\n       (trait (Ord a) :super (Eq a) (cmp ((x a)) -> str))\n       (impl (Show i64) (def sh ((x i64)) -> str (str x)))\n       (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (impl ((e Show)) (Eq (list e)) (def eqv ((x (list e)) (y (list e))) -> bool t))\n       (impl ((e Ord)) (Ord (list e)) (def cmp ((x (list e))) -> str \"list\"))\n       (def (g (q Ord)) ((x q)) -> str (if (eqv x x) (cmp x) \"ne\"))\n       (list (cmp (list 1)) (g (list 1)))", vec!["list", "list"], xae_make_env()))) {
-                                        if al_truthy(&(xae_assert_run("t11-m5-default-body-lambda-typed-with-trait-param", "(trait (A a) (def fd ((x a)) -> i64 (let ((f (lambda ((y a)) -> i64 1))) (funcall f x))))\n       (impl (A str))\n       (fd \"s\")", 1, xae_make_env()))) {
-                                            if al_truthy(&(xae_assert_run("t11-m5-par-impl-body-lambda-typed-with-impl-param", "(trait (Ord a) (cmp ((x a)) -> str))\n       (impl (Ord i64) (def cmp ((x i64)) -> str \"i64\"))\n       (impl ((e Ord)) (Ord (list e))\n         (def cmp ((x (list e))) -> str (let ((f (lambda ((y e)) -> str (cmp y)))) (funcall f (car x)))))\n       (cmp (list 1))", "i64", xae_make_env()))) {
-                                                if al_truthy(&(xae_assert_run("t11-m7-50k-element-recursive-traversal", "(trait (Sum a) (total ((x a) (acc i64)) -> i64))\n       (impl (Sum i64) (def total ((x i64) (acc i64)) -> i64 (+ x acc)))\n       (impl ((a Sum)) (Sum (list a))\n         (def total ((xs (list a)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (total (car xs) acc)))))\n       (def mk ((n i64) (acc (list i64))) -> (list i64) (if (= n 0) acc (mk (- n 1) (cons n acc))))\n       (total (mk 50000 nil) 0)", 1250025000, xae_make_env()))) {
-                                                    if al_truthy(&(xae_assert_err_msg("t11-m7-bad-late-element-rejected-when-reached", "(trait (Sum a) (total ((x a) (acc i64)) -> i64))\n       (impl (Sum i64) (def total ((x i64) (acc i64)) -> i64 (+ x acc)))\n       (impl ((a Sum)) (Sum (list a))\n         (def total ((xs (list a)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (total (car xs) acc)))))\n       (total (list 1 2 3 \"s\" 5) 0)", "Type error: type str does not implement trait sum (required by type parameter a of impl sum for list)", xae_make_env()))) {
-                                                        if al_truthy(&(xae_assert_err_msg("t11-l1-effect-shaped-bang-type-in-signature", "(trait (Tq a) (m ((x a) (v !io)) -> i64)) 1", "Trait error: uniqueness annotation ! is not supported in the signature of method m of trait tq", xae_make_env()))) {
-                                                            if al_truthy(&(xae_assert_err_msg("t11-l1-bang-return-in-signature", "(trait (Tq a) (m ((x a)) -> !a)) 1", "Trait error: uniqueness annotation ! is not supported in the signature of method m of trait tq", xae_make_env()))) {
-                                                                xae_assert_err_msg("t11-l5-bodyless-default-with-effect", "(trait (A a) (fa ((x a)) -> i64) (def fd ((x a)) -> i64 !io)) 1", "Trait error: default method fd of trait a has no body", xae_make_env())
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
 /// Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_run_all_suites(suites: XaeStrList, passed: XaeStrList, failed: XaeStrList) -> i64 {
@@ -31002,7 +30402,7 @@ pub fn xae_run_all_suites(suites: XaeStrList, passed: XaeStrList, failed: XaeStr
     }
 }
 
-/// Runs all 17 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+/// Runs all 18 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_run_self_test() -> i64 {
     xae_run_all_suites(vec![
@@ -31022,6 +30422,7 @@ pub fn xae_run_self_test() -> i64 {
         "sprint234",
         "t9c",
         "t11",
+        "t12",
         "parity"
     ], None, None)
 }

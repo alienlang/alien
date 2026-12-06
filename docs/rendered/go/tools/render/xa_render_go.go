@@ -1267,7 +1267,15 @@ func init() {
 func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 	ty := xarCanonOrNilTy(ty0)
 	effTp := xarEffTpset(tpset, stbl)
-	if symbolp(ty) {
+	if alTruthy(xarT12SymLitP(ty)) {
+		return xarT12SymUnionAlsym([]any{xarT12SymLitName(ty)})
+	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
+		return xarT12RefineDecorate(
+			xarGoRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
+			xarT12RefineNote(ty),
+			"go",
+		)
+	} else if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
 		if ((!(effTp == nil)) && alHas(effTp, nm)) {
@@ -1337,7 +1345,13 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			elem := func() any { if pairp(args) { return xarGoRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "any" }()
 			vlen := func() any { if alEqual(hn, "list") { return -1 }; return xarVecTailLen(args) }()
-			if (vlen < 0) {
+			slen := xarT12LenIdent(
+				func() any { if alEqual(hn, "list") { return "" }; return xarT12VecTailLenSym(args, stbl, effTp) }(),
+				kw,
+			)
+			if (alLen(slen) > 0) {
+				return alCat("[]", elem, xarT12LenCmtS(slen))
+			} else if (vlen < 0) {
 				return alCat("[]", elem)
 			} else if alTruthy(xarStrContainsP(elem, "/* len=")) {
 				return alCat("[]", xarLenCmt(vlen), " ", elem)
@@ -1346,7 +1360,10 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 			}
 		} else if alTruthy(xarPrimVecHeadP(hn)) {
 			vlen := xarPrimVecLen(args)
-			if (vlen < 0) {
+			slen := xarT12LenIdent(xarT12PrimVecLenSym(args, stbl, effTp), kw)
+			if (alLen(slen) > 0) {
+				return alCat("[]", xarGoPrimVecElem(hn), xarT12LenCmtS(slen))
+			} else if (vlen < 0) {
 				return xarGoRenderTypeTp(alHead(ty), kw, env, stbl, tpset)
 			} else {
 				return alCat("[]", xarGoPrimVecElem(hn), xarLenCmt(vlen))
@@ -1380,13 +1397,18 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 				return "any"
 			}
 		} else if alEqual(hn, "or") {
-			ts := xarDedupStrs(xarStripBlkCmtsList(xarGoRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, nil), nil))
-			if (ts == nil) {
-				return "any"
-			} else if (alTail(ts) == nil) {
-				return alHead(ts)
+			sn := xarT12SymUnionNames(xarFlattenOrArgs(args))
+			if (!(sn == nil)) {
+				return xarT12SymUnionAlsym(sn)
 			} else {
-				return alCat("any /* ", stringJoin(ts, " | "), " */")
+				ts := xarDedupStrs(xarStripBlkCmtsList(xarGoRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, nil), nil))
+				if (ts == nil) {
+					return "any"
+				} else if (alTail(ts) == nil) {
+					return alHead(ts)
+				} else {
+					return alCat("any /* ", stringJoin(ts, " | "), " */")
+				}
 			}
 		} else if alEqual(hn, "pid") {
 			if pairp(args) {

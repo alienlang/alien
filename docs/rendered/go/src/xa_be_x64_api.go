@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3067,6 +3067,23 @@ func xaBeX64NogcFixtureCli() any {
 	obj := xaEmitX64ObjBundle(code, nil, 0, nil, exts, nil)
 	xaObjWriteFile(alHead(alTail(args)), xaObjElfEmit(obj))
 	return 0
+}
+
+// Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
+func xaBeX64EmitAirRawElf(forms any) any {
+	pr := xaAirParseMod(alHead(forms))
+	cr := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), nil, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
+	if alTruthy(xaAirErrP(cr)) {
+		panic(alCat("xa-be-x64-emit-air-raw-elf: ", alStr(alTail(cr))))
+	} else {
+		drv := xaNormInsts(alHead(alTail(forms)))
+		dat := xaAppendFast(
+			xaNormInsts(nth(2, forms)),
+			xaNormInsts(reverse(xaCmodXcmdata(nth(1, alTail(cr))))),
+		)
+		code := xaAppendFast(drv, xaNormInsts(xaObjFlattenIrsRev(nth(0, alTail(cr)), nil)))
+		return xaEmitElfPacked(code, dat, 0)
+	}
 }
 
 // Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.

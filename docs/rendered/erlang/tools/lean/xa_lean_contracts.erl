@@ -1121,143 +1121,146 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                 true -> al_cons(bool, "false");
                 false -> case is_list(Expr) of
                     true -> al_cons(str, xal_lean_str(Expr));
-                    false -> case is_atom(Expr) of
-                        true -> K = maps:get(Expr, Vt, nil),
-                        case (not (K =:= nil orelse K =:= [])) of
-                            true -> al_cons(K, xal_contract_var(Expr, Vt));
-                            false ->
-                                Vmap = xal_tenv_vmap(Tenv),
-                                case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
-                                    maps:is_key(Expr, Vmap) andalso
-                                    al_null(al_at(maps:get(Expr, Vmap, nil), 2))) of
-                                    true ->
-                                        Vi = maps:get(Expr, Vmap, nil),
-                                        Tname = al_at(Vi, 0),
-                                        Vname = al_at(Vi, 1),
-                                        Tps = al_at(Vi, 4),
-                                        Cname = (xal_lean_type_ident(Tname) ++ "." ++ xal_lean_variant_ident(Vname)),
-                                        case (Tps =:= nil orelse Tps =:= []) of
-                                            true -> al_cons([data, Tname, nil], Cname);
-                                            false -> case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
-                                                al_truthy(xaln_tag_p(ExpectedK, data)) andalso
-                                                (al_car(al_cdr(ExpectedK)) =:= Tname)) of
-                                                true -> al_cons(ExpectedK, ("(" ++ Cname ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"));
-                                                false -> nil
-                                            end
-                                        end;
-                                    false -> nil
-                                end
-                        end;
-                        false -> case (not (is_list(Expr) andalso Expr =/= [])) of
-                            true -> nil;
-                            false -> case (not is_atom(al_car(Expr))) of
-                                true -> nil;
-                                false -> case (not al_truthy(xal_proper_list_p(Expr))) of
-                                    true -> nil;
-                                    false -> Hd = al_car(Expr),
-                                    Args = al_cdr(Expr),
-                                    Len = xal_proper_list_len(Args),
-                                    Aop = xal_contract_arith_op(Hd),
-                                    Fxop = xal_fx_bin_int_fn(Hd),
-                                    Cop = xal_contract_cmp_prop_op(Hd),
-                                    Vmap_1 = xal_tenv_vmap(Tenv),
-                                    Sop = xal_tenv_sop(Tenv),
-                                    Smap = xal_tenv_smap(Tenv),
-                                    Dmap = xal_tenv_dmap(Tenv),
-                                    case (not (Aop =:= nil orelse Aop =:= [])) of
-                                        true -> case ((Aop =:= "Int.fdiv") orelse (Aop =:= "Int.fmod")) of
-                                            true -> case ((not (Len =:= 2)) orelse (not al_truthy(xal_div_divisor_safe_p(al_nth(1, Args), Vt, nil)))) of
-                                                true -> nil;
-                                                false ->
-                                                    xal_let_ok_nil(
-                                                        (ir(xal_int_args_contract(Args, Vt, Tsigs, Tenv, nil, nil)))(),
-                                                        al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))
-                                                    )
+                    false -> case (not al_null(xal_t12_symlit_name(Expr))) of
+                        true -> al_cons(xal_t12_symset_kind(Expr), ("(AVal.sym " ++ xal_lean_str(xal_t12_symlit_name(Expr)) ++ ")"));
+                        false -> case is_atom(Expr) of
+                            true -> K = maps:get(Expr, Vt, nil),
+                            case (not (K =:= nil orelse K =:= [])) of
+                                true -> al_cons(K, xal_contract_var(Expr, Vt));
+                                false ->
+                                    Vmap = xal_tenv_vmap(Tenv),
+                                    case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
+                                        maps:is_key(Expr, Vmap) andalso
+                                        al_null(al_at(maps:get(Expr, Vmap, nil), 2))) of
+                                        true ->
+                                            Vi = maps:get(Expr, Vmap, nil),
+                                            Tname = al_at(Vi, 0),
+                                            Vname = al_at(Vi, 1),
+                                            Tps = al_at(Vi, 4),
+                                            Cname = (xal_lean_type_ident(Tname) ++ "." ++ xal_lean_variant_ident(Vname)),
+                                            case (Tps =:= nil orelse Tps =:= []) of
+                                                true -> al_cons([data, Tname, nil], Cname);
+                                                false -> case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso
+                                                    al_truthy(xaln_tag_p(ExpectedK, data)) andalso
+                                                    (al_car(al_cdr(ExpectedK)) =:= Tname)) of
+                                                    true -> al_cons(ExpectedK, ("(" ++ Cname ++ " : " ++ xal_kind_lean_type(ExpectedK) ++ ")"));
+                                                    false -> nil
+                                                end
                                             end;
-                                            false -> case (Len =:= 0) of
-                                                true -> case (Aop =:= "+") of
-                                                    true -> al_cons(int, "0");
-                                                    false -> case (Aop =:= "*") of
-                                                        true -> al_cons(int, "1");
-                                                        false -> nil
-                                                    end
+                                        false -> nil
+                                    end
+                            end;
+                            false -> case (not (is_list(Expr) andalso Expr =/= [])) of
+                                true -> nil;
+                                false -> case (not is_atom(al_car(Expr))) of
+                                    true -> nil;
+                                    false -> case (not al_truthy(xal_proper_list_p(Expr))) of
+                                        true -> nil;
+                                        false -> Hd = al_car(Expr),
+                                        Args = al_cdr(Expr),
+                                        Len = xal_proper_list_len(Args),
+                                        Aop = xal_contract_arith_op(Hd),
+                                        Fxop = xal_fx_bin_int_fn(Hd),
+                                        Cop = xal_contract_cmp_prop_op(Hd),
+                                        Vmap_1 = xal_tenv_vmap(Tenv),
+                                        Sop = xal_tenv_sop(Tenv),
+                                        Smap = xal_tenv_smap(Tenv),
+                                        Dmap = xal_tenv_dmap(Tenv),
+                                        case (not (Aop =:= nil orelse Aop =:= [])) of
+                                            true -> case ((Aop =:= "Int.fdiv") orelse (Aop =:= "Int.fmod")) of
+                                                true -> case ((not (Len =:= 2)) orelse (not al_truthy(xal_div_divisor_safe_p(al_nth(1, Args), Vt, nil)))) of
+                                                    true -> nil;
+                                                    false ->
+                                                        xal_let_ok_nil(
+                                                            (ir(xal_int_args_contract(Args, Vt, Tsigs, Tenv, nil, nil)))(),
+                                                            al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))
+                                                        )
                                                 end;
-                                                false -> case (Len =:= 1) of
-                                                    true -> R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
-                                                    case ((R =:= nil orelse R =:= []) orelse
-                                                        (not (al_truthy(xaln_tag_p(R, int)) orelse al_truthy(xal_utd_int_p(al_car(R)))))) of
-                                                        true -> nil;
-                                                        false -> case (Aop =:= "-") of
-                                                            true -> al_cons(int, ("(0 - " ++ al_cdr(R) ++ ")"));
-                                                            false -> R
+                                                false -> case (Len =:= 0) of
+                                                    true -> case (Aop =:= "+") of
+                                                        true -> al_cons(int, "0");
+                                                        false -> case (Aop =:= "*") of
+                                                            true -> al_cons(int, "1");
+                                                            false -> nil
                                                         end
                                                     end;
-                                                    false -> xal_let_ok_nil(
-                                                        (ir(xal_int_args_contract(Args, Vt, Tsigs, Tenv, nil, nil)))(),
-                                                        al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))
-                                                    )
-                                                end
-                                            end
-                                        end;
-                                        false -> case (not (Fxop =:= nil orelse Fxop =:= [])) of
-                                            true -> case (not al_truthy(xal_fix61_expr_list_p(Args, Vt))) of
-                                                true -> nil;
-                                                false -> case ((Hd =:= 'fx-') andalso (Len =:= 1)) of
-                                                    true -> R_1 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
-                                                    case ((R_1 =:= nil orelse R_1 =:= []) orelse (not al_truthy(xaln_tag_p(R_1, int)))) of
-                                                        true -> nil;
-                                                        false -> al_cons(int, ("(aFxSubInt 0 " ++ al_cdr(R_1) ++ ")"))
-                                                    end;
-                                                    false -> case (((Hd =:= 'fx+') orelse (Hd =:= 'fx*')) andalso (Len =:= 1)) of
-                                                        true -> R_2 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
-                                                        case ((R_2 =:= nil orelse R_2 =:= []) orelse (not al_truthy(xaln_tag_p(R_2, int)))) of
+                                                    false -> case (Len =:= 1) of
+                                                        true -> R = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
+                                                        case ((R =:= nil orelse R =:= []) orelse
+                                                            (not (al_truthy(xaln_tag_p(R, int)) orelse al_truthy(xal_utd_int_p(al_car(R)))))) of
                                                             true -> nil;
-                                                            false -> al_cons(int, ("(aFxWrap " ++ al_cdr(R_2) ++ ")"))
+                                                            false -> case (Aop =:= "-") of
+                                                                true -> al_cons(int, ("(0 - " ++ al_cdr(R) ++ ")"));
+                                                                false -> R
+                                                            end
                                                         end;
-                                                        false -> case al_truthy(xal_fx_div_op_p(Hd)) of
-                                                            true -> case ((not (Len =:= 2)) orelse (not al_truthy(xal_div_divisor_safe_p(al_nth(1, Args), Vt, true)))) of
+                                                        false -> xal_let_ok_nil(
+                                                            (ir(xal_int_args_contract(Args, Vt, Tsigs, Tenv, nil, nil)))(),
+                                                            al_cons(xal_int_arith_kind(al_car(ir)), xal_int_arith_term(Aop, al_car(ir), al_cdr(ir)))
+                                                        )
+                                                    end
+                                                end
+                                            end;
+                                            false -> case (not (Fxop =:= nil orelse Fxop =:= [])) of
+                                                true -> case (not al_truthy(xal_fix61_expr_list_p(Args, Vt))) of
+                                                    true -> nil;
+                                                    false -> case ((Hd =:= 'fx-') andalso (Len =:= 1)) of
+                                                        true -> R_1 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
+                                                        case ((R_1 =:= nil orelse R_1 =:= []) orelse (not al_truthy(xaln_tag_p(R_1, int)))) of
+                                                            true -> nil;
+                                                            false -> al_cons(int, ("(aFxSubInt 0 " ++ al_cdr(R_1) ++ ")"))
+                                                        end;
+                                                        false -> case (((Hd =:= 'fx+') orelse (Hd =:= 'fx*')) andalso (Len =:= 1)) of
+                                                            true -> R_2 = xal_contract_term(al_car(Args), Vt, Tsigs, Tenv, int),
+                                                            case ((R_2 =:= nil orelse R_2 =:= []) orelse (not al_truthy(xaln_tag_p(R_2, int)))) of
                                                                 true -> nil;
-                                                                false ->
-                                                                    xal_let_ok_nil(
+                                                                false -> al_cons(int, ("(aFxWrap " ++ al_cdr(R_2) ++ ")"))
+                                                            end;
+                                                            false -> case al_truthy(xal_fx_div_op_p(Hd)) of
+                                                                true -> case ((not (Len =:= 2)) orelse (not al_truthy(xal_div_divisor_safe_p(al_nth(1, Args), Vt, true)))) of
+                                                                    true -> nil;
+                                                                    false ->
+                                                                        xal_let_ok_nil(
+                                                                            (rs(xal_contract_term_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
+                                                                            al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))
+                                                                        )
+                                                                end;
+                                                                false -> case al_truthy(case al_truthy(xal_int_bin_only_op_p(Hd)) of
+                                                                    true -> (Len =:= 2);
+                                                                    false -> (Len >= 2)
+                                                                end) of
+                                                                    true -> xal_let_ok_nil(
                                                                         (rs(xal_contract_term_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
                                                                         al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))
-                                                                    )
-                                                            end;
-                                                            false -> case al_truthy(case al_truthy(xal_int_bin_only_op_p(Hd)) of
-                                                                true -> (Len =:= 2);
-                                                                false -> (Len >= 2)
-                                                            end) of
-                                                                true -> xal_let_ok_nil(
-                                                                    (rs(xal_contract_term_list(Args, Vt, Tsigs, Tenv, int, nil)))(),
-                                                                    al_cons(int, xal_fold_left(Fxop, al_cdr(rs), al_car(rs)))
-                                                                );
-                                                                false -> nil
+                                                                    );
+                                                                    false -> nil
+                                                                end
                                                             end
                                                         end
                                                     end
-                                                end
-                                            end;
-                                            false -> case (not (Cop =:= nil orelse Cop =:= [])) of
-                                                true -> P = xal_contract_prop(Expr, Vt, Tsigs, Tenv),
-                                                case (P =:= nil orelse P =:= []) of
-                                                    true -> nil;
-                                                    false -> al_cons(bool, ("(decide (" ++ P ++ "))"))
                                                 end;
-                                                false -> case ((Hd =:= 'and') orelse (Hd =:= 'or') orelse (Hd =:= 'not')) of
-                                                    true -> P_1 = xal_contract_prop(Expr, Vt, Tsigs, Tenv),
-                                                    Ko = case (Hd =:= 'not') of
-                                                        true -> [true | [bool]];
-                                                        false -> xal_contract_bool_operands(Args, Vt, Tsigs, Tenv, nil)
-                                                    end,
-                                                    case ((P_1 =:= nil orelse P_1 =:= []) orelse al_null(al_car(Ko))) of
+                                                false -> case (not (Cop =:= nil orelse Cop =:= [])) of
+                                                    true -> P = xal_contract_prop(Expr, Vt, Tsigs, Tenv),
+                                                    case (P =:= nil orelse P =:= []) of
                                                         true -> nil;
-                                                        false ->
-                                                            al_cons(case (Hd =:= 'not') of
+                                                        false -> al_cons(bool, ("(decide (" ++ P ++ "))"))
+                                                    end;
+                                                    false -> case ((Hd =:= 'and') orelse (Hd =:= 'or') orelse (Hd =:= 'not')) of
+                                                        true -> P_1 = xal_contract_prop(Expr, Vt, Tsigs, Tenv),
+                                                        Ko = case (Hd =:= 'not') of
+                                                            true -> [true | [bool]];
+                                                            false -> xal_contract_bool_operands(Args, Vt, Tsigs, Tenv, nil)
+                                                        end,
+                                                        case ((P_1 =:= nil orelse P_1 =:= []) orelse al_null(al_car(Ko))) of
+                                                            true -> nil;
+                                                            false ->
+                                                                al_cons(case (Hd =:= 'not') of
     true -> bool;
     false -> xal_andor_kind(Hd, al_cdr(Ko))
 end, ("(decide (" ++ P_1 ++ "))"))
-                                                    end;
-                                                    false -> xal_contract_term_i64_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap_1, Sop, Smap, Dmap)
+                                                        end;
+                                                        false -> xal_contract_term_i64_vectors(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap_1, Sop, Smap, Dmap)
+                                                    end
                                                 end
                                             end
                                         end
@@ -1382,10 +1385,14 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
                                             (not (R1 =:= nil orelse R1 =:= [])) andalso
                                             al_truthy(case ((Hd =:= eq) orelse (Hd =:= equal)) of
                                                 true ->
-                                                    case (al_car(R0) =:= al_car(R1)) of
-                                                        true ->
-                                                            xal_comparison_kind_p(Hd, al_car(R0), Tenv);
-                                                        false -> nil
+                                                    case xal_t12_sym_cmp_ok_p(al_car(R0), al_car(R1)) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            case (al_car(R0) =:= al_car(R1)) of
+                                                                true ->
+                                                                    xal_comparison_kind_p(Hd, al_car(R0), Tenv);
+                                                                false -> nil
+                                                            end
                                                     end;
                                                 false -> xal_int_operand_pair_ok_p(al_car(R0), al_car(R1), xal_fx_cmp_op_p(Hd))
                                             end)) of
@@ -1731,7 +1738,7 @@ xal_try_emit_spec_theorem(Lname, Nm, Params, Pkinds, Ptypes, RetTy, Vfacts, Reqs
                             end,
                             ProofTac = case al_truthy(IsRec) of
                                 true -> ("  fun_induction " ++ CallRhs ++ " <;> (try simp_all +zetaDelta) <;>\n" ++ "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" ++ "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n");
-                                false -> ("  " ++ xal_fmt_try_unfolds(UnfoldCallees, "") ++ "\n" ++ "    first\n" ++ "    | rfl\n" ++ "    | omega\n" ++ "    | grind (splits := 32)\n" ++ "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" ++ "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
+                                false -> ("  " ++ xal_fmt_try_unfolds(UnfoldCallees, "") ++ "\n" ++ "    first\n" ++ "    | rfl\n" ++ "    | omega\n" ++ "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n" ++ "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n" ++ "    | grind (splits := 32)\n" ++ "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" ++ "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
                             end,
                             ("set_option linter.unusedSimpArgs false in\n" ++ "theorem " ++ Lname ++ "_spec" ++ SigBinders ++ " :\n" ++ "    let " ++ LetBinder ++ " := " ++ CallRhs ++ "\n" ++ "    " ++ EnsProp ++ " := by\n" ++ ProofTac ++ "#print axioms " ++ Lname ++ "_spec\n\n")
                     end

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: the postcondition synthesized onto a refined field accessor is a contract, so a build
+;; without `--check-contracts` keeps the accessor exactly as cheap as before and returns the field value.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(struct Endpoint (host str) (port Port))
+(def main () -> (list i64) (list (endpoint-port (make-endpoint "h" 443))))

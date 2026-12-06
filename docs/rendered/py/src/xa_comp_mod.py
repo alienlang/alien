@@ -18246,18 +18246,21 @@ def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
             return xa_obj_a64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, cons(ir, acc))
 
 # Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
-def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, acc):
+def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, acc):
     if (exps is None):
         return xa_obj_flatten_irs_rev(reverse(acc), None)
     else:
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
-        tir = xa_be_a64_emit_export_c_tramp_lbl_opts(d, lib_pfx, tgt_desc, flbl, lib_p)
-        return xa_obj_a64_emit_tramps_indexed(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, cons(xa_be_a64_leaf_tramp(d, flbl, idx, tir), acc))
+        tir = xa_be_a64_emit_export_c_tramp_lbl_opts_lse(d, lib_pfx, tgt_desc, flbl, lib_p, lse_p)
+        return xa_obj_a64_emit_tramps_indexed(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, cons(xa_be_a64_leaf_tramp(d, flbl, idx, tir), acc))
 
 # Preserve the general entry at call sites without matched AIR and MIR bodies.
 def xa_obj_a64_emit_tramps_opts(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, acc):
-    return xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None, acc)
+    return xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, None, (
+        al_bool((not (tgt_desc is None))) and
+        (al_equal(xa_tgt_os(tgt_desc), "darwin") or al_equal(xa_tgt_os(tgt_desc), "ios-sim"))
+    ), acc)
 
 # Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map.
 def xa_obj_a64_emit_tramps(exps, lib_pfx, tgt_desc, fn_lbl_map, acc):
@@ -18607,8 +18610,8 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if (al_truthy(lib_p) and pairp(exps))
         else None
     )
-    exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, None)
-    cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map)
+    exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), None)
+    cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0))
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
     main_ir0 = (None if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
     entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) if al_truthy(lib_p) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
@@ -18816,7 +18819,7 @@ def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx,
         else True
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    mt_opts = xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk)
+    mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p())
     cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
@@ -18943,6 +18946,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "contracts", True))
         elif al_equal(a, "--eval-host"):
             return xa_obj_cli_parse(rest, map_put(opts, "eval-host", True))
+        elif (al_equal(a, "--a64-lse") or al_equal(a, "--no-a64-lse")):
+            return xa_obj_cli_parse(rest, map_put(opts, "a64-lse", al_equal(a, "--a64-lse")))
         elif al_equal(a, "--file"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         elif al_equal(a, "--aln-manifest"):

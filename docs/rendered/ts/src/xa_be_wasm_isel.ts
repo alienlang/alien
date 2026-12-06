@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1901,8 +1901,8 @@ export function xaBeWasmEmitSelect(ins: unknown, fx: unknown, mc: unknown, acc: 
   return cons(xaBeWasmSet(dn, vt, fx, xaObjWasmSelect(head(r2))), tail(r2));
 }
 
-/** Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product). */
-export function xaBeWasmEmitFma(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
+/** Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`. */
+export function xaBeWasmEmitFmaEx(ins: unknown, negBP: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const d = head(xaAirInstDsts(ins));
   const f32p = al_equal(xaBeWasmTyname(xaAirVDstType(d)), "f32");
@@ -1910,11 +1910,17 @@ export function xaBeWasmEmitFma(ins: unknown, fx: unknown, mc: unknown, acc: unk
   const r0 = xaBeWasmOp(nth(0n, args), vt, null, fx, mc, acc);
   const a0 = (al_truthy(f32p) ? cons(187n, head(r0)) : head(r0));
   const r1 = xaBeWasmOp(nth(1n, args), vt, null, fx, tail(r0), a0);
-  const a1 = (al_truthy(f32p) ? cons(187n, head(r1)) : head(r1));
+  const a1a = (al_truthy(f32p) ? cons(187n, head(r1)) : head(r1));
+  const a1 = (al_truthy(negBP) ? cons(154n, a1a) : a1a);
   const r2 = xaBeWasmOp(nth(2n, args), vt, null, fx, tail(r1), a1);
   const a2 = (al_truthy(f32p) ? cons(187n, head(r2)) : head(r2));
   const a3 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_fma", mc)), a2);
   return cons(xaBeWasmSet(xaAirVDstName(d), vt, fx, (al_truthy(f32p) ? cons(182n, a3) : a3)), tail(r2));
+}
+
+/** Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product). */
+export function xaBeWasmEmitFma(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
+  return xaBeWasmEmitFmaEx(ins, null, fx, mc, acc);
 }
 
 /** Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address. */
@@ -2063,6 +2069,7 @@ export function xaBeWasmLowerInst(ins: unknown, bi: unknown, ii: unknown, fx: un
     "l.fmul"(xaBeWasmFbin(ins, 162n, 148n, fx, mc, acc)),
     "l.fdiv"(xaBeWasmFbin(ins, 163n, 149n, fx, mc, acc)),
     "l.fma"(xaBeWasmEmitFma(ins, fx, mc, acc)),
+    "l.fmsub"(xaBeWasmEmitFmaEx(ins, true, fx, mc, acc)),
     "l.fcmp"(xaBeWasmFcmp(ins, fx, mc, acc)),
     ("l.zext"(
       "l.sext",

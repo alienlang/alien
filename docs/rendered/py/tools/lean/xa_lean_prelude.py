@@ -87,7 +87,9 @@ def xal_ta_expand_type_budget(ty, taenv, subst, active, depth, budget):
         n = xal_proper_list_len(args)
         s = xal_unbang_type_str(hd)
         b1 = al_wrap((budget - 1))
-        if al_equal(s, "?"):
+        if al_eq(hd, sym("quote")):
+            return cons(True, cons(ty, b1))
+        elif al_equal(s, "?"):
             if (not al_num_eq(n, 1)):
                 return cons(None, ("Type error: nullable type ? expects 1 type argument, got " + str(n)))
             else:
@@ -888,7 +890,7 @@ def xal_modeled_name_conflict(names):
 # Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records.
 def xal_verify_purity_and_parse(forms0):
     return xal_let_ok(
-        forms(xal_expand_type_aliases(forms0))(),
+        t12forms(xal_t12_desugar_forms(forms0))(forms(xal_expand_type_aliases(t12forms))),
         (
             lambda tmap:
                 (

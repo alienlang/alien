@@ -43,17 +43,22 @@ xar_erl_has_any_type_p(Ptypes) ->
 %% Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 xar_erl_render_defun(Form, IsLocal, IsMacro, Env0, Stbl, Doc, Annotate) ->
     {values, _FnSym, RawFn, Tparams0} = xar_split_fn_hdr(al_car(al_cdr(Form))),
-    {values, Tparams, Evars} = xar_partition_tparams(Tparams0),
+    {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
+    Lenvs = xar_t12_len_tparams(Form, TparamsAll),
+    Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
     Params = al_car(al_cdr(al_cdr(Form))),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_erl_env_kw(Env0),
     Cm = xar_erl_env_curmod(Env0),
     FnName = xar_erl_flat_fn_name(RawFn, Cm, Kw, Stbl),
     ModCtx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), Cm, xar_erl_env_aliases(Env0), xar_erl_env_unqual(Env0))),
-    Tpset = case (Tparams =:= nil orelse Tparams =:= []) of
-        true -> nil;
-        false -> xar_tparam_strs_to_set(Tparams, #{})
-    end,
+    Tpset = xar_t12_tpset_with_lens(
+        case (Tparams =:= nil orelse Tparams =:= []) of
+            true -> nil;
+            false -> xar_tparam_strs_to_set(Tparams, #{})
+        end,
+        Lenvs
+    ),
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
@@ -858,6 +863,10 @@ xar_erl_render_type_alias(Form, Env, Stbl, Doc, Annotate, PosKey) ->
         true -> xar_erl_annotate_line(Form);
         false -> ""
     end,
+    Note = case al_truthy(xar_t12_refine_p(TargetTy, Stbl, xar_env_to_mod_ctx(Env))) of
+        true -> ("% " ++ xar_t12_refine_note(TargetTy) ++ "\n");
+        false -> ""
+    end,
     Spos = case (Stbl =:= nil orelse Stbl =:= []) of
         true -> nil;
         false -> maps:get("__erl_safe_pos", Stbl, nil)
@@ -866,7 +875,7 @@ xar_erl_render_type_alias(Form, Env, Stbl, Doc, Annotate, PosKey) ->
         true -> "-type ";
         false -> "%% -type "
     end,
-    (Ann ++ Doc ++ Pfx ++ Tatom ++ "(" ++ string_join(Tvars, ", ") ++ ") :: " ++ Rhs ++ ".\n\n").
+    (Ann ++ Doc ++ Note ++ Pfx ++ Tatom ++ "(" ++ string_join(Tvars, ", ") ++ ") :: " ++ Rhs ++ ".\n\n").
 
 %% Apply (import ...) to Erlang env
 xar_erl_env_apply_import(Env, F, Stbl) ->

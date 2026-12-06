@@ -1753,7 +1753,9 @@ pub fn xar_cpp_expr_values_arity(e: Val) -> Val {
 /// Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return.
 pub fn xar_cpp_render_defun_proto(form: Val, kind_tag: Val, env0: Val, stbl: Val) -> Val {
     let (_fn_sym, fn_raw, tparams0) = xar_split_fn_hdr(head(tail(form)));
-    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let (tparams_all, evars) = xar_partition_tparams(tparams0);
+    let lenvs = xar_t12_len_tparams(form, tparams_all);
+    let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
     let params = head(tail(tail(form)));
     let rest = tail(tail(tail(form)));
     let kw = xar_env_kw(env0);
@@ -1763,7 +1765,8 @@ pub fn xar_cpp_render_defun_proto(form: Val, kind_tag: Val, env0: Val, stbl: Val
     if (!(params.is_none() || pairp(params) || symbolp(params))) {
         ""
     } else {
-        let (tvars, tpset) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
+        let (tvars, tpset0) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
+        let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
         let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
         let tdecl = if al_truthy(&(xar_any_bounds_p(bounds))) {
             xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
@@ -2022,7 +2025,9 @@ pub fn xar_cpp_collect_fwd_decls_loop(forms: Val, idx: Val, last_val: Val, want_
 /// Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) -> Val {
     let (_fn_sym, fn_raw, tparams0) = xar_split_fn_hdr(head(tail(form)));
-    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let (tparams_all, evars) = xar_partition_tparams(tparams0);
+    let lenvs = xar_t12_len_tparams(form, tparams_all);
+    let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
     let params = head(tail(tail(form)));
     let rest = tail(tail(tail(form)));
     let kw = xar_env_kw(env0);
@@ -2031,7 +2036,8 @@ pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) 
     let mod_ctx = xar_env_to_mod_ctx(env0);
     let fwd_fns = stbl.get("__cpp_fwd_fns");
     let was_fwd = ((!fwd_fns.is_none()) && fwd_fns.contains_key(fn_name));
-    let (tvars, tpset) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
+    let (tvars, tpset0) = xar_cpp_disambig_tparams(tparams, kw, env0, stbl, None);
+    let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
     let bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None);
     let tdecl = if al_truthy(&(xar_any_bounds_p(bounds))) {
         xar_cpp_tparams_decl_b(tvars, bounds, env0, stbl, kw, None, None)
