@@ -593,6 +593,19 @@
       ((= (cod/amevrecord-kind (car evs)) (p/AM-EV-VIEWPORT)) t)
       (t (has-viewport-event? (cdr evs)))))
 
+  ;; Lay out the optional main root of vt. A presentation stack deeper than AM_MAX_PRESENT_DEPTH is INVALID before any
+  ;; layout work, as am_layout.c lay_build_roots checks the screen count before laying out the main root or a screen.
+  (def- layout-view-root ((vt ui/ViewTree) (vp-w i64) (vp-h i64) (ctx lay/LayoutCtx))
+    -> (res/Result (res/Option lay/LayoutNode) i64)
+    (if (> (len (ui/viewtree-present-stack vt)) (p/AM-MAX-PRESENT-DEPTH))
+      (res/Err (p/AM-ERR-INVALID))
+      (match (ui/viewtree-root vt)
+        ((res/None) (res/Ok (res/None)))
+        ((res/Some rn)
+         (match (lay/layout-tree rn vp-w vp-h ctx)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ln) (res/Ok (res/Some ln))))))))
+
   ;; Lay out all presentation stack screens under LayoutCtx (applying AM_SHEET_TOP_MARGIN_Q4 under UI_V1).
   (def- layout-pres-entries ((profile i64) (ps (list ui/PresentEntry)) (vp-w i64) (vp-h i64)
                              (ctx lay/LayoutCtx)
@@ -812,12 +825,7 @@
                                                      (batchacc-scroll-states b1)))
                            (vp-w (batchacc-vp-w-q4 b1))
                            (vp-h (batchacc-vp-h-q4 b1)))
-                      (match (match (ui/viewtree-root vt)
-                               ((res/None) (res/Ok (res/None)))
-                               ((res/Some rn)
-                                (match (lay/layout-tree rn vp-w vp-h lctx)
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok ln) (res/Ok (res/Some ln))))))
+                      (match (layout-view-root vt vp-w vp-h lctx)
                         ((res/Err e) (res/Err e))
                         ((res/Ok lroot)
                          (match (layout-pres-entries (appruntime-profile rt) (ui/viewtree-present-stack vt) vp-w vp-h lctx nil)
