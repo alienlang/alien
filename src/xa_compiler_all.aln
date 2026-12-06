@@ -31042,13 +31042,33 @@
             "string")
            ((or (equal rtn "rt_b_vec") (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set"))
             "vec")
-           ((or (equal rtn "rt_b_f64_vec_ref")
-                (and (equal rtn "rt_b_at") (fx= (xa-list-len args) 3) (xa-air-h2l-op-is-kind-p (nth 1 args) kind-map "f64-vec")))
+           ((or (equal rtn "rt_b_f64_vec_ref") (equal rtn "rt_b_f32_vec_ref")
+                (and (equal rtn "rt_b_at") (fx= (xa-list-len args) 3)
+                     (or (xa-air-h2l-op-is-kind-p (nth 1 args) kind-map "f64-vec")
+                         (xa-air-h2l-op-is-kind-p (nth 1 args) kind-map "f32-vec"))))
             "f64")
+           ((or (equal rtn "rt_b_i64_vec_make") (equal rtn "rt_b_i64_vec_from_list")
+                (equal rtn "rt_b_i64_vec_set") (equal rtn "rt_fbip_i64_vec_set"))
+            "i64-vec")
+           ((or (equal rtn "rt_b_f64_vec_from_list") (equal rtn "rt_b_f64_vec_set")
+                (equal rtn "rt_fbip_f64_vec_set"))
+            "f64-vec")
+           ((or (equal rtn "rt_b_i32_vec_make") (equal rtn "rt_b_i32_vec_from_list")
+                (equal rtn "rt_b_i32_vec_set") (equal rtn "rt_fbip_i32_vec_set"))
+            "i32-vec")
+           ((or (equal rtn "rt_b_f32_vec_make") (equal rtn "rt_b_f32_vec_from_list")
+                (equal rtn "rt_b_f32_vec_set") (equal rtn "rt_fbip_f32_vec_set"))
+            "f32-vec")
+           ((or (equal rtn "rt_b_u8_vec_make") (equal rtn "rt_b_u8_vec_from_list")
+                (equal rtn "rt_b_u8_vec_set") (equal rtn "rt_fbip_u8_vec_set"))
+            "u8-vec")
            ((equal rtn "rt_b_future") "future")
            ((or (equal rtn "rt_b_len") (equal rtn "rt_b_length")
                 (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_f64_vec_len")
-                (equal rtn "rt_b_vec_len") (equal rtn "rt_b_string_length")
+                (equal rtn "rt_b_i32_vec_len") (equal rtn "rt_b_f32_vec_len")
+                (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_i32_vec_ref")
+                (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_vec_len")
+                (equal rtn "rt_b_string_length")
                 (equal rtn "rt_b_bytes_skip_ws") (equal rtn "rt_b_bytes_scan_atom")
                 (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_u32_at")
                 (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_json_special")
@@ -31090,7 +31110,7 @@
   (or (equal op "h.f64.box")
       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
            (let ((callee (str (xa-air-v-op-arg1 (car args)))))
-             (or (equal callee "rt_b_at") (string-eq-at callee 0 "rt_b_f64"))))))
+             (or (equal callee "rt_b_at") (equal callee "rt_b_f32_vec_ref") (string-eq-at callee 0 "rt_b_f64"))))))
 
 ;; Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
 ;; Candidate classification waits until edge kinds and vector-read substitutions are complete.
@@ -32407,44 +32427,7 @@
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car test) (car next) nil fail nil src))
       (xa-air-h2l-open-blk (car next) nil nil))))
 
-;; Inline only already-certified affine packed setters. Non-nursery objects and unusual inputs use the full
-;; FBIP routine, which owns the old-space, negative-index, large-value, and error cases.
-(def- xa-air-h2l-emit-packed-set (rtn args dst st)
-  (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
-         (u8 (equal rtn "rt_fbip_u8_vec_set"))
-         (ty (if u8 "i8" "i64"))
-         (src (xa-air-h2l-st-src st))
-         (slow (xa-air-h2l-fresh-blk st))
-         (fail (car slow))
-         (join (xa-air-h2l-fresh-blk (cdr slow)))
-         (sb (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
-         (s0 (xa-air-h2l-guard "l.ne" (list (list 'var (car sb)) (list 'imm-i 2)) fail src (cdr sb)))
-         (s1 (xa-air-h2l-emit-subtag-guard v (if u8 248 136) fail src s0))
-         (vw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list v) s1))
-         (obj (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car vw)) (list 'imm-i 5)) (cdr vw)))
-         (owner (xa-air-h2l-emit-fresh "i64" "call.rt"
-                  (list (list 'imm-sym "rt_w1d_in_nursery") (list 'var (car obj))) (cdr obj)))
-         (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
-         (s4 (xa-air-h2l-emit-fix-guard idx fail src s3))
-         (iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) s4))
-         (i (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw)))
-         (lenr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i 3)) (cdr i)))
-         (s5 (xa-air-h2l-guard "l.ult" (list (list 'var (car i)) (list 'var (car lenr))) fail src (cdr lenr)))
-         (s6 (xa-air-h2l-emit-fix-guard x fail src s5))
-         (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
-         (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
-         (lane (if u8
-                 (let ((ok (xa-air-h2l-guard "l.ule" (list (list 'var (car raw)) (list 'imm-i 255)) fail src (cdr raw))))
-                   (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car raw))) ok))
-                 raw))
-         (s7 (xa-air-h2l-emit-facts nil "l.storex"
-               (list (list 'imm-type ty) v (list 'var (car i)) (list 'imm-i (if u8 1 8)) (list 'imm-i 11)
-                 (list 'var (car lane))) nil nil (cdr lane)))
-         (s8 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 v)) src) s7))
-         (s9 (xa-air-h2l-open-blk fail nil (list "cold") s8))
-         (ret (xa-air-h2l-emit-fresh "val" "call.rt" args s9))
-         (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
-    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
+;; Note: `xa-air-h2l-emit-packed-set` lives in `src/xa_air_lower_tvec.aln`.
 
 ;; Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
 ;; Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
@@ -32510,73 +32493,8 @@
            (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
       (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4))))
 
-;; Lower an element read of an `f64-vec` (`ek` 'f64) or `i64-vec` ('i64) inline: fixnum index, unsigned bounds check
-;; against the count at +3, raw element load at +11 (the runtime routines' fast path). Every other case calls `rtn`
-;; (cold): an unproven kind (`known` nil) failing the subtag check, a negative or out-of-range index, and an i64 element
-;; outside the fixnum range. An f64 element joins unboxed into `f64-unbox-map`, boxed unless the box is elided.
-;; `inb` (a constant index the vector-shape pass proved below a dominating exact or minimum length, see
-;; `xa-air-h2l-vs-inb-p`) drops the bounds check entirely; with a proven kind and an f64 element that leaves a
-;; single raw load with no cold path at all.
-(def xa-air-h2l-emit-tvec-ref (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
-  (if (and inb known (not (null const-k)) (eq ek 'f64))
-    ;; Proven kind + proven in-bounds constant index: one raw element load, zero checks, zero extra blocks.
-    (let ((er (xa-air-h2l-emit-fresh "f64" "l.load"
-                (list (list 'imm-type "f64") x-op (list 'imm-i (+ 11 (* 8 const-k)))) st)))
-      (cdr (xa-air-h2l-box-f64-to (car er) dst facts attrs (cdr er))))
-    (xa-air-h2l-emit-tvec-ref-chk ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
-
-;; Emit the checked form of a typed element read (see `xa-air-h2l-emit-tvec-ref`), skipping only the bounds
-;; comparison when `inb` proves the constant index is inside the vector's length.
-(def xa-air-h2l-emit-tvec-ref-chk (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
-  (let* ((src (xa-air-h2l-st-src st))
-         (brs (xa-air-h2l-fresh-blk st))
-         (sblk (car brs))
-         (brj (xa-air-h2l-fresh-blk (cdr brs)))
-         (jblk (car brj))
-         (st1 (if known (cdr brj) (xa-air-h2l-emit-subtag-guard x-op (if (eq ek 'f64) 56 136) sblk src (cdr brj))))
-         (st2 (if (or (not (null const-k)) known-fix) st1 (xa-air-h2l-emit-fix-guard i-op sblk src st1)))
-         (uir (if (not (null const-k))
-                (cons (list 'imm-i const-k) st2)
-                (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st2))
-                       (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
-                  (cons (list 'var (car sr)) (cdr sr)))))
-         (ui-op (car uir))
-         (bce (and inb (not (null const-k))))
-         (st3 (if bce
-                (cdr uir)
-                (let* ((lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))
-                       (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
-                       (brf (xa-air-h2l-fresh-blk (cdr bndr))))
-                  (->> (cdr brf)
-                    (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) (car brf) nil sblk nil src))
-                    (xa-air-h2l-open-blk (car brf) nil nil)))))
-         (ety (if (eq ek 'f64) "f64" "i64"))
-         (er (if (not (null const-k))
-               (xa-air-h2l-emit-fresh ety "l.load" (list (list 'imm-type ety) x-op (list 'imm-i (+ 11 (* 8 const-k)))) st3)
-               (xa-air-h2l-emit-fresh ety "l.loadx" (list (list 'imm-type ety) x-op ui-op (list 'imm-i 8) (list 'imm-i 11))
-                 st3))))
-    (if (eq ek 'f64)
-      (let* ((st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car er)) src) (cdr er)))
-             (st5 (xa-air-h2l-open-blk sblk nil (list "cold") st4))
-             (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st5))
-             (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car svr))) (cdr svr)))
-             (st6 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
-             (fvr (xa-air-h2l-fresh-val st6))
-             (st7 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
-        (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st7)))
-      (let* ((sxr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car er)) (list 'imm-i 3)) (cdr er)))
-             (bxr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car sxr)) (list 'imm-i 3)) (cdr sxr)))
-             (okr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car bxr)) (list 'var (car er))) (cdr bxr)))
-             (bro (xa-air-h2l-fresh-blk (cdr okr)))
-             (st4 (->> (cdr bro)
-                    (xa-air-h2l-close-blk (xa-air-h2l-br-term (car okr) (car bro) nil sblk nil src))
-                    (xa-air-h2l-open-blk (car bro) nil nil)))
-             (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sxr))) (list (list "tag0" t)) st4))
-             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
-             (st6 (xa-air-h2l-open-blk sblk nil (list "cold") st5))
-             (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st6))
-             (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
-        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st7)))))
+;; Note: `xa-air-h2l-emit-tvec-ref`, `xa-air-h2l-emit-tvec-ref-chk`, and `xa-air-h2l-tvec-ref-kind`
+;; live in `src/xa_air_lower_tvec.aln`.
 
 ;; True when argument `j` of an instruction is known to have `kind`: its `kJ` attribute value `ak`, or the kind map
 ;; entry of the operand before or after substitution.
@@ -32584,27 +32502,6 @@
   (or (equal ak kind)
       (and (fx< j (xa-list-len orig-args)) (xa-air-h2l-op-is-kind-p (nth j orig-args) kmap kind))
       (and (fx< j (xa-list-len args)) (xa-air-h2l-op-is-kind-p (nth j args) kmap kind))))
-
-;; Typed element read lowered by `xa-air-h2l-emit-tvec-ref`: 'f64 or 'i64 for an explicit `f64-vec-ref`/`i64-vec-ref`
-;; or an `at` on a vector known to be an `f64-vec`/`i64-vec`, else nil. The f64 box-elision scan uses it too, so the
-;; reads it lets join unboxed are exactly the ones lowered that way.
-(def xa-air-h2l-tvec-ref-kind (cname args orig-args dsts attrs kmap valtbl)
-  (cond
-    ((not (and (or (equal cname "rt_b_at") (equal cname "rt_b_f64_vec_ref") (equal cname "rt_b_i64_vec_ref"))
-               (fx= (xa-list-len args) 3) (pairp dsts) (null (cdr dsts)) (not (null (nth 0 (car dsts))))
-               (eq (xa-air-v-op-tag (nth 1 args)) 'var)
-               (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
-               (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")))
-     nil)
-    ((equal cname "rt_b_f64_vec_ref") 'f64)
-    ((equal cname "rt_b_i64_vec_ref") 'i64)
-    (t
-     (let* ((ak1h (xa-air-v-get-attr attrs "k1"))
-            (ak1 (if (null ak1h) nil (cdr ak1h))))
-       (cond
-         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64-vec") 'f64)
-         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "i64-vec") 'i64)
-         (t nil))))))
 
 ;; Header subtag of a typed vector or map kind whose length `rt_b_len` reads at +3, else nil.
 (def xa-air-h2l-tlen-subtag (k)
@@ -33852,18 +33749,16 @@
                  (or (xa-air-h2l-vs-tlen-rt-p cname) (equal cname "rt_b_len"))
                  (fx= (xa-list-len args) 2))
             (xa-air-h2l-emit-const-len (xa-air-h2l-vs-len-known dst st0) dst st0))
-           ((and (or (equal cname "rt_b_i64_vec_len") (equal cname "rt_b_f64_vec_len")) (fx= (xa-list-len args) 2)
+           ((and (not (null (xa-air-h2l-tvec-len-kind cname))) (fx= (xa-list-len args) 2)
                  (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                  (not (null dst))
-                 (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks
-                   (if (equal cname "rt_b_i64_vec_len") "i64-vec" "f64-vec")))
-            (let ((kd (if (equal cname "rt_b_i64_vec_len") "i64-vec" "f64-vec")))
+                 (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks (xa-air-h2l-tvec-len-kind cname)))
+            (let ((kd (xa-air-h2l-tvec-len-kind cname)))
               (xa-air-h2l-emit-tvec-len (nth 1 args) (xa-air-h2l-tlen-subtag kd)
                 (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap kd) cname dst st0)))
            ((and (not (null tvk))
                  (or (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0)))
-                     (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks
-                       (if (eq tvk 'f64) "f64-vec" "i64-vec"))))
+                     (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks (xa-air-h2l-tvec-kind-str tvk))))
             (let* ((a1 (nth 2 args))
                    (c2 (xa-air-h2l-const-fixnum a1 valtbl blocks))
                    (kf2 (or (equal ak2 "fix") (not (null c2))
@@ -33873,7 +33768,7 @@
                    (ck (if (null ck1) (xa-air-h2l-vs-negk dst st0) ck1))
                    (known (if (equal cname "rt_b_at")
                             (not (null tvk0))
-                            (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (if (eq tvk 'f64) "f64-vec" "i64-vec"))))
+                            (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (xa-air-h2l-tvec-kind-str tvk))))
                    (inb (and (not (null ck)) (xa-air-h2l-vs-inb-p dst st0))))
               (xa-air-h2l-emit-tvec-ref tvk cname (nth 1 args) a1 known ck kf2 inb dst facts attrs st0)))
            ((and (equal cname "rt_b_len") (fx= (xa-list-len args) 2)
@@ -33934,13 +33829,19 @@
                       (xa-air-h2l-op-may-be-kind-p a0 kmap valtbl blocks "vec"))
                  (xa-air-h2l-emit-at-fast a0 a1 ck kf2 dst st0))
                 (t (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
-           ((and (or (equal cname "rt_fbip_u8_vec_set") (equal cname "rt_fbip_i64_vec_set"))
+           ((and (not (null dst)) (not (null (xa-air-h2l-packed-set-kind cname)))
                  (fx= (xa-list-len args) 4)
                  (eq (xa-air-v-op-tag (nth 1 args)) 'var)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                  (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
                  (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
-            (xa-air-h2l-emit-packed-set cname args dst st0))
+            (let* ((ek (xa-air-h2l-packed-set-kind cname))
+                   (kv (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (xa-air-h2l-tvec-kind-str ek)))
+                   (ki (xa-air-h2l-arg-fix-p 2 ak2 orig-args args kmap valtbl blocks))
+                   (kx (if (xa-air-h2l-tvec-float-p ek)
+                         (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "f64")
+                         (xa-air-h2l-arg-fix-p 3 nil orig-args args kmap valtbl blocks))))
+              (xa-air-h2l-emit-packed-set ek args kv ki kx dst st0)))
            ((and (equal cname "rt_fbip_strbuf_push_byte")
                  (not (null dst))
                  (fx= (xa-list-len args) 3)
@@ -34089,6 +33990,14 @@
          ((and (equal cname "rt_b_f64_to_str") (fx= (xa-list-len args) 2)
                (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
           'f64-to-str)
+         ((and (or (equal cname "rt_fbip_f64_vec_set") (equal cname "rt_fbip_f32_vec_set"))
+               (fx= (xa-list-len args) 4)
+               (not (null (nth 0 (car dsts))))
+               (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+               (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+               (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+               (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
+          'f64-set)
          ((and (or (not (null (xa-air-h2l-f64-bin-lop cname)))
                    (not (null (xa-air-h2l-f64-cmp-pred cname))))
                (fx= (xa-list-len args) 3)
@@ -34129,7 +34038,7 @@
              ((and (equal cname "rt_b_f64") (fx= (xa-list-len args) 2)
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
               t)
-             ((eq (xa-air-h2l-tvec-ref-kind cname args orig-args dsts attrs kmap valtbl) 'f64) t)
+             ((xa-air-h2l-tvec-float-p (xa-air-h2l-tvec-ref-kind cname args orig-args dsts attrs kmap valtbl)) t)
              (t nil))))
         (t nil)))))
 
@@ -34223,6 +34132,9 @@
                 (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b nil nil nil def-blk kmap pbox must-box))
                ((eq ckind 'f64-to-str)
                 (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b nil nil nil def-blk kmap pbox must-box))
+               ((eq ckind 'f64-set)
+                (let ((mb1 (xa-air-h2l-mark-vars-stk (list (nth 1 orig-args) (nth 2 orig-args)) subst must-box)))
+                  (xa-air-h2l-mark-f64-arg (nth 3 args) (nth 3 orig-args) b nil nil nil def-blk kmap pbox mb1)))
                ((eq ckind 'bin)
                 (let ((mb1 (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b
                              (nth 2 args) (nth 2 orig-args) t def-blk kmap pbox must-box)))
@@ -35645,6 +35557,266 @@
     (->> (cdr bo)
       (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) b-tier1 (car bo)))
       (xa-air-l-open-blk (car bo) nil nil))))
+
+;;; xa_air_lower_tvec.aln -- Inline AIR-H to AIR-L lowering for packed typed vectors (i64/f64/i32/f32/u8)
+;;; Covers inline element reads (with f64/f32 unboxed elision), inline vector lengths, and inline
+;;; certified affine in-place setters (with direct nursery + local old-space ownership checks and
+;;; unboxed f64/f32 store elision).
+
+;; Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
+(def xa-air-h2l-tvec-kind-str (ek)
+  (cond
+    ((eq ek 'f64) "f64-vec")
+    ((eq ek 'f32) "f32-vec")
+    ((eq ek 'i64) "i64-vec")
+    ((eq ek 'i32) "i32-vec")
+    ((eq ek 'u8) "u8-vec")
+    (t nil)))
+
+;; Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8).
+(def xa-air-h2l-tvec-subtag (ek)
+  (cond
+    ((eq ek 'f64) 56)
+    ((eq ek 'f32) 88)
+    ((eq ek 'i64) 136)
+    ((eq ek 'i32) 184)
+    ((eq ek 'u8) 248)
+    (t 0)))
+
+;; Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8).
+(def xa-air-h2l-tvec-scale (ek)
+  (cond
+    ((or (eq ek 'f64) (eq ek 'i64)) 8)
+    ((or (eq ek 'f32) (eq ek 'i32)) 4)
+    (t 1)))
+
+;; Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8).
+(def xa-air-h2l-tvec-ety (ek)
+  (cond
+    ((eq ek 'f64) "f64")
+    ((eq ek 'f32) "f32")
+    ((eq ek 'i64) "i64")
+    ((eq ek 'i32) "i32")
+    (t "i8")))
+
+;; True when element kind tag produces a boxed/unboxed f64 result ('f64 or 'f32).
+(def xa-air-h2l-tvec-float-p (ek)
+  (or (eq ek 'f64) (eq ek 'f32)))
+
+;; Packed vector kind tag for certified affine FBIP setter routine name, else nil.
+(def xa-air-h2l-packed-set-kind (cname)
+  (cond
+    ((equal cname "rt_fbip_i64_vec_set") 'i64)
+    ((equal cname "rt_fbip_f64_vec_set") 'f64)
+    ((equal cname "rt_fbip_i32_vec_set") 'i32)
+    ((equal cname "rt_fbip_f32_vec_set") 'f32)
+    ((equal cname "rt_fbip_u8_vec_set") 'u8)
+    (t nil)))
+
+;; Packed vector kind name for explicit `rt_b_*_vec_len` routine name, else nil.
+(def xa-air-h2l-tvec-len-kind (cname)
+  (cond
+    ((equal cname "rt_b_i64_vec_len") "i64-vec")
+    ((equal cname "rt_b_f64_vec_len") "f64-vec")
+    ((equal cname "rt_b_i32_vec_len") "i32-vec")
+    ((equal cname "rt_b_f32_vec_len") "f32-vec")
+    ((equal cname "rt_b_u8_vec_len") "u8-vec")
+    (t nil)))
+
+;; Typed element read lowered by `xa-air-h2l-emit-tvec-ref`: 'f64/'f32/'i64/'i32/'u8 for an explicit
+;; typed vector reader or `at` on a vector of known typed-vector kind, else nil.
+(def xa-air-h2l-tvec-ref-kind (cname args orig-args dsts attrs kmap valtbl)
+  (cond
+    ((not (and (or (equal cname "rt_b_at") (equal cname "rt_b_f64_vec_ref") (equal cname "rt_b_i64_vec_ref")
+                   (equal cname "rt_b_i32_vec_ref") (equal cname "rt_b_f32_vec_ref") (equal cname "rt_b_u8_vec_ref"))
+               (fx= (xa-list-len args) 3) (pairp dsts) (null (cdr dsts)) (not (null (nth 0 (car dsts))))
+               (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+               (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+               (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")))
+     nil)
+    ((equal cname "rt_b_f64_vec_ref") 'f64)
+    ((equal cname "rt_b_f32_vec_ref") 'f32)
+    ((equal cname "rt_b_i64_vec_ref") 'i64)
+    ((equal cname "rt_b_i32_vec_ref") 'i32)
+    ((equal cname "rt_b_u8_vec_ref") 'u8)
+    (t
+     (let* ((ak1h (xa-air-v-get-attr attrs "k1"))
+            (ak1 (if (null ak1h) nil (cdr ak1h))))
+       (cond
+         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64-vec") 'f64)
+         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f32-vec") 'f32)
+         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "i64-vec") 'i64)
+         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "i32-vec") 'i32)
+         ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "u8-vec") 'u8)
+         (t nil))))))
+
+;; Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+(def- xa-air-h2l-tvec-load-raw (ek x-op ui-op const-k st)
+  (let ((ety (xa-air-h2l-tvec-ety ek))
+        (sc (xa-air-h2l-tvec-scale ek)))
+    (if (not (null const-k))
+      (xa-air-h2l-emit-fresh ety "l.load"
+        (list (list 'imm-type ety) x-op (list 'imm-i (fx+ 11 (fx* sc const-k)))) st)
+      (xa-air-h2l-emit-fresh ety "l.loadx"
+        (list (list 'imm-type ety) x-op ui-op (list 'imm-i sc) (list 'imm-i 11)) st))))
+
+;; Lower an element read of a packed typed vector inline: fixnum index, unsigned bounds check
+;; against count at +3, raw element load at +11. Float elements ('f64/'f32) join unboxed into
+;; `f64-unbox-map`; narrow integers ('i32/'u8) sign/zero-extend directly to fixnums without an
+;; overflow branch.
+(def xa-air-h2l-emit-tvec-ref (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
+  (if (and inb known (not (null const-k)) (not (eq ek 'i64)))
+    (let ((er (xa-air-h2l-tvec-load-raw ek x-op nil const-k st)))
+      (cond
+        ((eq ek 'f64) (cdr (xa-air-h2l-box-f64-to (car er) dst facts attrs (cdr er))))
+        ((eq ek 'f32)
+         (let ((wr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car er))) (cdr er))))
+           (cdr (xa-air-h2l-box-f64-to (car wr) dst facts attrs (cdr wr)))))
+        (t
+         (let* ((extop (if (eq ek 'u8) "l.zext" "l.sext"))
+                (xr (xa-air-h2l-emit-fresh "i64" extop (list (list 'imm-type "i64") (list 'var (car er))) (cdr er)))
+                (sr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car xr)) (list 'imm-i 3)) (cdr xr))))
+           (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car sr))) (list (list "tag0" t)) (cdr sr))))))
+    (xa-air-h2l-emit-tvec-ref-chk ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
+
+;; Finish the checked element read once the raw lane value `er` has been loaded.
+(def- xa-air-h2l-tvec-ref-finish (ek rtn x-op i-op er sblk jblk src dst facts attrs st)
+  (cond
+    ((xa-air-h2l-tvec-float-p ek)
+     (let* ((fr (if (eq ek 'f32)
+                  (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car er))) st)
+                  (cons (car er) st)))
+            (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fr)) src) (cdr fr)))
+            (st5 (xa-air-h2l-open-blk sblk nil (list "cold") st4))
+            (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st5))
+            (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car svr))) (cdr svr)))
+            (st6 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
+            (fvr (xa-air-h2l-fresh-val st6))
+            (st7 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
+       (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st7))))
+    ((or (eq ek 'i32) (eq ek 'u8))
+     (let* ((extop (if (eq ek 'u8) "l.zext" "l.sext"))
+            (xr (xa-air-h2l-emit-fresh "i64" extop (list (list 'imm-type "i64") (list 'var (car er))) st))
+            (sxr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car xr)) (list 'imm-i 3)) (cdr xr)))
+            (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sxr))) (list (list "tag0" t)) (cdr sxr)))
+            (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
+            (st6 (xa-air-h2l-open-blk sblk nil (list "cold") st5))
+            (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st6))
+            (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
+       (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st7)))
+    (t
+     (let* ((sxr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car er)) (list 'imm-i 3)) st))
+            (bxr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car sxr)) (list 'imm-i 3)) (cdr sxr)))
+            (okr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car bxr)) (list 'var (car er))) (cdr bxr)))
+            (bro (xa-air-h2l-fresh-blk (cdr okr)))
+            (st4 (->> (cdr bro)
+                   (xa-air-h2l-close-blk (xa-air-h2l-br-term (car okr) (car bro) nil sblk nil src))
+                   (xa-air-h2l-open-blk (car bro) nil nil)))
+            (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sxr))) (list (list "tag0" t)) st4))
+            (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
+            (st6 (xa-air-h2l-open-blk sblk nil (list "cold") st5))
+            (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st6))
+            (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
+       (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st7)))))
+
+;; Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
+;; bounds comparison when `inb` proves the constant index is inside the vector's length.
+(def xa-air-h2l-emit-tvec-ref-chk (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (brs (xa-air-h2l-fresh-blk st))
+         (sblk (car brs))
+         (brj (xa-air-h2l-fresh-blk (cdr brs)))
+         (jblk (car brj))
+         (st1 (if known (cdr brj) (xa-air-h2l-emit-subtag-guard x-op (xa-air-h2l-tvec-subtag ek) sblk src (cdr brj))))
+         (st2 (if (or (not (null const-k)) known-fix) st1 (xa-air-h2l-emit-fix-guard i-op sblk src st1)))
+         (uir (if (not (null const-k))
+                (cons (list 'imm-i const-k) st2)
+                (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st2))
+                       (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
+                  (cons (list 'var (car sr)) (cdr sr)))))
+         (ui-op (car uir))
+         (bce (and inb (not (null const-k))))
+         (st3 (if bce
+                (cdr uir)
+                (let* ((lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))
+                       (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
+                       (brf (xa-air-h2l-fresh-blk (cdr bndr))))
+                  (->> (cdr brf)
+                    (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) (car brf) nil sblk nil src))
+                    (xa-air-h2l-open-blk (car brf) nil nil)))))
+         (er (xa-air-h2l-tvec-load-raw ek x-op ui-op const-k st3)))
+    (xa-air-h2l-tvec-ref-finish ek rtn x-op i-op er sblk jblk src dst facts attrs (cdr er))))
+
+;; Unbox/validate lane value `x` for packed setter of kind `ek` and emit `l.storex`.
+(def- xa-air-h2l-emit-packed-set-store (ek v i-var x known-x fail src st)
+  (let ((ty (xa-air-h2l-tvec-ety ek))
+        (sc (xa-air-h2l-tvec-scale ek)))
+    (if (xa-air-h2l-tvec-float-p ek)
+      (let* ((fr (xa-air-h2l-unbox-f64-chk x known-x fail src st))
+             (lane (if (eq ek 'f32)
+                     (xa-air-h2l-emit-fresh "f32" "l.cvt.f32.f64" (list (list 'var (car fr))) (cdr fr))
+                     fr)))
+        (xa-air-h2l-emit-facts nil "l.storex"
+          (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
+            (list 'var (car lane))) nil nil (cdr lane)))
+      (let* ((s6 (if known-x st (xa-air-h2l-emit-fix-guard x fail src st)))
+             (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
+             (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
+             (lane
+               (cond
+                 ((eq ek 'u8)
+                  (let ((ok (xa-air-h2l-guard "l.ule" (list (list 'var (car raw)) (list 'imm-i 255)) fail src (cdr raw))))
+                    (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car raw))) ok)))
+                 ((eq ek 'i32)
+                  (->> (xa-air-h2l-guard "l.ge" (list (list 'var (car raw)) (list 'imm-i -2147483648)) fail src (cdr raw))
+                    (xa-air-h2l-guard "l.le"
+                      (list (list 'var (car raw)) (list 'imm-i 2147483647))
+                      fail
+                      src)
+                    (xa-air-h2l-emit-fresh "i32"
+                      "l.trunc"
+                      (list (list 'imm-type "i32") (list 'var (car raw))))))
+                 (t raw))))
+        (xa-air-h2l-emit-facts nil "l.storex"
+          (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
+            (list 'var (car lane))) nil nil (cdr lane))))))
+
+;; Inline certified affine packed vector setters (`rt_fbip_{i64,f64,i32,f32,u8}_vec_set`).
+;; Checks sandbox != 2, subtag (skipped if `known-v`), nursery ownership via `rt_w1d_in_nursery`
+;; (zero privileged TC slot reads in user AIR!), non-negative in-bounds fixnum index, and raw lane
+;; value (consuming `f64-unbox-map` directly for f64/f32 so box allocation is elided). Cold slow path
+;; re-boxes elided f64 if needed and delegates to the full FBIP routine for old-space/frozen/sandboxed/
+;; negative-index/fixnum-to-f64/error cases.
+(def xa-air-h2l-emit-packed-set (ek args known-v known-i known-x dst st)
+  (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
+         (uv-x (if (xa-air-h2l-tvec-float-p ek) (xa-air-h2l-lookup-unboxed-f64 x st) nil))
+         (src (xa-air-h2l-st-src st))
+         (slow (xa-air-h2l-fresh-blk st))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sb (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (s0 (xa-air-h2l-guard "l.ne" (list (list 'var (car sb)) (list 'imm-i 2)) fail src (cdr sb)))
+         (s1 (if known-v s0 (xa-air-h2l-emit-subtag-guard v (xa-air-h2l-tvec-subtag ek) fail src s0)))
+         (vw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list v) s1))
+         (obj (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car vw)) (list 'imm-i 5)) (cdr vw)))
+         (owner (xa-air-h2l-emit-fresh "i64" "call.rt"
+                  (list (list 'imm-sym "rt_w1d_in_nursery") (list 'var (car obj))) (cdr obj)))
+         (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
+         (s4 (if known-i s3 (xa-air-h2l-emit-fix-guard idx fail src s3)))
+         (iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) s4))
+         (i (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car iw)) (list 'imm-i 3)) (cdr iw)))
+         (lenr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (list 'imm-i 3)) (cdr i)))
+         (s5 (xa-air-h2l-guard "l.ult" (list (list 'var (car i)) (list 'var (car lenr))) fail src (cdr lenr)))
+         (s7 (xa-air-h2l-emit-packed-set-store ek v (car i) x (or known-x (not (null uv-x))) fail src s5))
+         (s8 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 v)) src) s7))
+         (s9 (xa-air-h2l-open-blk fail nil (list "cold") s8))
+         (ret (if (not (null uv-x))
+                (let ((bx (xa-air-h2l-box-f64-to uv-x nil nil nil s9)))
+                  (xa-air-h2l-emit-fresh "val" "call.rt"
+                    (list (nth 0 args) v idx (list 'var (car bx))) (cdr bx)))
+                (xa-air-h2l-emit-fresh "val" "call.rt" args s9)))
+         (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
+    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
 
 ;;; src/xa_ffi_abi.aln -- C-ABI FFI Declarations, Validation, and C99 Header Generation
 ;;; Stage-0 compliant, pure Alien.
@@ -94744,8 +94916,9 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((or (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub")
          (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div") (equal rtn "rt_b_f64_sqrt")
          (equal rtn "rt_f64_box") (equal rtn "rt_b_f64_vec_ref")
-         (equal rtn "rt_b_f64_vec_sum") (equal rtn "rt_b_f64_vec_dot")
-         (equal rtn "rt_ffi_read_f64"))
+         (equal rtn "rt_b_f32_vec_ref") (equal rtn "rt_b_f32_vec_sum")
+         (equal rtn "rt_b_f32_vec_dot") (equal rtn "rt_b_f64_vec_sum")
+         (equal rtn "rt_b_f64_vec_dot") (equal rtn "rt_ffi_read_f64"))
      (list "kind" "f64"))
     ((or (equal rtn "rt_b_f64_to_str") (equal rtn "rt_b_number_to_string")
          (equal rtn "rt_b_substring") (equal rtn "rt_b_str")
@@ -94761,6 +94934,9 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     ((or (equal rtn "rt_b_string_length") (equal rtn "rt_b_vec_len")
          (equal rtn "rt_b_char_code") (equal rtn "rt_b_char_code_at")
          (equal rtn "rt_b_map_len") (equal rtn "rt_b_f64_vec_len")
+         (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_i32_vec_len")
+         (equal rtn "rt_b_f32_vec_len") (equal rtn "rt_b_u8_vec_len")
+         (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_u8_vec_ref")
          (equal rtn "rt_b_len") (equal rtn "rt_b_length")
          (equal rtn "rt_b_string_find")
          (equal rtn "rt_b_bytes_skip_ws") (equal rtn "rt_b_bytes_scan_atom")
@@ -94774,7 +94950,22 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
      "fix")
     ((or (equal rtn "rt_ffi_write_i64") (equal rtn "rt_ffi_write_u8") (equal rtn "rt_ffi_write_f64"))
      (list "tag" 7))
-    ((equal rtn "rt_ffi_read_i64_vec") (list "kind" "i64-vec"))
+    ((or (equal rtn "rt_ffi_read_i64_vec") (equal rtn "rt_b_i64_vec_make")
+         (equal rtn "rt_b_i64_vec_from_list") (equal rtn "rt_b_i64_vec_set")
+         (equal rtn "rt_fbip_i64_vec_set"))
+     (list "kind" "i64-vec"))
+    ((or (equal rtn "rt_b_i32_vec_make") (equal rtn "rt_b_i32_vec_from_list")
+         (equal rtn "rt_b_i32_vec_set") (equal rtn "rt_fbip_i32_vec_set")
+         (equal rtn "rt_b_i32_vec_add"))
+     (list "kind" "i32-vec"))
+    ((or (equal rtn "rt_b_f32_vec_make") (equal rtn "rt_b_f32_vec_from_list")
+         (equal rtn "rt_b_f32_vec_set") (equal rtn "rt_fbip_f32_vec_set")
+         (equal rtn "rt_b_f32_vec_add") (equal rtn "rt_b_f32_vec_scale"))
+     (list "kind" "f32-vec"))
+    ((or (equal rtn "rt_b_u8_vec_make") (equal rtn "rt_b_u8_vec_from_list")
+         (equal rtn "rt_b_u8_vec_set") (equal rtn "rt_fbip_u8_vec_set")
+         (equal rtn "rt_b_u8_vec_copy_str") (equal rtn "rt_fbip_u8_vec_copy_str"))
+     (list "kind" "u8-vec"))
     ((or (equal rtn "rt_b_make_map") (equal rtn "rt_b_map_put")
          (equal rtn "rt_fbip_map_put") (equal rtn "rt_b_map_from_pairs")
          (equal rtn "rt_b_map_merge") (equal rtn "rt_b_map_del"))
@@ -106847,7 +107038,10 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (raw-args (xa-air-inst-args ins))
          (def-vids (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil))
          (attrs (xa-air-inst-attrs ins))
-         (call-p (xa-air-v-any-call-op-p opstr))
+         (in-nurs-p (and x64-p (equal opstr "call.rt")
+                         (equal (xa-air-v-callee-name raw-args) "rt_w1d_in_nursery")
+                         (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
+         (call-p (and (not in-nurs-p) (xa-air-v-any-call-op-p opstr)))
          (ext-call-p (equal opstr "call.ext"))
          (ext-raw-p (equal opstr "call.ext.raw"))
          (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
@@ -106867,7 +107061,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                           catch-enter-p
                           catch-exit-p
                           (xa-air-ra-bridge-is-h-gc-op-p opstr)))
-         (flag-def-p (xa-air-ra-bridge-is-flag-def-op-p opstr))
+         (flag-def-p (or in-nurs-p (xa-air-ra-bridge-is-flag-def-op-p opstr)))
          (flag-use-p (equal opstr "l.select"))
          (f0 (if safepoint-p 1 0))
          (f1 (if call-p (fxor f0 2) f0))
@@ -106888,6 +107082,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
               (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-root target)))
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
+             (in-nurs-p (list "r10"))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))
@@ -117470,15 +117665,19 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (xa-air-ra-mk-minst opstr uses defs nil 0)))
       (t
        (let* ((attrs (xa-air-inst-attrs ins))
-              (call-p (if (fx= c0 99)
-                        (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
-                            (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-                        (equal opstr "h.mv.call")))
-              (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
               (rt-call-p (and (fx= c0 99) (equal opstr "call.rt")))
               (ext-call-p (and (fx= c0 99) (equal opstr "call.ext")))
               (ext-raw-p (and (fx= c0 99) (equal opstr "call.ext.raw")))
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
+              (in-nurs-p (and rt-call-p (equal rt-callee "rt_w1d_in_nursery")
+                              (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
+              (call-p (if in-nurs-p
+                        nil
+                        (if (fx= c0 99)
+                          (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
+                              (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+                          (equal opstr "h.mv.call"))))
+              (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
               (rt-gc-p (if (null rt-callee) t (not (xa-be-x64-rt-nogc-p rt-callee))))
               (nogc-call-p
                 (or ext-raw-p
@@ -117505,7 +117704,8 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                                (and (fx= c0 104) (xa-air-ra-bridge-is-h-gc-op-p opstr))))
               (f0 (if safepoint-p 1 0))
               (f1 (if call-p (fxor f0 2) f0))
-              (f4 (if arena-enter-p (fxor f1 16) f1))
+              (f2 (if in-nurs-p (fxor f1 4) f1))
+              (f4 (if arena-enter-p (fxor f2 16) f2))
               (f5 (if arena-exit-p (fxor f4 32) f4))
               (f6 (if catch-enter-p (fxor f5 64) f5))
               (flags (if catch-exit-p (fxor f6 128) f6))
@@ -117513,6 +117713,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
                 (cond
                   (ext-call-p (append all-caller-clobs (xa-air-ra-tgt-root target)))
                   ((or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs)
+                  (in-nurs-p (list "r10"))
                   (t nil)))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
@@ -119170,13 +119371,17 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (->> st
            (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
            (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op bg ig 11) (list sib-op bg ig 11 disp-val))))))
-      (let* ((areg (xa-be-x64-pick-gpr-temp (if (fx>= vg 0) (list vg) nil)))
-             (tmp0 (xa-be-x64-fr-tmp0 fr)))
+      (if (and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx>= (xa-be-x64-op-xmm-id v-xloc) 0))
         (->> st
-          (xa-be-x64-emit (list 3 5 tmp0 areg))
-          (xa-be-x64-emit-idx-addr-clean areg op-base op-idx op-sc op-disp loc-map vmap fr data-map)
-          (xa-be-x64-store-to-mem mty areg 0 op-val nil loc-map vmap fr data-map)
-          (xa-be-x64-emit (list 2 areg 5 tmp0)))))))
+          (xa-be-x64-emit-idx-addr-clean 11 op-base op-idx op-sc op-disp loc-map vmap fr data-map)
+          (xa-be-x64-store-to-mem mty 11 0 op-val nil loc-map vmap fr data-map))
+        (let* ((areg (xa-be-x64-pick-gpr-temp (if (fx>= vg 0) (list vg) nil)))
+               (tmp0 (xa-be-x64-fr-tmp0 fr)))
+          (->> st
+            (xa-be-x64-emit (list 3 5 tmp0 areg))
+            (xa-be-x64-emit-idx-addr-clean areg op-base op-idx op-sc op-disp loc-map vmap fr data-map)
+            (xa-be-x64-store-to-mem mty areg 0 op-val nil loc-map vmap fr data-map)
+            (xa-be-x64-emit (list 2 areg 5 tmp0))))))))
 
 ;; Lower l.store.wb: store the value, fast-skip fixnums/nil and nursery-only writes with no
 ;; active arena, and call rt_rem_slot only for old-gen or arena-active heap pointer writes.
@@ -120027,6 +120232,35 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (xa-be-x64-emit-recv-results dsts loc-map vmap fr))))))
 
 ;; Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
+;; Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
+;; `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
+;; `obj <u r13` (pinned heap limit == nursery-end) using only clean TC slots
+;; (`xav-tc-clean-p`) and scratch regs r10/r11 (zero call, zero XMM/GPR spills).
+(def- xa-be-x64-emit-in-nursery (d0 op-obj loc-map vmap fr data-map st)
+  (let* ((dloc (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr))
+         (dg (xa-be-x64-op-gpr-id dloc))
+         (rd (if (fx>= dg 0) dg 11))
+         (lno-r (xa-be-x64-new-lbl ".Linn_" st))
+         (lno (car lno-r))
+         (ldn-r (xa-be-x64-new-lbl ".Lind_" (cdr lno-r)))
+         (ldn (car ldn-r)))
+    (->> (cdr ldn-r)
+      (xa-be-x64-load-op-gpr op-obj 11 loc-map vmap fr nil data-map)
+      (xa-be-x64-emit (list 70 10 16))
+      (xa-be-x64-emit (list 22 11 10))
+      (xa-be-x64-emit (list 5 "b" lno))
+      (xa-be-x64-emit (list 70 10 65488))
+      (xa-be-x64-emit (list 22 11 10))
+      (xa-be-x64-emit (list 5 "b" lno))
+      (xa-be-x64-emit (list 22 11 13))
+      (xa-be-x64-emit (list 5 "ae" lno))
+      (xa-be-x64-emit (list 4 rd 1))
+      (xa-be-x64-emit (list 7 ldn))
+      (xa-be-x64-emit (list 0 lno))
+      (xa-be-x64-emit (list 4 rd 0))
+      (xa-be-x64-emit (list 0 ldn))
+      (xa-be-x64-store-gpr dloc rd))))
+
 (def xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((rt-name (xa-air-v-callee-name args))
          (cargs (cdr args))
@@ -120034,23 +120268,27 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
          (st0 (if (fx> (xa-list-len dsts) 1)
                 (xa-be-x64-emit (list 150 224 0) st)
                 st)))
-    (if var-p
-      (let* ((argc (xa-list-len cargs))
-             (st1 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))
-        (->>
-          (->> st1
-            (xa-be-x64-emit (list 4 7 argc))
-            (xa-be-x64-emit
-              (if (fx= argc 0)
-                (list 4 6 0)
-                (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
-            (xa-be-x64-emit (list 9 rt-name)))
-          (xa-be-x64-scrub-stage-slots argc fr)
-          (xa-be-x64-emit-recv-results dsts loc-map vmap fr)))
-      (let ((st1 (->> st0
-                   (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
-                   (xa-be-x64-emit (list 9 rt-name)))))
-        (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1)))))
+    (cond
+      ((and (equal rt-name "rt_w1d_in_nursery") (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1))
+       (xa-be-x64-emit-in-nursery (car dsts) (car cargs) loc-map vmap fr data-map st0))
+      (var-p
+       (let* ((argc (xa-list-len cargs))
+              (st1 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))
+         (->>
+           (->> st1
+             (xa-be-x64-emit (list 4 7 argc))
+             (xa-be-x64-emit
+               (if (fx= argc 0)
+                 (list 4 6 0)
+                 (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
+             (xa-be-x64-emit (list 9 rt-name)))
+           (xa-be-x64-scrub-stage-slots argc fr)
+           (xa-be-x64-emit-recv-results dsts loc-map vmap fr))))
+      (t
+       (let ((st1 (->> st0
+                    (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
+                    (xa-be-x64-emit (list 9 rt-name)))))
+         (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1))))))
 
 ;; Count GPR and FP arguments for C-ABI call.ext / call.ext.raw, returning (cons ngpr nfp).
 (def xa-be-x64-count-c-args (cargs valtbl ng nf)
