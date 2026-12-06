@@ -99,7 +99,7 @@
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
-                    (tgt (if (and truth (symbolp (car args))) (xa-typ-scalar-pred-target name) nil)))
+                    (tgt (if (symbolp (car args)) (xa-typ-scalar-pred-fact name truth) nil)))
                (cond
                  ((not (or isnot tgt)) (xa-typ-f64-test-vars rem env funs mset acc))
                  ((and (not (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs)))
@@ -150,7 +150,7 @@
     (cons t env)
     (let* ((vn (car (car vars)))
            (tgt (cdr (car vars)))
-           (nt (xa-typ-pred-refine-one (xa-sb-get-val vn env) tgt)))
+           (nt (xa-typ-pred-refine-fact (xa-sb-get-val vn env) tgt)))
       (if (eq nt 'dead)
         nil
         (xa-typ-f64-refine (cdr vars) (xa-avl-put vn nt env))))))

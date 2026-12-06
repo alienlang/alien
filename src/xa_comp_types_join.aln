@@ -826,7 +826,7 @@
                        (let* ((cur (xa-gtyp-deref (cdr hit) (car dyn)))
                               (is-std-pvecp (and (equal rhn "pvecp") (null (xa-avl-get "pvecp" (car env)))
                                                  (or (null (vec-ref state 13)) (null (xa-sb-get-val " ?user_std:pvecp" (vec-ref state 3))))))
-                              (bi-res (if (or (xa-gtyp-unshadowed-bi-p rhn env state) is-std-pvecp) (xa-gtyp-narrow-pred-type bn cur truth) nil)))
+                              (bi-res (if (or (xa-gtyp-unshadowed-bi-p rhn env state) is-std-pvecp) (xa-gtyp-narrow-pred-num bn cur truth) nil)))
                          (if (not (null bi-res))
                            (xa-gtyp-narrow-env-loop rem (xa-gtyp-env-put vnm (cdr bi-res) env) state dyn)
                            (let ((rlen (len rhn)))
