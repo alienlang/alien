@@ -20,85 +20,85 @@
   <text x="36.0" y="108.0" font-size="12.5" font-weight="700" fill="#1f2328">W1: Dynamic JSON API (req/s)</text>
   <text x="36.0" y="123.0" font-size="10" fill="#57606a">64 clients x 500 reqs · Linear · Higher is better</text>
   <text x="36.0" y="144.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienWeb</text>
-  <text x="390.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">501.7k req/s</text>
+  <text x="390.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">474.6k req/s</text>
   <rect x="36.0" y="149.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="149.5" width="330.8" height="10.0" rx="3" fill="#0f766e"/>
+  <rect x="36.0" y="149.5" width="298.7" height="10.0" rx="3" fill="#0f766e"/>
   <text x="36.0" y="176.0" font-size="10.6" font-weight="600" fill="#57606a">C (-O3 epoll)</text>
-  <text x="390.0" y="176.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">536.9k req/s</text>
+  <text x="390.0" y="176.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">562.5k req/s</text>
   <rect x="36.0" y="181.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="181.5" width="354.0" height="10.0" rx="3" fill="#475569"/>
   <text x="36.0" y="208.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
-  <text x="390.0" y="208.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">219.9k req/s</text>
+  <text x="390.0" y="208.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">215.2k req/s</text>
   <rect x="36.0" y="213.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="213.5" width="145.0" height="10.0" rx="3" fill="#0284c7"/>
+  <rect x="36.0" y="213.5" width="135.4" height="10.0" rx="3" fill="#0284c7"/>
   <text x="36.0" y="240.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="390.0" y="240.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">158.7k req/s</text>
+  <text x="390.0" y="240.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">129.5k req/s</text>
   <rect x="36.0" y="245.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="245.5" width="104.6" height="10.0" rx="3" fill="#16a34a"/>
+  <rect x="36.0" y="245.5" width="81.5" height="10.0" rx="3" fill="#16a34a"/>
   <rect x="36.0" y="268.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="213.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.28x Go · 3.16x Node.js · 93% of C</text>
+  <text x="213.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.21x Go · 3.66x Node.js · 84% of C</text>
   <rect x="416.0" y="86.0" width="382.0" height="212.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="430.0" y="108.0" font-size="12.5" font-weight="700" fill="#1f2328">W3: Typed Binary RPC (RPC/s)</text>
   <text x="430.0" y="123.0" font-size="10" fill="#57606a">32 clients x 1,000 ALNR v1 · Linear · Higher is better</text>
   <text x="430.0" y="144.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienWeb</text>
-  <text x="784.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">603.6k RPC/s</text>
+  <text x="784.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">574.8k RPC/s</text>
   <rect x="430.0" y="149.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
   <rect x="430.0" y="149.5" width="354.0" height="10.0" rx="3" fill="#0f766e"/>
   <text x="430.0" y="176.0" font-size="10.6" font-weight="600" fill="#57606a">C (-O3 epoll)</text>
-  <text x="784.0" y="176.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">596.8k RPC/s</text>
+  <text x="784.0" y="176.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">552.4k RPC/s</text>
   <rect x="430.0" y="181.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="430.0" y="181.5" width="350.0" height="10.0" rx="3" fill="#475569"/>
+  <rect x="430.0" y="181.5" width="340.2" height="10.0" rx="3" fill="#475569"/>
   <text x="430.0" y="208.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
-  <text x="784.0" y="208.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">526.0k RPC/s</text>
+  <text x="784.0" y="208.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">489.4k RPC/s</text>
   <rect x="430.0" y="213.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="430.0" y="213.5" width="308.5" height="10.0" rx="3" fill="#0284c7"/>
+  <rect x="430.0" y="213.5" width="301.4" height="10.0" rx="3" fill="#0284c7"/>
   <text x="430.0" y="240.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="784.0" y="240.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">321.2k RPC/s</text>
+  <text x="784.0" y="240.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">253.3k RPC/s</text>
   <rect x="430.0" y="245.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="430.0" y="245.5" width="188.3" height="10.0" rx="3" fill="#16a34a"/>
+  <rect x="430.0" y="245.5" width="156.0" height="10.0" rx="3" fill="#16a34a"/>
   <rect x="430.0" y="268.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="607.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.15x Go · 1.88x Node.js · 101% of C</text>
+  <text x="607.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.17x Go · 2.27x Node.js · 104% of C</text>
   <rect x="22.0" y="312.0" width="382.0" height="212.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="36.0" y="334.0" font-size="12.5" font-weight="700" fill="#1f2328">W4: Escaped SSR HTML (pages/s)</text>
   <text x="36.0" y="349.0" font-size="10" fill="#57606a">32 clients x 100 tables (N64) · Linear · Higher is better</text>
   <text x="36.0" y="370.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienWeb</text>
-  <text x="390.0" y="370.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">87.1k pages/s</text>
+  <text x="390.0" y="370.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">110.4k pages/s</text>
   <rect x="36.0" y="375.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="375.5" width="354.0" height="10.0" rx="3" fill="#0f766e"/>
   <text x="36.0" y="402.0" font-size="10.6" font-weight="600" fill="#57606a">C (-O3 epoll)</text>
-  <text x="390.0" y="402.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">83.6k pages/s</text>
+  <text x="390.0" y="402.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">90.0k pages/s</text>
   <rect x="36.0" y="407.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="407.5" width="339.8" height="10.0" rx="3" fill="#475569"/>
+  <rect x="36.0" y="407.5" width="288.5" height="10.0" rx="3" fill="#475569"/>
   <text x="36.0" y="434.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
-  <text x="390.0" y="434.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">6.7k pages/s</text>
+  <text x="390.0" y="434.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">6.1k pages/s</text>
   <rect x="36.0" y="439.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="439.5" width="27.1" height="10.0" rx="3" fill="#0284c7"/>
+  <rect x="36.0" y="439.5" width="19.7" height="10.0" rx="3" fill="#0284c7"/>
   <text x="36.0" y="466.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="390.0" y="466.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">20.0k pages/s</text>
+  <text x="390.0" y="466.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">15.0k pages/s</text>
   <rect x="36.0" y="471.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="471.5" width="81.3" height="10.0" rx="3" fill="#16a34a"/>
+  <rect x="36.0" y="471.5" width="48.3" height="10.0" rx="3" fill="#16a34a"/>
   <rect x="36.0" y="494.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="213.0" y="508.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">13x Go · 4.36x Node.js · 104% of C</text>
+  <text x="213.0" y="508.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">18x Go · 7.34x Node.js · 123% of C</text>
   <rect x="416.0" y="312.0" width="382.0" height="212.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="430.0" y="334.0" font-size="12.5" font-weight="700" fill="#1f2328">W8a: HTTP + 10k KV (req/s)</text>
   <text x="430.0" y="349.0" font-size="10" fill="#57606a">64 clients x 500 lookups · Linear · Higher is better</text>
   <text x="430.0" y="370.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienWeb</text>
-  <text x="784.0" y="370.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">561.6k req/s</text>
+  <text x="784.0" y="370.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">498.8k req/s</text>
   <rect x="430.0" y="375.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="430.0" y="375.5" width="305.7" height="10.0" rx="3" fill="#0f766e"/>
+  <rect x="430.0" y="375.5" width="313.8" height="10.0" rx="3" fill="#0f766e"/>
   <text x="430.0" y="402.0" font-size="10.6" font-weight="600" fill="#57606a">C (-O3 epoll)</text>
-  <text x="784.0" y="402.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">650.3k req/s</text>
+  <text x="784.0" y="402.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">562.8k req/s</text>
   <rect x="430.0" y="407.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
   <rect x="430.0" y="407.5" width="354.0" height="10.0" rx="3" fill="#475569"/>
   <text x="430.0" y="434.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
-  <text x="784.0" y="434.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">260.2k req/s</text>
+  <text x="784.0" y="434.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">223.0k req/s</text>
   <rect x="430.0" y="439.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="430.0" y="439.5" width="141.7" height="10.0" rx="3" fill="#0284c7"/>
+  <rect x="430.0" y="439.5" width="140.3" height="10.0" rx="3" fill="#0284c7"/>
   <text x="430.0" y="466.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="784.0" y="466.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">150.8k req/s</text>
+  <text x="784.0" y="466.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">126.5k req/s</text>
   <rect x="430.0" y="471.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="430.0" y="471.5" width="82.1" height="10.0" rx="3" fill="#16a34a"/>
+  <rect x="430.0" y="471.5" width="79.6" height="10.0" rx="3" fill="#16a34a"/>
   <rect x="430.0" y="494.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="607.0" y="508.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.16x Go · 3.72x Node.js · 86% of C</text>
-  <text x="22" y="544.0" font-size="9.2" fill="#6e7781">Source: bench/web/results.json · Linux x86-64 · W4 default 16 KiB: 53.8k pages/s (64% of C) · p50/p99 &amp; VmHWM RSS in bench/web/README.md</text>
+  <text x="607.0" y="508.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">2.24x Go · 3.94x Node.js · 89% of C</text>
+  <text x="22" y="544.0" font-size="9.2" fill="#6e7781">Source: bench/web/results.json · Linux x86-64 · W4 default 16 KiB: 86.4k pages/s (96% of C) · p50/p99 &amp; VmHWM RSS in bench/web/README.md</text>
 </svg>
