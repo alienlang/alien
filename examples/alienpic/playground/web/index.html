@@ -39,6 +39,10 @@
       <span>Live Reload</span>
     </label>
     <button type="button" id="pg-run-btn" class="pg-btn pg-btn-primary">Run / Reload (Ctrl+Enter)</button>
+    <div class="pg-os-toggle" role="group" aria-label="Device skin">
+      <button type="button" id="pg-os-ios" class="pg-os-btn pg-os-active" data-os="ios" aria-pressed="true">iOS 26</button>
+      <button type="button" id="pg-os-android" class="pg-os-btn" data-os="android" aria-pressed="false">Android 15</button>
+    </div>
     <button type="button" id="pg-viewport-btn" class="pg-btn">Full Width</button>
     <button type="button" id="pg-reset-db-btn" class="pg-btn pg-btn-danger">Reset DB</button>
   </div>
@@ -78,8 +82,16 @@
 
   <section class="pg-preview-pane">
     <div class="pg-preview-stage" id="pg-preview-stage">
-      <div class="pg-phone-shell" id="pg-phone-shell">
-        <div id="app" class="pg-app-mount"></div>
+      <div class="pg-phone-shell" id="pg-phone-shell" data-am-platform="ios">
+        <div class="pg-dev-sb" aria-hidden="true">
+          <span>9:41</span>
+          <span class="pg-dev-cut"></span>
+          <span>5G 100%</span>
+        </div>
+        <div class="pg-dev-screen">
+          <div id="app" class="pg-app-mount" data-am-platform="ios"></div>
+        </div>
+        <div class="pg-dev-home" aria-hidden="true"><span class="pg-dev-ind"></span></div>
       </div>
     </div>
 

@@ -1,125 +1,111 @@
-// examples/alienpic/web/alienpic_web.mjs -- AlienPic Web & GitHub Pages PWA entrypoint.
-// Zero inline JS/CSS, zero innerHTML, Profile B <meta> CSP compatible, registers the
-// "alienpic.world_card" DOM native view and wires AM_EFF_TIMER / AM_EFF_HAPTIC.
 import { AlienWebHost } from "./am_web_host.mjs";
 import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
 
 const meta = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
+const mkEl = (d, t, c, tx) => { const e = d.createElement(t); if (c) e.className = c; if (tx !== undefined) e.textContent = tx; return e; };
 
-function mkEl(doc, tag, cls, text) {
-  const el = doc.createElement(tag);
-  if (cls) el.className = cls;
-  if (text !== undefined) el.textContent = text;
-  return el;
-}
-
-/** Native DOM view factory for AM_VIEW_NATIVE kind = "alienpic.world_card". */
 export function createWorldCardFactory(doc = document) {
   return {
-    create(_kind, ctx) {
-      const root = mkEl(doc, "div", "ap-wc");
-      const top = mkEl(doc, "div", "ap-wc-top");
-      const titles = mkEl(doc, "div", "ap-wc-titles");
-      const hTitle = mkEl(doc, "div", "ap-wc-title");
-      const hSub = mkEl(doc, "div", "ap-wc-sub");
-      titles.append(hTitle, hSub);
-      const saveBtn = mkEl(doc, "button", "ap-wc-btn", "Save");
-      saveBtn.type = "button";
-      top.append(titles, saveBtn);
-      const pills = mkEl(doc, "div", "ap-wc-pills");
-      const mkPill = (lbl) => {
-        const p = mkEl(doc, "div", "ap-wc-pill");
-        const k = mkEl(doc, "span", "ap-wc-k", lbl);
-        const v = mkEl(doc, "span", "ap-wc-v");
-        p.append(k, v);
-        pills.append(p);
-        return v;
-      };
-      const vGrav = mkPill("Gravity");
-      const vAtmo = mkPill("Atmo");
-      const vLikes = mkPill("Likes");
-      root.append(top, pills);
-      let postId = 0, saved = false;
-      saveBtn.addEventListener("click", (ev) => {
-        ctx.emitEvent(1, postId, 0, JSON.stringify({ bookmarked: saved ? "0" : "1" }), ev);
-      }, { signal: ctx.signal });
+    create(_k, ctx) {
+      const root = mkEl(doc, "div", "ap-wc"), top = mkEl(doc, "div", "ap-wc-top"), tt = mkEl(doc, "div");
+      const hT = mkEl(doc, "div", "ap-wc-title"), hS = mkEl(doc, "div", "ap-wc-sub"), sb = mkEl(doc, "button", "ap-wc-btn", "Save");
+      const pl = mkEl(doc, "div", "ap-wc-pills");
+      sb.type = "button"; tt.append(hT, hS); top.append(tt, sb);
+      const mp = (l) => { const p = mkEl(doc, "div", "ap-wc-pill"), v = mkEl(doc, "span", "ap-wc-v"); p.append(mkEl(doc, "span", "ap-wc-k", l), v); pl.append(p); return v; };
+      const [vG, vA, vL] = ["Gravity", "Atmo", "Likes"].map(mp);
+      root.append(top, pl);
+      let pid = 0, sv = false;
+      sb.addEventListener("click", (ev) => ctx.emitEvent(1, pid, 0, JSON.stringify({ bookmarked: sv ? "0" : "1" }), ev), { signal: ctx.signal });
       return {
         el: root,
         updateConfig(cfg) {
-          const m = scanFlatJson(cfg);
-          if (!m) return;
-          postId = (parseInt(m.get("post_id") || "0", 10) | 0);
-          saved = m.get("bookmarked") === "1";
-          hTitle.textContent = m.get("world") || "Alien World";
-          hSub.textContent = (m.get("author") || "@explorer") + " \u00b7 Web Native Bridge";
-          vGrav.textContent = m.get("gravity") || "--";
-          vAtmo.textContent = m.get("atmosphere") || "--";
-          vLikes.textContent = m.get("likes") || "0";
-          saveBtn.textContent = saved ? "Saved" : "Save";
-          saveBtn.className = saved ? "ap-wc-btn ap-wc-saved" : "ap-wc-btn";
+          const m = scanFlatJson(cfg); if (!m) return;
+          pid = parseInt(m.get("post_id") || "0", 10) | 0; sv = m.get("bookmarked") === "1";
+          hT.textContent = m.get("world") || "Alien World";
+          hS.textContent = (m.get("author") || "@explorer") + " \u00b7 Web Native Bridge";
+          vG.textContent = m.get("gravity") || "--"; vA.textContent = m.get("atmosphere") || "--"; vL.textContent = m.get("likes") || "0";
+          sb.textContent = sv ? "Saved" : "Save"; sb.className = sv ? "ap-wc-btn ap-wc-saved" : "ap-wc-btn";
         },
-        setFrame(w, h) {
-          root.style.width = w + "px";
-          root.style.height = h + "px";
-        },
-        destroy() {
-          root.replaceChildren();
-        },
+        setFrame(w, h) { root.style.width = w + "px"; root.style.height = h + "px"; },
+        destroy() { root.replaceChildren(); },
       };
     },
   };
 }
 
-const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const ALIENPIC_POLICY_MASK = 1 | 4 | 32; // AM_CAP_TIMER | AM_CAP_HAPTIC | AM_CAP_NATIVE
-
-/** Construct and configure AlienPic's AlienWebHost (shared by browser boot and tests). */
+const SAFE = /^[A-Za-z0-9_-]{1,64}$/;
 export function createAlienPicHost({ wasm, mount, win = window, doc = document, navigator: nav = win.navigator,
   history = win.history, assetBase = "./assets/", measurer, raf, timers, now } = {}) {
+  if (mount) {
+    mount.amHook = (n, r) => {
+      if (n.s[104] === "chrome:root" && n.p[1]) mount.dataset.amSurface = (n.p[1] >>> 24) < 80 ? "dark" : "light";
+      if (n.kind !== 7 || !n.s[102]?.startsWith("icon:")) return r.el;
+      let el = r.el;
+      if (el.tagName === "IMG") {
+        const sp = mkEl(doc, "span"); sp.style.position = "absolute"; sp.dataset.amId = n.id;
+        el.parentNode?.insertBefore ? el.parentNode.insertBefore(sp, el) : el.parentNode?.appendChild(sp);
+        el.remove?.(); el = r.el = r.box = sp;
+      }
+      el.dataset.amIcon = n.s[102].slice(5);
+      return el;
+    };
+  }
   const reg = installStandardServices(new AlienWebNativeRegistry(), { navigator: nav, document: doc });
   reg.registerView("alienpic.world_card", createWorldCardFactory(doc));
-  const pendingTimers = new Set();
-  const clearT = timers?.clearTimeout || clearTimeout;
+  const pt = new Set(), clr = timers?.clearTimeout || clearTimeout;
   const host = new AlienWebHost({
     wasm, mount, win, doc, navigator: nav, history, measurer, raf, timers, now,
-    profile: 2, policy: ALIENPIC_POLICY_MASK, tier: 2, registry: reg,
-    assetUrl: (id) => (SAFE_ASSET_RE.test(id) ? assetBase + id + ".jpg" : ""),
+    profile: 2, policy: 37, tier: 2, registry: reg,
+    assetUrl: (id) => (SAFE.test(id) ? assetBase + id + ".jpg" : ""),
     effects: {
-      1(payload, ctx) {
-        const ms = Math.max(0, Math.min(60000, parseInt(payload, 10) || 0));
-        const t = (timers?.setTimeout || setTimeout)(() => {
-          pendingTimers.delete(t);
-          if (host.state === "READY") host.enqueue({ kind: 8, arg1: ctx.id, arg3: ctx.codeEpoch });
-        }, ms);
-        pendingTimers.add(t);
+      1(p, ctx) {
+        const t = (timers?.setTimeout || setTimeout)(() => { pt.delete(t); if (host.state === "READY") host.enqueue({ kind: 8, arg1: ctx.id, arg3: ctx.codeEpoch }); }, Math.max(0, Math.min(60000, parseInt(p, 10) || 0)));
+        pt.add(t);
       },
-      3() { try { nav?.vibrate?.(12); } catch { /* ignore */ } },
+      3() { try { nav?.vibrate?.(12); } catch {} },
     },
   });
-  const origDestroy = host.destroy.bind(host);
-  host.destroy = () => {
-    for (const t of pendingTimers) clearT(t);
-    pendingTimers.clear();
-    origDestroy();
-  };
+  const od = host.destroy.bind(host);
+  host.destroy = () => { for (const t of pt) clr(t); pt.clear(); od(); };
   return host;
 }
 
-async function fetchBytes(url) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${url}`);
-  return r.arrayBuffer();
+const fetchBytes = (u) => fetch(u).then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); });
+
+export function installDeviceShell({ doc = document, win = window, mount, onSwitch } = {}) {
+  if (!mount || !doc.body || doc.getElementById("ap-stage")) return null;
+  const st = mkEl(doc, "div", "ap-s"), bar = mkEl(doc, "div", "ap-bar"), dev = mkEl(doc, "div", "ap-dev");
+  const sb = mkEl(doc, "div", "ap-sb"), scr = mkEl(doc, "div", "ap-scr"), hm = mkEl(doc, "div", "ap-hm");
+  st.id = "ap-stage";
+  sb.append(mkEl(doc, "span", "", "9:41"), mkEl(doc, "span", "ap-cut"), mkEl(doc, "span", "", "5G"));
+  hm.appendChild(mkEl(doc, "span", "ap-ind"));
+  (mount.parentNode || doc.body).appendChild(st);
+  scr.appendChild(mount); dev.append(sb, scr, hm); st.append(bar, dev);
+  const bs = [];
+  const setMode = (mode) => {
+    const m = mode === "android" || mode === "full" ? mode : "ios";
+    st.className = "ap-s ap-" + m.slice(0, 2);
+    st.dataset.amPlatform = m;
+    mount.dataset.amPlatform = m === "full" ? "ios" : m;
+    for (const b of bs) { const on = b.dataset.os === m; b.className = on ? "ap-sw ap-sw-on" : "ap-sw"; b.setAttribute("aria-pressed", String(on)); }
+    onSwitch?.(m);
+  };
+  for (const [k, l] of [["ios", "iOS 26"], ["android", "Android 15"], ["full", "Full"]]) {
+    const b = mkEl(doc, "button", "ap-sw", l); b.type = "button"; b.dataset.os = k;
+    b.addEventListener("click", () => setMode(k)); bar.appendChild(b); bs.push(b);
+  }
+  setMode(/[?&]os=(ios|android|full)(?:&|$)/.exec(win.location?.search || "")?.[1] || ((win.innerWidth || 900) < 520 ? "full" : "ios"));
+  return { stage: st, dev, setMode };
 }
 
 export async function bootAlienPic() {
-  const doc = document, win = window;
-  const wasmUrl = meta("alienpic-wasm"), ambcUrl = meta("alienpic-ambc"), assets = meta("alienpic-assets");
-  if (!wasmUrl || !ambcUrl) return null;
-  const [mod, bc] = await Promise.all([
-    fetchBytes(wasmUrl).then((b) => WebAssembly.instantiate(b, {})),
-    fetchBytes(ambcUrl),
-  ]);
-  const host = createAlienPicHost({ wasm: mod.instance, mount: doc.getElementById("app"), assetBase: assets });
+  const doc = document, win = window, wu = meta("alienpic-wasm"), au = meta("alienpic-ambc"), as = meta("alienpic-assets");
+  if (!wu || !au) return null;
+  const [mod, bc] = await Promise.all([fetchBytes(wu).then((b) => WebAssembly.instantiate(b, {})), fetchBytes(au)]);
+  const mount = doc.getElementById("app");
+  let host = null;
+  installDeviceShell({ doc, win, mount, onSwitch: () => host?.viewport() });
+  host = createAlienPicHost({ wasm: mod.instance, mount, assetBase: as });
   win.addEventListener("resize", () => host.viewport());
   win.addEventListener("popstate", (e) => host.modal?.pop(e));
   win.addEventListener("pageshow", (e) => e.persisted && host.modal?.resume());
@@ -129,19 +115,17 @@ export async function bootAlienPic() {
   } else if (navigator.serviceWorker) {
     const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./" }), sw = navigator.serviceWorker;
     sw.ready.then((r) => r.active?.postMessage({ type: "ALIEN_PIN_GEN", gen: meta("alien-gen") }));
-    const banner = () => {
+    const bn = () => {
       if (!reg.waiting || doc.getElementById("aw-update")) return;
-      const b = mkEl(doc, "button", "ap-update", "Update available \u2014 Reload");
+      const b = mkEl(doc, "button", "ap-update", "Update available - Reload");
       b.id = "aw-update";
       b.onclick = () => { sw.oncontrollerchange = () => location.reload(); reg.waiting.postMessage({ type: "ALIEN_ACTIVATE_UPDATE" }); };
       doc.body.appendChild(b);
     };
-    banner();
-    reg.onupdatefound = () => reg.installing?.addEventListener("statechange", banner);
+    bn();
+    reg.onupdatefound = () => reg.installing?.addEventListener("statechange", bn);
   }
   return host;
 }
 
-if (typeof document !== "undefined" && meta("alienpic-wasm")) {
-  bootAlienPic().catch((e) => console.error("alienpic boot", e));
-}
+if (typeof document !== "undefined" && meta("alienpic-wasm")) bootAlienPic().catch((e) => console.error("alienpic boot", e));

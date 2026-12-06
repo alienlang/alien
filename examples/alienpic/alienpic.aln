@@ -114,8 +114,8 @@
 
 (def pal ((dk i64)) -> (vec i64)
   (if (= dk 1)
-    (vec 185273343 253176575 353835263 -1 -1768443905 505294079)
-    (vec -235537921 1330046463 -1 253176575 1685359615 -488050433)))
+    (vec 185274367 336861439 319951615 -1 -1801209601 640036095)
+    (vec -218959873 -84214529 -1 253176575 1685359615 -336860161)))
 
 (def fmt-sc ((sc i64)) -> str
   (let ((t10 (/ (* sc 10) 256)))
@@ -264,8 +264,13 @@
 
 (def chip ((fw i64) (pl (vec i64)) (w i64))
   (let ((a (= fw w)))
-    (btn (+ 4 w) (if a 343998719 (vec-get pl 5)) (if a -1 (vec-get pl 3))
+    (btn (+ 4 w) (if a 9828095 (vec-get pl 5)) (if a -1 (vec-get pl 3))
          (if (< w 0) "All" (w-name w)) (+ w 4))))
+
+(def nav-tab ((k i64) (nm str) (act bool) (fg i64) (hid i64))
+  (v-node 7 k (vec (make-prop 2 fg) (make-prop 102 nm)
+                   (make-prop 104 (if act "chrome:tab_active" "")))
+    (vec (make-bind 2 hid)) nil (rs 448 80) nil))
 
 (def cm-card ((k i64) (u i64) (body str) (pl (vec i64)))
   (v-node 2 k (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 160)) nil
@@ -331,8 +336,8 @@
                         (str-cat "\",\"post_id\":\"" (str-cat (int->str pid) "\"}"))))))))))))))
     (v-node 1 90 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)) nil
       (vec
-        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1))) nil
-          (vec (btn 1 505294079 -1 "Back" 20)
+        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+          (vec (btn 1 (vec-get pl 5) fg "Back" 20)
                (av-img 2 u 480)
                (btn 3 card fg (str-cat (u-name u) (str-cat " " (u-handle u))) (+ 50 u))
                (btn 4 card fg (str-cat "Reset " (fmt-sc (vec-get l 1))) 27))
@@ -369,10 +374,10 @@
          (fcnt (+ (+ 1240 (* u 187)) (if fol 1 0))))
     (v-node 1 95 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)) nil
       (vec
-        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1))) nil
-          (vec (btn 1 505294079 -1 "Back" 20)
-               (tx 2 -1 288 (str-cat (u-name u) (str-cat " · " (w-name w))))
-               (btn 3 (if fol 505294079 343998719) -1 (if fol "Following" "Follow") 40))
+        (v-node 2 1 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+          (vec (btn 1 (vec-get pl 5) fg "Back" 20)
+               (tx 2 fg 288 (str-cat (u-name u) (str-cat " · " (w-name w))))
+               (btn 3 (if fol (vec-get pl 5) 9828095) (if fol fg -1) (if fol "Following" "Follow") 40))
           (rs 896 128) nil)
         (v-node 2 2 (vec (make-prop 1 card)) nil
           (vec (av-img 1 u 1152)
@@ -388,21 +393,27 @@
 (def view ((s State))
   (let* ((m (State-m s)) (dk (vec-get m 0)) (fw (vec-get m 1))
          (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8)) (pl (pal dk))
+         (fg (vec-get pl 3)) (mu (vec-get pl 4))
          (root
-           (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)) nil
+           (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 104 "chrome:root")) nil
              (vec
-               (v-node 2 2 (vec (make-prop 1 (vec-get pl 1))) nil
-                 (vec (tx 1 -1 320 "AlienPic")
-                      (btn 2 343998719 -1 (if (= (vec-get m 2) 1) "Syncing" "Refresh") 2)
-                      (btn 3 505294079 -1 (if (= dk 1) "Light" "Dark") 1))
-                 (rs 896 144) nil)
-               (v-node 2 3 (vec (make-prop 1 (vec-get pl 2))) nil
+               (v-node 2 2 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+                 (vec (tx 1 fg 320 "AlienPic")
+                      (btn 2 9828095 -1 (if (= (vec-get m 2) 1) "Syncing" "Refresh") 2)
+                      (btn 3 (vec-get pl 5) fg (if (= dk 1) "Light" "Dark") 1))
+                 (make-style -1 832 0 536870911 0 536870911 112 160 112 160 112 0 1 -1 1 3 255) nil)
+               (v-node 2 3 (vec (make-prop 1 (vec-get pl 0))) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
                  (rs 640 96) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
-                 nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5440 1 4 0 (vec-get m 3))))
+                 nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5600 1 4 0 (vec-get m 3)))
+               (v-node 2 5 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:tabbar")) nil
+                 (vec (nav-tab 1 "icon:feed" (< fw 0) (if (< fw 0) fg mu) 3)
+                      (nav-tab 2 "icon:worlds" (>= fw 0) (if (>= fw 0) fg mu) 5)
+                      (nav-tab 3 "icon:studio" nil mu 1))
+                 (make-style -1 768 0 536870911 0 536870911 64 128 64 128 0 0 1 -1 1 4 255) nil))
              (vs -1 0 0) nil)))
     (case nm
       (1 (view-tree root (make-present 1 1 "Photo" (render-photo s sp))))
@@ -413,37 +424,70 @@
                          (make-present 2 1 "Profile" (render-profile s pr))))
       (t root))))
 
-;; Virtualized row renderer shared by Main Feed (list-id 42) & Profile Photos (list-id 43)
+;; Editorial floating-card row renderer (photo-first non-Instagram layout) shared by Feed & Profile
 (def render-row ((s State) (list-id i64) (idx i64))
-  (let* ((m (State-m s)) (fw (vec-get m 1)) (pr (vec-get m 7))
-         (pid (if (= list-id 43) (+ (* idx 12) pr) (if (< fw 0) idx (+ (* idx 6) fw))))
-         (w (% pid 6)) (u (% pid 12)) (pl (pal (vec-get m 0)))
-         (p (State-xf s)) (act (= (vec-get p 0) pid))
-         (sc (if act (vec-get p 1) 256)) (ha (if (= (vec-get m 4) pid) (vec-get m 5) 0))
-         (hb (> ha 0)) (cm-n (+ 4 (mob-clamp (count-cm (State-cp s) pid 0) 0 2))))
-    (v-node 1 pid (vec (make-prop 1 (vec-get pl 2)) (make-prop 12 1)) nil
+  (let* ((m (State-m s))
+         (fw (vec-get m 1))
+         (pr (vec-get m 7))
+         (pid
+           (cond
+             ((= list-id 43) (+ (* idx 12) pr))
+             ((< fw 0) idx)
+             (t (+ (* idx 6) fw))))
+         (w (% pid 6))
+         (u (% pid 12))
+         (pl (pal (vec-get m 0)))
+         (p (State-xf s))
+         (act (= (vec-get p 0) pid))
+         (sc (if act (vec-get p 1) 256))
+         (ha (if (= (vec-get m 4) pid) (vec-get m 5) 0))
+         (hb (> ha 0))
+         (cm-n (+ 4 (mob-clamp (count-cm (State-cp s) pid 0) 0 2))))
+    (v-node 1
+      pid
+      (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 288) (make-prop 12 1)
+           (make-prop 104 "chrome:card"))
+      nil
       (vec
+        ;; Photo-first rounded hero frame
+        (v-node 3
+          2
+          (vec (make-prop 1 253176575) (make-prop 5 256) (make-prop 12 1))
+          (vec (make-bind 2 (+ 400000 pid)) (make-bind 15 (+ 300000 pid)) (make-bind 17 (+ 200000 pid)))
+          (vec (pimg 1 (% pid 240) p act 3680)
+            (v-node 1
+              2
+              (vec (make-prop 1 (if hb -197173505 253176536))
+                (make-prop 5 320)
+                (make-prop 8
+                  (cond
+                    (hb ha)
+                    ((> sc 260) 235)
+                    (t 0)))
+                (make-prop 23 (if hb 320 256))
+                (make-prop 27 320)
+                (make-prop 28 3)
+                (make-prop 104 "chrome:glass_pill"))
+              nil
+              (vec (tx 1 -1 256 (if hb "LIKED! +1" (str-cat "PINCH " (fmt-sc sc)))))
+              (rs 560 80)
+              nil))
+          (rs 3680 0)
+          nil)
+        ;; Editorial creator byline & catalog index below photo (non-Instagram order)
         (v-node 2 1 nil nil
-          (vec (av-img 1 u 480)
+          (vec (av-img 1 u 448)
                (btn 2 (vec-get pl 5) (vec-get pl 3)
                     (str-cat (u-name u) (str-cat " · " (w-name w))) (+ 50 u))
                (tx 3 (vec-get pl 4) 192
                    (str-cat (if (= (has-id (State-sv s) pid) 1) "* #" "#") (int->str pid))))
-          (rs 640 112) nil)
-        (v-node 3 2 (vec (make-prop 1 253176575) (make-prop 12 1))
-          (vec (make-bind 2 (+ 400000 pid)) (make-bind 15 (+ 300000 pid)) (make-bind 17 (+ 200000 pid)))
-          (vec (pimg 1 (% pid 240) p act 3680)
-               (v-node 1 2
-                 (vec (make-prop 1 (if hb -518174465 253176524)) (make-prop 5 320)
-                      (make-prop 8 (if hb ha (if (> sc 260) 235 0)))
-                      (make-prop 23 (if hb 320 256)) (make-prop 27 320) (make-prop 28 3))
-                 nil (vec (tx 1 -1 256 (if hb "LIKED! +1" (str-cat "PINCH " (fmt-sc sc)))))
-                 (rs 560 80) nil))
-          (rs 3680 0) nil)
+          (rs 608 96) nil)
+        ;; Tactile action pills
         (v-node 2 3 nil nil
           (vec (lk-btn 1 (State-lk s) pid pl)
                (btn 2 (vec-get pl 5) (vec-get pl 3)
                     (str-cat "💬 " (str-cat (int->str cm-n) " comments")) (+ 400000 pid))
-               (btn 3 343998719 -1 "View" (+ 400000 pid)))
-          (rs 768 112) nil))
-      (vs 5280 0 0) nil)))
+               (btn 3 9828095 -1 "View" (+ 400000 pid)))
+          (rs 688 96) nil))
+      (vs 5440 144 0)
+      nil)))
