@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R92 M1 for ADTs: module ma's macro-generated `(data my-t (my-v x))` defines the variant accessor `my-v-x`, which module
+;; mb's macro-generated `(def- my-v-x (v) 999)` silently replaced (main printed (999 999)).
+(module mk
+  (export defdt defhijack)
+  (defmacro defdt () '(data my-t (my-v x)))
+  (defmacro defhijack () '(def- my-v-x (v) 999)))
+
+(module ma (export a-get) (import mk) (defdt) (def a-get () (my-v-x (my-v 42))))
+(module mb (export b-get) (import mk) (defhijack) (def b-get () (my-v-x nil)))
+
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))

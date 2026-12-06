@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R92 L2 boundary: alias heads compare equal (`defun` is `def`, `defun-local` is `def-`) but visibility does not, so an
+;; exported `(def helper () 1)` and a local `(def- helper () 1)` from two modules still conflict.
+(module mk
+  (export defpub defpriv)
+  (defmacro defpub () '(def helper () 1))
+  (defmacro defpriv () '(def- helper () 1)))
+
+(module ma (export a-get) (import mk) (defpub) (def a-get () (helper)))
+(module mb (export b-get) (import mk) (defpriv) (def b-get () (helper)))
+
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))
