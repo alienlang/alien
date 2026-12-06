@@ -2957,6 +2957,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/control/run.aln",
 		"bench/wavelet/alien_arm.aln",
 		"bench/wavelet/run.aln",
+		"bench/nurbs/alien_arm.aln",
+		"bench/nurbs/run.aln",
 	}
 }
 
@@ -3240,6 +3242,9 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_control_edge_test.aln",
 		"tests/exp_wavelet_test.aln",
 		"tests/exp_wavelet_edge_test.aln",
+		"tests/exp_nurbs_test.aln",
+		"tests/exp_nurbs_edge_test.aln",
+		"tests/exp_nurbs_review_test.aln",
 	}
 }
 
