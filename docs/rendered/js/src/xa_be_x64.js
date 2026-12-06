@@ -4140,12 +4140,11 @@ function xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs, n
     );
     const f0 = (al_truthy(safepointP) ? 1n : 0n);
     const f1 = (al_truthy(callP) ? (f0 | 2n) : f0);
-    const f2 = (al_truthy(inNursP) ? (f1 | 4n) : f1);
-    const f4 = (al_truthy(arenaEnterP) ? (f2 | 16n) : f2);
+    const f4 = (al_truthy(arenaEnterP) ? (f1 | 16n) : f1);
     const f5 = (al_truthy(arenaExitP) ? (f4 | 32n) : f4);
     const f6 = (al_truthy(catchEnterP) ? (f5 | 64n) : f5);
     const flags = (al_truthy(catchExitP) ? (f6 | 128n) : f6);
-    const clobbers = (al_truthy(extCallP) ? append(allCallerClobs, xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? allCallerClobs : (al_truthy(inNursP) ? ["r10"] : null)));
+    const clobbers = (al_truthy(extCallP) ? append(allCallerClobs, xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? allCallerClobs : (al_truthy(inNursP) ? ["r10", "flags"] : null)));
     const varRtP = (al_truthy(rtCallP) ? ((!(rtCallee === null)) ? xaBeX64RtVariadicP(rtCallee) : null) : null);
     const fixedCallP = (al_truthy(callP) ? (al_bool((!al_truthy(cloCallP))) && al_bool((!al_truthy(varRtP)))) : null);
     const useArgs = (

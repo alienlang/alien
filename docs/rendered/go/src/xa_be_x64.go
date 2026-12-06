@@ -3934,8 +3934,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		)
 		f0 := func() any { if alTruthy(safepointP) { return 1 }; return 0 }()
 		f1 := func() any { if alTruthy(callP) { return (f0 | 2) }; return f0 }()
-		f2 := func() any { if alTruthy(inNursP) { return (f1 | 4) }; return f1 }()
-		f4 := func() any { if alTruthy(arenaEnterP) { return (f2 | 16) }; return f2 }()
+		f4 := func() any { if alTruthy(arenaEnterP) { return (f1 | 16) }; return f1 }()
 		f5 := func() any { if alTruthy(arenaExitP) { return (f4 | 32) }; return f4 }()
 		f6 := func() any { if alTruthy(catchEnterP) { return (f5 | 64) }; return f5 }()
 		flags := func() any { if alTruthy(catchExitP) { return (f6 | 128) }; return f6 }()
@@ -3945,7 +3944,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 			} else if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
 				return allCallerClobs
 			} else if alTruthy(inNursP) {
-				return []any{"r10"}
+				return []any{"r10", "flags"}
 			} else {
 				return nil
 			}
