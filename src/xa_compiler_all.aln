@@ -173426,7 +173426,8 @@ zE U2 ^ !zE0 #AA
     (let ((r (xa-be-wasm-compile-fn (car fns) dm flm rt-p mc)))
       (xa-be-wasm-compile-fns (cdr fns) dm flm rt-p (cdr r) (cons (car r) acc)))))
 
-;;; xa_comp_mac.aln -- Compiler module/ctx structs, 142-builtin table, gradual type representation, defstruct/match & module macro expansion
+;;; xa_comp_mac.aln -- Compiler module/ctx structs, builtin table and arity ranges, gradual type representation
+;;; and builtin signatures (macro expansion lives in the xa_comp_mac_*.aln sub-shards)
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; List of strings used in compiler-analysis symbol and binding passes.
@@ -175765,7 +175766,11 @@ zE U2 ^ !zE0 #AA
                "pid")
               (t 0))))))))
 
-;;; defstruct & match Macro Expansion (100% tail-recursive, explicit-stack, --pure & TCO safe)
+;;; xa_comp_mac_struct.aln -- defstruct/data macro expansion: struct and ADT constructors, accessors, predicates,
+;;; return-type and capability spec parsing, consumed-copy (cc) analysis and builtin-symbol resolution
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; defstruct & data Macro Expansion (100% tail-recursive, explicit-stack, --pure & TCO safe)
 
 ;; Scans a string slice for any ASCII uppercase byte (`A`–`Z`) so frontend and macro scanners can skip
 ;; `string-downcase` on already-lowercase identifiers.
@@ -177184,6 +177189,10 @@ zE U2 ^ !zE0 #AA
                        nil)
                      nil))))
     (xa-mac-data-expand-vars (cdr (cdr form)) tsym tpsyms base 0 tpset stbl (cons predfn (cons metafn acc)))))
+
+;;; xa_comp_mac_match.aln -- match/recv-match pattern compilation: pattern tests and binders, or-patterns,
+;;; ADT exhaustiveness matrix, recv-match mailbox stash/drain expansion and par-let extraction
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Wraps multiple forms in `progn`, returning `nil` or the single form directly when no wrapper is needed.
 (def xa-mac-mk-progn (xs)
@@ -179359,6 +179368,10 @@ zE U2 ^ !zE0 #AA
                (_sbx (xa-mac-sbx-chk form stbl)))
           (xa-mac-rw-eval form kstk stbl gid1))))))
 
+;;; xa_comp_mac_expand.aln -- Quasiquote lowering, top-level macro rewriting (xa-mac-rw-*), internal-op and
+;;; shape checks, sandbox size checks and --pure syntax validation
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;; Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding.
 (def xa-qq-const-p (e)
   (or (null e)
@@ -181490,6 +181503,10 @@ zE U2 ^ !zE0 #AA
 (def xa-check-pure-syntax (forms)
   (xa-pure-syntax-loop (xa-pure-push-items forms nil t nil)))
 
+;;; xa_comp_mac_hygiene.aln -- Module name validation, import prescans, module macro hygiene flow analysis
+;;; (xa-mfl-*), the scope-aware template walker (xa-mtp-*) and module expression rewriting (xa-mod-rw-expr)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
 ;; Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
 (def xa-mod-alpha-p (c)
   (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (equal c 95)))
@@ -183524,6 +183541,10 @@ zE U2 ^ !zE0 #AA
   (if (null xs)
     (reverse acc)
     (xa-mod-rw-exprs-rev (cdr xs) lex env (cons (xa-mod-rw-expr (car xs) lex env) acc))))
+
+;;; xa_comp_mac_module.aln -- Module form rewriting and expansion (xa-expand-modules), privacy checks, type alias
+;;; expansion (xa-ta-*), the xa-expand-macros entry point and per-label quote identity (xa-cmod-*)
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Merges local module type arities with unqualified imported exported types into one lookup map.
 (def xa-mod-all-types-env (env)

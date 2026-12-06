@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 112 fns, 2 structs | 2 effectful]
+% [Alien pure view (erlang) | 114 fns, 2 structs | 3 effectful]
 -module(acr_tls_crypto).
--export([bytes_ct_eq/2, ascii_lower_byte/1, random32/0, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, fp_small/1, fp_load/1, fp_to_bytes/1, fp_eq/2, fp_select_limb/4, scalar_bit/2, x25519_clamp_scalar/1, tls_cipher_key_len/1, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_impl/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, ed_d2/0, ed_d/0, ed_by/0, ed_sqrt_minus_one/0, ed_bx/0, ed_identity/0, ed_table_store/4, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
+-export([bytes_ct_eq/2, ascii_lower_byte/1, random32/0, random32_pair/0, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, fp_small/1, fp_load/1, fp_to_bytes/1, fp_eq/2, fp_select_limb/4, scalar_bit/2, x25519_clamp_scalar/1, tls_cipher_key_len/1, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_impl/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, ed_d2/0, ed_d/0, ed_by/0, ed_sqrt_minus_one/0, ed_bx/0, ed_identity/0, ed_table_store/4, ed_table_entry/3, ed_comb_digits/1, ed_comb_entry/2, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 -export_type([field/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
@@ -62,6 +62,14 @@ random_uuid() ->
 % -spec random32() -> string().
 random32() ->
     sha256((random_uuid() ++ random_uuid() ++ random_uuid())).
+
+%% Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+%% random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+% !caps: !fs-ro
+% -spec random32_pair() -> {string(), string()}.
+random32_pair() ->
+    Seed = random32(),
+    al_cons(hkdf_expand_label_impl(Seed, "alien key share", "", 32), hkdf_expand_label_impl(Seed, "alien hello random", "", 32)).
 
 %% XOR equal-length byte strings from end to front to produce a forward byte list.
 % local
@@ -387,58 +395,11 @@ word64_add(A, B) ->
     Lo = al_wrap((word64_lo(A) + word64_lo(B))),
     make_word64(u32(al_wrap((al_wrap((word64_hi(A) + word64_hi(B))) + (Lo bsr 32)))), u32(Lo)).
 
-%% Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
-% local
-% -spec word64_rotr(word64(), integer()) -> word64().
-word64_rotr(V, N) ->
-    Lo = word64_lo(V),
-    Hi = word64_hi(V),
-    A = case (N < 32) of
-        true -> Hi;
-        false -> Lo
-    end,
-    B = case (N < 32) of
-        true -> Lo;
-        false -> Hi
-    end,
-    K = (N band 31),
-    make_word64(
-        u32(((A bsr (K band 63)) bor al_wrap((B bsl (al_wrap((32 - K)) band 63))))),
-        u32(((B bsr (K band 63)) bor al_wrap((A bsl (al_wrap((32 - K)) band 63)))))
-    ).
-
-%% Shift by the public schedule count, which is always strictly between zero and 32.
-% local
-% -spec word64_shr(word64(), integer()) -> word64().
-word64_shr(V, N) ->
-    make_word64(
-        (word64_hi(V) bsr (N band 63)),
-        u32(((word64_lo(V) bsr (N band 63)) bor al_wrap((word64_hi(V) bsl (al_wrap((32 - N)) band 63)))))
-    ).
-
-%% XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
-% local
-% -spec word64_xor3(word64(), word64(), word64()) -> word64().
-word64_xor3(A, B, C) ->
-    make_word64(
-        ((word64_hi(A) bxor word64_hi(B)) bxor word64_hi(C)),
-        ((word64_lo(A) bxor word64_lo(B)) bxor word64_lo(C))
-    ).
-
 %% Select y or z bitwise with x as the per-lane mask.
 % local
 % -spec choose32(integer(), integer(), integer()) -> integer().
 choose32(X, Y, Z) ->
     (Z bxor (X band (Y bxor Z))).
-
-%% Apply SHA-512's choose operation independently to the two lanes.
-% local
-% -spec sha512_ch(word64(), word64(), word64()) -> word64().
-sha512_ch(X, Y, Z) ->
-    make_word64(
-        choose32(word64_hi(X), word64_hi(Y), word64_hi(Z)),
-        choose32(word64_lo(X), word64_lo(Y), word64_lo(Z))
-    ).
 
 %% Take the majority of three bits in parallel across a lane.
 % local
@@ -446,152 +407,72 @@ sha512_ch(X, Y, Z) ->
 majority32(X, Y, Z) ->
     ((X band Y) bor ((X bor Y) band Z)).
 
-%% Apply SHA-512's majority operation independently to the two lanes.
-% local
-% -spec sha512_maj(word64(), word64(), word64()) -> word64().
-sha512_maj(X, Y, Z) ->
-    make_word64(
-        majority32(word64_hi(X), word64_hi(Y), word64_hi(Z)),
-        majority32(word64_lo(X), word64_lo(Y), word64_lo(Z))
-    ).
-
-%% SHA-512 lowercase sigma0 combines shifts used by the message schedule.
-% local
-% -spec sha512_s0(word64()) -> word64().
-sha512_s0(X) ->
-    word64_xor3(word64_rotr(X, 1), word64_rotr(X, 8), word64_shr(X, 7)).
-
-%% SHA-512 lowercase sigma1 combines shifts used by the message schedule.
-% local
-% -spec sha512_s1(word64()) -> word64().
-sha512_s1(X) ->
-    word64_xor3(word64_rotr(X, 19), word64_rotr(X, 61), word64_shr(X, 6)).
-
-%% SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
-% local
-% -spec sha512_cap_s0(word64()) -> word64().
-sha512_cap_s0(X) ->
-    word64_xor3(word64_rotr(X, 28), word64_rotr(X, 34), word64_rotr(X, 39)).
-
-%% SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
-% local
-% -spec sha512_cap_s1(word64()) -> word64().
-sha512_cap_s1(X) ->
-    word64_xor3(word64_rotr(X, 14), word64_rotr(X, 18), word64_rotr(X, 41)).
-
 %% Read a 32-bit word in SHA-512's big-endian wire order.
 % local
 % -spec u32_be_at(string(), integer()) -> integer().
 u32_be_at(S, I) ->
     (al_wrap((u16_be_at(S, I) bsl 16)) bor u16_be_at(S, al_wrap((I + 2)))).
 
-%% Read a full packed word without needing an unsigned integer type.
-% local
-% -spec get_u64_be(string(), integer()) -> word64().
-get_u64_be(S, I) ->
-    make_word64(u32_be_at(S, I), u32_be_at(S, al_wrap((I + 4)))).
+%% Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
+%% Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
+% @macro
+w64_rot(Hi, Lo, N, Half, Shr) ->
+    Swap = (N >= 32),
+    K = case al_truthy(Swap) of
+        true -> (N - 32);
+        false -> N
+    end,
+    A = case al_truthy(Swap) of
+        true -> Lo;
+        false -> Hi
+    end,
+    B = case al_truthy(Swap) of
+        true -> Hi;
+        false -> Lo
+    end,
+    case (al_truthy(Shr) andalso (Half == 0)) of
+        true -> [fxshr, Hi, N];
+        false -> case al_truthy(Shr) of
+            true -> [fxand, [fxor, [fxshr, Lo, N], [fxshl, Hi, (32 - N)]], 4294967295];
+            false -> case (Half == 0) of
+                true -> [fxand, [fxor, [fxshr, A, K], [fxshl, B, (32 - K)]], 4294967295];
+                false -> [fxand, [fxor, [fxshr, B, K], [fxshl, A, (32 - K)]], 4294967295]
+            end
+        end
+    end.
 
-%% SHA-512 round constants.
+%% Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
+%% lowercase sigmas, a shift) r3.
+% @macro
+w64_sigma(Hi, Lo, R1, R2, R3, Half, Shr) ->
+    [
+        fxxor,
+        [fxxor, ['w64-rot', Hi, Lo, R1, Half, nil], ['w64-rot', Hi, Lo, R2, Half, nil]],
+        ['w64-rot', Hi, Lo, R3, Half, Shr]
+    ].
+
+%% Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads.
+% @macro
+u32_table_lit(Words) ->
+    Go = fun(Self, Ws, Acc) -> case (Ws =:= nil orelse Ws =:= []) of
+            true -> bytes_concat(lists:reverse(Acc));
+            false ->
+                W = al_car(Ws),
+                Self(Self, al_cdr(Ws), al_cons((bytes_byte(al_mod(W, 256)) ++ bytes_byte(al_mod(al_div(W, 256), 256)) ++ bytes_byte(al_mod(al_div(W, 65536), 256)) ++ bytes_byte(al_div(W, 16777216))), Acc))
+        end end,
+    Go(Go, Words, nil).
+
+%% SHA-512 round constants as (high, low) 32-bit word pairs.
 % local
-% -spec sha512_k() -> list(word64()).
+% -spec sha512_k() -> string().
 sha512_k() ->
-    al_vec([
-        make_word64(1116352408, 3609767458),
-        make_word64(1899447441, 602891725),
-        make_word64(3049323471, 3964484399),
-        make_word64(3921009573, 2173295548),
-        make_word64(961987163, 4081628472),
-        make_word64(1508970993, 3053834265),
-        make_word64(2453635748, 2937671579),
-        make_word64(2870763221, 3664609560),
-        make_word64(3624381080, 2734883394),
-        make_word64(310598401, 1164996542),
-        make_word64(607225278, 1323610764),
-        make_word64(1426881987, 3590304994),
-        make_word64(1925078388, 4068182383),
-        make_word64(2162078206, 991336113),
-        make_word64(2614888103, 633803317),
-        make_word64(3248222580, 3479774868),
-        make_word64(3835390401, 2666613458),
-        make_word64(4022224774, 944711139),
-        make_word64(264347078, 2341262773),
-        make_word64(604807628, 2007800933),
-        make_word64(770255983, 1495990901),
-        make_word64(1249150122, 1856431235),
-        make_word64(1555081692, 3175218132),
-        make_word64(1996064986, 2198950837),
-        make_word64(2554220882, 3999719339),
-        make_word64(2821834349, 766784016),
-        make_word64(2952996808, 2566594879),
-        make_word64(3210313671, 3203337956),
-        make_word64(3336571891, 1034457026),
-        make_word64(3584528711, 2466948901),
-        make_word64(113926993, 3758326383),
-        make_word64(338241895, 168717936),
-        make_word64(666307205, 1188179964),
-        make_word64(773529912, 1546045734),
-        make_word64(1294757372, 1522805485),
-        make_word64(1396182291, 2643833823),
-        make_word64(1695183700, 2343527390),
-        make_word64(1986661051, 1014477480),
-        make_word64(2177026350, 1206759142),
-        make_word64(2456956037, 344077627),
-        make_word64(2730485921, 1290863460),
-        make_word64(2820302411, 3158454273),
-        make_word64(3259730800, 3505952657),
-        make_word64(3345764771, 106217008),
-        make_word64(3516065817, 3606008344),
-        make_word64(3600352804, 1432725776),
-        make_word64(4094571909, 1467031594),
-        make_word64(275423344, 851169720),
-        make_word64(430227734, 3100823752),
-        make_word64(506948616, 1363258195),
-        make_word64(659060556, 3750685593),
-        make_word64(883997877, 3785050280),
-        make_word64(958139571, 3318307427),
-        make_word64(1322822218, 3812723403),
-        make_word64(1537002063, 2003034995),
-        make_word64(1747873779, 3602036899),
-        make_word64(1955562222, 1575990012),
-        make_word64(2024104815, 1125592928),
-        make_word64(2227730452, 2716904306),
-        make_word64(2361852424, 442776044),
-        make_word64(2428436474, 593698344),
-        make_word64(2756734187, 3733110249),
-        make_word64(3204031479, 2999351573),
-        make_word64(3329325298, 3815920427),
-        make_word64(3391569614, 3928383900),
-        make_word64(3515267271, 566280711),
-        make_word64(3940187606, 3454069534),
-        make_word64(4118630271, 4000239992),
-        make_word64(116418474, 1914138554),
-        make_word64(174292421, 2731055270),
-        make_word64(289380356, 3203993006),
-        make_word64(460393269, 320620315),
-        make_word64(685471733, 587496836),
-        make_word64(852142971, 1086792851),
-        make_word64(1017036298, 365543100),
-        make_word64(1126000580, 2618297676),
-        make_word64(1288033470, 3409855158),
-        make_word64(1501505948, 4234509866),
-        make_word64(1607167915, 987167468),
-        make_word64(1816402316, 1246189591)
-    ]).
+    u32_table_lit([1116352408, 3609767458, 1899447441, 602891725, 3049323471, 3964484399, 3921009573, 2173295548, 961987163, 4081628472, 1508970993, 3053834265, 2453635748, 2937671579, 2870763221, 3664609560, 3624381080, 2734883394, 310598401, 1164996542, 607225278, 1323610764, 1426881987, 3590304994, 1925078388, 4068182383, 2162078206, 991336113, 2614888103, 633803317, 3248222580, 3479774868, 3835390401, 2666613458, 4022224774, 944711139, 264347078, 2341262773, 604807628, 2007800933, 770255983, 1495990901, 1249150122, 1856431235, 1555081692, 3175218132, 1996064986, 2198950837, 2554220882, 3999719339, 2821834349, 766784016, 2952996808, 2566594879, 3210313671, 3203337956, 3336571891, 1034457026, 3584528711, 2466948901, 113926993, 3758326383, 338241895, 168717936, 666307205, 1188179964, 773529912, 1546045734, 1294757372, 1522805485, 1396182291, 2643833823, 1695183700, 2343527390, 1986661051, 1014477480, 2177026350, 1206759142, 2456956037, 344077627, 2730485921, 1290863460, 2820302411, 3158454273, 3259730800, 3505952657, 3345764771, 106217008, 3516065817, 3606008344, 3600352804, 1432725776, 4094571909, 1467031594, 275423344, 851169720, 430227734, 3100823752, 506948616, 1363258195, 659060556, 3750685593, 883997877, 3785050280, 958139571, 3318307427, 1322822218, 3812723403, 1537002063, 2003034995, 1747873779, 3602036899, 1955562222, 1575990012, 2024104815, 1125592928, 2227730452, 2716904306, 2361852424, 442776044, 2428436474, 593698344, 2756734187, 3733110249, 3204031479, 2999351573, 3329325298, 3815920427, 3391569614, 3928383900, 3515267271, 566280711, 3940187606, 3454069534, 4118630271, 4000239992, 116418474, 1914138554, 174292421, 2731055270, 289380356, 3203993006, 460393269, 320620315, 685471733, 587496836, 852142971, 1086792851, 1017036298, 365543100, 1126000580, 2618297676, 1288033470, 3409855158, 1501505948, 4234509866, 1607167915, 987167468, 1816402316, 1246189591]).
 
-%% SHA-512 initial hash values.
+%% SHA-512 initial hash values as (high, low) 32-bit word pairs.
 % local
-% -spec sha512_h0() -> list(word64()).
+% -spec sha512_h0() -> string().
 sha512_h0() ->
-    al_vec([
-        make_word64(1779033703, 4089235720),
-        make_word64(3144134277, 2227873595),
-        make_word64(1013904242, 4271175723),
-        make_word64(2773480762, 1595750129),
-        make_word64(1359893119, 2917565137),
-        make_word64(2600822924, 725511199),
-        make_word64(528734635, 4215389547),
-        make_word64(1541459225, 327033209)
-    ]).
+    u32_table_lit([1779033703, 4089235720, 3144134277, 2227873595, 1013904242, 4271175723, 2773480762, 1595750129, 1359893119, 2917565137, 2600822924, 725511199, 528734635, 4215389547, 1541459225, 327033209]).
 
 %% Pad message for SHA-512.
 % local
@@ -610,169 +491,150 @@ sha512_pad(Msg) ->
     Padded_2 = (Padded_1 ++ bytes_u64(0) ++ bytes_u32_be(al_div(MlBits, 4294967296)) ++ bytes_u32_be(al_mod(MlBits, 4294967296))),
     Padded_2.
 
-%% Fill the 80-word message schedule, with the first 16 words loaded from the block.
+%% Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block.
 % local
-% -spec sha512_schedule(string(), integer(), integer(), list(word64())) -> list(word64()).
+% -spec sha512_schedule(string(), integer(), integer(), list(integer())) -> list(integer()).
 sha512_schedule(Msg, Off, I, W) ->
     case (I =:= 80) of
         true -> W;
-        false ->
-            X = case (I < 16) of
-                true -> get_u64_be(Msg, al_wrap((Off + al_wrap((I * 8)))));
-                false ->
-                    word64_add(
-                        word64_add(sha512_s1(al_at(W, al_wrap((I - 2)))), al_at(W, al_wrap((I - 7)))),
-                        word64_add(sha512_s0(al_at(W, al_wrap((I - 15)))), al_at(W, al_wrap((I - 16))))
-                    )
-            end,
-            sha512_schedule(Msg, Off, al_wrap((I + 1)), al_put(W, I, X))
+        false -> case (I < 16) of
+            true -> P = al_wrap((Off + al_wrap((I * 8)))),
+            W_1 = al_put(W, al_wrap((I * 2)), u32_be_at(Msg, P)),
+            W_2 = al_put(W_1, al_wrap((al_wrap((I * 2)) + 1)), u32_be_at(Msg, al_wrap((P + 4)))),
+            sha512_schedule(Msg, Off, al_wrap((I + 1)), W_2);
+            false -> J = al_wrap((I * 2)),
+            Ah = al_at(W, al_wrap((J - 4))),
+            Al = al_at(W, al_wrap((J - 3))),
+            Bh = al_at(W, al_wrap((J - 30))),
+            Bl = al_at(W, al_wrap((J - 29))),
+            Lo = al_wrap((al_wrap((w64_sigma(Ah, Al, 19, 61, 6, 1, true) + al_at(W, al_wrap((J - 13))))) + al_wrap((w64_sigma(Bh, Bl, 1, 8, 7, 1, true) + al_at(W, al_wrap((J - 31))))))),
+            Hi = al_wrap((al_wrap((w64_sigma(Ah, Al, 19, 61, 6, 0, true) + al_at(W, al_wrap((J - 14))))) + al_wrap((al_wrap((w64_sigma(Bh, Bl, 1, 8, 7, 0, true) + al_at(W, al_wrap((J - 32))))) + (Lo bsr 32))))),
+            W_3 = al_put(W, J, u32(Hi)),
+            W_4 = al_put(W_3, al_wrap((J + 1)), u32(Lo)),
+            sha512_schedule(Msg, Off, al_wrap((I + 1)), W_4)
+        end
     end.
 
-%% Compress 80 rounds, then add the chaining state modulo 2^64.
+%% Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
+%% nothing; returns the final working variables.
 % local
-% -spec sha512_rounds(list(word64()), list(word64()), list(word64()), integer(), word64(), word64(), word64(), word64(), word64(), word64(), word64(), word64()) -> list(word64()).
-sha512_rounds(K, W, H, I, A, B, C, D, E, F, G, Hh) ->
+% -spec sha512_rounds(string(), list(integer()), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> list(integer()).
+sha512_rounds(K, W, I, Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl) ->
     case (I =:= 80) of
-        true ->
-            al_vec([
-                word64_add(al_at(H, 0), A),
-                word64_add(al_at(H, 1), B),
-                word64_add(al_at(H, 2), C),
-                word64_add(al_at(H, 3), D),
-                word64_add(al_at(H, 4), E),
-                word64_add(al_at(H, 5), F),
-                word64_add(al_at(H, 6), G),
-                word64_add(al_at(H, 7), Hh)
-            ]);
+        true -> al_vec([Ah, Al, Bh, Bl, Ch, Cl, Dh, Dl, Eh, El, Fh, Fl, Gh, Gl, Hh, Hl]);
         false ->
-            T1 = word64_add(
-                word64_add(word64_add(Hh, sha512_cap_s1(E)), sha512_ch(E, F, G)),
-                word64_add(al_at(K, I), al_at(W, I))
-            ),
-            T2 = word64_add(sha512_cap_s0(A), sha512_maj(A, B, C)),
-            sha512_rounds(K, W, H, al_wrap((I + 1)), word64_add(T1, T2), A, B, C, word64_add(D, T1), E, F, G)
+            T1l = al_wrap((al_wrap((al_wrap((Hl + w64_sigma(Eh, El, 14, 18, 41, 1, nil))) + choose32(El, Fl, Gl))) + al_wrap((bytes_u32_at(K, al_wrap((al_wrap((I * 8)) + 4))) + al_at(W, al_wrap((al_wrap((I * 2)) + 1))))))),
+            T1h = al_wrap((al_wrap((al_wrap((Hh + w64_sigma(Eh, El, 14, 18, 41, 0, nil))) + choose32(Eh, Fh, Gh))) + al_wrap((al_wrap((bytes_u32_at(K, al_wrap((I * 8))) + al_at(W, al_wrap((I * 2))))) + (T1l bsr 32))))),
+            T2l = al_wrap((w64_sigma(Ah, Al, 28, 34, 39, 1, nil) + majority32(Al, Bl, Cl))),
+            T2h = al_wrap((al_wrap((w64_sigma(Ah, Al, 28, 34, 39, 0, nil) + majority32(Ah, Bh, Ch))) + (T2l bsr 32))),
+            Nel = al_wrap((Dl + u32(T1l))),
+            Nal = al_wrap((u32(T1l) + u32(T2l))),
+            sha512_rounds(
+                K,
+                W,
+                al_wrap((I + 1)),
+                u32(al_wrap((al_wrap((T1h + T2h)) + (Nal bsr 32)))),
+                u32(Nal),
+                Ah,
+                Al,
+                Bh,
+                Bl,
+                Ch,
+                Cl,
+                u32(al_wrap((al_wrap((Dh + T1h)) + (Nel bsr 32)))),
+                u32(Nel),
+                Eh,
+                El,
+                Fh,
+                Fl,
+                Gh,
+                Gl
+            )
     end.
 
-%% Walk SHA-512 blocks without copying a block or rebuilding round constants.
+%% Add the working variables to the chaining state lane pair by lane pair, modulo 2^64.
 % local
-% -spec sha512_loop(string(), integer(), list(word64()), list(word64())) -> string().
+% -spec sha512_add(list(integer()), list(integer()), integer(), list(integer())) -> list(integer()).
+sha512_add(H, V, I, Out) ->
+    case (I =:= 16) of
+        true -> Out;
+        false ->
+            Lo = al_wrap((al_at(H, al_wrap((I + 1))) + al_at(V, al_wrap((I + 1))))),
+            Out_1 = al_put(Out, I, u32(al_wrap((al_wrap((al_at(H, I) + al_at(V, I))) + (Lo bsr 32))))),
+            Out_2 = al_put(Out_1, al_wrap((I + 1)), u32(Lo)),
+            sha512_add(H, V, al_wrap((I + 2)), Out_2)
+    end.
+
+%% Serialize the sixteen state lanes big-endian.
+% local
+% -spec sha512_out(list(integer()), integer(), list(string())) -> string().
+sha512_out(H, I, Acc) ->
+    case (I < 0) of
+        true -> bytes_concat(Acc);
+        false -> sha512_out(H, al_wrap((I - 1)), al_cons(bytes_u32_be(al_at(H, I)), Acc))
+    end.
+
+%% Compress each 128-byte block of the padded message into the state h.
+% local
+% -spec sha512_loop(string(), integer(), string(), list(integer())) -> string().
 sha512_loop(Msg, Off, K, H) ->
     case (Off >= al_len(Msg)) of
-        true -> (word64_be(al_at(H, 0)) ++ word64_be(al_at(H, 1)) ++ word64_be(al_at(H, 2)) ++ word64_be(al_at(H, 3)) ++ word64_be(al_at(H, 4)) ++ word64_be(al_at(H, 5)) ++ word64_be(al_at(H, 6)) ++ word64_be(al_at(H, 7)));
+        true -> sha512_out(H, 15, nil);
         false ->
-            Z = make_word64(0, 0),
-            W = sha512_schedule(
-                Msg,
-                Off,
-                0,
-                al_vec([
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z,
-                    Z
-                ])
-            ),
+            W = sha512_schedule(Msg, Off, 0, al_vec(lists:duplicate(160, 0))),
             sha512_loop(
                 Msg,
                 al_wrap((Off + 128)),
                 K,
-                sha512_rounds(
-                    K,
-                    W,
+                sha512_add(
                     H,
+                    sha512_rounds(
+                        K,
+                        W,
+                        0,
+                        al_at(H, 0),
+                        al_at(H, 1),
+                        al_at(H, 2),
+                        al_at(H, 3),
+                        al_at(H, 4),
+                        al_at(H, 5),
+                        al_at(H, 6),
+                        al_at(H, 7),
+                        al_at(H, 8),
+                        al_at(H, 9),
+                        al_at(H, 10),
+                        al_at(H, 11),
+                        al_at(H, 12),
+                        al_at(H, 13),
+                        al_at(H, 14),
+                        al_at(H, 15)
+                    ),
                     0,
-                    al_at(H, 0),
-                    al_at(H, 1),
-                    al_at(H, 2),
-                    al_at(H, 3),
-                    al_at(H, 4),
-                    al_at(H, 5),
-                    al_at(H, 6),
-                    al_at(H, 7)
+                    al_vec(lists:duplicate(16, 0))
                 )
             )
+    end.
+
+%% Initial state lanes read from the static table.
+% local
+% -spec sha512_init(string(), integer(), list(integer())) -> list(integer()).
+sha512_init(T0, I, V) ->
+    case (I =:= 16) of
+        true -> V;
+        false ->
+            V_1 = al_put(V, I, bytes_u32_at(T0, al_wrap((I * 4)))),
+            sha512_init(T0, al_wrap((I + 1)), V_1)
     end.
 
 %% Compute the raw, 64-byte SHA-512 digest.
 % -spec sha512_impl(string()) -> string().
 sha512_impl(Msg) ->
-    sha512_loop(sha512_pad(Msg), 0, sha512_k(), sha512_h0()).
+    sha512_loop(
+        sha512_pad(Msg),
+        0,
+        sha512_k(),
+        sha512_init(sha512_h0(), 0, al_vec(lists:duplicate(16, 0)))
+    ).
 
 %% Twice the Edwards constant, used in the extended-coordinate addition formula.
 % -spec ed_d2() -> field().
@@ -870,6 +732,144 @@ ed_table_entry(Tbl, Digit, Secret) ->
         ed_table_coord(Tbl, Masks, Digit, 2, al_vec(lists:duplicate(10, 0)), 0),
         ed_table_coord(Tbl, Masks, Digit, 3, al_vec(lists:duplicate(10, 0)), 0)
     ].
+
+%% Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
+%% string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
+%% ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+% @macro
+ed_comb_table_lit() ->
+    P = 57896044618658097711785492504343953926634992332820282019728792003956564819949,
+    Pow = fun(Self, B, E, Acc) -> case (E == 0) of
+            true -> Acc;
+            false ->
+                Self(Self, al_mod((B * B), P), al_div(E, 2), case (al_mod(E, 2) == 1) of
+    true -> al_mod((Acc * B), P);
+    false -> Acc
+end)
+        end end,
+    Inv = fun(X) -> Pow(Pow, al_mod(X, P), (P - 2), 1) end,
+    D = al_mod((-121665 * Inv(121666)), P),
+    Add = fun(A, B_1) -> X1 = al_car(A),
+        Y1 = al_cdr(A),
+        X2 = al_car(B_1),
+        Y2 = al_cdr(B_1),
+        K = al_mod(((((D * X1) * X2) * Y1) * Y2), P),
+        Q = Inv(((1 + K) * (1 - K))),
+        al_cons(al_mod(((((X1 * Y2) + (Y1 * X2)) * (1 - K)) * Q), P), al_mod(((((Y1 * Y2) + (X1 * X2)) * (1 + K)) * Q), P)) end,
+    Limbs = fun(Self_1, V, I, Acc_1) -> case (I == 10) of
+            true -> Acc_1;
+            false ->
+                W = case (al_mod(I, 2) == 0) of
+                    true -> 67108864;
+                    false -> 33554432
+                end,
+                L = al_mod(V, W),
+                Self_1(Self_1, al_div(V, W), (I + 1), [bytes_byte(al_div(L, 16777216)) | [bytes_byte(al_mod(al_div(L, 65536), 256)) | [bytes_byte(al_mod(al_div(L, 256), 256)) | al_cons(bytes_byte(al_mod(L, 256)), Acc_1)]]])
+        end end,
+    Niels = fun(Pt, Acc_2) -> X_1 = al_car(Pt),
+        Y = al_cdr(Pt),
+        Limbs(Limbs, al_mod((((2 * D) * X_1) * Y), P), 0, Limbs(Limbs, al_mod((Y - X_1), P), 0, Limbs(Limbs, al_mod((Y + X_1), P), 0, Acc_2))) end,
+    Dbl = fun(Self_2, Pt_1, N) -> case (N == 0) of
+            true -> Pt_1;
+            false -> Self_2(Self_2, Add(Pt_1, Pt_1), (N - 1))
+        end end,
+    Entries = fun(Self_3, Base, Cur, K_1, Acc_3) -> Acc_4 = Niels(Cur, Acc_3),
+        case (K_1 == 8) of
+            true -> al_cons(Dbl(Dbl, Cur, 5), Acc_4);
+            false -> Self_3(Self_3, Base, Add(Cur, Base), (K_1 + 1), Acc_4)
+        end end,
+    Tables = fun(Self_4, Base_1, J, Acc_5) -> case (J == 32) of
+            true -> Acc_5;
+            false ->
+                R = Entries(Entries, Base_1, Base_1, 1, Acc_5),
+                Self_4(Self_4, al_car(R), (J + 1), al_cdr(R))
+        end end,
+    B_2 = al_cons(15112221349535400772501151409588531511454012693041857206046113283949847762202, 46316835694926478169428394003475163141307993866256225615783033603165251855960),
+    bytes_concat(lists:reverse(Tables(Tables, B_2, 0, nil))).
+
+%% The comb table above as a static constant string.
+% local
+% -spec ed_comb_table() -> string().
+ed_comb_table() ->
+    ed_comb_table_lit().
+
+%% Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
+%% arithmetic carries only, so no step branches on a secret nibble.
+% local
+% -spec ed_comb_recode(string(), integer(), integer(), list(integer())) -> list(integer()).
+ed_comb_recode(S, I, Carry, E) ->
+    case (I =:= 64) of
+        true -> E;
+        false ->
+            V = al_wrap((((al_at(S, (I bsr 1)) bsr (al_wrap(((I band 1) bsl 2)) band 63)) band 15) + Carry)),
+            C = case (I =:= 63) of
+                true -> 0;
+                false -> (al_wrap((V + 8)) bsr 4)
+            end,
+            E_1 = al_put(E, I, al_wrap((V - al_wrap((C bsl 4))))),
+            ed_comb_recode(S, al_wrap((I + 1)), C, E_1)
+    end.
+
+%% Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
+%% scalar, so the range check never depends on secret data.
+% -spec ed_comb_digits(string()) -> list(integer()).
+ed_comb_digits(S) ->
+    case ((not (al_len(S) =:= 32)) orelse (al_at(S, 31) >= 128)) of
+        true -> error("Ed25519 comb scalar must be below 2^255");
+        false -> ed_comb_recode(S, 0, 0, al_vec(lists:duplicate(64, 0)))
+    end.
+
+%% All-ones when a equals b (both in 0..15), else zero, without a branch.
+% local
+% -spec ct_eq_mask(integer(), integer()) -> integer().
+ct_eq_mask(A, B) ->
+    al_wrap((0 - ((al_wrap(((A bxor B) - 1)) bsr 8) band 1))).
+
+%% One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
+% local
+% -spec ed_comb_limb(string(), integer(), list(integer())) -> integer().
+ed_comb_limb(Tbl, Off, M) ->
+    ((((al_at(M, 1) band bytes_u32_at(Tbl, Off)) bor (al_at(M, 2) band bytes_u32_at(Tbl, al_wrap((Off + 120))))) bor ((al_at(M, 3) band bytes_u32_at(Tbl, al_wrap((Off + 240)))) bor (al_at(M, 4) band bytes_u32_at(Tbl, al_wrap((Off + 360)))))) bor (((al_at(M, 5) band bytes_u32_at(Tbl, al_wrap((Off + 480)))) bor (al_at(M, 6) band bytes_u32_at(Tbl, al_wrap((Off + 600))))) bor ((al_at(M, 7) band bytes_u32_at(Tbl, al_wrap((Off + 720)))) bor (al_at(M, 8) band bytes_u32_at(Tbl, al_wrap((Off + 840))))))).
+
+%% Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0].
+% local
+% -spec ed_comb_coord(string(), integer(), list(integer()), integer(), list(integer()), integer()) -> field().
+ed_comb_coord(Tbl, Off, M, One, V, I) ->
+    case (I =:= 10) of
+        true -> V;
+        false ->
+            V_1 = al_put(V, I, (ed_comb_limb(Tbl, al_wrap((Off + al_wrap((I * 4)))), M) bor case (I =:= 0) of
+    true -> (One band al_at(M, 0));
+    false -> 0
+end)),
+            ed_comb_coord(Tbl, Off, M, One, V_1, al_wrap((I + 1)))
+    end.
+
+%% Masks selecting entry |digit| (0 meaning the identity) of a comb row.
+% local
+% -spec ed_comb_masks(integer(), list(integer()), integer()) -> list(integer()).
+ed_comb_masks(A, M, J) ->
+    case (J =:= 9) of
+        true -> M;
+        false ->
+            M_1 = al_put(M, J, ct_eq_mask(A, J)),
+            ed_comb_masks(A, M_1, al_wrap((J + 1)))
+    end.
+
+%% Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
+%% with a full masked scan of the row; the caller applies the sign with masked selection.
+% -spec ed_comb_entry(integer(), integer()) -> {list(field()), integer()}.
+ed_comb_entry(Row, Digit) ->
+    Neg = ((al_wrap((Digit + 16)) bsr 4) bxor 1),
+    A = al_wrap((Digit - al_wrap((al_wrap((2 * Neg)) * Digit)))),
+    M = ed_comb_masks(A, al_vec(lists:duplicate(9, 0)), 0),
+    Tbl = ed_comb_table(),
+    Base = al_wrap((Row * 960)),
+    al_cons([
+    ed_comb_coord(Tbl, Base, M, 1, al_vec(lists:duplicate(10, 0)), 0),
+    ed_comb_coord(Tbl, al_wrap((Base + 40)), M, 1, al_vec(lists:duplicate(10, 0)), 0),
+    ed_comb_coord(Tbl, al_wrap((Base + 80)), M, 0, al_vec(lists:duplicate(10, 0)), 0)
+], Neg).
 
 %% Expand Ed25519 secret: returns (cons scalar prefix).
 % -spec ed_expand_secret(string()) -> {string(), string()}.

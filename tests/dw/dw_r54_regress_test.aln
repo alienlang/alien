@@ -1,0 +1,158 @@
+;;; tests/dw/dw_r54_regress_test.aln -- Round-54 AlienDW regressions (SQL frontend, LEFT JOIN rewrite, numeric
+;;; comparison, zone-map pruning, checked arithmetic). Pure: runs with --strict-types --caps none; main returns its marker.
+(import result :as res)
+(import exp.dw.schema :as s)
+(import exp.dw.column :as c)
+(import exp.dw.plan :as p)
+(import exp.dw.exec_scan :as es)
+(import exp.dw.sql_bridge :as sb)
+
+;; Formats one result row as comma-separated values.
+(def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (pvec-len r)) acc
+    (row-str r (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (s/dw-val-to-str (pvec-ref r i))))))
+
+;; Formats a result as [row][row]... or ERR <message>.
+(def- rows-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
+  (if (null rs) acc (rows-str (cdr rs) (cat acc "[" (row-str (car rs) 0 "") "]"))))
+
+;; Builds a three-column row.
+(def- row3 ((a s/DwVal) (b s/DwVal) (d s/DwVal)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list (list a b d)))
+
+;; Table t(id i64, g i32 nullable, v f64 nullable) with a NULL group, a NULL value and a 61-bit extreme id.
+(def- table-t () -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "t"
+                     (s/dw-pvec-from-list
+                       (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                             (s/make-dwcoldef "g" (s/DwI32) t)
+                             (s/make-dwcoldef "v" (s/DwF64) t)))
+                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema t")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list
+        (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
+              (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
+              (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
+              (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
+              (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
+              (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
+      0)))
+
+;; Table d(price dec64(2)) holding 1.50.
+(def- table-d () -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "d" (s/dw-pvec-from-list (list (s/make-dwcoldef "price" (s/DwDec64 2) nil)))
+                                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema d")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2))))) 0)))
+
+;; Runs one SQL query against table t.
+(def- q ((sql str)) -> str
+  (match (sb/dw-sql-exec (s/dw-default-config) (map-put (make-map) "t" (table-t)) sql)
+    ((res/Ok rs) (rows-str rs ""))
+    ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
+
+;; Asserts one query result string.
+(def- expect ((label str) (sql str) (want str)) -> bool
+  (let ((got (q sql)))
+    (if (equal got want) t (error (cat label ": " sql " => " got " (want " want ")")))))
+
+;; Asserts that a query fails closed with a message starting with prefix.
+(def- reject ((label str) (sql str) (prefix str)) -> bool
+  (let ((got (q sql)))
+    (if (and (fx>= (len got) (len prefix)) (equal (sub got 0 (len prefix)) prefix)) t
+      (error (cat label ": " sql " => " got " (want " prefix "...)")))))
+
+;; DISTINCT, HAVING and OFFSET were parsed but dropped; ORDER BY and aggregate SELECT lists used the wrong columns.
+(def binder () -> bool
+  (and (reject "distinct" "SELECT DISTINCT g FROM t" "ERR unsupported-sql: SELECT DISTINCT")
+       (reject "having" "SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING COUNT(*) > 2" "ERR unsupported-sql: HAVING")
+       (expect "offset without limit" "SELECT id FROM t ORDER BY id OFFSET 4" "[4][5]")
+       (expect "offset with limit" "SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 4" "[4]")
+       (expect "order by unselected column" "SELECT v, g FROM t ORDER BY id DESC"
+               "[0.5,2][4.0,NULL][NULL,2][2.5,1][1.5,1][3.71871,1]")
+       (expect "order by output alias" "SELECT v AS id FROM t WHERE g = 1 ORDER BY id" "[1.5][2.5][3.71871]")
+       (expect "order by unselected columns past the output width" "SELECT g FROM t ORDER BY v DESC NULLS LAST, id"
+               "[NULL][1][1][1][2][2]")
+       (expect "aggregate select order" "SELECT COUNT(*), g FROM t GROUP BY g" "[1,NULL][3,1][2,2]")
+       (expect "aggregate without group column" "SELECT COUNT(*) FROM t GROUP BY g" "[1][3][2]")
+       (expect "aggregate ordered by unselected group key" "SELECT COUNT(*) AS c FROM t GROUP BY g ORDER BY g DESC"
+               "[2][3][1]")
+       (reject "non-grouped column" "SELECT id, COUNT(*) FROM t GROUP BY g" "ERR unsupported-sql: column must appear")))
+
+;; Integer literals wrapped at 61 bits, float literals were rounded twice or wrapped, 1e5 split into an alias.
+(def literals () -> bool
+  (and (reject "integer literal overflow" "SELECT id FROM t WHERE id = 1152921504606846977" "ERR overflow:")
+       (expect "largest integer literal" "SELECT id FROM t WHERE id = -1152921504606846975 + 0" "[-1152921504606846975]")
+       (expect "correctly rounded float literal" "SELECT id FROM t WHERE v = 3.71871" "[-1152921504606846975]")
+       (expect "long fraction literal" "SELECT id FROM t WHERE v < 0.6000000000000000000001" "[5]")
+       (expect "exponent literal" "SELECT id FROM t WHERE v = 15e-1" "[1]")
+       (reject "glued identifier" "SELECT 1e5x FROM t" "ERR unsupported-sql: malformed numeric literal")
+       (expect "negative literals in an IN list" "SELECT id FROM t WHERE id IN (-1152921504606846975, 4, -2) ORDER BY id"
+               "[-1152921504606846975][4]")))
+
+;; A scan with an empty projection counted as 0 columns, so any WHERE on a LEFT JOIN turned it into an INNER JOIN;
+;; integer = float join keys never matched.
+(def joins () -> bool
+  (and (expect "left join keeps unmatched rows under WHERE"
+               "SELECT x.id, y.v FROM t AS x LEFT JOIN t AS y ON x.id = y.g WHERE x.id > 3 ORDER BY x.id" "[4,NULL][5,NULL]")
+       (expect "left join with right-side WHERE"
+               "SELECT x.id, y.id FROM t AS x LEFT JOIN t AS y ON x.id = y.g WHERE y.id IS NULL ORDER BY x.id"
+               "[-1152921504606846975,NULL][3,NULL][4,NULL][5,NULL]")
+       (expect "inner join" "SELECT x.id, y.id FROM t AS x JOIN t AS y ON x.id = y.g WHERE y.v > 1 ORDER BY y.id"
+               "[1,-1152921504606846975][1,1][1,2]")
+       (reject "integer = float join key" "SELECT x.id FROM t AS x JOIN t AS y ON x.id = y.v"
+               "ERR unsupported-sql: JOIN key columns have incompatible types")
+       (reject "ambiguous self-join column" "SELECT id FROM t AS x JOIN t AS y ON x.id = y.g"
+               "ERR unsupported-sql: ambiguous column: id")))
+
+;; Mixed integer/float/Dec64 comparisons were ordered by variant tag (every float above every integer).
+(def numeric-compare () -> bool
+  (and (expect "float column vs integer literal" "SELECT id FROM t WHERE v > 1 ORDER BY id"
+               "[-1152921504606846975][1][2][4]")
+       (expect "integer equality across variants" "SELECT id FROM t WHERE v = 4" "[4]")
+       (expect "integer column vs float literal" "SELECT id FROM t WHERE id < 2.5 AND id > 0 ORDER BY id" "[1][2]")
+       (expect "IN list across variants" "SELECT id FROM t WHERE v IN (4, 1.5) ORDER BY id" "[1][4]")
+       (expect "literal equality is not unsatisfiable" "SELECT COUNT(*) FROM t WHERE 1 = 1.0" "[6]")
+       (fx= (s/dw-val-cmp (s/DwValF64 0.5) (s/DwValI64 1)) -1)
+       (fx= (s/dw-val-cmp (s/DwValI64 1) (s/DwValF64 0.5)) 1)
+       (fx= (s/dw-val-cmp (s/DwValDec64 150 2) (s/DwValI64 2)) -1)
+       (fx= (s/dw-val-cmp (s/DwValI32 2) (s/DwValDec64 150 2)) 1)
+       (fx= (s/dw-val-cmp (s/DwValDec64 150 2) (s/DwValF64 1.5)) 0)
+       (fx= (s/dw-val-cmp (s/DwValI64 7) (s/DwValF64 (s/dw-f64-nan))) -1)))
+
+;; Zone maps compared foreign literal kinds as 0 (and Dec64 zones as unscaled), pruning stripes with matches.
+(def zones () -> bool
+  (let* ((iz (c/IntZone 1 10 5 0 0))
+         (fz (c/FltZone 0.5 4.0 4 0 0 0))
+         (dt (table-d))
+         (pred (p/PredCmp (p/CmpLt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 2))))
+         (rows (match (es/dw-scan-table-filtered dt (s/dw-pvec-from-list (list 0)) pred)
+                 ((res/Ok chs) (pvec-len chs)) ((res/Err _) -1))))
+    (and (c/dw-zone-may-match iz (c/ZmLt) (s/DwValF64 1.5) (s/DwValNull))
+         (c/dw-zone-may-match fz (c/ZmLt) (s/DwValI64 1) (s/DwValNull))
+         (not (c/dw-zone-may-match iz (c/ZmLt) (s/DwValI64 1) (s/DwValNull)))
+         (not (c/dw-zone-may-match fz (c/ZmLt) (s/DwValF64 0.5) (s/DwValNull)))
+         (if (fx= rows 1) t (error (cat "dec64 zone pruning kept " (str rows) " chunks"))))))
+
+;; Integer arithmetic wrapped at 61 bits and Dec64 + ignored the right operand's scale.
+(def arithmetic () -> bool
+  (let ((row (s/dw-pvec-from-list (list (s/DwValI64 -1152921504606846976)))))
+    (and (reject "multiply overflow" "SELECT id * 1000000000000000000 FROM t WHERE id = 2" "ERR overflow:")
+         (reject "subtract overflow" "SELECT id - 2 FROM t WHERE id < 0" "ERR overflow:")
+         (expect "in-range arithmetic" "SELECT id * 1000 + 1 FROM t WHERE id = 2" "[2001]")
+         (match (es/dw-eval-expr-row (p/ExprNeg (p/ExprCol 0)) row)
+           ((res/Err (s/DwErrOverflow _)) t) (_ (error "negating -2^60 must overflow")))
+         (match (es/dw-eval-expr-row (p/ExprBin (p/BinDivSafe) (p/ExprCol 0) (p/ExprLit (s/DwValI64 -1))) row)
+           ((res/Err (s/DwErrOverflow _)) t) (_ (error "-2^60 / -1 must overflow")))
+         (match (es/dw-eval-expr-row (p/ExprBin (p/BinAdd) (p/ExprLit (s/DwValDec64 150 2)) (p/ExprLit (s/DwValDec64 15 1)))
+                                     (pvec-empty))
+           ((res/Ok v) (if (s/dw-val-eq v (s/DwValDec64 300 2)) t (error (cat "dec64 add: " (s/dw-val-to-str v)))))
+           ((res/Err e) (error (s/dw-err-msg e)))))))
+
+;; Runs every group; any failure raises with its label.
+(def main () -> str
+  (if (and (binder) (literals) (joins) (numeric-compare) (zones) (arithmetic))
+    "DW_R54_OK ALL_TESTS_PASSED"
+    "FAIL dw r54"))

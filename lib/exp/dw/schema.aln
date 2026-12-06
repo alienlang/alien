@@ -842,7 +842,45 @@
       ((DwValStr _) 7)
       ((DwValBytes _) 8)))
 
-  ;; Total comparison on DwVal (NULL sorts last, floats use DuckDB/PG total order).
+  ;; Numeric family of a DwVal: 0 not numeric, 1 integer, 2 Dec64, 3 float.
+  (def- dw-val-num-kind ((v DwVal)) -> i64
+    (match v ((DwValI32 _) 1) ((DwValI64 _) 1) ((DwValDec64 _ _) 2) ((DwValF32 _) 3) ((DwValF64 _) 3) (_ 0)))
+
+  ;; Scale of an integer (0) or Dec64 DwVal.
+  (def- dw-val-scale ((v DwVal)) -> i64 (match v ((DwValDec64 _ sc) sc) (_ 0)))
+
+  ;; Exact unscaled value of an integer or Dec64 DwVal at scale `to` (at least its own scale; may be a BigInt).
+  (def- dw-val-unscaled ((v DwVal) (to i64)) -> int
+    (match v
+      ((DwValI32 x) (if (fx= to 0) x (* x (dw-dec-scale-pow10 to))))
+      ((DwValI64 x) (if (fx= to 0) x (* x (dw-dec-scale-pow10 to))))
+      ((DwValDec64 x sc) (if (fx= to sc) x (* x (dw-dec-scale-pow10 (fx- to sc)))))
+      (_ 0)))
+
+  ;; DOUBLE cast of a numeric DwVal, the same conversion the vectorized f64 filters apply to integer literals.
+  (def- dw-val-num-f64 ((v DwVal)) -> f64
+    (match v
+      ((DwValF64 x) x)
+      ((DwValF32 x) x)
+      ((DwValI32 x) (f64 x))
+      ((DwValI64 x) (f64 x))
+      ((DwValDec64 x sc) (f64/ (f64 x) (f64 (dw-dec-scale-pow10 sc))))
+      (_ 0.0)))
+
+  ;; Orders two non-NULL numeric DwVals of different variants by value: exactly across integer and Dec64 scales,
+  ;; through a DOUBLE cast when either side is a float (canonical total order), so 1 = 1.0 and 0.5 < 1.
+  (def- dw-num-cmp ((a DwVal) (b DwVal)) -> i64
+    (if (or (fx= (dw-val-num-kind a) 3) (fx= (dw-val-num-kind b) 3))
+      (dw-f64-cmp-total (dw-val-num-f64 a) (dw-val-num-f64 b))
+      (let* ((sa (dw-val-scale a)) (sb (dw-val-scale b)) (to (if (fx< sa sb) sb sa))
+             (x (dw-val-unscaled a to)) (y (dw-val-unscaled b to)))
+        (cond ((< x y) -1) ((> x y) 1) (t 0)))))
+
+  ;; Cross-variant fallback of dw-val-cmp for a numeric a: numeric b compares by value, anything else by tag.
+  (def- dw-cmp-mixed ((a DwVal) (b DwVal)) -> i64
+    (if (fx> (dw-val-num-kind b) 0) (dw-num-cmp a b) (fx- (dw-val-tag a) (dw-val-tag b))))
+
+  ;; Total comparison on DwVal (NULL sorts last, floats use DuckDB/PG total order, mixed numeric variants by value).
   (def dw-val-cmp ((a DwVal) (b DwVal)) -> i64
     (match a
       (DwValNull (match b (DwValNull 0) (_ 1)))
@@ -856,13 +894,13 @@
          (DwValNull -1)
          ((DwValI32 y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
          ((DwValI64 y) (cond ((< x y) -1) ((> x y) 1) (t 0)))
-         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+         (_ (dw-cmp-mixed a b))))
       ((DwValI64 x)
        (match b
          (DwValNull -1)
          ((DwValI64 y) (cond ((< x y) -1) ((> x y) 1) (t 0)))
          ((DwValI32 y) (cond ((< x y) -1) ((> x y) 1) (t 0)))
-         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+         (_ (dw-cmp-mixed a b))))
       ((DwValDec64 x s1)
        (match b
          (DwValNull -1)
@@ -871,19 +909,19 @@
           (let* ((lx (if (fx< s1 s2) (* x (dw-dec-scale-pow10 (fx- s2 s1))) x))
                  (ly (if (fx< s2 s1) (* y (dw-dec-scale-pow10 (fx- s1 s2))) y)))
             (cond ((< lx ly) -1) ((> lx ly) 1) (t 0))))
-         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+         (_ (dw-cmp-mixed a b))))
       ((DwValF32 x)
        (match b
          (DwValNull -1)
          ((DwValF32 y) (dw-f64-cmp-total x y))
          ((DwValF64 y) (dw-f64-cmp-total x y))
-         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+         (_ (dw-cmp-mixed a b))))
       ((DwValF64 x)
        (match b
          (DwValNull -1)
          ((DwValF64 y) (dw-f64-cmp-total x y))
          ((DwValF32 y) (dw-f64-cmp-total x y))
-         (_ (fx- (dw-val-tag a) (dw-val-tag b)))))
+         (_ (dw-cmp-mixed a b))))
       ((DwValStr x)
        (match b
          (DwValNull -1)

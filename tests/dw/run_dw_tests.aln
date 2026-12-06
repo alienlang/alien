@@ -29,6 +29,7 @@
 (import exp.dw.ml_bridge)
 (import exp.dw.db_bridge)
 (import exp.dw.verify_dw)
+(import exp.sh)
 
 ;; Compile-time staged table & queries for differential parity against vectorized & ref_eval.
 (exp.dw.query_dsl/deftable ev-schema "events"
@@ -203,9 +204,11 @@
     (check "asof-avail-ties-tol" (and avail-ok neg-tol fwd-last fwd-first fwd-tol-miss))))
 
 ;; 5. Hermetic Format, ALNDVD1 PK verification, Storage MVCC, Lock Contention & Fault Injection (M1 + M2).
-(def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try)
-  (let* ((wh (cat "/tmp/alien_dw_test_wh_" (str (sys-time-ns))))
-         (_ (sys-mkdir wh))
+;; The warehouse lives in a fresh per-run directory (created with its parents) that is removed afterwards.
+(def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((root (cat "/tmp/alien-dw-test-" (str (sys-time-ns))))
+         (wh (cat root "/wh"))
+         (_ (exp.sh/mkdir-p wh))
          (cr1 (exp.dw.storage/dw-create-table! wh "t_m1" (ev-schema) (exp.dw.format/LOCK-MODE-M1)))
          (cr2 (exp.dw.storage/dw-create-table! wh "t_m2" (ev-schema) (exp.dw.format/LOCK-MODE-M2)))
          (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
@@ -262,10 +265,11 @@
                         ((result/Ok t2) (fx= (exp.dw.column/dwtable-total-rows t2) 2)) ((result/Err _) nil)))
          ;; ALNDVD1 canonical PK trailing-byte corruption rejection
          (pk-ok (match (exp.dw.format/dw-pk-encode-canonical sc r0) ((result/Ok b) b) ((result/Err _) "")))
-         (pk-bad-rej (result/err-p (exp.dw.format/dw-pk-decode-verify sc (cat pk-ok "X")))))
-    (check "format-storage-mvcc-faults"
-           (and (result/ok-p cr1) (result/ok-p cr2) lk-held-rej lz-rej neg-keep-rej truth-ok
-                (fx= v1 1) (fx= v2 2) asof1 head2 lost-head-rej ver-ok vac-ok post-vac-ok pk-bad-rej))))
+         (pk-bad-rej (result/err-p (exp.dw.format/dw-pk-decode-verify sc (cat pk-ok "X"))))
+         (ok (and (result/ok-p cr1) (result/ok-p cr2) lk-held-rej lz-rej neg-keep-rej truth-ok
+                  (fx= v1 1) (fx= v2 2) asof1 head2 lost-head-rej ver-ok vac-ok post-vac-ok pk-bad-rej))
+         (_ (exp.sh/rm-rf root)))
+    (check "format-storage-mvcc-faults" ok)))
 
 ;; 6. CDC Lineage, Continuity Fence, Upsert Supersession & Baseline PK Validation.
 (def test-cdc-fence-and-merge () -> i64 (!io)
@@ -723,7 +727,7 @@
                 q3-sp-ok q4-sp-ok q9-big-ok q1-ovf-ok q1-nan-ok q9-bnd-ok q3-null-ok q4-par-null-ok))))
 
 ;; Run all M1a+M1b verification suites and exit 0 iff every suite passes.
-(def main () -> i64 (!io !fs !fs-ro !actors !try)
+(def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
          (p3 (test-3vl-joins-optimizer))

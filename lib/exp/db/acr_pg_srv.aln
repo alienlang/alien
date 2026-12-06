@@ -356,9 +356,9 @@
       (if (null value) (res/Err "unrecognized configuration parameter")
         (res/Ok (make-pgsrvexec c (list name) (list (list (dbt/DbText value))) "SHOW")))))
 
-  ;; Map native types to PostgreSQL's built-in catalog OIDs.
+  ;; Map native types to PostgreSQL's built-in catalog OIDs (an f64 column is float8, 701).
   (def- storage-oid ((ty sym)) -> i64
-    (cond ((eq ty 'i64) 20) ((eq ty 'real) 701) ((eq ty 'bool) 16) ((eq ty 'bytes) 17) (t 25)))
+    (cond ((eq ty 'i64) 20) ((or (eq ty 'f64) (eq ty 'real)) 701) ((eq ty 'bool) 16) ((eq ty 'bytes) 17) (t 25)))
 
   ;; Append one table's attributes, keeping the catalog row cap during enumeration.
   (def- catalog-attrs ((cols (list dbt/ColDef)) (n i64) (acc (list (list dbt/DbVal))))
@@ -411,20 +411,37 @@
        (catalog-table c snap (list "attname" "atttypid")))
       (t nil)))
 
+  ;; db-sql-stage under xa-try: a runtime error raised while evaluating client SQL fails only that statement, instead
+  ;; of killing this connection actor before it can release its open transaction's SI lease.
+  (def- stage-isolated ((tx st/DbTxn) (sql str) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr) !try
+    (match (res/from-try (xa-try (lambda () -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+                                   (sqlc/db-sql-stage tx sql params))))
+      ((res/Ok r) r)
+      ((res/Err m) (res/Err (dbt/DbErrSql (cat "statement aborted by a runtime error: " m))))))
+
+  ;; db-sql-query under xa-try, for the same reason as stage-isolated.
+  (def- query-isolated ((snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
+      -> (res/Result sqlc/SqlCompatResult dbt/DbErr) !try
+    (match (res/from-try (xa-try (lambda () -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
+                                   (sqlc/db-sql-query snap sql params))))
+      ((res/Ok r) r)
+      ((res/Err m) (res/Err (dbt/DbErrSql (cat "query aborted by a runtime error: " m))))))
+
   ;; Execute SELECT against the current transaction snapshot with row bounds.
   (def- exec-select ((c PgSrvConn) (snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
-      -> (res/Result PgSrvExec str)
+      -> (res/Result PgSrvExec str) !try
     (match (se/sql-normalize sql t)
       ((res/Err e) (res/Err e))
       ((res/Ok normalized)
-       (match (sqlc/db-sql-query snap normalized params)
+       (match (query-isolated snap normalized params)
          ((res/Err e) (res/Err (dbt/db-err-msg e)))
          ((res/Ok qr) (select-result c (sqlc/sqlcompatresult-cols qr) (sqlc/sqlcompatresult-rows qr)))))))
 
   ;; Stage DML in tx and return the updated connection plus PostgreSQL command tag.
   (def- stage-dml ((c PgSrvConn) (tx st/DbTxn) (kind str) (sql str) (params (list dbt/DbVal)))
-      -> (res/Result PgSrvExec str)
-    (match (sqlc/db-sql-stage tx sql params)
+      -> (res/Result PgSrvExec str) !try
+    (match (stage-isolated tx sql params)
       ((res/Err e) (res/Err (dbt/db-err-msg e)))
       ((res/Ok pr)
        (let* ((tx2 (car pr)) (qr (cdr pr)) (n (sqlc/sqlcompatresult-changes qr))
@@ -465,7 +482,7 @@
 
   ;; Stage DML in the open transaction block, or run it as its own atomic autocommit transaction.
   (def- exec-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
-                   (params (list dbt/DbVal)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
+                   (params (list dbt/DbVal)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io !try)
     (if (fx= (pgsrvconn-tx-status c) 84)
       (let ((tx (pgsrvconn-txn c)))
         (if (null tx) (res/Err "shard transaction unavailable") (stage-dml c tx kind sql params)))
@@ -475,7 +492,7 @@
   ;; fresh snapshot (bounded), so concurrent statements never lose updates or both win a duplicate-key insert;
   ;; a statement still conflicting after the budget fails with SQLSTATE 40001.
   (def- exec-autocommit-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
-                             (params (list dbt/DbVal)) (tmo i64) (tries i64)) -> (res/Result PgSrvExec str) (!actors !io)
+                             (params (list dbt/DbVal)) (tmo i64) (tries i64)) -> (res/Result PgSrvExec str) (!actors !io !try)
     (let ((tx (sh/db-shard-begin-si shard tmo)))
       (if (null tx)
         (res/Err "shard transaction unavailable")
@@ -495,7 +512,7 @@
 
   ;; Execute one SQL statement against authoritative shard or connection-local transaction state.
   (def- exec-sql ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (tmo i64))
-      -> (res/Result PgSrvExec str) (!actors !io)
+      -> (res/Result PgSrvExec str) (!actors !io !try)
     (match (statement-words sql)
       ((res/Err e) (res/Err e))
       ((res/Ok words) (exec-statement c shard sql params words tmo))))
@@ -512,7 +529,7 @@
 
   ;; Dispatch validated SQL to session, catalog or transaction execution.
   (def- exec-statement ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal))
-                       (words (list str)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
+                       (words (list str)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io !try)
     (let ((kind (list-head-or words "")))
       (cond
         ((null words) (res/Ok (make-pgsrvexec c nil nil "")))
@@ -564,7 +581,8 @@
                       (res/Err "PG response exceeds 16 MiB M0 cap")
                       (res/Ok base)))))))))))
 
-  ;; Translate stable storage and binder diagnostic prefixes into PostgreSQL SQLSTATEs.
+  ;; Translate stable storage and binder diagnostic prefixes into PostgreSQL SQLSTATEs. A statement that a runtime
+  ;; error aborted (stage-isolated, query-isolated) is an internal error, XX000.
   (def- exec-error-state ((msg str)) -> str
     (cond
       ((string-eq-at msg 0 "protocol: ") "08P01")
@@ -578,6 +596,8 @@
       ((string-eq-at msg 0 "sql: sql: UNIQUE constraint failed: ") "23505")
       ((string-eq-at msg 0 "current transaction is aborted") "25P02")
       ((string-eq-at msg 0 "unsupported: ") "0A000")
+      ((or (string-eq-at msg 0 "sql: statement aborted by a runtime error: ")
+           (string-eq-at msg 0 "sql: query aborted by a runtime error: ")) "XX000")
       (t "42601")))
 
   ;; A failed COMMIT ends the transaction, unlike an ordinary statement error.
@@ -589,7 +609,7 @@
 
   ;; End the session on write failure rather than leaving a waiting client without a response.
   (def- handle-simple-query ((h i64) (shard sh/DbShard) (c PgSrvConn) (qstr str) (tmo i64))
-      -> (? PgSrvConn) (!actors !io)
+      -> (? PgSrvConn) (!actors !io !try)
     (match (exec-sql c shard qstr nil tmo)
       ((res/Err m)
        (let ((fc (sql-failure c shard qstr)))
@@ -692,8 +712,8 @@
                                                    (pgsrvconn-skip-until-sync c))))))))))))))))))))))
 
   ;; Try describe-select with one parameter set, returning nil on failure.
-  (def- try-describe ((snap st/DbSnap) (q str) (params (list dbt/DbVal))) -> (? (list str))
-    (match (sqlc/db-sql-query snap q params)
+  (def- try-describe ((snap st/DbSnap) (q str) (params (list dbt/DbVal))) -> (? (list str)) !try
+    (match (query-isolated snap q params)
       ((res/Err _) nil)
       ((res/Ok r) (sqlc/sqlcompatresult-cols r))))
 
@@ -702,7 +722,7 @@
     (if (null ps) (reverse acc) (describe-probe-params (cdr ps) fill (cons fill acc))))
 
   ;; Describe ordinary SELECT by binding columns with LIMIT 0 and multi-probe fallback.
-  (def- describe-select ((snap st/DbSnap) (sql str) (params (list dbt/DbVal))) -> (res/Result (list str) str)
+  (def- describe-select ((snap st/DbSnap) (sql str) (params (list dbt/DbVal))) -> (res/Result (list str) str) !try
     (match (se/sql-normalize sql t)
       ((res/Err e) (res/Err e))
       ((res/Ok normalized)
@@ -715,13 +735,13 @@
                 (if (not (null r1)) (res/Ok r1)
                   (let ((r2 (try-describe snap q (describe-probe-params params (dbt/DbInt 0) nil))))
                     (if (not (null r2)) (res/Ok r2)
-                      (match (sqlc/db-sql-query snap q params)
+                      (match (query-isolated snap q params)
                         ((res/Err e) (res/Err (dbt/db-err-msg e)))
                         ((res/Ok r) (res/Ok (sqlc/sqlcompatresult-cols r)))))))))))))))
 
   ;; Resolve the shape of a result without staging writes.
   (def- describe-cols ((c PgSrvConn) (snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
-      -> (res/Result (list str) str)
+      -> (res/Result (list str) str) !try
     (let ((kind (sql-kind sql)))
       (cond
         ((or (equal kind "select") (equal kind "with") (equal kind "values") (equal kind "show"))
@@ -747,7 +767,7 @@
 
   ;; Encode RowDescription or NoData after resolving columns on the appropriate snapshot.
   (def- describe-result ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (tmo i64))
-      -> (res/Result str str) !actors
+      -> (res/Result str str) (!actors !try)
     (let ((snap (connection-snap c shard tmo)))
       (if (null snap) (res/Err "shard snapshot unavailable")
         (match (describe-cols c snap sql params)
@@ -761,7 +781,8 @@
     (if (null oids) (reverse acc) (describe-params (cdr oids) (cons (dbt/DbNull) acc))))
 
   ;; Encode metadata for either Describe variant, distinguishing protocol and SQL failures.
-  (def- handle-describe ((shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64)) -> (res/Result str str) !actors
+  (def- handle-describe ((shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64))
+      -> (res/Result str str) (!actors !try)
     (let ((np (if (fx> end 6) (read-cstr-at frame 6 end) nil)))
       (cond
         ((or (null np) (not (fx= (cdr np) end))) (res/Err "protocol: malformed Describe target"))
@@ -799,7 +820,8 @@
                               (pgsrvconn-skip-until-sync c))))))))
 
   ;; Execute a named portal with a bounded row count.
-  (def- handle-execute ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64)) -> (res/Result PgSrvConn str) (!actors !io)
+  (def- handle-execute ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64))
+      -> (res/Result PgSrvConn str) (!actors !io !try)
     (let ((np (read-cstr-at frame 5 end)))
       (if (or (null np) (not (fx= (fx+ (cdr np) 4) end)))
         (res/Err "malformed Execute")
@@ -843,7 +865,8 @@
           (cdr names) stmt-name))))
 
   ;; Process one fully buffered frontend frame and return next state.
-  (def- process-frame ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (mtype i64) (end i64) (tmo i64)) -> (? PgSrvConn) (!actors !io)
+  (def- process-frame ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (mtype i64) (end i64) (tmo i64))
+      -> (? PgSrvConn) (!actors !io !try)
   (cond
     ((and (pgsrvconn-skip-until-sync c) (not (fx= mtype 83))) c)
     ((fx= mtype 81)
@@ -894,8 +917,16 @@
     (let ((tx (pgsrvconn-txn c)))
       (if (null tx) t (sh/db-shard-release-si shard tx))))
 
-  ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect.
-  (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io)
+  ;; process-frame under xa-try: a runtime error raised while handling one frame (a decoder or engine defect) comes
+  ;; back as Err, so the read loop ends the session through release-conn, releasing the block's SI lease, instead of
+  ;; the error killing this connection actor with the lease pinned forever.
+  (def- process-frame-isolated ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (mtype i64) (end i64) (tmo i64))
+      -> (res/Result (? PgSrvConn) str) (!actors !io !try)
+    (res/from-try (xa-try (lambda () -> (? PgSrvConn) (process-frame h shard c frame mtype end tmo)))))
+
+  ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect; every exit, including an internal error
+  ;; while handling a frame (SQLSTATE XX000, then the session closes), releases the block's SI lease.
+  (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io !try)
     (let ((b1 (read-at-least h buf 5 tmo)))
       (if (null b1) (release-conn shard c)
         (let* ((mtype (at b1 0)) (mlen (be-u32-at b1 1)) (total (fx+ 1 mlen)))
@@ -907,9 +938,14 @@
             (t
              (let ((b2 (read-at-least h b1 total tmo)))
                (if (null b2) (release-conn shard c)
-                 (let ((next (process-frame h shard c b2 mtype total tmo)))
-                   (if (null next) (release-conn shard c)
-                     (conn-query-loop h shard next (sub b2 total (len b2)) tmo)))))))))))
+                 (match (process-frame-isolated h shard c b2 mtype total tmo)
+                   ((res/Err m)
+                    (let ((_ (send-pg-error-status h "XX000" (cat "internal error, session closed: " m)
+                                                   (pgsrvconn-tx-status c) nil tmo)))
+                      (release-conn shard c)))
+                   ((res/Ok next)
+                    (if (null next) (release-conn shard c)
+                      (conn-query-loop h shard next (sub b2 total (len b2)) tmo))))))))))))
 
   ;; Encode the fixed startup settings in the order sent after AuthenticationOk.
   (def- startup-params ((ps (list (pair str str))) (acc (list str))) -> str
@@ -952,7 +988,7 @@
             (sub body end (len body)) nil)))))
 
   ;; Authenticate only after the startup options are validated, then enter the query loop.
-  (def- start-session ((h i64) (cfg PgSrvConfig) (shard sh/DbShard) (buf str) (db str)) -> bool (!actors !io)
+  (def- start-session ((h i64) (cfg PgSrvConfig) (shard sh/DbShard) (buf str) (db str)) -> bool (!actors !io !try)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
            (rem (cond ((pgsrvconfig-trust-loopback cfg) buf)
                       ((write-all h (pg/pg-encode-auth-cleartext) tmo) (read-password h buf (pgsrvconfig-password cfg) tmo))
@@ -963,7 +999,8 @@
         (t nil))))
 
   ;; Reject encryption with one byte, keeping the TCP stream open for StartupMessage.
-  (def- handle-startup ((h i64) (cfg PgSrvConfig) (shard sh/DbShard) (buf str) (negotiations i64)) -> bool (!actors !io)
+  (def- handle-startup ((h i64) (cfg PgSrvConfig) (shard sh/DbShard) (buf str) (negotiations i64))
+      -> bool (!actors !io !try)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg)) (head (read-at-least h buf 8 tmo)))
       (if (null head) nil
         (let ((n (be-u32-at head 0)) (code (be-u32-at head 4)))
@@ -986,7 +1023,7 @@
     (shard sh/DbShard))
 
   ;; The listener owns the socket and reclaims it after the connection worker exits.
-  (def- conn-actor-entry ((arg ConnArg)) -> bool (!actors !io)
+  (def- conn-actor-entry ((arg ConnArg)) -> bool (!actors !io !try)
     (handle-startup (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg) "" 0))
 
   ;; Close only fds owned by the listener, including when a worker raises unexpectedly.
@@ -1024,10 +1061,13 @@
     (accept-loop (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg) (map)))
 
   ;; Start the loopback-only PG v3.0 wire server (rejects any non-127.0.0.1 bind host fail-closed).
+  ;; The port must lie in [0, 65535]: acr-tcp-listen-opt binds 0.0.0.0:|port| for a negative port.
   (def pg-srv-start ((cfg PgSrvConfig) (shard sh/DbShard)) -> (res/Result PgServerHandle str) (!actors !io !try)
     (cond
       ((not (equal (pgsrvconfig-host cfg) "127.0.0.1"))
        (res/Err "M0 security boundary: PG wire listener restricted strictly to 127.0.0.1 loopback"))
+      ((or (fx< (pgsrvconfig-port cfg) 0) (fx> (pgsrvconfig-port cfg) 65535))
+       (res/Err "PG wire listener port must be in [0, 65535] (a negative port would bind 0.0.0.0)"))
       ((or (fx<= (pgsrvconfig-timeout-ms cfg) 1) (fx> (pgsrvconfig-timeout-ms cfg) 60000))
        (res/Err "PG request timeout must be between 2 and 60000 milliseconds"))
       ((and (not (pgsrvconfig-trust-loopback cfg))

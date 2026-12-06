@@ -1,0 +1,600 @@
+;;; tests/db/r93_sql_storage_regress_test.aln -- Round 93 regressions for AlienDB SQL rendering and SQL writes
+;;; Run with: build/alien --lib-dir lib --file tests/db/r93_sql_storage_regress_test.aln --run main
+;;;
+;;; (1) exp.db.sql_render quoted only a short keyword list, so a column named left, with, when, unique, cross,
+;;;     using, glob, cast or full was rendered bare: the exp.sql projection behind every db-sql-query and db-sql-exec
+;;;     then failed to parse the DDL for the whole snapshot (and to, window, grant broke PostgreSQL DDL).
+;;; (2) db-sql-exec stripped CHECK constraints for exp.sql and never enforced them ("AlienDB enforces row checks
+;;;     natively" was false), committed TEXT into i64/f64 columns, and rewrote every bool value of every row as
+;;;     DbInt 0/1 (exp.sql keeps bools as INTEGER) on any statement, even one that touched another row.
+;;; (3) Round 95: an exp.sql integer past 61 bits (UPDATE ... SET n = 2^60, or a CHECK literal 2^60) tripped an i64
+;;;     guard trap instead of failing the statement; an untouched stored row whose value exp.sql reads back in
+;;;     another type (a bool next to a mistyped column, an integer in a str column) failed or was rewritten by an
+;;;     unrelated statement; a NaN CHECK result compared equal; an integer was rounded to 53 bits against a real;
+;;;     if and raise went unquoted; and CHECK string, f64 and t/nil literals rendered and evaluated differently.
+;;; (4) Round 97: db-render-ddl emitted a bare CHECK atom without parentheses (CHECK active, CHECK TRUE), which sqlite3
+;;;     and PostgreSQL reject.
+;;; (5) Round 97: UPDATE mix SET s = '42' on a str column storing DbInt 42 read back like the untouched value, so the
+;;;     mistyped value was never repaired (ops = 0).
+;;; (6) Round 97: db-sql-query returned +/-Inf (SELECT 1e308 + 1e308) although row writes and CHECK arithmetic reject
+;;;     non-finite reals.
+;;; (7) Round 97: a CHECK string literal holding a backslash rendered as '...\...', which PostgreSQL with
+;;;     standard_conforming_strings off reads as an escape (\' ends no string), so render and eval now refuse it.
+;;; (8) Round 99: SQL writes now reach exp.sql through the per-table path (INSERT/UPDATE/DELETE, with RETURNING) or,
+;;;     for scripts, the legacy path; both must keep the write validation. Without it, INSERT ... RETURNING next to a
+;;;     stored bool row rewrote that row as DbInt 1 and returned it as a second RETURNING row. SQL CREATE TABLE gave
+;;;     REAL / DOUBLE PRECISION / FLOAT8 columns the type 'real, which sql_render rejects, so the CREATE failed.
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.dsl :as dsl)
+(import exp.db.sql_render :as sr)
+(import exp.db.sql_compat :as sc)
+
+(dsl/deftable Account
+  (:id 1)
+  (:version 1)
+  (:sync raft)
+  (:pk id i64)
+  (:col owner str)
+  (:col balance i64 (>= balance 0))
+  (:col tier i64 (and (>= tier 0) (<= tier 3))))
+
+;; Prints a failure line for name unless ok holds, returning ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " name)) nil)))
+
+;; True when every flag in oks holds; callers evaluate each chk eagerly so every failure is printed.
+(def- all-ok ((oks (list bool))) -> bool
+  (cond ((null oks) t) ((car oks) (all-ok (cdr oks))) (t nil)))
+
+;; True when needle occurs in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Two-column table edges(id, <cname>) with table id 7.
+(def- edge-schema ((cname str)) -> dbt/TableSchema
+  (dbt/make-tableschema 7 "edges" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef cname 'i64 nil ""))
+    nil 'raft))
+
+;; Puts every row of rows into table tid of snap, ignoring failures (callers check the result).
+(def- snap-put-all ((snap st/DbSnap) (tid i64) (rows (list dbt/DbRow))) -> st/DbSnap
+  (if (null rows) snap (snap-put-all (res/result-unwrap-or (st/db-snap-put snap tid (car rows)) snap) tid (cdr rows))))
+
+;; Snapshot holding schema sc0 (single table) and the given rows.
+(def- snap-with ((sc0 dbt/TableSchema) (rows (list dbt/DbRow))) -> st/DbSnap
+  (let ((s1 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "0123456789abcdef") sc0)
+                                  (st/db-empty-snap "0123456789abcdef"))))
+    (snap-put-all s1 (dbt/tableschema-id sc0) rows)))
+
+;; First value of the first result row of db-sql-query, or nil when the query fails.
+(def- query-first ((snap st/DbSnap) (q str)) -> (? dbt/DbVal)
+  (match (sc/db-sql-query snap q nil)
+    ((res/Ok r) (if (null (sc/sqlcompatresult-rows r)) nil (car (car (sc/sqlcompatresult-rows r)))))
+    ((res/Err _) nil)))
+
+;; Checks one reserved column name: quoted in PostgreSQL DDL and queries, and still queryable through sql_compat.
+(def- reserved-col-ok ((cname str)) -> bool !io
+  (let* ((sc0 (edge-schema cname))
+         (snap (snap-with sc0 (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 41))))))
+         (quoted (cat "\"" cname "\""))
+         (ddl-ok (match (sr/db-render-ddl (sr/DialectPostgres) sc0)
+                   ((res/Ok d) (has-sub d (cat "  " quoted " BIGINT NOT NULL"))) (_ nil)))
+         (q-ast (sr/make-queryast "q" "edges" (list cname) (sr/PredGe cname (dbt/DbInt 0)) nil -1 (sr/AggNone) ""))
+         (q-ok (match (sr/db-render-query (sr/DialectSqlite) q-ast)
+                 ((res/Ok r) (has-sub (sr/renderedsql-sql r) (cat "SELECT " quoted " FROM edges WHERE " quoted " >= ?1")))
+                 (_ nil)))
+         (count-ok (match (query-first snap "SELECT COUNT(*) FROM edges") ((dbt/DbInt n) (fx= n 1)) (_ nil)))
+         (col-ok (match (query-first snap (cat "SELECT " quoted " FROM edges")) ((dbt/DbInt n) (fx= n 41)) (_ nil))))
+    (chk (cat "reserved column " cname " (ddl " (str ddl-ok) " query " (str q-ok) " count " (str count-ok)
+              " select " (str col-ok) ")")
+         (and ddl-ok q-ok count-ok col-ok))))
+
+;; Runs reserved-col-ok over names, returning t only when every name passes.
+(def- reserved-cols-loop ((names (list str)) (ok bool)) -> bool !io
+  (if (null names) ok (reserved-cols-loop (cdr names) (and (reserved-col-ok (car names)) ok))))
+
+;; Section 1: reserved identifiers of exp.sql, PostgreSQL and SQLite are quoted wherever they are rendered.
+(def- test-reserved-identifiers () -> bool !io
+  (let ((names (list "left" "right" "full" "with" "when" "then" "else" "unique" "cross" "using" "glob" "cast"
+                     "to" "window" "grant" "for" "only" "column" "analyze" "transaction" "if" "raise")))
+    (and (reserved-cols-loop names t)
+         (chk "plain identifiers stay bare" (match (sr/sql-quote-ident "balance") ((res/Ok s) (equal s "balance")) (_ nil))))))
+
+;; Engine over a fresh account table with the given starting rows.
+(def- account-engine ((rows (list dbt/DbRow))) -> st/DbEngine
+  (st/make-dbengine (snap-with (account-schema) rows) nil 0 (map) 1 nil 0))
+
+;; Runs one SQL statement through db-sql-exec.
+(def- exec-sql ((eng st/DbEngine) (q str)) -> (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)
+  (sc/db-sql-exec eng q nil))
+
+;; True when r is Err DbErrConstraint whose message contains needle.
+(def- constraint-err-p ((r (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)) (needle str))
+    -> bool
+  (match r ((res/Err (dbt/DbErrConstraint m)) (has-sub m needle)) (_ nil)))
+
+;; Engine of an Ok db-sql-exec result, or fallback.
+(def- engine-or ((r (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)) (fallback st/DbEngine))
+    -> st/DbEngine
+  (match r ((res/Ok tup) (vec-ref tup 0)) ((res/Err _) fallback)))
+
+;; Stored values of row pk in table tid, or an empty vector when absent.
+(def- row-vals ((eng st/DbEngine) (tid i64) (pk i64)) -> (vec dbt/DbVal)
+  (match (st/db-snap-get (st/dbengine-snap eng) tid pk) ((res/Ok r) (dbt/dbrow-vals r)) ((res/Err _) (vec))))
+
+;; True when column i of row pk in table tid holds an integer equal to want.
+(def- int-at-p ((eng st/DbEngine) (tid i64) (pk i64) (i i64) (want i64)) -> bool
+  (let ((vs (row-vals eng tid pk)))
+    (and (fx> (len vs) i) (match (at vs i) ((dbt/DbInt n) (fx= n want)) (_ nil)))))
+
+;; Section 2a: SQL writes enforce the schema CHECK refinements and column types, failing closed.
+(def- test-sql-check-and-types () -> bool !io
+  (let* ((e0 (account-engine (list (account->dbrow (make-account 1 "alice" 100 1)))))
+         (neg (exec-sql e0 "UPDATE account SET balance = -50 WHERE id = 1"))
+         (tier (exec-sql e0 "UPDATE account SET tier = 99 WHERE id = 1"))
+         (txt (exec-sql e0 "INSERT INTO account VALUES (2, 'bob', 'lots', 1)"))
+         (bulk (exec-sql e0 "UPDATE account SET balance = balance - 150"))
+         (good (exec-sql e0 "UPDATE account SET balance = balance + 5, tier = 3 WHERE id = 1"))
+         (e1 (engine-or good e0)))
+    (all-ok
+      (list (chk "negative balance rejected by CHECK" (constraint-err-p neg "CHECK constraint failed on balance"))
+            (chk "tier 99 rejected by CHECK" (constraint-err-p tier "CHECK constraint failed on tier"))
+            (chk "text in i64 column rejected" (constraint-err-p txt "text in i64 column balance"))
+            (chk "statement-wide violation rejected" (constraint-err-p bulk "balance"))
+            (chk "rejected writes leave row 1 intact" (and (int-at-p e0 1 1 2 100) (int-at-p e0 1 1 3 1)))
+            (chk "valid SQL update commits" (and (int-at-p e1 1 1 2 105) (int-at-p e1 1 1 3 3)))))))
+
+;; Table flags(id, on bool, n, score nullable with CHECK score-chk, lo, hi with an arithmetic CHECK) with id 9.
+(def- flags-schema ((score-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 9 "flags" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "on" 'bool nil "")
+          (dbt/make-coldef "n" 'i64 nil "")
+          (dbt/make-coldef "score" 'i64 t score-chk)
+          (dbt/make-coldef "lo" 'i64 nil "")
+          (dbt/make-coldef "hi" 'i64 nil "(>= (- hi lo) 0)"))
+    nil 'raft))
+
+;; Native flags row with the given bool and score.
+(def- flags-row ((pk i64) (on bool) (score dbt/DbVal)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbBool on) (dbt/DbInt 0) score (dbt/DbInt 1) (dbt/DbInt 2))))
+
+;; True when column 1 of row pk in table 9 is the DbBool want.
+(def- bool-at-p ((eng st/DbEngine) (pk i64) (want bool)) -> bool
+  (let ((vs (row-vals eng 9 pk)))
+    (and (fx> (len vs) 1) (match (at vs 1) ((dbt/DbBool b) (eq b want)) (_ nil)))))
+
+;; Section 2b: bools stay DbBool, untouched rows are not rewritten, NULL is unknown, unsupported CHECK fails closed.
+(def- test-sql-bools-and-nulls () -> bool !io
+  (let* ((s0 (snap-with (flags-schema "(>= score 0)")
+                        (list (flags-row 1 t (dbt/DbInt 5)) (flags-row 2 nil (dbt/DbInt 6)))))
+         (e0 (st/make-dbengine s0 nil 0 (map) 1 nil 0))
+         (upd (exec-sql e0 "UPDATE flags SET n = 5 WHERE id = 2"))
+         (ops (match upd ((res/Ok tup) (len (vec-ref tup 2))) ((res/Err _) -1)))
+         (e1 (engine-or upd e0))
+         (ins (exec-sql e1 "INSERT INTO flags VALUES (3, true, 0, NULL, 4, 9)"))
+         (e2 (engine-or ins e1))
+         (bad-bool (exec-sql e1 "INSERT INTO flags VALUES (4, 7, 0, 1, 4, 9)"))
+         (bad-arith (exec-sql e1 "INSERT INTO flags VALUES (5, false, 0, 1, 9, 4)"))
+         (s-odd (snap-with (flags-schema "(frobnicate score 0)") (list (flags-row 1 t (dbt/DbInt 5)))))
+         (odd (exec-sql (st/make-dbengine s-odd nil 0 (map) 1 nil 0) "UPDATE flags SET score = 7 WHERE id = 1")))
+    (all-ok
+      (list (chk "unrelated SQL update stages only the touched row" (fx= ops 1))
+            (chk "untouched bool row keeps DbBool t" (bool-at-p e1 1 t))
+            (chk "updated row keeps DbBool nil" (and (bool-at-p e1 2 nil) (int-at-p e1 9 2 2 5)))
+            (chk "SQL true stored as DbBool t with NULL score passing CHECK" (and (bool-at-p e2 3 t) (int-at-p e2 9 3 5 9)))
+            (chk "integer 7 in bool column rejected" (constraint-err-p bad-bool "integer in bool column on"))
+            (chk "arithmetic CHECK (>= (- hi lo) 0) enforced" (constraint-err-p bad-arith "CHECK constraint failed on hi"))
+            (chk "unsupported CHECK operator fails closed" (constraint-err-p odd "cannot be enforced"))))))
+
+;; Table notes(id, owner str with a string-literal CHECK, n i64) with table id 11.
+(def- notes-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 11 "notes" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "owner" 'str nil "(!= owner \"\")")
+          (dbt/make-coldef "n" 'i64 nil ""))
+    nil 'raft))
+
+;; Section 2c: a mistyped row stored natively before the statement is left alone, and string-literal CHECKs work.
+(def- test-sql-preexisting-and-literals () -> bool !io
+  (let* ((s0 (snap-with (notes-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "ann") (dbt/DbInt 0)))
+                                             (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "x") (dbt/DbText "abc"))))))
+         (e0 (st/make-dbengine s0 nil 0 (map) 1 nil 0))
+         (upd (exec-sql e0 "UPDATE notes SET owner = 'bea' WHERE id = 1"))
+         (e1 (engine-or upd e0))
+         (empty (exec-sql e1 "INSERT INTO notes VALUES (3, '', 0)"))
+         (fine (exec-sql e1 "INSERT INTO notes VALUES (4, 'cy', 0)"))
+         (vs2 (row-vals e1 11 2)))
+    (all-ok
+      (list (chk "statement succeeds next to an untouched mistyped native row" (match upd ((res/Ok _) t) (_ nil)))
+            (chk "untouched mistyped native row kept verbatim"
+                 (and (fx= (len vs2) 3) (match (at vs2 2) ((dbt/DbText x) (equal x "abc")) (_ nil))))
+            (chk "string-literal CHECK rejects ''" (constraint-err-p empty "CHECK constraint failed on owner"))
+            (chk "string-literal CHECK accepts 'cy'" (match fine ((res/Ok _) t) (_ nil)))))))
+
+;; Two-column table nums(id, n) with table id 13.
+(def- nums-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 13 "nums" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 nil ""))
+    nil 'raft))
+
+;; Table ck(id, x i64 with CHECK x-chk, y f64 with CHECK y-chk, on bool) with table id 15.
+(def- ck-schema ((x-chk str) (y-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 15 "ck" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'i64 nil x-chk) (dbt/make-coldef "y" 'f64 nil y-chk)
+          (dbt/make-coldef "on" 'bool nil ""))
+    nil 'raft))
+
+;; db-sql-exec of q on an empty ck table with the given CHECKs.
+(def- ck-exec ((x-chk str) (y-chk str) (q str))
+    -> (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)
+  (exec-sql (st/make-dbengine (snap-with (ck-schema x-chk y-chk) nil) nil 0 (map) 1 nil 0) q))
+
+;; True when r is Ok.
+(def- ok-p ((r (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr))) -> bool
+  (match r ((res/Ok _) t) (_ nil)))
+
+;; True when r is Err DbErrRange.
+(def- range-err-p ((r (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr))) -> bool
+  (match r ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+
+;; Section 4: a value past 61 bits fails its statement cleanly (DbErrRange / DbErrConstraint), never an i64 guard trap.
+(def- test-sql-bigint () -> bool !io
+  (let* ((e0 (st/make-dbengine (snap-with (nums-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 5)))))
+                               nil 0 (map) 1 nil 0))
+         (set-big (exec-sql e0 "UPDATE nums SET n = 1152921504606846976 WHERE id = 1"))
+         (ins-neg (exec-sql e0 "INSERT INTO nums VALUES (2, -1152921504606846977)"))
+         (big-pk (exec-sql e0 "INSERT INTO nums VALUES (1152921504606846976, 1)"))
+         (set-max (exec-sql e0 "UPDATE nums SET n = 1152921504606846975 WHERE id = 1"))
+         (incr (exec-sql (engine-or set-max e0) "UPDATE nums SET n = n + 1 WHERE id = 1"))
+         (wide-where (exec-sql e0 "UPDATE nums SET n = 7 WHERE n < 9223372036854775807"))
+         (q-big (match (sc/db-sql-query (st/dbengine-snap e0) "SELECT 1152921504606846976" nil)
+                  ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+         (chk-big (ck-exec "(< x 1152921504606846976)" "" "INSERT INTO ck VALUES (1, 10, 0.0, true)")))
+    (all-ok
+      (list (chk "UPDATE to 2^60 fails with DbErrRange" (range-err-p set-big))
+            (chk "INSERT of -2^60 - 1 fails with DbErrRange" (range-err-p ins-neg))
+            (chk "primary key 2^60 fails with DbErrRange" (range-err-p big-pk))
+            (chk "UPDATE to 2^60 - 1 commits" (int-at-p (engine-or set-max e0) 13 1 1 1152921504606846975))
+            (chk "n + 1 past 61 bits fails with DbErrRange" (range-err-p incr))
+            (chk "a 64-bit literal in WHERE still works" (int-at-p (engine-or wide-where e0) 13 1 1 7))
+            (chk "SELECT 2^60 fails with DbErrRange" q-big)
+            (chk "CHECK literal 2^60 fails closed as DbErrConstraint"
+                 (constraint-err-p chk-big "cannot be enforced: CHECK literal outside 61 bits"))))))
+
+;; Table bm(id, active bool, n i64) with table id 16.
+(def- bm-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 16 "bm" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "active" 'bool nil "") (dbt/make-coldef "n" 'i64 nil ""))
+    nil 'raft))
+
+;; Table mt(id, s str, x f64, k i64) with table id 17.
+(def- mt-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 17 "mt" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "s" 'str nil "") (dbt/make-coldef "x" 'f64 nil "")
+          (dbt/make-coldef "k" 'i64 nil ""))
+    nil 'raft))
+
+;; Number of ops an Ok db-sql-exec result staged, or -1.
+(def- ops-of ((r (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr))) -> i64
+  (match r ((res/Ok tup) (len (vec-ref tup 2))) ((res/Err _) -1)))
+
+;; True when row pk of table tid holds exactly the values want.
+(def- row-is-p ((eng st/DbEngine) (tid i64) (pk i64) (want (vec dbt/DbVal))) -> bool
+  (let ((vs (row-vals eng tid pk)))
+    (and (fx= (len vs) (len want)) (row-is-loop vs want 0))))
+
+;; Element-wise dbval-eq of two value vectors of equal length from index i.
+(def- row-is-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64)) -> bool
+  (cond ((fx>= i (len a)) t) ((dbt/dbval-eq (at a i) (at b i)) (row-is-loop a b (fx+ i 1))) (t nil)))
+
+;; Section 5: untouched stored rows exp.sql reads back in another type are neither rejected nor rewritten, and a
+;; touched row keeps the stored values of the columns the statement did not change.
+(def- test-sql-untouched-images () -> bool !io
+  (let* ((b0 (st/make-dbengine
+               (snap-with (bm-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool nil) (dbt/DbInt 10)))
+                                            (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbBool t) (dbt/DbText "mistyped")))))
+               nil 0 (map) 1 nil 0))
+         (upd1 (exec-sql b0 "UPDATE bm SET n = 20 WHERE id = 1"))
+         (b1 (engine-or upd1 b0))
+         (upd2 (exec-sql b1 "UPDATE bm SET active = false WHERE id = 2"))
+         (b2 (engine-or upd2 b1))
+         (m0 (st/make-dbengine
+               (snap-with (mt-schema)
+                          (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a") (dbt/DbReal 1.5) (dbt/DbInt 0)))
+                                (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 5) (dbt/DbReal 5.0)))))
+               nil 0 (map) 1 nil 0))
+         (upd3 (exec-sql m0 "UPDATE mt SET s = 'b' WHERE id = 1"))
+         (m1 (engine-or upd3 m0)))
+    (all-ok
+      (list (chk "UPDATE next to an untouched bool + mistyped row succeeds" (ok-p upd1))
+            (chk "it stages only the touched row" (fx= (ops-of upd1) 1))
+            (chk "touched row keeps its untouched DbBool"
+                 (row-is-p b1 16 1 (vec (dbt/DbInt 1) (dbt/DbBool nil) (dbt/DbInt 20))))
+            (chk "untouched bool + mistyped row kept verbatim"
+                 (row-is-p b1 16 2 (vec (dbt/DbInt 2) (dbt/DbBool t) (dbt/DbText "mistyped"))))
+            (chk "changing the bool of the mistyped row keeps its untouched column"
+                 (and (fx= (ops-of upd2) 1)
+                      (row-is-p b2 16 2 (vec (dbt/DbInt 2) (dbt/DbBool nil) (dbt/DbText "mistyped")))))
+            (chk "UPDATE next to integer-in-str / integer-in-f64 / real-in-i64 row stages one op" (fx= (ops-of upd3) 1))
+            (chk "that untouched row keeps DbInt 42, DbInt 5 and DbReal 5.0"
+                 (row-is-p m1 17 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 5) (dbt/DbReal 5.0))))
+            (chk "the touched row is updated"
+                 (row-is-p m1 17 1 (vec (dbt/DbInt 1) (dbt/DbText "b") (dbt/DbReal 1.5) (dbt/DbInt 0))))))))
+
+;; Section 6: CHECK float arithmetic that leaves the finite range fails closed, so NaN never compares equal.
+(def- test-sql-check-nan () -> bool !io
+  (let ((nan-eq (ck-exec "" "(= (- (+ y y) (+ y y)) 0.0)" "INSERT INTO ck VALUES (1, 0, 1e308, true)"))
+        (nan-ge (ck-exec "" "(>= (- (+ y y) (+ y y)) 0.0)" "INSERT INTO ck VALUES (1, 0, 1e308, true)"))
+        (nan-le (ck-exec "" "(<= (- (+ y y) (+ y y)) 0.0)" "INSERT INTO ck VALUES (1, 0, 1e308, true)"))
+        (inf-cmp (ck-exec "" "(> (+ y y) 0.0)" "INSERT INTO ck VALUES (1, 0, 1e308, true)"))
+        (finite (ck-exec "" "(= (- (+ y y) (+ y y)) 0.0)" "INSERT INTO ck VALUES (1, 0, 2.5, true)")))
+    (all-ok
+      (list (chk "Inf - Inf = 0.0 rejected" (constraint-err-p nan-eq "CHECK float arithmetic is not finite"))
+            (chk "Inf - Inf >= 0.0 rejected" (constraint-err-p nan-ge "not finite"))
+            (chk "Inf - Inf <= 0.0 rejected" (constraint-err-p nan-le "not finite"))
+            (chk "an overflowing sum fails closed" (constraint-err-p inf-cmp "not finite"))
+            (chk "finite arithmetic still passes" (ok-p finite))))))
+
+;; Section 7: an integer compares with a real exactly, without rounding to 53 bits.
+(def- test-sql-check-mixed-order () -> bool !io
+  (let ((gt (ck-exec "(> x 9007199254740992.0)" "" "INSERT INTO ck VALUES (1, 9007199254740993, 0.0, true)"))
+        (le (ck-exec "(<= x 9007199254740992.0)" "" "INSERT INTO ck VALUES (1, 9007199254740993, 0.0, true)"))
+        (le-eq (ck-exec "(<= x 9007199254740992.0)" "" "INSERT INTO ck VALUES (1, 9007199254740992, 0.0, true)"))
+        (rev (ck-exec "(< 9007199254740992.0 x)" "" "INSERT INTO ck VALUES (1, 9007199254740993, 0.0, true)"))
+        (eq-r (ck-exec "(= x 9007199254740993.0)" "" "INSERT INTO ck VALUES (1, 9007199254740993, 0.0, true)"))
+        (neg (ck-exec "(< x -9007199254740992.0)" "" "INSERT INTO ck VALUES (1, -9007199254740993, 0.0, true)"))
+        (frac (ck-exec "(< x -0.5)" "" "INSERT INTO ck VALUES (1, 0, 0.0, true)"))
+        (wide (ck-exec "(< x 1.5e18)" "" "INSERT INTO ck VALUES (1, 1152921504606846975, 0.0, true)")))
+    (all-ok
+      (list (chk "2^53 + 1 > 2^53 (real) accepted" (ok-p gt))
+            (chk "2^53 + 1 <= 2^53 (real) rejected" (constraint-err-p le "CHECK constraint failed on x"))
+            (chk "2^53 <= 2^53 (real) accepted" (ok-p le-eq))
+            (chk "2^53 (real) < 2^53 + 1 accepted" (ok-p rev))
+            (chk "2^53 + 1 = 9007199254740993.0 (rounds to 2^53) rejected"
+                 (constraint-err-p eq-r "CHECK constraint failed"))
+            (chk "-2^53 - 1 < -2^53 (real) accepted" (ok-p neg))
+            (chk "0 < -0.5 rejected" (constraint-err-p frac "CHECK constraint failed"))
+            (chk "2^60 - 1 < 1.5e18 accepted" (ok-p wide))))))
+
+;; Rendered PostgreSQL DDL of ck with the given CHECKs, or "ERR: <message>".
+(def- ck-ddl ((x-chk str) (y-chk str)) -> str
+  (match (sr/db-render-ddl (sr/DialectPostgres) (ck-schema x-chk y-chk))
+    ((res/Ok d) d)
+    ((res/Err e) (cat "ERR: " (dbt/db-err-msg e)))))
+
+;; Table lit(id, owner str with CHECK o-chk, on bool with CHECK b-chk) with table id 18.
+(def- lit-schema ((o-chk str) (b-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 18 "lit" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "owner" 'str nil o-chk)
+          (dbt/make-coldef "on" 'bool nil b-chk))
+    nil 'raft))
+
+;; db-sql-exec of q on an empty lit table with the given CHECKs.
+(def- lit-exec ((o-chk str) (b-chk str) (q str))
+    -> (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)
+  (exec-sql (st/make-dbengine (snap-with (lit-schema o-chk b-chk) nil) nil 0 (map) 1 nil 0) q))
+
+;; Section 8: sql_render and sql_compat accept and reject the same CHECK literals (strings, f64s, t/nil, 61 bits).
+(def- test-check-literals () -> bool !io
+  (let ((str-ddl (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "(!= owner \"a'b\")" "(= on t)"))
+                   ((res/Ok d) d) ((res/Err e) (dbt/db-err-msg e))))
+        (nil-ddl (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "" "(!= on nil)"))
+                   ((res/Ok d) d) ((res/Err e) (dbt/db-err-msg e)))))
+    (all-ok
+      (list (chk "string literal rendered with '' escaping" (has-sub str-ddl "CHECK (owner != 'a''b')"))
+            (chk "t rendered as TRUE" (has-sub str-ddl "CHECK (\"on\" = TRUE)"))
+            (chk "nil rendered as FALSE" (has-sub nil-ddl "CHECK (\"on\" != FALSE)"))
+            (chk "f64 literal rendered" (has-sub (ck-ddl "" "(>= y 0.5)") "CHECK (y >= 0.5)"))
+            (chk "exponent f64 literal rendered" (has-sub (ck-ddl "" "(<= y 1e300)") "CHECK (y <= 1.0e+300)"))
+            (chk "61-bit literal rendered"
+                 (has-sub (ck-ddl "(< x 1152921504606846975)" "") "CHECK (x < 1152921504606846975)"))
+            (chk "render rejects a literal past 61 bits"
+                 (has-sub (ck-ddl "(< x 1152921504606846976)" "") "outside 61 bits"))
+            (chk "render rejects an infinite literal" (has-sub (ck-ddl "" "(< y 1e400)") "not a finite number"))
+            (chk "eval rejects an infinite literal"
+                 (constraint-err-p (ck-exec "" "(< y 1e400)" "INSERT INTO ck VALUES (1, 0, 0.0, true)")
+                                   "not a finite number"))
+            (chk "(= on t) accepts true" (ok-p (lit-exec "" "(= on t)" "INSERT INTO lit VALUES (1, 'x', true)")))
+            (chk "(= on t) rejects false"
+                 (constraint-err-p (lit-exec "" "(= on t)" "INSERT INTO lit VALUES (1, 'x', false)")
+                                   "CHECK constraint failed on on"))
+            (chk "(!= on nil) accepts true" (ok-p (lit-exec "" "(!= on nil)" "INSERT INTO lit VALUES (1, 'x', true)")))
+            (chk "string literal with a quote enforced"
+                 (constraint-err-p (lit-exec "(!= owner \"a'b\")" "" "INSERT INTO lit VALUES (1, 'a''b', true)")
+                                   "CHECK constraint failed on owner"))
+            (chk "render refuses a string literal holding a backslash"
+                 (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "(!= owner \"a\\\\');--\")" ""))
+                   ((res/Err (dbt/DbErrSql m)) (has-sub m "backslash"))
+                   (_ nil)))
+            (chk "eval refuses a string literal holding a backslash"
+                 (constraint-err-p (lit-exec "(!= owner \"a\\\\b\")" "" "INSERT INTO lit VALUES (1, 'x', true)") "backslash"))))))
+
+;; Table bc(id, active bool with CHECK b-chk, n i64 with CHECK n-chk) with table id 19.
+(def- bc-schema ((b-chk str) (n-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 19 "bc" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "active" 'bool nil b-chk) (dbt/make-coldef "n" 'i64 nil n-chk))
+    nil 'raft))
+
+;; Rendered DDL of bc in dialect d with the given CHECKs, or "ERR: <message>".
+(def- bc-ddl ((d sr/SqlDialect) (b-chk str) (n-chk str)) -> str
+  (match (sr/db-render-ddl d (bc-schema b-chk n-chk))
+    ((res/Ok x) x)
+    ((res/Err e) (cat "ERR: " (dbt/db-err-msg e)))))
+
+;; Section 9: a bare CHECK atom (a bool column, t, nil) renders parenthesized, compound CHECKs keep one pair, and a
+;; bare bool column CHECK is enforced.
+(def- test-check-atoms () -> bool !io
+  (let ((e0 (st/make-dbengine (snap-with (bc-schema "active" "") nil) nil 0 (map) 1 nil 0)))
+    (all-ok
+      (list (chk "bare bool column CHECK rendered as CHECK (active)"
+                 (has-sub (bc-ddl (sr/DialectSqlite) "active" "") "active INTEGER NOT NULL CHECK (active)"))
+            (chk "t rendered as CHECK (TRUE)" (has-sub (bc-ddl (sr/DialectPostgres) "t" "") "BOOLEAN NOT NULL CHECK (TRUE)"))
+            (chk "nil rendered as CHECK (FALSE)" (has-sub (bc-ddl (sr/DialectSqlite) "nil" "") "NOT NULL CHECK (FALSE)"))
+            (chk "a compound CHECK keeps a single pair of parentheses"
+                 (let ((d (bc-ddl (sr/DialectPostgres) "" "(>= n 0)")))
+                   (and (has-sub d "CHECK (n >= 0)") (not (has-sub d "CHECK ((")))))
+            (chk "bare bool column CHECK accepts true" (ok-p (exec-sql e0 "INSERT INTO bc VALUES (1, true, 0)")))
+            (chk "bare bool column CHECK rejects false"
+                 (constraint-err-p (exec-sql e0 "INSERT INTO bc VALUES (1, false, 0)") "CHECK constraint failed on active"))))))
+
+;; Table mix(pk, s str, n i64 with CHECK (>= n 0)) with table id 20.
+(def- mix-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 20 "mix" 1 "pk"
+    (list (dbt/make-coldef "pk" 'i64 nil "") (dbt/make-coldef "s" 'str nil "") (dbt/make-coldef "n" 'i64 nil "(>= n 0)"))
+    nil 'raft))
+
+;; Engine over mix: row 1 well typed, rows 2 and 3 store DbInt 42 in str column s, row 4 stores text in i64 column n.
+(def- mix-engine () -> st/DbEngine
+  (st/make-dbengine
+    (snap-with (mix-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a") (dbt/DbInt 1)))
+                                  (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 2)))
+                                  (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 42) (dbt/DbInt 3)))
+                                  (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbText "d") (dbt/DbText "abc")))))
+    nil 0 (map) 1 nil 0))
+
+;; db-sql-exec of q with bind parameters ps.
+(def- exec-params ((eng st/DbEngine) (q str) (ps (list dbt/DbVal)))
+    -> (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)
+  (sc/db-sql-exec eng q ps))
+
+;; Section 10: an UPDATE that assigns a mistyped stored column repairs it even when the assigned value reads back like
+;; the stored one, while unmatched rows and unassigned columns keep their stored values.
+(def- test-mistyped-repair () -> bool !io
+  (let* ((e0 (mix-engine))
+         (fix (exec-sql e0 "UPDATE mix SET s = '42' WHERE pk = 2"))
+         (other (exec-sql e0 "UPDATE mix SET n = 9 WHERE pk = 2"))
+         (same (exec-sql e0 "UPDATE mix SET n = n WHERE pk = 1"))
+         (alias (exec-params e0 "UPDATE mix AS m SET s = ?1 WHERE m.pk = $2" (list (dbt/DbText "42") (dbt/DbInt 3))))
+         (bare (exec-params e0 "UPDATE mix SET s = ? WHERE pk = ?" (list (dbt/DbText "42") (dbt/DbInt 2))))
+         (subq (exec-sql e0 "UPDATE mix SET s = substr('420', 1, 2), n = n WHERE pk IN (SELECT pk FROM mix WHERE n = 3);"))
+         (txt (exec-sql e0 "UPDATE mix SET n = n WHERE pk = 4")))
+    (all-ok
+      (list (chk "SET s = '42' repairs the matched row's DbInt 42 to DbText \"42\" (one op)"
+                 (and (fx= (ops-of fix) 1) (row-is-p (engine-or fix e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbText "42") (dbt/DbInt 2)))))
+            (chk "the unmatched row with the same mistyped value is untouched"
+                 (row-is-p (engine-or fix e0) 20 3 (vec (dbt/DbInt 3) (dbt/DbInt 42) (dbt/DbInt 3))))
+            (chk "an UPDATE of another column keeps the matched row's unassigned mistyped value"
+                 (row-is-p (engine-or other e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 9))))
+            (chk "a no-op UPDATE of a well-typed row stages no op" (and (ok-p same) (fx= (ops-of same) 0)))
+            (chk "aliased UPDATE with ?1 and $2 parameters repairs its matched row"
+                 (and (fx= (ops-of alias) 1)
+                      (row-is-p (engine-or alias e0) 20 3 (vec (dbt/DbInt 3) (dbt/DbText "42") (dbt/DbInt 3)))))
+            (chk "bare ? parameters keep their numbering in the matched-row probe"
+                 (row-is-p (engine-or bare e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbText "42") (dbt/DbInt 2))))
+            (chk "a subquery WHERE and a comma inside SET still repair only the matched row"
+                 (and (fx= (ops-of subq) 1)
+                      (row-is-p (engine-or subq e0) 20 3 (vec (dbt/DbInt 3) (dbt/DbText "42") (dbt/DbInt 3)))
+                      (row-is-p (engine-or subq e0) 20 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 2)))))
+            (chk "assigning a stored text to its own i64 column fails closed like any text write"
+                 (constraint-err-p txt "text in i64 column n"))))))
+
+;; Section 11: a real that overflows to +/-Inf fails db-sql-query and SQL writes with DbErrRange; finite reals still work.
+(def- test-non-finite () -> bool !io
+  (let* ((snap (snap-with (ck-schema "" "") (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbReal 1e308)
+                                                                          (dbt/DbBool t))))))
+         (q-inf (sc/db-sql-query snap "SELECT 1e308 + 1e308" nil))
+         (q-ninf (sc/db-sql-query snap "SELECT y * -10 FROM ck" nil))
+         (q-fin (sc/db-sql-query snap "SELECT y / 10 FROM ck" nil))
+         (w-inf (exec-sql (st/make-dbengine snap nil 0 (map) 1 nil 0) "UPDATE ck SET y = y * 10 WHERE id = 1")))
+    (all-ok
+      (list (chk "SELECT 1e308 + 1e308 fails with DbErrRange" (match q-inf ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+            (chk "a column overflowing to -Inf fails with DbErrRange" (match q-ninf ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+            (chk "a finite real result still returns"
+                 (match q-fin ((res/Ok r) (match (car (car (sc/sqlcompatresult-rows r))) ((dbt/DbReal x) (f64= x 1e307)) (_ nil)))
+                   (_ nil)))
+            (chk "an UPDATE overflowing to +Inf fails with DbErrRange" (range-err-p w-inf))))))
+
+;; Rows of the SqlCompatResult of an Ok db-sql-exec result (RETURNING or the last SELECT), or nil.
+(def- rows-of ((r (res/Result (tuple st/DbEngine sc/SqlCompatResult (list st/TxnOp)) dbt/DbErr)))
+    -> (list (list dbt/DbVal))
+  (match r ((res/Ok tup) (sc/sqlcompatresult-rows (vec-ref tup 1))) ((res/Err _) nil)))
+
+;; Section 12: INSERT ... RETURNING and UPDATE (per-table path) and a multi-statement script (legacy path) keep the
+;; write validation: untouched bool and mistyped rows are neither rewritten nor returned, CHECKs are enforced, and a
+;; changed row is found against the projection taken before the statement.
+(def- test-write-paths () -> bool !io
+  (let* ((b0 (st/make-dbengine
+               (snap-with (bm-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool t) (dbt/DbInt 10)))))
+               nil 0 (map) 1 nil 0))
+         (ret (exec-sql b0 "INSERT INTO bm VALUES (2, false, 5) RETURNING id, n"))
+         (b1 (engine-or ret b0))
+         (m0 (st/make-dbengine
+               (snap-with (bm-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool nil) (dbt/DbInt 10)))
+                                            (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbBool t) (dbt/DbText "mistyped")))))
+               nil 0 (map) 1 nil 0))
+         (script (exec-sql m0 "UPDATE bm SET n = 20 WHERE id = 1; SELECT n FROM bm WHERE id = 1"))
+         (m1 (engine-or script m0))
+         (a0 (account-engine (list (account->dbrow (make-account 1 "alice" 100 1)))))
+         (neg (exec-sql a0 "UPDATE account SET balance = -50 WHERE id = 1; SELECT 1"))
+         (txt (exec-sql a0 "INSERT INTO account VALUES (2, 'bob', 'lots', 1); SELECT 1"))
+         (moved (exec-sql (mix-engine) "UPDATE mix SET n = 9 WHERE n = 2")))
+    (all-ok
+      (list (chk "INSERT RETURNING next to a bool row stages and returns only the inserted row"
+                 (and (fx= (ops-of ret) 1) (equal (rows-of ret) (list (list (dbt/DbInt 2) (dbt/DbInt 5))))))
+            (chk "the untouched bool row keeps DbBool t and the inserted false is DbBool nil"
+                 (and (row-is-p b1 16 1 (vec (dbt/DbInt 1) (dbt/DbBool t) (dbt/DbInt 10)))
+                      (row-is-p b1 16 2 (vec (dbt/DbInt 2) (dbt/DbBool nil) (dbt/DbInt 5)))))
+            (chk "a script UPDATE next to a bool + mistyped row stages only the touched row"
+                 (and (fx= (ops-of script) 1) (equal (rows-of script) (list (list (dbt/DbInt 20))))))
+            (chk "the script keeps the untouched mistyped row and the touched row's DbBool"
+                 (and (row-is-p m1 16 2 (vec (dbt/DbInt 2) (dbt/DbBool t) (dbt/DbText "mistyped")))
+                      (row-is-p m1 16 1 (vec (dbt/DbInt 1) (dbt/DbBool nil) (dbt/DbInt 20)))))
+            (chk "a script UPDATE violating a CHECK is rejected" (constraint-err-p neg "CHECK constraint failed on balance"))
+            (chk "a script INSERT of text into an i64 column is rejected" (constraint-err-p txt "text in i64 column balance"))
+            (chk "an UPDATE whose WHERE no longer matches afterwards still stages its row (pre-statement images)"
+                 (and (fx= (ops-of moved) 1)
+                      (row-is-p (engine-or moved (mix-engine)) 20 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbInt 9)))))))))
+
+;; Column types of cols, in schema order.
+(def- coldef-types ((cols (list dbt/ColDef)) (acc (list sym))) -> (list sym)
+  (if (null cols) (reverse acc) (coldef-types (cdr cols) (cons (dbt/coldef-type (car cols)) acc))))
+
+;; Table id and column types of table name in snap (-1 and nil when the table is absent).
+(def- table-shape ((snap st/DbSnap) (name str)) -> (pair i64 (list sym))
+  (match (st/db-table-by-name snap name)
+    ((res/Ok td)
+     (let ((sc (st/tabledata-schema td))) (cons (dbt/tableschema-id sc) (coldef-types (dbt/tableschema-cols sc) nil))))
+    ((res/Err _) (cons -1 nil))))
+
+;; Section 13: SQL CREATE TABLE maps REAL, FLOAT8 and DOUBLE PRECISION to AlienDB f64 columns, which sql_render
+;; renders and SQL writes coerce (an integer into DbReal), instead of a 'real type every later statement rejected.
+(def- test-sql-float-ddl () -> bool !io
+  (let* ((tx0 (st/db-txn-begin (st/db-empty-snap "0123456789abcdef") 0 0))
+         (ddl (sc/db-sql-stage tx0 "CREATE TABLE pf (id INTEGER PRIMARY KEY, x REAL, y DOUBLE PRECISION, z FLOAT8)" nil))
+         (tx1 (match ddl ((res/Ok pr) (car pr)) ((res/Err _) tx0)))
+         (ins (sc/db-sql-stage tx1 "INSERT INTO pf VALUES (1, 2, 2.5, -1)" nil))
+         (snap (match ins ((res/Ok pr) (st/dbtxn-staging-snap (car pr))) ((res/Err _) (st/dbtxn-staging-snap tx1))))
+         (shape (table-shape snap "pf"))
+         (row (match (st/db-snap-get snap (car shape) 1) ((res/Ok r) (dbt/dbrow-vals r)) ((res/Err _) (vec))))
+         (sum (query-first snap "SELECT x + y + z FROM pf")))
+    (all-ok
+      (list (chk (cat "CREATE TABLE with REAL, DOUBLE PRECISION and FLOAT8 columns ("
+                      (match ddl ((res/Ok _) "ok") ((res/Err e) (dbt/db-err-msg e))) ")")
+                 (equal (cdr shape) (list 'i64 'f64 'f64 'f64)))
+            (chk "integers written to f64 columns are stored as DbReal"
+                 (and (match ins ((res/Ok _) t) (_ nil))
+                      (fx= (len row) 4)
+                      (row-is-loop row (vec (dbt/DbInt 1) (dbt/DbReal 2.0) (dbt/DbReal 2.5) (dbt/DbReal -1.0)) 0)))
+            (chk "f64 columns read back as reals" (match sum ((dbt/DbReal r) (f64= r 3.5)) (_ nil)))))))
+
+;; Runs every section and returns 0 only when all pass.
+(def main () -> i64 !io
+  (let* ((t1 (test-reserved-identifiers))
+         (t2 (test-sql-check-and-types))
+         (t3 (test-sql-bools-and-nulls))
+         (t3b (test-sql-preexisting-and-literals))
+         (t4 (test-sql-bigint))
+         (t5 (test-sql-untouched-images))
+         (t6 (test-sql-check-nan))
+         (t7 (test-sql-check-mixed-order))
+         (t8 (test-check-literals))
+         (t9 (test-check-atoms))
+         (t10 (test-mistyped-repair))
+         (t11 (test-non-finite))
+         (t12 (test-write-paths))
+         (t13 (test-sql-float-ddl)))
+    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9 t10 t11 t12 t13)
+      (progn (print "[PASS] AlienDB r93 SQL render/write validation regressions ALL PASSED") 0)
+      (progn (print "[FAIL] AlienDB r93 regressions had failures") 1))))
