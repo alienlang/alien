@@ -4,7 +4,7 @@ Head-to-head comparison of Alien's pure zero-dependency native image codecs (`ex
 
 ## Workloads
 
-1. **GIF decode (repo iOS GIF)**: Decode and composite all frames of [`docs/assets/mobile-iteration-ios.gif`](../../docs/assets/mobile-iteration-ios.gif) (595 frames, 8.5 MiB) to straight RGBA8.
+1. **GIF decode (repo iOS GIF)**: Decode and composite all frames of [`docs/assets/touch-iteration-ios.gif`](../../docs/assets/touch-iteration-ios.gif) (595 frames, 8.5 MiB) to straight RGBA8.
 2. **GIF decode (60f 512x512)**: Decode and composite a deterministic 60-frame 512x512 delta-cropped animated GIF to straight RGBA8.
 3. **GIF encode (512x512)**: Quantize a 512x512 RGBA8 image to 256 colors and LZW-encode to GIF89a; every arm's output is verified by decoding with both Go `image/gif.DecodeAll` and Alien `exp.gif`. Note: Alien, C, Node, and Python run the same undithered RGB444 popularity lookup table, whereas Go stdlib `image/gif.Encode` uses the fixed Plan9 palette with Floyd-Steinberg dithering (use `gif-encode-opts` with `dither = t` for Floyd-Steinberg in Alien).
 4. **VP8L encode (512x512)**: Encode a 512x512 RGBA8 image to lossless WebP VP8L (Subtract-Green + LZ77 + canonical Huffman); every arm's output is decoded back to verify bit-exact SHA-256 parity with `raw_512.rgba`.

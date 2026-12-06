@@ -1,0 +1,35 @@
+;;; tests/touch/ui_v1_native_fixture.aln -- Minimal AM_PROFILE_UI_V1 fixture
+;;; Exercises (caps timer haptic native), AM_VIEW_NATIVE, pinch/pan/double-tap,
+;;; AM_EV_NATIVE_EVENT, tracked AM_EFF_NATIVE, and immutable NATIVE_KIND swap.
+
+(caps timer haptic native)
+
+;; Initialize fixture state to 0.
+(def init () 0)
+
+;; Handle UI v1 gestures, native events, and effect completion receipts.
+(def update (s ev)
+  (match ev
+    ((EvPinch tid hid a0 a1 a2 a3 a4 txt) (cons 1 nil))
+    ((EvPan tid hid a0 a1 a2 a3 a4 txt) (cons s nil))
+    ((EvDoubleTap tid hid a0 a1 a2 a3 a4 txt) (cons s nil))
+    ((EvNativeEvent tid hid a0 a1 a2 a3 a4 txt)
+     (cons s (list (make-effect 6 "native.share\n{\"text\":\"Mars\"}"))))
+    ((EvEffectResult tid hid a0 a1 a2 a3 a4 txt) (cons 2 nil))
+    (_ (cons s nil))))
+
+;; Render an AM_VIEW_NATIVE root whose immutable NATIVE_KIND swaps when s == 2.
+(def view (s)
+  (let ((nk (if (= s 2) "alienpic.world_v2" "alienpic.world_card")))
+    (v-node 12 1
+      (vec (make-prop 108 nk)
+           (make-prop 109 "{\"id\":13}")
+           (make-prop 23 (if (>= s 1) 512 256))
+           (make-prop 26 480)
+           (make-prop 27 260)
+           (make-prop 28 2))
+      (vec (make-bind 15 10)
+           (make-bind 16 11)
+           (make-bind 17 12)
+           (make-bind 18 13))
+      nil (default-style) nil)))

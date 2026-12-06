@@ -2,8 +2,8 @@
 ;;; Run from the checkout: make build/alien-mvc && build/alien-run --lib-dir lib tests/mvc/mvc_cli_test.aln
 (import exp.sh :as sh)
 (import exp.str :as s)
-(import exp.mobile.fe :as fe)
-(import exp.mobile.bc_emit :as bc)
+(import exp.touch.fe :as fe)
+(import exp.touch.bc_emit :as bc)
 
 (type MvcCliResult (tuple i64 str str))
 (type MvcCliArgs (list str))
@@ -105,8 +105,8 @@
 
 ;; A native test harness supplies the VM's intrinsic names without modifying the
 ;; profile artifact passed to fe-compile. VNode/Effect use the native UI ADTs.
-(def- mvc-cli-test-mobile-native-prelude () -> str
-  (cat "(import exp.mobile.ui :as ui)\n(import exp.mvc.changeset :as cs)\n"
+(def- mvc-cli-test-touch-native-prelude () -> str
+  (cat "(import exp.touch.ui :as ui)\n(import exp.mvc.changeset :as cs)\n"
        "(type VNode ui/VNode)\n(type Effect ui/Effect)\n(data Event (UnusedEvent))\n"
        "(def str-eq ((a str) (b str)) -> bool (equal a b))\n"
        "(def str-byte-len ((a str)) -> i64 (len a))\n"
@@ -118,7 +118,7 @@
        "(def v-text ((key i64) (style ui/Style) (val str)) -> VNode (ui/v-text key style val))\n"))
 
 ;; Test required markers for VT and FF separately alongside the regular validation pipeline.
-(def- mvc-cli-test-mobile-native-check () -> str
+(def- mvc-cli-test-touch-native-check () -> str
   (cat "\n(def main () -> i64\n"
        "  (let* ((base (photo-changeset-update (init) 31))\n"
        "         (ok (photo-validate-required base \"caption\" \"é\"))\n"
@@ -130,10 +130,10 @@
        "         (bad-choice (photo-validate-inclusion bad-range \"caption\" \"other\" (list \"a\" \"b\")))\n"
        "         (failed (photo-before-save bad-choice)))\n"
        "    (if (and (fx= (photo-table-id) 15) (equal (photo-collection-path) \"/photos\")\n"
-       "             (match (photo-member-path 7) ((MobilePathOk p) (equal p \"/photos/7\")) (_ nil))\n"
-       "             (match (photo-member-path -1) ((MobilePathBad _) t) (_ nil))\n"
-       "             (match failed ((MobileBeforeHalt _) t) (_ nil))\n"
-       "             (match (photo-before-save ok) ((MobileBeforeContinue c) (fx= (photochangeset-expected-ver c) 31)) (_ nil))\n"
+       "             (match (photo-member-path 7) ((TouchPathOk p) (equal p \"/photos/7\")) (_ nil))\n"
+       "             (match (photo-member-path -1) ((TouchPathBad _) t) (_ nil))\n"
+       "             (match failed ((TouchBeforeHalt _) t) (_ nil))\n"
+       "             (match (photo-before-save ok) ((TouchBeforeContinue c) (fx= (photochangeset-expected-ver c) 31)) (_ nil))\n"
        "             (photo-valid-p (photo-validate-length ok \"caption\" \"é\" 2 2))\n"
        "             (not (photo-valid-p vt)) (not (photo-valid-p ff))\n"
        "             (equal (photofielderr-code (car (photochangeset-errors vt))) \"required\")\n"
@@ -142,16 +142,16 @@
        "             (equal (photofielderr-code (car (photochangeset-errors bad-choice))) \"inclusion\")) 42\n"
        "      (error \"Mobile validator or path helper failed\"))))\n"))
 
-(def- mvc-cli-test-mobile ((dir str)) -> bool (!io !fs !exec)
+(def- mvc-cli-test-touch ((dir str)) -> bool (!io !fs !exec)
   (let* ((path (sh/path-join dir "photo.aln")) (native (sh/path-join dir "photo-native.aln"))
-         (src (mvc-cli-test-generate (list "mobile-schema" "Photo" "caption:str" "likes:i64" "--table-id" "15") path)))
+         (src (mvc-cli-test-generate (list "touch-schema" "Photo" "caption:str" "likes:i64" "--table-id" "15") path)))
     (match (fe/fe-compile src)
-      ((fe/FeErr _ why) (error (cat "Mobile Pure Profile rejected generated source: " why)))
+      ((fe/FeErr _ why) (error (cat "Touch Pure Profile rejected generated source: " why)))
       ((fe/FeOk mir)
        (match (bc/bc-emit mir)
          ((bc/BcErr _ why) (error (cat "AMBC emission failed: " why)))
          ((bc/BcOk bytes) (mvc-cli-test-check (s/starts-with bytes "AMBC") "standalone generated source passes Mobile FE and emits AMBC")))))
-    (write-file native (cat (mvc-cli-test-mobile-native-prelude) src (mvc-cli-test-mobile-native-check)))
+    (write-file native (cat (mvc-cli-test-touch-native-prelude) src (mvc-cli-test-touch-native-check)))
     (mvc-cli-test-pure native "mobile validators, ADTs and deep links compile and work with native intrinsic bindings")))
 
 ;; Exercise app arguments, exit codes and project-relative side effects through the real CLI.
@@ -241,8 +241,8 @@
       (cons (list "gen" "model" "Post" "x:str" "x:bool") "colliding field")
       (cons (list "gen" "model" "Post" "with-id:str") "colliding field")
       (cons (list "gen" "model" "Post" "x:str" "--table-id" "9") "--table-id must be")
-      (cons (list "gen" "mobile-schema" "Map" "x:str") "invalid model name")
-      (cons (list "gen" "mobile-schema" "Post" "false:bool") "reserved field name")
+      (cons (list "gen" "touch-schema" "Map" "x:str") "invalid model name")
+      (cons (list "gen" "touch-schema" "Post" "false:bool") "reserved field name")
       (cons (list "gen" "migration" "create-posts" "--version" "0") "--version must be")
       (cons (list "routes" "--file") "missing value")
       (cons (list "db:status" "--file" (sh/path-join dir "missing.aln")) "not a regular file")
@@ -271,13 +271,13 @@
       (cons (list "gen" "scaffold" "Create" "creates:str") "collision on create-creates")
       (cons (list "gen" "scaffold" "New" "new-path:str") "collision on new-new-path")
       (cons (list "gen" "scaffold" "Migration" "plan-hex:str") "collision on migration-plan-hex")
-      (cons (list "gen" "mobile-schema" "Make" "make:str") "collision on make-make")
-      (cons (list "gen" "mobile-schema" "V" "text:str") "collision on v-text")
-      (cons (list "gen" "mobile-schema" "Default" "style:str") "collision on default-style")
-      (cons (list "gen" "mobile-schema" "Ev" "text:str") "collision on ev-text")
-      (cons (list "gen" "mobile-schema" "Ev" "arg0:i64") "collision on ev-arg0")
-      (cons (list "gen" "mobile-schema" "Ev" "kind:i64") "collision on ev-kind")
-      (cons (list "gen" "mobile-schema" "EvTap" "foo:str") "collision on evtap")
+      (cons (list "gen" "touch-schema" "Make" "make:str") "collision on make-make")
+      (cons (list "gen" "touch-schema" "V" "text:str") "collision on v-text")
+      (cons (list "gen" "touch-schema" "Default" "style:str") "collision on default-style")
+      (cons (list "gen" "touch-schema" "Ev" "text:str") "collision on ev-text")
+      (cons (list "gen" "touch-schema" "Ev" "arg0:i64") "collision on ev-arg0")
+      (cons (list "gen" "touch-schema" "Ev" "kind:i64") "collision on ev-kind")
+      (cons (list "gen" "touch-schema" "EvTap" "foo:str") "collision on evtap")
       (cons (list "gen" "migration" "car") "collision on car")
       (cons (list "gen" "migration" "cdr") "collision on cdr")
       (cons (list "gen" "migration" "cons") "collision on cons")
@@ -300,7 +300,7 @@
     (mvc-cli-test-routes space)
     (mvc-cli-test-module-routes space)
     (mvc-cli-test-model-and-migration space)
-    (mvc-cli-test-mobile space)
+    (mvc-cli-test-touch space)
     (mvc-cli-test-app-commands space)
     (mvc-cli-test-relative-temp space)
     (mvc-cli-test-toolchain space)
