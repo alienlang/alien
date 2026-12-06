@@ -209,6 +209,7 @@
          (match ty
            (s/DwI64 (res/Ok t))
            (s/DwTsUs (res/Ok t))
+           (s/DwF64 (res/Ok t))
            (s/DwI32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC i32 out of range"))))
            (s/DwDate32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC date32 out of range"))))
            (_ (res/Err (s/DwErrTypeError (cat "CDC i64 type mismatch for column: " (s/dwcoldef-name cd)))))))
@@ -218,6 +219,7 @@
            (s/DwDate32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC date32 out of range"))))
            (s/DwI64 (res/Ok t))
            (s/DwTsUs (res/Ok t))
+           (s/DwF64 (res/Ok t))
            (_ (res/Err (s/DwErrTypeError (cat "CDC i32 type mismatch for column: " (s/dwcoldef-name cd)))))))
         ((s/DwValDec64 x vsc)
          (match ty
@@ -245,10 +247,13 @@
          (match ty
            (s/DwStrDict (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC string exceeds cell cap"))))
            (s/DwStrView (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC string exceeds cell cap"))))
+           (s/DwBytes (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC string exceeds cell cap"))))
            (_ (res/Err (s/DwErrTypeError (cat "CDC string type mismatch for column: " (s/dwcoldef-name cd)))))))
         ((s/DwValBytes st)
          (match ty
            (s/DwBytes (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC bytes exceeds cell cap"))))
+           (s/DwStrDict (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC bytes exceeds cell cap"))))
+           (s/DwStrView (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC bytes exceeds cell cap"))))
            (_ (res/Err (s/DwErrTypeError (cat "CDC bytes type mismatch for column: " (s/dwcoldef-name cd))))))))))
 
   ;; Validate every column [i..n) of a CdcPut row against schema sc.
