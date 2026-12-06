@@ -1,0 +1,240 @@
+;;; Pure small-strain isotropic elasticity on straight-sided triangular meshes.
+
+(module exp.fem_elastic
+  (export ElasticBC ClampX ClampY ClampXY Traction ElasticResult elasticresult-solve elasticresult-stress fem-solve-elasticity)
+
+  (import result :as r)
+  (import exp.fem_mesh :as m)
+  (import exp.fem :as fem)
+  (import exp.sparse :as sp)
+
+  ;; Independent essential components and vector tractions on tagged edges.
+  (data ElasticBC
+    (ClampX (tag int) (value m/FemField))
+    (ClampY (tag int) (value m/FemField))
+    (ClampXY (tag int) (x m/FemField) (y m/FemField))
+    (Traction (tag int) (x m/FemField) (y m/FemField)))
+
+  ;; Interleaved displacements in the sparse result. Stress is per element,
+  ;; row-major [sigma_xx, sigma_yy, tau_xy, von_mises] at the centroid.
+  (struct ElasticResult (solve sp/SolveResult) (stress f64-vec))
+
+  ;; Constitutive coefficients for [epsilon_xx, epsilon_yy, gamma_xy].
+  (struct Material (d11 f64) (d12 f64) (mu f64) (nu f64) (strain bool))
+
+  ;; Builds the constitutive coefficients only on the physically admissible interval.
+  (def- material ((young f64) (nu f64) (mode sym)) -> (r/Result Material str)
+    (cond
+      ((not (and (m/fem-finite-p young) (f64> young 0.0) (f64> nu -1.0) (f64< nu 0.5)))
+       (r/Err "fem: invalid Young modulus or Poisson ratio"))
+      ((not (or (eq mode 'plane-stress) (eq mode 'plane-strain))) (r/Err "fem: unknown elasticity mode"))
+      (t
+       (let* ((strain (eq mode 'plane-strain)) (p (f64+ 1.0 nu)) (q (f64- 1.0 nu))
+              (mu (f64/ (f64* 0.5 young) p))
+              (s (f64/ young (f64* p (if strain (f64- 1.0 (f64* 2.0 nu)) q))))
+              (d11 (if strain (f64* s q) s)) (d12 (f64* s nu)))
+         (if (and (m/fem-finite-p mu) (f64> mu 0.0) (m/fem-finite-p d11) (f64> d11 (absf d12)))
+           (r/Ok (make-material d11 d12 mu nu strain))
+           (r/Err "fem: unrepresentable constitutive matrix"))))))
+
+  ;; Absolute magnitude of a finite component.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Narrows a previously validated integer limit to i64 without risking a runtime fixnum trap.
+  (def- lim-i64 ((n int)) -> i64
+    (if (fixnump n) (fx+ n 0) 0))
+
+  ;; Extracts the boundary dispatch key and validates it before key arithmetic.
+  (def- tag-of ((b ElasticBC)) -> int
+    (match b ((ClampX tag _x) tag) ((ClampY tag _y) tag) ((ClampXY tag _x _y) tag) ((Traction tag _x _y) tag)))
+
+  ;; Records a BC independently per tag/component. A traction and a clamp can
+  ;; coexist on the same tag; elimination removes the traction on fixed DOFs.
+  (def- bcs-table ((bcs (list ElasticBC)) (out (!map i64 m/FemField)) (n i64) (cap i64)) -> (r/Result (map i64 m/FemField) str)
+    (if (null bcs) (r/Ok out)
+      (let* ((b (car bcs)) (raw (tag-of b)))
+        (if (not (fixnump raw)) (r/Err "fem: invalid or excess elasticity boundary tag")
+          (let ((tag (fx+ raw 0)))
+            (if (or (fx< tag 0) (fx> tag 2147483647) (fx= n cap)) (r/Err "fem: invalid or excess elasticity boundary tag")
+              (let* ((k (fx* tag 4)) (j (fx+ k 1)) (p (fx+ k 2)) (q (fx+ k 3)) (rest (cdr bcs)) (next (fx+ n 1)))
+                (match b
+                  ((ClampX _tag x) (if (has out k) (r/Err "fem: duplicate x clamp") (bcs-table rest (put out k x) next cap)))
+                  ((ClampY _tag y) (if (has out j) (r/Err "fem: duplicate y clamp") (bcs-table rest (put out j y) next cap)))
+                  ((ClampXY _tag x y)
+                   (if (or (has out k) (has out j)) (r/Err "fem: duplicate clamp") (bcs-table rest (put (put out k x) j y) next cap)))
+                  ((Traction _tag x y)
+                   (if (has out p) (r/Err "fem: duplicate traction") (bcs-table rest (put (put out p x) q y) next cap)))))))))))
+
+  ;; Collects constrained x/y translations and detects a constrained rotation.
+  ;; The three rigid modes on each edge-connected component vanish iff it has
+  ;; both component clamps and either two different y's (ux) or x's (uy).
+  (def- rigid-marks ((mesh m/FemMesh) (mask i32-vec) (i i64) (j i64)
+                     (xfirst !i32-vec) (yfirst !i32-vec) (rot !i32-vec)) -> (tuple i32-vec i32-vec i32-vec)
+    (cond
+      ((fx= i (m/fem-node-count mesh)) (vec xfirst yfirst rot))
+      ((fx= j 2) (rigid-marks mesh mask (fx+ i 1) 0 xfirst yfirst rot))
+      ((fx= (i32-vec-ref mask (fx+ (fx* i 2) j)) 0) (rigid-marks mesh mask i (fx+ j 1) xfirst yfirst rot))
+      (t
+       (let* ((c (i32-vec-ref (m/femmesh-component mesh) i))
+              (first (if (fx= j 0) (i32-vec-ref xfirst c) (i32-vec-ref yfirst c)))
+              (axis (if (fx= j 0) (m/femmesh-y mesh) (m/femmesh-x mesh))))
+         (cond
+           ((fx< first 0)
+            (if (fx= j 0) (rigid-marks mesh mask i 1 (i32-vec-set xfirst c i) yfirst rot)
+              (rigid-marks mesh mask (fx+ i 1) 0 xfirst (i32-vec-set yfirst c i) rot)))
+           ((not (f64= (f64-vec-ref axis i) (f64-vec-ref axis first)))
+            (rigid-marks mesh mask i (fx+ j 1) xfirst yfirst (i32-vec-set rot c 1)))
+           (t (rigid-marks mesh mask i (fx+ j 1) xfirst yfirst rot)))))))
+
+  ;; Checks each component, including unloaded components that yield a zero residual.
+  (def- rigid-fixed-p ((components i32-vec) (marks (tuple i32-vec i32-vec i32-vec)) (i i64)) -> bool
+    (if (fx= i (i32-vec-len components)) t
+      (let ((c (i32-vec-ref components i)))
+        (and (fx>= (i32-vec-ref (at marks 0) c) 0) (fx>= (i32-vec-ref (at marks 1) c) 0)
+             (fx= (i32-vec-ref (at marks 2) c) 1) (rigid-fixed-p components marks (fx+ i 1))))))
+
+  ;; Evaluates B_i^T D B_j for one pair of interleaved displacement basis functions.
+  (def- stiffness ((d Material) (dx f64-vec) (dy f64-vec) (p i64) (q i64)) -> f64
+    (let* ((i (fx/ p 2)) (j (fx/ q 2)) (a (fxmod p 2)) (b (fxmod q 2))
+           (ix (f64-vec-ref dx i)) (iy (f64-vec-ref dy i)) (jx (f64-vec-ref dx j)) (jy (f64-vec-ref dy j))
+           (same (fx= a b))
+           (term1 (if (fx= a 0) (f64* ix (if (fx= b 0) jx jy)) (f64* iy (if (fx= b 0) jx jy))))
+           (term2 (if (fx= a 0) (f64* iy (if (fx= b 0) jy jx)) (f64* ix (if (fx= b 0) jy jx)))))
+      (f64+ (f64* (if same (material-d11 d) (material-d12 d)) term1) (f64* (material-mu d) term2))))
+
+  ;; Accumulates one symmetric element point and interleaved body load.
+  (def- element-point ((d Material) (w i64) (b (tuple f64-vec f64-vec f64-vec)) (fx0 f64) (fy0 f64)
+                      (weight f64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= i w) out)
+      ((fx= j w)
+       (let* ((k (fx+ (fx* w w) i)) (f (if (fx= (fxmod i 2) 0) fx0 fy0))
+              (v (f64* weight (f64* f (f64-vec-ref (at b 0) (fx/ i 2))))))
+         (element-point d w b fx0 fy0 weight (fx+ i 1) 0 (f64-vec-set out k (f64+ (f64-vec-ref out k) v)))))
+      (t
+       (let* ((p (if (fx< i j) i j)) (q (if (fx< i j) j i)) (k (fx+ (fx* w i) j))
+              (v (f64* weight (stiffness d (at b 1) (at b 2) p q))))
+         (element-point d w b fx0 fy0 weight i (fx+ j 1) (f64-vec-set out k (f64+ (f64-vec-ref out k) v)))))))
+
+  ;; Uses degree-five integration for stiffness and independently sampled body forces.
+  (def- element-points ((g m/FemGeom) (d Material) (order i64) (w i64) (bx m/FemField) (by m/FemField)
+                       (q (vec (tuple f64 f64 f64))) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q))
+      (if (fx= order 1)
+        (let ((dx (m/femgeom-dx g)) (dy (m/femgeom-dy g)))
+          (r/Ok (element-point d w (vec dx dx dy) 0.0 0.0 (f64* 0.5 (m/femgeom-det g)) 0 0 out)))
+        (r/Ok out))
+      (let* ((p (at q i)) (u (at p 0)) (v (at p 1)) (x (m/fem-point-x g u v)) (y (m/fem-point-y g u v))
+             (fx0 (funcall bx x y)) (fy0 (funcall by x y)) (weight (f64* (m/femgeom-det g) (at p 2))))
+        (if (and (m/fem-finite-p fx0) (m/fem-finite-p fy0))
+          (let (((next !f64-vec)
+                 (cond
+                   ((fx= order 2) (element-point d w (m/fem-shape g order u v) fx0 fy0 weight 0 0 out))
+                   ((and (f64= fx0 0.0) (f64= fy0 0.0)) out)
+                   (t (traction-point w (at (m/fem-shape g 1 u v) 0) fx0 fy0 weight 0 out)))))
+            (element-points g d order w bx by q (fx+ i 1) next))
+          (r/Err "fem: non-finite body force")))))
+
+  ;; Adds a quadrature sample to the vector traction load; no boundary stiffness.
+  (def- traction-point ((w i64) (phi f64-vec) (tx f64) (ty f64) (weight f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i w) out
+      (let* ((k (fx+ (fx* w w) i)) (a (if (fx= (fxmod i 2) 0) tx ty))
+             (v (f64* weight (f64* a (f64-vec-ref phi (fx/ i 2))))))
+        (traction-point w phi tx ty weight (fx+ i 1) (f64-vec-set out k (f64+ (f64-vec-ref out k) v))))))
+
+  ;; Integrates vector tractions with the traces of the same trial/test space.
+  (def- traction-points ((xy (tuple f64 f64 f64 f64)) (length f64) (w i64) (tx m/FemField) (ty m/FemField)
+                        (q (vec (pair f64 f64))) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len q)) (r/Ok out)
+      (let* ((p (at q i)) (s (car p)) (x (fem/fem-edge-x (at xy 0) (at xy 2) s)) (y (fem/fem-edge-y (at xy 1) (at xy 3) s))
+             (a (funcall tx x y)) (b (funcall ty x y)))
+        (if (and (m/fem-finite-p a) (m/fem-finite-p b))
+          (traction-points xy length w tx ty q (fx+ i 1)
+            (traction-point w (fem/fem-edge-shape (fx/ w 2) s) a b (f64* length (cdr p)) 0 out))
+          (r/Err "fem: non-finite traction")))))
+
+  ;; Uses the scalar engine's COO compression and exact symmetric elimination.
+  (def- assemble-elastic ((mesh m/FemMesh) (lim m/FemLimits) (d Material) (bx m/FemField) (by m/FemField)
+                         (table (map i64 m/FemField))) -> (r/Result fem/FemAssembly str)
+    (let* ((order (m/femmesh-order mesh)) (w (fx* 2 (m/fem-width mesh))) (ew (fx* 2 (fx+ order 1)))
+           (q (m/fem-quadrature)) (qe (m/fem-edge-quadrature)))
+      (fem/fem-assemble mesh lim 2
+        (lambda ((g m/FemGeom)) -> (r/Result f64-vec str)
+          (element-points g d order w bx by q 0 (f64-vec-make (fx+ (fx* w w) (fx+ w 1)) 0.0)))
+        (lambda ((tag i64) (ax f64) (ay f64) (bx0 f64) (by0 f64)) -> (r/Result f64-vec str)
+          (let ((k (fx+ (fx* tag 4) 2)))
+            (if (has table k)
+              (traction-points (vec ax ay bx0 by0) (fem/fem-edge-length ax ay bx0 by0) ew
+                (get-or table k fem/fem-zero) (get-or table (fx+ k 1) fem/fem-zero) qe 0
+                (f64-vec-make (fx+ (fx* ew ew) (fx+ ew 1)) 0.0))
+              (r/Ok (f64-vec-make 0 0.0))))))))
+
+  ;; Recovers [epsilon_xx, epsilon_yy, engineering shear] at the element centroid.
+  (def- element-strain ((tris i32-vec) (u f64-vec) (s i64) (i i64) (dx f64-vec) (dy f64-vec) (ex f64) (ey f64) (g f64))
+      -> (tuple f64 f64 f64)
+    (if (fx= i (f64-vec-len dx)) (vec ex ey g)
+      (let* ((k (fx* 2 (i32-vec-ref tris (fx+ s i)))) (x (f64-vec-ref u k)) (y (f64-vec-ref u (fx+ k 1)))
+             (a (f64-vec-ref dx i)) (b (f64-vec-ref dy i)))
+        (element-strain tris u s (fx+ i 1) dx dy (f64+ ex (f64* a x)) (f64+ ey (f64* b y))
+          (f64+ g (f64+ (f64* b x) (f64* a y)))))))
+
+  ;; Evaluates the scaled invariant, including out-of-plane stress in plane strain.
+  (def- mises ((x f64) (y f64) (z f64) (txy f64)) -> f64
+    (let* ((a (f64- x y)) (b (f64- y z)) (c (f64- z x))
+           (p (absf a)) (q (absf b)) (r (absf c)) (s (absf txy))
+           (pq (if (f64> p q) p q)) (rs (if (f64> r s) r s)) (mx (if (f64> pq rs) pq rs)))
+      (if (f64= mx 0.0) 0.0
+        (let ((ax (f64/ a mx)) (bx (f64/ b mx)) (cx (f64/ c mx)) (tx (f64/ txy mx)))
+          (f64* mx (f64sqrt (f64+ (f64* 0.5 (f64+ (f64+ (f64* ax ax) (f64* bx bx)) (f64* cx cx)))
+                            (f64* 3.0 (f64* tx tx)))))))))
+
+  ;; Returns centroid Cauchy stress and von Mises equivalent stress for each cell.
+  (def- recover ((mesh m/FemMesh) (d Material) (sol sp/SolveResult) (i i64) (out !f64-vec)) -> (r/Result ElasticResult str)
+    (if (fx= i (m/fem-triangle-count mesh)) (r/Ok (make-elasticresult sol out))
+      (match (m/fem-geometry mesh i)
+        ((r/None) (r/Err "fem: invalid stress recovery element"))
+        ((r/Some g)
+         (let* ((p (m/fem-shape g (m/femmesh-order mesh) 0.33333333333333333 0.33333333333333333))
+                (e (element-strain (m/femmesh-tris mesh) (sp/solveresult-x sol) (fx* i (m/fem-width mesh)) 0
+                     (at p 1) (at p 2) 0.0 0.0 0.0))
+                (a (material-d11 d)) (b (material-d12 d)) (ex (at e 0)) (ey (at e 1))
+                (xx (f64+ (f64* a ex) (f64* b ey))) (yy (f64+ (f64* b ex) (f64* a ey)))
+                (xy (f64* (material-mu d) (at e 2)))
+                (zz (if (material-strain d) (f64+ (f64* (material-nu d) xx) (f64* (material-nu d) yy)) 0.0))
+                (vm (mises xx yy zz xy)) (s (fx* 4 i)))
+           (if (not (and (m/fem-finite-p xx) (m/fem-finite-p yy) (m/fem-finite-p xy) (m/fem-finite-p vm)))
+             (r/Err "fem: stress recovery overflow")
+             (recover mesh d sol (fx+ i 1) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out s xx)
+               (fx+ s 1) yy) (fx+ s 2) xy) (fx+ s 3) vm))))))))
+
+  ;; Rejects missing rigid-mode constraints before allocating the global matrix.
+  (def- solve-elastic ((mesh m/FemMesh) (lim m/FemLimits) (d Material) (bx m/FemField) (by m/FemField)
+                      (table (map i64 m/FemField)) (opts sp/SolveOpts)) -> (r/Result ElasticResult str)
+    (match (fem/fem-constraints mesh lim 2
+             (lambda ((tag i64) (x f64) (y f64) (c i64)) -> (r/Option f64)
+               (let ((k (fx+ (fx* tag 4) c)))
+                 (if (has table k) (r/Some (funcall (get-or table k fem/fem-zero) x y)) (r/None)))))
+      ((r/Err why) (r/Err why))
+      ((r/Ok bc)
+       (let* ((n (m/fem-triangle-count mesh)) (mask (fem/femconstraints-mask bc))
+              (marks (rigid-marks mesh mask 0 0 (i32-vec-make n -1) (i32-vec-make n -1) (i32-vec-make n 0))))
+         (if (not (rigid-fixed-p (m/femmesh-component mesh) marks 0)) (r/Err "fem: unconstrained rigid-body mode")
+           (match (assemble-elastic mesh lim d bx by table)
+             ((r/Err why) (r/Err why))
+             ((r/Ok a)
+              (match (fem/fem-solve-assembled a bc 'pcg opts)
+                ((r/Err why) (r/Err why))
+                ((r/Ok sol) (recover mesh d sol 0 (f64-vec-make (fx* 4 n) 0.0)))))))))))
+
+  ;; Solves plane stress or plane strain for constant isotropic material.
+  ;; BC values and forces are sampled at boundary nodes and quadrature points.
+  (def fem-solve-elasticity ((mesh m/FemMesh) (lim m/FemLimits) (young f64) (nu f64) (mode sym)
+                           (bx m/FemField) (by m/FemField) (bcs (list ElasticBC)) (opts sp/SolveOpts))
+      -> (r/Result ElasticResult str)
+    (if (not (fem/fem-layout-valid-p mesh lim 2)) (r/Err "fem: elasticity assembly exceeds limits")
+      (match (material young nu mode)
+        ((r/Err why) (r/Err why))
+        ((r/Ok d)
+         (match (bcs-table bcs (map) 0 (lim-i64 (m/femlimits-nodes lim)))
+           ((r/Err why) (r/Err why))
+           ((r/Ok table) (solve-elastic mesh lim d bx by table opts))))))))
