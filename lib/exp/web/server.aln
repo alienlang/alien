@@ -738,11 +738,7 @@
     (let ((hc1 (resp-hdr-cache resp hc))
           (tmo (match opts ((WebServerOpts _ _ _ _ bt _ _ _) bt) (_ 0)))
           (h1 (fx+ handled 1))
-          (sdoc (match resp
-                  ((wt/WebResp _ _ _ body _)
-                   (match body
-                     ((wt/RespHtml d) (if (fx> (html/safehtml-part-count d) 1) d nil))
-                     (_ nil))))))
+          (sdoc (stream-doc resp)))
       (cond
         ((null hc1) (fail-http fd sb tmo 500))
         ((not (null sdoc))
@@ -752,12 +748,7 @@
         (t
          (match hc1
            ((HdrCache _ _ prefix jmax _ _ bodyless _)
-            (let* ((bv (match resp
-                         ((wt/WebResp _ _ _ body _)
-                          (match body
-                            ((wt/RespBytes b) b)
-                            ((wt/RespHtml d) (html/safehtml-bytes d))
-                            (_ "")))))
+            (let* ((bv (response-bytes resp))
                    (blen (len bv))
                    (omit (or head bodyless))
                    ((hdr !strbuf) (append-response-head! bodyless prefix blen ka sb)))
@@ -769,6 +760,14 @@
                     (and (flush-http fd (strbuf-to-str out) tmo) ka
                          (conn-loop fd raw next h1 wall-off-s opts handler (reset-http! out) rb hc1 mono-ms))
                     (conn-loop fd raw next h1 wall-off-s opts handler out rb hc1 mono-ms)))))))))))
+
+  ;; The multi-part SafeHtml of resp (a deferred table page) to stream, or nil for any other body. SafeHtml makes an
+  ;; effect claim (its page holds pure cell functions), so the declared result keeps callers' bindings typed even in
+  ;; non-strict builds, where an untyped binding could not be passed back as SafeHtml.
+  (def- stream-doc ((resp wt/WebResp)) -> (? html/SafeHtml)
+    (match (wt/webresp-body resp)
+      ((wt/RespHtml d) (if (fx> (html/safehtml-part-count d) 1) d nil))
+      (_ nil)))
 
   ;; Byte count at which a streamed body buffer is cut: 768 bytes below join-max, so a full buffer plus the response
   ;; head, or plus one more typical part, still joins into one young write.
