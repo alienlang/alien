@@ -927,8 +927,8 @@
     (xal-let-ok ((sr (xal-mod-check-no-slash-sym (car syms) (cat "export in module " mname))))
       (xal-mod-add-exports-loop (cdr syms) mname (cons sr exps)))))
 
-;; Registers every trait method name of a module-scoped trait (bodyless specs and default `def` methods) in
-;; the module defmap, so calls to them qualify to `m/cmp` and `(export cmp)` can name them.
+;; Registers every member name of a module-scoped trait (bodyless specs, default `def` methods and Wave-T15
+;; `(:type Elem)` associated types) in the module defmap, so they qualify to `m/cmp` / `m/elem` and can be exported.
 (def xal-mod-scan-trait-methods (xs mname defmap)
   (cond
     ((null xs) (cons t defmap))
@@ -943,7 +943,7 @@
      (let* ((m (car xs))
             (h (if (symbolp (car m)) (string-downcase (str (car m))) ""))
             (is-def (or (equal h "def") (equal h "defun")))
-            (nm (if is-def (cadr m) (car m))))
+            (nm (if (or is-def (equal h ":type")) (cadr m) (car m))))
        (xal-let-ok ((hr (if is-def (xal-parse-defun-header-checked nm) (cons t (vec nm nil))))
                     (nr (xal-mod-check-no-slash-sym (if is-def (at hr 0) nm)
                           (cat "trait method in module " mname))))
@@ -975,7 +975,7 @@
              (cond
                ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
                 (cons nil (cat "Module error: malformed " hn " in module " mname)))
-               ((xal-mod-constrained-def-p f)
+               ((or (xal-mod-where-def-p f) (xal-mod-constrained-def-p f))
                 (xal-let-ok ((nr (xal-mod-check-no-slash-sym (car (cadr f))
                                    (cat hn " in module " mname))))
                   (xal-mod-scan-body (cdr body) mname body-tmap exps (put defmap nr t)
@@ -1010,7 +1010,8 @@
                (xal-let-ok ((tn (xal-mod-check-no-slash-sym (car (cadr f))
                                   (cat "trait in module " mname)))
                             (dr (xal-mod-scan-trait-methods (cddr f) mname (put defmap tn t))))
-                 (xal-mod-scan-body (cdr body) mname body-tmap exps dr typmap adtset imps))))
+                 (xal-mod-scan-body (cdr body) mname body-tmap exps dr
+                   (xal-mod-assoc-typmap (cddr f) (xal-proper-list-len (cdr (cadr f))) typmap) adtset imps))))
             ((equal hn "impl")
              (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps))
             ((or (equal hn "struct") (equal hn "defstruct"))
@@ -1058,7 +1059,8 @@
                (xal-mod-trait-method-names (cddr f) nil)))
         (xal-mod-trait-methods-map (cdr body) acc)))))
 
-;; Method names declared by one trait body, bodyless specs and default `def` methods alike.
+;; Member names declared by one trait body: bodyless specs, default `def` methods and, as in the compiler's
+;; module pass, associated types, so exporting a trait exports its `m/Elem` with it.
 (def xal-mod-trait-method-names (xs acc)
   (cond
     ((not (pairp xs)) (reverse acc))
@@ -1068,9 +1070,10 @@
           (symbolp (car (car xs))) (not (null (car (car xs)))))
      (let* ((m (car xs))
             (h (string-downcase (str (car m))))
-            (nm (if (or (equal h "def") (equal h "defun"))
-                  (if (pairp (cadr m)) (car (cadr m)) (cadr m))
-                  (car m))))
+            (nm (cond
+                  ((or (equal h "def") (equal h "defun")) (if (pairp (cadr m)) (car (cadr m)) (cadr m)))
+                  ((equal h ":type") (cadr m))
+                  (t (car m)))))
        (xal-mod-trait-method-names (cdr xs)
          (if (and (symbolp nm) (not (null nm))) (cons (string-downcase (str nm)) acc) acc))))
     (t (xal-mod-trait-method-names (cdr xs) acc))))
@@ -1132,7 +1135,7 @@
              (cond
                ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
                 (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt))
-               ((xal-mod-constrained-def-p f)
+               ((or (xal-mod-where-def-p f) (xal-mod-constrained-def-p f))
                 (xal-let-ok ((nr (xal-mod-check-no-slash-sym (car (cadr f)) hn)))
                   (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order
                     (put topdefs nr t) toptypes topadt)))
@@ -2161,7 +2164,7 @@
                      (cr (xal-mod-rw-contracts-body (cdr (cddr (cdr m))) lex0 env2 nil)))
           (cons t (cons nnm (cons (car pr) (cons '-> (cons rr cr))))))))))
 
-;; Rewrites a trait body: `:super` options, bodyless method specs and full default-method `def` forms.
+;; Rewrites a trait body: `:super` options, associated types, bodyless method specs and default-method `def` forms.
 (def xal-mod-rw-trait-body (xs curmod env2 acc)
   (cond
     ((null xs) (cons t (reverse acc)))
@@ -2171,6 +2174,9 @@
        (cons nil "Trait error: :super needs a supertrait list")
        (xal-let-ok ((sr (xal-mod-rw-super-list (cadr xs) env2)))
          (xal-mod-rw-trait-body (cddr xs) curmod env2 (cons sr (cons (car xs) acc))))))
+    ((xal-mod-assoc-entry-p (car xs))
+     (xal-let-ok ((ar (xal-mod-rw-assoc-decl (car xs) curmod env2)))
+       (xal-mod-rw-trait-body (cdr xs) curmod env2 (cons ar acc))))
     ((and (pairp (car xs)) (xal-proper-list-p (car xs)) (symbolp (car (car xs)))
           (not (null (car (car xs))))
           (let ((h (string-downcase (str (car (car xs))))))
@@ -2183,19 +2189,61 @@
      (xal-let-ok ((mr (xal-mod-rw-trait-spec (car xs) curmod env2)))
        (xal-mod-rw-trait-body (cdr xs) curmod env2 (cons mr acc))))))
 
-;; Flattens one `(trait (Ord a) ...)` declaration, qualifying the trait and all of its method names.
+;; True when every entry of a trait header's parameter list is a non-nil symbol; distinctness, keywords and
+;; reserved spellings are still checked by the trait passes after flattening, as for a top-level trait.
+(def xal-mod-tyvar-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (not (eq (car xs) t)))) nil)
+    (t (xal-mod-tyvar-list-p (cdr xs)))))
+
+;; A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+(def xal-mod-assoc-entry-p (e)
+  (and (pairp e) (symbolp (car e)) (not (null (car e))) (equal (string-downcase (str (car e))) ":type")))
+
+;; Records every associated type a module trait declares in the module typmap with the trait's arity, as the
+;; compiler's module scan does, so `Elem` and `(Elem c)` resolve to `m/elem` in the module's type scope.
+(def xal-mod-assoc-typmap (xs n typmap)
+  (cond
+    ((not (pairp xs)) typmap)
+    ((and (xal-mod-assoc-entry-p (car xs)) (pairp (cdr (car xs))) (symbolp (cadr (car xs)))
+          (not (null (cadr (car xs)))))
+     (xal-mod-assoc-typmap (cdr xs) n (put typmap (string-downcase (str (cadr (car xs)))) n)))
+    (t (xal-mod-assoc-typmap (cdr xs) n typmap))))
+
+;; Rewrites a trait's `(:type Name Bound ...)` declaration: the name becomes the member `m/name` (the spelling
+;; the module's type scope resolves it to) and each bound resolves as a trait name.
+(def xal-mod-rw-assoc-decl (e curmod env)
+  (if (not (and (xal-proper-list-p e) (pairp (cdr e))))
+    (cons nil "Trait error: malformed associated type declaration, expected (:type Name Bound ...)")
+    (xal-let-ok ((_n (xal-mod-check-no-slash-sym (cadr e) "associated type"))
+                 (bs (xal-mod-rw-super-many (cddr e) env nil)))
+      (cons t (cons (car e) (cons (xal-mod-qual-name (cadr e) curmod) bs))))))
+
+;; Rewrites an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports
+;; to the trait's `m/name` member (an unresolvable one stays bare and the trait pass refuses it), `T` as a type.
+(def xal-mod-rw-assoc-bind (e env tpset)
+  (if (not (and (xal-proper-list-p e) (fx= (xal-proper-list-len e) 3) (symbolp (cadr e)) (not (null (cadr e)))))
+    (cons nil "Trait error: malformed associated type binding, expected (:type Name T)")
+    (xal-let-ok ((nr (xal-mod-rw-sym (cadr e) nil t env))
+                 (tr (xal-mod-rw-type (nth 2 e) tpset env)))
+      (cons t (list (car e) nr tr)))))
+
+;; Flattens one `(trait (Ord a ...) ...)` declaration, qualifying the trait and all of its method and associated
+;; type names. A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 (def xal-mod-rw-trait-form (f env)
   (let ((curmod (at env 0))
         (hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
-    (if (not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
-                  (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))))
-      (cons nil "Trait error: malformed trait header, expected (TraitName tyvar)")
+    (if (not (and (pairp hdr) (xal-proper-list-p hdr) (fx>= (xal-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))
+                  (xal-mod-tyvar-list-p (cdr hdr))))
+      (cons nil "Trait error: malformed trait header, expected (TraitName tyvar ...)")
       (xal-let-ok ((_n (xal-mod-check-no-slash-sym (car hdr) "trait name"))
                    (ntn (xal-mod-check-trait-name (car hdr) curmod env "trait")))
-        (let* ((tv (cadr hdr))
-               (tpset (xal-mod-str-list-to-map (list tv) (map)))
+        (let* ((tvs (cdr hdr))
+               (tpset (xal-mod-str-list-to-map tvs (map)))
                (env2 (xal-mod-env-with-tpset env tpset))
-               (nhdr (list ntn tv)))
+               (nhdr (cons ntn tvs)))
           (xal-let-ok ((mr (xal-mod-rw-trait-body (cddr f) curmod env2 nil)))
             (cons t (cons (car f) (cons nhdr mr)))))))))
 
@@ -2214,39 +2262,54 @@
           ;; never the implementer's: an impl of `m/ord` written in module n defines `m/cmp`, not `n/cmp`.
           (cons t (cons (car dr) (cons (xal-sym-perm (cat tpfx mn)) (cddr dr)))))))))
 
-;; Rewrites every member of an impl block in source order under the trait's own module prefix.
+;; Rewrites every member of an impl block in source order under the trait's own module prefix; an associated
+;; type binding resolves its name in the type scope instead.
 (def xal-mod-rw-impl-members (ms env tpfx acc)
   (if (null ms)
     (cons t (reverse acc))
-    (xal-let-ok ((mr (xal-mod-rw-impl-member (car ms) env tpfx)))
+    (xal-let-ok ((mr (if (xal-mod-assoc-entry-p (car ms))
+                       (xal-mod-rw-assoc-bind (car ms) env (at env 7))
+                       (xal-mod-rw-impl-member (car ms) env tpfx))))
       (xal-mod-rw-impl-members (cdr ms) env tpfx (cons mr acc)))))
 
 ;; Module prefix (`m/` or the empty string) of a resolved trait symbol, the prefix its methods carry.
 (def xal-mod-trait-prefix (tr)
   (car (xal-mod-split-prefix tr)))
 
-;; Rewrites an `(Ord T)` impl head: the trait name through import visibility, the type as a type expression.
+;; Rewrites an `(Ord T ...)` impl head: the trait name through import visibility, every type (one per
+;; Wave-T15 trait parameter) as a type expression.
 (def xal-mod-rw-impl-head (hdr env tpset)
-  (if (not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
+  (if (not (and (pairp hdr) (xal-proper-list-p hdr) (fx>= (xal-proper-list-len hdr) 2)
                 (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))))
-    (cons nil "Trait error: malformed impl header, expected (TraitName ConcreteType)")
+    (cons nil "Trait error: malformed impl header, expected (TraitName ConcreteType ...)")
     (xal-let-ok ((tr (xal-mod-rw-sym (car hdr) nil nil env))
-                 (ty (xal-mod-rw-type (cadr hdr) tpset env)))
-      (cons t (list tr ty)))))
+                 (tys (xal-mod-rw-type-all (cdr hdr) tpset env nil)))
+      (cons t (cons tr tys)))))
 
-;; Collects the type variables of a parameterized impl's `((a Ord) (b Ord))` constraint list.
+;; Rewrites every type of a list as a type expression.
+(def xal-mod-rw-type-all (ts tpset env acc)
+  (if (null ts)
+    (cons t (reverse acc))
+    (xal-let-ok ((r (xal-mod-rw-type (car ts) tpset env)))
+      (xal-mod-rw-type-all (cdr ts) tpset env (cons r acc)))))
+
+;; Collects the type variables of a parameterized impl's `((a Ord) b)` parameter list, bare or constrained.
 (def xal-mod-impl-cstr-tvs (cs acc)
   (if (not (pairp cs))
     acc
     (xal-mod-impl-cstr-tvs (cdr cs)
-      (if (and (pairp (car cs)) (symbolp (car (car cs))))
-        (put acc (string-downcase (str (car (car cs)))) t)
-        acc))))
+      (cond
+        ((and (pairp (car cs)) (symbolp (car (car cs)))) (put acc (string-downcase (str (car (car cs)))) t))
+        ((and (symbolp (car cs)) (not (null (car cs)))) (put acc (string-downcase (str (car cs))) t))
+        (t acc)))))
 
-;; Resolves the trait names inside a parameterized impl's constraint list `((a Ord) (b Ord))`.
+;; Resolves the trait names inside a parameterized impl's parameter list `((a Ord) b)`; a bare `b` is kept.
 (def xal-mod-rw-impl-cstrs (cs env acc)
   (cond
     ((null cs) (cons t (reverse acc)))
+    ((not (pairp cs)) (cons nil "Trait error: malformed impl constraint list"))
+    ((and (symbolp (car cs)) (not (null (car cs))) (not (eq (car cs) t)))
+     (xal-mod-rw-impl-cstrs (cdr cs) env (cons (car cs) acc)))
     ((not (and (pairp (car cs)) (xal-proper-list-p (car cs))
                (fx>= (xal-proper-list-len (car cs)) 2)))
      (cons nil "Trait error: malformed impl constraint, expected (tyvar Trait ...)"))
@@ -2254,13 +2317,15 @@
      (xal-let-ok ((br (xal-mod-rw-super-many (cdr (car cs)) env nil)))
        (xal-mod-rw-impl-cstrs (cdr cs) env (cons (cons (car (car cs)) br) acc))))))
 
-;; Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, type and member names.
+;; Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, types and member names.
 (def xal-mod-rw-impl-form (f env)
   (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
     (cons nil "Trait error: malformed impl block")
     (let ((a1 (cadr f)))
-      (if (and (pairp a1) (pairp (car a1)))
-        ;; Parameterized: (impl ((a Ord)) (Ord (list a)) member ...)
+      ;; The parameterized shape is told apart by the trait pass's own rule (`xal-t15-pimpl-p`, the compiler's
+      ;; `xa-tr-pimpl-form-p`), so `(impl (a) (Seq (list a)) ...)` is read exactly as trait lowering reads it.
+      (if (xal-t15-pimpl-p f)
+        ;; Parameterized: (impl ((a Ord) b) (Ord (list a)) member ...)
         (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 3)))
           (cons nil "Trait error: a parameterized impl needs a trait head after its constraints")
           (let* ((tpset (xal-mod-impl-cstr-tvs a1 (map)))
@@ -2275,48 +2340,88 @@
                              (xal-mod-trait-prefix (car hr)) nil)))
             (cons t (cons (car f) (cons hr mr)))))))))
 
-;; Rewrites one `(tyvar Trait ...)` constraint of a module-scoped constrained generic, resolving every trait
-;; name through import visibility; `!e` effect binders are carried through unchanged.
-(def xal-mod-rw-gen-hdr (xs env acc)
+;; Rewrites the type-parameter list of a module-scoped constrained generic, resolving every trait name through
+;; import visibility; `!e` effect binders are carried through unchanged. In a Wave-T15 `:where` header (`wm`) a
+;; bare type variable is allowed before `:where` and the constraint tail is rewritten by `xal-mod-rw-where-cons`.
+(def xal-mod-rw-gen-hdr (xs env wm acc)
   (cond
     ((null xs) (cons t (reverse acc)))
     ((not (pairp xs)) (cons nil "Trait error: malformed constrained generic header"))
-    ((xal-sym-bang-p (car xs)) (xal-mod-rw-gen-hdr (cdr xs) env (cons (car xs) acc)))
+    ((and wm (eq (car xs) ':where))
+     (xal-let-ok ((wr (xal-mod-rw-where-cons (cdr xs) env nil)))
+       (cons t (xal-mod-rev-onto acc (cons (car xs) wr)))))
+    ((xal-sym-bang-p (car xs)) (xal-mod-rw-gen-hdr (cdr xs) env wm (cons (car xs) acc)))
+    ((and wm (symbolp (car xs)) (not (null (car xs)))) (xal-mod-rw-gen-hdr (cdr xs) env wm (cons (car xs) acc)))
     ((not (and (pairp (car xs)) (xal-proper-list-p (car xs))
                (fx>= (xal-proper-list-len (car xs)) 2) (symbolp (car (car xs)))))
      (cons nil "Trait error: every type parameter of a constrained generic must be a (tyvar Trait ...) constraint"))
     (t
      (xal-let-ok ((br (xal-mod-rw-super-many (cdr (car xs)) env nil)))
-       (xal-mod-rw-gen-hdr (cdr xs) env (cons (cons (car (car xs)) br) acc))))))
+       (xal-mod-rw-gen-hdr (cdr xs) env wm (cons (cons (car (car xs)) br) acc))))))
 
-;; Collects the type variables bound by a constrained generic header so its parameter types resolve locally.
+;; Prepends the reverse of `acc` onto `tail`.
+(def xal-mod-rev-onto (acc tail)
+  (if (null acc) tail (xal-mod-rev-onto (cdr acc) (cons (car acc) tail))))
+
+;; Rewrites the constraints of a Wave-T15 `:where` tail exactly as the compiler's module pass does: each trait
+;; name resolves through import visibility, and every type argument and both sides of an `(= (m/Elem c) T)`
+;; equality are rewritten as types with the header's type variables (in `env`'s type-parameter set) kept.
+(def xal-mod-rw-where-cons (cs env acc)
+  (cond
+    ((null cs) (cons t (reverse acc)))
+    ((not (pairp cs)) (cons nil "Trait error: malformed :where constraint list"))
+    (t
+     (let ((c (car cs)))
+       (cond
+         ((and (pairp c) (xal-proper-list-p c) (eq (car c) '=))
+          (xal-let-ok ((r (xal-mod-rw-type-all (cdr c) (at env 7) env nil)))
+            (xal-mod-rw-where-cons (cdr cs) env (cons (cons (car c) r) acc))))
+         ((and (pairp c) (xal-proper-list-p c) (symbolp (car c)) (not (null (car c))) (not (eq (car c) t)))
+          (xal-let-ok ((tn (xal-mod-rw-sym (car c) nil nil env))
+                       (r (xal-mod-rw-type-all (cdr c) (at env 7) env nil)))
+            (xal-mod-rw-where-cons (cdr cs) env (cons (cons tn r) acc))))
+         ;; Anything else is kept verbatim for the Wave-T15 header validator to refuse.
+         (t (xal-mod-rw-where-cons (cdr cs) env (cons c acc))))))))
+
+;; Collects the type variables bound by a constrained generic header (bare or `(tyvar Trait ...)`, up to a
+;; `:where` tail) so its parameter types and constraints resolve locally.
 (def xal-mod-gen-tvs (xs acc)
-  (if (not (pairp xs))
-    acc
-    (xal-mod-gen-tvs (cdr xs)
-      (if (and (pairp (car xs)) (symbolp (car (car xs))))
-        (put acc (string-downcase (str (car (car xs)))) t)
-        acc))))
+  (cond
+    ((not (pairp xs)) acc)
+    ((eq (car xs) ':where) acc)
+    ((and (pairp (car xs)) (symbolp (car (car xs))))
+     (xal-mod-gen-tvs (cdr xs) (put acc (string-downcase (str (car (car xs)))) t)))
+    ((and (symbolp (car xs)) (not (null (car xs))) (not (xal-sym-bang-p (car xs))))
+     (xal-mod-gen-tvs (cdr xs) (put acc (string-downcase (str (car xs))) t)))
+    (t (xal-mod-gen-tvs (cdr xs) acc))))
 
-;; Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)`: the function name is qualified and
-;; every trait bound is resolved, so the trait pass sees an ordinary top-level generic over `m/ord`.
+;; Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)` or Wave-T15 `(def (f a b :where ...) ...)`:
+;; the function name is qualified and every trait bound and constraint is resolved, so the trait passes see an
+;; ordinary top-level generic over `m/ord`.
 (def xal-mod-rw-generic-def (f env)
   (let* ((curmod (at env 0))
          (hdr (cadr f))
-         (fnm (car hdr)))
+         (fnm (car hdr))
+         (wm (xal-mod-where-def-p f))
+         (env2 (xal-mod-env-with-tpset env (xal-mod-gen-tvs (cdr hdr) (map)))))
     (xal-let-ok ((_n (xal-mod-check-no-slash-sym fnm "constrained generic"))
                  (nf (xal-mod-check-trait-name fnm curmod env "constrained generic"))
-                 (cr (xal-mod-rw-gen-hdr (cdr hdr) env nil)))
-      (let ((env2 (xal-mod-env-with-tpset env (xal-mod-gen-tvs (cdr hdr) (map)))))
-        (xal-let-ok ((pr (xal-mod-rw-params (nth 2 f) nil env2)))
-          (let* ((lex0 (cdr pr))
-                 (sig (xal-mod-split-defun-sig (cddr (cdr f))))
-                 (hasret (at sig 0)))
-            (xal-let-ok ((rr (if hasret (xal-mod-rw-ret-sig (at sig 1) lex0 env2) (cons t nil)))
-                         (br (xal-mod-rw-contracts-body (at sig 4) lex0 env2 nil)))
-              (let* ((withcap (if (at sig 2) (cons (at sig 3) br) br))
-                     (nrest (if hasret (cons '-> (cons rr withcap)) withcap)))
-                (cons t (cons (car f) (cons (cons nf cr) (cons (car pr) nrest))))))))))))
+                 (cr (xal-mod-rw-gen-hdr (cdr hdr) env2 wm nil)))
+      (xal-let-ok ((pr (xal-mod-rw-params (nth 2 f) nil env2)))
+        (let* ((lex0 (cdr pr))
+               (sig (xal-mod-split-defun-sig (cddr (cdr f))))
+               (hasret (at sig 0)))
+          (xal-let-ok ((rr (if hasret (xal-mod-rw-ret-sig (at sig 1) lex0 env2) (cons t nil)))
+                       (br (xal-mod-rw-contracts-body (at sig 4) lex0 env2 nil)))
+            (let* ((withcap (if (at sig 2) (cons (at sig 3) br) br))
+                   (nrest (if hasret (cons '-> (cons rr withcap)) withcap)))
+              (cons t (cons (car f) (cons (cons nf cr) (cons (car pr) nrest)))))))))))
+
+;; True for a `def` whose generic header carries a Wave-T15 `:where` constraint tail.
+(def xal-mod-where-def-p (f)
+  (and (xal-proper-list-p f) (pairp (cdr f)) (pairp (cadr f)) (xal-proper-list-p (cadr f))
+       (symbolp (car (cadr f))) (not (null (car (cadr f))))
+       (not (null (member ':where (cdr (cadr f)))))))
 
 ;; True for a `def` whose header carries a `(tyvar Trait ...)` trait constraint.
 (def xal-mod-constrained-def-p (f)
@@ -2360,7 +2465,7 @@
                      (xal-mod-rw-top-list (cdr forms) env stk
                        (cons (list 'type nhdr tr) acc)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
-             (if (xal-mod-constrained-def-p f)
+             (if (or (xal-mod-where-def-p f) (xal-mod-constrained-def-p f))
                (xal-let-ok ((gr (xal-mod-rw-generic-def f env)))
                  (xal-mod-rw-top-list (cdr forms) env stk (cons gr acc)))
                (xal-let-ok ((dr (xal-mod-rw-def-form f env)))
