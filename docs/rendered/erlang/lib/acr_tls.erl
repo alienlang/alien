@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 166 fns, 3 structs | 54 effectful]
+% [Alien pure view (erlang) | 159 fns, 3 structs | 57 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -43,310 +43,39 @@ acr_tls_parse_pem(Pem) ->
 acr_tls_load_system_ca() ->
     pem_load_system_ca().
 
-%% Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
-%% of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
-% @macro
-fp_reduce_passes(N) ->
-    Limb = fun(I) -> al_sym(("v" ++ al_str(I))) end,
-    Width = fun(I_1) -> case (al_mod(I_1, 2) == 0) of
-            true -> 26;
-            false -> 25
-        end end,
-    Mask = fun(I_2) -> case (al_mod(I_2, 2) == 0) of
-            true -> 67108863;
-            false -> 33554431
-        end end,
-    AddPass = fun(Self, I_3, Acc) -> case (I_3 >= 10) of
-            true -> al_cons([v0, ['fx+', v0, ['fx*', c, 19]]], Acc);
-            false ->
-                V = Limb(I_3),
-                Acc1 = case (I_3 == 0) of
-                    true -> Acc;
-                    false -> al_cons([V, ['fx+', V, c]], Acc)
-                end,
-                Acc2 = al_cons([c, [fxshr, V, Width(I_3)]], Acc1),
-                Acc3 = al_cons([V, [fxand, V, Mask(I_3)]], Acc2),
-                Self(Self, (I_3 + 1), Acc3)
-        end end,
-    Passes = fun(Self_1, P, Acc_1) -> case (P >= N) of
-            true -> Acc_1;
-            false -> Self_1(Self_1, (P + 1), AddPass(AddPass, 0, Acc_1))
-        end end,
-    Tail = [[v0, [fxand, v0, 67108863]], [v1, ['fx+', v1, [fxshr, v0, 26]]]],
-    Limbs = fun(Self_2, I_4, Acc_2) -> case (I_4 < 0) of
-            true -> Acc_2;
-            false -> Self_2(Self_2, (I_4 - 1), al_cons(Limb(I_4), Acc_2))
-        end end,
-    Bnds = lists:reverse(al_cons([[r, ['!i64-vec', 10]], ['i64-vec-from-list', al_cons(list, Limbs(Limbs, 9, nil))]], (Tail ++ Passes(Passes, 0, nil)))),
-    ['let*', Bnds, r].
-
-%% Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b.
-% @macro
-fp_binop_reduce(Op, A, B) ->
-    Go = fun(Self, I, Acc) -> case (I < 0) of
-            true -> al_cons('fp-reduce', Acc);
-            false -> Self(Self, (I - 1), al_cons([Op, ['i64-vec-ref', A, I], ['i64-vec-ref', B, I]], Acc))
-        end end,
-    Go(Go, 9, nil).
-
-%% Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
-%% keep every intermediate limb nonnegative.
-% @macro
-fp_sub_reduce(A, B) ->
-    Go = fun(Self, I, Acc) -> case (I < 0) of
-            true -> al_cons('fp-reduce', Acc);
-            false ->
-                Self(Self, (I - 1), al_cons([
-    'fx+',
-    ['fx-', ['i64-vec-ref', A, I], ['i64-vec-ref', B, I]],
-    case (I == 0) of
-        true -> 268435380;
-        false -> case (al_mod(I, 2) == 0) of
-            true -> 268435452;
-            false -> 134217724
-        end
-    end
-], Acc))
-        end end,
-    Go(Go, 9, nil).
-
-%% Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k.
-% @macro
-fp_scale_reduce(A, K) ->
-    Go = fun(Self, I, Acc) -> case (I < 0) of
-            true -> al_cons('fp-reduce', Acc);
-            false -> Self(Self, (I - 1), al_cons(['fx*', K, ['i64-vec-ref', A, I]], Acc))
-        end end,
-    Go(Go, 9, nil).
-
-%% Emit a 10-limb masked selection packed into a Field vector.
-% @macro
-fp_select_limbs(A, B, Mask) ->
-    Go = fun(Self, I, Acc) -> case (I < 0) of
-            true -> ['i64-vec-from-list', al_cons(list, Acc)];
-            false -> Self(Self, (I - 1), al_cons(['fp-select-limb', A, B, Mask, I], Acc))
-        end end,
-    Go(Go, 9, nil).
-
-%% Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
-%% i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
-%% 19*b[j] and 2*a[i] are computed once.
-% @macro
-fp_mul_body(A, B) ->
-    Lsym = fun(Pfx, I) -> al_sym((Pfx ++ al_str(I))) end,
-    SumFold = fun(Self, Acc, Xs) -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> Acc;
-            false -> Self(Self, ['fx+', Acc, al_car(Xs)], al_cdr(Xs))
-        end end,
-    SumList = fun(Xs_1) -> SumFold(SumFold, al_car(Xs_1), al_cdr(Xs_1)) end,
-    Term = fun(I_1, J) -> [
-            'fx*',
-            case ((al_mod(I_1, 2) == 1) andalso (al_mod(J, 2) == 1)) of
-                true -> Lsym("a2_", I_1);
-                false -> Lsym("a", I_1)
-            end,
-            case ((I_1 + J) >= 10) of
-                true -> Lsym("b19_", J);
-                false -> Lsym("b", J)
-            end
-        ] end,
-    Terms = fun(Self_1, K, I_2, Acc_1) -> case (I_2 > 9) of
-            true -> lists:reverse(Acc_1);
-            false -> Self_1(Self_1, K, (I_2 + 1), al_cons(Term(I_2, al_mod(((K - I_2) + 10), 10)), Acc_1))
-        end end,
-    Coeffs = fun(Self_2, K_1, Acc_2) -> case (K_1 < 0) of
-            true -> Acc_2;
-            false -> Self_2(Self_2, (K_1 - 1), al_cons(SumList(Terms(Terms, K_1, 0, nil)), Acc_2))
-        end end,
-    Loads = fun(Self_3, I_3, Acc_3) -> case (I_3 < 0) of
-            true -> Acc_3;
-            false -> Self_3(Self_3, (I_3 - 1), [[Lsym("a", I_3), ['i64-vec-ref', A, I_3]] | al_cons([Lsym("b", I_3), ['i64-vec-ref', B, I_3]], Acc_3)])
-        end end,
-    Scaled = fun(Self_4, I_4, Acc_4) -> case (I_4 > 9) of
-            true -> Acc_4;
-            false ->
-                Self_4(Self_4, (I_4 + 1), (Acc_4 ++ al_cons([Lsym("b19_", I_4), ['fx*', 19, Lsym("b", I_4)]], case (al_mod(I_4, 2) == 1) of
-    true -> [[Lsym("a2_", I_4), ['fx*', 2, Lsym("a", I_4)]]];
-    false -> nil
-end)))
-        end end,
-    Bnds = Scaled(Scaled, 1, Loads(Loads, 9, nil)),
-    ['let*', Bnds, al_cons('fp-reduce', Coeffs(Coeffs, 9, nil))].
-
-%% Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
-%% i+j >= 10 fold by 19 (so 55 limb products instead of 100).
-% @macro
-fp_square_body(A) ->
-    Asym = fun(I) -> al_sym(("a" ++ al_str(I))) end,
-    SumFold = fun(Self, Acc, Xs) -> case (Xs =:= nil orelse Xs =:= []) of
-            true -> Acc;
-            false -> Self(Self, ['fx+', Acc, al_car(Xs)], al_cdr(Xs))
-        end end,
-    SumList = fun(Xs_1) -> SumFold(SumFold, al_car(Xs_1), al_cdr(Xs_1)) end,
-    Loads = fun(Self_1, I_1, Acc_1) -> case (I_1 < 0) of
-            true -> Acc_1;
-            false -> Self_1(Self_1, (I_1 - 1), al_cons([Asym(I_1), ['i64-vec-ref', A, I_1]], Acc_1))
-        end end,
-    Term = fun(I_2, J) -> F = ((case (I_2 < J) of
-    true -> 2;
-    false -> 1
-end * case ((al_mod(I_2, 2) == 1) andalso (al_mod(J, 2) == 1)) of
-    true -> 2;
-    false -> 1
-end) * case ((I_2 + J) >= 10) of
-    true -> 19;
-    false -> 1
-end),
-        Prod = ['fx*', Asym(I_2), Asym(J)],
-        case (F == 1) of
-            true -> Prod;
-            false -> ['fx*', F, Prod]
-        end end,
-    Pairs = fun(Self_2, K, I_3, Acc_2) -> case (I_3 > 9) of
-            true -> lists:reverse(Acc_2);
-            false ->
-                J_1 = al_mod(((K - I_3) + 10), 10),
-                Self_2(Self_2, K, (I_3 + 1), case (I_3 =< J_1) of
-    true -> al_cons(Term(I_3, J_1), Acc_2);
-    false -> Acc_2
-end)
-        end end,
-    Coeffs = fun(Self_3, K_1, Acc_3) -> case (K_1 < 0) of
-            true -> Acc_3;
-            false -> Self_3(Self_3, (K_1 - 1), al_cons(SumList(Pairs(Pairs, K_1, 0, nil)), Acc_3))
-        end end,
-    ['let*', Loads(Loads, 9, nil), al_cons('fp-reduce', Coeffs(Coeffs, 9, nil))].
-
-%% Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
-%% limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
-%% 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
-%% signed 61-bit fixnum range.
+%% Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
 % local
-% -spec fp_reduce(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> field().
-fp_reduce(V0, V1, V2, V3, V4, V5, V6, V7, V8, V9) ->
-    fp_reduce_passes(1).
-
-%% Add two field elements modulo p.
-% local
-% -spec fp_add(field(), field()) -> field().
-fp_add(A, B) ->
-    fp_binop_reduce('fx+', A, B).
-
-%% Subtract two field elements modulo p (adding 4p keeps every limb nonnegative).
-% local
-% -spec fp_sub(field(), field()) -> field().
-fp_sub(A, B) ->
-    fp_sub_reduce(A, B).
-
-%% Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound).
-% local
-% -spec fp_mul(field(), field()) -> field().
-fp_mul(A, B) ->
-    fp_mul_body(A, B).
-
-%% Multiply by the public Montgomery coefficient without a full convolution.
-% local
-% -spec fp_scale(field(), integer()) -> field().
-fp_scale(A, K) ->
-    fp_scale_reduce(A, K).
-
-%% Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
-%% an X25519 scalar bit.
-% local
-% -spec fp_select(field(), field(), integer()) -> field().
-fp_select(A, B, Bit) ->
-    Mask = al_wrap((-Bit)),
-    R = fp_select_limbs(A, B, Mask),
-    R.
-
-%% Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul.
-% local
-% -spec fp_square(field()) -> field().
-fp_square(A) ->
-    fp_square_body(A).
-
-%% Repeated squares over a fixed field exponent or addition-chain segment.
-% local
-% -spec fp_squares(field(), integer()) -> field().
-fp_squares(A, Count) ->
-    case (Count =:= 0) of
-        true -> A;
-        false -> fp_squares(fp_square(A), al_wrap((Count - 1)))
+% !caps: !fs-ro
+% -spec random_uuid() -> string().
+random_uuid() ->
+    U = read_file("/proc/sys/kernel/random/uuid"),
+    case (al_len(U) =:= 37) of
+        true -> U;
+        false -> error("Could not read kernel random UUID")
     end.
 
-%% Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
+%% Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
 % local
-% -spec fp_chain250(field()) -> {field(), field()}.
-fp_chain250(Z) ->
-    Z2 = fp_square(Z),
-    Z8 = fp_squares(Z2, 2),
-    Z9 = fp_mul(Z, Z8),
-    Z11 = fp_mul(Z2, Z9),
-    P5 = fp_mul(fp_square(Z11), Z9),
-    P10 = fp_mul(fp_squares(P5, 5), P5),
-    P20 = fp_mul(fp_squares(P10, 10), P10),
-    P40 = fp_mul(fp_squares(P20, 20), P20),
-    P50 = fp_mul(fp_squares(P40, 10), P10),
-    P100 = fp_mul(fp_squares(P50, 50), P50),
-    P200 = fp_mul(fp_squares(P100, 100), P100),
-    P250 = fp_mul(fp_squares(P200, 50), P50),
-    al_cons(P250, Z11).
+% !caps: !fs-ro
+% -spec random32() -> string().
+random32() ->
+    sha256((random_uuid() ++ random_uuid() ++ random_uuid())).
 
-%% Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder.
+%% Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+%% random32 seed, so a handshake reads the kernel UUID source three times instead of six.
 % local
-% -spec fp_inv(field()) -> field().
-fp_inv(Z) ->
-    Chain = fp_chain250(Z),
-    fp_mul(fp_squares(al_car(Chain), 5), al_cdr(Chain)).
-
-%% Advance the RFC 7748 Montgomery ladder in projective coordinates.
-%% The ladder uses fixed-width field operations and masked swaps on every scalar bit.
-% local
-% -spec x25519_ladder(string(), field(), integer(), field(), field(), field(), field(), integer()) -> string().
-x25519_ladder(Scalar, U, I, X2, Z2, X3, Z3, Swap) ->
-    case (I < 0) of
-        true ->
-            X = fp_select(X2, X3, Swap),
-            Z = fp_select(Z2, Z3, Swap),
-            fp_to_bytes(fp_mul(X, fp_inv(Z)));
-        false ->
-            Bit = scalar_bit(Scalar, I),
-            S = (Swap bxor Bit),
-            Nx2 = fp_select(X2, X3, S),
-            Nz2 = fp_select(Z2, Z3, S),
-            Nx3 = fp_select(X3, X2, S),
-            Nz3 = fp_select(Z3, Z2, S),
-            A = fp_add(Nx2, Nz2),
-            Aa = fp_square(A),
-            B = fp_sub(Nx2, Nz2),
-            Bb = fp_square(B),
-            E = fp_sub(Aa, Bb),
-            C = fp_add(Nx3, Nz3),
-            D = fp_sub(Nx3, Nz3),
-            Da = fp_mul(D, A),
-            Cb = fp_mul(C, B),
-            Sum = fp_add(Da, Cb),
-            Diff = fp_sub(Da, Cb),
-            x25519_ladder(
-                Scalar,
-                U,
-                al_wrap((I - 1)),
-                fp_mul(Aa, Bb),
-                fp_mul(E, fp_add(Aa, fp_scale(E, 121665))),
-                fp_square(Sum),
-                fp_mul(U, fp_square(Diff)),
-                Bit
-            )
-    end.
+% !caps: !fs-ro
+% -spec random32_pair() -> {string(), string()}.
+random32_pair() ->
+    Seed = random32(),
+    al_cons(hkdf_expand_label_impl(Seed, "alien key share", "", 32), hkdf_expand_label_impl(Seed, "alien hello random", "", 32)).
 
 %% Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
 % -spec x25519_scalarmult(string(), string()) -> string().
 x25519_scalarmult(K, U) ->
     case ((not (al_len(K) =:= 32)) orelse (not (al_len(U) =:= 32))) of
         true -> error("X25519 requires 32-byte inputs");
-        false ->
-            Coord = fp_load(U),
-            x25519_ladder(x25519_clamp_scalar(K), Coord, 254, fp_small(1), fp_small(0), Coord, fp_small(1), 0)
+        false -> x25519_raw(K, U)
     end.
 
 %% X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
@@ -409,16 +138,17 @@ chacha20_unrolled_xor64(Key, Ctr, Nonce, Data, Off) ->
     ],
     Inits = [1634760805, 857760878, 2036477234, 1797285236, k0, k1, k2, k3, k4, k5, k6, k7, Ctr, n0, n1, n2],
     OutWords = fun(Self_1, I_1, Ys, Acc_4) -> case (Ys =:= nil orelse Ys =:= []) of
-            true -> al_cons(cat, lists:reverse(Acc_4));
+            true -> ['let*', lists:reverse(Acc_4), ['strbuf-to-str', buf]];
             false ->
                 Pos = case (I_1 == 0) of
                     true -> Off;
                     false -> ['fx+', Off, (I_1 * 4)]
                 end,
-                Self_1(Self_1, (I_1 + 1), al_cdr(Ys), al_cons(['bytes-u32', [fxxor, ['fx+', Xsym(I_1), al_car(Ys)], ['bytes-u32-at', Data, Pos]]], Acc_4))
+                Word = [fxxor, ['fx+', Xsym(I_1), al_car(Ys)], ['bytes-u32-at', Data, Pos]],
+                Self_1(Self_1, (I_1 + 1), al_cdr(Ys), al_cons([[buf, '!strbuf'], ['strbuf-push-u32!', buf, Word]], Acc_4))
         end end,
     AllBnds = lists:reverse(Rounds(Rounds, 10, lists:reverse(InitBnds))),
-    ['let*', AllBnds, OutWords(OutWords, 0, Inits, nil)].
+    ['let*', AllBnds, OutWords(OutWords, 0, Inits, [[[buf, '!strbuf'], ['strbuf-new', 64]]])].
 
 %% XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
 %% are unrolled at compile time into flat locals so the state stays in registers/frame.
@@ -1199,16 +929,16 @@ ed_table_fill(Tbl, P, Prev, J) ->
                 true -> ed_point_double(P);
                 false -> ed_point_add(Prev, P)
             end,
-            Tbl_1 = ed_table_store(Tbl, Cur, al_wrap((J * 40)), 0),
+            Tbl_1 = ed_table_store(Tbl, Cur, al_wrap((J * 20))),
             ed_table_fill(Tbl_1, P, Cur, al_wrap((J + 1)))
     end.
 
-%% Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication.
+%% Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
 % local
 % -spec ed_table(list(field())) -> list(integer()).
 ed_table(P) ->
-    Tbl = ed_table_store(al_vec(lists:duplicate(640, 0)), ed_identity(), 0, 0),
-    Tbl_1 = ed_table_store(Tbl, P, 40, 0),
+    Tbl = ed_table_store(al_vec(lists:duplicate(320, 0)), ed_identity(), 0),
+    Tbl_1 = ed_table_store(Tbl, P, 20),
     ed_table_fill(Tbl_1, P, P, 2).
 
 %% Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
@@ -1315,10 +1045,13 @@ ed_encode_point(Pt) ->
     Xn = fp_to_bytes(fp_mul(X, Zi)),
     Yn = fp_mul(Y, Zi),
     Enc = fp_to_bytes(Yn),
-    case ((al_at(Xn, 0) band 1) =:= 1) of
-        true -> (al_sub(Enc, 0, 31) ++ bytes_byte((al_at(Enc, 31) bor 128)));
-        false -> Enc
-    end.
+    (al_sub(Enc, 0, 31) ++ bytes_byte((al_at(Enc, 31) bor al_wrap(((al_at(Xn, 0) band 1) bsl 7))))).
+
+%% Only public point validation uses this field equality helper.
+% local
+% -spec fp_eq(field(), field()) -> boolean().
+fp_eq(A, B) ->
+    (fp_to_bytes(A) =:= fp_to_bytes(B)).
 
 %% Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
 % local

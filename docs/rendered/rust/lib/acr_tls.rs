@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 166 fns, 3 structs | 54 effectful]
+// [Alien pure view (rust) | 159 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -118,6 +118,8 @@ pub mod acr_tls {
 
     use acr_tls_crypto::*;
 
+    use exp::crypto_field25519::*;
+
     use acr_tls_asn1::*;
 
     use acr_tls_msg::*;
@@ -138,360 +140,35 @@ pub mod acr_tls {
         pem_load_system_ca()
     }
 
-    /// Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
-    /// of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
-    // macro
-    pub fn fp_reduce_passes(n: Val) -> Val {
-        let limb = (|i| {
-            string_to_symbol(concat("v", i.to_string()))
-        });
-        let width = (|i| {
-            if (al_mod(i, 2) == 0) {
-                26
-            } else {
-                25
-            }
-        });
-        let mask = (|i| {
-            if (al_mod(i, 2) == 0) {
-                67108863
-            } else {
-                33554431
-            }
-        });
-        let add_pass = (|self_, i, acc| {
-            if (i >= 10) {
-                cons(vec![sym("v0"), vec![sym("fx+"), sym("v0"), vec![sym("fx*"), sym("c"), 19]]], acc)
-            } else {
-                let v = limb(i);
-                let acc1 = (if (i == 0) { acc } else { cons(vec![v, vec![sym("fx+"), v, sym("c")]], acc) });
-                let acc2 = cons(vec![sym("c"), vec![sym("fxshr"), v, width(i)]], acc1);
-                let acc3 = cons(vec![v, vec![sym("fxand"), v, mask(i)]], acc2);
-                self_(self_, (i + 1), acc3)
-            }
-        });
-        let passes = (|self_, p, acc| {
-            if (p >= n) {
-                acc
-            } else {
-                self_(self_, (p + 1), add_pass(add_pass, 0, acc))
-            }
-        });
-        let tail_2 = vec![
-            vec![sym("v0"), vec![sym("fxand"), sym("v0"), 67108863]],
-            vec![sym("v1"), vec![sym("fx+"), sym("v1"), vec![sym("fxshr"), sym("v0"), 26]]]
-        ];
-        let limbs = (|self_, i, acc| {
-            if (i < 0) {
-                acc
-            } else {
-                self_(self_, (i - 1), cons(limb(i), acc))
-            }
-        });
-        let bnds = reverse(
-            cons(
-                vec![
-                    vec![sym("r"), vec![sym("!i64-vec"), 10]],
-                    vec![sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 9, None))]
-                ],
-                append(tail_2, passes(passes, 0, None))
-            )
-        );
-        vec![sym("let*"), bnds, sym("r")]
-    }
-
-    /// Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b.
-    // macro
-    pub fn fp_binop_reduce(op: Val, a: Val, b: Val) -> Val {
-        let go = (|self_, i, acc| {
-            if (i < 0) {
-                cons(sym("fp-reduce"), acc)
-            } else {
-                self_(self_, (i - 1), cons(vec![op, vec![sym("i64-vec-ref"), a, i], vec![sym("i64-vec-ref"), b, i]], acc))
-            }
-        });
-        go(go, 9, None)
-    }
-
-    /// Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
-    /// keep every intermediate limb nonnegative.
-    // macro
-    pub fn fp_sub_reduce(a: Val, b: Val) -> Val {
-        let go = (|self_, i, acc| {
-            if (i < 0) {
-                cons(sym("fp-reduce"), acc)
-            } else {
-                self_(self_, (i - 1), cons(
-                    vec![
-                        sym("fx+"),
-                        vec![sym("fx-"), vec![sym("i64-vec-ref"), a, i], vec![sym("i64-vec-ref"), b, i]],
-                        (if (i == 0) { 268435380 } else { (if (al_mod(i, 2) == 0) { 268435452 } else { 134217724 }) })
-                    ],
-                    acc
-                ))
-            }
-        });
-        go(go, 9, None)
-    }
-
-    /// Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k.
-    // macro
-    pub fn fp_scale_reduce(a: Val, k: Val) -> Val {
-        let go = (|self_, i, acc| {
-            if (i < 0) {
-                cons(sym("fp-reduce"), acc)
-            } else {
-                self_(self_, (i - 1), cons(vec![sym("fx*"), k, vec![sym("i64-vec-ref"), a, i]], acc))
-            }
-        });
-        go(go, 9, None)
-    }
-
-    /// Emit a 10-limb masked selection packed into a Field vector.
-    // macro
-    pub fn fp_select_limbs(a: Val, b: Val, mask: Val) -> Val {
-        let go = (|self_, i, acc| {
-            if (i < 0) {
-                vec![sym("i64-vec-from-list"), cons(sym("list"), acc)]
-            } else {
-                self_(self_, (i - 1), cons(vec![sym("fp-select-limb"), a, b, mask, i], acc))
-            }
-        });
-        go(go, 9, None)
-    }
-
-    /// Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
-    /// i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
-    /// 19*b[j] and 2*a[i] are computed once.
-    // macro
-    pub fn fp_mul_body(a: Val, b: Val) -> Val {
-        let lsym = (|pfx, i| {
-            string_to_symbol(concat(pfx, i.to_string()))
-        });
-        let sum_fold = (|self_, acc, xs| {
-            if xs.is_none() {
-                acc
-            } else {
-                self_(self_, vec![sym("fx+"), acc, head(xs)], tail(xs))
-            }
-        });
-        let sum_list = (|xs| {
-            sum_fold(sum_fold, head(xs), tail(xs))
-        });
-        let term = (|i, j| {
-            vec![
-                sym("fx*"),
-                (if ((al_mod(i, 2) == 1) && (al_mod(j, 2) == 1)) { lsym("a2_", i) } else { lsym("a", i) }),
-                (if ((i + j) >= 10) { lsym("b19_", j) } else { lsym("b", j) })
-            ]
-        });
-        let terms = (|self_, k, i, acc| {
-            if (i > 9) {
-                reverse(acc)
-            } else {
-                self_(self_, k, (i + 1), cons(term(i, al_mod(((k - i) + 10), 10)), acc))
-            }
-        });
-        let coeffs = (|self_, k, acc| {
-            if (k < 0) {
-                acc
-            } else {
-                self_(self_, (k - 1), cons(sum_list(terms(terms, k, 0, None)), acc))
-            }
-        });
-        let loads = (|self_, i, acc| {
-            if (i < 0) {
-                acc
-            } else {
-                self_(self_, (i - 1), cons(
-                    vec![lsym("a", i), vec![sym("i64-vec-ref"), a, i]],
-                    cons(vec![lsym("b", i), vec![sym("i64-vec-ref"), b, i]], acc)
-                ))
-            }
-        });
-        let scaled = (|self_, i, acc| {
-            if (i > 9) {
-                acc
-            } else {
-                self_(self_, (i + 1), append(
-                    acc,
-                    cons(
-                        vec![lsym("b19_", i), vec![sym("fx*"), 19, lsym("b", i)]],
-                        if (al_mod(i, 2) == 1) {
-                            vec![vec![lsym("a2_", i), vec![sym("fx*"), 2, lsym("a", i)]]]
-                        } else {
-                            None
-                        }
-                    )
-                ))
-            }
-        });
-        let bnds = scaled(scaled, 1, loads(loads, 9, None));
-        vec![sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 9, None))]
-    }
-
-    /// Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
-    /// i+j >= 10 fold by 19 (so 55 limb products instead of 100).
-    // macro
-    pub fn fp_square_body(a: Val) -> Val {
-        let asym = (|i| {
-            string_to_symbol(concat("a", i.to_string()))
-        });
-        let sum_fold = (|self_, acc, xs| {
-            if xs.is_none() {
-                acc
-            } else {
-                self_(self_, vec![sym("fx+"), acc, head(xs)], tail(xs))
-            }
-        });
-        let sum_list = (|xs| {
-            sum_fold(sum_fold, head(xs), tail(xs))
-        });
-        let loads = (|self_, i, acc| {
-            if (i < 0) {
-                acc
-            } else {
-                self_(self_, (i - 1), cons(vec![asym(i), vec![sym("i64-vec-ref"), a, i]], acc))
-            }
-        });
-        let term = (|i, j| {
-            let f = ((if (i < j) { 2 } else { 1 }) * (if ((al_mod(i, 2) == 1) && (al_mod(j, 2) == 1)) { 2 } else { 1 }) * (if ((i + j) >= 10) { 19 } else { 1 }));
-            let prod = vec![sym("fx*"), asym(i), asym(j)];
-            if (f == 1) {
-                prod
-            } else {
-                vec![sym("fx*"), f, prod]
-            }
-        });
-        let pairs = (|self_, k, i, acc| {
-            if (i > 9) {
-                reverse(acc)
-            } else {
-                let j = al_mod(((k - i) + 10), 10);
-                self_(self_, k, (i + 1), (if (i <= j) { cons(term(i, j), acc) } else { acc }))
-            }
-        });
-        let coeffs = (|self_, k, acc| {
-            if (k < 0) {
-                acc
-            } else {
-                self_(self_, (k - 1), cons(sum_list(pairs(pairs, k, 0, None)), acc))
-            }
-        });
-        vec![sym("let*"), loads(loads, 9, None), cons(sym("fp-reduce"), coeffs(coeffs, 9, None))]
-    }
-
-    /// Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
-    /// limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
-    /// 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
-    /// signed 61-bit fixnum range.
+    /// Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
     // local
-    fn fp_reduce(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64) -> Field {
-        fp_reduce_passes(1)
-    }
-
-    /// Add two field elements modulo p.
-    // local
-    fn fp_add(a: Field, b: Field) -> Field {
-        fp_binop_reduce(fx_plus_, a, b)
-    }
-
-    /// Subtract two field elements modulo p (adding 4p keeps every limb nonnegative).
-    // local
-    fn fp_sub(a: Field, b: Field) -> Field {
-        fp_sub_reduce(a, b)
-    }
-
-    /// Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound).
-    // local
-    fn fp_mul(a: Field, b: Field) -> Field {
-        fp_mul_body(a, b)
-    }
-
-    /// Multiply by the public Montgomery coefficient without a full convolution.
-    // local
-    fn fp_scale(a: Field, k: i64) -> Field {
-        fp_scale_reduce(a, k)
-    }
-
-    /// Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
-    /// an X25519 scalar bit.
-    // local
-    fn fp_select(a: Field, b: Field, bit: i64) -> Field {
-        let mask = al_wrap((-bit));
-        let r: [i64; 10] = fp_select_limbs(a, b, mask);
-        r
-    }
-
-    /// Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul.
-    // local
-    fn fp_square(a: Field) -> Field {
-        fp_square_body(a)
-    }
-
-    /// Repeated squares over a fixed field exponent or addition-chain segment.
-    // local
-    fn fp_squares(a: Field, count: i64) -> Field {
-        if (count == 0) {
-            a
+    // !caps: !fs-ro
+    fn random_uuid() -> String {
+        let u = read_file("/proc/sys/kernel/random/uuid");
+        if (u.len() == 37) {
+            u
         } else {
-            fp_squares(fp_square(a), al_wrap((count - 1)))
+            panic!("{}", "Could not read kernel random UUID");
         }
     }
 
-    /// Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
+    /// Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
     // local
-    fn fp_chain250(z: Field) -> (Field, Field) {
-        let z2 = fp_square(z);
-        let z8 = fp_squares(z2, 2);
-        let z9 = fp_mul(z, z8);
-        let z11 = fp_mul(z2, z9);
-        let p5 = fp_mul(fp_square(z11), z9);
-        let p10 = fp_mul(fp_squares(p5, 5), p5);
-        let p20 = fp_mul(fp_squares(p10, 10), p10);
-        let p40 = fp_mul(fp_squares(p20, 20), p20);
-        let p50 = fp_mul(fp_squares(p40, 10), p10);
-        let p100 = fp_mul(fp_squares(p50, 50), p50);
-        let p200 = fp_mul(fp_squares(p100, 100), p100);
-        let p250 = fp_mul(fp_squares(p200, 50), p50);
-        cons(p250, z11)
+    // !caps: !fs-ro
+    fn random32() -> String {
+        sha256(concat(random_uuid(), random_uuid(), random_uuid()))
     }
 
-    /// Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder.
+    /// Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+    /// random32 seed, so a handshake reads the kernel UUID source three times instead of six.
     // local
-    fn fp_inv(z: Field) -> Field {
-        let chain = fp_chain250(z);
-        fp_mul(fp_squares(head(chain), 5), tail(chain))
-    }
-
-    /// Advance the RFC 7748 Montgomery ladder in projective coordinates.
-    /// The ladder uses fixed-width field operations and masked swaps on every scalar bit.
-    // local
-    fn x25519_ladder(scalar: String, u: Field, i: i64, x2: Field, z2: Field, x3: Field, z3: Field, swap: i64) -> String {
-        if (i < 0) {
-            let x = fp_select(x2, x3, swap);
-            let z = fp_select(z2, z3, swap);
-            fp_to_bytes(fp_mul(x, fp_inv(z)))
-        } else {
-            let bit = scalar_bit(scalar, i);
-            let s = (swap ^ bit);
-            let nx2 = fp_select(x2, x3, s);
-            let nz2 = fp_select(z2, z3, s);
-            let nx3 = fp_select(x3, x2, s);
-            let nz3 = fp_select(z3, z2, s);
-            let a = fp_add(nx2, nz2);
-            let aa = fp_square(a);
-            let b = fp_sub(nx2, nz2);
-            let bb = fp_square(b);
-            let e = fp_sub(aa, bb);
-            let c = fp_add(nx3, nz3);
-            let d = fp_sub(nx3, nz3);
-            let da = fp_mul(d, a);
-            let cb = fp_mul(c, b);
-            let sum_2 = fp_add(da, cb);
-            let diff = fp_sub(da, cb);
-            x25519_ladder(scalar, u, al_wrap((i - 1)), fp_mul(aa, bb), fp_mul(e, fp_add(aa, fp_scale(e, 121665))), fp_square(sum_2), fp_mul(u, fp_square(diff)), bit)
-        }
+    // !caps: !fs-ro
+    fn random32_pair() -> (String, String) {
+        let seed = random32();
+        cons(
+            hkdf_expand_label_impl(seed, "alien key share", "", 32),
+            hkdf_expand_label_impl(seed, "alien hello random", "", 32)
+        )
     }
 
     /// Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
@@ -499,8 +176,7 @@ pub mod acr_tls {
         if ((!(k.len() == 32)) || (!(u.len() == 32))) {
             panic!("{}", "X25519 requires 32-byte inputs");
         } else {
-            let coord = fp_load(u);
-            x25519_ladder(x25519_clamp_scalar(k), coord, 254, fp_small(1), fp_small(0), coord, fp_small(1), 0)
+            x25519_raw(k, u)
         }
     }
 
@@ -605,20 +281,19 @@ pub mod acr_tls {
         ];
         let out_words = (|self_, i, ys, acc| {
             if ys.is_none() {
-                cons(sym("cat"), reverse(acc))
+                vec![sym("let*"), reverse(acc), vec![sym("strbuf-to-str"), sym("buf")]]
             } else {
                 let pos = (if (i == 0) { off } else { vec![sym("fx+"), off, (i * 4)] });
-                self_(self_, (i + 1), tail(ys), cons(
-                    vec![
-                        sym("bytes-u32"),
-                        vec![sym("fxxor"), vec![sym("fx+"), xsym(i), head(ys)], vec![sym("bytes-u32-at"), data, pos]]
-                    ],
-                    acc
-                ))
+                let word = vec![sym("fxxor"), vec![sym("fx+"), xsym(i), head(ys)], vec![sym("bytes-u32-at"), data, pos]];
+                self_(self_, (i + 1), tail(ys), cons(vec![vec![sym("buf"), sym("!strbuf")], vec![sym("strbuf-push-u32!"), sym("buf"), word]], acc))
             }
         });
         let all_bnds = reverse(rounds(rounds, 10, reverse(init_bnds)));
-        vec![sym("let*"), all_bnds, out_words(out_words, 0, inits, None)]
+        vec![
+            sym("let*"),
+            all_bnds,
+            out_words(out_words, 0, inits, vec![vec![vec![sym("buf"), sym("!strbuf")], vec![sym("strbuf-new"), 64]]])
+        ]
     }
 
     /// XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
@@ -1470,27 +1145,27 @@ pub mod acr_tls {
 
     /// Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
     // local
-    fn ed_table_fill(tbl: [i64; 640], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 640] {
+    fn ed_table_fill(tbl: [i64; 320], p: Vec<Field>, prev: Vec<Field>, j: i64) -> [i64; 320] {
         if (j == 16) {
             tbl
         } else {
             let cur = (if (j == 2) { ed_point_double(p) } else { ed_point_add(prev, p) });
-            let tbl_2: [i64; 640] = ed_table_store(tbl, cur, al_wrap((j * 40)), 0);
+            let tbl_2: [i64; 320] = ed_table_store(tbl, cur, al_wrap((j * 20)));
             ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
         }
     }
 
-    /// Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication.
+    /// Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
     // local
-    fn ed_table(p: Vec<Field>) -> [i64; 640] {
-        let tbl: [i64; 640] = ed_table_store(vec![0; (640) as usize], ed_identity(), 0, 0);
-        let tbl_2: [i64; 640] = ed_table_store(tbl, p, 40, 0);
+    fn ed_table(p: Vec<Field>) -> [i64; 320] {
+        let tbl: [i64; 320] = ed_table_store(vec![0; (320) as usize], ed_identity(), 0);
+        let tbl_2: [i64; 320] = ed_table_store(tbl, p, 20);
         ed_table_fill(tbl_2, p, p, 2)
     }
 
     /// Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
     // local
-    fn ed_window_loop(scalar: String, tbl: [i64; 640], secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
+    fn ed_window_loop(scalar: String, tbl: [i64; 320], secret: bool, w: i64, acc: Vec<Field>) -> Vec<Field> {
         if (w < 0) {
             acc
         } else {
@@ -1502,7 +1177,7 @@ pub mod acr_tls {
 
     /// Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
     // local
-    fn ed_scalarmult(scalar: String, tbl: [i64; 640], secret: bool) -> Vec<Field> {
+    fn ed_scalarmult(scalar: String, tbl: [i64; 320], secret: bool) -> Vec<Field> {
         ed_window_loop(scalar, tbl, secret, 63, ed_identity())
     }
 
@@ -1596,11 +1271,13 @@ pub mod acr_tls {
         let xn = fp_to_bytes(fp_mul(x, zi));
         let yn = fp_mul(y, zi);
         let enc = fp_to_bytes(yn);
-        if ((al_at(xn, 0) & 1) == 1) {
-            concat((&enc[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(enc, 31) | 128)))
-        } else {
-            enc
-        }
+        concat((&enc[0..31] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte((al_at(enc, 31) | al_wrap(((al_at(xn, 0) & 1) << 7)))))
+    }
+
+    /// Only public point validation uses this field equality helper.
+    // local
+    fn fp_eq(a: Field, b: Field) -> bool {
+        (fp_to_bytes(a) == fp_to_bytes(b))
     }
 
     /// Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.

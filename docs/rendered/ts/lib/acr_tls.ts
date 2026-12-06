@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 166 fns, 3 structs | 54 effectful]
+// [Alien pure view (ts) | 159 fns, 3 structs | 57 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -74,6 +74,8 @@ import * as acr_net from "./acr_net";
 
 import * as acr_tls_crypto from "./acr_tls_crypto";
 
+import * as expDotcrypto_field25519 from "./exp/crypto_field25519";
+
 import * as acr_tls_asn1 from "./acr_tls_asn1";
 
 import * as acr_tls_msg from "./acr_tls_msg";
@@ -97,370 +99,37 @@ export namespace acr_tls {
     return pemLoadSystemCa();
   }
 
+  /** Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure. */
+  // local
+  /** @caps !fs-ro */
+  function randomUuid(): string {
+    const u = readFile("/proc/sys/kernel/random/uuid");
+    if ((al_len(u) === 37n)) {
+      return u;
+    } else {
+      throw new Error("Could not read kernel random UUID");
+    }
+  }
+
+  /** Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits. */
+  // local
+  /** @caps !fs-ro */
+  function random32(): string {
+    return sha256((randomUuid() + randomUuid() + randomUuid()));
+  }
+
   /**
-   * Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
-   * of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
+   * Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+   * random32 seed, so a handshake reads the kernel UUID source three times instead of six.
    */
-  // macro
-  export function fpReducePasses(n: unknown): unknown {
-    const limb = ((i) => {
-      return stringToSymbol(("v" + al_str(i)));
-    });
-    const width = ((i) => {
-      if ((al_mod(i, 2n) === 0n)) {
-        return 26n;
-      } else {
-        return 25n;
-      }
-    });
-    const mask = ((i) => {
-      if ((al_mod(i, 2n) === 0n)) {
-        return 67108863n;
-      } else {
-        return 33554431n;
-      }
-    });
-    const addPass = ((self, i, acc) => {
-      if ((i >= 10n)) {
-        return cons([sym("v0"), [sym("fx+"), sym("v0"), [sym("fx*"), sym("c"), 19n]]], acc);
-      } else {
-        const v = limb(i);
-        const acc1 = ((i === 0n) ? acc : cons([v, [sym("fx+"), v, sym("c")]], acc));
-        const acc2 = cons([sym("c"), [sym("fxshr"), v, width(i)]], acc1);
-        const acc3 = cons([v, [sym("fxand"), v, mask(i)]], acc2);
-        return self(self, (i + 1n), acc3);
-      }
-    });
-    const passes = ((self, p, acc) => {
-      if ((p >= n)) {
-        return acc;
-      } else {
-        return self(self, (p + 1n), addPass(addPass, 0n, acc));
-      }
-    });
-    const tail_2 = [
-      [sym("v0"), [sym("fxand"), sym("v0"), 67108863n]],
-      [sym("v1"), [sym("fx+"), sym("v1"), [sym("fxshr"), sym("v0"), 26n]]]
-    ];
-    const limbs = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return acc;
-      } else {
-        return self(self, (i - 1n), cons(limb(i), acc));
-      }
-    });
-    const bnds = reverse(
-      cons(
-        [
-          [sym("r"), [sym("!i64-vec"), 10n]],
-          [sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 9n, null))]
-        ],
-        append(tail_2, passes(passes, 0n, null))
-      )
+  // local
+  /** @caps !fs-ro */
+  function random32Pair(): [string, string] {
+    const seed = random32();
+    return cons(
+      hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
+      hkdfExpandLabelImpl(seed, "alien hello random", "", 32n)
     );
-    return [sym("let*"), bnds, sym("r")];
-  }
-
-  /** Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b. */
-  // macro
-  export function fpBinopReduce(op: unknown, a: unknown, b: unknown): unknown {
-    const go = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return cons(sym("fp-reduce"), acc);
-      } else {
-        return self(self, (i - 1n), cons([op, [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]], acc));
-      }
-    });
-    return go(go, 9n, null);
-  }
-
-  /**
-   * Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
-   * keep every intermediate limb nonnegative.
-   */
-  // macro
-  export function fpSubReduce(a: unknown, b: unknown): unknown {
-    const go = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return cons(sym("fp-reduce"), acc);
-      } else {
-        return self(self, (i - 1n), cons(
-          [
-            sym("fx+"),
-            [sym("fx-"), [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]],
-            ((i === 0n) ? 268435380n : ((al_mod(i, 2n) === 0n) ? 268435452n : 134217724n))
-          ],
-          acc
-        ));
-      }
-    });
-    return go(go, 9n, null);
-  }
-
-  /** Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k. */
-  // macro
-  export function fpScaleReduce(a: unknown, k: unknown): unknown {
-    const go = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return cons(sym("fp-reduce"), acc);
-      } else {
-        return self(self, (i - 1n), cons([sym("fx*"), k, [sym("i64-vec-ref"), a, i]], acc));
-      }
-    });
-    return go(go, 9n, null);
-  }
-
-  /** Emit a 10-limb masked selection packed into a Field vector. */
-  // macro
-  export function fpSelectLimbs(a: unknown, b: unknown, mask: unknown): unknown {
-    const go = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return [sym("i64-vec-from-list"), cons(sym("list"), acc)];
-      } else {
-        return self(self, (i - 1n), cons([sym("fp-select-limb"), a, b, mask, i], acc));
-      }
-    });
-    return go(go, 9n, null);
-  }
-
-  /**
-   * Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
-   * i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
-   * 19*b[j] and 2*a[i] are computed once.
-   */
-  // macro
-  export function fpMulBody(a: unknown, b: unknown): unknown {
-    const lsym = ((pfx, i) => {
-      return stringToSymbol((pfx + al_str(i)));
-    });
-    const sumFold = ((self, acc, xs) => {
-      if ((xs === null)) {
-        return acc;
-      } else {
-        return self(self, [sym("fx+"), acc, head(xs)], tail(xs));
-      }
-    });
-    const sumList = ((xs) => {
-      return sumFold(sumFold, head(xs), tail(xs));
-    });
-    const term = ((i, j) => {
-      return [
-        sym("fx*"),
-        (((al_mod(i, 2n) === 1n) && (al_mod(j, 2n) === 1n)) ? lsym("a2_", i) : lsym("a", i)),
-        (((i + j) >= 10n) ? lsym("b19_", j) : lsym("b", j))
-      ];
-    });
-    const terms = ((self, k, i, acc) => {
-      if ((i > 9n)) {
-        return reverse(acc);
-      } else {
-        return self(self, k, (i + 1n), cons(term(i, al_mod(((k - i) + 10n), 10n)), acc));
-      }
-    });
-    const coeffs = ((self, k, acc) => {
-      if ((k < 0n)) {
-        return acc;
-      } else {
-        return self(self, (k - 1n), cons(sumList(terms(terms, k, 0n, null)), acc));
-      }
-    });
-    const loads = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return acc;
-      } else {
-        return self(self, (i - 1n), cons(
-          [lsym("a", i), [sym("i64-vec-ref"), a, i]],
-          cons([lsym("b", i), [sym("i64-vec-ref"), b, i]], acc)
-        ));
-      }
-    });
-    const scaled = ((self, i, acc) => {
-      if ((i > 9n)) {
-        return acc;
-      } else {
-        return self(self, (i + 1n), append(
-          acc,
-          cons(
-            [lsym("b19_", i), [sym("fx*"), 19n, lsym("b", i)]],
-            ((al_mod(i, 2n) === 1n) ? [[lsym("a2_", i), [sym("fx*"), 2n, lsym("a", i)]]] : null)
-          )
-        ));
-      }
-    });
-    const bnds = scaled(scaled, 1n, loads(loads, 9n, null));
-    return [sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 9n, null))];
-  }
-
-  /**
-   * Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
-   * i+j >= 10 fold by 19 (so 55 limb products instead of 100).
-   */
-  // macro
-  export function fpSquareBody(a: unknown): unknown {
-    const asym = ((i) => {
-      return stringToSymbol(("a" + al_str(i)));
-    });
-    const sumFold = ((self, acc, xs) => {
-      if ((xs === null)) {
-        return acc;
-      } else {
-        return self(self, [sym("fx+"), acc, head(xs)], tail(xs));
-      }
-    });
-    const sumList = ((xs) => {
-      return sumFold(sumFold, head(xs), tail(xs));
-    });
-    const loads = ((self, i, acc) => {
-      if ((i < 0n)) {
-        return acc;
-      } else {
-        return self(self, (i - 1n), cons([asym(i), [sym("i64-vec-ref"), a, i]], acc));
-      }
-    });
-    const term = ((i, j) => {
-      const f = (((i < j) ? 2n : 1n) * (((al_mod(i, 2n) === 1n) && (al_mod(j, 2n) === 1n)) ? 2n : 1n) * (((i + j) >= 10n) ? 19n : 1n));
-      const prod = [sym("fx*"), asym(i), asym(j)];
-      if ((f === 1n)) {
-        return prod;
-      } else {
-        return [sym("fx*"), f, prod];
-      }
-    });
-    const pairs = ((self, k, i, acc) => {
-      if ((i > 9n)) {
-        return reverse(acc);
-      } else {
-        const j = al_mod(((k - i) + 10n), 10n);
-        return self(self, k, (i + 1n), ((i <= j) ? cons(term(i, j), acc) : acc));
-      }
-    });
-    const coeffs = ((self, k, acc) => {
-      if ((k < 0n)) {
-        return acc;
-      } else {
-        return self(self, (k - 1n), cons(sumList(pairs(pairs, k, 0n, null)), acc));
-      }
-    });
-    return [sym("let*"), loads(loads, 9n, null), cons(sym("fp-reduce"), coeffs(coeffs, 9n, null))];
-  }
-
-  /**
-   * Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
-   * limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
-   * 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
-   * signed 61-bit fixnum range.
-   */
-  // local
-  function fpReduce(v0: bigint, v1: bigint, v2: bigint, v3: bigint, v4: bigint, v5: bigint, v6: bigint, v7: bigint, v8: bigint, v9: bigint): Field {
-    return fpReducePasses(1n);
-  }
-
-  /** Add two field elements modulo p. */
-  // local
-  function fpAdd(a: Field, b: Field): Field {
-    return fpBinopReduce(fxPlus, a, b);
-  }
-
-  /** Subtract two field elements modulo p (adding 4p keeps every limb nonnegative). */
-  // local
-  function fpSub(a: Field, b: Field): Field {
-    return fpSubReduce(a, b);
-  }
-
-  /** Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound). */
-  // local
-  function fpMul(a: Field, b: Field): Field {
-    return fpMulBody(a, b);
-  }
-
-  /** Multiply by the public Montgomery coefficient without a full convolution. */
-  // local
-  function fpScale(a: Field, k: bigint): Field {
-    return fpScaleReduce(a, k);
-  }
-
-  /**
-   * Keep the first coordinate for bit zero or the second for bit one, with a mask rather than a branch on
-   * an X25519 scalar bit.
-   */
-  // local
-  function fpSelect(a: Field, b: Field, bit: bigint): Field {
-    const mask = al_wrap((-bit));
-    const r: bigint[] /* len=10 */ = fpSelectLimbs(a, b, mask);
-    return r;
-  }
-
-  /** Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul. */
-  // local
-  function fpSquare(a: Field): Field {
-    return fpSquareBody(a);
-  }
-
-  /** Repeated squares over a fixed field exponent or addition-chain segment. */
-  // local
-  function fpSquares(a: Field, count: bigint): Field {
-    if ((count === 0n)) {
-      return a;
-    } else {
-      return fpSquares(fpSquare(a), al_wrap((count - 1n)));
-    }
-  }
-
-  /** Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root. */
-  // local
-  function fpChain250(z: Field): [Field, Field] {
-    const z2 = fpSquare(z);
-    const z8 = fpSquares(z2, 2n);
-    const z9 = fpMul(z, z8);
-    const z11 = fpMul(z2, z9);
-    const p5 = fpMul(fpSquare(z11), z9);
-    const p10 = fpMul(fpSquares(p5, 5n), p5);
-    const p20 = fpMul(fpSquares(p10, 10n), p10);
-    const p40 = fpMul(fpSquares(p20, 20n), p20);
-    const p50 = fpMul(fpSquares(p40, 10n), p10);
-    const p100 = fpMul(fpSquares(p50, 50n), p50);
-    const p200 = fpMul(fpSquares(p100, 100n), p100);
-    const p250 = fpMul(fpSquares(p200, 50n), p50);
-    return cons(p250, z11);
-  }
-
-  /** Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder. */
-  // local
-  function fpInv(z: Field): Field {
-    const chain = fpChain250(z);
-    return fpMul(fpSquares(head(chain), 5n), tail(chain));
-  }
-
-  /**
-   * Advance the RFC 7748 Montgomery ladder in projective coordinates.
-   * The ladder uses fixed-width field operations and masked swaps on every scalar bit.
-   */
-  // local
-  function x25519Ladder(scalar: string, u: Field, i: bigint, x2: Field, z2: Field, x3: Field, z3: Field, swap: bigint): string {
-    if ((i < 0n)) {
-      const x = fpSelect(x2, x3, swap);
-      const z = fpSelect(z2, z3, swap);
-      return fpToBytes(fpMul(x, fpInv(z)));
-    } else {
-      const bit = scalarBit(scalar, i);
-      const s = (swap ^ bit);
-      const nx2 = fpSelect(x2, x3, s);
-      const nz2 = fpSelect(z2, z3, s);
-      const nx3 = fpSelect(x3, x2, s);
-      const nz3 = fpSelect(z3, z2, s);
-      const a = fpAdd(nx2, nz2);
-      const aa = fpSquare(a);
-      const b = fpSub(nx2, nz2);
-      const bb = fpSquare(b);
-      const e = fpSub(aa, bb);
-      const c = fpAdd(nx3, nz3);
-      const d = fpSub(nx3, nz3);
-      const da = fpMul(d, a);
-      const cb = fpMul(c, b);
-      const sum_2 = fpAdd(da, cb);
-      const diff = fpSub(da, cb);
-      return x25519Ladder(scalar, u, al_wrap((i - 1n)), fpMul(aa, bb), fpMul(e, fpAdd(aa, fpScale(e, 121665n))), fpSquare(sum_2), fpMul(u, fpSquare(diff)), bit);
-    }
   }
 
   /** Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys. */
@@ -468,8 +137,7 @@ export namespace acr_tls {
     if (((!(al_len(k) === 32n)) || (!(al_len(u) === 32n)))) {
       throw new Error("X25519 requires 32-byte inputs");
     } else {
-      const coord = fpLoad(u);
-      return x25519Ladder(x25519ClampScalar(k), coord, 254n, fpSmall(1n), fpSmall(0n), coord, fpSmall(1n), 0n);
+      return x25519Raw(k, u);
     }
   }
 
@@ -569,20 +237,19 @@ export namespace acr_tls {
     ];
     const outWords = ((self, i, ys, acc) => {
       if ((ys === null)) {
-        return cons(sym("cat"), reverse(acc));
+        return [sym("let*"), reverse(acc), [sym("strbuf-to-str"), sym("buf")]];
       } else {
         const pos = ((i === 0n) ? off : [sym("fx+"), off, (i * 4n)]);
-        return self(self, (i + 1n), tail(ys), cons(
-          [
-            sym("bytes-u32"),
-            [sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]]
-          ],
-          acc
-        ));
+        const word = [sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]];
+        return self(self, (i + 1n), tail(ys), cons([[sym("buf"), sym("!strbuf")], [sym("strbuf-push-u32!"), sym("buf"), word]], acc));
       }
     });
     const allBnds = reverse(rounds(rounds, 10n, reverse(initBnds)));
-    return [sym("let*"), allBnds, outWords(outWords, 0n, inits, null)];
+    return [
+      sym("let*"),
+      allBnds,
+      outWords(outWords, 0n, inits, [[[sym("buf"), sym("!strbuf")], [sym("strbuf-new"), 64n]]])
+    ];
   }
 
   /**
@@ -1412,27 +1079,27 @@ export namespace acr_tls {
 
   /** Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry. */
   // local
-  function edTableFill(tbl: bigint[] /* len=640 */, p: readonly Field[], prev: readonly Field[], j: bigint): bigint[] /* len=640 */ {
+  function edTableFill(tbl: bigint[] /* len=320 */, p: readonly Field[], prev: readonly Field[], j: bigint): bigint[] /* len=320 */ {
     if ((j === 16n)) {
       return tbl;
     } else {
       const cur = ((j === 2n) ? edPointDouble(p) : edPointAdd(prev, p));
-      const tbl_2: bigint[] /* len=640 */ = edTableStore(tbl, cur, al_wrap((j * 40n)), 0n);
+      const tbl_2: bigint[] /* len=320 */ = edTableStore(tbl, cur, al_wrap((j * 20n)));
       return edTableFill(tbl_2, p, cur, al_wrap((j + 1n)));
     }
   }
 
-  /** Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication. */
+  /** Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication. */
   // local
-  function edTable(p: readonly Field[]): bigint[] /* len=640 */ {
-    const tbl: bigint[] /* len=640 */ = edTableStore(new Array(al_idx(640n)).fill(0n), edIdentity(), 0n, 0n);
-    const tbl_2: bigint[] /* len=640 */ = edTableStore(tbl, p, 40n, 0n);
+  function edTable(p: readonly Field[]): bigint[] /* len=320 */ {
+    const tbl: bigint[] /* len=320 */ = edTableStore(new Array(al_idx(320n)).fill(0n), edIdentity(), 0n);
+    const tbl_2: bigint[] /* len=320 */ = edTableStore(tbl, p, 20n);
     return edTableFill(tbl_2, p, p, 2n);
   }
 
   /** Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar. */
   // local
-  function edWindowLoop(scalar: string, tbl: bigint[] /* len=640 */, secret: boolean, w: bigint, acc: readonly Field[]): readonly Field[] {
+  function edWindowLoop(scalar: string, tbl: bigint[] /* len=320 */, secret: boolean, w: bigint, acc: readonly Field[]): readonly Field[] {
     if ((w < 0n)) {
       return acc;
     } else {
@@ -1444,7 +1111,7 @@ export namespace acr_tls {
 
   /** Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value. */
   // local
-  function edScalarmult(scalar: string, tbl: bigint[] /* len=640 */, secret: boolean): readonly Field[] {
+  function edScalarmult(scalar: string, tbl: bigint[] /* len=320 */, secret: boolean): readonly Field[] {
     return edWindowLoop(scalar, tbl, secret, 63n, edIdentity());
   }
 
@@ -1546,11 +1213,13 @@ export namespace acr_tls {
     const xn = fpToBytes(fpMul(x, zi));
     const yn = fpMul(y, zi);
     const enc = fpToBytes(yn);
-    if (((al_at(xn, 0n) & 1n) === 1n)) {
-      return (al_sub(enc, 0n, 31n) + bytesByte((al_at(enc, 31n) | 128n)));
-    } else {
-      return enc;
-    }
+    return (al_sub(enc, 0n, 31n) + bytesByte((al_at(enc, 31n) | al_wrap(((al_at(xn, 0n) & 1n) << 7n)))));
+  }
+
+  /** Only public point validation uses this field equality helper. */
+  // local
+  function fpEq(a: Field, b: Field): boolean {
+    return al_equal(fpToBytes(a), fpToBytes(b));
   }
 
   /** Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding. */

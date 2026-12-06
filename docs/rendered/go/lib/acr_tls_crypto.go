@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 2 structs | 3 effectful]
+// [Alien pure view (go) | 89 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -158,9 +158,9 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, random32, random32-pair, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
-// import acr_net
+// import exp.crypto_field25519
 
 // Accumulate differences in four lanes where possible; the trip count depends only on length.
 // local
@@ -192,32 +192,6 @@ func asciiLowerByte(c int64) int64 {
 	} else {
 		return c
 	}
-}
-
-// Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-// local
-// !caps: !fs-ro
-func randomUuid() string {
-	u := readFile("/proc/sys/kernel/random/uuid")
-	if (alLen(u) == 37) {
-		return u
-	} else {
-		panic("Could not read kernel random UUID")
-	}
-}
-
-// Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
-// !caps: !fs-ro
-func random32() string {
-	return sha256(alCat(randomUuid(), randomUuid(), randomUuid()))
-}
-
-// Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-// random32 seed, so a handshake reads the kernel UUID source three times instead of six.
-// !caps: !fs-ro
-func random32Pair() struct{ Head string; Tail string } {
-	seed := random32()
-	return alCons(hkdfExpandLabelImpl(seed, "alien key share", "", 32), hkdfExpandLabelImpl(seed, "alien hello random", "", 32))
 }
 
 // XOR equal-length byte strings from end to front to produce a forward byte list.
@@ -267,7 +241,7 @@ func word64Be(v Word64) string {
 
 // Read 16-bit big-endian from string.
 func u16BeAt(s string, i int64) int64 {
-	return (alWrap(alShl(alAt(s, i), 8)) | alAt(s, alWrap((i + 1))))
+	return bytesU16beAt(s, i)
 }
 
 // Read 24-bit big-endian from string.
@@ -309,143 +283,6 @@ func zeroBytesRun(n int64) string {
 // Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
 func zeroBytes(n int64) string {
 	return zeroBytesRun(n)
-}
-
-// Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
-// modulo p. Limbs are kept nonnegative.
-type Field = []int64 /* len=10 */
-
-// Build the public field constants smaller than one limb.
-func fpSmall(x int64) Field {
-	return alPut(i64VecMake(10, 0), 0, x)
-}
-
-// Bit width of limb i.
-// local
-func fpWidth(i int64) int64 {
-	if ((i & 1) == 0) {
-		return 26
-	} else {
-		return 25
-	}
-}
-
-// Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255.
-// local
-func fpLoadBits(s string, b int64, acc int64, nbits int64, i int64, v []int64 /* len=10 */) Field {
-	if (i == 10) {
-		return v
-	} else if (nbits >= fpWidth(i)) {
-		var v_2 []int64 /* len=10 */ = alPut(v, i, (acc & alWrap((alWrap(alShl(1, fpWidth(i))) - 1))))
-		return fpLoadBits(s, b, alShr(acc, fpWidth(i)), alWrap((nbits - fpWidth(i))), alWrap((i + 1)), v_2)
-	} else {
-		return fpLoadBits(
-			s,
-			alWrap((b + 1)),
-			(acc | alWrap(alShl(alAt(s, b), nbits))),
-			alWrap((nbits + 8)),
-			i,
-			v,
-		)
-	}
-}
-
-// Load a 32-byte little-endian field element, ignoring bit 255.
-func fpLoad(s string) Field {
-	return fpLoadBits(s, 0, 0, 0, 0, i64VecMake(10, 0))
-}
-
-// Copy limbs i.. of a into the unique vector v.
-// local
-func fpCopy(a Field, v []int64 /* len=10 */, i int64) []int64 /* len=10 */ {
-	if (i == 10) {
-		return v
-	} else {
-		var v_2 []int64 /* len=10 */ = alPut(v, i, alVecRef(a, i))
-		return fpCopy(a, v_2, alWrap((i + 1)))
-	}
-}
-
-// One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
-// added back to limb 0 times fold (19, or 0 to drop bit 255).
-// local
-func fpNormPass(v []int64 /* len=10 */, i int64, c int64, fold int64) []int64 /* len=10 */ {
-	if (i == 10) {
-		x := alWrap((alVecRef(v, 0) + alWrap((c * fold))))
-		var v_2 []int64 /* len=10 */ = alPut(v, 0, x)
-		return v_2
-	} else {
-		x := alWrap((alVecRef(v, i) + c))
-		var v_2 []int64 /* len=10 */ = alPut(v, i, (x & alWrap((alWrap(alShl(1, fpWidth(i))) - 1))))
-		return fpNormPass(v_2, alWrap((i + 1)), alShr(x, fpWidth(i)), fold)
-	}
-}
-
-// Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
-// [0, 2^255) with every limb within its width.
-// local
-func fpNormalize(a Field) Field {
-	var v []int64 /* len=10 */ = fpNormPass(fpCopy(a, i64VecMake(10, 0), 0), 0, 0, 19)
-	return fpNormPass(v, 0, 0, 19)
-}
-
-// Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p.
-// local
-func fpGeP(v Field, i int64, c int64) int64 {
-	if (i == 10) {
-		return c
-	} else {
-		return fpGeP(v, alWrap((i + 1)), alShr(alWrap((alVecRef(v, i) + c)), fpWidth(i)))
-	}
-}
-
-// Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits).
-// local
-func fpPack(v Field, i int64, acc int64, nbits int64, out []string) string {
-	if (nbits >= 8) {
-		return fpPack(v, i, alShr(acc, 8), alWrap((nbits - 8)), alCons(bytesByte((acc & 255)), out))
-	} else if (i == 10) {
-		return bytesConcat(reverse(alCons(bytesByte(acc), out)))
-	} else {
-		return fpPack(
-			v,
-			alWrap((i + 1)),
-			(acc | alWrap(alShl(alVecRef(v, i), nbits))),
-			alWrap((nbits + fpWidth(i))),
-			out,
-		)
-	}
-}
-
-// Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
-// (add 19, drop bit 255) exactly when the value is at least p.
-func fpToBytes(a Field) string {
-	n := fpNormalize(a)
-	x0 := alWrap((alVecRef(n, 0) + alWrap((19 * fpGeP(n, 0, 19)))))
-	var v []int64 /* len=10 */ = fpCopy(n, i64VecMake(10, 0), 0)
-	var v_2 []int64 /* len=10 */ = alPut(v, 0, x0)
-	return fpPack(fpNormPass(v_2, 0, 0, 0), 0, 0, 0, nil)
-}
-
-// Public curve-point validation compares canonical field encodings.
-func fpEq(a Field, b Field) bool {
-	return alEqual(fpToBytes(a), fpToBytes(b))
-}
-
-// One limb of a masked coordinate selection.
-func fpSelectLimb(a Field, b Field, mask int64, i int64) int64 {
-	x := alVecRef(a, i)
-	return (x ^ (mask & (x ^ alVecRef(b, i))))
-}
-
-// Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt.
-func scalarBit(s string, i int64) int64 {
-	return (alShr(alAt(s, alShr(i, 3)), (i & 7)) & 1)
-}
-
-// Clear the low three bits and top bit, then set bit 254 (RFC 7748).
-func x25519ClampScalar(k string) string {
-	return alCat(bytesByte((alAt(k, 0) & 248)), alSub(k, 1, 31), bytesByte(((alAt(k, 31) & 127) | 64)))
 }
 
 // AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
@@ -991,155 +828,33 @@ func sha512Impl(msg string) string {
 	return sha512Loop(sha512Pad(msg), 0, sha512K(), sha512Init(sha512H0(), 0, i64VecMake(16, 0)))
 }
 
-// Twice the Edwards constant, used in the extended-coordinate addition formula.
-func edD2() Field {
-	return alVecFromList([]any{
-		45281625,
-		27714825,
-		36363642,
-		13898781,
-		229458,
-		15978800,
-		54557047,
-		27058993,
-		29715967,
-		9444199,
-	})
-}
-
-// Ed25519 curve constant d = -121665 / 121666 mod p.
-func edD() Field {
-	return alVecFromList([]any{
-		56195235,
-		13857412,
-		51736253,
-		6949390,
-		114729,
-		24766616,
-		60832955,
-		30306712,
-		48412415,
-		21499315,
-	})
-}
-
-// Ed25519 base point y coordinate (4/5 mod p).
-func edBy() Field {
-	return alVecFromList([]any{
-		40265304,
-		26843545,
-		13421772,
-		20132659,
-		26843545,
-		6710886,
-		53687091,
-		13421772,
-		40265318,
-		26843545,
-	})
-}
-
-// RFC 8032 square root of -1, used when the first root candidate has the opposite square.
-func edSqrtMinusOne() Field {
-	return alVecFromList([]any{
-		34513072,
-		25610706,
-		9377949,
-		3500415,
-		12389472,
-		33281959,
-		41962654,
-		31548777,
-		326685,
-		11406482,
-	})
-}
-
-// Ed25519 base point x coordinate.
-func edBx() Field {
-	return alVecFromList([]any{
-		52811034,
-		25909283,
-		16144682,
-		17082669,
-		27570973,
-		30858332,
-		40966398,
-		8378388,
-		20764389,
-		8758491,
-	})
-}
-
 // Ed25519 identity point.
 func edIdentity() []Field {
 	return []any{fpSmall(0), fpSmall(1), fpSmall(1), fpSmall(0)}
 }
 
-// Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table.
-func edTableStore(tbl []int64 /* len=640 */, pt []Field, base int64, i int64) []int64 /* len=640 */ {
-	if (i == 40) {
-		return tbl
-	} else {
-		var tbl_2 []int64 /* len=640 */ = alPut(tbl, alWrap((base + i)), alVecRef(nth(alWrap(alDiv(i, 10)), pt), alMod(i, 10)))
-		return edTableStore(tbl_2, pt, base, alWrap((i + 1)))
-	}
+// Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table.
+func edTableStore(tbl []int64 /* len=320 */, pt []Field, base int64) []int64 /* len=320 */ {
+	var tbl_2 []int64 /* len=320 */ = edTableStoreField(tbl, nth(0, pt), base)
+	var tbl_3 []int64 /* len=320 */ = edTableStoreField(tbl_2, nth(1, pt), alWrap((base + 5)))
+	var tbl_4 []int64 /* len=320 */ = edTableStoreField(tbl_3, nth(2, pt), alWrap((base + 10)))
+	return edTableStoreField(tbl_4, nth(3, pt), alWrap((base + 15)))
 }
 
-// Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
-// local
-func edDigitMasks(digit int64, m []int64 /* len=16 */, j int64) []int64 /* len=16 */ {
-	if (j == 16) {
-		return m
-	} else {
-		var m_2 []int64 /* len=16 */ = alPut(m, j, alWrap((0 - (alShr(alWrap(((j ^ digit) - 1)), 8) & 1))))
-		return edDigitMasks(digit, m_2, alWrap((j + 1)))
-	}
-}
-
-// OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
-// local
-func edTableLimb(tbl []int64 /* len=640 */, masks []int64 /* len=16 */, off int64, j int64, acc int64) int64 {
-	if (j == 16) {
-		return acc
-	} else {
-		return edTableLimb(
-			tbl,
-			masks,
-			alWrap((off + 40)),
-			alWrap((j + 1)),
-			(acc | (alVecRef(masks, j) & alVecRef(tbl, off))),
-		)
-	}
-}
-
-// Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
-// local
-func edTableCoord(tbl []int64 /* len=640 */, masks *[]int64 /* len=16 */, digit int64, c int64, v []int64 /* len=10 */, i int64) Field {
-	if (i == 10) {
-		return v
-	} else {
-		off := alWrap((alWrap((c * 10)) + i))
-		x := func() any { if (masks == nil) { return alVecRef(tbl, alWrap((alWrap((digit * 40)) + off))) }; return edTableLimb(tbl, masks, off, 0, 0) }()
-		var v_2 []int64 /* len=10 */ = alPut(v, i, x)
-		return edTableCoord(tbl, masks, digit, c, v_2, alWrap((i + 1)))
-	}
-}
-
-// Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
-func edTableEntry(tbl []int64 /* len=640 */, digit int64, secret bool) []Field {
-	masks := func() any { if alTruthy(secret) { return edDigitMasks(digit, i64VecMake(16, 0), 0) }; return nil }()
+// Read [digit]P; secret digits use the full masked scan, public ones a direct index.
+func edTableEntry(tbl []int64 /* len=320 */, digit int64, secret bool) []Field {
+	m := edTableMasks(digit, secret)
 	return []any{
-		edTableCoord(tbl, masks, digit, 0, i64VecMake(10, 0), 0),
-		edTableCoord(tbl, masks, digit, 1, i64VecMake(10, 0), 0),
-		edTableCoord(tbl, masks, digit, 2, i64VecMake(10, 0), 0),
-		edTableCoord(tbl, masks, digit, 3, i64VecMake(10, 0), 0),
+		edTableCoord(tbl, m, digit, 0),
+		edTableCoord(tbl, m, digit, 5),
+		edTableCoord(tbl, m, digit, 10),
+		edTableCoord(tbl, m, digit, 15),
 	}
 }
 
 // Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
 // string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
-// ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+// five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
 // macro
 func edCombTableLit() any {
 	p := alBigInt("57896044618658097711785492504343953926634992332820282019728792003956564819949")
@@ -1169,17 +884,11 @@ func edCombTableLit() any {
 		return alCons(alMod((((x1 * y2) + (y1 * x2)) * (1 - k) * q), p), alMod((((y1 * y2) + (x1 * x2)) * (1 + k) * q), p))
 	}
 	limbs := func(self any, v any, i any, acc any) any {
-		if (i == 10) {
+		if (i == 5) {
 			return acc
 		} else {
-			w := func() any { if (alMod(i, 2) == 0) { return 67108864 }; return 33554432 }()
-			l := alMod(v, w)
-			return self(
-				self,
-				alDiv(v, w),
-				(i + 1),
-				alCons(bytesByte(alDiv(l, 16777216)), alCons(bytesByte(alMod(alDiv(l, 65536), 256)), alCons(bytesByte(alMod(alDiv(l, 256), 256)), alCons(bytesByte(alMod(l, 256)), acc)))),
-			)
+			r := 2251799813685248
+			return self(self, alDiv(v, r), (i + 1), alCons(alSub(bytesU64(alMod(v, r)), 0, 7), acc))
 		}
 	}
 	niels := func(pt any, acc any) any {
@@ -1258,18 +967,19 @@ func ctEqMask(a int64, b int64) int64 {
 // One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
 // local
 func edCombLimb(tbl string, off int64, m []int64 /* len=9 */) int64 {
-	return ((((alVecRef(m, 1) & bytesU32At(tbl, off)) | (alVecRef(m, 2) & bytesU32At(tbl, alWrap((off + 120))))) | ((alVecRef(m, 3) & bytesU32At(tbl, alWrap((off + 240)))) | (alVecRef(m, 4) & bytesU32At(tbl, alWrap((off + 360)))))) | (((alVecRef(m, 5) & bytesU32At(tbl, alWrap((off + 480)))) | (alVecRef(m, 6) & bytesU32At(tbl, alWrap((off + 600))))) | ((alVecRef(m, 7) & bytesU32At(tbl, alWrap((off + 720)))) | (alVecRef(m, 8) & bytesU32At(tbl, alWrap((off + 840)))))))
+	return ((((alVecRef(m, 1) & bytesU56At(tbl, off)) | (alVecRef(m, 2) & bytesU56At(tbl, alWrap((off + 105))))) | ((alVecRef(m, 3) & bytesU56At(tbl, alWrap((off + 210)))) | (alVecRef(m, 4) & bytesU56At(tbl, alWrap((off + 315)))))) | (((alVecRef(m, 5) & bytesU56At(tbl, alWrap((off + 420)))) | (alVecRef(m, 6) & bytesU56At(tbl, alWrap((off + 525))))) | ((alVecRef(m, 7) & bytesU56At(tbl, alWrap((off + 630)))) | (alVecRef(m, 8) & bytesU56At(tbl, alWrap((off + 735)))))))
 }
 
-// Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0].
+// Read the five limbs of a coordinate and include the identity limb under mask m[0].
 // local
-func edCombCoord(tbl string, off int64, m []int64 /* len=9 */, one int64, v []int64 /* len=10 */, i int64) Field {
-	if (i == 10) {
-		return v
-	} else {
-		var v_2 []int64 /* len=10 */ = alPut(v, i, (edCombLimb(tbl, alWrap((off + alWrap((i * 4)))), m) | func() any { if (i == 0) { return (one & alVecRef(m, 0)) }; return 0 }()))
-		return edCombCoord(tbl, off, m, one, v_2, alWrap((i + 1)))
-	}
+func edCombCoord(tbl string, off int64, m []int64 /* len=9 */, one int64) Field {
+	return makeField(
+		(edCombLimb(tbl, off, m) | (one & alVecRef(m, 0))),
+		edCombLimb(tbl, alWrap((off + 7)), m),
+		edCombLimb(tbl, alWrap((off + 14)), m),
+		edCombLimb(tbl, alWrap((off + 21)), m),
+		edCombLimb(tbl, alWrap((off + 28)), m),
+	)
 }
 
 // Masks selecting entry |digit| (0 meaning the identity) of a comb row.
@@ -1290,11 +1000,11 @@ func edCombEntry(row int64, digit int64) struct{ Head []Field; Tail int64 } {
 	a := alWrap((digit - alWrap((alWrap((2 * neg)) * digit))))
 	m := edCombMasks(a, i64VecMake(9, 0), 0)
 	tbl := edCombTable()
-	base := alWrap((row * 960))
+	base := alWrap((row * 840))
 	return alCons([]any{
-		edCombCoord(tbl, base, m, 1, i64VecMake(10, 0), 0),
-		edCombCoord(tbl, alWrap((base + 40)), m, 1, i64VecMake(10, 0), 0),
-		edCombCoord(tbl, alWrap((base + 80)), m, 0, i64VecMake(10, 0), 0),
+		edCombCoord(tbl, base, m, 1),
+		edCombCoord(tbl, alWrap((base + 35)), m, 1),
+		edCombCoord(tbl, alWrap((base + 70)), m, 0),
 	}, neg)
 }
 
