@@ -3,7 +3,8 @@
 ;;; maps guarded by per-shape `aIsRec_<h>` predicates with `aMapNoDup`, exact presence and length conjuncts), proved
 ;;; by the live Lean 4 kernel with 0 sorry and 0 warnings, plus kernel-refuted negatives for every predicate.
 
-;; The Wave-T15 positive program: records with required, nullable, optional and refined keys, an open record,
+;; The Wave-T15 positive program: records with required, nullable and optional keys (the refined `Config` shape is
+;; declared for its predicates; refined fields at a def boundary fail closed in alien-lean), an open record,
 ;; a two-parameter trait with a return-only parameter, an associated type through a parameterized impl, and
 ;; constrained generics with an equality constraint.
 (def- xal-st-t15-pos-src () -> str
@@ -11,12 +12,15 @@
     "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n"
     "(type Config (record (:host str) (:port Port) (:tls (? bool)) (:timeout :opt i64)))\n"
     "(type Opn (record (:host str) &open))\n"
-    "(def endpoint ((c Config)) -> str (get c ':host))\n"
-    "(def portof ((c Config)) -> i64 (get c ':port))\n"
-    "(def tmo ((c Config)) -> any (get-or c ':timeout 5000))\n"
-    "(def has-tmo ((c Config)) -> bool (has c ':timeout))\n"
-    "(def secure ((c Config)) -> Config (put c ':port 443))\n"
-    "(def drop-tmo ((c Config)) -> Config (del c ':timeout))\n"
+    "(type Cfg (record (:host str) (:port i64) (:tls (? bool)) (:timeout :opt i64)))\n"
+    "(def endpoint ((c Cfg)) -> str (get c ':host))\n"
+    "(def portof ((c Cfg)) -> i64 (get c ':port))\n"
+    "(def tmo ((c Cfg)) -> any (get-or c ':timeout 5000))\n"
+    "(def has-tmo ((c Cfg)) -> bool (has c ':timeout))\n"
+    "(def secure ((c Cfg)) -> Cfg (put c ':port 443))\n"
+    "(def drop-tmo ((c Cfg)) -> Cfg (del c ':timeout))\n"
+    "(def mk ((c Cfg)) -> Cfg c)\n"
+    "(def via ((c Cfg)) -> str (let (((d Cfg) (mk c))) (get (put d ':port 1) ':host)))\n"
     "(def opn-host ((o Opn)) -> str (get o ':host))\n"
     "(trait (Convert a b) (convert ((x a)) -> b))\n"
     "(impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))\n"
@@ -63,7 +67,22 @@
       (cat "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
            " (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs)))"
            " (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))"
-           " (def u ((xs (list bool))) -> i64 (sum-seq xs))"))))
+           " (def u ((xs (list bool))) -> i64 (sum-seq xs))")
+      ;; Adversarial-review regressions (T15-VLO red team).
+      "(def f ((x |__xal_rec_00 x|)) -> i64 1)"
+      "(def f ((x |__xal_recref_00|)) -> i64 1)"
+      "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (type Config (record (:port Port))) (def bad-ret ((c Config)) -> Config (put c ':port 0))"
+      "(type Port (i64 p (>= p 1))) (type Inner (record (:port Port))) (type Outer (record (:in Inner))) (def use-o ((o Outer)) -> i64 1)"
+      (cat cfg " (def g ((c Config)) -> Config (del (put c ':port 443) ':host))")
+      "(type Opn (record (:host str) &open)) (def g ((o Opn)) -> i64 (len (put o ':host \"x\")))"
+      (cat cfg " (def id ((x any)) -> any x) (def g ((x any)) -> str (let (((c Config) (id x))) (get c ':host)))")
+      "(trait (T a b) (def m ((x a) (y b)) -> i64 0)) (impl (T i64 bool) (def m ((x i64) (y bool)) -> i64 999)) (def demo () -> i64 (m 1 t))"
+      "(type I i64) (trait (C a b) (cv ((x a) (y b)) -> i64)) (impl (C i64 bool) (def cv ((x i64) (y bool)) -> i64 1)) (impl (C I bool) (def cv ((x I) (y bool)) -> i64 2))"
+      (cat "(trait (T1 a b) (foo ((x a) (y b)) -> i64)) (trait (T2 a b) (foo ((x a) (y b)) -> i64))"
+           " (impl (T1 i64 bool) (def foo ((x i64) (y bool)) -> i64 1)) (impl (T2 i64 bool) (def foo ((x i64) (y bool)) -> i64 2))")
+      (cat "(trait (Show a) (shw ((x a)) -> i64)) (impl ((a Show)) (Show (list a)) (def shw ((x (list a))) -> i64 1))"
+           " (struct Unshow (v i64)) (trait (Wrap a b) (wrp ((x a)) -> b)) (impl ((a Show)) (Wrap a i64) (def wrp ((x a)) -> i64 42))"
+           " (def demo ((xs (list Unshow))) -> i64 (wrp xs))"))))
 
 ;; Lean name of a record shape predicate from the program's record alias (`aIsRec_<h>`, or with `ref` the refined
 ;; boundary guard `aIsRecRef_<h>`).
