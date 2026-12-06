@@ -223,9 +223,10 @@
 
   ;; Checks immediate ADT fields before any typed match. Both arity and field kinds matter.
   (def- (shape? a) ((raw a)) -> bool
-    (if (not (cbor-node-header? raw)) nil
+    (if (not (and (vecp raw) (cbornode-p raw))) nil
       (let* (((v (vec a)) (narrow raw)) (n (len v)))
         (cond
+          ((or (fx< n 2) (not (eq (at v 1) 'cbor-record))) nil)
           ((or (cuint-p raw) (cnegint-p raw))
            (and (fx= n 4) (bounded? (at v 2) 4294967295) (bounded? (at v 3) 4294967295)))
           ((or (cbytes-p raw) (ctext-p raw)) (and (fx= n 3) (stringp (at v 2))))
@@ -594,25 +595,26 @@
                 ((fx= e 2047) (if (fx= m 0) (pos-inf) (nan-val)))
                 (t (f64* (f64 (fx+ m 4503599627370496)) (pow2 (fx- e 1075))))))))
 
-  ;; Divides a >= 1 by 2^512, 2^256, ..., 2^1 where it fits, giving (values mantissa-in-[1,2) exponent).
-  (def- red-down ((a f64) (s i64) (ps f64)) -> (values f64 i64)
-    (bind ((m f64) (e i64)) (if (fx< s 512) (red-down a (fx+ s s) (f64* ps ps)) (values a 0))
+  ;; Divides by successive powers of two, avoiding large steps for ordinary exponents.
+  (def- red-down ((a f64) (s i64) (ps f64) (limit i64)) -> (values f64 i64)
+    (bind ((m f64) (e i64)) (if (fx< s limit) (red-down a (fx+ s s) (f64* ps ps) limit) (values a 0))
       (if (f64< m ps) (values m e) (values (f64/ m ps) (fx+ e s)))))
 
-  ;; Multiplies 2^-1023 <= a < 1 by 2^512, ..., 2^1 while it stays below 2, giving (values mantissa exponent).
-  (def- red-up ((a f64) (s i64) (ps f64)) -> (values f64 i64)
-    (bind ((m f64) (e i64)) (if (fx< s 512) (red-up a (fx+ s s) (f64* ps ps)) (values a 0))
+  ;; Multiplies by exact powers of two while the normalized result stays below 2.
+  (def- red-up ((a f64) (s i64) (ps f64) (limit i64)) -> (values f64 i64)
+    (bind ((m f64) (e i64)) (if (fx< s limit) (red-up a (fx+ s s) (f64* ps ps) limit) (values a 0))
       (let ((b (f64* m ps)))
         (if (f64< b 2.0) (values b (fx- e s)) (values m e)))))
 
-  ;; Exact frexp for finite a > 0: a = m * 2^e with m in [1, 2), using only power-of-two scaling.
+  ;; Exact frexp for finite a > 0. Exponents in -15..15 need at most the 8, 4, 2, 1 steps.
   (def- frexp2 ((a f64)) -> (values f64 i64)
     (cond
-      ((not (f64< a 1.0)) (red-down a 1 2.0))
+      ((not (f64< a 1.0)) (red-down a 1 2.0 (if (f64< a 65536.0) 8 512)))
+      ((not (f64< a 0.000030517578125)) (red-up a 1 2.0 8))
       ((f64< a 1.0e-300)
-       (bind ((m f64) (e i64)) (red-up (f64* a 18446744073709551616.0) 1 2.0)
+       (bind ((m f64) (e i64)) (red-up (f64* a 18446744073709551616.0) 1 2.0 512)
          (values m (fx- e 64))))
-      (t (red-up a 1 2.0))))
+      (t (red-up a 1 2.0 512))))
 
   ;; True when the low k bits of m are zero.
   (def- low-zero? ((m i64) (k i64)) -> bool
@@ -850,11 +852,17 @@
                         -> (list (list (pair CborVal CborVal)))
     (if (null es) (reverse acc) (singleton-runs (cdr es) (cons (list (car es)) acc))))
 
+  ;; Orders common text keys directly. Complete wire ordering still governs other keys.
+  (def- key-cmp ((a CborVal) (b CborVal) (semantic? bool)) -> i64
+    (match a
+      ((CText _ s) (match b ((CText _ u) (cmp-strs s u)) (_ (cbor-cmp a b semantic?))))
+      (_ (cbor-cmp a b semantic?))))
+
   ;; True when keys are strictly increasing in canonical order (sorted and duplicate-free).
   (def- keys-ascending? ((es (list (pair CborVal CborVal))) (semantic? bool)) -> bool
     (cond
       ((or (null es) (null (cdr es))) t)
-      ((fx< (cbor-cmp (car (car es)) (car (car (cdr es))) semantic?) 0) (keys-ascending? (cdr es) semantic?))
+      ((fx< (key-cmp (car (car es)) (car (car (cdr es))) semantic?) 0) (keys-ascending? (cdr es) semantic?))
       (t nil)))
 
   ;; True when some adjacent pair of sorted entries has equal keys.
@@ -897,7 +905,7 @@
     (if (fx< left n) (fail "output exceeds max-bytes") (fx- left n)))
 
   ;; Validates budgets and shapes. Modes 0/1/2 keep, wire-sort unique, and wire-sort multisets.
-  ;; Mode 3 sorts unique keys under Section 5.6.1 equivalence.
+  ;; Mode 3 sorts semantic keys; mode 4 accepts only already canonical trees without cloning them.
   (def- (prepare a) ((raw a) (depth i64) (maxd i64) (b i64) (k i64) (mode i64)) -> (values CborVal i64 i64)
     (cond
       ((not (shape? raw)) (fail "invalid CBOR value shape (integer half, simple value, or bad field)"))
@@ -909,26 +917,45 @@
             (let* ((_d (check-depth depth maxd)) (_fit (check-summary cb ck b k)))
               (bind ((ys (list CborVal)) (rb i64) (rk i64))
                     (prep-list xs n (fx+ depth 1) maxd (spend b (head-size 0 n)) left mode nil)
-                (values (if (fx= mode 0) v (CArray 'cbor-record ys n cb ck)) rb rk))))
+                (values (if (keeps-tree? mode) v (CArray 'cbor-record ys n cb ck)) rb rk))))
            ((CMap _ es n cb ck)
             (let* ((_d (check-depth depth maxd)) (_fit (check-summary cb ck b k)))
-              (bind ((ys (list (pair CborVal CborVal))) (rb i64) (rk i64))
-                    (prep-entries es n (fx+ depth 1) maxd (spend b (head-size 0 n)) left mode nil)
-                (values (case mode (1 (CMap 'cbor-record (sort-unique ys nil) n cb ck))
-                               (2 (CMap 'cbor-record (merge-all (singleton-runs ys nil) t nil) n cb ck))
-                               (3 (CMap 'cbor-record (sort-unique ys t) n cb ck)) (else v)) rb rk))))
+              (if (fx= mode 4)
+                (bind ((rb i64) (rk i64)) (prep-ordered es n (fx+ depth 1) maxd (spend b (head-size 0 n)) left nil)
+                  (values v rb rk))
+                (bind ((ys (list (pair CborVal CborVal))) (rb i64) (rk i64))
+                      (prep-entries es n (fx+ depth 1) maxd (spend b (head-size 0 n)) left mode nil)
+                  (values (case mode (1 (CMap 'cbor-record (sort-unique ys nil) n cb ck))
+                                 (2 (CMap 'cbor-record (merge-all (singleton-runs ys nil) t nil) n cb ck))
+                                 (3 (CMap 'cbor-record (sort-unique ys t) n cb ck)) (else v)) rb rk)))))
            ((CTag _ hi lo x cb ck)
             (let* ((_d (check-depth depth maxd)) (_fit (check-summary cb ck b k)))
               (bind ((y CborVal) (rb i64) (rk i64)) (prepare x (fx+ depth 1) maxd (spend b (head-size hi lo)) left mode)
-                (values (if (fx= mode 0) v (CTag 'cbor-record hi lo y cb ck)) rb rk))))
+                (values (if (keeps-tree? mode) v (CTag 'cbor-record hi lo y cb ck)) rb rk))))
            ((CFloat _ x _)
-            (bind ((ai i64) (_hi i64) (_lo i64)) (float-canon x)
-              (values v (spend b (case ai (25 3) (26 5) (else 9))) left)))
+            (if (and (fx= mode 4) (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) (fail "requires semantic key check")
+              (bind ((ai i64) (_hi i64) (_lo i64)) (float-canon x)
+                (values v (spend b (case ai (25 3) (26 5) (else 9))) left))))
            (_
             (bind ((n i64) (_k i64)) (summary v)
               (let ((rb (spend b n)))
                 (if (or (not (ctext-p v)) (utf8-ok? (str-of v))) (values v rb left)
                   (fail "invalid UTF-8 in text string"))))))))))
+
+  ;; Validation-only modes do not rebuild compound values.
+  (def- keeps-tree? ((mode i64)) -> bool (or (fx= mode 0) (fx= mode 4)))
+
+  ;; Checks original keys after validating their full subtrees; an out-of-order key requests the general sorter.
+  (def- (prep-ordered a) ((xs a) (n i64) (depth i64) (maxd i64) (b i64) (k i64) (prev (? CborVal)))
+                        -> (values i64 i64)
+    (cond
+      ((and (fx= n 0) (null xs)) (values b k))
+      ((or (fx<= n 0) (not (pairp xs)) (not (pairp (pfirst xs)))) (fail "invalid map spine or count"))
+      (t (let ((e (pfirst xs)))
+           (bind ((key CborVal) (b1 i64) (k1 i64)) (prepare (pfirst e) depth maxd b k 4)
+             (if (and (not (null prev)) (fx>= (key-cmp prev key nil) 0)) (fail "requires key sorting")
+               (bind ((_val CborVal) (b2 i64) (k2 i64)) (prepare (prest e) depth maxd b1 k1 4)
+                 (prep-ordered (prest xs) (fx- n 1) depth maxd b2 k2 key))))))))
 
   ;; Checks actual list structure and count before using it in typed emission or comparison.
   (def- (prep-list a) ((xs a) (n i64) (depth i64) (maxd i64) (b i64) (k i64) (mode i64) (acc (list CborVal)))
@@ -937,7 +964,7 @@
       ((and (fx= n 0) (null xs)) (values (reverse acc) b k))
       ((or (fx<= n 0) (not (pairp xs))) (fail "invalid array spine or count"))
       (t (bind ((y CborVal) (rb i64) (rk i64)) (prepare (pfirst xs) depth maxd b k mode)
-           (prep-list (prest xs) (fx- n 1) depth maxd rb rk mode (if (fx= mode 0) acc (cons y acc)))))))
+           (prep-list (prest xs) (fx- n 1) depth maxd rb rk mode (if (keeps-tree? mode) acc (cons y acc)))))))
 
   ;; Validates actual entry pairs and charges both sides to the same budget.
   (def- (prep-entries a) ((xs a) (n i64) (depth i64) (maxd i64) (b i64) (k i64) (mode i64)
@@ -968,9 +995,6 @@
     (catch-return
       (let ((o (output-opts))) (res/Ok (cons (prepared a o 2) (prepared b o 2))))))
 
-  ;; Writes a bounded unsigned halfword in network byte order.
-  (def- wire16 ((v i64)) -> str (cat (bytes-byte (fxshr v 8)) (bytes-byte v)))
-
   ;; Swaps an unsigned word for the native little-endian byte primitives.
   (def- swap32 ((v i64)) -> i64
     (fxor (fxor (fxshr v 24) (fxand (fxshr v 8) 65280))
@@ -979,45 +1003,56 @@
   ;; Encodes one word without appending or copying a prefix buffer.
   (def- wire32 ((v i64)) -> str (bytes-u32 (swap32 v)))
 
-  ;; Emits the shortest head; payloads are separate chunks.
-  (def- wire-head ((mt i64) (hi i64) (lo i64)) -> str
+  ;; Writes a bounded unsigned halfword in network byte order.
+  (def- put16 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+  ;; Writes the low 32 bits without materializing a header fragment.
+  (def- put32 ((sb !strbuf) (v i64)) -> !strbuf
+    (put16 (put16 sb (fxshr v 16)) v))
+
+  ;; Emits a shortest-form head directly into the bounded output buffer.
+  (def- wire-head ((mt i64) (hi i64) (lo i64) (sb !strbuf)) -> !strbuf
     (let ((ib (fxshl mt 5)))
       (case (head-size hi lo)
-        (1 (bytes-byte (fxor ib lo)))
-        (2 (wire16 (fxor (fxshl (fxor ib 24) 8) lo)))
-        (3 (cat (bytes-byte (fxor ib 25)) (wire16 lo)))
-        (5 (cat (bytes-byte (fxor ib 26)) (wire32 lo)))
-        (else (cat (bytes-byte (fxor ib 27)) (wire32 hi) (wire32 lo))))))
+        (1 (strbuf-push-byte! sb (fxor ib lo)))
+        (2 (put16 sb (fxor (fxshl (fxor ib 24) 8) lo)))
+        (3 (put16 (strbuf-push-byte! sb (fxor ib 25)) lo))
+        (5 (put32 (strbuf-push-byte! sb (fxor ib 26)) lo))
+        (else (put32 (put32 (strbuf-push-byte! sb (fxor ib 27)) hi) lo)))))
 
   ;; Emits the preferred float width without dropping signed zero.
-  (def- wire-float ((x f64)) -> str
+  (def- wire-float ((x f64) (sb !strbuf)) -> !strbuf
     (bind ((ai i64) (hi i64) (lo i64)) (float-canon x)
-      (case ai (25 (cat (bytes-byte 249) (wire16 lo))) (26 (cat (bytes-byte 250) (wire32 lo)))
-            (else (cat (bytes-byte 251) (wire32 hi) (wire32 lo))))))
+      (case ai (25 (put16 (strbuf-push-byte! sb 249) lo)) (26 (put32 (strbuf-push-byte! sb 250) lo))
+            (else (put32 (put32 (strbuf-push-byte! sb 251) hi) lo)))))
 
-  ;; Prepends an already validated canonical item in reverse wire order; no growing buffer is copied.
-  (def- emit ((v CborVal) (acc (list str))) -> (list str)
+  ;; Copies a length-delimited body directly after its shortest-form header.
+  (def- emit-body ((sb !strbuf) (b str)) -> !strbuf (strbuf-push-str! sb b))
+
+  ;; Appends a prepared canonical item without allocating per-node wire fragments.
+  (def- emit ((v CborVal) (sb !strbuf)) -> !strbuf
     (match v
-      ((CUInt _ hi lo) (cons (wire-head 0 hi lo) acc))
-      ((CNegInt _ hi lo) (cons (wire-head 1 hi lo) acc))
-      ((CBytes _ b) (cons b (cons (wire-head 2 0 (len b)) acc)))
-      ((CText _ s) (cons s (cons (wire-head 3 0 (len s)) acc)))
-      ((CArray _ xs n _ _) (emit-list xs (cons (wire-head 4 0 n) acc)))
-      ((CMap _ es n _ _) (emit-entries es (cons (wire-head 5 0 n) acc)))
-      ((CTag _ hi lo x _ _) (emit x (cons (wire-head 6 hi lo) acc)))
-      ((CBool _ b) (cons (bytes-byte (if b 245 244)) acc))
-      ((CNull _) (cons (bytes-byte 246) acc))
-      ((CUndefined _) (cons (bytes-byte 247) acc))
-      ((CSimple _ n) (cons (if (fx< n 24) (bytes-byte (fxor 224 n)) (wire16 (fxor 63488 n))) acc))
-      ((CFloat _ x _) (cons (wire-float x) acc))))
+      ((CUInt _ hi lo) (wire-head 0 hi lo sb))
+      ((CNegInt _ hi lo) (wire-head 1 hi lo sb))
+      ((CBytes _ b) (emit-body (wire-head 2 0 (len b) sb) b))
+      ((CText _ s) (emit-body (wire-head 3 0 (len s) sb) s))
+      ((CArray _ xs n _ _) (emit-list xs (wire-head 4 0 n sb)))
+      ((CMap _ es n _ _) (emit-entries es (wire-head 5 0 n sb)))
+      ((CTag _ hi lo x _ _) (emit x (wire-head 6 hi lo sb)))
+      ((CBool _ b) (strbuf-push-byte! sb (if b 245 244)))
+      ((CNull _) (strbuf-push-byte! sb 246))
+      ((CUndefined _) (strbuf-push-byte! sb 247))
+      ((CSimple _ n) (if (fx< n 24) (strbuf-push-byte! sb (fxor 224 n)) (put16 sb (fxor 63488 n))))
+      ((CFloat _ x _) (wire-float x sb))))
 
-  ;; Emits the validated elements of an array into independent chunks.
-  (def- emit-list ((xs (list CborVal)) (acc (list str))) -> (list str)
-    (if (null xs) acc (emit-list (cdr xs) (emit (car xs) acc))))
+  ;; Emits already prepared array elements in output order.
+  (def- emit-list ((xs (list CborVal)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (emit-list (cdr xs) (emit (car xs) sb))))
 
   ;; Emits map entries in their canonical bytewise key order.
-  (def- emit-entries ((es (list (pair CborVal CborVal))) (acc (list str))) -> (list str)
-    (if (null es) acc (emit-entries (cdr es) (emit (cdr (car es)) (emit (car (car es)) acc)))))
+  (def- emit-entries ((es (list (pair CborVal CborVal))) (sb !strbuf)) -> !strbuf
+    (if (null es) sb (emit-entries (cdr es) (emit (cdr (car es)) (emit (car (car es)) sb)))))
 
   ;; The encoder's canonical duplicate check already merges all NaNs. Only signed zero needs a second order.
   (def- negative-zero? ((v CborVal)) -> bool
@@ -1038,13 +1073,69 @@
          (let ((e (car es)))
            (or (negative-zero? (car e)) (negative-zero? (cdr e)) (negative-zero-entries? (cdr es))))))
 
-  ;; Emits Core Deterministic CBOR and concatenates the completed chunks exactly once.
+  ;; Select the bounded builder for short output. For large trees the borrowed-fragment path retains
+  ;; payload strings and never allocates a second full-size output buffer at the snapshot boundary.
+  (def- emit-output ((v CborVal) (n i64)) -> str
+    (if (fx<= n 4194304) (strbuf-to-str (emit v (strbuf-new n)))
+      (bytes-concat (reverse (large-chunks v nil)))))
+
+  ;; Emits a network-order halfword without borrowing or changing any payload strings.
+  (def- half-chunk ((v i64)) -> str (cat (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+  ;; Encodes a small header fragment for the large-output path.
+  (def- head-chunk ((mt i64) (hi i64) (lo i64)) -> str
+    (let ((ib (fxshl mt 5)))
+      (case (head-size hi lo)
+        (1 (bytes-byte (fxor ib lo)))
+        (2 (half-chunk (fxor (fxshl (fxor ib 24) 8) lo)))
+        (3 (cat (bytes-byte (fxor ib 25)) (half-chunk lo)))
+        (5 (cat (bytes-byte (fxor ib 26)) (wire32 lo)))
+        (else (cat (bytes-byte (fxor ib 27)) (wire32 hi) (wire32 lo))))))
+
+  ;; Encodes the preferred float fragment for the concatenate-once path.
+  (def- float-chunk ((x f64)) -> str
+    (bind ((ai i64) (hi i64) (lo i64)) (float-canon x)
+      (case ai (25 (cat (bytes-byte 249) (half-chunk lo))) (26 (cat (bytes-byte 250) (wire32 lo)))
+            (else (cat (bytes-byte 251) (wire32 hi) (wire32 lo))))))
+
+  ;; Keeps large payloads borrowed while producing only their wire-prefix fragments.
+  (def- large-chunks ((v CborVal) (acc (list str))) -> (list str)
+    (match v
+      ((CUInt _ hi lo) (cons (head-chunk 0 hi lo) acc))
+      ((CNegInt _ hi lo) (cons (head-chunk 1 hi lo) acc))
+      ((CBytes _ b) (cons b (cons (head-chunk 2 0 (len b)) acc)))
+      ((CText _ s) (cons s (cons (head-chunk 3 0 (len s)) acc)))
+      ((CArray _ xs n _ _) (large-items xs (cons (head-chunk 4 0 n) acc)))
+      ((CMap _ es n _ _) (large-entries es (cons (head-chunk 5 0 n) acc)))
+      ((CTag _ hi lo x _ _) (large-chunks x (cons (head-chunk 6 hi lo) acc)))
+      ((CBool _ b) (cons (bytes-byte (if b 245 244)) acc))
+      ((CNull _) (cons (bytes-byte 246) acc))
+      ((CUndefined _) (cons (bytes-byte 247) acc))
+      ((CSimple _ n) (cons (if (fx< n 24) (bytes-byte (fxor 224 n)) (half-chunk (fxor 63488 n))) acc))
+      ((CFloat _ x _) (cons (float-chunk x) acc))))
+
+  ;; Keeps large array elements in reverse wire order until the single final copy.
+  (def- large-items ((xs (list CborVal)) (acc (list str))) -> (list str)
+    (if (null xs) acc (large-items (cdr xs) (large-chunks (car xs) acc))))
+
+  ;; Keeps large map entries in reverse deterministic wire order until the final copy.
+  (def- large-entries ((es (list (pair CborVal CborVal))) (acc (list str))) -> (list str)
+    (if (null es) acc (large-entries (cdr es) (large-chunks (cdr (car es)) (large-chunks (car (car es)) acc)))))
+
+  ;; Attempts validation without rebuilding first; fallback adjudicates every error in the original order.
   (def (cbor-encode-opts a b) ((v a) (o b)) -> (res/Result str str)
     (if (not (cboropts-p o)) (res/Err "cbor: invalid options")
-      (catch-return
-        (let* (((opts CborOpts) (narrow o)) (x (prepared (narrow v) opts 1)))
-          (if (negative-zero? x) (prepared x opts 3) x)
-          (res/Ok (bytes-concat (reverse (emit x nil))))))))
+      (let* (((opts CborOpts) (narrow o)) (fast (encode-prepared v opts 4)))
+        (if (res/ok-p fast) fast (encode-prepared v opts 1)))))
+
+  ;; Computes exact output length before choosing the affine buffer or borrowed-fragment writer.
+  (def- (encode-prepared a) ((v a) (opts CborOpts) (mode i64)) -> (res/Result str str)
+    (catch-return
+      (let ((cap (rawcboropts-byte-cap opts)))
+        (bind ((x CborVal) (remaining i64) (_rk i64))
+              (prepare v 0 (rawcboropts-depth-cap opts) cap (rawcboropts-item-cap opts) mode)
+          (if (and (fx= mode 1) (negative-zero? x)) (prepared x opts 3) x)
+          (res/Ok (emit-output x (fx- cap remaining)))))))
 
   ;; Encodes Core Deterministic CBOR under the default limits.
   (def (cbor-encode a) ((v a)) -> (res/Result str str) (cbor-encode-opts v (output-opts)))
@@ -1141,12 +1232,27 @@
       (case ai (25 (fxshl (fxand lo 1023) 42)) (26 (fxshl (fxand lo 8388607) 29))
             (else (fxor (fxshl (fxand hi 1048575) 32) lo)))))
 
+  ;; Check shortest float width from the incoming IEEE limbs rather than decomposing the decoded f64.
+  (def- preferred-float? ((ai i64) (hi i64) (lo i64)) -> bool
+    (case ai
+      (25 (or (fx<= (fxand lo 32767) 31744) (fx= lo 32256)))
+      (26 (let ((e (fxand (fxshr lo 23) 255)) (m (fxand lo 8388607)))
+            (cond ((fx= e 255) nil)
+                  ((fx= e 0) (fx> m 0))
+                  (t (bind ((a i64) (_h i64) (_l i64))
+                           (canon-bits 0 (fx- e 127) (fxshl (fx+ m 8388608) 29))
+                       (fx= a 26))))))
+      (else (let ((e (fxand (fxshr hi 20) 2047)) (m (fxor (fxshl (fxand hi 1048575) 32) lo)))
+              (cond ((fx= e 2047) nil)
+                    ((fx= e 0) (fx> m 0))
+                    (t (bind ((a i64) (_h i64) (_l i64)) (canon-bits 0 (fx- e 1023) (fx+ m 4503599627370496))
+                         (fx= a 27))))))))
+
   ;; Checks shortest encoding first, retaining NaN metadata for standard-mode map-key comparison.
   (def- decode-float ((cx Dctx) (x f64) (ai i64) (hi i64) (lo i64) (p i64) (k i64)) -> (values CborVal i64 i64)
     (if (dctx-det cx)
-      (bind ((cai i64) (chi i64) (clo i64)) (float-canon x)
-        (if (and (fx= cai ai) (fx= chi hi) (fx= clo lo)) (values (native-float x) p k)
-          (fail "non-shortest or non-canonical float in deterministic mode")))
+      (if (preferred-float? ai hi lo) (values (native-float x) p k)
+        (fail "non-shortest or non-canonical float in deterministic mode"))
       (values (CFloat 'cbor-record x (nan-fraction x ai hi lo)) p k)))
 
   ;; Decodes chunks of an indefinite-length string of major type mt until the break byte, concatenating them;
@@ -1176,7 +1282,7 @@
                      -> (values (list CborVal) (list CborVal) i64 i64)
     (let ((_ok (need cx p 1)))
       (if (fx= (byte (dctx-s cx) p) 255)
-        (values (reverse acc) (reverse nacc) (fx+ p 1) k)
+        (values acc nacc (fx+ p 1) k)
         (bind ((v CborVal) (nv CborVal) (p2 i64) (k2 i64)) (decode-item cx p depth k nk)
           (indef-items cx p2 depth k2 nk (cons v acc) (if nk (cons nv nacc) nacc))))))
 
@@ -1184,7 +1290,7 @@
   (def- array-items ((cx Dctx) (p i64) (left i64) (depth i64) (k i64) (nk bool) (acc (list CborVal))
                      (nacc (list CborVal))) -> (values (list CborVal) (list CborVal) i64 i64)
     (if (fx= left 0)
-      (values (reverse acc) (reverse nacc) p k)
+      (values acc nacc p k)
       (bind ((v CborVal) (nv CborVal) (p2 i64) (k2 i64)) (decode-item cx p depth k nk)
         (array-items cx p2 (fx- left 1) depth k2 nk (cons v acc) (if nk (cons nv nacc) nacc)))))
 
@@ -1220,38 +1326,51 @@
                      (acc (list (pair CborVal CborVal))) (nacc (list (pair CborVal CborVal))))
                      -> (values (list (pair CborVal CborVal)) (list (pair CborVal CborVal)) i64 i64)
     (cond
-      ((fx= left 0) (values (reverse acc) (reverse nacc) p k))
+      ((fx= left 0) (values acc nacc p k))
       ((and (fx< left 0) (need cx p 1) (fx= (byte (dctx-s cx) p) 255))
-       (values (reverse acc) (reverse nacc) (fx+ p 1) k))
+       (values acc nacc (fx+ p 1) k))
       (t
        (let ((kn (key-nk? cx)))
          (bind ((key CborVal) (nkey CborVal) (p1 i64) (k1 i64)) (decode-item cx p depth k kn)
            (let ((_ok (check-order cx p p1 ps pe)))
              (bind ((val CborVal) (nval CborVal) (p2 i64) (k2 i64)) (decode-item cx p1 depth k1 nk)
-               (map-entries cx p2 (if (fx< left 0) left (fx- left 1)) depth k2 nk p p1
-                            (cons (cons key val) acc) (if kn (cons (cons nkey nval) nacc) nacc)))))))))
+               (let ((entry (cons key val)))
+                 (map-entries cx p2 (if (fx< left 0) left (fx- left 1)) depth k2 nk p p1
+                              (cons entry acc)
+                              (if kn (cons (if (and (eq key nkey) (or (not nk) (eq val nval))) entry (cons nkey nval)) nacc)
+                                nacc))))))))))
 
-  ;; Computes a map's summary from decoder-owned entries after their children are complete.
-  (def- decoded-map ((es (list (pair CborVal CborVal)))) -> CborVal
-    (bind ((n i64) (b i64) (k i64)) (coll-stats es t 0 0 1) (CMap 'cbor-record es n b k)))
+  ;; Restores the original map order and computes its summary in the same pass.
+  ;; Decoder-owned entries already have valid shapes, unlike input to the public constructor.
+  (def- decoded-map ((rev (list (pair CborVal CborVal))) (es (list (pair CborVal CborVal))) (n i64) (b i64) (k i64)) -> CborVal
+    (if (null rev) (CMap 'cbor-record es n (cap-at (fx+ b (head-size 0 n)) 67108865) k)
+      (let ((e (car rev)))
+        (bind ((kb i64) (kk i64)) (summary (car e))
+          (bind ((vb i64) (vk i64)) (summary (cdr e))
+            (decoded-map (cdr rev) (cons e es) (fx+ n 1) (cap-at (fx+ b (fx+ kb vb)) 67108865)
+                         (cap-at (fx+ k (fx+ kk vk)) 67108865)))))))
 
-  ;; Computes an array's summary from decoder-owned elements.
-  (def- decoded-array ((xs (list CborVal))) -> CborVal
-    (bind ((n i64) (b i64) (k i64)) (coll-stats xs nil 0 0 1) (CArray 'cbor-record xs n b k)))
+  ;; Restores original array order while accounting for decoder-owned elements.
+  (def- decoded-array ((rev (list CborVal)) (xs (list CborVal)) (n i64) (b i64) (k i64)) -> CborVal
+    (if (null rev) (CArray 'cbor-record xs n (cap-at (fx+ b (head-size 0 n)) 67108865) k)
+      (let ((x (car rev)))
+        (bind ((xb i64) (xk i64)) (summary x)
+          (decoded-array (cdr rev) (cons x xs) (fx+ n 1) (cap-at (fx+ b xb) 67108865)
+                         (cap-at (fx+ k xk) 67108865))))))
 
   ;; Wraps decoded entries as a map. With structural duplicate checks it sorts the normalized entries once (failing
   ;; on equal keys) and, when nk is set, returns them as the map's normalized form; keys are never re-encoded.
   (def- finish-map ((cx Dctx) (es (list (pair CborVal CborVal))) (nes (list (pair CborVal CborVal))) (nk bool)
                     (p i64) (k i64)) -> (values CborVal CborVal i64 i64)
-    (let* ((m (decoded-map es)) (sorted (if (key-nk? cx) (sort-unique nes t) nil)))
+    (let* ((m (decoded-map es nil 0 0 1)) (sorted (if (key-nk? cx) (sort-unique (reverse nes) t) nil)))
       (match m ((CMap _ _ n b nodes) (values m (if nk (CMap 'cbor-record sorted n b nodes) m) p k))
              (_ (fail "invalid decoded map")))))
 
   ;; Wraps decoded elements as an array and, when nk is set, its normalized form.
   (def- finish-array ((xs (list CborVal)) (nxs (list CborVal)) (nk bool) (p i64) (k i64))
                       -> (values CborVal CborVal i64 i64)
-    (let ((a (decoded-array xs)))
-      (match a ((CArray _ _ n b nodes) (values a (if nk (CArray 'cbor-record nxs n b nodes) a) p k))
+    (let ((a (decoded-array xs nil 0 0 1)))
+      (match a ((CArray _ _ n b nodes) (values a (if nk (CArray 'cbor-record (reverse nxs) n b nodes) a) p k))
              (_ (fail "invalid decoded array")))))
 
   ;; Decodes an indefinite-length item (major types 2..5) or rejects a stray break, an indefinite integer, tag, or
