@@ -1609,6 +1609,29 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				fpm,
 			)
 		}
+	case 26:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		isFxAnd := alOr(xavAmirFxHasP(aux, d), func() any { return xavAmirFxHasP(aux, s) })
+		if alTruthy(isFxAnd) {
+			return alValues(xavVkSet(vk, d, 1), rslots, xavNfxClr(nfx, d))
+		} else {
+			return xavUpdateVkind(
+				ins,
+				prevIns,
+				prevVk,
+				prevNfx,
+				rsp,
+				framed,
+				nslots,
+				vk,
+				rslots,
+				nil,
+				nfx,
+				codeLbls,
+				fpm,
+			)
+		}
 	case 37:
 		d := nth(1, ins)
 		s := nth(2, ins)

@@ -1676,8 +1676,24 @@ func xaAirH2lEmitFx(op any, aOp any, bOp any, dst any, attrs any, aFix any, bFix
 		return xaAirH2lEmitDst(dst, "b1", cmpop, []any{waOp, wbOp}, attrs, st1)
 	} else if alEqual(op, "h.fx.mul") {
 		rr := func() any {
-			if (!(aConst == nil)) {
+			if ((!(aConst == nil)) && alTruthy(xaAirH2lMulUntagP(wbOp, alTail(aConst), bFix))) {
+				sr := xaAirH2lEmitFresh("i64", "l.sar", []any{wbOp, []any{alSym("imm-i"), 3}}, st1)
+				return xaAirH2lEmitFresh(
+					"i64",
+					"l.mul",
+					[]any{[]any{alSym("imm-i"), (alTail(aConst) * 8)}, []any{alSym("var"), alHead(sr)}},
+					alTail(sr),
+				)
+			} else if (!(aConst == nil)) {
 				return xaAirH2lEmitFresh("i64", "l.mul", []any{[]any{alSym("imm-i"), alTail(aConst)}, wbOp}, st1)
+			} else if ((!(bConst == nil)) && alTruthy(xaAirH2lMulUntagP(waOp, alTail(bConst), aFix))) {
+				sr := xaAirH2lEmitFresh("i64", "l.sar", []any{waOp, []any{alSym("imm-i"), 3}}, st1)
+				return xaAirH2lEmitFresh(
+					"i64",
+					"l.mul",
+					[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("imm-i"), (alTail(bConst) * 8)}},
+					alTail(sr),
+				)
 			} else if (!(bConst == nil)) {
 				return xaAirH2lEmitFresh("i64", "l.mul", []any{waOp, []any{alSym("imm-i"), alTail(bConst)}}, st1)
 			} else {
