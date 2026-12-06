@@ -44,6 +44,7 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 - **[AlienTouch Wave 3 Design](EXP-TOUCH-WAVE3.md)**: Wave 3 product widgets, platform services, immutable `wave3-v1` profile, and Direct Native ARM64 AOT specification.
 - **[Multi-Target Phase 2B & Phase 3 Design](MULTI-TARGET-PHASE2B-3-DESIGN.md)**: Apple runtime parity (`kqueue` ACR, PAL), Android NDK, WebAssembly (`wasm32`/`wasi`), Windows x64 (`COFF64`/Win32 PAL), FFI v2 callbacks, and the `exact-markdown` PoC.
 - **[Wave-T15 Type System Design](WAVE-T15-DESIGN.md)**: Multi-parameter traits, associated types, and typed structural record maps specification.
+- **[Wave-T18 Language Design](WAVE-T18-DESIGN.md)**: Record and type patterns with exhaustive typed `match` and `if-some`/`if-match`, effect-polymorphic traits with object-safe `(dyn Trait)` existentials, and zero-cost read-only borrows `(&T)` with branch-merge FBIP and the heterogeneous-list negative-claim closure.
 
 ## Benchmarks & Examples
 
