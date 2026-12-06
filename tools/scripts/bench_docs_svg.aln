@@ -149,10 +149,13 @@
                           ("height" (fmt1 th)) ("rx" rx) ("fill" color))
                acc1)))))
 
-  ;; Clamps a positive bar width to max-w and lifts widths that fmt1 rounds to 0.0 up to 0.1 px.
+  ;; Clamps a finite positive bar width to max-w (returning 0.0 for non-finite or non-positive inputs) and floors positive sub-0.05 widths to 0.1 px.
   (def- exact-bar-width (raw max-w)
-    (let ((clamped (f64-min max-w (f64-max raw 0.0))))
-      (if (equal (fmt1 clamped) "0.0") (f64-min max-w 0.1) clamped)))
+    (if (or (not (f64-finite-p raw)) (not (f64> raw 0.0))
+            (not (f64-finite-p max-w)) (not (f64> max-w 0.0)))
+      0.0
+      (let ((clamped (f64-min max-w raw)))
+        (if (equal (fmt1 clamped) "0.0") (f64-min max-w 0.1) clamped))))
 
   ;; Computes (log-lo . log-span) for a log10-scaled panel given positive values and a minimum floor.
   (def- log-scale-pair (vals log-floor)
