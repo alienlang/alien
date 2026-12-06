@@ -2064,9 +2064,6 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_chacha20_avx2",
-        "rt_ffi_bmi2_probe",
-        "rt_ffi_leb128_dec_bmi2",
-        "rt_ffi_leb128_enc_bmi2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2094,7 +2091,6 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_val_empty_str",
         "rt_user_cli_list",
         "rt_cli_call_args",
-        "rt_ffi_state_root",
         "rt_static_roots_end",
         "rt_str_empty",
         "rt_jit_symtab",
@@ -2176,11 +2172,8 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_mmap_tab",
         "rt_uring_tab"
     ];
-    let all = xa_append_fast(
-        xa_air_rt_jit_filter_keys(map_keys(lmap), None),
-        xa_append_fast(tramps, xa_append_fast(globals, xa_air_rt_jit_filter_keys(map_keys(bclo), None)))
-    );
-    xa_air_rt_jit_syms_dedup(all, HashMap::new(), None)
+    let all = xa_append_fast(map_keys(lmap), xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo))));
+    xa_air_rt_jit_syms_dedup(xa_air_rt_jit_filter_keys(all, None), HashMap::new(), None)
 }
 
 /// Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.

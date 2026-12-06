@@ -15,6 +15,7 @@
 (module exp.mobile.aot_arm64
   (import exp.mobile.proto_ids :as p)
   (import exp.mobile.fe :as fe)
+  (import exp.mobile.aot_arm64_mir :as mir)
   (import result :as res)
   (export AotArm64Target TgtIosArm64 TgtAndroidArm64 target-eq?
           AotArm64Result AotArm64Ok AotArm64Err
@@ -405,7 +406,7 @@
   ;;   symbol table + string table
   ;; ---------------------------------------------------------------------------
 
-  ;; Validate MirMod metadata + trivial empty-body milestone 1 constraints.
+  ;; Validate MirMod metadata (accepts both Milestone 1 trivial and full Milestone 2 MIR).
   (def- validate-mir-mod ((m fe/MirMod)) -> (res/Result bool str)
     (let* ((fns (fe/mirmod-fns m))
            (nfns (len fns))
@@ -420,13 +421,15 @@
         ((<= nfns 0) (res/Err "aot_arm64: MirMod has no functions"))
         ((or (< ei 0) (>= ei nfns) (< eu 0) (>= eu nfns) (< ev 0) (>= ev nfns))
          (res/Err "aot_arm64: entry index out of bounds"))
-        ((or (not (= em 65535)) (not (= er 65535)))
-         (res/Err "aot_arm64 milestone 1: render-row and migrate entries are not supported"))
+        ((and (not (= em 65535)) (or (< em 0) (>= em nfns)))
+         (res/Err "aot_arm64: migrate entry index out of bounds"))
+        ((and (not (= er 65535)) (or (< er 0) (>= er nfns)))
+         (res/Err "aot_arm64: render-row entry index out of bounds"))
         ((or (< cm 0) (> cm 4294967295))
          (res/Err "aot_arm64: cap-mask out of u32 range"))
-        ((and (not (= hlen 0)) (not (= hlen 8)))
-         (res/Err "aot_arm64: schema-hash-bytes must be empty or 8 bytes"))
-        (t (validate-trivial-fns fns)))))
+        ((and (not (= hlen 0)) (not (= hlen 8)) (not (= hlen 32)))
+         (res/Err "aot_arm64: schema-hash-bytes must be 0, 8, or 32 bytes"))
+        (t (res/Ok t)))))
 
   ;; Mach-O constants.
   (def- macho-magic () -> i64 4277009103)  ; 0xFEEDFACF
@@ -1156,15 +1159,331 @@
                     "aot_arm64: profile must be 0 (legacy-v1) or 1 (wave3-v1)"))
       (t (emit-obj-after-check m sym-prefix target profile))))
 
-  ;; Second-stage emit that validates MirMod metadata + trivial-body constraint then writes.
+  ;; ---------------------------------------------------------------------------
+  ;; Full Milestone 2 Mach-O & ELF64 Writers (arbitrary compiled MIR modules)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append interned CstrEntry bytes (each NUL-terminated) after profile+schema_desc,
+  ;; returning (rodata-bytes . list-of-(cstr-idx . rodata-off)).
+  (def- build-full-rodata-loop ((cs (list mir/CstrEntry)) (off i64)
+                                (parts (list str)) (offs (list (pair i64 i64))))
+      -> (pair str (list (pair i64 i64)))
+    (if (null cs)
+      (cons (bytes-concat (reverse parts)) (reverse offs))
+      (let* ((c (car cs))
+             (bs (mir/cstrentry-bytes c))
+             (n (len bs)))
+        (build-full-rodata-loop (cdr cs) (+ off n 1)
+                                (cons (b1 0) (cons bs parts))
+                                (cons (cons (mir/cstrentry-idx c) off) offs)))))
+
+  (def- build-full-rodata ((profile i64) (desc str) (cs (list mir/CstrEntry)))
+      -> (pair str (list (pair i64 i64)))
+    (let* ((head (rodata-bytes profile desc))
+           (hsz (len head)))
+      (build-full-rodata-loop cs hsz (list head) nil)))
+
+  ;; Build Mach-O local symbols for cstrs: L_<prefix>_cstr_<idx> in section 2 (__const).
+  (def- macho-cstr-syms ((sym-prefix str) (rodata-addr i64)
+                         (offs (list (pair i64 i64))) (acc (list McSym))) -> (list McSym)
+    (if (null offs)
+      (reverse acc)
+      (let* ((p0 (car offs))
+             (nm (cat "L_" (cat sym-prefix (cat "_cstr_" (str (car p0)))))))
+        (macho-cstr-syms sym-prefix rodata-addr (cdr offs)
+                         (cons (make-mcsym nm 2 (+ rodata-addr (cdr p0))) acc)))))
+
+  ;; Build Mach-O undef external symbols: _<ext_name> with n_type=N_EXT (1), n_sect=0.
+  (def- macho-undef-syms ((exts (list str)) (acc (list McSym))) -> (list McSym)
+    (if (null exts)
+      (reverse acc)
+      (macho-undef-syms (cdr exts) (cons (make-mcsym (cat "_" (car exts)) 0 0) acc))))
+
+  ;; Emit Mach-O text relocations for a CompiledModule.
+  (def- macho-full-text-relocs ((rs (list mir/TextReloc)) (cstr-base i64)
+                                (undef-base i64) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (rec (match r
+                    ((mir/TRCallExt o s) (macho-reloc o (+ undef-base s) t 2 t 2))
+                    ((mir/TRAdrpCstr o c) (macho-reloc o (+ cstr-base c) t 2 t 3))
+                    ((mir/TRAddCstr o c) (macho-reloc o (+ cstr-base c) nil 2 t 4)))))
+        (macho-full-text-relocs (cdr rs) cstr-base undef-base (cons rec acc)))))
+
+  ;; Emit Mach-O arm64 object for any CompiledModule.
+  (def- emit-macho-full ((m fe/MirMod) (cm mir/CompiledModule)
+                         (sym-prefix str) (profile i64)) -> AotArm64Result
+    (let* ((desc (fe/mirmod-schema-desc m))
+           (desc-len (len desc))
+           (cap-mask (fe/mirmod-cap-mask m))
+           (hash-bytes (fe/mirmod-schema-hash-bytes m))
+           (text (mir/compiledmodule-text cm))
+           (text-size (len text))
+           (ro (build-full-rodata profile desc (mir/compiledmodule-cstrs cm)))
+           (rodata-raw (car ro))
+           (cstr-offs (cdr ro))
+           (rodata-size (len rodata-raw))
+           (vtable (vtable-bytes cap-mask hash-bytes desc-len))
+           (has-rrow (mir/compiledmodule-has-render-row cm))
+           (has-mig (mir/compiledmodule-has-migrate cm))
+           (exts (mir/compiledmodule-ext-syms cm))
+           (header-size 32)
+           (lc-size 440)
+           (file-off-cmds-end (+ header-size lc-size))
+           (text-off (+ file-off-cmds-end (align-pad file-off-cmds-end 16)))
+           (rodata-off (+ text-off text-size))
+           (vtable-off (+ (+ rodata-off rodata-size) (align-pad (+ rodata-off rodata-size) 8)))
+           (vtable-size 72)
+           (rodata-addr text-size)
+           (vtable-addr (- vtable-off text-off))
+           (seg-span (- (+ vtable-off vtable-size) text-off))
+           ;; Build local symbols: init(0), update(1), view(2), schema_desc(3),
+           ;; optional render_row, optional migrate, then cstrs.
+           (base-locals (list (make-mcsym (cat "_" (cat sym-prefix "_init")) 1 (mir/compiledmodule-off-init cm))
+                              (make-mcsym (cat "_" (cat sym-prefix "_update")) 1 (mir/compiledmodule-off-update cm))
+                              (make-mcsym (cat "_" (cat sym-prefix "_view")) 1 (mir/compiledmodule-off-view cm))
+                              (make-mcsym (cat "_" (cat sym-prefix "_schema_desc")) 2 (+ rodata-addr 4))))
+           (rrow-sym-idx 4)
+           (locals1 (if has-rrow
+                      (append base-locals (list (make-mcsym (cat "_" (cat sym-prefix "_render_row"))
+                                                            1 (mir/compiledmodule-off-render-row cm))))
+                      base-locals))
+           (mig-sym-idx (len locals1))
+           (locals2 (if has-mig
+                      (append locals1 (list (make-mcsym (cat "_" (cat sym-prefix "_migrate"))
+                                                        1 (mir/compiledmodule-off-migrate cm))))
+                      locals1))
+           (cstr-base (len locals2))
+           (locals-all (append locals2 (macho-cstr-syms sym-prefix rodata-addr cstr-offs nil)))
+           (nlocal (len locals-all))
+           (pexts (list (make-mcsym (cat "_" (cat sym-prefix "_get_vtable")) 1 (mir/compiledmodule-off-getter cm))
+                        (make-mcsym (cat "_" (cat sym-prefix "_surface_profile")) 2 rodata-addr)
+                        (make-mcsym (cat "_" (cat sym-prefix "_vtable")) 3 vtable-addr)))
+           (vtable-sym-idx (+ nlocal 2))
+           (nextdef 3)
+           (undef-base (+ nlocal nextdef))
+           (undefs (macho-undef-syms exts nil))
+           (nundef (len undefs))
+           (nsyms (+ nlocal (+ nextdef nundef)))
+           ;; Relocations: getter PAGE21/PAGEOFF12 + all TextRelocs.
+           (off-get (mir/compiledmodule-off-getter cm))
+           (getter-rels (list (macho-reloc (+ off-get 4) vtable-sym-idx nil 2 t 4)
+                              (macho-reloc off-get vtable-sym-idx t 2 t 3)))
+           (trel-list (macho-full-text-relocs (mir/compiledmodule-relocs cm) cstr-base undef-base getter-rels))
+           (text-nreloc (len trel-list))
+           (text-rel-bytes (bytes-concat trel-list))
+           (vt-rels0 (list (macho-reloc 48 2 nil 3 t 0)
+                           (macho-reloc 40 1 nil 3 t 0)
+                           (macho-reloc 32 0 nil 3 t 0)
+                           (macho-reloc 16 3 nil 3 t 0)))
+           (vt-rels1 (if has-rrow (cons (macho-reloc 56 rrow-sym-idx nil 3 t 0) vt-rels0) vt-rels0))
+           (vt-rels2 (if has-mig (cons (macho-reloc 64 mig-sym-idx nil 3 t 0) vt-rels1) vt-rels1))
+           (vt-nreloc (len vt-rels2))
+           (vt-rel-bytes (bytes-concat vt-rels2))
+           (text-reloff (+ vtable-off vtable-size))
+           (vtable-reloff (+ text-reloff (* text-nreloc 8)))
+           (symoff (+ vtable-reloff (* vt-nreloc 8)))
+           (stroff (+ symoff (* nsyms 16)))
+           ;; Serialize symbol table + string table.
+           (st0 (strtab-init))
+           (lb (macho-syms-to-nlist locals-all (n-sect) st0 ""))
+           (pb (macho-syms-to-nlist pexts (n-sect-pext) (cdr lb) ""))
+           (ub (macho-syms-to-nlist undefs 1 (cdr pb) ""))
+           (strtab-bytes (car (cdr ub)))
+           (strsz (len strtab-bytes))
+           (sec-text (macho-section-hdr "__text" "__TEXT" 0 text-size text-off 2
+                                        text-reloff text-nreloc
+                                        (fxor (s-attr-pure-instructions) (s-attr-some-instructions))))
+           (sec-const (macho-section-hdr "__const" "__TEXT" rodata-addr rodata-size rodata-off 2 0 0 0))
+           (sec-datac (macho-section-hdr "__const" "__DATA_CONST" vtable-addr vtable-size vtable-off 3
+                                         vtable-reloff vt-nreloc 0))
+           (seg-fixed (cat (le32 (lc-segment-64)) (le32 (+ 72 240)) (macho-pad16 "")
+                           (le64 0) (le64 seg-span) (le64 text-off) (le64 seg-span)
+                           (le32 7) (le32 7) (le32 3) (le32 0)))
+           (lc-segment (cat seg-fixed (cat sec-text (cat sec-const sec-datac))))
+           (image (bytes-concat
+                    (list (macho-header 4 lc-size)
+                          lc-segment
+                          (macho-lc-build-version)
+                          (macho-lc-symtab symoff nsyms stroff strsz)
+                          (macho-lc-dysymtab nlocal nextdef nundef)
+                          (zeros (align-pad file-off-cmds-end 16))
+                          text rodata-raw
+                          (zeros (align-pad (+ rodata-off rodata-size) 8))
+                          vtable text-rel-bytes vt-rel-bytes
+                          (car lb) (car pb) (car ub) strtab-bytes))))
+      (AotArm64Ok image)))
+
+  ;; Build ELF64 local cstr symbols in .rodata.
+  (def- elf-cstr-syms ((sym-prefix str) (offs (list (pair i64 i64)))
+                       (cs (list mir/CstrEntry)) (acc (list ElfSym))) -> (list ElfSym)
+    (if (null offs)
+      (reverse acc)
+      (let* ((p0 (car offs))
+             (c0 (car cs))
+             (nm (cat ".L_" (cat sym-prefix (cat "_cstr_" (str (car p0)))))))
+        (elf-cstr-syms sym-prefix (cdr offs) (cdr cs)
+                       (cons (make-elfsym nm (stb-local) (stt-object) (stv-default)
+                                          (shidx-rodata) (cdr p0) (+ (len (mir/cstrentry-bytes c0)) 1))
+                             acc)))))
+
+  ;; Build ELF64 undefined external function symbols.
+  (def- elf-undef-syms ((exts (list str)) (acc (list ElfSym))) -> (list ElfSym)
+    (if (null exts)
+      (reverse acc)
+      (elf-undef-syms (cdr exts)
+                      (cons (make-elfsym (car exts) (stb-global) (stt-func) (stv-default) 0 0 0) acc))))
+
+  ;; Emit ELF64 .rela.text entries for CompiledModule.
+  (def- elf-full-rela-text ((rs (list mir/TextReloc)) (cstr-base i64)
+                            (undef-base i64) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (rec (match r
+                    ((mir/TRCallExt o s) (elf-rela o (+ undef-base s) 283 0))
+                    ((mir/TRAdrpCstr o c) (elf-rela o (+ cstr-base c) (r-aarch64-adr-prel-pg-hi21) 0))
+                    ((mir/TRAddCstr o c) (elf-rela o (+ cstr-base c) (r-aarch64-add-abs-lo12-nc) 0)))))
+        (elf-full-rela-text (cdr rs) cstr-base undef-base (cons rec acc)))))
+
+  ;; Emit ELF64 aarch64 object for any CompiledModule.
+  (def- emit-elf-full ((m fe/MirMod) (cm mir/CompiledModule)
+                       (sym-prefix str) (profile i64)) -> AotArm64Result
+    (let* ((desc (fe/mirmod-schema-desc m))
+           (desc-len (len desc))
+           (schema-sz (if (= desc-len 0) 1 desc-len))
+           (cap-mask (fe/mirmod-cap-mask m))
+           (hash-bytes (fe/mirmod-schema-hash-bytes m))
+           (text (mir/compiledmodule-text cm))
+           (text-size (len text))
+           (ro (build-full-rodata profile desc (mir/compiledmodule-cstrs cm)))
+           (rodata-raw (car ro))
+           (cstr-offs (cdr ro))
+           (rodata-size (len rodata-raw))
+           (vtable (vtable-bytes cap-mask hash-bytes desc-len))
+           (vtable-size 72)
+           (has-rrow (mir/compiledmodule-has-render-row cm))
+           (has-mig (mir/compiledmodule-has-migrate cm))
+           (exts (mir/compiledmodule-ext-syms cm))
+           (off-get (mir/compiledmodule-off-getter cm))
+           ;; Local symbols (preceded by null sym at index 0 -> 1-based indices below):
+           ;;   1..3 section syms, 4 init, 5 update, 6 view, 7 schema_desc, 8 vtable_local
+           (loc0 (list (make-elfsym "" (stb-local) (stt-section) (stv-default) (shidx-text) 0 0)
+                       (make-elfsym "" (stb-local) (stt-section) (stv-default) (shidx-rodata) 0 0)
+                       (make-elfsym "" (stb-local) (stt-section) (stv-default) (shidx-datarelro) 0 0)
+                       (make-elfsym (cat sym-prefix "_init") (stb-local) (stt-func) (stv-default)
+                                    (shidx-text) (mir/compiledmodule-off-init cm) 4)
+                       (make-elfsym (cat sym-prefix "_update") (stb-local) (stt-func) (stv-default)
+                                    (shidx-text) (mir/compiledmodule-off-update cm) 4)
+                       (make-elfsym (cat sym-prefix "_view") (stb-local) (stt-func) (stv-default)
+                                    (shidx-text) (mir/compiledmodule-off-view cm) 4)
+                       (make-elfsym (cat sym-prefix "_schema_desc") (stb-local) (stt-object) (stv-default)
+                                    (shidx-rodata) 4 schema-sz)
+                       (make-elfsym (cat sym-prefix "_vtable_local") (stb-local) (stt-object) (stv-default)
+                                    (shidx-datarelro) 0 72)))
+           (rrow-idx 9)
+           (loc1 (if has-rrow
+                   (append loc0 (list (make-elfsym (cat sym-prefix "_render_row") (stb-local) (stt-func)
+                                                   (stv-default) (shidx-text)
+                                                   (mir/compiledmodule-off-render-row cm) 4)))
+                   loc0))
+           (mig-idx (+ 1 (len loc1)))
+           (loc2 (if has-mig
+                   (append loc1 (list (make-elfsym (cat sym-prefix "_migrate") (stb-local) (stt-func)
+                                                   (stv-default) (shidx-text)
+                                                   (mir/compiledmodule-off-migrate cm) 4)))
+                   loc1))
+           (cstr-base (+ 1 (len loc2)))
+           (loc-all (append loc2 (elf-cstr-syms sym-prefix cstr-offs (mir/compiledmodule-cstrs cm) nil)))
+           (nlocal (+ 1 (len loc-all)))
+           (globs (list (make-elfsym (cat sym-prefix "_get_vtable") (stb-global) (stt-func)
+                                     (stv-hidden) (shidx-text) off-get 12)
+                        (make-elfsym (cat sym-prefix "_surface_profile") (stb-global) (stt-object)
+                                     (stv-hidden) (shidx-rodata) 0 4)
+                        (make-elfsym (cat sym-prefix "_vtable") (stb-global) (stt-object)
+                                     (stv-hidden) (shidx-datarelro) 0 72)))
+           (undef-base (+ nlocal 3))
+           (all-syms (append loc-all (append globs (elf-undef-syms exts nil))))
+           (st0 (strtab-init))
+           (sb (elf-build-symtab all-syms st0 (elf-sym 0 0 0 0 0 0 0)))
+           (symtab-bytes (car sb))
+           (strtab-bytes (car (cdr sb)))
+           (symtab-size (len symtab-bytes))
+           (strtab-size (len strtab-bytes))
+           ;; Relocations
+           (gt-rel (list (elf-rela off-get 8 (r-aarch64-adr-prel-pg-hi21) 0)
+                         (elf-rela (+ off-get 4) 8 (r-aarch64-add-abs-lo12-nc) 0)))
+           (relatext (bytes-concat (elf-full-rela-text (mir/compiledmodule-relocs cm) cstr-base undef-base gt-rel)))
+           (relatext-size (len relatext))
+           (rd0 (list (elf-rela 16 7 (r-aarch64-abs64) 0)
+                      (elf-rela 32 4 (r-aarch64-abs64) 0)
+                      (elf-rela 40 5 (r-aarch64-abs64) 0)
+                      (elf-rela 48 6 (r-aarch64-abs64) 0)))
+           (rd1 (if has-rrow (append rd0 (list (elf-rela 56 rrow-idx (r-aarch64-abs64) 0))) rd0))
+           (rd2 (if has-mig (append rd1 (list (elf-rela 64 mig-idx (r-aarch64-abs64) 0))) rd1))
+           (reladata (bytes-concat rd2))
+           (reladata-size (len reladata))
+           ;; File offsets
+           (text-off 64)
+           (rodata-off (+ text-off text-size))
+           (datarelro-off (+ (+ rodata-off rodata-size) (align-pad (+ rodata-off rodata-size) 8)))
+           (notestack-off (+ datarelro-off vtable-size))
+           (shstr (shstrtab-bytes))
+           (shstr-size (len shstr))
+           (symtab-off (+ notestack-off (align-pad notestack-off 8)))
+           (strtab-off (+ symtab-off symtab-size))
+           (relatext-off (+ strtab-off (+ strtab-size (align-pad (+ strtab-off strtab-size) 8))))
+           (reladata-off (+ relatext-off relatext-size))
+           (shstr-off (+ reladata-off reladata-size))
+           (shoff (+ shstr-off (+ shstr-size (align-pad (+ shstr-off shstr-size) 8))))
+           (sht (bytes-concat
+                  (list (elf-shdr 0 (sht-null) 0 0 0 0 0 0 0 0)
+                        (elf-shdr (shstrtab-off-text) (sht-progbits) (fxor (shf-alloc) (shf-execinstr))
+                                  0 text-off text-size 0 0 4 0)
+                        (elf-shdr (shstrtab-off-rodata) (sht-progbits) (shf-alloc)
+                                  0 rodata-off rodata-size 0 0 4 0)
+                        (elf-shdr (shstrtab-off-datarelro) (sht-progbits) (fxor (shf-alloc) (shf-write))
+                                  0 datarelro-off vtable-size 0 0 8 0)
+                        (elf-shdr (shstrtab-off-notestack) (sht-progbits) 0 0 notestack-off 0 0 0 1 0)
+                        (elf-shdr (shstrtab-off-relatext) (sht-rela) 0 0 relatext-off relatext-size
+                                  (shidx-symtab) (shidx-text) 8 24)
+                        (elf-shdr (shstrtab-off-reladata) (sht-rela) 0 0 reladata-off reladata-size
+                                  (shidx-symtab) (shidx-datarelro) 8 24)
+                        (elf-shdr (shstrtab-off-symtab) (sht-symtab) 0 0 symtab-off symtab-size
+                                  (shidx-strtab) nlocal 8 24)
+                        (elf-shdr (shstrtab-off-strtab) (sht-strtab) 0 0 strtab-off strtab-size 0 0 1 0)
+                        (elf-shdr (shstrtab-off-shstrtab) (sht-strtab) 0 0 shstr-off shstr-size 0 0 1 0))))
+           (image (bytes-concat
+                    (list (elf-header shoff 10 9)
+                          text rodata-raw
+                          (zeros (align-pad (+ rodata-off rodata-size) 8))
+                          vtable
+                          (zeros (align-pad notestack-off 8))
+                          symtab-bytes strtab-bytes
+                          (zeros (align-pad (+ strtab-off strtab-size) 8))
+                          relatext reladata shstr
+                          (zeros (align-pad (+ shstr-off shstr-size) 8))
+                          sht))))
+      (AotArm64Ok image)))
+
+  ;; Second-stage emit: trivial modules keep Milestone 1 byte-exact fast path;
+  ;; full MIR modules lower through aot_arm64_mir.aln into Mach-O or ELF64.
   (def- emit-obj-after-check ((m fe/MirMod) (sym-prefix str)
                               (target AotArm64Target) (profile i64)) -> AotArm64Result
     (match (validate-mir-mod m)
       ((res/Err msg) (AotArm64Err (p/AM-ERR-VERIFY) msg))
       ((res/Ok _)
-       (if (target-is-ios? target)
-         (emit-macho m sym-prefix profile)
-         (emit-elf m sym-prefix profile)))))
+       (if (mir/mir-is-trivial? m)
+         (if (target-is-ios? target)
+           (emit-macho m sym-prefix profile)
+           (emit-elf m sym-prefix profile))
+         (match (mir/compile-mir-to-arm64 m)
+           ((res/Err ep) (AotArm64Err (car ep) (cdr ep)))
+           ((res/Ok cm)
+            (if (target-is-ios? target)
+              (emit-macho-full m cm sym-prefix profile)
+              (emit-elf-full m cm sym-prefix profile))))))))
 
   ;; Compile source through fe.aln, then emit the relocatable object.
   (def aot-arm64-compile-src ((src str) (sym-prefix str)

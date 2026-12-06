@@ -1,0 +1,3153 @@
+// [Alien pure view (rust) | 82 fns, 0 structs | 4 effectful]
+// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
+// panics past the i128 range, and an integer literal outside it is a compile error.
+pub type AlienInt = i128;
+pub fn al_int_add(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_add(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_sub(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_sub(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_mul(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,
+// as Alien raises a type error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlienNum {
+    Int(AlienInt),
+    F64(f64),
+}
+impl From<i32> for AlienNum {
+    fn from(x: i32) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i64> for AlienNum {
+    fn from(x: i64) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i128> for AlienNum {
+    fn from(x: i128) -> Self {
+        AlienNum::Int(x)
+    }
+}
+impl From<f64> for AlienNum {
+    fn from(x: f64) -> Self {
+        AlienNum::F64(x)
+    }
+}
+impl PartialOrd for AlienNum {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        match (self, o) {
+            (AlienNum::Int(a), AlienNum::Int(b)) => a.partial_cmp(b),
+            (AlienNum::F64(a), AlienNum::F64(b)) => a.partial_cmp(b),
+            _ => panic!("Alien num comparison: cannot mix int and f64"),
+        }
+    }
+}
+impl std::fmt::Display for AlienNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AlienNum::Int(v) => write!(f, "{}", v),
+            AlienNum::F64(v) => write!(f, "{:?}", v),
+        }
+    }
+}
+pub fn al_num_from<T: Into<AlienNum>>(x: T) -> AlienNum {
+    x.into()
+}
+pub fn al_num_arith(a: AlienNum, b: AlienNum, op: char) -> AlienNum {
+    match (a, b) {
+        (AlienNum::Int(x), AlienNum::Int(y)) => AlienNum::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),
+        (AlienNum::F64(x), AlienNum::F64(y)) => AlienNum::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),
+        _ => panic!("Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)"),
+    }
+}
+pub fn al_num_add(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '+')
+}
+impl std::ops::Add for AlienNum {
+    type Output = AlienNum;
+    fn add(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '+')
+    }
+}
+pub fn al_num_sub(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '-')
+}
+impl std::ops::Sub for AlienNum {
+    type Output = AlienNum;
+    fn sub(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '-')
+    }
+}
+pub fn al_num_mul(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '*')
+}
+impl std::ops::Mul for AlienNum {
+    type Output = AlienNum;
+    fn mul(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '*')
+    }
+}
+
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Return true when `x` is a fixnum integer (not a float or BigInt).
+// local
+fn xav_a64_fx_p(x: Val) -> bool {
+    fixnump(x)
+}
+
+/// Return true when `r` is a valid AArch64 register index in `0..31`.
+// local
+fn xav_a64_reg31_p(r: Val) -> bool {
+    (if al_truthy(&(fixnump(r))) { ((r >= 0) && (r <= 31)) } else { None })
+}
+
+/// Return true when `r` is a valid non-SP/XZR GPR index in `0..30`.
+// local
+fn xav_a64_gpr30_p(r: Val) -> bool {
+    (if al_truthy(&(fixnump(r))) { ((r >= 0) && (r <= 30)) } else { None })
+}
+
+/// Return true when `cc` is a valid ARMv8 condition code string.
+// local
+fn xav_a64_cc_p(cc: Val) -> bool {
+    (
+        stringp(cc) &&
+        (
+            (cc == "eq") ||
+            (
+                (cc == "e") ||
+                (
+                    (cc == "ne") ||
+                    (
+                        (cc == "cs") ||
+                        (
+                            (cc == "hs") ||
+                            (
+                                (cc == "ae") ||
+                                (
+                                    (cc == "cc") ||
+                                    (
+                                        (cc == "lo") ||
+                                        (
+                                            (cc == "b") ||
+                                            (
+                                                (cc == "mi") ||
+                                                (
+                                                    (cc == "s") ||
+                                                    (
+                                                        (cc == "pl") ||
+                                                        (
+                                                            (cc == "ns") ||
+                                                            (
+                                                                (cc == "vs") ||
+                                                                (
+                                                                    (cc == "o") ||
+                                                                    (
+                                                                        (cc == "vc") ||
+                                                                        (
+                                                                            (cc == "no") ||
+                                                                            (
+                                                                                (cc == "hi") ||
+                                                                                (
+                                                                                    (cc == "a") ||
+                                                                                    (
+                                                                                        (cc == "ls") ||
+                                                                                        (
+                                                                                            (cc == "be") ||
+                                                                                            (
+                                                                                                (cc == "ge") ||
+                                                                                                (
+                                                                                                    (cc == "lt") ||
+                                                                                                    ((cc == "l") || ((cc == "gt") || ((cc == "g") || ((cc == "le") || (cc == "al")))))
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Return true when `op` is a forbidden privileged, exception, system-register, PAC/BTI, or cache-maintenance mnemonic.
+pub fn xav_a64_priv_op_p(op: Val) -> bool {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("svc") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("eret") || __xar_case_k == sym("msr") || __xar_case_k == sym("mrs") || __xar_case_k == sym("msr-tpidr") || __xar_case_k == sym("mrs-tpidr") || __xar_case_k == sym("mrs-ctr-el0") || __xar_case_k == sym("mrs-cntvct") || __xar_case_k == sym("dc-cvau") || __xar_case_k == sym("dc-zva") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("ic-iallu") || __xar_case_k == sym("sys") || __xar_case_k == sym("sysl") || __xar_case_k == sym("at") || __xar_case_k == sym("tlbi") || __xar_case_k == sym("paciasp") || __xar_case_k == sym("autiasp") || __xar_case_k == sym("pacibsp") || __xar_case_k == sym("autibsp") || __xar_case_k == sym("pacia") || __xar_case_k == sym("autia") || __xar_case_k == sym("pacib") || __xar_case_k == sym("autib") || __xar_case_k == sym("bti") || __xar_case_k == sym("retaa") || __xar_case_k == sym("retab") || __xar_case_k == sym("braa") || __xar_case_k == sym("brab") || __xar_case_k == sym("blraa") || __xar_case_k == sym("blrab") || __xar_case_k == sym("xpaclri") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Return true when `arr` is an encodable NEON arrangement for vector opcode `op`.
+// local
+fn xav_a64_v_arr_p(op: Val, arr: Val) -> bool {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
+        (al_eq(arr, sym("s2")) || (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2"))))
+    } else if __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") {
+        (
+            al_eq(arr, sym("b8")) ||
+            (
+                al_eq(arr, sym("b16")) ||
+                (
+                    al_eq(arr, sym("h4")) ||
+                    (al_eq(arr, sym("h8")) || (al_eq(arr, sym("s2")) || al_eq(arr, sym("s4"))))
+                )
+            )
+        )
+    } else if __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") {
+        (
+            al_eq(arr, sym("b8")) ||
+            (
+                al_eq(arr, sym("b16")) ||
+                (al_eq(arr, sym("h4")) || (al_eq(arr, sym("h8")) || al_eq(arr, sym("s4"))))
+            )
+        )
+    } else if __xar_case_k == sym("v-orr") {
+        (al_eq(arr, sym("b8")) || al_eq(arr, sym("b16")))
+    } else {
+        (
+            al_eq(arr, sym("b8")) ||
+            (
+                al_eq(arr, sym("b16")) ||
+                (
+                    al_eq(arr, sym("h4")) ||
+                    (
+                        al_eq(arr, sym("h8")) ||
+                        (al_eq(arr, sym("s2")) || (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2"))))
+                    )
+                )
+            )
+        )
+    }
+}
+
+/// Return the element bit-width for a NEON arrangement symbol, or 0 if invalid.
+// local
+fn xav_a64_v_ebits(arr: Val) -> i64 {
+    let __xar_case_k = arr;
+    if __xar_case_k == sym("b8") || __xar_case_k == sym("b16") {
+        8
+    } else if __xar_case_k == sym("h4") || __xar_case_k == sym("h8") {
+        16
+    } else if __xar_case_k == sym("s2") || __xar_case_k == sym("s4") {
+        32
+    } else if __xar_case_k == sym("d2") {
+        64
+    } else {
+        0
+    }
+}
+
+/// Return true when `idx` is a valid lane index for `ebits`-bit elements inside a 128-bit NEON register.
+// local
+fn xav_a64_v_lane_p(ebits: i64, idx: Val) -> bool {
+    if al_truthy(&(fixnump(idx))) {
+        (
+            (idx >= 0) &&
+            (idx <= {
+                match ebits {
+                    8 => {
+                        15
+                    }
+                    16 => {
+                        7
+                    }
+                    32 => {
+                        3
+                    }
+                    64 => {
+                        1
+                    }
+                    _ => {
+                        -1
+                    }
+                }
+            })
+        )
+    } else {
+        None
+    }
+}
+
+/// Return scaled byte alignment for a scaled AArch64 load/store mnemonic.
+// local
+fn xav_a64_mem_scale(op: Val) -> i64 {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("str-d") {
+        8
+    } else if __xar_case_k == sym("ldr-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("str-s") {
+        4
+    } else if __xar_case_k == sym("ldr-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("ldrsh-x") {
+        2
+    } else if __xar_case_k == sym("ldr-q") || __xar_case_k == sym("str-q") {
+        16
+    } else {
+        1
+    }
+}
+
+/// Validate operands for AArch64 instruction group 1 (ALU, bitfield, select, scalar/vector memory).
+// local
+fn xav_a64_chk_inst_g1(ins: Vec<Val>, fn_name: String, idx: i64, op: Val) -> String {
+    let n = xav_list_len(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("lbl") {
+        if ((n == 2) && (!(nth(1, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid lbl")
+        }
+    } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movk") || __xar_case_k == sym("movn") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 65535) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 3)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid movw operand")
+        }
+    } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("tst-r") {
+        if ((n == 3) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid 2-reg operand")
+        }
+    } else if __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            (!(nth(1, ins) == nth(2, ins))) &&
+            (!(nth(1, ins) == nth(3, ins)))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid stlxr operand")
+        }
+    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su1") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid 3-reg operand")
+        }
+    } else if __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= 0) &&
+            (nth(4, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid shifted 3-reg operand")
+        }
+    } else if __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid shifted cmp/tst operand")
+        }
+    } else if __xar_case_k == sym("msub") || __xar_case_k == sym("madd") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fmsub-s") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(4, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid 4-reg operand")
+        }
+    } else if __xar_case_k == sym("add-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("subs-i12") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 4095)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid imm12 operand")
+        }
+    } else if __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") {
+        if ((n == 3) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 4095)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid cmp-i operand")
+        }
+    } else if __xar_case_k == sym("ccmp-i") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 31) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 15) &&
+            al_truthy(&(xav_a64_cc_p(nth(4, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid ccmp-i operand")
+        }
+    } else if __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") {
+        let lim = (if al_eq(op, sym("ror-i32")) { 31 } else { 63 });
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= lim)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid rotate operand")
+        }
+    } else if __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_gpr30_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 63) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= 0) &&
+            (nth(4, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid logical bitmask operand (rd=31 writes sp)")
+        }
+    } else if __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 63) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= 0) &&
+            (nth(4, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid bitfield operand")
+        }
+    } else if __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 63) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid tst-bm operand")
+        }
+    } else if __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_cc_p(nth(4, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid csel operand")
+        }
+    } else if __xar_case_k == sym("cset") {
+        if ((n == 3) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_cc_p(nth(2, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid cset operand")
+        }
+    } else {
+        xav_a64_chk_inst_g2(ins, fn_name, idx, op, n)
+    }
+}
+
+/// Validate operands for AArch64 instruction group 2 (loads/stores, pairs, branches, barriers, NEON).
+// local
+fn xav_a64_chk_inst_g2(ins: Vec<Val>, fn_name: String, idx: i64, op: Val, n: i64) -> String {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldur-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("stur-q") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= -256) &&
+            (nth(3, ins) <= 255)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid unscaled mem simm9 operand")
+        }
+    } else if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("str-q") {
+        let sc = xav_a64_mem_scale(op);
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= al_wrap((4095 * sc))) &&
+            (al_mod(nth(3, ins), sc) == 0)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid scaled mem operand")
+        }
+    } else if __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("str-rq") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            ((nth(4, ins) == 0) || (nth(4, ins) == 1))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid reg-offset mem operand")
+        }
+    } else if __xar_case_k == sym("stp-pre") {
+        if (!((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= -64) &&
+            (nth(4, ins) <= 63))) {
+            concat(fn_name, "@", idx.to_string(), ": invalid stp-pre operand")
+        } else if (!(nth(3, ins) == 31)) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden stp-pre writeback on non-sp base x", (nth(3, ins)).to_string())
+        } else {
+            ""
+        }
+    } else if __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= -64) &&
+            (nth(4, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid stp pair operand")
+        }
+    } else if __xar_case_k == sym("ldp-post") {
+        if (!((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            (!(nth(1, ins) == nth(2, ins))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= -64) &&
+            (nth(4, ins) <= 63))) {
+            concat(fn_name, "@", idx.to_string(), ": invalid ldp-post operand")
+        } else if (!(nth(3, ins) == 31)) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden ldp-post writeback on non-sp base x", (nth(3, ins)).to_string())
+        } else {
+            ""
+        }
+    } else if __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            (!(nth(1, ins) == nth(2, ins))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= -64) &&
+            (nth(4, ins) <= 63)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid ldp pair operand")
+        }
+    } else if __xar_case_k == sym("b") || __xar_case_k == sym("bl") {
+        if ((n == 2) && (!(nth(1, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": missing branch target")
+        }
+    } else if __xar_case_k == sym("bcond") {
+        if ((n == 3) && al_truthy(&(xav_a64_cc_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid bcond operand")
+        }
+    } else if __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
+        if ((n == 3) && al_truthy(&(xav_a64_gpr30_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid cbz/cbnz operand")
+        }
+    } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_gpr30_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(2, ins)))) &&
+            (nth(2, ins) >= 0) &&
+            (nth(2, ins) <= 63) &&
+            (!(nth(3, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid tbz/tbnz operand")
+        }
+    } else if __xar_case_k == sym("adr-lbl") {
+        if ((n == 3) && al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid adr-lbl operand")
+        }
+    } else if __xar_case_k == sym("adr-lbl-add") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_gpr30_p(nth(1, ins)))) &&
+            (!(nth(2, ins)).is_none()) &&
+            al_truthy(&(xav_a64_fx_p(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 7)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid adr-lbl-add operand")
+        }
+    } else if __xar_case_k == sym("adr-ldr-x") {
+        if ((n == 3) && al_truthy(&(xav_a64_gpr30_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid adr-ldr-x operand")
+        }
+    } else if __xar_case_k == sym("adr-str-x") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_gpr30_p(nth(2, ins)))) &&
+            (!(nth(1, ins) == nth(2, ins))) &&
+            (!(nth(3, ins)).is_none())) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid adr-str-x operand")
+        }
+    } else if __xar_case_k == sym("br") || __xar_case_k == sym("blr") {
+        if ((n == 2) && al_truthy(&(xav_a64_gpr30_p(nth(1, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid indirect branch operand")
+        }
+    } else if __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") {
+        if (n == 1) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": unexpected operand on nullary op")
+        }
+    } else if __xar_case_k == sym("brk") {
+        if ((n == 2) && al_truthy(&(xav_a64_fx_p(nth(1, ins)))) && (nth(1, ins) == 0)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid brk immediate")
+        }
+    } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_v_arr_p(op, nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(4, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON 3-reg operand")
+        }
+    } else if __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256su0") {
+        if ((n == 3) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON 2-reg operand")
+        }
+    } else if __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-dup-gpr") {
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_v_arr_p(op, nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON 2-reg-arr operand")
+        }
+    } else if __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_v_arr_p(op, nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_fx_p(nth(4, ins)))) &&
+            (nth(4, ins) >= 1) &&
+            (nth(4, ins) <= xav_a64_v_ebits(nth(1, ins)))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON shift operand")
+        }
+    } else if __xar_case_k == sym("v-dup-elt") {
+        if ((n == 5) &&
+            al_truthy(&(xav_a64_v_arr_p(op, nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(3, ins)))) &&
+            al_truthy(&(xav_a64_v_lane_p(xav_a64_v_ebits(nth(1, ins)), nth(4, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON dup-elt operand")
+        }
+    } else if __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") {
+        let eb = {
+            let __xar_case_k_2 = op;
+            if __xar_case_k_2 == sym("v-umov-b") || __xar_case_k_2 == sym("v-smov-b") {
+                8
+            } else if __xar_case_k_2 == sym("v-umov-h") || __xar_case_k_2 == sym("v-smov-h") {
+                16
+            } else if __xar_case_k_2 == sym("v-dup-s") || __xar_case_k_2 == sym("v-umov-s") || __xar_case_k_2 == sym("v-smov-s") {
+                32
+            } else {
+                64
+            }
+        };
+        if ((n == 4) &&
+            al_truthy(&(xav_a64_reg31_p(nth(1, ins)))) &&
+            al_truthy(&(xav_a64_reg31_p(nth(2, ins)))) &&
+            al_truthy(&(xav_a64_v_lane_p(eb, nth(3, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON lane operand")
+        }
+    } else if __xar_case_k == sym("v-movi0") {
+        if ((n == 2) && al_truthy(&(xav_a64_reg31_p(nth(1, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid NEON movi0 operand")
+        }
+    } else {
+        concat(fn_name, "@", idx.to_string(), ": unknown or disallowed AArch64 opcode: ", op.to_string())
+    }
+}
+
+/// Validate one symbolic AArch64 instruction for privileged opcodes, standalone `brk`, and operand legality.
+pub fn xav_a64_check_inst_op(ins: Val, fn_name: String, idx: i64, prev_trap_bl: bool) -> String {
+    if (!pairp(ins)) {
+        concat(fn_name, "@", idx.to_string(), ": non-list AArch64 instruction")
+    } else if al_truthy(&(xav_a64_priv_op_p(head(ins)))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction: ", head(ins).to_string())
+    } else if (al_eq(head(ins), sym("brk")) && (!al_truthy(&(prev_trap_bl)))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden standalone brk instruction outside trap stub")
+    } else {
+        xav_a64_chk_inst_g1(ins, fn_name, idx, head(ins))
+    }
+}
+
+/// Return true when `lbl` names an intra-function local block or trampoline label.
+pub fn xav_a64_local_lbl_p(lbl: Val) -> bool {
+    if al_truthy(&(fixnump(lbl))) {
+        true
+    } else if (!stringp(lbl)) {
+        None
+    } else if ((lbl.len() >= 2) && al_truthy(&(string_eq_at(lbl, 0, ".L")))) {
+        true
+    } else if ((lbl.len() >= 5) &&
+        (al_truthy(&(string_eq_at(lbl, 0, "xjta_"))) ||
+            al_truthy(&(string_eq_at(lbl, 0, "xjtd_"))) ||
+            al_truthy(&(string_eq_at(lbl, 0, "xjtb_"))))) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Return true when `lbl` names a static data/table/closure object that must never be jumped or called directly.
+// local
+fn xav_a64_data_lbl_p(lbl: Val) -> bool {
+    if (!stringp(lbl)) {
+        None
+    } else {
+        al_or(
+            xav_str_starts_with_p(lbl, "xjtbl_"),
+            || al_or(
+                xav_str_starts_with_p(lbl, "xstr_"),
+                || al_or(
+                    xav_str_starts_with_p(lbl, "xraw_"),
+                    || al_or(
+                        xav_str_starts_with_p(lbl, "xglb_"),
+                        || al_or(
+                            xav_str_starts_with_p(lbl, "xbig_"),
+                            || al_or(
+                                xav_str_starts_with_p(lbl, "xsym_"),
+                                || al_or(
+                                    xav_str_starts_with_p(lbl, "xquo_"),
+                                    || al_or(
+                                        xav_str_starts_with_p(lbl, "xf64_"),
+                                        || al_or(
+                                            xav_str_starts_with_p(lbl, "xclo_"),
+                                            || al_or(
+                                                xav_str_starts_with_p(lbl, "xrt_"),
+                                                || al_or(xav_str_starts_with_p(lbl, "rt_clo_"), || xav_str_starts_with_p(lbl, "rt_acr_clo_"))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+}
+
+/// Return true when `lbl` is a noreturn runtime trap or unwind label (never wildcarding `rt_sb_`, since
+/// `rt_sandbox_tick` and `rt_sb_chk_cap` return normally).
+pub fn xav_a64_trap_lbl_p(lbl: Val) -> bool {
+    if stringp(lbl) {
+        al_or(
+            xav_trap_label_p(lbl),
+            || al_or(
+                xav_str_starts_with_p(lbl, "rt_err_"),
+                || (
+                    (lbl == "rt_sb_stack_err") ||
+                    (
+                        (lbl == "rt_sb_cap_err") ||
+                        (
+                            (lbl == "rt_sandbox_fuel_err") ||
+                            (
+                                (lbl == "rt_prim_oob") ||
+                                (
+                                    (lbl == "rt_div_zero") ||
+                                    (
+                                        (lbl == "rt_fx_ovf") ||
+                                        (
+                                            (lbl == "rt_type_err") ||
+                                            (
+                                                (lbl == "rt_gc_oom") ||
+                                                (
+                                                    (lbl == "rt_fatal_str") ||
+                                                    (
+                                                        (lbl == "rt_bad_ret") ||
+                                                        ((lbl == "rt_error") || ((lbl == "rt_b_error") || (lbl == "rt_unwind_return")))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies.
+pub fn xav_a64_target_policy_err(tgt: Val, fn_entries: XaiStrSet, strict_p: bool, fn_name: String, idx: i64) -> String {
+    if (!stringp(tgt)) {
+        concat(fn_name, "@", idx.to_string(), ": invalid non-string external target: ", tgt.to_string())
+    } else if al_truthy(&(xav_a64_data_lbl_p(tgt))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden transfer to data/closure label: ", tgt)
+    } else if al_truthy(&(xav_str_starts_with_p(tgt, "rt_"))) {
+        if (!al_truthy(&(xav_amir_rt_callable_p(tgt)))) {
+            concat(fn_name, "@", idx.to_string(), ": non-user-callable runtime routine: ", tgt)
+        } else if (al_truthy(&(strict_p)) && (!al_truthy(&(xav_amir_rt_strict_unpriv_p(tgt))))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden effectful runtime routine under --strict-unpriv: ", tgt)
+        } else {
+            ""
+        }
+    } else if (al_truthy(&(strict_p)) && (!fn_entries.contains_key(tgt))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit call/jump under --strict-unpriv: ", tgt)
+    } else {
+        ""
+    }
+}
+
+/// Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies.
+// local
+fn xav_a64_adr_policy_err(lbl: Val, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64) -> String {
+    if (!stringp(lbl)) {
+        if (al_truthy(&(fixnump(lbl))) && local_lbls.contains_key(xav_lbl_key(lbl))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": adr-lbl references undefined local label: ", lbl.to_string())
+        }
+    } else if al_truthy(&(xav_a64_local_lbl_p(lbl))) {
+        if local_lbls.contains_key(lbl) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": adr-lbl references undefined local label: ", lbl)
+        }
+    } else if (al_truthy(&(strict_p)) && (!al_truthy(&(xav_amir_clo_strict_unpriv_p(lbl))))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: ", lbl)
+    } else if (al_truthy(&(strict_p)) &&
+        (al_truthy(&(xav_str_starts_with_p(lbl, "xfn_"))) ||
+            al_truthy(&(xav_str_starts_with_p(lbl, "std_xfn:")))) &&
+        (!fn_entries.contains_key(lbl))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden cross-unit code address under --strict-unpriv: ", lbl)
+    } else {
+        ""
+    }
+}
+
+/// Return the bitmask of GPRs `0..30` written by `ins` (excluding `sp=31`, including `stp-pre`/`ldp-post` base
+/// writeback and `bl`/`blr` caller-saved `x0..x17` + `x30`).
+// local
+fn xav_a64_gpr_write_mask(ins: Vec<Val>) -> i64 {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("brk") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
+        0
+    } else if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") {
+        (262143 | xav_bit(30))
+    } else if __xar_case_k == sym("stp-pre") {
+        let rb = nth(3, ins);
+        if (rb < 31) {
+            xav_bit(rb)
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("ldp-post") {
+        let r1 = nth(1, ins);
+        let r2 = nth(2, ins);
+        let rb = nth(3, ins);
+        ((if (r1 < 31) { xav_bit(r1) } else { 0 }) | ((if (r2 < 31) { xav_bit(r2) } else { 0 }) | (if (rb < 31) { xav_bit(rb) } else { 0 })))
+    } else if __xar_case_k == sym("ldp-off") {
+        let r1 = nth(1, ins);
+        let r2 = nth(2, ins);
+        ((if (r1 < 31) { xav_bit(r1) } else { 0 }) | (if (r2 < 31) { xav_bit(r2) } else { 0 }))
+    } else if __xar_case_k == sym("adr-str-x") {
+        let r2 = nth(2, ins);
+        if (r2 < 31) {
+            xav_bit(r2)
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") {
+        let rs = nth(1, ins);
+        if (rs < 31) {
+            xav_bit(rs)
+        } else {
+            0
+        }
+    } else if __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+        let rt = nth(2, ins);
+        if (rt < 31) {
+            xav_bit(rt)
+        } else {
+            0
+        }
+    } else {
+        let r1 = nth(1, ins);
+        if (al_truthy(&(fixnump(r1))) && (r1 >= 0) && (r1 < 31)) {
+            xav_bit(r1)
+        } else {
+            0
+        }
+    }
+}
+
+/// Return bitmask `(1 << r)` for GPR `r`, including bit 31 only when `sp-p` is true (`reg 31` is SP, not XZR).
+// local
+fn xav_a64_reg_bit(r: i64, sp_p: bool) -> i64 {
+    if ((r < 0) || (r > 31)) {
+        0
+    } else if (r == 31) {
+        if al_truthy(&(sp_p)) {
+            xav_bit(31)
+        } else {
+            0
+        }
+    } else {
+        xav_bit(r)
+    }
+}
+
+/// Return the bitmask of GPR value-source operands read by `ins` (excluding memory base registers on loads/stores,
+/// and distinguishing `reg 31` = SP vs XZR per opcode matching `xa-be-a64-inst-word`).
+// local
+fn xav_a64_gpr_val_read_mask(ins: Vec<Val>) -> i64 {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bl") || __xar_case_k == sym("bcond") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("isb") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("brk") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
+        0
+    } else if __xar_case_k == sym("movk") {
+        xav_a64_reg_bit(nth(1, ins), None)
+    } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("add-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("subs-i12") {
+        xav_a64_reg_bit(nth(2, ins), true)
+    } else if __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") {
+        (xav_a64_reg_bit(nth(2, ins), true) | xav_a64_reg_bit(nth(3, ins), None))
+    } else if __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmn-i12") {
+        xav_a64_reg_bit(nth(1, ins), true)
+    } else if __xar_case_k == sym("cmp-sp") {
+        (xav_a64_reg_bit(nth(1, ins), true) | xav_a64_reg_bit(nth(2, ins), None))
+    } else if __xar_case_k == sym("mvn-r") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") {
+        xav_a64_reg_bit(nth(2, ins), None)
+    } else if __xar_case_k == sym("v-dup-gpr") {
+        xav_a64_reg_bit(nth(3, ins), None)
+    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
+        (xav_a64_reg_bit(nth(2, ins), None) | xav_a64_reg_bit(nth(3, ins), None))
+    } else if __xar_case_k == sym("madd") || __xar_case_k == sym("msub") {
+        (xav_a64_reg_bit(nth(2, ins), None) | (xav_a64_reg_bit(nth(3, ins), None) | xav_a64_reg_bit(nth(4, ins), None)))
+    } else if __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") {
+        (xav_a64_reg_bit(nth(1, ins), None) | xav_a64_reg_bit(nth(2, ins), None))
+    } else if __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("br") || __xar_case_k == sym("blr") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") {
+        xav_a64_reg_bit(nth(1, ins), None)
+    } else if __xar_case_k == sym("stp-pre") || __xar_case_k == sym("stp-off") {
+        (xav_a64_reg_bit(nth(1, ins), None) | xav_a64_reg_bit(nth(2, ins), None))
+    } else if __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") {
+        xav_a64_reg_bit(nth(2, ins), None)
+    } else if __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") {
+        (xav_a64_reg_bit(nth(1, ins), None) | xav_a64_reg_bit(nth(2, ins), None))
+    } else if __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+        xav_a64_reg_bit(nth(1, ins), None)
+    } else {
+        0
+    }
+}
+
+/// Construct a 22-slot AArch64 abstract state vector:
+///   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty 5:cs-saves
+///   6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
+///   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
+///   20:flags 21:x9-save-sp (0 when unsaved, else exact negative sp-off of saved x9)
+// local
+fn xav_a64_mk_st(sp_off: i64, framed: Val, fp_saved: Val, fp_off: i64, cs_dirty: i64, cs_saves: XaiIntIntMap, ubnds: XaiIntIntMap, um: i64, hp_pre: XaiIntIntMap, hp_cand: i64, hp_rem: i64, clo_m: i64, clofn_m: i64, consts: XaiIntIntMap, tc_ptrs: XaiIntIntMap, stk_ptrs: XaiIntIntMap, unk_m: i64, ctop_m: i64, ccand_m: i64, crec_m: i64, flags: i64, x9_save_sp: i64) -> Vec<Val> {
+    vec![
+        sp_off,
+        framed,
+        fp_saved,
+        fp_off,
+        cs_dirty,
+        cs_saves,
+        ubnds,
+        um,
+        hp_pre,
+        hp_cand,
+        hp_rem,
+        clo_m,
+        clofn_m,
+        consts,
+        tc_ptrs,
+        stk_ptrs,
+        unk_m,
+        ctop_m,
+        ccand_m,
+        crec_m,
+        flags,
+        x9_save_sp
+    ]
+}
+
+/// Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0).
+// local
+fn xav_a64_entry_st() -> Vec<Val> {
+    xav_a64_mk_st(0, None, None, 0, 0, HashMap::new(), HashMap::new(), 0, HashMap::new(), 0, 0, 0, 0, HashMap::new(), map_put(HashMap::new(), 28, 0), HashMap::new(), 0, 0, 0, 0, 0, 0)
+}
+
+/// Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
+// local
+fn xav_a64_map_eq_inter_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        if (b.contains_key(k) && (a.get(k) == b.get(k))) {
+            xav_a64_map_eq_inter_loop(tail(ks), a, b, map_put(acc, k, a.get(k)))
+        } else {
+            xav_a64_map_eq_inter_loop(tail(ks), a, b, acc)
+        }
+    }
+}
+
+/// Exact equality check for two small `int -> int` maps.
+// local
+fn xav_a64_map_eq_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap) -> bool {
+    if ks.is_none() {
+        true
+    } else if (b.contains_key(head(ks)) && (a.get(head(ks)) == b.get(head(ks)))) {
+        xav_a64_map_eq_loop(tail(ks), a, b)
+    } else {
+        None
+    }
+}
+
+/// Compare two `int -> int` maps by pointer identity, length, then entries.
+// local
+fn xav_a64_imap_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (!(a.len() == b.len())) {
+        None
+    } else if (a.len() == 0) {
+        true
+    } else {
+        xav_a64_map_eq_loop(map_keys(a), a, b)
+    }
+}
+
+/// Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
+// local
+fn xav_a64_ubnd_merge_loop(ks: XaiIntList, u1: XaiIntIntMap, u2: XaiIntIntMap, acc: XaiIntIntMap, am: i64) -> (XaiIntIntMap, i64) {
+    if ks.is_none() {
+        (acc, am)
+    } else {
+        let r = head(ks);
+        if u2.contains_key(r) {
+            let v1 = u1.get(r);
+            let v2 = u2.get(r);
+            xav_a64_ubnd_merge_loop(tail(ks), u1, u2, map_put(acc, r, (if (v2 > v1) { v2 } else { v1 })), (am | xav_bit(r)))
+        } else {
+            xav_a64_ubnd_merge_loop(tail(ks), u1, u2, acc, am)
+        }
+    }
+}
+
+/// Delete every GPR in 31-bit mask `kill` from an `int -> int` map.
+// local
+fn xav_a64_del_mask_loop(m: XaiIntIntMap, kill: i64, r: i64) -> XaiIntIntMap {
+    if ((kill == 0) || (m.len() == 0)) {
+        m
+    } else if ((kill & 1) == 0) {
+        xav_a64_del_mask_loop(m, (kill >> 1), al_wrap((r + 1)))
+    } else {
+        xav_a64_del_mask_loop(map_del(m, r), (kill >> 1), al_wrap((r + 1)))
+    }
+}
+
+/// Clear bitmask `kill` from `(ubnds, um)` for GPRs `0..30`.
+// local
+fn xav_a64_ubnd_kill(ubnds: XaiIntIntMap, um: i64, kill: i64) -> (XaiIntIntMap, i64) {
+    let k = (um & kill);
+    if (k == 0) {
+        (ubnds, um)
+    } else {
+        (xav_a64_del_mask_loop(ubnds, k, 0), (um & (k ^ 2147483647)))
+    }
+}
+
+/// Tighten GPR `r`'s exclusive unsigned upper bound (`0 <= unsigned(r) < u`, `u > 0`).
+// local
+fn xav_a64_ubnd_tighten(ubnds: XaiIntIntMap, um: i64, r: i64, u: i64) -> (XaiIntIntMap, i64) {
+    if ((r < 0) || (r >= 31) || (u <= 0)) {
+        (ubnds, um)
+    } else {
+        let bit = xav_bit(r);
+        if (!((um & bit) == 0)) {
+            if (u < ubnds.get(r)) {
+                (map_put(ubnds, r, u), um)
+            } else {
+                (ubnds, um)
+            }
+        } else {
+            (map_put(ubnds, r, u), (um | bit))
+        }
+    }
+}
+
+/// Exact structural equality of two AArch64 abstract states.
+// local
+fn xav_a64_st_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if (al_at(a, 0) == al_at(b, 0)) {
+        if al_eq(al_at(a, 1), al_at(b, 1)) {
+            if al_eq(al_at(a, 2), al_at(b, 2)) {
+                if (al_at(a, 3) == al_at(b, 3)) {
+                    if (al_at(a, 4) == al_at(b, 4)) {
+                        if (al_at(a, 7) == al_at(b, 7)) {
+                            if (al_at(a, 9) == al_at(b, 9)) {
+                                if (al_at(a, 10) == al_at(b, 10)) {
+                                    if (al_at(a, 11) == al_at(b, 11)) {
+                                        if (al_at(a, 12) == al_at(b, 12)) {
+                                            if (al_at(a, 16) == al_at(b, 16)) {
+                                                if (al_at(a, 17) == al_at(b, 17)) {
+                                                    if (al_at(a, 18) == al_at(b, 18)) {
+                                                        if (al_at(a, 19) == al_at(b, 19)) {
+                                                            if (al_at(a, 20) == al_at(b, 20)) {
+                                                                if (al_at(a, 21) == al_at(b, 21)) {
+                                                                    if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 5), al_at(b, 5)))) {
+                                                                        if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 6), al_at(b, 6)))) {
+                                                                            if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 8), al_at(b, 8)))) {
+                                                                                if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 13), al_at(b, 13)))) {
+                                                                                    if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 14), al_at(b, 14)))) {
+                                                                                        xav_a64_imap_eq_p(al_at(a, 15), al_at(b, 15))
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
+// local
+fn xav_a64_ptr_only_b_loop(ks: XaiIntList, other: XaiIntIntMap, unk: i64) -> i64 {
+    if ks.is_none() {
+        unk
+    } else {
+        let k = head(ks);
+        xav_a64_ptr_only_b_loop(tail(ks), other, (if other.contains_key(k) { unk } else { (unk | xav_bit(k)) }))
+    }
+}
+
+/// Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
+/// disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
+// local
+fn xav_a64_ptr_merge_a(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, crec_keep: i64, acc: XaiIntIntMap, unk: i64) -> (XaiIntIntMap, i64) {
+    if ks.is_none() {
+        (acc, unk)
+    } else {
+        let k = head(ks);
+        if (b.contains_key(k) && (a.get(k) == b.get(k))) {
+            xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, map_put(acc, k, a.get(k)), unk)
+        } else if (!((crec_keep & xav_bit(k)) == 0)) {
+            xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, acc, unk)
+        } else {
+            xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, acc, (unk | xav_bit(k)))
+        }
+    }
+}
+
+/// Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
+// local
+fn xav_a64_tc_crec_mask(ks: XaiIntList, tc: XaiIntIntMap, acc: i64) -> i64 {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xav_a64_tc_crec_mask(tail(ks), tc, (if (tc.get(k) == 8704) { (acc | xav_bit(k)) } else { acc }))
+    }
+}
+
+/// Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
+// local
+fn xav_a64_st_merge(a: Vec<Val>, b: Vec<Val>, fn_name: String, blk: i64) -> (bool, Vec<Val>, String) {
+    if (!((al_at(a, 0) == al_at(b, 0)) &&
+        al_eq(al_at(a, 1), al_at(b, 1)) &&
+        al_eq(al_at(a, 2), al_at(b, 2)) &&
+        (al_at(a, 3) == al_at(b, 3)))) {
+        (None, a, concat(fn_name, "@B", blk.to_string(), ": stack/frame mismatch at CFG merge (sp=", (al_at(a, 0)).to_string(), " vs ", (al_at(b, 0)).to_string(), ", framed=", (al_at(a, 1)).to_string(), " vs ", (al_at(b, 1)).to_string(), ")"))
+    } else if al_truthy(&(xav_a64_st_eq_p(a, b))) {
+        (true, a, "")
+    } else {
+        let (nu, num) = if ((al_at(a, 7) & al_at(b, 7)) == 0) {
+    (HashMap::new(), 0)
+} else {
+    xav_a64_ubnd_merge_loop(map_keys(al_at(a, 6)), al_at(a, 6), al_at(b, 6), HashMap::new(), 0)
+};
+        let crec_a = (al_at(a, 19) | xav_a64_tc_crec_mask(map_keys(al_at(a, 14)), al_at(a, 14), 0));
+        let crec_b = (al_at(b, 19) | xav_a64_tc_crec_mask(map_keys(al_at(b, 14)), al_at(b, 14), 0));
+        let ncrec = (crec_a & crec_b);
+        let not_crec = (ncrec ^ 2147483647);
+        let diff_bm = (((al_at(a, 17) ^ al_at(b, 17)) | ((al_at(a, 18) ^ al_at(b, 18)) | (crec_a ^ crec_b))) & not_crec);
+        let unk0 = (((al_at(a, 16) | al_at(b, 16)) & not_crec) | diff_bm);
+        let (ntc, unk1) = xav_a64_ptr_merge_a(map_keys(al_at(a, 14)), al_at(a, 14), al_at(b, 14), ncrec, HashMap::new(), unk0);
+        let unk1b = (xav_a64_ptr_only_b_loop(map_keys(al_at(b, 14)), al_at(a, 14), unk1) & not_crec);
+        let (nstk, unk2) = xav_a64_ptr_merge_a(map_keys(al_at(a, 15)), al_at(a, 15), al_at(b, 15), 0, HashMap::new(), unk1b);
+        let unk3 = xav_a64_ptr_only_b_loop(map_keys(al_at(b, 15)), al_at(a, 15), unk2);
+        let cs_saves = if (((al_at(a, 5)).len() == 0) || ((al_at(b, 5)).len() == 0)) {
+            HashMap::new()
+        } else {
+            xav_a64_map_eq_inter_loop(map_keys(al_at(a, 5)), al_at(a, 5), al_at(b, 5), HashMap::new())
+        };
+        let hp_pre = if (((al_at(a, 8)).len() == 0) || ((al_at(b, 8)).len() == 0)) {
+            HashMap::new()
+        } else {
+            xav_a64_map_eq_inter_loop(map_keys(al_at(a, 8)), al_at(a, 8), al_at(b, 8), HashMap::new())
+        };
+        let consts = if (((al_at(a, 13)).len() == 0) || ((al_at(b, 13)).len() == 0)) {
+            HashMap::new()
+        } else {
+            xav_a64_map_eq_inter_loop(map_keys(al_at(a, 13)), al_at(a, 13), al_at(b, 13), HashMap::new())
+        };
+        let hp_rem = (if (al_at(a, 10) < al_at(b, 10)) { al_at(a, 10) } else { al_at(b, 10) });
+        let same_x9s = ((al_at(a, 21) < 0) && (al_at(a, 21) == al_at(b, 21)));
+        let nx9s = (if al_truthy(&(same_x9s)) { al_at(a, 21) } else { 0 });
+        let nflags = {
+            let fm = (al_at(a, 20) & al_at(b, 20));
+            if al_truthy(&(same_x9s)) {
+                fm
+            } else {
+                (fm & (4 ^ 63))
+            }
+        };
+        (true, xav_a64_mk_st(al_at(a, 0), al_at(a, 1), al_at(a, 2), al_at(a, 3), (al_at(a, 4) | al_at(b, 4)), cs_saves, nu, num, hp_pre, (al_at(a, 9) & al_at(b, 9)), hp_rem, (al_at(a, 11) & al_at(b, 11)), (al_at(a, 12) & al_at(b, 12)), consts, ntc, nstk, unk3, (al_at(a, 17) & al_at(b, 17)), (al_at(a, 18) & al_at(b, 18)), ncrec, nflags, nx9s), "")
+    }
+}
+
+/// Return true when byte span `[elo, ehi)` is completely contained within audited public writable Thread-Context
+/// (`x28`) slots (Appendix B of docs/AIR.md: 200=extra-argc, 208=catch-top, 216=mv-count, 224=mv-marker,
+/// 232..263=mv-roots, 328=sandbox-fuel, 512..8703=extra-args [zero control/cap fields], 8704..8735=initial
+/// catch frame; FFI slots 70016/70024/70056 forbidden under --strict-unpriv). Rejects wide stores spilling out.
+// local
+fn xav_a64_tc_store_span_ok_p(elo: i64, ehi: i64, strict_p: bool) -> bool {
+    let w = al_wrap((ehi - elo));
+    (
+        (
+            (w == 8) &&
+            (
+                (elo == 200) ||
+                (
+                    (elo == 208) ||
+                    (
+                        (elo == 216) ||
+                        (
+                            (elo == 224) ||
+                            (
+                                (elo == 328) ||
+                                ((!al_truthy(&(strict_p))) && ((elo == 70016) || ((elo == 70024) || (elo == 70056))))
+                            )
+                        )
+                    )
+                )
+            )
+        ) ||
+        (
+            ((elo >= 232) && ((ehi <= 264) && ((elo & 7) == 0))) ||
+            (
+                ((elo >= 512) && ((ehi <= 8704) && ((elo & 7) == 0))) ||
+                ((elo >= 8704) && ((ehi <= 8736) && ((elo & 7) == 0)))
+            )
+        )
+    )
+}
+
+/// Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
+/// (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
+/// yields an internal pointer and must taint the loaded register into `unk-m`).
+// local
+fn xav_a64_tc_plain_load_off_p(off: i64) -> bool {
+    (
+        (off == 144) ||
+        (
+            (off == 152) ||
+            (
+                (off == 160) ||
+                (
+                    (off == 168) ||
+                    (
+                        (off == 200) ||
+                        (
+                            (off == 216) ||
+                            (
+                                ((off >= 232) && (off <= 256)) ||
+                                (
+                                    ((off >= 320) && (off < 400)) ||
+                                    ((off == 496) || (((off >= 512) && (off < 8704)) || (off == 65496)))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`.
+// local
+fn xav_a64_store_span(ins: Vec<Val>) -> (bool, i64, i64, i64) {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") {
+        let o = nth(3, ins);
+        (true, nth(2, ins), o, al_wrap((o + 8)))
+    } else if __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-s") {
+        let o = nth(3, ins);
+        (true, nth(2, ins), o, al_wrap((o + 4)))
+    } else if __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-h") {
+        let o = nth(3, ins);
+        (true, nth(2, ins), o, al_wrap((o + 2)))
+    } else if __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-b") {
+        let o = nth(3, ins);
+        (true, nth(2, ins), o, al_wrap((o + 1)))
+    } else if __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") {
+        let o = nth(3, ins);
+        (true, nth(2, ins), o, al_wrap((o + 16)))
+    } else if __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") {
+        let o = al_wrap((8 * nth(4, ins)));
+        (true, nth(3, ins), o, al_wrap((o + 16)))
+    } else if __xar_case_k == sym("stp-q-off") {
+        let o = al_wrap((16 * nth(4, ins)));
+        (true, nth(3, ins), o, al_wrap((o + 32)))
+    } else if __xar_case_k == sym("stp-pre") {
+        let o = al_wrap((8 * nth(4, ins)));
+        (true, nth(3, ins), o, al_wrap((o + 16)))
+    } else {
+        (None, -1, 0, 0)
+    }
+}
+
+/// Return base register for an indexed or atomic store (`str-r*`, `stlr-*`, `stlxr-*`, LSE atomics), or -1.
+// local
+fn xav_a64_dyn_store_base(ins: Vec<Val>) -> i64 {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") {
+        nth(2, ins)
+    } else if __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+        nth(3, ins)
+    } else {
+        -1
+    }
+}
+
+/// Return the bitmask of all GPRs (bits 0..30) currently holding TC/stack/catch/unknown pointer provenance.
+// local
+fn xav_a64_map_bitmask_loop(ks: XaiIntList, acc: i64) -> i64 {
+    if ks.is_none() {
+        acc
+    } else {
+        let r = head(ks);
+        xav_a64_map_bitmask_loop(tail(ks), (if ((r >= 0) && (r < 31)) { (acc | xav_bit(r)) } else { acc }))
+    }
+}
+
+/// Return the bitmask of all GPRs (0..30) holding tracked or unknown TC/frame/stack/catch pointer provenance.
+// local
+fn xav_a64_all_ptr_mask(st: Vec<Val>) -> i64 {
+    (xav_bit(28) | (xav_bit(29) | (al_at(st, 16) | (al_at(st, 17) | (al_at(st, 18) | (al_at(st, 19) | (xav_a64_map_bitmask_loop(map_keys(al_at(st, 14)), 0) | xav_a64_map_bitmask_loop(map_keys(al_at(st, 15)), 0))))))))
+}
+
+/// Check whether a memory store attempts to leak a tracked TC/frame/stack/catch pointer into unchecked memory.
+// local
+fn xav_a64_check_ptr_escape(ins: Vec<Val>, st: Vec<Val>, base: i64, lo: i64, fn_name: String, idx: i64) -> String {
+    let op = head(ins);
+    let vrm = {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") {
+            xav_a64_reg_bit(nth(2, ins), None)
+        } else {
+            xav_a64_gpr_val_read_mask(ins)
+        }
+    };
+    let pm = xav_a64_all_ptr_mask(st);
+    let esc = (vrm & pm);
+    if (esc == 0) {
+        ""
+    } else {
+        let tc_ptrs = al_at(st, 14);
+        let crec_m = al_at(st, 19);
+        let is_tc = ((base == 28) || tc_ptrs.contains_key(base));
+        let tc_off = if al_truthy(&(is_tc)) {
+            al_wrap(((if (base == 28) { 0 } else { tc_ptrs.get(base) }) + lo))
+        } else {
+            -1
+        };
+        let is_crec = if ((base < 31) && (!((crec_m & xav_bit(base)) == 0))) {
+            true
+        } else {
+            (if al_truthy(&(is_tc)) { ((tc_off >= 8704) && (tc_off <= 8728)) } else { None })
+        };
+        if (ins == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+            ""
+        } else if ((ins == vec![sym("stp-pre"), 9, 30, 31, -2]) && (!((al_at(st, 20) & 2) == 0))) {
+            ""
+        } else if (al_eq(op, sym("str-x")) &&
+            al_truthy(&(is_tc)) &&
+            (tc_off == 224) &&
+            ((al_at(st, 15)).contains_key(nth(1, ins)) || (nth(1, ins) == 29))) {
+            ""
+        } else if (al_eq(op, sym("str-x")) &&
+            al_truthy(&(is_tc)) &&
+            (tc_off == 208) &&
+            ((!(((crec_m | al_at(st, 17)) & xav_bit(nth(1, ins))) == 0)) ||
+                (tc_ptrs.contains_key(nth(1, ins)) && (tc_ptrs.get(nth(1, ins)) == 8704)))) {
+            ""
+        } else if (al_eq(op, sym("str-x")) &&
+            al_truthy(&(is_crec)) &&
+            (((lo == 0) && (!((al_at(st, 17) & xav_bit(nth(1, ins))) == 0))) ||
+                ((lo == 8) && (nth(1, ins) == 29)) ||
+                ((lo == 16) && (al_at(st, 15)).contains_key(nth(1, ins))))) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": forbidden store escaping TC/frame/stack pointer to memory")
+        }
+    }
+}
+
+/// Resolve a stack base register (`31`=SP, `29`=FP when framed, or `stk-ptrs`) to its entry-SP-relative offset.
+// local
+fn xav_a64_stk_base_off(base: i64, st: Vec<Val>) -> (bool, i64) {
+    if (base == 31) {
+        (true, al_at(st, 0))
+    } else if ((base == 29) && al_truthy(&(al_at(st, 1)))) {
+        (true, al_at(st, 3))
+    } else if (al_at(st, 15)).contains_key(base) {
+        (true, (al_at(st, 15)).get(base))
+    } else {
+        (None, 0)
+    }
+}
+
+/// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
+/// for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
+// local
+fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: String, idx: i64) -> String {
+    let op = head(ins);
+    let tc_ptrs = al_at(st, 14);
+    let stk_ptrs = al_at(st, 15);
+    let unk_m = al_at(st, 16);
+    let crec_m = al_at(st, 19);
+    let dbase = xav_a64_dyn_store_base(ins);
+    if (dbase >= 0) {
+        if ((dbase == 28) ||
+            (dbase == 29) ||
+            (dbase == 31) ||
+            tc_ptrs.contains_key(dbase) ||
+            stk_ptrs.contains_key(dbase) ||
+            ((dbase < 31) &&
+                (!(((unk_m | (al_at(st, 17) | (al_at(st, 18) | crec_m))) & xav_bit(dbase)) == 0)))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden indexed/atomic store through frame/stack/TC base x", dbase.to_string())
+        } else {
+            xav_a64_check_ptr_escape(ins, st, dbase, 0, fn_name, idx)
+        }
+    } else {
+        let (is_st, base, lo, hi) = xav_a64_store_span(ins);
+        if (!al_truthy(&(is_st))) {
+            ""
+        } else {
+            let e_esc = xav_a64_check_ptr_escape(ins, st, base, lo, fn_name, idx);
+            if (!(e_esc == "")) {
+                e_esc
+            } else if (ins == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+                ""
+            } else if (al_eq(op, sym("stp-pre")) && (base == 31)) {
+                let nsp = al_wrap((al_at(st, 0) + lo));
+                let lim = (if al_truthy(&(al_at(st, 1))) { al_at(st, 3) } else { 0 });
+                if ((lo < 0) && ((nsp & 15) == 0) && (al_wrap((nsp + 16)) <= lim)) {
+                    ""
+                } else {
+                    concat(fn_name, "@", idx.to_string(), ": unbalanced or out-of-frame stp-pre on sp")
+                }
+            } else if ((base == 31) || (base == 29) || stk_ptrs.contains_key(base)) {
+                if ((base == 29) && (!(al_truthy(&(al_at(st, 1)))))) {
+                    concat(fn_name, "@", idx.to_string(), ": store through x29 in unframed function")
+                } else {
+                    let (okb, boff) = xav_a64_stk_base_off(base, st);
+                    let elo = al_wrap((boff + lo));
+                    let ehi = al_wrap((boff + hi));
+                    let lim = (if al_truthy(&(al_at(st, 1))) { al_at(st, 3) } else { 0 });
+                    if ((base == 31) && (!((al_at(st, 0) & 15) == 0))) {
+                        concat(fn_name, "@", idx.to_string(), ": unaligned stack pointer sp on sp-relative store")
+                    } else if (elo < al_at(st, 0)) {
+                        concat(fn_name, "@", idx.to_string(), ": write below stack pointer sp at offset ", elo.to_string())
+                    } else if (ehi > lim) {
+                        concat(fn_name, "@", idx.to_string(), ": store overwrites saved x29/x30 or caller frame")
+                    } else {
+                        ""
+                    }
+                }
+            } else if ((base == 28) || tc_ptrs.contains_key(base)) {
+                let boff = (if (base == 28) { 0 } else { tc_ptrs.get(base) });
+                let elo = al_wrap((boff + lo));
+                let ehi = al_wrap((boff + hi));
+                if al_truthy(&(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))) {
+                    ""
+                } else {
+                    concat(fn_name, "@", idx.to_string(), ": forbidden write to private TC slot [x28 + ", elo.to_string(), "]")
+                }
+            } else if ((base < 31) && (!((crec_m & xav_bit(base)) == 0))) {
+                if (al_eq(op, sym("str-x")) && ((lo == 0) || (lo == 8) || (lo == 16) || (lo == 24))) {
+                    ""
+                } else {
+                    concat(fn_name, "@", idx.to_string(), ": out-of-bounds store to catch record at offset ", lo.to_string())
+                }
+            } else if ((base < 31) && (!(((unk_m | (al_at(st, 17) | al_at(st, 18))) & xav_bit(base)) == 0))) {
+                concat(fn_name, "@", idx.to_string(), ": store through unknown-offset frame/TC pointer x", base.to_string())
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+/// Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
+// local
+fn xav_a64_inval_cs_slots(ks: XaiIntList, cs: XaiIntIntMap, lo: i64, hi: i64, keep1: i64, keep2: i64) -> XaiIntIntMap {
+    if ks.is_none() {
+        cs
+    } else {
+        let r = head(ks);
+        let off = cs.get(r);
+        if ((!(r == keep1)) && (!(r == keep2)) && (off < hi) && (al_wrap((off + 8)) > lo)) {
+            xav_a64_inval_cs_slots(tail(ks), map_del(cs, r), lo, hi, keep1, keep2)
+        } else {
+            xav_a64_inval_cs_slots(tail(ks), cs, lo, hi, keep1, keep2)
+        }
+    }
+}
+
+/// Update callee-saved `(cs-dirty, cs-saves)` across one instruction in unified entry-SP-relative coordinates
+/// (covering `x29`, `sp`, and derived `stk-ptrs` saves, reloads, and clobbering stores).
+// local
+fn xav_a64_step_cs(ins: Vec<Val>, st: Vec<Val>, wmask: i64) -> (i64, XaiIntIntMap) {
+    let op = head(ins);
+    let dirty = al_at(st, 4);
+    let saves = al_at(st, 5);
+    if (al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) {
+        let (is_stk, boff) = xav_a64_stk_base_off(nth(2, ins), st);
+        if (!al_truthy(&(is_stk))) {
+            (dirty, saves)
+        } else {
+            let rt = nth(1, ins);
+            let off = al_wrap((boff + nth(3, ins)));
+            let is_save = ((rt >= 19) && ((rt <= 25) && ((dirty & xav_bit(al_wrap((rt - 19)))) == 0)));
+            let s1 = xav_a64_inval_cs_slots(map_keys(saves), saves, off, al_wrap((off + 8)), (if al_truthy(&(is_save)) { rt } else { -1 }), -1);
+            (dirty, (if al_truthy(&(is_save)) { map_put(s1, rt, off) } else { s1 }))
+        }
+    } else if al_eq(op, sym("stp-off")) {
+        let (is_stk, boff) = xav_a64_stk_base_off(nth(3, ins), st);
+        if (!al_truthy(&(is_stk))) {
+            (dirty, saves)
+        } else {
+            let r1 = nth(1, ins);
+            let r2 = nth(2, ins);
+            let off = al_wrap((boff + al_wrap((8 * nth(4, ins)))));
+            let s1_ok = ((r1 >= 19) && ((r1 <= 25) && ((dirty & xav_bit(al_wrap((r1 - 19)))) == 0)));
+            let s2_ok = ((r2 >= 19) && ((r2 <= 25) && ((dirty & xav_bit(al_wrap((r2 - 19)))) == 0)));
+            let s0 = xav_a64_inval_cs_slots(map_keys(saves), saves, off, al_wrap((off + 16)), (if al_truthy(&(s1_ok)) { r1 } else { -1 }), (if al_truthy(&(s2_ok)) { r2 } else { -1 }));
+            let s1 = (if al_truthy(&(s1_ok)) { map_put(s0, r1, off) } else { s0 });
+            let s2 = (if al_truthy(&(s2_ok)) { map_put(s1, r2, al_wrap((off + 8))) } else { s1 });
+            (dirty, s2)
+        }
+    } else if (al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) {
+        let rt = nth(1, ins);
+        let (is_stk, boff) = xav_a64_stk_base_off(nth(2, ins), st);
+        if (al_truthy(&(is_stk)) && (rt >= 19) && (rt <= 25)) {
+            let b = xav_bit(al_wrap((rt - 19)));
+            let off = al_wrap((boff + nth(3, ins)));
+            if (saves.contains_key(rt) && (saves.get(rt) == off)) {
+                ((dirty & (b ^ 127)), saves)
+            } else {
+                ((dirty | b), saves)
+            }
+        } else {
+            ((dirty | ((wmask >> 19) & 127)), saves)
+        }
+    } else if al_eq(op, sym("ldp-off")) {
+        let (is_stk, boff) = xav_a64_stk_base_off(nth(3, ins), st);
+        if (!al_truthy(&(is_stk))) {
+            ((dirty | ((wmask >> 19) & 127)), saves)
+        } else {
+            let r1 = nth(1, ins);
+            let r2 = nth(2, ins);
+            let off = al_wrap((boff + al_wrap((8 * nth(4, ins)))));
+            let d1 = if ((r1 >= 19) && (r1 <= 25)) {
+                {
+                    let b = xav_bit(al_wrap((r1 - 19)));
+                    if (saves.contains_key(r1) && (saves.get(r1) == off)) {
+                        (dirty & (b ^ 127))
+                    } else {
+                        (dirty | b)
+                    }
+                }
+            } else {
+                dirty
+            };
+            let d2 = if ((r2 >= 19) && (r2 <= 25)) {
+                {
+                    let b = xav_bit(al_wrap((r2 - 19)));
+                    if (saves.contains_key(r2) && (saves.get(r2) == al_wrap((off + 8)))) {
+                        (d1 & (b ^ 127))
+                    } else {
+                        (d1 | b)
+                    }
+                }
+            } else {
+                d1
+            };
+            (d2, saves)
+        }
+    } else {
+        let (is_st, base, lo, hi) = xav_a64_store_span(ins);
+        let (is_stk, boff) = (if al_truthy(&(is_st)) { xav_a64_stk_base_off(base, st) } else { (None, 0) });
+        let s1 = if al_truthy(&(is_stk)) {
+            xav_a64_inval_cs_slots(map_keys(saves), saves, al_wrap((boff + lo)), al_wrap((boff + hi)), -1, -1)
+        } else {
+            saves
+        };
+        let cs_w = ((wmask >> 19) & 127);
+        ((dirty | cs_w), s1)
+    }
+}
+
+/// Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
+// local
+fn xav_a64_tc_base_off(base: i64, tc_ptrs: XaiIntIntMap) -> (bool, i64) {
+    if (base == 28) {
+        (true, 0)
+    } else if tc_ptrs.contains_key(base) {
+        (true, tc_ptrs.get(base))
+    } else {
+        (None, 0)
+    }
+}
+
+/// Verify heap/TC register (`x26`, `x27`, `x28`) and platform register (`x18`) write legality, returning
+/// `(values err new-hp-rem)` where every bump of `x27` must prove `x27' <= x26` via `hp-cand` or `hp-rem`.
+// local
+fn xav_a64_check_reserved_writes(ins: Vec<Val>, st: Vec<Val>, wmask: i64, strict_p: bool, fn_name: String, idx: i64) -> (String, i64) {
+    let op = head(ins);
+    let hp_rem = al_at(st, 10);
+    let consts = al_at(st, 13);
+    let tc_ptrs = al_at(st, 14);
+    let flags = al_at(st, 20);
+    if (!((wmask & xav_bit(18)) == 0)) {
+        (concat(fn_name, "@", idx.to_string(), ": forbidden write to platform register x18"), 0)
+    } else if (!((wmask & xav_bit(28)) == 0)) {
+        (concat(fn_name, "@", idx.to_string(), ": forbidden modification of TC register x28"), 0)
+    } else if (!((wmask & xav_bit(26)) == 0)) {
+        if ((!al_truthy(&(strict_p))) &&
+            (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+            (nth(1, ins) == 26)) {
+            let (is_tc, toff) = xav_a64_tc_base_off(nth(2, ins), tc_ptrs);
+            if (al_truthy(&(is_tc)) && (al_wrap((toff + nth(3, ins))) == 70024)) {
+                ("", 0)
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": forbidden modification of heap-limit register x26"), 0)
+            }
+        } else {
+            (concat(fn_name, "@", idx.to_string(), ": forbidden modification of heap-limit register x26"), 0)
+        }
+    } else if (!((wmask & xav_bit(27)) == 0)) {
+        if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+            (nth(1, ins) == 27) &&
+            (nth(2, ins) == 27)) {
+            let step = (if al_eq(op, sym("add-i12")) { al_wrap((nth(3, ins) * 4096)) } else { nth(3, ins) });
+            if ((step <= 0) || (!((step & 7) == 0))) {
+                (concat(fn_name, "@", idx.to_string(), ": unaligned or non-positive heap pointer bump on x27"), 0)
+            } else if (step > hp_rem) {
+                (concat(fn_name, "@", idx.to_string(), ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
+            } else {
+                ("", al_wrap((hp_rem - step)))
+            }
+        } else if ((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) &&
+            (nth(1, ins) == 27) &&
+            (nth(2, ins) == 27) &&
+            consts.contains_key(nth(3, ins))) {
+            let step = consts.get(nth(3, ins));
+            if ((step > 0) && ((step & 7) == 0) && (step <= hp_rem)) {
+                ("", al_wrap((hp_rem - step)))
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": unchecked heap pointer bump on x27 without x26 limit proof"), 0)
+            }
+        } else if (al_eq(op, sym("mov-rr")) &&
+            (nth(1, ins) == 27) &&
+            (nth(2, ins) < 31) &&
+            (!((al_at(st, 9) & xav_bit(nth(2, ins))) == 0))) {
+            ("", 0)
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) &&
+            (nth(1, ins) == 27) &&
+            (nth(2, ins) == 0) &&
+            (!((flags & 1) == 0))) {
+            let step = (if al_eq(op, sym("add-i12")) { al_wrap((nth(3, ins) * 4096)) } else { nth(3, ins) });
+            if ((step > 0) && ((step & 7) == 0) && (step <= hp_rem)) {
+                ("", al_wrap((hp_rem - step)))
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
+            }
+        } else if (al_eq(op, sym("add-r")) &&
+            (nth(1, ins) == 27) &&
+            (nth(2, ins) == 0) &&
+            (!((flags & 1) == 0)) &&
+            consts.contains_key(nth(3, ins))) {
+            let step = consts.get(nth(3, ins));
+            if ((step > 0) && ((step & 7) == 0) && (step <= hp_rem)) {
+                ("", al_wrap((hp_rem - step)))
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0)
+            }
+        } else if ((!al_truthy(&(strict_p))) &&
+            (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x"))) &&
+            (nth(1, ins) == 27)) {
+            let (is_tc, toff) = xav_a64_tc_base_off(nth(2, ins), tc_ptrs);
+            if (al_truthy(&(is_tc)) && (al_wrap((toff + nth(3, ins))) == 70016)) {
+                ("", 0)
+            } else {
+                (concat(fn_name, "@", idx.to_string(), ": corrupted heap pointer x27"), 0)
+            }
+        } else {
+            (concat(fn_name, "@", idx.to_string(), ": corrupted heap pointer x27"), 0)
+        }
+    } else {
+        if (al_eq(op, sym("bl")) && (nth(1, ins) == "rt_alloc")) {
+            ("", (if (consts.contains_key(0) && (consts.get(0) > 0)) { consts.get(0) } else { 0 }))
+        } else if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
+            ("", 0)
+        } else {
+            ("", hp_rem)
+        }
+    }
+}
+
+/// Advance per-GPR unsigned upper bounds `(ubnds, um)` across one AArch64 instruction.
+// local
+fn xav_a64_step_ubnds(ins: Vec<Val>, ubnds: XaiIntIntMap, um: i64, wmask: i64) -> (XaiIntIntMap, i64) {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("movz") {
+        let rd = nth(1, ins);
+        let imm = nth(2, ins);
+        let hw = nth(3, ins);
+        if ((rd < 31) && (hw == 0)) {
+            (map_put(ubnds, rd, al_wrap((imm + 1))), (um | xav_bit(rd)))
+        } else {
+            xav_a64_ubnd_kill(ubnds, um, wmask)
+        }
+    } else if __xar_case_k == sym("mov-rr") {
+        let rd = nth(1, ins);
+        let rn = nth(2, ins);
+        if ((rd < 31) && (rn < 31) && (!((um & xav_bit(rn)) == 0))) {
+            (map_put(ubnds, rd, ubnds.get(rn)), (um | xav_bit(rd)))
+        } else {
+            xav_a64_ubnd_kill(ubnds, um, wmask)
+        }
+    } else if __xar_case_k == sym("and-bm") || __xar_case_k == sym("and-bm0") {
+        let rd = nth(1, ins);
+        let immr = nth(3, ins);
+        let imms = nth(4, ins);
+        if ((rd < 31) && (immr == 0) && (imms >= 0) && (imms <= 30)) {
+            (map_put(ubnds, rd, al_wrap((1 << (al_wrap((imms + 1)) & 63)))), (um | xav_bit(rd)))
+        } else {
+            xav_a64_ubnd_kill(ubnds, um, wmask)
+        }
+    } else if __xar_case_k == sym("ubfm") {
+        let rd = nth(1, ins);
+        let immr = nth(3, ins);
+        let imms = nth(4, ins);
+        if ((rd < 31) && (imms == 63) && (immr >= 33)) {
+            (map_put(ubnds, rd, al_wrap((1 << (al_wrap((64 - immr)) & 63)))), (um | xav_bit(rd)))
+        } else if ((rd < 31) && (imms >= immr) && (al_wrap((imms - immr)) <= 30)) {
+            (map_put(ubnds, rd, al_wrap((1 << (al_wrap((al_wrap((imms - immr)) + 1)) & 63)))), (um | xav_bit(rd)))
+        } else {
+            xav_a64_ubnd_kill(ubnds, um, wmask)
+        }
+    } else if __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldr-rb") {
+        let rd = nth(1, ins);
+        if (rd < 31) {
+            (map_put(ubnds, rd, 256), (um | xav_bit(rd)))
+        } else {
+            (ubnds, um)
+        }
+    } else if __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") {
+        let rd = nth(1, ins);
+        if (rd < 31) {
+            (map_put(ubnds, rd, 65536), (um | xav_bit(rd)))
+        } else {
+            (ubnds, um)
+        }
+    } else if __xar_case_k == sym("cset") {
+        let rd = nth(1, ins);
+        if (rd < 31) {
+            (map_put(ubnds, rd, 2), (um | xav_bit(rd)))
+        } else {
+            (ubnds, um)
+        }
+    } else {
+        xav_a64_ubnd_kill(ubnds, um, wmask)
+    }
+}
+
+/// Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks).
+// local
+fn xav_a64_step_consts(ins: Vec<Val>, consts: XaiIntIntMap, wmask: i64) -> XaiIntIntMap {
+    let op = head(ins);
+    if (al_eq(op, sym("movz")) && (nth(1, ins) < 31)) {
+        let rd = nth(1, ins);
+        let imm = nth(2, ins);
+        let hw = nth(3, ins);
+        if (hw <= 2) {
+            map_put(consts, rd, al_wrap((imm << (al_wrap((hw * 16)) & 63))))
+        } else {
+            map_del(consts, rd)
+        }
+    } else if (al_eq(op, sym("movk")) &&
+        (nth(1, ins) < 31) &&
+        consts.contains_key(nth(1, ins)) &&
+        (nth(3, ins) <= 2)) {
+        let rd = nth(1, ins);
+        let imm = nth(2, ins);
+        let sh = al_wrap((nth(3, ins) * 16));
+        let old = consts.get(rd);
+        let cleared = (old & (al_wrap((65535 << (sh & 63))) ^ 281474976710655));
+        map_put(consts, rd, (cleared | al_wrap((imm << (sh & 63)))))
+    } else if (al_eq(op, sym("mov-rr")) &&
+        (nth(1, ins) < 31) &&
+        (nth(2, ins) < 31) &&
+        consts.contains_key(nth(2, ins))) {
+        map_put(consts, nth(1, ins), consts.get(nth(2, ins)))
+    } else {
+        xav_a64_del_mask_loop(consts, wmask, 0)
+    }
+}
+
+/// Advance stack/frame fields `(sp-off framed fp-saved fp-off)` and check `x29`/`x30`/`sp` invariants.
+// local
+fn xav_a64_step_frame(ins: Vec<Val>, st: Vec<Val>, wmask: i64, fn_name: String, idx: i64, next_brk: bool) -> (bool, i64, bool, bool, i64, String) {
+    let op = head(ins);
+    let sp = al_at(st, 0);
+    let fr = al_at(st, 1);
+    let fps = al_at(st, 2);
+    let fpo = al_at(st, 3);
+    let consts = al_at(st, 13);
+    if (ins == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+        if (al_truthy(&(fr)) || al_truthy(&(fps))) {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": nested stp-pre x29/x30 while frame is active"))
+        } else {
+            (true, al_wrap((sp - 16)), None, true, al_wrap((sp - 16)), "")
+        }
+    } else if (al_eq(op, sym("stp-pre")) && (nth(3, ins) == 31)) {
+        let d = al_wrap((8 * nth(4, ins)));
+        if ((d < 0) && ((d & 15) == 0)) {
+            (true, al_wrap((sp + d)), fr, fps, fpo, "")
+        } else {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned or non-negative stp-pre on sp"))
+        }
+    } else if (ins == vec![sym("ldp-post"), 29, 30, 31, 2]) {
+        if (al_truthy(&(fps)) && (sp == fpo)) {
+            (true, al_wrap((sp + 16)), None, None, 0, "")
+        } else {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unbalanced ldp-post x29/x30 (fps=", fps.to_string(), " sp=", sp.to_string(), " fp=", fpo.to_string(), ")"))
+        }
+    } else if (al_eq(op, sym("ldp-post")) && (nth(3, ins) == 31)) {
+        let d = al_wrap((8 * nth(4, ins)));
+        let nsp = al_wrap((sp + d));
+        if ((d > 0) && ((d & 15) == 0) && (nsp <= (if al_truthy(&(fr)) { fpo } else { 0 }))) {
+            (true, nsp, fr, fps, fpo, "")
+        } else {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unbalanced ldp-post on sp"))
+        }
+    } else if (ins == vec![sym("mov-rr"), 29, 31]) {
+        if (al_truthy(&(fps)) && (!al_truthy(&(fr))) && (sp == fpo)) {
+            (true, sp, true, true, fpo, "")
+        } else {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": corrupted frame pointer x29 setup"))
+        }
+    } else if (ins == vec![sym("mov-rr"), 31, 29]) {
+        if al_truthy(&(fr)) {
+            (true, fpo, fr, fps, fpo, "")
+        } else {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": mov sp, x29 without active frame"))
+        }
+    } else if (al_eq(op, sym("mov-rr")) && (nth(1, ins) == 31)) {
+        (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": untracked modification of sp"))
+    } else if ((al_eq(op, sym("sub-i")) ||
+            al_eq(op, sym("sub-i12")) ||
+            al_eq(op, sym("add-i")) ||
+            al_eq(op, sym("add-i12"))) &&
+        (nth(1, ins) == 31)) {
+        if (!(nth(2, ins) == 31)) {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": sp set from non-sp base register"))
+        } else {
+            let mag = if (al_eq(op, sym("sub-i12")) || al_eq(op, sym("add-i12"))) {
+                al_wrap((nth(3, ins) * 4096))
+            } else {
+                nth(3, ins)
+            };
+            let nsp = if (al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) {
+                al_wrap((sp - mag))
+            } else {
+                al_wrap((sp + mag))
+            };
+            if (!((nsp & 15) == 0)) {
+                (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned stack pointer sp (", nsp.to_string(), ")"))
+            } else if (nsp > (if al_truthy(&(fr)) { fpo } else { 0 })) {
+                (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": stack pointer sp raised above frame base"))
+            } else {
+                (true, nsp, fr, fps, fpo, "")
+            }
+        }
+    } else if ((al_eq(op, sym("sub-ext")) || al_eq(op, sym("add-ext"))) && (nth(1, ins) == 31)) {
+        if ((nth(2, ins) == 31) && consts.contains_key(nth(3, ins))) {
+            let mag = consts.get(nth(3, ins));
+            let nsp = (if al_eq(op, sym("sub-ext")) { al_wrap((sp - mag)) } else { al_wrap((sp + mag)) });
+            if ((mag > 0) && ((nsp & 15) == 0) && (nsp <= (if al_truthy(&(fr)) { fpo } else { 0 }))) {
+                (true, nsp, fr, fps, fpo, "")
+            } else {
+                (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned or out-of-range sp ext adjustment"))
+            }
+        } else {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unknown dynamic sp adjustment"))
+        }
+    } else if (!((wmask & xav_bit(29)) == 0)) {
+        (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": corrupted frame pointer x29"))
+    } else if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) {
+        let noreturn_trap = if al_eq(op, sym("bl")) {
+            (if al_truthy(&(xav_a64_trap_lbl_p(nth(1, ins)))) { next_brk } else { None })
+        } else {
+            None
+        };
+        if (!((sp & 15) == 0)) {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": unaligned stack pointer sp at call"))
+        } else if ((!al_truthy(&(fps))) && (!al_truthy(&(noreturn_trap)))) {
+            (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": call clobbers unsaved link register x30"))
+        } else {
+            (true, sp, fr, fps, fpo, "")
+        }
+    } else if (!((wmask & xav_bit(30)) == 0)) {
+        (None, sp, fr, fps, fpo, concat(fn_name, "@", idx.to_string(), ": corrupted link register x30"))
+    } else {
+        (true, sp, fr, fps, fpo, "")
+    }
+}
+
+/// Check function exit invariants at `ret`, non-trap tail-`b`, or closure tail-`br`.
+// local
+fn xav_a64_check_exit(st: Vec<Val>, fn_name: String, idx: i64, what: String) -> String {
+    if (al_truthy(&(al_at(st, 1))) || al_truthy(&(al_at(st, 2)))) {
+        concat(fn_name, "@", idx.to_string(), ": ", what, " with unbalanced x29/x30 frame still active")
+    } else if (!(al_at(st, 0) == 0)) {
+        concat(fn_name, "@", idx.to_string(), ": ", what, " with unbalanced stack pointer sp (", (al_at(st, 0)).to_string(), ")")
+    } else if (!(al_at(st, 4) == 0)) {
+        concat(fn_name, "@", idx.to_string(), ": ", what, " with unrestored callee-saved register(s) mask=", (al_at(st, 4)).to_string())
+    } else {
+        ""
+    }
+}
+
+/// Advance exact `tc-ptrs`, `stk-ptrs` (unified entry-SP-relative, framed or unframed), `unk-m`, and catch-record
+/// provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
+/// taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
+// local
+fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_off: i64, fp_off: i64) -> (XaiIntIntMap, XaiIntIntMap, i64, i64, i64, i64) {
+    let op = head(ins);
+    let keep = (wmask ^ 2147483647);
+    let tc_in = al_at(st, 14);
+    let stk_in = al_at(st, 15);
+    let unk_in = al_at(st, 16);
+    let ctop_in = al_at(st, 17);
+    let ccand_in = al_at(st, 18);
+    let crec_in = al_at(st, 19);
+    let tc0 = map_put(xav_a64_del_mask_loop(tc_in, wmask, 0), 28, 0);
+    let stk0 = xav_a64_del_mask_loop(stk_in, wmask, 0);
+    let unk0 = (unk_in & keep);
+    let ctop0 = (ctop_in & keep);
+    let ccand0 = (ccand_in & keep);
+    let crec0 = (crec_in & keep);
+    let consts = al_at(st, 13);
+    let rd = (if (pairp(tail(ins)) && al_truthy(&(fixnump(nth(1, ins))))) { nth(1, ins) } else { -1 });
+    let rbit = (if ((rd >= 0) && (rd < 31)) { xav_bit(rd) } else { 0 });
+    if ((ins == vec![sym("ldp-post"), 9, 30, 31, 2]) &&
+        (!((al_at(st, 20) & 4) == 0)) &&
+        (al_at(st, 21) < 0) &&
+        (al_at(st, 0) == al_at(st, 21))) {
+        (tc0, stk0, (unk0 | xav_bit(9)), (ctop0 | xav_bit(9)), ccand0, crec0)
+    } else if ((al_eq(op, sym("ldr-x")) ||
+            al_eq(op, sym("ldur-x")) ||
+            al_eq(op, sym("ldr-w")) ||
+            al_eq(op, sym("ldur-w")) ||
+            al_eq(op, sym("ldrsw-x")) ||
+            al_eq(op, sym("ldursw-x")) ||
+            al_eq(op, sym("ldr-h")) ||
+            al_eq(op, sym("ldur-h")) ||
+            al_eq(op, sym("ldrsh-x")) ||
+            al_eq(op, sym("ldursh-x")) ||
+            al_eq(op, sym("ldr-b")) ||
+            al_eq(op, sym("ldur-b")) ||
+            al_eq(op, sym("ldrsb-x")) ||
+            al_eq(op, sym("ldursb-x"))) &&
+        (rbit > 0)) {
+        let (is_tc, toff) = xav_a64_tc_base_off(nth(2, ins), tc_in);
+        if (!al_truthy(&(is_tc))) {
+            (tc0, stk0, unk0, ctop0, ccand0, crec0)
+        } else if (al_eq(op, sym("ldr-x")) && (al_wrap((toff + nth(3, ins))) == 208)) {
+            (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
+        } else if al_truthy(&(xav_a64_tc_plain_load_off_p(al_wrap((toff + nth(3, ins)))))) {
+            (tc0, stk0, unk0, ctop0, ccand0, crec0)
+        } else {
+            (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+        }
+    } else if ((al_eq(op, sym("ldp-off")) || al_eq(op, sym("ldp-post"))) &&
+        ((nth(3, ins) == 28) || tc_in.contains_key(nth(3, ins)))) {
+        (tc0, stk0, (unk0 | wmask), ctop0, ccand0, crec0)
+    } else if ((wmask & 2147483647) == 0) {
+        (tc0, stk0, unk0, ctop0, ccand0, crec0)
+    } else if (al_eq(op, sym("mov-rr")) && (rbit > 0)) {
+        let rn = nth(2, ins);
+        if (rn == 28) {
+            (map_put(tc0, rd, 0), stk0, unk0, ctop0, ccand0, crec0)
+        } else if tc_in.contains_key(rn) {
+            (map_put(tc0, rd, tc_in.get(rn)), stk0, unk0, ctop0, ccand0, crec0)
+        } else if (al_truthy(&(framed)) && (rn == 29)) {
+            (tc0, map_put(stk0, rd, fp_off), unk0, ctop0, ccand0, crec0)
+        } else if (rn == 29) {
+            (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+        } else if (rn == 31) {
+            (tc0, map_put(stk0, rd, sp_off), unk0, ctop0, ccand0, crec0)
+        } else if stk_in.contains_key(rn) {
+            (tc0, map_put(stk0, rd, stk_in.get(rn)), unk0, ctop0, ccand0, crec0)
+        } else if ((rn < 31) && (!((crec_in & xav_bit(rn)) == 0))) {
+            (tc0, stk0, unk0, ctop0, ccand0, (crec0 | rbit))
+        } else if ((rn < 31) && (!((ctop_in & xav_bit(rn)) == 0))) {
+            (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
+        } else if ((rn < 31) && (!((ccand_in & xav_bit(rn)) == 0))) {
+            (tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0)
+        } else if ((rn < 31) && (!((unk_in & xav_bit(rn)) == 0))) {
+            (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+        } else {
+            (tc0, stk0, unk0, ctop0, ccand0, crec0)
+        }
+    } else if ((al_eq(op, sym("add-i")) ||
+            al_eq(op, sym("add-i12")) ||
+            al_eq(op, sym("sub-i")) ||
+            al_eq(op, sym("sub-i12"))) &&
+        (rbit > 0)) {
+        let rn = nth(2, ins);
+        let mag = if (al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))) {
+            al_wrap((nth(3, ins) * 4096))
+        } else {
+            nth(3, ins)
+        };
+        let delta = (if (al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) { al_wrap((0 - mag)) } else { mag });
+        if ((rn == 28) || tc_in.contains_key(rn)) {
+            (map_put(tc0, rd, al_wrap(((if (rn == 28) { 0 } else { tc_in.get(rn) }) + delta))), stk0, unk0, ctop0, ccand0, crec0)
+        } else if ((al_truthy(&(framed)) && (rn == 29)) || (rn == 31) || stk_in.contains_key(rn)) {
+            let bo = (if (rn == 29) { fp_off } else { (if (rn == 31) { sp_off } else { stk_in.get(rn) }) });
+            (tc0, map_put(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0)
+        } else if (al_eq(op, sym("add-i")) && (delta == 32) && (rn < 31) && (!((ctop_in & xav_bit(rn)) == 0))) {
+            (tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0)
+        } else if ((rn == 29) ||
+            ((rn < 31) && (!(((unk_in | (ctop_in | (ccand_in | crec_in))) & xav_bit(rn)) == 0)))) {
+            (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+        } else {
+            (tc0, stk0, unk0, ctop0, ccand0, crec0)
+        }
+    } else if ((al_eq(op, sym("add-r")) ||
+            al_eq(op, sym("sub-r")) ||
+            al_eq(op, sym("add-ext")) ||
+            al_eq(op, sym("sub-ext"))) &&
+        (rbit > 0)) {
+        let rn = nth(2, ins);
+        let rm = nth(3, ins);
+        let is_sub = (al_eq(op, sym("sub-r")) || al_eq(op, sym("sub-ext")));
+        let has_c = consts.contains_key(rm);
+        let delta = if al_truthy(&(has_c)) {
+            (if al_truthy(&(is_sub)) { al_wrap((0 - consts.get(rm))) } else { consts.get(rm) })
+        } else {
+            0
+        };
+        let pm = (xav_a64_all_ptr_mask(st) | (if (al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))) { xav_bit(31) } else { 0 }));
+        let rm_ptr = ((rm < 31) && (!((pm & xav_bit(rm)) == 0)));
+        if ((!al_truthy(&(rm_ptr))) && ((rn == 28) || tc_in.contains_key(rn))) {
+            if al_truthy(&(has_c)) {
+                (map_put(tc0, rd, al_wrap(((if (rn == 28) { 0 } else { tc_in.get(rn) }) + delta))), stk0, unk0, ctop0, ccand0, crec0)
+            } else {
+                (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+            }
+        } else if ((!al_truthy(&(rm_ptr))) &&
+            ((al_truthy(&(framed)) && (rn == 29)) ||
+                ((al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))) && (rn == 31)) ||
+                stk_in.contains_key(rn))) {
+            if al_truthy(&(has_c)) {
+                let bo = (if (rn == 29) { fp_off } else { (if (rn == 31) { sp_off } else { stk_in.get(rn) }) });
+                (tc0, map_put(stk0, rd, al_wrap((bo + delta))), unk0, ctop0, ccand0, crec0)
+            } else {
+                (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+            }
+        } else if (!((xav_a64_gpr_val_read_mask(ins) & pm) == 0)) {
+            (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
+        } else {
+            (tc0, stk0, unk0, ctop0, ccand0, crec0)
+        }
+    } else {
+        let pm = (xav_a64_all_ptr_mask(st) | xav_bit(31));
+        let reads_ptr = (!((xav_a64_gpr_val_read_mask(ins) & pm) == 0));
+        (tc0, stk0, (if al_truthy(&(reads_ptr)) { (unk0 | (wmask & 2147483647)) } else { unk0 }), ctop0, ccand0, crec0)
+    }
+}
+
+/// Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
+/// whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
+// local
+fn xav_a64_step_hp_pre(ins: Vec<Val>, hp_pre: XaiIntIntMap, consts: XaiIntIntMap, wmask: i64) -> XaiIntIntMap {
+    if (!((wmask & (xav_bit(27) | xav_bit(26))) == 0)) {
+        HashMap::new()
+    } else {
+        let op = head(ins);
+        let hp0 = xav_a64_del_mask_loop(hp_pre, wmask, 0);
+        let rd = (if (pairp(tail(ins)) && al_truthy(&(fixnump(nth(1, ins))))) { nth(1, ins) } else { -1 });
+        if ((rd < 0) || (rd >= 31)) {
+            hp0
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) && (nth(2, ins) == 27)) {
+            let d = (if al_eq(op, sym("add-i12")) { al_wrap((nth(3, ins) * 4096)) } else { nth(3, ins) });
+            if (d > 0) {
+                map_put(hp0, rd, d)
+            } else {
+                hp0
+            }
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) && hp_pre.contains_key(nth(2, ins))) {
+            let b = hp_pre.get(nth(2, ins));
+            let d = (if al_eq(op, sym("add-i12")) { al_wrap((nth(3, ins) * 4096)) } else { nth(3, ins) });
+            if ((b > 0) && (d > 0)) {
+                map_put(hp0, rd, al_wrap((b + d)))
+            } else {
+                map_put(hp0, rd, -1)
+            }
+        } else if ((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) && (nth(2, ins) == 27)) {
+            let rm = nth(3, ins);
+            if (consts.contains_key(rm) && (consts.get(rm) > 0)) {
+                map_put(hp0, rd, consts.get(rm))
+            } else {
+                map_put(hp0, rd, -1)
+            }
+        } else {
+            hp0
+        }
+    }
+}
+
+/// Check per-instruction policy rules (calls, indirect calls, `adr-lbl`/`adr-str-x`, and FP/SIMD pointer escape).
+// local
+fn xav_a64_check_inst_policy(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64) -> String {
+    let op = head(ins);
+    if al_eq(op, sym("bl")) {
+        xav_a64_target_policy_err(nth(1, ins), fn_entries, strict_p, fn_name, idx)
+    } else if al_eq(op, sym("blr")) {
+        if (!((al_at(st, 12) & xav_bit(nth(1, ins))) == 0)) {
+            ""
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": unvalidated indirect call blr x", (nth(1, ins)).to_string())
+        }
+    } else if (al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add"))) {
+        xav_a64_adr_policy_err(nth(2, ins), fn_entries, local_lbls, strict_p, fn_name, idx)
+    } else if al_eq(op, sym("adr-str-x")) {
+        let glbl = nth(3, ins);
+        if (!(stringp(glbl) &&
+            (al_truthy(&(xav_str_starts_with_p(glbl, "xglb_"))) ||
+                al_truthy(&(xav_str_starts_with_p(glbl, "xpc_")))))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden adr-str-x to non-global/counter label: ", glbl.to_string())
+        } else if (!((xav_a64_gpr_val_read_mask(ins) & xav_a64_all_ptr_mask(st)) == 0)) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden adr-str-x escaping TC/frame/stack pointer to global: ", glbl)
+        } else {
+            ""
+        }
+    } else if (al_eq(op, sym("fmov-dx")) ||
+        al_eq(op, sym("fmov-sx")) ||
+        al_eq(op, sym("scvtf-dx")) ||
+        al_eq(op, sym("v-dup-gpr"))) {
+        if (!((xav_a64_gpr_val_read_mask(ins) & xav_a64_all_ptr_mask(st)) == 0)) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden move of TC/frame/stack pointer into FP/SIMD register")
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Update saved catch-top spill tracking `(flags, x9-save-sp)` across one instruction, invalidating `x9-save-sp`
+/// if any stack store overlaps `[x9-save-sp, x9-save-sp + 16)` or if `sp` rises above it.
+// local
+fn xav_a64_step_x9_save(ins: Vec<Val>, st: Vec<Val>, wmask: i64, nsp: i64, f1: i64) -> (i64, i64) {
+    let x9s = al_at(st, 21);
+    if ((ins == vec![sym("stp-pre"), 9, 30, 31, -2]) && (!((f1 & 2) == 0))) {
+        ((f1 | 4), nsp)
+    } else if ((ins == vec![sym("ldp-post"), 9, 30, 31, 2]) &&
+        (!((f1 & 4) == 0)) &&
+        (x9s < 0) &&
+        (al_at(st, 0) == x9s)) {
+        (((f1 & (4 ^ 63)) | 2), 0)
+    } else {
+        let f_w9 = (if (!((wmask & xav_bit(9)) == 0)) { (f1 & (2 ^ 63)) } else { f1 });
+        let clob = if (x9s >= 0) {
+            None
+        } else {
+            if (nsp > x9s) {
+                true
+            } else {
+                {
+                    let (is_st, base, lo, hi) = xav_a64_store_span(ins);
+                    if (!al_truthy(&(is_st))) {
+                        None
+                    } else {
+                        let (is_stk, boff) = xav_a64_stk_base_off(base, st);
+                        if al_truthy(&(is_stk)) {
+                            ((al_wrap((boff + lo)) < al_wrap((x9s + 16))) && (al_wrap((boff + hi)) > x9s))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        };
+        if al_truthy(&(clob)) {
+            ((f_w9 & (4 ^ 63)), 0)
+        } else {
+            (f_w9, x9s)
+        }
+    }
+}
+
+/// Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
+// local
+fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64, next_brk: bool) -> (bool, Vec<Val>, String) {
+    let op = head(ins);
+    let wmask = xav_a64_gpr_write_mask(ins);
+    let e_st = xav_a64_check_store(ins, st, strict_p, fn_name, idx);
+    if (!(e_st == "")) {
+        (None, st, e_st)
+    } else {
+        let (e_res, nhp_rem) = xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx);
+        let e_pol = if (e_res == "") {
+            xav_a64_check_inst_policy(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
+        } else {
+            e_res
+        };
+        if (!(e_pol == "")) {
+            (None, st, e_pol)
+        } else {
+            let (okf, nsp, nfr, nfps, nfpo, ef) = xav_a64_step_frame(ins, st, wmask, fn_name, idx, next_brk);
+            if (!al_truthy(&(okf))) {
+                (None, st, ef)
+            } else {
+                let (ndirty, nsaves0) = xav_a64_step_cs(ins, st, wmask);
+                let nsaves = (if (al_truthy(&(al_at(st, 2))) && (!al_truthy(&(nfps)))) { HashMap::new() } else { nsaves0 });
+                let (nub, num) = xav_a64_step_ubnds(ins, al_at(st, 6), al_at(st, 7), wmask);
+                let (ntc, nstk, nunk, nctop, nccand, ncrec) = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo);
+                let nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask);
+                let nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask);
+                let keep = (wmask ^ 2147483647);
+                let hp_cand = (if (!((wmask & (xav_bit(27) | xav_bit(26))) == 0)) { 0 } else { (al_at(st, 9) & keep) });
+                let clo0 = (al_at(st, 11) & keep);
+                let clo_m = if (al_eq(op, sym("mov-rr")) &&
+                        (nth(1, ins) < 31) &&
+                        (nth(2, ins) < 31) &&
+                        (!((al_at(st, 11) & xav_bit(nth(2, ins))) == 0))) {
+                    (clo0 | xav_bit(nth(1, ins)))
+                } else {
+                    clo0
+                };
+                let clofn0 = (al_at(st, 12) & keep);
+                let clofn_m = if (al_eq(op, sym("ldur-x")) &&
+                        (nth(1, ins) < 31) &&
+                        (nth(3, ins) == 4) &&
+                        (!((al_at(st, 11) & xav_bit(nth(2, ins))) == 0)) &&
+                        ((xav_a64_all_ptr_mask(st) & xav_bit(nth(2, ins))) == 0)) {
+                    (clofn0 | xav_bit(nth(1, ins)))
+                } else {
+                    clofn0
+                };
+                let f0 = (al_at(st, 20) & (1 ^ 63));
+                let f1 = (if (al_eq(op, sym("bl")) && (nth(1, ins) == "rt_alloc")) { (f0 | 1) } else { f0 });
+                let (f2, nx9s) = xav_a64_step_x9_save(ins, st, wmask, nsp, f1);
+                (true, xav_a64_mk_st(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhp_pre, hp_cand, nhp_rem, clo_m, clofn_m, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s), "")
+            }
+        }
+    }
+}
+
+/// Return true when AArch64 opcode `op` terminates a basic block.
+// local
+fn xav_a64_term_op_p(op: Val) -> bool {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("b") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("brk") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Build `(imap bmap l2b local-lbls)` for one AArch64 function's instruction list.
+// local
+fn xav_a64_index_loop(insts: Vec<Val>, idx: i64, cur_s: i64, nb: i64, prev_term: bool, blks_rev: Vec<Val>, l2b: XaiStrIntMap, llbls: XaiStrSet) -> Vec<Val> {
+    if insts.is_none() {
+        let b2 = (if (idx > cur_s) { cons(cons(cur_s, idx), blks_rev) } else { blks_rev });
+        vec![reverse(b2), l2b, llbls]
+    } else {
+        let ins = head(insts);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        let is_lbl = al_eq(op, sym("lbl"));
+        let split = (if (idx > cur_s) { (if al_truthy(&(is_lbl)) { is_lbl } else { prev_term }) } else { None });
+        let blks1 = (if al_truthy(&(split)) { cons(cons(cur_s, idx), blks_rev) } else { blks_rev });
+        let ns = (if al_truthy(&(split)) { idx } else { cur_s });
+        let nb1 = (if al_truthy(&(split)) { al_wrap((nb + 1)) } else { nb });
+        let lk = (if al_truthy(&(is_lbl)) { xav_lbl_key(nth(1, ins)) } else { None });
+        let l2b1 = (if al_truthy(&(is_lbl)) { map_put(l2b, lk, nb1) } else { l2b });
+        let ll1 = (if al_truthy(&(is_lbl)) { map_put(llbls, lk, true) } else { llbls });
+        xav_a64_index_loop(tail(insts), al_wrap((idx + 1)), ns, nb1, xav_a64_term_op_p(op), blks1, l2b1, ll1)
+    }
+}
+
+/// Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk` placement, no dup labels).
+// local
+fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_name: String) -> String {
+    if (i >= n) {
+        ""
+    } else {
+        let ins = al_at(imap, i);
+        let e = xav_a64_check_inst_op(ins, fn_name, i, prev_trap_bl);
+        if (!(e == "")) {
+            e
+        } else {
+            let is_trap_bl = if pairp(ins) {
+                (if al_eq(head(ins), sym("bl")) { xav_a64_trap_lbl_p(nth(1, ins)) } else { None })
+            } else {
+                None
+            };
+            xav_a64_precheck_loop(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name)
+        }
+    }
+}
+
+/// Clone an AArch64 22-slot abstract state vector for an edge refinement.
+// local
+fn xav_a64_st_clone(st: Vec<Val>) -> Vec<Val> {
+    vec![
+        al_at(st, 0),
+        al_at(st, 1),
+        al_at(st, 2),
+        al_at(st, 3),
+        al_at(st, 4),
+        al_at(st, 5),
+        al_at(st, 6),
+        al_at(st, 7),
+        al_at(st, 8),
+        al_at(st, 9),
+        al_at(st, 10),
+        al_at(st, 11),
+        al_at(st, 12),
+        al_at(st, 13),
+        al_at(st, 14),
+        al_at(st, 15),
+        al_at(st, 16),
+        al_at(st, 17),
+        al_at(st, 18),
+        al_at(st, 19),
+        al_at(st, 20),
+        al_at(st, 21)
+    ]
+}
+
+/// Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
+// local
+fn xav_a64_st_with_ubnd(st: Vec<Val>, r: i64, u: i64) -> Vec<Val> {
+    let (nu, nm) = xav_a64_ubnd_tighten(al_at(st, 6), al_at(st, 7), r, u);
+    let nv = xav_a64_st_clone(st);
+    map_put(map_put(nv, 6, nu), 7, nm)
+}
+
+/// Set bit `bit` on slot `slot` of an AArch64 abstract state (for `hp-cand`, `clo-m`, `flags` edge refinements).
+// local
+fn xav_a64_st_set_bit(st: Vec<Val>, slot: i64, bit: i64) -> Vec<Val> {
+    let nv = xav_a64_st_clone(st);
+    map_put(nv, slot, (al_at(st, slot) | bit))
+}
+
+/// Promote `r` to verified catch-record `crec-m` (clearing `unk-m` and `ccand-m` bits) on a proven `< x28+63392` edge.
+// local
+fn xav_a64_st_promote_crec(st: Vec<Val>, r: i64) -> Vec<Val> {
+    let b = xav_bit(r);
+    let clr = (b ^ 2147483647);
+    let nv = xav_a64_st_clone(st);
+    map_put(map_put(map_put(nv, 16, (al_at(st, 16) & clr)), 18, (al_at(st, 18) & clr)), 19, (al_at(st, 19) | b))
+}
+
+/// Record a proven nursery limit check (`r <= x26`): set `hp-cand` bit and lift `hp-rem` if `hp-pre[r] > 0`.
+// local
+fn xav_a64_st_prove_hp(st: Vec<Val>, r: i64) -> Vec<Val> {
+    let nv = xav_a64_st_set_bit(st, 9, xav_bit(r));
+    let d = al_map_get_or(al_at(st, 8), r, 0);
+    if (d > al_at(st, 10)) {
+        map_put(nv, 10, d)
+    } else {
+        nv
+    }
+}
+
+/// Compute taken and fallthrough refined states for a conditional branch ending block `[s, e)`.
+// local
+fn xav_a64_refine_branch(imap: Vec<Val>, s: i64, e: i64, st: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+    let i0 = al_wrap((e - 1));
+    let ins0 = al_at(imap, i0);
+    let op0 = head(ins0);
+    if al_eq(op0, sym("cbz")) {
+        let r = nth(1, ins0);
+        let st_t = xav_a64_st_with_ubnd(st, r, 1);
+        let is_catch = ((r == 9) && (!((al_at(st, 17) & xav_bit(9)) == 0)));
+        let st_f = (if al_truthy(&(is_catch)) { xav_a64_st_set_bit(st, 20, 2) } else { st });
+        (st_t, st_f)
+    } else if al_eq(op0, sym("bcond")) {
+        let cc = nth(1, ins0);
+        if (i0 < al_wrap((s + 1))) {
+            (st, st)
+        } else {
+            let ins1 = al_at(imap, al_wrap((i0 - 1)));
+            let op1 = head(ins1);
+            if (al_eq(op1, sym("cmp-i")) && (nth(1, ins1) < 31)) {
+                let r = nth(1, ins1);
+                let k = nth(2, ins1);
+                let clo_src = if ((k == 4) && (i0 >= al_wrap((s + 2)))) {
+                    {
+                        let ins2 = al_at(imap, al_wrap((i0 - 2)));
+                        if (al_eq(head(ins2), sym("and-bm")) &&
+                            (nth(1, ins2) == r) &&
+                            (nth(2, ins2) < 31) &&
+                            (!(nth(2, ins2) == r)) &&
+                            (nth(3, ins2) == 0) &&
+                            (nth(4, ins2) == 2)) {
+                            nth(2, ins2)
+                        } else {
+                            -1
+                        }
+                    }
+                } else {
+                    -1
+                };
+                if (((cc == "cs") || (cc == "hs") || (cc == "ae")) && (k >= 1)) {
+                    (st, xav_a64_st_with_ubnd(st, r, k))
+                } else if ((cc == "hi") || (cc == "a")) {
+                    (st, xav_a64_st_with_ubnd(st, r, al_wrap((k + 1))))
+                } else if (((cc == "cc") || (cc == "lo") || (cc == "b")) && (k >= 1)) {
+                    (xav_a64_st_with_ubnd(st, r, k), st)
+                } else if ((cc == "ls") || (cc == "be")) {
+                    (xav_a64_st_with_ubnd(st, r, al_wrap((k + 1))), st)
+                } else if ((cc == "eq") || (cc == "e")) {
+                    let st_t1 = xav_a64_st_with_ubnd(st, r, al_wrap((k + 1)));
+                    ((if (clo_src >= 0) { xav_a64_st_set_bit(st_t1, 11, xav_bit(clo_src)) } else { st_t1 }), st)
+                } else if ((cc == "ne") && (clo_src >= 0)) {
+                    (st, xav_a64_st_set_bit(st, 11, xav_bit(clo_src)))
+                } else {
+                    (st, st)
+                }
+            } else if (al_eq(op1, sym("cmp-r")) &&
+                (nth(2, ins1) == 26) &&
+                (nth(1, ins1) < 31) &&
+                (al_at(st, 8)).contains_key(nth(1, ins1))) {
+                let r = nth(1, ins1);
+                if ((cc == "hi") || (cc == "a")) {
+                    (st, xav_a64_st_prove_hp(st, r))
+                } else if ((cc == "ls") || (cc == "be")) {
+                    (xav_a64_st_prove_hp(st, r), st)
+                } else {
+                    (st, st)
+                }
+            } else if (al_eq(op1, sym("cmp-r")) &&
+                (nth(1, ins1) < 31) &&
+                (!((al_at(st, 18) & xav_bit(nth(1, ins1))) == 0)) &&
+                (al_at(st, 14)).contains_key(nth(2, ins1)) &&
+                ((al_at(st, 14)).get(nth(2, ins1)) == 63392)) {
+                let r = nth(1, ins1);
+                if ((cc == "cs") || (cc == "hs") || (cc == "ae")) {
+                    (st, xav_a64_st_promote_crec(st, r))
+                } else if ((cc == "cc") || (cc == "lo") || (cc == "b")) {
+                    (xav_a64_st_promote_crec(st, r), st)
+                } else {
+                    (st, st)
+                }
+            } else {
+                (st, st)
+            }
+        }
+    } else {
+        (st, st)
+    }
+}
+
+/// Match a jump-table dispatch ending at `(br dst)` (`adr-lbl base xjtbl_*` -> `ldr-rx dst base idx 1` -> `br dst`),
+/// returning `(values t jtbl-lbl idx-reg)` or `(values nil nil -1)`.
+// local
+fn xav_a64_match_jtbl_br(imap: Vec<Val>, s: i64, i0: i64, dst: i64) -> (bool, String, i64) {
+    if (i0 < al_wrap((s + 2))) {
+        (None, "", -1)
+    } else {
+        let ld = al_at(imap, al_wrap((i0 - 1)));
+        let ad = al_at(imap, al_wrap((i0 - 2)));
+        if (al_eq(head(ld), sym("ldr-rx")) &&
+            (nth(1, ld) == dst) &&
+            (nth(4, ld) == 1) &&
+            (nth(3, ld) < 31) &&
+            (!(nth(2, ld) == nth(3, ld))) &&
+            al_eq(head(ad), sym("adr-lbl")) &&
+            (nth(1, ad) == nth(2, ld)) &&
+            stringp(nth(2, ad)) &&
+            al_truthy(&(xav_str_starts_with_p(nth(2, ad), "xjtbl_")))) {
+            (true, nth(2, ad), nth(3, ld))
+        } else {
+            (None, "", -1)
+        }
+    }
+}
+
+/// Return true when the final 5 instructions `[e-5, e)` of a block form the exact atomic `h.catch-ret`
+/// unwind tail: `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`.
+// local
+fn xav_a64_match_catch_unwind_p(imap: Vec<Val>, s: i64, e: i64) -> bool {
+    (
+        (al_wrap((e - s)) >= 5) &&
+        (
+            (al_at(imap, al_wrap((e - 5))) == vec![sym("ldr-x"), 29, 9, 8]) &&
+            (
+                (al_at(imap, al_wrap((e - 4))) == vec![sym("ldr-x"), 16, 9, 16]) &&
+                (
+                    (al_at(imap, al_wrap((e - 3))) == vec![sym("mov-rr"), 31, 16]) &&
+                    (
+                        (al_at(imap, al_wrap((e - 2))) == vec![sym("ldr-x"), 16, 9, 24]) &&
+                        (al_at(imap, al_wrap((e - 1))) == vec![sym("br"), 16])
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Resolve every slot target in a jump-table manifest to its local block index, rejecting any non-local/undefined slot.
+// local
+fn xav_a64_jtbl_targets(slots: Vec<Val>, l2b: XaiStrIntMap, st: Vec<Val>, tlbl: String, fn_name: String, idx: i64, acc: Vec<Val>) -> (bool, Vec<Val>, String) {
+    if slots.is_none() {
+        (true, acc, "")
+    } else {
+        let t0 = head(slots);
+        let tk = xav_lbl_key(t0);
+        if (!l2b.contains_key(tk)) {
+            (None, None, concat(fn_name, "@", idx.to_string(), ": jump-table ", tlbl, " target ", t0.to_string(), " is not a local label"))
+        } else {
+            xav_a64_jtbl_targets(tail(slots), l2b, st, tlbl, fn_name, idx, cons(cons(l2b.get(tk), st), acc))
+        }
+    }
+}
+
+/// Step all non-terminator instructions in block `[s, end-nonterm)`, returning `(values ok st err)`.
+// local
+fn xav_a64_step_blk_body(imap: Vec<Val>, i: i64, lim: i64, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String) -> (bool, Vec<Val>, String) {
+    if (i >= lim) {
+        (true, st, "")
+    } else {
+        let ins = al_at(imap, i);
+        let next_brk = ((al_wrap((i + 1)) < imap.len()) && (al_at(imap, al_wrap((i + 1))) == vec![sym("brk"), 0]));
+        let (ok, nst, err) = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk);
+        if (!al_truthy(&(ok))) {
+            (None, st, err)
+        } else {
+            xav_a64_step_blk_body(imap, al_wrap((i + 1)), lim, nst, fn_entries, local_lbls, strict_p, fn_name)
+        }
+    }
+}
+
+/// Validate a block terminator and return its outgoing `(dst-blk . dst-st)` edge list.
+// local
+fn xav_a64_step_term(imap: Vec<Val>, b: i64, nb: i64, s: i64, e: i64, st: Vec<Val>, l2b: XaiStrIntMap, jtbl_m: HashMap<String, Vec<Val>>, fn_entries: XaiStrSet, strict_p: bool, fn_name: String) -> (bool, Vec<Val>, String) {
+    let i0 = al_wrap((e - 1));
+    let ins0 = al_at(imap, i0);
+    let op0 = head(ins0);
+    let __xar_case_k = op0;
+    if __xar_case_k == sym("ret") {
+        let ee = xav_a64_check_exit(st, fn_name, i0, "ret");
+        if (ee == "") {
+            (true, None, "")
+        } else {
+            (None, None, ee)
+        }
+    } else if __xar_case_k == sym("brk") {
+        (true, None, "")
+    } else if __xar_case_k == sym("b") {
+        let tgt = nth(1, ins0);
+        let tk = xav_lbl_key(tgt);
+        if l2b.contains_key(tk) {
+            (true, vec![cons(l2b.get(tk), st)], "")
+        } else if al_truthy(&(xav_a64_local_lbl_p(tgt))) {
+            (None, None, concat(fn_name, "@", i0.to_string(), ": branch to undefined local label: ", tgt.to_string()))
+        } else {
+            let pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0);
+            if (!(pe == "")) {
+                (None, None, pe)
+            } else if al_truthy(&(xav_a64_trap_lbl_p(tgt))) {
+                (true, None, "")
+            } else {
+                let ee = xav_a64_check_exit(st, fn_name, i0, concat("tail branch to ", tgt.to_string()));
+                if (ee == "") {
+                    (true, None, "")
+                } else {
+                    (None, None, ee)
+                }
+            }
+        }
+    } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+        if (al_wrap((b + 1)) >= nb) {
+            (None, None, concat(fn_name, "@", i0.to_string(), ": conditional branch falls off end of function"))
+        } else {
+            let tgt = (if (al_eq(op0, sym("tbz")) || al_eq(op0, sym("tbnz"))) { nth(3, ins0) } else { nth(2, ins0) });
+            let tk = xav_lbl_key(tgt);
+            let (st_t, st_f) = xav_a64_refine_branch(imap, s, e, st);
+            if l2b.contains_key(tk) {
+                (true, vec![cons(l2b.get(tk), st_t), cons(al_wrap((b + 1)), st_f)], "")
+            } else if al_truthy(&(xav_a64_local_lbl_p(tgt))) {
+                (None, None, concat(fn_name, "@", i0.to_string(), ": conditional branch to undefined local label: ", tgt.to_string()))
+            } else {
+                let pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0);
+                if (!(pe == "")) {
+                    (None, None, pe)
+                } else if al_truthy(&(xav_a64_trap_lbl_p(tgt))) {
+                    (true, vec![cons(al_wrap((b + 1)), st_f)], "")
+                } else {
+                    let ee = xav_a64_check_exit(st_t, fn_name, i0, concat("conditional tail branch to ", tgt.to_string()));
+                    if (ee == "") {
+                        (true, vec![cons(al_wrap((b + 1)), st_f)], "")
+                    } else {
+                        (None, None, ee)
+                    }
+                }
+            }
+        }
+    } else if __xar_case_k == sym("br") {
+        let r = nth(1, ins0);
+        let (is_jt, tlbl, ireg) = xav_a64_match_jtbl_br(imap, s, i0, r);
+        if al_truthy(&(is_jt)) {
+            let slots = al_map_get_or(jtbl_m, tlbl, None);
+            if (!pairp(slots)) {
+                (None, None, concat(fn_name, "@", i0.to_string(), ": missing jump-table metadata for ", tlbl.to_string()))
+            } else {
+                let span = xav_list_len(slots);
+                let ubnds = al_at(st, 6);
+                let um = al_at(st, 7);
+                if ((um & xav_bit(ireg)) == 0) {
+                    (None, None, concat(fn_name, "@", i0.to_string(), ": jump-table ", tlbl.to_string(), " index x", ireg.to_string(), " not proven in [0, ", span.to_string(), ")"))
+                } else if (ubnds.get(ireg) > span) {
+                    (None, None, concat(fn_name, "@", i0.to_string(), ": jump-table ", tlbl.to_string(), " index x", ireg.to_string(), " bound ", ubnds.get(ireg).to_string(), " exceeds table span ", span.to_string()))
+                } else {
+                    xav_a64_jtbl_targets(slots, l2b, st, tlbl, fn_name, i0, None)
+                }
+            }
+        } else if (!((al_at(st, 12) & xav_bit(r)) == 0)) {
+            let ee = xav_a64_check_exit(st, fn_name, i0, "closure tail br");
+            if (ee == "") {
+                (true, None, "")
+            } else {
+                (None, None, ee)
+            }
+        } else {
+            (None, None, concat(fn_name, "@", i0.to_string(), ": unvalidated indirect branch br x", r.to_string()))
+        }
+    } else {
+        if (al_wrap((b + 1)) >= nb) {
+            (None, None, concat(fn_name, "@", i0.to_string(), ": control falls off end of function"))
+        } else {
+            (true, vec![cons(al_wrap((b + 1)), st)], "")
+        }
+    }
+}
+
+/// Push outgoing CFG edges into the worklist, merging states at already-visited blocks.
+// local
+fn xav_a64_push_edges(edges: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, wl: Vec<Val>, fn_name: String) -> (bool, HashMap<i64, Vec<Val>>, Vec<Val>, String) {
+    if edges.is_none() {
+        (true, in_map, wl, "")
+    } else {
+        let ed = head(edges);
+        let dst = head(ed);
+        let nst = tail(ed);
+        if (!in_map.contains_key(dst)) {
+            xav_a64_push_edges(tail(edges), map_put(in_map, dst, nst), cons(dst, wl), fn_name)
+        } else {
+            let old = in_map.get(dst);
+            let (okm, mst, em) = xav_a64_st_merge(old, nst, fn_name, dst);
+            if (!al_truthy(&(okm))) {
+                (None, in_map, None, em)
+            } else if al_truthy(&(xav_a64_st_eq_p(old, mst))) {
+                xav_a64_push_edges(tail(edges), in_map, wl, fn_name)
+            } else {
+                xav_a64_push_edges(tail(edges), map_put(in_map, dst, mst), cons(dst, wl), fn_name)
+            }
+        }
+    }
+}
+
+/// Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
+// local
+fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>, imap: Vec<Val>, l2b: XaiStrIntMap, llbls: XaiStrSet, jtbl_m: HashMap<String, Vec<Val>>, fn_entries: XaiStrSet, strict_p: bool, fn_name: String, steps: i64, max_steps: i64) -> (bool, String) {
+    if wl.is_none() {
+        (true, "OK")
+    } else if (steps > max_steps) {
+        (None, concat(fn_name, ": AArch64 CFG dataflow exceeded step budget"))
+    } else {
+        let b = head(wl);
+        let nb = bmap.len();
+        let rng = al_at(bmap, b);
+        let s = head(rng);
+        let e = tail(rng);
+        let st0 = in_map.get(b);
+        let is_catch_tail = xav_a64_match_catch_unwind_p(imap, s, e);
+        let last_op = head(al_at(imap, al_wrap((e - 1))));
+        let body_end = (if al_truthy(&(is_catch_tail)) { al_wrap((e - 5)) } else { (if al_truthy(&(xav_a64_term_op_p(last_op))) { al_wrap((e - 1)) } else { e }) });
+        let (okb, st1, eb) = xav_a64_step_blk_body(imap, s, body_end, st0, fn_entries, llbls, strict_p, fn_name);
+        if (!al_truthy(&(okb))) {
+            (None, eb)
+        } else if al_truthy(&(is_catch_tail)) {
+            if ((!((al_at(st1, 20) & 2) == 0)) && (!((al_at(st1, 17) & xav_bit(9)) == 0))) {
+                xav_a64_wl_loop(tail(wl), in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+            } else {
+                (None, concat(fn_name, "@", (al_wrap((e - 5))).to_string(), ": catch unwind tail without verified non-null catch-top in x9"))
+            }
+        } else {
+            let (okt, edges, et) = xav_a64_step_term(imap, b, nb, s, e, st1, l2b, jtbl_m, fn_entries, strict_p, fn_name);
+            if (!al_truthy(&(okt))) {
+                (None, et)
+            } else {
+                let (okp, nim, nwl, ep) = xav_a64_push_edges(edges, in_map, tail(wl), fn_name);
+                if (!al_truthy(&(okp))) {
+                    (None, ep)
+                } else {
+                    xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                }
+            }
+        }
+    }
+}
+
+/// Build a map `xjtbl-lbl -> ordered slot target list` from a function's 6th-element jump-table manifest.
+// local
+fn xav_a64_build_jtbl_map(jtbls: Val, acc: HashMap<String, Vec<Val>>) -> HashMap<String, Vec<Val>> {
+    if (!pairp(jtbls)) {
+        acc
+    } else {
+        let jt = head(jtbls);
+        if (pairp(jt) && stringp(head(jt))) {
+            xav_a64_build_jtbl_map(tail(jtbls), map_put(acc, head(jt), tail(jt)))
+        } else {
+            xav_a64_build_jtbl_map(tail(jtbls), acc)
+        }
+    }
+}
+
+/// Collect all declared function entry labels from an AArch64 MIR function list.
+// local
+fn xav_a64_collect_entries(fents: Val, m: XaiStrSet) -> XaiStrSet {
+    if (!pairp(fents)) {
+        m
+    } else {
+        let fe = head(fents);
+        if (pairp(fe) && stringp(head(fe))) {
+            xav_a64_collect_entries(tail(fents), map_put(m, head(fe), true))
+        } else {
+            xav_a64_collect_entries(tail(fents), m)
+        }
+    }
+}
+
+/// Check for duplicate function entry labels in an AArch64 MIR dump.
+// local
+fn xav_a64_dup_entry_err(fents: Val, seen: XaiStrSet) -> Option<String> {
+    if (!pairp(fents)) {
+        None
+    } else {
+        let fe = head(fents);
+        if (!(pairp(fe) && stringp(head(fe)))) {
+            "malformed AArch64 MIR function entry"
+        } else if seen.contains_key(head(fe)) {
+            concat("duplicate AArch64 MIR function label: ", head(fe))
+        } else {
+            xav_a64_dup_entry_err(tail(fents), map_put(seen, head(fe), true))
+        }
+    }
+}
+
+/// Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
+pub fn xav_a64_verify_fn(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool) -> (bool, String, i64) {
+    let flen = xav_list_len(fent);
+    if (!(((flen == 5) || (flen == 6)) &&
+        stringp(nth(0, fent)) &&
+        al_truthy(&(fixnump(nth(1, fent)))) &&
+        al_truthy(&(fixnump(nth(2, fent)))) &&
+        pairp(nth(4, fent)))) {
+        (None, "malformed AArch64 MIR function entry shape", 0)
+    } else {
+        let fn_name = nth(0, fent);
+        let insts = nth(4, fent);
+        let jtbls = (if (flen == 6) { nth(5, fent) } else { None });
+        let n = xav_list_len(insts);
+        if (n <= 0) {
+            (None, concat(fn_name, ": empty or dotted AArch64 instruction list"), 0)
+        } else {
+            let imap = apply(vec, insts);
+            let i0 = al_at(imap, 0);
+            if (!(pairp(i0) && al_eq(head(i0), sym("lbl")) && (nth(1, i0) == fn_name))) {
+                (None, concat(fn_name, ": AArch64 function must start with (lbl \"", fn_name, "\")"), 0)
+            } else {
+                let pe = xav_a64_precheck_loop(imap, 0, n, None, fn_name);
+                if (!(pe == "")) {
+                    (None, pe, 0)
+                } else {
+                    let ix = xav_a64_index_loop(insts, 0, 0, 0, None, None, HashMap::new(), HashMap::new());
+                    let bmap = apply(vec, nth(0, ix));
+                    let l2b = nth(1, ix);
+                    let llbls = nth(2, ix);
+                    let nb = bmap.len();
+                    let jtbl_m = xav_a64_build_jtbl_map(jtbls, HashMap::new());
+                    let in_map = map_put(HashMap::new(), 0, xav_a64_entry_st());
+                    let (ok, msg) = xav_a64_wl_loop(vec![0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))));
+                    (ok, msg, n)
+                }
+            }
+        }
+    }
+}
+
+/// Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count.
+// local
+fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, nf: i64, ni: i64) -> (bool, String, i64, i64) {
+    if fents.is_none() {
+        (true, "OK", nf, ni)
+    } else {
+        let (ok, msg, cnt) = xav_a64_verify_fn(head(fents), fn_entries, strict_p);
+        if (!al_truthy(&(ok))) {
+            (None, msg, nf, ni)
+        } else {
+            xav_a64_verify_fns_loop(tail(fents), fn_entries, strict_p, al_wrap((nf + 1)), al_wrap((ni + cnt)))
+        }
+    }
+}
+
+/// Verify a `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression form.
+pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i64, i64, i64) {
+    if (!(pairp(form) &&
+        (xav_list_len(form) == 5) &&
+        (xav_air_id(head(form)) == "xa-air-a64-mir-dump") &&
+        stringp(nth(1, form)))) {
+        (None, "malformed xa-air-a64-mir-dump root form", 0, 0, 0)
+    } else if ((nth(2, form)).is_none() && (nth(3, form)).is_none() && (nth(4, form)).is_none()) {
+        (None, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0)
+    } else {
+        let mode = nth(1, form);
+        let hmod = nth(2, form);
+        let lmod = nth(3, form);
+        let mir_fns = nth(4, form);
+        let strict_p = xav_rt_strict_unpriv_p(rt_tbls);
+        let (ok_h, msg_h, nf_h) = if hmod.is_none() {
+    (true, "OK", 0)
+} else {
+    xav_air_verify_mod_opts(hmod, mir_fns.is_none())
+};
+        if ok_h.is_none() {
+            (None, concat("[", mode, " AIR-H] ", msg_h), 0, 0, 0)
+        } else {
+            let (ok_l, msg_l, nf_l) = if lmod.is_none() {
+    (true, "OK", 0)
+} else {
+    xav_air_verify_mod_opts(lmod, mir_fns.is_none())
+};
+            if ok_l.is_none() {
+                (None, concat("[", mode, " AIR-L] ", msg_l), nf_h, 0, 0)
+            } else if ((!mir_fns.is_none()) && (xav_list_len(mir_fns) < 0)) {
+                (None, concat("[", mode, " A64-MIR] malformed mir-fns list"), al_wrap((nf_h + nf_l)), 0, 0)
+            } else if mir_fns.is_none() {
+                (true, "OK", al_wrap((nf_h + nf_l)), 0, 0)
+            } else {
+                let dup = xav_a64_dup_entry_err(mir_fns, HashMap::new());
+                if (!dup.is_none()) {
+                    (None, concat("[", mode, " A64-MIR] ", dup), al_wrap((nf_h + nf_l)), 0, 0)
+                } else {
+                    let entries = xav_a64_collect_entries(mir_fns, HashMap::new());
+                    let (ok_m, msg_m, mf, mi) = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, 0, 0);
+                    if (!al_truthy(&(ok_m))) {
+                        (None, concat("[", mode, " A64-MIR] ", msg_m), al_wrap((nf_h + nf_l)), mf, mi)
+                    } else {
+                        (true, "OK", al_wrap((nf_h + nf_l)), mf, mi)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
+// !caps: (!fs-ro !try)
+pub fn xav_a64_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> (bool, String, i64, i64, i64) {
+    if (!al_truthy(&(xav_file_exists_p(air_path)))) {
+        (None, concat("AIR file not found: ", air_path), 0, 0, 0)
+    } else {
+        let rf = xa_try(
+            (|| -> String {
+                read_file(air_path)
+            })
+        );
+        if (!(vecp(rf) && al_eq(al_at(rf, 0), sym("ok")))) {
+            (None, concat("AIR read error in ", air_path, ": ", (al_at(rf, 1)).to_string()), 0, 0, 0)
+        } else {
+            let pr = xa_try(
+                (|| {
+                    parse_lisp(al_at(rf, 1))
+                })
+            );
+            if (!(vecp(pr) && al_eq(al_at(pr, 0), sym("ok")))) {
+                (None, concat("AIR parse error in ", air_path, ": ", (al_at(pr, 1)).to_string()), 0, 0, 0)
+            } else {
+                let forms = al_at(pr, 1);
+                if forms.is_none() {
+                    (None, concat("empty AIR file: ", air_path), 0, 0, 0)
+                } else if (!tail(forms).is_none()) {
+                    (None, concat("unexpected top-level forms after the AIR dump in ", air_path), 0, 0, 0)
+                } else if (pairp(head(forms)) && (xav_air_id(head(head(forms))) == "xa-air-a64-mir-dump")) {
+                    xav_a64_verify_form_rt(head(forms), rt_tbls)
+                } else {
+                    xav_verify_air_forms_rt(forms, rt_tbls, air_path)
+                }
+            }
+        }
+    }
+}
+
+/// Dump and verify a `.aln` source file through AArch64 MIR at `-O1` or `-O2`.
+// !caps: (!fs-ro !exec !try)
+pub fn xav_a64_verify_lisp_rt(comp: String, lisp_path: String, td: String, tag: String, o2: bool, rt_tbls: Vec<Val>) -> (bool, String, i64, i64, i64) {
+    let ap = xav_path_join(td, concat(tag, ".a64dump"));
+    let fn_name = (if al_truthy(&(o2)) { "xa-dump-air-a64-mir-o2-to" } else { "xa-dump-air-a64-mir-to" });
+    let (ok_d, msg_d) = xav_run_cmd(
+    vec![comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ap],
+    concat("dump-a64 ", tag)
+);
+    if ok_d.is_none() {
+        (None, msg_d, 0, 0, 0)
+    } else {
+        xav_a64_verify_air_file_rt(ap, rt_tbls)
+    }
+}
+
+/// Dump and verify a Typed Alien-S `.aln` module file through AArch64 MIR.
+// !caps: (!fs-ro !exec !try)
+pub fn xav_a64_verify_s_lisp_rt(comp: String, s_path: String, td: String, tag: String, rt_tbls: Vec<Val>) -> (bool, String, i64, i64, i64) {
+    let ap = xav_path_join(td, concat(tag, ".a64sdump"));
+    let (ok_d, msg_d) = xav_run_cmd(
+    vec![comp, "--call", "xa-dump-air-a64-s-mir-to", "--aln-file-arg", s_path, "--arg", ap],
+    concat("dump-a64-s ", tag)
+);
+    if ok_d.is_none() {
+        (None, msg_d, 0, 0, 0)
+    } else {
+        xav_a64_verify_air_file_rt(ap, rt_tbls)
+    }
+}
+
+/// CLI `--arch aarch64 --file <aln>` mode: verify AArch64 MIR at both `-O1` and `-O2`.
+// !caps: (!io !fs-ro !exec !try)
+pub fn xav_a64_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
+    let comp = cfg.get("compiler");
+    let lp = cfg.get("file");
+    if (!al_truthy(&(xav_file_exists_p(lp)))) {
+        xav_finish(td, t0, None, concat("source file not found: ", lp))
+    } else {
+        let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+        let (ok1, m1, af1, mf1, mi1) = xav_a64_verify_lisp_rt(comp, lp, td, "file_a64_o1", None, rt_tbls);
+        if ok1.is_none() {
+            xav_finish(td, t0, None, concat(lp, " (AArch64 -O1): ", m1))
+        } else {
+            let (ok2, m2, af2, mf2, mi2) = xav_a64_verify_lisp_rt(comp, lp, td, "file_a64_o2", true, rt_tbls);
+            if ok2.is_none() {
+                xav_finish(td, t0, None, concat(lp, " (AArch64 -O2): ", m2))
+            } else {
+                xav_finish(
+                    td,
+                    t0,
+                    true,
+                    concat("file=", lp, " a64-o1(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " a64-o2(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")")
+                )
+            }
+        }
+    }
+}
+

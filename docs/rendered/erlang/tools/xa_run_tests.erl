@@ -2777,7 +2777,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/pathfind/driver.aln",
         "bench/pathfind/run.aln",
         "bench/cas/run.aln",
-        "bench/cas/bench_cas.aln"
+        "bench/cas/bench_cas.aln",
+        "bench/dsp/run.aln",
+        "bench/dsp/alien_arm.aln",
+        "bench/prob/alien_arm.aln",
+        "bench/prob/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2987,7 +2991,12 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_cas_test.aln",
         "tests/exp_cas_hostile_test.aln",
         "tests/exp_cas_oracle_test.aln",
-        "tests/exp_cas_regress_test.aln"
+        "tests/exp_cas_regress_test.aln",
+        "tests/exp_dsp_test.aln",
+        "tests/exp_dsp_hostile_test.aln",
+        "tests/exp_dsp_oracle_test.aln",
+        "tests/exp_prob_test.aln",
+        "tests/exp_prob_edge_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3829,6 +3838,22 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-cas-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cas"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-dsp-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["dsp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-prob-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["prob"]),
             EnvS,
             Wd,
             nil
