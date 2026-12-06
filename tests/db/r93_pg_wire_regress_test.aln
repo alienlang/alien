@@ -10,7 +10,9 @@
 ;;; (3) A connection that ended (Terminate, disconnect, timeout, bad frame) inside BEGIN never released its SI
 ;;;     lease, whose deadline never expires, so the shard kept every later commit's conflict history forever.
 ;;; (4) Round 95: "UPDATE ctr SET n = 1152921504606846976" (2^60, past 61 bits) raised an uncaught i64 guard trap
-;;;     inside the shard actor, killing the shard for every client.
+;;;     inside the shard actor, killing the shard for every client; an int8 bind value between 2^60 and ~2.3e18 was
+;;;     wrapped by fx arithmetic (2000000000000000000 became -305843009213693952); and a BEGIN run through Execute
+;;;     whose response write failed dropped the new transaction from the connection state, leaking its SI lease.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -18,6 +20,7 @@
 (import exp.db.acr_shard :as sh)
 (import exp.db.acr_pg_srv :as pgsrv)
 (import acr_pg :as pg)
+(import acr_net :as net)
 
 ;; Prints a failure line for name unless ok holds, returning ok.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -170,6 +173,103 @@
             (chk "connection still answers after the aborted transaction" (q-ok-p after))
             (chk (cat "no lease left behind (leases " (str leases2) ")") (fx= leases2 0)))))))
 
+;; Big-endian 16-bit encoding.
+(def- be16 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Big-endian 32-bit encoding.
+(def- be32 ((v i64)) -> str
+  (cat (be16 (fxand (fxshr v 16) 65535)) (be16 (fxand v 65535))))
+
+;; One tagged PostgreSQL frontend frame.
+(def- frame ((tag i64) (body str)) -> str
+  (cat (bytes-byte tag) (be32 (fx+ 4 (len body))) body))
+
+;; Reads TCP chunks until the buffer holds a ReadyForQuery frame ('Z' 5 bytes from its end) or reads fail.
+(def- read-ready ((fd i64) (buf str) (steps i64)) -> str !io
+  (if (or (fx>= steps 64) (and (fx>= (len buf) 6) (fx= (at buf (fx- (len buf) 6)) 90)))
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 3000)))
+      (if (or (null chunk) (fx= (len chunk) 0)) buf (read-ready fd (cat buf chunk) (fx+ steps 1))))))
+
+;; Opens a raw socket and completes the cleartext password startup, returning the fd or nil.
+(def- raw-connect ((port i64)) -> (? i64) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd)
+      nil
+      (match (pg/pg-encode-startup "u" "db" nil)
+        ((res/Err _) (let ((_ (net/acr-tcp-close fd))) nil))
+        ((res/Ok startup)
+         (let* ((_w (net/acr-tcp-write-opt fd startup 3000))
+                (_a (net/acr-tcp-read-opt fd 4096 3000)))
+           (match (pg/pg-encode-password "pw")
+             ((res/Err _) (let ((_ (net/acr-tcp-close fd))) nil))
+             ((res/Ok pw)
+              (let* ((_p (net/acr-tcp-write-opt fd pw 3000))
+                     (ready (read-ready fd "" 0)))
+                (if (fx= (len ready) 0) (let ((_ (net/acr-tcp-close fd))) nil) fd))))))))))
+
+;; Parse (one int8 parameter), Bind (text value raw), Execute and Sync frames for sql in unnamed objects.
+(def- ext-frames ((sql str) (raw str)) -> str
+  (let ((z (bytes-byte 0)))
+    (bytes-concat (list (frame 80 (cat z sql z (be16 1) (be32 20)))
+                        (frame 66 (cat z z (be16 0) (be16 1) (be32 (len raw)) raw (be16 0)))
+                        (frame 69 (cat z (be32 0)))
+                        (frame 83 "")))))
+
+;; Runs one Extended Query UPDATE binding raw as int8 on fd and reports whether the server answered with an error.
+(def- ext-bind-rejected-p ((fd i64) (raw str)) -> bool !io
+  (let* ((_w (net/acr-tcp-write-opt fd (ext-frames "UPDATE ctr SET n = $1 WHERE id = 3" raw) 3000))
+         (r (read-ready fd "" 0)))
+    (fx>= (string-find r "invalid integer bind parameter" 0) 0)))
+
+;; Section 5: int8 bind values outside 61 bits are refused instead of wrapping, and the bounds still bind exactly.
+(def- test-int-bind-range ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
+  (let ((fd (raw-connect port)))
+    (if (null fd)
+      (chk "raw client connected" nil)
+      (let* ((wrap (ext-bind-rejected-p fd "2000000000000000000"))
+             (n-wrap (shard-n shard 3))
+             (two60 (ext-bind-rejected-p fd "1152921504606846976"))
+             (neg (ext-bind-rejected-p fd "-1152921504606846977"))
+             (max-ok (not (ext-bind-rejected-p fd "1152921504606846975")))
+             (n-max (shard-n shard 3))
+             (min-ok (not (ext-bind-rejected-p fd "-1152921504606846976")))
+             (n-min (shard-n shard 3))
+             (_c (net/acr-tcp-close fd)))
+        (and (chk "2000000000000000000 refused" wrap)
+             (chk (cat "row not overwritten with a wrapped value (n " (str n-wrap) ")") (fx= n-wrap 0))
+             (chk "2^60 refused" two60)
+             (chk "-2^60 - 1 refused" neg)
+             (chk (cat "2^60 - 1 binds exactly (n " (str n-max) ")") (and max-ok (fx= n-max 1152921504606846975)))
+             (chk (cat "-2^60 binds exactly (n " (str n-min) ")") (and min-ok (fx= n-min -1152921504606846976))))))))
+
+;; Sends BEGIN through Parse/Bind/Execute/Sync and closes the socket at once, so the server's Execute response write
+;; fails (the earlier ParseComplete write draws the peer's reset).
+(def- begin-and-vanish ((port i64)) -> bool !io
+  (let ((fd (raw-connect port)))
+    (if (null fd)
+      nil
+      (let* ((z (bytes-byte 0))
+             (frames (bytes-concat (list (frame 80 (cat z "BEGIN" z (be16 0)))
+                                         (frame 66 (cat z z (be16 0) (be16 0) (be16 0)))
+                                         (frame 69 (cat z (be32 0)))
+                                         (frame 83 ""))))
+             (_w (net/acr-tcp-write-opt fd frames 3000))
+             (_c (net/acr-tcp-close fd)))
+        t))))
+
+;; Runs begin-and-vanish n times, returning how many connections were opened.
+(def- vanish-loop ((port i64) (n i64) (ok i64)) -> i64 !io
+  (if (fx<= n 0) ok (vanish-loop port (fx- n 1) (if (begin-and-vanish port) (fx+ ok 1) ok))))
+
+;; Section 6: a BEGIN executed through Extended Query whose response cannot be written still releases its lease.
+(def- test-execute-write-failure ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
+  (let* ((opened (vanish-loop port 24 0))
+         (left (wait-leases-zero shard 150)))
+    (and (chk (cat "vanishing Extended Query clients connected (" (str opened) "/24)") (fx= opened 24))
+         (chk (cat "no SI lease leaked after failed Execute writes (leases " (str left) ")") (fx= left 0)))))
+
 ;; Starts a memory shard with a counter table and a password PG server, runs every section, returns 0 on success.
 (def main () -> i64 (!actors !io !fs !fs-ro !try)
   (match (sh/db-shard-start 0 (cat "/tmp/alndb_r93_pg_" (str (sys-time-ns))) "0123456789abcdef" (stor/DurableMemory) 100000 0)
@@ -178,6 +278,7 @@
      (let* ((_t (sh/db-shard-create-table shard (ctr-schema) 2000))
             (_r1 (sh/db-shard-put shard 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0))) 2000))
             (_r2 (sh/db-shard-put shard 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0))) 2000))
+            (_r3 (sh/db-shard-put shard 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 0))) 2000))
             (t1 (test-bind shard))
             (srv-r (pgsrv/pg-srv-start (pgsrv/make-pgsrvconfig "127.0.0.1" 0 nil "pw" 5000) shard))
             (t23 (match srv-r
@@ -187,9 +288,11 @@
                            (t2 (test-lost-updates shard port))
                            (t3 (test-lease-release shard port))
                            (t4 (test-bigint-isolation shard port))
+                           (t5 (test-int-bind-range shard port))
+                           (t6 (test-execute-write-failure shard port))
                            (_s (pgsrv/pg-srv-stop srv)))
-                      (and t2 t3 t4)))))
+                      (and t2 t3 t4 t5 t6)))))
             (_st (sh/db-shard-stop shard)))
        (if (and t1 t23)
-         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint regressions ALL PASSED") 0)
+         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint/int-bind regressions ALL PASSED") 0)
          (progn (print "[FAIL] AlienDB r93 PG wire regressions had failures") 1))))))

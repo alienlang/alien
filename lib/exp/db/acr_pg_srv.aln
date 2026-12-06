@@ -263,17 +263,17 @@
            (rewrite-params-loop s (cdr pr) quoted max-param (cons "?" acc) (cons p order)))))
       (t (rewrite-params-loop s (fx+ i 1) quoted max-param (cons (bytes-byte (at s i)) acc) order))))
 
-  ;; Parse a bounded signed decimal text parameter without exceptions.
-  (def- decimal-loop ((s str) (i i64) (neg bool) (acc i64)) -> (? i64)
+  ;; Parse a bounded signed decimal text parameter without exceptions: nil for no digits, a non-digit, or a value
+  ;; outside the 61-bit AlienDB range (fx arithmetic wrapped 2000000000000000000 to -305843009213693952). The
+  ;; magnitude grows exactly and stops once past 2^60, so the scan never builds a large BigInt.
+  (def- decimal-loop ((s str) (i i64) (neg bool) (acc int)) -> (? i64)
     (if (fx>= i (len s))
-      (cond
-        ((fx<= i (if neg 1 0)) nil)
-        (neg (fx* acc -1))
-        (t acc))
+      (let ((v (if neg (- 0 acc) acc)))
+        (if (and (fx> i (if neg 1 0)) (fixnump v)) v nil))
       (let ((b (at s i)))
-        (if (or (fx< b 48) (fx> b 57) (fx> acc 230584300921369394))
+        (if (or (fx< b 48) (fx> b 57) (> acc 1152921504606846976))
           nil
-          (decimal-loop s (fx+ i 1) neg (fx+ (fx* acc 10) (fx- b 48)))))))
+          (decimal-loop s (fx+ i 1) neg (+ (* acc 10) (fx- b 48)))))))
 
   ;; Decode one text bind value according to a common PostgreSQL parameter OID.
   (def- bind-text-val ((raw str) (oid i64)) -> (res/Result dbt/DbVal str)
@@ -596,26 +596,30 @@
                               (pgsrvconn-tx-status c) (pgsrvconn-txn c)
                               (pgsrvconn-skip-until-sync c))))))))
 
-  ;; Execute a named portal with a bounded row count.
+  ;; Execute a named portal with a bounded row count, returning the next connection state and an error message (nil
+  ;; on success). When only the response write fails, the state is the executed statement's own (a BEGIN's new
+  ;; transaction), so ending the connection still releases that transaction's SI lease.
   (def- handle-execute ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64))
-      -> (res/Result PgSrvConn str) (!actors !io !try)
+      -> (pair PgSrvConn (? str)) (!actors !io !try)
     (let ((np (read-cstr-at frame 5 end)))
-      (if (or (null np) (not (fx= (fx+ (cdr np) 4) end))) (res/Err "malformed Execute")
+      (if (or (null np) (not (fx= (fx+ (cdr np) 4) end))) (cons c "malformed Execute")
         (let ((portal (get (pgsrvconn-portals c) (car np))) (lim (be-i32-at frame (cdr np))))
           (cond
-            ((null portal) (res/Err "Execute references unknown portal"))
-            ((or (fx< lim 0) (fx> lim 10000)) (res/Err "Execute max-rows exceeds 10000"))
+            ((null portal) (cons c "Execute references unknown portal"))
+            ((or (fx< lim 0) (fx> lim 10000)) (cons c "Execute max-rows exceeds 10000"))
             (t
              (match (exec-sql c shard (pgsrvportal-sql portal) (pgsrvportal-params portal) tmo)
-               ((res/Err e) (res/Err e))
+               ((res/Err e) (cons c e))
                ((res/Ok out)
                 (let* ((rows (pgsrvexec-rows out))
                        (rows2 (if (or (fx= lim 0) (fx>= lim (len rows))) rows (take-rows rows lim nil)))
                        (out2 (make-pgsrvexec (pgsrvexec-conn out) (pgsrvexec-cols out) rows2
                                              (if (equal (sql-kind (pgsrvportal-sql portal)) "select")
                                                (cat "SELECT " (str (len rows2))) (pgsrvexec-tag out)))))
-                  (if (send-exec h out2 (not (pgsrvportal-described portal)) nil tmo)
-                    (res/Ok (pgsrvexec-conn out2)) (res/Err "failed writing Execute response")))))))))))
+                  (cons (pgsrvexec-conn out2)
+                        (if (send-exec h out2 (not (pgsrvportal-described portal)) nil tmo)
+                          nil
+                          "failed writing Execute response")))))))))))
 
   ;; Take at most n rows preserving order.
   (def- take-rows ((rows (list (list dbt/DbVal))) (n i64) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
@@ -651,9 +655,13 @@
      (if (handle-describe h shard c frame end tmo) (mark-described c frame end)
        (let* ((fc (fail-conn c)) (_ (send-pg-error-status h "08P01" "malformed or unknown Describe target" (pgsrvconn-tx-status fc) nil tmo))) fc)))
     ((fx= mtype 69)
-     (match (handle-execute h shard c frame end tmo)
-       ((res/Err e) (let* ((fc (fail-conn c)) (_ (send-pg-error-status h (exec-error-state e) e (pgsrvconn-tx-status fc) nil tmo))) fc))
-       ((res/Ok c2) c2)))
+     (let* ((r (handle-execute h shard c frame end tmo))
+            (e (cdr r)))
+       (if (null e)
+         (car r)
+         (let* ((fc (fail-conn (car r)))
+                (_ (send-pg-error-status h (exec-error-state e) e (pgsrvconn-tx-status fc) nil tmo)))
+           fc))))
     ((fx= mtype 67)
      (let ((np (if (fx> end 6) (read-cstr-at frame 6 end) nil)))
        (if (or (null np) (not (fx= (cdr np) end)) (not (or (fx= (at frame 5) 83) (fx= (at frame 5) 80))))
