@@ -471,7 +471,7 @@ func xalUnitNeedsMexpP(src any, pmset any) any {
 func xalXmePath(cacheDir string, compKey string, idx int64, srcSha string, preSha string) string {
 	return xalPathJoin(
 		cacheDir,
-		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme3", alStr(idx), srcSha, preSha}), ".xme"),
+		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme4", alStr(idx), srcSha, preSha}), ".xme"),
 	)
 }
 

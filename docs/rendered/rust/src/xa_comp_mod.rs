@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1113 fns, 0 structs | 124 effectful]
+// [Alien pure view (rust) | 1112 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4697,9 +4697,9 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val, xme_p: Val) -> Val {
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let uforms = (if al_truthy(&(xme_p)) { head(xa_mod_xao_privmeta(forms0)) } else { forms0 });
-    let mforms = xa_expand_program_if(uforms, ifm);
-    let privmap = xa_mod_unit_privmap(forms0, ifm, xme_p);
+    let unit = (if al_truthy(&(xme_p)) { xa_mod_xao_privmeta(forms0) } else { cons(forms0, None) });
+    let mforms = xa_expand_program_if(head(unit), ifm);
+    let privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit));
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let strict_tc = (if (objid == "std_") { None } else { xa_cli_strict_types_p() });
@@ -5092,9 +5092,9 @@ pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, da
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val, xme_p: Val) -> Val {
     let ifm = xa_xif_pick_item_metas(ifitems, None);
-    let uforms = (if al_truthy(&(xme_p)) { head(xa_mod_xao_privmeta(forms0)) } else { forms0 });
-    let mforms = xa_expand_program_if(uforms, ifm);
-    let privmap = xa_mod_unit_privmap(forms0, ifm, xme_p);
+    let unit = (if al_truthy(&(xme_p)) { xa_mod_xao_privmeta(forms0) } else { cons(forms0, None) });
+    let mforms = xa_expand_program_if(head(unit), ifm);
+    let privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit));
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let strict_tc = (if (objid == "std_") { None } else { xa_cli_strict_types_p() });
@@ -12326,23 +12326,6 @@ pub fn xa_xao_expand_unit_core(unit_forms: Val, prelude_items: Val, unit_idx_str
 // !caps: !jit
 pub fn xa_xao_expand_unit(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
     nth(0, xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str))
-}
-
-/// Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-/// wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
-/// a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
-// !caps: !jit
-pub fn xa_xao_expand_unit_xme(unit_forms: Val, prelude_items: Val, unit_idx_str: Val) -> Val {
-    let res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str);
-    let hdr = concat(";; xao-xme-meta: ", concat(xa_std_format_sexp(vec![nth(1, res), nth(2, res)]), "\n"));
-    let pmf = xa_mod_privmeta_src(nth(3, res));
-    let out = (if pmf.is_none() { nth(0, res) } else { xa_append_fast(nth(0, res), vec![pmf]) });
-    let body = if out.is_none() {
-        ""
-    } else {
-        xa_fmt_src_prog_loop(out, None, xa_std_lparen(), xa_std_rparen())
-    };
-    concat(hdr, body)
 }
 
 /// Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -22434,6 +22417,12 @@ pub fn xa_expand_module_private_macros_source(forms0: Val) -> Val {
             ));
             let exps = xa_mpm_export_set(hdrs, None);
             let _k = xa_mpm_chk_exports_kept(xa_avl_keys_stk(vec![exps], None), xa_mpm_def_names(body, None), xa_mpm_def_names(ebody, None));
+            let _sv = if (al_truthy(&(xa_esq_loop(ebody, HashMap::new()))) ||
+                    al_truthy(&(xa_esq_loop(ref_, HashMap::new())))) {
+                xa_mpm_reject("macro expansion shares a vector literal")
+            } else {
+                true
+            };
             let out = cons(sym("module"), cons(mname, xa_append_fast(hdrs, ebody)));
             let txt = xa_mpm_unwrap("format", xa_try(
                 (|| {

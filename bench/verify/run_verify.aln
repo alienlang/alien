@@ -3195,12 +3195,12 @@
                                "(def xa-umac-def-has-spec-p "
                                "(def xa-xao-collect-mg-pub-syms "
                                "(def xa-xao-collect-mg-priv-syms ")))
-              ;; `xme3` is the signed per-unit expansion-cache key version Wave 41 (#251) moved alien-link to.
+              ;; `xme4` is the signed per-unit expansion-cache key version carrying XAO literal-alias metadata.
               (miss-lk (rv-first-missing-substr linker-code
                          (list "(def xal-sha256-multi-hex "
                                "\"alien-xao-cache-v1\\n\""
                                "\"xmac2\""
-                               "\"xme3\""))))
+                               "\"xme4\""))))
          (cond
            ((not (and (has cmap "MAX_MACRO_WAVES") (= (get cmap "MAX_MACRO_WAVES") 16)))
             (cons 'err "Live macro parity gate: MAX_MACRO_WAVES != 16 in alien_macro_proofs.lean!"))
