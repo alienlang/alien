@@ -222,15 +222,15 @@
                        " (debug info is only produced by builds)"))
       nil)))
 
-;; `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
-;; absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
-;; `.` and `..` segments when it matches).
-(def xac-debug-maps ((cwd str) (rev any) (acc any)) -> any
+;; `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values in command-line order, OLD kept as given: the
+;; compiler resolves it against the compilation directory, while an OLD made absolute here could gain an `=` from
+;; that directory and match nothing once the object path re-splits `--debug-map OLD=NEW` at its first `=`.
+(def xac-debug-maps ((rev any) (acc any)) -> any
   (if (null rev)
     acc
     (let* ((v (car rev))
            (e (string-find v "=" 0)))
-      (xac-debug-maps cwd (cdr rev) (cons (cons (xac-caller-path cwd (sub v 0 e)) (sub v (fx+ e 1) (len v))) acc)))))
+      (xac-debug-maps (cdr rev) (cons (cons (sub v 0 e) (sub v (fx+ e 1) (len v))) acc)))))
 
 ;; Absolute forms of `paths` against `cwd`.
 (def xac-abs-paths ((cwd str) (paths xac-StrList) (acc xac-StrList)) -> xac-StrList
@@ -267,7 +267,7 @@
     (t (xac-str-lt-p a b (fx+ i 1)))))
 
 ;; Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-;; shards, plus `xa_comp_mod.aln` (trampolines).
+;; shards, plus `xa_comp_mod.aln` (trampolines) and `xa_stdlib_embed.aln` (the embedded standard library functions).
 (def xac-debug-rt-names ((names any) (acc xac-StrList)) -> xac-StrList
   (if (null names)
     acc
@@ -275,7 +275,7 @@
       (xac-debug-rt-names (cdr names)
         (if (and (stringp n)
                  (xac-str-ends-with-p n ".aln")
-                 (or (equal n "xa_comp_mod.aln")
+                 (or (equal n "xa_comp_mod.aln") (equal n "xa_stdlib_embed.aln")
                      (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0))))
           (xac-str-insert n acc)
           acc)))))
@@ -307,7 +307,7 @@
                  (xac-abs-paths cwd (xac-manifest-dup-paths (read-file man) 0 (xac-dirname man) nil) nil)
                  (cons entry (xac-debug-import-paths opts cwd entry))))
          (rt (xac-debug-rt-sources cwd compiler)))
-    (list cwd prog (cdr rt) (xac-debug-maps cwd (get opts "debug-prefix-map-rev") nil) (car rt))))
+    (list cwd prog (cdr rt) (xac-debug-maps (get opts "debug-prefix-map-rev") nil) (car rt))))
 
 ;; Alien list literal of `(old . new)` string pairs.
 (def xac-lisp-pair-list ((ps any) (acc xac-StrList)) -> str
