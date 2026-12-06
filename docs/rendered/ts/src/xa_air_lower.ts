@@ -2961,6 +2961,8 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [6n, 6n, "rt_ffi_scan_copy_json_str", "ffi"];
   } else if (al_equal(hn, "ffi-parse-i64-to")) {
     return [5n, 5n, "rt_ffi_parse_i64_to", "ffi"];
+  } else if (al_equal(hn, "ffi-parse-f64-to")) {
+    return [5n, 5n, "rt_ffi_parse_f64_to", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec")) {
     return [2n, 2n, "rt_ffi_read_f64_vec", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {

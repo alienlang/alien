@@ -27664,6 +27664,7 @@ export function xaeDispatchPure2(bname: unknown, argVals: unknown, genv: unknown
     case sym("ffi-copy-at"):
     case sym("ffi-scan-copy-json-str"):
     case sym("ffi-parse-i64-to"):
+    case sym("ffi-parse-f64-to"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -28646,6 +28647,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-copy-at"),
     sym("ffi-scan-copy-json-str"),
     sym("ffi-parse-i64-to"),
+    sym("ffi-parse-f64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -28751,6 +28753,7 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-copy-at"),
     sym("ffi-scan-copy-json-str"),
     sym("ffi-parse-i64-to"),
+    sym("ffi-parse-f64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),

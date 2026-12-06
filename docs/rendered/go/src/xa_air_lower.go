@@ -3201,6 +3201,8 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{6, 6, "rt_ffi_scan_copy_json_str", "ffi"}
 	} else if alEqual(hn, "ffi-parse-i64-to") {
 		return []any{5, 5, "rt_ffi_parse_i64_to", "ffi"}
+	} else if alEqual(hn, "ffi-parse-f64-to") {
+		return []any{5, 5, "rt_ffi_parse_f64_to", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec") {
 		return []any{2, 2, "rt_ffi_read_f64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec-into!") {

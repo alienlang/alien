@@ -1318,6 +1318,7 @@ def xav_air_op_rows() -> list[Any]:
         ["v.fma", 3, 3, None],
         ["v.broadcast", 1, 2, None],
         ["v.cmpeq", 2, 2, None],
+        ["v.cmpgt", 2, 2, None],
         ["v.movemask", 1, 2, None],
         ["v.reduce", 1, 3, None],
         ["v.widen", 1, 2, None],
@@ -1523,6 +1524,7 @@ def xav_air_builtin_clo_names() -> XaiStrList:
         "ffi-free-buf",
         "ffi-memcpy",
         "ffi-memset",
+        "ffi-parse-f64-to",
         "ffi-parse-i64-to",
         "ffi-scan-copy-json-str",
         "ffi-skip-json-ws",
@@ -2775,6 +2777,7 @@ def xav_air_v_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrM
         al_equal(op, "v.mul") or
         al_equal(op, "v.fma") or
         al_equal(op, "v.cmpeq") or
+        al_equal(op, "v.cmpgt") or
         al_equal(op, "v.or")):
         return al_or(
             xav_air_dst1_err(dsts, "vec", op),

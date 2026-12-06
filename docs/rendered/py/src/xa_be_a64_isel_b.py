@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1583,14 +1583,51 @@ def xa_be_a64_simd_lane_loop(opstr, idx, lanes, tmp0, tmp1, tmp2, t0, st):
     else:
         return xa_be_a64_simd_lane_loop(opstr, al_wrap((idx + 1)), lanes, tmp0, tmp1, tmp2, t0, xa_be_a64_simd_lane_step(opstr, al_wrap((idx * 8)), tmp0, tmp1, tmp2, t0, st))
 
-# Lower `v.mul` / `v.fma` on i64 lanes, which NEON lacks: operands staged in `tmp0..tmp2`, lanes multiplied (and
-# accumulated) in x16 and a saved GPR temp, the result reloaded from `tmp0`. Raises for any other element type.
+# Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`.
+# local
+def xa_be_a64_simd_cmpgt_step(ety, off, tmp0, tmp1, t0, st):
+    d_a = al_wrap((tmp0 + off))
+    d_b = al_wrap((tmp1 + off))
+    if (al_equal(ety, "f32") or al_equal(ety, "f64")):
+        f32_p = al_equal(ety, "f32")
+        fk = (sym("s") if al_truthy(f32_p) else sym("d"))
+        fc = (sym("fcmp-s") if al_truthy(f32_p) else sym("fcmp-d"))
+        sk = (sym("w") if al_truthy(f32_p) else sym("x"))
+        __th_1 = st
+        __th_2 = xa_be_a64_emit_load_off(fk, 30, 29, d_a, 17, __th_1)
+        __th_3 = xa_be_a64_emit_load_off(fk, 31, 29, d_b, 17, __th_2)
+        __th_4 = xa_be_a64_emit([fc, 30, 31], __th_3)
+        __th_5 = xa_be_a64_emit([sym("csinv"), 16, 31, 31, "le"], __th_4)
+        return xa_be_a64_emit_store_off(sk, 16, 29, d_a, 17, __th_5)
+    else:
+        lk = (sym("sb") if al_equal(ety, "i8") else (sym("sh") if al_equal(ety, "i16") else (sym("sw") if al_equal(ety, "i32") else sym("x"))))
+        sk = (sym("b") if al_equal(ety, "i8") else (sym("h") if al_equal(ety, "i16") else (sym("w") if al_equal(ety, "i32") else sym("x"))))
+        __th_1 = st
+        __th_2 = xa_be_a64_emit_load_off(lk, 16, 29, d_a, 17, __th_1)
+        __th_3 = xa_be_a64_emit_load_off(lk, t0, 29, d_b, 17, __th_2)
+        __th_4 = xa_be_a64_emit([sym("cmp-r"), 16, t0], __th_3)
+        __th_5 = xa_be_a64_emit([sym("csinv"), 16, 31, 31, "le"], __th_4)
+        return xa_be_a64_emit_store_off(sk, 16, 29, d_a, 17, __th_5)
+
+# Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`).
+# local
+def xa_be_a64_simd_cmpgt_loop(ety, eb, idx, lanes, tmp0, tmp1, t0, st):
+    if (idx >= lanes):
+        return st
+    else:
+        return xa_be_a64_simd_cmpgt_loop(ety, eb, al_wrap((idx + 1)), lanes, tmp0, tmp1, t0, xa_be_a64_simd_cmpgt_step(ety, al_wrap((idx * eb)), tmp0, tmp1, t0, st))
+
+# Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
+# in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 def xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     vi = xa_be_a64_vec_info(vty)
+    ety = nth(0, vi)
+    eb = nth(2, vi)
+    cmpgt_p = al_equal(opstr, "v.cmpgt")
     chk = (
         True
-        if al_equal(nth(0, vi), "i64")
-        else raise_err(("xa_be_a64: no lane emulation for " + opstr + " on " + nth(0, vi)))
+        if (al_truthy(cmpgt_p) or al_equal(ety, "i64"))
+        else raise_err(("xa_be_a64: no lane emulation for " + opstr + " on " + ety))
     )
     tmp0 = xa_be_a64_fr_tmp0(fr)
     tmp1 = xa_be_a64_fr_tmp1(fr)
@@ -1621,16 +1658,13 @@ def xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, op_c, loc_map, vma
                 )(xa_be_a64_load_op_fpr(op_c, 30, loc_map, vmap, fr, data_map, __th_1))
         )(s0)
     )
-    s2 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp3, 17, __th_3)
-                    )(xa_be_a64_simd_lane_loop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, __th_2))
-            )(xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp3, 17, __th_1))
-    )(s1)
+    s2a = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp3, 17, s1)
+    s2b = (
+        xa_be_a64_simd_cmpgt_loop(ety, eb, 0, nth(1, vi), tmp0, tmp1, t0, s2a)
+        if al_truthy(cmpgt_p)
+        else xa_be_a64_simd_lane_loop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, s2a)
+    )
+    s2 = xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp3, 17, s2b)
     dx = xa_be_a64_op_fpr_id(d0_xloc)
     if (dx >= 0):
         return xa_be_a64_emit_load_off(sym("q"), dx, 29, tmp0, 17, s2)
@@ -1697,6 +1731,8 @@ def xa_be_a64_v_neon_mn(opstr, ety):
             return sym("v-fcmeq")
         else:
             return sym("v-cmeq")
+    elif al_equal(opstr, "v.cmpgt"):
+        return None
     elif al_equal(opstr, "v.fma"):
         if al_truthy(fl):
             return sym("v-fmla")
@@ -2547,6 +2583,7 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
         elif (al_equal(opstr, "v.add") or
             al_equal(opstr, "v.mul") or
             al_equal(opstr, "v.cmpeq") or
+            al_equal(opstr, "v.cmpgt") or
             al_equal(opstr, "v.or")):
             op_a = nth(0, args)
             op_b = nth(1, args)

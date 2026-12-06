@@ -1690,6 +1690,8 @@ def xa_air_op_info_v(op):
         return ["l", "op", 1, 2, 0, 0]
     elif al_equal(op, "v.cmpeq"):
         return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.cmpgt"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.movemask"):
         return ["l", "op", 1, 2, 0, 0]
     elif al_equal(op, "v.reduce"):

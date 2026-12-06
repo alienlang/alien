@@ -2878,7 +2878,10 @@ pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
                         (opstr == "v.fma") ||
                         (
                             (opstr == "v.cmpeq") ||
-                            ((opstr == "v.or") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                            (
+                                (opstr == "v.cmpgt") ||
+                                ((opstr == "v.or") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                            )
                         )
                     )
                 )
@@ -2959,6 +2962,7 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
         (opstr == "v.mul") ||
         (opstr == "v.fma") ||
         (opstr == "v.cmpeq") ||
+        (opstr == "v.cmpgt") ||
         (opstr == "v.or")) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_vec_type_p(d0ty)))) {
             errs

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 49 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1122,14 +1122,32 @@ def xaire_simd_lane_cmpeq(ety: str, a: Any, b: Any):
     else:
         return 0
 
-# Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
+# Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise).
+def xaire_simd_lane_cmpgt(ety: str, a: Any, b: Any):
+    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
+        fa = xaire_simd_lane_to_f64(ety, a)
+        fb = xaire_simd_lane_to_f64(ety, b)
+        gtp = (al_bool(al_num_eq(fa, fa)) and (al_bool(al_num_eq(fb, fb)) and al_bool((fa > fb))))
+        if al_truthy(gtp):
+            if al_equal(ety, "f32"):
+                return 4294967295
+            else:
+                return 18446744073709551615
+        else:
+            return 0
+    elif (a > b):
+        return -1
+    else:
+        return 0
+
+# Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 def xaire_simd_map2(op: str, ety: str, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList:
     if ((xs is None) or (ys is None)):
         return reverse(acc)
     else:
         a = head(xs)
         b = head(ys)
-        r = (xaire_simd_lane_add(ety, a, b) if al_equal(op, "v.add") else (xaire_simd_lane_mul(ety, a, b) if al_equal(op, "v.mul") else xaire_simd_lane_cmpeq(ety, a, b)))
+        r = (xaire_simd_lane_add(ety, a, b) if al_equal(op, "v.add") else (xaire_simd_lane_mul(ety, a, b) if al_equal(op, "v.mul") else (xaire_simd_lane_cmpgt(ety, a, b) if al_equal(op, "v.cmpgt") else xaire_simd_lane_cmpeq(ety, a, b))))
         return xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
 
 # Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns.
@@ -1878,7 +1896,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
                     )
             )(nth(0, vals), nth(1, vals))
         )
-    ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.or") else ((
+    ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.cmpgt") or al_equal(__xar_k, "v.or") else ((
         xaire_trap("arity", "v.fma expects 3 vectors")
         if (xaire_list_len(args) < 3)
         else xaire_ok_star_(

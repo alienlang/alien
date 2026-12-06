@@ -2592,6 +2592,8 @@ def xa_air_l_rt_builtin_lo(hn):
         return [6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
     elif al_equal(hn, "ffi-parse-i64-to"):
         return [5, 5, "rt_ffi_parse_i64_to", "ffi"]
+    elif al_equal(hn, "ffi-parse-f64-to"):
+        return [5, 5, "rt_ffi_parse_f64_to", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec"):
         return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec-into!"):

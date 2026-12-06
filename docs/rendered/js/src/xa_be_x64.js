@@ -467,7 +467,10 @@ function xaBeX64FfiNogcP(nm) {
                     al_equal(nm, "rt_ffi_write_i64") ||
                     (
                       al_equal(nm, "rt_ffi_write_f64") ||
-                      (al_equal(nm, "rt_ffi_scan_copy_json_str") || al_equal(nm, "rt_ffi_parse_i64_to"))
+                      (
+                        al_equal(nm, "rt_ffi_scan_copy_json_str") ||
+                        (al_equal(nm, "rt_ffi_parse_i64_to") || al_equal(nm, "rt_ffi_parse_f64_to"))
+                      )
                     )
                   )
                 )
@@ -762,7 +765,11 @@ function xaBeX64RtNogcP(rtName) {
         return (
           al_equal(rtName, "rt_f64_unbox")
             ? true
-            : (al_equal(rtName, "rt_f64_both") ? true : xaBeX64FfiNogcP(rtName))
+            : (
+              al_equal(rtName, "rt_f64_both")
+                ? true
+                : (al_equal(rtName, "rt_fatal_str") ? true : xaBeX64FfiNogcP(rtName))
+            )
         );
       }
       case 109n:
@@ -2233,26 +2240,29 @@ function xaBeX64InstMayUseTmpP(ins) {
                                                                                       (
                                                                                         al_equal(op, "v.cmpeq") ||
                                                                                         (
-                                                                                          al_equal(op, "v.movemask") ||
+                                                                                          al_equal(op, "v.cmpgt") ||
                                                                                           (
-                                                                                            al_equal(op, "v.broadcast") ||
+                                                                                            al_equal(op, "v.movemask") ||
                                                                                             (
-                                                                                              al_equal(op, "v.reduce") ||
+                                                                                              al_equal(op, "v.broadcast") ||
                                                                                               (
-                                                                                                al_equal(op, "l.eq") ||
+                                                                                                al_equal(op, "v.reduce") ||
                                                                                                 (
-                                                                                                  al_equal(op, "l.ne") ||
+                                                                                                  al_equal(op, "l.eq") ||
                                                                                                   (
-                                                                                                    al_equal(op, "l.lt") ||
+                                                                                                    al_equal(op, "l.ne") ||
                                                                                                     (
-                                                                                                      al_equal(op, "l.le") ||
+                                                                                                      al_equal(op, "l.lt") ||
                                                                                                       (
-                                                                                                        al_equal(op, "l.gt") ||
+                                                                                                        al_equal(op, "l.le") ||
                                                                                                         (
-                                                                                                          al_equal(op, "l.ge") ||
+                                                                                                          al_equal(op, "l.gt") ||
                                                                                                           (
-                                                                                                            al_equal(op, "l.ult") ||
-                                                                                                            (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                            al_equal(op, "l.ge") ||
+                                                                                                            (
+                                                                                                              al_equal(op, "l.ult") ||
+                                                                                                              (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                            )
                                                                                                           )
                                                                                                         )
                                                                                                       )
@@ -3766,6 +3776,7 @@ function xaBeX64MirVTieIdx(opstr, rawArgs, dsts) {
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.cmpeq") ||
+    al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or"))) {
     if ((pairp(rawArgs) &&
       al_eq(xaAirVOpTag(head(rawArgs)), sym("var")) &&
