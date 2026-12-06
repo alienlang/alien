@@ -1875,9 +1875,9 @@ func xalStT9cKernelNegs() any {
 // local
 // !caps: !fs
 func xalStPrepT9cTraits(leanBin any, tmpDir any, usePre any) any {
-	negs := xalStT9cExtractNegs()
+	negs := xalAppendFast(xalStT9cExtractNegs(), xalStT9cR55Negs())
 	allRej := xalStAllRejectedP(negs)
-	allExt := xalStAllExtractedP(xalStT9cExtractPoss())
+	allExt := xalStAllExtractedP(xalAppendFast(xalStT9cExtractPoss(), xalStT9cR55Poss()))
 	rejCnt := xalProperListLen(negs)
 	pres := xalParseLisp(xalStT9cPosSrc())
 	if (allRej == nil) {
