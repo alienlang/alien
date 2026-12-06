@@ -2797,6 +2797,13 @@ xa_air_rt_w1d_pq_ntt_builtins() ->
                 ],
                 [memcpy, ['i64->ptr', pc], ['i64->ptr', ['-', ['val->i64', v], 5]], totb],
                 [
+                    store,
+                    i64,
+                    ['i64->ptr', pc],
+                    0,
+                    ['and', [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 0], -5]
+                ],
+                [
                     'call-void',
                     "rt_w1d_pq_ntt_run",
                     ['+', ['+', pc, 16], [shl, [sar, ['val->i64', o], 3], 3]],

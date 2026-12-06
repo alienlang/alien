@@ -4097,6 +4097,17 @@ def xa_air_rt_w1d_pq_ntt_builtins():
                     sym("totb")
                 ],
                 [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("pc")],
+                    0,
+                    [
+                        sym("and"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5]], 0],
+                        -5
+                    ]
+                ],
+                [
                     sym("call-void"),
                     "rt_w1d_pq_ntt_run",
                     [sym("+"), [sym("+"), sym("pc"), 16], [sym("shl"), [sym("sar"), [sym("val->i64"), sym("o")], 3], 3]],
