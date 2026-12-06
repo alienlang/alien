@@ -1,8 +1,9 @@
 ;; GraphQL validation over name sets and fragment dependencies, without AST traversal.
 (module exp.graphql_validate
   (import result :as res)
+  (import exp.graphql_ast :as ast)
   (import exp.graphql_lex :only (clip))
-  (export verr qn FragInfo reach-all dup-names name-set op-closure undef-errs)
+  (export verr qn validate-core spreads-of op-spreads last-frags)
 
   ;; Formats a validation error tagged with its rule name.
   (def- verr ((rule str) (msg str)) -> str
@@ -67,4 +68,334 @@
           acc
           (cons (verr "NoUndefinedVariables"
                   (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (len op) 0) "." (cat " by operation " (qn op) "."))))
-            acc))))))
+            acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Static validation: the October 2021 section 5 rules that need no schema, with graphql-js 16 error counts
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fragment definitions by name; the last definition of a name wins, as in graphql-js getFragment.
+  (def- last-frags ((ds (list ast/GDef)) (m (!map str ast/GDef))) -> (map str ast/GDef)
+    (if (null ds) m (last-frags (cdr ds) (match (car ds) ((ast/DFrag name _ _ _) (put m name (car ds))) (_ m)))))
+
+  ;; Scans one selection set: spread names onto acc, nested selection sets onto pushed (last one on top).
+  (def- spreads-scan ((sels (list ast/GSel)) (acc (list str)) (pushed (list (list ast/GSel))))
+                      -> (values (list str) (list (list ast/GSel)))
+    (if (null sels)
+      (values acc pushed)
+      (match (car sels)
+        ((ast/SSpread name _) (spreads-scan (cdr sels) (cons name acc) pushed))
+        ((ast/SField _ _ _ _ sub) (spreads-scan (cdr sels) acc (if (null sub) pushed (cons sub pushed))))
+        ((ast/SInline _ _ sub) (spreads-scan (cdr sels) acc (cons sub pushed))))))
+
+  ;; Drains the stack of pending selection sets.
+  (def- spreads-loop ((stack (list (list ast/GSel))) (acc (list str))) -> (list str)
+    (if (null stack)
+      (reverse acc)
+      (bind (acc2 pushed) (spreads-scan (car stack) acc nil)
+        (spreads-loop (append pushed (cdr stack)) acc2))))
+
+  ;; Fragment spread names of a selection set in graphql-js getFragmentSpreads order.
+  (def- spreads-of ((sels (list ast/GSel))) -> (list str)
+    (spreads-loop (list sels) nil))
+
+  ;; Spread names of every operation.
+  (def- op-spreads ((ds (list ast/GDef)) (acc (list str))) -> (list str)
+    (if (null ds) acc (op-spreads (cdr ds) (match (car ds) ((ast/DOp _ _ _ _ sel) (append (spreads-of sel) acc)) (_ acc)))))
+
+  ;; Variable names used in a value.
+  (def- u-val ((v ast/GVal) (acc (list str))) -> (list str)
+    (match v ((ast/VVar name) (cons name acc)) ((ast/VList items) (u-vals items acc)) ((ast/VObj fields) (u-args fields acc)) (_ acc)))
+
+  ;; Variable names used in values.
+  (def- u-vals ((vs (list ast/GVal)) (acc (list str))) -> (list str)
+    (if (null vs) acc (u-vals (cdr vs) (u-val (car vs) acc))))
+
+  ;; Variable names used in argument values.
+  (def- u-args ((as (list ast/GArg)) (acc (list str))) -> (list str)
+    (if (null as) acc (u-args (cdr as) (u-val (ast/garg-value (car as)) acc))))
+
+  ;; Variable names used in directive arguments.
+  (def- u-dirs ((ds (list ast/GDir)) (acc (list str))) -> (list str)
+    (if (null ds) acc (u-dirs (cdr ds) (u-args (ast/gdir-args (car ds)) acc))))
+
+  ;; Variable names used anywhere in selections.
+  (def- u-sels ((sels (list ast/GSel)) (acc (list str))) -> (list str)
+    (if (null sels)
+      acc
+      (u-sels (cdr sels)
+        (match (car sels)
+          ((ast/SField _ _ args dirs sub) (u-sels sub (u-dirs dirs (u-args args acc))))
+          ((ast/SSpread _ dirs) (u-dirs dirs acc))
+          ((ast/SInline _ dirs sub) (u-sels sub (u-dirs dirs acc)))))))
+
+  ;; Builds the FragInfo of ds in place.
+  (def- frag-info ((ds (list ast/GDef)) (m (!map str (pair (list str) (list str))))) -> FragInfo
+    (if (null ds)
+      m
+      (frag-info (cdr ds)
+        (match (car ds) ((ast/DFrag name _ dirs sel) (put m name (cons (u-sels sel (u-dirs dirs nil)) (spreads-of sel)))) (_ m)))))
+
+  ;; UniqueOperationNames: every repeat of an operation name is an error.
+  (def- r-op-names ((ds (list ast/GDef)) (seen (!map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (match (car ds)
+        ((ast/DOp _ name _ _ _)
+         (cond
+           ((fx= (len name) 0) (r-op-names (cdr ds) seen acc))
+           ((has seen name)
+            (r-op-names (cdr ds) seen (cons (verr "UniqueOperationNames" (cat "There can be only one operation named " (qn name) ".")) acc)))
+           (t (r-op-names (cdr ds) (put seen name t) acc))))
+        (_ (r-op-names (cdr ds) seen acc)))))
+
+  ;; Number of operation definitions.
+  (def- op-count ((ds (list ast/GDef)) (k i64)) -> i64
+    (if (null ds) k (op-count (cdr ds) (match (car ds) ((ast/DOp _ _ _ _ _) (fx+ k 1)) (_ k)))))
+
+  ;; LoneAnonymousOperation: with several operations, every anonymous one is an error.
+  (def- r-lone-anon ((ds (list ast/GDef)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-lone-anon (cdr ds)
+        (match (car ds)
+          ((ast/DOp _ name _ _ _)
+           (if (fx= (len name) 0) (cons (verr "LoneAnonymousOperation" "This anonymous operation must be the only defined operation.") acc) acc))
+          (_ acc)))))
+
+  ;; UniqueFragmentNames: every repeat of a fragment name is an error.
+  (def- r-frag-names ((ds (list ast/GDef)) (seen (!map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (match (car ds)
+        ((ast/DFrag name _ _ _)
+         (if (has seen name)
+           (r-frag-names (cdr ds) seen (cons (verr "UniqueFragmentNames" (cat "There can be only one fragment named " (qn name) ".")) acc))
+           (r-frag-names (cdr ds) (put seen name t) acc)))
+        (_ (r-frag-names (cdr ds) seen acc)))))
+
+  ;; KnownFragmentNames over one selection set: every spread of an undefined fragment is an error.
+  (def- r-known-sels ((sels (list ast/GSel)) (info FragInfo) (acc (list str))) -> (list str)
+    (if (null sels)
+      acc
+      (r-known-sels (cdr sels) info
+        (match (car sels)
+          ((ast/SField _ _ _ _ sub) (r-known-sels sub info acc))
+          ((ast/SSpread name _) (if (has info name) acc (cons (verr "KnownFragmentNames" (cat "Unknown fragment " (qn name) ".")) acc)))
+          ((ast/SInline _ _ sub) (r-known-sels sub info acc))))))
+
+  ;; KnownFragmentNames over every operation and fragment.
+  (def- r-known ((ds (list ast/GDef)) (info FragInfo) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-known (cdr ds) info
+        (match (car ds) ((ast/DOp _ _ _ _ sel) (r-known-sels sel info acc)) ((ast/DFrag _ _ _ sel) (r-known-sels sel info acc)) (_ acc)))))
+
+  ;; NoUnusedFragments: every fragment definition not reachable from an operation is an error.
+  (def- r-unused-frags ((ds (list ast/GDef)) (used (map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-unused-frags (cdr ds) used
+        (match (car ds)
+          ((ast/DFrag name _ _ _) (if (has used name) acc (cons (verr "NoUnusedFragments" (cat "Fragment " (qn name) " is never used.")) acc)))
+          (_ acc)))))
+
+  ;; Iterative NoFragmentCycles DFS over (fragment . remaining spreads), restarting at each unvisited definition.
+  ;; State 1 marks names on the stack (error on a back edge); state 2 marks finished names.
+  (def- r-cycles ((stack (list (pair str (list str)))) (ds (list ast/GDef)) (info FragInfo) (state (!map str i64))
+                  (acc (list str))) -> (list str)
+    (if (null stack)
+      (if (null ds)
+        acc
+        (match (car ds)
+          ((ast/DFrag name _ _ sel)
+           (if (fx> (get-or state name 0) 0)
+             (r-cycles nil (cdr ds) info state acc)
+             (let ((sp (spreads-of sel)))
+               (if (null sp)
+                 (r-cycles nil (cdr ds) info (put state name 2) acc)
+                 (r-cycles (list (cons name sp)) (cdr ds) info (put state name 1) acc)))))
+          (_ (r-cycles nil (cdr ds) info state acc))))
+      (let* ((fr (car stack)) (f (car fr)) (rem (cdr fr)))
+        (if (null rem)
+          (r-cycles (cdr stack) ds info (put state f 2) acc)
+          (let* ((s (car rem)) (stack2 (cons (cons f (cdr rem)) (cdr stack))) (k (get-or state s 0)))
+            (cond
+              ((fx= k 1)
+               (r-cycles stack2 ds info state (cons (verr "NoFragmentCycles" (cat "Cannot spread fragment " (qn s) " within itself.")) acc)))
+              ((fx= k 2) (r-cycles stack2 ds info state acc))
+              (t (match (res/map-get-opt info s)
+                   ((res/Some fi)
+                    (let ((sp (cdr fi)))
+                      (if (null sp)
+                        (r-cycles stack2 ds info (put state s 2) acc)
+                        (r-cycles (cons (cons s sp) stack2) ds info (put state s 1) acc))))
+                   ((res/None) (r-cycles stack2 ds info state acc))))))))))
+
+  ;; Names of variable definitions in order.
+  (def- var-names ((vs (list ast/GVarDef)) (acc (list str))) -> (list str)
+    (if (null vs) (reverse acc) (var-names (cdr vs) (cons (ast/gvardef-name (car vs)) acc))))
+
+  ;; Names of arguments in order.
+  (def- arg-names ((as (list ast/GArg)) (acc (list str))) -> (list str)
+    (if (null as) (reverse acc) (arg-names (cdr as) (cons (ast/garg-name (car as)) acc))))
+
+  ;; UniqueVariableNames: one error per variable name defined twice in an operation.
+  (def- r-var-names ((ds (list ast/GDef)) (acc (list str))) -> (list str)
+    (if (null ds)
+      acc
+      (r-var-names (cdr ds)
+        (match (car ds)
+          ((ast/DOp _ _ vars _ _) (dup-names (var-names vars nil) "UniqueVariableNames" "There can be only one variable named \"$" acc))
+          (_ acc)))))
+
+  ;; NoUnusedVariables: one error per variable definition never used by the operation or its fragments.
+  (def- unused-errs ((vars (list ast/GVarDef)) (used (map str bool)) (op str) (acc (list str))) -> (list str)
+    (if (null vars)
+      acc
+      (let ((name (ast/gvardef-name (car vars))))
+        (unused-errs (cdr vars) used op
+          (if (has used name)
+            acc
+            (cons (verr "NoUnusedVariables"
+                    (cat "Variable \"$" (clip name) "\" is never used" (if (fx= (len op) 0) "." (cat " in operation " (qn op) "."))))
+              acc))))))
+
+  ;; Runs both variable rules per operation under the work budget, as (values undefined unused budget-left).
+  (def- r-vars ((ds (list ast/GDef)) (info FragInfo) (budget i64) (undef (list str)) (unused (list str)))
+                -> (values (list str) (list str) i64)
+    (if (or (null ds) (fx< budget 0))
+      (values undef unused budget)
+      (match (car ds)
+        ((ast/DOp _ name vars dirs sel)
+         (let ((own (u-sels sel (u-dirs dirs nil))))
+           (bind (uses b1) (op-closure (spreads-of sel) info (make-map) own (fx- budget (fx+ (len vars) (fx+ 1 (len own)))))
+             (r-vars (cdr ds) info b1 (undef-errs uses (name-set (var-names vars nil) (make-map)) name undef)
+               (unused-errs vars (name-set uses (make-map)) name unused)))))
+        (_ (r-vars (cdr ds) info budget undef unused)))))
+
+  ;; Accumulated errors of the argument, input-field and directive uniqueness rules, with the shared directive
+  ;; seen-sets of the schema and of each type name.
+  (struct Walk (argerrs (list str)) (objerrs (list str)) (direrrs (list str)) (groups (map str (map str bool))))
+
+  ;; UniqueInputFieldNames for one object value: every repeated field name is an error.
+  (def- obj-dups ((fs (list ast/GArg)) (seen (!map str bool)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let ((name (ast/garg-name (car fs))))
+        (if (has seen name)
+          (obj-dups (cdr fs) seen (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn name) ".")) acc))
+          (obj-dups (cdr fs) (put seen name t) acc)))))
+
+  ;; Walks a value for object values.
+  (def- w-val ((v ast/GVal) (w Walk)) -> Walk
+    (match v
+      ((ast/VList items) (w-vals items w))
+      ((ast/VObj fields)
+       (w-fields fields (if (or (null fields) (null (cdr fields))) w (walk-with-objerrs w (obj-dups fields (make-map) (walk-objerrs w))))))
+      (_ w)))
+
+  ;; Walks values.
+  (def- w-vals ((vs (list ast/GVal)) (w Walk)) -> Walk
+    (if (null vs) w (w-vals (cdr vs) (w-val (car vs) w))))
+
+  ;; Walks the values of named items.
+  (def- w-fields ((as (list ast/GArg)) (w Walk)) -> Walk
+    (if (null as) w (w-fields (cdr as) (w-val (ast/garg-value (car as)) w))))
+
+  ;; UniqueArgumentNames for a field's or directive's arguments, then their values.
+  (def- w-args ((as (list ast/GArg)) (w Walk)) -> Walk
+    (w-fields as (if (or (null as) (null (cdr as))) w
+                   (walk-with-argerrs w (dup-names (arg-names as nil) "UniqueArgumentNames" "There can be only one argument named \"" (walk-argerrs w))))))
+
+  ;; Repeated non-repeatable known directives of one location against seen.
+  (def- dir-dups ((ds (list ast/GDir)) (uniq (map str bool)) (seen (map str bool)) (errs (list str))) -> (values (map str bool) (list str))
+    (if (null ds)
+      (values seen errs)
+      (let ((name (ast/gdir-name (car ds))))
+        (cond
+          ((not (get-or uniq name nil)) (dir-dups (cdr ds) uniq seen errs))
+          ((has seen name)
+           (dir-dups (cdr ds) uniq seen
+             (cons (verr "UniqueDirectivesPerLocation" (cat "The directive \"@" (clip name) "\" can only be used once at this location.")) errs)))
+          (t (dir-dups (cdr ds) uniq (put seen name t) errs))))))
+
+  ;; Walks directive arguments.
+  (def- w-dir-args ((ds (list ast/GDir)) (w Walk)) -> Walk
+    (if (null ds) w (w-dir-args (cdr ds) (w-args (ast/gdir-args (car ds)) w))))
+
+  ;; UniqueDirectivesPerLocation for one directive list: key "" is a fresh location, other keys share a seen-set.
+  (def- w-dirs ((ds (list ast/GDir)) (key str) (uniq (map str bool)) (w Walk)) -> Walk
+    (if (null ds)
+      w
+      (let* ((groups (walk-groups w)) (fresh (fx= (len key) 0)))
+        (bind (seen errs) (dir-dups ds uniq (if fresh (make-map) (get-or groups key (make-map))) (walk-direrrs w))
+          (w-dir-args ds (make-walk (walk-argerrs w) (walk-objerrs w) errs (if fresh groups (put groups key seen))))))))
+
+  ;; Walks selections.
+  (def- w-sels ((sels (list ast/GSel)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null sels)
+      w
+      (w-sels (cdr sels) u
+        (match (car sels)
+          ((ast/SField _ _ args dirs sub) (w-sels sub u (w-dirs dirs "" u (w-args args w))))
+          ((ast/SSpread _ dirs) (w-dirs dirs "" u w))
+          ((ast/SInline _ dirs sub) (w-sels sub u (w-dirs dirs "" u w)))))))
+
+  ;; Walks an optional default value.
+  (def- w-default ((d (res/Option ast/GVal)) (w Walk)) -> Walk
+    (match d ((res/Some v) (w-val v w)) ((res/None) w)))
+
+  ;; Walks variable definitions.
+  (def- w-vardefs ((vs (list ast/GVarDef)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null vs) w (w-vardefs (cdr vs) u (w-dirs (ast/gvardef-dirs (car vs)) "" u (w-default (ast/gvardef-default (car vs)) w)))))
+
+  ;; Walks input value definitions.
+  (def- w-inputs ((as (list ast/GInputVal)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null as) w (w-inputs (cdr as) u (w-dirs (ast/ginputval-dirs (car as)) "" u (w-default (ast/ginputval-default (car as)) w)))))
+
+  ;; Walks field definitions.
+  (def- w-fielddefs ((fs (list ast/GFieldDef)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null fs) w (w-fielddefs (cdr fs) u (w-inputs (ast/gfielddef-args (car fs)) u (w-dirs (ast/gfielddef-dirs (car fs)) "" u w)))))
+
+  ;; Walks enum value definitions.
+  (def- w-enumvals ((es (list ast/GEnumVal)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null es) w (w-enumvals (cdr es) u (w-dirs (ast/genumval-dirs (car es)) "" u w))))
+
+  ;; Walks every definition; schema definitions share one directive seen-set and types one per type name.
+  (def- w-defs ((ds (list ast/GDef)) (u (map str bool)) (w Walk)) -> Walk
+    (if (null ds)
+      w
+      (w-defs (cdr ds) u
+        (match (car ds)
+          ((ast/DOp _ _ vars dirs sel) (w-sels sel u (w-dirs dirs "" u (w-vardefs vars u w))))
+          ((ast/DFrag _ _ dirs sel) (w-sels sel u (w-dirs dirs "" u w)))
+          ((ast/DSchema _ _ dirs _) (w-dirs dirs "!schema" u w))
+          ((ast/DScalar _ _ name dirs) (w-dirs dirs name u w))
+          ((ast/DObject _ _ _ name _ dirs fields) (w-fielddefs fields u (w-dirs dirs name u w)))
+          ((ast/DUnion _ _ name dirs _) (w-dirs dirs name u w))
+          ((ast/DEnum _ _ name dirs vals) (w-enumvals vals u (w-dirs dirs name u w)))
+          ((ast/DInput _ _ name dirs fields) (w-inputs fields u (w-dirs dirs name u w)))
+          ((ast/DDirective _ _ args _ _) (w-inputs args u w))))))
+
+  ;; Non-repeatable directives: the four specified ones, overridden by definitions in the document.
+  (def- uniq-map ((ds (list ast/GDef)) (m (!map str bool))) -> (map str bool)
+    (if (null ds) m (uniq-map (cdr ds) (match (car ds) ((ast/DDirective _ name _ rep _) (put m name (not rep))) (_ m)))))
+
+  ;; Runs all twelve rules with a work budget for the variable rules; errors come in rule order.
+  (def- validate-core ((ds (list ast/GDef)) (budget i64)) -> (list str)
+    (let* ((info (frag-info ds (make-map)))
+           (a1 (r-op-names ds (make-map) nil))
+           (a2 (if (fx> (op-count ds 0) 1) (r-lone-anon ds a1) a1))
+           (a3 (r-frag-names ds (make-map) a2))
+           (a4 (r-known ds info a3))
+           (a5 (r-unused-frags ds (reach-all (op-spreads ds nil) info (make-map)) a4))
+           (a6 (r-cycles nil ds info (make-map) a5))
+           (a7 (r-var-names ds a6))
+           (w (w-defs ds (uniq-map ds (put (put (put (put (make-map) "include" t) "skip" t) "deprecated" t) "specifiedBy" t))
+                (make-walk nil nil nil (make-map)))))
+      (bind (undef unused left) (r-vars ds info budget nil nil)
+        (let ((a9 (if (fx< left 0)
+                    (cons (verr "ValidationBudget" (cat "Variable analysis exceeded the work budget (" (str budget) " steps).")) a7)
+                    (append unused (append undef a7)))))
+          (reverse (append (walk-direrrs w) (append (walk-objerrs w) (append (walk-argerrs w) a9)))))))))

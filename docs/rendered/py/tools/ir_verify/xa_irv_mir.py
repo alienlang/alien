@@ -642,6 +642,7 @@ def xav_amir_rt_data_globals() -> list[Any]:
         "rt_proc_generation",
         "rt_rl_stdin_poison",
         "rt_proc_tab",
+        "rt_mmap_tab",
         "rt_pal_futex_table"
     ]
 

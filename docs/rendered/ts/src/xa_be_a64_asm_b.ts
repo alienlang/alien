@@ -2382,6 +2382,10 @@ export function xaBeA64PeepAligned8LblP(lbl: unknown): unknown {
               case 109n:
               {
                 switch (n) {
+                  case 11n:
+                  {
+                    return al_equal(lbl, "rt_mmap_tab");
+                  }
                   case 14n:
                   {
                     return al_equal(lbl, "rt_mon_fl_lock");
