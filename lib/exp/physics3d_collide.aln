@@ -1,0 +1,405 @@
+;;; Discrete, deterministic contact generation and bounded sweep-and-prune for exp.physics3d.
+(module exp.physics3d_collide
+  (import exp.physics3d_quat :as q)
+  (import result :as r)
+  (export Shape Sphere Box Capsule Plane shape-valid? Collider place collider-shape collider-center collider-orientation
+          Aabb aabb-min aabb-max bounds overlap? Contact contact-point contact-depth Manifold manifold-normal manifold-points collide
+          Physics3dLimits make-physics3dlimits physics3dlimits-bodies physics3dlimits-joints physics3dlimits-pairs
+          physics3dlimits-checks physics3dlimits-iterations limits-valid? p3d-limits p3d-default-limits
+          BroadItem make-broaditem Candidate candidate-a candidate-b candidate-ca candidate-cb broadphase)
+
+  ;; Capsule segment is local Y in [-half, half]; Plane bounds the local negative Y half-space.
+  (data Shape (Sphere (radius f64)) (Box (half q/V3)) (Capsule (radius f64) (half f64)) (Plane))
+
+  ;; Check all dimensions before placing shapes or deriving mass properties.
+  (def shape-valid? ((s Shape)) -> bool
+    (match s
+      ((Sphere rad) (q/size? rad))
+      ((Box h) (and (q/size? (q/v3-x h)) (q/size? (q/v3-y h)) (q/size? (q/v3-z h))))
+      ((Capsule rad h) (and (q/size? rad) (q/ge h 0.0) (q/le h 1.0e6)))
+      ((Plane) t)))
+
+  ;; Cache the world axes for repeated projections against the same shape.
+  (struct Collider (shape Shape) (center q/V3) (orientation q/Quat) (frame q/M3))
+
+  ;; Check a pose once before it can reach broad- or narrow-phase arithmetic.
+  (def place ((s Shape) (center q/V3) (rot q/Quat)) -> (r/Result Collider str)
+    (if (and (shape-valid? s) (q/bounded-v? center 1.0e9) (q/unit-quat? rot))
+      (r/Ok (make-collider s center rot (q/rotation-matrix rot)))
+      (r/Err "physics3d: invalid shape or pose")))
+
+  ;; Undirected Cartesian bounds for a finite shape.
+  (struct Aabb (min q/V3) (max q/V3))
+  ;; Absolute components of an axis vector.
+  (def- abs-v ((a q/V3)) -> q/V3 (q/make-v3 (q/absf (q/v3-x a)) (q/absf (q/v3-y a)) (q/absf (q/v3-z a))))
+  ;; Projection radius around the box center along a given direction.
+  (def- box-radius ((m q/M3) (h q/V3) (d q/V3)) -> f64
+    (q/dot h (q/make-v3 (q/absf (q/dot (q/m3-x m) d)) (q/absf (q/dot (q/m3-y m) d)) (q/absf (q/dot (q/m3-z m) d)))))
+  ;; Uniform expansion for a spherical offset.
+  (def- splat ((x f64)) -> q/V3 (q/make-v3 x x x))
+  ;; Precompute intervals projected onto world axes; infinite half-spaces use a separate sweep lane.
+  (def bounds ((c Collider)) -> (r/Option Aabb)
+    (let ((p (collider-center c)) (m (collider-frame c)))
+      (match (collider-shape c)
+        ((Plane) (r/None))
+        ((Sphere rad) (r/Some (make-aabb (q/v- p (splat rad)) (q/v+ p (splat rad)))))
+        ((Capsule rad h)
+         (let ((e (q/v+ (splat rad) (q/scale (abs-v (q/m3-y m)) h))))
+           (r/Some (make-aabb (q/v- p e) (q/v+ p e)))))
+        ((Box h)
+         (let ((e (q/mv (q/make-m3 (abs-v (q/m3-x m)) (abs-v (q/m3-y m)) (abs-v (q/m3-z m))) h)))
+           (r/Some (make-aabb (q/v- p e) (q/v+ p e))))))))
+  ;; Inclusive bounds retain touching pairs for restitution and resting contact.
+  (def overlap? ((a Aabb) (b Aabb)) -> bool
+    (let ((al (aabb-min a)) (ah (aabb-max a)) (bl (aabb-min b)) (bh (aabb-max b)))
+      (and (q/le (q/v3-x al) (q/v3-x bh)) (q/le (q/v3-x bl) (q/v3-x ah))
+           (q/le (q/v3-y al) (q/v3-y bh)) (q/le (q/v3-y bl) (q/v3-y ah))
+           (q/le (q/v3-z al) (q/v3-z bh)) (q/le (q/v3-z bl) (q/v3-z ah)))))
+
+  ;; Both bodies receive impulses at the same world point; depth is nonnegative.
+  (struct Contact (point q/V3) (depth f64))
+  ;; Normal points A to B. Points are deterministic and contain at most four entries.
+  (struct Manifold (normal q/V3) (points (list Contact)))
+  ;; Empty pairs have no physical direction.
+  (def- miss () -> Manifold (make-manifold (q/zero) nil))
+  ;; Reverse pair order without translating the common impulse points.
+  (def- flip ((m Manifold)) -> Manifold (make-manifold (q/scale (manifold-normal m) -1.0) (manifold-points m)))
+  ;; One witness pair, with projected penetration and the midpoint as the impulse location.
+  (def- hit ((n q/V3) (a q/V3) (b q/V3) (d f64)) -> Manifold
+    (make-manifold n (list (make-contact (q/v+ a (q/scale (q/v- b a) 0.5)) d))))
+  ;; Projected closest points on two spherical primitives, including coincident centers.
+  (def- round-round ((a q/V3) (ra f64) (b q/V3) (rb f64) (fallback q/V3)) -> Manifold
+    (let* ((d (q/v- b a)) (d2 (q/norm2 d)) (rr (f64+ ra rb)))
+      (if (f64> d2 (f64* rr rr)) (miss)
+        (let* ((l (f64sqrt d2)) (n (q/unit-or d fallback)))
+          (hit n (q/v+ a (q/scale n ra)) (q/v- b (q/scale n rb)) (q/maxf 0.0 (f64- rr l)))))))
+  ;; Point signed distance to a plane expressed from a nearby origin.
+  (def- plane-d ((p q/V3) (origin q/V3) (n q/V3)) -> f64 (q/dot (q/v- p origin) n))
+  ;; A projected common point reduces the torque error when a discrete step slightly penetrates a plane.
+  (def- plane-point ((surface q/V3) (sd f64) (n q/V3)) -> Contact
+    (make-contact (q/v- surface (q/scale n sd)) (q/maxf 0.0 (f64- 0.0 sd))))
+  ;; Add a sphere cap's deepest witness if its surface reaches the plane.
+  (def- cap-plane ((p q/V3) (rad f64) (o q/V3) (n q/V3) (out (list Contact))) -> (list Contact)
+    (let ((sd (f64- (plane-d p o n) rad)))
+      (if (f64> sd 0.0) out (cons (plane-point (q/v- p (q/scale n rad)) sd n) out))))
+
+  ;; Cartesian lane selection is private; callers supply only 0, 1, or 2.
+  (def- lane ((a q/V3) (i i64)) -> f64 (case i ((0) (q/v3-x a)) ((1) (q/v3-y a)) (else (q/v3-z a))))
+  ;; Extract a world-space box axis by its local lane.
+  (def- axis ((m q/M3) (i i64)) -> q/V3 (case i ((0) (q/m3-x m)) ((1) (q/m3-y m)) (else (q/m3-z m))))
+  ;; Signed value chooses a stable face even at a coincident center.
+  (def- sgn ((x f64)) -> f64 (if (f64< x 0.0) -1.0 1.0))
+  ;; Replace the selected center projection with the surface coordinate.
+  (def- set-lane ((v q/V3) (i i64) (x f64)) -> q/V3
+    (case i ((0) (q/make-v3 x (q/v3-y v) (q/v3-z v))) ((1) (q/make-v3 (q/v3-x v) x (q/v3-z v)))
+      (else (q/make-v3 (q/v3-x v) (q/v3-y v) x))))
+  ;; A sphere center inside the box needs the nearest exit face, not a zero-distance normal.
+  (def- inside-box ((u q/V3) (h q/V3) (m q/M3) (b q/V3) (p q/V3) (rr f64)) -> Manifold
+    (let* ((gap (q/v- h (abs-v u)))
+           (x (q/v3-x gap))
+           (y (q/v3-y gap))
+           (z (q/v3-z gap))
+           (i
+             (cond
+               ((q/le x y) (if (q/le x z) 0 2))
+               ((q/le y z) 1)
+               (t 2)))
+           (s (sgn (lane u i)))
+           (n (q/scale (axis m i) (f64* -1.0 s)))
+           (surface (q/v+ b (q/mv m (set-lane u i (f64* s (lane h i)))))))
+      (hit n (q/v+ p (q/scale n rr)) surface (f64+ rr (lane gap i)))))
+  ;; Sphere vs OBB uses an exact closest-point clamp for the face, edge and corner regions.
+  (def- sphere-box ((p q/V3) (rr f64) (b Collider) (h q/V3)) -> Manifold
+    (let* ((o (collider-center b)) (m (collider-frame b)) (u (q/mv (q/transpose m) (q/v- p o)))
+           (x (q/v3-x h)) (y (q/v3-y h)) (z (q/v3-z h))
+           (v (q/make-v3 (q/clamp (q/v3-x u) (f64- 0.0 x) x)
+                (q/clamp (q/v3-y u) (f64- 0.0 y) y) (q/clamp (q/v3-z u) (f64- 0.0 z) z)))
+           (d (q/v- v u)) (d2 (q/norm2 d)))
+      (cond ((f64> d2 (f64* rr rr)) (miss))
+            ((f64= d2 0.0) (inside-box u h m o p rr))
+            (t (let* ((n (q/mv m (q/scale d (f64/ 1.0 (f64sqrt d2))))) (s (q/v+ o (q/mv m v))))
+                 (hit n (q/v+ p (q/scale n rr)) s (q/maxf 0.0 (f64- rr (f64sqrt d2)))))))))
+
+  ;; Prefer the deepest point, then progressively spread the other points across the contact patch.
+  (def- spread ((p q/V3) (selected (list Contact))) -> f64
+    (if (null selected) 1.0e300
+      (q/minf (q/norm2 (q/v- p (contact-point (car selected)))) (spread p (cdr selected)))))
+  ;; The first reduction pass chooses the deepest witness, subsequent passes maximize planar coverage.
+  (def- score ((c Contact) (selected (list Contact))) -> f64
+    (if (null selected) (contact-depth c) (spread (contact-point c) selected)))
+  ;; Remove the chosen point as well as exact duplicate witnesses produced by boundary clipping.
+  (def- without ((points (list Contact)) (p q/V3)) -> (list Contact)
+    (cond ((null points) nil)
+      ((f64= (q/norm2 (q/v- p (contact-point (car points)))) 0.0) (without (cdr points) p))
+      (t (cons (car points) (without (cdr points) p)))))
+  ;; Select a deterministic extreme from the bounded candidate polygon.
+  (def- best-point ((xs (list Contact)) (selected (list Contact)) (best Contact) (hi f64)) -> Contact
+    (if (null xs) best
+      (let* ((x (car xs)) (s (score x selected)))
+        (if (f64> s hi) (best-point (cdr xs) selected x s) (best-point (cdr xs) selected best hi)))))
+  ;; Four-point manifold reduction with deterministic ties and no redundant coincident points.
+  (def- reduce-points ((xs (list Contact)) (out (list Contact)) (left i64)) -> (list Contact)
+    (if (or (null xs) (fx= left 0)) (reverse out)
+      (let ((p (best-point (cdr xs) out (car xs) (score (car xs) out))))
+        (reduce-points (without xs (contact-point p)) (cons p out) (fx- left 1)))))
+  ;; Enumerate the penetrating vertices of an OBB against a half-space.
+  (def- box-plane-loop ((i i64) (m q/M3) (h q/V3) (center-relative q/V3) (o q/V3) (n q/V3)
+                      (out (list Contact))) -> (list Contact)
+    (if (fx= i 8) (reduce-points (reverse out) nil 4)
+      (let* ((x (f64* (q/v3-x h) (if (fx= (fxand i 1) 0) -1.0 1.0)))
+             (y (f64* (q/v3-y h) (if (fx= (fxand i 2) 0) -1.0 1.0)))
+             (z (f64* (q/v3-z h) (if (fx= (fxand i 4) 0) -1.0 1.0)))
+             (p (q/v+ center-relative (q/mv m (q/make-v3 x y z)))) (sd (q/dot p n)))
+        (box-plane-loop (fx+ i 1) m h center-relative o n
+          (if (f64> sd 0.0) out (cons (make-contact (q/v+ o (q/v- p (q/scale n sd))) (f64- 0.0 sd)) out))))))
+  ;; Narrow phase for all supported shapes against an oriented half-space.
+  (def- against-plane ((a Collider) (b Collider)) -> Manifold
+    (let* ((n (q/m3-y (collider-frame b))) (o (collider-center b)) (p (collider-center a)) (m (collider-frame a))
+           (ps (match (collider-shape a)
+                 ((Sphere rad) (cap-plane p rad o n nil))
+                 ((Capsule rad h) (let ((d (q/scale (q/m3-y m) h)))
+                                    (if (f64= h 0.0) (cap-plane p rad o n nil)
+                                      (cap-plane (q/v- p d) rad o n (cap-plane (q/v+ p d) rad o n nil)))))
+                 ((Box h) (let ((delta (q/v- p o)))
+                            (if (f64> (q/dot delta n) (box-radius m h n)) nil
+                              (box-plane-loop 0 m h delta o n nil))))
+                 ((Plane) nil))))
+      (if (null ps) (miss) (make-manifold (q/scale n -1.0) ps))))
+
+  ;; Internal box geometry shares the frame with broad-phase bounds.
+  (struct Obb (center q/V3) (frame q/M3) (half q/V3))
+  ;; Winning SAT axis. Indices -1 indicate that side supplies the reference face or no edge.
+  (struct Sat (normal q/V3) (depth f64) (ia i64) (ib i64))
+  ;; Squared sine below this threshold cannot give a well-conditioned edge normal or closest-point solve.
+  (def- parallel-edge? ((len2 f64)) -> bool (q/le len2 1.0e-12))
+  ;; Test one unit axis. Negative depths are a separation witness for the evaluated projections.
+  (def- sat-axis ((a Obb) (b Obb) (delta q/V3) (dir q/V3) (ia i64) (ib i64) (best Sat)) -> Sat
+    (let* ((len2 (q/norm2 dir)) (edge (and (fx>= ia 0) (fx>= ib 0))))
+      (if (or (f64= len2 0.0) (and edge (parallel-edge? len2)))
+        best
+        (let* ((n (q/scale dir (f64/ 1.0 (f64sqrt len2))))
+               (d (q/dot delta n))
+               (dep (f64- (f64+ (box-radius (obb-frame a) (obb-half a) n) (box-radius (obb-frame b) (obb-half b) n))
+                      (q/absf d)))
+               (old (sat-depth best))
+               ;; A nearly tied cross axis can turn a resting face patch into a single unstable witness.
+               ;; This only biases feature selection: every negative projection still separates.
+               (edge-bias (if (and edge (or (fx< (sat-ia best) 0) (fx< (sat-ib best) 0)))
+                            (f64* 0.05 old) 0.0)))
+          (if (or (f64< dep 0.0) (f64< dep (f64- old edge-bias)))
+            (make-sat (q/scale n (sgn d)) dep ia ib) best)))))
+  ;; Visit all six face normals then all nine edge cross products, with early separation.
+  (def- sat-loop ((i i64) (stop i64) (a Obb) (b Obb) (delta q/V3) (best Sat)) -> Sat
+    (cond ((or (fx= i stop) (f64< (sat-depth best) 0.0)) best)
+      ((fx< i 3) (sat-loop (fx+ i 1) stop a b delta (sat-axis a b delta (axis (obb-frame a) i) i -1 best)))
+      ((fx< i 6) (let ((k (fx- i 3)))
+                   (sat-loop (fx+ i 1) stop a b delta (sat-axis a b delta (axis (obb-frame b) k) -1 k best))))
+      (t (let* ((k (fx- i 6)) (ia (fx/ k 3)) (ib (fxmod k 3))
+                (dir (q/cross (axis (obb-frame a) ia) (axis (obb-frame b) ib))))
+           (sat-loop (fx+ i 1) stop a b delta (sat-axis a b delta dir ia ib best))))))
+  ;; The box face whose normal most closely opposes the reference normal is incident.
+  (def- incident-index ((m q/M3) (n q/V3)) -> i64
+    (let* ((x (q/absf (q/dot (q/m3-x m) n)))
+           (y (q/absf (q/dot (q/m3-y m) n)))
+           (z (q/absf (q/dot (q/m3-z m) n))))
+      (cond
+        ((q/ge x y) (if (q/ge x z) 0 2))
+        ((q/ge y z) 1)
+        (t 2))))
+  ;; Ordered face corners in the reference center's frame, avoiding a large world-space cancellation.
+  (def- incident-quad ((b Obb) (o q/V3) (n q/V3)) -> (list q/V3)
+    (let* ((m (obb-frame b)) (h (obb-half b)) (i (incident-index m n)) (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m i)) (v (q/scale (axis m j) (lane h j))) (w (q/scale (axis m k) (lane h k)))
+           (c (q/v- (q/v- (obb-center b) o) (q/scale u (f64* (sgn (q/dot u n)) (lane h i))))))
+      (list (q/v- (q/v- c v) w) (q/v- (q/v+ c v) w) (q/v+ (q/v+ c v) w) (q/v+ (q/v- c v) w))))
+  ;; Find the previous vertex for the first edge in a closed clipping polygon.
+  (def- last-point ((xs (list q/V3)) (prev q/V3)) -> q/V3
+    (if (null xs) prev (last-point (cdr xs) (car xs))))
+  ;; Sutherland-Hodgman interpolation, with no division on a parallel or same-side edge.
+  (def- clip-edges ((xs (list q/V3)) (prev q/V3) (pd f64) (n q/V3) (d f64) (out (list q/V3))) -> (list q/V3)
+    (if (null xs) (reverse out)
+      (let* ((p (car xs)) (sd (f64- (q/dot p n) d)) (pin (q/le pd 0.0)) (inside (q/le sd 0.0))
+             (next (if (eq pin inside) out
+                     (cons (q/v+ prev (q/scale (q/v- p prev) (f64/ pd (f64- pd sd)))) out))))
+        (clip-edges (cdr xs) p sd n d (if inside (cons p next) next)))))
+  ;; Clip a cyclic polygon against n dot p <= d.
+  (def- clip-side ((xs (list q/V3)) (n q/V3) (d f64)) -> (list q/V3)
+    (if (null xs) nil
+      (let ((p (last-point (cdr xs) (car xs)))) (clip-edges xs p (f64- (q/dot p n) d) n d nil))))
+  ;; Keep points on or behind the reference face, pairing their projection with their incident vertex.
+  (def- face-witnesses ((xs (list q/V3)) (o q/V3) (n q/V3) (plane f64) (out (list Contact))) -> (list Contact)
+    (if (null xs) (reduce-points (reverse out) nil 4)
+      (let* ((p (car xs)) (dep (f64- plane (q/dot p n))))
+        (face-witnesses (cdr xs) o n plane
+          (if (f64< dep -1.0e-10) out
+            (cons (make-contact (q/v+ o (q/v+ p (q/scale n (f64* 0.5 dep)))) (q/maxf 0.0 dep)) out))))))
+  ;; Clip the incident face against the four side planes of the reference rectangle.
+  (def- face-contact ((a Obb) (b Obb) (i i64) (n q/V3)) -> (list Contact)
+    (let* ((m (obb-frame a)) (h (obb-half a)) (o (obb-center a)) (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m j)) (v (axis m k)) (du (lane h j)) (dv (lane h k)))
+      (face-witnesses (clip-side (clip-side (clip-side (clip-side (incident-quad b o n) u du)
+        (q/scale u -1.0) du) v dv) (q/scale v -1.0) dv) o n (lane h i) nil)))
+  ;; A support edge parallel to lane i uses the extremal signs in the other lanes.
+  (def- edge-center ((a Obb) (i i64) (n q/V3)) -> q/V3
+    (let* ((m (obb-frame a)) (h (obb-half a)) (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m j)) (v (axis m k)))
+      (q/v+ (obb-center a) (q/v+ (q/scale u (f64* (sgn (q/dot u n)) (lane h j)))
+                            (q/scale v (f64* (sgn (q/dot v n)) (lane h k)))))))
+  ;; Solve the closest-point system on finite supporting edges, clamping and reprojecting at endpoints.
+  (def- edge-contact ((a Obb) (b Obb) (sat Sat) (face Sat)) -> Manifold
+    (let* ((n (sat-normal sat)) (ia (sat-ia sat)) (ib (sat-ib sat))
+           (u (axis (obb-frame a) ia)) (v (axis (obb-frame b) ib)) (det (q/norm2 (q/cross u v))))
+      (if (parallel-edge? det) (face-manifold a b face)
+        (let* ((hh (lane (obb-half a) ia)) (kk (lane (obb-half b) ib))
+               (p (edge-center a ia n)) (s (edge-center b ib (q/scale n -1.0))) (d (q/v- p s))
+               (uv (q/dot u v)) (ud (q/dot u d)) (vd (q/dot v d))
+               (x (q/clamp (f64/ (f64- (f64* uv vd) ud) det) (f64- 0.0 hh) hh))
+               (y (q/clamp (f64+ vd (f64* uv x)) (f64- 0.0 kk) kk))
+               (xx (q/clamp (f64- (f64* uv y) ud) (f64- 0.0 hh) hh)))
+          (hit n (q/v+ p (q/scale u xx)) (q/v+ s (q/scale v y)) (sat-depth sat))))))
+  ;; Pick the incident support vertex nearest the reference plane along its normal.
+  (def- support ((a Obb) (n q/V3)) -> q/V3
+    (let* ((m (obb-frame a)) (h (obb-half a)) (u (axis m 0)))
+      (q/v+ (edge-center a 0 n) (q/scale u (f64* (sgn (q/dot u n)) (q/v3-x h))))))
+  ;; Project an incident vertex onto the finite reference face rather than an unrelated far corner.
+  (def- clamp-to-face ((a Obb) (i i64) (n q/V3) (p q/V3)) -> q/V3
+    (let* ((m (obb-frame a)) (h (obb-half a)) (o (obb-center a))
+           (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m i)) (v (axis m j)) (w (axis m k)) (d (q/v- p o))
+           (hv (lane h j)) (hw (lane h k))
+           (y (q/clamp (q/dot d v) (f64- 0.0 hv) hv)) (z (q/clamp (q/dot d w) (f64- 0.0 hw) hw)))
+      (q/v+ (q/add-scaled o u (f64* (sgn (q/dot u n)) (lane h i))) (q/v+ (q/scale v y) (q/scale w z)))))
+  ;; Clip the polygon or return a single clamped witness, always oriented from reference to incident.
+  (def- face-or-fallback ((a Obb) (b Obb) (i i64) (n q/V3) (depth f64)) -> Manifold
+    (let ((points (face-contact a b i n)))
+      (if (null points)
+        (let ((p (support b (q/scale n -1.0)))) (hit n (clamp-to-face a i n p) p depth))
+        (make-manifold n points))))
+  ;; Restore A-to-B orientation when B owns the reference face.
+  (def- face-manifold ((a Obb) (b Obb) (face Sat)) -> Manifold
+    (let ((n (sat-normal face)) (d (sat-depth face)) (i (sat-ia face)) (j (sat-ib face)))
+      (if (fx>= i 0) (face-or-fallback a b i n d) (flip (face-or-fallback b a j (q/scale n -1.0) d)))))
+  ;; Retain the best face as a safe alternative to an ill-conditioned edge solve.
+  (def- box-box ((a Obb) (b Obb)) -> Manifold
+    (let* ((delta (q/v- (obb-center b) (obb-center a)))
+           (face (sat-loop 0 6 a b delta (make-sat (q/ex) 1.0e300 -1 -1)))
+           (sat (sat-loop 6 15 a b delta face)))
+      (cond ((f64< (sat-depth sat) 0.0) (miss))
+        ((and (fx>= (sat-ia sat) 0) (fx>= (sat-ib sat) 0)) (edge-contact a b sat face))
+        (t (face-manifold a b face)))))
+  ;; Project the sphere center onto the capsule's finite center segment.
+  (def- capsule-sphere ((a Collider) (rad f64) (half f64) (p q/V3) (rr f64)) -> Manifold
+    (let* ((u (q/m3-y (collider-frame a))) (c (collider-center a))
+           (d (q/clamp (q/dot (q/v- p c) u) (f64- 0.0 half) half)))
+      (round-round (q/v+ c (q/scale u d)) rad p rr (q/m3-x (collider-frame a)))))
+  ;; Dispatch the supported exact primitive pairs. Unsupported pairs produce an empty manifold.
+  (def collide ((a Collider) (b Collider)) -> Manifold
+    (match (collider-shape b)
+      ((Plane) (against-plane a b))
+      ((Sphere rb)
+       (match (collider-shape a)
+         ((Plane) (flip (against-plane b a)))
+         ((Sphere ra) (round-round (collider-center a) ra (collider-center b) rb (q/ex)))
+         ((Box h) (flip (sphere-box (collider-center b) rb a h)))
+         ((Capsule ra h) (capsule-sphere a ra h (collider-center b) rb))))
+      ((Box hb)
+       (match (collider-shape a)
+         ((Plane) (flip (against-plane b a)))
+         ((Sphere ra) (sphere-box (collider-center a) ra b hb))
+         ((Box ha) (box-box (make-obb (collider-center a) (collider-frame a) ha)
+                            (make-obb (collider-center b) (collider-frame b) hb)))
+         ((Capsule _ _) (miss))))
+      ((Capsule rb h)
+       (match (collider-shape a)
+         ((Plane) (flip (against-plane b a)))
+         ((Sphere ra) (flip (capsule-sphere b rb h (collider-center a) ra)))
+         (_ (miss))))))
+
+  ;; Independent admission, output, solver and candidate-check budgets, all below the vector ceiling.
+  (struct Physics3dLimits (bodies int) (joints int) (pairs int) (checks int) (iterations int))
+  ;; Do not enter fixnum arithmetic until the boundary rejects wide integers.
+  (def- cap? ((x int) (lo i64) (hi i64)) -> bool (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+  ;; At most four contact rows per pair and five bilateral rows per joint.
+  (def limits-valid? ((l Physics3dLimits)) -> bool
+    (and (cap? (physics3dlimits-bodies l) 0 65536) (cap? (physics3dlimits-joints l) 0 65536)
+         (cap? (physics3dlimits-pairs l) 0 262144) (cap? (physics3dlimits-checks l) 0 33554432)
+         (cap? (physics3dlimits-iterations l) 1 128)))
+  ;; Checked policy constructor, including all wide-int inputs.
+  (def p3d-limits ((bodies int) (joints int) (pairs int) (checks int) (iterations int)) -> (r/Result Physics3dLimits str)
+    (let ((l (make-physics3dlimits bodies joints pairs checks iterations)))
+      (if (limits-valid? l) (r/Ok l) (r/Err "physics3d: invalid limits"))))
+  ;; Defaults for small and medium simulations, with independent output and work caps.
+  (def p3d-default-limits () -> Physics3dLimits (make-physics3dlimits 4096 4096 65536 2097152 32))
+  ;; A broad item marks fixtures so their mutually immobile pairs can be skipped.
+  (struct BroadItem (shape Collider) (fixed bool))
+  ;; Stable array index and placed shape for one canonical pair.
+  (struct Candidate (a int) (b int) (ca Collider) (cb Collider))
+  ;; Per-item internal projection; planes live in a separate lane.
+  (struct Proxy (id i64) (item BroadItem) (box Aabb))
+  ;; Build both lanes without allocating an array of all possible pairs.
+  (def- proxies ((items (pvec BroadItem)) (i i64) (xs (list Proxy)) (planes (list Proxy))) -> (pair (list Proxy) (list Proxy))
+    (if (fx< i 0) (cons xs planes)
+      (let ((p (pvec-ref items i)))
+        (match (bounds (broaditem-shape p))
+          ((r/None) (proxies items (fx- i 1) xs (cons (make-proxy i p (make-aabb (q/zero) (q/zero))) planes)))
+          ((r/Some box) (proxies items (fx- i 1) (cons (make-proxy i p box) xs) planes))))))
+  ;; Primary sweep coordinate. Stable sort preserves original index for ties.
+  (def- left-x ((p Proxy)) -> f64 (q/v3-x (aabb-min (proxy-box p))))
+  ;; Reverse the merge prefix into the untouched suffix.
+  (def- prepend-reverse ((xs (list Proxy)) (ys (list Proxy))) -> (list Proxy)
+    (if (null xs) ys (prepend-reverse (cdr xs) (cons (car xs) ys))))
+  ;; Tail-recursive merge keeps O(1) stack for each level of the merge sort.
+  (def- merge-proxies ((a (list Proxy)) (b (list Proxy)) (out (list Proxy))) -> (list Proxy)
+    (cond ((null a) (prepend-reverse out b)) ((null b) (prepend-reverse out a))
+      ((q/le (left-x (car a)) (left-x (car b))) (merge-proxies (cdr a) b (cons (car a) out)))
+      (t (merge-proxies a (cdr b) (cons (car b) out)))))
+  ;; Split at a known count, keeping both halves stable.
+  (def- split-proxies ((xs (list Proxy)) (n i64) (out (list Proxy))) -> (pair (list Proxy) (list Proxy))
+    (if (fx= n 0) (cons (reverse out) xs) (split-proxies (cdr xs) (fx- n 1) (cons (car xs) out))))
+  ;; Sort endpoints in O(N log N); the subsequent scan is output/projection-sensitive.
+  (def- sort-proxies ((xs (list Proxy)) (n i64)) -> (list Proxy)
+    (if (fx< n 2) xs
+      (let* ((h (fxshr n 1)) (p (split-proxies xs h nil)))
+        (merge-proxies (sort-proxies (car p) h) (sort-proxies (cdr p) (fx- n h)) nil))))
+  ;; Track output and remaining projection work separately.
+  (struct Sweep (pairs (list Candidate)) (left i64) (checks i64))
+  ;; Canonical pair order, independent of the direction across the sweep axis.
+  (def- candidate ((a Proxy) (b Proxy)) -> Candidate
+    (if (fx< (proxy-id a) (proxy-id b))
+      (make-candidate (proxy-id a) (proxy-id b) (broaditem-shape (proxy-item a)) (broaditem-shape (proxy-item b)))
+      (make-candidate (proxy-id b) (proxy-id a) (broaditem-shape (proxy-item b)) (broaditem-shape (proxy-item a)))))
+  ;; Reject a plane pair when even the closest point of its AABB is outside the half-space.
+  (def- plane-overlap? ((b Aabb) (c Collider)) -> bool
+    (let* ((n (q/m3-y (collider-frame c))) (lo (aabb-min b)) (hi (aabb-max b))
+           (p (q/make-v3 (if (f64< (q/v3-x n) 0.0) (q/v3-x hi) (q/v3-x lo))
+                (if (f64< (q/v3-y n) 0.0) (q/v3-y hi) (q/v3-y lo)) (if (f64< (q/v3-z n) 0.0) (q/v3-z hi) (q/v3-z lo)))))
+      (q/le (plane-d p (collider-center c) n) 0.0)))
+  ;; Visit intersecting X projections or the separate list of planes, ending as soon as the hard work cap is reached.
+  (def- sweep-row ((a Proxy) (xs (list Proxy)) (planes bool) (s Sweep) (hi f64)) -> (r/Result Sweep str)
+    (cond ((or (null xs) (and (not planes) (f64> (left-x (car xs)) hi))) (r/Ok s))
+      ((fx= (sweep-checks s) 0) (r/Err "physics3d: broadphase check limit"))
+      (t (let* ((b (car xs)) (checks (fx- (sweep-checks s) 1))
+                (ok (and (not (and (broaditem-fixed (proxy-item a)) (broaditem-fixed (proxy-item b))))
+                      (if planes (plane-overlap? (proxy-box a) (broaditem-shape (proxy-item b)))
+                        (overlap? (proxy-box a) (proxy-box b))))))
+           (cond ((not ok) (sweep-row a (cdr xs) planes (make-sweep (sweep-pairs s) (sweep-left s) checks) hi))
+             ((fx= (sweep-left s) 0) (r/Err "physics3d: broadphase pair limit"))
+             (t (sweep-row a (cdr xs) planes
+                  (make-sweep (cons (candidate a b) (sweep-pairs s)) (fx- (sweep-left s) 1) checks) hi)))))))
+  ;; Generate the stable finite and plane pairs for each sorted item.
+  (def- sweep-all ((xs (list Proxy)) (planes (list Proxy)) (s Sweep)) -> (r/Result (list Candidate) str)
+    (if (null xs) (r/Ok (reverse (sweep-pairs s)))
+      (let* ((a (car xs)) (hi (q/v3-x (aabb-max (proxy-box a)))))
+        (match (sweep-row a planes t s hi)
+          ((r/Err e) (r/Err e))
+          ((r/Ok p) (match (sweep-row a (cdr xs) nil p hi)
+                      ((r/Err e) (r/Err e)) ((r/Ok next) (sweep-all (cdr xs) planes next))))))))
+  ;; Narrow budgets only on the guarded fixnum path.
+  (def- fixed ((x int)) -> i64 (if (fixnump x) x 0))
+  ;; Checked broadphase for arbitrary collections of placed shapes, not just solver-owned worlds.
+  (def broadphase ((items (pvec BroadItem)) (limits Physics3dLimits)) -> (r/Result (list Candidate) str)
+    (if (or (not (limits-valid? limits)) (> (pvec-len items) (physics3dlimits-bodies limits)))
+      (r/Err "physics3d: broadphase limits")
+      (let* ((p (proxies items (fx- (pvec-len items) 1) nil nil)) (xs (car p)))
+        (sweep-all (sort-proxies xs (len xs)) (cdr p)
+          (make-sweep nil (fixed (physics3dlimits-pairs limits)) (fixed (physics3dlimits-checks limits))))))))
