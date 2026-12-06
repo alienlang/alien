@@ -594,6 +594,7 @@
               (let ((disjs (xal-aval-data-tag-preds ty (at (get dmap ty) 1) nil)))
                 (if (null disjs) "(fun _ => false)" (cat "(fun __xal_v => " (xal-join disjs " || ") ")"))))
              ((or (equal s "i64") (equal s "fixnum")) "aIn61")
+             ((xal-t15-rec-sym-ok-p s) (cat "aIsRec_" (sub s 10 (len s))))
              ((or (equal s "int") (equal s "integer")) "aIsInt")
              ((or (equal s "num") (equal s "number")) "aIsNum")
              ((or (equal s "f64") (equal s "float")) "aIsFloat")
