@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 37 fns, 1 structs | 25 effectful]
+// [Alien pure view (js) | 37 fns, 1 structs | 24 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -219,7 +219,7 @@ function acr_supervisor__supIdMemP(cid, seen) {
  * (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
  */
 // local
-/** @template E @param {readonly E[]} specs @param {readonly E[]} seen @caps !dyn @returns {boolean} */
+/** @template E @param {readonly E[]} specs @param {readonly E[]} seen @returns {boolean} */
 function acr_supervisor__supValidateSpecs(specs, seen) {
   if ((specs === null)) {
     return true;
