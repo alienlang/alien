@@ -2956,25 +2956,7 @@ fn xa_air_rt_w2p_xfer_unpack_routines() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("and"), vec![sym(">"), sym("nref"), 0], vec![sym("not"), sym("capped")]],
-                    vec![
-                        sym("let"),
-                        vec![
-                            vec![
-                                sym("stats"),
-                                sym("ptr"),
-                                vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 69704]]
-                            ]
-                        ],
-                        vec![
-                            sym("if"),
-                            vec![
-                                sym("or"),
-                                vec![sym("u>="), vec![sym("load"), sym("i64"), sym("stats"), 0], 134217728],
-                                vec![sym("u>="), vec![sym("load"), sym("i64"), sym("stats"), 8], 256]
-                            ],
-                            vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
-                        ]
-                    ]
+                    vec![sym("call-void"), "rt_w2p_hold_gc_pressure"]
                 ],
                 vec![
                     sym("let*"),

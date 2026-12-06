@@ -1,0 +1,191 @@
+;;; lib/exp/os_vfs.aln -- AlienOS canonical capability-gated VFS core (pure, --caps none)
+;;;
+;;; Strict path canonicalizer (rejects, never rewrites), segment-exact scope and immutable-prefix
+;;; matching, list-only root, CAS writes with an explicit create flag, per-file and total quotas,
+;;; and a VFS-global 52-bit revision counter. Specification: docs/ALIEN-OS-API.md section 7.
+
+(module exp.os_vfs
+  (export os-vfs-canon-p os-vfs-rel-p os-vfs-join os-vfs-under-p os-vfs-new os-vfs-read os-vfs-stat
+          os-vfs-write os-vfs-list os-vfs-paths os-vfs-used os-vfs-immutable-p os-vfs-files)
+
+  (import exp.str :as s)
+  (import exp.os_sys :as y)
+
+  ;; Accept one path segment: 1..255 printable ASCII bytes, not `.`/`..`, no `/` or `\`.
+  (def- seg-ok-p ((p str) (i i64) (e i64)) -> bool
+    (let ((n (fx- e i)))
+      (and (fx>= n 1) (fx<= n 255)
+           (not (and (fx= n 1) (fx= (byte p i) 46)))
+           (not (and (fx= n 2) (fx= (byte p i) 46) (fx= (byte p (fx+ i 1)) 46)))
+           (seg-bytes-p p i e))))
+
+  ;; Scan segment bytes for forbidden values.
+  (def- seg-bytes-p ((p str) (i i64) (e i64)) -> bool
+    (or (fx>= i e)
+        (let ((b (byte p i)))
+          (and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (seg-bytes-p p (fx+ i 1) e)))))
+
+  ;; Walk `/`-separated segments from `i`, counting depth; every segment must be valid and non-empty.
+  (def- segs-ok-p ((p str) (i i64) (n i64) (depth i64)) -> bool
+    (if (fx> depth 32) nil
+      (let* ((sl (string-find p "/" i)) (e (if (fx< sl 0) n sl)))
+        (and (seg-ok-p p i e)
+             (or (fx< sl 0) (segs-ok-p p (fx+ sl 1) n (fx+ depth 1)))))))
+
+  ;; True for `/` or `/seg(/seg)*` within 1024 bytes and 32 segments.
+  (def os-vfs-canon-p ((p any)) -> bool
+    (and (stringp p) (fx>= (len p) 1) (fx<= (len p) 1024) (fx= (byte p 0) 47)
+         (or (fx= (len p) 1) (segs-ok-p p 1 (len p) 1))))
+
+  ;; True for a relative path `seg(/seg)*` (no leading `/`, no `.`/`..`, no empty segments).
+  (def os-vfs-rel-p ((r any)) -> bool
+    (and (stringp r) (fx>= (len r) 1) (fx<= (len r) 1024) (not (fx= (byte r 0) 47))
+         (segs-ok-p r 0 (len r) 1)))
+
+  ;; Join a canonical directory and a relative path, returning "" when either is rejected.
+  (def os-vfs-join ((dir str) (rel str)) -> str
+    (if (and (os-vfs-canon-p dir) (os-vfs-rel-p rel))
+      (let ((p (if (equal dir "/") (cat "/" rel) (cat dir "/" rel))))
+        (if (os-vfs-canon-p p) p ""))
+      ""))
+
+  ;; Segment-exact containment: `path` equals `scope` or lies below `scope + "/"` (`/` contains all).
+  (def os-vfs-under-p ((path str) (scope str)) -> bool
+    (or (equal scope "/") (equal path scope)
+        (and (fx> (len path) (len scope)) (s/starts-with path scope) (fx= (byte path (len scope)) 47))))
+
+  ;; Sum the byte sizes of a file table.
+  (def- used-loop ((ks (list str)) (files (map str any)) (acc i64)) -> i64
+    (if (null ks) acc (used-loop (cdr ks) files (fx+ acc (len (get (get files (car ks)) "data"))))))
+
+  ;; Copy initial text files into a fresh table at revision 1, rejecting non-canonical paths or bad values.
+  (def- init-loop ((ks (list str)) (init (map str any)) (files (map str any))) -> (? (map str any))
+    (if (null ks) files
+      (let ((p (car ks)) (v (get init (car ks))))
+        (if (and (os-vfs-canon-p p) (not (equal p "/")) (stringp v))
+          (init-loop (cdr ks) init (put files p (map "data" v "rev" 1)))
+          nil))))
+
+  ;; Build a VFS from initial `{path: text}` contents, immutable prefixes and quotas; nil when invalid.
+  (def os-vfs-new ((init (map str any)) (immut (list any)) (qfile i64) (qtotal i64) (maxf i64)) -> (? (map str any))
+    (let ((files (init-loop (map-keys init) init (map))))
+      (if (or (null files) (not (all-canon-p immut)) (fx< qfile 0) (fx< qtotal 0) (fx> (map-len files) maxf)
+              (not (shape-ok-p (map-keys files) files)) (not (sizes-ok-p (map-keys files) files qfile))) nil
+        (let ((used (used-loop (map-keys files) files 0)))
+          (if (fx> used qtotal) nil
+            (map "files" files "immutable" immut "quota_file" qfile "quota_total" qtotal "max_files" maxf
+                 "used" used "rev" 1))))))
+
+  ;; True when no initial file is also an implicit directory or lies below another file.
+  (def- shape-ok-p ((ks (list str)) (files (map str any))) -> bool
+    (or (null ks)
+        (and (not (dir-p (map-keys files) (car ks))) (not (parent-file-p files (car ks) 1)) (shape-ok-p (cdr ks) files))))
+
+  ;; True when every initial file fits the per-file quota.
+  (def- sizes-ok-p ((ks (list str)) (files (map str any)) (qfile i64)) -> bool
+    (or (null ks) (and (fx<= (len (get (get files (car ks)) "data")) qfile) (sizes-ok-p (cdr ks) files qfile))))
+
+  ;; True when every list element is a canonical non-root path.
+  (def- all-canon-p ((xs (list any))) -> bool
+    (or (null xs) (and (os-vfs-canon-p (car xs)) (not (equal (car xs) "/")) (all-canon-p (cdr xs)))))
+
+  ;; True when `path` lies under one of the immutable prefixes.
+  (def os-vfs-immutable-p ((v (map str any)) (path str)) -> bool
+    (immut-loop (get v "immutable") path))
+
+  ;; Search the immutable prefix list.
+  (def- immut-loop ((xs (list any)) (path str)) -> bool
+    (and (not (null xs)) (or (os-vfs-under-p path (car xs)) (immut-loop (cdr xs) path))))
+
+  ;; Return the file table (path -> {data, rev}).
+  (def os-vfs-files ((v (map str any))) -> (map str any)
+    (get v "files"))
+
+  ;; Total stored bytes.
+  (def os-vfs-used ((v (map str any))) -> i64
+    (get v "used"))
+
+  ;; Sorted file paths.
+  (def os-vfs-paths ((v (map str any))) -> (list str)
+    (s/sort-strings (map-keys (get v "files"))))
+
+  ;; Reject the list-only root and non-canonical paths before any table lookup.
+  (def- path-err ((path str)) -> str
+    (cond ((not (os-vfs-canon-p path)) (y/os-err "ERR_PATH" (cat "non-canonical path " (s/trunc path 64 "..."))))
+          ((equal path "/") (y/os-err "ERR_ARG" "root is list-only"))
+          (t "")))
+
+  ;; Read a file: `#(ok text-or-error)`.
+  (def os-vfs-read ((v (map str any)) (path str)) -> (vec any)
+    (let ((e (path-err path)) (f (get-or (get v "files") path nil)))
+      (cond ((not (equal e "")) (vec nil e))
+            ((null f) (vec nil (y/os-err "ERR_ENOENT" path)))
+            (t (vec t (get f "data"))))))
+
+  ;; Stat a file: `#(ok {rev, size}-or-error)`.
+  (def os-vfs-stat ((v (map str any)) (path str)) -> (vec any)
+    (let ((e (path-err path)) (f (get-or (get v "files") path nil)))
+      (cond ((not (equal e "")) (vec nil e))
+            ((null f) (vec nil (y/os-err "ERR_ENOENT" path)))
+            (t (vec t (map "rev" (get f "rev") "size" (len (get f "data"))))))))
+
+  ;; True when some file lies strictly below `path` (so `path` is an implicit directory).
+  (def- dir-p ((ks (list str)) (path str)) -> bool
+    (and (not (null ks))
+         (or (and (not (equal (car ks) path)) (os-vfs-under-p (car ks) path)) (dir-p (cdr ks) path))))
+
+  ;; True when a proper ancestor of `path` is a file (a file cannot be used as a directory).
+  (def- parent-file-p ((files (map str any)) (path str) (i i64)) -> bool
+    (let ((sl (string-find path "/" i)))
+      (and (fx> sl 0) (or (has files (sub path 0 sl)) (parent-file-p files path (fx+ sl 1))))))
+
+  ;; Check CAS, create, shape and quota preconditions; "" when the write may commit.
+  (def- write-err ((v (map str any)) (path str) (data str) (rev i64) (create bool)) -> str
+    (let* ((files (get v "files")) (f (get-or files path nil))
+           (old (if (null f) 0 (len (get f "data"))))
+           (used (fx+ (fx- (get v "used") old) (len data))))
+      (cond ((os-vfs-immutable-p v path) (y/os-err "ERR_RO" (cat "immutable prefix covers " path)))
+            ((and create (not (null f))) (y/os-err "ERR_EXIST" path))
+            ((and (not create) (null f)) (y/os-err "ERR_ENOENT" path))
+            ((and create (not (fx= rev 0))) (y/os-err "ERR_CAS" "create requires expected_rev 0"))
+            ((and (not create) (not (fx= rev (get f "rev"))))
+             (y/os-err "ERR_CAS" (cat path " rev " (str (get f "rev")) " != expected " (str rev))))
+            ((or (dir-p (map-keys files) path) (parent-file-p files path 1))
+             (y/os-err "ERR_EXIST" (cat path " conflicts with a directory or file")))
+            ((and (null f) (fx>= (map-len files) (get v "max_files"))) (y/os-err "ERR_QUOTA" "file count quota"))
+            ((fx> (len data) (get v "quota_file")) (y/os-err "ERR_QUOTA" (cat "file quota " (str (get v "quota_file")))))
+            ((fx> used (get v "quota_total")) (y/os-err "ERR_QUOTA" (cat "total quota " (str (get v "quota_total")))))
+            (t ""))))
+
+  ;; CAS write: `#(ok new-rev-or-error vfs')`; the caller has already verified the boot id and slot.
+  (def os-vfs-write ((v (map str any)) (path str) (data str) (rev i64) (create bool)) -> (vec any)
+    (let ((e (path-err path)))
+      (if (not (equal e "")) (vec nil e v)
+        (let ((e2 (write-err v path data rev create)) (nrev (y/os-ctr-next (get v "rev"))))
+          (cond ((not (equal e2 "")) (vec nil e2 v))
+                ((fx< nrev 0) (vec nil (y/os-err "ERR_LIMIT" "revision counter exhausted") v))
+                (t (let* ((files (get v "files")) (f (get-or files path nil))
+                          (old (if (null f) 0 (len (get f "data"))))
+                          (v1 (put (put (put v "files" (put files path (map "data" data "rev" nrev))) "rev" nrev)
+                                   "used" (fx+ (fx- (get v "used") old) (len data)))))
+                     (vec t nrev v1))))))))
+
+  ;; Collect unique child names directly below `prefix` (which ends with `/`).
+  (def- child-loop ((ks (list str)) (prefix str) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc
+      (let ((p (car ks)))
+        (if (and (fx> (len p) (len prefix)) (s/starts-with p prefix))
+          (let* ((sl (string-find p "/" (len prefix))) (e (if (fx< sl 0) (len p) sl)))
+            (child-loop (cdr ks) prefix (put acc (sub p (len prefix) e) t)))
+          (child-loop (cdr ks) prefix acc)))))
+
+  ;; List one directory level: `#(ok sorted-names-or-error)`; files are not directories.
+  (def os-vfs-list ((v (map str any)) (dir str)) -> (vec any)
+    (let ((files (get v "files")))
+      (cond ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
+            ((has files dir) (vec nil (y/os-err "ERR_ARG" (cat dir " is a file"))))
+            (t (let* ((prefix (if (equal dir "/") "/" (cat dir "/")))
+                      (names (s/sort-strings (map-keys (child-loop (map-keys files) prefix (map))))))
+                 (if (and (null names) (not (equal dir "/")))
+                   (vec nil (y/os-err "ERR_ENOENT" dir))
+                   (vec t names))))))))

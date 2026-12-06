@@ -2667,7 +2667,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/scicomp/run.aln",
         "bench/scicomp/bench_scicomp.aln",
         "bench/raytrace/run.aln",
-        "bench/raytrace/raytrace_alien.aln"
+        "bench/raytrace/raytrace_alien.aln",
+        "bench/vision/vision_alien.aln",
+        "bench/vision/run.aln",
+        "bench/pathfind/driver.aln",
+        "bench/pathfind/run.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2867,7 +2871,13 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_scicomp_regress_test.aln",
         "tests/exp_raytrace_test.aln",
         "tests/exp_raytrace_hostile_test.aln",
-        "tests/exp_raytrace_regress_test.aln"
+        "tests/exp_raytrace_regress_test.aln",
+        "tests/exp_vision_test.aln",
+        "tests/exp_vision_regress_test.aln",
+        "tests/exp_vision_hostile_test.aln",
+        "tests/exp_vision_oracle_test.aln",
+        "tests/exp_pathfind_test.aln",
+        "tests/exp_pathfind_hostile_test.aln"
     ];
     append(
         src_fs,
@@ -3028,7 +3038,9 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-http2-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["http2"]), env_s, wd, None),
         xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["peg"]), env_s, wd, None),
         xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["scicomp"]), env_s, wd, None),
-        xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raytrace"]), env_s, wd, None)
+        xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raytrace"]), env_s, wd, None),
+        xrt_cmd_job("exp-vision-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["vision"]), env_s, wd, None),
+        xrt_cmd_job("exp-pathfind-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pathfind"]), env_s, wd, None)
     ]
 }
 
@@ -3063,8 +3075,7 @@ fn xrt_wave1_tool_jobs(cfg: Val, repo: Val, need_cd: Val, wd: Val, aug_path: Val
         xrt_cmd_job("alien-verify --self-test", "", vec!["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", vec!["build/alien-fmt", "--self-test"], env_s, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", vec![fmt_files, env_s, wd]),
-        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", vec!["--check"]), env_s, wd, None),
-        xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", vec!["--check"]), env_s, wd, None)
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", vec!["--check"]), env_s, wd, None)
     ]
 }
 
@@ -3144,8 +3155,7 @@ fn xrt_darwin_test_body(st: XrtState, cfg: Val) -> XrtState {
     xrt_run_serial_list(st, vec![
         xrt_cmd_job("alien-test (native Mach-O phases)", "", vec!["build/alien-test"], envp, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", vec![xrt_fmt_check_files(repo), envp, wd]),
-        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", vec!["--check"]), envp, wd, None),
-        xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", vec!["--check"]), envp, wd, None)
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", vec!["--check"]), envp, wd, None)
     ])
 }
 

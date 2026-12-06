@@ -6,7 +6,7 @@
 (import exp.str :as s)
 
 (type MobileOpts (map str str))
-(struct MobileWatch (pipe i64) (path str) (key str) (managed bool) (once bool))
+(struct MobileWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str))
 (struct MobileEdit (ambc str) (detected i64) (compile-us i64) (mtime-lag i64))
 
 ;; Keep each subcommand's option namespace closed and reject duplicate flags.
@@ -23,7 +23,7 @@
 ;; Report malformed invocations without starting compilers or touching the output.
 (def- usage ((rc i64)) -> i64 !io
   (print "Usage (from repository root):")
-  (print "  mobile_cli.aln dev APP.aln [--port N] [--host-bin PATH | --key FILE] [--once]")
+  (print "  mobile_cli.aln dev APP.aln [--port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
   (print "  mobile_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release]")
   (print "  mobile_cli.aln test [--quick] [--out SCRATCH_DIR]")
   rc)
@@ -317,17 +317,41 @@
          (lag (s/parse-int-strict stamp)))
     (if (null data) nil (make-MobileEdit data detected elapsed (if (numberp lag) lag -1)))))
 
+;; Fan out a compiled AMBC payload simultaneously to optional Web/Wasm (--web-dir)
+;; and Android (--android-out adb|PATH) targets alongside the native HMAC peer.
+(def- fanout-targets ((watch MobileWatch) (seq i64) (ambc str) (compile-us i64)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((wdir (mobilewatch-web-dir watch))
+         (aout (mobilewatch-android-out watch))
+         (w-ok (if (equal wdir "")
+                 nil
+                 (and (sh/mkdir-p wdir)
+                      (sh/write-atomic (cat wdir "/hot.ambc") ambc 420)
+                      (sh/write-atomic (cat wdir "/hot.frame") (ds/reload-pack-web-frame seq ambc) 420)
+                      (sh/write-atomic (cat wdir "/rev.json") (ds/reload-web-rev-json seq (len ambc) compile-us) 420))))
+         (a-ok (cond
+                 ((equal aout "") nil)
+                 ((equal aout "adb")
+                  (let* ((adb (sh/which "adb"))
+                         (tmp (cat "/tmp/alien_mobile_hot_" (str seq) ".ambc")))
+                    (if (or (null adb) (not (sh/write-atomic tmp ambc 420)))
+                      nil
+                      (and (= (at (sh/exec-cmd (list adb "push" tmp "/data/local/tmp/alien_hot.ambc") "") 0) 0)
+                           (= (at (sh/exec-cmd (list adb "shell" "am" "broadcast" "-a" "com.alien.mobile.HOT_RELOAD") "") 0) 0)))))
+                 (t (sh/write-atomic aout ambc 420)))))
+    (cat "native" (cat (if w-ok "+web" "") (if a-ok "+android" "")))))
+
 ;; Report end-to-end latency only after the authenticated host acknowledgment.
-(def- report-patch ((seq i64) (edit MobileEdit)) -> i64 !io
+(def- report-patch ((seq i64) (edit MobileEdit) (targets str)) -> i64 !io
   (let ((delta (/ (- (sys-time-ns) (mobileedit-detected edit)) 1000))
         (lag (mobileedit-mtime-lag edit)))
     (print (cat "patched seq=" (str seq) " compile_us=" (str (mobileedit-compile-us edit))
                 " detect_to_patch_us=" (str delta) " mtime_to_patch_us="
-                (if (>= lag 0) (str (+ lag delta)) "unknown")))
+                (if (>= lag 0) (str (+ lag delta)) "unknown")
+                " targets=" targets))
     0))
 
 ;; Watch for newer edits while retrying only payloads never sent to the external peer.
-(def- watch-loop ((watch MobileWatch) (last str) (seq i64) (pending (? MobileEdit))) -> i64 (!io !fs-ro !try !exec)
+(def- watch-loop ((watch MobileWatch) (last str) (seq i64) (pending (? MobileEdit))) -> i64 (!io !fs !fs-ro !try !exec)
   (let ((proc (mobilewatch-pipe watch)))
     (proc-write proc (if pending "p" "w"))
     (let* ((stamp (proc-read-line proc))
@@ -342,8 +366,9 @@
              (let ((status (patch watch seq (mobileedit-ambc edit))))
                (cond
                  ((eq status 'applied)
-                  (report-patch seq edit)
-                  (if (mobilewatch-once watch) 0 (watch-loop watch source (+ seq 1) nil)))
+                  (let ((tgts (fanout-targets watch seq (mobileedit-ambc edit) (mobileedit-compile-us edit))))
+                    (report-patch seq edit tgts)
+                    (if (mobilewatch-once watch) 0 (watch-loop watch source (+ seq 1) nil))))
                  ((and (mobilewatch-managed watch) (or (eq status 'not-sent) (eq status 'disconnected)))
                   (fail "managed reload host disconnected"))
                  ((eq status 'not-sent)
@@ -380,7 +405,10 @@
                                          (append (if (equal host "") (list "host") nil) (list port initial key-path))))
                       nil))
               (managed (numberp peer))
-              (watch (make-MobileWatch proc path key managed (has opts "--once")))
+              (wdir (get-or opts "--web-dir" ""))
+              (aout (get-or opts "--android-out" ""))
+              (watch (make-MobileWatch proc path key managed (has opts "--once") wdir aout))
+              (_init-fanout (fanout-targets watch 0 ambc 0))
               (result (xa-try (lambda ()
                         (if (and managed (progn (proc-write proc "r") (not (equal (proc-read-line proc) "ready"))))
                           (fail "managed host did not mount and connect")
@@ -436,7 +464,7 @@
 
 ;; Listen on an explicit local port, or let the kernel reserve one without a race.
 (def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--port" "--host-bin" "--key") (list "--once") (map))))
+  (let ((opts (options args (list "--port" "--host-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
     (if (null opts) (usage 2)
       (let ((p (s/parse-int-strict (get-or opts "--port" "0"))))
         (if (and (numberp p) (>= p 0) (<= p 65535) (not (and (has opts "--host-bin") (has opts "--key"))))

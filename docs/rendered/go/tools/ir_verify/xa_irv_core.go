@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 87 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 101 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -13,6 +13,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -189,13 +190,19 @@ type XaiIntPair = struct{ Head int64; Tail int64 }
 
 type XaiIntPairList = []XaiIntPair
 
-type XaiRslotsMap = map[int64]any
+type XaiRslotsMap = any
+
+type XaiRslotsOv = map[int64]any
+
+type XaiBlkVec = []XaiIntPair
 
 type XaiInstMap = map[int64][]any
 
 type XaiInstVec = []any
 
-type XaiStateMap = map[int64][]any
+type XaiAmirSt = []any
+
+type XaiStateMap = map[int64]XaiAmirSt
 
 type XaiCfgMap = map[string]any
 
@@ -207,7 +214,7 @@ type XaiP1StateMap = map[int64]XaiP1State
 
 type XaiRpoFrame = struct{ Head int64; Tail XaiIntList }
 
-type XaiEdge = struct{ Head int64; Tail []any }
+type XaiEdge = struct{ Head int64; Tail XaiAmirSt }
 
 type XaiEdgeList = []XaiEdge
 
@@ -216,6 +223,48 @@ type XaiPred[A any] = func(A) bool
 type XaiNegChecker = func(any) struct{ Head bool; Tail string }
 
 type XaiNegCaseList = []struct{ Head string; Tail any }
+
+// Inline operand extractors for short IR instruction lists (avoid out-of-line rt_b_nth calls on hot paths).
+// macro
+func xavI1(x any) any {
+	return alQuasiquote(alList(alSym("car"), alList(alSym("cdr"), alUnquote(x))))
+}
+
+// Extract 3rd element (index 2) of a proper instruction list via inline car/cdr loads.
+// macro
+func xavI2(x any) any {
+	return alQuasiquote(alList(alSym("car"), alList(alSym("cdr"), alList(alSym("cdr"), alUnquote(x)))))
+}
+
+// Extract 4th element (index 3) of a proper instruction list via inline car/cdr loads.
+// macro
+func xavI3(x any) any {
+	return alQuasiquote(alList(alSym("car"), alList(alSym("cdr"), alList(alSym("cdr"), alList(alSym("cdr"), alUnquote(x))))))
+}
+
+// Extract 5th element (index 4) of a proper instruction list via inline car/cdr loads.
+// macro
+func xavI4(x any) any {
+	return alQuasiquote(alList(alSym("car"), alList(alSym("cdr"), alList(alSym("cdr"), alList(alSym("cdr"), alList(alSym("cdr"), alUnquote(x)))))))
+}
+
+// Extract 6th element (index 5) of a proper instruction list via inline car/cdr loads.
+// macro
+func xavI5(x any) any {
+	return alQuasiquote(alList(alSym("car"), alList(alSym("cdr"), alList(alSym("cdr"), alList(alSym("cdr"), alList(alSym("cdr"), alList(alSym("cdr"), alUnquote(x))))))))
+}
+
+// Inline single-bit register mask (1 << r) for hot MIR dataflow loops.
+// macro
+func xavBitm(r any) any {
+	return alQuasiquote(alList(alSym("fxshl"), 1, alUnquote(r)))
+}
+
+// Inline bit-test predicate on an abstract-state flags word.
+// macro
+func xavFlagPm(flags any, bit any) any {
+	return alQuasiquote(alList(alSym("not"), alList(alSym("fx="), alList(alSym("fxand"), alUnquote(flags), alUnquote(bit)), 0)))
+}
 
 // Hygienic multi-value error-chain binder.
 // Each step is:
@@ -372,8 +421,57 @@ func xavListLenLoop(xs any, acc int64) int64 {
 }
 
 // Return proper list length or -1 for dotted lists during strict instruction arity checks.
+// Unrolls lengths 0..6 inline to avoid recursive calls on 1..6-element IR instructions.
 func xavListLen(xs any) int64 {
-	return xavListLenLoop(xs, 0)
+	if (xs == nil) {
+		return 0
+	} else if (!pairp(xs)) {
+		return -1
+	} else {
+		t1 := alTail(xs)
+		if (t1 == nil) {
+			return 1
+		} else if (!pairp(t1)) {
+			return -1
+		} else {
+			t2 := alTail(t1)
+			if (t2 == nil) {
+				return 2
+			} else if (!pairp(t2)) {
+				return -1
+			} else {
+				t3 := alTail(t2)
+				if (t3 == nil) {
+					return 3
+				} else if (!pairp(t3)) {
+					return -1
+				} else {
+					t4 := alTail(t3)
+					if (t4 == nil) {
+						return 4
+					} else if (!pairp(t4)) {
+						return -1
+					} else {
+						t5 := alTail(t4)
+						if (t5 == nil) {
+							return 5
+						} else if (!pairp(t5)) {
+							return -1
+						} else {
+							t6 := alTail(t5)
+							if (t6 == nil) {
+								return 6
+							} else if (!pairp(t6)) {
+								return -1
+							} else {
+								return xavListLenLoop(t6, 6)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // Compute clamped non-negative elapsed milliseconds since a sys-time-ns timestamp.
@@ -693,6 +791,215 @@ func xavSetEqP[K any](a map[K]bool, b map[K]bool) bool {
 	return alEqual(a, b)
 }
 
+// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
+// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+// local
+func xavRsEnc(v any) int64 {
+	if (v == nil) {
+		return 0
+	} else if alEq(v, alSym("fx")) {
+		return 1
+	} else if alEq(v, alSym("nfx")) {
+		return 2
+	} else if alEq(v, alSym("uninit")) {
+		return 3
+	} else if alEq(v, true) {
+		return 4
+	} else if alEq(v, alSym("alloc")) {
+		return 5
+	} else {
+		return -1
+	}
+}
+
+// Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+// local
+func xavRsDec(c int64) any {
+	__xar_case_k := c
+	switch __xar_case_k {
+	case 0:
+		return nil
+	case 1:
+		return alSym("fx")
+	case 2:
+		return alSym("nfx")
+	case 3:
+		return alSym("uninit")
+	case 5:
+		return alSym("alloc")
+	default:
+		return true
+	}
+}
+
+// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+// local
+func xavRsSetLane(w int64, slot int64, c int64) int64 {
+	sh := alWrap((slot * 3))
+	return ((w & (alWrap(alShl(7, sh)) ^ -1)) | alWrap(alShl(c, sh)))
+}
+
+// Read slot tag at rbp-relative offset `off` from compact bit-packed `rs` (`i64` for slots 0..18, or `(w0 w1 . ov)`).
+func xavRsGet(rs XaiRslotsMap, off int64) any {
+	if alEq(rs, 0) {
+		return nil
+	} else if (((off & 7) == 0) && (off <= -16)) {
+		slot := alShr(alWrap((-16 - off)), 3)
+		if (slot < 19) {
+			w0 := func() any { if numberp(rs) { return rs }; return alHead(rs) }()
+			c := (alShr(w0, alWrap((slot * 3))) & 7)
+			if (!(c == 0)) {
+				return xavRsDec(c)
+			} else if numberp(rs) {
+				return nil
+			} else {
+				ov := alTail(alTail(rs))
+				if (alLen(ov) == 0) {
+					return nil
+				} else {
+					return alGet(ov, off)
+				}
+			}
+		} else if numberp(rs) {
+			return nil
+		} else if (slot < 38) {
+			c := (alShr(alHead(alTail(rs)), alWrap((alWrap((slot - 19)) * 3))) & 7)
+			if (!(c == 0)) {
+				return xavRsDec(c)
+			} else {
+				ov := alTail(alTail(rs))
+				if (alLen(ov) == 0) {
+					return nil
+				} else {
+					return alGet(ov, off)
+				}
+			}
+		} else {
+			ov := alTail(alTail(rs))
+			if (alLen(ov) == 0) {
+				return nil
+			} else {
+				return alGet(ov, off)
+			}
+		}
+	} else if numberp(rs) {
+		return nil
+	} else {
+		ov := alTail(alTail(rs))
+		if (alLen(ov) == 0) {
+			return nil
+		} else {
+			return alGet(ov, off)
+		}
+	}
+}
+
+// Update slot tag at rbp-relative offset `off` in compact bit-packed `rs`, preserving eq when unchanged,
+// keeping slots `0..18` (`-16..-160`) as an unboxed 57-bit fixnum, slots `19..37` (`-168..-312`) in `w1`,
+// and routing deeper slots or unknown tags to the overflow HAMT map `ov`.
+func xavRsPut(rs XaiRslotsMap, off int64, val any) XaiRslotsMap {
+	c := xavRsEnc(val)
+	if ((c >= 0) && ((off & 7) == 0) && (off <= -16) && (off >= -160)) {
+		slot := alShr(alWrap((-16 - off)), 3)
+		w0 := func() any { if numberp(rs) { return rs }; return alHead(rs) }()
+		nw0 := xavRsSetLane(w0, slot, c)
+		if numberp(rs) {
+			if (nw0 == w0) {
+				return rs
+			} else {
+				return nw0
+			}
+		} else {
+			w1 := alHead(alTail(rs))
+			ov := alTail(alTail(rs))
+			nov := func() any { if ((alLen(ov) > 0) && alHas(ov, off)) { return alDel(ov, off) }; return ov }()
+			if ((nw0 == w0) && alEq(nov, ov)) {
+				return rs
+			} else if ((w1 == 0) && (alLen(nov) == 0)) {
+				return nw0
+			} else {
+				return alCons(nw0, alCons(w1, nov))
+			}
+		}
+	} else if ((c >= 0) && ((off & 7) == 0) && (off <= -168) && (off >= -312)) {
+		slot := alWrap((alShr(alWrap((-16 - off)), 3) - 19))
+		w0 := func() any { if numberp(rs) { return rs }; return alHead(rs) }()
+		w1 := func() any { if numberp(rs) { return 0 }; return alHead(alTail(rs)) }()
+		ov := func() any { if numberp(rs) { return map[any]any{} }; return alTail(alTail(rs)) }()
+		nw1 := xavRsSetLane(w1, slot, c)
+		nov := func() any { if ((alLen(ov) > 0) && alHas(ov, off)) { return alDel(ov, off) }; return ov }()
+		if ((nw1 == w1) && alEq(nov, ov)) {
+			return rs
+		} else if ((nw1 == 0) && (alLen(nov) == 0)) {
+			return w0
+		} else {
+			return alCons(w0, alCons(nw1, nov))
+		}
+	} else {
+		w0a := func() any { if numberp(rs) { return rs }; return alHead(rs) }()
+		w1a := func() any { if numberp(rs) { return 0 }; return alHead(alTail(rs)) }()
+		ov := func() any { if numberp(rs) { return map[any]any{} }; return alTail(alTail(rs)) }()
+		w0 := func() any { if (((off & 7) == 0) && (off <= -16) && (off >= -160)) { return xavRsSetLane(w0a, alShr(alWrap((-16 - off)), 3), 0) }; return w0a }()
+		w1 := func() any { if (((off & 7) == 0) && (off <= -168) && (off >= -312)) { return xavRsSetLane(w1a, alWrap((alShr(alWrap((-16 - off)), 3) - 19)), 0) }; return w1a }()
+		oldv := func() any { if (alLen(ov) == 0) { return nil }; return alGet(ov, off) }()
+		if ((w0 == w0a) && (w1 == w1a) && alEq(oldv, val)) {
+			return rs
+		} else {
+			nov := func() any { if (val == nil) { return alDel(ov, off) }; return alPut(ov, off, val) }()
+			if ((w1 == 0) && (alLen(nov) == 0)) {
+				return w0
+			} else {
+				return alCons(w0, alCons(w1, nov))
+			}
+		}
+	}
+}
+
+// Delete slot tag at rbp-relative offset `off` from compact bit-packed `rs`.
+func xavRsDel(rs XaiRslotsMap, off int64) XaiRslotsMap {
+	if alEq(rs, 0) {
+		return rs
+	} else {
+		return xavRsPut(rs, off, nil)
+	}
+}
+
+// Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
+// local
+func xavRsMergeCode(ca int64, cb int64) int64 {
+	if ((ca == 4) || (cb == 4)) {
+		return 4
+	} else if ((ca == 5) && (cb == 5)) {
+		return 5
+	} else if ((ca == 5) || (cb == 5)) {
+		return 4
+	} else if ((ca == 3) || (cb == 3)) {
+		return 3
+	} else if ((ca == 2) || (cb == 2)) {
+		return 2
+	} else if ((ca == 1) && (cb == 1)) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// Merge differing 3-bit lanes of two 57-bit fixnum slot words `wa`, `wb` (19 lanes, bounded by `sh < 57`).
+// local
+func xavRsMergeWord(wa int64, wb int64, diff int64, sh int64) int64 {
+	if ((diff == 0) || (sh >= 57)) {
+		return wa
+	} else if ((diff & 7) == 0) {
+		return xavRsMergeWord(wa, wb, alShr(diff, 3), alWrap((sh + 3)))
+	} else {
+		ca := (alShr(wa, sh) & 7)
+		cb := (alShr(wb, sh) & 7)
+		cm := xavRsMergeCode(ca, cb)
+		wa1 := func() any { if (cm == ca) { return wa }; return ((wa & (alWrap(alShl(7, sh)) ^ -1)) | alWrap(alShl(cm, sh))) }()
+		return xavRsMergeWord(wa1, wb, alShr(diff, 3), alWrap((sh + 3)))
+	}
+}
+
 // Join stack-slot taints. An allocation pointer survives only when both paths agree.
 func xavRslotsMergeVal(va any, vb any) any {
 	if (alEq(va, true) || alEq(vb, true)) {
@@ -712,9 +1019,8 @@ func xavRslotsMergeVal(va any, vb any) any {
 	}
 }
 
-// Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
-// reader treats a present key with an unknown tag as raw.
-func xavRslotsMergeLeft(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
+// Update only left-hand overflow slots whose taint changes in the join.
+func xavRslotsMergeLeft(ks XaiIntList, a XaiRslotsOv, b XaiRslotsOv) XaiRslotsOv {
 	if (ks == nil) {
 		return a
 	} else {
@@ -737,29 +1043,126 @@ func xavRslotsMergeLeft(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap) XaiRslots
 	}
 }
 
-// Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
-func xavRslotsMergeRight(ks XaiIntList, acc XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
+// Add right-only overflow slots not in `orig-a`, demoting allocation pointers that lack left-hand proof.
+func xavRslotsMergeRight(ks XaiIntList, origA XaiRslotsOv, acc XaiRslotsOv, b XaiRslotsOv) XaiRslotsOv {
 	if (ks == nil) {
 		return acc
 	} else {
 		k := alHead(ks)
-		v := func() any { if alHas(acc, k) { return nil }; return xavRslotsMergeVal(nil, alGet(b, k)) }()
+		v := func() any { if alHas(origA, k) { return nil }; return xavRslotsMergeVal(nil, alGet(b, k)) }()
 		return xavRslotsMergeRight(
 			alTail(ks),
+			origA,
 			func() any { if (v == nil) { return acc }; return alPut(acc, k, v) }(),
 			b,
 		)
 	}
 }
 
-// Reuse an equal slot map, or update a persistent input only at changed slots.
-func xavRslotsMerge(a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
-	if alEqual(a, b) {
-		return a
-	} else if (alLen(a) < alLen(b)) {
-		return xavRslotsMerge(b, a)
+// Compare two overflow HAMT rslots maps by key/value eq without invoking generic equal.
+// local
+func xavRslotsOvEqLoop(ks XaiIntList, a XaiRslotsOv, b XaiRslotsOv) bool {
+	if (ks == nil) {
+		return true
+	} else if alTruthy(func() any {
+		k := alHead(ks)
+		return (alHas(b, k) && alEq(alGet(a, k), alGet(b, k)))
+	}()) {
+		return xavRslotsOvEqLoop(alTail(ks), a, b)
 	} else {
-		return xavRslotsMergeRight(mapKeys(b), xavRslotsMergeLeft(mapKeys(a), a, b), b)
+		return nil
+	}
+}
+
+// Fast pointer-first equality for overflow HAMT rslots maps.
+// local
+func xavRslotsOvEqP(a XaiRslotsOv, b XaiRslotsOv) bool {
+	if alEq(a, b) {
+		return true
+	} else if (!(alLen(a) == alLen(b))) {
+		return nil
+	} else if (alLen(a) == 0) {
+		return true
+	} else {
+		return xavRslotsOvEqLoop(mapKeys(a), a, b)
+	}
+}
+
+// Merge two overflow HAMT rslots maps keeping `a` pointer-identical when unchanged.
+// local
+func xavRslotsOvMerge(a XaiRslotsOv, b XaiRslotsOv) XaiRslotsOv {
+	if alEq(a, b) {
+		return a
+	} else if (alLen(a) == 0) {
+		return xavRslotsMergeRight(mapKeys(b), a, a, b)
+	} else if (alLen(b) == 0) {
+		return xavRslotsMergeLeft(mapKeys(a), a, b)
+	} else {
+		return xavRslotsMergeRight(mapKeys(b), a, xavRslotsMergeLeft(mapKeys(a), a, b), b)
+	}
+}
+
+// Fast O(1) equality for compact bit-packed `rslots` (1 instruction for <= 19-slot frames).
+func xavRslotsEqP(a XaiRslotsMap, b XaiRslotsMap) bool {
+	if alEq(a, b) {
+		return true
+	} else if (numberp(a) || numberp(b)) {
+		return nil
+	} else {
+		return ((alHead(a) == alHead(b)) &&
+			(alHead(alTail(a)) == alHead(alTail(b))) &&
+			alTruthy(xavRslotsOvEqP(alTail(alTail(a)), alTail(alTail(b)))))
+	}
+}
+
+// Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames.
+func xavRslotsMerge(a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
+	if alEq(a, b) {
+		return a
+	} else if (numberp(a) && numberp(b)) {
+		return xavRsMergeWord(a, b, (a ^ b), 0)
+	} else {
+		w0a := func() any { if numberp(a) { return a }; return alHead(a) }()
+		w1a := func() any { if numberp(a) { return 0 }; return alHead(alTail(a)) }()
+		ova := func() any { if numberp(a) { return map[any]any{} }; return alTail(alTail(a)) }()
+		w0b := func() any { if numberp(b) { return b }; return alHead(b) }()
+		w1b := func() any { if numberp(b) { return 0 }; return alHead(alTail(b)) }()
+		ovb := func() any { if numberp(b) { return map[any]any{} }; return alTail(alTail(b)) }()
+		nw0 := func() any { if (w0a == w0b) { return w0a }; return xavRsMergeWord(w0a, w0b, (w0a ^ w0b), 0) }()
+		nw1 := func() any { if (w1a == w1b) { return w1a }; return xavRsMergeWord(w1a, w1b, (w1a ^ w1b), 0) }()
+		nov := xavRslotsOvMerge(ova, ovb)
+		if ((nw1 == 0) && (alLen(nov) == 0)) {
+			return nw0
+		} else if ((!numberp(a)) && (nw0 == w0a) && (nw1 == w1a) && alEq(nov, ova)) {
+			return a
+		} else {
+			return alCons(nw0, alCons(nw1, nov))
+		}
+	}
+}
+
+// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+func xavRsWordBadP(w int64, slot int64, rem int64, lo int64, hi int64) bool {
+	if ((w == 0) || (rem <= 0) || (slot >= hi)) {
+		return nil
+	} else {
+		c := (w & 7)
+		if ((c == 4) || (c == 5) || ((c == 3) && (slot < lo))) {
+			return true
+		} else {
+			return xavRsWordBadP(alShr(w, 3), alWrap((slot + 1)), alWrap((rem - 1)), lo, hi)
+		}
+	}
+}
+
+// Clear every `'fx` (code 1) 3-bit lane in 57-bit word `w` to `0` (`nil`), bounded by `sh < 57`.
+func xavRsWordDropFx(w int64, cur int64, sh int64) int64 {
+	if ((cur == 0) || (sh >= 57)) {
+		return w
+	} else if ((cur & 7) == 1) {
+		return xavRsWordDropFx((w & (alWrap(alShl(7, sh)) ^ -1)), alShr(cur, 3), alWrap((sh + 3)))
+	} else {
+		return xavRsWordDropFx(w, alShr(cur, 3), alWrap((sh + 3)))
 	}
 }
 
@@ -886,41 +1289,89 @@ func xavValidCcP(cc any) bool {
 }
 
 // Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
-// NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!)
+// NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!).
+// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) rejection of non-trap symbols.
 func xavTrapLabelP(lbl any) bool {
-	if (!stringp(lbl)) {
+	if (!(stringp(lbl) && (alLen(lbl) >= 6) && alTruthy(stringEqAt(lbl, 0, "rt_")))) {
 		return nil
 	} else {
-		return (alTruthy(xavStrStartsWithP(lbl, "rt_err_")) ||
-			alTruthy(xavStrStartsWithP(lbl, "rt_sb_unwind")) ||
-			alEqual(lbl, "rt_fatal") ||
-			alEqual(lbl, "rt_b_error") ||
-			alEqual(lbl, "rt_b_error_sb") ||
-			alEqual(lbl, "rt_prim_oob") ||
-			alEqual(lbl, "rt_bytes_notstr") ||
-			alEqual(lbl, "rt_io_err") ||
-			alEqual(lbl, "rt_bad_ret") ||
-			alEqual(lbl, "rt_unwind_return") ||
-			alEqual(lbl, "rt_cap_err") ||
-			alEqual(lbl, "rt_contract_err") ||
-			alEqual(lbl, "rt_fx_ovf") ||
-			alEqual(lbl, "rt_div_zero") ||
-			alEqual(lbl, "rt_oom") ||
-			alEqual(lbl, "rt_gc_oom") ||
-			alEqual(lbl, "rt_oob_err") ||
-			alEqual(lbl, "rt_type_err") ||
-			alEqual(lbl, "rt_sandbox_fuel_err") ||
-			alEqual(lbl, "rt_sandbox_mem_err") ||
-			alEqual(lbl, "rt_sandbox_stack_err") ||
-			alEqual(lbl, "rt_sb_stack_err") ||
-			alEqual(lbl, "rt_sb_cap_err") ||
-			alEqual(lbl, "rt_sb_bad_lim") ||
-			alEqual(lbl, "rt_sb_bad_arity") ||
-			alEqual(lbl, "rt_sb_fn_notstr") ||
-			alEqual(lbl, "rt_sb_nested_err") ||
-			alEqual(lbl, "rt_sb_nested_sb_err") ||
-			alEqual(lbl, "rt_sb_nested_try_err") ||
-			alEqual(lbl, "rt_sb_do_longjmp"))
+		__xar_case_k := alAt(lbl, 3)
+		switch __xar_case_k {
+		case 98:
+			return (alEqual(lbl, "rt_b_error") ||
+				alEqual(lbl, "rt_b_error_sb") ||
+				alEqual(lbl, "rt_bytes_notstr") ||
+				alEqual(lbl, "rt_bad_ret"))
+		case 99:
+			return (alEqual(lbl, "rt_cap_err") || alEqual(lbl, "rt_contract_err"))
+		case 100:
+			return alEqual(lbl, "rt_div_zero")
+		case 101:
+			return stringEqAt(lbl, 0, "rt_err_")
+		case 102:
+			return (alEqual(lbl, "rt_fatal") || alEqual(lbl, "rt_fx_ovf"))
+		case 103:
+			return alEqual(lbl, "rt_gc_oom")
+		case 105:
+			return alEqual(lbl, "rt_io_err")
+		case 111:
+			return (alEqual(lbl, "rt_oom") || alEqual(lbl, "rt_oob_err"))
+		case 112:
+			return alEqual(lbl, "rt_prim_oob")
+		case 115:
+			return (alTruthy(stringEqAt(lbl, 0, "rt_sb_unwind")) ||
+				alEqual(lbl, "rt_sandbox_fuel_err") ||
+				alEqual(lbl, "rt_sandbox_mem_err") ||
+				alEqual(lbl, "rt_sandbox_stack_err") ||
+				alEqual(lbl, "rt_sb_stack_err") ||
+				alEqual(lbl, "rt_sb_cap_err") ||
+				alEqual(lbl, "rt_sb_bad_lim") ||
+				alEqual(lbl, "rt_sb_bad_arity") ||
+				alEqual(lbl, "rt_sb_fn_notstr") ||
+				alEqual(lbl, "rt_sb_nested_err") ||
+				alEqual(lbl, "rt_sb_nested_sb_err") ||
+				alEqual(lbl, "rt_sb_nested_try_err") ||
+				alEqual(lbl, "rt_sb_do_longjmp"))
+		case 116:
+			return alEqual(lbl, "rt_type_err")
+		case 117:
+			return alEqual(lbl, "rt_unwind_return")
+		default:
+			return nil
+		}
+	}
+}
+
+// O(1) byte-dispatched check for variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
+func xavRtVariadicNameP(lbl string) bool {
+	if (!((alLen(lbl) >= 8) && alTruthy(stringEqAt(lbl, 0, "rt_b_")))) {
+		return nil
+	} else {
+		__xar_case_k := alAt(lbl, 5)
+		switch __xar_case_k {
+		case 97:
+			return (alEqual(lbl, "rt_b_append") || alEqual(lbl, "rt_b_apply") || alEqual(lbl, "rt_b_add"))
+		case 101:
+			return alEqual(lbl, "rt_b_error")
+		case 102:
+			return (alEqual(lbl, "rt_b_funcall") || alEqual(lbl, "rt_b_fx_sub_v"))
+		case 108:
+			return alEqual(lbl, "rt_b_list")
+		case 109:
+			return (alEqual(lbl, "rt_b_mul") || alEqual(lbl, "rt_b_map_new"))
+		case 112:
+			return (alEqual(lbl, "rt_b_print") || alEqual(lbl, "rt_b_print_err"))
+		case 115:
+			return (alEqual(lbl, "rt_b_string_append") || alEqual(lbl, "rt_b_sub"))
+		case 118:
+			return alEqual(lbl, "rt_b_vec")
+		case 120:
+			return (alEqual(lbl, "rt_b_xa_jit_sandbox") ||
+				alEqual(lbl, "rt_b_xa_jit_sandbox_stats") ||
+				alEqual(lbl, "rt_b_xa_jit_sandbox_isolated"))
+		default:
+			return nil
+		}
 	}
 }
 
@@ -1556,40 +2007,40 @@ func xavCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[
 					}
 				}
 			case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 139:
-				if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
+				if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavRegOkP(xavI2(ins)))) {
 					return nil
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid reg-reg operand in op ", alStr(op))
 				}
 			case 2, 14, 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135:
 				if ((alen == 4) &&
-					alTruthy(xavRegOkP(nth(1, ins))) &&
-					alTruthy(xavRegOkP(nth(2, ins))) &&
-					alTruthy(xavI32OkP(nth(3, ins)))) {
+					alTruthy(xavRegOkP(xavI1(ins))) &&
+					alTruthy(xavRegOkP(xavI2(ins))) &&
+					alTruthy(xavI32OkP(xavI3(ins)))) {
 					return nil
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid reg-mem operand/disp in op ", alStr(op))
 				}
 			case 3, 39, 72, 73, 74, 96, 98, 107, 115, 122, 128, 136:
 				if ((alen == 4) &&
-					alTruthy(xavRegOkP(nth(1, ins))) &&
-					alTruthy(xavI32OkP(nth(2, ins))) &&
-					alTruthy(xavRegOkP(nth(3, ins)))) {
+					alTruthy(xavRegOkP(xavI1(ins))) &&
+					alTruthy(xavI32OkP(xavI2(ins))) &&
+					alTruthy(xavRegOkP(xavI3(ins)))) {
 					return nil
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid mem-reg operand/disp in op ", alStr(op))
 				}
 			case 4:
-				if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavI64OkP(nth(2, ins)))) {
+				if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavI64OkP(xavI2(ins)))) {
 					return nil
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid mov-ri operand/imm64")
 				}
 			case 5, 6:
-				if (!((alen == 3) && alTruthy(xavValidCcP(nth(1, ins))) && alTruthy(xavLblOperandOkP(nth(2, ins))))) {
+				if (!((alen == 3) && alTruthy(xavValidCcP(xavI1(ins))) && alTruthy(xavLblOperandOkP(xavI2(ins))))) {
 					return alCat(fnName, "@", alStr(idx), ": invalid jcc condition/label in op ", alStr(op))
 				} else {
-					tgt := nth(2, ins)
+					tgt := xavI2(ins)
 					k := xavLblKey(tgt)
 					if (alHas(localLbls, k) || alTruthy(xavTrapLabelP(tgt))) {
 						return nil
@@ -1598,26 +2049,26 @@ func xavCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[
 					}
 				}
 			case 7, 8:
-				if (!((alen == 2) && alTruthy(xavLblOperandOkP(nth(1, ins))))) {
+				if (!((alen == 2) && alTruthy(xavLblOperandOkP(xavI1(ins))))) {
 					return alCat(fnName, "@", alStr(idx), ": invalid jmp label in op ", alStr(op))
 				} else {
-					tgt := nth(1, ins)
+					tgt := xavI1(ins)
 					k := xavLblKey(tgt)
 					if (alHas(localLbls, k) ||
 						alHas(fnEntries, k) ||
-						(stringp(tgt) && alTruthy(xavStrStartsWithP(tgt, "rt_")))) {
+						(stringp(tgt) && alTruthy(stringEqAt(tgt, 0, "rt_")))) {
 						return nil
 					} else {
 						return alCat(fnName, "@", alStr(idx), ": jmp target neither local nor valid fn entry/rt_*: ", alStr(tgt))
 					}
 				}
 			case 9:
-				if (!((alen == 2) && alTruthy(xavLblOperandOkP(nth(1, ins))))) {
+				if (!((alen == 2) && alTruthy(xavLblOperandOkP(xavI1(ins))))) {
 					return alCat(fnName, "@", alStr(idx), ": invalid call label")
 				} else {
-					tgt := nth(1, ins)
+					tgt := xavI1(ins)
 					k := xavLblKey(tgt)
-					if (alHas(fnEntries, k) || (stringp(tgt) && alTruthy(xavStrStartsWithP(tgt, "rt_")))) {
+					if (alHas(fnEntries, k) || (stringp(tgt) && alTruthy(stringEqAt(tgt, 0, "rt_")))) {
 						return nil
 					} else {
 						return alCat(fnName, "@", alStr(idx), ": call target not a valid fn entry or rt_* helper: ", alStr(tgt))
@@ -1636,31 +2087,31 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 	__xar_case_k := op
 	switch __xar_case_k {
 	case 10, 11, 12, 13, 31, 32, 33, 70:
-		if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavI32OkP(nth(2, ins)))) {
+		if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavI32OkP(xavI2(ins)))) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid alu/gs imm32 operand in op ", alStr(op))
 		}
 	case 15, 16:
-		if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavLblOperandOkP(nth(2, ins)))) {
+		if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavLblOperandOkP(xavI2(ins)))) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid rip-load operand in op ", alStr(op))
 		}
 	case 17:
-		if ((alen == 3) && alTruthy(xavLblOperandOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
+		if ((alen == 3) && alTruthy(xavLblOperandOkP(xavI1(ins))) && alTruthy(xavRegOkP(xavI2(ins)))) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid mov-ripr operand")
 		}
 	case 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 138:
-		if ((alen == 2) && alTruthy(xavRegOkP(nth(1, ins)))) {
+		if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid unary reg operand in op ", alStr(op))
 		}
 	case 20:
-		if ((alen == 2) && alTruthy(xavI32OkP(nth(1, ins)))) {
+		if ((alen == 2) && alTruthy(xavI32OkP(xavI1(ins)))) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid push-i imm32")
@@ -1673,20 +2124,20 @@ func xavCheckInstOperands(ins any, fnName string, idx int64, op any, alen int64)
 		}
 	case 34, 35, 36:
 		if ((alen == 3) &&
-			alTruthy(xavRegOkP(nth(1, ins))) &&
-			numberp(nth(2, ins)) &&
-			(nth(2, ins) >= 0) &&
-			(nth(2, ins) <= 63)) {
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			numberp(xavI2(ins)) &&
+			(xavI2(ins) >= 0) &&
+			(xavI2(ins) <= 63)) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": shift immediate out of 0..63 in op ", alStr(op))
 		}
 	case 137:
 		if ((alen == 3) &&
-			alTruthy(xavRegOkP(nth(1, ins))) &&
-			numberp(nth(2, ins)) &&
-			(nth(2, ins) >= 0) &&
-			(nth(2, ins) <= 31)) {
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			numberp(xavI2(ins)) &&
+			(xavI2(ins) >= 0) &&
+			(xavI2(ins) <= 31)) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": rotate immediate out of 0..31 in op 137")
@@ -1817,14 +2268,18 @@ func xavIsTgSublabelP(lbl string) bool {
 	}
 }
 
-// Collect local label definitions in an instruction stream into a map
+// Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
 func xavCollectLabelsLoop(insts []any, m XaiStrSet) XaiStrSet {
 	if (insts == nil) {
 		return m
 	} else {
 		ins := alHead(insts)
-		if (pairp(ins) && numberp(alHead(ins)) && (alHead(ins) == 0) && pairp(alTail(ins))) {
-			return xavCollectLabelsLoop(alTail(insts), alPut(m, xavLblKey(nth(1, ins)), true))
+		if (pairp(ins) &&
+			numberp(alHead(ins)) &&
+			(alHead(ins) == 0) &&
+			(xavListLen(ins) == 2) &&
+			alTruthy(xavLblOperandOkP(xavI1(ins)))) {
+			return xavCollectLabelsLoop(alTail(insts), alPut(m, xavLblKey(xavI1(ins)), true))
 		} else {
 			return xavCollectLabelsLoop(alTail(insts), m)
 		}
@@ -1841,65 +2296,60 @@ func xavIsTermInstP(ins []any) bool {
 		(op == 8) ||
 		(op == 21) ||
 		(op == 60) ||
-		((op == 9) && alTruthy(xavTrapLabelP(nth(1, ins)))))
+		((op == 9) && pairp(alTail(ins)) && alTruthy(xavTrapLabelP(xavI1(ins)))))
 }
 
-// Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
-func xavIndexFnLoop(insts []any, idx int64, l2i XaiStrIntMap, llist []any, bstarts XaiIntSet) []any {
+// True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+// local
+func xavInstNeedsUbndP(ins []any, op int64) bool {
+	if (op == 60) {
+		return true
+	} else if (((op == 5) || (op == 6)) && pairp(alTail(ins)) && pairp(alTail(alTail(ins)))) {
+		tgt := xavI2(ins)
+		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))
+	} else if (((op == 7) || (op == 8) || (op == 9)) && pairp(alTail(ins))) {
+		tgt := xavI1(ins)
+		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))
+	} else {
+		return nil
+	}
+}
+
+// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
+// directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
+func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, needUbnd bool) []any {
 	if (insts == nil) {
-		return []any{idx, l2i, reverse(llist), bstarts}
+		hasTail := (curStart < idx)
+		bacc2 := func() any { if alTruthy(hasTail) { return alCons(alCons(curStart, idx), bacc) }; return bacc }()
+		nb2 := func() any { if alTruthy(hasTail) { return alWrap((nb + 1)) }; return nb }()
+		return []any{idx, alApply(vec, reverse(bacc2)), nb2, l2b, reverse(llist), needUbnd}
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
-		bs1 := func() any { if (idx == 0) { return alPut(bstarts, 0, true) }; return bstarts }()
-		isLbl := (op == 0)
-		l2i2 := func() any { if alTruthy(isLbl) { return alPut(l2i, xavLblKey(nth(1, ins)), idx) }; return l2i }()
-		llist2 := func() any { if alTruthy(isLbl) { return alCons(nth(1, ins), llist) }; return llist }()
-		bs2 := func() any { if alTruthy(isLbl) { return alPut(bs1, idx, true) }; return bs1 }()
-		bs3 := func() any { if (alTruthy(xavIsTermInstP(ins)) && (!(alTail(insts) == nil))) { return alPut(bs2, alWrap((idx + 1)), true) }; return bs2 }()
-		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), l2i2, llist2, bs3)
+		isLbl := ((op == 0) && pairp(alTail(ins)))
+		newBlk := alAnd((idx > curStart), func() any { return alOr(isLbl, func() any { return prevTerm }) })
+		bacc1 := func() any { if alTruthy(newBlk) { return alCons(alCons(curStart, idx), bacc) }; return bacc }()
+		nb1 := func() any { if alTruthy(newBlk) { return alWrap((nb + 1)) }; return nb }()
+		cs1 := func() any { if alTruthy(newBlk) { return idx }; return curStart }()
+		l2b1 := func() any { if alTruthy(isLbl) { return alPut(l2b, xavLblKey(xavI1(ins)), nb1) }; return l2b }()
+		llist1 := func() any { if alTruthy(isLbl) { return alCons(xavI1(ins), llist) }; return llist }()
+		termP := xavIsTermInstP(ins)
+		nu1 := alOr(needUbnd, func() any { return xavInstNeedsUbndP(ins, op) })
+		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), cs1, nb1, termP, bacc1, l2b1, llist1, nu1)
 	}
 }
 
-// Build O(1) instruction vector, label map, label list, and block-start set for one function.
+// Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass.
 func xavIndexFn(insts []any) []any {
-	res := xavIndexFnLoop(insts, 0, map[any]any{}, nil, map[any]any{})
-	return []any{nth(0, res), alApply(vec, insts), nth(1, res), nth(2, res), nth(3, res)}
-}
-
-// Build basic blocks from bstarts over 0..n-1
-// Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
-func xavBuildBlocksLoop(idx int64, n int64, bstarts XaiIntSet, curStart int64, nb int64, bmap XaiIntListMap, i2b XaiIntIntMap) []any {
-	if (idx >= n) {
-		if (curStart < n) {
-			return []any{alWrap((nb + 1)), alPut(bmap, nb, []any{curStart, n}), alPut(i2b, curStart, nb)}
-		} else {
-			return []any{nb, bmap, i2b}
-		}
-	} else if ((idx > curStart) && alHas(bstarts, idx)) {
-		return xavBuildBlocksLoop(
-			alWrap((idx + 1)),
-			n,
-			bstarts,
-			idx,
-			alWrap((nb + 1)),
-			alPut(bmap, nb, []any{curStart, idx}),
-			alPut(i2b, curStart, nb),
-		)
-	} else {
-		return xavBuildBlocksLoop(alWrap((idx + 1)), n, bstarts, curStart, nb, bmap, i2b)
-	}
-}
-
-// Map every label key in l2i to its block id
-func xavMapLblsToBlks(ks XaiStrList, l2i XaiStrIntMap, i2b XaiIntIntMap, out XaiStrIntMap) XaiStrIntMap {
-	if (ks == nil) {
-		return out
-	} else {
-		k := alHead(ks)
-		idx := alGet(l2i, k)
-		blk := alGet(i2b, idx)
-		return xavMapLblsToBlks(alTail(ks), l2i, i2b, alPut(out, k, blk))
+	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, nil)
+	return []any{
+		nth(0, res),
+		alApply(vec, insts),
+		nth(1, res),
+		nth(2, res),
+		nth(3, res),
+		nth(4, res),
+		nth(5, res),
 	}
 }
 
@@ -1913,12 +2363,12 @@ func xavJtblLabelAt(imap XaiInstVec, startIdx int64, lastIdx int64, dstReg int64
 		i1 := alAt(imap, alWrap((lastIdx - 1)))
 		i2 := alAt(imap, alWrap((lastIdx - 2)))
 		if ((alHead(i1) == 44) &&
-			(nth(1, i1) == dstReg) &&
+			(xavI1(i1) == dstReg) &&
 			(alHead(i2) == 15) &&
-			(nth(1, i2) == nth(2, i1)) &&
-			stringp(nth(2, i2)) &&
-			alTruthy(xavStrContainsP(nth(2, i2), ".Lctbl_"))) {
-			return nth(2, i2)
+			(xavI1(i2) == xavI2(i1)) &&
+			stringp(xavI2(i2)) &&
+			alTruthy(xavStrContainsP(xavI2(i2), ".Lctbl_"))) {
+			return xavI2(i2)
 		} else {
 			return nil
 		}
@@ -1952,17 +2402,17 @@ func xavJtblSuccs(tlbl string, llist []any, l2b XaiStrIntMap) XaiIntList {
 
 // Compute successors of block b: (values succs is-jtbl-p fall-err)
 // Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string) any {
-	br := alGet(bmap, b)
-	s := nth(0, br)
-	e := nth(1, br)
+func xavBlockSuccs(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string) any {
+	br := alAt(bmap, b)
+	s := alHead(br)
+	e := alTail(br)
 	lastIdx := alWrap((e - 1))
 	ins := alAt(imap, lastIdx)
 	op := alHead(ins)
 	hasFall := (alWrap((b + 1)) < nb)
 	fall := func() any { if alTruthy(hasFall) { return []any{alWrap((b + 1))} }; return nil }()
 	if ((op == 7) || (op == 8)) {
-		k := xavLblKey(nth(1, ins))
+		k := xavLblKey(xavI1(ins))
 		if alHas(l2b, k) {
 			return alValues([]any{alGet(l2b, k)}, nil, nil)
 		} else {
@@ -1972,7 +2422,7 @@ func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist
 		if (!alTruthy(hasFall)) {
 			return alValues(nil, nil, alCat(fnName, "@", alStr(lastIdx), ": conditional branch falls off end of function without ret/jmp/trap"))
 		} else {
-			k := xavLblKey(nth(2, ins))
+			k := xavLblKey(xavI2(ins))
 			if alHas(l2b, k) {
 				return alValues(alCons(alGet(l2b, k), fall), nil, nil)
 			} else {
@@ -1982,7 +2432,7 @@ func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist
 	} else if (op == 21) {
 		return alValues(nil, nil, nil)
 	} else if (op == 60) {
-		tlbl := xavJtblLabelAt(imap, s, lastIdx, nth(1, ins))
+		tlbl := xavJtblLabelAt(imap, s, lastIdx, xavI1(ins))
 		if (tlbl == nil) {
 			return alValues(nil, nil, nil)
 		} else {
@@ -1993,7 +2443,7 @@ func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist
 				return alValues(js, true, nil)
 			}
 		}
-	} else if ((op == 9) && alTruthy(xavTrapLabelP(nth(1, ins)))) {
+	} else if ((op == 9) && alTruthy(xavTrapLabelP(xavI1(ins)))) {
 		return alValues(nil, nil, nil)
 	} else {
 		if (!alTruthy(hasFall)) {

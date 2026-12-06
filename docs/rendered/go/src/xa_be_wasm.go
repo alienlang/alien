@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 199 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3820,37 +3820,53 @@ func xaBeWasmDataPass2(ins any, pos any, amap any, mc any, acc any) any {
 	}
 }
 
-// Split a forward byte list into (offset bytes) segments, skipping zero runs of 64+ bytes.
-func xaBeWasmSegments(bs any, pos any, cur any, curStart any, zrun any, acc any) any {
+// Split zero-initialized memory into active segments without exceeding V8's 100,000-segment limit.
+func xaBeWasmSegments(bs any, pos any) any {
+	return xaBeWasmSegmentsLoop(bs, pos, nil, 0, 0, 100000, nil)
+}
+
+// Skip zero runs of 16+ bytes while reserving one segment for the remaining payload.
+// Sixteen pays for the new offset/length header and avoids splitting common qword padding.
+func xaBeWasmSegmentsLoop(bs any, pos any, cur any, curStart any, zrun any, remaining any, acc any) any {
 	if (bs == nil) {
 		return reverse(func() any { if (cur == nil) { return acc }; return alCons([]any{curStart, reverse(xaBeWasmDropN(cur, zrun))}, acc) }())
 	} else if (alHead(bs) == 0) {
 		if (cur == nil) {
-			return xaBeWasmSegments(alTail(bs), alWrap((pos + 1)), nil, curStart, 0, acc)
-		} else if (alWrap((zrun + 1)) >= 64) {
-			return xaBeWasmSegments(
+			return xaBeWasmSegmentsLoop(alTail(bs), alWrap((pos + 1)), nil, curStart, 0, remaining, acc)
+		} else if ((remaining > 1) && (alWrap((zrun + 1)) >= 16)) {
+			return xaBeWasmSegmentsLoop(
 				alTail(bs),
 				alWrap((pos + 1)),
 				nil,
 				0,
 				0,
+				alWrap((remaining - 1)),
 				alCons([]any{curStart, reverse(xaBeWasmDropN(cur, zrun))}, acc),
 			)
 		} else {
-			return xaBeWasmSegments(
+			return xaBeWasmSegmentsLoop(
 				alTail(bs),
 				alWrap((pos + 1)),
 				alCons(0, cur),
 				curStart,
 				alWrap((zrun + 1)),
+				remaining,
 				acc,
 			)
 		}
 	} else {
 		if (cur == nil) {
-			return xaBeWasmSegments(alTail(bs), alWrap((pos + 1)), []any{alHead(bs)}, pos, 0, acc)
+			return xaBeWasmSegmentsLoop(alTail(bs), alWrap((pos + 1)), []any{alHead(bs)}, pos, 0, remaining, acc)
 		} else {
-			return xaBeWasmSegments(alTail(bs), alWrap((pos + 1)), alCons(alHead(bs), cur), curStart, 0, acc)
+			return xaBeWasmSegmentsLoop(
+				alTail(bs),
+				alWrap((pos + 1)),
+				alCons(alHead(bs), cur),
+				curStart,
+				0,
+				remaining,
+				acc,
+			)
 		}
 	}
 }
@@ -4190,6 +4206,11 @@ func xaBeWasmGenExports(exps any, mc any, acc any) any {
 	}
 }
 
+// Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize.
+func xaBeWasmUserData(cmod any) any {
+	return xaNormInsts(xaBuildUserDataOpts(cmod, nil, nil))
+}
+
 // Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 // library lifecycle state) that relocatable builds keep out of the static zero-libc table.
 func xaBeWasmRtData(bcloRefs any) any {
@@ -4344,7 +4365,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	)
 	rtdata0 := xaNormInsts(xaBeWasmRtData(bcloRefs1))
 	dlbls := xaBeWasmDataLbls(
-		xaNormInsts(xaBuildUserData(cmod1)),
+		xaBeWasmUserData(cmod1),
 		xaBeWasmDataLbls(rtdata0, xaBeWasmDataLbls(xaBeWasmOwnData(), map[any]any{})),
 	)
 	dlbls2 := func() any {
@@ -4372,7 +4393,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	helpers := xaBeWasmGenHelpers(mc3, libPfx)
 	_hn := func() any { if (xaListLen(helpers) == helpersN) { return true }; return func() any { panic(alCat("xa-be-wasm: ", alCat(alStr(xaListLen(helpers)), " host helper exports, but helpers-n reserves ", alStr(helpersN)))) }() }()
 	cm3 := alGet(mc3, "cmod")
-	udata := xaNormInsts(xaBuildUserData(cm3))
+	udata := xaBeWasmUserData(cm3)
 	rtdata := xaNormInsts(xaBeWasmRtData(bcloRefs1))
 	dataAll := xaAppendFast(rtdata, xaAppendFast(udata, xaBeWasmOwnData()))
 	base := xaBeWasmDataBase()
@@ -4390,7 +4411,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	}()
 	p2 := xaBeWasmDataPass2(dataAll, base, amap, mc3, nil)
 	mc4 := alTail(p2)
-	segs := xaBeWasmSegments(reverse(alHead(p2)), base, nil, 0, 0, nil)
+	segs := xaBeWasmSegments(reverse(alHead(p2)), base)
 	thunks := xaBeWasmThunkRecs(alGet(mc4, "thunk-ord"), mc4, nil)
 	allRecs := xaAppendFast(
 		reverse(alHead(cu)),
@@ -4470,6 +4491,283 @@ func xaBeWasmIotaFrom(base any, n any, acc any) any {
 	} else {
 		return xaBeWasmIotaFrom(alWrap((base + 1)), alWrap((n - 1)), alCons(base, acc))
 	}
+}
+
+// AIR fixture for linear fallthrough, two arms to one block with different arguments, and compact loop dispatch.
+func xaBeWasmCfgFixture() any {
+	return []any{
+		alSym("air-module"),
+		alSym("wasmcfg"),
+		[]any{
+			alSym("func"),
+			alSym("forward"),
+			[]any{
+				[]any{alSym("flag"), alSym("b1")},
+				[]any{alSym("x"), alSym("i64")},
+				[]any{alSym("y"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{
+					[]any{alSym("flag"), alSym("b1")},
+					[]any{alSym("x"), alSym("i64")},
+					[]any{alSym("y"), alSym("i64")},
+				},
+				[]any{
+					alSym("br"),
+					alSym("flag"),
+					[]any{alSym("join"), alSym("x"), alSym("y")},
+					[]any{alSym("join"), alSym("y"), alSym("x")},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("join"),
+				[]any{[]any{alSym("a"), alSym("i64")}, []any{alSym("b"), alSym("i64")}},
+				[]any{alSym("jump"), []any{alSym("exit"), alSym("a"), alSym("b")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("exit"),
+				[]any{[]any{alSym("c"), alSym("i64")}, []any{alSym("d"), alSym("i64")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("r"), alSym("i64")},
+					[]any{alSym("l.sub"), alSym("c"), alSym("d")},
+				},
+				[]any{alSym("ret"), alSym("r")},
+			},
+		},
+		[]any{
+			alSym("func"),
+			alSym("dispatch"),
+			[]any{[]any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), []any{alSym("effects"), alSym("div")}, []any{alSym("caps")}},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("n"), alSym("i64")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("negative"), alSym("b1")},
+					[]any{alSym("l.lt"), alSym("n"), []any{alSym("i"), 0}},
+				},
+				[]any{
+					alSym("br"),
+					alSym("negative"),
+					[]any{alSym("special"), alSym("n")},
+					[]any{alSym("prefix"), alSym("n")},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("prefix"),
+				[]any{[]any{alSym("normal"), alSym("i64")}},
+				[]any{
+					alSym("jump"),
+					[]any{alSym("head"), alSym("normal"), []any{alSym("i"), 7}, []any{alSym("i"), 3}},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("special"),
+				[]any{[]any{alSym("neg"), alSym("i64")}},
+				[]any{
+					alSym("jump"),
+					[]any{alSym("head"), alSym("neg"), []any{alSym("i"), 9}, []any{alSym("i"), 3}},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("head"),
+				[]any{
+					[]any{alSym("left"), alSym("i64")},
+					[]any{alSym("x"), alSym("i64")},
+					[]any{alSym("y"), alSym("i64")},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("ready"), alSym("b1")},
+					[]any{alSym("l.le"), alSym("left"), []any{alSym("i"), 0}},
+				},
+				[]any{
+					alSym("br"),
+					alSym("ready"),
+					[]any{alSym("exit"), alSym("x"), alSym("y")},
+					[]any{alSym("dec"), alSym("left"), alSym("x"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("dec"),
+				[]any{
+					[]any{alSym("remain"), alSym("i64")},
+					[]any{alSym("a"), alSym("i64")},
+					[]any{alSym("b"), alSym("i64")},
+				},
+				[]any{
+					alSym("switch"),
+					alSym("remain"),
+					[]any{[]any{alSym("i"), 1}, []any{alSym("one"), alSym("a"), alSym("b")}},
+					[]any{alSym("default"), []any{alSym("again"), alSym("remain"), alSym("a"), alSym("b")}},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("one"),
+				[]any{[]any{alSym("u"), alSym("i64")}, []any{alSym("v"), alSym("i64")}},
+				[]any{alSym("jump"), []any{alSym("exit"), alSym("u"), alSym("v")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("again"),
+				[]any{
+					[]any{alSym("k"), alSym("i64")},
+					[]any{alSym("p"), alSym("i64")},
+					[]any{alSym("q"), alSym("i64")},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("less"), alSym("i64")},
+					[]any{alSym("l.sub"), alSym("k"), []any{alSym("i"), 1}},
+				},
+				[]any{alSym("jump"), []any{alSym("head"), alSym("less"), alSym("q"), alSym("p")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("exit"),
+				[]any{[]any{alSym("c"), alSym("i64")}, []any{alSym("d"), alSym("i64")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("r"), alSym("i64")},
+					[]any{alSym("l.sub"), alSym("c"), alSym("d")},
+				},
+				[]any{alSym("ret"), alSym("r")},
+			},
+		},
+		[]any{
+			alSym("func"),
+			alSym("entry_loop"),
+			[]any{[]any{alSym("n"), alSym("i64")}, []any{alSym("s"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), []any{alSym("effects"), alSym("div")}, []any{alSym("caps")}},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("n"), alSym("i64")}, []any{alSym("s"), alSym("i64")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("ready"), alSym("b1")},
+					[]any{alSym("l.le"), alSym("n"), []any{alSym("i"), 0}},
+				},
+				[]any{
+					alSym("br"),
+					alSym("ready"),
+					[]any{alSym("exit"), alSym("s")},
+					[]any{alSym("step"), alSym("n"), alSym("s")},
+				},
+			},
+			[]any{
+				alSym("block"),
+				alSym("step"),
+				[]any{[]any{alSym("k"), alSym("i64")}, []any{alSym("a"), alSym("i64")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("less"), alSym("i64")},
+					[]any{alSym("l.sub"), alSym("k"), []any{alSym("i"), 1}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("sum"), alSym("i64")},
+					[]any{alSym("l.add"), alSym("a"), alSym("k")},
+				},
+				[]any{alSym("jump"), []any{alSym("entry"), alSym("less"), alSym("sum")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("exit"),
+				[]any{[]any{alSym("r"), alSym("i64")}},
+				[]any{alSym("ret"), alSym("r")},
+			},
+		},
+	}
+}
+
+// Lower a verified nonallocating fixture and check how many structured labels and dispatch cases it needs.
+func xaBeWasmOptFixtureFn(fn any, typeI any, expectLabels any, expectDispatch any) any {
+	mc := alPut(map[any]any{}, "nogc", map[any]any{})
+	fx_2 := xaBeWasmMkFx(fn, nil, nil, nil, mc)
+	r := xaBeWasmEmitBody(fn, fx_2, mc)
+	pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
+	pp := xaObjWasmPpBody(
+		reverse(alHead(r)),
+		xaListLen(pv),
+		reverse(alGet(fx_2, "ltypes")),
+		[]any{126},
+		0,
+	)
+	if (alEq(alGet(fx_2, "nlabels"), expectLabels) &&
+		alEqual(alGet(fx_2, "dispatch-depths"), expectDispatch)) {
+		return []any{typeI, nth(2, pp), xaObjWasmPpFix(nth(0, pp), map[any]any{}, nth(3, pp), nil)}
+	} else {
+		panic(alCat("wasm cfg fixture: incorrect label plan for ", xaAirFnName(fn)))
+	}
+}
+
+// Check zero runs below and at the split threshold, plus direct execution of structured edges in the engine.
+func xaBeWasmOptFixtureBytes() any {
+	parsed := xaAirParseMod(xaBeWasmCfgFixture())
+	m := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
+	check := xaAirVerifyModOpts(m, true)
+	fs := func() any { if alTruthy(alHead(check)) { return xaAirModFuncs(m) }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
+	short := alCons(5, xaBeWasmRepeat(0, 15, []any{9}))
+	data := []any{0, 0}
+	long := xaAppendFast(short, xaBeWasmRepeat(0, 16, []any{7}))
+	bs := xaAppendFast(data, xaAppendFast(long, []any{0, 0, 0}))
+	segments := xaBeWasmSegments(bs, 4096)
+	limited := xaBeWasmSegmentsLoop(bs, 4096, nil, 0, 0, 1, nil)
+	if (!(alEqual(segments, []any{[]any{4098, short}, []any{4131, []any{7}}}) &&
+		alEqual(limited, []any{[]any{4098, long}}))) {
+		panic("wasm zero-run fixture: unexpected segment offsets, bytes or count")
+	} else {
+		return xaObjWasmEmit(
+			[]any{
+				alCons(alSym("types"), []any{
+					[]any{[]any{127, 126, 126}, []any{126}},
+					[]any{[]any{126}, []any{126}},
+					[]any{[]any{126, 126}, []any{126}},
+				}),
+				alCons(alSym("funcs"), []any{
+					xaBeWasmOptFixtureFn(nth(0, fs), 0, 0, nil),
+					xaBeWasmOptFixtureFn(nth(1, fs), 1, 5, []any{0, 2}),
+					xaBeWasmOptFixtureFn(nth(2, fs), 2, 1, nil),
+				}),
+				alCons(alSym("memory"), []any{1, 1}),
+				alCons(alSym("datas"), segments),
+				alCons(alSym("globals"), xaBeWasmGlobals(61440, 0, 0)),
+				alCons(alSym("exports"), []any{
+					[]any{"forward", 0, 0},
+					[]any{"dispatch", 0, 1},
+					[]any{"entry_loop", 0, 2},
+					[]any{"memory", 2, 0},
+				}),
+			},
+		)
+	}
+}
+
+// Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine.
+// !caps: (!io !fs)
+func xaBeWasmOptSelftestCli() any {
+	av := xaObjCliAfterDd(sysArgv())
+	xaObjWriteFile(alHead(av), xaBeWasmOptFixtureBytes())
+	return 0
 }
 
 // Global declarations (indices match xa-be-wasm-g-*).

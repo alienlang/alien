@@ -1,6 +1,9 @@
 ;;; tests/ml/m14_gap5_a100_train_parity_test.aln -- Typed parity regression suite for fused CUDA
 ;;; training RPCs (cross-entropy, SwiGLU backward, residual RMSNorm backward, multi-tensor AdamW
-;;; and grad-norm clipping) plus CUDA Graph capture/replay parity, teardown, and CPU skip.
+;;; and grad-norm clipping) plus CUDA Graph capture/replay parity, teardown, and CPU skip, plus the
+;;; vectorized XFORM training kernels (RoPE / SwiGLU backward against their scalar kernels, RMSNorm fwd /
+;;; bwd against CPU references) and the
+;;; training FlashAttention verbs (FLASH_ATTN_IEEE_FWD/BWD, FLASH_ATTN_TRAIN_BWD).
 ;;;
 ;;; Compile and run from the repository root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_gap5_a100_train_parity_test.aln --bin build/m14-gap5
@@ -1603,6 +1606,208 @@
     (pass! "CUDA Graph capture/replay parity (all 5 new RPCs, 2x replay)" t)))
 
 ;; ---------------------------------------------------------------------------
+;; Suite 6: vectorized XFORM training kernels and training FlashAttention verbs
+;; ---------------------------------------------------------------------------
+
+;; Copies src into dst one lane to the right (loop of shift1).
+(def- shift1-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst
+    (let (((d1 !f64-vec) (put dst (fx+ i 1) (f64-vec-ref src i))))
+      (shift1-loop src d1 (fx+ i 1) n))))
+
+;; Prepends one zero lane, so a "<handle>+1" view of the upload starts 4-byte (not 16-byte) aligned.
+(def- shift1 ((xs f64-vec)) -> f64-vec
+  (shift1-loop xs (f64-vec-fresh (fx+ (f64-vec-len xs) 1) 0.0) 0 (f64-vec-len xs)))
+
+;; Issues XFORM_ROPE_FWD with one input / output group, rotation on, BSHD in (ld H*Dh) and BHSD out.
+(def- rope-cmd ((in str) (out str) (cs i64) (sn i64) (b i64) (s i64) (h i64) (dh i64)) -> str
+  (string-join (list "XFORM_ROPE_FWD" in "0" "0" out "0" "0" (str cs) (str sn) (str b) (str s) (str h)
+                     (str dh) "1" "0" (str (fx* h dh)) "1" "0" "0" "0") " "))
+
+;; The 4-wide RoPE kernel (aligned views) must match the scalar kernel (offset-1 input view) within 2 f32 ulp
+;; (1 bf16 ulp after rounding): both emit the same PTX operations.
+(def- rope-v4-case! ((sess rt/RtSession) (bf bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (s 8) (h 2) (dh 16) (n (fx* (fx* b s) (fx* h dh)))
+         (x (gen-f64v n 601 2.0))
+         (xin (if bf (bf16-f64v x) x))
+         (dt (if bf "bf16" "f32"))
+         (hx (if bf (up-bf16! sess "rope x" xin) (up-f32! sess "rope x" xin)))
+         (hx1 (if bf (up-bf16! sess "rope x1" (shift1 xin)) (up-f32! sess "rope x1" (shift1 xin))))
+         (hcs (up-f32! sess "rope cos" (gen-f64v (fx* s 8) 602 1.0)))
+         (hsn (up-f32! sess "rope sin" (gen-f64v (fx* s 8) 603 1.0)))
+         (ha (alloc! sess dt n)) (hb (alloc! sess dt n)))
+    (rpc-ok! sess "ROPE v4" (rope-cmd (str hx) (str ha) hcs hsn b s h dh))
+    (rpc-ok! sess "ROPE scalar" (rope-cmd (tok-off hx1 1) (str hb) hcs hsn b s h dh))
+    (check-f32v-pair (cat "ROPE v4 vs scalar " dt)
+                     (if bf (dl-bf16! sess "rope a" ha) (dl-f32! sess "rope a" ha))
+                     (if bf (dl-bf16! sess "rope b" hb) (dl-f32! sess "rope b" hb))
+                     0.0000000001 (if bf 0.008 0.00000024))
+    (free-all! sess (list hx hx1 hcs hsn ha hb))
+    (pass! (cat "XFORM_ROPE 4-wide kernel matches the scalar kernel (" dt ")") t)))
+
+;; The 4-wide SwiGLU backward (aligned strided [M, 2F]) must match the scalar kernel within 2 f32 ulp.
+(def- swiglu-v4-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 6) (f 12) (ld (fx* 2 f))
+         (gu (gen-f64v (fx* m ld) 611 3.0))
+         (dy (gen-f64v (fx* m f) 612 1.5))
+         (hgu (up-f32! sess "sw4 gu" gu)) (hgu1 (up-f32! sess "sw4 gu1" (shift1 gu)))
+         (hdy (up-f32! sess "sw4 dy" dy))
+         (ha (alloc! sess "f32" (fx* m ld))) (hb (alloc! sess "f32" (fx* m ld))))
+    (rpc-swiglu-bwd! sess (tok-off hgu 0) (tok-off hgu f) (str hdy) (tok-off ha 0) (tok-off ha f) m f ld ld)
+    (rpc-swiglu-bwd! sess (tok-off hgu1 1) (tok-off hgu1 (fx+ f 1)) (str hdy) (tok-off hb 0) (tok-off hb f) m f ld ld)
+    (check-f32v-pair "SwiGLU bwd v4 vs scalar" (dl-f32! sess "sw4 a" ha) (dl-f32! sess "sw4 b" hb) 0.0000000001 0.00000024)
+    (free-all! sess (list hgu hgu1 hdy ha hb))
+    (pass! "XFORM_SWIGLU_BWD 4-wide kernel matches the scalar kernel" t)))
+
+;; The vectorized RMSNorm backward (D % 4 == 0) with bf16 dy, dres, bf16 dx2 and accumulated dw.
+(def- rmsnorm-v4-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 7) (d 64)
+         (x (gen-f64v (fx* m d) 621 1.5)) (w (gen-f64v d 622 1.2))
+         (dy (bf16-f64v (gen-f64v (fx* m d) 623 1.5))) (dres (gen-f64v (fx* m d) 624 1.0))
+         (inv (nth 2 (cpu-residual-rmsnorm-fwd x (f64-vec-fill (fx* m d) 0.0) w m d 0.00001)))
+         (ref (cpu-rmsnorm-residual-bwd dy x w inv dres m d))
+         (hx (up-f32! sess "r4 x" x)) (hw (up-f32! sess "r4 w" w)) (hdy (up-bf16! sess "r4 dy" dy))
+         (hinv (up-f32! sess "r4 inv" inv)) (hdres (up-f32! sess "r4 dres" dres))
+         (hdx (alloc! sess "f32" (fx* m d))) (hdx2 (alloc! sess "bf16" (fx* m d))) (hdw (alloc! sess "f32" d)))
+    (rpc-rmsnorm-bwd! sess (str hdy) (str hx) (str hw) (str hinv) (str hdres) (str hdx) (str hdx2) (str hdw) m d 0)
+    (check-f32v-ref "RMSNorm v4 dx" (dl-f32! sess "r4 dx" hdx) (car ref) 0.0002 0.0002)
+    (check-f32v-ref "RMSNorm v4 dx2" (dl-bf16! sess "r4 dx2" hdx2) (car ref) 0.0005 0.02)
+    (check-f32v-ref "RMSNorm v4 dw" (dl-f32! sess "r4 dw" hdw) (cdr ref) 0.0002 0.0002)
+    (rpc-rmsnorm-bwd! sess (str hdy) (str hx) (str hw) (str hinv) (str hdres) (str hdx) "0" (str hdw) m d 1)
+    (check-f32v-ref "RMSNorm v4 dw accum" (dl-f32! sess "r4 dw2" hdw) (scale-f64v (cdr ref) 2.0) 0.0004 0.0004)
+    (free-all! sess (list hx hw hdy hinv hdres hdx hdx2 hdw))
+    (pass! "XFORM_RMSNORM_BWD vectorized dx/dw (+ dres, bf16 dx2, accum_dw)" t)))
+
+;; The vectorized residual RMSNorm forward (M >= 256) with f32 x, bf16 r and y, against the CPU reference.
+(def- norm-fwd-v4-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 256) (d 40) (eps 0.00001)
+         (x (gen-f64v (fx* m d) 631 1.5)) (r (bf16-f64v (gen-f64v (fx* m d) 632 1.5))) (w (gen-f64v d 633 1.2))
+         (ref (cpu-residual-rmsnorm-fwd x r w m d eps))
+         (hx (up-f32! sess "n4 x" x)) (hr (up-bf16! sess "n4 r" r)) (hw (up-f32! sess "n4 w" w))
+         (hxs (alloc! sess "f32" (fx* m d))) (hy (alloc! sess "bf16" (fx* m d))) (hinv (alloc! sess "f32" m)))
+    (rpc-ok! sess "XFORM_RESIDUAL_RMSNORM_FWD v4"
+             (string-join (list "XFORM_RESIDUAL_RMSNORM_FWD" (str hx) (str hr) "0" (str hw) (str hxs) (str hy)
+                                (str hinv) (str m) (str d) (str eps)) " "))
+    (check-f32v-ref "norm v4 xsum" (dl-f32! sess "n4 xs" hxs) (nth 0 ref) 0.00001 0.00001)
+    (check-f32v-ref "norm v4 y" (dl-bf16! sess "n4 y" hy) (nth 1 ref) 0.0005 0.01)
+    (check-f32v-ref "norm v4 inv" (dl-f32! sess "n4 inv" hinv) (nth 2 ref) 0.00001 0.00001)
+    (free-all! sess (list hx hr hw hxs hy hinv))
+    (pass! "XFORM_RESIDUAL_RMSNORM_FWD vectorized (f32 x, bf16 r/y)" t)))
+
+;; FlashAttention problem (B Hq Hkv Sq Sk D causal) as a list of integers.
+(def- fa-dims ((b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64) (causal i64)) -> (list i64)
+  (list b hq hkv sq sk d causal))
+
+;; Shape tail of the FlashAttention verbs (B Hq Hkv Sq Sk D scale causal) for dims.
+(def- fa-shape ((p (list i64))) -> str
+  (string-join (list (str (nth 0 p)) (str (nth 1 p)) (str (nth 2 p)) (str (nth 3 p)) (str (nth 4 p)) (str (nth 5 p))
+                     (str (f64/ 1.0 (sqrt-f64 (f64 (nth 5 p))))) (str (nth 6 p))) " "))
+
+;; Elements of a query-side [B, Hq, Sq, D] tensor of dims.
+(def- fa-nq ((p (list i64))) -> i64 (fx* (fx* (fx* (nth 0 p) (nth 1 p)) (nth 3 p)) (nth 5 p)))
+
+;; Elements of a key-side [B, Hkv, Sk, D] tensor of dims.
+(def- fa-nkv ((p (list i64))) -> i64 (fx* (fx* (fx* (nth 0 p) (nth 2 p)) (nth 4 p)) (nth 5 p)))
+
+;; Runs forward and backward through one verb pair, returning (o lse dq dk dv) handles.
+(def- fa-run! ((sess rt/RtSession) (fwd str) (bwd str) (dt str) (ins (list i64)) (p (list i64)))
+  -> (list i64) (!io !net !try)
+  (let* ((nq (fa-nq p)) (nkv (fa-nkv p)) (rows (fx* (fx* (nth 0 p) (nth 1 p)) (nth 3 p)))
+         (o (alloc! sess dt nq)) (lse (alloc! sess "f32" rows)) (nrm (alloc! sess "f32" (fx* 2 rows)))
+         (dl (alloc! sess "f32" rows)) (dq (alloc! sess "f32" nq))
+         (dk (alloc! sess "f32" nkv)) (dv (alloc! sess "f32" nkv))
+         (q (nth 0 ins)) (k (nth 1 ins)) (v (nth 2 ins)) (g (nth 3 ins)))
+    (rpc-ok! sess fwd (string-join (list fwd (str q) (str k) (str v) (str o) (str lse) (str nrm) (fa-shape p)) " "))
+    (rpc-ok! sess bwd (string-join (list bwd (str q) (str k) (str v) (str o) (str g) (str nrm) (str dl)
+                                         (str dq) (str dk) (str dv) (fa-shape p)) " "))
+    (free-all! sess (list nrm dl))
+    (list o lse dq dk dv)))
+
+;; Compares the f32 outputs (o lse dq dk dv) of two verb pairs; o is bf16 when bf is set.
+(def- fa-compare! ((sess rt/RtSession) (label str) (a (list i64)) (b (list i64)) (bf bool)
+                   (atol f64) (rtol f64)) -> bool (!io !fs-ro !net !try)
+  (check-f32v-pair (cat label " O") (if bf (dl-bf16! sess "fa o" (nth 0 a)) (dl-f32! sess "fa o" (nth 0 a)))
+                   (if bf (dl-bf16! sess "fa o" (nth 0 b)) (dl-f32! sess "fa o" (nth 0 b))) 0.0001 0.02)
+  (check-f32v-pair (cat label " lse") (dl-f32! sess "fa lse" (nth 1 a)) (dl-f32! sess "fa lse" (nth 1 b)) 0.0001 0.0001)
+  (check-f32v-pair (cat label " dQ") (dl-f32! sess "fa dq" (nth 2 a)) (dl-f32! sess "fa dq" (nth 2 b)) atol rtol)
+  (check-f32v-pair (cat label " dK") (dl-f32! sess "fa dk" (nth 3 a)) (dl-f32! sess "fa dk" (nth 3 b)) atol rtol)
+  (check-f32v-pair (cat label " dV") (dl-f32! sess "fa dv" (nth 4 a)) (dl-f32! sess "fa dv" (nth 4 b)) atol rtol))
+
+;; Uploads one input tensor of n elements (bf16-rounded when bf).
+(def- fa-up! ((sess rt/RtSession) (bf bool) (n i64) (seed i64) (scale f64)) -> i64 (!io !fs !net !try)
+  (if bf (up-bf16! sess "fa in" (bf16-f64v (gen-f64v n seed scale))) (up-f32! sess "fa in" (gen-f64v n seed scale))))
+
+;; Uploads q, k, v and dO (bf16 or f32) for the attention problem p.
+(def- fa-inputs! ((sess rt/RtSession) (bf bool) (p (list i64)) (seed i64)) -> (list i64) (!io !fs !net !try)
+  (list (fa-up! sess bf (fa-nq p) seed 1.0) (fa-up! sess bf (fa-nkv p) (fx+ seed 1) 1.0)
+        (fa-up! sess bf (fa-nkv p) (fx+ seed 2) 1.0) (fa-up! sess bf (fa-nq p) (fx+ seed 3) 0.5)))
+
+;; Short label of an attention problem.
+(def- fa-label ((p (list i64))) -> str
+  (cat "B" (str (nth 0 p)) " Hq" (str (nth 1 p)) " Hkv" (str (nth 2 p)) " Sq" (str (nth 3 p)) " Sk" (str (nth 4 p))
+       " D" (str (nth 5 p)) (if (fx= (nth 6 p) 1) " causal" " full")))
+
+;; Strict IEEE FP32 verbs against the existing FP32 FlashAttention.
+(def- fa-ieee-case! ((sess rt/RtSession) (p (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (fa-inputs! sess nil p 641))
+         (a (fa-run! sess "FLASH_ATTN_FWD" "FLASH_ATTN_BWD" "f32" ins p))
+         (b (fa-run! sess "FLASH_ATTN_IEEE_FWD" "FLASH_ATTN_IEEE_BWD" "f32" ins p)))
+    (fa-compare! sess "FLASH_ATTN_IEEE" a b nil 0.00002 0.0005)
+    (free-all! sess (append ins (append a b)))
+    (pass! (cat "FLASH_ATTN_IEEE_FWD/BWD match the FP32 FlashAttention (" (fa-label p) ")") t)))
+
+;; Fused BF16 backward against the two-kernel FLASH_ATTN_BWD.
+(def- fa-train-case! ((sess rt/RtSession) (p (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (fa-inputs! sess t p 651))
+         (a (fa-run! sess "FLASH_ATTN_FWD" "FLASH_ATTN_BWD" "bf16" ins p))
+         (b (fa-run! sess "FLASH_ATTN_FWD" "FLASH_ATTN_TRAIN_BWD" "bf16" ins p)))
+    (fa-compare! sess "FLASH_ATTN_TRAIN_BWD" a b t 0.003 0.03)
+    (free-all! sess (append ins (append a b)))
+    (pass! (cat "FLASH_ATTN_TRAIN_BWD matches FLASH_ATTN_BWD (" (fa-label p) ")") t)))
+
+;; Expects verb to be rejected on the problem p with tensors of dtype bf (forward or backward slots).
+(def- fa-expect-reject! ((sess rt/RtSession) (label str) (verb str) (bf bool) (p (list i64))) -> bool
+  (!io !fs !net !try)
+  (let* ((ins (fa-inputs! sess bf p 661)) (rows (fx* (fx* (nth 0 p) (nth 1 p)) (nth 3 p)))
+         (o (if bf (alloc! sess "bf16" (fa-nq p)) (alloc! sess "f32" (fa-nq p))))
+         (lse (alloc! sess "f32" rows)) (nrm (alloc! sess "f32" (fx* 2 rows))) (dl (alloc! sess "f32" rows))
+         (dq (alloc! sess "f32" (fa-nq p))) (dk (alloc! sess "f32" (fa-nkv p))) (dv (alloc! sess "f32" (fa-nkv p)))
+         (hs (list (nth 0 ins) (nth 1 ins) (nth 2 ins) o))
+         (slots (if (equal verb "FLASH_ATTN_IEEE_FWD") (append hs (list lse nrm))
+                  (append hs (list (nth 3 ins) nrm dl dq dk dv))))
+         (cmd (string-join (append (cons verb (map (lambda (h) (str h)) slots)) (list (fa-shape p))) " ")))
+    (check! label (eq (car (raw-rpc! sess cmd)) 'err))
+    (free-all! sess (append ins (list o lse nrm dl dq dk dv)))))
+
+;; The training verbs reject unsupported dtypes, head dimensions and causal Sq != Sk.
+(def- fa-reject-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (fa-expect-reject! sess "IEEE fwd rejects D=32" "FLASH_ATTN_IEEE_FWD" nil (fa-dims 1 2 2 32 32 32 1))
+  (fa-expect-reject! sess "IEEE fwd rejects bf16" "FLASH_ATTN_IEEE_FWD" t (fa-dims 1 2 2 32 32 64 1))
+  (fa-expect-reject! sess "IEEE bwd rejects causal Sq != Sk" "FLASH_ATTN_IEEE_BWD" nil (fa-dims 1 2 2 32 48 64 1))
+  (fa-expect-reject! sess "TRAIN bwd rejects f32" "FLASH_ATTN_TRAIN_BWD" nil (fa-dims 1 2 2 32 32 64 1))
+  (fa-expect-reject! sess "TRAIN bwd rejects D=32" "FLASH_ATTN_TRAIN_BWD" t (fa-dims 1 2 2 32 32 32 1))
+  (pass! "training FlashAttention verbs reject unsupported dtypes, shapes and causal Sq != Sk" t))
+
+;; Runs the vectorized-kernel and training FlashAttention checks.
+(def- test-train-hot-paths! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (rope-v4-case! sess nil)
+  (rope-v4-case! sess t)
+  (swiglu-v4-case! sess)
+  (rmsnorm-v4-case! sess)
+  (norm-fwd-v4-case! sess)
+  (rpc-ok! sess "FLASH_ATTN_PREPARE" "FLASH_ATTN_PREPARE")
+  (fa-ieee-case! sess (fa-dims 1 4 2 80 80 64 1))
+  (fa-ieee-case! sess (fa-dims 2 4 1 48 80 64 0))
+  (fa-ieee-case! sess (fa-dims 2 2 2 96 96 64 1))
+  (fa-train-case! sess (fa-dims 1 4 2 96 96 64 1))
+  (fa-train-case! sess (fa-dims 2 2 2 80 80 64 1))
+  (fa-train-case! sess (fa-dims 2 4 1 48 80 64 0))
+  (fa-train-case! sess (fa-dims 1 2 2 64 64 128 1))
+  (fa-train-case! sess (fa-dims 2 4 2 96 96 128 1))
+  (fa-reject-case! sess)
+  (assert-zero-handles! sess "after training hot-path checks"))
+
+;; ---------------------------------------------------------------------------
 ;; CLI argument parsing, CPU skip handling, and entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -1657,6 +1862,7 @@
   (test-amp-adamw-staged-parity! sess)
   (test-proj-5step-parity! sess)
   (test-graph-replay-parity! sess)
+  (test-train-hot-paths! sess)
   (assert-zero-handles! sess "final teardown")
   t)
 

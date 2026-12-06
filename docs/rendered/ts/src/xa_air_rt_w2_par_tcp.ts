@@ -2712,19 +2712,7 @@ function xaAirRtW2pXferUnpackRoutines(): unknown {
         [
           sym("if"),
           [sym("and"), [sym(">"), sym("nref"), 0n], [sym("not"), sym("capped")]],
-          [
-            sym("let"),
-            [[sym("stats"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 69704n]]]],
-            [
-              sym("if"),
-              [
-                sym("or"),
-                [sym("u>="), [sym("load"), sym("i64"), sym("stats"), 0n], 134217728n],
-                [sym("u>="), [sym("load"), sym("i64"), sym("stats"), 8n], 256n]
-              ],
-              [sym("progn"), [sym("tc-store"), sym("is-major"), 1n], [sym("call-void"), "rt_gc_entry"]]
-            ]
-          ]
+          [sym("call-void"), "rt_w2p_hold_gc_pressure"]
         ],
         [
           sym("let*"),

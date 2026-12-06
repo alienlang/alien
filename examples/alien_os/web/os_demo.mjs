@@ -21,6 +21,24 @@ function makeWasmImports() {
   };
 }
 
+// Shell commands and SDK apps offered by Tab completion (apps run via `run <app> [args]`).
+const shellCommands = [
+  "help", "status", "ps", "objects", "caps", "frames", "ipc", "audit", "ls", "cat", "write", "grant",
+  "check-cap", "revoke-obj", "revoke-slot", "alloc", "ipc-send", "read-frame", "uam-demo", "crash",
+  "mir-demo", "tick", "reset", "apps", "run app-cat", "run app-pipe", "run app-monitor",
+];
+
+// Complete a partial command line to the longest unambiguous prefix of the known commands.
+function completeCommand(partial) {
+  const hits = shellCommands.filter((c) => c.startsWith(partial));
+  if (hits.length === 0) return partial;
+  let prefix = hits[0];
+  for (const h of hits) {
+    while (!h.startsWith(prefix)) prefix = prefix.slice(0, -1);
+  }
+  return hits.length === 1 ? `${prefix} ` : prefix;
+}
+
 let outputCapacity = 65536;
 const maxRememberedCapacity = 2 * 1024 * 1024;
 
@@ -119,8 +137,10 @@ async function main() {
       div.appendChild(c);
     }
     const o = document.createElement("div");
-    const isErr = /ERR_|TRAP|DENIED|REJECT|REFUSED/.test(out);
-    const isOk = /OK|PASS|booted|rebooted/.test(out);
+    // SDK app runs report "[exit 0]" even when their output proves expected denials.
+    const appOk = /\[exit 0\]/.test(out);
+    const isErr = !appOk && /ERR_|TRAP|DENIED|REJECT|REFUSED|\[exit [1-9]/.test(out);
+    const isOk = appOk || /OK|PASS|booted|rebooted/.test(out);
     o.className = isErr ? "entry-err" : isOk ? "entry-ok" : "entry-out";
     o.textContent = out;
     div.appendChild(o);
@@ -269,6 +289,9 @@ async function main() {
       history.push(v);
       histIdx = history.length;
       runCmd(v);
+    } else if (ev.key === "Tab") {
+      cmdInput.value = completeCommand(cmdInput.value.trimStart());
+      ev.preventDefault();
     } else if (ev.key === "ArrowUp") {
       if (histIdx > 0) { histIdx--; cmdInput.value = history[histIdx]; }
       ev.preventDefault();

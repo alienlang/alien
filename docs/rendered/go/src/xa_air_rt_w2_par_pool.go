@@ -8925,7 +8925,7 @@ func xaAirRtW2pPoolPart17() any {
 				},
 				[]any{alSym("portable")},
 			},
-			[]any{alSym("call-void"), "rt_w2p_fut_drain_dead", []any{alSym("tc-load"), alSym("base")}},
+			[]any{alSym("call-void"), "rt_w2p_fut_gc_pressure"},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -9255,10 +9255,104 @@ func xaAirRtW2pPoolPart17() any {
 	}
 }
 
-// Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_can_cache .. rt_w2p_fut_cache_and_free (2 routines).
+// Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_gc_pressure .. rt_w2p_fut_cache_and_free (4 routines).
 // local
 func xaAirRtW2pPoolPart18() any {
 	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_w2p_fut_gc_pressure",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("tab"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 69720}},
+							0,
+						},
+					},
+					[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}},
+				},
+				[]any{alSym("if"), []any{alSym("=="), alSym("tab"), 0}, []any{alSym("ret")}},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("flen"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tab")}, 8},
+						},
+						[]any{
+							alSym("fhd"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tab")}, 24},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), alSym("sb"), 1},
+							[]any{alSym("!="), alSym("sb"), 2},
+							[]any{alSym(">="), alSym("flen"), 64},
+							[]any{alSym(">="), alSym("flen"), []any{alSym("shl"), []any{alSym("shr"), alSym("fhd"), 32}, 1}},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("tc-store"), alSym("is-major"), 1},
+							[]any{alSym("call-void"), "rt_gc_entry"},
+						},
+					},
+				},
+			},
+			[]any{alSym("call-void"), "rt_w2p_fut_drain_dead", []any{alSym("tc-load"), alSym("base")}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w2p_hold_gc_pressure",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("and"), []any{alSym("!="), alSym("sb"), 1}, []any{alSym("!="), alSym("sb"), 2}},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("stats"),
+								alSym("ptr"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 69704}},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("or"),
+								[]any{alSym("u>="), []any{alSym("load"), alSym("i64"), alSym("stats"), 0}, 134217728},
+								[]any{alSym("u>="), []any{alSym("load"), alSym("i64"), alSym("stats"), 8}, 256},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("tc-store"), alSym("is-major"), 1},
+								[]any{alSym("call-void"), "rt_gc_entry"},
+							},
+						},
+					},
+				},
+			},
+			[]any{alSym("tailcall"), "rt_w2p_fut_gc_pressure"},
+		},
 		[]any{
 			alSym("routine"),
 			"rt_w2p_fut_can_cache",
