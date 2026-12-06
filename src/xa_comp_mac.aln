@@ -838,6 +838,7 @@
     ((equal name "strbuf-push-byte!") (list 2 "rt_b_strbuf_push_byte" "rt_clo_strbuf_push_byte"))
     ((equal name "strbuf-push-str!") (list 2 "rt_b_strbuf_push_str" "rt_clo_strbuf_push_str"))
     ((equal name "strbuf-push-slice!") (list 4 "rt_b_strbuf_push_slice" "rt_clo_strbuf_push_slice"))
+    ((equal name "strbuf-push-backref!") (list 3 "rt_b_strbuf_push_backref" "rt_clo_strbuf_push_backref"))
     ((equal name "strbuf-push-i64!") (list 2 "rt_b_strbuf_push_i64" "rt_clo_strbuf_push_i64"))
     ((equal name "strbuf-to-str") (list 1 "rt_b_strbuf_to_str" "rt_clo_strbuf_to_str"))
     ((equal name "strbuf-clear!") (list 1 "rt_b_strbuf_clear" "rt_clo_strbuf_clear"))

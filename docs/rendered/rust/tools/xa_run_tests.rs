@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 89 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 89 effectful]
 // effects: sys-exec=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2618,6 +2618,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_regex_perf_time.aln",
         "tests/exp_deflate_test.aln",
         "tests/exp_deflate_bomb_time.aln",
+        "tests/exp_zstd_test.aln",
+        "tests/exp_lz4_test.aln",
+        "tests/exp_compression_scale_test.aln",
+        "tests/exp_compression_mutations_test.aln",
         "tests/exp_crypto_test.aln",
         "tests/exp_crypto_mem_test.aln",
         "tests/exp_webauth_test.aln",
@@ -2691,6 +2695,17 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
             )
         )
     )
+}
+
+/// Adds the experimental compression gates to the regular test wave.
+pub fn xrt_compression_jobs(cfg: Val) -> Val {
+    let repo = cfg.get("repo");
+    let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
+    let env = vec![cons("PATH", cfg.get("script-path"))];
+    vec![
+        xrt_cmd_job("exp-zstd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["zstd"]), env, wd, None),
+        xrt_cmd_job("exp-lz4-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["lz4"]), env, wd, None)
+    ]
 }
 
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
@@ -2916,7 +2931,7 @@ pub fn xrt_do_linux_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_l
     if test_config.is_none() {
         xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
     } else {
-        let w1 = xrt_wave1_jobs(cfg, irv_log);
+        let w1 = append(xrt_wave1_jobs(cfg, irv_log), xrt_compression_jobs(cfg));
         let st1 = (if (jobs > 1) { xrt_run_wave(st, jobs, w1) } else { xrt_run_serial_list(st, w1) });
         let st2 = (if (jobs >= 6) { {
             let q = al_div(jobs, 4);

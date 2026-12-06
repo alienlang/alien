@@ -1,0 +1,80 @@
+;;; Bounded greedy LZ4 block encoder with short hash chains.
+(module exp.lz4_encode
+  (export encode)
+  (import result :as res)
+  (import exp.compress_bytes :as b)
+
+  ;; Hashes four bytes to one of 4096 heads; the preceding 64 KiB stores predecessor links.
+  (def- hash4 ((word i64)) -> i64
+    (fxand (fxshr (fx* word 2654435761) 20) 4095))
+
+  ;; Finds the length after the four-byte match, leaving the standard five literal bytes.
+  (def- same-tail ((s str) (a i64) (d i64) (end i64)) -> i64
+    (cond ((and (fx<= (fx+ a 4) end) (fx= (bytes-u32-at s a) (bytes-u32-at s (fx- a d))))
+           (same-tail s (fx+ a 4) d end))
+          ((and (fx< a end) (fx= (byte s a) (byte s (fx- a d)))) (same-tail s (fx+ a 1) d end))
+          (t a)))
+
+  ;; Chooses the longest verified match in at most eight recent candidates.
+  (def- best ((s str) (a i64) (anchor i64) (heads !i32-vec) (links !i32-vec) (out !strbuf)
+              (p i64) (word i64) (end i64) (left i64) (size i64) (dist i64)) -> (res/Result str str)
+    (if (or (fx= left 0) (fx< p 0) (fx<= p (fx- a 65536)) (fx= size (fx- end a)))
+      (commit-match s a anchor heads links out word size dist)
+      (let ((prev (i32-vec-ref links (fxand p 65535))))
+        (if (and (fx= (bytes-u32-at s p) word)
+                 (or (fx< size 4) (fx= (byte s (fx+ p size)) (byte s (fx+ a size)))))
+          (let* ((d (fx- a p)) (n (fx- (same-tail s (fx+ a 4) d end) a)))
+            (best s a anchor heads links out prev word end (fx- left 1)
+                  (if (fx> n size) n size) (if (fx> n size) d dist)))
+          (best s a anchor heads links out prev word end (fx- left 1) size dist)))))
+
+  ;; Writes the length extension, including a terminating zero for exact multiples of 255.
+  (def- emit-extension ((out !strbuf) (n i64)) -> !strbuf
+    (if (fx< n 255) (strbuf-push-byte! out n)
+      (emit-extension (strbuf-push-byte! out 255) (fx- n 255))))
+
+  ;; Accounts for an extension before any bytes are written.
+  (def- ext-size ((n i64)) -> i64 (if (fx< n 15) 0 (fx+ 1 (fx/ (fx- n 15) 255))))
+
+  ;; Emits a token and its literals in one bulk copy after writing any extension.
+  (def- emit-literals ((out !strbuf) (s str) (p i64) (end i64) (match-n i64)) -> !strbuf
+    (let* ((n (fx- end p))
+           ((token !strbuf) (strbuf-push-byte! out (fxor (fxshl (b/min-size n 15) 4) (b/min-size match-n 15))))
+           ((ext !strbuf) (if (fx< n 15) token (emit-extension token (fx- n 15)))))
+      (strbuf-push-slice! ext s p end)))
+
+  ;; Emits the mandatory final sequence. Its match-length nibble is unused and set to zero.
+  (def- final ((s str) (anchor i64) (out !strbuf)) -> (res/Result str str)
+    (let ((n (fx- (len s) anchor)))
+      (if (fx> (fx+ (strbuf-len out) (fx+ 1 (fx+ n (ext-size n)))) 67108864)
+        (res/Err (b/limit-message 67108864))
+        (res/Ok (strbuf-to-str (emit-literals out s anchor (len s) 0))))))
+
+  ;; Writes the match distance and length without constructing an intermediate byte string.
+  (def- emit-match ((out !strbuf) (d i64) (n i64)) -> !strbuf
+    (let* (((a !strbuf) (strbuf-push-byte! out (fxand d 255)))
+           ((b !strbuf) (strbuf-push-byte! a (fxshr d 8))))
+      (if (fx< n 15) b (emit-extension b (fx- n 15)))))
+
+  ;; Advances greedily; match starts stop 12 bytes before the end for decoder interoperability.
+  (def- search ((s str) (a i64) (anchor i64) (heads !i32-vec) (links !i32-vec) (out !strbuf)) -> (res/Result str str)
+    (if (fx> a (fx- (len s) 12)) (final s anchor out)
+      (let* ((word (bytes-u32-at s a)) (p (i32-vec-ref heads (hash4 word))))
+        (best s a anchor heads links out p word (fx- (len s) 5) 8 0 0))))
+
+  ;; Updates the chain, then emits the selected match or advances to the next input byte.
+  (def- commit-match ((s str) (a i64) (anchor i64) (heads !i32-vec) (links !i32-vec) (out !strbuf)
+                      (word i64) (n i64) (d i64)) -> (res/Result str str)
+    (let* ((h (hash4 word)) (prev (i32-vec-ref heads h))
+           ((h2 !i32-vec) (i32-vec-set heads h a)) ((l2 !i32-vec) (i32-vec-set links (fxand a 65535) prev)))
+      (if (fx= n 0) (search s (fx+ a 1) anchor h2 l2 out)
+        (let* ((lits (fx- a anchor)) (extra (fx- n 4)) (need (fx+ 3 (fx+ lits (fx+ (ext-size lits) (ext-size extra))))))
+          (if (fx> (fx+ (strbuf-len out) need) 67108864) (res/Err (b/limit-message 67108864))
+            (let* (((lit !strbuf) (emit-literals out s anchor a extra))
+                   ((m !strbuf) (emit-match lit d extra)) (end (fx+ a n)))
+              (search s end end h2 l2 m)))))))
+
+  ;; Encodes a raw LZ4 block; the caller supplies framing or out-of-band size metadata.
+  (def encode ((s str)) -> (res/Result str str)
+    (if (fx< (len s) 13) (final s 0 (strbuf-new 16))
+      (search s 0 0 (i32-vec-make 4096 -1) (i32-vec-make (b/min-size (len s) 65536) -1) (strbuf-new 256)))))

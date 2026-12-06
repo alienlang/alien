@@ -1777,7 +1777,12 @@ func xaStrbufUpdateP(hn any, argc any) any {
 			},
 		),
 		func() any {
-			return (alEqual(argc, 4) && alEqual(hn, "strbuf-push-slice!"))
+			return alAnd(
+				alEqual(argc, func() any { if alEqual(hn, "strbuf-push-backref!") { return 3 }; return 4 }()),
+				func() any {
+					return xaStrIn(hn, "strbuf-push-slice!", "strbuf-push-backref!")
+				},
+			)
 		},
 	)
 }

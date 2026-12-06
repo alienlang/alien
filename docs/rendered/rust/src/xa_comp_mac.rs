@@ -1370,6 +1370,8 @@ pub fn xa_builtin_info_st(name: Val) -> Val {
         vec![2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
     } else if (name == "strbuf-push-slice!") {
         vec![4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    } else if (name == "strbuf-push-backref!") {
+        vec![3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"]
     } else if (name == "strbuf-push-i64!") {
         vec![2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
     } else if (name == "strbuf-to-str") {

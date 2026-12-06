@@ -581,7 +581,7 @@
 
 ;; Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
 (def- xal-unmodeled-bytes-p ((op sym)) -> bool
-  (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str)))
+  (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)))
 
 ;; Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
 (def xal-pure-builtin-p (op)

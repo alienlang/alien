@@ -2982,6 +2982,9 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_strbuf_push_slice" | "rt_fbip_strbuf_push_slice" => {
             cons(4, strbuf_push_slice_bang)
         }
+        "rt_b_strbuf_push_backref" | "rt_fbip_strbuf_push_backref" => {
+            cons(3, strbuf_push_backref_bang)
+        }
         "rt_b_strbuf_push_i64" | "rt_fbip_strbuf_push_i64" => {
             cons(2, strbuf_push_i64_bang)
         }
