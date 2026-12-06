@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -788,6 +788,8 @@ export function xctRtKind(name: string): unknown {
     return "vset";
   } else if (al_equal(name, "rt_b_i64_vec_make")) {
     return "vmake";
+  } else if ((al_equal(name, "rt_b_i64_vec_ntt") || al_equal(name, "rt_fbip_i64_vec_ntt"))) {
+    return "vntt";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if ((al_equal(name, "rt_fbip_strbuf_push_u56") ||
@@ -870,6 +872,8 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), a1, ("index passed to " + name), where);
     const c2 = xctNeedFixnum(c1, a2, name, where);
     return [xctRgWriteLoop(c2, xctBaseIds(a0), 16n, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0];
+  } else if (al_equal(kind, "vntt")) {
+    return xctRtNtt(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
     const c1 = xctNeedFixnum(xctNeedPub(c, a0, ("allocation length passed to " + name), where), a1, name, where);
     return [xctRgPut(c1, site, null, xctS(a1), xctFixnumP(a1), "i64vec"), xctPtrAv(site, "i64vec")];
@@ -887,6 +891,24 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
         ? xctViol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
         : c1
     ), site, ms, cs, null, "str"), xctPtrAv(site, "str")];
+  }
+}
+
+/**
+ * CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
+ * public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+ * input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
+ * bit 60, so the content stays in fixnum range.
+ */
+export function xctRtNtt(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
+  const a0 = xctArg(args, 0n);
+  const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), xctArg(args, 1n), ("mode passed to " + name), where);
+  const c2 = xctNeedPub(xctNeedPub(c1, xctArg(args, 2n), ("offset passed to " + name), where), xctArg(args, 3n), ("polynomial count passed to " + name), where);
+  const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
+  if (al_equal(name, "rt_fbip_i64_vec_ntt")) {
+    return [xctRgWriteLoop(c2, xctBaseIds(a0), 16n, s, true), a0];
+  } else {
+    return [xctRgPut(c2, site, null, s, true, "i64vec"), xctPtrAv(site, "i64vec")];
   }
 }
 

@@ -1046,7 +1046,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_concat") orelse
             (Nm =:= "rt_b_bytes_crc32c") orelse
             (Nm =:= "rt_b_bytes_ascii_upcase") orelse
-            (Nm =:= "rt_b_bytes_ascii_downcase")) of
+            (Nm =:= "rt_b_bytes_ascii_downcase") orelse
+            (Nm =:= "rt_b_bytes_keccak_f1600")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
                 (Nm =:= "rt_b_bytes_u64_at") orelse
@@ -1072,7 +1073,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_to_i64_vec") orelse
                     (Nm =:= "rt_b_bytes_to_f64_vec") orelse
                     (Nm =:= "rt_b_bytes_to_i32_vec") orelse
-                    (Nm =:= "rt_b_bytes_to_f32_vec")) of
+                    (Nm =:= "rt_b_bytes_to_f32_vec") orelse
+                    (Nm =:= "rt_b_bytes_keccak_absorb")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
                         (Nm =:= "rt_b_bytes_xxh32") orelse
@@ -1083,7 +1085,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes256_gcm_seal") orelse
                         (Nm =:= "rt_b_bytes_aes256_gcm_open") orelse
                         (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
-                        (Nm =:= "rt_b_bytes_chacha20_poly1305_open")) of
+                        (Nm =:= "rt_b_bytes_chacha20_poly1305_open") orelse
+                        (Nm =:= "rt_b_bytes_keccak_sponge")) of
                         true -> 4;
                         false -> -1
                     end
@@ -1170,10 +1173,13 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             true -> 1;
             false -> case ((Nm =:= "rt_b_i64_vec_set") orelse (Nm =:= "rt_b_i32_vec_set")) of
                 true -> 3;
-                false -> case (al_truthy(xav_str_starts_with_p(Nm, "rt_b_i64_vec_")) orelse
-                    al_truthy(xav_str_starts_with_p(Nm, "rt_b_i32_vec_"))) of
-                    true -> 2;
-                    false -> -1
+                false -> case (Nm =:= "rt_b_i64_vec_ntt") of
+                    true -> 4;
+                    false -> case (al_truthy(xav_str_starts_with_p(Nm, "rt_b_i64_vec_")) orelse
+                        al_truthy(xav_str_starts_with_p(Nm, "rt_b_i32_vec_"))) of
+                        true -> 2;
+                        false -> -1
+                    end
                 end
             end
         end;

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -768,6 +768,8 @@ pub fn xct_rt_kind(name: String) -> Val {
         "vset"
     } else if (name == "rt_b_i64_vec_make") {
         "vmake"
+    } else if ((name == "rt_b_i64_vec_ntt") || (name == "rt_fbip_i64_vec_ntt")) {
+        "vntt"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if ((name == "rt_fbip_strbuf_push_u56") ||
@@ -858,6 +860,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), a1, concat("index passed to ", name), where_);
         let c2 = xct_need_fixnum(c1, a2, name, where_);
         (xct_rg_write_loop(c2, xct_base_ids(a0), 16, xct_store_taint(c2, a2), xct_fixnum_p(a2)), a0)
+    } else if (kind == "vntt") {
+        xct_rt_ntt(c, name, args, site, where_)
     } else if (kind == "vmake") {
         let c1 = xct_need_fixnum(xct_need_pub(c, a0, concat("allocation length passed to ", name), where_), a1, name, where_);
         (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -875,6 +879,22 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         } else {
             c1
         }, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+    }
+}
+
+/// CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
+/// public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+/// input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
+/// bit 60, so the content stays in fixnum range.
+pub fn xct_rt_ntt(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), xct_arg(args, 1), concat("mode passed to ", name), where_);
+    let c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), concat("offset passed to ", name), where_), xct_arg(args, 3), concat("polynomial count passed to ", name), where_);
+    let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, true);
+    if (name == "rt_fbip_i64_vec_ntt") {
+        (xct_rg_write_loop(c2, xct_base_ids(a0), 16, s, true), a0)
+    } else {
+        (xct_rg_put(c2, site, None, s, true, "i64vec"), xct_ptr_av(site, "i64vec"))
     }
 }
 
