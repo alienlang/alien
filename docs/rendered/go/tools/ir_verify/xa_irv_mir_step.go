@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -244,6 +244,18 @@ func xavAmirStepFpmFast(ins []any, prevIns any, rsp int64, framed bool, fpm XaiF
 	}
 }
 
+// True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+// code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
+// no mark follows (op 95's XMM escape checks, for an unknown offset).
+func xavAmirXidxTaintP(fpm XaiFpMap, rsp int64, framed bool, b int64, i int64) bool {
+	return ((!(xavFpBaseEa(b, rsp, framed, fpm) == nil)) ||
+		(!(xavFpBaseEa(i, rsp, framed, fpm) == nil)) ||
+		(!(xavFpmTcProv(fpm, b) == nil)) ||
+		(!(xavFpmTcProv(fpm, i) == nil)) ||
+		alTruthy(xavAmirLlblRegP(fpm, b)) ||
+		alTruthy(xavAmirLlblRegP(fpm, i)))
+}
+
 // Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
 func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx int64, st XaiAmirSt, fnName string, idx int64, metaNgc any, isJtblLast bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet) any {
 	op := alHead(ins)
@@ -338,6 +350,9 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 		(alTruthy(xavAmirLlblRegP(fpm, base)) ||
 			alTruthy(xavTcHandlerLoadP(xavFpmTcProv(fpm, base), disp, width)))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": local code label escapes into an XMM register"))
+	} else if (((op == 196) || (op == 197)) &&
+		alTruthy(xavAmirXidxTaintP(fpm, rsp, framed, xavI2(ins), xavI3(ins)))) {
+		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": frame, thread-context or code-label word escapes into an XMM register"))
 	} else if (alTruthy(isSibWr) && (!(be == nil))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden SIB store via ", xavRegName(base)))
 	} else if (alTruthy(isSibWr) && (!(xavFpBaseEa(xavI2(ins), rsp, framed, fpm) == nil))) {
@@ -2188,7 +2203,7 @@ func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip 
 		} else {
 			return ""
 		}
-	} else if ((op == 187) &&
+	} else if (((op == 187) || (op == 196) || (op == 197)) &&
 		(!(lrip == nil)) &&
 		(alTruthy(xavAmirJtblLripP(lrip, xavI2(ins))) || alTruthy(xavAmirJtblLripP(lrip, xavI3(ins))))) {
 		return alCat(fnName, "@", alStr(idx), ": unscaled SIB load from a jump table")
@@ -3284,7 +3299,7 @@ func xavAmirJtblsShapeErr(jtbls any, fnName string) any {
 
 // AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 // nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-// instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+// instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 func xavAmirShapeErr(fents any) any {
 	if (!pairp(fents)) {
 		return nil
@@ -3299,7 +3314,7 @@ func xavAmirShapeErr(fents any) any {
 			} else if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) {
 				return alCat(alStr(nth(0, fe)), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", alStr(ngc))
 			} else {
-				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 195)
+				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 197)
 				if (!(ie == nil)) {
 					return ie
 				} else if (flen == 6) {

@@ -857,6 +857,8 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
     } else if (op == 120) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, true)
+    } else if ((op == 196) || (op == 197)) {
+        xcb_ld(c, st, idx, al_wrap((16 + nth(1, ins))), nth(2, ins), nth(3, ins), nth(4, ins), (if (op == 196) { 8 } else { 4 }), None)
     } else if al_truthy(&(xcb_xmm_load_w(op))) {
         xcb_ld_x(c, st, ins, idx)
     } else if (op == 3) {
@@ -1545,6 +1547,8 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             45,
             188,
             190,
+            196,
+            197,
             81,
             95,
             96,

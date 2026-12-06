@@ -2582,6 +2582,23 @@ def xa_be_x64_try_sib_mem_tail(insts, m_idx, n, pname, bg, ig, k, air_fn, ctx, s
                         )(xa_be_x64_emit(([lop, rd, bg, ig] if al_num_eq(disp, 0) else [lop, rd, bg, ig, disp]), __th_1))
                 )(st)
             )
+        elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
+            al_equal(mty, dty) and
+            (xa_be_x64_op_xmm_id(xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)) >= 0)):
+            return cons(
+                1,
+                xa_be_x64_emit(
+                    [
+                        (196 if al_equal(mty, "f64") else 197),
+                        xa_be_x64_op_xmm_id(xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)),
+                        bg,
+                        ig,
+                        disp,
+                        k
+                    ],
+                    st
+                )
+            )
         elif (al_num_eq(k, 2) and al_equal(mty, "i32") and al_equal(dty, "i32")):
             ek = (
                 xa_be_x64_fusible_load_ext_kind(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))
@@ -3285,12 +3302,12 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 195) or
+            (op > 197) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..195 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..197 at #" + str(idx)), errs)
         elif al_num_eq(op, 191):
             if ((tail(ins) is None) or
                 ((tail(tail(ins)) is None) and
@@ -3616,6 +3633,22 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return cons(("invalid SIB disp at #" + str(idx)), errs)
         else:
             return errs
+    elif (al_num_eq(op, 196) or al_num_eq(op, 197)):
+        if (not (al_num_eq(xa_list_len(ins), 6) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(3, ins))) and
+            numberp(nth(4, ins)) and
+            al_truthy(xa_be_x64_i32_fits(nth(4, ins))) and
+            numberp(nth(5, ins)) and
+            (not f64p(nth(5, ins))) and
+            (nth(5, ins) >= 0) and
+            (nth(5, ins) <= 3))):
+            return cons(("invalid SSE SIB load operand at #" + str(idx)), errs)
+        elif al_num_eq(nth(3, ins), 4):
+            return cons(("illegal rsp SIB index at #" + str(idx)), errs)
+        else:
+            return errs
     elif al_num_eq(op, 190):
         if (not (al_num_eq(xa_list_len(ins), 6) and
             al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
@@ -3681,7 +3714,7 @@ def xa_be_x64_chk_neg_rbp_p(ins):
             return (al_equal(nth(1, ins), 5) and (numberp(nth(2, ins)) and al_bool((nth(2, ins) < 0))))
         elif al_equal(__xar_case_k, 148):
             return (al_equal(nth(2, ins), 5) and (numberp(nth(5, ins)) and al_bool((nth(5, ins) < 0))))
-        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120):
+        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 120):
             t4 = tail(tail(tail(tail(ins))))
             return (al_equal(nth(2, ins), 5) and (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < 0)))))
         elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190):

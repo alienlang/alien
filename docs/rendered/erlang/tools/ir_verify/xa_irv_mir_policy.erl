@@ -2204,7 +2204,16 @@ xav_amir_clob_slot_err(Ins, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Rslots) 
     case (not al_truthy(Framed)) of
         true -> "";
         false -> case ((Mkind =:= 6) orelse (Mkind =:= 7)) of
-            true -> case al_null(xav_fp_base_ea(Base, Rsp, Framed, Fpm)) of
+            true -> case (al_null(xav_fp_base_ea(Base, Rsp, Framed, Fpm)) andalso
+                al_null(xav_fp_base_ea(
+                    case (Mkind =:= 6) of
+                        true -> xav_i3(Ins);
+                        false -> xav_i2(Ins)
+                    end,
+                    Rsp,
+                    Framed,
+                    Fpm
+                ))) of
                 true -> "";
                 false -> "SIB access through a frame address while a call-clobbered spill is live"
             end;

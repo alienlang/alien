@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2253,7 +2253,7 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 => {
             None
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
@@ -2300,7 +2300,7 @@ pub fn xa_peep_eflags_dead_p(xs: Val, depth: Val) -> Val {
             true
         } else {
             match op {
-                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
+                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 196 | 197 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
                     xa_peep_eflags_dead_p(tail(xs), al_wrap((depth - 1)))
                 }
                 _ => {
@@ -3157,7 +3157,7 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
         14 => {
             vec![nth(2, ins), nth(3, ins), 0, 4]
         }
-        40 | 42 | 44 | 187 | 120 | 148 => {
+        40 | 42 | 44 | 187 | 196 | 197 | 120 | 148 => {
             vec![nth(2, ins), None, None, 5]
         }
         41 | 43 | 45 | 188 | 190 => {
@@ -3192,6 +3192,9 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         }
         40 | 42 | 44 | 187 | 120 | 148 => {
             vec![1, 3]
+        }
+        196 | 197 => {
+            vec![3]
         }
         41 | 43 | 45 | 188 | 190 => {
             vec![2, 3]
@@ -4434,6 +4437,12 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         188 => {
             xa_gas_xr_disp("  mov qword ptr ", nth(1, ins), nth(2, ins), 1, xa_idx_disp(ins), xa_reg_name(nth(3, ins)))
         }
+        196 => {
+            xa_gas_xidx("  movsd ", "qword ptr ", ins)
+        }
+        197 => {
+            xa_gas_xidx("  movss ", "dword ptr ", ins)
+        }
         191 => {
             if pairp(tail(ins)) {
                 concat("  .skip ", (nth(1, ins)).to_string(), ", 0x90\n")
@@ -4705,6 +4714,12 @@ pub fn xa_gas_mr(pfx: Val, base: Val, disp: Val, rname: Val) -> Val {
 pub fn xa_gas_rx_disp(pfx: Val, rname: Val, mid: Val, base: Val, idx: Val, sc: Val, disp: Val) -> Val {
     let m = xa_gas_idxmem_disp(base, idx, sc, disp);
     xa_cat5(pfx, rname, mid, m, "\n")
+}
+
+/// Render a scalar SSE SIB load `(196|197 xmm base idx disp sc)` as `movsd/movss xmmN, ptr [base + idx*2^sc + disp]`.
+pub fn xa_gas_xidx(pfx: Val, ptr: Val, ins: Val) -> Val {
+    let m = xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << (nth(5, ins) & 63))), nth(4, ins));
+    xa_cat5(pfx, xa_xmm_name(nth(1, ins)), concat(", ", ptr), m, "\n")
 }
 
 /// Render an indexed SIB register-to-memory store with optional displacement in GAS.

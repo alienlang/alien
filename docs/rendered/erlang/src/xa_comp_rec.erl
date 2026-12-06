@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_nonnil_code_p/1, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2, xa_rec_param_guard_refine/3, xa_rec_cw_k_p/1, xa_rec_cw_fkind/1, xa_rec_cw_fkind_nonopt/1, xa_rec_cw_fields/1, xa_rec_cw_fields_loop/2, xa_rec_cw_val_ok_p/2, xa_rec_cw_ent/2, xa_rec_cw_field/2, xa_rec_cw_lit_fields_ok_p/2, xa_rec_cw_lit_keys_in_p/2, xa_rec_cw_lit_sat_p/2, xa_rec_cw_sat_p/2, xa_rec_cw_join_any/2, xa_rec_cw_qkey/1, xa_rec_cw_bi_frame/3, xa_rec_cw_lit_keys/2, xa_rec_cw_lit_kind/3, xa_rec_cw_put_kind/4, xa_rec_cw_drop_ent/3, xa_rec_cw_get_kind/4, xa_rec_cw_step/3, xa_rec_cw_fields_memo/2, xa_rec_cw_memo_fill/2]).
+-export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_push_field/2, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_nonnil_code_p/1, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_parse/1, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2, xa_rec_param_guard_refine/3, xa_rec_cw_k_p/1, xa_rec_cw_fkind/1, xa_rec_cw_fkind_nonopt/1, xa_rec_cw_fields/1, xa_rec_cw_fields_loop/2, xa_rec_cw_val_ok_p/2, xa_rec_cw_ent/2, xa_rec_cw_field/2, xa_rec_cw_lit_fields_ok_p/2, xa_rec_cw_lit_keys_in_p/2, xa_rec_cw_lit_sat_p/2, xa_rec_cw_sat_p/2, xa_rec_cw_join_any/2, xa_rec_cw_qkey/1, xa_rec_cw_bi_frame/3, xa_rec_cw_lit_keys/2, xa_rec_cw_lit_kind/3, xa_rec_cw_put_kind/4, xa_rec_cw_drop_ent/3, xa_rec_cw_get_kind/4, xa_rec_cw_step/3, xa_rec_cw_fields_memo/2, xa_rec_cw_memo_fill/2, xa_cwh_plain_kind/0, xa_cwh_plain_k_p/1, xa_cwh_sat_p/2, xa_cwh_elig/5, xa_cwh_elig_p/2, xa_cwh_guards/3, xa_cwh_zip_guards/3, xa_cwh_note/3, xa_cwh_merge/10, xa_cwh_pass/7, xa_cwh_solve/5, xa_cwh_iter/9, xa_cwh_prune/5, xa_cwh_keep/3, xa_cwh_seeds/5, xa_cwh_seed_params/7, xa_cwh_apply_defs/4, xa_cwh_map_facts/3, xa_cwh_wrap_plain/3, xa_cwh_wrap_plain_loop/3]).
 
 %% Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
 %% annotation without parsing it.
@@ -140,20 +140,30 @@ xa_rec_parse_open_tail(Rest) ->
         end
     end.
 
+%% Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
+%% canonical, already sorted order every record code is printed in), else an insertion at its place.
+xa_rec_push_field(F, Rfs) ->
+    case ((Rfs =:= nil orelse Rfs =:= []) orelse
+        al_truthy(xa_rec_str_lt(al_car(al_car(Rfs)), al_car(F)))) of
+        true -> al_cons(F, Rfs);
+        false -> lists:reverse(xa_rec_insert_field(F, lists:reverse(Rfs), nil))
+    end.
+
 %% Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
-%% returns `(fields open-p rowvar)`.
-xa_rec_parse_items(Items, Fields, Seen) ->
+%% returns `(fields open-p rowvar)`. `rfs` holds the fields in descending key order, so a canonical record code
+%% parses in one pass instead of an insertion per field.
+xa_rec_parse_items(Items, Rfs, Seen) ->
     case (Items =:= nil orelse Items =:= []) of
-        true -> [Fields, nil, nil];
+        true -> [lists:reverse(Rfs), nil, nil];
         false -> case al_null((is_list(Items) andalso Items =/= [])) of
             true -> error("Type error: malformed record type");
             false -> case al_truthy(xa_rec_sym_is_p(al_car(Items), "&open")) of
-                true -> [Fields, true, xa_rec_parse_open_tail(al_cdr(Items))];
+                true -> [lists:reverse(Rfs), true, xa_rec_parse_open_tail(al_cdr(Items))];
                 false -> F = xa_rec_parse_field(al_car(Items)),
                 K = al_car(F),
                 case (not al_null(xa_sb_has_p(K, Seen))) of
                     true -> error(("Type error: duplicate record key " ++ K));
-                    false -> xa_rec_parse_items(al_cdr(Items), xa_rec_insert_field(F, Fields, nil), xa_avl_put(K, true, Seen))
+                    false -> xa_rec_parse_items(al_cdr(Items), xa_rec_push_field(F, Rfs), xa_avl_put(K, true, Seen))
                 end
             end
         end
@@ -687,19 +697,24 @@ xa_rec_field_of(Fields, K) ->
         end
     end.
 
+%% Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one in-order field pass
+%% (xa-rec-push-field), shared by the field, open-flag and guard readers below.
+xa_rec_code_parse(C) ->
+    xa_rec_parse(xa_rec_code_tree(C)).
+
 %% Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
 xa_rec_code_fields(C) ->
-    xa_rec_p_fields(xa_rec_parse(xa_rec_code_tree(C))).
+    xa_rec_p_fields(xa_rec_code_parse(C)).
 
 %% Open flag of a record code.
 xa_rec_code_open_p(C) ->
-    xa_rec_p_open(xa_rec_parse(xa_rec_code_tree(C))).
+    xa_rec_p_open(xa_rec_code_parse(C)).
 
 %% Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
 %% a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
 %% `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
 xa_rec_guard_ast(V, C, Mode, Ctx) ->
-    Pr = xa_rec_parse(xa_rec_code_tree(C)),
+    Pr = xa_rec_code_parse(C),
     ['and' | al_cons(['__xa_b_mapp', V], xa_rec_guard_fields(xa_rec_p_fields(Pr), V, Mode, Ctx, nil, 0, nil, xa_rec_p_open(Pr)))].
 
 %% Parameter or field guard of record code `c` in a lowered unit: one call to the unit's predicate.
@@ -1498,7 +1513,7 @@ xa_rec_cw_fkind_nonopt(Fc) ->
 
 %% Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
 xa_rec_cw_fields(Canon) ->
-    Pr = xa_rec_parse(xa_rec_code_tree(("rec:" ++ Canon))),
+    Pr = xa_rec_code_parse(("rec:" ++ Canon)),
     al_cons(xa_rec_p_open(Pr), xa_rec_cw_fields_loop(xa_rec_p_fields(Pr), nil)).
 
 %% Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
@@ -1790,6 +1805,494 @@ xa_rec_cw_memo_fill(Canon, Ctx) ->
         false -> xa_air_l_cw_ctx_set(Ctx, 9, xa_sb_put(Canon, xa_rec_cw_fields(Canon), al_at(Ctx, 9)))
     end.
 
+%% The kind a verified plain-vector hypothesis assumes: a plain boxed vector of unknown length.
+xa_cwh_plain_kind() ->
+    [s, tup, nil].
+
+%% True when every value of closed-world kind `k` is a plain tag-5 boxed vector (subtag 104): a plain vector or tuple,
+%% a boxed struct, a `pvec` root, or an ADT value (`(R lo hi ...)`, which also types a vector literal whose first
+%% element is a fixnum).
+xa_cwh_plain_k_p(K) ->
+    ((is_list(K) andalso K =/= []) andalso
+        al_pairp(al_cdr(K)) andalso
+        ((al_car(K) =:= r) orelse
+            ((al_car(K) =:= s) andalso
+                ((al_nth(1, K) =:= tup) orelse (al_nth(1, K) =:= struct) orelse (al_nth(1, K) =:= pvec))))).
+
+%% True when an argument of kind `k` satisfies hypothesis `h` (`'bot`, a value that never arrives, satisfies all).
+xa_cwh_sat_p(K, H) ->
+    case (K =:= bot) of
+        true -> true;
+        false -> case al_truthy(xa_cwh_plain_k_p(H)) of
+            true -> xa_cwh_plain_k_p(K);
+            false -> xa_air_l_cw_sat_p(K, H)
+        end
+    end.
+
+%% Hypothesis-eligible helpers: non-entry `def-` definitions that are neither hook names nor explicitly exported,
+%% mapped to their def records (a name defined twice maps to `'dup` and is never eligible). A unit record predicate
+%% `__xa_recg_*` never is: synthesized guards call it before their parameter's guard kind holds, which the walk (binding
+%% each parameter to its guard kind throughout the body) would otherwise count as a proof.
+xa_cwh_elig(Defs, Locals, Exports, Tfn, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Defs),
+            Nm = al_nth(0, D),
+            xa_cwh_elig(
+                al_cdr(Defs),
+                Locals,
+                Exports,
+                Tfn,
+                case (not (is_list(Nm) andalso al_truthy(xa_sb_get_val(Nm, Locals)))) of
+                    true -> Acc;
+                    false -> case al_truthy(xa_sb_has_p(Nm, Acc)) of
+                        true -> xa_sb_put(Nm, dup, Acc);
+                        false -> case ((not al_null(al_nth(5, D))) orelse
+                            (Nm =:= Tfn) orelse
+                            al_truthy(xa_air_l_cw_hook_name_p(Nm)) orelse
+                            al_truthy(xa_sb_has_p(Nm, Exports)) orelse
+                            al_truthy(string_eq_at(Nm, 0, "__xa_recg_"))) of
+                            true -> Acc;
+                            false -> xa_sb_put(Nm, D, Acc)
+                        end
+                    end
+                end
+            )
+    end.
+
+%% True when `nm` is a hypothesis-eligible helper of the closed-world context `ctx`.
+xa_cwh_elig_p(Nm, Ctx) ->
+    Eh = al_at(Ctx, 10),
+    ((is_list(Eh) andalso Eh =/= []) andalso al_pairp(xa_sb_get_val(Nm, al_car(Eh)))).
+
+%% Guard kinds of `nm`'s parameters with each hypothesis of `nm` in force taking its slot's place.
+xa_cwh_guards(Nm, Gs, Ctx) ->
+    Eh = al_at(Ctx, 10),
+    Hs = case (is_list(Eh) andalso Eh =/= []) of
+        true -> xa_sb_get_val(Nm, al_cdr(Eh));
+        false -> nil
+    end,
+    case (Hs =:= nil orelse Hs =:= []) of
+        true -> Gs;
+        false -> xa_cwh_zip_guards(Hs, Gs, nil)
+    end.
+
+%% Worker of `xa-cwh-guards`: a hypothesis wins over the guard kind of its slot.
+xa_cwh_zip_guards(Hs, Gs, Acc) ->
+    case ((not (is_list(Hs) andalso Hs =/= [])) andalso (not (is_list(Gs) andalso Gs =/= []))) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_cwh_zip_guards(
+                case (is_list(Hs) andalso Hs =/= []) of
+                    true -> al_cdr(Hs);
+                    false -> nil
+                end,
+                case (is_list(Gs) andalso Gs =/= []) of
+                    true -> al_cdr(Gs);
+                    false -> nil
+                end,
+                al_cons(case ((is_list(Hs) andalso Hs =/= []) andalso (not al_null(al_car(Hs)))) of
+                    true -> al_car(Hs);
+                    false -> case (is_list(Gs) andalso Gs =/= []) of
+                        true -> al_car(Gs);
+                        false -> nil
+                    end
+                end, Acc)
+            )
+    end.
+
+%% Track one direct call of eligible helper `nm` with argument kinds `kinds` in context slot 11.
+xa_cwh_note(Nm, Kinds, Ctx) ->
+    Eh = al_at(Ctx, 10),
+    case ((not (is_list(Eh) andalso Eh =/= [])) orelse (not al_pairp(xa_sb_get_val(Nm, al_car(Eh))))) of
+        true -> Ctx;
+        false ->
+            Tr = al_at(Ctx, 11),
+            Old = xa_sb_get_val(Nm, Tr),
+            N = xa_list_len(al_nth(1, xa_sb_get_val(Nm, al_car(Eh)))),
+            xa_air_l_cw_ctx_set(
+                Ctx,
+                11,
+                xa_sb_put(
+                    Nm,
+                    xa_cwh_merge(
+                        xa_air_l_nth_or_nil(Old, 0),
+                        xa_air_l_nth_or_nil(Old, 1),
+                        xa_air_l_nth_or_nil(Old, 2),
+                        (Old =:= nil orelse Old =:= []),
+                        Kinds,
+                        xa_sb_get_val(Nm, al_cdr(Eh)),
+                        N,
+                        nil,
+                        nil,
+                        nil
+                    ),
+                    Tr
+                )
+            )
+    end.
+
+%% Per-parameter call tracking `(recs plains oks)`: the record kind every call passing one passed (`'mix` for two
+%% different ones), whether some call passed a plain vector, and whether every call satisfied the slot's hypothesis.
+xa_cwh_merge(Rs, Ps, Oks, Fresh, Ks, Hs, N, Racc, Pacc, Oacc) ->
+    case (N =< 0) of
+        true -> [lists:reverse(Racc), lists:reverse(Pacc), lists:reverse(Oacc)];
+        false ->
+            K = case (is_list(Ks) andalso Ks =/= []) of
+                true -> xa_air_l_cw_k1(al_car(Ks));
+                false -> none
+            end,
+            R0 = case (is_list(Rs) andalso Rs =/= []) of
+                true -> al_car(Rs);
+                false -> nil
+            end,
+            H = case (is_list(Hs) andalso Hs =/= []) of
+                true -> al_car(Hs);
+                false -> nil
+            end,
+            R1 = case (not al_truthy(xa_rec_cw_k_p(K))) of
+                true -> R0;
+                false -> case ((R0 =:= nil orelse R0 =:= []) orelse (R0 =:= K)) of
+                    true -> K;
+                    false -> mix
+                end
+            end,
+            P1 = case (((is_list(Ps) andalso Ps =/= []) andalso al_truthy(al_car(Ps))) orelse
+                al_truthy(xa_cwh_plain_k_p(K))) of
+                true -> true;
+                false -> nil
+            end,
+            O1 = case ((al_truthy(Fresh) orelse ((is_list(Oks) andalso Oks =/= []) andalso al_truthy(al_car(Oks)))) andalso
+                ((H =:= nil orelse H =:= []) orelse al_truthy(xa_cwh_sat_p(K, H)))) of
+                true -> true;
+                false -> nil
+            end,
+            xa_cwh_merge(
+                case (is_list(Rs) andalso Rs =/= []) of
+                    true -> al_cdr(Rs);
+                    false -> nil
+                end,
+                case (is_list(Ps) andalso Ps =/= []) of
+                    true -> al_cdr(Ps);
+                    false -> nil
+                end,
+                case (is_list(Oks) andalso Oks =/= []) of
+                    true -> al_cdr(Oks);
+                    false -> nil
+                end,
+                Fresh,
+                case (is_list(Ks) andalso Ks =/= []) of
+                    true -> al_cdr(Ks);
+                    false -> nil
+                end,
+                case (is_list(Hs) andalso Hs =/= []) of
+                    true -> al_cdr(Hs);
+                    false -> nil
+                end,
+                al_wrap((N - 1)),
+                al_cons(R1, Racc),
+                al_cons(P1, Pacc),
+                al_cons(O1, Oacc)
+            )
+    end.
+
+%% One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+%% `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
+    Names = al_cdr(Ir),
+    Bottoms = xa_air_l_cw_bot_kinds(Names, #{}),
+    Eh = al_cons(Elig, Hyps),
+    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}, #{}, Eh, #{}]),
+    Fx = xa_air_l_cw_fix(
+        Names,
+        Bottoms,
+        al_car(Ir),
+        Ctx0,
+        al_wrap((al_wrap((8 * xa_list_len(Names))) + 64)),
+        #{}
+    ),
+    Ctx1 = al_car(Fx),
+    Sctx = al_vec([
+        Cands,
+        FnSigs,
+        xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+        #{},
+        al_at(Ctx1, 4),
+        #{},
+        nil,
+        nil,
+        al_at(Ctx1, 8),
+        al_at(Ctx1, 9),
+        Eh,
+        #{}
+    ]),
+    case al_null(al_cdr(Fx)) of
+        true -> xa_air_l_cw_scan_defs(Defs, Sqs, Sctx, #{});
+        false -> xa_air_l_cw_scan_logged(Defs, Sqs, al_car(Ir), al_cdr(Fx), Sctx, #{})
+    end.
+
+%% Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
+%% else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
+xa_cwh_solve(Defs, Sqs, Cands, FnSigs, Elig) ->
+    Ir = xa_air_l_cw_infer_defs(Defs, Sqs, #{}, nil),
+    Sr0 = xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, #{}),
+    Seeds = xa_cwh_seeds(Defs, Sqs, Elig, al_car(Sr0), #{}),
+    case (al_len(Seeds) =:= 0) of
+        true -> Sr0;
+        false -> xa_cwh_iter(Defs, Sqs, Ir, Cands, FnSigs, Elig, Seeds, Sr0, 0)
+    end.
+
+%% Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
+xa_cwh_iter(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps, Sr0, Round) ->
+    Sr = xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps),
+    Pr = xa_cwh_prune(maps:keys(Hyps), Hyps, al_at(al_car(Sr), 11), al_at(al_car(Sr), 3), nil),
+    case (not al_truthy(al_cdr(Pr))) of
+        true -> Sr;
+        false -> case ((Round >= 4) orelse (al_len(al_car(Pr)) =:= 0)) of
+            true -> Sr0;
+            false -> xa_cwh_iter(Defs, Sqs, Ir, Cands, FnSigs, Elig, al_car(Pr), Sr0, al_wrap((Round + 1)))
+        end
+    end.
+
+%% Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`.
+xa_cwh_prune(Names, Hyps, Tr, Esc, Changed) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Hyps, Changed);
+        false ->
+            Nm = al_car(Names),
+            Te = xa_sb_get_val(Nm, Tr),
+            Hs = xa_sb_get_val(Nm, Hyps),
+            Nhs = case ((Te =:= nil orelse Te =:= []) orelse al_truthy(xa_sb_has_p(Nm, Esc))) of
+                true -> nil;
+                false -> xa_cwh_keep(Hs, al_nth(2, Te), nil)
+            end,
+            case (Nhs =:= Hs) of
+                true -> xa_cwh_prune(al_cdr(Names), Hyps, Tr, Esc, Changed);
+                false -> case al_truthy(xa_air_l_has_nonnil_p(Nhs)) of
+                    true -> xa_cwh_prune(al_cdr(Names), xa_sb_put(Nm, Nhs, Hyps), Tr, Esc, true);
+                    false -> xa_cwh_prune(al_cdr(Names), maps:remove(Nm, Hyps), Tr, Esc, true)
+                end
+            end
+    end.
+
+%% Hypotheses `hs` with each slot every call did not satisfy (`oks`) cleared.
+xa_cwh_keep(Hs, Oks, Acc) ->
+    case (not (is_list(Hs) andalso Hs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_cwh_keep(
+                al_cdr(Hs),
+                case (is_list(Oks) andalso Oks =/= []) of
+                    true -> al_cdr(Oks);
+                    false -> nil
+                end,
+                al_cons(case ((not al_null(al_car(Hs))) andalso
+                    (is_list(Oks) andalso Oks =/= []) andalso
+                    al_truthy(al_car(Oks))) of
+                    true -> al_car(Hs);
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
+%% Seed hypotheses from the tracking of a walk without them: per eligible, non-escaped helper, its parameters' seeds. A
+%% plain-vector seed needs a single-form, setq-free, self-tail loop body: the shape whose entry guards the self-tail
+%% bypass (xa-air-l-s1-plan) skips on every iteration.
+xa_cwh_seeds(Defs, Sqs, Elig, Ctx, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Defs),
+            Nm = al_nth(0, D),
+            Te = case (is_list(Nm) andalso
+                (xa_sb_get_val(Nm, Elig) =:= D) andalso
+                (not al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 3))))) of
+                true -> xa_sb_get_val(Nm, al_at(Ctx, 11));
+                false -> nil
+            end,
+            Body = al_nth(4, D),
+            Sq = al_car(Sqs),
+            LoopP = case (is_list(Te) andalso Te =/= []) of
+                true ->
+                    case (is_list(Body) andalso Body =/= []) of
+                        true ->
+                            case al_null(al_cdr(Body)) of
+                                true ->
+                                    case ((Sq =:= nil orelse Sq =:= []) orelse (al_len(Sq) =:= 0)) of
+                                        true ->
+                                            case al_truthy(xa_air_l_cw_tail_self_p(Nm, Body)) of
+                                                true ->
+                                                    xa_air_l_s1_mentions_p([al_car(Body)], al_sym(Nm));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Hs = case (Te =:= nil orelse Te =:= []) of
+                true -> nil;
+                false ->
+                    xa_cwh_seed_params(
+                        al_nth(9, D),
+                        xa_air_l_cw_guards(D),
+                        al_nth(0, Te),
+                        al_nth(1, Te),
+                        Sq,
+                        LoopP,
+                        nil
+                    )
+            end,
+            xa_cwh_seeds(
+                al_cdr(Defs),
+                al_cdr(Sqs),
+                Elig,
+                Ctx,
+                case al_truthy(xa_air_l_has_nonnil_p(Hs)) of
+                    true -> xa_sb_put(Nm, Hs, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Per-parameter seeds: the record kind every record-passing call agreed on, for an unguarded or `map`-guarded
+%% parameter, or the plain-vector kind for an unguarded or `vec`-guarded loop parameter some call passes one; never a
+%% parameter the body reassigns (`sq`).
+xa_cwh_seed_params(Rnames, Gs, Rs, Ps, Sq, LoopP, Acc) ->
+    case (not (is_list(Rnames) andalso Rnames =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            Pn = al_car(Rnames),
+            G = case (is_list(Gs) andalso Gs =/= []) of
+                true -> al_car(Gs);
+                false -> nil
+            end,
+            R = case (is_list(Rs) andalso Rs =/= []) of
+                true -> al_car(Rs);
+                false -> nil
+            end,
+            H = case ((not is_list(Pn)) orelse
+                ((not (Sq =:= nil orelse Sq =:= [])) andalso al_truthy(xa_sb_has_p(Pn, Sq)))) of
+                true -> nil;
+                false -> case (((G =:= nil orelse G =:= []) orelse (G =:= "map")) andalso al_truthy(xa_rec_cw_k_p(R))) of
+                    true -> R;
+                    false -> case (al_truthy(LoopP) andalso
+                        (is_list(Ps) andalso Ps =/= []) andalso
+                        al_truthy(al_car(Ps)) andalso
+                        ((G =:= nil orelse G =:= []) orelse (G =:= "vec"))) of
+                        true -> xa_cwh_plain_kind();
+                        false -> nil
+                    end
+                end
+            end,
+            xa_cwh_seed_params(
+                al_cdr(Rnames),
+                case (is_list(Gs) andalso Gs =/= []) of
+                    true -> al_cdr(Gs);
+                    false -> nil
+                end,
+                case (is_list(Rs) andalso Rs =/= []) of
+                    true -> al_cdr(Rs);
+                    false -> nil
+                end,
+                case (is_list(Ps) andalso Ps =/= []) of
+                    true -> al_cdr(Ps);
+                    false -> nil
+                end,
+                Sq,
+                LoopP,
+                al_cons(H, Acc)
+            )
+    end.
+
+%% Apply verified hypotheses (`eh`, context slot 10) to the rewritten definitions: a `(kind map)` fact on each record
+%% parameter, and a never-failing `__xa_plain_vec_p` guard around the body for each plain-vector one.
+xa_cwh_apply_defs(Defs, Sqs, Eh, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Defs),
+            Hs = case ((is_list(Eh) andalso Eh =/= []) andalso is_list(al_nth(0, D))) of
+                true -> xa_sb_get_val(al_nth(0, D), al_cdr(Eh));
+                false -> nil
+            end,
+            xa_cwh_apply_defs(
+                al_cdr(Defs),
+                al_cdr(Sqs),
+                Eh,
+                al_cons(case (Hs =:= nil orelse Hs =:= []) of
+                    true -> D;
+                    false ->
+                        xa_dws_def_keep(
+                            D,
+                            [al_nth(0, D) | [xa_cwh_map_facts(al_nth(1, D), Hs, nil) | [al_nth(2, D) | [al_nth(3, D) | al_cons(xa_cwh_wrap_plain(al_nth(4, D), al_nth(9, D), Hs), xa_air_l_def_tail(D, 5))]]]]
+                        )
+                end, Acc)
+            )
+    end.
+
+%% Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+xa_cwh_map_facts(Ps, Hs, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            F0 = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P)) andalso al_pairp(al_cdr(al_cdr(P)))) of
+                true -> al_nth(2, P);
+                false -> nil
+            end,
+            Mf = ["kind", "map"],
+            RecP = case (is_list(Hs) andalso Hs =/= []) of
+                true ->
+                    case al_truthy(xa_rec_cw_k_p(al_car(Hs))) of
+                        true ->
+                            ((is_list(P) andalso P =/= []) andalso
+                                al_pairp(al_cdr(P)) andalso
+                                (not al_truthy(xa_air_h2l_bce_mem_fact_p(Mf, F0))));
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_cwh_map_facts(
+                al_cdr(Ps),
+                case (is_list(Hs) andalso Hs =/= []) of
+                    true -> al_cdr(Hs);
+                    false -> nil
+                end,
+                al_cons(case al_truthy(RecP) of
+                    true -> [al_nth(0, P), al_nth(1, P), al_cons(Mf, F0)];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
+%% the synthesized guard shape xa-air-l-s1-plan peels.
+xa_cwh_wrap_plain(Body, Rnames, Hs) ->
+    case ((not (is_list(Body) andalso Body =/= [])) orelse (not al_null(al_cdr(Body)))) of
+        true -> Body;
+        false -> [xa_cwh_wrap_plain_loop(al_car(Body), Rnames, Hs)]
+    end.
+
+%% Worker of `xa-cwh-wrap-plain`.
+xa_cwh_wrap_plain_loop(Core, Rnames, Hs) ->
+    case ((not (is_list(Rnames) andalso Rnames =/= [])) orelse (not (is_list(Hs) andalso Hs =/= []))) of
+        true -> Core;
+        false ->
+            xa_cwh_wrap_plain_loop(
+                case (al_truthy(xa_cwh_plain_k_p(al_car(Hs))) andalso is_list(al_car(Rnames))) of
+                    true -> ['if', ['__xa_plain_vec_p', al_sym(al_car(Rnames))], Core, ['__xa_b_error', "Runtime type error\n"]];
+                    false -> Core
+                end,
+                al_cdr(Rnames),
+                al_cdr(Hs)
+            )
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -1798,6 +2301,8 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

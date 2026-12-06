@@ -212,6 +212,9 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
         41 | 43 | 45 | 188 | 190 => {
             (live | (al_wrap((1 << (head(tail(ins)) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))))
         }
+        196 | 197 => {
+            (live | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
+        }
         52 => {
             ((live & (131071 ^ 4)) | 1)
         }
@@ -418,6 +421,9 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             }
             81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
                 xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (nth(2, ins) & 63)))), k, call_arity_m)
+            }
+            196 | 197 => {
+                xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))), k, call_arity_m)
             }
             _ => {
                 xa_be_x64_lv_body_ud(rem, 131071, k, call_arity_m)
@@ -1012,6 +1018,9 @@ pub fn xa_be_x64_lv_sc_rw_mask(ins: Val, off: Val) -> Val {
         40 | 42 | 44 | 187 | 120 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
         }
+        196 | 197 => {
+            (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+        }
         148 => {
             if ((nth(2, ins) == 5) && (nth(5, ins) < 0)) {
                 -1
@@ -1254,6 +1263,9 @@ fn xa_be_x64_lv_straight_rw_mask(ins: Val) -> Val {
         }
         40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 190 | 120 | 148 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
+        }
+        196 | 197 => {
+            (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
         }
         76 | 145 => {
             (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
@@ -2828,7 +2840,7 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     xa_be_x64_dss_scan(tail(xs), used_m)
                 }
             }
-            40 | 42 | 44 | 187 | 120 => {
+            40 | 42 | 44 | 187 | 196 | 197 | 120 => {
                 if (nth(2, ins) == 5) {
                     sym("bail")
                 } else {
@@ -3019,7 +3031,7 @@ pub fn xa_be_x64_lea_cse(xs: Val, ref_: Val, lm: Val, acc: Val) -> Val {
             xa_be_x64_lea_cse(r1, ref_, (if lm.is_none() { lm } else { xa_be_x64_lcse_kill(lm, nth(2, ins), None) }), cons(ins, acc))
         } else if al_truthy(&({
             match op {
-                79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 105 | 106 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 116 | 117 | 118 | 119 | 121 | 123 | 124 | 125 | 126 | 127 | 129 | 130 | 131 | 133 | 134 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 => {
+                79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 105 | 106 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 116 | 117 | 118 | 119 | 121 | 123 | 124 | 125 | 126 | 127 | 129 | 130 | 131 | 133 | 134 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 => {
                     true
                 }
                 _ => {
