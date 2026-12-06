@@ -253,10 +253,12 @@
                         (values (if (fx= (len (pe/enc-table b)) 1024) b "StandardEncoding") (differences d (po/dict-get-or-null e "Differences")))))
         (_ (values (if (or (equal base "Symbol") (equal base "ZapfDingbats")) base "StandardEncoding") (map))))))
 
-  ;; The ToUnicode map of a font (empty when absent or undecodable) and the bytes its stream decoded.
+  ;; The ToUnicode map of a font (empty when absent or undecodable) and the work its stream's decode cost (charged
+  ;; even when the decode failed).
   (def- tounicode ((d rd/Doc) (f po/Obj)) -> (values (map i64 str) i64)
     (match (rd/dict-res d f "ToUnicode")
-      ((po/PStream kv raw) (match (rd/stream-data d (po/PStream kv raw)) ((r/Ok s) (values (parse-cmap s) (len s))) ((r/Err e) (values (map) (failed-cost d e)))))
+      ((po/PStream kv raw) (bind ((res (r/Result str str)) (w i64)) (rd/stream-data-cost d (po/PStream kv raw))
+                             (values (match res ((r/Ok s) (parse-cmap s)) ((r/Err _) (map))) w)))
       ((po/PName _) (values (identity-map 0 (map)) 0))
       (_ (values (map) 0))))
 
@@ -405,10 +407,6 @@
                (dw (if (f64= dw0 0.0) (cid-default cw sc fixed) dw0))
                (spw (let ((w (get-or cw sc 0.0))) (cond ((not (f64= w 0.0)) w) (fixed dw) (t (trunc-w (f64/ dw 2.0)))))))
           (make-font (po/dict-name f "BaseFont" "Unknown") t (vec) (vec) cm cw dw sc spw)))))
-
-  ;; Decoding work of a failed stream read: a decode stopped by the per-stream cap did that much work.
-  (def- failed-cost ((d rd/Doc) (e str)) -> i64
-    (if (equal e "pdf: decoded stream exceeds limit") (po/limits-max-stream (rd/doc-limits d)) 0))
 
   ;; Loads a font dictionary into the extraction model.
   (def load-font ((d rd/Doc) (f po/Obj)) -> Font (bind ((font Font) (_cost i64)) (load-font-cost d f) font))
@@ -868,22 +866,32 @@
           (let ((hd (rd/resolve-dict d ref))) (values hd (ts-with-heads st (put (ts-heads st) num hd))))
           (values hit st)))))
 
-  ;; Runs a form XObject's content in a nested environment within the remaining output budget. Its decoded bytes and
-  ;; the ToUnicode bytes of fonts it loads are charged to the pass budget, so repeated invocations cannot multiply
-  ;; the work; the font cache is shared with the page.
+  ;; Runs a form XObject's content in a nested environment within the remaining output budget. The ToUnicode work of
+  ;; fonts it loads and its decode work (a failed decode too) are charged to the pass budget, and every invocation
+  ;; counts against the form cap, so repeated invocations cannot multiply the work; once the budget is spent the
+  ;; state is marked over, which ends the pass with "pdf: decoded content exceeds limit". A form whose data fails to
+  ;; decode within the budget adds no text. The font cache is shared with the page.
   (def- run-form ((st TS) (env Env) (hd po/Obj) (ref po/Obj) (num i64)) -> (values TS i64)
-    (let* ((d (env-doc env)) (res (rd/dict-res d hd "Resources")))
+    (let* ((d (env-doc env)) (res (rd/dict-res d hd "Resources")) (forms (fx+ (env-forms env) 1)))
       (bind ((fonts (map str Font)) (fc (map i64 Font)) (fcost i64)) (page-fonts-cached d res (ts-fcache st) (ts-dec st))
-        (let ((st1 (ts-with-dec (ts-with-fcache st fc) (fx- (ts-dec st) fcost)))
-              (sub-env (new-env d res fonts (fx+ (env-depth env) 1) (cons num (env-seen env)) (fx+ (env-forms env) 1))))
-          (match (match res ((po/PDict kv) (if (null kv) (r/Ok "") (rd/stream-data d ref))) (_ (r/Ok "")))
-            ((r/Ok content)
-             (if (fx> (len content) (ts-dec st1)) (values (ts-with-used st1 (fx+ (ts-cap st1) 1)) (env-forms env))
-               (bind ((txt str) (forms i64) (over bool) (dec i64) (fc2 (map i64 Font)))
-                   (run-content content sub-env (fx- (ts-cap st1) (ts-used st1)) (fx- (ts-dec st1) (len content)) (ts-fcache st1))
-                 (let ((st2 (ts-with-fcache (ts-with-dec st1 dec) fc2)))
-                   (values (if over (ts-with-used st2 (fx+ (ts-cap st2) 1)) (out-append st2 txt)) forms)))))
-            ((r/Err e) (values (ts-with-dec st1 (fx- (ts-dec st1) (failed-cost d e))) (env-forms env))))))))
+        (let ((st1 (ts-with-dec (ts-with-fcache st fc) (fx- (ts-dec st) fcost))))
+          (if (fx< (ts-dec st1) 0) (values (spent-all st1) forms)
+            (bind ((r (r/Result str str)) (w i64)) (match res ((po/PDict kv) (if (null kv) (values (r/Ok "") 0) (rd/stream-data-cost d ref)))
+                                                     (_ (values (r/Ok "") 0)))
+              (let ((st2 (ts-with-dec st1 (fx- (ts-dec st1) w))))
+                (cond
+                  ((fx< (ts-dec st2) 0) (values (spent-all st2) forms))
+                  (t (match r
+                       ((r/Err _) (values st2 forms))
+                       ((r/Ok content)
+                        (bind ((txt str) (forms2 i64) (over bool) (dec i64) (fc2 (map i64 Font)))
+                            (run-content content (new-env d res fonts (fx+ (env-depth env) 1) (cons num (env-seen env)) forms)
+                                         (fx- (ts-cap st2) (ts-used st2)) (ts-dec st2) (ts-fcache st2))
+                          (let ((st3 (ts-with-fcache (ts-with-dec st2 dec) fc2)))
+                            (values (if over (spent-all st3) (out-append st3 txt)) forms2))))))))))))))
+
+  ;; Marks the output budget spent, which stops the interpreter and fails the pass.
+  (def- spent-all ((st TS)) -> TS (ts-with-used st (fx+ (ts-cap st) 1)))
 
   ;; Interpreter environment: document, resources, fonts, XObject resources by name, form depth, forms on the current
   ;; path and the form count.
@@ -943,11 +951,11 @@
         (if (over? fin) (values "" forms t (ts-dec fin) (ts-fcache fin))
           (values (string-join (reverse (ts-out fin)) "") forms nil (ts-dec fin) (ts-fcache fin))))))
 
-  ;; One page's text with dec decoded bytes left in the extraction pass: the decoded content is charged first (even
-  ;; when no resources make it run), then the fonts' ToUnicode streams, form XObjects and nested fonts. Returns the
-  ;; text, the bytes left, the font cache and "" or the error.
-  (def- content-text ((d rd/Doc) (res po/Obj) (content str) (dec i64) (fc (map i64 Font))) -> (values str i64 (map i64 Font) str)
-    (let ((left (fx- dec (len content))))
+  ;; One page's text with dec decoded bytes left in the extraction pass: the content's decoding work (cost) is
+  ;; charged first (even when no resources make it run), then the fonts' ToUnicode streams, form XObjects and nested
+  ;; fonts. Returns the text, the bytes left, the font cache and "" or the error.
+  (def- content-text ((d rd/Doc) (res po/Obj) (content str) (cost i64) (dec i64) (fc (map i64 Font))) -> (values str i64 (map i64 Font) str)
+    (let ((left (fx- dec cost)))
       (if (fx< left 0) (values "" left fc "pdf: decoded content exceeds limit")
         (match res
           ((po/PDict kv)
@@ -956,19 +964,19 @@
                (if (fx< (fx- left fcost) 0) (values "" (fx- left fcost) fc2 "pdf: decoded content exceeds limit")
                  (bind ((txt str) (_f i64) (over bool) (dec2 i64) (fc3 (map i64 Font)))
                      (run-content content (new-env d res fonts 0 nil 0) (rd/content-cap (rd/doc-limits d)) (fx- left fcost) fc2)
-                   (if over (values "" dec2 fc3 "pdf: decoded content exceeds limit") (values txt dec2 fc3 "")))))))
+                   (if (or over (fx< dec2 0)) (values "" dec2 fc3 "pdf: decoded content exceeds limit") (values txt dec2 fc3 "")))))))
           (_ (values "" left fc ""))))))
 
   ;; Text of a content stream under a resource dictionary; Err when the text would pass the decoded-content cap or
   ;; the content plus the form XObjects and ToUnicode streams it decodes pass the total limit.
   (def text-of-content ((d rd/Doc) (res po/Obj) (content str)) -> (r/Result str str)
-    (bind ((txt str) (_dec i64) (_fc (map i64 Font)) (err str)) (content-text d res content (po/limits-max-total (rd/doc-limits d)) (map))
+    (bind ((txt str) (_dec i64) (_fc (map i64 Font)) (err str)) (content-text d res content (len content) (po/limits-max-total (rd/doc-limits d)) (map))
       (if (fx> (len err) 0) (r/Err err) (r/Ok txt))))
 
   ;; The extracted text of a page, as pypdf's page.extract_text() returns it.
   (def page-text ((d rd/Doc) (p rd/Page)) -> (r/Result str str)
-    (match (rd/page-contents d p)
-      ((r/Ok content) (text-of-content d (rd/page-resources p) content))
+    (match (pt-loop d (vec p) 0 (map) (po/limits-max-total (rd/doc-limits d)) nil)
+      ((r/Ok ts) (r/Ok (list-head-or ts "")))
       ((r/Err e) (r/Err e))))
 
   ;; The text of every page in order (the first failing page fails the call); fonts shared between pages are loaded
@@ -980,9 +988,10 @@
   (def- pt-loop ((d rd/Doc) (ps (vec rd/Page)) (i i64) (cache (map i64 Font)) (dec i64) (acc (list str))) -> (r/Result (list str) str)
     (if (fx>= i (len ps)) (r/Ok (reverse acc))
       (let ((p (at ps i)))
-        (match (rd/page-contents d p)
-          ((r/Err e) (r/Err e))
-          ((r/Ok content)
-           (bind ((txt str) (dec2 i64) (c2 (map i64 Font)) (err str)) (content-text d (rd/page-resources p) content dec cache)
-             (if (fx> (len err) 0) (r/Err err) (pt-loop d ps (fx+ i 1) c2 dec2 (cons txt acc)))))))))
+        (bind ((res (r/Result str str)) (w i64)) (rd/page-contents-cost d p dec)
+          (match res
+            ((r/Err e) (r/Err e))
+            ((r/Ok content)
+             (bind ((txt str) (dec2 i64) (c2 (map i64 Font)) (err str)) (content-text d (rd/page-resources p) content w dec cache)
+               (if (fx> (len err) 0) (r/Err err) (pt-loop d ps (fx+ i 1) c2 dec2 (cons txt acc))))))))))
   )
