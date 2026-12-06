@@ -1,12 +1,13 @@
 /*
  * bench/db/bench_vector_1m_oss.cpp -- Honest C++ hnswlib v0.8.0 head-to-head benchmark:
  *   1) 1,000,000 x 128-d clustered dataset (identical LCG PRNG to bench_vector_1m.aln):
- *      build time (8T), peak RSS (VmHWM from /proc/self/status), Recall@10, QPS 1T & 8T.
+ *      build time (8T), peak RSS (VmHWM from /proc/self/status), Recall@10, QPS 1T & 8T,
+ *      true median p50 and mean latency at both efS=64 and efS=256 (matched-recall).
  *   2) 100,000 x 128-d filtered search at 1% & 5% selectivity via hnswlib::BaseFilterFunctor.
  *
  * Build:
  *   /usr/bin/g++ -O3 -march=native -std=c++17 -pthread \
- *       -I/tmp/aliendb-w9-67cdb48a/oss-deps/hnswlib \
+ *       -I<hnswlib-dir> \
  *       bench/db/bench_vector_1m_oss.cpp -o /tmp/bench_vector_1m_oss
  *
  * Run:
@@ -58,6 +59,12 @@ static long read_vmhwm_kib() {
     return 0;
 }
 
+static double median_ms(std::vector<double> lats) {
+    if (lats.empty()) return 0.0;
+    std::sort(lats.begin(), lats.end());
+    return lats[lats.size() / 2];
+}
+
 static void gen_centers(std::vector<float>& centers, int nc, int dim) {
     uint64_t saved = lcg_state;
     lcg_state = 7777;
@@ -95,6 +102,67 @@ static double calc_recall(const std::vector<int>& got, const std::vector<int>& g
     return static_cast<double>(hits) / static_cast<double>(nq * k);
 }
 
+static void run_1m_ef(hnswlib::HierarchicalNSW<float>& index,
+                      const std::vector<float>& queries,
+                      const std::vector<int>& gt,
+                      int nq, int dim, int k, int nthreads, int ef_search) {
+    index.setEf(ef_search);
+    // Warmup
+    for (int i = 0; i < 10; ++i) {
+        auto r = index.searchKnn(queries.data() + static_cast<size_t>(i % nq) * dim, k);
+        (void)r;
+    }
+
+    // 1T search with per-query latencies for true median p50
+    std::vector<int> res1(nq * k, -1);
+    std::vector<double> lats1(nq, 0.0);
+    auto t2 = std::chrono::high_resolution_clock::now();
+    for (int qi = 0; qi < nq; ++qi) {
+        auto qs_t = std::chrono::high_resolution_clock::now();
+        auto r = index.searchKnn(queries.data() + static_cast<size_t>(qi) * dim, k);
+        auto qe_t = std::chrono::high_resolution_clock::now();
+        lats1[qi] = std::chrono::duration<double, std::milli>(qe_t - qs_t).count();
+        int j = k - 1;
+        while (!r.empty() && j >= 0) {
+            res1[qi * k + j] = static_cast<int>(r.top().second);
+            r.pop();
+            --j;
+        }
+    }
+    auto t3 = std::chrono::high_resolution_clock::now();
+    double ms1 = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    std::printf("1T Search (efS=%d): %.2f ms, %.0f QPS, p50=%.3f ms, mean=%.3f ms, Recall@10=%.4f\n",
+                ef_search, ms1, nq / (ms1 / 1000.0), median_ms(lats1), ms1 / nq, calc_recall(res1, gt, nq, k));
+
+    // 8T search
+    std::vector<int> res8(nq * k, -1);
+    auto t4 = std::chrono::high_resolution_clock::now();
+    {
+        std::vector<std::thread> sthreads;
+        for (int t = 0; t < nthreads; ++t) {
+            int lo = (t * nq) / nthreads;
+            int hi = ((t + 1) * nq) / nthreads;
+            sthreads.emplace_back([&, lo, hi]() {
+                for (int qi = lo; qi < hi; ++qi) {
+                    auto r = index.searchKnn(queries.data() + static_cast<size_t>(qi) * dim, k);
+                    int j = k - 1;
+                    while (!r.empty() && j >= 0) {
+                        res8[qi * k + j] = static_cast<int>(r.top().second);
+                        r.pop();
+                        --j;
+                    }
+                }
+            });
+        }
+        for (auto& th : sthreads) th.join();
+    }
+    auto t5 = std::chrono::high_resolution_clock::now();
+    double ms8 = std::chrono::duration<double, std::milli>(t5 - t4).count();
+    long hwm_end = read_vmhwm_kib();
+    std::printf("8T Search (efS=%d): %.2f ms, %.0f QPS, mean=%.3f ms, Recall@10=%.4f, Peak VmHWM=%.1f MiB (%ld KiB)\n",
+                ef_search, ms8, nq / (ms8 / 1000.0), ms8 / nq, calc_recall(res8, gt, nq, k), hwm_end / 1024.0, hwm_end);
+}
+
 static void bench_1m() {
     const int n = 1000000;
     const int dim = 128;
@@ -102,7 +170,6 @@ static void bench_1m() {
     const int k = 10;
     const int M = 16;
     const int ef_con = 100;
-    const int ef_search = 64;
     const int nthreads = 8;
 
     std::printf("=== hnswlib v0.8.0 (C++ -O3 -march=native) 1M x 128-d Benchmark ===\n");
@@ -123,7 +190,6 @@ static void bench_1m() {
     hnswlib::HierarchicalNSW<float> index(&space, n, M, ef_con);
 
     auto t0 = std::chrono::high_resolution_clock::now();
-    // Parallel 8T build
     std::atomic<int> cur(0);
     std::vector<std::thread> bthreads;
     for (int t = 0; t < nthreads; ++t) {
@@ -139,7 +205,7 @@ static void bench_1m() {
     auto t1 = std::chrono::high_resolution_clock::now();
     double build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     long hwm_build = read_vmhwm_kib();
-    std::printf("Build (8T): %.1f ms, VmHWM=%.1f MiB (%ld KiB)\n", build_ms, hwm_build / 1024.0, hwm_build);
+    std::printf("Build (8T): %.1f ms, Process VmHWM=%.1f MiB (%ld KiB)\n", build_ms, hwm_build / 1024.0, hwm_build);
 
     // Exact ground truth (untimed)
     std::vector<int> gt(nq * k, -1);
@@ -174,57 +240,8 @@ static void bench_1m() {
         for (auto& th : gthreads) th.join();
     }
 
-    index.setEf(ef_search);
-    // Warmup
-    for (int i = 0; i < 10; ++i) {
-        auto r = index.searchKnn(queries.data() + static_cast<size_t>(i % nq) * dim, k);
-        (void)r;
-    }
-
-    // 1T search
-    std::vector<int> res1(nq * k, -1);
-    auto t2 = std::chrono::high_resolution_clock::now();
-    for (int qi = 0; qi < nq; ++qi) {
-        auto r = index.searchKnn(queries.data() + static_cast<size_t>(qi) * dim, k);
-        int j = k - 1;
-        while (!r.empty() && j >= 0) {
-            res1[qi * k + j] = static_cast<int>(r.top().second);
-            r.pop();
-            --j;
-        }
-    }
-    auto t3 = std::chrono::high_resolution_clock::now();
-    double ms1 = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    std::printf("1T Search: %.2f ms, %.0f QPS, p50=%.3f ms, Recall@10=%.4f\n",
-                ms1, nq / (ms1 / 1000.0), ms1 / nq, calc_recall(res1, gt, nq, k));
-
-    // 8T search
-    std::vector<int> res8(nq * k, -1);
-    auto t4 = std::chrono::high_resolution_clock::now();
-    {
-        std::vector<std::thread> sthreads;
-        for (int t = 0; t < nthreads; ++t) {
-            int lo = (t * nq) / nthreads;
-            int hi = ((t + 1) * nq) / nthreads;
-            sthreads.emplace_back([&, lo, hi]() {
-                for (int qi = lo; qi < hi; ++qi) {
-                    auto r = index.searchKnn(queries.data() + static_cast<size_t>(qi) * dim, k);
-                    int j = k - 1;
-                    while (!r.empty() && j >= 0) {
-                        res8[qi * k + j] = static_cast<int>(r.top().second);
-                        r.pop();
-                        --j;
-                    }
-                }
-            });
-        }
-        for (auto& th : sthreads) th.join();
-    }
-    auto t5 = std::chrono::high_resolution_clock::now();
-    double ms8 = std::chrono::duration<double, std::milli>(t5 - t4).count();
-    long hwm_end = read_vmhwm_kib();
-    std::printf("8T Search: %.2f ms, %.0f QPS, Recall@10=%.4f, Peak VmHWM=%.1f MiB (%ld KiB)\n",
-                ms8, nq / (ms8 / 1000.0), calc_recall(res8, gt, nq, k), hwm_end / 1024.0, hwm_end);
+    run_1m_ef(index, queries, gt, nq, dim, k, nthreads, 64);
+    run_1m_ef(index, queries, gt, nq, dim, k, nthreads, 256);
 }
 
 static void bench_filtered() {
@@ -287,9 +304,13 @@ static void bench_filtered() {
         }
 
         std::vector<int> got(nq * k, -1);
+        std::vector<double> lats(nq, 0.0);
         auto ts = std::chrono::high_resolution_clock::now();
         for (int qi = 0; qi < nq; ++qi) {
+            auto qs_t = std::chrono::high_resolution_clock::now();
             auto r = index.searchKnn(queries.data() + static_cast<size_t>(qi) * dim, k, &filt);
+            auto qe_t = std::chrono::high_resolution_clock::now();
+            lats[qi] = std::chrono::duration<double, std::milli>(qe_t - qs_t).count();
             int j = k - 1;
             while (!r.empty() && j >= 0) {
                 got[qi * k + j] = static_cast<int>(r.top().second);
@@ -299,8 +320,8 @@ static void bench_filtered() {
         }
         auto te = std::chrono::high_resolution_clock::now();
         double ms = std::chrono::duration<double, std::milli>(te - ts).count();
-        std::printf("%s: %.2f ms, %.0f QPS, p50=%.3f ms, Recall@10=%.4f\n",
-                    labels[s], ms, nq / (ms / 1000.0), ms / nq, calc_recall(got, gt, nq, k));
+        std::printf("%s: %.2f ms, %.0f QPS, p50=%.3f ms, mean=%.3f ms, Recall@10=%.4f\n",
+                    labels[s], ms, nq / (ms / 1000.0), median_ms(lats), ms / nq, calc_recall(got, gt, nq, k));
     }
 }
 
