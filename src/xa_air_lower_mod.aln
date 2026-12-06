@@ -2803,7 +2803,7 @@
                    (xa-air-l-scan-top-loop tops fn-sigs0 defs-rev nil tfn))))
         (if (xa-air-err-p sr)
           sr
-          (xa-air-ok (xa-air-l-loop-opt-apply (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod) cmod)))))))
+          (xa-air-ok (xa-air-l-loop-opt-apply (xa-air-l-std-getor-apply (xa-air-l-sacc-apply (xa-air-l-bce-apply (xa-air-l-cw-apply (cdr sr) cmod tfn) cmod) cmod) cmod) cmod)))))))
 
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
 ;; up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.

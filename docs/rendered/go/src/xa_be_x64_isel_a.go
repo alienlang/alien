@@ -897,8 +897,25 @@ func xaBeX64EmitAluOvfCore(rrOp any, cc any, dRes any, dFlag any, matFlagP any, 
 	rRes := func() any { if (dg >= 0) { return dg }; return t0 }()
 	rFlg := func() any { if (alTruthy(matFlagP) && (fg >= 0)) { return fg }; return t0 }()
 	st0 := func() any { if alTruthy(needT0) { return xaBeX64Emit([]any{3, 5, tmp0, t0}, st) }; return st }()
+	bImm := func() any {
+		if ((rrOp == 37) &&
+			alEq(xaAirVOpTag(opB), alSym("imm-i")) &&
+			alTruthy(xaBeX64I32Fits(xaAirVOpArg1(opB)))) {
+			return xaAirVOpArg1(opB)
+		} else {
+			return nil
+		}
+	}()
 	st1 := func() any {
-		if ((bg == rRes) && (!(alEqual(aXloc, bXloc)))) {
+		if (!(bImm == nil)) {
+			if (ag >= 0) {
+				return xaBeX64Emit([]any{77, rRes, ag, bImm}, st0)
+			} else {
+				__th_1 := st0
+				__th_2 := xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, nil, dataMap, __th_1)
+				return xaBeX64Emit([]any{77, rRes, rRes, bImm}, __th_2)
+			}
+		} else if ((bg == rRes) && (!(alEqual(aXloc, bXloc)))) {
 			__th_1 := st0
 			__th_2 := xaBeX64Emit([]any{1, 11, bg}, __th_1)
 			__th_3 := xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, nil, dataMap, __th_2)
