@@ -1,0 +1,47 @@
+;;; Exact signs of finite binary64 dot products used by MILP certificates.
+(module exp.milp_exact
+  (import exp.stats_num :as n)
+  (export residual-sign)
+
+  ;; A signed integer significand times 2^exponent, including subnormals.
+  (struct Dyadic (value int) (exponent i64))
+
+  ;; Decode without rounding the coefficient or flushing subnormal bits.
+  (def- decode ((x f64)) -> Dyadic
+    (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+           (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
+           (low (fxand (bytes-u56-at b 0) 4503599627370495))
+           (m (if (fx= exp 0) low (fx+ low 4503599627370496))))
+      (make-dyadic (if (fx> (fxand top 32768) 0) (fx- 0 m) m) (if (fx= exp 0) -1074 (fx- exp 1075)))))
+
+  ;; Common small integral rows use fixnum-sized inputs with no byte conversion.
+  (def- exact ((x f64)) -> Dyadic
+    (if (f64< (n/abs x) 4503599627370496.0)
+      (let ((m (f64->int x))) (if (f64= (f64 m) x) (make-dyadic m 0) (decode x)))
+      (decode x)))
+
+  ;; Exponent gaps are at most that of a binary64 product; squaring bounds the work.
+  (def- power ((size i64) (base int) (result int)) -> int
+    (cond ((fx= size 0) result) ((fx= size 1) (* base result))
+      (t (power (fxshr size 1) (* base base) (if (fx= (fxand size 1) 0) result (* result base))))))
+
+  ;; Carries the exact scaled accumulator through one nonzero product.
+  (def- add ((a f64-vec) (x f64-vec) (off i64) (i i64) (sum int) (q i64) (m int) (e i64)) -> i64
+    (cond
+      ((= sum 0) (dot a x off i m e))
+      ((fx= e q) (dot a x off i (+ sum m) q))
+      ((fx< e q) (dot a x off i (+ (* sum (power (fx- q e) 2 1)) m) e))
+      (t (dot a x off i (+ sum (* m (power (fx- e q) 2 1))) q))))
+
+  ;; Skips all exact zero products and returns only the sign of the accumulation.
+  (def- dot ((a f64-vec) (x f64-vec) (off i64) (i i64) (sum int) (e i64)) -> i64
+    (if (fx= i (len x)) (cond ((> sum 0) 1) ((< sum 0) -1) (t 0))
+      (let ((ai (f64-vec-ref a (fx+ off i))) (xi (f64-vec-ref x i)))
+        (if (or (f64= ai 0.0) (f64= xi 0.0)) (dot a x off (fx+ i 1) sum e)
+          (let ((p (exact ai)) (q (exact xi)))
+            (add a x off (fx+ i 1) sum e (* (dyadic-value p) (dyadic-value q))
+              (fx+ (dyadic-exponent p) (dyadic-exponent q))))))))
+
+  ;; Checks A_i*x - rhs without FP underflow, overflow, or a feasibility tolerance.
+  (def residual-sign ((a f64-vec) (x f64-vec) (off i64) (rhs f64)) -> i64
+    (let ((q (exact rhs))) (dot a x off 0 (- 0 (dyadic-value q)) (dyadic-exponent q)))))
