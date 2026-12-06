@@ -22,13 +22,12 @@
 ;;; runs in any Alien program. No dynamic capability escapes: every callback is a typed lambda checked at its call site.
 
 (module exp.ml.serve_gpu
+  (import acr_http :as http)
   (import exp.str :as strx)
   (import exp.sh :as sh)
   (import exp.sjson :as sjson)
-  (import exp.ml.recsys :as rec)
   (import exp.ml.recsys_serve :as rs)
   (import exp.ml.serve_quant :as sq)
-  (import acr_http :as http)
   (export GpuModel make-gpumodel gpumodel-p gpumodel-version gpumodel-model-type gpumodel-engine
           gpumodel-cfg gpumodel-schema gpumodel-n-tasks gpumodel-seq-len gpumodel-owned gpumodel-tbe-hs
           gpumodel-buckets gpumodel-plans gpumodel-caps gpumodel-param-bytes
@@ -1635,6 +1634,18 @@
   ;; CLI: ACR HTTP server and load generator (binaries built with --acr)
   ;; ---------------------------------------------------------------------------
 
+  ;; Structural record views for acr_http server and client boundaries.
+  (type HttpReq
+    (record
+      (:method str)
+      (:path str)
+      (:body str)
+      (:headers :opt (? (map str any)))
+      &open))
+  (type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))
+  (type HttpClientResp (record (:status i64) (:body str) &open))
+  (type ServeOpts (record (:acceptors i64) (:max-body-bytes i64)))
+
   ;; Value after key in argv, else dflt.
   (def- flag ((argv (list str)) (key str) (dflt str)) -> str
     (cond
@@ -1745,8 +1756,10 @@
            (info (vec (gpumodel-schema m) (last-i64 (gpumodel-buckets m)) (gpumodel-n-tasks m) (gpumodel-version m)
                       (last-i64 (gpumodel-caps m))))
            (main (self))
-           (sv (xa-try (lambda () (http/acr-http-start (get op "port") (lambda ((req map)) -> map (route-req req ep info token main))
-                                                       (map ':acceptors 4 ':max-body-bytes 16777216)))))
+           ((opts ServeOpts) (map ':acceptors 4 ':max-body-bytes 16777216))
+           (sv (xa-try (lambda () (http/acr-http-start (get op "port")
+                                                       (lambda ((req map)) -> HttpResp (route-req req ep info token main))
+                                                       opts))))
            (srv (if (eq (at sv 0) 'ok) (at sv 1) nil))
            (pub (if (null srv) (vec 'err "listen failed") (xa-try (lambda () (publish-port! (get op "port-file") (http/acr-http-port srv))))))
            (ok (eq (at pub 0) 'ok)))
@@ -1767,14 +1780,14 @@
       (error (cat "port-file: cannot publish the port at " path))))
 
   ;; acr_http handler: the token-gated /v1/shutdown (a 200 signals main to stop), else sg-http-handle.
-  (def- route-req ((req map) (ep pid) (info (vec any)) (token str) (main pid)) -> map (!io !actors)
+  (def- route-req ((req HttpReq) (ep pid) (info (vec any)) (token str) (main pid)) -> HttpResp (!io !actors)
     (let* ((path (get req ':path))
            (shut (equal path "/v1/shutdown"))
            (r (if shut
                 (shutdown-route token (get req ':method) (req-header req "x-alien-shutdown-token"))
                 (sg-http-handle ep info (get req ':method) path (req-header req "content-type") (get req ':body)))))
       (if (and shut (fx= (at r 0) 200)) (send main (list 'shutdown)) nil)
-      (http/acr-http-response (at r 0) (map "content-type" (at r 1)) (at r 2))))
+      (map ':status (at r 0) ':headers (map "content-type" (at r 1)) ':body (at r 2))))
 
   ;; Asks the engine actor to free its model; returns the daemon's live handles afterwards (-1 after a 30 s timeout).
   (def- stop-engine! ((ep pid) (main pid)) -> i64 (!io !actors)
@@ -1782,9 +1795,9 @@
       (send ep (list 'stop main ref))
       (recv-match ((list 'stopped r n) :when (fx= r ref) n) ((:after 30000) -1))))
 
-  ;; Header value of an acr_http request ("" when absent).
-  (def- req-header ((req map) (name str)) -> str
-    (let ((h (if (has req ':headers) (get req ':headers) nil)))
+  ;; Header value of an acr_http request ("" when absent or non-string).
+  (def- req-header ((req HttpReq) (name str)) -> str
+    (let ((h (get req ':headers)))
       (if (and (mapp h) (has h name) (stringp (get h name))) (get h name) "")))
 
   ;; Load generator: --port P --path /v1/predict --ctype T --body-file F --n N --conc C [--shutdown-token-file F]
@@ -1832,16 +1845,21 @@
       (http/acr-http-pool-stop pool)
       r))
 
+  ;; Sends one pooled loopback HTTP request, returning a validated client response record or nil.
+  (def- client-pool-req ((pool (pid http/HttpPoolCmd)) (port i64) (method str) (path str)
+                         (hdrs (map str str)) (body str)) -> (? HttpClientResp) (!io !actors)
+    (http/acr-http-pool-request pool "127.0.0.1" port method path hdrs body 60000))
+
   ;; Tail loop of client-run.
-  (def- client-loop ((pool pid) (port i64) (method str) (path str) (hdrs (map str str)) (body str) (k i64) (lats (list i64))
-                     (oks i64) (st i64) (last str)) -> (list any) (!io !actors)
+  (def- client-loop ((pool (pid http/HttpPoolCmd)) (port i64) (method str) (path str) (hdrs (map str str)) (body str)
+                     (k i64) (lats (list i64)) (oks i64) (st i64) (last str)) -> (list any) (!io !actors)
     (if (fx<= k 0)
       (list lats oks st last)
       (let* ((t0 (sys-time-ns))
-             (resp (http/acr-http-pool-request pool "127.0.0.1" port method path hdrs body 60000))
+             (resp (client-pool-req pool port method path hdrs body))
              (lat (fx/ (fx- (sys-time-ns) t0) 1000))
-             (status (if (mapp resp) (get resp ':status) 0))
-             (rb (if (mapp resp) (get resp ':body) "")))
+             (status (if (null resp) 0 (get resp ':status)))
+             (rb (if (null resp) "" (get resp ':body))))
         (client-loop pool port method path hdrs body (fx- k 1) (cons lat lats) (if (fx= status 200) (fx+ oks 1) oks)
                      status rb))))
 

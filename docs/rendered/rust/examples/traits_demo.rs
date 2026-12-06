@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 26 fns, 1 structs | 2 effectful]
+// [Alien pure view (rust) | 35 fns, 1 structs | 2 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -255,12 +257,106 @@ fn roster() -> Vec<Score> {
     vec![make_score("mu", 30), make_score("alpha", 12), make_score("zeta", 30), make_score("beta", 7)]
 }
 
-/// One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+/// Structural record with an optional :note key, checked statically on map literals and updates.
+pub type ScoreRec = HashMap<Val, Val> /* record {:note?: String, :pts: i64, :tag: String} */;
+
+/// Multi-parameter conversion trait resolved at compile time from argument and expected types.
+// Alien trait Convert: statically monomorphized, zero runtime dispatch.
+pub trait Convert<B> {
+    fn convert(x: Self) -> B;
+}
+
+// Alien impl (Convert i64 str)
+impl Convert<String> for i64 {
+    fn convert(x: i64) -> String {
+        x.to_string()
+    }
+}
+
+// Alien impl (Convert score str)
+impl Convert<String> for Score {
+    fn convert(x: Score) -> String {
+        concat(score_tag(x), "=", score_pts(x).to_string())
+    }
+}
+
+/// Renders a ScoreRec structural record, including its optional :note when present.
+// local
+fn format_rec(x: ScoreRec) -> String {
+    let note = al_map_get_or(x, sym(":note"), "");
+    if (note == "") {
+        concat(x.get(sym(":tag")), ":", x.get(sym(":pts")).to_string())
+    } else {
+        concat(x.get(sym(":tag")), ":", x.get(sym(":pts")).to_string(), "[", note, "]")
+    }
+}
+
+/// Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
+// Alien trait Seq: statically monomorphized, zero runtime dispatch.
+pub trait Seq {
+    type Elem;
+    fn seq_head(xs: Self) -> Option<Self::Elem>;
+    fn seq_len(xs: Self) -> i64;
+}
+
+// Alien impl (Seq (list a))
+impl<A> Seq for Vec<A> {
+    type Elem = A;
+    fn seq_head(xs: Vec<A>) -> Option<A> {
+        if xs.is_none() {
+            None
+        } else {
+            head(xs)
+        }
+    }
+
+    fn seq_len(xs: Vec<A>) -> i64 {
+        xs.len()
+    }
+}
+
+// Alien impl (Seq str)
+impl Seq for String {
+    type Elem = i64;
+    fn seq_head(xs: String) -> Option<i64> {
+        if (xs.len() == 0) {
+            None
+        } else {
+            al_at(xs, 0)
+        }
+    }
+
+    fn seq_len(xs: String) -> i64 {
+        xs.len()
+    }
+}
+
+/// Returns the leading element of any Seq container, falling back to default d when empty.
+pub fn first_or<C>(xs: C, d: <C as Seq>::Elem) -> <C as Seq>::Elem where C: Seq + Clone {
+    let h = <C as Seq>::seq_head(xs.clone());
+    if h.is_none() {
+        d
+    } else {
+        h
+    }
+}
+
+/// Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record.
+pub fn with_tag(rec: HashMap<Val, Val> /* record {:tag: String} open */, tag: String) -> HashMap<Val, Val> /* record {:tag: String} open */ {
+    map_put(rec, sym(":tag"), tag)
+}
+
+/// One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
 pub fn main() -> Vec<String> {
     let clamped_i64: Vec<i64> = vec![clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)];
     let clamped_str: Vec<String> = vec![clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")];
     let clamped_score: Vec<Score> = vec![clamp(make_score("mu", 30), make_score("beta", 7), make_score("alpha", 12))];
-    let step = double_pts;
+    let rec0: ScoreRec = HashMap::from([(sym(":tag"), "omega"), (sym(":pts"), 42)]);
+    let rec1: ScoreRec = with_tag(map_put(rec0, sym(":note"), "top"), "prime");
+    let conv_n: String = <i64 as Convert<String>>::convert(42);
+    let conv_s: String = <Score as Convert<String>>::convert(make_score("omega", 42));
+    let lead: Score = first_or(merge_sort(roster()), make_score("none", 0));
+    let lead_byte = first_or("Alien".to_string().to_string(), 0);
     vec![
         render(merge_sort(nums())),
         render(merge_sort(fruits())),
@@ -268,7 +364,11 @@ pub fn main() -> Vec<String> {
         render(clamped_i64),
         render(clamped_str),
         render(clamped_score),
-        render(map_sorted(step, roster()))
+        render(map_sorted(double_pts, roster())),
+        concat(conv_n, "/", conv_s),
+        format_rec(rec1),
+        concat(show(lead), "/", (<Vec<Score> as Seq>::seq_len(roster())).to_string()),
+        concat("b0=", lead_byte.to_string(), "/len=", (<String as Seq>::seq_len("Alien".to_string())).to_string())
     ]
 }
 

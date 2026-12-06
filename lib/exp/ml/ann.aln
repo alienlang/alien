@@ -155,13 +155,9 @@
   (def- f32r ((x f64)) -> f64
     (num/f32-round x))
 
-  ;; Builds a list of n f64 zeros.
-  (def- zeros-loop ((n i64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) acc (zeros-loop (fx- n 1) (cons 0.0 acc))))
-
   ;; Allocates a fresh unique f64-vec of n zeros.
   (def- f64-zeros ((n i64)) -> !f64-vec
-    (f64-vec-from-list (zeros-loop n nil)))
+    (f64-vec-make n 0.0))
 
   ;; Advances the MINSTD (Park-Miller, a = 48271) generator used for k-means init.
   (def ann-minstd-next ((s i64)) -> i64
@@ -199,11 +195,26 @@
     (let ((s (if (eq metric 'l2) raw (num/f64-neg raw))))
       (if (num/f64-nan-p s) (num/f64-inf) s)))
 
+  ;; Zero-offset SEQ-order squared L2 loop called only by ann-dist-n so -O2 elides both bounds checks.
+  (def- seq-l2-n-loop ((a f32-vec) (b f32-vec) (j i64) (acc f64)) -> f64
+    (if (fx< j (len a))
+      (let* ((tv (f32r (f64- (f32-vec-ref a j) (f32-vec-ref b j))))
+             (sq (f32r (f64* tv tv))))
+        (seq-l2-n-loop a b (fx+ j 1) (f32r (f64+ acc sq))))
+      acc))
+
+  ;; Zero-offset SEQ-order dot product loop called only by ann-dist-n so -O2 elides both bounds checks.
+  (def- seq-ip-n-loop ((a f32-vec) (b f32-vec) (j i64) (acc f64)) -> f64
+    (if (fx< j (len a))
+      (let ((pr (f32r (f64* (f32-vec-ref a j) (f32-vec-ref b j)))))
+        (seq-ip-n-loop a b (fx+ j 1) (f32r (f64+ acc pr))))
+      acc))
+
   ;; Bit-exact SEQ-order raw distance between two equal-length vectors (squared L2 or dot).
   (def (ann-dist-n N) ((metric AnnMetric) (a (f32-vec N)) (b (f32-vec N))) -> f64
     (case metric
-      ((l2) (seq-l2-loop a 0 b 0 0 (len a) 0.0))
-      ((ip) (seq-ip-loop a 0 b 0 0 (len a) 0.0))))
+      ((l2) (seq-l2-n-loop a b 0 0.0))
+      ((ip) (seq-ip-n-loop a b 0 0.0))))
 
   ;; Minimized search score between two equal-length vectors, identical to ann-raw-score of ann-dist-n.
   (def (ann-score-n N) ((metric AnnMetric) (a (f32-vec N)) (b (f32-vec N))) -> f64
