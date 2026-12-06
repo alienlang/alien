@@ -2976,6 +2976,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_tsdb_regress_test.aln",
 		"tests/exp_search_test.aln",
 		"tests/exp_search_hostile_test.aln",
+		"tests/exp_geo_test.aln",
+		"tests/exp_geo_hostile_test.aln",
+		"tests/exp_geo_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3653,6 +3656,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-search-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"search"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-geo-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"geo"}),
 			envS,
 			wd,
 			nil,
