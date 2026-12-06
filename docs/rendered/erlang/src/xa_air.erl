@@ -1057,7 +1057,8 @@ xa_tgt_lookup(RawName) ->
                     ];
                     false -> case ((S =:= "aarch64-apple-darwin") orelse
                         (S =:= "arm64-apple-darwin") orelse
-                        (S =:= "arm64-macos")) of
+                        (S =:= "arm64-macos") orelse
+                        (S =:= "aarch64-darwin")) of
                         true -> [
                             "aarch64-apple-darwin",
                             "aarch64",
@@ -1090,7 +1091,10 @@ xa_tgt_lookup(RawName) ->
                                     xa_tgt_cap_deny_ios(),
                                     ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
                                 ];
-                                false -> case ((S =:= "aarch64-linux-android") orelse (S =:= "arm64-android") orelse (S =:= "android-arm64")) of
+                                false -> case ((S =:= "aarch64-linux-android") orelse
+                                    (S =:= "aarch64-android") orelse
+                                    (S =:= "arm64-android") orelse
+                                    (S =:= "android-arm64")) of
                                     true -> [
                                         "aarch64-linux-android",
                                         "aarch64",

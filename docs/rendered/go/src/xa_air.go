@@ -1039,7 +1039,8 @@ func xaTgtLookup(rawName any) any {
 			}
 		} else if (alEqual(s, "aarch64-apple-darwin") ||
 			alEqual(s, "arm64-apple-darwin") ||
-			alEqual(s, "arm64-macos")) {
+			alEqual(s, "arm64-macos") ||
+			alEqual(s, "aarch64-darwin")) {
 			return []any{
 				"aarch64-apple-darwin",
 				"aarch64",
@@ -1073,6 +1074,7 @@ func xaTgtLookup(rawName any) any {
 				[]any{"aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"},
 			}
 		} else if (alEqual(s, "aarch64-linux-android") ||
+			alEqual(s, "aarch64-android") ||
 			alEqual(s, "arm64-android") ||
 			alEqual(s, "android-arm64")) {
 			return []any{
