@@ -14142,6 +14142,22 @@
              (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
         (cons lbl st1)))))
 
+;; Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+;; omit safepoint flags and avoid forcing counted GC frames.
+(def xa-air-ffi-nogc-p (nm)
+  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
+      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
+      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
+      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
+      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
+      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
+      (equal nm "rt_ffi_parse_f64_to")
+      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
+      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
+
 
 ;;; xa_air_fmt.aln: AIR S-expression parser and canonical printer (Stage-0)
 
@@ -132750,21 +132766,9 @@ oF U2 ^ !oF0 xA8w
                (equal rt-name "rt_b_xa_jit_sandbox_isolated")))
       (else nil))))
 
-;; Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-;; do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+;; Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 (def- xa-be-x64-ffi-nogc-p (nm)
-  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
-      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
-      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
-      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
-      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
-      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
-      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
-      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
-      (equal nm "rt_ffi_parse_f64_to")
-      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
-      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
-      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
+  (or (xa-air-ffi-nogc-p nm)
       (equal nm "rt_ffi_bmi2_probe") (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
@@ -165061,25 +165065,9 @@ oF U2 ^ !oF0 xA8w
     (28 (equal rt-name "rt_b_xa_jit_sandbox_isolated"))
     (else nil)))
 
-;; Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
-;; omit safepoint flags and avoid forcing counted GC frames.
-(def- xa-be-a64-ffi-nogc-p (nm)
-  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
-      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
-      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
-      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
-      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
-      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
-      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
-      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
-      (equal nm "rt_ffi_parse_f64_to")
-      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
-      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
-      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
-
 ;; Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 (def xa-be-a64-rt-nogc-p ((rt-name str)) -> bool
-  (if (or (xa-word-rt-nogc-p rt-name) (xa-be-a64-ffi-nogc-p rt-name)) t (case (len rt-name)
+  (if (or (xa-word-rt-nogc-p rt-name) (xa-air-ffi-nogc-p rt-name)) t (case (len rt-name)
     (6 (equal rt-name "rt_cmp"))
     (7 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_lt") (equal rt-name "rt_b_gt")
            (equal rt-name "rt_b_le") (equal rt-name "rt_b_ge")))
@@ -187087,6 +187075,8 @@ oF U2 ^ !oF0 xA8w
                 (xa-be-a64-rt-nogc-p "rt_big_cmp_abs")
                 (xa-be-a64-rt-nogc-p "rt_el_core")
                 (xa-be-a64-rt-nogc-p "rt_ryu_ent_mv")
+                (xa-be-a64-rt-nogc-p "rt_ffi_read_i64_fx")
+                (xa-be-a64-rt-nogc-p "rt_ffi_read_leb128_to")
                 (not (xa-be-a64-rt-nogc-p "rt_b_int"))
                 (not (xa-be-a64-rt-nogc-p "rt_b_f64_to_int"))
                 (not (xa-be-a64-rt-nogc-p "rt_b_string_to_number"))
