@@ -21,6 +21,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
   - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
+  - [IEEE-754 Bit Casts (`2`)](#ieee-754-bit-casts-2)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
   - [Packed 32-Wide AVX2 `u8-vec` (`9`)](#packed-32-wide-avx2-u8-vec-9)
@@ -354,15 +355,15 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64`](../src/xa_air_rt_w1_num.aln#L782) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1283)). |
-| [`f64->int`](../src/xa_air_rt_w1_num.aln#L751) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
-| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1054) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1834)). |
-| [`f64p`](../src/xa_air_rt_w1_num.aln#L738) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
+| [`f64`](../src/xa_air_rt_w1_num.aln#L783) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1284)). |
+| [`f64->int`](../src/xa_air_rt_w1_num.aln#L752) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
+| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1055) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1892)). |
+| [`f64p`](../src/xa_air_rt_w1_num.aln#L739) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
 | [`f64+`](../src/xa_air_lower.aln#L1794) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
 | [`f64-`](../src/xa_air_lower.aln#L1795) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
 | [`f64*`](../src/xa_air_lower.aln#L1796) | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
 | [`f64/`](../src/xa_air_lower.aln#L1797) | `(f64/ a b)` | `pure` | IEEE-754 division. |
-| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L746) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
+| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L747) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
 | [`f64<`](../src/xa_air_lower.aln#L1799) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
 | [`f64>`](../src/xa_air_lower.aln#L1800) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
 | [`f64=`](../src/xa_air_lower.aln#L1801) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
@@ -397,6 +398,15 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 > - `f64-vec` ops reject non-`f64-vec` inputs, and string ops reject `f64-vec` values.
 > - `f64-vec-dot` and `f64-vec-sum` can differ in the last bits between CPUs with AVX2+FMA3 vs. the SSE2 fallback due to lane summation order and FMA fusing (on CPUs with FMA, x86-64 and AArch64 results match bit-for-bit).
 > - `--lean` / `--verify` fails closed (`unmodeled op`) on `f64-vecp` and all `f64-vec-*` operations.
+
+### IEEE-754 Bit Casts (`2`)
+
+`f64->bits` and `bits->f64` convert between an `f64` and its exact 64-bit IEEE-754 bit pattern, read as an unsigned integer in `[0, 2^64 - 1]`: a fixnum below `2^60` and an exact BigInt from `2^60` up, which covers every negative double and every double of magnitude `2^-767` or more (`(f64->bits 1.0)` is the BigInt `4607182418800017408`, static type `int`). The two are inverse bijections over all `2^64` patterns: signed zeros (`(f64->bits -0.0)` is `9223372036854775808`), subnormals, infinities and quiet, signaling and negative NaN payloads round-trip bit for bit. Both are pure (`--caps none`). `f64->bits` raises `expected an f64 value, got <type>` for anything but an `f64`, integers included; `bits->f64` raises `Expected integer` for anything but an exact integer and `bits->f64 expects an integer from 0 to 18446744073709551615` below `0` or from `2^64` up. `-O1` and `-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`, no call): `f64->bits` of an `f64`, boxed or computed unboxed, tags a pattern below `2^60` in place and calls the runtime only to allocate the BigInt of a larger pattern, and `bits->f64` reads a non-negative fixnum or a canonical two-limb BigInt directly and hands an `f64` consumer (`f64+`, `f64-vec-set`, ...) the double unboxed. [`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln) times them against the `exp.tsdb_gorilla` decomposition and the `strbuf-push-f64!` and `bytes-u64` round trips they replace. `alien-lean` and `alien-verify` reject both in call and in value position (no Lean model yet).
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| [`f64->bits`](../src/xa_air_rt_w1_num.aln#L1757) | `(f64->bits x)` | `pure` | The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`. |
+| [`bits->f64`](../src/xa_air_rt_w1_num.aln#L1770) | `(bits->f64 u)` | `pure` | The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`. |
 
 ### Packed 8-Wide AVX2 `f32-vec` (`10`)
 

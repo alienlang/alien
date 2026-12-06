@@ -679,7 +679,20 @@ xa_xao_run_base_waves(Forms, BaseMset, StartId, PassNum, AllowPre, Left) ->
                         true -> xa_xao_before_sep_macs(Forms, nil);
                         false -> nil
                     end,
-                    CrMacs = xa_umac_compile_ready(Ready, 0, nil, nil, nil, nil, Privmap, Hasauth, Authcounts, PreMset, nil),
+                    CrMacs = xa_umac_compile_ready(
+                        Ready,
+                        0,
+                        nil,
+                        nil,
+                        nil,
+                        nil,
+                        Privmap,
+                        Hasauth,
+                        Authcounts,
+                        PreMset,
+                        nil,
+                        xa_umac_mres_table(Forms, Ready, PreMset)
+                    ),
                     MacFns = al_car(CrMacs),
                     Forms2 = case al_truthy(Hasauth) of
                         true -> xa_mod_update_privmeta(Forms, al_cdr(CrMacs), nil);

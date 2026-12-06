@@ -559,7 +559,8 @@ pub fn xa_xao_run_base_waves(forms: Val, base_mset: Val, start_id: Val, pass_num
                 hasauth,
                 authcounts,
                 pre_mset,
-                None
+                None,
+                xa_umac_mres_table(forms, ready, pre_mset)
             );
             let mac_fns = head(cr_macs);
             let forms2 = (if al_truthy(&(hasauth)) { xa_mod_update_privmeta(forms, tail(cr_macs), None) } else { forms });

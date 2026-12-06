@@ -801,68 +801,26 @@ export function xaireF64Ldexp(x: number, k: bigint): number {
   }
 }
 
-/** Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64. */
+/**
+ * Decodes a raw 64-bit IEEE-754 bit pattern (wrapped to [0, 2^64 - 1]) into the f64 with exactly those bits, NaN
+ * payloads included, as AIR-L `l.bitcast` does on hardware.
+ */
 export function xaireBitsToF64(u64: unknown): number {
-  const u = xaireUwrap(u64, 64n);
-  const sign = al_div(u, xaireI64Half());
-  const rem1 = al_mod(u, xaireI64Half());
-  const p52 = 4503599627370496n;
-  const exp = al_div(rem1, p52);
-  const frac = al_mod(rem1, p52);
-  const mag = ((exp === 2047n) ? ((frac === 0n) ? xaireF64Inf() : xaireF64Nan()) : ((exp === 0n) ? ((frac === 0n) ? f64(0n) : xaireF64Ldexp(f64(frac), -1074n)) : xaireF64Ldexp(f64((p52 + frac)), (exp - 1075n))));
-  if (al_truthy(xaireF64NanP(mag))) {
-    return mag;
-  } else if ((sign === 1n)) {
-    return (mag * f64(-1n));
-  } else {
-    return mag;
-  }
+  return bitsToF64(xaireUwrap(u64, 64n));
 }
 
-/** Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent. */
-export function xaireF64ScaleStep(ax: number, e: bigint, lo: number, hi: number): [number, bigint] {
-  if ((ax < lo)) {
-    return xaireF64ScaleStep((ax * f64(2n)), (e - 1n), lo, hi);
-  } else if ((!(ax < hi))) {
-    return xaireF64ScaleStep((ax / f64(2n)), (e + 1n), lo, hi);
-  } else {
-    return cons(ax, e);
-  }
+/**
+ * Returns its argument with no static type, so the bit pattern below stays untyped like the field arithmetic its
+ * callers do on it (each extracts fixnum-sized fields from the 64-bit word).
+ */
+// local
+function xaireUntyped(v: unknown): unknown {
+  return v;
 }
 
-/** Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0). */
+/** Encodes an f64 into its exact unsigned 64-bit IEEE-754 bit pattern (signed zeros and NaN payloads included). */
 export function xaireF64ToBits(x: number): unknown {
-  if (al_truthy(xaireF64NanP(x))) {
-    return 9221120237041090560n;
-  } else if ((x === xaireF64Inf())) {
-    return 9218868437227405312n;
-  } else if ((x === xaireF64Ninf())) {
-    return 18442240474082181120n;
-  } else if ((x === f64(0n))) {
-    if (al_truthy(xaireF64NegZeroP(x))) {
-      return xaireI64Half();
-    } else {
-      return 0n;
-    }
-  } else {
-    const sign = ((x < f64(0n)) ? 1n : 0n);
-    const ax = ((sign === 1n) ? (x * f64(-1n)) : x);
-    const p52 = 4503599627370496n;
-    const minNorm = xaireF64Ldexp(f64(1n), -1022n);
-    const signBit = (sign * xaireI64Half());
-    if ((ax < minNorm)) {
-      const frac = f64ToInt(xaireF64Ldexp(ax, 1074n));
-      return (signBit + frac);
-    } else {
-      const lo = f64(p52);
-      const hi = f64((p52 * 2n));
-      const sc = xaireF64ScaleStep(ax, 1075n, lo, hi);
-      const mant = f64ToInt(head(sc));
-      const exp = tail(sc);
-      const frac = (mant - p52);
-      return (signBit + ((exp * p52) + frac));
-    }
-  }
+  return xaireUntyped(f64ToBits(x));
 }
 
 /** Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation. */

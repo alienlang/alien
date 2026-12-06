@@ -769,6 +769,8 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_chacha20_poly1305_open", 4},
 			[]any{"strbuf_push_f64", 2},
 			[]any{"strbuf_push_f32", 2},
+			[]any{"f64_to_bits", 1},
+			[]any{"bits_to_f64", 1},
 		},
 		m3,
 	)

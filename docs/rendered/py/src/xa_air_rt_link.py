@@ -660,7 +660,9 @@ def xa_air_rt_bclo_table():
         ["bytes_chacha20_poly1305_seal", 4],
         ["bytes_chacha20_poly1305_open", 4],
         ["strbuf_push_f64", 2],
-        ["strbuf_push_f32", 2]
+        ["strbuf_push_f32", 2],
+        ["f64_to_bits", 1],
+        ["bits_to_f64", 1]
     ], m3)
     return m4
 
