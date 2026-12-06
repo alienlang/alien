@@ -372,7 +372,8 @@
       ((Call req to)
        (let* ((x (dispatch s req)) (_ (send to (cdr x)))) (loop-router (car x))))
       ((Copied installed) (loop-router (start-prune (advance-split s installed))))
-      ((Pruned ok) (loop-router (state-with-phase (state-with-split s nil) (if ok 'Idle 'PruneFailed))))))
+      ((Pruned ok) (loop-router (state-with-phase (state-with-split s nil) (if ok 'Idle 'PruneFailed))))
+      ((RaftEnvelope _ _) (loop-router s))))
 
   ;; Start a cluster over a fresh caller-owned Raft group. The same owner must stop the groups.
   (def elastic-start ((lo i64) (hi i64) (g raft/RaftCluster)) -> (res/Result ElasticCluster str) (!actors !io)

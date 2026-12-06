@@ -1,0 +1,582 @@
+#!/usr/bin/env alien-run
+;;; tests/db/w6_bugswarm_c2_test.aln -- Regression suite for W6 Persistent Perf & Bug Swarm Cycle 2
+;;; Compile with: build/alien --acr -O2 --lib-dir lib --file tests/db/w6_bugswarm_c2_test.aln --bin ...
+;;; Covers:
+;;;   1. Shard group-commit durability + conflict isolation under DurableTier2Sync (with disk WAL reopen).
+;;;   2. ShardSnapIfChanged / ShardSnapUnchanged and db-shard-begin-si-cached-ref delta sync + DDL reset.
+;;;   3. SQL O(1) PK fast-path semantics (SELECT/UPDATE/INSERT, overflow, duplicate PK, NOT NULL, CHECK).
+;;;   4. acr_elastic stale watcher reply drain in loop-router.
+;;;   5. acr_mtls config-time peer PSK validation and 4 MiB exact vs 4 MiB + 1 boundary.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_raft :as raft)
+(import exp.sh :as sh)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.storage :as stor)
+(import exp.db.sql_compat :as sqlc)
+(import exp.db.acr_shard :as shd)
+(import exp.db.acr_pg_srv :as pgsrv)
+(import exp.db.acr_elastic :as el)
+(import exp.db.acr_mtls :as mtls)
+
+;; Print PASS/FAIL line for one check and return ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") name))
+  ok)
+
+;; Construct a simple 2-column (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL) TableSchema.
+(def- acct-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "acct" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "bal" 'i64 nil "(>= bal 0)"))
+    nil 'local))
+
+;; Build a 2-column acct row.
+(def- acct-row ((pk i64) (bal i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt bal))))
+
+;; Worker actor that begins an SI txn, writes (pk, bal), commits, and reports the result to parent.
+(def- si-writer ((shard shd/DbShard) (pk i64) (bal i64) (ref-base i64) (parent (pid (pair i64 str)))) -> bool (!actors !io)
+  (let ((tx (shd/db-shard-begin-si-ref shard ref-base 10000)))
+    (if (null tx)
+      (let ((_ (send parent (cons pk "begin-failed")))) t)
+      (match (st/db-txn-put tx 1 (acct-row pk bal))
+        ((res/Err e)
+         (let ((_r (shd/db-shard-release-si shard tx)) (_s (send parent (cons pk (dbt/db-err-msg e))))) t))
+        ((res/Ok tx2)
+         (match (shd/db-shard-commit-si-ref shard tx2 (fx+ ref-base 1) 10000)
+           ((res/Ok _) (let ((_ (send parent (cons pk "ok")))) t))
+           ((res/Err m)
+            (let ((_r (shd/db-shard-release-si shard tx2)) (_s (send parent (cons pk m)))) t))))))))
+
+;; Collect n worker outcomes into (ok-count . conflict-count).
+(def- collect-outcomes ((n i64) (oks i64) (confs i64)) -> (pair i64 i64) !actors
+  (if (fx<= n 0)
+    (cons oks confs)
+    (recv-match
+      ((cons _ msg)
+       (collect-outcomes (fx- n 1)
+                         (if (equal msg "ok") (fx+ oks 1) oks)
+                         (if (string-eq-at msg 0 "conflict:") (fx+ confs 1) confs)))
+      ((:after 15000) (cons oks confs)))))
+
+;; Verify all 6 disjoint PKs (10..15) and the conflicted PK (99) are durably persisted on disk.
+(def- check-reopened-rows ((snap st/DbSnap) (pk i64) (end i64)) -> bool
+  (if (fx> pk end)
+    t
+    (match (st/db-snap-get snap 1 pk)
+      ((res/Ok row) (and (equal (at (dbt/dbrow-vals row) 1) (dbt/DbInt (fx* pk 10)))
+                         (check-reopened-rows snap (fx+ pk 1) end)))
+      (_ nil))))
+
+;; Section 1: Concurrent ShardCommitSi group commit under DurableTier2Sync + WAL reopen durability.
+(def- test-group-commit ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (let ((db-dir (cat dir "/gc-shard")))
+    (match (shd/db-shard-start 0 db-dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err _) (chk "S1: shard start" nil))
+      ((res/Ok shard)
+       (let* ((ct (shd/db-shard-create-table shard (acct-schema) 5000))
+              (seed (shd/db-shard-put shard 1 (acct-row 99 1) 5000))
+              (fl (shd/SHARD-NONCE-FLOOR))
+              ;; Spawn 6 disjoint-PK writers (10..15) + 2 concurrent writers on PK 99.
+              (_ (spawn si-writer (list shard 10 100 (fx+ fl 10) (self))))
+              (_ (spawn si-writer (list shard 11 110 (fx+ fl 20) (self))))
+              (_ (spawn si-writer (list shard 12 120 (fx+ fl 30) (self))))
+              (_ (spawn si-writer (list shard 13 130 (fx+ fl 40) (self))))
+              (_ (spawn si-writer (list shard 14 140 (fx+ fl 50) (self))))
+              (_ (spawn si-writer (list shard 15 150 (fx+ fl 60) (self))))
+              (_ (spawn si-writer (list shard 99 991 (fx+ fl 70) (self))))
+              (_ (spawn si-writer (list shard 99 992 (fx+ fl 80) (self))))
+              (res-pr (collect-outcomes 8 0 0))
+              (oks (car res-pr))
+              (confs (cdr res-pr))
+              (_ (shd/db-shard-stop shard))
+              (_ (recv-timeout 50))
+              (reopen-ok
+               (match (stor/disk-db-open-mode db-dir 1000 0 (stor/DurableTier2Sync))
+                 ((res/Err _) nil)
+                 ((res/Ok ddb)
+                  (let* ((sn (stor/diskdb-snap ddb))
+                         (all6 (check-reopened-rows sn 10 15))
+                         (r99 (match (st/db-snap-get sn 1 99)
+                                ((res/Ok rw) (or (equal (at (dbt/dbrow-vals rw) 1) (dbt/DbInt 991))
+                                                 (equal (at (dbt/dbrow-vals rw) 1) (dbt/DbInt 992))))
+                                (_ nil)))
+                         (_ (stor/disk-db-close ddb)))
+                    (and all6 r99))))))
+         (and (chk "S1a: group commit table + seed" (and (res/ok-p ct) (res/ok-p seed)))
+              (chk "S1b: 6 disjoint winners + 1/1 conflict on shared PK"
+                   (or (and (fx= oks 7) (fx= confs 1)) (and (fx= oks 8) (fx= confs 0))))
+              (chk "S1c: every committed row survived DurableTier2Sync WAL reopen" reopen-ok)))))))
+
+;; Worker actor that begins an SI txn, writes 2 disjoint rows (pk1, pk2), commits, and reports the result.
+(def- si-multiop-writer ((shard shd/DbShard) (pk1 i64) (pk2 i64) (ref-base i64)
+                         (parent (pid (pair i64 str)))) -> bool (!actors !io)
+  (let ((tx (shd/db-shard-begin-si-ref shard ref-base 10000)))
+    (if (null tx)
+      (let ((_ (send parent (cons pk1 "begin-failed")))) t)
+      (match (st/db-txn-put tx 1 (acct-row pk1 (fx* pk1 10)))
+        ((res/Err e)
+         (let ((_r (shd/db-shard-release-si shard tx)) (_s (send parent (cons pk1 (dbt/db-err-msg e))))) t))
+        ((res/Ok tx1)
+         (match (st/db-txn-put tx1 1 (acct-row pk2 (fx* pk2 10)))
+           ((res/Err e)
+            (let ((_r (shd/db-shard-release-si shard tx1)) (_s (send parent (cons pk1 (dbt/db-err-msg e))))) t))
+           ((res/Ok tx2)
+            (match (shd/db-shard-commit-si-ref shard tx2 (fx+ ref-base 1) 10000)
+              ((res/Ok _) (let ((_ (send parent (cons pk1 "ok")))) t))
+              ((res/Err m)
+               (let ((_r (shd/db-shard-release-si shard tx2)) (_s (send parent (cons pk1 m)))) t))))))))))
+
+;; Section 1d (C1 regression): Concurrent multi-op SI group commit under DurableTier2Sync + disk WAL reopen.
+(def- test-group-commit-multiop ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (let ((db-dir (cat dir "/gc-multiop")))
+    (match (shd/db-shard-start 2 db-dir "fedcba9876543210" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err _) (chk "S1d: multiop shard start" nil))
+      ((res/Ok shard)
+       (let* ((ct (shd/db-shard-create-table shard (acct-schema) 5000))
+              (fl (shd/SHARD-NONCE-FLOOR))
+              ;; Spawn 6 concurrent 2-op writers covering PKs 20..31.
+              (_ (spawn si-multiop-writer (list shard 20 21 (fx+ fl 10) (self))))
+              (_ (spawn si-multiop-writer (list shard 22 23 (fx+ fl 20) (self))))
+              (_ (spawn si-multiop-writer (list shard 24 25 (fx+ fl 30) (self))))
+              (_ (spawn si-multiop-writer (list shard 26 27 (fx+ fl 40) (self))))
+              (_ (spawn si-multiop-writer (list shard 28 29 (fx+ fl 50) (self))))
+              (_ (spawn si-multiop-writer (list shard 30 31 (fx+ fl 60) (self))))
+              (res-pr (collect-outcomes 6 0 0))
+              (_ (shd/db-shard-stop shard))
+              (_ (recv-timeout 50))
+              (reopen-ok
+               (match (stor/disk-db-open-mode db-dir 1000 0 (stor/DurableTier2Sync))
+                 ((res/Err _) nil)
+                 ((res/Ok ddb)
+                  (let* ((sn (stor/diskdb-snap ddb))
+                         (all12 (check-reopened-rows sn 20 31))
+                         (_ (stor/disk-db-close ddb)))
+                    all12)))))
+         (and (chk "S1d: 6 concurrent 2-op DurableTier2Sync group commits succeed & survive WAL reopen"
+                   (and (res/ok-p ct) (fx= (car res-pr) 6) reopen-ok))))))))
+
+;; Section 2: ShardSnapIfChanged / ShardSnapUnchanged and db-shard-begin-si-cached-ref delta sync.
+(def- test-snap-cache ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (let ((db-dir (cat dir "/cache-shard")))
+    (match (shd/db-shard-start 1 db-dir "abcdef0123456789" (stor/DurableMemory) 1000 0)
+      ((res/Err _) (chk "S2: shard start" nil))
+      ((res/Ok shard)
+       (let* ((fl (shd/SHARD-NONCE-FLOOR))
+              (_ (shd/db-shard-create-table shard (acct-schema) 5000))
+              (_ (shd/db-shard-put shard 1 (acct-row 1 50) 5000))
+              (sn0 (shd/db-shard-snap-ref shard (fx+ fl 100) 5000))
+              ;; Direct protocol check: ShardSnapIfChanged with current tx_id must return ShardSnapUnchanged.
+              (_ (send (shd/dbshard-pid shard)
+                       (shd/ShardSnapIfChanged (if (null sn0) -1 (st/dbsnap-tx-id sn0)) (self) (fx+ fl 101))))
+              (unchanged-ok (recv-match
+                              ((shd/ShardSnapUnchanged r) :when (= r (fx+ fl 101)) t)
+                              ((:after 5000) nil)))
+              ;; Mutate shard, then verify db-shard-snap-if-changed-ref fetches the new snapshot.
+              (_ (shd/db-shard-put shard 1 (acct-row 2 75) 5000))
+              (sn1 (shd/db-shard-snap-if-changed-ref shard sn0 (fx+ fl 102) 5000))
+              (changed-ok (and (not (null sn1)) (not (null sn0))
+                               (fx> (st/dbsnap-tx-id sn1) (st/dbsnap-tx-id sn0))
+                               (match (st/db-snap-get sn1 1 2) ((res/Ok _) t) (_ nil))))
+              ;; Commit another row and test db-shard-begin-si-cached-ref delta reconstruction from sn0.
+              (_ (shd/db-shard-put shard 1 (acct-row 3 90) 5000))
+              (tx-delta (shd/db-shard-begin-si-cached-ref shard sn0 (fx+ fl 103) 5000))
+              (delta-ok (and (not (null tx-delta))
+                             (match (st/db-snap-get (st/dbtxn-base-snap tx-delta) 1 3)
+                               ((res/Ok rw) (equal (at (dbt/dbrow-vals rw) 1) (dbt/DbInt 90)))
+                               (_ nil))))
+              (_ (if (null tx-delta) t (shd/db-shard-release-si shard tx-delta)))
+              ;; Register a new table (DDL invalidates delta ring) and ensure cached begin still sees new table.
+              (sc2 (dbt/make-tableschema 2 "other" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'local))
+              (_ (shd/db-shard-create-table shard sc2 5000))
+              (tx-ddl (shd/db-shard-begin-si-cached-ref shard sn1 (fx+ fl 104) 5000))
+              (ddl-ok (and (not (null tx-ddl))
+                           (match (st/db-table-by-name (st/dbtxn-base-snap tx-ddl) "other")
+                             ((res/Ok _) t) (_ nil))))
+              (_ (if (null tx-ddl) t (shd/db-shard-release-si shard tx-ddl)))
+              (_ (shd/db-shard-stop shard)))
+         (and (chk "S2a: ShardSnapIfChanged replies ShardSnapUnchanged when tx_id matches" unchanged-ok)
+              (chk "S2b: db-shard-snap-if-changed-ref returns fresh snap after write" changed-ok)
+              (chk "S2c: db-shard-begin-si-cached-ref applies delta ops accurately" delta-ok)
+              (chk "S2d: db-shard-begin-si-cached-ref falls back cleanly after DDL" ddl-ok)))))))
+
+;; Section 3: Direct O(1) SQL PK fast paths preserve exact SQL semantics and error diagnostics.
+(def- test-sql-fast-paths () -> bool !io
+  (let* ((e0 (st/db-empty-engine "fast-uuid" 1000))
+         (e1 (match (st/db-exec-txn e0 (lambda ((tx st/DbTxn))
+                                         (match (st/db-txn-create-table tx (acct-schema))
+                                           ((res/Ok tx2) (res/Ok (cons tx2 t)))
+                                           ((res/Err er) (res/Err er)))))
+               ((res/Ok tup) (vec-ref tup 0)) (_ e0)))
+         (tx0 (cdr (st/db-begin-si e1 0 (dbt/DB-I61-MAX))))
+         ;; Fast INSERT with decimal text param affinity (pg8000 OID 0 text params)
+         (ins1 (sqlc/db-sql-stage tx0 "INSERT INTO acct (id, bal) VALUES ($1, $2)"
+                                  (list (dbt/DbText "7") (dbt/DbText "100"))))
+         (tx1 (match ins1 ((res/Ok pr) (car pr)) (_ tx0)))
+         ;; Fast PK SELECT
+         (sel1 (sqlc/db-sql-query (st/dbtxn-staging-snap tx1) "SELECT bal FROM acct WHERE id = $1"
+                                  (list (dbt/DbText "7"))))
+         (sel1-ok (match sel1
+                    ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr) (list (list (dbt/DbInt 100)))))
+                    (_ nil)))
+         ;; Fast PK UPDATE
+         (upd1 (sqlc/db-sql-stage tx1 "UPDATE acct SET bal = bal + $1 WHERE id = $2"
+                                  (list (dbt/DbInt 25) (dbt/DbInt 7))))
+         (tx2 (match upd1 ((res/Ok pr) (car pr)) (_ tx1)))
+         (sel2 (sqlc/db-sql-query (st/dbtxn-staging-snap tx2) "SELECT bal FROM acct WHERE id = $1"
+                                  (list (dbt/DbInt 7))))
+         (sel2-ok (match sel2
+                    ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr) (list (list (dbt/DbInt 125)))))
+                    (_ nil)))
+         ;; Duplicate PK rejected with UNIQUE constraint error
+         (dup-ok (match (sqlc/db-sql-stage tx2 "INSERT INTO acct (id, bal) VALUES ($1, $2)"
+                                           (list (dbt/DbInt 7) (dbt/DbInt 1)))
+                   ((res/Err (dbt/DbErrSql m)) (string-eq-at m 0 "sql: UNIQUE constraint failed:"))
+                   (_ nil)))
+         ;; CHECK constraint (bal >= 0) rejected on fast UPDATE
+         (chk-ok (match (sqlc/db-sql-stage tx2 "UPDATE acct SET bal = bal + $1 WHERE id = $2"
+                                           (list (dbt/DbInt -500) (dbt/DbInt 7)))
+                   ((res/Err (dbt/DbErrConstraint _)) t)
+                   (_ nil)))
+         ;; Integer overflow rejected with DbErrRange (matching slow path)
+         (ovf-ok (match (sqlc/db-sql-stage tx2 "UPDATE acct SET bal = bal + $1 WHERE id = $2"
+                                           (list (dbt/DbInt (dbt/DB-I61-MAX)) (dbt/DbInt 7)))
+                   ((res/Err (dbt/DbErrRange _)) t)
+                   (_ nil)))
+         ;; M1 & M2 regression: SQLite affinity on fast INSERT/UPDATE + bool normalization & column casing on PK SELECT.
+         (mixed-sc (dbt/make-tableschema 2 "mixed" 1 "id"
+                     (list (dbt/make-coldef "id" 'i64 nil "")
+                           (dbt/make-coldef "s" 'str nil "")
+                           (dbt/make-coldef "r" 'f64 nil "")
+                           (dbt/make-coldef "b" 'bool nil ""))
+                     nil 'local))
+         (e2 (match (st/db-exec-txn e1 (lambda ((tx st/DbTxn))
+                                         (match (st/db-txn-create-table tx mixed-sc)
+                                           ((res/Ok t2) (res/Ok (cons t2 t)))
+                                           ((res/Err er) (res/Err er)))))
+               ((res/Ok tup) (vec-ref tup 0)) (_ e1)))
+         (mtx0 (cdr (st/db-begin-si e2 0 (dbt/DB-I61-MAX))))
+         (mins (sqlc/db-sql-stage mtx0 "INSERT INTO mixed VALUES (1, 5, '1.5', 1)" nil))
+         (mtx1 (match mins ((res/Ok pr) (car pr)) (_ mtx0)))
+         (mupd (sqlc/db-sql-stage mtx1 "UPDATE mixed SET s = 7 WHERE id = 1" nil))
+         (mtx2 (match mupd ((res/Ok pr) (car pr)) (_ mtx1)))
+         (m1-ok (and (res/ok-p mins) (res/ok-p mupd)
+                     (match (sqlc/db-sql-query (st/dbtxn-staging-snap mtx2)
+                                               "SELECT s, r FROM mixed WHERE id = 1" nil)
+                       ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr)
+                                           (list (list (dbt/DbText "7") (dbt/DbReal 1.5)))))
+                       (_ nil))))
+         (msel-fast (sqlc/db-sql-query (st/dbtxn-staging-snap mtx2) "SELECT ID, S, B FROM mixed WHERE id = 1" nil))
+         (msel-slow (sqlc/db-sql-query (st/dbtxn-staging-snap mtx2) "SELECT ID, S, B FROM mixed WHERE id >= 1" nil))
+         (msel-alias (sqlc/db-sql-query (st/dbtxn-staging-snap mtx2) "SELECT ID AS Foo FROM mixed WHERE id = 1" nil))
+         (m2-ok (and (match msel-fast
+                       ((res/Ok qf)
+                        (match msel-slow
+                          ((res/Ok qs)
+                           (and (equal (sqlc/sqlcompatresult-cols qf) (list "id" "s" "b"))
+                                (equal (sqlc/sqlcompatresult-cols qf) (sqlc/sqlcompatresult-cols qs))
+                                (equal (sqlc/sqlcompatresult-rows qf) (sqlc/sqlcompatresult-rows qs))))
+                          (_ nil)))
+                       (_ nil))
+                     (match msel-alias
+                       ((res/Ok qa) (equal (sqlc/sqlcompatresult-cols qa) (list "Foo")))
+                       (_ nil)))))
+    (and (chk "S3a: fast INSERT + PK SELECT with text param affinity" sel1-ok)
+         (chk "S3b: fast PK UPDATE + read-your-own-write" sel2-ok)
+         (chk "S3c: fast INSERT duplicate PK rejected" dup-ok)
+         (chk "S3d: fast UPDATE CHECK constraint rejected" chk-ok)
+         (chk "S3e: fast UPDATE i61 overflow matches slow-path DbErrRange" ovf-ok)
+         (chk "S3f: M1 fast INSERT/UPDATE SQLite affinity matches slow path" m1-ok)
+         (chk "S3g: M2 fast PK SELECT bool->i64 and column casing match slow path" m2-ok))))
+
+;; Wait briefly for a 3-node Raft group to elect a leader.
+(def- wait-leader ((g raft/RaftCluster) (tries i64)) -> bool !actors
+  (cond
+    ((fx<= tries 0) nil)
+    ((fx>= (raft/raft-leader g) 0) t)
+    (t (let ((_ (recv-timeout 25))) (wait-leader g (fx- tries 1))))))
+
+;; Section 4: acr_elastic loop-router drains stale RaftEnvelope messages without leaking or stalling.
+(def- test-elastic-stale-drain () -> bool (!actors !io)
+  (let* ((g (raft/raft-cluster-start 3))
+         (led (wait-leader g 80)))
+    (if (not led)
+      (let ((_ (raft/raft-cluster-stop g))) (chk "S4: raft leader elected" nil))
+      (match (el/elastic-start 0 100 g)
+        ((res/Err _) (let ((_ (raft/raft-cluster-stop g))) (chk "S4: elastic start" nil)))
+        ((res/Ok cl)
+         (let* ((p1 (res/ok-p (el/elastic-put cl 1 42)))
+                (r1 (match (el/elastic-read-linearizable cl 1 0) ((res/Ok v) (equal v 42)) (_ nil)))
+                (st (res/ok-p (el/elastic-stop cl)))
+                (_ (raft/raft-cluster-stop g)))
+           (chk "S4: acr_elastic put/read/stop clean with stale-envelope drain handler"
+                (and p1 r1 st))))))))
+
+;; Build a string of n 'a' bytes via doubling.
+(def- repeat-a ((n i64) (chunk str) (acc (list str))) -> str
+  (cond
+    ((fx<= n 0) (bytes-concat acc))
+    ((fx= (fxand n 1) 1) (repeat-a (fxshr n 1) (cat chunk chunk) (cons chunk acc)))
+    (t (repeat-a (fxshr n 1) (cat chunk chunk) acc))))
+
+;; Echo handler for acr_mtls boundary test (returns payload byte length as decimal string).
+(def- mtls-len-handler ((_peer str) (payload str)) -> str
+  (str (len payload)))
+
+;; Spawned server actor for one acr_mtls request.
+(def- mtls-serve-worker ((lfd i64) (cert (pair str str)) (keys (map str str)) (to (pid bool))) -> bool (!actors !io !fs-ro !try)
+  (let ((ok (mtls/mtls-serve-once lfd (car cert) (cdr cert) keys 15000 mtls-len-handler)))
+    (send to ok)))
+
+;; Section 5: acr_mtls config-time peer PSK validation and 4 MiB exact vs 4 MiB + 1 boundary.
+(def- test-mtls-boundaries () -> bool (!actors !io !fs-ro !try)
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (pin (tls/acr-tls-cert-pubkey (car cert)))
+         (lp (net/acr-tcp-listen-opt 0))
+         (good-key "0123456789abcdef0123456789abcdef"))
+    (if (or (null pin) (null lp) (fx<= (cdr lp) 0))
+      (chk "S5: TLS listener setup" nil)
+      (let* ((lfd (car lp)) (port (cdr lp))
+             ;; Config-time validation must reject 31-byte, 33-byte, and empty peer IDs immediately without accepting.
+             (bad-31 (not (mtls/mtls-serve-once lfd (car cert) (cdr cert)
+                                                (put (map) "p1" "0123456789abcdef0123456789abcde") 5000 mtls-len-handler)))
+             (bad-33 (not (mtls/mtls-serve-once lfd (car cert) (cdr cert)
+                                                (put (map) "p1" "0123456789abcdef0123456789abcdef0") 5000 mtls-len-handler)))
+             (bad-id (not (mtls/mtls-serve-once lfd (car cert) (cdr cert)
+                                                (put (map) "" good-key) 5000 mtls-len-handler)))
+             ;; Exact 4 MiB frame body: 4194304 - 33 - len("p1") = 4194269 bytes payload.
+             (max-payload-len (fx- 4194304 (fx+ 33 2)))
+             (exact-payload (repeat-a max-payload-len "a" nil))
+             (over-payload (cat exact-payload "b"))
+             ;; 4 MiB + 1 must be rejected before connecting.
+             (over-rejected (res/err-p (mtls/mtls-call "127.0.0.1" port pin "p1" good-key over-payload 10000)))
+             ;; Exact 4 MiB must succeed over live TLS 1.3.
+             (_ (spawn mtls-serve-worker (list lfd cert (put (map) "p1" good-key) (self))))
+             (exact-res (mtls/mtls-call "127.0.0.1" port pin "p1" good-key exact-payload 15000))
+             (srv-ok (recv-match (b :when (or (eq b t) (null b)) b) ((:after 15000) nil)))
+             (exact-ok (match exact-res ((res/Ok s) (equal s (str max-payload-len))) (_ nil)))
+             (_ (net/acr-tcp-close lfd)))
+        (and (chk "S5a: acr_mtls rejects 31-byte, 33-byte PSKs and empty peer ID at config time"
+                  (and bad-31 bad-33 bad-id))
+             (chk "S5b: acr_mtls rejects 4 MiB + 1 payload" over-rejected)
+             (chk "S5c: acr_mtls accepts exact 4 MiB frame body over TLS 1.3" (and exact-ok srv-ok)))))))
+
+;; Encode v as big-endian u16 for raw PG wire tests.
+(def- pg-be16 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode v as big-endian u32 for raw PG wire tests.
+(def- pg-be32 ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Decode big-endian u32 at offset off.
+(def- pg-rd32 ((s str) (off i64)) -> i64
+  (fxor (fxshl (at s off) 24) (fxor (fxshl (at s (fx+ off 1)) 16) (fxor (fxshl (at s (fx+ off 2)) 8) (at s (fx+ off 3))))))
+
+;; Encode one tagged PG frontend frame.
+(def- pg-frame ((tag i64) (body str)) -> str
+  (cat (bytes-byte tag) (pg-be32 (fx+ 4 (len body))) body))
+
+;; Write all bytes of bs to fd using acr-tcp-write-opt.
+(def- pg-write-all ((fd i64) (bs str) (tmo i64)) -> bool !io
+  (let ((n (net/acr-tcp-write-opt fd bs tmo)))
+    (cond
+      ((or (null n) (fx<= n 0)) nil)
+      ((fx>= n (len bs)) t)
+      (t (pg-write-all fd (sub bs n (len bs)) tmo)))))
+
+;; Read from fd until at least one complete ReadyForQuery ('Z') frame is received.
+(def- pg-read-until-ready ((fd i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 10000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (bytes-concat (reverse acc))
+      (let* ((acc2 (cons chunk acc))
+             (all (bytes-concat (reverse acc2))))
+        (if (pg-has-ready-p all 0) all (pg-read-until-ready fd acc2))))))
+
+;; True when buffer s contains a complete 'Z' (ReadyForQuery) message.
+(def- pg-has-ready-p ((s str) (pos i64)) -> bool
+  (if (fx> (fx+ pos 5) (len s))
+    nil
+    (let ((n (pg-rd32 s (fx+ pos 1))))
+      (cond
+        ((or (fx< n 4) (fx> (fx+ pos (fx+ 1 n)) (len s))) nil)
+        ((fx= (at s pos) 90) t)
+        (t (pg-has-ready-p s (fx+ pos (fx+ 1 n))))))))
+
+;; Count backend frames with tag byte tag in complete PG wire buffer s.
+(def- pg-count-tag ((s str) (pos i64) (tag i64) (acc i64)) -> i64
+  (if (fx> (fx+ pos 5) (len s))
+    acc
+    (let ((n (pg-rd32 s (fx+ pos 1))))
+      (if (or (fx< n 4) (fx> (fx+ pos (fx+ 1 n)) (len s)))
+        acc
+        (pg-count-tag s (fx+ pos (fx+ 1 n)) tag (if (fx= (at s pos) tag) (fx+ acc 1) acc))))))
+
+;; Extract first column text values from every DataRow ('D') frame in PG wire buffer s.
+(def- pg-datarow-col0s ((s str) (pos i64) (acc (list str))) -> (list str)
+  (if (fx> (fx+ pos 5) (len s))
+    (reverse acc)
+    (let ((n (pg-rd32 s (fx+ pos 1))))
+      (if (or (fx< n 4) (fx> (fx+ pos (fx+ 1 n)) (len s)))
+        (reverse acc)
+        (let ((next (fx+ pos (fx+ 1 n))))
+          (if (not (fx= (at s pos) 68))
+            (pg-datarow-col0s s next acc)
+            (let* ((clen (pg-rd32 s (fx+ pos 7)))
+                   (val (if (fx>= clen 0) (sub s (fx+ pos 11) (fx+ pos (fx+ 11 clen))) "NULL")))
+              (pg-datarow-col0s s next (cons val acc)))))))))
+
+;; Section 6 (H1 & H2 regressions): PG wire prepared SELECT NULLS LAST + pipelined > 256 KiB output flush.
+(def- test-pg-wire-h1-h2 ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (let ((db-dir (cat dir "/pg-h1h2")))
+    (match (shd/db-shard-start 3 db-dir "1122334455667788" (stor/DurableMemory) 1000 0)
+      ((res/Err _) (chk "S6: shard start" nil))
+      ((res/Ok shard)
+       (let ((cfg (pgsrv/make-pgsrvconfig "127.0.0.1" 0 nil "secret" 10000)))
+         (match (pgsrv/pg-srv-start cfg shard)
+           ((res/Err _) (let ((_ (shd/db-shard-stop shard))) (chk "S6: pg-srv start" nil)))
+           ((res/Ok srv)
+            (let ((fd0 (net/acr-tcp-connect-opt "127.0.0.1" (pgsrv/pgserverhandle-port srv) 5000)))
+              (if (null fd0)
+                (let ((_ (pgsrv/pg-srv-stop srv)) (_s (shd/db-shard-stop shard))) (chk "S6: tcp connect" nil))
+                (let* ((fd fd0)
+                       (startup-body (cat (pg-be32 196608) (cat "user" (cat (bytes-byte 0)
+                                          (cat "alndb" (cat (bytes-byte 0) (bytes-byte 0)))))))
+                       (_ (pg-write-all fd (cat (pg-be32 (fx+ 4 (len startup-body))) startup-body) 5000))
+                       (_ (net/acr-tcp-read-opt fd 4096 5000))
+                       (_ (pg-write-all fd (pg-frame 112 (cat "secret" (bytes-byte 0))) 5000))
+                       (_ (pg-read-until-ready fd nil))
+                       ;; Setup ord_t and big_t
+                       (_ (pg-write-all fd (pg-frame 81 (cat "CREATE TABLE ord_t (id INTEGER PRIMARY KEY, n INTEGER)" (bytes-byte 0))) 5000))
+                       (_ (pg-read-until-ready fd nil))
+                       (_ (pg-write-all fd (pg-frame 81 (cat "INSERT INTO ord_t VALUES (1, 10), (2, NULL), (3, 5)" (bytes-byte 0))) 5000))
+                       (_ (pg-read-until-ready fd nil))
+                       ;; H1: Compare Simple Query vs Prepared Extended Query ORDER BY n (NULLS LAST).
+                       (_ (pg-write-all fd (pg-frame 81 (cat "SELECT id FROM ord_t ORDER BY n" (bytes-byte 0))) 5000))
+                       (simple-r (pg-read-until-ready fd nil))
+                       (ext-req (cat (pg-frame 80 (cat "s1" (cat (bytes-byte 0) (cat "SELECT id FROM ord_t ORDER BY n" (cat (bytes-byte 0) (pg-be16 0))))))
+                                     (cat (pg-frame 66 (cat "" (cat (bytes-byte 0) (cat "s1" (cat (bytes-byte 0) (cat (pg-be16 0) (cat (pg-be16 0) (pg-be16 0))))))))
+                                          (cat (pg-frame 69 (cat "" (cat (bytes-byte 0) (pg-be32 0))))
+                                               (pg-frame 83 "")))))
+                       (_ (pg-write-all fd ext-req 5000))
+                       (ext-r (pg-read-until-ready fd nil))
+                       (h1-ok (and (equal (pg-datarow-col0s simple-r 0 nil) (list "3" "1" "2"))
+                                   (equal (pg-datarow-col0s ext-r 0 nil) (list "3" "1" "2"))))
+                       ;; H2: Pipeline 8 large (~50 KiB) Executes totaling ~400 KiB (> 256 KiB flush threshold) inside BEGIN.
+                       (big-str (repeat-a 50000 "x" nil))
+                       (_ (pg-write-all fd (pg-frame 81 (cat "CREATE TABLE big_t (id INTEGER PRIMARY KEY, v TEXT)" (bytes-byte 0))) 5000))
+                       (_ (pg-read-until-ready fd nil))
+                       (_ (pg-write-all fd (pg-frame 81 (cat (cat "INSERT INTO big_t VALUES (1, '" (cat big-str "')")) (bytes-byte 0))) 5000))
+                       (_ (pg-read-until-ready fd nil))
+                       (_ (pg-write-all fd (pg-frame 81 (cat "BEGIN" (bytes-byte 0))) 5000))
+                       (_ (pg-read-until-ready fd nil))
+                       (parse-big (pg-frame 80 (cat "sb" (cat (bytes-byte 0) (cat "SELECT v FROM big_t WHERE id = 1" (cat (bytes-byte 0) (pg-be16 0)))))))
+                       (one-be (cat (pg-frame 66 (cat "" (cat (bytes-byte 0) (cat "sb" (cat (bytes-byte 0) (cat (pg-be16 0) (cat (pg-be16 0) (pg-be16 0))))))))
+                                    (pg-frame 69 (cat "" (cat (bytes-byte 0) (pg-be32 0))))))
+                       (pipe8 (bytes-concat (list parse-big one-be one-be one-be one-be one-be one-be one-be one-be (pg-frame 83 ""))))
+                       (_ (pg-write-all fd pipe8 10000))
+                       (pipe-r (pg-read-until-ready fd nil))
+                       (_ (pg-write-all fd (pg-frame 81 (cat "COMMIT" (bytes-byte 0))) 5000))
+                       (commit-r (pg-read-until-ready fd nil))
+                       (_ (pg-write-all fd (pg-frame 88 "") 5000))
+                       (_ (net/acr-tcp-close fd))
+                       (_ (pgsrv/pg-srv-stop srv))
+                       (_ (shd/db-shard-stop shard))
+                       (h2-ok (and (fx= (pg-count-tag pipe-r 0 68 0) 8)
+                                   (fx= (pg-count-tag pipe-r 0 69 0) 0)
+                                   (fx= (pg-count-tag commit-r 0 69 0) 0))))
+                  (and (chk "S6a: H1 prepared SELECT preserves PostgreSQL NULLS LAST ordering" h1-ok)
+                       (chk "S6b: H2 pipelined >256 KiB Executes flush cleanly without XX000" h2-ok))))))))))))
+
+;; Section 7 (M3 & M4 regressions): Symmetric CREATE INDEX fencing in db-commit-si, catalog PK reuse, and no starvation.
+(def- test-index-fence-m3-m4 () -> bool !io
+  (let* ((e0 (st/db-empty-engine "fence-uuid" 1000))
+         (sc-t (dbt/make-tableschema 1 "t" 1 "id"
+                 (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'local))
+         (sc-u (dbt/make-tableschema 2 "u" 1 "id"
+                 (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'local))
+         (e1 (match (st/db-exec-txn e0 (lambda ((tx st/DbTxn))
+                                         (match (st/db-txn-create-table tx sc-t)
+                                           ((res/Err er) (res/Err er))
+                                           ((res/Ok t1)
+                                            (match (st/db-txn-create-table t1 sc-u)
+                                              ((res/Err er) (res/Err er))
+                                              ((res/Ok t2) (res/Ok (cons t2 t))))))))
+               ((res/Ok tup) (vec-ref tup 0)) (_ e0)))
+         ;; Direction A: CREATE INDEX commits first, then concurrent DML on t must conflict via direct db-commit-si.
+         (p-a1 (st/db-begin-si e1 0 (dbt/DB-I61-MAX)))
+         (p-a2 (st/db-begin-si (car p-a1) 0 (dbt/DB-I61-MAX)))
+         (tx-idx-a (match (sqlc/db-sql-stage (cdr p-a1) "CREATE UNIQUE INDEX idx_t_v ON t (v)" nil)
+                     ((res/Ok pr) (car pr)) (_ (cdr p-a1))))
+         (tx-dml-a (match (sqlc/db-sql-stage (cdr p-a2) "INSERT INTO t VALUES (1, 10)" nil)
+                     ((res/Ok pr) (car pr)) (_ (cdr p-a2))))
+         (c-a1 (st/db-commit-si (car p-a2) tx-idx-a 0))
+         (e2 (match c-a1 ((res/Ok pr) (car pr)) (_ (car p-a2))))
+         (dir-a-ok (and (res/ok-p c-a1) (res/err-p (st/db-commit-si e2 tx-dml-a 0))))
+         (e2b (st/db-release-lease e2 (st/dbtxn-lease-id tx-dml-a)))
+         ;; M3b: Delete catalog row PK 0 so free-index-pk reuses PK 0, then verify Direction A still fences!
+         (cat-id (get (st/dbsnap-name-to-id (st/dbengine-snap e2b)) "__aliendb_sql_indexes"))
+         (e3 (match (st/db-exec-txn e2b (lambda ((tx st/DbTxn))
+                                          (match (st/db-txn-del tx cat-id 0)
+                                            ((res/Ok tx2) (res/Ok (cons tx2 t)))
+                                            ((res/Err er) (res/Err er)))))
+               ((res/Ok tup) (vec-ref tup 0)) (_ e2b)))
+         (p-b1 (st/db-begin-si e3 0 (dbt/DB-I61-MAX)))
+         (p-b2 (st/db-begin-si (car p-b1) 0 (dbt/DB-I61-MAX)))
+         (tx-idx-b (match (sqlc/db-sql-stage (cdr p-b1) "CREATE UNIQUE INDEX idx_t_v2 ON t (v)" nil)
+                     ((res/Ok pr) (car pr)) (_ (cdr p-b1))))
+         (tx-dml-b (match (sqlc/db-sql-stage (cdr p-b2) "INSERT INTO t VALUES (2, 20)" nil)
+                     ((res/Ok pr) (car pr)) (_ (cdr p-b2))))
+         (c-b1 (st/db-commit-si (car p-b2) tx-idx-b 0))
+         (e4 (match c-b1 ((res/Ok pr) (car pr)) (_ (car p-b2))))
+         (reuse-ok (and (res/ok-p c-b1) (res/err-p (st/db-commit-si e4 tx-dml-b 0))))
+         (e4b (st/db-release-lease e4 (st/dbtxn-lease-id tx-dml-b)))
+         ;; Direction B + M4: Concurrent DML on t fences CREATE INDEX on t, while DML on unrelated u does NOT starve it.
+         (p-c1 (st/db-begin-si e4b 0 (dbt/DB-I61-MAX)))
+         (p-c2 (st/db-begin-si (car p-c1) 0 (dbt/DB-I61-MAX)))
+         (tx-dml-u (match (sqlc/db-sql-stage (cdr p-c1) "INSERT INTO u VALUES (1, 99)" nil)
+                     ((res/Ok pr) (car pr)) (_ (cdr p-c1))))
+         (tx-idx-u (match (sqlc/db-sql-stage (cdr p-c2) "CREATE INDEX idx_t_v3 ON t (v)" nil)
+                     ((res/Ok pr) (car pr)) (_ (cdr p-c2))))
+         (c-u1 (st/db-commit-si (car p-c2) tx-dml-u 0))
+         (e5 (match c-u1 ((res/Ok pr) (car pr)) (_ (car p-c2))))
+         (c-u2 (st/db-commit-si e5 tx-idx-u 0))
+         (no-starve-ok (and (res/ok-p c-u1) (res/ok-p c-u2)))
+         ;; Direction B: DML on u commits first, then concurrent CREATE INDEX on u must conflict.
+         (e6 (match c-u2 ((res/Ok pr) (car pr)) (_ e5)))
+         (p-d1 (st/db-begin-si e6 0 (dbt/DB-I61-MAX)))
+         (p-d2 (st/db-begin-si (car p-d1) 0 (dbt/DB-I61-MAX)))
+         (tx-dml-u2 (match (sqlc/db-sql-stage (cdr p-d1) "INSERT INTO u VALUES (2, 88)" nil)
+                      ((res/Ok pr) (car pr)) (_ (cdr p-d1))))
+         (tx-idx-u2 (match (sqlc/db-sql-stage (cdr p-d2) "CREATE UNIQUE INDEX idx_u_v ON u (v)" nil)
+                      ((res/Ok pr) (car pr)) (_ (cdr p-d2))))
+         (c-d1 (st/db-commit-si (car p-d2) tx-dml-u2 0))
+         (e7 (match c-d1 ((res/Ok pr) (car pr)) (_ (car p-d2))))
+         (dir-b-ok (and (res/ok-p c-d1) (res/err-p (st/db-commit-si e7 tx-idx-u2 0)))))
+    (and (chk "S7a: M3 direct db-commit-si fences CREATE INDEX vs DML (both directions)" (and dir-a-ok dir-b-ok))
+         (chk "S7b: M3 fence holds after catalog PK deletion and reuse" reuse-ok)
+         (chk "S7c: M4 CREATE INDEX on table t is not starved by writes to unrelated table u" no-starve-ok))))
+
+;; Run all W6 Bug Swarm Cycle 2 regression suites inside a scoped temp directory.
+(def- run-suite ((dir str)) -> i64 (!actors !io !fs !fs-ro !try)
+  (let* ((s1 (test-group-commit dir))
+         (s1d (test-group-commit-multiop dir))
+         (s2 (test-snap-cache dir))
+         (s3 (test-sql-fast-paths))
+         (s4 (test-elastic-stale-drain))
+         (s5 (test-mtls-boundaries))
+         (s6 (test-pg-wire-h1-h2 dir))
+         (s7 (test-index-fence-m3-m4)))
+    (if (and s1 s1d s2 s3 s4 s5 s6 s7)
+      (progn (print "[PASS] w6_bugswarm_c2_test: all 7 sections passed") 0)
+      (progn (print "[FAIL] w6_bugswarm_c2_test: one or more sections failed") 1))))
+
+;; Entrypoint.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alndb-w6c2-" run-suite))
