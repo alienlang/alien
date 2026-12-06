@@ -23,17 +23,20 @@
   (def- max-text-bytes () -> i64
     67108864)
 
-  ;; Quoted JSON size of x added to acc, or -4 when x is not valid UTF-8.
+  ;; Quoted JSON size of x added to acc in a single SIMD scan pass, or -4 when x is not valid UTF-8.
   (def- str-size ((x str) (acc i64)) -> i64
-    (if (scan/valid-utf8-p x) (esc-size x 0 (len x) (fx+ acc 2)) -4))
+    (esc-size x 0 (len x) (fx+ acc 2)))
 
-  ;; Adds the escaped size of the valid UTF-8 text x[i, n): plain runs as is, specials as 2 or 6 bytes.
+  ;; Adds the escaped size of x[i, n) while verifying valid UTF-8 in one pass (returns -4 on invalid UTF-8).
   (def- esc-size ((x str) (i i64) (n i64) (acc i64)) -> i64
     (let ((j (scan/scan-plain x i n)))
       (if (fx>= j n)
         (fx+ acc (fx- j i))
-        (let ((width (if (fx= (len (named-escape (byte x j))) 0) 6 2)))
-          (esc-size x (fx+ j 1) n (fx+ acc (fx+ (fx- j i) width)))))))
+        (let ((b (byte x j)))
+          (if (fx>= b 128)
+            -4
+            (let ((width (if (fx= (len (named-escape b)) 0) 6 2)))
+              (esc-size x (fx+ j 1) n (fx+ acc (fx+ (fx- j i) width)))))))))
 
   ;; Gives the short escape of a byte the caller has already classified as special; "" means use a hex escape.
   (def- named-escape ((b i64)) -> str
