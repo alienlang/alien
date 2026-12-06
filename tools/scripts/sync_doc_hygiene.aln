@@ -1,0 +1,471 @@
+;;; tools/scripts/sync_doc_hygiene.aln -- Pure-Alien doc discovery and hygiene guards for sync-doc-links
+;;;
+;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
+;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
+;;; outside empty table cells, guards against OSS IP leaks, and flags stale
+;;; pre-migration CLI paths.
+
+(module sync_doc_hygiene
+  (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
+          sdh-check-md-hygiene sdh-check-json-lines sdh-check-bench-jsons
+          sdh-ci-contains)
+  (import exp.str :as s)
+  (import exp.sh :as sh)
+  (import exp.fs_safe :as fs)
+  (import exp.path :as path)
+
+  ;; ===========================================================================
+  ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
+  ;; ===========================================================================
+
+  ;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
+  (def- sdh-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Tests whether hay[pos..pos+nlen) matches lowercase needle[0..nlen) ASCII case-insensitively.
+  (def- sdh-ci-match-at ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
+    (cond
+      ((fx>= j nlen) t)
+      ((fx= (sdh-lower-byte (byte hay (fx+ pos j))) (byte needle j))
+       (sdh-ci-match-at hay pos needle (fx+ j 1) nlen))
+      (t nil)))
+
+  ;; Scans hay[pos..limit] for a case-insensitive match of lowercase needle using first-byte filter.
+  (def- sdh-ci-find-loop ((hay str) (pos i64) (limit i64) (needle str) (nlen i64) (b0 i64) (b0u i64)) -> i64
+    (cond
+      ((fx> pos limit) -1)
+      ((fx= b0 b0u)
+       (let ((hit (bytes-find-byte hay pos b0)))
+         (cond
+           ((or (fx< hit 0) (fx> hit limit)) -1)
+           ((sdh-ci-match-at hay hit needle 1 nlen) hit)
+           (t (sdh-ci-find-loop hay (fx+ hit 1) limit needle nlen b0 b0u)))))
+      (t
+       (let ((b (byte hay pos)))
+         (if (and (or (fx= b b0) (fx= b b0u))
+                  (sdh-ci-match-at hay pos needle 1 nlen))
+           pos
+           (sdh-ci-find-loop hay (fx+ pos 1) limit needle nlen b0 b0u))))))
+
+  ;; Tests whether hay contains lowercase needle anywhere (ASCII case-insensitive).
+  (def sdh-ci-contains ((hay str) (needle str)) -> bool
+    (let ((nlen (len needle))
+          (hlen (len hay)))
+      (cond
+        ((fx= nlen 0) t)
+        ((fx> nlen hlen) nil)
+        (t
+         (let* ((b0 (byte needle 0))
+                (b0u (if (and (fx>= b0 97) (fx<= b0 122)) (fx- b0 32) b0)))
+           (fx>= (sdh-ci-find-loop hay 0 (fx- hlen nlen) needle nlen b0 b0u) 0))))))
+
+  ;; Counts leading ASCII space bytes (0x20) capped at 4 for CommonMark fence detection.
+  (def- sdh-count-spaces ((txt str) (i i64) (n i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx>= i 4)) i)
+      ((fx= (byte txt i) 32) (sdh-count-spaces txt (fx+ i 1) n))
+      (t i)))
+
+  ;; Advances past consecutive bytes equal to ch in txt[i..n).
+  (def- sdh-skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte txt i) ch) (sdh-skip-byte-run txt (fx+ i 1) n ch))
+      (t i)))
+
+  ;; Advances past ASCII spaces and tabs in txt[i..n).
+  (def- sdh-skip-htab ((txt str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte txt i)))
+        (if (or (fx= b 32) (fx= b 9))
+          (sdh-skip-htab txt (fx+ i 1) n)
+          i))))
+
+  ;; Scans backward over ASCII spaces and tabs in txt[0..i], returning index of first non-ws byte or -1.
+  (def- sdh-rskip-htab ((txt str) (i i64)) -> i64
+    (if (fx< i 0)
+      -1
+      (let ((b (byte txt i)))
+        (if (or (fx= b 32) (fx= b 9))
+          (sdh-rskip-htab txt (fx- i 1))
+          i))))
+
+  ;; Extracts the first whitespace-delimited info-string language token in lowercase.
+  (def- sdh-fence-lang-loop ((info str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (byte info i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10))
+          (bytes-concat (reverse acc))
+          (sdh-fence-lang-loop info (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte b)) acc))))))
+
+  ;; Returns t when a fenced code block's info string indicates shell commands or an untagged snippet.
+  (def- sdh-shell-fence-p ((info str)) -> bool
+    (let* ((n (len info))
+           (i (sdh-skip-htab info 0 n))
+           (lang (sdh-fence-lang-loop info i n nil)))
+      (or (equal lang "")
+          (equal lang "sh")
+          (equal lang "bash")
+          (equal lang "shell")
+          (equal lang "zsh")
+          (equal lang "console"))))
+
+  ;; Detects a CommonMark opening/closing fence (0..3 spaces followed by 3+ backticks or tildes).
+  (def- sdh-fence-marker ((line str))
+    (let* ((n (len line))
+           (i (sdh-count-spaces line 0 n)))
+      (if (or (fx> i 3) (fx>= i n))
+        nil
+        (let ((c (byte line i)))
+          (if (or (fx= c 96) (fx= c 126))
+            (let* ((j (sdh-skip-byte-run line i n c))
+                   (run (fx- j i)))
+              (if (fx>= run 3) (vec c run (sub line j n)) nil))
+            nil)))))
+
+  ;; Advances fence state across one line, returning #(is-delim-or-inside next-state in-shell-body).
+  ;; State is nil outside a fence or #(fence-char fence-len shell-p) inside a fence.
+  (def- sdh-step-fence ((line str) state) -> (vec any)
+    (let ((fm (sdh-fence-marker line)))
+      (cond
+        ((null state)
+         (cond
+           ((null fm) (vec nil nil nil))
+           ((and (fx= (at fm 0) 96) (fx>= (bytes-find-byte (at fm 2) 0 96) 0))
+            (vec nil nil nil))
+           (t
+            (vec t (vec (at fm 0) (at fm 1) (sdh-shell-fence-p (at fm 2))) nil))))
+        ((and (not (null fm))
+              (fx= (at fm 0) (at state 0))
+              (fx>= (at fm 1) (at state 1))
+              (s/blank-p (at fm 2)))
+         (vec t nil nil))
+        (t (vec t state (at state 2))))))
+
+  ;; ===========================================================================
+  ;; Pure Core: Em-Dash, OSS IP, Stale Path & Orphan Doc Guards
+  ;; ===========================================================================
+
+  ;; Checks whether an em dash (U+2014) at byte offset pos occupies an empty Markdown table cell (`| U+2014 |` or trailing `| U+2014`).
+  (def- sdh-empty-table-mdash-p ((line str) (pos i64) (n i64)) -> bool
+    (let ((li (sdh-rskip-htab line (fx- pos 1))))
+      (if (or (fx< li 0) (not (fx= (byte line li) 124)))
+        nil
+        (let ((ri (sdh-skip-htab line (fx+ pos 3) n)))
+          (or (fx>= ri n)
+              (fx= (byte line ri) 124)
+              (and (fx= (byte line ri) 13) (fx= (fx+ ri 1) n)))))))
+
+  ;; Scans line[pos..n) for any prose em dash (\xE2\x80\x94) outside empty Markdown table cells.
+  (def- sdh-line-prose-mdash-loop ((line str) (pos i64) (n i64)) -> bool
+    (if (fx> (fx+ pos 3) n)
+      nil
+      (let ((hit (bytes-find-byte line pos 226)))
+        (cond
+          ((or (fx< hit 0) (fx> (fx+ hit 3) n)) nil)
+          ((and (fx= (byte line (fx+ hit 1)) 128)
+                (fx= (byte line (fx+ hit 2)) 148))
+           (if (sdh-empty-table-mdash-p line hit n)
+             (sdh-line-prose-mdash-loop line (fx+ hit 3) n)
+             t))
+          (t (sdh-line-prose-mdash-loop line (fx+ hit 1) n))))))
+
+  ;; Returns t when line contains any prose em dash (U+2014) outside allowed empty table cells.
+  (def- sdh-line-has-prose-mdash-p ((line str)) -> bool
+    (sdh-line-prose-mdash-loop line 0 (len line)))
+
+  ;; Internal OSS IP tokens disallowed across all public Markdown docs and benchmark JSONs.
+  (def- sdh-md-ip-tokens () -> (list str)
+    (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
+          "fwdproxy" "/home/" "agent:yariv."))
+
+  ;; Internal OSS IP tokens disallowed in benchmark result JSON files (adds +meta toolchain suffix).
+  (def- sdh-json-ip-tokens () -> (list str)
+    (append (sdh-md-ip-tokens) (list "+meta")))
+
+  ;; Accumulates [OSS-IP] diagnostics for every forbidden token matching line (case-insensitive).
+  (def- sdh-check-ip-tokens-loop ((rel str) (ln i64) (line str) (toks (list str))
+                                  (errs-rev (list str))) -> (list str)
+    (if (null toks)
+      errs-rev
+      (let* ((tok (car toks))
+             (e2 (if (sdh-ci-contains line tok)
+                   (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '" tok "'")
+                         errs-rev)
+                   errs-rev)))
+        (sdh-check-ip-tokens-loop rel ln line (cdr toks) e2))))
+
+  ;; Identifies the intentional Repository Layout Migration table rows in AGENTS.md so they are not flagged.
+  (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool
+    (if (not (equal doc-rel "AGENTS.md"))
+      nil
+      (let ((tr (s/trim-left line)))
+        (or (s/starts-with tr "| `scripts/` |")
+            (s/starts-with tr "| `bootstrap/` |")
+            (s/starts-with tr "| `src_rendered/` |")
+            (s/starts-with tr "| `verify/acr/` |")))))
+
+  ;; Scans line[pos..) for a bare "verify/acr/" occurrence not directly preceded by "bench/".
+  (def- sdh-has-bare-verify-acr-loop ((line str) (pos i64)) -> bool
+    (let ((hit (string-find line "verify/acr/" pos)))
+      (cond
+        ((fx< hit 0) nil)
+        ((and (fx>= hit 6) (string-eq-at line (fx- hit 6) "bench/"))
+         (sdh-has-bare-verify-acr-loop line (fx+ hit 11)))
+        (t t))))
+
+  ;; Accumulates [STALE-PATH] diagnostics for pre-migration CLI paths on one Markdown line.
+  (def- sdh-check-stale-paths ((doc-rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
+    (if (sdh-agents-migration-row-p doc-rel line)
+      errs-rev
+      (let* ((e1 (if (fx>= (string-find line "./scripts/" 0) 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path './scripts/'") errs-rev)
+                   errs-rev))
+             (e2 (if (fx>= (string-find line "./bootstrap/" 0) 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path './bootstrap/'") e1)
+                   e1))
+             (e3 (if (fx>= (string-find line "src_rendered/" 0) 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'src_rendered/'") e2)
+                   e2)))
+        (if (sdh-has-bare-verify-acr-loop line 0)
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'verify/acr/' (missing 'bench/' prefix)") e3)
+          e3))))
+
+  ;; Runs prose em-dash, OSS IP, and pre-migration path guards over one Markdown file's lines.
+  (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state
+                                 (ip-toks (list str)) (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (car lines))
+             (fr (sdh-step-fence line fence-state))
+             (in-fence (at fr 0))
+             (next-fence (at fr 1))
+             (in-shell (at fr 2))
+             (e1 (if (and (not in-fence) (sdh-line-has-prose-mdash-p line))
+                   (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
+                         errs-rev)
+                   errs-rev))
+             (e2 (sdh-check-ip-tokens-loop doc-rel ln line ip-toks e1))
+             (e3 (if (or (not in-fence) in-shell)
+                   (sdh-check-stale-paths doc-rel ln line e2)
+                   e2)))
+        (sdh-check-md-lines-loop doc-rel (cdr lines) (fx+ ln 1) next-fence ip-toks e3))))
+
+  ;; Pure entry point auditing one Markdown document for prose em dashes, OSS IP tokens, and stale paths.
+  (def sdh-check-md-hygiene ((doc-rel str) (lines (list str))) -> (list str)
+    (sdh-check-md-lines-loop doc-rel lines 1 nil (sdh-md-ip-tokens) nil))
+
+  ;; Audits one benchmark JSON file's lines for OSS IP tokens including '+meta'.
+  (def- sdh-check-json-lines-loop ((rel str) (lines (list str)) (ln i64) (toks (list str))
+                                   (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let ((e1 (sdh-check-ip-tokens-loop rel ln (car lines) toks errs-rev)))
+        (sdh-check-json-lines-loop rel (cdr lines) (fx+ ln 1) toks e1))))
+
+  ;; Pure entry point auditing one benchmark JSON file's lines for forbidden internal tokens.
+  (def sdh-check-json-lines ((rel str) (lines (list str))) -> (list str)
+    (sdh-check-json-lines-loop rel lines 1 (sdh-json-ip-tokens) nil))
+
+  ;; Tests whether rel is a direct top-level docs/<name>.md entry excluding docs/README.md.
+  (def- sdh-direct-docs-md-p ((rel str)) -> bool
+    (and (s/starts-with rel "docs/")
+         (s/ends-with rel ".md")
+         (fx< (bytes-find-byte rel 5 47) 0)
+         (not (equal rel "docs/README.md"))))
+
+  ;; Checks every direct docs/<name>.md against the resolved link targets collected from docs/README.md.
+  (def- sdh-orphan-docs-loop ((docs (list str)) (indexed (map str bool)) (errs-rev (list str))) -> (list str)
+    (if (null docs)
+      (reverse errs-rev)
+      (let* ((d (car docs))
+             (e2 (if (and (sdh-direct-docs-md-p d) (not (has indexed d)))
+                   (cons (cat "[ORPHAN-DOC] " d " is not linked from docs/README.md") errs-rev)
+                   errs-rev)))
+        (sdh-orphan-docs-loop (cdr docs) indexed e2))))
+
+  ;; Verifies all regular docs/*.md files are linked from docs/README.md when docs/README.md exists.
+  (def sdh-check-orphan-docs ((docs (list str)) (indexed (map str bool)) (has-docs-readme bool)) -> (list str)
+    (if (not has-docs-readme)
+      nil
+      (sdh-orphan-docs-loop docs indexed nil)))
+
+  ;; ===========================================================================
+  ;; Imperative Shell: Safe Recursive Doc & Bench-JSON Discovery
+  ;; ===========================================================================
+
+  ;; Checks whether a directory entry name should be pruned during recursive repo walks.
+  (def- sdh-skip-dir-name-p ((name str)) -> bool
+    (or (s/starts-with name ".")
+        (equal name "build")
+        (equal name "node_modules")))
+
+  ;; Verifies that rel is a real non-symlink file inside root whose canonical path matches raw path.
+  (def- sdh-verify-direct-file ((root str) (rel str)) -> (pair sym str) (!fs-ro !try)
+    (let* ((raw-path (path/normalize-lexical (sh/path-join root rel)))
+           (canon-r (fs/resolve-canonical root rel)))
+      (cond
+        ((fs/symlink-p raw-path) (cons 'err (cat "refusing symlinked documentation file: " rel)))
+        ((null (car canon-r))
+         (cons 'err (cat "refusing unsafe documentation path '" rel "': " (cdr canon-r))))
+        ((not (equal (cdr canon-r) raw-path))
+         (cons 'err (cat "refusing documentation path traversing symlink: " rel)))
+        (t (cons 'ok raw-path)))))
+
+  ;; Appends an optional top-level doc file if present on disk, failing closed on symlinks.
+  (def- sdh-maybe-add-doc ((root str) (rel str) (docs (list str))) -> (vec any) (!fs-ro !try)
+    (let ((raw-p (path/normalize-lexical (sh/path-join root rel))))
+      (cond
+        ((fs/symlink-p raw-p) (vec 'err (cat "refusing symlinked documentation file: " rel)))
+        ((sh/file-p raw-p)
+         (let ((vr (sdh-verify-direct-file root rel)))
+           (if (eq (car vr) 'ok) (vec 'ok (cons rel docs)) (vec 'err (cdr vr)))))
+        (t (vec 'ok docs)))))
+
+  ;; Walks directory entries under rel-dir collecting regular *.md files and recursing into safe subdirs.
+  (def- sdh-walk-md-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
+                             (skip-rendered-langs bool) (acc (list str))) -> (vec any) (!fs-ro !try)
+    (if (null ents)
+      (vec 'ok acc)
+      (let ((e (car ents)))
+        (if (s/starts-with e ".")
+          (sdh-walk-md-entries root rel-dir abs-dir (cdr ents) skip-rendered-langs acc)
+          (let* ((rel (cat rel-dir "/" e))
+                 (raw-p (sh/path-join abs-dir e)))
+            (cond
+              ((s/ends-with e ".md")
+               (cond
+                 ((fs/symlink-p raw-p)
+                  (vec 'err (cat "refusing symlinked documentation file: " rel)))
+                 ((sh/file-p raw-p)
+                  (let ((vr (sdh-verify-direct-file root rel)))
+                    (if (eq (car vr) 'ok)
+                      (sdh-walk-md-entries root rel-dir abs-dir (cdr ents) skip-rendered-langs (cons rel acc))
+                      (vec 'err (cdr vr)))))
+                 (t (sdh-walk-md-entries root rel-dir abs-dir (cdr ents) skip-rendered-langs acc))))
+              ((or (sdh-skip-dir-name-p e)
+                   (and skip-rendered-langs (equal rel-dir "docs/rendered"))
+                   (fs/symlink-p raw-p))
+               (sdh-walk-md-entries root rel-dir abs-dir (cdr ents) skip-rendered-langs acc))
+              ((sh/dir-p raw-p)
+               (let ((sr (sdh-walk-md-dir root rel raw-p skip-rendered-langs acc)))
+                 (if (not (eq (at sr 0) 'ok))
+                   sr
+                   (sdh-walk-md-entries root rel-dir abs-dir (cdr ents) skip-rendered-langs (at sr 1)))))
+              (t (sdh-walk-md-entries root rel-dir abs-dir (cdr ents) skip-rendered-langs acc))))))))
+
+  ;; Lists and walks one verified non-symlink directory under root for Markdown files.
+  (def- sdh-walk-md-dir ((root str) (rel-dir str) (abs-dir str)
+                         (skip-rendered-langs bool) (acc (list str))) -> (vec any) (!fs-ro !try)
+    (let ((ents (sys-readdir abs-dir)))
+      (if (null ents)
+        (vec 'ok acc)
+        (sdh-walk-md-entries root rel-dir abs-dir ents skip-rendered-langs acc))))
+
+  ;; Walks a list of repo-root subtree names (bench, examples, lib, tools, tests, ext) collecting *.md files.
+  (def- sdh-walk-subtrees ((root str) (dirs (list str)) (acc (list str))) -> (vec any) (!fs-ro !try)
+    (if (null dirs)
+      (vec 'ok acc)
+      (let* ((d (car dirs))
+             (abs-d (path/normalize-lexical (sh/path-join root d))))
+        (if (or (fs/symlink-p abs-d) (not (sh/dir-p abs-d)))
+          (sdh-walk-subtrees root (cdr dirs) acc)
+          (let ((cr (fs/resolve-canonical root d)))
+            (if (or (null (car cr)) (not (equal (cdr cr) abs-d)))
+              (sdh-walk-subtrees root (cdr dirs) acc)
+              (let ((sr (sdh-walk-md-dir root d abs-d nil acc)))
+                (if (not (eq (at sr 0) 'ok))
+                  sr
+                  (sdh-walk-subtrees root (cdr dirs) (at sr 1))))))))))
+
+  ;; Discovers all non-rendered Markdown docs under root in deterministic order, failing closed on symlinks.
+  (def sdh-discover-doc-files ((root str)) -> (vec any) (!fs-ro !try)
+    (let* ((docs-dir (path/normalize-lexical (sh/path-join root "docs")))
+           (docs-cr (fs/resolve-canonical root "docs")))
+      (cond
+        ((fs/symlink-p docs-dir) (vec 'err "refusing symlinked docs/ directory"))
+        ((and (sh/dir-p docs-dir) (or (null (car docs-cr)) (not (equal (cdr docs-cr) docs-dir))))
+         (vec 'err "refusing docs/ directory traversing symlink"))
+        (t
+         (let ((dr (if (sh/dir-p docs-dir)
+                     (sdh-walk-md-dir root "docs" docs-dir t nil)
+                     (vec 'ok nil))))
+           (if (not (eq (at dr 0) 'ok))
+             dr
+             (let ((sr (sdh-walk-subtrees root (list "bench" "examples" "lib" "tools" "tests" "ext") (at dr 1))))
+               (if (not (eq (at sr 0) 'ok))
+                 sr
+                 (let ((r2 (sdh-maybe-add-doc root "AGENTS.md" (s/sort-strings (at sr 1)))))
+                   (if (not (eq (at r2 0) 'ok))
+                     r2
+                     (sdh-maybe-add-doc root "README.md" (at r2 1))))))))))))
+
+  ;; Matches benchmark result JSON filenames (results*.json and *_results.json).
+  (def- sdh-bench-json-name-p ((name str)) -> bool
+    (and (s/ends-with name ".json")
+         (or (s/starts-with name "results")
+             (s/ends-with name "_results.json"))))
+
+  ;; Walks directory entries under bench/ collecting regular non-symlink benchmark result JSON files.
+  (def- sdh-walk-json-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
+                               (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null ents)
+      acc
+      (let ((e (car ents)))
+        (if (s/starts-with e ".")
+          (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc)
+          (let* ((rel (cat rel-dir "/" e))
+                 (raw-p (sh/path-join abs-dir e)))
+            (cond
+              ((fs/symlink-p raw-p)
+               (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc))
+              ((and (sdh-bench-json-name-p e) (sh/file-p raw-p))
+               (let ((vr (sdh-verify-direct-file root rel)))
+                 (sdh-walk-json-entries root rel-dir abs-dir (cdr ents)
+                   (if (eq (car vr) 'ok) (cons rel acc) acc))))
+              ((and (not (sdh-skip-dir-name-p e)) (sh/dir-p raw-p))
+               (let ((acc2 (sdh-walk-json-dir root rel raw-p acc)))
+                 (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc2)))
+              (t (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc))))))))
+
+  ;; Lists and walks one non-symlink directory under bench/ collecting benchmark result JSON files.
+  (def- sdh-walk-json-dir ((root str) (rel-dir str) (abs-dir str) (acc (list str))) -> (list str) (!fs-ro !try)
+    (let ((ents (sys-readdir abs-dir)))
+      (if (null ents)
+        acc
+        (sdh-walk-json-entries root rel-dir abs-dir ents acc))))
+
+  ;; Discovers all bench/**/results*.json (and *_results.json) files under root in sorted order.
+  (def sdh-discover-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((bdir (path/normalize-lexical (sh/path-join root "bench")))
+           (bcr (fs/resolve-canonical root "bench")))
+      (if (or (fs/symlink-p bdir)
+              (not (sh/dir-p bdir))
+              (null (car bcr))
+              (not (equal (cdr bcr) bdir)))
+        nil
+        (s/sort-strings (sdh-walk-json-dir root "bench" bdir nil)))))
+
+  ;; Reads one file via mmap-file with fallback to sh/read-file-or, returning nil on failure.
+  (def- sdh-read-file-fast ((abs-path str)) -> (? str) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (mmap-file abs-path)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1)))
+        (at r 1)
+        (sh/read-file-or abs-path nil))))
+
+  ;; Audits a list of discovered benchmark result JSON files under root, accumulating diagnostics.
+  (def- sdh-check-jsons-loop ((root str) (jsons (list str)) (errs-rev (list str))) -> (list str) (!fs-ro !try)
+    (if (null jsons)
+      (reverse errs-rev)
+      (let* ((rel (car jsons))
+             (raw (sdh-read-file-fast (path/normalize-lexical (sh/path-join root rel))))
+             (jerrs (if (null raw)
+                      (list (cat "[ERROR] " rel ": failed to read benchmark JSON"))
+                      (sdh-check-json-lines rel (s/split-lines raw)))))
+        (sdh-check-jsons-loop root (cdr jsons) (append (reverse jerrs) errs-rev)))))
+
+  ;; Discovers and audits all benchmark result JSON files under root for OSS IP leaks.
+  (def sdh-check-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
+    (sdh-check-jsons-loop root (sdh-discover-bench-jsons root) nil)))
