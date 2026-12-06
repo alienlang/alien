@@ -75,7 +75,7 @@
         "<a></ a>" "<a></a x>" "<a><b></a></b>" "<a/><b/>" "<a/>extra" "<a></a/>" "<a x=1/>" "<a x='unterminated"
         "<a x='1'y='2'/>" "<a x='<'/>" "<a X='&notDefined;'/>" "<a>]]></a>" "<![CDATA[x]]><a/>"
         "<a><![CDATA[x</a>" "<a><!--x--></a><!--y--->" "<a><!--x--y--></a>" "<a><!--" "<?xml?><a/>" "<?XmL hi?><a/>"
-        "<?p!hi?><a/>" "<??><a/>" "<?p <a/>" "<?xml version='1.1'?><a/>" "<?xml version='1.00'?><a/>"
+        "<?p!hi?><a/>" "<??><a/>" "<?p <a/>" "<?xml version='2.0'?><a/>" "<?xml version='1.'?><a/>"
         "<?xml encoding='UTF-8' version='1.0'?><a/>" "<?xml version='1.0' encoding='utf8'?><a/>"
         "<?xml version='1.0' encoding='ASCII'?><a/>" "<?xml version='1.0' standalone='maybe'?><a/>"
         "<?xml version='1.0'encoding='UTF-8'?><a/>" "<?xml version='1.0' standalone='no' encoding='UTF-8'?><a/>"
