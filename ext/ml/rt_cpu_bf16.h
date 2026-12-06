@@ -1567,4 +1567,258 @@ static inline void rt_hstu_transpose_bf16_tile32(const uint16_t *src, uint16_t *
     }
 }
 
+
+/* -------------------------------------------------------------------------
+ * Packed BF16 inference GEMM/GEMV over CPU_WPACK bf16 weights (see rt_gemm.h).
+ *
+ * Layout: ceil(N / 32) panels; panel p holds, for every k pair kk in [0, ceil(K / 2)), 32
+ * columns of (w[n][2kk], w[n][2kk + 1]) bf16 pairs (128 bytes), so one vdpbf16ps lane j
+ * accumulates column 32p + j from a broadcast activation pair. Weights round once to bf16
+ * with rt_f32_to_bf16 (RNE, NaN quieted); odd K and missing columns are zero-padded.
+ * Activations round to bf16 per call with hardware RNE (vcvtneps2bf16), and every output
+ * accumulates in fp32 over ascending k pairs on one worker, so results are independent of
+ * the thread count. Decode (M <= 12) streams each panel once; prefill blocks K in 1024-pair
+ * chunks (K = 2048) so the panel chunk stays L2-resident across all 12-row strips of A.
+ * ------------------------------------------------------------------------- */
+
+#define RT_WPB_NR 32
+
+/* Per-thread grow-only scratch for packed-kernel activation staging (bf16 rows, int8 rows and
+ * their scales): inference steps reuse one buffer per calling thread instead of mapping and
+ * faulting fresh pages on every GEMM. A thread-exit destructor frees it. */
+typedef struct { void *ptr; size_t cap; } RtWpScratch;
+static pthread_key_t rt_wp_scratch_key;
+static pthread_once_t rt_wp_scratch_once = PTHREAD_ONCE_INIT;
+
+static void rt_wp_scratch_free(void *p) {
+    RtWpScratch *s = (RtWpScratch *)p;
+    if (s) free(s->ptr);
+    free(s);
+}
+
+static void rt_wp_scratch_init(void) {
+    (void)pthread_key_create(&rt_wp_scratch_key, rt_wp_scratch_free);
+}
+
+/* Returns at least bytes of 64-byte aligned scratch owned by the calling thread, or NULL. */
+static inline void *rt_wp_scratch(size_t bytes) {
+    pthread_once(&rt_wp_scratch_once, rt_wp_scratch_init);
+    RtWpScratch *s = (RtWpScratch *)pthread_getspecific(rt_wp_scratch_key);
+    if (!s) {
+        s = (RtWpScratch *)calloc(1, sizeof(*s));
+        if (!s) return NULL;
+        if (pthread_setspecific(rt_wp_scratch_key, s) != 0) { free(s); return NULL; }
+    }
+    if (bytes == 0) bytes = 1;
+    if (bytes <= s->cap) return s->ptr;
+    if (bytes > SIZE_MAX / 2u) return NULL;
+    size_t cap = (bytes + bytes / 4u + 4095u) & ~(size_t)4095u;
+    void *p = NULL;
+    if (posix_memalign(&p, 64, cap) != 0 || !p) return NULL;
+    free(s->ptr);
+    s->ptr = p;
+    s->cap = cap;
+    return p;
+}
+
+/* ceil(n / d) for n >= 0 without the n + d - 1 overflow. */
+static inline int64_t rt_wp_ceil(int64_t n, int64_t d) { return n <= 0 ? 0 : (n - 1) / d + 1; }
+
+static inline int64_t rt_wpb_panels(int64_t n) { return rt_wp_ceil(n, RT_WPB_NR); }
+
+/* Bytes of a bf16 pack: panels x ceil(K / 2) pairs x 32 columns x 4 bytes. */
+static bool rt_wpack_bf16_bytes(int64_t n, int64_t k, int64_t *out) {
+    int64_t t = 0;
+    return k > 0 && n > 0 && !__builtin_mul_overflow(rt_wpb_panels(n), rt_wp_ceil(k, 2), &t) &&
+           !__builtin_mul_overflow(t, (int64_t)(RT_WPB_NR * 4), out);
+}
+
+/* True when this build and this CPU can run the packed bf16 kernels. */
+static bool rt_wpack_bf16_supported(void) {
+#if RT_CPU_HAS_AVX512_BF16 && (defined(__GNUC__) || defined(__clang__))
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        __builtin_cpu_init();
+        v = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bf16") ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v == 1;
+#else
+    return false;
+#endif
+}
+
+typedef struct {
+    const float *src;
+    uint16_t *dst;
+    int64_t n, k;
+} RtWpbPackJob;
+
+/* Packs panels [p0, p1) of the [N, K] f32 weight into pair-interleaved bf16. */
+static void rt_wpb_pack_task(void *ctx, int tid, int nt) {
+    const RtWpbPackJob *j = (const RtWpbPackJob *)ctx;
+    int64_t np = rt_wpb_panels(j->n), kp = (j->k + 1) / 2;
+    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
+    for (int64_t p = p0; p < p1; ++p) {
+        uint16_t *dst = j->dst + (size_t)p * (size_t)kp * RT_WPB_NR * 2u;
+        int64_t r0 = p * RT_WPB_NR;
+        for (int64_t r = 0; r < RT_WPB_NR; ++r) {
+            bool live = r0 + r < j->n;
+            const float *srow = live ? j->src + (r0 + r) * j->k : NULL;
+            for (int64_t kk = 0; kk < kp; ++kk) {
+                int64_t c = 2 * kk;
+                uint16_t lo = live ? rt_f32_to_bf16(srow[c]) : 0u;
+                uint16_t hi = (live && c + 1 < j->k) ? rt_f32_to_bf16(srow[c + 1]) : 0u;
+                dst[(kk * RT_WPB_NR + r) * 2] = lo;
+                dst[(kk * RT_WPB_NR + r) * 2 + 1] = hi;
+            }
+        }
+    }
+}
+
+/* Builds a bf16 pack of src into dst; false when the CPU lacks AVX-512_BF16. */
+static bool rt_wpack_build_bf16(RtState *st, const float *src, uint8_t *dst, int64_t n, int64_t k) {
+    if (!rt_wpack_bf16_supported()) return false;
+    RtWpbPackJob j = { src, (uint16_t *)(void *)dst, n, k };
+    rt_pool_init(&st->pool);
+    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
+    if (nt > 1) rt_pool_run(&st->pool, nt, rt_wpb_pack_task, &j);
+    else rt_wpb_pack_task(&j, 0, 1);
+    return true;
+}
+
+#if RT_CPU_HAS_AVX512_BF16
+
+/* MR x 32 bf16 microkernel over kp2 pairs: two vdpbf16ps per row and pair. */
+#define RT_WPB_UKR(MR)                                                                           \
+    static void rt_wpb_ukr_##MR(const uint16_t *a, int64_t lda, const uint16_t *w, float *c,   \
+                                int64_t ldc, int64_t kp2, bool first, __mmask16 m0,            \
+                                __mmask16 m1) {                                                \
+        __m512 acc0[MR], acc1[MR];                                                             \
+        _Pragma("GCC unroll 16") for (int r = 0; r < MR; ++r) {                                \
+            acc0[r] = first ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(m0, c + r * ldc);    \
+            acc1[r] = (first || !m1) ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(m1, c + r * ldc + 16); \
+        }                                                                                      \
+        for (int64_t kk = 0; kk < kp2; ++kk) {                                                 \
+            __m512bh w0 = (__m512bh)_mm512_loadu_si512((const void *)(w + kk * 64));           \
+            __m512bh w1 = (__m512bh)_mm512_loadu_si512((const void *)(w + kk * 64 + 32));      \
+            _Pragma("GCC unroll 16") for (int r = 0; r < MR; ++r) {                            \
+                uint32_t pr;                                                                   \
+                memcpy(&pr, a + r * lda + 2 * kk, sizeof(pr));                                 \
+                __m512bh av = (__m512bh)_mm512_set1_epi32((int)pr);                            \
+                acc0[r] = _mm512_dpbf16_ps(acc0[r], av, w0);                                   \
+                acc1[r] = _mm512_dpbf16_ps(acc1[r], av, w1);                                   \
+            }                                                                                  \
+        }                                                                                      \
+        _Pragma("GCC unroll 16") for (int r = 0; r < MR; ++r) {                                \
+            _mm512_mask_storeu_ps(c + r * ldc, m0, acc0[r]);                                   \
+            if (m1) _mm512_mask_storeu_ps(c + r * ldc + 16, m1, acc1[r]);                      \
+        }                                                                                      \
+    }
+RT_WPB_UKR(1)
+RT_WPB_UKR(2)
+RT_WPB_UKR(3)
+RT_WPB_UKR(4)
+RT_WPB_UKR(5)
+RT_WPB_UKR(6)
+RT_WPB_UKR(7)
+RT_WPB_UKR(8)
+RT_WPB_UKR(9)
+RT_WPB_UKR(10)
+RT_WPB_UKR(11)
+RT_WPB_UKR(12)
+#undef RT_WPB_UKR
+
+typedef void (*RtWpbUkr)(const uint16_t *, int64_t, const uint16_t *, float *, int64_t, int64_t, bool,
+                         __mmask16, __mmask16);
+static const RtWpbUkr rt_wpb_ukrs[13] = {
+    NULL, rt_wpb_ukr_1, rt_wpb_ukr_2, rt_wpb_ukr_3, rt_wpb_ukr_4, rt_wpb_ukr_5, rt_wpb_ukr_6,
+    rt_wpb_ukr_7, rt_wpb_ukr_8, rt_wpb_ukr_9, rt_wpb_ukr_10, rt_wpb_ukr_11, rt_wpb_ukr_12
+};
+
+typedef struct {
+    const float *a32;
+    uint16_t *abf;
+    const uint16_t *wp;
+    float *c;
+    int64_t m, n, k, kp, kc;
+} RtWpbGemm;
+
+/* Rounds rows [r0, r1) of A to bf16 pairs (zero pad at odd K). */
+static void rt_wpb_cvt_rows(const RtWpbGemm *g, int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+        const float *src = g->a32 + r * g->k;
+        uint16_t *dst = g->abf + r * 2 * g->kp;
+        int64_t j = 0;
+        for (; j + 16 <= g->k; j += 16)
+            _mm256_storeu_si256((__m256i *)(void *)(dst + j), (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(src + j)));
+        if (j < g->k) {
+            /* Masked load + full conversion into a stack row keeps the tail on AVX-512F + BF16 only
+             * (no BW/VL masked 16-bit store) with the same hardware rounding as the body. */
+            __mmask16 mk = (__mmask16)((1u << (g->k - j)) - 1u);
+            uint16_t tail[16];
+            _mm256_storeu_si256((__m256i *)(void *)tail, (__m256i)_mm512_cvtneps_pbh(_mm512_maskz_loadu_ps(mk, src + j)));
+            memcpy(dst + j, tail, (size_t)(g->k - j) * sizeof(uint16_t));
+        }
+        for (int64_t p = g->k; p < 2 * g->kp; ++p) dst[p] = 0u;
+    }
+}
+
+static void rt_wpb_cvt_task(void *ctx, int tid, int nt) {
+    const RtWpbGemm *g = (const RtWpbGemm *)ctx;
+    rt_wpb_cvt_rows(g, g->m * tid / nt, g->m * (tid + 1) / nt);
+}
+
+/* One worker's contiguous panel range, K blocked in kc-pair chunks. */
+static void rt_wpb_gemm_task(void *ctx, int tid, int nt) {
+    const RtWpbGemm *g = (const RtWpbGemm *)ctx;
+    int64_t np = rt_wpb_panels(g->n);
+    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
+    int64_t strips = (g->m + 11) / 12;
+    for (int64_t k0 = 0; k0 < g->kp; k0 += g->kc) {
+        int64_t kc = g->kp - k0 < g->kc ? g->kp - k0 : g->kc;
+        for (int64_t p = p0; p < p1; ++p) {
+            int64_t c0 = p * RT_WPB_NR;
+            int64_t nc = g->n - c0 < RT_WPB_NR ? g->n - c0 : RT_WPB_NR;
+            __mmask16 m0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);
+            __mmask16 m1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0 : (__mmask16)((1u << (nc - 16)) - 1u);
+            const uint16_t *wp = g->wp + ((size_t)p * (size_t)g->kp + (size_t)k0) * RT_WPB_NR * 2u;
+            for (int64_t s = 0; s < strips; ++s) {
+                int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
+                rt_wpb_ukrs[r1 - r0](g->abf + r0 * 2 * g->kp + 2 * k0, 2 * g->kp, wp, g->c + r0 * g->n + c0,
+                                     g->n, kc, k0 == 0, m0, m1);
+            }
+        }
+    }
+}
+#endif
+
+/* C[M, N] = bf16(A)[M, K] @ W^T over a bf16 pack; false when the kernels are unavailable. */
+static bool rt_wp_bf16_gemm(RtState *st, const float *a, const uint8_t *wp, float *c,
+                            int64_t m, int64_t n, int64_t k) {
+#if RT_CPU_HAS_AVX512_BF16
+    if (!rt_wpack_bf16_supported()) return false;
+    int64_t kp = rt_wp_ceil(k, 2);
+    size_t abytes = (size_t)m * (size_t)kp * 4u;
+    uint16_t *abf = (uint16_t *)rt_wp_scratch(abytes);
+    if (!abf) return false;
+    RtWpbGemm g = { a, abf, (const uint16_t *)(const void *)wp, c, m, n, k, kp, m <= 12 ? kp : 1024 };
+    rt_pool_init(&st->pool);
+    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
+    double work = (double)m * (double)n * (double)k;
+    int64_t np = rt_wpb_panels(n);
+    int gt = work < 262144.0 ? 1 : (np < nt ? (int)np : nt);
+    int ct = (double)m * (double)k < 65536.0 ? 1 : (m < nt ? (int)m : nt);
+    if (ct > 1) rt_pool_run(&st->pool, ct, rt_wpb_cvt_task, &g);
+    else rt_wpb_cvt_rows(&g, 0, m);
+    if (gt > 1) rt_pool_run(&st->pool, gt, rt_wpb_gemm_task, &g);
+    else rt_wpb_gemm_task(&g, 0, 1);
+    return true;
+#else
+    (void)st; (void)a; (void)wp; (void)c; (void)m; (void)n; (void)k;
+    return false;
+#endif
+}
+
 #endif /* ALIEN_ML_RT_CPU_BF16_H */

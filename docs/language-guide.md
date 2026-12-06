@@ -82,7 +82,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 
 ## Overview & Core Principles
 
-Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux x86-64 and AArch64 ELF64 executables, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs.
+Alien compiles pure S-expression ASTs directly across 10 targets spanning x86-64, AArch64, and WebAssembly (`wasm32`): standalone, static, zero-libc Linux ELF64 executables by default, relocatable ELF64 / Apple Silicon Mach-O 64 / Win64 COFF64 objects (with C-ABI FFI), final `.wasm` / WASI modules, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs ([Multi-Target Guide](MULTI-TARGET.md)).
 
 - **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with [12 type-directed polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
 - **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way [`pvec`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib) vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations-13)) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.

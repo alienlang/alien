@@ -4,7 +4,7 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 
 **Alien-ML (`exp.ml`)** is an opt-in experimental ML stack written in Alien that spans every tier in one pure, immutable S-expression language, with live Python rendering (`alien-render --lang py`) for high-level models, autograd, and distributed code, and live C++20 rendering (`alien-render --lang cpp`) for low-level GPU kernels, PTX/FlashAttention-2, the certifying Triton-like `deftile` DSL, and static GPU verifiers:
 
-- **Zero core compiler bloat**: All ML code lives under `lib/exp/ml/` and `ext/ml/`. Core Alien (`src/xa_*.aln`), static ELF64 defaults, Stage-2 == Stage-3 fixed point, and core Lean 4 proofs stay untouched.
+- **Zero core compiler bloat**: All ML code lives under `lib/exp/ml/` and `ext/ml/`. Core Alien (`src/xa_*.aln`), static ELF64 defaults, the Stage-2 == Stage-3 fixed point (the compiler compiling itself twice to byte-identical outputs), and core Lean 4 proofs stay untouched.
 - **Zero LLVM, zero compile-time CUDA/NCCL SDK**: Alien-S-GPU and `exp.ml.triton` (`deftile`) compile kernels directly to NVIDIA PTX 7.x (`sm_80` / `sm_90`, including `cp.async` and `mma.sync.aligned.m16n8k16`) or headerless C11, and the local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
 - **One AST from Transformer blocks down to PTX**: Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, static SIMT barrier and 32-bank SMEM verification, 158 Lean 4 `0 sorry` theorems across 7 pure modules, full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives share one representation.
 

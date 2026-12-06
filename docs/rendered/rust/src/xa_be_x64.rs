@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 992 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 1002 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -359,6 +359,34 @@ pub fn xa_be_x64_rt_variadic_p(rt_name: String) -> bool {
     }
 }
 
+/// Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
+/// do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+// local
+fn xa_be_x64_ffi_nogc_p(nm: Val) -> Val {
+    (
+        (nm == "rt_ffi_find_json_special") ||
+        (
+            (nm == "rt_ffi_skip_json_ws") ||
+            (
+                (nm == "rt_ffi_span_eq") ||
+                (
+                    (nm == "rt_ffi_copy_at") ||
+                    (
+                        (nm == "rt_ffi_memcpy") ||
+                        (
+                            (nm == "rt_ffi_memset") ||
+                            (
+                                (nm == "rt_ffi_read_u8") ||
+                                ((nm == "rt_ffi_write_u8") || ((nm == "rt_ffi_write_i64") || (nm == "rt_ffi_write_f64")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 /// safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
 pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
@@ -375,7 +403,19 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                         (rt_name == "rt_b_bytes_u32_at") ||
                         (
                             (rt_name == "rt_b_bytes_find_byte") ||
-                            ((rt_name == "rt_b_bytes_find_non_ascii") || (rt_name == "rt_b_bytes_skip_ws"))
+                            (
+                                (rt_name == "rt_b_bytes_find_non_ascii") ||
+                                (
+                                    (rt_name == "rt_b_bytes_skip_ws") ||
+                                    (
+                                        (rt_name == "rt_b_bytes_find_byte_in") ||
+                                        (
+                                            (rt_name == "rt_b_bytes_scan_atom") ||
+                                            ((rt_name == "rt_b_bytes_find_json_special") || (rt_name == "rt_b_bytes_skip_json_ws"))
+                                        )
+                                    )
+                                )
+                            )
                         )
                     )
                 )
@@ -591,7 +631,11 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                 ((rt_name == "rt_equal_bool") || (rt_name == "rt_el_core"))
             }
             102 => {
-                ((rt_name == "rt_f64_unbox") || (rt_name == "rt_f64_both"))
+                if (rt_name == "rt_f64_unbox") {
+                    true
+                } else {
+                    (if (rt_name == "rt_f64_both") { true } else { xa_be_x64_ffi_nogc_p(rt_name) })
+                }
             }
             109 => {
                 (rt_name == "rt_map_get_str_range")
@@ -3508,12 +3552,12 @@ pub fn xa_be_x64_mir_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val, all_cal
     let op0 = xa_air_inst_op(ins);
     let opstr = (if stringp(op0) { op0 } else { op0.to_string() });
     let c0 = (if (opstr.len() > 0) { al_at(opstr, 0) } else { 0 });
-    xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs)
+    xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs, None)
 }
 
 /// Lower an instruction using the opcode already decoded by the MIR block walk.
 // local
-fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val) -> Val {
+fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val) -> Val {
     let raw_args = xa_air_inst_args(ins);
     let dsts = xa_air_inst_dsts(ins);
     let def_vids = (if dsts.is_none() { None } else { (if tail(dsts).is_none() { {
@@ -3619,29 +3663,51 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         let nogc_call_p = if al_truthy(&(ext_raw_p)) {
             ext_raw_p
         } else {
-            if al_truthy(&(rt_call_p)) {
-                if al_truthy(&(if (!al_truthy(&(rt_gc_p))) {
-                        true
+            al_or(
+                if al_truthy(&(rt_call_p)) {
+                    if al_truthy(&(if (!al_truthy(&(rt_gc_p))) {
+                            true
+                        } else {
+                            if pairp(attrs) {
+                                {
+                                    let ng_attr = xa_air_v_get_attr(attrs, "nogc");
+                                    (
+                                        (!ng_attr.is_none()) &&
+                                        ((!tail(ng_attr).is_none()) && ((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28) == 0))
+                                    )
+                                }
+                            } else {
+                                None
+                            }
+                        })) {
+                        (attrs.is_none() || (xa_air_v_has_attr_p(attrs, "safepoint")).is_none())
                     } else {
-                        if pairp(attrs) {
-                            {
-                                let ng_attr = xa_air_v_get_attr(attrs, "nogc");
-                                (
-                                    (!ng_attr.is_none()) &&
-                                    ((!tail(ng_attr).is_none()) && ((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28) == 0))
-                                )
+                        None
+                    }
+                } else {
+                    None
+                },
+                || if al_truthy(&(nogc_fns)) {
+                    if al_truthy(&(call_p)) {
+                        if al_truthy(&(xa_air_v_call_op_p(opstr))) {
+                            if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "safepoint"))))) {
+                                {
+                                    let callee = xa_air_v_callee_name(raw_args);
+                                    (if al_truthy(&(callee)) { nogc_fns.contains_key(callee) } else { None })
+                                }
+                            } else {
+                                None
                             }
                         } else {
                             None
                         }
-                    })) {
-                    (attrs.is_none() || (xa_air_v_has_attr_p(attrs, "safepoint")).is_none())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
-            }
+            )
         };
         let arena_enter_p = ((c0 == 104) && (opstr == "h.arena.enter"));
         let arena_exit_p = ((c0 == 104) && (opstr == "h.arena.exit"));
@@ -3714,7 +3780,7 @@ pub fn xa_be_x64_mir_insts_loop(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: V
 /// Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 /// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
 // local
-fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, acc: Val, fmask: Val, clo_rev: Val) -> Val {
+fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, acc: Val, fmask: Val, clo_rev: Val) -> Val {
     if (i >= n) {
         vec![acc, fmask, clo_rev]
     } else {
@@ -3722,7 +3788,7 @@ fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, t
         let op0 = xa_air_inst_op(ins);
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
         let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
-        let mi = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs);
+        let mi = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns);
         let extra = (if ((c0 == 104) && (op == "h.case")) { 512 } else { (if ((c0 == 99) &&
             ((fmask & 3072) == 0) &&
             ((op == "call.rt") || (op == "call") || (op == "call.u")) &&
@@ -3732,7 +3798,7 @@ fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, t
         } else {
             clo_rev
         };
-        xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+        xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
     }
 }
 
@@ -3767,7 +3833,7 @@ pub fn xa_be_x64_noreturn_rt_p(nm: Val) -> Val {
 /// Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 /// Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 // local
-fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, clo_rev: Val, blk_acc: Val, sp_p: Val, catch_p: Val) -> Val {
+fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, clo_rev: Val, blk_acc: Val, sp_p: Val, catch_p: Val) -> Val {
     if (i >= n) {
         let clo_vids = reverse(clo_rev);
         let blks = xa_air_list_to_vec(reverse(blk_acc));
@@ -3789,7 +3855,7 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
         let cold_seed = (if (pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "cold")))) { 1024 } else { (if (i == 0) { 2048 } else { 0 }) });
         let handler_p = (if pairp(battrs) { xa_air_v_has_attr_p(battrs, "handler") } else { None });
         let params = al_vec_ref(bpvids, i);
-        let mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, None, cold_seed, clo_rev);
+        let mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev);
         let minsts_rev = mi_res[0];
         let body_fmask = mi_res[1];
         let cold_p = (!((body_fmask & 1024) == 0));
@@ -3865,13 +3931,14 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
                 norm_succs
             )
         };
-        xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, mi_res[2], cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }))
+        xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (if al_truthy(&(sp_p)) { sp_p } else { blk_sp }), (if al_truthy(&(catch_p)) { catch_p } else { blk_catch }))
     }
 }
 
 /// Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 /// vreg list needed to drive register allocation.
-pub fn xa_be_x64_build_mir(air_fn: Val, target: Val) -> Val {
+// local
+fn xa_be_x64_build_mir_nogc(air_fn: Val, target: Val, nogc_fns: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
     let nblks = xa_air_v_nblks(blocks);
     let valtbl = xa_air_fn_valtbl(air_fn);
@@ -3896,7 +3963,7 @@ pub fn xa_be_x64_build_mir(air_fn: Val, target: Val) -> Val {
         )
     };
     let mir_vrep_m = (if al_truthy(&(xa_be_x64_vregs_has_fp_p(vregs, 0, vregs.len()))) { vrep_m } else { None });
-    let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, None, None, None, None);
+    let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None);
     vec![
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),
@@ -3911,6 +3978,11 @@ pub fn xa_be_x64_build_mir(air_fn: Val, target: Val) -> Val {
         bmap,
         nth(3, bres)
     ]
+}
+
+/// Build MIR for a single function without assuming anything about direct callees.
+pub fn xa_be_x64_build_mir(air_fn: Val, target: Val) -> Val {
+    xa_be_x64_build_mir_nogc(air_fn, target, None)
 }
 
 /// Emit prologue + entry parameter setup
@@ -25531,11 +25603,88 @@ pub fn xa_be_x64_compute_sv_lbls(funcs: Val, fn_lbl_map: Val) -> Val {
     }
 }
 
-/// Compile one AIR-L function to x86-64 IR with optional module-wide single-value map `sv-m`.
-pub fn xa_be_x64_compile_fn_with_tgt_sv(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
+/// Classify a call for transitive GC analysis. Only explicit, audited runtime
+/// entries qualify; an instruction-level `nogc` hint is not a transitive proof.
+// local
+fn xa_be_x64_nogc_call_deps(op: Val, args: Val, attrs: Val, deps: Val) -> Val {
+    let callee = xa_air_v_callee_name(args);
+    if (callee.is_none() || al_truthy(&(xa_air_v_has_attr_p(attrs, "safepoint")))) {
+        None
+    } else if al_truthy(&(xa_air_v_call_op_p(op))) {
+        cons(callee, (if al_eq(deps, true) { None } else { deps }))
+    } else if (al_truthy(&(xa_be_x64_rt_nogc_p(callee))) &&
+        (!(al_truthy(&(string_eq_at(callee, 0, "rt_arena_"))))) &&
+        (!((op == "tailcall.rt") && al_truthy(&(xa_be_x64_rt_variadic_p(callee)))))) {
+        deps
+    } else {
+        None
+    }
+}
+
+/// Scan one block's instructions. Dependencies are t (none yet), a nonempty
+/// list of callees, or nil for a locally unproved function.
+// local
+fn xa_be_x64_nogc_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
+    if (deps.is_none() || (i >= n)) {
+        deps
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let d1 = (if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "call.rt")) { xa_be_x64_nogc_call_deps(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins), deps) } else { (if ((op == "h.const") || (op == "h.refine")) { deps } else { (if al_truthy(&(string_eq_at(op, 0, "v."))) { deps } else { (if (al_truthy(&(string_eq_at(op, 0, "l."))) &&
+            (!((op == "l.alloc") ||
+                (op == "l.alloc.fill") ||
+                (op == "l.gc.poll") ||
+                (op == "l.sys") ||
+                (op == "l.store.wb")))) { deps } else { None }) }) }) });
+        xa_be_x64_nogc_inst_deps(insts, al_wrap((i + 1)), n, d1)
+    }
+}
+
+/// Scan every block, including cold overflow paths and tail jumps that leave
+/// no MIR safepoint in this frame but can still allocate in the destination.
+// local
+fn xa_be_x64_nogc_blk_deps(blocks: Val, i: Val, n: Val, deps: Val) -> Val {
+    if (deps.is_none() || (i >= n)) {
+        deps
+    } else {
+        let blk = xa_air_v_blk_at(blocks, i);
+        let ins = xa_air_blk_insts(blk);
+        let tm = xa_air_blk_term(blk);
+        let op = xa_air_term_op(tm).to_string();
+        let args = xa_air_term_args(tm);
+        let d1 = (if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) { None } else { (if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "tailcall.rt")) { xa_be_x64_nogc_call_deps(op, args, xa_air_term_attrs(tm), deps) } else { (if ((op == "ret") || (op == "jump") || (op == "br") || (op == "switch") || (op == "unreachable")) { deps } else { (if ((op == "trap") && (!(xa_air_v_op_arg1(head(args)).to_string() == "user"))) { deps } else { None }) }) }) });
+        xa_be_x64_nogc_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_x64_nogc_inst_deps(ins, 0, xa_air_v_ninsts(ins), d1))
+    }
+}
+
+/// Collect optimistic candidates and edges. Calls to missing or GC-capable
+/// functions are rejected by pruning, while closed recursive cycles survive.
+// local
+fn xa_be_x64_nogc_init(funcs: Val, candidates: Val, edges: Val) -> Val {
+    if funcs.is_none() {
+        cons(candidates, edges)
+    } else {
+        let fn_ = head(funcs);
+        let nm = xa_air_fn_name(fn_);
+        let blocks = xa_air_fn_blocks(fn_);
+        let deps = xa_be_x64_nogc_blk_deps(blocks, 0, xa_air_v_nblks(blocks), true);
+        xa_be_x64_nogc_init(tail(funcs), (if al_truthy(&(deps)) { map_put(candidates, nm, true) } else { candidates }), (if pairp(deps) { cons(cons(nm, deps), edges) } else { edges }))
+    }
+}
+
+/// Prove transitive no-GC over the functions actually supplied to this backend
+/// invocation. External callees (including other XAO shards) remain unknown.
+pub fn xa_be_x64_compute_nogc_fns(funcs: Val) -> Val {
+    let init = xa_be_x64_nogc_init(funcs, HashMap::new(), None);
+    xa_be_x64_map_or_nil(xa_be_x64_sv_fixpoint(tail(init), head(init)))
+}
+
+/// Compile one AIR-L function with optional module-wide single-value and GC facts.
+// local
+fn xa_be_x64_compile_fn_with_facts(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val) -> Val {
     let wide_site = xa_be_x64_wide_abi_site(air_l_fn);
     if wide_site.is_none() {
-        xa_be_x64_compile_fn_ra_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m)
+        xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, nogc_fns)
     } else {
         xa_air_err(concat("x64 SIMD: 256-bit vector crosses a function boundary as ", concat(wide_site, concat(" in ", xa_air_fn_name(air_l_fn).to_string()))))
     }
@@ -25544,7 +25693,7 @@ pub fn xa_be_x64_compile_fn_with_tgt_sv(air_l_fn: Val, fn_lbl_map: Val, data_map
 /// Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
 /// a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
 pub fn xa_be_x64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val) -> Val {
-    xa_be_x64_compile_fn_with_tgt_sv(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None)
+    xa_be_x64_compile_fn_with_facts(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None, None)
 }
 
 /// An empty map as nil, so the boolean-join consumers (all nil-guarded) skip their per-branch lookups.
@@ -25557,8 +25706,8 @@ pub fn xa_be_x64_map_or_nil(m: Val) -> Val {
 }
 
 /// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, td: Val) -> Val {
-    let mir_res = xa_be_x64_build_mir(air_l_fn, target);
+pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, td: Val, nogc_fns: Val) -> Val {
+    let mir_res = xa_be_x64_build_mir_nogc(air_l_fn, target, nogc_fns);
     let mfn = nth(0, mir_res);
     let vmap = nth(1, mir_res);
     let vrep_m = nth(2, mir_res);
@@ -25635,7 +25784,7 @@ pub fn xa_be_x64_compile_fn_ra_sv_td(air_l_fn: Val, fn_lbl_map: Val, data_map: V
 
 /// Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 pub fn xa_be_x64_compile_fn_ra_sv(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
-    xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None)
+    xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, None)
 }
 
 /// Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
@@ -25679,21 +25828,27 @@ pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
     }
 }
 
-/// Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
-pub fn xa_be_x64_compile_mod_loop_tgt_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, acc: Val) -> Val {
+/// Compile each function with the same module facts, while threading updated intern tables.
+// local
+fn xa_be_x64_compile_mod_loop_facts(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nogc_fns: Val, acc: Val) -> Val {
     if funcs.is_none() {
         xa_air_ok(vec![reverse(acc), cmod])
     } else {
-        let res = xa_be_x64_compile_fn_with_tgt_sv(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m);
+        let res = xa_be_x64_compile_fn_with_facts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns);
         if al_truthy(&(xa_air_err_p(res))) {
             res
         } else {
             let payload = tail(res);
             let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
-            xa_be_x64_compile_mod_loop_tgt_sv(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, cons(fn_ir, acc))
+            xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, cons(fn_ir, acc))
         }
     }
+}
+
+/// Compute the GC facts once for all functions supplied to the module backend.
+pub fn xa_be_x64_compile_mod_loop_tgt_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, acc: Val) -> Val {
+    xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), acc)
 }
 
 /// Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -25734,6 +25889,24 @@ pub fn xa_be_x64_compile_mod_opts(air_l_mod: Val, fn_lbl_map: Val, cmod: Val, fa
 /// Public entry point to verify and compile a standard (non-privileged) AIR-L module to x86-64 IR.
 pub fn xa_be_x64_compile_mod(air_l_mod: Val, fn_lbl_map: Val, cmod: Val, fast_ra_p: Val) -> Val {
     xa_be_x64_compile_mod_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, None)
+}
+
+/// Emit a verified AIR-L fixture as ELF64 so tests can inspect the module
+/// backend (exercising module-wide nogc propagation).
+// !caps: (!io !fs-rw)
+pub fn xa_be_x64_nogc_fixture_cli() -> Val {
+    let args = xa_obj_cli_after_dd(sys_argv());
+    let parsed = xa_air_parse_str(read_file(head(args)));
+    let md = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
+    let cm = xa_cmod_new();
+    let r = xa_be_x64_compile_mod_opts(md, HashMap::new(), cm, None, true);
+    let irs = (if al_truthy(&(xa_air_err_p(r))) { panic!("{}", tail(r)) } else { head(tail(r)) });
+    let code = xa_norm_insts(xa_obj_flatten_irs_rev(irs, None));
+    let defs = xa_obj_x64_collect_defs(code, HashMap::new());
+    let exts = xa_obj_x64_collect_exts(code, defs, HashMap::new(), None);
+    let obj = xa_emit_x64_obj_bundle(code, None, 0, None, exts, None);
+    xa_obj_write_file(head(tail(args)), xa_obj_elf_emit(obj));
+    0
 }
 
 /// Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
@@ -26120,11 +26293,11 @@ pub fn xa_be_x64_jit_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) ->
 
 /// Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 /// non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
+pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, nogc_fns: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(reverse(acc), cmod)
     } else {
-        let res = xa_be_x64_compile_fn_with_tgt(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target);
+        let res = xa_be_x64_compile_fn_with_facts(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, None, nogc_fns);
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
@@ -26132,7 +26305,7 @@ pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val,
             let cmod1 = xa_be_x64_cmod_reset_hot(nth(1, payload));
             let ir = nth(0, payload);
             let opt = (if al_truthy(&(o2_peep_p)) { xa_peephole_o2(ir) } else { xa_peephole_for_mod(ir, cmod1) });
-            xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, cons(opt, acc))
+            xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, nogc_fns, cons(opt, acc))
         }
     }
 }
@@ -26163,7 +26336,7 @@ pub fn xa_be_x64_jit_par_cmod(mod_: Val, base_id: Val) -> Val {
 /// fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
 /// what the chunk added (newest first).
 pub fn xa_be_x64_jit_par_chunk(task: Val) -> Val {
-    let r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), None);
+    let r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), al_at(task, 8), None);
     let cm = tail(r);
     vec![
         head(r),
@@ -26179,12 +26352,12 @@ pub fn xa_be_x64_jit_par_chunk(task: Val) -> Val {
 }
 
 /// Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, acc: Val) -> Val {
+pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, nogc_fns: Val, acc: Val) -> Val {
     if chunks.is_none() {
         xa_air_list_to_vec(reverse(acc))
     } else {
         let base = al_wrap((id0 + al_wrap((al_wrap((k + 1)) * xa_be_x64_jit_par_span()))));
-        xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, cons(
+        xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, nogc_fns, cons(
             vec![
                 base,
                 head(chunks),
@@ -26193,7 +26366,8 @@ pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_
                 data_map,
                 fast_ra_p,
                 check_p,
-                o2_peep_p
+                o2_peep_p,
+                nogc_fns
             ],
             acc
         ))
@@ -26391,7 +26565,7 @@ pub fn xa_be_x64_jit_par_compile_irs(funcs: Val, n: Val, fn_lbl_map: Val, data_m
     let ws = xa_be_x64_jit_fn_weights(funcs, None);
     let k = xa_be_x64_jit_par_nchunks(n);
     let chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None);
-    let tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, None);
+    let tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, xa_be_x64_compute_nogc_fns(funcs), None);
     let res_vec = pmap_vec(xa_be_x64_jit_par_chunk, tasks);
     xa_be_x64_jit_par_merge(res_vec, 0, cmod, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod), xa_cmod_xcmcold(cmod), None)
 }
@@ -26416,7 +26590,7 @@ pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
     if (n >= 24) {
         xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p)
     } else {
-        xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, acc)
+        xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, xa_be_x64_compute_nogc_fns(funcs), acc)
     }
 }
 
@@ -31513,13 +31687,18 @@ pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val {
 }
 
 /// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-pub fn xa_be_x64_compile_fn_td(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val) -> Val {
+pub fn xa_be_x64_compile_fn_td_nogc(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val, nogc_fns: Val) -> Val {
     let wide_site = xa_be_x64_wide_abi_site(fn_);
     if wide_site.is_none() {
-        xa_be_x64_compile_fn_ra_sv_td(fn_, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, None, td)
+        xa_be_x64_compile_fn_ra_sv_td(fn_, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, None, td, nogc_fns)
     } else {
         xa_air_err(concat("x64 SIMD: 256-bit vector crosses a function boundary as ", concat(wide_site, concat(" in ", xa_air_fn_name(fn_).to_string()))))
     }
+}
+
+/// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+pub fn xa_be_x64_compile_fn_td(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val) -> Val {
+    xa_be_x64_compile_fn_td_nogc(fn_, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, None)
 }
 
 /// Extract FFI type string from a parameter entry (supporting (name . ty), (name ty), or bare ty).

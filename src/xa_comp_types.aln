@@ -1095,7 +1095,7 @@
          ((or (and (equal argc 2) (xa-str-in hn "string-ref" "char-code-at" "byte"))
               (and (equal argc 3) (xa-str-in hn "substring" "sub"))) (if (equal idx 0) "str" 1))
          ((and (equal argc 1) (equal hn "symbol-to-string")) "sym")
-         ((and (equal argc 1) (equal hn "number-to-string")) "num")
+         ((and (equal argc 1) (equal hn "number-to-string")) "int")
          ((and (equal argc 2) (equal idx 0) (equal hn "send")) "pid")
          ((and (equal argc 2) (equal idx 0) (equal hn "has")) "map")
          (t 0)))
@@ -1359,12 +1359,12 @@
              state)))
         (t (xa-typ-pairp-env-loop rem env state))))))
 
-;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 (def xa-typ-chk-bi-args (hn argc args idx env state)
   (if (null args)
     t
-    (let ((tk (xa-typ-builtin-arg-type hn argc idx)))
+    (let ((tk (xa-typ-bi-argk hn argc args idx env state)))
       (cond
         ((not (equal tk 0))
          (let* ((ta (xa-typ-infer-val (car args) env state))
@@ -4238,6 +4238,7 @@
              n1)))
         ((or (null (pairp x)) (null (xa-proper-list-p x)))
          (xa-gtyp-ev-scan rem tbl bad n1))
+        ((xa-eff-list-targ-p x) (xa-gtyp-ev-scan (xa-gtyp-ev-push x pol rem) tbl bad n1))
         ((null (symbolp (car x)))
          (xa-gtyp-ev-scan (xa-gtyp-ev-push x 'inv rem) tbl bad n1))
         (t
@@ -4284,11 +4285,11 @@
         (xa-gtyp-ev-pass (cdr decls) tbl changed)
         (xa-gtyp-ev-pass (cdr decls) (xa-avl-put nm nf tbl) t)))))
 
-;; Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
-;; reaches a stable table.
+;; Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+;; (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
 (def xa-gtyp-ev-fix (decls tbl rounds)
   (if (fx<= rounds 0)
-    tbl
+    nil
     (let ((r (xa-gtyp-ev-pass decls tbl nil)))
       (if (car r) (xa-gtyp-ev-fix decls (cdr r) (fx- rounds 1)) (cdr r)))))
 
@@ -4307,7 +4308,7 @@
     (let ((decls (xa-gtyp-effvar-decls keys st0 nil)))
       (if (null decls)
         nil
-        (xa-gtyp-ev-fix decls (xa-gtyp-ev-seed decls nil) (+ (xa-list-len decls) 1))))))
+        (xa-gtyp-ev-fix decls (xa-gtyp-ev-seed decls nil) (+ (xa-gtyp-ev-nparams decls 0) 1))))))
 
 ;; True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
 ;; narrower effect set may flow into it and two branches may union there.
@@ -5320,9 +5321,9 @@
     (t nil)))
 
 ;; Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
-;; conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
-;; empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
-;; union narrowing sound.
+;; conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+;; vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+;; are what keeps false-branch union narrowing sound.
 (def xa-gtyp-pred-kind-must-p (bn k)
   (cond
     ((null k) nil)
@@ -5330,7 +5331,6 @@
     ((equal bn "f64p") (equal k "f64"))
     ((equal bn "numberp") (or (equal k "i64") (equal k "int")))
     ((equal bn "integerp") (or (equal k "i64") (equal k "int")))
-    ((equal bn "fixnump") (equal k "i64"))
     ((equal bn "symbolp") (equal k "sym"))
     ((equal bn "slicep") (equal k "slice"))
     ((equal bn "strbufp") (equal k "strbuf"))
@@ -10811,10 +10811,10 @@
                                             (t nil))
                                       dyn1)))
                                  ((xa-str-in hn "+" "-" "*" "/")
-                                  (let ((dyn2 (xa-gtyp-chk-num-args hn arg_vals state dyn1)))
+                                  (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                                     (cons (if (> argc 0) (xa-gtyp-num-res-type arg_vals (car dyn2) "i64") "i64") dyn2)))
-                                 ((xa-str-in hn "<" "<=" ">" ">=")
-                                  (let ((dyn2 (xa-gtyp-chk-num-args hn arg_vals state dyn1)))
+                                 ((xa-str-in hn "<" "<=" ">" ">=" "=")
+                                  (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                                     (cons "bool" dyn2)))
                                  (t
                                   (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) dyn1))))))))))))))))))))
