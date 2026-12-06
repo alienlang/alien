@@ -21,6 +21,7 @@ static char *read_all(const char *path, size_t *out_len) {
   if (!f) return NULL;
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
+  if (sz < 0) { fclose(f); return NULL; }
   fseek(f, 0, SEEK_SET);
   char *buf = (char *)malloc((size_t)sz + 1);
   if (!buf) { fclose(f); return NULL; }
@@ -47,6 +48,10 @@ static int64_t asn1_time_to_unix(const ASN1_TIME *t) {
   return days * 86400 + tm_val.tm_hour * 3600 + tm_val.tm_min * 60 + tm_val.tm_sec;
 }
 
+static void free_certs(X509 **certs, int n) {
+  for (int i = 0; i < n; i++) X509_free(certs[i]);
+}
+
 static X509 *load_cert(const char *path) {
   FILE *f = fopen(path, "rb");
   if (!f) { fprintf(stderr, "open fail %s\n", path); exit(1); }
@@ -58,6 +63,7 @@ static X509 *load_cert(const char *path) {
 
 static int parse_bundle_once(const char *buf, size_t len, FILE *verify_out) {
   BIO *bio = BIO_new_mem_buf(buf, (int)len);
+  if (!bio) { fprintf(stderr, "BIO_new_mem_buf failed\n"); exit(1); }
   int count = 0;
   X509 *c;
   while ((c = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
@@ -80,13 +86,18 @@ static int parse_bundle_once(const char *buf, size_t len, FILE *verify_out) {
 
 static int bench_chain(X509 *leaf, X509 *inter, X509 *root, time_t now_ts, int reps) {
   X509_STORE *store = X509_STORE_new();
-  X509_STORE_add_cert(store, root);
   STACK_OF(X509) *untrusted = sk_X509_new_null();
-  sk_X509_push(untrusted, inter);
+  if (!store || !untrusted || X509_STORE_add_cert(store, root) != 1 || sk_X509_push(untrusted, inter) <= 0) {
+    fprintf(stderr, "openssl store setup failed\n");
+    exit(1);
+  }
   int ok = 0;
   for (int i = 0; i < reps; i++) {
     X509_STORE_CTX *ctx = X509_STORE_CTX_new();
-    X509_STORE_CTX_init(ctx, store, leaf, untrusted);
+    if (!ctx || X509_STORE_CTX_init(ctx, store, leaf, untrusted) != 1) {
+      fprintf(stderr, "openssl ctx init failed\n");
+      exit(1);
+    }
     X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
     X509_VERIFY_PARAM_set_time(param, now_ts);
     X509_VERIFY_PARAM_set1_host(param, "api.example.com", 0);
@@ -115,7 +126,9 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/now.txt", dir);
   size_t nlen = 0;
   char *now_s = read_all(p, &nlen);
+  if (!bundle || !now_s) { fprintf(stderr, "cannot read bench inputs in %s\n", dir); free(bundle); free(now_s); return 1; }
   time_t now_ts = (time_t)atoll(now_s);
+  free(now_s);
 
   snprintf(p, sizeof(p), "%s/ed_root.pem", dir); X509 *edR = load_cert(p);
   snprintf(p, sizeof(p), "%s/ed_inter.pem", dir); X509 *edI = load_cert(p);
@@ -126,16 +139,20 @@ int main(int argc, char **argv) {
   snprintf(p, sizeof(p), "%s/rsa_root.pem", dir); X509 *rsR = load_cert(p);
   snprintf(p, sizeof(p), "%s/rsa_inter.pem", dir); X509 *rsI = load_cert(p);
   snprintf(p, sizeof(p), "%s/rsa_leaf.pem", dir); X509 *rsL = load_cert(p);
+  X509 *all_certs[9] = {edR, edI, edL, ecR, ecI, ecL, rsR, rsI, rsL};
 
   if (strcmp(action, "verify") == 0) {
     snprintf(p, sizeof(p), "%s/openssl.verify", dir);
     FILE *vf = fopen(p, "wb");
+    if (!vf) { fprintf(stderr, "cannot write %s\n", p); free_certs(all_certs, 9); free(bundle); return 1; }
     parse_bundle_once(bundle, blen, vf);
     int cEd = bench_chain(edL, edI, edR, now_ts, 10);
     int cEc = bench_chain(ecL, ecI, ecR, now_ts, 10);
     int cRs = bench_chain(rsL, rsI, rsR, now_ts, 10);
     fprintf(vf, "ed=%d ec=%d rsa=%d\n", cEd, cEc, cRs);
     fclose(vf);
+    free_certs(all_certs, 9);
+    free(bundle);
     return 0;
   }
 
@@ -148,6 +165,8 @@ int main(int argc, char **argv) {
   uint64_t t3 = now_ns();
   int cRs = bench_chain(rsL, rsI, rsR, now_ts, 1000);
   uint64_t t4 = now_ns();
+  free_certs(all_certs, 9);
+  free(bundle);
   if (cEd != 1000 || cEc != 1000 || cRs != 1000) return 1;
 
   printf("%.6f %.6f %.6f %.6f\n",

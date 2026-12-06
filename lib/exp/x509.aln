@@ -82,7 +82,13 @@
   (def- tlv-is? ((t0 Tlv) (cls i64) (cons? bool) (tag i64)) -> bool
     (and (fx= (tlv-class t0) cls) (eq (tlv-constructed t0) cons?) (fx= (tlv-tag t0) tag)))
 
-  ;; Decode a canonical DER INTEGER (arbitrary signed precision) into an exact integer.
+  ;; Copy s[i..end) with every byte complemented (two's complement magnitude helper).
+  (def- invert-bytes ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (invert-bytes s (fx+ i 1) end (strbuf-push-byte! sb (fxxor (byte s i) 255)))))
+
+  ;; Decode a canonical DER INTEGER (arbitrary signed precision, two's complement) into an exact integer.
   (def- decode-signed-int ((s str) (vs i64) (ve i64)) -> (r/Result int str)
     (let ((n (fx- ve vs)))
       (cond
@@ -92,16 +98,15 @@
                   (and (fx= (byte s vs) 255) (fx>= (byte s (fx+ vs 1)) 128))))
          (r/Err "x509: non-minimal DER INTEGER sign extension"))
         (t
-         (let ((u (xcrypto/bytes->uint (sub s vs ve))))
-           (if (fx< (byte s vs) 128)
-             (r/Ok u)
-             (r/Ok (- u (xcrypto/mod-pow 2 (fx* n 8) (+ u (xcrypto/mod-pow 2 (fx* n 8) (+ u 2)) 1))))))))))
+         (if (fx< (byte s vs) 128)
+           (r/Ok (xcrypto/bytes->uint (sub s vs ve)))
+           (r/Ok (- 0 (+ (xcrypto/bytes->uint (invert-bytes s vs ve (strbuf-new n))) 1))))))))
 
   ;; Decode a strictly positive DER INTEGER (such as RSA modulus/exponent) into an exact integer.
   (def- decode-pos-int ((s str) (vs i64) (ve i64)) -> (r/Result int str)
     (let ((n (fx- ve vs)))
       (cond
-        ((or (fx<= n 0) (fx> n 2048)) (r/Err "x509: positive DER INTEGER length out of bounds"))
+        ((or (fx<= n 0) (fx> n 2049)) (r/Err "x509: positive DER INTEGER length out of bounds"))
         ((fx>= (byte s vs) 128) (r/Err "x509: negative DER INTEGER where positive required"))
         ((and (fx> n 1) (fx= (byte s vs) 0) (fx< (byte s (fx+ vs 1)) 128))
          (r/Err "x509: non-canonical leading zero in positive DER INTEGER"))
@@ -504,6 +509,28 @@
            (b0 (byte s start)))
       (fx+ (fx* (fx- n 1) 8) (xcrypto/int-bit-len b0))))
 
+  ;; Error text for an RSA public exponent outside the accepted 3 <= e < 2^32 (odd) range.
+  (def- rsa-exp-range-err () -> str "x509: RSA public exponent out of range (3 <= e < 2^32, odd)")
+
+  ;; Decode an RSA modulus INTEGER, rejecting moduli above 16384 bits before any BigInt work.
+  (def- parse-rsa-modulus ((raw str) (n-tlv Tlv)) -> (r/Result int str)
+    (cond
+      ((not (tlv-is? n-tlv 0 nil 2)) (r/Err "x509: RSA modulus must be INTEGER"))
+      ((or (fx= (tlv-val-start n-tlv) (tlv-val-end n-tlv))
+           (fx> (der-pos-int-bits raw (tlv-val-start n-tlv) (tlv-val-end n-tlv)) (xcrypto/rsa-max-modulus-bits)))
+       (r/Err "x509: RSA modulus exceeds 16384-bit limit"))
+      (t (decode-pos-int raw (tlv-val-start n-tlv) (tlv-val-end n-tlv)))))
+
+  ;; Decode an RSA publicExponent INTEGER, enforcing 3 <= e < 2^32 (odd) in O(1) so a huge e cannot stall verification.
+  (def- parse-rsa-exponent ((raw str) (e-tlv Tlv)) -> (r/Result int str)
+    (cond
+      ((not (tlv-is? e-tlv 0 nil 2)) (r/Err "x509: RSA exponent must be INTEGER"))
+      ((fx> (fx- (tlv-val-end e-tlv) (tlv-val-start e-tlv)) 5) (r/Err (rsa-exp-range-err)))
+      (t
+       (match (decode-pos-int raw (tlv-val-start e-tlv) (tlv-val-end e-tlv))
+         ((r/Err e) (r/Err e))
+         ((r/Ok e-val) (if (xcrypto/rsa-public-exponent-ok? e-val) (r/Ok e-val) (r/Err (rsa-exp-range-err))))))))
+
   ;; Parse PKCS#1 RSAPublicKey SEQUENCE { modulus INTEGER, publicExponent INTEGER }.
   (def- parse-rsa-pubkey ((raw str)) -> (r/Result xext/X509PublicKey str)
     (match (read-exact-tlv raw 0 (len raw))
@@ -514,21 +541,17 @@
          (match (read-tlv raw (tlv-val-start seq) (tlv-val-end seq))
            ((r/Err e) (r/Err e))
            ((r/Ok n-tlv)
-            (if (not (tlv-is? n-tlv 0 nil 2))
-              (r/Err "x509: RSA modulus must be INTEGER")
-              (match (decode-pos-int raw (tlv-val-start n-tlv) (tlv-val-end n-tlv))
-                ((r/Err e) (r/Err e))
-                ((r/Ok n-val)
-                 (match (read-exact-tlv raw (tlv-next n-tlv) (tlv-val-end seq))
-                   ((r/Err e) (r/Err e))
-                   ((r/Ok e-tlv)
-                    (if (not (tlv-is? e-tlv 0 nil 2))
-                      (r/Err "x509: RSA exponent must be INTEGER")
-                      (match (decode-pos-int raw (tlv-val-start e-tlv) (tlv-val-end e-tlv))
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok e-val)
-                         (r/Ok (xext/PkRsa n-val e-val
-                                 (der-pos-int-bits raw (tlv-val-start n-tlv) (tlv-val-end n-tlv))))))))))))))))))
+            (match (parse-rsa-modulus raw n-tlv)
+              ((r/Err e) (r/Err e))
+              ((r/Ok n-val)
+               (match (read-exact-tlv raw (tlv-next n-tlv) (tlv-val-end seq))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok e-tlv)
+                  (match (parse-rsa-exponent raw e-tlv)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok e-val)
+                     (r/Ok (xext/PkRsa n-val e-val
+                             (der-pos-int-bits raw (tlv-val-start n-tlv) (tlv-val-end n-tlv))))))))))))))))
 
   ;; Parse SubjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }.
   (def- parse-spki-tlv ((s str) (tlv Tlv)) -> (r/Result (pair xext/X509PublicKey str) str)
@@ -836,25 +859,27 @@
                          (match (decode-pos-int der (tlv-val-start et) (tlv-val-end et))
                            ((r/Err e) (r/Err e))
                            ((r/Ok e)
-                            (match (read-tlv der (tlv-next et) ce)
-                              ((r/Err e) (r/Err e))
-                              ((r/Ok dt)
-                               (match (decode-pos-int der (tlv-val-start dt) (tlv-val-end dt))
-                                 ((r/Err e) (r/Err e))
-                                 ((r/Ok d)
-                                  (match (read-tlv der (tlv-next dt) ce)
-                                    ((r/Err e) (r/Err e))
-                                    ((r/Ok pt)
-                                     (match (decode-pos-int der (tlv-val-start pt) (tlv-val-end pt))
-                                       ((r/Err e) (r/Err e))
-                                       ((r/Ok p)
-                                        (match (read-tlv der (tlv-next pt) ce)
-                                          ((r/Err e) (r/Err e))
-                                          ((r/Ok qt)
-                                           (match (decode-pos-int der (tlv-val-start qt) (tlv-val-end qt))
-                                             ((r/Err e) (r/Err e))
-                                             ((r/Ok q)
-                                              (r/Ok (PrivRsa n e d p q (xcrypto/int-bit-len n)))))))))))))))))))))))))))))))
+                            (if (not (xcrypto/rsa-public-exponent-ok? e))
+                              (r/Err (rsa-exp-range-err))
+                              (match (read-tlv der (tlv-next et) ce)
+                                ((r/Err e) (r/Err e))
+                                ((r/Ok dt)
+                                 (match (decode-pos-int der (tlv-val-start dt) (tlv-val-end dt))
+                                   ((r/Err e) (r/Err e))
+                                   ((r/Ok d)
+                                    (match (read-tlv der (tlv-next dt) ce)
+                                      ((r/Err e) (r/Err e))
+                                      ((r/Ok pt)
+                                       (match (decode-pos-int der (tlv-val-start pt) (tlv-val-end pt))
+                                         ((r/Err e) (r/Err e))
+                                         ((r/Ok p)
+                                          (match (read-tlv der (tlv-next pt) ce)
+                                            ((r/Err e) (r/Err e))
+                                            ((r/Ok qt)
+                                             (match (decode-pos-int der (tlv-val-start qt) (tlv-val-end qt))
+                                               ((r/Err e) (r/Err e))
+                                               ((r/Ok q)
+                                                (r/Ok (PrivRsa n e d p q (xcrypto/int-bit-len n))))))))))))))))))))))))))))))))
 
   ;; Parse an RFC 5958 PKCS#8 PrivateKeyInfo DER blob (Ed25519, ECDSA P-256, or RSA).
   (def pkcs8-parse-der ((der str)) -> (r/Result X509PrivateKey str)

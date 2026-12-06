@@ -181,10 +181,10 @@
                                (r/Ok (make-sshpublickey ktype (SshEcdsa (car cp) (car (cdr info)) q) blob ""))
                                (r/Err "ssh: invalid OpenSSH ECDSA public point"))))))))))
                 ((equal ktype "ssh-rsa")
-                 (match (read-pos-mpint blob p1 n 2048)
+                 (match (read-pos-mpint blob p1 n 5)
                    ((r/Err e) (r/Err e))
                    ((r/Ok ep)
-                     (match (read-pos-mpint blob (cdr ep) n 2048)
+                     (match (read-pos-mpint blob (cdr ep) n 2049)
                        ((r/Err e) (r/Err e))
                        ((r/Ok np)
                          (let* ((e-val (car ep))
@@ -193,7 +193,7 @@
                            (cond
                              ((not (fx= (cdr np) n))
                               (r/Err "ssh: trailing bytes in ssh-rsa public key blob"))
-                             ((or (fx< bits 1024) (fx> bits 16384) (< e-val 3) (= (mod e-val 2) 0))
+                             ((or (fx< bits 1024) (fx> bits (xcrypto/rsa-max-modulus-bits)) (not (xcrypto/rsa-public-exponent-ok? e-val)))
                               (r/Err "ssh: RSA public key parameters out of range"))
                              (t
                               (r/Ok (make-sshpublickey ktype (SshRsa e-val n-val bits) blob ""))))))))))
