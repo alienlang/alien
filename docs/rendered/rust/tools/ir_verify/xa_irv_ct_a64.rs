@@ -595,11 +595,12 @@ pub fn xca_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else if al_truthy(&(xav_str_starts_with_p(s, "tst"))) {
         (c, xcb_set_flags(st, fs, xca_logic_src((if al_truthy(&(same)) { a } else { xct_and(a, b) }))), 0, None)
     } else {
-        (c, xcb_set_flags_x(
+        (c, xcb_set_flags_xk(
             st,
             fs,
             xcb_cmp_src(a, b, same),
-            (if va.is_none() { None } else { cons(va, xct_nn(b)) })
+            (if va.is_none() { None } else { cons(va, xct_nn(b)) }),
+            xcb_small_k(b)
         ), 0, None)
     }
 }
@@ -1015,12 +1016,15 @@ pub fn xca_pure_tail_p(c: XaiCfgMap, i: i64, n: i64) -> bool {
 }
 
 /// Control result of a conditional branch given its decision (local edge, noreturn abort, or external tail).
-pub fn xca_cond_out(c: XaiCfgMap, st: Val, idx: i64, dec: i64, tgt: Val) -> Val {
+pub fn xca_cond_out(c: XaiCfgMap, sts: Val, idx: i64, dec: i64, tgt: Val) -> Val {
     let local = c.get("lmap").contains_key(tgt);
+    let st = head(sts);
     if (dec == 0) {
         (c, st, 0, None)
+    } else if (al_truthy(&(local)) && (dec == 1)) {
+        (c, tail(sts), 2, c.get("lmap").get(tgt))
     } else if al_truthy(&(local)) {
-        (c, st, (if (dec == 1) { 2 } else { 1 }), c.get("lmap").get(tgt))
+        (xcb_propagate(c, c.get("lmap").get(tgt), tail(sts)), st, 0, None)
     } else if (stringp(tgt) && (xct_rt_kind(tgt) == "abort")) {
         (c, st, (if (dec == 1) { 3 } else { 0 }), None)
     } else if stringp(tgt) {
@@ -1078,8 +1082,8 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         c,
         concat(xcb_where(c, idx), ": ", op.to_string(), " on secret register x", (nth(1, ins)).to_string(), " (secret branch)")
     ) }) });
-    let st1 = (if al_truthy(&(bc)) { xcb_fall_facts(st, xca_cc(nth(1, ins)), fl) } else { st });
-    xca_cond_out(c1, st1, idx, dec, tgt)
+    let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, xca_cc(nth(1, ins)), fl) } else { cons(st, st) });
+    xca_cond_out(c1, sts, idx, dec, tgt)
 }
 
 /// Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every

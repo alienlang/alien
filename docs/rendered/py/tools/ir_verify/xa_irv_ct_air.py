@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -291,7 +291,8 @@ def xct_xor(a, b):
     ko = ((xct_kz(a) & xct_ko(b)) | (xct_ko(a) & xct_kz(b)))
     return xct_mk(al_or(xct_s(a), lambda: xct_s(b)), kz, ko, (xct_hz(b) if al_truthy(xct_hz(a)) else None), (xct_fx(b) if al_truthy(xct_fx(a)) else None), xct_rs_union(xct_rs(a), xct_rs(b)), None)
 
-# Addition or subtraction: low bits stay known up to the first unknown bit of either operand.
+# Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
+# values below 2^16 is non-negative.
 def xct_addsub(a, b, sub_p: bool):
     n = (xct_tknown(a, 0) if (xct_tknown(a, 0) < xct_tknown(b, 0)) else xct_tknown(b, 0))
     m = xct_lomask(n)
@@ -303,11 +304,7 @@ def xct_addsub(a, b, sub_p: bool):
         if ((so is None) and ((not (xct_so(a) is None)) or (not (xct_so(b) is None))))
         else rs
     )
-    return xct_with_po((
-        xct_with_rs(xct_const(((xct_ko(a) - xct_ko(b)) if al_truthy(sub_p) else (xct_ko(a) + xct_ko(b)))), rs2, so)
-        if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b)))
-        else xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)
-    ), xct_po_addsub(a, b, sub_p))
+    return xct_with_po((xct_with_rs(xct_const(((xct_ko(a) - xct_ko(b)) if al_truthy(sub_p) else (xct_ko(a) + xct_ko(b)))), rs2, so) if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))) else (xct_with_nn(xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) if ((not al_truthy(sub_p)) and al_truthy(xct_hz(a)) and al_truthy(xct_hz(b))) else xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so))), xct_po_addsub(a, b, sub_p))
 
 # Multiplication: trailing known-zero bits add up.
 def xct_mul(a, b):
@@ -338,7 +335,8 @@ def xct_shl_k(a, k: int):
     else:
         return xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, xct_rs(a), None)
 
-# Arithmetic (arith-p) or logical right shift by the constant k.
+# Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
+# non-negative (the sign bit shifted in by sar is 0).
 def xct_shr_k(a, k: int, arith_p: bool):
     fx = al_or(
         (al_bool((k >= 3)) if al_truthy(arith_p) else None),
@@ -353,7 +351,7 @@ def xct_shr_k(a, k: int, arith_p: bool):
         return xct_mk(xct_s(a), 0, 0, None, fx, rs, None)
     elif al_truthy(xct_hz(a)):
         return xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), True, True, rs, None)
-    elif (al_truthy(arith_p) or (not al_truthy(xct_nn(a)))):
+    elif (not al_truthy(xct_nn(a))):
         return xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None)
     else:
         return xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None))
@@ -1281,6 +1279,21 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         c1 = (c if (orig is None) else xct_loc_alias(c, dst, orig))
         return xct_def(c1, dst, xct_shr_k(a, k, al_equal(op, "l.sar")))
 
+# Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
+# and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+def xct_add_nn(c: XaiCfgMap, xa, a, xb, b):
+    r = xct_addsub(a, b, None)
+    ub_p = (lambda x, v: (
+        (symbolp(x) and (al_bool((not (x is None))) and al_bool((("ub:" + str(x)) in c.get("facts")))))
+        if al_truthy(xct_nn(v))
+        else None
+    ))
+    if ((al_truthy(ub_p(xa, a)) and al_truthy(xct_known_p(b)) and al_truthy(xct_nn(b))) or
+        (al_truthy(ub_p(xb, b)) and al_truthy(xct_known_p(a)) and al_truthy(xct_nn(a)))):
+        return xct_with_nn(r)
+    else:
+        return r
+
 # Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     a = xct_opnd(c, nth(0, args))
@@ -1288,7 +1301,7 @@ def xct_eval_binop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     if (not al_truthy(xct_all_p([a, b]))):
         return c
     elif (al_equal(op, "l.add") or al_equal(op, "l.ptr.add")):
-        return xct_def(c, dst, xct_addsub(a, b, None))
+        return xct_def(c, dst, xct_add_nn(c, nth(0, args), a, nth(1, args), b))
     elif al_equal(op, "l.sub"):
         return xct_def(c, dst, xct_addsub(a, b, True))
     elif al_equal(op, "l.mul"):
@@ -1832,8 +1845,9 @@ def xct_eval_br(c: XaiCfgMap, args: list[Any]) -> XaiCfgMap:
         else:
             return xct_edge(c2, head(r2), tail(r2), tail(fs))
 
-# Non-negativity facts a br on an unsigned compare establishes: (then-names . else-names). x <u n or x <=u n with n
-# non-negative proves x non-negative on the edge where the comparison holds.
+# Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
+# non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
+# x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
 def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
     d = (
         c.get("cdefs").get(str(cond_x))
@@ -1848,6 +1862,12 @@ def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
         return cons([nth(1, d)], None)
     elif (al_equal(head(d), "uge") or al_equal(head(d), "ugt")):
         return cons(None, [nth(1, d)])
+    elif (not al_truthy(xct_known_p(nth(2, d)))):
+        return cons(None, None)
+    elif (al_equal(head(d), "lt") or al_equal(head(d), "le")):
+        return cons([("ub:" + nth(1, d))], None)
+    elif (al_equal(head(d), "ge") or al_equal(head(d), "gt")):
+        return cons(None, [("ub:" + nth(1, d))])
     else:
         return cons(None, None)
 
@@ -1920,7 +1940,16 @@ def xct_run_block(c: XaiCfgMap, b) -> XaiCfgMap:
         al_at(b, 2)
     )
     inf = al_map_get_or(c.get("bfacts"), al_at(b, 0), {})
-    facts = xav_list_fold((lambda acc, k: (acc if (k in defs) else map_put(acc, k, True))), {}, map_keys(inf))
+    facts = xav_list_fold(
+        (lambda acc, k: (
+            acc
+            if ((k in defs) or
+                (al_truthy(xav_str_starts_with_p(k, "ub:")) and (al_sub(k, 3, al_len(k)) in defs)))
+            else map_put(acc, k, True)
+        )),
+        {},
+        map_keys(inf)
+    )
     c1 = map_put(map_put(map_put(map_put(map_put(c, "blk", al_at(b, 0)), "loc", {}), "bdefs", defs), "facts", facts), "cdefs", {})
     return xct_eval_term(xav_list_fold((lambda acc, ins: xct_eval_inst(acc, ins)), c1, al_at(b, 2)), al_at(b, 3))
 
