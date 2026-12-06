@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 30 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 32 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -6823,9 +6823,122 @@ def xa_air_rt_pal_ffi_memeq_routines():
                             ]
                         ]
                     ],
+                    [
+                        sym("if"),
+                        [sym("u<="), sym("n"), 32],
+                        [
+                            sym("let"),
+                            [
+                                [sym("p1"), sym("ptr"), [sym("i64->ptr"), sym("a1")]],
+                                [sym("p2"), sym("ptr"), [sym("i64->ptr"), sym("a2")]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("u<="), sym("n"), 16],
+                                [
+                                    sym("ret"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("=="),
+                                            [
+                                                sym("or"),
+                                                [sym("xor"), [sym("load"), sym("i64"), sym("p1"), 0], [sym("load"), sym("i64"), sym("p2"), 0]],
+                                                [
+                                                    sym("xor"),
+                                                    [sym("load"), sym("i64"), sym("p1"), [sym("-"), sym("n"), 8]],
+                                                    [sym("load"), sym("i64"), sym("p2"), [sym("-"), sym("n"), 8]]
+                                                ]
+                                            ],
+                                            0
+                                        ],
+                                        [sym("true")],
+                                        [None]
+                                    ]
+                                ],
+                                [
+                                    sym("ret"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("=="),
+                                            [
+                                                sym("or"),
+                                                [
+                                                    sym("or"),
+                                                    [sym("xor"), [sym("load"), sym("i64"), sym("p1"), 0], [sym("load"), sym("i64"), sym("p2"), 0]],
+                                                    [sym("xor"), [sym("load"), sym("i64"), sym("p1"), 8], [sym("load"), sym("i64"), sym("p2"), 8]]
+                                                ],
+                                                [
+                                                    sym("or"),
+                                                    [
+                                                        sym("xor"),
+                                                        [sym("load"), sym("i64"), sym("p1"), [sym("-"), sym("n"), 16]],
+                                                        [sym("load"), sym("i64"), sym("p2"), [sym("-"), sym("n"), 16]]
+                                                    ],
+                                                    [
+                                                        sym("xor"),
+                                                        [sym("load"), sym("i64"), sym("p1"), [sym("-"), sym("n"), 8]],
+                                                        [sym("load"), sym("i64"), sym("p2"), [sym("-"), sym("n"), 8]]
+                                                    ]
+                                                ]
+                                            ],
+                                            0
+                                        ],
+                                        [sym("true")],
+                                        [None]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
                     [sym("tailcall"), "rt_w1d_eq_bytes_val", sym("a1"), sym("n"), sym("a2"), sym("n")]
                 ]
             ]
+        ]
+    ]
+
+# Portable stubs for the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaves on non-x86-64-SysV targets.
+def xa_air_rt_pal_ffi_bmi2_nonx64_stubs():
+    return [
+        [
+            sym("routine"),
+            "rt_ffi_bmi2_probe",
+            [[sym("dummy"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 2]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_leb128_dec_bmi2",
+            [
+                [sym("s"), sym("i64")],
+                [sym("pos"), sym("i64")],
+                [sym("end"), sym("i64")],
+                [sym("dst"), sym("i64")],
+                [sym("mc"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [sym("fix-word"), -8]]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_leb128_enc_bmi2",
+            [
+                [sym("src"), sym("i64")],
+                [sym("mc"), sym("i64")],
+                [sym("out"), sym("i64")],
+                [sym("pos"), sym("i64")],
+                [sym("cap"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [sym("fix-word"), -8]]
         ]
     ]
 
@@ -6846,6 +6959,35 @@ def xa_air_rt_pal_ffi_leb128_read_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 1],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_dec_bmi2",
+                        sym("s"),
+                        sym("pos"),
+                        sym("end"),
+                        sym("out"),
+                        [sym("if"), [sym("=="), sym("zz"), 0], -1, -2]
+                    ]
+                ]
+            ],
             [sym("if"), [sym(">="), sym("pos"), sym("end")], [sym("ret"), [sym("fix-word"), -8]]],
             [
                 sym("let"),
@@ -7134,6 +7276,28 @@ def xa_air_rt_pal_ffi_leb128_read_routines():
                     ]
                 ],
                 [
+                    sym("if"),
+                    [
+                        sym("=="),
+                        [
+                            sym("load"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                            0
+                        ],
+                        1
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_dec_bmi2",
+                        [sym("shr"), sym("ws"), 3],
+                        [sym("shr"), sym("wp"), 3],
+                        [sym("shr"), sym("we"), 3],
+                        [sym("+"), [sym("shr"), sym("wo"), 3], [sym("sar"), sym("wf"), 3]],
+                        -1
+                    ]
+                ],
+                [
                     sym("tailcall"),
                     "rt_ffi_read_leb128_core",
                     [sym("shr"), sym("ws"), 3],
@@ -7206,6 +7370,28 @@ def xa_air_rt_pal_ffi_leb128_read_routines():
                     ]
                 ],
                 [
+                    sym("if"),
+                    [
+                        sym("=="),
+                        [
+                            sym("load"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                            0
+                        ],
+                        1
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_dec_bmi2",
+                        [sym("shr"), sym("ws"), 3],
+                        [sym("shr"), sym("wp"), 3],
+                        [sym("shr"), sym("we"), 3],
+                        [sym("+"), [sym("shr"), sym("wo"), 3], [sym("sar"), sym("wf"), 3]],
+                        -2
+                    ]
+                ],
+                [
                     sym("tailcall"),
                     "rt_ffi_read_leb128_core",
                     [sym("shr"), sym("ws"), 3],
@@ -7234,6 +7420,27 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 1],
+                    [sym("tailcall"), "rt_ffi_leb128_enc_bmi2", sym("u"), -1, sym("out"), sym("pos"), sym("cap")]
+                ]
+            ],
             [sym("if"), [sym(">="), sym("pos"), sym("cap")], [sym("ret"), [sym("fix-word"), -8]]],
             [
                 sym("if"),
@@ -7424,6 +7631,28 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
                     [sym("tailcall"), "rt_ffi_write_leb128_slow", sym("ov"), sym("pv"), sym("cv"), sym("vv"), 0]
                 ],
                 [
+                    sym("if"),
+                    [
+                        sym("=="),
+                        [
+                            sym("load"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                            0
+                        ],
+                        1
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_enc_bmi2",
+                        [sym("shr"), sym("wv"), 3],
+                        -1,
+                        [sym("shr"), sym("wo"), 3],
+                        [sym("shr"), sym("wp"), 3],
+                        [sym("shr"), sym("wc"), 3]
+                    ]
+                ],
+                [
                     sym("tailcall"),
                     "rt_ffi_write_leb128_core",
                     [sym("shr"), sym("wo"), 3],
@@ -7471,6 +7700,28 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
                 [
                     sym("let"),
                     [[sym("v"), sym("i64"), [sym("sar"), sym("wv"), 3]]],
+                    [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [
+                                sym("load"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                0
+                            ],
+                            1
+                        ],
+                        [
+                            sym("tailcall"),
+                            "rt_ffi_leb128_enc_bmi2",
+                            sym("v"),
+                            -2,
+                            [sym("shr"), sym("wo"), 3],
+                            [sym("shr"), sym("wp"), 3],
+                            [sym("shr"), sym("wc"), 3]
+                        ]
+                    ],
                     [
                         sym("tailcall"),
                         "rt_ffi_write_leb128_core",
@@ -7631,6 +7882,28 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
                         ]
                     ],
                     [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [
+                                sym("load"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                0
+                            ],
+                            1
+                        ],
+                        [
+                            sym("tailcall"),
+                            "rt_ffi_leb128_enc_bmi2",
+                            sym("v"),
+                            -2,
+                            [sym("shr"), sym("wo"), 3],
+                            [sym("shr"), sym("wp"), 3],
+                            [sym("shr"), sym("wc"), 3]
+                        ]
+                    ],
+                    [
                         sym("tailcall"),
                         "rt_ffi_write_leb128_core",
                         [sym("shr"), sym("wo"), 3],
@@ -7643,10 +7916,10 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
         ]
     ]
 
-# Bulk frameless non-overlapping ZigZag LEB128 array decoder/encoder (`ffi-read-zigzag-array`, `ffi-write-zigzag-array`).
+# Bulk frameless non-overlapping ZigZag LEB128 array decoder (`ffi-read-zigzag-array`).
 # Source and destination buffers must not overlap (same contract as `ffi-memcpy` / `ffi-copy-at`).
 # local
-def xa_air_rt_pal_ffi_leb128_array_routines():
+def xa_air_rt_pal_ffi_leb128_read_array_routines():
     return [
         [
             sym("routine"),
@@ -7661,6 +7934,35 @@ def xa_air_rt_pal_ffi_leb128_array_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 1],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_dec_bmi2",
+                        sym("s"),
+                        sym("pos"),
+                        sym("end"),
+                        sym("dst"),
+                        sym("cnt")
+                    ]
+                ]
+            ],
             [
                 sym("let"),
                 [
@@ -7989,6 +8291,28 @@ def xa_air_rt_pal_ffi_leb128_array_routines():
                     ]
                 ],
                 [
+                    sym("if"),
+                    [
+                        sym("=="),
+                        [
+                            sym("load"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                            0
+                        ],
+                        1
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_dec_bmi2",
+                        [sym("shr"), sym("ws"), 3],
+                        [sym("shr"), sym("wp"), 3],
+                        [sym("shr"), sym("we"), 3],
+                        [sym("shr"), sym("wd"), 3],
+                        [sym("shr"), sym("wc"), 3]
+                    ]
+                ],
+                [
                     sym("tailcall"),
                     "rt_ffi_read_zigzag_arr_core",
                     [sym("shr"), sym("ws"), 3],
@@ -7998,7 +8322,13 @@ def xa_air_rt_pal_ffi_leb128_array_routines():
                     [sym("shr"), sym("wc"), 3]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Bulk frameless non-overlapping ZigZag LEB128 array encoder (`ffi-write-zigzag-array`).
+# local
+def xa_air_rt_pal_ffi_leb128_write_array_routines():
+    return [
         [
             sym("routine"),
             "rt_ffi_write_zigzag_arr_core",
@@ -8012,6 +8342,35 @@ def xa_air_rt_pal_ffi_leb128_array_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bf"), 1],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_enc_bmi2",
+                        sym("src"),
+                        sym("cnt"),
+                        sym("out"),
+                        sym("pos"),
+                        sym("cap")
+                    ]
+                ]
+            ],
             [
                 sym("let"),
                 [
@@ -8236,6 +8595,28 @@ def xa_air_rt_pal_ffi_leb128_array_routines():
                         sym("ov"),
                         sym("pv"),
                         sym("capv")
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("=="),
+                        [
+                            sym("load"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                            0
+                        ],
+                        1
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_ffi_leb128_enc_bmi2",
+                        [sym("shr"), sym("ws"), 3],
+                        [sym("shr"), sym("wc"), 3],
+                        [sym("shr"), sym("wo"), 3],
+                        [sym("shr"), sym("wp"), 3],
+                        [sym("shr"), sym("wcap"), 3]
                     ]
                 ],
                 [
@@ -8768,14 +9149,17 @@ def xa_air_rt_pal_ffi_scan_routines():
                                                             lambda __th_7:
                                                                 (
                                                                     lambda __th_8:
-                                                                        xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), __th_8)
-                                                                )(xa_append_fast(xa_air_rt_pal_ffi_json_entry(), __th_7))
-                                                        )(xa_append_fast(xa_air_rt_pal_ffi_json_long(), __th_6))
-                                                )(xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), __th_5))
-                                        )(xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), __th_4))
-                                )(xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), __th_3))
-                        )(xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), __th_2))
-                )(xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), __th_1))
-        )(xa_air_rt_pal_ffi_leb128_array_routines())
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), __th_9)
+                                                                        )(xa_append_fast(xa_air_rt_pal_ffi_json_entry(), __th_8))
+                                                                )(xa_append_fast(xa_air_rt_pal_ffi_json_long(), __th_7))
+                                                        )(xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), __th_6))
+                                                )(xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), __th_5))
+                                        )(xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), __th_4))
+                                )(xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), __th_3))
+                        )(xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), __th_2))
+                )(xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), __th_1))
+        )(xa_air_rt_pal_ffi_leb128_write_array_routines())
     )
 
