@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3086,6 +3086,91 @@ function xaAirVHasImmDataArgP(args) {
     return true;
   } else {
     return xaAirVHasImmDataArgP(tail(args));
+  }
+}
+
+/**
+ * `(kind x k dst)` for `dst = l.shl|l.shr x k` with an i64 var x and dst and a constant count 1..63 (kind 'shl or
+ * 'shr), else nil: one half of the 64-bit rotate idiom `xa-air-rotl-match` recognizes. The count is compared with
+ * generic `>=`/`<=` because an `imm-i` past the fixnum range (a BigInt such as 2^62) is a valid i64 immediate.
+ */
+function xaAirRotHalf(ins, valtbl) {
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  if (((al_equal(op, "l.shl") || al_equal(op, "l.shr")) &&
+    pairp(ds) &&
+    (tail(ds) === null) &&
+    al_truthy(xaAirTypeEqP(xaAirVDstType(head(ds)), "i64")) &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    (tail(tail(args)) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    al_truthy(xaAirTypeEqP(xaAirVOpType(head(args), valtbl), "i64")) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+    numberp(xaAirVOpArg1(nth(1n, args))) &&
+    (xaAirVOpArg1(nth(1n, args)) >= 1n) &&
+    (xaAirVOpArg1(nth(1n, args)) <= 63n))) {
+    return [
+      (al_equal(op, "l.shl") ? sym("shl") : sym("shr")),
+      xaAirVOpArg1(head(args)),
+      xaAirVOpArg1(nth(1n, args)),
+      xaAirVDstName(head(ds))
+    ];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Destination of `d = l.or|l.xor|l.add a b` (either operand order, i64 d), else nil. The two rotate halves have
+ * disjoint bits, so all three combine ops give the same word.
+ */
+function xaAirRotComb(ins, a, b) {
+  const op = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  if (((al_equal(op, "l.or") || al_equal(op, "l.xor") || al_equal(op, "l.add")) &&
+    pairp(ds) &&
+    (tail(ds) === null) &&
+    al_truthy(xaAirTypeEqP(xaAirVDstType(head(ds)), "i64")) &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    (tail(tail(args)) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    ((al_equal(xaAirVOpArg1(head(args)), a) && al_equal(xaAirVOpArg1(nth(1n, args)), b)) ||
+      (al_equal(xaAirVOpArg1(head(args)), b) && al_equal(xaAirVOpArg1(nth(1n, args)), a))))) {
+    return xaAirVDstName(head(ds));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The 64-bit rotate idiom in the three adjacent instructions at index i: `a = l.shl x k` and `b = l.shr x (64 - k)`
+ * in either order, then `d = l.or|l.xor|l.add a b`. Returns `(x k d a b)` (d = rotl(x, k) = rotr(x, 64 - k)) or
+ * nil; a backend may emit one rotate for the three only after proving a and b have no other use.
+ */
+function xaAirRotlMatch(insts, i, n, valtbl) {
+  if ((al_wrap((i + 3n)) > n)) {
+    return null;
+  } else {
+    const h0 = xaAirRotHalf(xaAirVInstAt(insts, i), valtbl);
+    const h1 = ((h0 === null) ? null : xaAirRotHalf(xaAirVInstAt(insts, al_wrap((i + 1n))), valtbl));
+    if (((h1 === null) ||
+      al_eq(head(h0), head(h1)) ||
+      (!(al_equal(nth(1n, h0), nth(1n, h1)))) ||
+      (!(al_wrap((nth(2n, h0) + nth(2n, h1))) === 64n)))) {
+      return null;
+    } else {
+      const d = xaAirRotComb(xaAirVInstAt(insts, al_wrap((i + 2n))), nth(3n, h0), nth(3n, h1));
+      if ((d === null)) {
+        return null;
+      } else {
+        return [nth(1n, h0), nth(2n, (al_eq(head(h0), sym("shl")) ? h0 : h1)), d, nth(3n, h0), nth(3n, h1)];
+      }
+    }
   }
 }
 

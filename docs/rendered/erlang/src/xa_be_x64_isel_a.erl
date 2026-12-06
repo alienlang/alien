@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 118 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8]).
+-export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8]).
 
 %% Emit prologue + entry parameter setup
 %% Push `cnt` tagged-nil (7) qwords in a counted prologue to zero-initialize GC spill/staging slots.
@@ -3849,6 +3849,43 @@ xa_be_x64_emit_call_clo(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
             xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, _Th2_4)
     end.
 
+%% Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
+%% (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
+%% only clean TC slots and clobbers r10 and RFLAGS.
+% local
+xa_be_x64_emit_nursery_win(Ro, Lmiss, LastCc, LastLbl, St) ->
+    _Th1 = St,
+    _Th2 = xa_be_x64_emit([70, 10, 16], _Th1),
+    _Th3 = xa_be_x64_emit([22, Ro, 10], _Th2),
+    _Th4 = xa_be_x64_emit([5, "b", Lmiss], _Th3),
+    _Th5 = xa_be_x64_emit([70, 10, 65488], _Th4),
+    _Th6 = xa_be_x64_emit([22, Ro, 10], _Th5),
+    _Th7 = xa_be_x64_emit([5, "b", Lmiss], _Th6),
+    _Th8 = xa_be_x64_emit([22, Ro, 13], _Th7),
+    xa_be_x64_emit([5, LastCc, LastLbl], _Th8).
+
+%% Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
+%% (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
+%% through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+% local
+xa_be_x64_emit_old_win(Ro, Lno, St) ->
+    _Th1 = St,
+    _Th2 = xa_be_x64_emit([70, 10, 65488], _Th1),
+    _Th3 = xa_be_x64_emit([28, 10, 10], _Th2),
+    _Th4 = xa_be_x64_emit([5, "ne", Lno], _Th3),
+    _Th5 = xa_be_x64_emit([70, 10, 65496], _Th4),
+    _Th6 = xa_be_x64_emit([28, 10, 10], _Th5),
+    _Th7 = xa_be_x64_emit([5, "ne", Lno], _Th6),
+    _Th8 = xa_be_x64_emit([70, 10, 320], _Th7),
+    _Th9 = xa_be_x64_emit([28, 10, 10], _Th8),
+    _Th10 = xa_be_x64_emit([5, "ne", Lno], _Th9),
+    _Th11 = xa_be_x64_emit([70, 10, 40], _Th10),
+    _Th12 = xa_be_x64_emit([22, Ro, 10], _Th11),
+    _Th13 = xa_be_x64_emit([5, "b", Lno], _Th12),
+    _Th14 = xa_be_x64_emit([70, 10, 56], _Th13),
+    _Th15 = xa_be_x64_emit([22, Ro, 10], _Th14),
+    xa_be_x64_emit([5, "ae", Lno], _Th15).
+
 %% Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
 %% Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
 %% `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
@@ -3868,20 +3905,13 @@ xa_be_x64_emit_in_nursery(D0, OpObj, LocMap, Vmap, Fr, DataMap, St) ->
     Ldn = al_car(LdnR),
     _Th1 = al_cdr(LdnR),
     _Th2 = xa_be_x64_load_op_gpr(OpObj, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1),
-    _Th3 = xa_be_x64_emit([70, 10, 16], _Th2),
-    _Th4 = xa_be_x64_emit([22, 11, 10], _Th3),
-    _Th5 = xa_be_x64_emit([5, "b", Lno], _Th4),
-    _Th6 = xa_be_x64_emit([70, 10, 65488], _Th5),
-    _Th7 = xa_be_x64_emit([22, 11, 10], _Th6),
-    _Th8 = xa_be_x64_emit([5, "b", Lno], _Th7),
-    _Th9 = xa_be_x64_emit([22, 11, 13], _Th8),
-    _Th10 = xa_be_x64_emit([5, "ae", Lno], _Th9),
-    _Th11 = xa_be_x64_emit([4, Rd, 1], _Th10),
-    _Th12 = xa_be_x64_emit([7, Ldn], _Th11),
-    _Th13 = xa_be_x64_emit([0, Lno], _Th12),
-    _Th14 = xa_be_x64_emit([4, Rd, 0], _Th13),
-    _Th15 = xa_be_x64_emit([0, Ldn], _Th14),
-    xa_be_x64_store_gpr(Dloc, Rd, _Th15).
+    _Th3 = xa_be_x64_emit_nursery_win(11, Lno, "ae", Lno, _Th2),
+    _Th4 = xa_be_x64_emit([4, Rd, 1], _Th3),
+    _Th5 = xa_be_x64_emit([7, Ldn], _Th4),
+    _Th6 = xa_be_x64_emit([0, Lno], _Th5),
+    _Th7 = xa_be_x64_emit([4, Rd, 0], _Th6),
+    _Th8 = xa_be_x64_emit([0, Ldn], _Th7),
+    xa_be_x64_store_gpr(Dloc, Rd, _Th8).
 
 %% Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
 %% (`obj >=u gs:[16] && obj >=u gs:[65488] && obj <u r13`) OR thread-local old space
@@ -3902,38 +3932,54 @@ xa_be_x64_emit_vec_writable(D0, OpObj, LocMap, Vmap, Fr, DataMap, St) ->
     Ldn = al_car(LdnR),
     _Th1 = al_cdr(LdnR),
     _Th2 = xa_be_x64_load_op_gpr(OpObj, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1),
-    _Th3 = xa_be_x64_emit([70, 10, 16], _Th2),
-    _Th4 = xa_be_x64_emit([22, 11, 10], _Th3),
-    _Th5 = xa_be_x64_emit([5, "b", Lold], _Th4),
-    _Th6 = xa_be_x64_emit([70, 10, 65488], _Th5),
-    _Th7 = xa_be_x64_emit([22, 11, 10], _Th6),
-    _Th8 = xa_be_x64_emit([5, "b", Lold], _Th7),
-    _Th9 = xa_be_x64_emit([22, 11, 13], _Th8),
-    _Th10 = xa_be_x64_emit([5, "ae", Lold], _Th9),
-    _Th11 = xa_be_x64_emit([4, Rd, 1], _Th10),
-    _Th12 = xa_be_x64_emit([7, Ldn], _Th11),
-    _Th13 = xa_be_x64_emit([0, Lold], _Th12),
-    _Th14 = xa_be_x64_emit([70, 10, 65488], _Th13),
-    _Th15 = xa_be_x64_emit([28, 10, 10], _Th14),
-    _Th16 = xa_be_x64_emit([5, "ne", Lno], _Th15),
-    _Th17 = xa_be_x64_emit([70, 10, 65496], _Th16),
-    _Th18 = xa_be_x64_emit([28, 10, 10], _Th17),
-    _Th19 = xa_be_x64_emit([5, "ne", Lno], _Th18),
-    _Th20 = xa_be_x64_emit([70, 10, 320], _Th19),
-    _Th21 = xa_be_x64_emit([28, 10, 10], _Th20),
-    _Th22 = xa_be_x64_emit([5, "ne", Lno], _Th21),
-    _Th23 = xa_be_x64_emit([70, 10, 40], _Th22),
-    _Th24 = xa_be_x64_emit([22, 11, 10], _Th23),
-    _Th25 = xa_be_x64_emit([5, "b", Lno], _Th24),
-    _Th26 = xa_be_x64_emit([70, 10, 56], _Th25),
-    _Th27 = xa_be_x64_emit([22, 11, 10], _Th26),
-    _Th28 = xa_be_x64_emit([5, "ae", Lno], _Th27),
-    _Th29 = xa_be_x64_emit([4, Rd, 1], _Th28),
-    _Th30 = xa_be_x64_emit([7, Ldn], _Th29),
-    _Th31 = xa_be_x64_emit([0, Lno], _Th30),
-    _Th32 = xa_be_x64_emit([4, Rd, 0], _Th31),
-    _Th33 = xa_be_x64_emit([0, Ldn], _Th32),
-    xa_be_x64_store_gpr(Dloc, Rd, _Th33).
+    _Th3 = xa_be_x64_emit_nursery_win(11, Lold, "ae", Lold, _Th2),
+    _Th4 = xa_be_x64_emit([4, Rd, 1], _Th3),
+    _Th5 = xa_be_x64_emit([7, Ldn], _Th4),
+    _Th6 = xa_be_x64_emit([0, Lold], _Th5),
+    _Th7 = xa_be_x64_emit_old_win(11, Lno, _Th6),
+    _Th8 = xa_be_x64_emit([4, Rd, 1], _Th7),
+    _Th9 = xa_be_x64_emit([7, Ldn], _Th8),
+    _Th10 = xa_be_x64_emit([0, Lno], _Th9),
+    _Th11 = xa_be_x64_emit([4, Rd, 0], _Th10),
+    _Th12 = xa_be_x64_emit([0, Ldn], _Th11),
+    xa_be_x64_store_gpr(Dloc, Rd, _Th12).
+
+%% Branch-fused form of the two probes above (`vw-p`: `rt_w1d_vec_writable`, else `rt_w1d_in_nursery`) for a
+%% `br` on `w != 0`: jumps straight to the writable edge `wlbl` and the miss edge `nlbl` with no 0/1 result, `test` or
+%% `jz`. A nursery hit takes one forward `jb wlbl` over the inline old-space half (which falls through to the writable
+%% edge when `w-fall-p`); the in-nursery probe falls through on a hit instead. Kept inline so a frameless leaf never
+%% needs a cold-section frame bridge. The object address is read from its own GPR when it has one (else loaded into
+%% r11); only r10, r11 and RFLAGS are clobbered.
+xa_be_x64_emit_wr_probe_br(VwP, OpObj, Wlbl, Nlbl, WFallP, LocMap, Vmap, Fr, DataMap, St) ->
+    G = case (xa_air_v_op_tag(OpObj) =:= var) of
+        true -> xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(OpObj), LocMap, Vmap, Fr));
+        false -> -1
+    end,
+    Ro = case ((G >= 0) andalso (not (G =:= 4)) andalso (not (G =:= 10))) of
+        true -> G;
+        false -> 11
+    end,
+    St0 = case (Ro =:= 11) of
+        true -> xa_be_x64_load_op_gpr(OpObj, 11, LocMap, Vmap, Fr, nil, DataMap, St);
+        false -> St
+    end,
+    LoldR = case al_truthy(VwP) of
+        true -> xa_be_x64_new_lbl(".Lvwo_", St0);
+        false -> al_cons(Nlbl, St0)
+    end,
+    Lold = al_car(LoldR),
+    St1 = case al_truthy(VwP) of
+        true ->
+            _Th1 = al_cdr(LoldR),
+            _Th2 = xa_be_x64_emit_nursery_win(Ro, Lold, "b", Wlbl, _Th1),
+            _Th3 = xa_be_x64_emit([0, Lold], _Th2),
+            xa_be_x64_emit_old_win(Ro, Nlbl, _Th3);
+        false -> xa_be_x64_emit_nursery_win(Ro, Nlbl, "ae", Nlbl, al_cdr(LoldR))
+    end,
+    case al_truthy(WFallP) of
+        true -> St1;
+        false -> xa_be_x64_emit([7, Wlbl], St1)
+    end.
 
 xa_be_x64_emit_call_rt(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
     RtName = xa_air_v_callee_name(Args),

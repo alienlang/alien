@@ -2160,7 +2160,7 @@ def xav_amir_jtbls_shape_err(jtbls, fn_name: str):
 
 # AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 # nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-# instruction (opcodes in 0..179), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+# instruction (opcodes in 0..183), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 def xav_amir_shape_err(fents):
     if (not pairp(fents)):
         return None
@@ -2172,7 +2172,7 @@ def xav_amir_shape_err(fents):
         e = (None if (not al_truthy(ok_ent)) else ((str(nth(0, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + str(ngc)) if (not (numberp(ngc) and (ngc >= 0) and (ngc <= 2147483647))) else (
             lambda ie:
                 (ie if (not (ie is None)) else (xav_amir_jtbls_shape_err(nth(5, fe), str(nth(0, fe))) if al_num_eq(flen, 6) else None))
-        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 181))))
+        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 183))))
         if (e is None):
             return xav_amir_shape_err(tail(fents))
         else:
