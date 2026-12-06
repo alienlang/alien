@@ -3,7 +3,9 @@
 ;;; and grad-norm clipping) plus CUDA Graph capture/replay parity, teardown, and CPU skip, plus the
 ;;; vectorized XFORM training kernels (RoPE / SwiGLU backward against their scalar kernels, RMSNorm fwd /
 ;;; bwd against CPU references) and the
-;;; training FlashAttention verbs (FLASH_ATTN_IEEE_FWD/BWD, FLASH_ATTN_TRAIN_BWD).
+;;; training FlashAttention verbs (FLASH_ATTN_IEEE_FWD/BWD, FLASH_ATTN_TRAIN_FWD/BWD in BHSD and token-major BSHD
+;;; layouts) and the training-step span verbs (OPTIM_TRAIN_SPANS / SPAN_SUMSQ / SPAN_ADAMW / SPLITK_REDUCE /
+;;; EMBED_BWD / EMBED_SUMSQ).
 ;;;
 ;;; Compile and run from the repository root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_gap5_a100_train_parity_test.aln --bin build/m14-gap5
@@ -1723,15 +1725,21 @@
     (free-all! sess (list nrm dl))
     (list o lse dq dk dv)))
 
-;; Compares the f32 outputs (o lse dq dk dv) of two verb pairs; o is bf16 when bf is set.
-(def- fa-compare! ((sess rt/RtSession) (label str) (a (list i64)) (b (list i64)) (bf bool)
-                   (atol f64) (rtol f64)) -> bool (!io !fs-ro !net !try)
+;; Compares the f32 outputs (o lse dq dk dv) of two verb pairs; o is bf16 when bf is set. Two different BF16
+;; forward kernels round P at different running maxima, so their O agree only to BF16 attention noise (o-atol).
+(def- fa-compare-o! ((sess rt/RtSession) (label str) (a (list i64)) (b (list i64)) (bf bool)
+                     (atol f64) (rtol f64) (o-atol f64)) -> bool (!io !fs-ro !net !try)
   (check-f32v-pair (cat label " O") (if bf (dl-bf16! sess "fa o" (nth 0 a)) (dl-f32! sess "fa o" (nth 0 a)))
-                   (if bf (dl-bf16! sess "fa o" (nth 0 b)) (dl-f32! sess "fa o" (nth 0 b))) 0.0001 0.02)
+                   (if bf (dl-bf16! sess "fa o" (nth 0 b)) (dl-f32! sess "fa o" (nth 0 b))) o-atol 0.02)
   (check-f32v-pair (cat label " lse") (dl-f32! sess "fa lse" (nth 1 a)) (dl-f32! sess "fa lse" (nth 1 b)) 0.0001 0.0001)
   (check-f32v-pair (cat label " dQ") (dl-f32! sess "fa dq" (nth 2 a)) (dl-f32! sess "fa dq" (nth 2 b)) atol rtol)
   (check-f32v-pair (cat label " dK") (dl-f32! sess "fa dk" (nth 3 a)) (dl-f32! sess "fa dk" (nth 3 b)) atol rtol)
   (check-f32v-pair (cat label " dV") (dl-f32! sess "fa dv" (nth 4 a)) (dl-f32! sess "fa dv" (nth 4 b)) atol rtol))
+
+;; fa-compare-o! with the same-forward O tolerance.
+(def- fa-compare! ((sess rt/RtSession) (label str) (a (list i64)) (b (list i64)) (bf bool)
+                   (atol f64) (rtol f64)) -> bool (!io !fs-ro !net !try)
+  (fa-compare-o! sess label a b bf atol rtol 0.0001))
 
 ;; Uploads one input tensor of n elements (bf16-rounded when bf).
 (def- fa-up! ((sess rt/RtSession) (bf bool) (n i64) (seed i64) (scale f64)) -> i64 (!io !fs !net !try)
@@ -1773,7 +1781,7 @@
          (lse (alloc! sess "f32" rows)) (nrm (alloc! sess "f32" (fx* 2 rows))) (dl (alloc! sess "f32" rows))
          (dq (alloc! sess "f32" (fa-nq p))) (dk (alloc! sess "f32" (fa-nkv p))) (dv (alloc! sess "f32" (fa-nkv p)))
          (hs (list (nth 0 ins) (nth 1 ins) (nth 2 ins) o))
-         (slots (if (equal verb "FLASH_ATTN_IEEE_FWD") (append hs (list lse nrm))
+         (slots (if (or (equal verb "FLASH_ATTN_IEEE_FWD") (equal verb "FLASH_ATTN_TRAIN_FWD")) (append hs (list lse nrm))
                   (append hs (list (nth 3 ins) nrm dl dq dk dv))))
          (cmd (string-join (append (cons verb (map (lambda (h) (str h)) slots)) (list (fa-shape p))) " ")))
     (check! label (eq (car (raw-rpc! sess cmd)) 'err))
@@ -1786,7 +1794,266 @@
   (fa-expect-reject! sess "IEEE bwd rejects causal Sq != Sk" "FLASH_ATTN_IEEE_BWD" nil (fa-dims 1 2 2 32 48 64 1))
   (fa-expect-reject! sess "TRAIN bwd rejects f32" "FLASH_ATTN_TRAIN_BWD" nil (fa-dims 1 2 2 32 32 64 1))
   (fa-expect-reject! sess "TRAIN bwd rejects D=32" "FLASH_ATTN_TRAIN_BWD" t (fa-dims 1 2 2 32 32 32 1))
+  (fa-expect-reject! sess "TRAIN fwd rejects f32" "FLASH_ATTN_TRAIN_FWD" nil (fa-dims 1 2 2 32 32 64 1))
+  (fa-expect-reject! sess "TRAIN fwd rejects causal Sq != Sk" "FLASH_ATTN_TRAIN_FWD" t (fa-dims 1 2 2 32 48 64 1))
   (pass! "training FlashAttention verbs reject unsupported dtypes, shapes and causal Sq != Sk" t))
+
+;; BF16 training forward (FLASH_ATTN_TRAIN_FWD) against FLASH_ATTN_FWD, both followed by FLASH_ATTN_TRAIN_BWD.
+(def- fa-train-fwd-case! ((sess rt/RtSession) (p (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (fa-inputs! sess t p 671))
+         (a (fa-run! sess "FLASH_ATTN_FWD" "FLASH_ATTN_TRAIN_BWD" "bf16" ins p))
+         (b (fa-run! sess "FLASH_ATTN_TRAIN_FWD" "FLASH_ATTN_TRAIN_BWD" "bf16" ins p)))
+    (fa-compare-o! sess "FLASH_ATTN_TRAIN_FWD" a b t 0.003 0.03 0.004)
+    (free-all! sess (append ins (append a b)))
+    (pass! (cat "FLASH_ATTN_TRAIN_FWD matches FLASH_ATTN_FWD (" (fa-label p) ")") t)))
+
+;; Permutes h heads of one tensor between BHSD (layout 1) and token-major BSHD (layout 0) with XFORM_ROPE_FWD.
+(def- fa-permute! ((sess rt/RtSession) (src i64) (dst i64) (b i64) (s i64) (h i64) (d i64) (to-bshd bool)) -> str
+  (!io !net !try)
+  (rpc-ok! sess "fa permute"
+           (string-join (list "XFORM_ROPE_FWD" (str src) "0" "0" (str dst) "0" "0" "0" "0" (str b) (str s) (str h)
+                              (str d) "0" (if to-bshd "1" "0") (if to-bshd "0" (str (fx* h d)))
+                              (if to-bshd "0" "1") (if to-bshd (str (fx* h d)) "0") "0" "0") " ")))
+
+;; Copies of q, k, v, dO in BSHD order (allocated with the dtypes of ins).
+(def- fa-bshd-inputs! ((sess rt/RtSession) (ins (list i64)) (p (list i64))) -> (list i64) (!io !net !try)
+  (let* ((b (nth 0 p)) (hq (nth 1 p)) (hk (nth 2 p)) (sq (nth 3 p)) (sk (nth 4 p)) (d (nth 5 p))
+         (q (alloc! sess "bf16" (fa-nq p))) (k (alloc! sess "bf16" (fa-nkv p)))
+         (v (alloc! sess "bf16" (fa-nkv p))) (g (alloc! sess "bf16" (fa-nq p))))
+    (fa-permute! sess (nth 0 ins) q b sq hq d t)
+    (fa-permute! sess (nth 1 ins) k b sk hk d t)
+    (fa-permute! sess (nth 2 ins) v b sk hk d t)
+    (fa-permute! sess (nth 3 ins) g b sq hq d t)
+    (list q k v g)))
+
+;; The BSHD training verbs (trailing bshd token) match the BHSD ones after permuting their outputs back.
+(def- fa-bshd-case! ((sess rt/RtSession) (p (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (fa-inputs! sess t p 681))
+         (a (fa-run! sess "FLASH_ATTN_TRAIN_FWD" "FLASH_ATTN_TRAIN_BWD" "bf16" ins p))
+         (tin (fa-bshd-inputs! sess ins p))
+         (b (nth 0 p)) (hq (nth 1 p)) (hk (nth 2 p)) (sq (nth 3 p)) (sk (nth 4 p)) (d (nth 5 p))
+         (rows (fx* (fx* b hq) sq))
+         (o (alloc! sess "bf16" (fa-nq p))) (lse (alloc! sess "f32" rows)) (nrm (alloc! sess "f32" (fx* 2 rows)))
+         (dl (alloc! sess "f32" rows)) (dq (alloc! sess "f32" (fa-nq p)))
+         (dk (alloc! sess "f32" (fa-nkv p))) (dv (alloc! sess "f32" (fa-nkv p)))
+         (back (list (alloc! sess "bf16" (fa-nq p)) lse (alloc! sess "f32" (fa-nq p))
+                     (alloc! sess "f32" (fa-nkv p)) (alloc! sess "f32" (fa-nkv p)))))
+    (rpc-ok! sess "train fwd bshd"
+             (string-join (list "FLASH_ATTN_TRAIN_FWD" (str (nth 0 tin)) (str (nth 1 tin)) (str (nth 2 tin)) (str o)
+                                (str lse) (str nrm) (fa-shape p) "bshd") " "))
+    (rpc-ok! sess "train bwd bshd"
+             (string-join (list "FLASH_ATTN_TRAIN_BWD" (str (nth 0 tin)) (str (nth 1 tin)) (str (nth 2 tin)) (str o)
+                                (str (nth 3 tin)) (str nrm) (str dl) (str dq) (str dk) (str dv) (fa-shape p) "bshd")
+                          " "))
+    (fa-permute! sess o (nth 0 back) b sq hq d nil)
+    (fa-permute! sess dq (nth 2 back) b sq hq d nil)
+    (fa-permute! sess dk (nth 3 back) b sk hk d nil)
+    (fa-permute! sess dv (nth 4 back) b sk hk d nil)
+    (fa-compare! sess "FLASH_ATTN_TRAIN bshd" a back t 0.00001 0.0001)
+    (free-all! sess (append ins (append a (append tin (append (list o lse nrm dl dq dk dv)
+                                                               (list (nth 0 back) (nth 2 back) (nth 3 back)
+                                                                     (nth 4 back)))))))
+    (pass! (cat "FLASH_ATTN_TRAIN_FWD/BWD bshd match the BHSD layout (" (fa-label p) ")") t)))
+
+;; True iff x is an element of xs.
+(def- in-list ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (in-list x (cdr xs)))))
+
+;; Copies src into dst on the rows (of d elements) named in keep, fill elsewhere.
+(def- rows-masked-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (d i64) (keep (list i64)) (fill f64))
+  -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((x (if (in-list (fx/ i d) keep) (f64-vec-ref src i) fill))
+           ((d1 !f64-vec) (put dst i x)))
+      (rows-masked-loop src d1 (fx+ i 1) n d keep fill))))
+
+;; f64-vec of n values: deterministic data on rows listed in keep (row length d), fill elsewhere.
+(def- rows-masked ((n i64) (d i64) (keep (list i64)) (seed i64) (fill f64)) -> f64-vec
+  (let* ((src (gen-f64v n seed 0.5)) ((dst !f64-vec) (f64-vec-fresh n 0.0)))
+    (rows-masked-loop src dst 0 n d keep fill)))
+
+;; Uploads each f64-vec of xs as an f32 slot, returning the handles in order.
+(def- up-f32-list! ((sess rt/RtSession) (xs (list f64-vec)) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (null xs) (reverse acc) (up-f32-list! sess (cdr xs) (cons (up-f32! sess "span in" (car xs)) acc))))
+
+;; Zero f64-vecs of the lengths in ns.
+(def- zero-vecs ((ns (list i64)) (acc (list f64-vec))) -> (list f64-vec)
+  (if (null ns) (reverse acc) (zero-vecs (cdr ns) (cons (f64-vec-fill (car ns) 0.0) acc))))
+
+;; OPTIM_TRAIN span sum of squares + AdamW (f32, bf16 and row-masked embedding grads, BF16 shadow) against
+;; XFORM_GRAD_SUMSQ / XFORM_ADAMW on equivalent f32 grads, with OPTIM_TRAIN_EMBED_SUMSQ for the masked rows.
+(def- optim-train-span-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((d 16) (ne (fx* 8 d)) (na 64) (nb 96) (keep (list 1 5))
+         (ge-ref (rows-masked ne d keep 701 0.0)) (ge (rows-masked ne d keep 701 7.0))
+         (ga (gen-f64v na 702 0.3)) (gb (bf16-f64v (gen-f64v nb 703 0.3)))
+         (hs (up-f32-list! sess (list (gen-f64v ne 704 1.0) (gen-f64v na 705 1.0) (gen-f64v nb 706 1.0)
+                                      (gen-f64v ne 704 1.0) (gen-f64v na 705 1.0) (gen-f64v nb 706 1.0)
+                                      ge-ref ga gb ge) nil))
+         (zs (up-f32-list! sess (zero-vecs (list ne na nb ne na nb ne na nb ne na nb) nil) nil))
+         (hgb (up-bf16! sess "span gb" gb))
+         (sh-ref (alloc! sess "bf16" nb)) (sh (alloc! sess "bf16" nb))
+         (mask (ok-handle! "span mask" (rt/rt-upload-i32 sess (i32v-of (list 34)))))
+         (ids (ok-handle! "span ids" (rt/rt-upload-i64 sess (i64v-of (list 1 1 5 1)))))
+         (st-ref (up-f32! sess "span st" (f64-vec-fill 8 0.0))) (st (up-f32! sess "span st2" (f64-vec-fill 8 0.0)))
+         (tab (span-list-new! sess 3)))
+    (optim-train-span-run! sess hs zs hgb sh-ref sh mask ids st-ref st tab ne na nb d)
+    (rpc-ok! sess "spans free" (cat "OPTIM_TRAIN_SPANS_FREE " tab))
+    (check-f32v-pair "span sumsq" (dl-f32! sess "st" st) (dl-f32! sess "st ref" st-ref) 0.0000001 0.000001)
+    (check-f32v-pair "span emb p" (dl-f32! sess "p" (nth 3 hs)) (dl-f32! sess "p ref" (nth 0 hs)) 0.0 0.000001)
+    (check-f32v-pair "span f32 p" (dl-f32! sess "p" (nth 4 hs)) (dl-f32! sess "p ref" (nth 1 hs)) 0.0 0.000001)
+    (check-f32v-pair "span bf16 p" (dl-f32! sess "p" (nth 5 hs)) (dl-f32! sess "p ref" (nth 2 hs)) 0.0 0.000001)
+    (check-f32v-pair "span emb v" (dl-f32! sess "v" (nth 9 zs)) (dl-f32! sess "v ref" (nth 6 zs)) 0.0 0.000001)
+    (check-f32v-pair "span bf16 m" (dl-f32! sess "m" (nth 5 zs)) (dl-f32! sess "m ref" (nth 2 zs)) 0.0 0.000001)
+    (check-f32v-pair "span shadow" (dl-bf16! sess "sh" sh) (dl-bf16! sess "sh ref" sh-ref) 0.0 0.008)
+    (free-all! sess (append hs (append zs (list hgb sh-ref sh mask ids st-ref st))))
+    (pass! "OPTIM_TRAIN_SPAN_SUMSQ/ADAMW (f32, bf16 and row-masked grads, ids with a 3x duplicate) match XFORM" t)))
+
+;; Mints an OPTIM_TRAIN span list of n spans and returns its id token.
+(def- span-list-new! ((sess rt/RtSession) (n i64)) -> str (!io !net !try)
+  (s/trim (rpc-ok! sess "spans new" (cat "OPTIM_TRAIN_SPANS_NEW " (str n)))))
+
+;; Issues the reference and span optimizer steps of optim-train-span-case!. hs: 3 reference params, 3 span
+;; params, 4 grads (emb ref, f32, bf16-valued f32, emb with junk rows); zs: m (6) then v (6) per tensor.
+(def- optim-train-span-run! ((sess rt/RtSession) (hs (list i64)) (zs (list i64)) (hgb i64) (sh-ref i64) (sh i64)
+                             (mask i64) (ids i64) (st-ref i64) (st i64) (tab str) (ne i64) (na i64) (nb i64) (d i64))
+  -> bool (!io !net !try)
+  (let ((opt " 0.001 0.9 0.95 0.00000001 0.1 1000000000"))
+    (rpc-ok! sess "opt begin" (cat "XFORM_OPT_BEGIN " (str st-ref) " 0.001 0.9 0.95"))
+    (rpc-ok! sess "opt begin" (cat "XFORM_OPT_BEGIN " (str st) " 0.001 0.9 0.95"))
+    (rpc-ok! sess "ref sumsq e" (cat "XFORM_GRAD_SUMSQ " (str (nth 6 hs)) " " (str ne) " " (str st-ref)))
+    (rpc-ok! sess "ref sumsq a" (cat "XFORM_GRAD_SUMSQ " (str (nth 7 hs)) " " (str na) " " (str st-ref)))
+    (rpc-ok! sess "ref sumsq b" (cat "XFORM_GRAD_SUMSQ " (str (nth 8 hs)) " " (str nb) " " (str st-ref)))
+    (rpc-ok! sess "spans"
+             (string-join (list "OPTIM_TRAIN_SPANS" tab "0" "3"
+                                (str (nth 3 hs)) (str (nth 9 hs)) (str (nth 3 zs)) (str (nth 9 zs)) "0" (str ne) "2"
+                                (str mask) (str d)
+                                (str (nth 4 hs)) (str (nth 7 hs)) (str (nth 4 zs)) (str (nth 10 zs)) "0" (str na) "0" "0" "0"
+                                (str (nth 5 hs)) (str hgb) (str (nth 5 zs)) (str (nth 11 zs)) (str sh) (str nb) "1" "0" "0")
+                          " "))
+    (rpc-ok! sess "spans pack" (cat "OPTIM_TRAIN_SPANS_PACK " tab))
+    (rpc-ok! sess "embed sumsq" (string-join (list "OPTIM_TRAIN_EMBED_SUMSQ" (str (nth 9 hs)) (str ids) "4" (str d)
+                                                   "8" (str st)) " "))
+    (rpc-ok! sess "span sumsq" (cat "OPTIM_TRAIN_SPAN_SUMSQ " tab " " (str st)))
+    (rpc-ok! sess "ref adamw e" (cat (string-join (list "XFORM_ADAMW" (str (nth 0 hs)) (str (nth 6 hs)) (str (nth 0 zs))
+                                                        (str (nth 6 zs)) "0" (str ne) (str st-ref)) " ") opt))
+    (rpc-ok! sess "ref adamw a" (cat (string-join (list "XFORM_ADAMW" (str (nth 1 hs)) (str (nth 7 hs)) (str (nth 1 zs))
+                                                        (str (nth 7 zs)) "0" (str na) (str st-ref)) " ") opt))
+    (rpc-ok! sess "ref adamw b" (cat (string-join (list "XFORM_ADAMW" (str (nth 2 hs)) (str (nth 8 hs)) (str (nth 2 zs))
+                                                        (str (nth 8 zs)) (str sh-ref) (str nb) (str st-ref)) " ") opt))
+    (rpc-ok! sess "span adamw" (cat "OPTIM_TRAIN_SPAN_ADAMW " tab " " (str st) opt))
+    (fx= nb 96)))
+
+;; Sum of nsplit partial rows of n values (f64 reference of OPTIM_TRAIN_SPLITK_REDUCE).
+(def- splitk-ref-loop ((parts f64-vec) (dst !f64-vec) (i i64) (n i64) (ns i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((x (f64+ (f64+ (f64-vec-ref parts i) (f64-vec-ref parts (fx+ i n))) (f64-vec-ref parts (fx+ i (fx* 2 n)))))
+           ((d1 !f64-vec) (put dst i (if (fx= ns 3) x 0.0))))
+      (splitk-ref-loop parts d1 (fx+ i 1) n ns))))
+
+;; OPTIM_TRAIN_SPLITK_REDUCE sums three FP32 partials into f32 and bf16 outputs.
+(def- optim-splitk-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 40) (parts (gen-f64v (fx* 3 n) 711 1.0))
+         (ref (splitk-ref-loop parts (f64-vec-fresh n 0.0) 0 n 3))
+         (hp (up-f32! sess "sk parts" parts)) (of (alloc! sess "f32" n)) (ob (alloc! sess "bf16" n)))
+    (rpc-ok! sess "splitk f32" (string-join (list "OPTIM_TRAIN_SPLITK_REDUCE" (str hp) "3" (str n) (str of)) " "))
+    (rpc-ok! sess "splitk bf16" (string-join (list "OPTIM_TRAIN_SPLITK_REDUCE" (str hp) "3" (str n) (str ob)) " "))
+    (check-f32v-ref "splitk f32" (dl-f32! sess "sk f32" of) ref 0.000001 0.000001)
+    (check-f32v-ref "splitk bf16" (dl-bf16! sess "sk bf16" ob) ref 0.000001 0.008)
+    (free-all! sess (list hp of ob))
+    (pass! "OPTIM_TRAIN_SPLITK_REDUCE sums FP32 split-K partials into f32 and bf16" t)))
+
+;; Two row-sparse OPTIM_TRAIN_EMBED_BWD calls (duplicate ids, then disjoint ids) against XFORM_EMBED_BWD, which
+;; zero-fills the whole table each time.
+(def- optim-embed-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 3) (d 8) (v 8) (dout (up-f32! sess "emb dout" (gen-f64v (fx* m d) 721 1.0)))
+         (ids1 (ok-handle! "emb ids1" (rt/rt-upload-i64 sess (i64v-of (list 2 0 2)))))
+         (ids2 (ok-handle! "emb ids2" (rt/rt-upload-i64 sess (i64v-of (list 5 0 7)))))
+         (prev (ok-handle! "emb prev" (rt/rt-upload-i64 sess (i64v-of (list 0 0 0)))))
+         (mask (ok-handle! "emb mask" (rt/rt-upload-i32 sess (i32v-of (list 0)))))
+         (g (up-f32! sess "emb g" (f64-vec-fill (fx* v d) 0.0))) (gref (alloc! sess "f32" (fx* v d))))
+    (embed-pair! sess dout ids1 prev g mask gref "first call")
+    (embed-pair! sess dout ids2 prev g mask gref "second call")
+    (check! "embed mask marks rows 0, 5, 7" (fx= (i32-vec-ref (embed-mask! sess mask) 0) 161))
+    (free-all! sess (list dout ids1 ids2 prev mask g gref))
+    (pass! "OPTIM_TRAIN_EMBED_BWD (row-sparse clear + scatter) matches XFORM_EMBED_BWD over consecutive steps" t)))
+
+;; Downloads the i32 row mask.
+(def- embed-mask! ((sess rt/RtSession) (mask i64)) -> i32-vec (!io !fs-ro !net !try)
+  (let ((r (rt/rt-download-i32 sess mask)))
+    (if (eq (car r) 'ok) (cdr r) (error "embed mask download failed"))))
+
+;; One OPTIM_TRAIN_EMBED_BWD call against a fresh XFORM_EMBED_BWD of the same ids.
+(def- embed-pair! ((sess rt/RtSession) (dout i64) (ids i64) (prev i64) (g i64) (mask i64) (gref i64) (label str))
+  -> bool (!io !fs-ro !net !try)
+  (rpc-ok! sess "embed bwd" (string-join (list "OPTIM_TRAIN_EMBED_BWD" (str dout) (str ids) (str prev) (str g)
+                                               (str mask) "3" "8" "8") " "))
+  (rpc-ok! sess "xform embed bwd" (string-join (list "XFORM_EMBED_BWD" (str dout) (str ids) (str gref) "3" "8" "3"
+                                                     "3" "0" "8") " "))
+  (check-f32v-pair (cat "embed grad " label) (dl-f32! sess "emb g" g) (dl-f32! sess "emb gref" gref) 0.0 0.0000001))
+
+;; One OPTIM_TRAIN_SPANS command setting span `first` of list sid (f32 grads, no shadow or mask).
+(def- span-cmd ((sid str) (first str) (p str) (g str) (m str) (v str) (cnt str) (kind str) (mask str) (rl str)) -> str
+  (string-join (list "OPTIM_TRAIN_SPANS" sid first "1" p g m v "0" cnt kind mask rl) " "))
+
+;; True iff the raw command is rejected.
+(def- rejected? ((sess rt/RtSession) (cmd str)) -> bool (!io !net !try)
+  (eq (car (raw-rpc! sess cmd)) 'err))
+
+;; The OPTIM_TRAIN verbs reject malformed spans, row lengths and split counts.
+(def- optim-train-reject-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (alloc! sess "f32" 128)) (gq (alloc! sess "f32" 64)) (m (alloc! sess "f32" 64)) (v (alloc! sess "f32" 64))
+         (ids (ok-handle! "rej ids" (rt/rt-upload-i64 sess (i64v-of (list 0 1)))))
+         (sid (span-list-new! sess 1)))
+    (check! "spans reject count % 4" (rejected? sess (span-cmd sid "0" (str p) (str gq) (str m) (str v) "62" "0" "0" "0")))
+    (check! "spans reject gkind 2 without mask" (rejected? sess (span-cmd sid "0" (str p) (str gq) (str m) (str v) "64" "2" "0" "16")))
+    (check! "spans reject first + k overflow" (rejected? sess (span-cmd sid "9223372036854775807" (str p) (str gq) (str m) (str v)
+                                                                         "64" "0" "0" "0")))
+    (check! "spans reject an unknown list" (rejected? sess (span-cmd "15" "0" (str p) (str gq) (str m) (str v) "64" "0" "0" "0")))
+    (check! "embed rejects d % 4" (rejected? sess (string-join (list "OPTIM_TRAIN_EMBED_SUMSQ" (str gq) (str ids) "2" "6" "8"
+                                                                     (str m)) " ")))
+    (check! "splitk rejects n % 4" (rejected? sess (string-join (list "OPTIM_TRAIN_SPLITK_REDUCE" (str p) "2" "30" (str gq)) " ")))
+    (rpc-ok! sess "spans free" (cat "OPTIM_TRAIN_SPANS_FREE " sid))
+    (free-all! sess (list p gq m v ids))
+    (optim-train-registry-case! sess)
+    (pass! "OPTIM_TRAIN verbs reject malformed spans, row lengths and split counts" t)))
+
+;; The span registry rejects unpacked, partially set, overlapping, state-aliasing and stale lists and bad AdamW
+;; hyperparameters.
+(def- optim-train-registry-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (up-f32! sess "reg p" (f64-vec-fill 128 0.5))) (gq (up-f32! sess "reg g" (f64-vec-fill 64 0.1)))
+         (m (up-f32! sess "reg m" (f64-vec-fill 64 0.0))) (v (up-f32! sess "reg v" (f64-vec-fill 64 0.0)))
+         (tmp (up-f32! sess "reg tmp" (f64-vec-fill 64 0.0))) (st (up-f32! sess "reg st" (f64-vec-fill 8 0.0)))
+         (opt " 0.001 0.9 0.95 0.00000001 0.1 1.0")
+         (a (span-list-new! sess 2)) (b (span-list-new! sess 1)) (c (span-list-new! sess 2)) (e (span-list-new! sess 1)))
+    (rpc-ok! sess "reg set a0" (span-cmd a "0" (str p) (str gq) (str m) (str v) "64" "0" "0" "0"))
+    (check! "launch rejects an unpacked list" (rejected? sess (cat "OPTIM_TRAIN_SPAN_SUMSQ " a " " (str st))))
+    (check! "pack rejects an unset span" (rejected? sess (cat "OPTIM_TRAIN_SPANS_PACK " a)))
+    (rpc-ok! sess "reg set a1" (span-cmd a "1" (tok-off p 32) (str tmp) (str tmp) (str tmp) "64" "0" "0" "0"))
+    (check! "pack rejects overlapping written ranges" (rejected? sess (cat "OPTIM_TRAIN_SPANS_PACK " a)))
+    (rpc-ok! sess "reg set b" (span-cmd b "0" (str p) (str gq) (str m) (str v) "64" "0" "0" "0"))
+    (rpc-ok! sess "reg pack b" (cat "OPTIM_TRAIN_SPANS_PACK " b))
+    (check! "launch rejects a state inside a written range" (rejected? sess (cat "OPTIM_TRAIN_SPAN_SUMSQ " b " " (str p))))
+    (check! "launch rejects state aliasing g" (rejected? sess (cat "OPTIM_TRAIN_SPAN_SUMSQ " b " " (str gq))))
+    (check! "adamw rejects NaN lr" (rejected? sess (cat "OPTIM_TRAIN_SPAN_ADAMW " b " " (str st) " nan 0.9 0.95 1e-8 0.1 1.0")))
+    (check! "adamw rejects negative lr" (rejected? sess (cat "OPTIM_TRAIN_SPAN_ADAMW " b " " (str st) " -0.001 0.9 0.95 1e-8 0.1 1.0")))
+    (check! "adamw rejects beta2 = 1" (rejected? sess (cat "OPTIM_TRAIN_SPAN_ADAMW " b " " (str st) " 0.001 0.9 1.0 1e-8 0.1 1.0")))
+    (rpc-ok! sess "reg adamw b" (cat "OPTIM_TRAIN_SPAN_ADAMW " b " " (str st) opt))
+    (rpc-ok! sess "reg set c0" (span-cmd c "0" (str p) (str gq) (str m) (str v) "64" "0" "0" "0"))
+    (rpc-ok! sess "reg set c1" (span-cmd c "1" (tok-off p 64) (str gq) (str tmp) (str tmp) "64" "0" "0" "0"))
+    (check! "pack rejects m / v sharing a range" (rejected? sess (cat "OPTIM_TRAIN_SPANS_PACK " c)))
+    (rpc-ok! sess "reg set e" (span-cmd e "0" (tok-off p 64) (str gq) (str tmp) (str v) "64" "0" "0" "0"))
+    (rpc-ok! sess "reg pack e" (cat "OPTIM_TRAIN_SPANS_PACK " e))
+    (free-all! sess (list tmp))
+    (check! "launch rejects a freed span operand" (rejected? sess (cat "OPTIM_TRAIN_SPAN_SUMSQ " e " " (str st))))
+    (rpc-ok! sess "reg free" (cat "OPTIM_TRAIN_SPANS_FREE " a))
+    (check! "launch rejects a freed list" (rejected? sess (cat "OPTIM_TRAIN_SPAN_SUMSQ " a " " (str st))))
+    (rpc-ok! sess "reg free b" (cat "OPTIM_TRAIN_SPANS_FREE " b))
+    (rpc-ok! sess "reg free c" (cat "OPTIM_TRAIN_SPANS_FREE " c))
+    (rpc-ok! sess "reg free e" (cat "OPTIM_TRAIN_SPANS_FREE " e))
+    (free-all! sess (list p gq m v st))
+    (pass! "OPTIM_TRAIN span registry rejects unpacked, unset, overlapping, aliasing and stale lists" t)))
 
 ;; Runs the vectorized-kernel and training FlashAttention checks.
 (def- test-train-hot-paths! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -1804,7 +2071,18 @@
   (fa-train-case! sess (fa-dims 2 4 1 48 80 64 0))
   (fa-train-case! sess (fa-dims 1 2 2 64 64 128 1))
   (fa-train-case! sess (fa-dims 2 4 2 96 96 128 1))
+  (fa-train-fwd-case! sess (fa-dims 1 4 2 96 96 64 1))
+  (fa-train-fwd-case! sess (fa-dims 2 2 2 200 200 64 1))
+  (fa-train-fwd-case! sess (fa-dims 2 4 1 48 80 64 0))
+  (fa-train-fwd-case! sess (fa-dims 1 2 2 130 130 128 1))
+  (fa-bshd-case! sess (fa-dims 2 4 2 96 96 64 1))
+  (fa-bshd-case! sess (fa-dims 1 4 4 80 80 128 1))
+  (fa-bshd-case! sess (fa-dims 2 2 1 48 80 64 0))
   (fa-reject-case! sess)
+  (optim-train-span-case! sess)
+  (optim-splitk-case! sess)
+  (optim-embed-case! sess)
+  (optim-train-reject-case! sess)
   (assert-zero-handles! sess "after training hot-path checks"))
 
 ;; ---------------------------------------------------------------------------

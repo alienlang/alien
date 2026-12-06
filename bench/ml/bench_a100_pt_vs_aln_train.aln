@@ -4,18 +4,21 @@
 ;;; causal attention (GQA aware) and SwiGLU, final RMSNorm, untied LM head, fused cross-entropy,
 ;;; complete backward, global clip_grad_norm(1.0) and AdamW over one flat f32 parameter slot), captured
 ;;; into ONE static CUDA Graph and timed with CUDA events around back-to-back graph replays.
-;;; bf16 cells keep f32 master weights, grads, Adam moments, residual stream and norm statistics, run
-;;; every GEMM on a bf16 shadow written by the AdamW kernel, emit bf16 logits (as autocast does) whose
-;;; cross-entropy runs in f32 math, and use FlashAttention.
+;;; bf16 cells keep f32 master weights, Adam moments, residual stream and norm statistics, run every GEMM on a
+;;; bf16 shadow written by the AdamW kernel, keep the weight-matrix grads in bf16 (the autocast rounding of the
+;;; PyTorch and JAX arms; embedding and RMSNorm grads stay f32), emit bf16 logits (as autocast does) whose
+;;; cross-entropy runs in f32 math, and use the BF16 training FlashAttention (FLASH_ATTN_TRAIN_FWD / _BWD) on
+;;; token-major (BSHD) Q / K / V / O. Short-output, long-K activation-gradient GEMMs run split-K. The optimizer
+;;; is one span-table AdamW (OPTIM_TRAIN_SPAN_ADAMW) after one span sum of squares; the embedding grad is
+;;; row-sparse (only the rows of the step's tokens are cleared, scattered, normed and read by AdamW).
 ;;; f32 cells use strict-FP32 attention: the fused FLASH_ATTN_IEEE_FWD / FLASH_ATTN_IEEE_BWD kernels (FFMA dot
 ;;; products, no tensor cores or TF32; the default) or cuBLAS f32 GEMMs without TF32 + causal softmax (bmm).
 ;;; The bmm-stripe mode skips key/value tiles strictly above the causal diagonal. bf16 cells run the fused
 ;;; FLASH_ATTN_TRAIN_BWD backward (--flash-bwd fused, default) or the two-kernel FLASH_ATTN_BWD (legacy).
 ;;; The explicit flash-tf32x3-ablation mode uses three-term TF32 MMA and cannot qualify as strict FP32.
 ;;; Checkpointed cells save only each block input and recompute the block forward in backward.
-;;; SwiGLU and residual-RMSNorm backward go through CUDA_SWIGLU_BWD / CUDA_RMSNORM_RESIDUAL_BWD. The
-;;; optimizer stays on the flat fused XFORM AdamW spans because the grads are stored in f32 (with a
-;;; separate bf16 weight shadow), while the CUDA_ADAMW_FUSED_STEP mixed-precision lists take bf16 grads.
+;;; SwiGLU and residual-RMSNorm backward go through CUDA_SWIGLU_BWD / CUDA_RMSNORM_RESIDUAL_BWD. The span
+;;; AdamW keeps XFORM_ADAMW's element arithmetic over f32 master weights and moments.
 ;;;
 ;;; The PyTorch arm (bench_a100_pt_vs_aln_train.py) owns the shared contract: its `--prep` mode writes
 ;;; <DATA>/<cell>/{params.f32.NNN, cos.f32, sin.f32, x.i64, y.i64, and x.i64.K / y.i64.K for parity
@@ -27,7 +30,8 @@
 ;;;
 ;;; Usage: bench_a100_pt_vs_aln_train --call main -- --data DIR --cell CELL|all [--rt PATH]
 ;;;        [--xent auto|fused|legacy] [--attn auto|flash|flash-ieee|bmm|bmm-stripe|flash-tf32x3-ablation]
-;;;        [--flash-bwd fused|legacy]
+;;;        [--flash-bwd fused|legacy] [--bf16-wgrad 1|0] [--splitk-dgrad 1|0] [--splitk-n N]
+;;;        [--sparse-embed-grad 1|0] [--f32-dgrad-msplit 2]
 ;;;        [--stripe 128] [--pad-vocab 1|0] [--full-parity 0|1]
 ;;;        [--matched-bf16-grad 1|0] [--round-attn-grad 0|1] [--round-weight-grad 0|1]
 ;;;        [--trials 5] [--reps 20] [--device 0]
@@ -160,6 +164,31 @@
 (def weight-at ((c (map str any)) (off i64)) -> str
   (xat (gi c "W") (if (get c "bf16") (fx- off (off-layer c 0)) off)))
 
+;; Index of the RMSNorm weight starting at flat offset off (2 l for norm1, 2 l + 1 for norm2, 2 L for the final
+;; norm), or -1 for every other tensor.
+(def norm-index ((c (map str any)) (off i64)) -> i64
+  (let* ((rel (fx- off (off-layer c 0))) (ls (layer-size c)) (l (fx/ rel ls)) (r (fxmod rel ls)))
+    (cond ((fx< rel 0) -1)
+          ((fx= off (off-lnf c)) (fx* 2 (gi c "L")))
+          ((fx>= l (gi c "L")) -1)
+          ((fx= r 0) (fx* 2 l))
+          ((fx= off (off-norm2 c l)) (fx+ (fx* 2 l) 1))
+          (t -1))))
+
+;; Where the gradient of the tensor starting at flat offset off lives. With BF16 weight grads ("bwg") the matrix
+;; grads are BF16 in GB (indexed from the first block, like the weight shadow), while the FP32 G holds the
+;; embedding grad followed by the 2 L + 1 RMSNorm grads packed back to back; otherwise G mirrors the flat layout.
+(def grad-loc ((c (map str any)) (off i64)) -> (pair i64 i64)
+  (let ((prefix (off-layer c 0)) (ni (norm-index c off)))
+    (cond ((not (get c "bwg")) (cons (gi c "G") off))
+          ((fx< off prefix) (cons (gi c "G") off))
+          ((fx>= ni 0) (cons (gi c "G") (fx+ prefix (fx* ni (gi c "D")))))
+          (t (cons (gi c "GB") (fx- off prefix))))))
+
+;; Token of the gradient of the tensor starting at flat offset off.
+(def grad-at ((c (map str any)) (off i64)) -> str
+  (let ((loc (grad-loc c off))) (xat (car loc) (cdr loc))))
+
 ;; Three-digit zero-padded chunk suffix.
 (def pad3 ((k i64)) -> str
   (cond ((fx< k 10) (cat "00" (str k))) ((fx< k 100) (cat "0" (str k))) (t (str k))))
@@ -225,12 +254,35 @@
 ;; Input-gradient GEMM C[M, N] = A[M, K] @ B[K, N] (no transposes). Strict-FP32 cells with even M issue it as
 ;; a 2-way strided batch over the row halves of A and C sharing B (B stride 0): on A100 the SGEMM kernels
 ;; for M/2 rows ran 6-10% faster than the full-M kernels on these N = D shapes (no gain measured for BF16).
+;; K chunks for a split-K activation-gradient GEMM C[m, n] = A[m, k] B[k, n]: 4 (or 2) when the output is at most
+;; 8M elements and the reduction is long (k >= 16384 and k >= 4 max(m, n)), so short output grids still fill the
+;; GPU; 1 otherwise. Each chunk stays a multiple of 64.
+(def splitk-n ((m i64) (n i64) (k i64)) -> i64
+  (cond ((or (fx> (fx* m n) 8388608) (fx< k 16384) (fx< k (fx* 4 (if (fx> m n) m n)))) 1)
+        ((fx= (fxmod k 256) 0) 4)
+        ((fx= (fxmod k 128) 0) 2)
+        (t 1)))
+
+;; Split-K bf16 GEMM: s strided-batched K chunks into the f32 partial scratch, then one reduction into c.
+(def splitk-gemm! ((sess rt/RtSession) (ctx (map str any)) (a any) (b any) (c any) (m i64) (n i64) (k i64) (s i64))
+  -> any (!io !net !try)
+  (let ((kc (fx/ k s)) (parts (gi ctx "skp")))
+    (must (xf/xf-gemm! sess a b parts s m n kc nil nil k n n kc (fx* kc n) (fx* m n) 1.0 0.0) "splitk-gemm")
+    (must (xf/xf-call! sess "OPTIM_TRAIN_SPLITK_REDUCE"
+                       (list (xf-tok-h parts) (str s) (str (fx* m n)) (xf/xf-tok c))) "splitk-reduce")))
+
+;; Activation-gradient GEMM C[m, n] = A[m, k] B[k, n]: split-K for short bf16 outputs with long k, an M-split
+;; strided batch (--f32-dgrad-msplit) for even-m f32 cells, a plain GEMM otherwise.
 (def dx-gemm! ((sess rt/RtSession) (ctx (map str any)) (a any) (b any) (c any) (m i64) (n i64) (k i64))
   -> any (!io !net !try)
-  (if (or (get ctx "bf16") (not (fx= (fxmod m 2) 0)))
-    (gemm! sess a b c m n k nil nil)
-    (let ((h (fx/ m 2)))
-      (must (xf/xf-gemm! sess a b c 2 h n k nil nil k n n (fx* h k) 0 (fx* h n) 1.0 0.0) "dx-gemm"))))
+  (let* ((bf (get ctx "bf16"))
+         (s0 (if (and bf (get ctx "splitk")) (splitk-n m n k) 1))
+         (want (gi ctx "splitk_n"))
+         (s (if (and (fx> s0 1) (fx> want 0) (fx= (fxmod k (fx* 64 want)) 0)) want s0)))
+    (cond ((fx> s 1) (splitk-gemm! sess ctx a b c m n k s))
+          ((or bf (fx<= (gi ctx "msplit") 1) (not (fx= (fxmod m (gi ctx "msplit")) 0))) (gemm! sess a b c m n k nil nil))
+          (t (let* ((ms (gi ctx "msplit")) (h (fx/ m ms)))
+               (must (xf/xf-gemm! sess a b c ms h n k nil nil k n n (fx* h k) 0 (fx* h n) 1.0 0.0) "dx-gemm"))))))
 
 ;; Strided-batched row-major GEMM C = alpha * op(A) @ op(B) over packed [batch, rows, cols] operands.
 (def bgemm! ((sess rt/RtSession) (a any) (b any) (c any) (batch i64) (m i64) (n i64) (k i64)
@@ -284,6 +336,51 @@
   (write-file path "")
   (dump-go sess h n 0 path))
 
+;; Appends cnt elements of an f32 or bf16 slot h (from element off) to path as f32, staged in 32 MiB pieces.
+(def dump-cast-go ((sess rt/RtSession) (h i64) (off i64) (cnt i64) (path str)) -> any (!io !fs !fs-ro !net !try)
+  (if (fx<= cnt 0) nil
+    (let* ((k (if (fx< cnt 8388608) cnt 8388608)) (tmp (alloc! sess "f32" k)))
+      (must (xf/xf-cast! sess (xat h off) tmp k) "stage-grad")
+      (append-file path (must (rt/rt-download-bytes sess tmp) "download"))
+      (must (rt/rt-free sess tmp) "free-download")
+      (dump-cast-go sess h (fx+ off k) (fx- cnt k) path))))
+
+;; Appends the f32 gradients of the (offset . count) tensors in spans, in order, wherever each one is stored.
+(def dump-grads-go ((sess rt/RtSession) (c (map str any)) (spans (list any)) (path str)) -> any (!io !fs !fs-ro !net !try)
+  (if (null spans) nil
+    (let ((loc (grad-loc c (car (car spans)))))
+      (dump-cast-go sess (car loc) (cdr loc) (cdr (car spans)) path)
+      (dump-grads-go sess c (cdr spans) path))))
+
+;; Writes the logical f32 gradient in flat-layout order (n-params elements) to path.
+(def dump-grads! ((sess rt/RtSession) (c (map str any)) (path str)) -> any (!io !fs !fs-ro !net !try)
+  (write-file path "")
+  (dump-grads-go sess c (tensor-spans c) path))
+
+;; Adds the f32 sum of squares of cnt elements of an f32 or bf16 slot h (from off) into state st2.
+(def sumsq-cast-go ((sess rt/RtSession) (h i64) (off i64) (cnt i64) (st2 i64)) -> any (!io !net !try)
+  (if (fx<= cnt 0) nil
+    (let* ((k (if (fx< cnt 8388608) cnt 8388608)) (tmp (alloc! sess "f32" k)))
+      (must (xf/xf-cast! sess (xat h off) tmp k) "stage-norm")
+      (must (xf/xf-grad-sumsq! sess tmp k st2) "tnorm-sumsq")
+      (must (rt/rt-free sess tmp) "free-norm")
+      (sumsq-cast-go sess h (fx+ off k) (fx- cnt k) st2))))
+
+;; Per-tensor L2 norms of the gradients of the (offset . count) tensors in spans.
+(def grad-norms-go ((sess rt/RtSession) (c (map str any)) (st2 i64) (spans (list any)) (acc (list f64)))
+  -> (list f64) (!io !fs-ro !net !try)
+  (if (null spans) (reverse acc)
+    (let ((loc (grad-loc c (car (car spans)))))
+      (must (xf/xf-opt-begin! sess st2 0.0 0.9 0.95) "gnorm-begin")
+      (sumsq-cast-go sess (car loc) (cdr loc) (cdr (car spans)) st2)
+      (grad-norms-go sess c st2 (cdr spans) (cons (f64sqrt (state-sumsq! sess st2)) acc)))))
+
+;; Writes the per-tensor gradient norms (flat-layout tensor order) to path.
+(def dump-grad-norms! ((sess rt/RtSession) (c (map str any)) (path str)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((st2 (zeros! sess 8)) (norms (grad-norms-go sess c st2 (tensor-spans c) nil)))
+    (must (rt/rt-free sess st2) "free-gnorm")
+    (write-file path (f32-list-bytes norms))))
+
 ;; Reads the f32 grad sum of squares (state[1]) of an optimizer state slot.
 (def state-sumsq! ((sess rt/RtSession) (state i64)) -> f64 (!io !fs-ro !net !try)
   (raw-f32-at (must (rt/rt-download-bytes sess state) "dl-state") 4))
@@ -306,7 +403,7 @@
                    (cons "x" (if own-x (alloc! sess "f32" md) 0)) (cons "inv1" (alloc! sess "f32" (gi c "M")))
                    (cons "h1" (alloc! sess adt md)) (cons "q" (alloc! sess adt md))
                    (cons "k" (alloc! sess adt (kv-elems c))) (cons "v" (alloc! sess adt (kv-elems c)))
-                   (cons "o" (alloc! sess adt md))
+                   (cons "o" (if (get c "bshd") 0 (alloc! sess adt md)))
                    (cons "lse" (if bmm 0 (alloc! sess "f32" (bhs-elems c))))
                    (cons "norm" (if bmm 0 (alloc! sess "f32" (fx* 2 (bhs-elems c)))))
                    (cons "merged" (alloc! sess adt md)) (cons "x1" (alloc! sess "f32" md))
@@ -329,16 +426,74 @@
          (p (alloc! sess "f32" ns))
          (_l (load-params! sess dir p n 0))
          (prefix (off-layer c 0))
+         (bwg (get c "bwg"))
+         (gn (if bwg (fx+ prefix (fx* (fx+ (fx* 2 (gi c "L")) 1) (gi c "D"))) ns))
          (pb (if bf (alloc! sess "bf16" (fx- ns prefix)) 0)))
     (if (fx> ns n) (must (xf/xf-zero! sess (xat p n) (fx- ns n)) "zero-pad-rows") nil)
     (if bf (must (xf/xf-cast! sess (xat p prefix) pb (fx- ns prefix)) "cast-shadow") nil)
-    (put-all c (list (cons "P" p) (cons "PB" pb) (cons "W" (if bf pb p)) (cons "G" (zeros! sess ns))
+    (put-all c (list (cons "P" p) (cons "PB" pb) (cons "W" (if bf pb p)) (cons "G" (zeros! sess gn))
+                     (cons "GB" (if bwg (alloc! sess "bf16" (fx- ns prefix)) 0))
+                     (cons "eprev" (if (get c "seg") (must (rt/rt-fill sess 'i64 (gi c "M") 0) "fill-prev") 0))
+                     (cons "emask" (if (get c "seg") (must (rt/rt-fill sess 'i32 (fx/ (fx+ (gi c "V") 31) 32) 0) "fill-mask")
+                                     0))
                      (cons "AM" (zeros! sess ns)) (cons "AV" (zeros! sess ns)) (cons "state" (zeros! sess 8))
                      (cons "cos" (upload-file! sess (cat dir "/cos.f32") "f32" 4))
                      (cons "sin" (upload-file! sess (cat dir "/sin.f32") "f32" 4))
                      (cons "ids" (upload-file! sess (cat dir "/x.i64") "i64" 8))
                      (cons "tgt" (upload-file! sess (cat dir "/y.i64") "i64" 8))
                      (cons "loss" (alloc! sess "f32" 1))))))
+
+;; OPTIM_TRAIN_SPANS tokens (p g m v shadow count gkind mask rowlen) of the cnt parameters at flat offset off;
+;; matrices carry the BF16 weight shadow, the embedding and RMSNorm weights none. With the row-sparse embedding
+;; grad ("seg") the embedding span reads only the rows marked in the row mask (gkind 2).
+(def span-toks ((c (map str any)) (off i64) (cnt i64) (shadow bool)) -> (list str)
+  (let* ((loc (grad-loc c off)) (emb (and (get c "seg") (fx= off 0) (fx= cnt (fx* (gi c "V") (gi c "D"))))))
+    (list (xat (gi c "P") off) (xat (car loc) (cdr loc)) (xat (gi c "AM") off) (xat (gi c "AV") off)
+          (if shadow (xat (gi c "PB") (fx- off (off-layer c 0))) "0") (str cnt)
+          (cond (emb "2") ((and (get c "bwg") (fx= (car loc) (gi c "GB"))) "1") (t "0"))
+          (if emb (xf-tok-h (gi c "emask")) "0") (if emb (str (gi c "D")) "0"))))
+
+;; Spans of blocks [l, L) (norm1, wqkv + wo, norm2, wgu + wdown each), reversed onto acc.
+(def layer-spans ((c (map str any)) (l i64) (acc (list any))) -> (list any)
+  (if (fx>= l (gi c "L")) acc
+    (let* ((d (gi c "D")) (qkvo (fx+ (fx* (gi c "qn") d) (fx* d d))) (mlp (fx* 3 (fx* (gi c "FF") d))))
+      (layer-spans c (fx+ l 1)
+                   (cons (span-toks c (off-wgu c l) mlp t)
+                         (cons (span-toks c (off-norm2 c l) d nil)
+                               (cons (span-toks c (off-wqkv c l) qkvo t)
+                                     (cons (span-toks c (off-norm1 c l) d nil) acc))))))))
+
+;; Every optimizer span in flat order: one FP32 span for f32 cells; for bf16 cells the embedding, the blocks,
+;; the final norm and the (padded) LM head.
+(def opt-spans ((c (map str any))) -> (list any)
+  (if (not (get c "bf16"))
+    (let ((emb (off-layer c 0)))
+      (list (span-toks c 0 emb nil) (span-toks c emb (fx- (n-store c) emb) nil)))
+    (let ((lm (off-lm c)))
+      (reverse (cons (span-toks c lm (fx- (n-store c) lm) t)
+                     (cons (span-toks c (off-lnf c) (gi c "D") nil)
+                           (layer-spans c 0 (list (span-toks c 0 (off-layer c 0) nil)))))))))
+
+;; (first k elements, remaining elements) of xs.
+(def split-at ((xs (list any)) (k i64) (acc (list any))) -> (pair (list any) (list any))
+  (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (split-at (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Sets spans [first, ...) of span list sid in commands of at most 24 spans (the daemon's token cap).
+(def pack-spans-go ((sess rt/RtSession) (sid str) (first i64) (spans (list any))) -> any (!io !net !try)
+  (if (null spans) nil
+    (let* ((parts (split-at spans 24 nil)) (head (car parts)))
+      (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS" (append (list sid (str first) (str (len head))) (apply append head)))
+            "set-spans")
+      (pack-spans-go sess sid (fx+ first (len head)) (cdr parts)))))
+
+;; Registers the optimizer spans as a runtime span list (OPTIM_TRAIN_SPANS_NEW / SPANS / PACK, before any capture);
+;; ctx "SPANS" holds the list id.
+(def pack-spans! ((sess rt/RtSession) (c (map str any))) -> (map str any) (!io !net !try)
+  (let* ((spans (opt-spans c))
+         (sid (s/trim (str (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_NEW" (list (str (len spans)))) "new-spans")))))
+    (pack-spans-go sess sid 0 spans)
+    (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_PACK" (list sid)) "pack-spans")
+    (put c "SPANS" sid)))
 
 ;; The largest two-dimensional weight determines the reusable BF16 dW scratch size.
 (def max-weight-elems ((c (map str any))) -> i64
@@ -370,7 +525,8 @@
                      (cons "dqb" (if (get c "rattn") (alloc! sess "bf16" md) 0))
                      (cons "dkb" (if (get c "rattn") (alloc! sess "bf16" (kv-elems c)) 0))
                      (cons "dvb" (if (get c "rattn") (alloc! sess "bf16" (kv-elems c)) 0))
-                     (cons "xsc" (if (get c "xfused") (alloc! sess "f32" (xent-scratch-n m (gi c "Vp"))) 0))))))
+                     (cons "xsc" (if (get c "xfused") (alloc! sess "f32" (xent-scratch-n m (gi c "Vp"))) 0))
+                     (cons "skp" (if (and bf (get c "splitk")) (alloc! sess "f32" (fx* 8 md)) 0))))))
 
 ;; Elements of the fused cross-entropy scratch for nrows rows of width v: 2*N*ceil(v/1024) + 3*N + 1.
 (def xent-scratch-n ((nrows i64) (v i64)) -> i64
@@ -437,10 +593,12 @@
     (if (fx= r 0) (fx* (bhs-elems c) s-len)
       (fx* (gi c "BH") (stripe-off r (fx/ s-len r))))))
 
-;; Sizes the reusable probability-gradient scratch, preserving the exact attention label.
+;; Sizes the reusable probability-gradient scratch, preserving the exact attention label. BF16 flash with the
+;; fused backward keeps Q / K / V, O and dO token-major (BSHD): O is the merged-heads tensor and dO its gradient.
 (def setup-attn! ((sess rt/RtSession) (ctx (map str any)) (label str)) -> (map str any) (!io !net !try)
   (let* ((bmm (bmm-attention? label))
-         (c (put (put ctx "attention" label) "bmm" bmm))
+         (c (put-all ctx (list (cons "attention" label) (cons "bmm" bmm)
+                               (cons "bshd" (and (equal label "flash") (get ctx "fused_bwd") (not (get ctx "rattn")))))))
          (r (gi c "stripe")))
     (put c "dp" (if bmm (alloc! sess "f32" (fx* (bhs-elems c) (if (fx= r 0) (gi c "S") r))) 0))))
 
@@ -502,14 +660,23 @@
       ((equal (get ctx "attention") "flash-strict-f32")
        (must (flash-call! sess "FLASH_ATTN_IEEE_FWD"
                           (list (get cur "q") (get cur "k") (get cur "v") (get cur "o") (get cur "lse") (get cur "norm"))
-                          (list b h kv s-len s-len dh) scale) "flash-ieee-fwd"))
+                          (list b h kv s-len s-len dh) scale nil) "flash-ieee-fwd"))
+      ((get ctx "bshd")
+       (must (flash-call! sess "FLASH_ATTN_TRAIN_FWD"
+                          (list (get cur "q") (get cur "k") (get cur "v") (get cur "merged") (get cur "lse") (get cur "norm"))
+                          (list b h kv s-len s-len dh) scale (list "bshd")) "flash-train-fwd-bshd"))
+      ((equal (get ctx "attention") "flash")
+       (must (flash-call! sess "FLASH_ATTN_TRAIN_FWD"
+                          (list (get cur "q") (get cur "k") (get cur "v") (get cur "o") (get cur "lse") (get cur "norm"))
+                          (list b h kv s-len s-len dh) scale nil) "flash-train-fwd"))
       (t (must (fa/flash-attn-fwd! sess (get cur "q") (get cur "k") (get cur "v") (get cur "o") (get cur "lse")
                                    (get cur "norm") b h kv s-len s-len dh scale t) "flash-fwd")))))
 
-;; Issues a training FlashAttention verb over whole-slot handles with B Hq Hkv Sq Sk D, scale and causal = 1.
-(def flash-call! ((sess rt/RtSession) (verb str) (slots (list any)) (dims (list i64)) (scale f64))
+;; Issues a training FlashAttention verb over whole-slot handles with B Hq Hkv Sq Sk D, scale, causal = 1 and
+;; the trailing layout tokens (nil for BHSD, ("bshd") for token-major tensors).
+(def flash-call! ((sess rt/RtSession) (verb str) (slots (list any)) (dims (list i64)) (scale f64) (layout (list str)))
   -> (pair sym any) (!io !net !try)
-  (xf/xf-call! sess verb (append (slot-toks slots nil) (append (int-toks dims nil) (list (str scale) "1")))))
+  (xf/xf-call! sess verb (append (slot-toks slots nil) (append (int-toks dims nil) (append (list (str scale) "1") layout)))))
 
 ;; Whole-slot handle tokens of slots, in order.
 (def slot-toks ((xs (list any)) (acc (list str))) -> (list str)
@@ -532,29 +699,36 @@
        (must (xf/xf-softmax-bwd! sess pp dp dp (fx* bh s-len) s-len scale) "softmax-bwd")
        (bgemm! sess dp (get cur "k") (gi ctx "dq") bh s-len dh s-len nil nil 1.0)
        (bgemm! sess dp (get cur "q") (gi ctx "dk") bh s-len dh s-len t nil 1.0))
+      ((get ctx "bshd")
+       (must (flash-call! sess "FLASH_ATTN_TRAIN_BWD"
+                          (list (get cur "q") (get cur "k") (get cur "v") (get cur "merged") (gi ctx "dmerged")
+                                (get cur "norm") (gi ctx "delta") (gi ctx "dq") (gi ctx "dk") (gi ctx "dv"))
+                          (list b h kv s-len s-len dh) scale (list "bshd")) "flash-train-bwd-bshd"))
       ((or (equal (get ctx "attention") "flash-strict-f32") (get ctx "fused_bwd"))
        (must (flash-call! sess (if (get ctx "bf16") "FLASH_ATTN_TRAIN_BWD" "FLASH_ATTN_IEEE_BWD")
                           (list (get cur "q") (get cur "k") (get cur "v") (get cur "o") d-o (get cur "norm")
                                 (gi ctx "delta") (gi ctx "dq") (gi ctx "dk") (gi ctx "dv"))
-                          (list b h kv s-len s-len dh) scale) "flash-train-bwd"))
+                          (list b h kv s-len s-len dh) scale nil) "flash-train-bwd"))
       (t (must (fa/flash-attn-bwd! sess (get cur "q") (get cur "k") (get cur "v") (get cur "o") d-o (get cur "norm")
                                    (gi ctx "delta") (gi ctx "dq") (gi ctx "dk") (gi ctx "dv")
                                    b h kv s-len s-len dh scale t) "flash-bwd")))))
 
-;; Splits projected QKV, rotating only Q and K. MHA packs all three groups into one launch.
+;; Splits projected QKV, rotating only Q and K, into BHSD heads (out layout 1) or token-major BSHD rows of
+;; H * dh (KV * dh) elements (out layout 0). MHA packs all three groups into one launch.
 (def qkv-rope-fwd! ((sess rt/RtSession) (c (map str any)) (cur (map str i64))) -> any (!io !net !try)
   (let* ((h (gi c "H")) (kv (gi c "KV")) (dh (gi c "dh")) (q (gi c "qkv"))
          (b (gi c "B")) (s-len (gi c "S")) (qn (gi c "qn"))
-         (cs-t (gi c "cos")) (sn-t (gi c "sin"))
+         (cs-t (gi c "cos")) (sn-t (gi c "sin")) (bshd (get c "bshd"))
+         (lay (if bshd 0 1)) (qld (if bshd (fx* h dh) 0)) (kld (if bshd (fx* kv dh) 0))
          (k (xat q (fx* h dh))) (v (xat q (fx* (fx+ h kv) dh))))
     (if (fx= h kv)
       (must (xf/xf-rope-fwd! sess (list q k v) (list (get cur "q") (get cur "k") (get cur "v")) cs-t sn-t
-                             b s-len h dh 2 0 qn 1 0 nil 0) "rope-qkv")
+                             b s-len h dh 2 0 qn lay qld nil 0) "rope-qkv")
       (progn
         (must (xf/xf-rope-fwd! sess (list q nil nil) (list (get cur "q") nil nil) cs-t sn-t
-                               b s-len h dh 1 0 qn 1 0 nil 0) "rope-q")
+                               b s-len h dh 1 0 qn lay qld nil 0) "rope-q")
         (must (xf/xf-rope-fwd! sess (list k v nil) (list (get cur "k") (get cur "v") nil) cs-t sn-t
-                               b s-len kv dh 1 0 qn 1 0 nil 0) "rope-kv")))))
+                               b s-len kv dh 1 0 qn lay kld nil 0) "rope-kv")))))
 
 ;; Attention half of block l: qkv GEMM, RoPE into BHSD q/k/v, FlashAttention, merge heads, output
 ;; projection, then x1 = x + attn and h2 = rmsnorm(x1).
@@ -566,8 +740,9 @@
     (gemm! sess (get cur "h1") (weight-at ctx (off-wqkv ctx l)) qkv m qn d nil t)
     (qkv-rope-fwd! sess ctx cur)
     (attn-core-fwd! sess ctx cur scale)
-    (must (xf/xf-rope-fwd! sess (list (get cur "o") nil nil) (list (get cur "merged") nil nil) nil nil
-                           b s-len h dh 0 1 0 0 d nil 0) "merge-heads")
+    (if (get ctx "bshd") nil
+      (must (xf/xf-rope-fwd! sess (list (get cur "o") nil nil) (list (get cur "merged") nil nil) nil nil
+                             b s-len h dh 0 1 0 0 d nil 0) "merge-heads"))
     (gemm! sess (get cur "merged") (weight-at ctx (off-wo ctx l)) (get ctx "ao") m d d nil t)
     (must (xf/xf-residual-rmsnorm-fwd! sess (get cur "x") (get ctx "ao") nil (xat p (off-norm2 ctx l))
                                        (get cur "x1") (get cur "h2") (get cur "inv2") m d 0.00001) "rrms2")))
@@ -610,7 +785,7 @@
 ;; Writes a weight gradient to its FP32 span, optionally rounding at the BF16 GEMM boundary.
 (def wgrad! ((sess rt/RtSession) (ctx (map str any)) (dy any) (x any) (off i64) (rows i64) (cols i64) (k i64))
   -> any (!io !net !try)
-  (let ((dst (xat (gi ctx "G") off)))
+  (let ((dst (grad-at ctx off)))
     (if (get ctx "rwgrad")
       (let ((wgs (gi ctx "wgs")))
         (gemm! sess dy x wgs rows cols k t nil)
@@ -636,7 +811,7 @@
 ;; MLP backward of block l. On entry dx / dxl hold dL/dx_{l+1}; on exit dL/dx1.
 (def mlp-bwd! ((sess rt/RtSession) (ctx (map str any)) (l i64) (cur (map str i64))) -> any (!io !net !try)
   (let* ((m (gi ctx "M")) (d (gi ctx "D")) (ff (gi ctx "FF"))
-         (p (gi ctx "P")) (g (gi ctx "G"))
+         (p (gi ctx "P"))
          (dx (gi ctx "dx")) (dxl (gi ctx "dxl")) (dgu (gi ctx "dgu")) (da (gi ctx "da")) (gu (get cur "gu")))
     (gemm! sess dxl (weight-at ctx (off-wdown ctx l)) da m ff d nil nil)
     (wgrad! sess ctx dxl (get cur "a") (off-wdown ctx l) d ff m)
@@ -644,7 +819,7 @@
     (dx-gemm! sess ctx dgu (weight-at ctx (off-wgu ctx l)) (get ctx "dhid") m d (fx* 2 ff))
     (wgrad! sess ctx dgu (get cur "h2") (off-wgu ctx l) (fx* 2 ff) d m)
     (must (rms-res-bwd! sess (get ctx "dhid") (get cur "x1") (xat p (off-norm2 ctx l)) (get cur "inv2")
-                          dx dx (if (get ctx "bf16") dxl nil) (xat g (off-norm2 ctx l)) m d nil) "rms2-bwd")))
+                          dx dx (if (get ctx "bf16") dxl nil) (grad-at ctx (off-norm2 ctx l)) m d nil) "rms2-bwd")))
 
 ;; Rounds the f32 attention grads to bf16 (what the bf16 SDPA backward returns under autocast) before
 ;; the RoPE backward re-rotates them in f32.
@@ -654,40 +829,43 @@
     (must (xf/xf-cast! sess (gi ctx "dk") (gi ctx "dkb") kvn) "round-dk")
     (must (xf/xf-cast! sess (gi ctx "dv") (gi ctx "dvb") kvn) "round-dv")))
 
-;; Applies inverse RoPE while packing the head gradients for the projection backward.
+;; Applies inverse RoPE while packing the head gradients (BHSD, or token-major BSHD when the attention runs
+;; in that layout) for the projection backward.
 (def qkv-rope-bwd! ((sess rt/RtSession) (c (map str any))) -> any (!io !net !try)
   (let* ((h (gi c "H")) (kv (gi c "KV")) (dh (gi c "dh")) (out (gi c "qkv"))
-         (b (gi c "B")) (s-len (gi c "S")) (qn (gi c "qn"))
+         (b (gi c "B")) (s-len (gi c "S")) (qn (gi c "qn")) (bshd (get c "bshd"))
+         (lay (if bshd 0 1)) (qld (if bshd (fx* h dh) 0)) (kld (if bshd (fx* kv dh) 0))
          (cs-t (gi c "cos")) (sn-t (gi c "sin")) (round-grad (get c "rattn"))
          (q (gi c (if round-grad "dqb" "dq"))) (k (gi c (if round-grad "dkb" "dk")))
          (v (gi c (if round-grad "dvb" "dv")))
          (ko (xat out (fx* h dh))) (vo (xat out (fx* (fx+ h kv) dh))))
     (if (fx= h kv)
       (must (xf/xf-rope-bwd! sess (list q k v) (list out ko vo) cs-t sn-t
-                             b s-len h dh 2 1 0 0 qn nil 0) "rope-bwd-qkv")
+                             b s-len h dh 2 lay qld 0 qn nil 0) "rope-bwd-qkv")
       (progn
         (must (xf/xf-rope-bwd! sess (list q nil nil) (list out nil nil) cs-t sn-t
-                               b s-len h dh 1 1 0 0 qn nil 0) "rope-bwd-q")
+                               b s-len h dh 1 lay qld 0 qn nil 0) "rope-bwd-q")
         (must (xf/xf-rope-bwd! sess (list k v nil) (list ko vo nil) cs-t sn-t
-                               b s-len kv dh 1 1 0 0 qn nil 0) "rope-bwd-kv")))))
+                               b s-len kv dh 1 lay kld 0 qn nil 0) "rope-bwd-kv")))))
 
 ;; Attention backward of block l. On entry dx / dxl hold dL/dx1; on exit dL/dx_l.
 (def attn-bwd! ((sess rt/RtSession) (ctx (map str any)) (l i64) (cur (map str i64))) -> any (!io !net !try)
   (let* ((m (gi ctx "M")) (d (gi ctx "D")) (h (gi ctx "H")) (dh (gi ctx "dh"))
          (b (gi ctx "B")) (s-len (gi ctx "S")) (qn (gi ctx "qn"))
-         (p (gi ctx "P")) (g (gi ctx "G"))
+         (p (gi ctx "P"))
          (dx (gi ctx "dx")) (dxl (gi ctx "dxl")) (dm (gi ctx "dmerged")) (d-o (gi ctx "dO"))
          (dqkv (gi ctx "qkv")) (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
     (gemm! sess dxl (weight-at ctx (off-wo ctx l)) dm m d d nil nil)
     (wgrad! sess ctx dxl (get cur "merged") (off-wo ctx l) d d m)
-    (must (xf/xf-rope-fwd! sess (list dm nil nil) (list d-o nil nil) nil nil b s-len h dh 0 0 d 1 0 nil 0) "split-do")
+    (if (get ctx "bshd") nil
+      (must (xf/xf-rope-fwd! sess (list dm nil nil) (list d-o nil nil) nil nil b s-len h dh 0 0 d 1 0 nil 0) "split-do"))
     (attn-core-bwd! sess ctx cur scale)
     (if (get ctx "rattn") (round-attn-grads! sess ctx) nil)
     (qkv-rope-bwd! sess ctx)
     (dx-gemm! sess ctx dqkv (weight-at ctx (off-wqkv ctx l)) (get ctx "dhid") m d qn)
     (wgrad! sess ctx dqkv (get cur "h1") (off-wqkv ctx l) qn d m)
     (must (rms-res-bwd! sess (get ctx "dhid") (get cur "x") (xat p (off-norm1 ctx l)) (get cur "inv1")
-                          dx dx (if (get ctx "bf16") dxl nil) (xat g (off-norm1 ctx l)) m d nil) "rms1-bwd")))
+                          dx dx (if (get ctx "bf16") dxl nil) (grad-at ctx (off-norm1 ctx l)) m d nil) "rms1-bwd")))
 
 ;; Recomputes block l's forward from its saved input (checkpointed cells) without the residual tail.
 (def block-recompute! ((sess rt/RtSession) (ctx (map str any)) (l i64) (cur (map str i64))) -> any (!io !net !try)
@@ -723,25 +901,19 @@
 ;; LM head: logits GEMM, cross-entropy, head weight grad and final-norm backward into dx / dxl.
 (def head-fwd-bwd! ((sess rt/RtSession) (ctx (map str any))) -> any (!io !net !try)
   (let* ((m (gi ctx "M")) (d (gi ctx "D")) (v (gi ctx "Vp"))
-         (p (gi ctx "P")) (head (weight-at ctx (off-lm ctx))) (g (gi ctx "G")) (dlog (gi ctx "dlog")))
+         (p (gi ctx "P")) (head (weight-at ctx (off-lm ctx))) (dlog (gi ctx "dlog")))
     (gemm! sess (get ctx "hf") head (get ctx "logits") m v d nil t)
     (xent! sess ctx)
     (dx-gemm! sess ctx dlog head (get ctx "dhid") m d v)
     (wgrad! sess ctx dlog (get ctx "hf") (off-lm ctx) v d m)
     (must (rms-res-bwd! sess (get ctx "dhid") (get ctx "xL") (xat p (off-lnf ctx)) (get ctx "invf") nil
-                          (get ctx "dx") (if (get ctx "bf16") (get ctx "dxl") nil) (xat g (off-lnf ctx))
+                          (get ctx "dx") (if (get ctx "bf16") (get ctx "dxl") nil) (grad-at ctx (off-lnf ctx))
                           m d nil) "rmsf-bwd")))
-
-;; Updates one flat span without recasting the embedding, which is read as FP32.
-(def adamw-span! ((sess rt/RtSession) (ctx (map str any)) (lr f64) (off i64) (n i64) (shadow any)) -> any (!io !net !try)
-  (must (xf/xf-adamw! sess (xat (gi ctx "P") off) (xat (gi ctx "G") off) (xat (gi ctx "AM") off)
-                      (xat (gi ctx "AV") off) shadow n (gi ctx "state")
-                      lr 0.9 0.95 0.00000001 0.1 1.0) "adamw"))
 
 ;; Emits one full training step. Every gradient is overwritten (GEMM beta 0, norm dw memset, embedding
 ;; zero + scatter), so the step needs no separate zero_grad pass.
 (def train-step! ((sess rt/RtSession) (ctx (map str any)) (layers (list any)) (lr f64)) -> any (!io !net !try)
-  (let* ((m (gi ctx "M")) (d (gi ctx "D")) (s-len (gi ctx "S")) (n (n-store ctx))
+  (let* ((m (gi ctx "M")) (d (gi ctx "D")) (s-len (gi ctx "S"))
          (p (gi ctx "P")) (g (gi ctx "G")) (st (gi ctx "state")) (l0 (nth 0 layers)))
     (must (xf/xf-embed-fwd-v! sess p (get ctx "ids") nil (get l0 "x") m d s-len s-len nil (gi ctx "V") 0) "embed")
     (must (xf/xf-rmsnorm-fwd! sess (get l0 "x") (xat p (off-norm1 ctx 0)) (get l0 "h1") (get l0 "inv1")
@@ -749,14 +921,21 @@
     (blocks-fwd! sess ctx layers 0)
     (head-fwd-bwd! sess ctx)
     (blocks-bwd! sess ctx layers (fx- (gi ctx "L") 1))
-    (must (xf/xf-embed-bwd-v! sess (get ctx "dx") (get ctx "ids") g m d s-len s-len nil (gi ctx "V")) "embed-bwd")
+    (if (get ctx "seg")
+      (must (xf/xf-call! sess "OPTIM_TRAIN_EMBED_BWD"
+                         (list (xf/xf-tok (get ctx "dx")) (xf/xf-tok (get ctx "ids")) (xf-tok-h (gi ctx "eprev"))
+                               (xat g 0) (xf-tok-h (gi ctx "emask")) (str m) (str d) (str (gi ctx "V")))) "embed-bwd")
+      (must (xf/xf-embed-bwd-v! sess (get ctx "dx") (get ctx "ids") g m d s-len s-len nil (gi ctx "V")) "embed-bwd"))
     (must (xf/xf-opt-begin! sess st lr 0.9 0.95) "opt-begin")
-    (must (xf/xf-grad-sumsq! sess g n st) "grad-sumsq")
-    (if (get ctx "bf16")
-      (let ((emb (off-layer ctx 0)))
-        (adamw-span! sess ctx lr 0 emb nil)
-        (adamw-span! sess ctx lr emb (fx- n emb) (get ctx "PB")))
-      (adamw-span! sess ctx lr 0 n nil))))
+    (if (get ctx "seg")
+      (must (xf/xf-call! sess "OPTIM_TRAIN_EMBED_SUMSQ"
+                         (list (xat g 0) (xf/xf-tok (get ctx "ids")) (str m) (str d) (str (gi ctx "V")) (xf-tok-h st)))
+            "embed-sumsq")
+      nil)
+    (let ((tab (list (get ctx "SPANS") (xf-tok-h st))))
+      (must (xf/xf-call! sess "OPTIM_TRAIN_SPAN_SUMSQ" tab) "span-sumsq")
+      (must (xf/xf-call! sess "OPTIM_TRAIN_SPAN_ADAMW"
+                         (append tab (list (str lr) "0.9" "0.95" "0.00000001" "0.1" "1.0"))) "span-adamw"))))
 
 ;; Learning rate of the benchmark AdamW.
 (def base-lr () -> f64 0.0003)
@@ -794,9 +973,9 @@
     (progn
       (use-batch! sess ctx i)
       (must (cg/cg-run! sess gid t 1) "parity-run")
-      (if (fx= i 1) (dump-tensor-norms! sess ctx (gi ctx "G") (cat dir "/alien_tensor_gnorms.f32")) nil)
-      (if (and full (fx= i 1)) (dump-slot! sess (gi ctx "G") (n-params ctx) (cat dir "/alien_grads.f32")) nil)
-      (if (and full (fx= i k)) (dump-slot! sess (gi ctx "G") (n-params ctx) (cat dir "/alien_grads_step5.f32")) nil)
+      (if (fx= i 1) (dump-grad-norms! sess ctx (cat dir "/alien_tensor_gnorms.f32")) nil)
+      (if (and full (fx= i 1)) (dump-grads! sess ctx (cat dir "/alien_grads.f32")) nil)
+      (if (and full (fx= i k)) (dump-grads! sess ctx (cat dir "/alien_grads_step5.f32")) nil)
       (let* ((loss (raw-f32-at (must (rt/rt-download-bytes sess (gi ctx "loss")) "dl-loss") 0))
              (gn (f64sqrt (state-sumsq! sess (gi ctx "state")))))
         (parity-steps! sess ctx gid dir full (fx+ i 1) k (cons (cons loss gn) acc))))))
@@ -873,11 +1052,14 @@
        ",\"B\":" (str (gi c "B")) ",\"S\":" (str (gi c "S")) ",\"ckpt\":" (if (get c "ckpt") "true" "false")
        ",\"n_params\":" (str (n-params c))
        ",\"cuda_graph_captured\":true,\"attention\":\"" (get c "attention") "\",\"attn_stripe\":" (str (gi c "stripe"))
-       ",\"adamw\":\"flat-fused\",\"matched_bf16_grad\":"
+       ",\"adamw\":\"span-fused\",\"bf16_weight_grads\":" (if (get c "bwg") "true" "false")
+       ",\"splitk_dgrad\":" (if (get c "splitk") "true" "false")
+       ",\"sparse_embed_grad\":" (if (get c "seg") "true" "false")
+       ",\"matched_bf16_grad\":"
        (if (and (get c "bf16") (get c "matched")) "true" "false")
        ",\"round_attn_grad\":" (if (get c "rattn") "true" "false")
        ",\"round_weight_grad\":" (if (get c "rwgrad") "true" "false")
-       ",\"flash_bwd\":\"" (flash-bwd-label c) "\""
+       ",\"flash_bwd\":\"" (flash-bwd-label c) "\",\"attn_layout\":\"" (if (get c "bshd") "bshd" "bhsd") "\""
        ",\"parity_batch_count\":" (str (parity-batches)) ",\"timed_batch\":1,\"full_parity_dumped\":"
        (if (get c "full") "true" "false") ",\"gpu_name\":\"" (get c "gpu_name") "\""))
 
@@ -945,9 +1127,14 @@
          (mc (put-all cfg (list (cons "matched" (get opts "matched")) (cons "stripe" stripe)
                                 (cons "rattn" (and (get cfg "bf16") (get opts "rattn")))
                                 (cons "fused_bwd" (and (get cfg "bf16") (get opts "fused_bwd")))
+                                (cons "bwg" (and (get cfg "bf16") (get opts "bwg")))
+                                (cons "splitk" (and (get cfg "bf16") (get opts "splitk")))
+                                (cons "splitk_n" (get opts "splitk_n"))
+                                (cons "seg" (get opts "seg"))
+                                (cons "msplit" (get opts "msplit"))
                                 (cons "rwgrad" (and (get cfg "bf16") (get opts "rwgrad"))))))
          (xc (setup-xent! sess mc (get opts "xent") (get opts "pad")))
-         (st (put (alloc-state! sess xc dir) "batches" (reverse (load-batches! sess dir 1 nil))))
+         (st (put (pack-spans! sess (alloc-state! sess xc dir)) "batches" (reverse (load-batches! sess dir 1 nil))))
          (ctx (setup-attn! sess (alloc-scratch! sess (put st "full" full) adt) label))
          (layers (alloc-layers! sess ctx adt (if (get ctx "ckpt") (alloc-acts! sess ctx adt nil) nil)
                                 0 (gi ctx "L") nil))
@@ -965,6 +1152,7 @@
     (must (cs/event-free! sess e0) "ev-free")
     (must (cs/event-free! sess e1) "ev-free")
     (must (cg/cg-free! sess gid) "cg-free")
+    (must (xf/xf-call! sess "OPTIM_TRAIN_SPANS_FREE" (list (get ctx "SPANS"))) "free-spans")
     (must (rt/rt-epoch-pop sess nil) "epoch-pop")
     (write-file (cat dir "/alien_result.json") js)
     (print (cat "RESULT " js))))
@@ -987,7 +1175,12 @@
                        (cons "matched" (not (equal (argv-opt "--matched-bf16-grad" "1") "0")))
                        (cons "rattn" (equal (argv-opt "--round-attn-grad" "0") "1"))
                        (cons "rwgrad" (equal (argv-opt "--round-weight-grad" "0") "1"))
-                       (cons "fused_bwd" (not (equal (argv-opt "--flash-bwd" "fused") "legacy"))))))
+                       (cons "fused_bwd" (not (equal (argv-opt "--flash-bwd" "fused") "legacy")))
+                       (cons "bwg" (not (equal (argv-opt "--bf16-wgrad" "1") "0")))
+                       (cons "splitk" (not (equal (argv-opt "--splitk-dgrad" "1") "0")))
+                       (cons "splitk_n" (argv-int "--splitk-n" 0))
+                       (cons "seg" (not (equal (argv-opt "--sparse-embed-grad" "1") "0")))
+                       (cons "msplit" (argv-int "--f32-dgrad-msplit" 2)))))
 
 ;; Entry point.
 (def main () (!io !fs !fs-ro !net !exec !try)
