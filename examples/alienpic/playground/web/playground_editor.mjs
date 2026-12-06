@@ -1,16 +1,18 @@
 // examples/alienpic/playground/web/playground_editor.mjs
-// Zero-dependency syntax-highlighted Alien (.aln) & SQL code editor (Profile B CSP, zero innerHTML).
+// Zero-dependency syntax-highlighted Alien (.aln) & SQL-99 code editor (Profile B CSP, zero innerHTML).
 
 const ALIEN_KW = new Set([
   "def", "def-", "struct", "data", "let", "let*", "if", "cond", "case", "match",
   "lambda", "progn", "and", "or", "not", "caps", "config", "route", "html-route",
-  "import", "module", "export", "t", "nil",
+  "model", "training", "features", "import", "module", "export", "t", "nil",
 ]);
 
 const SQL_KW = new Set([
-  "select", "from", "where", "order", "by", "asc", "desc", "limit", "and", "or",
+  "select", "from", "where", "join", "inner", "left", "on", "group", "having",
+  "order", "by", "asc", "desc", "limit", "offset", "as", "and", "or", "not",
+  "count", "sum", "avg", "min", "max", "distinct", "case", "when", "then", "else", "end",
   "insert", "into", "values", "update", "set", "delete", "show", "tables", "like",
-  "true", "false", "null",
+  "true", "false", "null", "is", "in", "between",
 ]);
 
 function mkSpan(doc, cls, text) {
@@ -20,7 +22,7 @@ function mkSpan(doc, cls, text) {
   return s;
 }
 
-/** Tokenize Alien S-expression or SQL code into safe DOM nodes (zero innerHTML). */
+/** Tokenize Alien S-expression or SQL-99 code into safe DOM nodes (zero innerHTML). */
 export function highlightInto(doc, codeEl, text, lang = "aln") {
   const frag = doc.createDocumentFragment();
   const n = text.length;
@@ -97,17 +99,68 @@ export function highlightInto(doc, codeEl, text, lang = "aln") {
   codeEl.replaceChildren(frag);
 }
 
-/** Interactive presets showcasing live UI, Backend, and SQL editing in the browser. */
-export function buildPresets(defaultUiSrc, defaultBackendSrc) {
-  const defaultSql = [
+/** Analytical SQL-99 Warehouse presets (all pass pre-execution AST + DwPlan guards). */
+export const WAREHOUSE_PRESETS = {
+  funnel: [
+    "-- AlienDW SQL-99: World Conversion Funnel (ALNDW1 columnar scan + HashAgg)",
+    "SELECT creator_world, COUNT(*) AS exposures, SUM(engaged) AS engaged_cnt,",
+    "       SUM(saved) AS saved_cnt, SUM(future_viral) AS viral_24h",
+    "FROM engagement_events",
+    "GROUP BY creator_world",
+    "ORDER BY exposures DESC",
+    "LIMIT 6;",
+  ].join("\n"),
+  events: [
+    "-- AlienDW SQL-99: Latest Engagement Exposures + Live OLTP Deltas",
+    "SELECT event_id, user_id, post_id, creator_world, event_type, engaged, saved, ts_sec",
+    "FROM engagement_events",
+    "ORDER BY ts_sec DESC",
+    "LIMIT 25;",
+  ].join("\n"),
+  devices: [
+    "-- AlienDW SQL-99: Account Activity by Device & Event Type",
+    "SELECT device, event_type, COUNT(*) AS events, AVG(session_sec) AS avg_sec",
+    "FROM account_events",
+    "GROUP BY device, event_type",
+    "ORDER BY events DESC",
+    "LIMIT 16;",
+  ].join("\n"),
+  top_users: [
+    "-- AlienDW SQL-99: Star-Schema Equi-Join (engagement_events JOIN users_dim)",
+    "SELECT u.handle, u.home_world, COUNT(*) AS exposures, SUM(e.engaged) AS engaged_cnt",
+    "FROM engagement_events e",
+    "JOIN users_dim u ON e.user_id = u.user_id",
+    "GROUP BY u.handle, u.home_world",
+    "ORDER BY engaged_cnt DESC",
+    "LIMIT 15;",
+  ].join("\n"),
+};
+
+/** Interactive OLTP SQL presets for AlienDB. */
+export const DB_PRESETS = {
+  summary: [
+    "-- AlienDB OLTP SQL Console (ACID MVCC + ADBW v1 WAL)",
+    "SELECT world, COUNT(*) AS posts, SUM(likes) AS total_likes FROM posts GROUP BY world ORDER BY total_likes DESC;",
+  ].join("\n"),
+  top_posts: [
     "-- Interactive AlienDB SQL Console (ACID MVCC + ADBW v1 WAL)",
     "-- Press Ctrl/Cmd+Enter to run! Try SELECT, INSERT, UPDATE, DELETE, SHOW TABLES.",
     "SELECT id, world, author, likes, caption FROM posts ORDER BY likes DESC LIMIT 10;",
-  ].join("\n");
+  ].join("\n"),
+  recent_comments: [
+    "-- Latest AlienDB comments table rows",
+    "SELECT id, post_id, author, body FROM comments ORDER BY id DESC LIMIT 15;",
+  ].join("\n"),
+};
+
+/** Interactive presets showcasing Web, DB, Warehouse, and ML live editing in the browser. */
+export function buildPresets(defaultUiSrc, defaultBackendSrc, defaultModelSrc = "") {
+  const defaultSql = DB_PRESETS.top_posts;
+  const defaultWhSql = WAREHOUSE_PRESETS.funnel;
 
   const cyberpunkUi = defaultUiSrc
     .replace("\"AlienPic Live\"", "\"NEON::ALIENPIC\"")
-    .replace("(vec 185273343 253176575 353835263 -1 -1768443905 505294079 343998719 -518174465)",
+    .replace("(vec 185273343 286803967 371209215 -251658241 -1801207809 505294079 347645695 259419903)",
       "(vec 100991487 235609599 302916607 -1 -809464321 672551935 16766719 -65281)")
     .replace("\"LIKED!\"", "\"⚡ BOOSTED!\"");
 
@@ -129,12 +182,20 @@ export function buildPresets(defaultUiSrc, defaultBackendSrc) {
     "INSERT INTO posts VALUES (99, 'Europa', '@explorer', 'Live SQL Expedition over Europa Ice Crust!', 'photo_4', 999, 1796539999);",
   ].join("\n");
 
+  const mlViralRank = defaultBackendSrc.replace("(config :ml-rank-mode \"off\")", "(config :ml-rank-mode \"virality\")");
+  const linearModelSrc = defaultModelSrc
+    ? defaultModelSrc.replace(':arch "dcnv2"', ':arch "linear"').replace("(:hidden-dims (12 6))", "(:hidden-dims ())").replace(":lr 0.035", ":lr 0.05")
+    : defaultModelSrc;
+
   return {
-    default: { tab: "ui", ui: defaultUiSrc, backend: defaultBackendSrc, sql: defaultSql },
-    cyberpunk: { tab: "ui", ui: cyberpunkUi, backend: defaultBackendSrc, sql: defaultSql },
-    superlikes: { tab: "backend", ui: defaultUiSrc, backend: superLikesBackend, sql: defaultSql },
-    auth_route: { tab: "backend", ui: defaultUiSrc, backend: authRouteBackend, sql: defaultSql, testPath: "/api/leaderboard" },
-    sql_boost: { tab: "sql", ui: defaultUiSrc, backend: defaultBackendSrc, sql: sqlBoost },
+    default: { tab: "ui", ui: defaultUiSrc, backend: defaultBackendSrc, sql: defaultSql, wh: defaultWhSql, ml: defaultModelSrc },
+    cyberpunk: { tab: "ui", ui: cyberpunkUi, backend: defaultBackendSrc, sql: defaultSql, wh: defaultWhSql, ml: defaultModelSrc },
+    superlikes: { tab: "backend", ui: defaultUiSrc, backend: superLikesBackend, sql: defaultSql, wh: defaultWhSql, ml: defaultModelSrc },
+    auth_route: { tab: "backend", ui: defaultUiSrc, backend: authRouteBackend, sql: defaultSql, wh: defaultWhSql, ml: defaultModelSrc, testPath: "/api/leaderboard" },
+    sql_boost: { tab: "sql", ui: defaultUiSrc, backend: defaultBackendSrc, sql: sqlBoost, wh: defaultWhSql, ml: defaultModelSrc },
+    wh_join: { tab: "wh", ui: defaultUiSrc, backend: defaultBackendSrc, sql: defaultSql, wh: WAREHOUSE_PRESETS.top_users, ml: defaultModelSrc },
+    ml_virality: { tab: "ml", ui: defaultUiSrc, backend: mlViralRank, sql: defaultSql, wh: defaultWhSql, ml: defaultModelSrc, mlMode: "virality" },
+    ml_linear: { tab: "ml", ui: defaultUiSrc, backend: defaultBackendSrc, sql: defaultSql, wh: defaultWhSql, ml: linearModelSrc },
   };
 }
 

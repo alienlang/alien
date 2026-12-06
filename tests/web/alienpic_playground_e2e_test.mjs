@@ -86,6 +86,7 @@ function makeFakeEnv() {
     documentElement: null,
     activeElement: null,
     createElement: (tag) => new FakeEl(tag, doc),
+    createElementNS: (_ns, tag) => new FakeEl(tag, doc),
     createTextNode: (t) => { const n = new FakeEl("#text", doc); n._text = String(t); return n; },
     createDocumentFragment: () => { const f = new FakeEl("#frag", doc); f.isFrag = true; return f; },
     addEventListener() {},
@@ -441,7 +442,429 @@ const sqlClasses = new Set(codeEl.children.map((c) => c.className).filter(Boolea
 assert(sqlClasses.has("tok-kw") && sqlClasses.has("tok-str") && sqlClasses.has("tok-cmt"));
 console.log("[PASS] 9. Zero-innerHTML Alien & SQL syntax highlighter verified");
 
+// ===========================================================================
+// Playground v2 E2E Groups 10 - 13 (AlienDW, Alien-ML, Mini-GPT, Brand & CSP)
+// ===========================================================================
+const TE2 = new TextEncoder();
+const TD2 = new TextDecoder();
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const { createPackManager, sha256Hex, bytesToBase64 } = await import(pathToFileURL(path.join(DIST, "playground_packs.mjs")).href);
+const { createWarehouseClient } = await import(pathToFileURL(path.join(DIST, "playground_wh_client.mjs")).href);
+const { validateAgentToolCall } = await import(pathToFileURL(path.join(DIST, "playground_engine.mjs")).href);
+const { renderFunnelChartSvg, renderMlCurveSvg } = await import(pathToFileURL(path.join(DIST, "playground_app.mjs")).href);
+
+async function makeWasmJsonCaller(wasmPath) {
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const exp = instance.exports;
+  return (fnName, inBytes, cap = 524288) => {
+    const ip = exp.alien_wasm_alloc(Math.max(1, inBytes.length));
+    new Uint8Array(exp.memory.buffer, ip, inBytes.length).set(inBytes);
+    let op = exp.alien_wasm_alloc(cap);
+    try {
+      let rc = Number(exp[fnName](ip, BigInt(inBytes.length), op, BigInt(cap)));
+      if (rc <= -2) {
+        exp.alien_wasm_free(op, cap);
+        cap = -rc - 1;
+        op = exp.alien_wasm_alloc(cap);
+        rc = Number(exp[fnName](ip, BigInt(inBytes.length), op, BigInt(cap)));
+      }
+      assert(rc > 0, `${fnName} failed with rc=${rc}`);
+      return JSON.parse(TD2.decode(new Uint8Array(exp.memory.buffer, op, rc)));
+    } finally {
+      exp.alien_wasm_free(ip, Math.max(1, inBytes.length));
+      exp.alien_wasm_free(op, cap);
+    }
+  };
+}
+
+// 10. AlienDW Warehouse Wasm, SQL AST/DwPlan Guards, 50K Pack SHA-256, Watchdog/Respawn & Epoch Fencing.
+const manifest = JSON.parse(fs.readFileSync(path.join(DIST, "packs/manifest.json"), "utf8"));
+assert.equal(manifest.version, 2);
+const packKeys = ["users_dim_200", "account_events_500", "engagement_events_1500", "account_events_10k", "engagement_events_40k", "recsys_pretrained", "alienpic_agent_llm_q8"];
+const packBytes = {};
+for (const k of packKeys) {
+  const ent = manifest.packs[k];
+  assert(ent, `manifest missing pack ${k}`);
+  const full = path.join(DIST, "packs", ent.file);
+  assert(fs.existsSync(full), `missing pack file ${ent.file}`);
+  const buf = new Uint8Array(fs.readFileSync(full));
+  assert.equal(buf.length, ent.bytes, `pack ${k} byte length mismatch`);
+  assert.equal(await sha256Hex(buf), ent.sha256, `pack ${k} SHA-256 mismatch`);
+  packBytes[k] = buf;
+}
+assert(!fs.readdirSync(path.join(DIST, "packs")).some((f) => f.includes("sealed")), "Offline sealed test pack must NEVER ship in dist/packs/");
+
+const whCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_warehouse.wasm"));
+const uB64 = bytesToBase64(packBytes.users_dim_200);
+const a500B64 = bytesToBase64(packBytes.account_events_500);
+const e1500B64 = bytesToBase64(packBytes.engagement_events_1500);
+const a10kB64 = bytesToBase64(packBytes.account_events_10k);
+const e40kB64 = bytesToBase64(packBytes.engagement_events_40k);
+
+// 50,200-row scan verification
+const sum50k = whCall("wh_summary_fast", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a10kB64, engagement_events_b64: e40kB64,
+})));
+assert.equal(sum50k.ok, true);
+assert.equal(sum50k.users_rows, 200);
+assert.equal(sum50k.account_rows, 10000);
+assert.equal(sum50k.engagement_rows, 40000);
+assert.equal(sum50k.funnel.length, 6);
+
+// Legal SQL-99 queries (funnel + star-schema join)
+const qFunnel = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  sql: "SELECT creator_world, COUNT(*) AS exposures, SUM(engaged) AS eng FROM engagement_events GROUP BY creator_world ORDER BY exposures DESC LIMIT 6",
+})));
+assert.equal(qFunnel.ok, true);
+assert.equal(qFunnel.rows.length, 6);
+
+const qJoin = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  sql: "SELECT u.home_world, COUNT(*) AS n, SUM(e.engaged) AS eng FROM engagement_events e JOIN users_dim u ON e.user_id = u.user_id GROUP BY u.home_world LIMIT 6",
+})));
+assert.equal(qJoin.ok, true);
+assert.equal(qJoin.rows.length, 6);
+
+// Adversarial pre-execution AST join policy guards (must reject even under WHERE 1 = 0!)
+const qFactFact = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  sql: "SELECT e.creator_world FROM engagement_events e JOIN account_events a ON e.user_id = a.user_id WHERE 1 = 0",
+})));
+assert.equal(qFactFact.ok, false, "Fact-to-fact JOIN must be blocked even under WHERE 1 = 0");
+const qWrongSide = whCall("wh_query_sql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  sql: "SELECT u.home_world FROM users_dim u JOIN engagement_events e ON u.user_id = e.user_id",
+})));
+assert.equal(qWrongSide.ok, false, "Inverted join with fact table on right must be rejected");
+
+// Corrupted ALNDW1 import rejection under TrustUntrusted
+const badDw = packBytes.users_dim_200.slice();
+badDw[badDw.length - 1] ^= 0xff;
+assert.equal(whCall("wh_validate_import", badDw).ok, false, "Corrupted ALNDW1 pack must fail CRC32C/TrustUntrusted validation");
+
+// Converged v7.4 Warehouse Client watchdog, respawn, stale-reply 3-tuple admission, & durable resetEpoch fencing!
+let whSpawnCount = 0;
+let hangFirstQuery = true;
+let injectStaleReply = false;
+const whDeltaState = { state: { resetEpoch: 1, stateRev: 0, nextEventId: 900000, accountDeltas: [], engagementDeltas: [] } };
+const mockDeltaStore = {
+  async read() { return structuredClone(whDeltaState.state); },
+  async appendAtomic(table, row, expectedEpoch, maxRows = 1000, deadlineAt = Infinity) {
+    if (Date.now() >= deadlineAt) throw new Error("WH_DEADLINE: append aborted");
+    if ((whDeltaState.state.resetEpoch | 0) !== (expectedEpoch | 0)) {
+      return { committed: false, state: structuredClone(whDeltaState.state) };
+    }
+    const nextId = (whDeltaState.state.nextEventId || 900000) + 1;
+    const key = table === "account_events" ? "accountDeltas" : "engagementDeltas";
+    const tagged = { ...row, event_id: nextId, _epoch: whDeltaState.state.resetEpoch | 0 };
+    whDeltaState.state.stateRev = (whDeltaState.state.stateRev | 0) + 1;
+    whDeltaState.state.nextEventId = nextId;
+    whDeltaState.state[key] = [...(whDeltaState.state[key] || []), tagged].slice(-maxRows);
+    return { committed: true, state: structuredClone(whDeltaState.state) };
+  },
+  async bumpEpochReset(deadlineAt = Infinity) {
+    if (Date.now() >= deadlineAt) throw new Error("WH_DEADLINE: reset aborted");
+    whDeltaState.state = {
+      resetEpoch: whDeltaState.state.resetEpoch + 1,
+      stateRev: (whDeltaState.state.stateRev | 0) + 1,
+      nextEventId: whDeltaState.state.nextEventId || 900000,
+      accountDeltas: [],
+      engagementDeltas: [],
+    };
+    return structuredClone(whDeltaState.state);
+  },
+};
+let failNextResetHydration = false;
+const whClient = createWarehouseClient({
+  deltaStore: mockDeltaStore,
+  attemptTimeoutMs: 120,
+  totalDeadlineMs: 1500,
+  maxRecoverySpawns: 2,
+  createWorker: (gen) => {
+    whSpawnCount++;
+    let wCatalog = {};
+    let wEpoch = 1;
+    let wRev = 0;
+    let dead = false;
+    const w = {
+      onmessage: null,
+      onerror: null,
+      terminate() { dead = true; },
+      postMessage(msg) {
+        if (dead) return;
+        setTimeout(() => {
+          if (dead) return;
+          if (msg.type === "INIT") {
+            wEpoch = msg.resetEpoch; wRev = msg.catalogRev;
+            w.onmessage?.({ data: { id: msg.id, type: "INIT", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: true, ms: 1 } });
+          } else if (msg.type === "LOAD_CATALOG") {
+            if (failNextResetHydration) { failNextResetHydration = false; return; } // Simulate timeout during reset hydration!
+            const s = whCall("wh_summary_fast", TE2.encode(JSON.stringify(msg.catalog)));
+            if (!s.ok) {
+              w.onmessage?.({ data: { id: msg.id, type: "LOAD_CATALOG", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: false, data: s, error: s.error, ms: 1 } });
+              return;
+            }
+            wCatalog = msg.catalog; wEpoch = msg.resetEpoch; wRev = msg.catalogRev;
+            w.onmessage?.({ data: { id: msg.id, type: "LOAD_CATALOG", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: true, data: s, ms: 1 } });
+          } else if (msg.type === "SUMMARY_FAST") {
+            const s = whCall("wh_summary_fast", TE2.encode(JSON.stringify(wCatalog)));
+            w.onmessage?.({ data: { id: msg.id, type: "SUMMARY_FAST", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: s.ok, data: s, ms: 1 } });
+          } else if (msg.type === "ENCODE_DELTA") {
+            const r = whCall("wh_encode_delta", TE2.encode(JSON.stringify({ table: msg.table, rows: msg.rows })));
+            w.onmessage?.({ data: { id: msg.id, type: "ENCODE_DELTA", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: r.ok, data: r, ms: 1 } });
+          } else if (msg.type === "QUERY_SQL") {
+            if (hangFirstQuery) { hangFirstQuery = false; return; }
+            if (injectStaleReply) {
+              injectStaleReply = false;
+              w.onmessage?.({ data: { id: msg.id, type: "QUERY_SQL", workerGen: gen - 1, resetEpoch: wEpoch, catalogRev: wRev, ok: true, data: { ok: true, cols: ["poison"], rows: [["stale"]] }, ms: 1 } });
+            }
+            const r = whCall("wh_query_sql", TE2.encode(JSON.stringify({ ...wCatalog, sql: msg.sql })));
+            w.onmessage?.({ data: { id: msg.id, type: "QUERY_SQL", workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: r.ok, data: r, ms: 1 } });
+          }
+        }, 5);
+      },
+    };
+    return w;
+  },
+});
+
+await whClient.init({ usersBytes: packBytes.users_dim_200, accountBytes: packBytes.account_events_500, engagementBytes: packBytes.engagement_events_1500 });
+await whClient.appendDeltaEvent("engagement_events", {
+  event_id: 999001, user_id: 1, post_id: 24, creator_world: "Europa", user_world: "Europa",
+  event_type: "like", hour_of_day: 20, post_age_hr: 1, author_pop: 90, caption_len: 50,
+  prior_likes: 65, prior_comments: 2, engaged: 1, saved: 0, future_viral: 0, ts_sec: 1796550100,
+});
+assert.equal(whClient.getState().deltaCount, 1);
+
+// (1) Timeout terminates hung worker, respawns, re-hydrates catalog+deltas, and returns updated row count (1501)!
+const qAfterRespawn = await whClient.querySql("SELECT COUNT(*) AS n FROM engagement_events");
+assert.equal(qAfterRespawn.ok, true);
+assert.equal(qAfterRespawn.rows[0][0], 1501, "Respawned worker must preserve live OLTP delta rows");
+assert.equal(whSpawnCount, 2, "Watchdog must have terminated hung worker #1 and respawned #2");
+
+// (2) Stale workerGen reply must be discarded by 3-tuple admission check
+injectStaleReply = true;
+const qClean = await whClient.querySql("SELECT COUNT(*) AS n FROM users_dim");
+assert.equal(qClean.ok, true);
+assert.equal(qClean.cols[0], "n", "Stale workerGen poison reply must be discarded");
+
+// (3) Durable resetEpoch fencing drops pre-reset deltas EVEN when initial reset hydration times out & recovers!
+failNextResetHydration = true;
+await whClient.resetDeltas();
+assert.equal(whClient.getState().resetEpoch, 2);
+assert.equal(whClient.getState().deltaCount, 0);
+const qAfterReset = await whClient.querySql("SELECT COUNT(*) AS n FROM engagement_events");
+assert.equal(qAfterReset.rows[0][0], 1500, "Failed reset hydration + respawn recovery must NEVER resurrect cleared deltas");
+
+// (3b) Sibling-tab durable stateRev bump reconciles BOTH tables automatically on next query!
+await mockDeltaStore.appendAtomic("account_events", {
+  user_id: 1, event_type: "login", device: "mobile", session_sec: 45, ts_sec: 1796550200,
+}, whClient.getState().resetEpoch);
+const qSibling = await whClient.querySql("SELECT COUNT(*) AS n FROM account_events");
+assert.equal(qSibling.rows[0][0], 501, "Sibling-tab durable delta must reconcile via stateRev");
+
+// (3c) Late-deadline reset aborts BEFORE mutating durable state!
+await assert.rejects(() => mockDeltaStore.bumpEpochReset(Date.now() - 10), /aborted/i);
+assert.equal(whDeltaState.state.resetEpoch, 2, "Aborted late reset must not bump resetEpoch");
+
+// (4) Exhausting maxRecoverySpawns fails cleanly instead of looping infinitely
+let alwaysHangSpawns = 0;
+const whFailClient = createWarehouseClient({
+  deltaStore: mockDeltaStore,
+  attemptTimeoutMs: 40,
+  totalDeadlineMs: 1000,
+  maxRecoverySpawns: 2,
+  createWorker: () => {
+    alwaysHangSpawns++;
+    return { onmessage: null, onerror: null, terminate() {}, postMessage() {} };
+  },
+});
+await assert.rejects(() => whFailClient.querySql("SELECT 1"), /timed out|deadline/i);
+assert(alwaysHangSpawns <= 3, `recoverySpawns cap violated: spawns=${alwaysHangSpawns}`);
+whClient.close();
+whFailClient.close();
+console.log("[PASS] 10. AlienDW 50K scan, SQL-99 AST/DwPlan guards, delta capture, watchdog respawn & resetEpoch fencing");
+
+// 11. Alien-ML RecSys Wasm (DCNv2 + Virality MLP), Sealed Test AUC, Live Browser Training & Feature Parity.
+const mlCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_ml.wasm"));
+const recB64 = bytesToBase64(packBytes.recsys_pretrained);
+assert.equal(mlCall("ml_validate_pack", packBytes.recsys_pretrained).ok, true);
+const badAlnm = packBytes.recsys_pretrained.slice();
+badAlnm[badAlnm.length - 1] ^= 0xff;
+assert.equal(mlCall("ml_validate_pack", badAlnm).ok, false, "Corrupted ALNM1 must fail CRC32C check");
+
+// Offline sealed test (strictly after T_val + 24h embargo) must be REJECTED by browser wh_validate_import
+// AND pretrained models must beat both explicit heuristic baselines on all sealed rows!
+const sealedPath = path.join(REPO_ROOT, "tests/web/alienpic_ml_sealed_test.alndw");
+assert(fs.existsSync(sealedPath), "Offline sealed test pack must exist in tests/web/");
+const sealedBytes = new Uint8Array(fs.readFileSync(sealedPath));
+assert.equal(whCall("wh_validate_import", sealedBytes).ok, false, "Browser wh_validate_import must reject sealed_engagement_test schema");
+const sealedSplit = whCall("wh_extract_ml_split", TE2.encode(JSON.stringify({
+  engagement_events_b64: bytesToBase64(sealedBytes),
+  table_name: "sealed_engagement_test",
+  max_train: 1000, max_val: 1000,
+})));
+assert.equal(sealedSplit.ok, true);
+const sealedRows = [...(sealedSplit.train || []), ...(sealedSplit.val || [])];
+const sealedEval = mlCall("ml_eval_split", TE2.encode(JSON.stringify({ pack_b64: recB64, rows: sealedRows })));
+assert.equal(sealedEval.ok, true);
+assert(sealedEval.eng_auc > sealedEval.base_eng_auc + 0.05, `Sealed eng_auc=${sealedEval.eng_auc} must beat base=${sealedEval.base_eng_auc}`);
+assert(sealedEval.vir_auc > sealedEval.base_vir_auc + 0.05, `Sealed vir_auc=${sealedEval.vir_auc} must beat base=${sealedEval.base_vir_auc}`);
+
+// Embargo split + live model.aln editing + browser AdamW training step
+const mlSplit = whCall("wh_extract_ml_split", TE2.encode(JSON.stringify({ engagement_events_b64: e1500B64, max_train: 200, max_val: 120 })));
+assert.equal(mlSplit.ok, true);
+assert(mlSplit.train.length + mlSplit.val.length < mlSplit.total_rows, "24h embargo must drop rows between train and val");
+const modelDefaultSrc = fs.readFileSync(path.join(DIST, "model_default.aln"), "utf8");
+assert.equal(mlCall("ml_check_config", TE2.encode(modelDefaultSrc)).ok, true);
+assert.equal(mlCall("ml_check_config", TE2.encode("(model :arch \"bogus\")")).ok, false);
+const initLin = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
+  model_src: modelDefaultSrc.replace(':arch "dcnv2"', ':arch "linear"').replace("(:hidden-dims (12 6))", "(:hidden-dims ())"),
+  world_priors_json: JSON.stringify(mlSplit.world_priors),
+  seed: 7,
+})));
+assert.equal(initLin.ok, true);
+const trStep = mlCall("ml_train_step", TE2.encode(JSON.stringify({
+  pack_b64: initLin.pack_b64, batch: mlSplit.train.slice(0, 48), lr: 0.05, optimizer: "adamw",
+})));
+assert.equal(trStep.ok, true);
+assert(Number.isFinite(trStep.eng_loss) && trStep.eng_loss > 0);
+
+// Pinned 10-candidate feature & score parity + GET /api/feed?candidates=1 canonical raw caption_len check!
+const parityFix = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "tests/web/alienpic_ml_feature_parity.json"), "utf8"));
+const scLive = mlCall("ml_score_online", TE2.encode(JSON.stringify({
+  pack_b64: recB64, explorer_world: parityFix.explorer_world, now_unix: parityFix.now_unix, mode: "engagement", posts: parityFix.posts,
+})));
+assert.equal(scLive.ok, true);
+for (let i = 0; i < parityFix.expected_scores.length; i++) {
+  assert(Math.abs(scLive.scores[i].score - parityFix.expected_scores[i].score) < 1e-5, `Feature parity drift at post #${i}`);
+}
+assert.equal(engine.setBackendSrc(backendSrc.replace('(config :caption-prefix "")', '(config :caption-prefix "[PREFIX_12345] ")')).ok, true);
+const candsRes = await engine.getFeedCandidates({});
+assert.equal(candsRes.ok, true);
+assert(candsRes.posts.length >= 20 && candsRes.now_unix > 0);
+for (const p of candsRes.posts.slice(0, 5)) {
+  assert(typeof p.author_pop === "number" && p.author_pop > 0, "candidates=1 must include author_pop");
+  assert(p.caption_len < p.caption.length, "caption_len must remain canonical raw length before :caption-prefix");
+}
+console.log(`[PASS] 11. Alien-ML RecSys (sealed eng_auc=${sealedEval.eng_auc.toFixed(3)} vs ${sealedEval.base_eng_auc.toFixed(3)}, vir_auc=${sealedEval.vir_auc.toFixed(3)} vs ${sealedEval.base_vir_auc.toFixed(3)}, browser train + parity)`);
+
+// 12. Pure-Alien KV-Cached Mini-GPT (Gate A < 1e-4, 30-Prompt OOD Benchmark, Strict Agentic Confirm Tokens).
+const llmCall = await makeWasmJsonCaller(path.join(DIST, "alienpic_llm.wasm"));
+const llmB64 = bytesToBase64(packBytes.alienpic_agent_llm_q8);
+assert.equal(llmCall("llm_validate_pack", packBytes.alienpic_agent_llm_q8).ok, true);
+const badLlm = packBytes.alienpic_agent_llm_q8.slice();
+badLlm[badLlm.length - 1] ^= 0xff;
+assert.equal(llmCall("llm_validate_pack", badLlm).ok, false, "Corrupted Mini-GPT ALNM1 must be rejected");
+
+const gateA = llmCall("llm_parity_check", TE2.encode(JSON.stringify({
+  pack_b64: llmB64, token_ids: [85, 58, 32, 115, 104, 111, 119, 32, 101, 117, 114, 111, 112, 97, 32, 112],
+})));
+assert.equal(gateA.ok, true);
+assert(gateA.max_abs_diff < 1e-4, `Gate A KV-cache parity failed: ${gateA.max_abs_diff}`);
+
+const oodFix = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "tests/web/alienpic_llm_ood_prompts.json"), "utf8"));
+let pHit = 0;
+let aHit = 0;
+for (const tc of oodFix.prompts) {
+  const gr = llmCall("llm_generate", TE2.encode(JSON.stringify({
+    pack_b64: llmB64, prompt: tc.prompt, max_new_tokens: 32, temperature: 0.0, json_grammar: false,
+  })));
+  let parsed = null;
+  try { parsed = JSON.parse((gr.text || "").trim()); } catch { /* miss */ }
+  const ok = gr.status === "complete" && parsed && parsed.tool === tc.expected_tool &&
+    Object.entries(tc.expected_args).every(([k, v]) => parsed[k] === v);
+  if (tc.expected_tool === "unknown") { if (ok) aHit++; } else { if (ok) pHit++; }
+}
+assert(pHit >= 17, `OOD paraphrase gate failed: ${pHit}/20`);
+assert(aHit >= 9, `OOD abstention gate failed: ${aHit}/10`);
+
+// Strict Agentic Tool Security: truncated/stopped output NEVER executes; single-use Confirm token prevents replay/tampering!
+assert.equal(validateAgentToolCall({ tool: "like_post", post_id: 24 }, { status: "truncated" }).ok, false);
+assert.equal(validateAgentToolCall({ tool: "drop_all_tables" }, { status: "complete" }).ok, false);
+const vLike = validateAgentToolCall({ tool: "like_post", post_id: 24 }, { status: "complete" });
+assert.equal(vLike.ok, true);
+assert.equal(vLike.kind, "mutating");
+const tok = engine.createPendingConfirmToken({ action: vLike.action, normalizedArgs: vLike.normalizedArgs, llmGenId: 5 });
+assert.equal(engine.consumeConfirmToken(tok.nonce, { action: "like_post", normalizedArgs: { post_id: 99 }, llmGenId: 5 }).ok, false, "Tampered post_id must be rejected");
+assert.equal(engine.consumeConfirmToken(tok.nonce, { action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 6 }).ok, false, "Wrong llmGenId must be rejected");
+assert.equal(engine.consumeConfirmToken(tok.nonce, { action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 5 }).ok, true);
+assert.equal(engine.consumeConfirmToken(tok.nonce, { action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 5 }).ok, false, "Replay of consumed Confirm token must be rejected");
+// Atomic executeConfirmedLike + cross-tab persisted tx_id invalidation check!
+const tok2 = engine.createPendingConfirmToken({ action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 7 });
+const execOk = await engine.executeConfirmedLike(tok2.nonce, { postId: 24, llmGenId: 7 });
+assert.equal(execOk.ok, true, "executeConfirmedLike must succeed atomically when tx_id matches");
+assert.equal(execOk.response.status, 200);
+const tok3 = engine.createPendingConfirmToken({ action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 8 });
+// Simulate sibling tab committing tx_id + 1 directly into shared storage!
+const bdl = await sharedStore.get("db_bundle");
+await sharedStore.set("db_bundle", { ...bdl, tx_id: (bdl.tx_id | 0) + 1 });
+const execStale = await engine.executeConfirmedLike(tok3.nonce, { postId: 24, llmGenId: 8 });
+assert.equal(execStale.ok, false, "executeConfirmedLike must reject when sibling tab advanced durable tx_id");
+console.log(`[PASS] 12. Mini-GPT Agentic LLM (Gate A=${gateA.max_abs_diff.toExponential(2)}, OOD=${pHit}/20 paraphrases + ${aHit}/10 abstentions, Confirm token security)`);
+
+// 13. Alien Brand Assets, Dual Theme Tokens, SVG Chart DOM Hygiene, Worker CSP & Framed Read-Only Lockout.
+assert(html.includes("worker-src 'self'"), "CSP must include worker-src 'self'");
+const requiredBrandSvgs = [
+  "alien-lockup-dark.svg", "alien-lockup-light.svg",
+  "alien-web-icon.svg", "alien-web-icon-dark.svg",
+  "alien-db-icon.svg", "alien-db-icon-dark.svg",
+  "alien-warehouse-icon.svg", "alien-warehouse-icon-dark.svg",
+  "alien-ml-icon.svg", "alien-ml-icon-dark.svg",
+  "alien-mobile-icon.svg", "alien-mobile-icon-dark.svg",
+];
+for (const svg of requiredBrandSvgs) {
+  assert(fs.existsSync(path.join(DIST, "assets/brand", svg)), `missing Alien brand SVG: ${svg}`);
+}
+for (const jsFile of [
+  "playground_packs.mjs", "playground_wh_worker.mjs", "playground_ml_worker.mjs",
+  "playground_llm_worker.mjs", "playground_wh_client.mjs", "playground_engine.mjs",
+  "playground_editor.mjs", "playground_app.mjs",
+]) {
+  const src = fs.readFileSync(path.join(DIST, jsFile), "utf8");
+  assert(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `${jsFile} must never use DOM HTML sink APIs`);
+}
+const css = fs.readFileSync(path.join(DIST, "playground.css"), "utf8");
+assert(css.includes('html[data-theme="dark"]') && css.includes('html[data-theme="light"]'), "Both Cosmic Dark and Crisp Light themes must exist");
+assert(css.includes("#2DD4BF") && css.includes("#0D9488"), "Official Alien teal tokens must be present");
+
+// Pure-DOM SVG charts render without innerHTML
+const chartBox = doc.createElement("div");
+renderFunnelChartSvg(doc, chartBox, sum50k.funnel);
+assert.equal(chartBox.children[0].tagName, "SVG");
+renderMlCurveSvg(doc, chartBox, [{ step: 1, loss: 0.61, auc: 0.68 }, { step: 2, loss: 0.54, auc: 0.73 }], 0.58);
+assert.equal(chartBox.children[0].tagName, "SVG");
+
+// Framed Read-Only Clickjacking Lockout: zero writes on cold boot + 403 on all mutations!
+let framedWrites = 0;
+const spyStore = {
+  async get() { return null; },
+  async set() { framedWrites++; },
+  async del() { framedWrites++; },
+  async clear() { framedWrites++; },
+};
+const framedEngine = await createPlaygroundEngine({
+  compilerWasmBytes: compBytes, backendWasmBytes: backBytes, storage: spyStore, framedReadOnly: true,
+});
+await framedEngine.init(backendSrc);
+assert.equal(framedWrites, 0, "Framed read-only cold boot must perform ZERO persistent storage writes");
+assert.equal((await framedEngine.request({ method: "GET", path: "/api/feed" })).status, 200);
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "SELECT id FROM posts LIMIT 2" }) })).status, 200);
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/posts/24/like" })).status, 403, "Framed POST /like must be blocked");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "INSERT INTO posts VALUES (99,'Europa','@x','hi','photo_0',1,1)" }) })).status, 403, "Framed mutating SQL must be blocked");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: "-- bypass comment\nINSERT INTO posts VALUES (99,'Europa','@x','hi','photo_0',1,1)" }) })).status, 403, "Comment-prefixed SQL mutation must be blocked in framed mode");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/sql", bodyBytes: TE2.encode(JSON.stringify({ sql: "INSERT INTO posts VALUES (99,'Europa','@x','hi','photo_0',1,1)" })) })).status, 403, "bodyBytes SQL mutation must be blocked in framed mode");
+assert.equal((await framedEngine.request({ method: "POST", path: "/api/auth/session", allowFramedSession: true })).status, 403, "Caller-supplied allowFramedSession must NOT bypass framed lockout");
+assert.equal(framedEngine.setBackendSrc(backendSrc).ok, false, "Framed setBackendSrc must be blocked");
+await assert.rejects(() => framedEngine.resetDb(), /read-only/i);
+assert.equal(validateAgentToolCall({ tool: "like_post", post_id: 24 }, { status: "complete", framedReadOnly: true }).ok, false);
+const framedPacks = createPackManager({ framedReadOnly: true, fetchImpl: async () => new Response(JSON.stringify(manifest)) });
+await assert.rejects(() => framedPacks.loadPack("engagement_events_40k", { optional: true }), /read-only/i);
+framedEngine.close();
+console.log("[PASS] 13. Alien brand SVGs, dual themes, SVG charts, Worker CSP & framed read-only lockout verified");
+
 host.destroy();
 engine.close();
 engine2.close();
-console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground E2E suite passed (9/9 groups)!");
+console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground v2 E2E suite passed (13/13 groups)!");

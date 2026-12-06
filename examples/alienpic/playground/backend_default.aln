@@ -8,6 +8,7 @@
 (config :default-sort "newest")     ;; "newest" | "top-likes" | "oldest"
 (config :feed-limit 24)
 (config :caption-prefix "")         ;; try "[LIVE] " and see every card update!
+(config :ml-rank-mode "off")        ;; "off" | "engagement" | "virality" (online Alien-ML ranking!)
 (config :rate-limit-cap 120)
 (config :require-auth nil)          ;; set to t to enforce HS256 JWT + CSRF on writes
 (config :ssr-banner "Rendered by AlienWeb SafeHtml + AlienDB MVCC in WebAssembly")
