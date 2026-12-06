@@ -2850,6 +2850,10 @@ function xaBeX64SysNum(sname) {
     return 74n;
   } else if (al_equal(sname, "fdatasync")) {
     return 75n;
+  } else if (al_equal(sname, "io_uring_setup")) {
+    return 425n;
+  } else if (al_equal(sname, "io_uring_enter")) {
+    return 426n;
   } else if (al_equal(sname, "ftruncate")) {
     return 77n;
   } else if (al_equal(sname, "getcwd")) {
