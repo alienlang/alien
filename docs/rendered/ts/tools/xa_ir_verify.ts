@@ -73,6 +73,7 @@ export function xavPrintHelp(): unknown {
   print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)");
   print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)");
   print(xavSelfTestUsage());
+  print("  --selftest          Alias for --self-test");
   print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");
@@ -205,7 +206,7 @@ export function xavParseArgsLoop(args: XaiStrList, cfg: XaiCfgMap): [boolean, un
       }
     } else if (al_equal(a, "--check-encoder")) {
       return xavParseArgsLoop(rem, mapPut(cfg, "check-encoder", true));
-    } else if (al_equal(a, "--self-test")) {
+    } else if ((al_equal(a, "--self-test") || al_equal(a, "--selftest"))) {
       return xavParseArgsLoop(rem, mapPut(cfg, "self-test", true));
     } else if (al_equal(a, "--jobs")) {
       if ((rem === null)) {

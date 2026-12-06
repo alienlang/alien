@@ -289,7 +289,7 @@
       (t (run-fuzzers g py names)))))
 
 ;; Step 6: two-level constant-time taint suite (`alien-ir-verify --ct-check`), fail-closed.
-(def- step-ct ((g Gate) (runner str) (irv str)) -> Gate (!io !fs-ro !exec)
+(def- step-ct ((g Gate) (alien str) (irv str)) -> Gate (!io !fs-ro !exec)
   (let ((help (if (sh/exec-p irv) (cadr (sys-exec (list irv "--help") "")) "")))
     (cond
       ((not (s/contains help "--ct-check"))
@@ -297,7 +297,7 @@
       ((not (sh/file-p "tests/crypto/ct_taint_test.aln"))
        (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
       (t (step g "CT-taint suite tests/crypto/ct_taint_test.aln"
-           (list runner "--lib-dir" "lib" "tests/crypto/ct_taint_test.aln")
+           (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
            "CT_TAINT_TESTS_PASSED")))))
 
 ;; Prints each line indented by two spaces.
@@ -340,7 +340,7 @@
             (step-extra-into runner alien (dir-files "tests/crypto" "_test.aln" ""))
             (step-dudect-into alien)
             (step-fuzz)
-            (step-ct-into runner irv)
+            (step-ct-into alien irv)
             (finish-into strict)))))))
 
 ;; Gate-last wrapper for step-extra.
@@ -351,7 +351,7 @@
 (def- step-dudect-into ((alien str) (g Gate)) -> Gate (!io !exec) (step-dudect g alien))
 
 ;; Gate-last wrapper for step-ct.
-(def- step-ct-into ((runner str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g runner irv))
+(def- step-ct-into ((alien str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g alien irv))
 
 ;; Gate-last wrapper for finish.
 (def- finish-into ((strict bool) (g Gate)) -> i64 !io (finish g strict))
