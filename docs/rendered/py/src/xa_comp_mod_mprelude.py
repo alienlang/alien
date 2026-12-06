@@ -2447,14 +2447,15 @@ def xa_dump_air_a64_insts(insts):
     else:
         return xa_dump_air_a64_insts_loop(insts, cons("(\n", None))
 
-# Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
-def xa_dump_air_a64_fns_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, acc):
+# Compile each AIR-L function to symbolic AArch64 MIR (with module no-heap-regs facts `nhr`, nil to disable) and
+# serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+def xa_dump_air_a64_fns_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, nhr, acc):
     if (funcs is None):
         return xa_join_rev(cons(")", acc))
     else:
         afn = head(funcs)
         old_data = xa_cmod_xcmdata(cmod)
-        res = xa_be_a64_compile_fn_with_tgt_sv(afn, fn_lbl_map, data_map, cmod, None, True, target, sv_m)
+        res = xa_be_a64_compile_fn_with_tgt_sv_nhr(afn, fn_lbl_map, data_map, cmod, None, True, target, sv_m, nhr)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
@@ -2474,7 +2475,7 @@ def xa_dump_air_a64_fns_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, ac
                 xa_dump_air_a64_insts(ir_list),
                 xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
             )
-            return xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, cons(entry, acc))
+            return xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
 
 # Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
 # `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
@@ -2495,7 +2496,7 @@ def xa_dump_air_a64_mir_sexp_core(forms, o2):
     sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map)
     sh = xa_air_print_mod(hmod)
     sl = xa_air_print_mod(lmod)
-    smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, cons("(\n", None))
+    smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), cons("(\n", None))
     mode_str = ("\"a64-o2\"" if al_truthy(o2) else "\"a64\"")
     return xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
 
@@ -2534,7 +2535,7 @@ def xa_dump_air_a64_s_mir_to(s_forms, out_path):
     _chk = (raise_err(xa_air_drv_join_errs(nth(1, vr), "")) if (head(vr) is None) else True)
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_dump_air_a64_s_lbls(routines, {})
-    smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, {}, xa_cmod_new(), xa_air_ra_target_a64(), None, cons("(\n", None))
+    smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, {}, xa_cmod_new(), xa_air_ra_target_a64(), None, None, cons("(\n", None))
     src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n")
     _ = write_file(out_path, src)
     return "OK"

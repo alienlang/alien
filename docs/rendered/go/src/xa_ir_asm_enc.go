@@ -408,7 +408,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return alWrap((3 + tl))
 		}
-	case 152, 153, 154, 158, 159, 160, 179, 181, 192, 193, 194, 195:
+	case 152, 153, 154, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 5
 		} else {
@@ -1017,6 +1017,10 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncMovdquXripRaw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
 	case 181:
 		return xaEncXxRaw(102, 100, nth(1, ins), nth(2, ins), acc)
+	case 184:
+		return xaEncXxRaw(242, 93, nth(1, ins), nth(2, ins), acc)
+	case 185:
+		return xaEncXxRaw(242, 95, nth(1, ins), nth(2, ins), acc)
 	case 192:
 		return xaEncXxRaw(102, 212, nth(1, ins), nth(2, ins), acc)
 	case 193:
@@ -1025,10 +1029,6 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncXxRaw(102, 92, nth(1, ins), nth(2, ins), acc)
 	case 195:
 		return xaEncXxRaw(102, 219, nth(1, ins), nth(2, ins), acc)
-	case 184:
-		panic("xa-enc-inst-raw: op 184 is reserved/unsupported")
-	case 185:
-		panic("xa-enc-inst-raw: op 185 is reserved/unsupported")
 	case 186:
 		return xaEncFenceRaw(nth(1, ins), acc)
 	case 187:

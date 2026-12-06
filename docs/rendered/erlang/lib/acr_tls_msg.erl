@@ -1,9 +1,9 @@
-% [Alien pure view (erlang) | 111 fns, 4 structs | 11 effectful]
+% [Alien pure view (erlang) | 119 fns, 4 structs | 11 effectful]
 -module(acr_tls_msg).
--export([number_to_string/1, tls_header/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
--export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0]).
+-export([number_to_string/1, tls_header/2, tls_plain_record/2, tls_write_record/3, tls_seq_ok/1, tls_seq_next/1, tls_seq_zero/0, tls_nonce/2, tls_deadline/1, tls_ms_left/1, tls_record_header_ok/1, tls_read_record/2, tls_strip_inner/2, tls_dummy_ccs/1, tls_hs_type_ok/2, tls_chunk_end/2, tls_abort/1, tls_alpn_csv_ok/2, tls_alpn_csv/3, tls_alpn_wire/2, tls_alpn_parse/1, tls_alpn_select/2, tls_build_client_hello/5, tls_build_server_hello_psk/6, tls_build_server_hello/5, tls_ext_at/2, tls_id_offered/3, i64_member/2, tls_parse_client_hello/1, tls_key_scheme/1, tls_sigalgs_wire/0, tls_key_kind_opt/1, tls_hrr_random/0, tls_build_hrr/3, tls_ch_psk_info/1, tls_parse_server_hello_psk/4, tls_parse_server_hello/3, be_words/4, tls_negotiation_self_check/0, tls_cert_msg_self_check/0, tls_ee_cache/1, tls_ee_cache_get/2, tls_build_ee/1, tls_build_cert/1, tls_build_cert_request/0, tls_build_finished/2, tls_client_cfg/4, tls_client_groups_default/0, tls_opt_ms/3, tls_client_suites/1, tls_server_suite/1, tls_group_x25519/0, tls_group_hybrid/0, tls_groups_opt/2, tls_kem_client_share/2, tls_kem_server_encaps/3, tls_kem_client_decaps/3, tls_seq_count/1, tls_record_limit/2, tls_kex_self_check/0, tls_client_trust_ok/1, tls_system_ca_pem/0, tls_hello_share/2, tls_group_with_share/2, tls_group_supported/2, tls_client_identity/1, tls_cv_context/2, tls_ee_alpn/2, tls_parse_cert_request/1, tls_finished_ok/3, tls_opt_flag/2, tls_empty_cert_msg/1, tls_max_client_chain/0, tls_max_peer_chain/0, tls_ticket_ok/1, tls_ph_split/7, acr_https_accept_loop/2, http_acc_new/0, http_acc_bytes/1, http_acc_push/3, call_http_handler/2, build_http_resp/1, find_http_body_start/2, parse_http_content_length/4, https_wire_atom_p/1, https_self_check/0, https_host_header/1]).
+-export_type([tlsrecord/0, tlshello/0, tlsposths/0, tlshttpsreapermsg/0, tlshttpreq/0, tlshttpresp/0]).
 
-%% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+%% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865, 4866 or
 %% 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
 -record(tlsmeta, {update_owed, cipher, alpn, peer_cert}).
 
@@ -35,6 +35,12 @@
 
 %% Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
 -type tlshttpsreapermsg() :: atom() | list(atom() | integer() | pid()).
+
+%% Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+-type tlshttpreq() :: #{':body' := string(), ':method' := string(), ':path' := string(), ':query' := string()}.
+
+%% Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+-type tlshttpresp() :: #{':body' => string(), ':content-type' => string(), ':status' => integer() | string(), _ => term()}.
 
 % module acr_tls_msg
 
@@ -84,13 +90,23 @@ tlsclientcfg_with_insecure(Rec, Val) -> Rec#tlsclientcfg{insecure = Val}.
 tls_header(Ct, N) ->
     (bytes_byte(Ct) ++ bytes_byte(3) ++ bytes_byte(3) ++ bytes_u16_be(N)).
 
+%% Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+% -spec tls_plain_record(integer(), string()) -> string() | nil.
+tls_plain_record(Ct, Body) ->
+    N = al_len(Body),
+    case ((N > 0) andalso (N =< 16384)) of
+        true -> (tls_header(Ct, N) ++ Body);
+        false -> nil
+    end.
+
 %% Write a bounded nonempty TLSPlaintext record.
 % !caps: !io
 % -spec tls_write_record(integer(), integer(), string()) -> integer() | nil.
 tls_write_record(Fd, Ct, Body) ->
-    case ((al_len(Body) =:= 0) orelse (al_len(Body) > 16384)) of
+    Wire = tls_plain_record(Ct, Body),
+    case (Wire =:= nil orelse Wire =:= []) of
         true -> nil;
-        false -> acr_tcp_write(Fd, (tls_header(Ct, al_len(Body)) ++ Body), 10000)
+        false -> acr_tcp_write(Fd, Wire, 10000)
     end.
 
 %% Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
@@ -392,7 +408,7 @@ tls_build_client_hello(Random, Shares, SniHost, CipherIds, Alpn) ->
     ExtVer = (bytes_u16_be(43) ++ bytes_u16_be(3) ++ bytes_byte(2) ++ bytes_byte(3) ++ bytes_byte(4)),
     Gids = tls_u16_list(tls_share_groups(Shares, nil), nil),
     ExtGrp = (bytes_u16_be(10) ++ bytes_u16_be(al_wrap((2 + al_len(Gids)))) ++ bytes_u16_be(al_len(Gids)) ++ Gids),
-    ExtSig = (bytes_u16_be(13) ++ bytes_u16_be(8) ++ bytes_u16_be(6) ++ bytes_byte(8) ++ bytes_byte(7) ++ bytes_byte(4) ++ bytes_byte(3) ++ bytes_byte(8) ++ bytes_byte(4)),
+    ExtSig = (bytes_u16_be(13) ++ bytes_u16_be(14) ++ bytes_u16_be(12) ++ tls_sigalgs_wire()),
     Ke = tls_share_entries(Shares, nil),
     ExtKs = (bytes_u16_be(51) ++ bytes_u16_be(al_wrap((2 + al_len(Ke)))) ++ bytes_u16_be(al_len(Ke)) ++ Ke),
     ExtSni = case ((al_len(SniHost) =:= 0) orelse al_truthy(hostname_ip_literal(SniHost))) of
@@ -524,7 +540,7 @@ tls_ch_share(S, Off, Xs, Hs, Seen) ->
         end
     end.
 
-%% Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order.
+%% Collect the supported suites (0x1301 AES-128-GCM, 0x1302 AES-256-GCM, 0x1303 ChaCha20-Poly1305) in client order.
 % local
 % -spec tls_supported_suites(string(), integer(), integer(), list(integer())) -> list(integer()).
 tls_supported_suites(S, Off, End, Acc) ->
@@ -536,7 +552,7 @@ tls_supported_suites(S, Off, End, Acc) ->
                 S,
                 al_wrap((Off + 2)),
                 End,
-                case (((Id =:= 4865) orelse (Id =:= 4867)) andalso (not al_truthy(i64_member(Id, Acc)))) of
+                case ((Id >= 4865) andalso (Id =< 4867) andalso (not al_truthy(i64_member(Id, Acc)))) of
                     true -> al_cons(Id, Acc);
                     false -> Acc
                 end
@@ -628,12 +644,48 @@ tls_sigalgs_ok(Body) ->
     N = al_len(Body),
     ((N >= 4) andalso ((N band 1) =:= 0) andalso (u16_be_at(Body, 0) =:= al_wrap((N - 2)))).
 
-%% The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519.
+%% The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256, ed25519, or
+%% mldsa44 / mldsa65 / mldsa87 (0x0904 / 0x0905 / 0x0906, draft-ietf-tls-mldsa).
 % -spec tls_key_scheme(atom()) -> integer().
 tls_key_scheme(Kind) ->
     case (Kind =:= p256) of
         true -> 1027;
-        false -> 2055
+        false -> case (Kind =:= mldsa44) of
+            true -> 2308;
+            false -> case (Kind =:= mldsa65) of
+                true -> 2309;
+                false -> case (Kind =:= mldsa87) of
+                    true -> 2310;
+                    false -> 2055
+                end
+            end
+        end
+    end.
+
+%% Verified SignatureSchemes in preference order: ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and
+%% ML-DSA-44/65/87 (12 bytes), offered in ClientHello and CertificateRequest signature_algorithms.
+% -spec tls_sigalgs_wire() -> string().
+tls_sigalgs_wire() ->
+    (bytes_u16_be(2055) ++ bytes_u16_be(1027) ++ bytes_u16_be(2052) ++ bytes_u16_be(2308) ++ bytes_u16_be(2309) ++ bytes_u16_be(2310)).
+
+%% Key kind named by a 'key-kind / 'client-key-kind option: ed25519, p256 or mldsa44/65/87; 'none otherwise.
+% -spec tls_key_kind_opt(string()) -> atom().
+tls_key_kind_opt(S) ->
+    case (S =:= "ed25519") of
+        true -> ed25519;
+        false -> case (S =:= "p256") of
+            true -> p256;
+            false -> case (S =:= "mldsa44") of
+                true -> mldsa44;
+                false -> case (S =:= "mldsa65") of
+                    true -> mldsa65;
+                    false -> case (S =:= "mldsa87") of
+                        true -> mldsa87;
+                        false -> none
+                    end
+                end
+            end
+        end
     end.
 
 %% RFC 8446 §4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest").
@@ -910,6 +962,33 @@ tls_cert_msg_self_check() ->
         al_null(tls_extract_leaf_cert(tls_cert_msg_fixture(Der, (bytes_u16_be(18) ++ bytes_u16_be(0))))) andalso
         al_null(tls_extract_cert_chain(tls_cert_msg_fixture(Der, (bytes_u16_be(5) ++ bytes_u16_be(0)))))).
 
+%% Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+%% so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+% local
+% -spec tls_ee_cache_loop(list(string()), list({string(), string()})) -> list({string(), string()}).
+tls_ee_cache_loop(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false -> tls_ee_cache_loop(al_cdr(Names), al_cons(al_cons(al_car(Names), tls_build_ee(al_car(Names))), Acc))
+    end.
+
+%% Cache the no-ALPN message as well as the server's configured ALPN choices.
+% -spec tls_ee_cache(list(string())) -> list({string(), string()}).
+tls_ee_cache(Names) ->
+    al_cons(al_cons("", tls_build_ee("")), tls_ee_cache_loop(Names, nil)).
+
+%% Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+%% selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+% -spec tls_ee_cache_get(list({string(), string()}), string()) -> string().
+tls_ee_cache_get(Cache, Alpn) ->
+    case (Cache =:= nil orelse Cache =:= []) of
+        true -> tls_build_ee(Alpn);
+        false -> case (al_car(al_car(Cache)) =:= Alpn) of
+            true -> al_cdr(al_car(Cache));
+            false -> tls_ee_cache_get(al_cdr(Cache), Alpn)
+        end
+    end.
+
 %% Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 % -spec tls_build_ee(string()) -> string().
 tls_build_ee(Alpn) ->
@@ -940,11 +1019,10 @@ tls_build_cert(Ders) ->
     Clist = (bytes_byte(0) ++ bytes_u24_be(al_len(Entries)) ++ Entries),
     (bytes_byte(11) ++ bytes_u24_be(al_len(Clist)) ++ Clist).
 
-%% CertificateRequest with an empty context and the schemes this server verifies: ed25519,
-%% ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
+%% CertificateRequest with an empty context and the schemes this server verifies (tls-sigalgs-wire).
 % -spec tls_build_cert_request() -> string().
 tls_build_cert_request() ->
-    Algs = (bytes_u16_be(6) ++ bytes_u16_be(2055) ++ bytes_u16_be(1027) ++ bytes_u16_be(2052)),
+    Algs = (bytes_u16_be(12) ++ tls_sigalgs_wire()),
     Exts = (bytes_u16_be(13) ++ bytes_u16_be(al_len(Algs)) ++ Algs),
     Body = (bytes_byte(0) ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(13) ++ bytes_u24_be(al_len(Body)) ++ Body).
@@ -955,10 +1033,29 @@ tls_build_finished(BaseKey, Th) ->
     Verify = tls13_finished_verify(BaseKey, Th),
     (bytes_byte(20) ++ bytes_u24_be(al_len(Verify)) ++ Verify).
 
-%% Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
+%% Default client profile: all three suites (ChaCha20-Poly1305, then AES-128-GCM, then AES-256-GCM), no ALPN,
+%% no client certificate, and X25519MLKEM768 + X25519 key shares (tls-client-groups-default).
 % -spec tls_client_cfg(string(), string(), string(), boolean()) -> tlsclientcfg().
 tls_client_cfg(Sni, Pin, CaPem, RequireCa) ->
-    make_tlsclientcfg(Sni, Pin, CaPem, RequireCa, [4867, 4865], nil, nil, "", none, [29], nil).
+    make_tlsclientcfg(
+        Sni,
+        Pin,
+        CaPem,
+        RequireCa,
+        [4867, 4865, 4866],
+        nil,
+        nil,
+        "",
+        none,
+        tls_client_groups_default(),
+        nil
+    ).
+
+%% Default client key exchange: post-quantum X25519MLKEM768 first, then X25519, one share each, so PQ servers
+%% negotiate the hybrid and X25519-only servers select the X25519 share with no HelloRetryRequest.
+% -spec tls_client_groups_default() -> list(integer()).
+tls_client_groups_default() ->
+    [4588, 29].
 
 %% Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
 % -spec tls_opt_ms(#{atom() => string()}, atom(), integer()) -> integer().
@@ -985,16 +1082,20 @@ tls_load_pem_argument(PemOrPath) ->
         end
     end.
 
-%% Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown.
+%% Client suite option: "" offers all three (ChaCha20, AES-128-GCM, AES-256-GCM), "aes128gcm", "aes256gcm" or
+%% "chacha20" offer one; nil if unknown.
 % -spec tls_client_suites(string()) -> list(integer()) | nil.
 tls_client_suites(S) ->
     case (S =:= "") of
-        true -> [4867, 4865];
+        true -> [4867, 4865, 4866];
         false -> case (S =:= "aes128gcm") of
             true -> [4865];
-            false -> case (S =:= "chacha20") of
-                true -> [4867];
-                false -> nil
+            false -> case (S =:= "aes256gcm") of
+                true -> [4866];
+                false -> case (S =:= "chacha20") of
+                    true -> [4867];
+                    false -> nil
+                end
             end
         end
     end.
@@ -1006,9 +1107,12 @@ tls_server_suite(S) ->
         true -> 0;
         false -> case (S =:= "aes128gcm") of
             true -> 4865;
-            false -> case (S =:= "chacha20") of
-                true -> 4867;
-                false -> -1
+            false -> case (S =:= "aes256gcm") of
+                true -> 4866;
+                false -> case (S =:= "chacha20") of
+                    true -> 4867;
+                    false -> -1
+                end
             end
         end
     end.
@@ -1094,10 +1198,11 @@ tls_seq_count(Seq) ->
         false -> al_wrap((al_wrap((word64_hi(Seq) * 4294967296)) + word64_lo(Seq)))
     end.
 
-%% Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions.
+%% Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions: 2^23 records
+%% for AES-GCM keys (16-byte AES-128, 33-byte tagged AES-256), 2^36 for ChaCha20-Poly1305.
 % -spec tls_record_limit(integer(), boolean()) -> integer().
 tls_record_limit(KeyLen, _Rx) ->
-    case (KeyLen =:= 16) of
+    case ((KeyLen =:= 16) orelse (KeyLen =:= 33)) of
         true -> 8388608;
         false -> 68719476736
     end.
@@ -1127,6 +1232,8 @@ tls_kex_self_check() ->
         (tls_record_limit(32, nil) =:= 68719476736) andalso
         (tls_record_limit(16, true) =:= 8388608) andalso
         (tls_record_limit(32, true) =:= 68719476736) andalso
+        (tls_record_limit(33, nil) =:= 8388608) andalso
+        (tls_record_limit(33, true) =:= 8388608) andalso
         (tls_seq_count(make_word64(4294967295, 4294967295)) =:= 68719476736) andalso
         (tls_seq_count(make_word64(1, 5)) =:= 4294967301) andalso
         (not (Share =:= nil orelse Share =:= [])) andalso
@@ -1214,6 +1321,12 @@ tls_client_identity(Opts) ->
     CertDer = al_map_get_or(Opts, 'client-cert-der', ""),
     RawKey = al_map_get_or(Opts, 'client-key', ""),
     KindS = al_map_get_or(Opts, 'client-key-kind', ""),
+    RawKind = tls_key_kind_opt(
+        case (KindS =:= "") of
+            true -> "ed25519";
+            false -> KindS
+        end
+    ),
     Chain = case (CertPem =:= "") of
         true ->
             case (CertDer =:= "") of
@@ -1226,12 +1339,9 @@ tls_client_identity(Opts) ->
         true -> pem_parse_ec_key(KeyPem);
         false -> case (RawKey =:= "") of
             true -> nil;
-            false -> case (KindS =:= "p256") of
-                true -> al_cons(p256, RawKey);
-                false -> case ((KindS =:= "") orelse (KindS =:= "ed25519")) of
-                    true -> al_cons(ed25519, RawKey);
-                    false -> nil
-                end
+            false -> case (RawKind =:= none) of
+                true -> nil;
+                false -> al_cons(RawKind, RawKey)
             end
         end
     end,
@@ -1312,12 +1422,14 @@ tls_parse_cert_request(Msg) ->
             end
     end.
 
-%% Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
+%% Finished is exactly one HMAC of the suite hash (Hash.length = the traffic secret length, 32 or 48).
+%% Comparison always scans every verify byte.
 % -spec tls_finished_ok(string(), string(), string()) -> boolean().
 tls_finished_ok(Msg, Key, Th) ->
-    case (al_len(Msg) =:= 36) of
+    N = al_wrap((4 + al_len(Key))),
+    case (al_len(Msg) =:= N) of
         true ->
-            bytes_ct_eq(al_sub(Msg, 4, 36), tls13_finished_verify(Key, Th));
+            bytes_ct_eq(al_sub(Msg, 4, N), tls13_finished_verify(Key, Th));
         false -> nil
     end.
 
@@ -1540,9 +1652,59 @@ http_acc_push(A, Data, MaxLen) ->
             end
     end.
 
-%% Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+%% Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+% local
+% -spec to_tls_resp(#{atom() => R}) -> tlshttpresp().
+to_tls_resp(M) ->
+    StOk = case (not maps:is_key(':status', M)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                S = maps:get(':status', M, nil),
+                ((is_number(S) andalso (not is_float(S))) orelse is_list(S))
+            end
+    end,
+    BOk = ((not maps:is_key(':body', M)) orelse is_list(maps:get(':body', M, nil))),
+    CtOk = ((not maps:is_key(':content-type', M)) orelse is_list(maps:get(':content-type', M, nil))),
+    case (not (al_truthy(StOk) andalso al_truthy(BOk) andalso al_truthy(CtOk))) of
+        true -> #{':status' => -1};
+        false ->
+            R0 = case maps:is_key(':status', M) of
+                true ->
+                    S_1 = maps:get(':status', M, nil),
+                    case is_list(S_1) of
+                        true -> #{':status' => S_1};
+                        false -> case (is_number(S_1) andalso (not is_float(S_1)) andalso (S_1 >= 100) andalso (S_1 =< 999)) of
+                            true -> #{':status' => al_int(S_1)};
+                            false -> #{':status' => -1}
+                        end
+                    end;
+                false -> #{':status' => 200}
+            end,
+            R1 = case maps:is_key(':body', M) of
+                true ->
+                    B = maps:get(':body', M, nil),
+                    case is_list(B) of
+                        true -> al_put(R0, ':body', B);
+                        false -> R0
+                    end;
+                false -> R0
+            end,
+            R2 = case maps:is_key(':content-type', M) of
+                true ->
+                    C = maps:get(':content-type', M, nil),
+                    case is_list(C) of
+                        true -> al_put(R1, ':content-type', C);
+                        false -> R1
+                    end;
+                false -> R1
+            end,
+            R2
+    end.
+
+%% Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
 % !caps: !e
-% -spec call_http_handler(fun((#{atom() => string()}) -> #{atom() => R}), string()) -> #{atom() => R}.
+% -spec call_http_handler(fun((tlshttpreq()) -> #{atom() => R}), string()) -> tlshttpresp().
 call_http_handler(Handler, Data) ->
     Nl = string_find(Data, "\r\n", 0),
     Line = case (Nl < 0) of
@@ -1576,7 +1738,7 @@ call_http_handler(Handler, Data) ->
         true -> "";
         false -> al_sub(Data, Start, al_len(Data))
     end,
-    Handler(#{':method' => Method, ':path' => Path, ':query' => Query, ':body' => Body}).
+    to_tls_resp(Handler(#{':method' => Method, ':path' => Path, ':query' => Query, ':body' => Body})).
 
 %% Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
 % local
@@ -1663,10 +1825,10 @@ http_reason(Code) ->
 http_resp_wire(Code, Ct, Body) ->
     ("HTTP/1.1 " ++ al_str(Code) ++ " " ++ http_reason(Code) ++ "\r\n" ++ "Content-Type: " ++ Ct ++ "\r\n" ++ "Content-Length: " ++ al_str(al_len(Body)) ++ "\r\n" ++ "Connection: close\r\n\r\n" ++ Body).
 
-%% Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-%% that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-%% request data can never split the response or inject headers.
-% -spec build_http_resp(#{atom() => V}) -> string().
+%% Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+%% that is not one header field value becomes a 500, so handler output that echoes request data can never
+%% split the response or inject headers.
+% -spec build_http_resp(tlshttpresp()) -> string().
 build_http_resp(Resp) ->
     Status = case maps:is_key(':status', Resp) of
         true -> maps:get(':status', Resp, nil);
@@ -1681,20 +1843,16 @@ build_http_resp(Resp) ->
         false -> "text/plain"
     end,
     Code = case (is_number(Status) andalso (Status >= 100) andalso (Status =< 999)) of
-        true -> al_int(Status);
+        true -> Status;
         false -> case (is_list(Status) andalso
             (al_len(Status) =:= 3) andalso
             al_truthy(http_digits_ok(Status, 0)) andalso
             (not (al_at(Status, 0) =:= 48))) of
-            true -> al_int(Status);
+            true -> decimal_at(Status, 0, 0);
             false -> -1
         end
     end,
-    case ((Code > 0) andalso
-        is_list(Body) andalso
-        is_list(Ct) andalso
-        (al_len(Ct) > 0) andalso
-        al_truthy(http_value_ok(Ct, 0))) of
+    case ((Code > 0) andalso (al_len(Ct) > 0) andalso al_truthy(http_value_ok(Ct, 0))) of
         true -> http_resp_wire(Code, Ct, Body);
         false -> http_resp_wire(500, "text/plain", "Internal Server Error")
     end.

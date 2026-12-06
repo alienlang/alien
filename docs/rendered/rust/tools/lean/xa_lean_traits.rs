@@ -26,7 +26,7 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 fn xal_t9c_check_plain_args(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> XalRespair {
     let caller = al_at(ctx, 5);
     if (al_at(ctx, 8)).contains_key(hn) {
-        xal_t9c_check_psig(hn, (al_at(ctx, 8)).get(hn), atys, caller)
+        xal_t9c_check_psig(hn, (al_at(ctx, 8)).get(hn), atys, caller, al_at(ctx, 9))
     } else if al_truthy(&(xal_t9c_operand_op_p(hn))) {
         if al_truthy(&(xal_t9c_some_caller_tv_p(atys, caller))) {
             cons(
@@ -45,67 +45,99 @@ fn xal_t9c_check_plain_args(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> XalRes
 /// caller type variable (`len`, `null`, `not`, `=`, `equal`, `eq`, `str` and `char-code` accept any value).
 // local
 fn xal_t9c_operand_op_p(hn: String) -> bool {
-    (
-        (hn == "fx+") ||
-        (
-            (hn == "fx-") ||
-            (
-                (hn == "fx*") ||
-                (
-                    (hn == "fxand") ||
-                    (
-                        (hn == "fxor") ||
-                        (
-                            (hn == "fxxor") ||
-                            (
-                                (hn == "fxshl") ||
-                                (
-                                    (hn == "fxshr") ||
-                                    (
-                                        (hn == "fxmulhi") ||
-                                        (
-                                            (hn == "fx=") ||
-                                            (
-                                                (hn == "fx<") ||
-                                                (
-                                                    (hn == "fx>") ||
-                                                    (
-                                                        (hn == "fx<=") ||
-                                                        (
-                                                            (hn == "fx>=") ||
-                                                            (
-                                                                (hn == "+") ||
-                                                                (
-                                                                    (hn == "-") ||
-                                                                    (
-                                                                        (hn == "*") ||
-                                                                        (
-                                                                            (hn == "<") ||
-                                                                            (
-                                                                                (hn == ">") ||
-                                                                                (
-                                                                                    (hn == "<=") ||
-                                                                                    ((hn == ">=") || ((hn == "cat") || ((hn == "string-append") || (hn == "string-length"))))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    if (hn == "fx+") {
+        true
+    } else {
+        if (hn == "fx-") {
+            true
+        } else {
+            if (hn == "fx*") {
+                true
+            } else {
+                if (hn == "fxand") {
+                    true
+                } else {
+                    if (hn == "fxor") {
+                        true
+                    } else {
+                        if (hn == "fxxor") {
+                            true
+                        } else {
+                            if (hn == "fxshl") {
+                                true
+                            } else {
+                                if (hn == "fxshr") {
+                                    true
+                                } else {
+                                    if (hn == "fxmulhi") {
+                                        true
+                                    } else {
+                                        if (hn == "fx=") {
+                                            true
+                                        } else {
+                                            if (hn == "fx<") {
+                                                true
+                                            } else {
+                                                if (hn == "fx>") {
+                                                    true
+                                                } else {
+                                                    if (hn == "fx<=") {
+                                                        true
+                                                    } else {
+                                                        if (hn == "fx>=") {
+                                                            true
+                                                        } else {
+                                                            if (hn == "+") {
+                                                                true
+                                                            } else {
+                                                                if (hn == "-") {
+                                                                    true
+                                                                } else {
+                                                                    if (hn == "*") {
+                                                                        true
+                                                                    } else {
+                                                                        if (hn == "<") {
+                                                                            true
+                                                                        } else {
+                                                                            if (hn == ">") {
+                                                                                true
+                                                                            } else {
+                                                                                if (hn == "<=") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (hn == ">=") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (hn == "cat") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (hn == "string-append") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                (if (hn == "string-length") { true } else { xat9_numeric_op_p(hn) })
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// True when some type in `tys` mentions a caller type variable.
@@ -138,11 +170,11 @@ fn xal_t9c_ty_mentions_caller_tv_p(ty: Val, caller: HashMap<String, Val>) -> boo
 /// Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
 /// whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
 // local
-fn xal_t9c_check_psig(hn: String, ps: Vec<Val>, atys: Vec<Val>, caller: HashMap<String, Val>) -> XalRespair {
+fn xal_t9c_check_psig(hn: String, ps: Vec<Val>, atys: Vec<Val>, caller: HashMap<String, Val>, sigs: HashMap<Symbol, Val>) -> XalRespair {
     if ((!pairp(ps)) || (!pairp(atys))) {
         cons(true, true)
     } else if ((!tail(head(ps)).is_none()) &&
-        (!al_truthy(&(xal_t9c_any_ann_p(tail(head(ps)))))) &&
+        (!(al_truthy(&(xal_t9c_dynamic_ann_p(xat9_expand_ann(tail(head(ps)), sigs, HashMap::new())))))) &&
         al_truthy(&(xal_t9c_ty_mentions_caller_tv_p(head(atys), caller))) &&
         (!((!head(head(ps)).is_none()) && al_truthy(&(xal_t9c_ty_compat_p(head(head(ps)), head(atys))))))) {
         cons(
@@ -150,7 +182,7 @@ fn xal_t9c_check_psig(hn: String, ps: Vec<Val>, atys: Vec<Val>, caller: HashMap<
             concat("Trait error: an argument to ", hn, " of a caller type variable does not have its declared type", " inside a constrained generic")
         )
     } else {
-        xal_t9c_check_psig(hn, tail(ps), tail(atys), caller)
+        xal_t9c_check_psig(hn, tail(ps), tail(atys), caller, sigs)
     }
 }
 
@@ -193,7 +225,7 @@ fn xal_t9c_bind_ty(nm: Val, ann: Val, dty: Val, ity: Val, ctx: Vec<Val>) -> XalR
     } else if ((!dty.is_none()) && (!ity.is_none()) && al_truthy(&(xal_t9c_ty_compat_p(dty, ity)))) {
         cons(true, dty)
     } else if (al_truthy(&(xal_t9c_ty_mentions_caller_tv_p(ity, al_at(ctx, 5)))) &&
-        (!al_truthy(&(xal_t9c_any_ann_p(ann))))) {
+        (!(al_truthy(&(xal_t9c_dynamic_ann_p(xat9_expand_ann(ann, al_at(ctx, 9), xat9_vars(map_keys(al_at(ctx, 5)), HashMap::new())))))))) {
         cons(
             None,
             concat("Trait error: typed binding ", string_downcase(nm.to_string()), " declares another type than its value", " of a caller type variable inside a constrained generic")
@@ -206,18 +238,18 @@ fn xal_t9c_bind_ty(nm: Val, ann: Val, dty: Val, ity: Val, ctx: Vec<Val>) -> XalR
 /// Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
 /// `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
 // local
-fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Val>, seq: bool, ctx: Vec<Val>, acc: Vec<Val>) -> XalRespair {
+fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Val>, seq: bool, ictx: Vec<Val>, cctx: Vec<Val>, acc: Vec<Val>) -> XalRespair {
     if (!pairp(bs)) {
-        cons(true, vec![reverse(acc), cur])
+        cons(true, vec![reverse(acc), cur, cctx])
     } else if (!(pairp(head(bs)) &&
         al_truthy(&(xal_proper_list_p(head(bs)))) &&
         (xal_proper_list_len(head(bs)) == 2))) {
-        xal_t9c_rw_binds(tail(bs), ienv, cur, seq, ctx, cons(head(bs), acc))
+        xal_t9c_rw_binds(tail(bs), ienv, cur, seq, ictx, cctx, cons(head(bs), acc))
     } else {
         let b = head(bs);
         let bv = head(b);
         xal_let_ok(
-            (ir(xal_t9c_rw(nth(1, b), ienv, ctx)))(),
+            (ir(xal_t9c_rw(nth(1, b), ienv, ictx)))(),
             {
                 let typed = if pairp(bv) {
                     if al_truthy(&(xal_proper_list_p(bv))) {
@@ -230,10 +262,10 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
                 };
                 let nm = (if al_truthy(&(typed)) { head(bv) } else { (if (symbolp(bv) && (!bv.is_none())) { bv } else { None }) });
                 xal_let_ok(
-                    (_sh((if nm.is_none() { cons(true, true) } else { xal_t9c_check_shadow(vec![nm], ctx) })))(
+                    (_sh((if nm.is_none() { cons(true, true) } else { xal_t9c_check_shadow(vec![nm], ictx) })))(
                         ty(
                             if al_truthy(&(typed)) {
-                                xal_t9c_bind_ty(nm, nth(1, bv), xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5), al_at(ctx, 7)), al_at(ir, 1), ctx)
+                                xal_t9c_bind_ty(nm, nth(1, bv), xal_t9c_ty_of(nth(1, bv), al_at(ictx, 5), al_at(ictx, 7)), al_at(ir, 1), ictx)
                             } else {
                                 cons(true, al_at(ir, 1))
                             }
@@ -241,7 +273,8 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
                     ),
                     {
                         let ncur = (if nm.is_none() { cur } else { map_put(cur, string_downcase(nm.to_string()), ty) });
-                        xal_t9c_rw_binds(tail(bs), (if al_truthy(&(seq)) { ncur } else { ienv }), ncur, seq, ctx, cons(vec![bv, al_at(ir, 0)], acc))
+                        let ncctx = (if nm.is_none() { cctx } else { xal_t9c_drop_guarded(vec![nm], cctx) });
+                        xal_t9c_rw_binds(tail(bs), (if al_truthy(&(seq)) { ncur } else { ienv }), ncur, seq, (if al_truthy(&(seq)) { ncctx } else { ictx }), ncctx, cons(vec![bv, al_at(ir, 0)], acc))
                     }
                 )
             }
@@ -273,9 +306,9 @@ fn xal_t9c_rw_let(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>, seq: bool) -
         xal_t9c_rw_plain(e, xal_t9c_head(e), env, ctx)
     } else {
         xal_let_ok(
-            (br(xal_t9c_rw_binds(head(tail(e)), env, env, seq, ctx, None)))(),
+            (br(xal_t9c_rw_binds(head(tail(e)), env, env, seq, ctx, ctx, None)))(),
             xal_let_ok(
-                (body(xal_t9c_rw_body(tail(tail(e)), al_at(br, 1), ctx, None, None)))(),
+                (body(xal_t9c_rw_body(tail(tail(e)), al_at(br, 1), al_at(br, 2), None, None)))(),
                 cons(true, vec![cons(head(e), cons(al_at(br, 0), al_at(body, 0))), al_at(body, 1)])
             )
         )
@@ -289,11 +322,13 @@ fn xal_t9c_rw_lambda(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalRes
         cons(true, vec![e, None])
     } else {
         let ps = head(tail(e));
+        let bnames = xal_t9c_binder_names(ps, None);
         let nenv = xal_t9c_clear_pat(vec![ps], env);
+        let lctx = xal_t9c_drop_guarded(bnames, ctx);
         let rest = tail(tail(e));
         let sp = xal_t9c_split_at(rest, (if (pairp(rest) && al_eq(head(rest), sym("->"))) { 2 } else { 0 }), None);
         xal_let_ok(
-            (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(ps, None), ctx)))(body(xal_t9c_rw_list(tail(sp), nenv, ctx, None))),
+            (_sh(xal_t9c_check_shadow(bnames, ctx)))(body(xal_t9c_rw_list(tail(sp), nenv, lctx, None))),
             cons(true, vec![cons(head(e), cons(ps, xal_append_fast(head(sp), body))), None])
         )
     }
@@ -305,11 +340,13 @@ fn xal_t9c_rw_bind(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalRespa
     if (!(pairp(tail(e)) && pairp(tail(tail(e))))) {
         xal_t9c_rw_plain(e, xal_t9c_head(e), env, ctx)
     } else {
+        let bnames = xal_t9c_binder_names(head(tail(e)), None);
         let nenv = xal_t9c_clear_pat(vec![head(tail(e))], env);
+        let bctx = xal_t9c_drop_guarded(bnames, ctx);
         xal_let_ok(
-            (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(head(tail(e)), None), ctx)))(
+            (_sh(xal_t9c_check_shadow(bnames, ctx)))(
                 pr(xal_t9c_rw(nth(2, e), env, ctx)),
-                body(xal_t9c_rw_list(tail(tail(tail(e))), nenv, ctx, None))
+                body(xal_t9c_rw_list(tail(tail(tail(e))), nenv, bctx, None))
             ),
             cons(true, vec![cons(head(e), cons(head(tail(e)), cons(al_at(pr, 0), body))), None])
         )
@@ -328,17 +365,19 @@ fn xal_t9c_rw_clauses(cls: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: V
         if (al_at(sp, 0)).is_none() {
             xal_t9c_rw_clauses(tail(cls), env, ctx, cons(head(cls), acc))
         } else {
+            let pnames = xal_t9c_pat_names(vec![al_at(sp, 1)], None);
             let nenv = xal_t9c_clear_pat(vec![al_at(sp, 1)], env);
+            let cctx = xal_t9c_drop_guarded(pnames, ctx);
             xal_let_ok(
-                (_sh(xal_t9c_check_shadow(xal_t9c_pat_names(vec![al_at(sp, 1)], None), ctx)))(
+                (_sh(xal_t9c_check_shadow(pnames, ctx)))(
                     gr(
                         if al_truthy(&(al_at(sp, 2))) {
-                            xal_t9c_rw(al_at(sp, 3), nenv, ctx)
+                            xal_t9c_rw(al_at(sp, 3), nenv, cctx)
                         } else {
                             cons(true, vec![None, None])
                         }
                     ),
-                    br(xal_t9c_rw_list(al_at(sp, 4), nenv, ctx, None))
+                    br(xal_t9c_rw_list(al_at(sp, 4), nenv, cctx, None))
                 ),
                 xal_t9c_rw_clauses(tail(cls), env, ctx, cons(
                     if al_truthy(&(al_at(sp, 2))) {
@@ -423,9 +462,10 @@ fn xal_t9c_rw_cond(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalRespa
 }
 
 /// Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
-/// any such argument has an unknown type or disagrees with another receiver position.
+/// any such argument has an unknown type or disagrees with another receiver position. Accepts a bare `nil`
+/// literal as the false value once a preceding receiver established `bool`, matching the compiler.
 // local
-fn xal_t9c_find_receiver_ty(tps: Val, atys: Vec<Val>, tvlow: String, cur: Val, hn: String) -> XalRespair {
+fn xal_t9c_find_receiver_ty(tps: Val, args: Val, atys: Vec<Val>, tvlow: String, cur: Val, hn: String) -> XalRespair {
     if ((!pairp(tps)) || atys.is_none()) {
         if cur.is_none() {
             cons(
@@ -438,10 +478,12 @@ fn xal_t9c_find_receiver_ty(tps: Val, atys: Vec<Val>, tvlow: String, cur: Val, h
     } else {
         let pty = nth(1, head(tps));
         if (!(symbolp(pty) && (!pty.is_none()) && (string_downcase(pty.to_string()) == tvlow))) {
-            xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, cur, hn)
+            xal_t9c_find_receiver_ty(tail(tps), (if pairp(args) { tail(args) } else { None }), tail(atys), tvlow, cur, hn)
         } else {
             let aty = head(atys);
-            if (aty.is_none() || ((!stringp(aty)) && (!pairp(aty)))) {
+            if ((cur == "bool") && pairp(args) && head(args).is_none()) {
+                xal_t9c_find_receiver_ty(tail(tps), tail(args), tail(atys), tvlow, cur, hn)
+            } else if (aty.is_none() || ((!stringp(aty)) && (!pairp(aty)))) {
                 cons(
                     None,
                     concat("Trait error: unconstrained trait method call ", hn, ": the receiver type cannot be inferred")
@@ -449,7 +491,7 @@ fn xal_t9c_find_receiver_ty(tps: Val, atys: Vec<Val>, tvlow: String, cur: Val, h
             } else if ((!cur.is_none()) && (!(xal_t9c_ty_key(cur) == xal_t9c_ty_key(aty)))) {
                 cons(None, concat("Trait error: inconsistent receiver types in trait method call ", hn))
             } else {
-                xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, aty, hn)
+                xal_t9c_find_receiver_ty(tail(tps), (if pairp(args) { tail(args) } else { None }), tail(atys), tvlow, aty, hn)
             }
         }
     }
@@ -473,28 +515,30 @@ fn xal_t9c_rw_trait_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec
         cons(None, concat("Trait error: trait method ", hn, " has no receiver argument"))
     } else {
         xal_let_ok(
-            (ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(rty(xal_t9c_find_receiver_ty(al_at(tm, 1), al_at(ar, 1), string_downcase((al_at(trec, 1)).to_string()), None, hn))),
+            (ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(rty(xal_t9c_find_receiver_ty(al_at(tm, 1), tail(e), al_at(ar, 1), string_downcase((al_at(trec, 1)).to_string()), None, hn))),
             {
+                let tvlow = string_downcase((al_at(trec, 1)).to_string());
                 let rkey = xal_t9c_ty_key(rty);
-                let rsub = map_put(HashMap::new(), string_downcase((al_at(trec, 1)).to_string()), xal_t9c_ty_expr(rty));
+                let rsub = map_put(HashMap::new(), tvlow, xal_t9c_ty_expr(rty));
                 let rt = xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5), al_at(ctx, 7));
-                if (stringp(rty) && (al_at(ctx, 5)).contains_key(rty)) {
-                    if (!(al_truthy(&(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty)))))) {
+                xal_let_ok(
+                    (_nr(
+                        if al_eq(al_at(ctx, 6), sym("check")) {
+                            xal_t9c_check_trait_nonrecv(al_at(tm, 1), al_at(ar, 1), tvlow, rsub, ctx, hn)
+                        } else {
+                            cons(true, true)
+                        }
+                    ))(),
+                    (if (stringp(rty) && (al_at(ctx, 5)).contains_key(rty)) { if (!(al_truthy(&(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty)))))) {
                         cons(
                             None,
                             concat("Trait error: unconstrained trait method call ", hn, ": type variable ", rty, " is not constrained by trait ", tlow)
                         )
                     } else {
                         cons(true, vec![cons(head(e), al_at(ar, 0)), rt])
-                    }
-                } else if (!(al_truthy(&(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7)))) ||
-                    al_truthy(&(xal_t9c_container_ty_p(rty, al_at(ctx, 7)))))) {
-                    cons(None, concat("Trait error: unconstrained trait method call ", hn))
-                } else if (!(al_at(ctx, 2)).contains_key(concat(tlow, "/", rkey))) {
-                    cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rkey))
-                } else {
-                    cons(true, vec![cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt])
-                }
+                    } } else { (if (!(al_truthy(&(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7)))) ||
+                        al_truthy(&(xal_t9c_container_ty_p(rty, al_at(ctx, 7)))))) { cons(None, concat("Trait error: unconstrained trait method call ", hn)) } else { (if (!(al_at(ctx, 2)).contains_key(concat(tlow, "/", rkey))) { cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rkey)) } else { cons(true, vec![cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt]) }) }) })
+                )
             }
         )
     }
@@ -1463,7 +1507,10 @@ fn xal_t9c_check_gen_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Ve
             {
                 let tvset = xal_t9c_tvset(al_at(g, 2), HashMap::new());
                 xal_let_ok(
-                    (sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, al_at(ctx, 5), al_at(ctx, 7), HashMap::new())))(_ck(xal_t9c_check_sol(al_at(g, 2), sol, al_at(ctx, 5), al_at(ctx, 2), hn))),
+                    (sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, al_at(ctx, 5), al_at(ctx, 7), HashMap::new())))(
+                        _ck(xal_t9c_check_sol(al_at(g, 2), sol, al_at(ctx, 5), al_at(ctx, 2), hn)),
+                        _nv(xal_t9c_check_gen_nonvar(al_at(g, 4), al_at(ar, 1), tvset, ctx, hn))
+                    ),
                     {
                         let sig = al_at(g, 5);
                         let raw_rt = if (pairp(sig) && al_eq(head(sig), sym("->")) && pairp(tail(sig))) {
@@ -1650,13 +1697,15 @@ fn xal_t9c_rw_def_body(xs: Val, env: HashMap<String, Val>, ctx: Vec<Val>, ret_ty
         cons(true, xal_rev_append(acc, xs))
     } else {
         let e = head(xs);
-        let eenv = if ((!ret_ty.is_none()) && (xal_t9c_head(e) == "ensures")) {
+        let is_ens = (xal_t9c_head(e) == "ensures");
+        let eenv = if ((!ret_ty.is_none()) && al_truthy(&(is_ens))) {
             map_put(env, "result", ret_ty)
         } else {
             env
         };
+        let ectx = (if al_truthy(&(is_ens)) { xal_t9c_drop_guarded(vec![sym("result")], ctx) } else { ctx });
         xal_let_ok(
-            (r(xal_t9c_rw(e, eenv, ctx)))(),
+            (r(xal_t9c_rw(e, eenv, ectx)))(),
             xal_t9c_rw_def_body(tail(xs), env, ctx, ret_ty, cons(al_at(r, 0), acc))
         )
     }
@@ -1713,7 +1762,10 @@ fn xal_t9c_mask_ctx(ctx: Vec<Val>, hdr: Val) -> Vec<Val> {
             al_at(ctx, 5),
             al_at(ctx, 6),
             xal_t9c_mask_mts(tail(hdr), al_at(ctx, 7)),
-            al_at(ctx, 8)
+            al_at(ctx, 8),
+            al_at(ctx, 9),
+            al_at(ctx, 10),
+            al_at(ctx, 11)
         ]
     }
 }
@@ -1752,20 +1804,26 @@ fn xal_t9c_resolve_def(f: Val, ctx: Vec<Val>) -> XalRespair {
             None
         };
         let env = xal_t9c_param_env(nth(2, f), al_at(dctx, 5), al_at(dctx, 7), HashMap::new());
+        let gp = if (al_truthy(&(al_at(dctx, 11))) && symbolp(head(tail(f)))) {
+            xal_t9c_guarded_params(nth(2, f), al_at(dctx, 5), al_at(dctx, 7), HashMap::new())
+        } else {
+            HashMap::new()
+        };
+        let bctx = (if (gp.len() == 0) { dctx } else { xal_t9c_with_guarded(dctx, gp) });
         xal_let_ok(
             (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(nth(2, f), None), dctx)))(
                 ps2(xal_t9c_rw_params(nth(2, f), env, dctx, None)),
                 sp1b(
                     if al_truthy(&(is_ref)) {
                         xal_let_ok(
-                            (pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), dctx)))(),
+                            (pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), xal_t9c_drop_guarded(vec![sym("result")], bctx))))(),
                             cons(true, vec![sym("->"), vec![head(raw_rt), al_at(pr, 0)]])
                         )
                     } else {
                         cons(true, head(sp1))
                     }
                 ),
-                body(xal_t9c_rw_def_body(tail(sp2), env, dctx, ret_ty, None))
+                body(xal_t9c_rw_def_body(tail(sp2), env, bctx, ret_ty, None))
             ),
             cons(
                 true,
@@ -1834,7 +1892,10 @@ fn xal_t9c_check_generic(g: Vec<Val>, ctx: Vec<Val>) -> XalRespair {
         tvmap,
         sym("check"),
         al_at(ctx, 7),
-        al_at(ctx, 8)
+        al_at(ctx, 8),
+        al_at(ctx, 9),
+        HashMap::new(),
+        None
     ];
     let env = xal_t9c_param_env(al_at(g, 4), tvmap, al_at(ctx, 7), HashMap::new());
     let sig = al_at(g, 5);
@@ -1846,6 +1907,7 @@ fn xal_t9c_check_generic(g: Vec<Val>, ctx: Vec<Val>) -> XalRespair {
     xal_let_ok(
         (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_at(g, 4), None), cctx)))(
             _rp(xal_t9c_rw_params(al_at(g, 4), env, cctx, None)),
+            _rw(xal_t9c_check_generic_raw(g, tvmap, cctx)),
             _r(xal_t9c_rw_def_body(al_at(g, 6), env, cctx, ret_ty, None))
         ),
         cons(true, true)
@@ -1998,19 +2060,35 @@ fn xal_t9c_run(forms0: Val) -> XalRespair {
                                                         xal_let_ok(
                                                             (ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), cands, 64, None)))(),
                                                             {
-                                                                let out = xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None);
-                                                                let ctx = vec![
-                                                                    owners,
-                                                                    traits,
-                                                                    al_at(cr, 0),
-                                                                    al_at(cr, 2),
-                                                                    xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, HashMap::new())),
-                                                                    HashMap::new(),
-                                                                    sym("rw"),
-                                                                    mts,
-                                                                    xal_t9c_psigs(forms, mts, HashMap::new())
-                                                                ];
-                                                                xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
+                                                                let tsigs = xat9_signatures(forms, HashMap::new());
+                                                                let aerr = xat9_alias_error(tsigs);
+                                                                if al_truthy(&(aerr)) {
+                                                                    cons(None, aerr)
+                                                                } else {
+                                                                    let out = xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None);
+                                                                    let psigs = xal_t9c_psigs(forms, mts, HashMap::new());
+                                                                    let can_fold_fn = (!(decls.contains_key("functionp") ||
+                                                                        owners.contains_key("functionp") ||
+                                                                        (al_at(cr, 2)).contains_key("functionp") ||
+                                                                        psigs.contains_key("functionp") ||
+                                                                        tsigs.contains_key(sym("functionp")) ||
+                                                                        al_truthy(&(xal_t9c_macro_or_progn_defines_p(forms, "functionp")))));
+                                                                    let ctx = vec![
+                                                                        owners,
+                                                                        traits,
+                                                                        al_at(cr, 0),
+                                                                        al_at(cr, 2),
+                                                                        xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, HashMap::new())),
+                                                                        HashMap::new(),
+                                                                        sym("rw"),
+                                                                        mts,
+                                                                        psigs,
+                                                                        tsigs,
+                                                                        HashMap::new(),
+                                                                        can_fold_fn
+                                                                    ];
+                                                                    xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
+                                                                }
                                                             }
                                                         )
                                                     )

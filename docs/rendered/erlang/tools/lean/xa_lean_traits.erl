@@ -12,7 +12,7 @@
 xal_t9c_check_plain_args(Hn, Atys, Ctx) ->
     Caller = al_at(Ctx, 5),
     case maps:is_key(Hn, al_at(Ctx, 8)) of
-        true -> xal_t9c_check_psig(Hn, maps:get(Hn, al_at(Ctx, 8), nil), Atys, Caller);
+        true -> xal_t9c_check_psig(Hn, maps:get(Hn, al_at(Ctx, 8), nil), Atys, Caller, al_at(Ctx, 9));
         false -> case al_truthy(xal_t9c_operand_op_p(Hn)) of
             true -> case al_truthy(xal_t9c_some_caller_tv_p(Atys, Caller)) of
                 true -> al_cons(nil, ("Trait error: " ++ Hn ++ " takes a value of a caller type variable inside a constrained generic"));
@@ -27,30 +27,103 @@ xal_t9c_check_plain_args(Hn, Atys, Ctx) ->
 % local
 % -spec xal_t9c_operand_op_p(string()) -> boolean().
 xal_t9c_operand_op_p(Hn) ->
-    ((Hn =:= "fx+") orelse
-        (Hn =:= "fx-") orelse
-        (Hn =:= "fx*") orelse
-        (Hn =:= "fxand") orelse
-        (Hn =:= "fxor") orelse
-        (Hn =:= "fxxor") orelse
-        (Hn =:= "fxshl") orelse
-        (Hn =:= "fxshr") orelse
-        (Hn =:= "fxmulhi") orelse
-        (Hn =:= "fx=") orelse
-        (Hn =:= "fx<") orelse
-        (Hn =:= "fx>") orelse
-        (Hn =:= "fx<=") orelse
-        (Hn =:= "fx>=") orelse
-        (Hn =:= "+") orelse
-        (Hn =:= "-") orelse
-        (Hn =:= "*") orelse
-        (Hn =:= "<") orelse
-        (Hn =:= ">") orelse
-        (Hn =:= "<=") orelse
-        (Hn =:= ">=") orelse
-        (Hn =:= "cat") orelse
-        (Hn =:= "string-append") orelse
-        (Hn =:= "string-length")).
+    case (Hn =:= "fx+") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Hn =:= "fx-") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Hn =:= "fx*") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Hn =:= "fxand") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Hn =:= "fxor") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Hn =:= "fxxor") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (Hn =:= "fxshl") of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            case (Hn =:= "fxshr") of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    case (Hn =:= "fxmulhi") of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            case (Hn =:= "fx=") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (Hn =:= "fx<") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case (Hn =:= "fx>") of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case (Hn =:= "fx<=") of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            case (Hn =:= "fx>=") of
+                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                                                                                                                _ ->
+                                                                                                                    case (Hn =:= "+") of
+                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                                                                                        _ ->
+                                                                                                                            case (Hn =:= "-") of
+                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                                                                                                _ ->
+                                                                                                                                    case (Hn =:= "*") of
+                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                                                                                                                        _ ->
+                                                                                                                                            case (Hn =:= "<") of
+                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                                                                                                                                _ ->
+                                                                                                                                                    case (Hn =:= ">") of
+                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                                                                                                                        _ ->
+                                                                                                                                                            case (Hn =:= "<=") of
+                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                                                                                                                                                                _ ->
+                                                                                                                                                                    case (Hn =:= ">=") of
+                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                                                                                                                                                                        _ ->
+                                                                                                                                                                            case (Hn =:= "cat") of
+                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                                                                                                                                                                                _ ->
+                                                                                                                                                                                    case (Hn =:= "string-append") of
+                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                                                                                                                                                        _ ->
+                                                                                                                                                                                            case (Hn =:= "string-length") of
+                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                                                                                                                                                _ ->
+                                                                                                                                                                                                    xat9_numeric_op_p(Hn)
+                                                                                                                                                                                            end
+                                                                                                                                                                                    end
+                                                                                                                                                                            end
+                                                                                                                                                                    end
+                                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                            end
+                                                                                                                                    end
+                                                                                                                            end
+                                                                                                                    end
+                                                                                                            end
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% True when some type in `tys` mentions a caller type variable.
 % local
@@ -83,17 +156,17 @@ xal_t9c_ty_mentions_caller_tv_p(Ty, Caller) ->
 %% Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
 %% whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
 % local
-% -spec xal_t9c_check_psig(string(), list(any()), list(any()), #{string() => any()}) -> xal_respair().
-xal_t9c_check_psig(Hn, Ps, Atys, Caller) ->
+% -spec xal_t9c_check_psig(string(), list(any()), list(any()), #{string() => any()}, #{atom() => any()}) -> xal_respair().
+xal_t9c_check_psig(Hn, Ps, Atys, Caller, Sigs) ->
     case ((not (is_list(Ps) andalso Ps =/= [])) orelse (not (is_list(Atys) andalso Atys =/= []))) of
         true -> al_cons(true, true);
         false -> case ((not al_null(al_cdr(al_car(Ps)))) andalso
-            (not al_truthy(xal_t9c_any_ann_p(al_cdr(al_car(Ps))))) andalso
+            (not al_truthy(xal_t9c_dynamic_ann_p(xat9_expand_ann(al_cdr(al_car(Ps)), Sigs, #{})))) andalso
             al_truthy(xal_t9c_ty_mentions_caller_tv_p(al_car(Atys), Caller)) andalso
             (not ((not al_null(al_car(al_car(Ps)))) andalso
                 al_truthy(xal_t9c_ty_compat_p(al_car(al_car(Ps)), al_car(Atys)))))) of
             true -> al_cons(nil, ("Trait error: an argument to " ++ Hn ++ " of a caller type variable does not have its declared type" ++ " inside a constrained generic"));
-            false -> xal_t9c_check_psig(Hn, al_cdr(Ps), al_cdr(Atys), Caller)
+            false -> xal_t9c_check_psig(Hn, al_cdr(Ps), al_cdr(Atys), Caller, Sigs)
         end
     end.
 
@@ -145,7 +218,7 @@ xal_t9c_bind_ty(Nm, Ann, Dty, Ity, Ctx) ->
             al_truthy(xal_t9c_ty_compat_p(Dty, Ity))) of
             true -> al_cons(true, Dty);
             false -> case (al_truthy(xal_t9c_ty_mentions_caller_tv_p(Ity, al_at(Ctx, 5))) andalso
-                (not al_truthy(xal_t9c_any_ann_p(Ann)))) of
+                (not al_truthy(xal_t9c_dynamic_ann_p(xat9_expand_ann(Ann, al_at(Ctx, 9), xat9_vars(maps:keys(al_at(Ctx, 5)), #{})))))) of
                 true -> al_cons(nil, ("Trait error: typed binding " ++ string:lowercase(al_str(Nm)) ++ " declares another type than its value" ++ " of a caller type variable inside a constrained generic"));
                 false -> [true]
             end
@@ -155,18 +228,18 @@ xal_t9c_bind_ty(Nm, Ann, Dty, Ity, Ctx) ->
 %% Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
 %% `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
 % local
-% -spec xal_t9c_rw_binds(any(), #{string() => any()}, #{string() => any()}, boolean(), list(any()), list(any())) -> xal_respair().
-xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ctx, Acc) ->
+% -spec xal_t9c_rw_binds(any(), #{string() => any()}, #{string() => any()}, boolean(), list(any()), list(any()), list(any())) -> xal_respair().
+xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ictx, Cctx, Acc) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
-        true -> al_cons(true, al_vec([lists:reverse(Acc), Cur]));
+        true -> al_cons(true, al_vec([lists:reverse(Acc), Cur, Cctx]));
         false -> case (not (al_pairp(al_car(Bs)) andalso
             al_truthy(xal_proper_list_p(al_car(Bs))) andalso
             (xal_proper_list_len(al_car(Bs)) =:= 2))) of
-            true -> xal_t9c_rw_binds(al_cdr(Bs), Ienv, Cur, Seq, Ctx, al_cons(al_car(Bs), Acc));
+            true -> xal_t9c_rw_binds(al_cdr(Bs), Ienv, Cur, Seq, Ictx, Cctx, al_cons(al_car(Bs), Acc));
             false -> B = al_car(Bs),
             Bv = al_car(B),
             xal_let_ok(
-                (ir(xal_t9c_rw(al_nth(1, B), Ienv, Ctx)))(),
+                (ir(xal_t9c_rw(al_nth(1, B), Ienv, Ictx)))(),
                 begin
                     Typed = case (is_list(Bv) andalso Bv =/= []) of
                         true ->
@@ -188,7 +261,7 @@ xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ctx, Acc) ->
                         (a__sh(
                             case (Nm =:= nil orelse Nm =:= []) of
                                 true -> al_cons(true, true);
-                                false -> xal_t9c_check_shadow([Nm], Ctx)
+                                false -> xal_t9c_check_shadow([Nm], Ictx)
                             end
                         ))(ty(
                             case al_truthy(Typed) of
@@ -196,9 +269,9 @@ xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ctx, Acc) ->
                                     xal_t9c_bind_ty(
                                         Nm,
                                         al_nth(1, Bv),
-                                        xal_t9c_ty_of(al_nth(1, Bv), al_at(Ctx, 5), al_at(Ctx, 7)),
+                                        xal_t9c_ty_of(al_nth(1, Bv), al_at(Ictx, 5), al_at(Ictx, 7)),
                                         al_at(ir, 1),
-                                        Ctx
+                                        Ictx
                                     );
                                 false -> al_cons(true, al_at(ir, 1))
                             end
@@ -208,6 +281,10 @@ xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ctx, Acc) ->
                                 true -> Cur;
                                 false -> al_put(Cur, string:lowercase(al_str(Nm)), ty)
                             end,
+                            Ncctx = case (Nm =:= nil orelse Nm =:= []) of
+                                true -> Cctx;
+                                false -> xal_t9c_drop_guarded([Nm], Cctx)
+                            end,
                             xal_t9c_rw_binds(
                                 al_cdr(Bs),
                                 case al_truthy(Seq) of
@@ -216,7 +293,11 @@ xal_t9c_rw_binds(Bs, Ienv, Cur, Seq, Ctx, Acc) ->
                                 end,
                                 Ncur,
                                 Seq,
-                                Ctx,
+                                case al_truthy(Seq) of
+                                    true -> Ncctx;
+                                    false -> Ictx
+                                end,
+                                Ncctx,
                                 al_cons([Bv, al_at(ir, 0)], Acc)
                             )
                         end
@@ -251,9 +332,9 @@ xal_t9c_rw_let(E, Env, Ctx, Seq) ->
         true -> xal_t9c_rw_plain(E, xal_t9c_head(E), Env, Ctx);
         false ->
             xal_let_ok(
-                (br(xal_t9c_rw_binds(al_car(al_cdr(E)), Env, Env, Seq, Ctx, nil)))(),
+                (br(xal_t9c_rw_binds(al_car(al_cdr(E)), Env, Env, Seq, Ctx, Ctx, nil)))(),
                 xal_let_ok(
-                    (body(xal_t9c_rw_body(al_cdr(al_cdr(E)), al_at(br, 1), Ctx, nil, nil)))(),
+                    (body(xal_t9c_rw_body(al_cdr(al_cdr(E)), al_at(br, 1), al_at(br, 2), nil, nil)))(),
                     al_cons(true, al_vec([[al_car(E) | al_cons(al_at(br, 0), al_at(body, 0))], al_at(body, 1)]))
                 )
             )
@@ -267,7 +348,9 @@ xal_t9c_rw_lambda(E, Env, Ctx) ->
         true -> al_cons(true, al_vec([E, nil]));
         false ->
             Ps = al_car(al_cdr(E)),
+            Bnames = xal_t9c_binder_names(Ps, nil),
             Nenv = xal_t9c_clear_pat([Ps], Env),
+            Lctx = xal_t9c_drop_guarded(Bnames, Ctx),
             Rest = al_cdr(al_cdr(E)),
             Sp = xal_t9c_split_at(
                 Rest,
@@ -278,7 +361,7 @@ xal_t9c_rw_lambda(E, Env, Ctx) ->
                 nil
             ),
             xal_let_ok(
-                (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(Ps, nil), Ctx)))(body(xal_t9c_rw_list(al_cdr(Sp), Nenv, Ctx, nil))),
+                (a__sh(xal_t9c_check_shadow(Bnames, Ctx)))(body(xal_t9c_rw_list(al_cdr(Sp), Nenv, Lctx, nil))),
                 al_cons(true, al_vec([[al_car(E) | al_cons(Ps, xal_append_fast(al_car(Sp), body))], nil]))
             )
     end.
@@ -290,9 +373,11 @@ xal_t9c_rw_bind(E, Env, Ctx) ->
     case (not (al_pairp(al_cdr(E)) andalso al_pairp(al_cdr(al_cdr(E))))) of
         true -> xal_t9c_rw_plain(E, xal_t9c_head(E), Env, Ctx);
         false ->
+            Bnames = xal_t9c_binder_names(al_car(al_cdr(E)), nil),
             Nenv = xal_t9c_clear_pat([al_car(al_cdr(E))], Env),
+            Bctx = xal_t9c_drop_guarded(Bnames, Ctx),
             xal_let_ok(
-                (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_car(al_cdr(E)), nil), Ctx)))(pr(xal_t9c_rw(al_nth(2, E), Env, Ctx)), body(xal_t9c_rw_list(al_cdr(al_cdr(al_cdr(E))), Nenv, Ctx, nil))),
+                (a__sh(xal_t9c_check_shadow(Bnames, Ctx)))(pr(xal_t9c_rw(al_nth(2, E), Env, Ctx)), body(xal_t9c_rw_list(al_cdr(al_cdr(al_cdr(E))), Nenv, Bctx, nil))),
                 al_cons(true, al_vec([[al_car(E) | [al_car(al_cdr(E)) | al_cons(al_at(pr, 0), body)]], nil]))
             )
     end.
@@ -309,14 +394,16 @@ xal_t9c_rw_clauses(Cls, Env, Ctx, Acc) ->
             case al_null(al_at(Sp, 0)) of
                 true -> xal_t9c_rw_clauses(al_cdr(Cls), Env, Ctx, al_cons(al_car(Cls), Acc));
                 false ->
+                    Pnames = xal_t9c_pat_names([al_at(Sp, 1)], nil),
                     Nenv = xal_t9c_clear_pat([al_at(Sp, 1)], Env),
+                    Cctx = xal_t9c_drop_guarded(Pnames, Ctx),
                     xal_let_ok(
-                        (a__sh(xal_t9c_check_shadow(xal_t9c_pat_names([al_at(Sp, 1)], nil), Ctx)))(gr(
+                        (a__sh(xal_t9c_check_shadow(Pnames, Ctx)))(gr(
                             case al_truthy(al_at(Sp, 2)) of
-                                true -> xal_t9c_rw(al_at(Sp, 3), Nenv, Ctx);
+                                true -> xal_t9c_rw(al_at(Sp, 3), Nenv, Cctx);
                                 false -> al_cons(true, al_vec([nil, nil]))
                             end
-                        ), br(xal_t9c_rw_list(al_at(Sp, 4), Nenv, Ctx, nil))),
+                        ), br(xal_t9c_rw_list(al_at(Sp, 4), Nenv, Cctx, nil))),
                         xal_t9c_rw_clauses(
                             al_cdr(Cls),
                             Env,
@@ -403,10 +490,11 @@ xal_t9c_rw_cond(E, Env, Ctx) ->
     ).
 
 %% Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
-%% any such argument has an unknown type or disagrees with another receiver position.
+%% any such argument has an unknown type or disagrees with another receiver position. Accepts a bare `nil`
+%% literal as the false value once a preceding receiver established `bool`, matching the compiler.
 % local
-% -spec xal_t9c_find_receiver_ty(any(), list(any()), string(), any(), string()) -> xal_respair().
-xal_t9c_find_receiver_ty(Tps, Atys, Tvlow, Cur, Hn) ->
+% -spec xal_t9c_find_receiver_ty(any(), any(), list(any()), string(), any(), string()) -> xal_respair().
+xal_t9c_find_receiver_ty(Tps, Args, Atys, Tvlow, Cur, Hn) ->
     case ((not (is_list(Tps) andalso Tps =/= [])) orelse (Atys =:= nil orelse Atys =:= [])) of
         true -> case (Cur =:= nil orelse Cur =:= []) of
             true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": the receiver type cannot be inferred"));
@@ -416,16 +504,40 @@ xal_t9c_find_receiver_ty(Tps, Atys, Tvlow, Cur, Hn) ->
         case (not (is_atom(Pty) andalso
             (not (Pty =:= nil orelse Pty =:= [])) andalso
             (string:lowercase(al_str(Pty)) =:= Tvlow))) of
-            true -> xal_t9c_find_receiver_ty(al_cdr(Tps), al_cdr(Atys), Tvlow, Cur, Hn);
+            true ->
+                xal_t9c_find_receiver_ty(
+                    al_cdr(Tps),
+                    case (is_list(Args) andalso Args =/= []) of
+                        true -> al_cdr(Args);
+                        false -> nil
+                    end,
+                    al_cdr(Atys),
+                    Tvlow,
+                    Cur,
+                    Hn
+                );
             false ->
                 Aty = al_car(Atys),
-                case ((Aty =:= nil orelse Aty =:= []) orelse
-                    ((not is_list(Aty)) andalso (not (is_list(Aty) andalso Aty =/= [])))) of
-                    true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": the receiver type cannot be inferred"));
-                    false -> case ((not (Cur =:= nil orelse Cur =:= [])) andalso
-                        (not (xal_t9c_ty_key(Cur) =:= xal_t9c_ty_key(Aty)))) of
-                        true -> al_cons(nil, ("Trait error: inconsistent receiver types in trait method call " ++ Hn));
-                        false -> xal_t9c_find_receiver_ty(al_cdr(Tps), al_cdr(Atys), Tvlow, Aty, Hn)
+                case ((Cur =:= "bool") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_car(Args))) of
+                    true -> xal_t9c_find_receiver_ty(al_cdr(Tps), al_cdr(Args), al_cdr(Atys), Tvlow, Cur, Hn);
+                    false -> case ((Aty =:= nil orelse Aty =:= []) orelse
+                        ((not is_list(Aty)) andalso (not (is_list(Aty) andalso Aty =/= [])))) of
+                        true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": the receiver type cannot be inferred"));
+                        false -> case ((not (Cur =:= nil orelse Cur =:= [])) andalso
+                            (not (xal_t9c_ty_key(Cur) =:= xal_t9c_ty_key(Aty)))) of
+                            true -> al_cons(nil, ("Trait error: inconsistent receiver types in trait method call " ++ Hn));
+                            false -> xal_t9c_find_receiver_ty(
+                                al_cdr(Tps),
+                                case (is_list(Args) andalso Args =/= []) of
+                                    true -> al_cdr(Args);
+                                    false -> nil
+                                end,
+                                al_cdr(Atys),
+                                Tvlow,
+                                Aty,
+                                Hn
+                            )
+                        end
                     end
                 end
         end
@@ -449,6 +561,7 @@ xal_t9c_rw_trait_call(E, Hn, Env, Ctx) ->
                 (ar(xal_t9c_rw_args(al_cdr(E), Env, Ctx, nil, nil)))(rty(
                     xal_t9c_find_receiver_ty(
                         al_at(Tm, 1),
+                        al_cdr(E),
                         al_at(ar, 1),
                         string:lowercase(al_str(al_at(Trec, 1))),
                         nil,
@@ -456,23 +569,32 @@ xal_t9c_rw_trait_call(E, Hn, Env, Ctx) ->
                     )
                 )),
                 begin
+                    Tvlow = string:lowercase(al_str(al_at(Trec, 1))),
                     Rkey = xal_t9c_ty_key(rty),
-                    Rsub = al_put(#{}, string:lowercase(al_str(al_at(Trec, 1))), xal_t9c_ty_expr(rty)),
+                    Rsub = al_put(#{}, Tvlow, xal_t9c_ty_expr(rty)),
                     Rt = xal_t9c_ty_of(xal_t9c_subst(al_at(Tm, 2), Rsub), al_at(Ctx, 5), al_at(Ctx, 7)),
-                    case (is_list(rty) andalso maps:is_key(rty, al_at(Ctx, 5))) of
-                        true -> case (not al_truthy(xal_t9c_str_mem_p(Tlow, maps:get(rty, al_at(Ctx, 5), nil)))) of
-                            true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": type variable " ++ rty ++ " is not constrained by trait " ++ Tlow));
-                            false -> al_cons(true, al_vec([al_cons(al_car(E), al_at(ar, 0)), Rt]))
-                        end;
-                        false -> case (not (al_truthy(xal_t9c_concrete_ty_p(rty, al_at(Ctx, 7))) orelse
-                            al_truthy(xal_t9c_container_ty_p(rty, al_at(Ctx, 7))))) of
-                            true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn));
-                            false -> case (not maps:is_key((Tlow ++ "/" ++ Rkey), al_at(Ctx, 2))) of
-                                true -> al_cons(nil, ("Trait error: missing impl of trait " ++ Tlow ++ " for " ++ Rkey));
-                                false -> al_cons(true, al_vec([al_cons(xal_t9c_impl_name(Tlow, Rkey, Hn), al_at(ar, 0)), Rt]))
+                    xal_let_ok(
+                        (a__nr(
+                            case (al_at(Ctx, 6) =:= check) of
+                                true -> xal_t9c_check_trait_nonrecv(al_at(Tm, 1), al_at(ar, 1), Tvlow, Rsub, Ctx, Hn);
+                                false -> al_cons(true, true)
+                            end
+                        ))(),
+                        case (is_list(rty) andalso maps:is_key(rty, al_at(Ctx, 5))) of
+                            true -> case (not al_truthy(xal_t9c_str_mem_p(Tlow, maps:get(rty, al_at(Ctx, 5), nil)))) of
+                                true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn ++ ": type variable " ++ rty ++ " is not constrained by trait " ++ Tlow));
+                                false -> al_cons(true, al_vec([al_cons(al_car(E), al_at(ar, 0)), Rt]))
+                            end;
+                            false -> case (not (al_truthy(xal_t9c_concrete_ty_p(rty, al_at(Ctx, 7))) orelse
+                                al_truthy(xal_t9c_container_ty_p(rty, al_at(Ctx, 7))))) of
+                                true -> al_cons(nil, ("Trait error: unconstrained trait method call " ++ Hn));
+                                false -> case (not maps:is_key((Tlow ++ "/" ++ Rkey), al_at(Ctx, 2))) of
+                                    true -> al_cons(nil, ("Trait error: missing impl of trait " ++ Tlow ++ " for " ++ Rkey));
+                                    false -> al_cons(true, al_vec([al_cons(xal_t9c_impl_name(Tlow, Rkey, Hn), al_at(ar, 0)), Rt]))
+                                end
                             end
                         end
-                    end
+                    )
                 end
             )
         end
@@ -1429,7 +1551,7 @@ xal_t9c_check_gen_call(E, Hn, Env, Ctx) ->
                 begin
                     Tvset = xal_t9c_tvset(al_at(G, 2), #{}),
                     xal_let_ok(
-                        (sol(xal_t9c_solve(al_at(G, 4), al_at(ar, 1), Tvset, al_at(Ctx, 5), al_at(Ctx, 7), #{})))(a__ck(xal_t9c_check_sol(al_at(G, 2), sol, al_at(Ctx, 5), al_at(Ctx, 2), Hn))),
+                        (sol(xal_t9c_solve(al_at(G, 4), al_at(ar, 1), Tvset, al_at(Ctx, 5), al_at(Ctx, 7), #{})))(a__ck(xal_t9c_check_sol(al_at(G, 2), sol, al_at(Ctx, 5), al_at(Ctx, 2), Hn)), a__nv(xal_t9c_check_gen_nonvar(al_at(G, 4), al_at(ar, 1), Tvset, Ctx, Hn))),
                         begin
                             Sig = al_at(G, 5),
                             RawRt = case ((is_list(Sig) andalso Sig =/= []) andalso (al_car(Sig) =:= '->') andalso al_pairp(al_cdr(Sig))) of
@@ -1645,12 +1767,17 @@ xal_t9c_rw_def_body(Xs, Env, Ctx, RetTy, Acc) ->
         false -> case (not (is_list(Xs) andalso Xs =/= [])) of
             true -> al_cons(true, xal_rev_append(Acc, Xs));
             false -> E = al_car(Xs),
-            Eenv = case ((not (RetTy =:= nil orelse RetTy =:= [])) andalso (xal_t9c_head(E) =:= "ensures")) of
+            IsEns = (xal_t9c_head(E) =:= "ensures"),
+            Eenv = case ((not (RetTy =:= nil orelse RetTy =:= [])) andalso al_truthy(IsEns)) of
                 true -> al_put(Env, "result", RetTy);
                 false -> Env
             end,
+            Ectx = case al_truthy(IsEns) of
+                true -> xal_t9c_drop_guarded([result], Ctx);
+                false -> Ctx
+            end,
             xal_let_ok(
-                (r(xal_t9c_rw(E, Eenv, Ctx)))(),
+                (r(xal_t9c_rw(E, Eenv, Ectx)))(),
                 xal_t9c_rw_def_body(al_cdr(Xs), Env, Ctx, RetTy, al_cons(al_at(r, 0), Acc))
             )
         end
@@ -1715,7 +1842,10 @@ xal_t9c_mask_ctx(Ctx, Hdr) ->
                 al_at(Ctx, 5),
                 al_at(Ctx, 6),
                 xal_t9c_mask_mts(al_cdr(Hdr), al_at(Ctx, 7)),
-                al_at(Ctx, 8)
+                al_at(Ctx, 8),
+                al_at(Ctx, 9),
+                al_at(Ctx, 10),
+                al_at(Ctx, 11)
             ])
     end.
 
@@ -1772,17 +1902,31 @@ xal_t9c_resolve_def(F, Ctx) ->
                 false -> nil
             end,
             Env = xal_t9c_param_env(al_nth(2, F), al_at(Dctx, 5), al_at(Dctx, 7), #{}),
+            Gp = case (al_truthy(al_at(Dctx, 11)) andalso is_atom(al_car(al_cdr(F)))) of
+                true -> xal_t9c_guarded_params(al_nth(2, F), al_at(Dctx, 5), al_at(Dctx, 7), #{});
+                false -> #{}
+            end,
+            Bctx = case (al_len(Gp) =:= 0) of
+                true -> Dctx;
+                false -> xal_t9c_with_guarded(Dctx, Gp)
+            end,
             xal_let_ok(
                 (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_nth(2, F), nil), Dctx)))(ps2(xal_t9c_rw_params(al_nth(2, F), Env, Dctx, nil)), sp1b(
                     case al_truthy(IsRef) of
                         true ->
                             xal_let_ok(
-                                (pr(xal_t9c_rw(al_car(al_cdr(RawRt)), al_put(Env, "result", RetTy), Dctx)))(),
+                                (pr(
+                                    xal_t9c_rw(
+                                        al_car(al_cdr(RawRt)),
+                                        al_put(Env, "result", RetTy),
+                                        xal_t9c_drop_guarded([result], Bctx)
+                                    )
+                                ))(),
                                 [true | ['->', [al_car(RawRt), al_at(pr, 0)]]]
                             );
                         false -> al_cons(true, al_car(Sp1))
                     end
-                ), body(xal_t9c_rw_def_body(al_cdr(Sp2), Env, Dctx, RetTy, nil))),
+                ), body(xal_t9c_rw_def_body(al_cdr(Sp2), Env, Bctx, RetTy, nil))),
                 [true | [al_car(F) | [al_car(al_cdr(F)) | al_cons(ps2, xal_append_fast(sp1b, xal_append_fast(al_car(Sp2), body)))]]]
             )
     end.
@@ -1841,7 +1985,10 @@ xal_t9c_check_generic(G, Ctx) ->
         Tvmap,
         check,
         al_at(Ctx, 7),
-        al_at(Ctx, 8)
+        al_at(Ctx, 8),
+        al_at(Ctx, 9),
+        #{},
+        nil
     ]),
     Env = xal_t9c_param_env(al_at(G, 4), Tvmap, al_at(Ctx, 7), #{}),
     Sig = al_at(G, 5),
@@ -1850,7 +1997,7 @@ xal_t9c_check_generic(G, Ctx) ->
         false -> nil
     end,
     xal_let_ok(
-        (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_at(G, 4), nil), Cctx)))(a__rp(xal_t9c_rw_params(al_at(G, 4), Env, Cctx, nil)), a__r(xal_t9c_rw_def_body(al_at(G, 6), Env, Cctx, RetTy, nil))),
+        (a__sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_at(G, 4), nil), Cctx)))(a__rp(xal_t9c_rw_params(al_at(G, 4), Env, Cctx, nil)), a__rw(xal_t9c_check_generic_raw(G, Tvmap, Cctx)), a__r(xal_t9c_rw_def_body(al_at(G, 6), Env, Cctx, RetTy, nil))),
         al_cons(true, true)
     ).
 
@@ -2027,22 +2174,38 @@ xal_t9c_run(Forms0) ->
                                                         xal_let_ok(
                                                             (ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), Cands, 64, nil)))(),
                                                             begin
-                                                                Out = xal_t9c_rebuild(Forms, al_at(cr, 1), ginst, nil),
-                                                                Ctx = al_vec([
-                                                                    Owners,
-                                                                    Traits,
-                                                                    al_at(cr, 0),
-                                                                    al_at(cr, 2),
-                                                                    xal_t9c_defret_sops(maps:keys(Sops), Sops, xal_t9c_defret(Out, Mts, #{})),
-                                                                    #{},
-                                                                    rw,
-                                                                    Mts,
-                                                                    xal_t9c_psigs(Forms, Mts, #{})
-                                                                ]),
-                                                                xal_let_ok(
-                                                                    (a__c(xal_t9c_check_generics(al_at(cr, 3), Ctx)))(),
-                                                                    xal_t9c_resolve_forms(Out, Ctx, nil)
-                                                                )
+                                                                Tsigs = xat9_signatures(Forms, #{}),
+                                                                Aerr = xat9_alias_error(Tsigs),
+                                                                case al_truthy(Aerr) of
+                                                                    true -> al_cons(nil, Aerr);
+                                                                    false ->
+                                                                        Out = xal_t9c_rebuild(Forms, al_at(cr, 1), ginst, nil),
+                                                                        Psigs = xal_t9c_psigs(Forms, Mts, #{}),
+                                                                        CanFoldFn = (not (maps:is_key("functionp", decls) orelse
+                                                                maps:is_key("functionp", Owners) orelse
+                                                                maps:is_key("functionp", al_at(cr, 2)) orelse
+                                                                maps:is_key("functionp", Psigs) orelse
+                                                                maps:is_key(functionp, Tsigs) orelse
+                                                                al_truthy(xal_t9c_macro_or_progn_defines_p(Forms, "functionp")))),
+                                                                        Ctx = al_vec([
+                                                                            Owners,
+                                                                            Traits,
+                                                                            al_at(cr, 0),
+                                                                            al_at(cr, 2),
+                                                                            xal_t9c_defret_sops(maps:keys(Sops), Sops, xal_t9c_defret(Out, Mts, #{})),
+                                                                            #{},
+                                                                            rw,
+                                                                            Mts,
+                                                                            Psigs,
+                                                                            Tsigs,
+                                                                            #{},
+                                                                            CanFoldFn
+                                                                        ]),
+                                                                        xal_let_ok(
+                                                                            (a__c(xal_t9c_check_generics(al_at(cr, 3), Ctx)))(),
+                                                                            xal_t9c_resolve_forms(Out, Ctx, nil)
+                                                                        )
+                                                                end
                                                             end
                                                         )
                                                     )

@@ -2167,6 +2167,8 @@
         (xa-be-a64-emit-fma-op t d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
        ((equal opstr "l.fcmp")
         (xa-be-a64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
+       ((or (equal opstr "l.fmin") (equal opstr "l.fmax"))
+        (xa-be-a64-emit-fminmax opstr d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
        ((equal opstr "l.fence")
         (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
           (cond
@@ -2396,6 +2398,8 @@
                (->> st
                  (xa-be-a64-load-op-fpr-typed src-op "f32" tx loc-map vmap fr data-map)
                  (xa-be-a64-store-fpr d0-xloc tx fr))))
+            ((and (equal dty "f64") (xa-be-a64-f64-imm-to-fpr-p d0-xloc src-op))
+             (xa-be-a64-emit-f64-imm-to-fpr d0-xloc src-op st))
             ((equal dty "i32")
              (let ((s1 (xa-be-a64-move-op-to-xloc d0-xloc src-op loc-map vmap fr nil data-map st))
                    (dg (xa-be-a64-op-gpr-id d0-xloc)))

@@ -63,7 +63,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 function xalT9cCheckPlainArgs(hn: string, atys: readonly unknown[], ctx: readonly unknown[]): XalRespair {
   const caller = al_at(ctx, 5n);
   if ((al_at(ctx, 8n)).has(hn)) {
-    return xalT9cCheckPsig(hn, ((al_at(ctx, 8n)).get(hn) ?? null), atys, caller);
+    return xalT9cCheckPsig(hn, ((al_at(ctx, 8n)).get(hn) ?? null), atys, caller, al_at(ctx, 9n));
   } else if (al_truthy(xalT9cOperandOpP(hn))) {
     if (al_truthy(xalT9cSomeCallerTvP(atys, caller))) {
       return cons(
@@ -85,68 +85,97 @@ function xalT9cCheckPlainArgs(hn: string, atys: readonly unknown[], ctx: readonl
 // local
 function xalT9cOperandOpP(hn: string): boolean {
   return (
-    al_equal(hn, "fx+") ||
-    (
-      al_equal(hn, "fx-") ||
-      (
-        al_equal(hn, "fx*") ||
-        (
-          al_equal(hn, "fxand") ||
-          (
-            al_equal(hn, "fxor") ||
-            (
-              al_equal(hn, "fxxor") ||
-              (
-                al_equal(hn, "fxshl") ||
-                (
-                  al_equal(hn, "fxshr") ||
-                  (
-                    al_equal(hn, "fxmulhi") ||
-                    (
-                      al_equal(hn, "fx=") ||
-                      (
-                        al_equal(hn, "fx<") ||
-                        (
-                          al_equal(hn, "fx>") ||
-                          (
-                            al_equal(hn, "fx<=") ||
-                            (
-                              al_equal(hn, "fx>=") ||
-                              (
-                                al_equal(hn, "+") ||
-                                (
-                                  al_equal(hn, "-") ||
-                                  (
-                                    al_equal(hn, "*") ||
-                                    (
-                                      al_equal(hn, "<") ||
-                                      (
-                                        al_equal(hn, ">") ||
-                                        (
-                                          al_equal(hn, "<=") ||
-                                          (
-                                            al_equal(hn, ">=") ||
-                                            (al_equal(hn, "cat") || (al_equal(hn, "string-append") || al_equal(hn, "string-length")))
+    al_equal(hn, "fx+")
+      ? true
+      : (
+        al_equal(hn, "fx-")
+          ? true
+          : (
+            al_equal(hn, "fx*")
+              ? true
+              : (
+                al_equal(hn, "fxand")
+                  ? true
+                  : (
+                    al_equal(hn, "fxor")
+                      ? true
+                      : (
+                        al_equal(hn, "fxxor")
+                          ? true
+                          : (
+                            al_equal(hn, "fxshl")
+                              ? true
+                              : (
+                                al_equal(hn, "fxshr")
+                                  ? true
+                                  : (
+                                    al_equal(hn, "fxmulhi")
+                                      ? true
+                                      : (
+                                        al_equal(hn, "fx=")
+                                          ? true
+                                          : (
+                                            al_equal(hn, "fx<")
+                                              ? true
+                                              : (
+                                                al_equal(hn, "fx>")
+                                                  ? true
+                                                  : (
+                                                    al_equal(hn, "fx<=")
+                                                      ? true
+                                                      : (
+                                                        al_equal(hn, "fx>=")
+                                                          ? true
+                                                          : (
+                                                            al_equal(hn, "+")
+                                                              ? true
+                                                              : (
+                                                                al_equal(hn, "-")
+                                                                  ? true
+                                                                  : (
+                                                                    al_equal(hn, "*")
+                                                                      ? true
+                                                                      : (
+                                                                        al_equal(hn, "<")
+                                                                          ? true
+                                                                          : (
+                                                                            al_equal(hn, ">")
+                                                                              ? true
+                                                                              : (
+                                                                                al_equal(hn, "<=")
+                                                                                  ? true
+                                                                                  : (
+                                                                                    al_equal(hn, ">=")
+                                                                                      ? true
+                                                                                      : (
+                                                                                        al_equal(hn, "cat")
+                                                                                          ? true
+                                                                                          : (
+                                                                                            al_equal(hn, "string-append")
+                                                                                              ? true
+                                                                                              : (al_equal(hn, "string-length") ? true : xat9NumericOpP(hn))
+                                                                                          )
+                                                                                      )
+                                                                                  )
+                                                                              )
+                                                                          )
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
                                           )
-                                        )
                                       )
-                                    )
                                   )
-                                )
                               )
-                            )
                           )
-                        )
                       )
-                    )
                   )
-                )
               )
-            )
           )
-        )
       )
-    )
   );
 }
 
@@ -182,11 +211,11 @@ function xalT9cTyMentionsCallerTvP(ty: unknown, caller: ReadonlyMap<string, unkn
  * whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
  */
 // local
-function xalT9cCheckPsig(hn: string, ps: readonly unknown[], atys: readonly unknown[], caller: ReadonlyMap<string, unknown>): XalRespair {
+function xalT9cCheckPsig(hn: string, ps: readonly unknown[], atys: readonly unknown[], caller: ReadonlyMap<string, unknown>, sigs: ReadonlyMap<string, unknown>): XalRespair {
   if (((!pairp(ps)) || (!pairp(atys)))) {
     return cons(true, true);
   } else if (((!(tail(head(ps)) === null)) &&
-    (!al_truthy(xalT9cAnyAnnP(tail(head(ps))))) &&
+    (!(al_truthy(xalT9cDynamicAnnP(xat9ExpandAnn(tail(head(ps)), sigs, new Map()))))) &&
     al_truthy(xalT9cTyMentionsCallerTvP(head(atys), caller)) &&
     (!((!(head(head(ps)) === null)) && al_truthy(xalT9cTyCompatP(head(head(ps)), head(atys))))))) {
     return cons(
@@ -194,7 +223,7 @@ function xalT9cCheckPsig(hn: string, ps: readonly unknown[], atys: readonly unkn
       ("Trait error: an argument to " + hn + " of a caller type variable does not have its declared type" + " inside a constrained generic")
     );
   } else {
-    return xalT9cCheckPsig(hn, tail(ps), tail(atys), caller);
+    return xalT9cCheckPsig(hn, tail(ps), tail(atys), caller, sigs);
   }
 }
 
@@ -243,7 +272,8 @@ function xalT9cBindTy(nm: unknown, ann: unknown, dty: unknown, ity: unknown, ctx
     return cons(true, dty);
   } else if (((!(dty === null)) && (!(ity === null)) && al_truthy(xalT9cTyCompatP(dty, ity)))) {
     return cons(true, dty);
-  } else if ((al_truthy(xalT9cTyMentionsCallerTvP(ity, al_at(ctx, 5n))) && (!al_truthy(xalT9cAnyAnnP(ann))))) {
+  } else if ((al_truthy(xalT9cTyMentionsCallerTvP(ity, al_at(ctx, 5n))) &&
+    (!(al_truthy(xalT9cDynamicAnnP(xat9ExpandAnn(ann, al_at(ctx, 9n), xat9Vars(mapKeys(al_at(ctx, 5n)), new Map())))))))) {
     return cons(
       null,
       ("Trait error: typed binding " + stringDowncase(al_str(nm)) + " declares another type than its value" + " of a caller type variable inside a constrained generic")
@@ -258,16 +288,16 @@ function xalT9cBindTy(nm: unknown, ann: unknown, dty: unknown, ity: unknown, ctx
  * `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
  */
 // local
-function xalT9cRwBinds(bs: unknown, ienv: ReadonlyMap<string, unknown>, cur: ReadonlyMap<string, unknown>, seq: boolean, ctx: readonly unknown[], acc: readonly unknown[]): XalRespair {
+function xalT9cRwBinds(bs: unknown, ienv: ReadonlyMap<string, unknown>, cur: ReadonlyMap<string, unknown>, seq: boolean, ictx: readonly unknown[], cctx: readonly unknown[], acc: readonly unknown[]): XalRespair {
   if ((!pairp(bs))) {
-    return cons(true, [reverse(acc), cur]);
+    return cons(true, [reverse(acc), cur, cctx]);
   } else if ((!(pairp(head(bs)) && al_truthy(xalProperListP(head(bs))) && (xalProperListLen(head(bs)) === 2n)))) {
-    return xalT9cRwBinds(tail(bs), ienv, cur, seq, ctx, cons(head(bs), acc));
+    return xalT9cRwBinds(tail(bs), ienv, cur, seq, ictx, cctx, cons(head(bs), acc));
   } else {
     const b = head(bs);
     const bv = head(b);
     return xalLetOk(
-      (ir(xalT9cRw(nth(1n, b), ienv, ctx)))(),
+      (ir(xalT9cRw(nth(1n, b), ienv, ictx)))(),
       (() => {
         const typed = (
           pairp(bv)
@@ -283,18 +313,19 @@ function xalT9cRwBinds(bs: unknown, ienv: ReadonlyMap<string, unknown>, cur: Rea
         );
         const nm = (al_truthy(typed) ? head(bv) : ((symbolp(bv) && (!(bv === null))) ? bv : null));
         return xalLetOk(
-          (_sh(((nm === null) ? cons(true, true) : xalT9cCheckShadow([nm], ctx))))(
+          (_sh(((nm === null) ? cons(true, true) : xalT9cCheckShadow([nm], ictx))))(
             ty(
               (
                 al_truthy(typed)
-                  ? xalT9cBindTy(nm, nth(1n, bv), xalT9cTyOf(nth(1n, bv), al_at(ctx, 5n), al_at(ctx, 7n)), al_at(ir, 1n), ctx)
+                  ? xalT9cBindTy(nm, nth(1n, bv), xalT9cTyOf(nth(1n, bv), al_at(ictx, 5n), al_at(ictx, 7n)), al_at(ir, 1n), ictx)
                   : cons(true, al_at(ir, 1n))
               )
             )
           ),
           (() => {
             const ncur = ((nm === null) ? cur : mapPut(cur, stringDowncase(al_str(nm)), ty));
-            return xalT9cRwBinds(tail(bs), (al_truthy(seq) ? ncur : ienv), ncur, seq, ctx, cons([bv, al_at(ir, 0n)], acc));
+            const ncctx = ((nm === null) ? cctx : xalT9cDropGuarded([nm], cctx));
+            return xalT9cRwBinds(tail(bs), (al_truthy(seq) ? ncur : ienv), ncur, seq, (al_truthy(seq) ? ncctx : ictx), ncctx, cons([bv, al_at(ir, 0n)], acc));
           })()
         );
       })()
@@ -330,9 +361,9 @@ function xalT9cRwLet(e: unknown, env: ReadonlyMap<string, unknown>, ctx: readonl
     return xalT9cRwPlain(e, xalT9cHead(e), env, ctx);
   } else {
     return xalLetOk(
-      (br(xalT9cRwBinds(head(tail(e)), env, env, seq, ctx, null)))(),
+      (br(xalT9cRwBinds(head(tail(e)), env, env, seq, ctx, ctx, null)))(),
       xalLetOk(
-        (body(xalT9cRwBody(tail(tail(e)), al_at(br, 1n), ctx, null, null)))(),
+        (body(xalT9cRwBody(tail(tail(e)), al_at(br, 1n), al_at(br, 2n), null, null)))(),
         cons(true, [cons(head(e), cons(al_at(br, 0n), al_at(body, 0n))), al_at(body, 1n)])
       )
     );
@@ -346,11 +377,13 @@ function xalT9cRwLambda(e: unknown, env: ReadonlyMap<string, unknown>, ctx: read
     return cons(true, [e, null]);
   } else {
     const ps = head(tail(e));
+    const bnames = xalT9cBinderNames(ps, null);
     const nenv = xalT9cClearPat([ps], env);
+    const lctx = xalT9cDropGuarded(bnames, ctx);
     const rest = tail(tail(e));
     const sp = xalT9cSplitAt(rest, ((pairp(rest) && al_eq(head(rest), sym("->"))) ? 2n : 0n), null);
     return xalLetOk(
-      (_sh(xalT9cCheckShadow(xalT9cBinderNames(ps, null), ctx)))(body(xalT9cRwList(tail(sp), nenv, ctx, null))),
+      (_sh(xalT9cCheckShadow(bnames, ctx)))(body(xalT9cRwList(tail(sp), nenv, lctx, null))),
       cons(true, [cons(head(e), cons(ps, xalAppendFast(head(sp), body))), null])
     );
   }
@@ -362,11 +395,13 @@ function xalT9cRwBind(e: unknown, env: ReadonlyMap<string, unknown>, ctx: readon
   if ((!(pairp(tail(e)) && pairp(tail(tail(e)))))) {
     return xalT9cRwPlain(e, xalT9cHead(e), env, ctx);
   } else {
+    const bnames = xalT9cBinderNames(head(tail(e)), null);
     const nenv = xalT9cClearPat([head(tail(e))], env);
+    const bctx = xalT9cDropGuarded(bnames, ctx);
     return xalLetOk(
-      (_sh(xalT9cCheckShadow(xalT9cBinderNames(head(tail(e)), null), ctx)))(
+      (_sh(xalT9cCheckShadow(bnames, ctx)))(
         pr(xalT9cRw(nth(2n, e), env, ctx)),
-        body(xalT9cRwList(tail(tail(tail(e))), nenv, ctx, null))
+        body(xalT9cRwList(tail(tail(tail(e))), nenv, bctx, null))
       ),
       cons(true, [cons(head(e), cons(head(tail(e)), cons(al_at(pr, 0n), body))), null])
     );
@@ -385,11 +420,13 @@ function xalT9cRwClauses(cls: unknown, env: ReadonlyMap<string, unknown>, ctx: r
     if ((al_at(sp, 0n) === null)) {
       return xalT9cRwClauses(tail(cls), env, ctx, cons(head(cls), acc));
     } else {
+      const pnames = xalT9cPatNames([al_at(sp, 1n)], null);
       const nenv = xalT9cClearPat([al_at(sp, 1n)], env);
+      const cctx = xalT9cDropGuarded(pnames, ctx);
       return xalLetOk(
-        (_sh(xalT9cCheckShadow(xalT9cPatNames([al_at(sp, 1n)], null), ctx)))(
-          gr((al_truthy(al_at(sp, 2n)) ? xalT9cRw(al_at(sp, 3n), nenv, ctx) : cons(true, [null, null]))),
-          br(xalT9cRwList(al_at(sp, 4n), nenv, ctx, null))
+        (_sh(xalT9cCheckShadow(pnames, ctx)))(
+          gr((al_truthy(al_at(sp, 2n)) ? xalT9cRw(al_at(sp, 3n), nenv, cctx) : cons(true, [null, null]))),
+          br(xalT9cRwList(al_at(sp, 4n), nenv, cctx, null))
         ),
         xalT9cRwClauses(tail(cls), env, ctx, cons(
           (
@@ -472,10 +509,11 @@ function xalT9cRwCond(e: unknown, env: ReadonlyMap<string, unknown>, ctx: readon
 
 /**
  * Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
- * any such argument has an unknown type or disagrees with another receiver position.
+ * any such argument has an unknown type or disagrees with another receiver position. Accepts a bare `nil`
+ * literal as the false value once a preceding receiver established `bool`, matching the compiler.
  */
 // local
-function xalT9cFindReceiverTy(tps: unknown, atys: readonly unknown[], tvlow: string, cur: unknown, hn: string): XalRespair {
+function xalT9cFindReceiverTy(tps: unknown, args: unknown, atys: readonly unknown[], tvlow: string, cur: unknown, hn: string): XalRespair {
   if (((!pairp(tps)) || (atys === null))) {
     if ((cur === null)) {
       return cons(
@@ -488,10 +526,12 @@ function xalT9cFindReceiverTy(tps: unknown, atys: readonly unknown[], tvlow: str
   } else {
     const pty = nth(1n, head(tps));
     if ((!(symbolp(pty) && (!(pty === null)) && al_equal(stringDowncase(al_str(pty)), tvlow)))) {
-      return xalT9cFindReceiverTy(tail(tps), tail(atys), tvlow, cur, hn);
+      return xalT9cFindReceiverTy(tail(tps), (pairp(args) ? tail(args) : null), tail(atys), tvlow, cur, hn);
     } else {
       const aty = head(atys);
-      if (((aty === null) || ((!stringp(aty)) && (!pairp(aty))))) {
+      if ((al_equal(cur, "bool") && pairp(args) && (head(args) === null))) {
+        return xalT9cFindReceiverTy(tail(tps), tail(args), tail(atys), tvlow, cur, hn);
+      } else if (((aty === null) || ((!stringp(aty)) && (!pairp(aty))))) {
         return cons(
           null,
           ("Trait error: unconstrained trait method call " + hn + ": the receiver type cannot be inferred")
@@ -499,7 +539,7 @@ function xalT9cFindReceiverTy(tps: unknown, atys: readonly unknown[], tvlow: str
       } else if (((!(cur === null)) && (!(al_equal(xalT9cTyKey(cur), xalT9cTyKey(aty)))))) {
         return cons(null, ("Trait error: inconsistent receiver types in trait method call " + hn));
       } else {
-        return xalT9cFindReceiverTy(tail(tps), tail(atys), tvlow, aty, hn);
+        return xalT9cFindReceiverTy(tail(tps), (pairp(args) ? tail(args) : null), tail(atys), tvlow, aty, hn);
       }
     }
   }
@@ -525,28 +565,30 @@ function xalT9cRwTraitCall(e: unknown, hn: string, env: ReadonlyMap<string, unkn
     return cons(null, ("Trait error: trait method " + hn + " has no receiver argument"));
   } else {
     return xalLetOk(
-      (ar(xalT9cRwArgs(tail(e), env, ctx, null, null)))(rty(xalT9cFindReceiverTy(al_at(tm, 1n), al_at(ar, 1n), stringDowncase(al_str(al_at(trec, 1n))), null, hn))),
+      (ar(xalT9cRwArgs(tail(e), env, ctx, null, null)))(rty(xalT9cFindReceiverTy(al_at(tm, 1n), tail(e), al_at(ar, 1n), stringDowncase(al_str(al_at(trec, 1n))), null, hn))),
       (() => {
+        const tvlow = stringDowncase(al_str(al_at(trec, 1n)));
         const rkey = xalT9cTyKey(rty);
-        const rsub = mapPut(new Map(), stringDowncase(al_str(al_at(trec, 1n))), xalT9cTyExpr(rty));
+        const rsub = mapPut(new Map(), tvlow, xalT9cTyExpr(rty));
         const rt = xalT9cTyOf(xalT9cSubst(al_at(tm, 2n), rsub), al_at(ctx, 5n), al_at(ctx, 7n));
-        if ((stringp(rty) && (al_at(ctx, 5n)).has(rty))) {
-          if ((!(al_truthy(xalT9cStrMemP(tlow, ((al_at(ctx, 5n)).get(rty) ?? null)))))) {
-            return cons(
-              null,
-              ("Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
-            );
-          } else {
-            return cons(true, [cons(head(e), al_at(ar, 0n)), rt]);
-          }
-        } else if ((!(al_truthy(xalT9cConcreteTyP(rty, al_at(ctx, 7n))) ||
-          al_truthy(xalT9cContainerTyP(rty, al_at(ctx, 7n)))))) {
-          return cons(null, ("Trait error: unconstrained trait method call " + hn));
-        } else if ((!(al_at(ctx, 2n)).has((tlow + "/" + rkey)))) {
-          return cons(null, ("Trait error: missing impl of trait " + tlow + " for " + rkey));
-        } else {
-          return cons(true, [cons(xalT9cImplName(tlow, rkey, hn), al_at(ar, 0n)), rt]);
-        }
+        return xalLetOk(
+          (_nr(
+            (
+              al_eq(al_at(ctx, 6n), sym("check"))
+                ? xalT9cCheckTraitNonrecv(al_at(tm, 1n), al_at(ar, 1n), tvlow, rsub, ctx, hn)
+                : cons(true, true)
+            )
+          ))(),
+          ((stringp(rty) && (al_at(ctx, 5n)).has(rty)) ? (
+            (!(al_truthy(xalT9cStrMemP(tlow, ((al_at(ctx, 5n)).get(rty) ?? null)))))
+              ? cons(
+                null,
+                ("Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
+              )
+              : cons(true, [cons(head(e), al_at(ar, 0n)), rt])
+          ) : ((!(al_truthy(xalT9cConcreteTyP(rty, al_at(ctx, 7n))) ||
+            al_truthy(xalT9cContainerTyP(rty, al_at(ctx, 7n))))) ? cons(null, ("Trait error: unconstrained trait method call " + hn)) : ((!(al_at(ctx, 2n)).has((tlow + "/" + rkey))) ? cons(null, ("Trait error: missing impl of trait " + tlow + " for " + rkey)) : cons(true, [cons(xalT9cImplName(tlow, rkey, hn), al_at(ar, 0n)), rt]))))
+        );
       })()
     );
   }
@@ -1539,7 +1581,10 @@ function xalT9cCheckGenCall(e: unknown, hn: string, env: ReadonlyMap<string, unk
       (() => {
         const tvset = xalT9cTvset(al_at(g, 2n), new Map());
         return xalLetOk(
-          (sol(xalT9cSolve(al_at(g, 4n), al_at(ar, 1n), tvset, al_at(ctx, 5n), al_at(ctx, 7n), new Map())))(_ck(xalT9cCheckSol(al_at(g, 2n), sol, al_at(ctx, 5n), al_at(ctx, 2n), hn))),
+          (sol(xalT9cSolve(al_at(g, 4n), al_at(ar, 1n), tvset, al_at(ctx, 5n), al_at(ctx, 7n), new Map())))(
+            _ck(xalT9cCheckSol(al_at(g, 2n), sol, al_at(ctx, 5n), al_at(ctx, 2n), hn)),
+            _nv(xalT9cCheckGenNonvar(al_at(g, 4n), al_at(ar, 1n), tvset, ctx, hn))
+          ),
           (() => {
             const sig = al_at(g, 5n);
             const rawRt = ((pairp(sig) && al_eq(head(sig), sym("->")) && pairp(tail(sig))) ? head(tail(sig)) : null);
@@ -1724,13 +1769,11 @@ function xalT9cRwDefBody(xs: unknown, env: ReadonlyMap<string, unknown>, ctx: re
     return cons(true, xalRevAppend(acc, xs));
   } else {
     const e = head(xs);
-    const eenv = (
-      ((!(retTy === null)) && al_equal(xalT9cHead(e), "ensures"))
-        ? mapPut(env, "result", retTy)
-        : env
-    );
+    const isEns = al_equal(xalT9cHead(e), "ensures");
+    const eenv = (((!(retTy === null)) && al_truthy(isEns)) ? mapPut(env, "result", retTy) : env);
+    const ectx = (al_truthy(isEns) ? xalT9cDropGuarded([sym("result")], ctx) : ctx);
     return xalLetOk(
-      (r(xalT9cRw(e, eenv, ctx)))(),
+      (r(xalT9cRw(e, eenv, ectx)))(),
       xalT9cRwDefBody(tail(xs), env, ctx, retTy, cons(al_at(r, 0n), acc))
     );
   }
@@ -1786,7 +1829,10 @@ function xalT9cMaskCtx(ctx: readonly unknown[], hdr: unknown): readonly unknown[
       al_at(ctx, 5n),
       al_at(ctx, 6n),
       xalT9cMaskMts(tail(hdr), al_at(ctx, 7n)),
-      al_at(ctx, 8n)
+      al_at(ctx, 8n),
+      al_at(ctx, 9n),
+      al_at(ctx, 10n),
+      al_at(ctx, 11n)
     ];
   }
 }
@@ -1825,6 +1871,12 @@ function xalT9cResolveDef(f: unknown, ctx: readonly unknown[]): XalRespair {
         : null
     );
     const env = xalT9cParamEnv(nth(2n, f), al_at(dctx, 5n), al_at(dctx, 7n), new Map());
+    const gp = (
+      (al_truthy(al_at(dctx, 11n)) && symbolp(head(tail(f))))
+        ? xalT9cGuardedParams(nth(2n, f), al_at(dctx, 5n), al_at(dctx, 7n), new Map())
+        : new Map()
+    );
+    const bctx = ((al_len(gp) === 0n) ? dctx : xalT9cWithGuarded(dctx, gp));
     return xalLetOk(
       (_sh(xalT9cCheckShadow(xalT9cBinderNames(nth(2n, f), null), dctx)))(
         ps2(xalT9cRwParams(nth(2n, f), env, dctx, null)),
@@ -1832,13 +1884,13 @@ function xalT9cResolveDef(f: unknown, ctx: readonly unknown[]): XalRespair {
           (
             al_truthy(isRef)
               ? xalLetOk(
-                (pr(xalT9cRw(head(tail(rawRt)), mapPut(env, "result", retTy), dctx)))(),
+                (pr(xalT9cRw(head(tail(rawRt)), mapPut(env, "result", retTy), xalT9cDropGuarded([sym("result")], bctx))))(),
                 cons(true, [sym("->"), [head(rawRt), al_at(pr, 0n)]])
               )
               : cons(true, head(sp1))
           )
         ),
-        body(xalT9cRwDefBody(tail(sp2), env, dctx, retTy, null))
+        body(xalT9cRwDefBody(tail(sp2), env, bctx, retTy, null))
       ),
       cons(
         true,
@@ -1909,7 +1961,10 @@ function xalT9cCheckGeneric(g: readonly unknown[], ctx: readonly unknown[]): Xal
     tvmap,
     sym("check"),
     al_at(ctx, 7n),
-    al_at(ctx, 8n)
+    al_at(ctx, 8n),
+    al_at(ctx, 9n),
+    new Map(),
+    null
   ];
   const env = xalT9cParamEnv(al_at(g, 4n), tvmap, al_at(ctx, 7n), new Map());
   const sig = al_at(g, 5n);
@@ -1921,6 +1976,7 @@ function xalT9cCheckGeneric(g: readonly unknown[], ctx: readonly unknown[]): Xal
   return xalLetOk(
     (_sh(xalT9cCheckShadow(xalT9cBinderNames(al_at(g, 4n), null), cctx)))(
       _rp(xalT9cRwParams(al_at(g, 4n), env, cctx, null)),
+      _rw(xalT9cCheckGenericRaw(g, tvmap, cctx)),
       _r(xalT9cRwDefBody(al_at(g, 6n), env, cctx, retTy, null))
     ),
     cons(true, true)
@@ -2077,19 +2133,35 @@ function xalT9cRun(forms0: unknown): XalRespair {
                             xalLetOk(
                               (ginst(xalT9cExpandAll(al_at(cr, 3n), al_at(cr, 0n), cands, 64n, null)))(),
                               (() => {
-                                const out = xalT9cRebuild(forms, al_at(cr, 1n), ginst, null);
-                                const ctx = [
-                                  owners,
-                                  traits,
-                                  al_at(cr, 0n),
-                                  al_at(cr, 2n),
-                                  xalT9cDefretSops(mapKeys(sops), sops, xalT9cDefret(out, mts, new Map())),
-                                  new Map(),
-                                  sym("rw"),
-                                  mts,
-                                  xalT9cPsigs(forms, mts, new Map())
-                                ];
-                                return xalLetOk((_c(xalT9cCheckGenerics(al_at(cr, 3n), ctx)))(), xalT9cResolveForms(out, ctx, null));
+                                const tsigs = xat9Signatures(forms, new Map());
+                                const aerr = xat9AliasError(tsigs);
+                                if (al_truthy(aerr)) {
+                                  return cons(null, aerr);
+                                } else {
+                                  const out = xalT9cRebuild(forms, al_at(cr, 1n), ginst, null);
+                                  const psigs = xalT9cPsigs(forms, mts, new Map());
+                                  const canFoldFn = al_bool((!(decls.has("functionp") ||
+                                    owners.has("functionp") ||
+                                    (al_at(cr, 2n)).has("functionp") ||
+                                    psigs.has("functionp") ||
+                                    tsigs.has(sym("functionp")) ||
+                                    al_truthy(xalT9cMacroOrPrognDefinesP(forms, "functionp")))));
+                                  const ctx = [
+                                    owners,
+                                    traits,
+                                    al_at(cr, 0n),
+                                    al_at(cr, 2n),
+                                    xalT9cDefretSops(mapKeys(sops), sops, xalT9cDefret(out, mts, new Map())),
+                                    new Map(),
+                                    sym("rw"),
+                                    mts,
+                                    psigs,
+                                    tsigs,
+                                    new Map(),
+                                    canFoldFn
+                                  ];
+                                  return xalLetOk((_c(xalT9cCheckGenerics(al_at(cr, 3n), ctx)))(), xalT9cResolveForms(out, ctx, null));
+                                }
                               })()
                             )
                           );

@@ -543,7 +543,7 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 		__th_19,
 	)
 	__th_21 := xavGenRrOps(
-		[]any{152, 153, 154, 156, 158, 159, 160, 179, 181, 192, 193, 194, 195},
+		[]any{152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195},
 		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
 		__th_20,
 	)

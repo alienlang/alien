@@ -1,0 +1,96 @@
+;;; tests/exp_math_pure_review_test.aln -- exp.ml.math_pure adversarial-review regressions: the gelu-tanh underflow
+;;; cliff and constant tails, the silu subnormal tail, pow on near-1 bases with large |y|, the documented gelu-exact
+;;; bound and signaling-NaN quieting. Expected values are the correctly rounded results (113-bit reference).
+;;; Pure: runs with --strict-types --caps none; main returns its marker.
+(import exp.ml.math_pure :as mp)
+
+;; Monotone integer key of a non-NaN double (bit pattern, mirrored for negatives; both zeros map to 0).
+(def- okey ((x f64)) -> int
+  (let ((b (f64->bits x)))
+    (if (< b 9223372036854775808) b (- 9223372036854775808 b))))
+
+;; Number of representable doubles between a and b.
+(def- steps ((a f64) (b f64)) -> int
+  (let ((d (- (okey a) (okey b))))
+    (if (< d 0) (- 0 d) d)))
+
+;; Checks that got lies within k representable steps of the double with bit pattern want (same sign).
+(def- near ((name str) (got f64) (want int) (k i64)) -> bool
+  (let ((d (steps got (bits->f64 want))))
+    (if (and (f64= got got) (<= d k) (equal (f64< got 0.0) (f64< (bits->f64 want) 0.0)))
+      t
+      (error (cat name ": got " (str got) ", " (str d) " steps from " (str (bits->f64 want)))))))
+
+;; Checks an exact bit pattern (signed zeros and NaN payloads included).
+(def- same-bits ((name str) (got f64) (want int)) -> bool
+  (if (equal (f64->bits got) want)
+    t
+    (error (cat name ": bits " (str (f64->bits got)) ", want " (str want)))))
+
+;; gelu-tanh no longer flushes x in [-21.6, -21) to -0.0 (the old cutoff was 9e15 ULP wrong at -21.13).
+(def- gelu-tanh-cliff () -> bool
+  (and (near "gelu-tanh(-21)" (mp/gelu-tanh -21.0) 9338716981483694412 1)
+       (near "gelu-tanh(-21.134161470094426)" (mp/gelu-tanh -21.134161470094426) 9254897028808389372 1)
+       (near "gelu-tanh(-21.3)" (mp/gelu-tanh -21.3) 9223372062425353957 1)
+       (near "gelu-tanh(-21.5)" (mp/gelu-tanh -21.5) 9223372036854775865 1)
+       (same-bits "gelu-tanh(-21.6)" (mp/gelu-tanh -21.6) 9223372036854775808)))
+
+;; gelu-tanh carries the low parts of 2 sqrt(2/pi) and 0.044715 (78.7 ULP at -21 - 2^-50 before).
+(def- gelu-tanh-tails () -> bool
+  (and (near "gelu-tanh(-4)" (mp/gelu-tanh -4.0) 13768183697358314812 1)
+       (near "gelu-tanh(-6)" (mp/gelu-tanh -6.0) 13679458329052011111 1)
+       (near "gelu-tanh(-10)" (mp/gelu-tanh -10.0) 13277874558593421290 1)
+       (near "gelu-tanh(-19.5)" (mp/gelu-tanh -19.5) 10209920735602641671 1)
+       (near "gelu-tanh(-20.999999999999996)" (mp/gelu-tanh -20.999999999999996) 9338716981483696887 1)))
+
+;; silu rounds x e^x once in its subnormal tail (373 ULP and a premature -0.0 before).
+(def- silu-tail () -> bool
+  (and (near "silu(-745.1328980514296)" (mp/silu -745.1328980514296) 9223372036854776181 1)
+       (near "silu(-745.1332191019412)" (mp/silu -745.1332191019412) 9223372036854776181 1)
+       (near "silu(-746)" (mp/silu -746.0) 9223372036854775965 1)
+       (near "silu(-750)" (mp/silu -750.0) 9223372036854775811 1)
+       (near "silu(-720)" (mp/silu -720.0) 9223401652477518694 1)))
+
+;; pow on a base in the widest log bucket with |y ln x| near 709 (0.72 ULP before the degree-9 refit).
+(def- pow-near-one () -> bool
+  (same-bits "pow(1.0078000005081293, 91251.47091439749)" (mp/pow 1.0078000005081293 91251.470914397491)
+    9213593174447348736))
+
+;; gelu-exact stays inside its documented bound in the erfcx rational range.
+(def- gelu-exact-bound () -> bool
+  (and (near "gelu-exact(-1.8632210064714645)" (mp/gelu-exact -1.8632210064714645) 13811914819412130735 7)
+       (near "gelu-exact(-2.500731616619429)" (mp/gelu-exact -2.5007316166194289) 13803458878578005912 7)
+       (near "gelu-exact(-4.9436522210536875)" (mp/gelu-exact -4.9436522210536875) 13744928735745141702 7)))
+
+;; Every unary function returns a signaling NaN quieted (payload and sign kept).
+(def- snan-unary ((s f64) (q int) (tag str)) -> bool
+  (and (same-bits (cat "exp " tag) (mp/exp s) q) (same-bits (cat "exp2 " tag) (mp/exp2 s) q)
+       (same-bits (cat "tanh " tag) (mp/tanh s) q) (same-bits (cat "erf " tag) (mp/erf s) q)
+       (same-bits (cat "rsqrt " tag) (mp/rsqrt s) q) (same-bits (cat "sigmoid " tag) (mp/sigmoid s) q)
+       (same-bits (cat "silu " tag) (mp/silu s) q) (same-bits (cat "gelu-exact " tag) (mp/gelu-exact s) q)
+       (same-bits (cat "gelu-tanh " tag) (mp/gelu-tanh s) q)))
+
+;; activation-apply quiets a signaling NaN in every arm, bit-identical to the activation-apply-n lane.
+(def- snan-act ((act mp/Activation) (s f64) (q int) (tag str)) -> bool
+  (let ((v (mp/activation-apply-n act (f64-vec-set (f64-vec-make 2 1.0) 0 s))))
+    (and (same-bits (cat tag " activation-apply") (mp/activation-apply act s) q)
+         (same-bits (cat tag " activation-apply-n") (f64-vec-ref v 0) q))))
+
+;; Signaling NaNs: quieted results everywhere, and pow follows glibc (sNaN beats pow(x, 0) = pow(1, y) = 1).
+(def- snan-all () -> bool
+  (let ((sp (bits->f64 9218868437227405313))
+        (sn (bits->f64 18442240474082181121))
+        (qp 9221120237041090561)
+        (qnan (f64/ 0.0 0.0)))
+    (and (snan-unary sp qp "+sNaN") (snan-unary sn 18444492273895866369 "-sNaN")
+         (snan-act 'identity sp qp "identity") (snan-act 'relu sp qp "relu") (snan-act 'sigmoid sp qp "sigmoid")
+         (snan-act 'tanh sp qp "tanh") (snan-act 'silu sp qp "silu") (snan-act 'gelu sp qp "gelu")
+         (snan-act 'gelu-tanh sp qp "gelu-tanh")
+         (not (f64= (mp/pow 1.0 sp) (mp/pow 1.0 sp))) (not (f64= (mp/pow sp 0.0) (mp/pow sp 0.0)))
+         (not (f64= (mp/pow sp -0.0) (mp/pow sp -0.0))) (f64= (mp/pow qnan 0.0) 1.0) (f64= (mp/pow 1.0 qnan) 1.0))))
+
+;; Runs every group and returns the marker.
+(def main () -> str
+  (if (and (gelu-tanh-cliff) (gelu-tanh-tails) (silu-tail) (pow-near-one) (gelu-exact-bound) (snan-all))
+    "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED"
+    "FAIL math_pure review"))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -774,7 +774,7 @@ pub fn xa_be_a64_ccsw_cold_callee_p(lbl: Val) -> Val {
 /// True if `ins` reads NZCV flags.
 pub fn xa_be_a64_ccsw_reads_flags_p(ins: Val) -> Val {
     let __xar_case_k = head(ins);
-    if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ccmp-i") {
+    if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("fcsel-d") {
         true
     } else {
         None
@@ -2376,8 +2376,13 @@ fn xa_be_a64_fn_has_vol_p(blks: Val, i: Val, n: Val) -> Val {
 /// spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
 /// allocator does neither.
 pub fn xa_be_a64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val) -> Val {
+    xa_be_a64_ra_remat_nhr(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None)
+}
+
+/// `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
+pub fn xa_be_a64_ra_remat_nhr(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, nhr_m: Val) -> Val {
     let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
-    let mir0 = xa_be_a64_build_mir_with_scan(air_fn, target, fn_lbl_map);
+    let mir0 = xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m);
     let ra0 = if al_truthy(&(fast_ra_p)) {
         xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
     } else {
@@ -2391,7 +2396,7 @@ pub fn xa_be_a64_ra_remat(air_fn0: Val, fast_ra_p: Val, check_p: Val, target: Va
     if fn1.is_none() {
         vec![air_fn, mir0, ra0]
     } else {
-        let mir1 = xa_be_a64_build_mir_with_scan(fn1, target, fn_lbl_map);
+        let mir1 = xa_be_a64_build_mir_with_scan_nhr(fn1, target, fn_lbl_map, nhr_m);
         let ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p);
         if al_truthy(&(xa_air_ra_remat_better_p(ra0, ra1))) {
             vec![fn1, mir1, ra1]
@@ -2436,10 +2441,32 @@ pub fn xa_be_a64_remat_selftest() -> Val {
     ]
 }
 
-/// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
-/// RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
+/// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and an optional module `sv-m`.
 pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val) -> Val {
-    let rm = xa_be_a64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map);
+    xa_be_a64_compile_fn_with_tgt_sv_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None)
+}
+
+/// `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
+/// `xa-be-a64-nhr-resolve`); runtime stubs tagged `a64-aead-hw` take their hand-written AESE/PMULL leaf body.
+pub fn xa_be_a64_compile_fn_with_tgt_sv_nhr(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val) -> Val {
+    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw"))) {
+        let fname = xa_air_fn_name(air_l_fn0);
+        xa_air_ok(
+            vec![
+                xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)),
+                cmod,
+                vec![0, 0, 0, sym("fast")]
+            ]
+        )
+    } else {
+        xa_be_a64_compile_air_fn_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr)
+    }
+}
+
+/// Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr`.
+// local
+fn xa_be_a64_compile_air_fn_sv(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val) -> Val {
+    let rm = xa_be_a64_ra_remat_nhr(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0, cmod, fast_ra_p));
     let air_l_fn = nth(0, rm);
     let mir_res = nth(1, rm);
     let mfn = nth(0, mir_res);
@@ -2491,7 +2518,7 @@ pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0: Val, fn_lbl_map: Val, data_ma
             em0
         };
         let safe_slot_min = (if al_truthy(&(has_fp)) { 0 } else { (if (xa_be_a64_fr_alloca_base(fr) < 0) { xa_be_a64_fr_tmp3(fr) } else { -1000000000 }) });
-        let ir_peep = xa_be_a64_peephole_core_sv(head(em), safe_slot_min, has_sw, call_use_m, sv_m);
+        let ir_peep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m);
         let ir_tco = xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m);
         let ir_rcs = xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m);
         let ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp);
@@ -2501,7 +2528,7 @@ pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0: Val, fn_lbl_map: Val, data_ma
         let ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res));
         let ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm);
         let has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks);
-        let ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_thr, None, has_vol);
+        let ir_pair = xa_be_a64_peep_pair_ldst_ex(xa_be_a64_peep_post(ir_thr), None, has_vol);
         let ir_list = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None);
         let new_cmod = tail(sw_res);
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
@@ -2690,10 +2717,15 @@ pub fn xa_be_a64_compile_mod_par(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
 
 /// Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`.
 pub fn xa_be_a64_compile_fns_packed_loop_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sst: Val, sv_m: Val) -> Val {
+    xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sst, sv_m, None)
+}
+
+/// `xa-be-a64-compile-fns-packed-loop-sv` threading no-heap-regs facts `nhr` (see `xa-be-a64-nhr-resolve`).
+pub fn xa_be_a64_compile_fns_packed_loop_nhr(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sst: Val, sv_m: Val, nhr: Val) -> Val {
     if funcs.is_none() {
         xa_air_ok(vec![xa_be_a64_stream_finish_chunk(sst), cmod])
     } else {
-        let res = xa_be_a64_compile_fn_with_tgt_sv(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m);
+        let res = xa_be_a64_compile_fn_with_tgt_sv_nhr(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr);
         if al_truthy(&(xa_air_err_p(res))) {
             res
         } else {
@@ -2701,7 +2733,7 @@ pub fn xa_be_a64_compile_fns_packed_loop_sv(funcs: Val, fn_lbl_map: Val, data_ma
             let fn_ir = nth(0, payload);
             let cmod1 = nth(1, payload);
             let sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst);
-            xa_be_a64_compile_fns_packed_loop_sv(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m)
+            xa_be_a64_compile_fns_packed_loop_nhr(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m, nhr)
         }
     }
 }
@@ -2721,8 +2753,9 @@ pub fn xa_be_a64_par_compile_packed_chunk(task: Val) -> Val {
     let fast_ra_p = nth(5, task);
     let check_p = nth(6, task);
     let sv_m = (if (xa_list_len(task) > 7) { nth(7, task) } else { None });
+    let nhr = (if (xa_list_len(task) > 8) { nth(8, task) } else { None });
     let m0 = xa_be_a64_cmod_chunk_init(cmod, base_id);
-    xa_be_a64_compile_fns_packed_loop_sv(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
+    xa_be_a64_compile_fns_packed_loop_nhr(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
 }
 
 /// Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
@@ -2754,10 +2787,15 @@ pub fn xa_be_a64_par_merge_packed_res(res_vec: Val, idx: Val, nchunks: Val, cmod
 
 /// Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 pub fn xa_be_a64_compile_mod_packed_par(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val) -> Val {
+    xa_be_a64_compile_mod_packed_par_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, None)
+}
+
+/// `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code).
+pub fn xa_be_a64_compile_mod_packed_par_nhr(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, nhr: Val) -> Val {
     let nfuncs = xa_list_len(funcs);
     let sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map);
     if (nfuncs < 32) {
-        let r = xa_be_a64_compile_fns_packed_loop_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m);
+        let r = xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr);
         if al_truthy(&(xa_air_err_p(r))) {
             r
         } else {
@@ -2769,7 +2807,12 @@ pub fn xa_be_a64_compile_mod_packed_par(funcs: Val, fn_lbl_map: Val, data_map: V
         let r = al_mod(nfuncs, nworkers);
         let id0 = xa_cmod_xcmid(cmod);
         let id_step = 10000000;
-        let tasks = xa_be_a64_par_split_tasks_sv(funcs, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m, None);
+        let tasks = xa_be_a64_par_tasks_add_nhr(
+            xa_be_a64_par_split_tasks_sv(funcs, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m, None),
+            0,
+            nworkers,
+            nhr
+        );
         let res_vec = pmap_vec(xa_be_a64_par_compile_packed_chunk, tasks);
         let new_id = (id0 + ((nworkers + 1) * id_step));
         xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
@@ -3454,7 +3497,7 @@ pub fn xa_be_a64_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, funs: Val, t
         } else {
             xa_be_a64_dedup_refs_loop(fn_refs, rt_seen, rt_acc)
         };
-        let res = xa_be_a64_compile_fn_with_tgt_sv(afn4, fn_lbl_map, data_map, mod_, None, None, target, sv_m);
+        let res = xa_be_a64_compile_fn_with_tgt_sv_nhr(afn4, fn_lbl_map, data_map, mod_, None, None, target, sv_m, sym("local"));
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {

@@ -2530,7 +2530,8 @@
 ;; Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 ;; (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
 ;; (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
-;; `movz`/`movk` operands are already internal). Raises on a parse or compile error.
+;; `movz`/`movk` operands are already internal) and the module data records (f64 constant pools). Raises on a parse or
+;; compile error.
 (def xa-be-a64-emit-air-raw-elf (forms)
   (let* ((fast-p (equal (car forms) (list 'fast-ra)))
          (fs (if fast-p (cdr forms) forms))
@@ -2541,4 +2542,6 @@
     (if (xa-air-err-p cr)
       (error (cat "xa-be-a64-emit-air-raw-elf: " (str (cdr cr))))
       (xa-be-a64-emit-raw-elf-nfs
-        (xa-append-fast (xa-be-a64-norm-raw-forms (cdr fs) nil) (xa-be-a64-neon-cat-irs (nth 0 (cdr cr)) nil))))))
+        (xa-append-fast (xa-be-a64-norm-raw-forms (cdr fs) nil)
+          (xa-append-fast (xa-be-a64-neon-cat-irs (nth 0 (cdr cr)) nil)
+            (xa-be-a64-x86data-to-a64-loop (reverse (xa-cmod-xcmdata (nth 1 (cdr cr)))) nil)))))))

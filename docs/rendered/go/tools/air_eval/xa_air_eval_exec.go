@@ -1607,6 +1607,16 @@ func xaireEvalLFloat(op string, args XaaeAnyList, d0ty any) any {
 				}(),
 			),
 		)
+	case "l.fmin", "l.fmax":
+		return xaireReqMinArity(
+			2,
+			op,
+			args,
+			xaireOkStar(
+				(a(xaireReqF64(nth(0, args), op)))(b(xaireReqF64(nth(1, args), op))),
+				alValues(true, xaireMkF64(func() any { if alTruthy(xaireFcmp(func() any { if alEqual(op, "l.fmin") { return "olt" }; return "ogt" }(), a, b)) { return a }; return b }())),
+			),
+		)
 	case "l.fsqrt":
 		return xaireReqMinArity(
 			1,

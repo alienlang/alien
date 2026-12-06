@@ -295,27 +295,36 @@
 ;; Shell script creating the X.509 fixtures in dir: a serverAuth-capable root and an emailProtection-only root, and
 ;; leaves (one key, CN localhost) with a valid SAN (ok, and eleaf under the email root), a "*.com." SAN (wild), an
 ;; IPv4-mapped IPv6 SAN (mapped) and a malformed critical BasicConstraints 30 02 ff ff (badbc).
+;; Backdates notBefore by 1h on OpenSSL 3.2+ (or waits 2s on older OpenSSL) so x509-now-seconds()
+;; (floor(btime) + floor(uptime), which can lag CLOCK_REALTIME by up to 1.99s without rtc0) never rejects fresh certs.
 (def- x509-fixture-script ((dir str)) -> str
   (let ((ext "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"))
     (cat "set -e; cd " dir "; exec >/dev/null 2>&1; "
-      "openssl ecparam -name prime256v1 -genkey -noout -out root.key; "
-      "openssl req -new -x509 -key root.key -out root.pem -days 2 -sha256 -subj /CN=R12-Root"
-      " -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign; "
-      "openssl ecparam -name prime256v1 -genkey -noout -out eroot.key; "
-      "openssl req -new -x509 -key eroot.key -out eroot.pem -days 2 -sha256 -subj /CN=R12-Email-Root"
-      " -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign"
-      " -addext extendedKeyUsage=emailProtection; "
-      "openssl ecparam -name prime256v1 -genkey -noout -out leaf.key; "
-      "openssl req -new -key leaf.key -out leaf.csr -subj /CN=localhost; "
+      "printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n' > root.ext; "
+      "printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nextendedKeyUsage=emailProtection\n' > eroot.ext; "
       "printf 'subjectAltName=DNS:localhost\n" ext "' > ok.ext; "
       "printf 'subjectAltName=DNS:*.com.\n" ext "' > wild.ext; "
       "printf 'subjectAltName=IP:::ffff:127.0.0.1\n" ext "' > mapped.ext; "
       "printf 'subjectAltName=DNS:localhost\nkeyUsage=critical,digitalSignature\n2.5.29.19=critical,DER:30:02:FF:FF\n'"
       " > badbc.ext; "
+      "openssl ecparam -name prime256v1 -genkey -noout -out root.key; "
+      "openssl req -new -key root.key -out root.csr -subj /CN=R12-Root; "
+      "openssl ecparam -name prime256v1 -genkey -noout -out eroot.key; "
+      "openssl req -new -key eroot.key -out eroot.csr -subj /CN=R12-Email-Root; "
+      "openssl ecparam -name prime256v1 -genkey -noout -out leaf.key; "
+      "openssl req -new -key leaf.key -out leaf.csr -subj /CN=localhost; "
+      "NB=$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v-1H +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+      "NA=$(date -u -d '+2 days' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v+2d +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+      "if [ -n \"$NB\" ] && [ -n \"$NA\" ] && openssl x509 -help 2>&1 | grep -q -- -not_before; then "
+      "  WIN=\"-not_before $NB -not_after $NA\"; NEED_WAIT=0; "
+      "else WIN='-days 2'; NEED_WAIT=1; fi; "
+      "openssl x509 -req -in root.csr -signkey root.key -out root.pem $WIN -sha256 -extfile root.ext; "
+      "openssl x509 -req -in eroot.csr -signkey eroot.key -out eroot.pem $WIN -sha256 -extfile eroot.ext; "
       "for n in ok wild mapped badbc; do openssl x509 -req -in leaf.csr -CA root.pem -CAkey root.key"
-      " -CAcreateserial -out $n.pem -days 1 -sha256 -extfile $n.ext; done; "
-      "openssl x509 -req -in leaf.csr -CA eroot.pem -CAkey eroot.key -CAcreateserial -out eleaf.pem -days 1"
-      " -sha256 -extfile ok.ext")))
+      " -CAcreateserial -out $n.pem $WIN -sha256 -extfile $n.ext; done; "
+      "openssl x509 -req -in leaf.csr -CA eroot.pem -CAkey eroot.key -CAcreateserial -out eleaf.pem $WIN"
+      " -sha256 -extfile ok.ext; "
+      "if [ \"$NEED_WAIT\" = 1 ]; then sleep 2; fi")))
 
 ;; 4. X.509 regressions: identity-matching unit checks, then live OpenSSL handshakes for each fixture.
 (def- test-x509-regressions () -> i64 (!io !fs-ro !exec)

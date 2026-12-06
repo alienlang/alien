@@ -9443,6 +9443,13 @@ def xa_air_rt_w1d_f32_dots_pub():
                     sym("totb")
                 ],
                 [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("p")],
+                    0,
+                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0], -5]
+                ],
+                [
                     sym("call-void"),
                     "rt_w1d_f32_dots",
                     [sym("+"), [sym("val->i64"), sym("q")], 11],
@@ -9615,6 +9622,13 @@ def xa_air_rt_w1d_f32_dots_pub():
                     [sym("i64->ptr"), sym("p")],
                     [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("out")], 5]],
                     sym("totb")
+                ],
+                [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("p")],
+                    0,
+                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0], -5]
                 ],
                 [
                     sym("call-void"),

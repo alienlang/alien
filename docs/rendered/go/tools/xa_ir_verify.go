@@ -187,15 +187,18 @@ func xavPrintHelp() any {
 	print("Usage: alien-ir-verify [options]")
 	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
 	print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
+	print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
 	print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
 	print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
 	print("  --ct-check <fn>:<i,j,...>")
 	print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
-	print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file")
+	print("                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file")
+	print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
 	print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
 	print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
 	print(xavSelfTestUsage())
+	print("  --selftest          Alias for --self-test")
 	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")
@@ -312,9 +315,17 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", alHead(rem)))
 			}
+		} else if alEqual(a, "--target") {
+			if (pairp(rem) && alEqual(alHead(rem), "x86_64-linux")) {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", "x86-64"))
+			} else if (pairp(rem) && alEqual(alHead(rem), "aarch64-linux")) {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", "aarch64"))
+			} else {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --target value (expected x86_64-linux or aarch64-linux)"}
+			}
 		} else if alEqual(a, "--check-encoder") {
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
-		} else if alEqual(a, "--self-test") {
+		} else if (alEqual(a, "--self-test") || alEqual(a, "--selftest")) {
 			return xavParseArgsLoop(rem, alPut(cfg, "self-test", true))
 		} else if alEqual(a, "--jobs") {
 			if (rem == nil) {
@@ -448,7 +459,15 @@ func xavRunCtMode(cfg XaiCfgMap, t0 any) int64 {
 		if (alHead(tdRes) == nil) {
 			return xavErr(alTail(tdRes))
 		} else {
-			ok := xcbRunFile(alGet(cfg, "compiler"), alGet(cfg, "file"), alTail(tdRes), specs, lvl, dc)
+			ok := xcbRunFile(
+				alGet(cfg, "compiler"),
+				alGet(cfg, "file"),
+				alTail(tdRes),
+				specs,
+				lvl,
+				dc,
+				alEqual(alGet(cfg, "arch"), "aarch64"),
+			)
 			xavRmRf(alTail(tdRes))
 			if alTruthy(ok) {
 				return 0

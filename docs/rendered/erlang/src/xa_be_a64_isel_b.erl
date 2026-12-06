@@ -4077,29 +4077,42 @@ end of
                                 );
                                 false -> case (Opstr =:= "l.fcmp") of
                                     true -> xa_be_a64_emit_fcmp(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
-                                    false -> case (Opstr =:= "l.fence") of
-                                        true -> IoOrd = xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins)),
-                                        case (IoOrd =:= "io-acq") of
-                                            true -> xa_be_a64_emit(['dmb-oshld'], St);
-                                            false -> case (IoOrd =:= "io-rel") of
-                                                true -> xa_be_a64_emit(['dmb-osh'], St);
-                                                false -> case (IoOrd =:= "io-seq") of
-                                                    true -> xa_be_a64_emit(['dsb-sy'], St);
-                                                    false -> Ord = begin
-                                                        H = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "ord"),
-                                                        case (H =:= nil orelse H =:= []) of
-                                                            true -> "sc";
-                                                            false -> al_str(al_cdr(H))
+                                    false -> case ((Opstr =:= "l.fmin") orelse (Opstr =:= "l.fmax")) of
+                                        true -> xa_be_a64_emit_fminmax(
+                                            Opstr,
+                                            D0Xloc,
+                                            al_nth(0, Args),
+                                            al_nth(1, Args),
+                                            LocMap,
+                                            Vmap,
+                                            Fr,
+                                            DataMap,
+                                            St
+                                        );
+                                        false -> case (Opstr =:= "l.fence") of
+                                            true -> IoOrd = xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins)),
+                                            case (IoOrd =:= "io-acq") of
+                                                true -> xa_be_a64_emit(['dmb-oshld'], St);
+                                                false -> case (IoOrd =:= "io-rel") of
+                                                    true -> xa_be_a64_emit(['dmb-osh'], St);
+                                                    false -> case (IoOrd =:= "io-seq") of
+                                                        true -> xa_be_a64_emit(['dsb-sy'], St);
+                                                        false -> Ord = begin
+                                                            H = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "ord"),
+                                                            case (H =:= nil orelse H =:= []) of
+                                                                true -> "sc";
+                                                                false -> al_str(al_cdr(H))
+                                                            end
+                                                        end,
+                                                        case ((Ord =:= "sc") orelse (Ord =:= "acqrel")) of
+                                                            true -> xa_be_a64_emit(['dmb-ish'], St);
+                                                            false -> St
                                                         end
-                                                    end,
-                                                    case ((Ord =:= "sc") orelse (Ord =:= "acqrel")) of
-                                                        true -> xa_be_a64_emit(['dmb-ish'], St);
-                                                        false -> St
                                                     end
                                                 end
-                                            end
-                                        end;
-                                        false -> error(("Unsupported AIR-L instruction in xa_be_a64: " ++ Opstr))
+                                            end;
+                                            false -> error(("Unsupported AIR-L instruction in xa_be_a64: " ++ Opstr))
+                                        end
                                     end
                                 end
                             end
@@ -4482,18 +4495,21 @@ end of
                 _Th1_5 = St,
                 _Th2_5 = xa_be_a64_load_op_fpr_typed(SrcOp, "f32", Tx_1, LocMap, Vmap, Fr, DataMap, _Th1_5),
                 xa_be_a64_store_fpr(D0Xloc, Tx_1, Fr, _Th2_5);
-                false -> case (Dty =:= "i32") of
-                    true -> S1 = xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St),
-                    Dg_1 = xa_be_a64_op_gpr_id(D0Xloc),
-                    case (Dg_1 >= 0) of
-                        true -> xa_be_a64_wrap_reg_width(Dg_1, "i32", true, S1);
-                        false ->
-                            _Th1_6 = S1,
-                            _Th2_6 = xa_be_a64_load_gpr(D0Xloc, 16, _Th1_6),
-                            _Th3_4 = xa_be_a64_wrap_reg_width(16, "i32", true, _Th2_6),
-                            xa_be_a64_store_gpr(D0Xloc, 16, _Th3_4)
-                    end;
-                    false -> xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St)
+                false -> case ((Dty =:= "f64") andalso al_truthy(xa_be_a64_f64_imm_to_fpr_p(D0Xloc, SrcOp))) of
+                    true -> xa_be_a64_emit_f64_imm_to_fpr(D0Xloc, SrcOp, St);
+                    false -> case (Dty =:= "i32") of
+                        true -> S1 = xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St),
+                        Dg_1 = xa_be_a64_op_gpr_id(D0Xloc),
+                        case (Dg_1 >= 0) of
+                            true -> xa_be_a64_wrap_reg_width(Dg_1, "i32", true, S1);
+                            false ->
+                                _Th1_6 = S1,
+                                _Th2_6 = xa_be_a64_load_gpr(D0Xloc, 16, _Th1_6),
+                                _Th3_4 = xa_be_a64_wrap_reg_width(16, "i32", true, _Th2_6),
+                                xa_be_a64_store_gpr(D0Xloc, 16, _Th3_4)
+                        end;
+                        false -> xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St)
+                    end
                 end
             end;
             false -> case (Opstr =:= "l.bswap") of

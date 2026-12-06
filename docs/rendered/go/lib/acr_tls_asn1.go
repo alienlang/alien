@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 4 structs | 3 effectful]
+// [Alien pure view (go) | 88 fns, 4 structs | 3 effectful]
 package acr_tls_asn1
 
 // Alien semantics helpers used below
@@ -184,6 +184,10 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 // import acr_net
 
 // import acr_tls_crypto
+
+// import result as r
+
+// import exp.x509_pqc as pqc
 
 // Compare ASCII DNS names case-insensitively without allocating normalized copies.
 // local
@@ -788,6 +792,8 @@ func parsePkcs8Key(der string) *struct{ Head AlSym; Tail string } {
 	key := func() any { if (oid == nil) { return nil }; return derReadTlv(der, nth(3, alg), nth(2, seq)) }()
 	if ((key == nil) || (!(nth(0, key) == 4))) {
 		return nil
+	} else if (x509MldsaAlgLevel(der, alg) > 0) {
+		return parsePkcs8Mldsa(der)
 	} else if (alTruthy(derTlvOidIs(der, oid, alCat(bytesByte(43), bytesByte(101), bytesByte(112)))) &&
 		(nth(3, oid) == nth(2, alg))) {
 		inner := derReadTlv(der, nth(1, key), nth(2, key))
@@ -816,6 +822,24 @@ func parsePkcs8Key(der string) *struct{ Head AlSym; Tail string } {
 	}
 }
 
+// Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+// nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+// local
+func parsePkcs8Mldsa(der string) *struct{ Head AlSym; Tail string } {
+	_ = pqc.mldsaPkcs8Decode(der)
+	if false {
+		if (alLen(pqc.mldsaprivkeySeed(k)) == 32) {
+			return alCons(pqc.mldsaKind(pqc.mldsaprivkeyLevel(k)), pqc.mldsaprivkeySeed(k))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
+}
+
 // Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed.
 // local
 func pemBlock(pem string, label string) *string {
@@ -836,7 +860,8 @@ func pemBlock(pem string, label string) *string {
 }
 
 // Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
-// (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+// (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+// (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
 func pemParseEcKey(pem string) *struct{ Head AlSym; Tail string } {
 	sec1 := pemBlock(pem, "EC PRIVATE KEY")
 	if (!(sec1 == nil)) {
@@ -1064,15 +1089,36 @@ func derOidEqual(buf string, tlv []int64, value string) bool {
 	return ((nth(0, tlv) == 6) && alEqual(alSub(buf, nth(1, tlv), nth(2, tlv)), value))
 }
 
-// Map supported X.509 signature OIDs to internal names.
+// ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+// parameters, else 0.
+// local
+func x509MldsaAlgLevel(buf string, alg []int64) int64 {
+	v := alSub(buf, nth(1, alg), nth(2, alg))
+	if (!(alLen(v) == 11)) {
+		return 0
+	} else if alEqual(v, alSub(pqc.mldsaAlgIdDer(44), 2, 13)) {
+		return 44
+	} else if alEqual(v, alSub(pqc.mldsaAlgIdDer(65), 2, 13)) {
+		return 65
+	} else if alEqual(v, alSub(pqc.mldsaAlgIdDer(87), 2, 13)) {
+		return 87
+	} else {
+		return 0
+	}
+}
+
+// Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA).
 // local
 func x509SignatureKind(buf string, alg []int64) *AlSym {
 	oid := derReadTlv(buf, nth(1, alg), nth(2, alg))
+	lvl := x509MldsaAlgLevel(buf, alg)
 	if (oid == nil) {
 		return nil
 	} else {
 		v := alSub(buf, nth(1, oid), nth(2, oid))
-		if alEqual(v, alCat(bytesByte(43), bytesByte(101), bytesByte(112))) {
+		if (lvl > 0) {
+			return pqc.mldsaKind(lvl)
+		} else if alEqual(v, alCat(bytesByte(43), bytesByte(101), bytesByte(112))) {
 			return alSym("ed25519")
 		} else if alEqual(v, alCat(bytesByte(42), bytesByte(134), bytesByte(72), bytesByte(206), bytesByte(61), bytesByte(4), bytesByte(3), bytesByte(2))) {
 			return alSym("ecdsa-sha256")
@@ -1114,7 +1160,7 @@ func derUnsignedValue(buf string, tlv []int64) *int64 {
 	}
 }
 
-// Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo.
+// Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo.
 // local
 func x509ParseSpki(buf string, spki []int64) *X509PublicKey {
 	alg := derReadTlv(buf, nth(1, spki), nth(2, spki))
@@ -1130,11 +1176,18 @@ func x509ParseSpki(buf string, spki []int64) *X509PublicKey {
 	} else {
 		oid := derReadTlv(buf, nth(1, alg), nth(2, alg))
 		key := alSub(buf, alWrap((nth(1, bits) + 1)), nth(2, bits))
+		lvl := x509MldsaAlgLevel(buf, alg)
 		if (oid == nil) {
 			return nil
 		} else {
 			ov := alSub(buf, nth(1, oid), nth(2, oid))
-			if alEqual(ov, alCat(bytesByte(43), bytesByte(101), bytesByte(112))) {
+			if (lvl > 0) {
+				if (alLen(key) == pqc.mldsaPkLen(lvl)) {
+					return makeX509publickey(pqc.mldsaKind(lvl), key, 0)
+				} else {
+					panic("non-exhaustive")
+				}
+			} else if alEqual(ov, alCat(bytesByte(43), bytesByte(101), bytesByte(112))) {
 				if ((alLen(key) == 32) && (nth(3, oid) == nth(2, alg))) {
 					return makeX509publickey(alSym("ed25519"), key, 0)
 				} else {

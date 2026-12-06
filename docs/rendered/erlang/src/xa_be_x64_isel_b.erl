@@ -4687,9 +4687,12 @@ xa_be_x64_lower_inst_op_lf(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                                     end;
                                     false -> case (Opstr =:= "l.fcmp") of
                                         true -> xa_be_x64_emit_fcmp(D0Xloc, Args, Valtbl, LocMap, Vmap, Fr, DataMap, St);
-                                        false -> case (Opstr =:= "l.fence") of
-                                            true -> xa_be_x64_emit_fence(Ins, Args, Fr, St);
-                                            false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
+                                        false -> case ((Opstr =:= "l.fmin") orelse (Opstr =:= "l.fmax")) of
+                                            true -> xa_be_x64_emit_fminmax(Opstr, D0Xloc, Args, LocMap, Vmap, Fr, DataMap, St);
+                                            false -> case (Opstr =:= "l.fence") of
+                                                true -> xa_be_x64_emit_fence(Ins, Args, Fr, St);
+                                                false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
+                                            end
                                         end
                                     end
                                 end

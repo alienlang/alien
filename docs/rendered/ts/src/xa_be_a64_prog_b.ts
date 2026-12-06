@@ -1203,14 +1203,15 @@ export function xaBeA64BuildElfFromCmod(cmod0: unknown, prof: unknown): unknown 
         : xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0p), topFn, null)
     );
     const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
-    const uRes = xaBeA64CompileModPackedPar(head(fSp), fnLblMap, dataMap, cmod0p, null, null);
+    const uNhr = xaBeA64UserNhrFns(head(fSp), cmod0p);
+    const uRes = xaBeA64CompileModPackedParNhr(head(fSp), fnLblMap, dataMap, cmod0p, null, null, uNhr);
     const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
     const uChunks = nth(0n, uPl);
     const cmod0c1 = nth(1n, uPl);
     const tRes = (
       (tail(fSp) === null)
         ? xaAirOk([null, cmod0c1])
-        : xaBeA64CompileModPackedPar(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null)
+        : xaBeA64CompileModPackedParNhr(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null, uNhr)
     );
     const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
     const topChunks = nth(0n, tPl);

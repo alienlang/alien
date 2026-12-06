@@ -3243,6 +3243,8 @@ def xa_be_a64_lower_inst_op_g4(ins, st, opstr, args, dsts, data_map, loc_map, vm
             return xa_be_a64_emit_fma_op(True, d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.fcmp"):
             return xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+        elif (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")):
+            return xa_be_a64_emit_fminmax(opstr, d0_xloc, nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.fence"):
             io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))
             if al_equal(io_ord, "io-acq"):
@@ -3541,6 +3543,8 @@ def xa_be_a64_lower_inst_op_g6(st, opstr, args, dsts, data_map, loc_map, vmap, f
                 __th_1 = st
                 __th_2 = xa_be_a64_load_op_fpr_typed(src_op, "f32", tx, loc_map, vmap, fr, data_map, __th_1)
                 return xa_be_a64_store_fpr(d0_xloc, tx, fr, __th_2)
+            elif (al_equal(dty, "f64") and al_truthy(xa_be_a64_f64_imm_to_fpr_p(d0_xloc, src_op))):
+                return xa_be_a64_emit_f64_imm_to_fpr(d0_xloc, src_op, st)
             elif al_equal(dty, "i32"):
                 s1 = xa_be_a64_move_op_to_xloc(d0_xloc, src_op, loc_map, vmap, fr, None, data_map, st)
                 dg = xa_be_a64_op_gpr_id(d0_xloc)

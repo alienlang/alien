@@ -573,18 +573,31 @@
          (r-res (if (fx>= dg 0) dg t0))
          (r-flg (if (and mat-flag-p (fx>= fg 0)) fg t0))
          (st0 (if need-t0 (xa-be-x64-emit (list 3 5 tmp0 t0) st) st))
+         (b-imm (if (and (fx= rr-op 37) (eq (xa-air-v-op-tag op-b) 'imm-i) (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-b)))
+                  (xa-air-v-op-arg1 op-b)
+                  nil))
          (st1
-           (if (and (fx= bg r-res) (not (equal a-xloc b-xloc)))
-             (->> st0
-               (xa-be-x64-emit (list 1 11 bg))
-               (xa-be-x64-load-op-gpr op-a r-res loc-map vmap fr nil data-map)
-               (xa-be-x64-emit (list rr-op r-res 11)))
-             (let ((s1 (xa-be-x64-load-op-gpr op-a r-res loc-map vmap fr nil data-map st0)))
-               (if (fx>= bg 0)
-                 (xa-be-x64-emit (list rr-op r-res bg) s1)
-                 (->> s1
-                   (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map)
-                   (xa-be-x64-emit (list rr-op r-res 11)))))))
+           (cond
+             ;; Checked multiply by an i32 constant: the three-operand `imul r, r/m, imm32` sets OF exactly like the
+             ;; register form, with no constant materialization.
+             ((not (null b-imm))
+              (if (fx>= ag 0)
+                (xa-be-x64-emit (list 77 r-res ag b-imm) st0)
+                (->> st0
+                  (xa-be-x64-load-op-gpr op-a r-res loc-map vmap fr nil data-map)
+                  (xa-be-x64-emit (list 77 r-res r-res b-imm)))))
+             ((and (fx= bg r-res) (not (equal a-xloc b-xloc)))
+              (->> st0
+                (xa-be-x64-emit (list 1 11 bg))
+                (xa-be-x64-load-op-gpr op-a r-res loc-map vmap fr nil data-map)
+                (xa-be-x64-emit (list rr-op r-res 11))))
+             (t
+              (let ((s1 (xa-be-x64-load-op-gpr op-a r-res loc-map vmap fr nil data-map st0)))
+                (if (fx>= bg 0)
+                  (xa-be-x64-emit (list rr-op r-res bg) s1)
+                  (->> s1
+                    (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map)
+                    (xa-be-x64-emit (list rr-op r-res 11))))))))
          ;; Store res (mov never modifies flags)
          (st2 (if (fx< dg 0) (xa-be-x64-store-gpr d-res r-res st1) st1))
          (st4
@@ -2954,3 +2967,11 @@
                         (xa-be-x64-emit (list 71 70056 11))
                         (xa-be-x64-emit (list 11 4 16)))))
             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st4)))))))
+
+;; `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+;; xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+;; returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+;; commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+(def xa-be-x64-emit-fminmax (opstr d0-xloc args loc-map vmap fr data-map st)
+  (xa-be-x64-emit-xmm-binop-ex (if (equal opstr "l.fmin") 184 185) d0-xloc (nth 0 args) (nth 1 args)
+    loc-map vmap fr data-map st "f64" nil nil))

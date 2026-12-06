@@ -3,11 +3,12 @@
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]
 ;;; Steps, in order:
-;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 14 required files) through
+;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 18 required files) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
 ;;;      `#print axioms` per public theorem, 0 sorry), negative provenance check on a hand-edited copy of
-;;;      `Field25519Extracted.lean`, `bench/verify/crypto/check-mldsa-extraction.aln` and
-;;;      `bench/verify/crypto/check-crypto-extraction.aln --check`. Fails closed without `lean`.
+;;;      `Field25519Extracted.lean`, `bench/verify/crypto/check-mldsa-extraction.aln`,
+;;;      `bench/verify/crypto/check-crypto-extraction.aln --check`, and
+;;;      `bench/verify/crypto/check-aes-poly-extraction.aln --check`. Fails closed without `lean`.
 ;;;   2. `tests/run_exp_pkg_test.aln crypto`: 13 zero-capability module compiles, exp.crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, Wycheproof/ACVP, SHA-256 HW parity and
 ;;;      linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
@@ -31,9 +32,11 @@
 ;; Result of one streamed child run: normalized exit code and its stdout lines in order.
 (struct Run (rc i64) (lines (list str)))
 
-;; All 14 required Lean 4 proof and extraction files under bench/verify/crypto/.
+;; All 18 required Lean 4 proof and extraction files under bench/verify/crypto/.
 (def- required-lean-files () -> (list str)
-  (list "bench/verify/crypto/ChaChaGhashAesProofs.lean"
+  (list "bench/verify/crypto/AesCtExtracted.lean"
+        "bench/verify/crypto/AesCtExtractedProof.lean"
+        "bench/verify/crypto/ChaChaGhashAesProofs.lean"
         "bench/verify/crypto/Ed25519Proofs.lean"
         "bench/verify/crypto/Field25519Extracted.lean"
         "bench/verify/crypto/Field25519ExtractedProof.lean"
@@ -43,6 +46,8 @@
         "bench/verify/crypto/MlKemNttExtracted.lean"
         "bench/verify/crypto/MlKemNttExtractedProof.lean"
         "bench/verify/crypto/MlKemProofs.lean"
+        "bench/verify/crypto/Poly1305Extracted.lean"
+        "bench/verify/crypto/Poly1305ExtractedProof.lean"
         "bench/verify/crypto/Poly1305Proofs.lean"
         "bench/verify/crypto/Scalar25519Extracted.lean"
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
@@ -190,7 +195,7 @@
     nil
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
-;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus both extraction provenance checks.
+;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus the three extraction provenance checks.
 (def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
          (miss (missing-from (required-lean-files) files)))
@@ -199,13 +204,17 @@
       ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
       (t
        (let* ((g1 (prove-files g runner files))
-              (g2 (step-field-provenance-neg g1 runner))
-              (g3 (step g2 "ML-DSA extraction provenance (check-mldsa-extraction.aln)"
-                    (list runner "bench/verify/crypto/check-mldsa-extraction.aln")
-                    "[PASS] ML-DSA extracted Lean definitions are current")))
-         (step g3 "Scalar25519 / ML-KEM extraction provenance (check-crypto-extraction.aln --check)"
-           (list runner "bench/verify/crypto/check-crypto-extraction.aln" "--check")
-           "[PASS] MlKemNttExtracted is byte-identical to a fresh alien-lean extraction"))))))
+              (g2 (step-field-provenance-neg g1 runner)))
+         (->> g2
+           (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln)"
+             (list runner "bench/verify/crypto/check-mldsa-extraction.aln")
+             "[PASS] ML-DSA extracted Lean definitions are current")
+           (step-into "Scalar25519 / ML-KEM extraction provenance (check-crypto-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-crypto-extraction.aln" "--check")
+             "[PASS] MlKemNttExtracted is byte-identical to a fresh alien-lean extraction")
+           (step-into "AES/Poly1305 extraction provenance (check-aes-poly-extraction.aln)"
+             (list runner "bench/verify/crypto/check-aes-poly-extraction.aln" "--check")
+             "[PASS] AES and Poly1305 extracted Lean definitions are current")))))))
 
 ;; Step 3 body for one extra suite: handles aes_ct_test, csprng_secret_test (with auto --qemu), and generic suites.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
@@ -289,7 +298,7 @@
       (t (run-fuzzers g py names)))))
 
 ;; Step 6: two-level constant-time taint suite (`alien-ir-verify --ct-check`), fail-closed.
-(def- step-ct ((g Gate) (runner str) (irv str)) -> Gate (!io !fs-ro !exec)
+(def- step-ct ((g Gate) (alien str) (irv str)) -> Gate (!io !fs-ro !exec)
   (let ((help (if (sh/exec-p irv) (cadr (sys-exec (list irv "--help") "")) "")))
     (cond
       ((not (s/contains help "--ct-check"))
@@ -297,7 +306,7 @@
       ((not (sh/file-p "tests/crypto/ct_taint_test.aln"))
        (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
       (t (step g "CT-taint suite tests/crypto/ct_taint_test.aln"
-           (list runner "--lib-dir" "lib" "tests/crypto/ct_taint_test.aln")
+           (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
            "CT_TAINT_TESTS_PASSED")))))
 
 ;; Prints each line indented by two spaces.
@@ -340,7 +349,7 @@
             (step-extra-into runner alien (dir-files "tests/crypto" "_test.aln" ""))
             (step-dudect-into alien)
             (step-fuzz)
-            (step-ct-into runner irv)
+            (step-ct-into alien irv)
             (finish-into strict)))))))
 
 ;; Gate-last wrapper for step-extra.
@@ -351,7 +360,7 @@
 (def- step-dudect-into ((alien str) (g Gate)) -> Gate (!io !exec) (step-dudect g alien))
 
 ;; Gate-last wrapper for step-ct.
-(def- step-ct-into ((runner str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g runner irv))
+(def- step-ct-into ((alien str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g alien irv))
 
 ;; Gate-last wrapper for finish.
 (def- finish-into ((strict bool) (g Gate)) -> i64 !io (finish g strict))

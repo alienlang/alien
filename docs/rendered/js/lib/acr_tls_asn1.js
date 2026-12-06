@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 86 fns, 4 structs | 3 effectful]
+// [Alien pure view (js) | 88 fns, 4 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -67,6 +67,10 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // import acr_net
 
 // import acr_tls_crypto
+
+// import result as r
+
+// import exp.x509_pqc as pqc
 
 /** Compare ASCII DNS names case-insensitively without allocating normalized copies. */
 // local
@@ -788,6 +792,8 @@ function acr_tls_asn1__parsePkcs8Key(der) {
   const key = ((oid === null) ? null : acr_tls_asn1__derReadTlv(der, nth(3n, alg), nth(2n, seq)));
   if (((key === null) || (!(nth(0n, key) === 4n)))) {
     return null;
+  } else if ((acr_tls_asn1__x509MldsaAlgLevel(der, alg) > 0n)) {
+    return acr_tls_asn1__parsePkcs8Mldsa(der);
   } else if ((al_truthy(acr_tls_asn1__derTlvOidIs(der, oid, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) &&
     (nth(3n, oid) === nth(2n, alg)))) {
     const inner = acr_tls_asn1__derReadTlv(der, nth(1n, key), nth(2n, key));
@@ -821,6 +827,27 @@ function acr_tls_asn1__parsePkcs8Key(der) {
   }
 }
 
+/**
+ * Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+ * nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+ */
+// local
+/** @param {string} der @returns {([string, string] | null)} */
+function acr_tls_asn1__parsePkcs8Mldsa(der) {
+  const __xar_m = pqc.mldsaPkcs8Decode(der);
+  if (false) {
+    if ((al_len(pqc.mldsaprivkeySeed(k)) === 32n)) {
+      return cons(pqc.mldsaKind(pqc.mldsaprivkeyLevel(k)), pqc.mldsaprivkeySeed(k));
+    } else {
+      return null;
+    }
+  }
+  if (false) {
+    return null;
+  }
+  return null;
+}
+
 /** Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed. */
 // local
 /** @param {string} pem @param {string} label @returns {(string | null)} */
@@ -843,7 +870,8 @@ function acr_tls_asn1__pemBlock(pem, label) {
 
 /**
  * Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
- * (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+ * (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+ * (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
  */
 /** @param {string} pem @returns {([string, string] | null)} */
 function acr_tls_asn1__pemParseEcKey(pem) {
@@ -1180,16 +1208,40 @@ function acr_tls_asn1__derOidEqual(buf, tlv, value) {
   return (al_bool((nth(0n, tlv) === 6n)) && al_equal(al_sub(buf, nth(1n, tlv), nth(2n, tlv)), value));
 }
 
-/** Map supported X.509 signature OIDs to internal names. */
+/**
+ * ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+ * parameters, else 0.
+ */
+// local
+/** @param {string} buf @param {readonly bigint[]} alg @returns {bigint} */
+function acr_tls_asn1__x509MldsaAlgLevel(buf, alg) {
+  const v = al_sub(buf, nth(1n, alg), nth(2n, alg));
+  if ((!(al_len(v) === 11n))) {
+    return 0n;
+  } else if (al_equal(v, al_sub(pqc.mldsaAlgIdDer(44n), 2n, 13n))) {
+    return 44n;
+  } else if (al_equal(v, al_sub(pqc.mldsaAlgIdDer(65n), 2n, 13n))) {
+    return 65n;
+  } else if (al_equal(v, al_sub(pqc.mldsaAlgIdDer(87n), 2n, 13n))) {
+    return 87n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA). */
 // local
 /** @param {string} buf @param {readonly bigint[]} alg @returns {(string | null)} */
 function acr_tls_asn1__x509SignatureKind(buf, alg) {
   const oid = acr_tls_asn1__derReadTlv(buf, nth(1n, alg), nth(2n, alg));
+  const lvl = acr_tls_asn1__x509MldsaAlgLevel(buf, alg);
   if ((oid === null)) {
     return null;
   } else {
     const v = al_sub(buf, nth(1n, oid), nth(2n, oid));
-    if (al_equal(v, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
+    if ((lvl > 0n)) {
+      return pqc.mldsaKind(lvl);
+    } else if (al_equal(v, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
       return sym("ed25519");
     } else if (al_equal(v, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(4n) + bytesByte(3n) + bytesByte(2n)))) {
       return sym("ecdsa-sha256");
@@ -1233,7 +1285,7 @@ function acr_tls_asn1__derUnsignedValue(buf, tlv) {
   }
 }
 
-/** Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo. */
+/** Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo. */
 // local
 /** @param {string} buf @param {readonly bigint[]} spki @returns {(AcrTlsAsn1__X509PublicKey | null)} */
 function acr_tls_asn1__x509ParseSpki(buf, spki) {
@@ -1250,11 +1302,18 @@ function acr_tls_asn1__x509ParseSpki(buf, spki) {
   } else {
     const oid = acr_tls_asn1__derReadTlv(buf, nth(1n, alg), nth(2n, alg));
     const key = al_sub(buf, al_wrap((nth(1n, bits) + 1n)), nth(2n, bits));
+    const lvl = acr_tls_asn1__x509MldsaAlgLevel(buf, alg);
     if ((oid === null)) {
       return null;
     } else {
       const ov = al_sub(buf, nth(1n, oid), nth(2n, oid));
-      if (al_equal(ov, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
+      if ((lvl > 0n)) {
+        if ((al_len(key) === pqc.mldsaPkLen(lvl))) {
+          return acr_tls_asn1__makeX509publickey(pqc.mldsaKind(lvl), key, 0n);
+        } else {
+          return null;
+        }
+      } else if (al_equal(ov, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
         if (((al_len(key) === 32n) && (nth(3n, oid) === nth(2n, alg)))) {
           return acr_tls_asn1__makeX509publickey(sym("ed25519"), key, 0n);
         } else {

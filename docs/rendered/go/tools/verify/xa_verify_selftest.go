@@ -767,9 +767,12 @@ func xanStT9cTraitsConstrainedGenerics() any {
 	sink := alCat(ordPlain, shPlain, " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))", " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))", " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))")
 	lstTop := " (def top ((w (list i64))) -> i64 (bad w))"
 	ordb2 := alCat(ordPlain, " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))", shPlain)
-	launderSrcs := xanStT9cTraitsConstrainedGenericsLaunderSrcs(sink, lstTop)
+	launderSrcs := xanAppendFast(
+		xanStT9cTraitsConstrainedGenericsLaunderSrcs(sink, lstTop),
+		xanStT9cR55LaunderSrcs(sink),
+	)
 	launderR := xanStAllRejectedWith(launderSrcs, "Unconstrained", 0)
-	launderOkR := xanStAllRejectedNot(
+	launderOkSrcs := xanAppendFast(
 		[]any{
 			alCat(sink, " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
 			alCat(sink, " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))", " (def top ((w (list i64))) -> i64 (good 5 w))"),
@@ -778,8 +781,11 @@ func xanStT9cTraitsConstrainedGenerics() any {
 			alCat(ordb2, " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))", " (def top () -> i64 (good 1 2))"),
 			alCat(ordb2, " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))", " (def top ((w (list i64))) -> i64 (good w))"),
 		},
-		0,
+		xanStT9cR55OkSrcs(sink),
 	)
+	launderOkR := xanStAllRejectedNot(launderOkSrcs, 0)
+	bombR := xanStAllRejectedWith(xanStT9cR63BombSrcs(sink), "size limit exceeded", 0)
+	csBombR := xanStAllRejectedWith(xanStT9cR65CallsubBombSrcs(sink), "type size budget", 0)
 	ok := alAnd(
 		alHead(okR),
 		func() any {
@@ -792,7 +798,17 @@ func xanStT9cTraitsConstrainedGenerics() any {
 							return alAnd(
 								(eqFail == nil),
 								func() any {
-									return alAnd(alHead(launderR), func() any { return alHead(launderOkR) })
+									return alAnd(
+										alHead(launderR),
+										func() any {
+											return alAnd(
+												alHead(launderOkR),
+												func() any {
+													return alAnd(alHead(bombR), func() any { return alHead(csBombR) })
+												},
+											)
+										},
+									)
 								},
 							)
 						},
@@ -806,7 +822,7 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		ok,
 		func() any {
 			if alTruthy(ok) {
-				return alCat("positive=ok defuns=", alStr(alAt(alTail(okR), 0)), " kernel_certs=", alStr(alAt(alTail(okR), 4)), " struct_adt_container_positive=ok defuns=", alStr(alAt(alTail(strR), 0)), " kernel_certs=", alStr(alAt(alTail(strR), 4)), " ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad), " launder_rejected=", alStr(alTail(launderR)), "/", alStr(xanProperListLen(launderSrcs)), " launder_controls_ok=", alStr(alTail(launderOkR)), "/6")
+				return alCat("positive=ok defuns=", alStr(alAt(alTail(okR), 0)), " kernel_certs=", alStr(alAt(alTail(okR), 4)), " struct_adt_container_positive=ok defuns=", alStr(alAt(alTail(strR), 0)), " kernel_certs=", alStr(alAt(alTail(strR), 4)), " ", xanStRejCount(badR, badSrcs), xanStEquivCounts(eqGood, eqBad), " launder_rejected=", alStr(alTail(launderR)), "/", alStr(xanProperListLen(launderSrcs)), " launder_controls_ok=", alStr(alTail(launderOkR)), "/", alStr(xanProperListLen(launderOkSrcs)))
 			} else if (alHead(okR) == nil) {
 				return alCat("positive suite failed: ", alStr(alTail(okR)))
 			} else if (alHead(strR) == nil) {
@@ -817,6 +833,10 @@ func xanStT9cTraitsConstrainedGenerics() any {
 				return alTail(launderR)
 			} else if (alHead(launderOkR) == nil) {
 				return alTail(launderOkR)
+			} else if (alHead(bombR) == nil) {
+				return alTail(bombR)
+			} else if (alHead(csBombR) == nil) {
+				return alTail(csBombR)
 			} else {
 				return eqFail
 			}

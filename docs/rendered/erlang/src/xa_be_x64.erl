@@ -326,38 +326,16 @@ xa_be_x64_rt_variadic_p(RtName) ->
             end
     end.
 
-%% Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-%% do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+%% Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 % local
 xa_be_x64_ffi_nogc_p(Nm) ->
-    ((Nm =:= "rt_ffi_find_json_special") orelse
-        (Nm =:= "rt_ffi_skip_json_ws") orelse
-        (Nm =:= "rt_ffi_span_eq") orelse
-        (Nm =:= "rt_ffi_memeq") orelse
-        (Nm =:= "rt_ffi_copy_at") orelse
-        (Nm =:= "rt_ffi_memcpy") orelse
-        (Nm =:= "rt_ffi_memset") orelse
-        (Nm =:= "rt_ffi_read_u8") orelse
-        (Nm =:= "rt_ffi_write_u8") orelse
-        (Nm =:= "rt_ffi_read_i64_fx") orelse
-        (Nm =:= "rt_ffi_read_i32") orelse
-        (Nm =:= "rt_ffi_read_u32") orelse
-        (Nm =:= "rt_ffi_write_i32") orelse
-        (Nm =:= "rt_ffi_write_i64") orelse
-        (Nm =:= "rt_ffi_write_f64") orelse
-        (Nm =:= "rt_ffi_scan_copy_json_str") orelse
-        (Nm =:= "rt_ffi_parse_i64_to") orelse
-        (Nm =:= "rt_ffi_parse_f64_to") orelse
-        (Nm =:= "rt_ffi_read_leb128_to") orelse
-        (Nm =:= "rt_ffi_read_zigzag_to") orelse
-        (Nm =:= "rt_ffi_read_zigzag_array") orelse
-        (Nm =:= "rt_ffi_write_leb128") orelse
-        (Nm =:= "rt_ffi_write_zigzag") orelse
-        (Nm =:= "rt_ffi_write_zigzag_from") orelse
-        (Nm =:= "rt_ffi_write_zigzag_array") orelse
-        (Nm =:= "rt_ffi_bmi2_probe") orelse
-        (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
-        (Nm =:= "rt_ffi_leb128_enc_bmi2")).
+    case xa_air_ffi_nogc_p(Nm) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Nm =:= "rt_ffi_bmi2_probe") orelse
+                (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
+                (Nm =:= "rt_ffi_leb128_enc_bmi2"))
+    end.
 
 %% Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 %% safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -1711,6 +1689,8 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "l.fsub") orelse
         (Op =:= "l.fmul") orelse
         (Op =:= "l.fdiv") orelse
+        (Op =:= "l.fmin") orelse
+        (Op =:= "l.fmax") orelse
         (Op =:= "l.fcmp") orelse
         (Op =:= "l.cvt.i64.f64") orelse
         (Op =:= "l.cvt.f64.i64") orelse
@@ -3221,7 +3201,12 @@ xa_be_x64_mir_l_constraints(Op, C2) ->
             true -> 8;
             false -> 0
         end;
-        102 -> case ((Op =:= "l.fadd") orelse (Op =:= "l.fsub") orelse (Op =:= "l.fmul") orelse (Op =:= "l.fdiv")) of
+        102 -> case ((Op =:= "l.fadd") orelse
+            (Op =:= "l.fsub") orelse
+            (Op =:= "l.fmul") orelse
+            (Op =:= "l.fdiv") orelse
+            (Op =:= "l.fmin") orelse
+            (Op =:= "l.fmax")) of
             true -> 8;
             false -> 0
         end;
@@ -3854,13 +3839,9 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                 true -> (F0 bor 2);
                 false -> F0
             end,
-            F2 = case al_truthy(InNursP) of
-                true -> (F1 bor 4);
-                false -> F1
-            end,
             F4 = case al_truthy(ArenaEnterP) of
-                true -> (F2 bor 16);
-                false -> F2
+                true -> (F1 bor 16);
+                false -> F1
             end,
             F5 = case al_truthy(ArenaExitP) of
                 true -> (F4 bor 32);
@@ -3882,7 +3863,7 @@ xa_be_x64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs, NogcF
                     al_truthy(ArenaEnterP)) of
                     true -> AllCallerClobs;
                     false -> case al_truthy(InNursP) of
-                        true -> ["r10"];
+                        true -> ["r10", "flags"];
                         false -> nil
                     end
                 end

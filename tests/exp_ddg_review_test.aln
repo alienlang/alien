@@ -1,0 +1,150 @@
+;;; Regression fixtures for residual drift, translation, homogeneous solves, slivers, and FEM energy.
+(import result :as res)
+(import exp.mesh_core :as mesh)
+(import exp.mesh_gen :as gen)
+(import exp.sparse :as sp)
+(import exp.ddg_laplace :as lap)
+(import exp.ddg_geodesic :as heat)
+(import exp.ddg_param :as param)
+
+;; Supplies only positions and faces so all validation happens at the DDG boundary.
+(def- surface ((p f64-vec) (t0 i32-vec)) -> mesh/Mesh
+  (mesh/make-mesh p (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) t0
+                  (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+
+;; Nearly collapsed top face; the recursive heat-PCG residual underestimates the true residual.
+(def- obtuse-star () -> mesh/Mesh
+  (surface (f64-vec-from-list (list 0.0 (f64- 1.0 1.0e-12) 0.0 -1.0 1.0 0.0 1.0 1.0 0.0
+                                  1.0 -1.0 0.0 -1.0 -1.0 0.0))
+           (i32-vec-from-list (list 0 2 1 0 3 2 0 4 3 0 1 4))))
+
+;; Two central slivers with a horizontal chord give large, signed cotangent weights.
+(def- non-delaunay ((e f64)) -> mesh/Mesh
+  (surface (f64-vec-from-list (list -1.0 0.0 0.0 1.0 0.0 0.0 0.0 (f64- 0.0 e) 0.0 0.0 e 0.0
+                                  -2.0 -2.0 0.0 2.0 -2.0 0.0 2.0 2.0 0.0 -2.0 2.0 0.0))
+           (i32-vec-from-list (list 0 2 1 0 1 3 0 4 2 2 4 5 2 5 1 1 5 6 1 6 3 3 6 7 3 7 0 0 7 4))))
+
+;; The mass-normalized stiffness eigenvalue of every coordinate is 2 on this octahedron.
+(def- octahedron () -> mesh/Mesh
+  (surface (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 -1.0 0.0 0.0 0.0 -1.0 0.0 0.0 0.0 1.0 0.0 0.0 -1.0))
+           (i32-vec-from-list (list 0 1 4 1 2 4 2 3 4 3 0 4 1 0 5 2 1 5 3 2 5 0 3 5))))
+
+;; A valid geometric sliver whose two rounded cotangents cancel its third stiffness diagonal.
+(def- sliver () -> mesh/Mesh
+  (surface (f64-vec-from-list (list 0.0 0.0 0.0 1.0e-17 0.0 0.0 -1.0 1.0 0.0))
+           (i32-vec-from-list (list 0 1 2))))
+
+;; Writes a 5x5 grid to expose the null-load Dirichlet path.
+(def- grid-points ((i i64) (p !f64-vec)) -> !f64-vec
+  (if (fx= i 25) p
+    (let ((k (fx* 3 i)))
+      (grid-points (fx+ i 1) (f64-vec-set (f64-vec-set p k (f64 (fxmod i 5))) (fx+ k 1) (f64 (fx/ i 5)))))))
+
+;; Triangulates the 16 grid cells in consistent winding.
+(def- grid-tris ((i i64) (t0 !i32-vec)) -> !i32-vec
+  (if (fx= i 16) t0
+    (let* ((k (fx* 6 i)) (a (fx+ (fx* 5 (fx/ i 4)) (fxmod i 4)))
+           ((v !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set t0 k a) (fx+ k 1) (fx+ a 1)) (fx+ k 2) (fx+ a 6))))
+      (grid-tris (fx+ i 1) (i32-vec-set (i32-vec-set (i32-vec-set v (fx+ k 3) a) (fx+ k 4) (fx+ a 6))
+                                     (fx+ k 5) (fx+ a 5))))))
+
+;; Accepts only the new true-residual rejection, not an unrelated input failure.
+(def- (residual-rejected? A) ((r (res/Result A str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e "ddg: true solver residual exceeds tolerance"))))
+
+;; H1 checks the short-time sliver, ill-conditioned UV, and an oversized diffusion time independently.
+(def- heat-star ((lim lap/DdgLimits)) -> bool (residual-rejected? (heat/ddg-geodesic (obtuse-star) 0 lim)))
+
+;; Checks the residual after symmetrically eliminating the non-Delaunay disk boundary.
+(def- uv-drift ((lim lap/DdgLimits)) -> bool
+  (residual-rejected? (param/ddg-harmonic-uv (non-delaunay 1.0e-14) 'cotan lim)))
+
+;; Checks a nearly singular shifted heat matrix on otherwise benign geometry.
+(def- heat-long ((lim lap/DdgLimits)) -> bool
+  (residual-rejected? (heat/ddg-heat-distance-at-time (octahedron) (vec 0) 1.0e15 lim)))
+
+;; Tests tube-scale and ordinary errors without dividing by a rounded coordinate.
+(def- close? ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b))) (and (f64< d tol) (f64> d (f64- 0.0 tol)))))
+
+;; H1's original centered extreme step must resolve the tiny nonzero eigenmode, not converge to zero.
+(def- flow-residual ((lim lap/DdgLimits)) -> bool
+  (match (param/ddg-mean-curvature-flow (octahedron) 1.0e16 1 lim)
+    ((res/Err _) nil)
+    ((res/Ok m) (close? (f64* (f64-vec-ref (mesh/mesh-positions m) 14) 2.0e16) 1.0 1.0e-9))))
+
+;; Compares every result lane after moving the origin, not just the most displaced coordinate.
+(def- same-translation? ((p f64-vec) (q f64-vec) (i i64)) -> bool
+  (if (fx>= i (f64-vec-len p)) t
+    (let ((shift (case (fxmod i 3) ((0) 10.0) ((1) 20.0) (else 30.0))))
+      (and (f64= (f64-vec-ref q i) (f64+ shift (f64-vec-ref p i))) (same-translation? p q (fx+ i 1))))))
+
+;; H2: checks exact equality after the expected rounded translation, for both flow kernels.
+(def- translated-flow ((lim lap/DdgLimits) (bi bool)) -> bool
+  (let* ((a (octahedron)) (b (mesh/mesh-scale-translate a 1.0 1.0 1.0 10.0 20.0 30.0)))
+    (match (if bi (param/ddg-biharmonic-flow a 1.0e15 1 lim) (param/ddg-mean-curvature-flow a 1.0e15 1 lim))
+      ((res/Err _) nil)
+      ((res/Ok x)
+       (match (if bi (param/ddg-biharmonic-flow b 1.0e15 1 lim) (param/ddg-mean-curvature-flow b 1.0e15 1 lim))
+         ((res/Err _) nil)
+         ((res/Ok y) (same-translation? (mesh/mesh-positions x) (mesh/mesh-positions y) 0)))))))
+
+;; Requires exact positive zero in every lane, not a near-zero iterate.
+(def- zero-result? ((r (res/Result f64-vec str)) (i i64)) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok x) (equal x (f64-vec-make i 0.0)))))
+
+;; M3: validates a nonzero guess but substitutes the known zero start for a homogeneous RHS.
+(def- zero-spd ((lim lap/DdgLimits)) -> bool
+  (match (sp/csr-poisson-2d 4 4)
+    ((res/Err _) nil)
+    ((res/Ok l) (zero-result? (lap/ddg-solve l (f64-vec-make 16 0.0) (f64-vec-make 16 1.0) lim) 16))))
+
+;; M3: an arbitrary input on unpinned vertices must not seed the homogeneous solve.
+(def- zero-dirichlet ((lim lap/DdgLimits)) -> bool
+  (let ((m (surface (grid-points 0 (f64-vec-make 75 0.0)) (grid-tris 0 (i32-vec-make 96 0)))))
+    (match (lap/ddg-cotan-stiffness m lim)
+      ((res/Err _) nil)
+      ((res/Ok o)
+       (let ((l (lap/ddgoperators-stiffness o)) (p (i32-vec-set (i32-vec-make 25 0) 0 1))
+             (v (f64-vec-set (f64-vec-make 25 1.0) 0 0.0)))
+         (zero-result? (lap/ddg-solve-dirichlet l (f64-vec-make 25 0.0) p v lim) 25))))))
+
+;; M4: a nonzero face area does not make a numerically indefinite stiffness acceptable.
+(def- rejects-diagonal ((lim lap/DdgLimits)) -> bool
+  (match (lap/ddg-cotan-laplacian (sliver) lim)
+    ((res/Ok _) nil)
+    ((res/Err e) (equal e "ddg: non-positive or non-finite stiffness diagonal"))))
+
+;; M5: constant input integrates to bit-exact positive zero, even on non-Delaunay or curved geometry.
+(def- constant-energy ((m mesh/Mesh) (lim lap/DdgLimits)) -> bool
+  (match (param/ddg-dirichlet-energy m (f64-vec-make (mesh/mesh-vertex-count m) 1.0e6) lim)
+    ((res/Err _) nil)
+    ((res/Ok e) (= (f64->bits e) 0))))
+
+;; M5: a represented constant offset leaves the affine energy identical on the signed-weight fixture.
+(def- shifted-energy ((lim lap/DdgLimits)) -> bool
+  (let ((m (non-delaunay 1.0e-5)) (f (f64-vec-from-list (list -1.0 1.0 0.0 0.0 -2.0 2.0 2.0 -2.0))))
+    (match (param/ddg-dirichlet-energy m f lim)
+      ((res/Err _) nil)
+      ((res/Ok e)
+       (match (param/ddg-dirichlet-energy m (f64-vec-add f (f64-vec-make 8 1.0e6)) lim)
+         ((res/Err _) nil)
+         ((res/Ok q) (and (close? e 8.0 1.0e-10) (= (f64->bits q) (f64->bits e)))))))))
+
+;; Labels every result independently so the same binary source reports pre-fix and post-fix outcomes.
+(def- report ((name str) (ok bool)) -> str (cat name (if ok "=PASS\n" "=FAIL\n")))
+
+;; Emits success only if all reproducers meet their corrected contracts.
+(def main () -> str
+  (let* ((l (lap/ddg-default-limits))
+         (a (heat-star l)) (b (uv-drift l)) (c (heat-long l)) (d (flow-residual l))
+         (e (translated-flow l nil)) (f (translated-flow l t)) (g (zero-spd l)) (h (zero-dirichlet l))
+         (i (rejects-diagonal l)) (j (constant-energy (non-delaunay 1.0e-5) l))
+         (k (constant-energy (gen/mesh-icosphere 0.0 0.0 0.0 1.0 3) l)) (m (shifted-energy l)))
+    (cat (report "H1 obtuse heat" a) (report "H1 non-Delaunay UV" b) (report "H1 huge heat time" c)
+         (report "H1 extreme centered flow" d) (report "H2 translated MCF" e) (report "H2 translated biharmonic" f)
+         (report "M3 homogeneous SPD" g) (report "M3 homogeneous Dirichlet" h) (report "M4 sliver diagonal" i)
+         (report "M5 constant disk" j) (report "M5 constant sphere" k) (report "M5 shifted affine energy" m)
+         (if (and a b c d e f g h i j k m) "ALL_TESTS_PASSED" "DDG_REVIEW_FAILED"))))

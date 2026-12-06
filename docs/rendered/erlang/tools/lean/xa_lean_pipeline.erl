@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 219 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/3, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/8, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
 
@@ -3989,7 +3989,7 @@ xal_t9c_psigs(Forms, Mts, Acc) ->
                                 Self,
                                 Fs,
                                 Mts,
-                                al_put(Acc, ("make-" ++ Nstr), xal_t9c_psig_params(Fs, Mts, nil))
+                                al_put(al_put(Acc, ("make-" ++ Nstr), xal_t9c_psig_params(Fs, Mts, nil)), string:lowercase(al_str(xal_struct_op_sym_make(Nm))), xal_t9c_psig_params(Fs, Mts, nil))
                             )
                         );
                         false -> case (Hn =:= "data") of
@@ -4254,14 +4254,21 @@ xal_t9c_all_i64_tys_p(Tys) ->
 
 %% Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
 %% `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
-%% a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
-%% may hold a caller type variable the compiler would reject there.
+%% a generic body (`'check` mode), operand-typed builtins (`fx*`, `<`/`>`/`<=`/`>=`, `cat`/`string-append`) and plain
+%% defs or struct/data ops with non-`any` parameters stay unknown if any required operand has unknown type, since that
+%% operand may hide a caller type variable (for example `(car (list x))`) that the compiler rejects there.
 % local
 % -spec xal_t9c_plain_ret_ty(string(), list(any()), list(any())) -> any().
 xal_t9c_plain_ret_ty(Hn, Atys, Ctx) ->
     Dr = al_map_get_or(al_at(Ctx, 4), Hn, nil),
+    Chk = (al_at(Ctx, 6) =:= check),
     case (not (Dr =:= nil orelse Dr =:= [])) of
-        true -> Dr;
+        true -> case (al_truthy(Chk) andalso
+            maps:is_key(Hn, al_at(Ctx, 8)) andalso
+            (not al_truthy(xal_t9c_psig_all_known_p(maps:get(Hn, al_at(Ctx, 8), nil), Atys)))) of
+            true -> nil;
+            false -> Dr
+        end;
         false -> case ((Hn =:= "car") andalso (xal_proper_list_len(Atys) =:= 1)) of
             true -> xal_t9c_car_ty(al_car(Atys));
             false -> case ((Hn =:= "cdr") andalso (xal_proper_list_len(Atys) =:= 1)) of
@@ -4277,7 +4284,7 @@ xal_t9c_plain_ret_ty(Hn, Atys, Ctx) ->
                         (Hn =:= "fxshl") orelse
                         (Hn =:= "fxshr") orelse
                         (Hn =:= "fxmulhi")) of
-                        true -> case ((al_at(Ctx, 6) =:= check) andalso (not al_truthy(xal_t9c_all_known_p(Atys)))) of
+                        true -> case (al_truthy(Chk) andalso (not al_truthy(xal_t9c_all_known_p(Atys)))) of
                             true -> nil;
                             false -> "i64"
                         end;
@@ -4290,35 +4297,46 @@ xal_t9c_plain_ret_ty(Hn, Atys, Ctx) ->
                                 false -> case ((Hn =:= "not") orelse
                                     (Hn =:= "null") orelse
                                     (Hn =:= "=") orelse
-                                    (Hn =:= "<") orelse
-                                    (Hn =:= ">") orelse
-                                    (Hn =:= "<=") orelse
-                                    (Hn =:= ">=") orelse
-                                    (Hn =:= "fx=") orelse
-                                    (Hn =:= "fx<") orelse
-                                    (Hn =:= "fx>") orelse
-                                    (Hn =:= "fx<=") orelse
-                                    (Hn =:= "fx>=") orelse
                                     (Hn =:= "equal") orelse
                                     (Hn =:= "eq")) of
                                     true -> "bool";
-                                    false -> case ((Hn =:= "cat") orelse (Hn =:= "str") orelse (Hn =:= "string-append")) of
-                                        true -> "str";
-                                        false -> case ((Hn =:= "if") andalso (xal_proper_list_len(Atys) =:= 3)) of
-                                            true -> xal_t9c_join_ty(al_nth(1, Atys), al_nth(2, Atys));
-                                            false -> case ((Hn =:= "progn") andalso (is_list(Atys) andalso Atys =/= [])) of
-                                                true -> al_nth(al_wrap((xal_proper_list_len(Atys) - 1)), Atys);
-                                                false -> case (Hn =:= "list") of
-                                                    true -> xal_t9c_lit_ty("list-lit", Atys);
-                                                    false -> case (Hn =:= "vec") of
-                                                        true -> xal_t9c_lit_ty("vec-lit", Atys);
-                                                        false -> case ((Hn =:= "cons") andalso (xal_proper_list_len(Atys) =:= 2)) of
-                                                            true -> xal_t9c_cons_lit_ty(al_car(Atys), al_nth(1, Atys));
-                                                            false -> case ((Hn =:= "reverse") andalso (xal_proper_list_len(Atys) =:= 1)) of
-                                                                true -> xal_t9c_as_lit_ty("list", al_car(Atys));
-                                                                false -> case ((Hn =:= "append") andalso (is_list(Atys) andalso Atys =/= [])) of
-                                                                    true -> xal_t9c_append_lit_ty(Atys, ["list-lit"]);
-                                                                    false -> nil
+                                    false -> case ((Hn =:= "<") orelse
+                                        (Hn =:= ">") orelse
+                                        (Hn =:= "<=") orelse
+                                        (Hn =:= ">=") orelse
+                                        (Hn =:= "fx=") orelse
+                                        (Hn =:= "fx<") orelse
+                                        (Hn =:= "fx>") orelse
+                                        (Hn =:= "fx<=") orelse
+                                        (Hn =:= "fx>=")) of
+                                        true -> case (al_truthy(Chk) andalso (not al_truthy(xal_t9c_all_known_p(Atys)))) of
+                                            true -> nil;
+                                            false -> "bool"
+                                        end;
+                                        false -> case (Hn =:= "str") of
+                                            true -> "str";
+                                            false -> case ((Hn =:= "cat") orelse (Hn =:= "string-append")) of
+                                                true -> case (al_truthy(Chk) andalso (not al_truthy(xal_t9c_all_known_p(Atys)))) of
+                                                    true -> nil;
+                                                    false -> "str"
+                                                end;
+                                                false -> case ((Hn =:= "if") andalso (xal_proper_list_len(Atys) =:= 3)) of
+                                                    true -> xal_t9c_join_ty(al_nth(1, Atys), al_nth(2, Atys));
+                                                    false -> case ((Hn =:= "progn") andalso (is_list(Atys) andalso Atys =/= [])) of
+                                                        true -> al_nth(al_wrap((xal_proper_list_len(Atys) - 1)), Atys);
+                                                        false -> case (Hn =:= "list") of
+                                                            true -> xal_t9c_lit_ty("list-lit", Atys);
+                                                            false -> case (Hn =:= "vec") of
+                                                                true -> xal_t9c_lit_ty("vec-lit", Atys);
+                                                                false -> case ((Hn =:= "cons") andalso (xal_proper_list_len(Atys) =:= 2)) of
+                                                                    true -> xal_t9c_cons_lit_ty(al_car(Atys), al_nth(1, Atys));
+                                                                    false -> case ((Hn =:= "reverse") andalso (xal_proper_list_len(Atys) =:= 1)) of
+                                                                        true -> xal_t9c_as_lit_ty("list", al_car(Atys));
+                                                                        false -> case ((Hn =:= "append") andalso (is_list(Atys) andalso Atys =/= [])) of
+                                                                            true -> xal_t9c_append_lit_ty(Atys, ["list-lit"]);
+                                                                            false -> nil
+                                                                        end
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -4469,6 +4487,158 @@ xal_t9c_cons_lit_ty(Ety, Lty) ->
         end
     end.
 
+%% Collects def parameters whose static type is a runtime-guarded non-callable scalar (`i64` or `str`; never `bool`,
+%% container elements, or local bindings), used solely to restrict `xal-t9c-fold-functionp-p` to sound cases.
+% local
+% -spec xal_t9c_guarded_params(any(), #{string() => any()}, #{string() => boolean()}, #{string() => boolean()}) -> #{string() => boolean()}.
+xal_t9c_guarded_params(Ps, Tvmap, Mts, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso
+                al_truthy(xal_proper_list_p(P)) andalso
+                al_truthy(begin
+                    N = xal_proper_list_len(P),
+                    ((N =:= 2) orelse (N =:= 3))
+                end) andalso
+                is_atom(al_car(P)) andalso
+                (not al_null(al_car(P)))) of
+                true ->
+                    Ty = xal_t9c_ty_of(al_nth(1, P), Tvmap, Mts),
+                    xal_t9c_guarded_params(
+                        al_cdr(Ps),
+                        Tvmap,
+                        Mts,
+                        case ((Ty =:= "i64") orelse (Ty =:= "str")) of
+                            true -> al_put(Acc, string:lowercase(al_str(al_car(P))), true);
+                            false -> Acc
+                        end
+                    );
+                false -> xal_t9c_guarded_params(al_cdr(Ps), Tvmap, Mts, Acc)
+            end
+    end.
+
+%% True when any top-level, module, or progn declaration introduces a macro or name matching `target`.
+% local
+% -spec xal_t9c_macro_or_progn_defines_p(any(), string()) -> boolean().
+xal_t9c_macro_or_progn_defines_p(Forms, Target) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false ->
+            F = al_car(Forms),
+            Hn = xal_t9c_head(F),
+            Hdr = case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
+                true -> al_car(al_cdr(F));
+                false -> nil
+            end,
+            Nm = case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= [])) andalso (not (Hdr =:= true))) of
+                true -> Hdr;
+                false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                    is_atom(al_car(Hdr)) andalso
+                    (not al_null(al_car(Hdr)))) of
+                    true -> al_car(Hdr);
+                    false -> nil
+                end
+            end,
+            case ((Hn =:= "defmacro") andalso
+                (not (Nm =:= nil orelse Nm =:= [])) andalso
+                (string:lowercase(al_str(Nm)) =:= Target)) of
+                true -> true;
+                false -> case (Hn =:= "module") of
+                    true -> case xal_t9c_macro_or_progn_defines_p(al_cdr(al_cdr(F)), Target) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xal_t9c_macro_or_progn_defines_p(al_cdr(Forms), Target)
+                    end;
+                    false -> case (Hn =:= "progn") of
+                        true -> Pr = xal_t9c_decl_names(al_cdr(F), #{}),
+                        case al_null(al_car(Pr)) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                case maps:is_key(Target, al_cdr(Pr)) of
+                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                    _ ->
+                                        case xal_t9c_macro_or_progn_defines_p(al_cdr(F), Target) of
+                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                            _ ->
+                                                xal_t9c_macro_or_progn_defines_p(al_cdr(Forms), Target)
+                                        end
+                                end
+                        end;
+                        false -> xal_t9c_macro_or_progn_defines_p(al_cdr(Forms), Target)
+                    end
+                end
+            end
+    end.
+
+%% Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`.
+% local
+% -spec xal_t9c_with_guarded(list(any()), #{string() => boolean()}) -> list(any()).
+xal_t9c_with_guarded(Ctx, Gp) ->
+    al_vec([
+        al_at(Ctx, 0),
+        al_at(Ctx, 1),
+        al_at(Ctx, 2),
+        al_at(Ctx, 3),
+        al_at(Ctx, 4),
+        al_at(Ctx, 5),
+        al_at(Ctx, 6),
+        al_at(Ctx, 7),
+        al_at(Ctx, 8),
+        al_at(Ctx, 9),
+        Gp,
+        al_at(Ctx, 11)
+    ]).
+
+%% Deletes every symbol name in `names` from guarded-parameter map `gp`.
+% local
+% -spec xal_t9c_del_guarded(list(any()), #{string() => boolean()}) -> #{string() => boolean()}.
+xal_t9c_del_guarded(Names, Gp) ->
+    case ((Names =:= nil orelse Names =:= []) orelse (al_len(Gp) =:= 0)) of
+        true -> Gp;
+        false ->
+            Nm = al_car(Names),
+            xal_t9c_del_guarded(
+                al_cdr(Names),
+                case (is_atom(Nm) andalso (not (Nm =:= nil orelse Nm =:= []))) of
+                    true -> maps:remove(string:lowercase(al_str(Nm)), Gp);
+                    false -> Gp
+                end
+            )
+    end.
+
+%% Drops shadowed binder names from slot 10 of `ctx`, returning `ctx` unchanged in O(1) when no guarded params remain.
+% local
+% -spec xal_t9c_drop_guarded(list(any()), list(any())) -> list(any()).
+xal_t9c_drop_guarded(Names, Ctx) ->
+    Gp = al_at(Ctx, 10),
+    case ((Names =:= nil orelse Names =:= []) orelse (al_len(Gp) =:= 0)) of
+        true -> Ctx;
+        false -> xal_t9c_with_guarded(Ctx, xal_t9c_del_guarded(Names, Gp))
+    end.
+
+%% Folds functionp only when unshadowed globally and locally on a runtime-guarded scalar def parameter (`i64` or `str`).
+% local
+% -spec xal_t9c_fold_functionp_p(string(), any(), list(any()), #{string() => any()}, list(any())) -> boolean().
+xal_t9c_fold_functionp_p(Hn, Args, ArgTypes, Env, Ctx) ->
+    case (al_at(Ctx, 6) =:= rw) of
+        true ->
+            case al_truthy(al_at(Ctx, 11)) of
+                true ->
+                    ((Hn =:= "functionp") andalso
+                        (not maps:is_key(Hn, Env)) andalso
+                        (not maps:is_key(Hn, al_at(Ctx, 8))) andalso
+                        (is_list(Args) andalso Args =/= []) andalso
+                        al_null(al_cdr(Args)) andalso
+                        is_atom(al_car(Args)) andalso
+                        (not al_null(al_car(Args))) andalso
+                        maps:is_key(string:lowercase(al_str(al_car(Args))), al_at(Ctx, 10)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
 %% Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
 % local
@@ -4486,7 +4656,10 @@ xal_t9c_rw_plain(E, Hn, Env, Ctx) ->
                 false -> al_cons(true, true)
             end
         )),
-        al_cons(true, al_vec([al_cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(Hn, al_at(ar, 1), Ctx)]))
+        case al_truthy(xal_t9c_fold_functionp_p(Hn, al_at(ar, 0), al_at(ar, 1), Env, Ctx)) of
+            true -> al_cons(true, al_vec([nil, "bool"]));
+            false -> al_cons(true, al_vec([al_cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(Hn, al_at(ar, 1), Ctx)]))
+        end
     ).
 
 %% Alien semantics helpers

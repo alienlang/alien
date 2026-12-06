@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 199 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -763,6 +763,20 @@ def xa_be_wasm_rt_override_routines():
         ],
         [
             sym("routine"),
+            "rt_fatal_str",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
+            [sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            [sym("call-void"), "rt_fatal_nl", sym("msg")],
+            [sym("sys-void"), sym("exit_group"), 1],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
             "rt_pal_init_fsgsbase",
             None,
             sym("->"),
@@ -1218,6 +1232,228 @@ def xa_be_wasm_assign_names(names, m, k):
         return xa_be_wasm_assign_names(tail(names), m, k)
     else:
         return xa_be_wasm_assign_names(tail(names), map_put(m, head(names), k), al_wrap((k + 1)))
+
+# Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.
+def xa_be_wasm_kconst_word(op):
+    tag = xa_air_v_op_tag(op)
+    a1 = xa_air_v_op_arg1(op)
+    if al_eq(tag, sym("imm-nil")):
+        return 7
+    elif (al_eq(tag, sym("imm-i")) and
+        numberp(a1) and
+        (not f64p(a1)) and
+        al_truthy(xa_be_a64_fixnum_fits(a1))):
+        return (a1 * 8)
+    else:
+        return None
+
+# Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1.
+def xa_be_wasm_kconst_uses(blks, bi, nb, m):
+    if (bi >= nb):
+        return m
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        tm = xa_air_blk_term(b)
+        m1 = xa_be_wasm_kconst_count((None if (tm is None) else xa_be_wasm_ops_vars(xa_air_term_args(tm), None)), m)
+        return xa_be_wasm_kconst_uses(blks, al_wrap((bi + 1)), nb, xa_be_wasm_kconst_uses_insts(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), m1))
+
+# Count the variable operands of instructions i..n-1 onto m.
+def xa_be_wasm_kconst_uses_insts(insts, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_be_wasm_kconst_uses_insts(insts, al_wrap((i + 1)), n, xa_be_wasm_kconst_count(xa_be_wasm_ops_vars(xa_air_inst_args(xa_air_v_inst_at(insts, i)), None), m))
+
+# Add one use for each name of the list.
+def xa_be_wasm_kconst_count(names, m):
+    if (names is None):
+        return m
+    else:
+        return xa_be_wasm_kconst_count(tail(names), map_put(m, head(names), al_wrap((1 + (lambda c: (0 if (c is None) else c))(m.get(head(names)))))))
+
+# True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
+# boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
+def xa_be_wasm_static_const_p(op, dm):
+    tag = xa_air_v_op_tag(op)
+    a1 = xa_air_v_op_arg1(op)
+    if al_eq(tag, sym("imm-str")):
+        return (stringp(a1) and al_bool((al_len(a1) > 0)))
+    elif al_eq(tag, sym("imm-f")):
+        return True
+    elif al_eq(tag, sym("imm-data")):
+        e = (None if (dm is None) else dm.get(a1))
+        return (
+            al_bool((not (e is None))) and
+            (al_equal(nth(0, e), "string") and (stringp(nth(1, e)) and al_bool((al_len(nth(1, e)) > 0))))
+        )
+    else:
+        return None
+
+# Scan of the h.const destinations: (remat . nonptr), remat mapping each rematerialized name to its tagged word and
+# nonptr holding every h.const destination that is never a heap pointer (fixnums, nil, static pointer-free objects).
+def xa_be_wasm_kconst_map(blks, nb, lvt, dm):
+    if al_num_eq(nb, 0):
+        return cons({}, {})
+    else:
+        return xa_be_wasm_kconst_blks(blks, 0, nb, lvt, dm, xa_be_wasm_kconst_uses(blks, 0, nb, {}), cons({}, {}))
+
+# Scan blocks bi..nb-1 for xa-be-wasm-kconst-map.
+def xa_be_wasm_kconst_blks(blks, bi, nb, lvt, dm, uses, m):
+    if (bi >= nb):
+        return m
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
+        return xa_be_wasm_kconst_blks(blks, al_wrap((bi + 1)), nb, lvt, dm, uses, xa_be_wasm_kconst_insts(insts, 0, xa_air_v_ninsts(insts), lvt, dm, uses, m))
+
+# Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
+def xa_be_wasm_kconst_insts(insts, i, n, lvt, dm, uses, m):
+    if (i >= n):
+        return m
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        hc = (al_equal(str(xa_air_inst_op(ins)), "h.const") and (pairp(ds) and al_bool((tail(ds) is None))))
+        op = (head(xa_air_inst_args(ins)) if al_truthy(hc) else None)
+        w = (xa_be_wasm_kconst_word(op) if al_truthy(hc) else None)
+        nm = (xa_air_v_dst_name(head(ds)) if al_truthy(hc) else None)
+        k = (0 if (nm is None) else (lambda c: (0 if (c is None) else c))(uses.get(nm)))
+        rm = (
+            map_put(head(m), nm, w)
+            if ((not (w is None)) and al_eq(lvt.get(nm), 126) and ((k <= 1) or ((w >= -64) and (w < 64))))
+            else head(m)
+        )
+        np = (
+            map_put(tail(m), nm, True)
+            if (al_truthy(hc) and ((not (w is None)) or al_truthy(xa_be_wasm_static_const_p(op, dm))))
+            else tail(m)
+        )
+        return xa_be_wasm_kconst_insts(insts, al_wrap((i + 1)), n, lvt, dm, uses, cons(rm, np))
+
+# Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
+def xa_be_wasm_kconst_valtbl(names, valtbl):
+    if (names is None):
+        return valtbl
+    else:
+        return xa_be_wasm_kconst_valtbl(tail(names), map_put(({} if (valtbl is None) else valtbl), head(names), [head(names), "i64", None]))
+
+# True when an l.alloc with size operand op-n takes the inline bump path, which spills only on its slow branch.
+def xa_be_wasm_alloc_imm_p(op_n):
+    return (
+        al_eq(xa_air_v_op_tag(op_n), sym("imm-i")) and
+        (al_bool((xa_air_v_op_arg1(op_n) > 0)) and al_bool((xa_air_v_op_arg1(op_n) <= 536870912)))
+    )
+
+# Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
+# alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
+# instruction's destinations are redefined.
+def xa_be_wasm_ssync_step(ins, k, s, across):
+    op = str(xa_air_inst_op(ins))
+    xs = across.get(k)
+    s1 = (xa_be_wasm_set_add_list(xs, {}) if al_equal(op, "h.arena.exit") else (s if (al_equal(op, "l.alloc") and al_truthy(xa_be_wasm_alloc_imm_p(head(xa_air_inst_args(ins))))) else xa_be_wasm_set_add_list(xs, s)))
+    return xa_be_wasm_set_del_list(xa_be_wasm_dst_names(xa_air_inst_dsts(ins), None), s1)
+
+# Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
+# each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
+def xa_be_wasm_ssync_insts(insts, i, n, bi, s, across, skip):
+    if (i >= n):
+        return cons(s, skip)
+    else:
+        k = al_wrap((al_wrap((bi * 100000)) + i))
+        xs = across.get(k)
+        skip1 = (
+            skip
+            if ((skip is None) or (xs is None))
+            else map_put(skip, k, xa_be_wasm_ssync_inter(xs, s, {}))
+        )
+        return xa_be_wasm_ssync_insts(insts, al_wrap((i + 1)), n, bi, xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across), across, skip1)
+
+# Set of the names in list ks that set map b holds.
+def xa_be_wasm_ssync_inter(ks, b, acc):
+    if (ks is None):
+        return acc
+    elif (b.get(head(ks)) is None):
+        return xa_be_wasm_ssync_inter(tail(ks), b, acc)
+    else:
+        return xa_be_wasm_ssync_inter(tail(ks), b, map_put(acc, head(ks), True))
+
+# Meet of the computed exit sets (outs entries are (set)) of predecessors ps: (found-p . intersection).
+def xa_be_wasm_ssync_meet(ps, outs, found, acc):
+    if (ps is None):
+        return cons(found, acc)
+    elif (outs.get(head(ps)) is None):
+        return xa_be_wasm_ssync_meet(tail(ps), outs, found, acc)
+    elif (not al_truthy(found)):
+        return xa_be_wasm_ssync_meet(tail(ps), outs, True, head(outs.get(head(ps))))
+    else:
+        return xa_be_wasm_ssync_meet(tail(ps), outs, True, xa_be_wasm_ssync_inter(map_keys(acc), head(outs.get(head(ps))), {}))
+
+# Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
+# entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
+def xa_be_wasm_ssync_in(bi, preds, outs, bparams):
+    ps = xa_be_wasm_mg_list(preds, bi)
+    if (al_num_eq(bi, 0) or (ps is None)):
+        return {}
+    else:
+        r = xa_be_wasm_ssync_meet(ps, outs, None, None)
+        if al_truthy(head(r)):
+            return xa_be_wasm_set_del_list(bparams.get(bi), tail(r))
+        else:
+            return None
+
+# Predecessor lists (block index -> list) from the per-block successor indices in infos.
+def xa_be_wasm_ssync_preds(infos, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_be_wasm_ssync_preds(infos, al_wrap((i + 1)), n, xa_be_wasm_gc_add_callers(nth(0, infos.get(i)), i, m))
+
+# One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
+# Sets only shrink once known, so an unchanged size means an unchanged set.
+def xa_be_wasm_ssync_sweep(blks, i, n, preds, bparams, across, outs, changed):
+    if (i >= n):
+        return cons(changed, outs)
+    else:
+        s = xa_be_wasm_ssync_in(i, preds, outs, bparams)
+        if (s is None):
+            return xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, changed)
+        else:
+            insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
+            out = head(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, None))
+            old = outs.get(i)
+            same = (al_bool((not (old is None))) and al_bool(al_num_eq(al_len(head(old)), al_len(out))))
+            return xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, (outs if al_truthy(same) else map_put(outs, i, [out])), (changed if al_truthy(changed) else al_bool((not al_truthy(same)))))
+
+# Iterate sweeps to the greatest fixed point.
+def xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, outs):
+    r = xa_be_wasm_ssync_sweep(blks, 0, n, preds, bparams, across, outs, None)
+    if al_truthy(head(r)):
+        return xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, tail(r))
+    else:
+        return tail(r)
+
+# Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
+def xa_be_wasm_ssync_record(blks, i, n, preds, bparams, across, outs, skip):
+    if (i >= n):
+        return skip
+    else:
+        s = xa_be_wasm_ssync_in(i, preds, outs, bparams)
+        return xa_be_wasm_ssync_record(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, (
+            skip
+            if (s is None)
+            else (
+                lambda insts:
+                    tail(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, skip))
+            )(xa_air_blk_insts(xa_air_v_blk_at(blks, i)))
+        ))
+
+# Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
+def xa_be_wasm_ssync_skip(blks, infos, n, across, bparams):
+    if al_num_eq(al_len(across), 0):
+        return {}
+    else:
+        preds = xa_be_wasm_ssync_preds(infos, 0, n, {})
+        outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, {})
+        return xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, outs, {})
 
 # Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
 def xa_be_wasm_rt_helper_routines():
@@ -2700,7 +2936,15 @@ def xa_be_wasm_keep_names(names, i, remap, acc):
     elif (remap.get(i) is None):
         return xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, acc)
     else:
-        return xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, cons(head(names), acc))
+        return xa_be_wasm_keep_names(tail(names), al_wrap((i + 1)), remap, cons(xa_be_wasm_debug_name(head(names)), acc))
+
+# Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
+# closure-callable function) stay unnamed, since the next stack frame already names their callee.
+def xa_be_wasm_debug_name(nm):
+    if (stringp(nm) and (al_len(nm) > 8) and al_equal(al_sub(nm, 0, 8), "__thunk_")):
+        return None
+    else:
+        return nm
 
 # Renumber function export entries (name kind index) through remap.
 def xa_be_wasm_remap_exports(es, remap, acc):

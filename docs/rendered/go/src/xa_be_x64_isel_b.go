@@ -4248,6 +4248,8 @@ func xaBeX64LowerInstOpLf(ins any, ipos any, airFn any, ctx any, st any, opstr a
 		}
 	} else if alEqual(opstr, "l.fcmp") {
 		return xaBeX64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+	} else if (alEqual(opstr, "l.fmin") || alEqual(opstr, "l.fmax")) {
+		return xaBeX64EmitFminmax(opstr, d0Xloc, args, locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "l.fence") {
 		return xaBeX64EmitFence(ins, args, fr, st)
 	} else {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -424,6 +424,12 @@ func xaAcrRtDataSharedIr(acc any) any {
 		quadData(0),
 		label("acr_old_pool_misses"),
 		quadData(0),
+		label("acr_wake_stats"),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
 		label("acr_vdso_clock_fn"),
 		quadData(0),
 		label("acr_vdso_clock_clo"),
@@ -556,6 +562,7 @@ func xaAcrRtDataLabels() any {
 		"acr_old_pool_bytes",
 		"acr_old_pool_hits",
 		"acr_old_pool_misses",
+		"acr_wake_stats",
 		"acr_vdso_clock_fn",
 		"acr_vdso_clock_clo",
 		"acr_apply_list_clo",
@@ -754,6 +761,13 @@ func xaAcrRtDataForms() any {
 		[]any{alSym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="},
 		[]any{alSym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="},
 		[]any{alSym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="},
+		[]any{alSym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="},
+		[]any{
+			alSym("data"),
+			"acr_d_wake_stat_names",
+			"raw",
+			"ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n",
+		},
 		[]any{alSym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"},
 		[]any{alSym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"},
 		[]any{alSym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"},
@@ -5859,6 +5873,7 @@ func xaAcrRtExpectedSigsW9b() any {
 		[]any{"rt_acr_copy_capture", []any{"val", "i64"}, []any{"val", "i64", "i64", "i64"}},
 		[]any{"rt_acr_old_bucket", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_old_pool_reserve", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_old_pool_cap", nil, []any{"i64"}},
 		[]any{"rt_acr_old_alloc", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_old_free", []any{"i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_old_pool_trim_idle", []any{"i64", "i64", "i64", "i64"}, nil},
@@ -5874,11 +5889,26 @@ func xaAcrRtExpectedSigsW9b() any {
 	}
 }
 
+// Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
+// local
+func xaAcrRtExpectedSigsWake() any {
+	return []any{
+		[]any{"rt_acr_rebase_range", []any{"i64", "i64", "i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_count_range", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_rebase_pairs", []any{"i64", "i64", "i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_park_heap_direct", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_wake_stats_probe", nil, []any{"i64"}},
+		[]any{"rt_acr_wake_stat", []any{"i64"}, nil},
+		[]any{"rt_acr_wake_stat_fb", nil, nil},
+		[]any{"rt_acr_wake_stat_ok", []any{"i64", "i64", "i64", "i64", "i64"}, nil},
+	}
+}
+
 // Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 func xaAcrRtExpectedSigs() any {
 	return xaAppendFast(
 		xaAppendFast(
-			xaAcrRtExpectedSigsW9b(),
+			xaAppendFast(xaAcrRtExpectedSigsW9b(), xaAcrRtExpectedSigsWake()),
 			[]any{
 				[]any{"rt_acr_parse_env_u64", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 				[]any{"rt_acr_parse_sim_seed", nil, []any{"i64"}},

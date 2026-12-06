@@ -4668,7 +4668,7 @@ xa_air_rt_w1d_x64_simd_routines() ->
         )
     ).
 
-%% Beam-block checks and the heap sift kernels shared by the beam builtins.
+%% Beam-block checks and the pair kernels (reversal and the result max-heap sift) shared by the beam builtins.
 % local
 xa_air_rt_w1d_beam_core() ->
     [
@@ -4758,116 +4758,206 @@ xa_air_rt_w1d_beam_core() ->
         [
             routine,
             "rt_w1d_heap_down_max",
-            [[h, i64], [n, i64], [i, i64], [key, f64], [pay, f64]],
+            [[h, i64], [n, i64], [i, i64], [key, f64], [pay, f64], [e, i64]],
             '->',
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[hp, ptr, ['i64->ptr', h]], [j, i64, i], [go, i64, 1]],
+                'let*',
+                [
+                    [pe, i64, ['+', h, [shl, n, 4]]],
+                    [dh, i64, ['-', 16, h]],
+                    [pj, i64, ['+', h, [shl, i, 4]]],
+                    [pl, i64, ['+', ['+', pj, pj], dh]],
+                    [x, f64, key],
+                    [y, f64, pay],
+                    [left, i64, e]
+                ],
                 [
                     while,
-                    ['!=', go, 0],
+                    ['>=', left, 0],
                     [
-                        'let',
-                        [[l, i64, ['+', [shl, j, 1], 1]]],
+                        while,
+                        ['u<', pl, pe],
                         [
-                            'if',
-                            ['>=', l, n],
-                            ['set!', go, 0],
+                            'let',
+                            [[pc, i64, pl], [tie, i64, 0]],
                             [
-                                'let*',
+                                'if',
+                                ['<', ['+', pl, 16], pe],
                                 [
-                                    [
-                                        c,
-                                        i64,
-                                        [
-                                            'if',
-                                            ['<', ['+', l, 1], n],
-                                            [select, ['f>', [loadx, f64, hp, ['+', l, 1], 16, 0], [loadx, f64, hp, l, 16, 0]], ['+', l, 1], l],
-                                            l
-                                        ]
-                                    ],
-                                    [ck, f64, [loadx, f64, hp, c, 16, 0]]
-                                ],
+                                    'let',
+                                    [[ck, f64, [load, f64, ['i64->ptr', pl], 0]], [rk, f64, [load, f64, ['i64->ptr', pl], 16]]],
+                                    ['set!', tie, [select, ['f<', ck, rk], 0, [select, ['f<', rk, ck], 0, 1]]],
+                                    ['set!', pc, [select, ['f<', ck, rk], ['+', pl, 16], pl]]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[ck, f64, [load, f64, ['i64->ptr', pc], 0]]],
                                 [
                                     'if',
-                                    ['f>', ck, key],
+                                    ['and', ['==', tie, 0], ['f<', x, ck]],
                                     [
                                         progn,
-                                        [storex, f64, hp, j, 16, 0, ck],
-                                        [storex, f64, hp, j, 16, 8, [loadx, f64, hp, c, 16, 8]],
-                                        ['set!', j, c]
+                                        [store, f64, ['i64->ptr', pj], 0, ck],
+                                        [store, f64, ['i64->ptr', pj], 8, [load, f64, ['i64->ptr', pc], 8]],
+                                        ['set!', pj, pc],
+                                        ['set!', pl, ['+', ['+', pc, pc], dh]]
                                     ],
-                                    ['set!', go, 0]
+                                    ['set!', pl, [select, ['and', ['==', tie, 0], ['f<', ck, x]], pe, ['-', 0, pl]]]
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                [storex, f64, hp, j, 16, 0, key],
-                [storex, f64, hp, j, 16, 8, pay],
-                [ret]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1d_heap_down_min",
-            [[h, i64], [n, i64], [i, i64], [key, f64], [pay, f64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                'let',
-                [[hp, ptr, ['i64->ptr', h]], [j, i64, i], [go, i64, 1]],
-                [
-                    while,
-                    ['!=', go, 0],
+                    ],
+                    ['if', ['<', pl, 0], ['set!', pl, ['-', 0, pl]]],
                     [
-                        'let',
-                        [[l, i64, ['+', [shl, j, 1], 1]]],
+                        while,
+                        ['<', pl, pe],
                         [
-                            'if',
-                            ['>=', l, n],
-                            ['set!', go, 0],
+                            'let',
+                            [[pc, i64, pl], [d, i64, 1]],
                             [
-                                'let*',
+                                'if',
+                                ['<', ['+', pl, 16], pe],
                                 [
+                                    'let',
+                                    [[ck, f64, [load, f64, ['i64->ptr', pl], 0]], [rk, f64, [load, f64, ['i64->ptr', pl], 16]]],
                                     [
-                                        c,
-                                        i64,
+                                        'if',
+                                        ['==', ['or', [select, ['f<', ck, rk], 1, 0], [select, ['f<', rk, ck], 1, 0]], 0],
                                         [
-                                            'if',
-                                            ['<', ['+', l, 1], n],
-                                            [select, ['f<', [loadx, f64, hp, ['+', l, 1], 16, 0], [loadx, f64, hp, l, 16, 0]], ['+', l, 1], l],
-                                            l
+                                            'let',
+                                            [
+                                                [ta, i64, [select, ['f-ord', ck, ck], ['f64->bits', ck], 9223372036854775807]],
+                                                [tb, i64, [select, ['f-ord', rk, rk], ['f64->bits', rk], 9223372036854775807]],
+                                                [cp, f64, [load, f64, ['i64->ptr', pl], 8]],
+                                                [rp, f64, [load, f64, ['i64->ptr', pl], 24]]
+                                            ],
+                                            ['set!', ta, ['xor', ta, [shr, [sar, ta, 63], 1]]],
+                                            ['set!', tb, ['xor', tb, [shr, [sar, tb, 63], 1]]],
+                                            ['set!', d, [select, ['==', ta, tb], 0, 1]],
+                                            ['if', ['<', ta, tb], ['set!', d, -1]],
+                                            [
+                                                'if',
+                                                ['==', d, 0],
+                                                [
+                                                    progn,
+                                                    ['set!', ta, [select, ['f-ord', cp, cp], ['f64->bits', cp], 9223372036854775807]],
+                                                    ['set!', tb, [select, ['f-ord', rp, rp], ['f64->bits', rp], 9223372036854775807]],
+                                                    ['set!', ta, ['xor', ta, [shr, [sar, ta, 63], 1]]],
+                                                    ['set!', tb, ['xor', tb, [shr, [sar, tb, 63], 1]]],
+                                                    ['set!', d, [select, ['==', ta, tb], 0, 1]],
+                                                    ['if', ['<', ta, tb], ['set!', d, -1]]
+                                                ]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', d, 0],
+                                                [
+                                                    progn,
+                                                    ['set!', ta, ['f64->bits', ck]],
+                                                    ['set!', tb, ['f64->bits', rk]],
+                                                    ['set!', d, [select, ['==', ta, tb], 0, 1]],
+                                                    ['if', ['<', ta, tb], ['set!', d, -1]]
+                                                ]
+                                            ],
+                                            ['if', ['and', ['==', d, 0], ['<', ['f64->bits', cp], ['f64->bits', rp]]], ['set!', d, -1]],
+                                            ['set!', pc, [select, ['<', d, 0], ['+', pl, 16], pl]]
+                                        ],
+                                        ['set!', pc, [select, ['f<', ck, rk], ['+', pl, 16], pl]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[ck, f64, [load, f64, ['i64->ptr', pc], 0]]],
+                                ['set!', d, 1],
+                                [
+                                    'if',
+                                    ['f<', x, ck],
+                                    ['set!', d, -1],
+                                    [
+                                        'if',
+                                        ['not', ['f<', ck, x]],
+                                        [
+                                            'let',
+                                            [
+                                                [ta, i64, [select, ['f-ord', x, x], ['f64->bits', x], 9223372036854775807]],
+                                                [tb, i64, [select, ['f-ord', ck, ck], ['f64->bits', ck], 9223372036854775807]],
+                                                [cp, f64, [load, f64, ['i64->ptr', pc], 8]]
+                                            ],
+                                            ['set!', ta, ['xor', ta, [shr, [sar, ta, 63], 1]]],
+                                            ['set!', tb, ['xor', tb, [shr, [sar, tb, 63], 1]]],
+                                            ['set!', d, [select, ['==', ta, tb], 0, 1]],
+                                            ['if', ['<', ta, tb], ['set!', d, -1]],
+                                            [
+                                                'if',
+                                                ['==', d, 0],
+                                                [
+                                                    progn,
+                                                    ['set!', ta, [select, ['f-ord', y, y], ['f64->bits', y], 9223372036854775807]],
+                                                    ['set!', tb, [select, ['f-ord', cp, cp], ['f64->bits', cp], 9223372036854775807]],
+                                                    ['set!', ta, ['xor', ta, [shr, [sar, ta, 63], 1]]],
+                                                    ['set!', tb, ['xor', tb, [shr, [sar, tb, 63], 1]]],
+                                                    ['set!', d, [select, ['==', ta, tb], 0, 1]],
+                                                    ['if', ['<', ta, tb], ['set!', d, -1]]
+                                                ]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', d, 0],
+                                                [
+                                                    progn,
+                                                    ['set!', ta, ['f64->bits', x]],
+                                                    ['set!', tb, ['f64->bits', ck]],
+                                                    ['set!', d, [select, ['==', ta, tb], 0, 1]],
+                                                    ['if', ['<', ta, tb], ['set!', d, -1]]
+                                                ]
+                                            ],
+                                            ['if', ['and', ['==', d, 0], ['<', ['f64->bits', y], ['f64->bits', cp]]], ['set!', d, -1]]
                                         ]
-                                    ],
-                                    [ck, f64, [loadx, f64, hp, c, 16, 0]]
+                                    ]
                                 ],
                                 [
                                     'if',
-                                    ['f<', ck, key],
+                                    ['<', d, 0],
                                     [
                                         progn,
-                                        [storex, f64, hp, j, 16, 0, ck],
-                                        [storex, f64, hp, j, 16, 8, [loadx, f64, hp, c, 16, 8]],
-                                        ['set!', j, c]
+                                        [store, f64, ['i64->ptr', pj], 0, ck],
+                                        [store, f64, ['i64->ptr', pj], 8, [load, f64, ['i64->ptr', pc], 8]],
+                                        ['set!', pj, pc],
+                                        ['set!', pl, ['+', ['+', pc, pc], dh]]
                                     ],
-                                    ['set!', go, 0]
+                                    ['set!', pl, pe]
                                 ]
                             ]
                         ]
+                    ],
+                    [store, f64, ['i64->ptr', pj], 0, x],
+                    [store, f64, ['i64->ptr', pj], 8, y],
+                    ['set!', left, ['-', left, 1]],
+                    [
+                        'if',
+                        ['>=', left, 0],
+                        [
+                            progn,
+                            ['set!', pe, ['-', pe, 16]],
+                            ['set!', pj, ['-', 16, dh]],
+                            ['set!', x, [load, f64, ['i64->ptr', pe], 0]],
+                            ['set!', y, [load, f64, ['i64->ptr', pe], 8]],
+                            [store, f64, ['i64->ptr', pe], 0, [load, f64, ['i64->ptr', pj], 0]],
+                            [store, f64, ['i64->ptr', pe], 8, [load, f64, ['i64->ptr', pj], 8]],
+                            ['set!', pl, ['+', pj, 16]]
+                        ]
                     ]
                 ],
-                [storex, f64, hp, j, 16, 0, key],
-                [storex, f64, hp, j, 16, 8, pay],
                 [ret]
             ]
         ]
     ].
 
-%% Beam merge kernels: keys and payloads into a beam block's result heap and candidate heap.
+%% Beam merge kernels: keys and payloads into a beam block's result heap and candidate heap (min-heap sift).
 % local
 xa_air_rt_w1d_beam_merge() ->
     [
@@ -4919,13 +5009,14 @@ xa_air_rt_w1d_beam_merge() ->
                     ['<', i, cnt],
                     [
                         'let',
-                        [[key, f64, [loadx, f64, ['i64->ptr', kp], i, 8, 0]]],
+                        [[kr, f64, [loadx, f64, ['i64->ptr', kp], i, 8, 0]]],
                         [
                             'if',
-                            ['or', ['<', rn, k], ['f<', key, [load, f64, rp, 0]]],
+                            ['or', ['<', rn, k], ['f<', kr, [load, f64, rp, 0]]],
                             [
                                 'let*',
                                 [
+                                    [key, f64, ['if', ['f==', kr, kr], kr, ['bits->f64', 9218868437227405312]]],
                                     [p, i64, ['if', ['==', ip, 0], ['+', io, i], [sext, i64, [loadx, i32, ['i64->ptr', ip], i, 4, 0]]]],
                                     [pf, f64, ['i64->f64', p]]
                                 ],
@@ -5048,6 +5139,61 @@ xa_air_rt_w1d_beam_merge() ->
                 [storex, f64, sp, b, 8, 24, ['i64->f64', rn]],
                 [ret]
             ]
+        ],
+        [
+            routine,
+            "rt_w1d_heap_down_min",
+            [[h, i64], [n, i64], [i, i64], [key, f64], [pay, f64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[hp, ptr, ['i64->ptr', h]], [j, i64, i], [go, i64, 1]],
+                [
+                    while,
+                    ['!=', go, 0],
+                    [
+                        'let',
+                        [[l, i64, ['+', [shl, j, 1], 1]]],
+                        [
+                            'if',
+                            ['>=', l, n],
+                            ['set!', go, 0],
+                            [
+                                'let*',
+                                [
+                                    [
+                                        c,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['<', ['+', l, 1], n],
+                                            [select, ['f<', [loadx, f64, hp, ['+', l, 1], 16, 0], [loadx, f64, hp, l, 16, 0]], ['+', l, 1], l],
+                                            l
+                                        ]
+                                    ],
+                                    [ck, f64, [loadx, f64, hp, c, 16, 0]]
+                                ],
+                                [
+                                    'if',
+                                    ['f<', ck, key],
+                                    [
+                                        progn,
+                                        [storex, f64, hp, j, 16, 0, ck],
+                                        [storex, f64, hp, j, 16, 8, [loadx, f64, hp, c, 16, 8]],
+                                        ['set!', j, c]
+                                    ],
+                                    ['set!', go, 0]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                [storex, f64, hp, j, 16, 0, key],
+                [storex, f64, hp, j, 16, 8, pay],
+                [ret]
+            ]
         ]
     ].
 
@@ -5069,6 +5215,7 @@ xa_air_rt_w1d_beam_run() ->
                     [p, i64, [call, "rt_alloc", totb]]
                 ],
                 [memcpy, ['i64->ptr', p], ['i64->ptr', ['-', ['val->i64', s], 5]], totb],
+                [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', p], 0], -5]],
                 [ret, ['i64->val', ['or', p, 5]]]
             ]
         ],
@@ -5302,10 +5449,99 @@ xa_air_rt_w1d_beam_run() ->
         ]
     ].
 
-%% The beam result sort kernel shared by f64-beam-sort and the pool walk of f32-beam-search.
+%% The beam result sort kernels shared by f64-beam-sort and the pool walk of f32-beam-search.
 % local
 xa_air_rt_w1d_beam_sort() ->
     [
+        [
+            routine,
+            "rt_w1d_pairs_order",
+            [[h, i64], [n, i64], [wh, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[pe, i64, ['+', h, [shl, n, 4]]], [p, i64, ['+', h, 16]], [q, i64, h]],
+                [
+                    while,
+                    ['and', ['<', p, pe], ['f<', [load, f64, ['i64->ptr', p], 0], [load, f64, ['i64->ptr', p], -16]]],
+                    ['set!', p, ['+', p, 16]]
+                ],
+                ['if', ['or', ['>=', p, pe], ['==', wh, 0]], [ret, [select, ['>=', p, pe], 2, 0]]],
+                ['set!', p, ['+', h, 16]],
+                [
+                    while,
+                    [
+                        'and',
+                        ['<', p, pe],
+                        ['f<', [load, f64, ['i64->ptr', p], 0], [load, f64, ['i64->ptr', q], 0]],
+                        [
+                            'or',
+                            ['>=', ['+', p, 16], pe],
+                            ['f<', [load, f64, ['i64->ptr', p], 16], [load, f64, ['i64->ptr', q], 0]]
+                        ]
+                    ],
+                    ['set!', p, ['+', p, 32]],
+                    ['set!', q, ['+', q, 16]]
+                ],
+                [ret, [select, ['>=', p, pe], 1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_pairs_select",
+            [[h, i64], [n, i64], [m, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [pe, i64, ['+', h, [shl, n, 4]]],
+                    [pm, i64, ['+', h, [shl, ['-', [select, ['<', m, n], m, n], 1], 4]]],
+                    [pt, i64, ['+', h, 16]]
+                ],
+                [
+                    while,
+                    ['<', pt, pe],
+                    [
+                        'let',
+                        [[key, f64, [load, f64, ['i64->ptr', pt], 0]]],
+                        [
+                            'if',
+                            ['or', ['<=', pt, pm], ['f<', key, [load, f64, ['i64->ptr', pm], 0]]],
+                            [
+                                'let',
+                                [[pay, f64, [load, f64, ['i64->ptr', pt], 8]], [pj, i64, [select, ['<=', pt, pm], pt, pm]]],
+                                [
+                                    'if',
+                                    ['>', pt, pm],
+                                    [
+                                        progn,
+                                        [store, f64, ['i64->ptr', pt], 0, [load, f64, ['i64->ptr', pm], 0]],
+                                        [store, f64, ['i64->ptr', pt], 8, [load, f64, ['i64->ptr', pm], 8]]
+                                    ]
+                                ],
+                                [
+                                    while,
+                                    ['and', ['>', pj, h], ['f<', key, [load, f64, ['i64->ptr', pj], -16]]],
+                                    [store, f64, ['i64->ptr', pj], 0, [load, f64, ['i64->ptr', pj], -16]],
+                                    [store, f64, ['i64->ptr', pj], 8, [load, f64, ['i64->ptr', pj], -8]],
+                                    ['set!', pj, ['-', pj, 16]]
+                                ],
+                                [store, f64, ['i64->ptr', pj], 0, key],
+                                [store, f64, ['i64->ptr', pj], 8, pay],
+                                ['if', ['and', ['>', pj, h], ['not', ['f<', [load, f64, ['i64->ptr', pj], -16], key]]], [ret, 0]]
+                            ],
+                            ['if', ['not', ['f<', [load, f64, ['i64->ptr', pm], 0], key]], [ret, 0]]
+                        ]
+                    ],
+                    ['set!', pt, ['+', pt, 16]]
+                ],
+                [ret, 1]
+            ]
+        ],
         [
             routine,
             "rt_w1d_beam_sort_run",
@@ -5321,88 +5557,47 @@ xa_air_rt_w1d_beam_sort() ->
                     [rn0, i64, ['f64->i64', [loadx, f64, sp, b, 8, 24]]],
                     [rn, i64, [select, ['and', ['>=', rn0, 0], ['<=', rn0, k]], rn0, k]],
                     [rb, i64, ['+', ['+', ws, 11], [shl, ['+', b, 4], 3]]],
-                    [hp, ptr, ['i64->ptr', rb]],
-                    [desc, i64, 1],
-                    [d, i64, 1]
+                    [sel, i64, [select, ['and', ['>', m, 0], ['<=', [shl, m, 2], k]], 1, 0]],
+                    [o, i64, [call, "rt_w1d_pairs_order", rb, rn, ['-', 1, sel]]],
+                    [j, i64, ['-', [shr, rn, 1], 1]]
                 ],
+                ['if', ['or', ['==', o, 2], ['!=', sel, 0]], ['call-void', "rt_w1d_pairs_reverse", rb, rn]],
                 [
-                    while,
-                    ['and', ['<', d, rn], ['!=', desc, 0]],
-                    ['if', ['f>', [loadx, f64, hp, d, 16, 0], [loadx, f64, hp, ['-', d, 1], 16, 0]], ['set!', desc, 0]],
-                    ['set!', d, ['+', d, 1]]
+                    'if',
+                    ['or', ['==', o, 2], ['and', ['!=', sel, 0], ['!=', [call, "rt_w1d_pairs_select", rb, rn, m], 0]]],
+                    [ret]
                 ],
                 [
                     'if',
-                    ['or', ['!=', desc, 0], ['and', ['>', m, 0], ['<=', [shl, m, 2], k]]],
-                    ['call-void', "rt_w1d_pairs_reverse", rb, rn]
+                    ['==', o, 0],
+                    [
+                        while,
+                        ['>=', j, 0],
+                        [
+                            'call-void',
+                            "rt_w1d_heap_down_max",
+                            rb,
+                            rn,
+                            j,
+                            [loadx, f64, ['i64->ptr', rb], j, 16, 0],
+                            [loadx, f64, ['i64->ptr', rb], j, 16, 8],
+                            0
+                        ],
+                        ['set!', j, ['-', j, 1]]
+                    ]
                 ],
-                ['if', ['!=', desc, 0], [ret]],
                 [
                     'if',
-                    ['and', ['>', m, 0], ['<=', [shl, m, 2], k]],
+                    ['>', rn, 1],
                     [
-                        'let',
-                        [[true, i64, 1]],
-                        [
-                            while,
-                            ['<', true, k],
-                            [
-                                'if',
-                                ['or', ['<', true, m], ['f<', [loadx, f64, hp, true, 16, 0], [loadx, f64, hp, ['-', m, 1], 16, 0]]],
-                                [
-                                    'let*',
-                                    [
-                                        [key, f64, [loadx, f64, hp, true, 16, 0]],
-                                        [pay, f64, [loadx, f64, hp, true, 16, 8]],
-                                        [j, i64, [select, ['<', true, m], true, ['-', m, 1]]],
-                                        [go, i64, 1]
-                                    ],
-                                    [
-                                        'if',
-                                        ['>=', true, m],
-                                        [
-                                            progn,
-                                            [storex, f64, hp, true, 16, 0, [loadx, f64, hp, j, 16, 0]],
-                                            [storex, f64, hp, true, 16, 8, [loadx, f64, hp, j, 16, 8]]
-                                        ]
-                                    ],
-                                    [
-                                        while,
-                                        ['and', ['!=', go, 0], ['>', j, 0]],
-                                        [
-                                            'if',
-                                            ['f>', [loadx, f64, hp, ['-', j, 1], 16, 0], key],
-                                            [
-                                                progn,
-                                                [storex, f64, hp, j, 16, 0, [loadx, f64, hp, ['-', j, 1], 16, 0]],
-                                                [storex, f64, hp, j, 16, 8, [loadx, f64, hp, ['-', j, 1], 16, 8]],
-                                                ['set!', j, ['-', j, 1]]
-                                            ],
-                                            ['set!', go, 0]
-                                        ]
-                                    ],
-                                    [storex, f64, hp, j, 16, 0, key],
-                                    [storex, f64, hp, j, 16, 8, pay]
-                                ]
-                            ],
-                            ['set!', true, ['+', true, 1]]
-                        ]
-                    ],
-                    [
-                        'let',
-                        [[j, i64, ['-', rn, 1]]],
-                        [
-                            while,
-                            ['>', j, 0],
-                            [
-                                'let',
-                                [[key, f64, [loadx, f64, hp, j, 16, 0]], [pay, f64, [loadx, f64, hp, j, 16, 8]]],
-                                [storex, f64, hp, j, 16, 0, [load, f64, hp, 0]],
-                                [storex, f64, hp, j, 16, 8, [load, f64, hp, 8]],
-                                ['call-void', "rt_w1d_heap_down_max", rb, j, 0, key, pay]
-                            ],
-                            ['set!', j, ['-', j, 1]]
-                        ]
+                        'call-void',
+                        "rt_w1d_heap_down_max",
+                        rb,
+                        rn,
+                        0,
+                        [load, f64, ['i64->ptr', rb], 0],
+                        [load, f64, ['i64->ptr', rb], 8],
+                        ['-', rn, 1]
                     ]
                 ],
                 [ret]

@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; -O2 loop BCE + writable versioning under collection pressure: loops whose bodies allocate keep their ownership
+;; checks (a collection may promote the vector, which an arena then cannot update in place), dispatch-proven fast
+;; loops run on vectors promoted before the loop, on arena-local vectors and on vectors too large for the nursery,
+;; and every lane matches the checked loop under the default heap and a 64 KiB one.
+
+;; Allocates a short list per iteration and returns its length (churns the nursery).
+(def- churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (len (list k k k k))))))
+
+;; Dispatch-proven fill: lane i = 2i + 1 over [i, n).
+(def- fill ((out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out (fill (f64-vec-set out i (f64 (fx+ (fx* 2 i) 1))) (fx+ i 1) n)))
+
+;; Fill whose body allocates a list per lane (a GC safepoint in the loop): the per-iteration checks must stay.
+(def- fill-alloc ((out !f64-vec) (i i64) (n i64) (acc i64)) -> !f64-vec
+  (if (fx>= i n)
+    out
+    (fill-alloc (f64-vec-set out i (f64 (fx+ (len (list i i)) i))) (fx+ i 1) n (fx+ acc (churn 3 0)))))
+
+;; i64 fill whose body boxes a fresh string per lane.
+(def- fill-str ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) out (fill-str (i64-vec-set out i (len (str i))) (fx+ i 1) n)))
+
+;; Sum of all lanes.
+(def- vsum ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (len v)) acc (vsum v (fx+ i 1) (f64+ acc (f64-vec-ref v i)))))
+
+;; Sum of all i64 lanes.
+(def- isum ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (isum v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; A vector allocated, then aged by churn so a 64 KiB heap promotes it before the fast loop runs.
+(def- aged-fill ((n i64)) -> f64
+  (let* (((v !f64-vec) (f64-vec-make n 0.0))
+         (c (churn 20000 0)))
+    (if (fx= c 80000) (vsum (fill v 0 n) 0 0.0) -1.0)))
+
+;; Fills inside arenas: an arena-local vector (writable, fast), and an allocating loop over one (collections inside
+;; the arena may promote it, after which updates copy).
+(def- arena-fills ((n i64)) -> list
+  (list (with-arena (vsum (fill (f64-vec-make n 0.0) 0 n) 0 0.0))
+        (with-arena (vsum (fill-alloc (f64-vec-make n 0.0) 0 n 0) 0 0.0))
+        (with-arena (isum (fill-str (i64-vec-make n 0) 0 n) 0 0))))
+
+;; Entry point.
+(def main () -> list
+  (list (vsum (fill-alloc (f64-vec-make 3000 0.0) 0 3000 0) 0 0.0)
+        (isum (fill-str (i64-vec-make 3000 0) 0 3000) 0 0)
+        (aged-fill 500)
+        (vsum (fill (f64-vec-make 20000 0.0) 0 20000) 0 0.0)
+        (arena-fills 2500)))

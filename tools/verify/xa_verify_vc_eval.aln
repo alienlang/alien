@@ -1066,6 +1066,21 @@
        (xan-vc-eval-match-brs (cdr args) sr env genv exp-k nil)))
     (t (xan-vc-eval-app-b hd args alen expr env st genv exp-k))))
 
+;; Map membership is an opaque boolean over already-validated map and key terms. It never reads a value slot.
+(def- xan-vc-map-membership ((brs any) (acc (list any))) -> xan-ResPair
+  (if (null brs)
+    (cons t (reverse acc))
+    (let* ((br (car brs))
+           (ids (at br 0))
+           (ks (at br 1))
+           (mk (car ks))
+           (kk (cadr ks)))
+      (if (and (pairp mk) (eq (car mk) 'map) (pairp (cdr mk))
+               (or (eq kk 'str) (eq kk 'sym) (eq kk 'int)) (equal kk (cadr mk)))
+        (let ((ar (xan-st-app (at br 2) "map-has" 'map-has ids 'bool)))
+          (xan-vc-map-membership (cdr brs) (cons (vec (car ar) 'bool (cdr ar)) acc)))
+        (cons nil "map-has requires a typed map and a validated scalar key")))))
+
 ;; Evaluate bindings, values, lambdas, constructors, vector/stdlib ops and user calls, rejecting unmodeled ops.
 (def xan-vc-eval-app-b (hd args alen expr env st genv exp-k)
   (cond
@@ -1127,6 +1142,9 @@
      (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
        (xan-vc-eval-vec-op hd ar nil)))
     ;; Safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp)
+    ((and (or (eq hd 'has) (eq hd 'map-has)) (fx= alen 2))
+     (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
+       (xan-vc-map-membership ar nil)))
     ((or (eq hd 'map-get-or) (eq hd 'get-or) (eq hd 'vec-get-or) (eq hd 'pvec-get-or))
      (xan-let-ok ((ar (xan-vc-eval-args-typed args (list nil nil exp-k) env st genv)))
        (xan-vc-eval-safe-stdlib hd ar nil)))
