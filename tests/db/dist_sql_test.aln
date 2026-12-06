@@ -1,0 +1,449 @@
+#!/usr/bin/env alien-run
+;;; tests/db/dist_sql_test.aln -- AlienDB distributed multi-shard SQL router end-to-end suite
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/dist_sql_test.aln --run xa-cli-main
+;;;      and: build/alien --acr --gc-size 65536 --lib-dir lib --file tests/db/dist_sql_test.aln --run xa-cli-main
+;;; Covers 4-shard bootstrap and DDL broadcast, partition pruning (1 vs N shard-hit counters), cross-shard 2PC
+;;; transfers (commit, participant veto / crash, coordinator crash + durable journal recovery), scatter-gather
+;;; COUNT/SUM/MIN/MAX/AVG/GROUP BY/ORDER BY LIMIT, elastic ReadIndex / bounded follower reads, a live online split
+;;; under concurrent OLTP + scatter verification, and live pg8000 (tests/db/dist_sql_probe.py, set PYTHONPATH to the
+;;; pg8000/scramp directory) plus Node.js raw PG v3 interop (exp.db.acr_dist_pg), and review regressions (negative
+;;; LIMIT/OFFSET, compound aggregates, trailing semicolons, follower-read safety, 61-bit SUM overflow). Every disk
+;;; write stays in a mktemp -d scratch directory.
+
+(import result :as res)
+(import exp.sh :as shell)
+(import exp.db.types :as dbt)
+(import exp.db.acr_dist_sql :as ds)
+(import exp.db.acr_dist_pg :as dpg)
+
+;; Writer actor report: acknowledged event keys, failed operations and the first error text.
+(struct WDone (acked (list i64)) (errors i64) (first str) (done-ns i64))
+
+;; Reader actor report: scatter reads performed, invariant violations and errors.
+(struct RDone (reads i64) (bad i64) (errors i64) (first str))
+
+;; Print one verdict line and return it.
+(def- check ((label str) (ok bool)) -> bool !io
+  (let ((_ (print (cat (if ok "[PASS] " "[FAIL] ") label)))) ok))
+
+;; Result rows of a statement that must succeed (raises with the SQL on failure).
+(def- rows ((cl ds/DistSqlCluster) (q str)) -> (list (list dbt/DbVal)) (!actors !io)
+  (match (ds/dist-sql-run cl q)
+    ((res/Ok r) (ds/distresult-rows r))
+    ((res/Err e) (error (cat q " => " e)))))
+
+;; Integer view of a value (-1 for NULL or non-integers).
+(def- ival ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt n) n) (_ -1)))
+
+;; First cell of a single-row integer query.
+(def- scalar ((cl ds/DistSqlCluster) (q str)) -> i64 (!actors !io)
+  (let ((rs (rows cl q))) (if (null rs) -1 (ival (car (car rs))))))
+
+;; Execute in a session; raise on failure.
+(def- step ((s ds/DistSession) (q str)) -> ds/DistSession (!actors !io)
+  (let ((r (ds/dist-sql-exec s q)))
+    (match (cdr r) ((res/Ok _) (car r)) ((res/Err e) (error (cat q " => " e))))))
+
+;; Execute in a session, keeping the error text.
+(def- try-step ((s ds/DistSession) (q str)) -> (pair ds/DistSession str) (!actors !io)
+  (let ((r (ds/dist-sql-exec s q))) (match (cdr r) ((res/Ok _) (cons (car r) "")) ((res/Err e) (cons (car r) e)))))
+
+;; Fresh session or raise.
+(def- session ((cl ds/DistSqlCluster)) -> ds/DistSession (!actors !io)
+  (match (ds/dist-sql-session cl) ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Start a cluster or raise.
+(def- start ((n i64) (hi i64) (dir str) (mt str) (mc str)) -> ds/DistSqlCluster (!actors !io !fs !fs-ro !try)
+  (match (ds/dist-sql-start (ds/make-distsqlconfig n 0 hi dir mt mc)) ((res/Ok c) c) ((res/Err e) (error e))))
+
+;; Element-wise difference of two counter lists.
+(def- deltas ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (if (or (null a) (null b)) (reverse acc) (deltas (cdr a) (cdr b) (cons (fx- (car b) (car a)) acc))))
+
+;; Account keys spread over all shards of [0, 10000).
+(def- account-keys ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i 16) (reverse acc) (account-keys (fx+ i 1) (cons (fx+ 10 (fx* i 625)) acc))))
+
+;; VALUES tuples for accounts with balance 1000 and four regions.
+(def- account-values ((ks (list i64)) (i i64) (acc (list str))) -> str
+  (if (null ks) (string-join (reverse acc) ", ")
+    (account-values (cdr ks) (fx+ i 1)
+      (cons (cat "(" (str (car ks)) ", 'o" (str i) "', '" (nth (fxmod i 4) (list "east" "west" "north" "south")) "', 1000)") acc))))
+
+;; Create the schema and seed 16 accounts plus a bulk table that makes split copies non-trivial.
+(def- seed ((cl ds/DistSqlCluster) (bulk i64)) -> bool (!actors !io)
+  (let* ((_ (rows cl "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT, region TEXT, bal INTEGER)"))
+         (_ (rows cl "CREATE INDEX accounts_region ON accounts (region)"))
+         (_ (rows cl "CREATE TABLE events (id INTEGER PRIMARY KEY, src INTEGER, note TEXT)"))
+         (_ (rows cl "CREATE TABLE bulk (id INTEGER PRIMARY KEY, v INTEGER)"))
+         (_ (rows cl (cat "INSERT INTO accounts (id, owner, region, bal) VALUES " (account-values (account-keys 0 nil) 0 nil)))))
+    (seed-bulk cl 0 bulk)))
+
+;; Insert bulk rows 0, 2, 4, ... in batches of 200.
+(def- seed-bulk ((cl ds/DistSqlCluster) (i i64) (n i64)) -> bool (!actors !io)
+  (if (fx>= i n) t
+    (let ((_ (rows cl (cat "INSERT INTO bulk (id, v) VALUES " (bulk-values i (if (fx< (fx+ i 200) n) (fx+ i 200) n) nil)))))
+      (seed-bulk cl (fx+ i 200) n))))
+
+;; VALUES tuples for bulk rows [i, j).
+(def- bulk-values ((i i64) (j i64) (acc (list str))) -> str
+  (if (fx>= i j) (string-join (reverse acc) ", ") (bulk-values (fx+ i 1) j (cons (cat "(" (str (fx* i 2)) ", " (str i) ")") acc))))
+
+;; Bootstrap, DDL broadcast, DROP TABLE and partition pruning by per-shard hit counters.
+(def- t-pruning ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((bounds (ds/dist-sql-shard-bounds cl))
+         (a (check "4-shard bootstrap with range bounds [0,2500) .. [7500,10000)"
+                   (equal bounds (list (cons 0 2500) (cons 2500 5000) (cons 5000 7500) (cons 7500 10000)))))
+         (_ (rows cl "CREATE TABLE scratch (id INTEGER PRIMARY KEY, x INTEGER)")) (_ (rows cl "DROP TABLE scratch"))
+         (b (check "DROP TABLE broadcast leaves no shard with the table" (not (ok-p (ds/dist-sql-run cl "SELECT COUNT(*) FROM scratch")))))
+         (s (session cl)) (h0 (ds/dist-sql-shard-hits cl)) (s1 (step s "SELECT owner, bal FROM accounts WHERE id = 5010"))
+         (h1 (ds/dist-sql-shard-hits cl))
+         (c (check "point SELECT WHERE pk = K hits exactly 1 shard (counter delta 0,0,1,0)"
+                   (and (fx= (ds/dist-sql-last-hits s1) 1) (equal (deltas h0 h1 nil) (list 0 0 1 0)))))
+         (s2 (step s1 "SELECT COUNT(*) FROM accounts")) (h2 (ds/dist-sql-shard-hits cl))
+         (d (check "unpruned COUNT(*) scatters to all 4 shards (counter delta 1,1,1,1)"
+                   (and (fx= (ds/dist-sql-last-hits s2) 4) (equal (deltas h1 h2 nil) (list 1 1 1 1)))))
+         (s3 (step s2 "UPDATE accounts SET owner = 'x' WHERE id = 7510")) (u (ds/dist-sql-last-hits s3))
+         (s4 (step s3 "INSERT INTO events (id, src, note) VALUES (9999, 0, 'p')")) (i (ds/dist-sql-last-hits s4))
+         (s5 (step s4 "DELETE FROM events WHERE id = 9999")) (dl (ds/dist-sql-last-hits s5))
+         (s6 (step s5 "SELECT COUNT(*) FROM bulk WHERE id >= 2500 AND id < 5000")) (r (ds/dist-sql-last-hits s6))
+         (e (check "point UPDATE / INSERT / DELETE and in-shard key ranges each hit 1 shard"
+                   (and (fx= u 1) (fx= i 1) (fx= dl 1) (fx= r 1)))))
+    (and a b c d e)))
+
+;; True for a successful result.
+(def- (ok-p a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) (_ nil)))
+
+;; Run a BEGIN / debit / credit / COMMIT transfer and return the COMMIT error ("" on success).
+(def- transfer ((cl ds/DistSqlCluster) (a i64) (b i64) (n i64)) -> str (!actors !io)
+  (let* ((s (step (session cl) "BEGIN"))
+         (s1 (step s (cat "UPDATE accounts SET bal = bal - " (str n) " WHERE id = " (str a))))
+         (s2 (step s1 (cat "UPDATE accounts SET bal = bal + " (str n) " WHERE id = " (str b)))))
+    (cdr (try-step s2 "COMMIT"))))
+
+;; Balance of one account.
+(def- bal ((cl ds/DistSqlCluster) (k i64)) -> i64 (!actors !io) (scalar cl (cat "SELECT bal FROM accounts WHERE id = " (str k))))
+
+;; Cluster-wide sum of balances (a scatter aggregate).
+(def- total ((cl ds/DistSqlCluster)) -> i64 (!actors !io) (scalar cl "SELECT SUM(bal) FROM accounts"))
+
+;; Cross-shard 2PC: commit, participant veto, participant crash, coordinator crashes and journal recovery.
+(def- t-2pc ((cl ds/DistSqlCluster) (dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (let* ((t0 (total cl)) (ok (transfer cl 10 9385 100))
+         (a (check "BEGIN..COMMIT debiting shard 0 and crediting shard 3 commits atomically"
+                   (and (equal ok "") (fx= (bal cl 10) 900) (fx= (bal cl 9385) 1100) (fx= (total cl) t0))))
+         (_ (ds/dist-sql-inject-fault! cl 3 'veto)) (veto (transfer cl 10 9385 50))
+         (b (check "participant PREPARE veto aborts on every shard (balances and total unchanged)"
+                   (and (fx= (string-find veto "aborted:" 0) 0) (fx= (bal cl 10) 900) (fx= (bal cl 9385) 1100) (fx= (total cl) t0))))
+         (_ (ds/dist-sql-inject-fault! cl 0 'crash)) (crash (transfer cl 10 9385 50))
+         (c (check "participant crash before voting times out into a clean global abort"
+                   (and (fx= (string-find crash "aborted:" 0) 0) (fx= (bal cl 10) 900) (fx= (total cl) t0))))
+         (_ (ds/dist-sql-inject-fault! cl -1 'coord-crash-prepared)) (doubt (transfer cl 635 8760 10))
+         (rec (ds/dist-sql-recover cl))
+         (d (check "coordinator crash after PREPARE is in doubt; journal recovery aborts it everywhere"
+                   (and (fx>= (string-find doubt "in doubt" 0) 0) (equal rec (res/Ok 1)) (fx= (bal cl 635) 1000) (fx= (total cl) t0))))
+         (_ (ds/dist-sql-inject-fault! cl -1 'coord-crash-decided)) (doubt2 (transfer cl 635 8760 10))
+         (rec2 (ds/dist-sql-recover cl))
+         (e (check "coordinator crash after a logged COMMIT is re-driven from the reopened journal"
+                   (and (fx>= (string-find doubt2 "in doubt" 0) 0) (equal rec2 (res/Ok 1)) (fx= (bal cl 635) 990)
+                        (fx= (bal cl 8760) 1010) (fx= (total cl) t0))))
+         (f (check "2PC decision journal is durable on disk" (not (null (sys-lstat (cat dir "/2pc_coord.log")))))))
+    (and a b c d e f)))
+
+;; Expected rows for ORDER BY bal DESC, id LIMIT 3 OFFSET 1 after t-2pc.
+(def- top3 () -> (list (list dbt/DbVal))
+  (list (list (dbt/DbInt 8760) (dbt/DbInt 1010)) (list (dbt/DbInt 1260) (dbt/DbInt 1000)) (list (dbt/DbInt 1885) (dbt/DbInt 1000))))
+
+;; Scatter-gather aggregates, GROUP BY merge and distributed merge-sort with LIMIT / OFFSET.
+(def- t-scatter ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((agg (car (rows cl "SELECT COUNT(*), SUM(bal), MIN(bal), MAX(bal), AVG(bal) FROM accounts")))
+         (a (check "distributed COUNT/SUM/MIN/MAX/AVG (AVG = SUM/COUNT merged on the coordinator)"
+                   (equal agg (list (dbt/DbInt 16) (dbt/DbInt 16000) (dbt/DbInt 900) (dbt/DbInt 1100) (dbt/DbReal 1000.0)))))
+         (g (rows cl "SELECT region, COUNT(*) AS n, SUM(bal) AS s, MAX(bal) FROM accounts GROUP BY region ORDER BY s DESC, region"))
+         (b (check "distributed GROUP BY merges partial groups from every shard"
+                   (and (fx= (len g) 4) (equal (car (car g)) (dbt/DbText "south")) (fx= (ival (nth 1 (car g))) 4)
+                        (fx= (ival (nth 2 (car g))) 4100))))
+         (top (rows cl "SELECT id, bal FROM accounts ORDER BY bal DESC, id LIMIT 3 OFFSET 1"))
+         (c (check "distributed merge-sort ORDER BY bal DESC, id LIMIT 3 OFFSET 1" (equal top (top3))))
+         (bulk (car (rows cl "SELECT COUNT(*), SUM(v), MIN(id), MAX(id) FROM bulk WHERE v >= 100 AND v < 1500")))
+         (d (check "filtered scatter selecting 1,400 of 3,000 bulk rows (WHERE applied on every shard)"
+                   (equal bulk (list (dbt/DbInt 1400) (dbt/DbInt 1119300) (dbt/DbInt 200) (dbt/DbInt 2998)))))
+         (e (check "empty-range aggregate yields COUNT 0 and NULL SUM"
+                   (equal (car (rows cl "SELECT COUNT(*), SUM(bal) FROM accounts WHERE id > 20000")) (list (dbt/DbInt 0) (dbt/DbNull)))))
+         (o (rows cl "SELECT region AS r, SUM(bal) FROM accounts GROUP BY 1 ORDER BY 1"))
+         (b2 (check "GROUP BY ordinal is rewritten to the item expression on every shard"
+                    (and (fx= (len o) 4) (equal (car o) (list (dbt/DbText "east") (dbt/DbInt 3900))))))
+         (f (check "DISTINCT + ORDER BY merges and dedupes across shards"
+                   (equal (rows cl "SELECT DISTINCT region FROM accounts ORDER BY region DESC")
+                          (list (list (dbt/DbText "west")) (list (dbt/DbText "south")) (list (dbt/DbText "north")) (list (dbt/DbText "east"))))))
+         (g (check "cross-shard subqueries and joins are refused instead of answered per shard"
+                   (and (not (ok-p (ds/dist-sql-run cl "SELECT COUNT(*) FROM accounts WHERE id IN (SELECT src FROM events)")))
+                        (not (ok-p (ds/dist-sql-run cl "SELECT a.id FROM accounts a JOIN events e ON a.id = e.src WHERE a.id = 10")))
+                        (not (ok-p (ds/dist-sql-run cl "DELETE FROM events WHERE src IN (SELECT id FROM accounts)")))))))
+    (and a b b2 c d e f g)))
+
+;; Error text of a one-shot statement ("" on success).
+(def- err-of ((cl ds/DistSqlCluster) (q str)) -> str (!actors !io)
+  (match (ds/dist-sql-run cl q) ((res/Ok _) "") ((res/Err e) e)))
+
+;; Review regressions on the seeded cluster: negative LIMIT / OFFSET, compound aggregates, trailing semicolons.
+(def- t-review ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((a (check "negative LIMIT / OFFSET are rejected (2201W / 2201X) on scatter and pruned paths"
+                   (and (fx= (string-find (err-of cl "SELECT id FROM accounts ORDER BY id LIMIT -1") "LIMIT must not be negative" 0) 0)
+                        (fx= (string-find (err-of cl "SELECT id FROM accounts ORDER BY id OFFSET -2") "OFFSET must not be negative" 0) 0)
+                        (fx= (string-find (err-of cl "SELECT id FROM accounts LIMIT 3 OFFSET -1") "OFFSET must not be negative" 0) 0)
+                        (fx= (string-find (err-of cl "SELECT bal FROM accounts WHERE id = 10 LIMIT -5") "LIMIT must not be negative" 0) 0))))
+         (b (check "OFFSET before LIMIT is honoured across shards"
+                   (equal (rows cl "SELECT id FROM accounts ORDER BY id OFFSET 1 LIMIT 2") (list (list (dbt/DbInt 635)) (list (dbt/DbInt 1260))))))
+         (c (check "compound aggregate items (COUNT(*) + 1, SUM(bal) + 1 GROUP BY) fail as unsupported, not wrong rows"
+                   (and (fx>= (string-find (err-of cl "SELECT COUNT(*) + 1 FROM accounts") "unsupported distributed query" 0) 0)
+                        (fx>= (string-find (err-of cl "SELECT region, SUM(bal) + 1 FROM accounts GROUP BY region") "unsupported distributed query" 0) 0)
+                        (fx>= (string-find (err-of cl "SELECT 1 + MAX(bal) FROM accounts") "unsupported distributed query" 0) 0))))
+         (s (session cl)) (s1 (step s "INSERT INTO events (id, src, note) VALUES (9998, 7, 'semi');"))
+         (r1 (ds/dist-sql-exec s1 "SELECT src FROM events WHERE id = 9998 ;"))
+         (s2 (step (car r1) "DELETE FROM events WHERE id = 9998;;"))
+         (d (check "trailing ; works for scatter, point, INSERT and DELETE in dist-sql-exec"
+                   (and (equal (rows cl "SELECT COUNT(*) FROM accounts;") (list (list (dbt/DbInt 16))))
+                        (equal (frows (cdr r1)) (list (list (dbt/DbInt 7))))
+                        (equal (frows (cdr (ds/dist-sql-exec s2 "SELECT COUNT(*) FROM events WHERE id = 9998;"))) (list (list (dbt/DbInt 0))))))))
+    (and a b c d)))
+
+;; Review regressions on fresh clusters: follower-read safety (extra conjuncts, LIMIT 0, NULL) and 61-bit SUM overflow.
+(def- t-review-iso () -> bool (!actors !io !fs !fs-ro !try)
+  (let* ((cl (start 2 1000 "" "ledger" "bal"))
+         (_ (rows cl "CREATE TABLE ledger (id INTEGER PRIMARY KEY, bal INTEGER)"))
+         (_ (rows cl "INSERT INTO ledger (id, bal) VALUES (5, 100), (700, NULL)"))
+         (s (step (session cl) "SET aliendb_read_mode = 'read_index'"))
+         (r1 (ds/dist-sql-exec s "SELECT bal FROM ledger WHERE id = 5 AND bal > 1000")) (r2 (ds/dist-sql-exec (car r1) "SELECT bal FROM ledger WHERE id = 5 AND 1 = 0"))
+         (r3 (ds/dist-sql-exec (car r2) "SELECT bal FROM ledger WHERE id = 5 LIMIT 0")) (r4 (ds/dist-sql-exec (car r3) "SELECT bal FROM ledger WHERE id = 5"))
+         (r5 (ds/dist-sql-exec (car r4) "SELECT bal FROM ledger WHERE id = 700")) (p5 (ds/dist-sql-last-path (car r5)))
+         (r6 (ds/dist-sql-exec (car r5) "SELECT bal FROM ledger WHERE id = 701")) (p6 (ds/dist-sql-last-path (car r6)))
+         (a (check "follower reads refuse extra WHERE conjuncts and LIMIT 0 (answered by the leader shard)"
+                   (and (null (frows (cdr r1))) (null (frows (cdr r2))) (null (frows (cdr r3)))
+                        (equal (frows (cdr r4)) (list (list (dbt/DbInt 100)))) (eq (ds/dist-sql-last-path (car r4)) 'follower))))
+         (b (check "follower read of a NULL ledger value returns [[NULL]], an absent key returns no rows"
+                   (and (eq p5 'follower) (equal (frows (cdr r5)) (list (list (dbt/DbNull)))) (eq p6 'follower) (null (frows (cdr r6))))))
+         (_ (ds/dist-sql-stop cl))
+         (c2 (start 4 10000 "" "" "")) (_ (rows c2 "CREATE TABLE big (id INTEGER PRIMARY KEY, v INTEGER)"))
+         (_ (rows c2 "INSERT INTO big (id, v) VALUES (10, 700000000000000000), (9000, 700000000000000000)"))
+         (sum (rows c2 "SELECT SUM(v), COUNT(*) FROM big"))
+         (c (check "cross-shard SUM beyond 2^60 promotes to real instead of wrapping the 61-bit fixnum"
+                   (equal sum (list (list (dbt/DbReal 1400000000000000000.0) (dbt/DbInt 2))))))
+         (d (check "LIMIT + OFFSET beyond the fixnum range is not pushed down as a wrapped LIMIT"
+                   (and (null (rows c2 "SELECT id FROM big ORDER BY id LIMIT 999999999999999999 OFFSET 999999999999999999"))
+                        (equal (rows c2 "SELECT id FROM big ORDER BY id LIMIT 999999999999999999 OFFSET 1") (list (list (dbt/DbInt 9000)))))))
+         (_ (ds/dist-sql-stop c2)))
+    (and a b c d)))
+
+;; Elastic mirror: ReadIndex and bounded-staleness follower reads, negative values, deletes and a mirrored split.
+(def- t-follower () -> bool (!actors !io !fs !fs-ro !try)
+  (let* ((cl (start 2 1000 "" "ledger" "bal"))
+         (_ (rows cl "CREATE TABLE ledger (id INTEGER PRIMARY KEY, bal INTEGER)"))
+         (_ (rows cl "INSERT INTO ledger (id, bal) VALUES (5, 100), (700, 50)"))
+         (s (step (step (step (step (session cl) "BEGIN") "UPDATE ledger SET bal = bal - 30 WHERE id = 5")
+                        "UPDATE ledger SET bal = bal + 30 WHERE id = 700") "COMMIT"))
+         (s1 (step s "SET aliendb_read_mode = 'read_index'")) (r1 (ds/dist-sql-exec s1 "SELECT bal FROM ledger WHERE id = 5"))
+         (a (check "SET aliendb_read_mode = 'read_index' serves a fresh ReadIndex follower read after 2PC"
+                   (and (eq (ds/dist-sql-last-path (car r1)) 'follower) (equal (frows (cdr r1)) (list (list (dbt/DbInt 70)))))))
+         (_ (rows cl "UPDATE ledger SET bal = -5 WHERE id = 700"))
+         (s2 (step (car r1) "SET aliendb_read_mode = 'follower'")) (r2 (ds/dist-sql-exec s2 "SELECT bal FROM ledger WHERE id = 700"))
+         (b (check "bounded-staleness follower read returns the mirrored negative balance"
+                   (and (eq (ds/dist-sql-last-path (car r2)) 'follower) (equal (frows (cdr r2)) (list (list (dbt/DbInt -5)))))))
+         (split (ds/dist-sql-split-shard! cl 600)) (_ (rows cl "DELETE FROM ledger WHERE id = 700"))
+         (r3 (ds/dist-sql-exec (car r2) "SELECT bal FROM ledger WHERE id = 700"))
+         (s4 (step (car r3) "SET aliendb_read_mode = 'leader'")) (r4 (ds/dist-sql-exec s4 "SELECT bal FROM ledger WHERE id = 5"))
+         (c (check "mirrored split, deleted row absent at the follower, leader mode bypasses the mirror"
+                   (and (ok-p split) (null (frows (cdr r3))) (eq (ds/dist-sql-last-path (car r4)) 'single)
+                        (equal (frows (cdr r4)) (list (list (dbt/DbInt 70)))))))
+         (_ (ds/dist-sql-stop cl)))
+    (and a b c)))
+
+;; Rows of a session result (nil on error).
+(def- frows ((r (res/Result ds/DistResult str))) -> (list (list dbt/DbVal))
+  (match r ((res/Ok x) (ds/distresult-rows x)) (_ (list (list (dbt/DbText "error"))))))
+
+;; One writer iteration: insert a unique event, read it back by key, then a cross-shard transfer.
+(def- write-loop ((cl ds/DistSqlCluster) (s ds/DistSession) (wid i64) (i i64) (n i64) (acked (list i64)) (errs i64) (first str))
+    -> WDone (!actors !io)
+  (if (fx>= i n) (make-wdone acked errs first (sys-time-ns))
+    (let* ((k (fx+ wid (fx* 80 i)))
+           (ins (try-step s (cat "INSERT INTO events (id, src, note) VALUES (" (str k) ", " (str wid) ", 'w')")))
+           (back (ds/dist-sql-exec (car ins) (cat "SELECT src FROM events WHERE id = " (str k))))
+           (seen (equal (frows (cdr back)) (list (list (dbt/DbInt wid)))))
+           (ks (account-keys 0 nil)) (a (nth (fxmod (fx+ wid i) 16) ks)) (b (nth (fxmod (fx+ (fx+ wid i) 5) 16) ks))
+           (s1 (car (try-step (car back) "BEGIN"))) (u1 (try-step s1 (cat "UPDATE accounts SET bal = bal - 1 WHERE id = " (str a))))
+           (u2 (try-step (car u1) (cat "UPDATE accounts SET bal = bal + 1 WHERE id = " (str b))))
+           (cm (try-step (car u2) "COMMIT"))
+           (bad (cond ((not (equal (cdr ins) "")) (cdr ins)) ((not seen) "inserted row not visible")
+                      ((not (equal (cdr u1) "")) (cdr u1)) ((not (equal (cdr u2) "")) (cdr u2)) (t (cdr cm)))))
+      (write-loop cl (car cm) wid (fx+ i 1) n (if (equal (cdr ins) "") (cons k acked) acked)
+                  (if (equal bad "") errs (fx+ errs 1)) (if (and (equal first "") (not (equal bad ""))) bad first)))))
+
+;; Writer actor entry.
+(def- writer ((cl ds/DistSqlCluster) (wid i64) (n i64) (to (pid WDone))) -> bool (!actors !io)
+  (send to (write-loop cl (session cl) wid 0 n nil 0 "")))
+
+;; Reader actor: scatter COUNT/SUM over accounts and COUNT over bulk until told to stop.
+(def- read-loop ((cl ds/DistSqlCluster) (s ds/DistSession) (expect i64) (reads i64) (bad i64) (errs i64) (first str) (to (pid RDone)))
+    -> bool (!actors !io)
+  (recv-match
+    ('stop (send to (make-rdone reads bad errs first)))
+    ((:after 0)
+     (let* ((r (ds/dist-sql-exec s "SELECT COUNT(*), SUM(bal) FROM accounts")) (r2 (ds/dist-sql-exec (car r) "SELECT COUNT(*) FROM bulk"))
+            (err (match (cdr r) ((res/Err e) e) (_ (match (cdr r2) ((res/Err e) e) (_ ""))))))
+       (read-loop cl (car r2) expect (fx+ reads 1)
+                  (if (and (equal err "") (not (and (equal (frows (cdr r)) (list (list (dbt/DbInt 16) (dbt/DbInt expect))))
+                                                    (equal (frows (cdr r2)) (list (list (dbt/DbInt 3000))))))) (fx+ bad 1) bad)
+                  (if (equal err "") errs (fx+ errs 1)) (if (equal first "") err first) to)))))
+
+;; Collect n writer reports.
+(def- collect-writers ((n i64) (acc (list WDone))) -> (list WDone) !actors
+  (if (fx<= n 0) acc (recv-match ((WDone a e f d) (collect-writers (fx- n 1) (cons (make-wdone a e f d) acc))) ((:after 300000) acc))))
+
+;; Collect n reader reports.
+(def- collect-readers ((n i64) (acc (list RDone))) -> (list RDone) !actors
+  (if (fx<= n 0) acc (recv-match ((RDone a b e f) (collect-readers (fx- n 1) (cons (make-rdone a b e f) acc))) ((:after 60000) acc))))
+
+;; Earliest writer completion time.
+(def- first-done ((ws (list WDone)) (m i64)) -> i64
+  (if (null ws) m (first-done (cdr ws) (if (fx< (wdone-done-ns (car ws)) m) (wdone-done-ns (car ws)) m))))
+
+;; Merge writer reports: all acked keys, total errors, first error.
+(def- merge-w ((ws (list WDone)) (keys (list i64)) (errs i64) (first str)) -> (tuple (list i64) i64 str)
+  (if (null ws) (vec keys errs first)
+    (let ((w (car ws))) (merge-w (cdr ws) (append (wdone-acked w) keys) (fx+ errs (wdone-errors w)) (if (equal first "") (wdone-first w) first)))))
+
+;; Ascending insertion of k into a sorted list.
+(def- insert-sorted ((k i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (append (reverse acc) (list k))) ((fx< k (car xs)) (append (reverse acc) (cons k xs))) (t (insert-sorted k (cdr xs) (cons (car xs) acc)))))
+
+;; Sort integers ascending.
+(def- sort-ints ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-ints (cdr xs) (insert-sorted (car xs) acc nil))))
+
+;; Integers of a single-column result.
+(def- col0 ((rs (list (list dbt/DbVal))) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (col0 (cdr rs) (cons (ival (car (car rs))) acc))))
+
+;; Sum of reader counters.
+(def- reader-sums ((rs (list RDone)) (reads i64) (bad i64) (errs i64) (first str)) -> (tuple i64 i64 i64 str)
+  (if (null rs) (vec reads bad errs first)
+    (let ((r (car rs))) (reader-sums (cdr rs) (fx+ reads (rdone-reads r)) (fx+ bad (rdone-bad r)) (fx+ errs (rdone-errors r))
+                                      (if (equal first "") (rdone-first r) first)))))
+
+;; Live online splits while writers insert, read back and transfer, and readers verify scatter invariants.
+(def- t-online-split ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((expect (total cl)) (e0 (scalar cl "SHOW aliendb_epoch")) (me (self))
+         (_ (spawn writer (list cl 0 120 me))) (_ (spawn writer (list cl 1 120 me))) (_ (spawn writer (list cl 2 120 me)))
+         (_ (spawn writer (list cl 3 120 me)))
+         (r1 (spawn read-loop (list cl (session cl) expect 0 0 0 "" me))) (r2 (spawn read-loop (list cl (session cl) expect 0 0 0 "" me)))
+         (_ (recv-match ((:after 150) t))) (sp1 (ds/dist-sql-split-shard! cl 1250))
+         (_ (recv-match ((:after 100) t))) (sp2 (ds/dist-sql-split-shard! cl 8750))
+         (split-end (sys-time-ns)) (wl (collect-writers 4 nil)) (ws (merge-w wl nil 0 "")) (_ (send r1 'stop)) (_ (send r2 'stop))
+         (rd (reader-sums (collect-readers 2 nil) 0 0 0 ""))
+         (ids (col0 (rows cl "SELECT id FROM events ORDER BY id") nil))
+         (a (check "two online splits complete while every writer is still running (epoch +2, 6 shards)"
+                   (and (ok-p sp1) (ok-p sp2) (fx= (scalar cl "SHOW aliendb_epoch") (fx+ e0 2)) (fx= (ds/dist-sql-shard-count cl) 6)
+                        (fx< split-end (first-done wl 1152921504606846975)))))
+         (b (check (cat "zero client errors across the in-flight cutovers (" (str (at ws 1)) " errors; " (at ws 2) ")")
+                   (fx= (at ws 1) 0)))
+         (c (check (cat "zero lost / duplicate / missing events: " (str (len ids)) " rows == " (str (len (at ws 0))) " acked writes")
+                   (and (fx= (len (at ws 0)) 480) (equal ids (sort-ints (at ws 0) nil)))))
+         (d (check (cat "every concurrent scatter read saw COUNT=16, conserved SUM and 3000 bulk rows ("
+                        (str (at rd 0)) " reads, " (str (at rd 1)) " violations, " (str (at rd 2)) " errors)")
+                   (and (fx> (at rd 0) 0) (fx= (at rd 1) 0) (fx= (at rd 2) 0) (fx= (total cl) expect))))
+         (e (check "bulk rows intact after migration (COUNT 3000, SUM(id) exact)"
+                   (equal (car (rows cl "SELECT COUNT(*), SUM(id) FROM bulk")) (list (dbt/DbInt 3000) (dbt/DbInt 8997000))))))
+    (and a b c d e)))
+
+;; Print child output and decide by exit status and completion marker.
+(def- child-ok ((r (tuple i64 str str)) (marker str) (label str)) -> bool !io
+  (let ((ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) marker 0) 0))))
+    (progn (print (at r 1)) (if ok t (progn (print (at r 2)) (check (cat label " exited " (str (at r 0))) nil))))))
+
+;; Run the pg8000 probe when python3 with pg8000/scramp is importable, else report SKIP.
+(def- run-python ((timeout str) (port str)) -> bool (!io !fs-ro !exec)
+  (let ((py (if (shell/exec-p "/usr/bin/python3") "/usr/bin/python3" (shell/sys-which "python3"))))
+    (if (null py) (check "[SKIP] pg8000 probe: python3 not found" t)
+      (let ((probe (shell/exec-cmd (list timeout "10" py "-c" "import pg8000, scramp") "")))
+        (if (not (fx= (at probe 0) 0)) (progn (print "[SKIP] pg8000 probe: pg8000 or scramp not importable (set PYTHONPATH)") t)
+          (child-ok (shell/exec-cmd (list timeout "300" py "tests/db/dist_sql_probe.py" port) "")
+                    "[PASS] dist_sql pg8000 probe complete" "pg8000 probe"))))))
+
+;; Raw PG v3 Node.js client: Simple Query (multi-statement 2PC transfer, GROUP BY, ORDER BY LIMIT) and Extended Query.
+(def- node-src () -> str
+  (cat "import net from 'node:net'; const port = Number(process.argv[1]); const Z = String.fromCharCode(0);"
+       "const i32 = (n) => { const b = Buffer.alloc(4); b.writeInt32BE(n); return b; };"
+       "const i16 = (n) => { const b = Buffer.alloc(2); b.writeInt16BE(n); return b; };"
+       "const z = (s) => Buffer.from(s + Z); const fr = (t, b) => Buffer.concat([Buffer.from(t), i32(b.length + 4), b]);"
+       "const sock = net.connect(port, '127.0.0.1'); let buf = Buffer.alloc(0); let wake = null;"
+       "sock.on('data', (d) => { buf = Buffer.concat([buf, d]); if (wake) { const w = wake; wake = null; w(); } });"
+       "async function until() { const out = []; for (;;) { while (buf.length >= 5 && buf.length >= 1 + buf.readInt32BE(1)) {"
+       " const n = 1 + buf.readInt32BE(1); const m = [String.fromCharCode(buf[0]), buf.subarray(5, n)]; buf = buf.subarray(n);"
+       " out.push(m); if (m[0] === 'Z') return out; } await new Promise((r) => { wake = r; }); } }"
+       "const rows = (ms) => ms.filter((m) => m[0] === 'D').map(([, b]) => { const n = b.readInt16BE(0); let p = 2; const r = [];"
+       " for (let i = 0; i < n; i++) { const l = b.readInt32BE(p); p += 4; r.push(l < 0 ? null : b.subarray(p, p + l).toString());"
+       " if (l > 0) p += l; } return r; });"
+       "const fail = (ms) => { const e = ms.find((m) => m[0] === 'E'); if (e) throw new Error(e[1].toString()); };"
+       "async function q(sql) { sock.write(fr('Q', z(sql))); const ms = await until(); fail(ms); return rows(ms); }"
+       "async function x(sql, ps) { const binds = ps.map((p) => { const v = Buffer.from(String(p)); return Buffer.concat([i32(v.length), v]); });"
+       " sock.write(Buffer.concat([fr('P', Buffer.concat([z(''), z(sql), i16(0)])),"
+       " fr('B', Buffer.concat([z(''), z(''), i16(0), i16(ps.length), ...binds, i16(0)])), fr('D', Buffer.concat([Buffer.from('P'), z('')])),"
+       " fr('E', Buffer.concat([z(''), i32(0)])), fr('S', Buffer.alloc(0))])); const ms = await until(); fail(ms);"
+       " if (!ms.some((m) => m[0] === 'T')) throw new Error('missing RowDescription'); return rows(ms); }"
+       "const ok = (c, m) => { if (!c) { console.log('[FAIL] ' + m); process.exit(1); } console.log('[PASS] node ' + m); };"
+       "await new Promise((r) => sock.once('connect', r)); const sp = Buffer.concat([z('user'), z('node'), z('database'), z('dist'), Buffer.from([0])]);"
+       "sock.write(Buffer.concat([i32(sp.length + 8), i32(196608), sp])); await until();"
+       "await q('DROP TABLE IF EXISTS nacct'); await q('CREATE TABLE nacct (id INTEGER PRIMARY KEY, grp TEXT, bal INTEGER)');"
+       "await q(`INSERT INTO nacct (id, grp, bal) VALUES (5, 'a', 100), (3000, 'b', 100), (6000, 'a', 100), (9500, 'b', 100)`);"
+       "ok(JSON.stringify(await x('SELECT bal FROM nacct WHERE id = $1', [6000])) === JSON.stringify([['100']]), 'extended point query');"
+       "ok(JSON.stringify(await x('SELECT COUNT(*) FROM nacct WHERE id >= $1;', [0])) === JSON.stringify([['4']]), 'extended query with trailing ;');"
+       "sock.write(Buffer.concat([fr('P', Buffer.concat([z('s1'), z('SELECT 1'), i16(0)])), fr('C', Buffer.concat([Buffer.from('S'), z('s1')])),"
+       " fr('B', Buffer.concat([z(''), z('s1'), i16(0), i16(0), i16(0)])), fr('S', Buffer.alloc(0))])); const cm = await until();"
+       "ok(cm.some((m) => m[0] === '3') && cm.some((m) => m[0] === 'E' && m[1].toString().includes('does not exist')), 'Close removes the named statement');"
+       "await q('BEGIN; UPDATE nacct SET bal = bal - 40 WHERE id = 5; UPDATE nacct SET bal = bal + 40 WHERE id = 9500; COMMIT');"
+       "const t = await q('SELECT SUM(bal), MIN(bal), MAX(bal) FROM nacct'); ok(JSON.stringify(t) === JSON.stringify([['400', '60', '140']]), 'multi-statement 2PC transfer');"
+       "const g = await q('SELECT grp, COUNT(*), SUM(bal) FROM nacct GROUP BY grp ORDER BY grp');"
+       "ok(JSON.stringify(g) === JSON.stringify([['a', '2', '160'], ['b', '2', '240']]), 'GROUP BY merge');"
+       "const top = await q('SELECT id FROM nacct ORDER BY bal DESC, id LIMIT 2'); ok(JSON.stringify(top) === JSON.stringify([['9500'], ['3000']]), 'ORDER BY LIMIT');"
+       "const sh = Number((await q('SHOW aliendb_shards'))[0][0]); await q('SELECT aliendb_split(' + 4000 + ')');"
+       "ok(Number((await q('SHOW aliendb_shards'))[0][0]) === sh + 1 && (await q('SELECT COUNT(*) FROM nacct'))[0][0] === '4', 'split over SQL');"
+       "sock.end(); console.log('NODE_DIST_SQL_OK');"))
+
+;; Run the Node.js probe when node exists, else report SKIP.
+(def- run-node ((timeout str) (port str)) -> bool (!io !fs-ro !exec)
+  (let ((node (if (shell/exec-p "/usr/local/bin/node") "/usr/local/bin/node" (shell/sys-which "node"))))
+    (if (null node) (progn (print "[SKIP] Node.js probe: node not found") t)
+      (child-ok (shell/exec-cmd (list timeout "120" node "--input-type=module" "-e" (node-src) port) "") "NODE_DIST_SQL_OK" "Node.js probe"))))
+
+;; Serve a fresh 4-shard cluster over PG v3 and run the external clients.
+(def- t-pg ((dir str) (timeout str)) -> bool (!actors !io !fs !fs-ro !try !exec)
+  (let ((cl (start 4 10000 (cat dir "/pgj") "" "")))
+    (match (dpg/dist-sql-pg-serve cl 0)
+      ((res/Err e) (check (cat "PG listener: " e) nil))
+      ((res/Ok srv)
+       (let* ((port (str (dpg/distpgserver-port srv))) (py (run-python timeout port)) (nd (run-node timeout port))
+              (_ (dpg/dist-sql-pg-stop srv)) (_ (ds/dist-sql-stop cl)))
+         (check "live PG v3 interop (pg8000 1.31.8 + Node.js raw wire)" (and py nd)))))))
+
+;; Restart a coordinator on an existing journal directory: it opens cleanly and has nothing in doubt.
+(def- t-restart ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (let* ((cl (start 2 1000 dir "" "")) (r (ds/dist-sql-recover cl)) (_ (ds/dist-sql-stop cl)))
+    (check "coordinator restarts on the durable journal with nothing left in doubt" (equal r (res/Ok 0)))))
+
+;; All cases inside one scratch directory.
+(def- suite ((dir str) (timeout str)) -> i64 (!actors !io !fs !fs-ro !try !exec)
+  (let* ((jdir (cat dir "/journal")) (cl (start 4 10000 jdir "" "")) (_ (seed cl 3000))
+         (a (t-pruning cl)) (b (t-2pc cl jdir)) (c (t-scatter cl)) (r (t-review cl)) (d (t-online-split cl)) (_ (ds/dist-sql-stop cl))
+         (e (t-restart jdir)) (f (t-follower)) (ri (t-review-iso)) (g (t-pg dir timeout)))
+    (if (and a b c r d e f ri g) 0 1)))
+
+;; Preflight POSIX tools, run in a mktemp -d scratch directory and print the verdict.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !try !exec)
+  (let ((timeout (shell/sys-which "timeout")))
+    (cond
+      ((or (null timeout) (null (shell/sys-which "mktemp")) (null (shell/sys-which "rm")))
+       (progn (print "[SKIP] dist_sql_test: timeout, mktemp or rm not found") 0))
+      (t (let* ((r (xa-try (lambda () (shell/with-temp-dir "alien-dist-sql" (lambda ((dir str)) (suite dir timeout))))))
+                (rc (if (eq (at r 0) 'ok) (at r 1) (progn (print (at r 1)) 1))))
+           (progn (print (if (fx= rc 0) "[PASS] dist_sql_test: distributed SQL router suite" "[FAIL] dist_sql_test")) rc))))))
