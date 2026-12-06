@@ -6,8 +6,7 @@
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln --check
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln --combine \
-;;;       [--top <ios.gif>] [--bottom <android.gif>] [--out <combined.gif>] \
-;;;       [--layout <3pane|stack>] [--timings-ios <json>] [--timings-android <json>] [--step <N>]
+;;;       [--top <ios.gif>] [--bottom <android.gif>] [--out <combined.gif>] [--step <N>]
 ;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln \
 ;;;       [--frames-ios <dir>] [--timings-ios <json>] \
 ;;;       [--frames-android <dir>] [--timings-android <json>]
@@ -116,15 +115,6 @@
     ((equal (car args) flag) t)
     (t (has-flag-p (cdr args) flag))))
 
-;; Resolve combined layout (--stack vs --layout <v>) using last-flag-wins order to match the C CLI.
-(def- resolve-layout ((args (list str)) (cur str)) -> str
-  (cond
-    ((null args) cur)
-    ((equal (car args) "--stack") (resolve-layout (cdr args) "stack"))
-    ((and (equal (car args) "--layout") (not (null (cdr args))))
-     (resolve-layout (cdr (cdr args)) (car (cdr args))))
-    (t (resolve-layout (cdr args) cur))))
-
 ;; Render requested platform GIFs inside an exception-safe temp build directory.
 (def- render-all ((frames-ios str) (t-ios str) (frames-and str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
   (sh/with-temp-dir "alien-gif-"
@@ -200,8 +190,8 @@
                               (sync-timings t-and "bench/mobile/iteration_timings_android.json")))))
           (if (and ok-i ok-a (= (run-check) 0)) 0 1)))))
 
-;; Combine iOS and Android GIFs into a 3-pane horizontal (or stacked) GIF.
-(def- run-combine ((top-gif str) (bot-gif str) (out-gif str) (step str) (layout str) (t-ios str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
+;; Combine top (iOS) and bottom (Android) GIFs into one vertically stacked GIF.
+(def- run-combine ((top-gif str) (bot-gif str) (out-gif str) (step str)) -> i64 (!io !fs-ro !fs !exec !try)
   (if (or (not (sh/file-p top-gif)) (not (sh/file-p bot-gif)))
       (progn
         (print (cat "[FAIL] missing source GIF(s): " top-gif " / " bot-gif))
@@ -213,10 +203,7 @@
             (if (not built)
                 1
                 (let* ((argv (list bin "--combine" top-gif bot-gif
-                                   "--out" out-gif "--layout" layout
-                                   "--timings-ios" t-ios
-                                   "--timings-android" t-and
-                                   "--step" step))
+                                   "--out" out-gif "--step" step))
                        (res (sh/exec-cmd argv "")))
                   (if (= (at res 0) 0)
                       (progn
@@ -234,7 +221,6 @@
          (top-gif (arg-val args "--top" "docs/assets/mobile-iteration-ios.gif"))
          (bot-gif (arg-val args "--bottom" "docs/assets/mobile-iteration-android.gif"))
          (out-gif (arg-val args "--out" "docs/assets/mobile-iteration-combined.gif"))
-         (layout (resolve-layout args "3pane"))
          (step (arg-val args "--step" "2"))
          (frames-ios (arg-val args "--frames-ios" ""))
          (frames-and (arg-val args "--frames-android" ""))
@@ -245,7 +231,7 @@
          (t-and (arg-val args "--timings-android" "bench/mobile/iteration_timings_android.json")))
     (cond
       (check-only (run-check))
-      (do-combine (run-combine top-gif bot-gif out-gif step layout t-ios t-and))
+      (do-combine (run-combine top-gif bot-gif out-gif step))
       ((or (> (len mp4-ios) 0) (> (len mp4-and) 0))
        (render-mp4-all ff-bin mp4-ios t-ios mp4-and t-and))
       ((and (= (len frames-ios) 0) (= (len frames-and) 0))

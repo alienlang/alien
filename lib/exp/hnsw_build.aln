@@ -67,14 +67,13 @@
       (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
         (bld-l2-exact a b (fx+ i 1) dim (f64+ acc (f64* d d))))))
 
-  ;; Compare distance first, loading or unboxing the tie-break IDs only when needed.
-  (defmacro bld-better? (da ia db ib)
-    `(let ((a# ,da) (b# ,db))
-       (or (f64< a# b#) (and (f64= a# b#) (fx< ,ia ,ib)))))
+  ;; Module-private unboxed better? check (4 params <= 6 -> unboxed f64!).
+  (def- bld-better? ((da f64) (ia i64) (db f64) (ib i64)) -> bool
+    (or (f64< da db) (and (f64= da db) (fx< ia ib))))
 
-  ;; Reverse the same total ordering for the max-heap.
-  (defmacro bld-worse? (da ia db ib)
-    `(bld-better? ,db ,ib ,da ,ia))
+  ;; Module-private unboxed worse? check (4 params <= 6 -> unboxed f64!).
+  (def- bld-worse? ((da f64) (ia i64) (db f64) (ib i64)) -> bool
+    (or (f64> da db) (and (f64= da db) (fx> ia ib))))
 
   ;; Evaluates distance between node a and node b (3 params <= 6 -> 100% unboxed xmm0 return!).
   (def- dist-nodes ((bi BuildInfo) (a i64) (b i64)) -> f64

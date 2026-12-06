@@ -1235,7 +1235,7 @@ def xa_air_tc_slot_qwords(slot):
     else:
         return 0
 
-# Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.).
+# Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.).
 def xa_air_fact_valid_p(f):
     if stringp(f):
         return (
@@ -1262,6 +1262,14 @@ def xa_air_fact_valid_p(f):
             return (numberp(lo) and (numberp(hi) and al_bool((lo <= hi))))
         elif (al_equal(hd, "len-of") and al_equal(n, 2)):
             return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
+        elif (al_equal(hd, "len-is") and al_equal(n, 2)):
+            k = nth(1, f)
+            return (
+                numberp(k) and
+                (al_bool((f64p(k) is None)) and (al_bool((k >= 0)) and al_bool((k <= 1048576))))
+            )
+        elif (al_equal(hd, "len-class") and al_equal(n, 2)):
+            return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
         else:
             return None
     else:
@@ -1273,6 +1281,8 @@ def xa_air_fact_dyn_p(f):
         return None
     elif stringp(f):
         return (al_equal(f, "fix") or al_equal(f, "nonzero"))
+    elif (al_equal(head(f), "len-is") or al_equal(head(f), "len-class")):
+        return None
     else:
         return True
 
