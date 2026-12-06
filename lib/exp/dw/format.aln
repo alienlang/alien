@@ -23,7 +23,7 @@
     DwStripeHandle make-dwstripehandle dwstripehandle-bytes dwstripehandle-row-count
     dwstripehandle-schema-hash dwstripehandle-col-metas dwstripehandle-zones
     dwstripehandle-blooms dwstripehandle-trust
-    dw-stripe-encode dw-stripe-validate dw-stripe-open dw-stripe-decode-col-chunk dw-stripe-decode
+    dw-stripe-encode dw-stripe-validate dw-stripe-open dw-stripe-open-parts dw-stripe-decode-col-chunk dw-stripe-decode
     dw-stripe-verify-all dw-import-verify
     DwDelEntry make-dwdelentry dwdelentry-pk-bytes dwdelentry-tx-id dwdelentry-seq
     dw-pk-encode-canonical dw-pk-decode-verify dw-delvec-encode dw-delvec-decode
@@ -927,6 +927,74 @@
                                                (safe-bfs (match trust (TrustUntrusted (pvec-empty)) (_ (car bfpr)))))
                                            (res/Ok (make-dwstripehandle bs nrows shash (car cmpr)
                                                                         safe-zms safe-bfs trust)))))))))))))))))))))))))))
+
+  ;; Zero-copy header+trailer+footer validator for mmap ALNDW1 readers (avoids loading entire stripe!).
+  (def dw-stripe-open-parts ((sc s/DwSchema) (hdr64 str) (trl16 str) (fstr str)
+                             (flen i64) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
+    (let ((tb (dw-crc32c-make-table)))
+      (cond
+        ((or (not (fx= (len hdr64) 64)) (not (fx= (len trl16) 16))
+             (fx< flen 80) (fx> flen (s/DW-MAX-STRIPE-ENC)))
+         (res/Err (s/DwErrCorrupt "ALNDW1 parts length invalid")))
+        ((not (equal (sub hdr64 0 8) (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))))
+         (res/Err (s/DwErrCorrupt "bad ALNDW1 header magic")))
+        ((not (equal (sub trl16 8 16) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))
+         (res/Err (s/DwErrCorrupt "bad ALNDW1 trailer magic")))
+        ((not (check-zero-loop hdr64 48 64))
+         (res/Err (s/DwErrCorrupt "non-zero reserved header bytes")))
+        ((not (fx= (dw-crc32c-slice tb hdr64 0 44) (bytes-u32-at hdr64 44)))
+         (res/Err (s/DwErrCorrupt "ALNDW1 header CRC32C mismatch")))
+        (t
+         (let* ((maj (fxor (byte hdr64 8) (fxshl (byte hdr64 9) 8)))
+                (mflags (bytes-u32-at hdr64 12))
+                (ncols (bytes-u32-at hdr64 24))
+                (ch-rows (bytes-u32-at hdr64 28))
+                (flen-hdr (bytes-u32-at hdr64 40))
+                (flen-trl (bytes-u32-at trl16 0))
+                (fcrc-trl (bytes-u32-at trl16 4)))
+           (cond
+             ((not (fx= maj 1)) (res/Err (s/DwErrCorrupt "unsupported ALNDW1 major_ver")))
+             ((not (fx= mflags 0)) (res/Err (s/DwErrCorrupt "unknown must_understand_flags")))
+             ((not (fx= ch-rows (s/DW-VEC-LEN))) (res/Err (s/DwErrCorrupt "chunk_rows != 2048")))
+             ((or (not (fx= flen-hdr flen-trl)) (not (fx= flen-hdr (len fstr))))
+              (res/Err (s/DwErrCorrupt "header/trailer footer_len mismatch")))
+             ((not (fx= ncols (s/dw-schema-col-count sc)))
+              (res/Err (s/DwErrSchemaMismatch "stripe col_count != schema col_count")))
+             (t
+              (match (dw-read-u56 hdr64 16)
+                ((res/Err e) (res/Err e))
+                ((res/Ok nrows)
+                 (match (dw-read-u56 hdr64 32)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok foff)
+                    (cond
+                      ((or (fx<= nrows 0) (fx> nrows (s/DW-STRIPE-ROWS)))
+                       (res/Err (s/DwErrCorrupt "row_count outside 1..65536")))
+                      ((or (fx< foff 64) (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
+                       (res/Err (s/DwErrCorrupt "footer range mismatch")))
+                      ((not (fx= (dw-crc32c-slice tb fstr 0 flen-hdr) fcrc-trl))
+                       (res/Err (s/DwErrCorrupt "footer CRC32C mismatch")))
+                      (t
+                       (match (dw-read-i64 fstr 0)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok shash)
+                          (if (not (fx= shash (s/dwschema-hash sc)))
+                            (res/Err (s/DwErrSchemaMismatch "stripe schema_hash mismatch"))
+                            (match (parse-cmetas-loop sc fstr 8 0 ncols foff 64 nrows trust 0 (pvec-empty))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok cmpr)
+                               (match (parse-zones-loop fstr (cdr cmpr) ncols (pvec-empty))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok zmpr)
+                                  (match (parse-blooms-loop fstr (cdr zmpr) ncols 0 (pvec-empty))
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok bfpr)
+                                     (if (not (fx= (cdr bfpr) (len fstr)))
+                                       (res/Err (s/DwErrCorrupt "trailing bytes in ALNDW1 footer"))
+                                       (let ((safe-zms (match trust (TrustUntrusted (pvec-empty)) (_ (car zmpr))))
+                                             (safe-bfs (match trust (TrustUntrusted (pvec-empty)) (_ (car bfpr)))))
+                                         (res/Ok (make-dwstripehandle "" nrows shash (car cmpr)
+                                                                      safe-zms safe-bfs trust))))))))))))))))))))))))))
 
   ;; Decode local dictionary payload verifying CRC32C, exact length, and strict bijection.
   (def- decode-local-dict ((tb i64-vec) (bs str) (cm DwColMeta)) -> (res/Result (pvec str) s/DwErr)

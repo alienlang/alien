@@ -366,6 +366,9 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_f64_sqrt") ||
     al_equal(rtn, "rt_f64_box") ||
     al_equal(rtn, "rt_b_f64_vec_ref") ||
+    al_equal(rtn, "rt_b_f32_vec_ref") ||
+    al_equal(rtn, "rt_b_f32_vec_sum") ||
+    al_equal(rtn, "rt_b_f32_vec_dot") ||
     al_equal(rtn, "rt_b_f64_vec_sum") ||
     al_equal(rtn, "rt_b_f64_vec_dot") ||
     al_equal(rtn, "rt_ffi_read_f64"))) {
@@ -396,6 +399,12 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_char_code_at") ||
     al_equal(rtn, "rt_b_map_len") ||
     al_equal(rtn, "rt_b_f64_vec_len") ||
+    al_equal(rtn, "rt_b_i64_vec_len") ||
+    al_equal(rtn, "rt_b_i32_vec_len") ||
+    al_equal(rtn, "rt_b_f32_vec_len") ||
+    al_equal(rtn, "rt_b_u8_vec_len") ||
+    al_equal(rtn, "rt_b_i32_vec_ref") ||
+    al_equal(rtn, "rt_b_u8_vec_ref") ||
     al_equal(rtn, "rt_b_len") ||
     al_equal(rtn, "rt_b_length") ||
     al_equal(rtn, "rt_b_string_find") ||
@@ -421,8 +430,32 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_ffi_write_u8") ||
     al_equal(rtn, "rt_ffi_write_f64"))) {
     return ["tag", 7n];
-  } else if (al_equal(rtn, "rt_ffi_read_i64_vec")) {
+  } else if ((al_equal(rtn, "rt_ffi_read_i64_vec") ||
+    al_equal(rtn, "rt_b_i64_vec_make") ||
+    al_equal(rtn, "rt_b_i64_vec_from_list") ||
+    al_equal(rtn, "rt_b_i64_vec_set") ||
+    al_equal(rtn, "rt_fbip_i64_vec_set"))) {
     return ["kind", "i64-vec"];
+  } else if ((al_equal(rtn, "rt_b_i32_vec_make") ||
+    al_equal(rtn, "rt_b_i32_vec_from_list") ||
+    al_equal(rtn, "rt_b_i32_vec_set") ||
+    al_equal(rtn, "rt_fbip_i32_vec_set") ||
+    al_equal(rtn, "rt_b_i32_vec_add"))) {
+    return ["kind", "i32-vec"];
+  } else if ((al_equal(rtn, "rt_b_f32_vec_make") ||
+    al_equal(rtn, "rt_b_f32_vec_from_list") ||
+    al_equal(rtn, "rt_b_f32_vec_set") ||
+    al_equal(rtn, "rt_fbip_f32_vec_set") ||
+    al_equal(rtn, "rt_b_f32_vec_add") ||
+    al_equal(rtn, "rt_b_f32_vec_scale"))) {
+    return ["kind", "f32-vec"];
+  } else if ((al_equal(rtn, "rt_b_u8_vec_make") ||
+    al_equal(rtn, "rt_b_u8_vec_from_list") ||
+    al_equal(rtn, "rt_b_u8_vec_set") ||
+    al_equal(rtn, "rt_fbip_u8_vec_set") ||
+    al_equal(rtn, "rt_b_u8_vec_copy_str") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy_str"))) {
+    return ["kind", "u8-vec"];
   } else if ((al_equal(rtn, "rt_b_make_map") ||
     al_equal(rtn, "rt_b_map_put") ||
     al_equal(rtn, "rt_fbip_map_put") ||
