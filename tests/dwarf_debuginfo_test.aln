@@ -615,7 +615,8 @@
 
 ;; A program whose last function a macro writes and whose code pulls in embedded standard library functions
 ;; (`pvec-push`, `pvec-ref`, `get-or`). Its tail function has no named successor, which once made every `-g` build
-;; fail ("Expected integer"), and the library functions were once lined to the program's own definitions.
+;; fail ("Expected integer"), the library functions were once lined to the program's own definitions, and
+;; `build.lambdas` (a real name that only looks like a lifted lambda) to `build`.
 (def tail-source ()
   (join-lines
     (list
@@ -625,8 +626,10 @@
       "(def build (n acc)"
       "  (if (= n 0) acc (build (- n 1) (pvec-push acc n))))"
       ""
+      "(def build.lambdas (n) (- (* n 2) n))"
+      ""
       "(def main () !io"
-      "  (print (pvec-ref (build 10 (pvec-empty)) 3))"
+      "  (print (pvec-ref (build 10 (pvec-empty)) (build.lambdas 3)))"
       "  (print (get-or (map) \"k\" (answer))))"
       ""
       "(defconst answer 42)"
@@ -662,7 +665,8 @@
              (syms (symbols b secs))
              (rows (line-rows (sec-bytes b secs ".debug_line"))))
         (fx+ (fx+ (check "-g tail program runs like the plain one" (and (equal o1 o0) (equal (cdr o1) "7\n42\n")) (cdr o1))
-                  (check-row syms rows "answer" "tail.aln" (line-of src "(defconst answer")))
+                  (fx+ (check-row syms rows "answer" "tail.aln" (line-of src "(defconst answer"))
+                       (check-row syms rows "build.lambdas" "tail.aln" (line-of src "(def build.lambdas"))))
              (check-stdlib-row syms rows))))))
 
 ;; The embedded library function `xa-pvec-ref` has the row of its `(defun` in src/xa_stdlib_embed.aln (a runtime
