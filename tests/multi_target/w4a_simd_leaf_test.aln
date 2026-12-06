@@ -222,7 +222,7 @@
              (js-ok (and (fx> (len js-asm) 0)
                          (not (s/contains js-asm "imul"))
                          (not (s/contains js-asm "push   %rbp"))
-                         (s/contains js-asm "movabs $0x6060606060606060")))
+                         (and (s/contains js-asm "pcmpgtb") (s/contains js-asm "movdqu"))))
              (bf-ok (and (fx> (len bf-asm) 0)
                          (not (s/contains bf-asm "imul"))
                          (s/contains bf-asm "pmovmskb")))

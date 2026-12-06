@@ -1125,6 +1125,8 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
     } else if (name == "ffi-parse-i64-to") {
         vec![5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
+    } else if (name == "ffi-parse-f64-to") {
+        vec![5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"]
     } else if (name == "ffi-read-f64-vec") {
         vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     } else if (name == "ffi-read-f64-vec-into!") {
@@ -3707,7 +3709,8 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         } else {
             0
         }
-    } else if ((argc == 5) && al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to")))) {
+    } else if ((argc == 5) &&
+        al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to")))) {
         1
     } else if ((argc == 6) && (hname == "ffi-scan-copy-json-str")) {
         1

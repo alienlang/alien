@@ -2600,7 +2600,10 @@ def xa_air_opt_l_sbpos_rt_gated_p(rtn):
                                         al_equal(rtn, "rt_ffi_read_i64") or
                                         (
                                             al_equal(rtn, "rt_ffi_write_i64") or
-                                            (al_equal(rtn, "rt_ffi_read_f64") or al_equal(rtn, "rt_ffi_write_f64"))
+                                            (
+                                                al_equal(rtn, "rt_ffi_read_f64") or
+                                                (al_equal(rtn, "rt_ffi_write_f64") or al_equal(rtn, "rt_ffi_parse_f64_to"))
+                                            )
                                         )
                                     )
                                 )

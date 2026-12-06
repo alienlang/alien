@@ -7308,6 +7308,7 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-span-eq") or
                 al_equal(nm, "ffi-scan-copy-json-str") or
                 al_equal(nm, "ffi-parse-i64-to") or
+                al_equal(nm, "ffi-parse-f64-to") or
                 al_equal(nm, "ffi-read-f64-vec") or
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or

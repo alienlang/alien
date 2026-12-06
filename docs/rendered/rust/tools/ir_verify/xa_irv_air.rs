@@ -1486,6 +1486,7 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["v.fma", 3, 3, None],
         vec!["v.broadcast", 1, 2, None],
         vec!["v.cmpeq", 2, 2, None],
+        vec!["v.cmpgt", 2, 2, None],
         vec!["v.movemask", 1, 2, None],
         vec!["v.reduce", 1, 3, None],
         vec!["v.widen", 1, 2, None],
@@ -1697,6 +1698,7 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "ffi-free-buf",
         "ffi-memcpy",
         "ffi-memset",
+        "ffi-parse-f64-to",
         "ffi-parse-i64-to",
         "ffi-scan-copy-json-str",
         "ffi-skip-json-ws",
@@ -2989,7 +2991,12 @@ pub fn xav_air_v_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty:
     let mty = xav_air_lead_ty(args);
     let rem = xav_air_after_ty(args);
     let d0 = (if pairp(dsts) { tail(head(dsts)) } else { None });
-    if ((op == "v.add") || (op == "v.mul") || (op == "v.fma") || (op == "v.cmpeq") || (op == "v.or")) {
+    if ((op == "v.add") ||
+        (op == "v.mul") ||
+        (op == "v.fma") ||
+        (op == "v.cmpeq") ||
+        (op == "v.cmpgt") ||
+        (op == "v.or")) {
         al_or(xav_air_dst1_err(dsts, "vec", op), || xav_air_opnds_in_err(args, "vec", val_ty, op, 0))
     } else if (op == "v.broadcast") {
         al_or(

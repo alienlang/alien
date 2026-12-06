@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1219,16 +1219,57 @@ export function xaBeA64SimdLaneLoop(opstr: unknown, idx: unknown, lanes: unknown
   }
 }
 
+/** Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`. */
+// local
+function xaBeA64SimdCmpgtStep(ety: unknown, off: unknown, tmp0: unknown, tmp1: unknown, t0: unknown, st: unknown): unknown {
+  const dA = al_wrap((tmp0 + off));
+  const dB = al_wrap((tmp1 + off));
+  if ((al_equal(ety, "f32") || al_equal(ety, "f64"))) {
+    const f32P = al_equal(ety, "f32");
+    const fk = (al_truthy(f32P) ? sym("s") : sym("d"));
+    const fc = (al_truthy(f32P) ? sym("fcmp-s") : sym("fcmp-d"));
+    const sk = (al_truthy(f32P) ? sym("w") : sym("x"));
+    const __th_1 = st;
+    const __th_2 = xaBeA64EmitLoadOff(fk, 30n, 29n, dA, 17n, __th_1);
+    const __th_3 = xaBeA64EmitLoadOff(fk, 31n, 29n, dB, 17n, __th_2);
+    const __th_4 = xaBeA64Emit([fc, 30n, 31n], __th_3);
+    const __th_5 = xaBeA64Emit([sym("csinv"), 16n, 31n, 31n, "le"], __th_4);
+    return xaBeA64EmitStoreOff(sk, 16n, 29n, dA, 17n, __th_5);
+  } else {
+    const lk = (al_equal(ety, "i8") ? sym("sb") : (al_equal(ety, "i16") ? sym("sh") : (al_equal(ety, "i32") ? sym("sw") : sym("x"))));
+    const sk = (al_equal(ety, "i8") ? sym("b") : (al_equal(ety, "i16") ? sym("h") : (al_equal(ety, "i32") ? sym("w") : sym("x"))));
+    const __th_1 = st;
+    const __th_2 = xaBeA64EmitLoadOff(lk, 16n, 29n, dA, 17n, __th_1);
+    const __th_3 = xaBeA64EmitLoadOff(lk, t0, 29n, dB, 17n, __th_2);
+    const __th_4 = xaBeA64Emit([sym("cmp-r"), 16n, t0], __th_3);
+    const __th_5 = xaBeA64Emit([sym("csinv"), 16n, 31n, 31n, "le"], __th_4);
+    return xaBeA64EmitStoreOff(sk, 16n, 29n, dA, 17n, __th_5);
+  }
+}
+
+/** Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`). */
+// local
+function xaBeA64SimdCmpgtLoop(ety: unknown, eb: unknown, idx: unknown, lanes: unknown, tmp0: unknown, tmp1: unknown, t0: unknown, st: unknown): unknown {
+  if ((idx >= lanes)) {
+    return st;
+  } else {
+    return xaBeA64SimdCmpgtLoop(ety, eb, al_wrap((idx + 1n)), lanes, tmp0, tmp1, t0, xaBeA64SimdCmpgtStep(ety, al_wrap((idx * eb)), tmp0, tmp1, t0, st));
+  }
+}
+
 /**
- * Lower `v.mul` / `v.fma` on i64 lanes, which NEON lacks: operands staged in `tmp0..tmp2`, lanes multiplied (and
- * accumulated) in x16 and a saved GPR temp, the result reloaded from `tmp0`. Raises for any other element type.
+ * Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
+ * in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
  */
 export function xaBeA64EmitVLaneOp(opstr: unknown, d0Xloc: unknown, vty: unknown, opA: unknown, opB: unknown, opC: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const vi = xaBeA64VecInfo(vty);
+  const ety = nth(0n, vi);
+  const eb = nth(2n, vi);
+  const cmpgtP = al_equal(opstr, "v.cmpgt");
   const chk = (
-    al_equal(nth(0n, vi), "i64")
+    (al_truthy(cmpgtP) || al_equal(ety, "i64"))
       ? true
-      : (() => { throw new Error(("xa_be_a64: no lane emulation for " + opstr + " on " + nth(0n, vi))); })()
+      : (() => { throw new Error(("xa_be_a64: no lane emulation for " + opstr + " on " + ety)); })()
   );
   const tmp0 = xaBeA64FrTmp0(fr);
   const tmp1 = xaBeA64FrTmp1(fr);
@@ -1251,12 +1292,13 @@ export function xaBeA64EmitVLaneOp(opstr: unknown, d0Xloc: unknown, vty: unknown
         return xaBeA64EmitStoreOff(sym("q"), 30n, 29n, tmp2, 17n, __th_2);
       })()
   );
-  const s2 = (() => {
-    const __th_1 = s1;
-    const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, __th_1);
-    const __th_3 = xaBeA64SimdLaneLoop(opstr, 0n, nth(1n, vi), tmp0, tmp1, tmp2, t0, __th_2);
-    return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp3, 17n, __th_3);
-  })();
+  const s2a = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, s1);
+  const s2b = (
+    al_truthy(cmpgtP)
+      ? xaBeA64SimdCmpgtLoop(ety, eb, 0n, nth(1n, vi), tmp0, tmp1, t0, s2a)
+      : xaBeA64SimdLaneLoop(opstr, 0n, nth(1n, vi), tmp0, tmp1, tmp2, t0, s2a)
+  );
+  const s2 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp3, 17n, s2b);
   const dx = xaBeA64OpFprId(d0Xloc);
   if ((dx >= 0n)) {
     return xaBeA64EmitLoadOff(sym("q"), dx, 29n, tmp0, 17n, s2);
@@ -1329,6 +1371,8 @@ export function xaBeA64VNeonMn(opstr: unknown, ety: unknown): unknown {
     } else {
       return sym("v-cmeq");
     }
+  } else if (al_equal(opstr, "v.cmpgt")) {
+    return null;
   } else if (al_equal(opstr, "v.fma")) {
     if (al_truthy(fl)) {
       return sym("v-fmla");
@@ -2193,6 +2237,7 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
     } else if ((al_equal(opstr, "v.add") ||
       al_equal(opstr, "v.mul") ||
       al_equal(opstr, "v.cmpeq") ||
+      al_equal(opstr, "v.cmpgt") ||
       al_equal(opstr, "v.or"))) {
       const opA = nth(0n, args);
       const opB = nth(1n, args);
