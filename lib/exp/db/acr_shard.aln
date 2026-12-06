@@ -8,7 +8,8 @@
   (export
     DbChangeMsg DbChangeRow DbChangeGap
     ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardTxnReply ShardErr
-    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardApplyOps ShardBeginSi ShardCommitSi ShardReleaseSi ShardIndexEq ShardIndexRange
+    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardApplyOps ShardBeginSi ShardCommitSi ShardReleaseSi ShardSiLeases
+    ShardIndexEq ShardIndexRange
     ShardCount ShardSnap ShardSubscribe ShardAckCdc ShardStop
     DbShard make-dbshard dbshard-id dbshard-pid
     DbCluster make-dbcluster dbcluster-shards dbcluster-count
@@ -16,7 +17,7 @@
     DedupState make-dedupstate dedupstate-min-client dedupstate-entries
     dedup-empty dedup-check-and-apply dedup-retire-clients
     db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del db-shard-apply-ops
-    db-shard-begin-si db-shard-commit-si db-shard-release-si
+    db-shard-begin-si db-shard-commit-si db-shard-release-si db-shard-si-lease-count
     db-shard-index-eq db-shard-index-range db-shard-count
     db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
     db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
@@ -64,6 +65,7 @@
     (ShardBeginSi (reply-to (pid ShardReply)) (ref i64))
     (ShardCommitSi (tx st/DbTxn) (reply-to (pid ShardReply)) (ref i64))
     (ShardReleaseSi (lease-id i64))
+    (ShardSiLeases (reply-to (pid ShardReply)) (ref i64))
     (ShardIndexEq (tid i64) (idx-name str) (val dbt/DbVal) (reply-to (pid ShardReply)) (ref i64))
     (ShardIndexRange (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)
                      (reply-to (pid ShardReply)) (ref i64))
@@ -270,6 +272,9 @@
               (shard-actor-loop ddb2 subs2))))))
       ((ShardReleaseSi lid)
        (shard-actor-loop (stor/disk-db-release-si ddb lid) subs))
+      ((ShardSiLeases rto ref)
+       (let ((_ (send rto (ShardCountReply ref (len (st/dbengine-leases (stor/diskdb-engine ddb)))))))
+         (shard-actor-loop ddb subs)))
       ((ShardGet tid pk rto ref)
        (let* ((res (match (st/db-snap-get (stor/diskdb-snap ddb) tid pk)
                      ((res/Ok rw) (ShardRow ref rw))
@@ -390,6 +395,14 @@
   ;; Release a shard-owned SI lease after rollback or connection teardown.
   (def db-shard-release-si ((sh DbShard) (tx st/DbTxn)) -> bool !actors
     (send (dbshard-pid sh) (ShardReleaseSi (st/dbtxn-lease-id tx))))
+
+  ;; Count SI snapshot leases pinned on shard sh (open explicit transactions; a leaked lease pins
+  ;; conflict history forever), or -1 on timeout.
+  (def db-shard-si-lease-count ((sh DbShard) (timeout-ms i64)) -> i64 !actors
+    (let ((_ (send (dbshard-pid sh) (ShardSiLeases (self) 15))))
+      (match (await-reply 15 timeout-ms)
+        ((ShardCountReply _ c) c)
+        (_ -1))))
 
   ;; Atomically apply a chronological SQL transaction operation list on shard sh.
   (def db-shard-apply-ops ((sh DbShard) (ops (list st/TxnOp)) (timeout-ms i64)) -> (res/Result bool str) !actors
