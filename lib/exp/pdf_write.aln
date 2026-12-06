@@ -102,8 +102,9 @@
 
   ;; The output cap in effect: the limit, but never above the 64 MiB a single string can hold minus 64 KiB, so a
   ;; caller-raised limit ends in the sticky error instead of a raise. Every large part of the output (page content,
-  ;; image data, Info, bookmark and link strings) is counted in the running size as it is added, so no object built
-  ;; from them (stream framing, a Flate-compressed copy, escaped text) can reach the string limit.
+  ;; image data, Info, bookmark and link strings, opacity states) is counted in the running size as it is added, and
+  ;; shown text and dash patterns are measured before they are built, so no string built from them (a content chunk,
+  ;; stream framing, a Flate-compressed copy, the resource dictionary) can reach the string limit.
   (def- out-cap ((w Writer)) -> i64 (let ((m (po/limits-max-output (writer-lim w)))) (if (fx< m 67043328) m 67043328)))
 
   ;; Adds n bytes to the running output size, or records the output limit error when they do not fit.
@@ -228,22 +229,39 @@
   (def- use-font ((i i64) (w Writer)) -> Writer
     (if (not (null (member i (writer-fonts w)))) w (writer-with-fonts w (cons i (writer-fonts w)))))
 
+  ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they
+  ;; build; a failed writer is returned as it is.
+  (def- opened ((w Writer)) -> Writer (if (or (writer-open w) (not (ok? w))) w (add-page (writer-pw w) (writer-ph w) w)))
+
+  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most
+  ;; strings at once, and only those between them are measured exactly with po/literal-len.
+  (def- lit-fits? ((n i64) (s str) (w Writer)) -> bool
+    (let ((room (fx- (fx- (out-cap w) (writer-total w)) n)))
+      (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len s) room)))))
+
+  ;; Emits pre, the escaped literal of enc and post as one chunk in the current font (opening a default page first).
+  ;; The exact size is checked before the escaped copy is built, so text past the cap records the limit error.
+  (def- show-lit ((pre str) (enc str) (post str) (w0 Writer)) -> Writer
+    (let ((w (opened w0)))
+      (cond ((not (ok? w)) w)
+            ((not (lit-fits? (fx+ (len pre) (len post)) enc w)) (fail "pdf: output exceeds limit" w))
+            (t (emit (cat pre (po/escape-literal enc) post) (use-font (writer-font w) w))))))
+
   ;; Shows already-encoded bytes at (x, y) with the current font.
   (def text-raw ((x f64) (y f64) (enc str) (w Writer)) -> Writer
-    (let ((f (writer-font w)))
-      (emit (cat "BT /F" (str (fx+ f 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real x) " " (po/fmt-real y) " Td "
-                 (po/escape-literal enc) " Tj ET\n")
-            (use-font f w))))
+    (if (not (ok? w)) w
+      (show-lit (cat "BT /F" (str (fx+ (writer-font w) 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real x) " " (po/fmt-real y) " Td ")
+                enc " Tj ET\n" w)))
 
   ;; Shows already-encoded bytes at (x, y) with word spacing tw (Tw, reset to 0 afterwards), for justified lines.
   (def text-spaced ((x f64) (y f64) (enc str) (tw f64) (w Writer)) -> Writer
-    (let ((f (writer-font w)))
-      (emit (cat "BT /F" (str (fx+ f 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real tw) " Tw " (po/fmt-real x) " " (po/fmt-real y)
-                 " Td " (po/escape-literal enc) " Tj 0 Tw ET\n")
-            (use-font f w))))
+    (if (not (ok? w)) w
+      (show-lit (cat "BT /F" (str (fx+ (writer-font w) 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real tw) " Tw " (po/fmt-real x) " "
+                     (po/fmt-real y) " Td ")
+                enc " Tj 0 Tw ET\n" w)))
 
   ;; Shows UTF-8 text at (x, y) (baseline origin) with the current font and size.
-  (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (text-raw x y (winansi (writer-font w) s) w))
+  (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (if (not (ok? w)) w (text-raw x y (winansi (writer-font w) s) w)))
 
   ;; ---------------------------------------------------------------------------
   ;; Graphics state and paths
@@ -269,9 +287,17 @@
   ;; Line width in points.
   (def set-line-width ((lw f64) (w Writer)) -> Writer (emit (cat (po/fmt-real lw) " w\n") w))
 
-  ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines.
-  (def set-dash ((pat (list f64)) (phase f64) (w Writer)) -> Writer
-    (emit (cat "[" (string-join (dash-strs pat nil) " ") "] " (po/fmt-real phase) " d\n") w))
+  ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap
+  ;; records the limit error before its text is joined.
+  (def set-dash ((pat (list f64)) (phase f64) (w0 Writer)) -> Writer
+    (let* ((w (opened w0)) (room (fx- (out-cap w) (writer-total w))))
+      (cond ((not (ok? w)) w)
+            ((fx> (dash-len pat 0 room) room) (fail "pdf: output exceeds limit" w))
+            (t (emit (cat "[" (string-join (dash-strs pat nil) " ") "] " (po/fmt-real phase) " d\n") w)))))
+
+  ;; Bytes of the formatted dash lengths with one separator each, counted until they pass room.
+  (def- dash-len ((xs (list f64)) (acc i64) (room i64)) -> i64
+    (if (or (null xs) (fx> acc room)) acc (dash-len (cdr xs) (fx+ acc (fx+ (len (po/fmt-real (car xs))) 1)) room)))
 
   ;; Formats dash lengths.
   (def- dash-strs ((xs (list f64)) (acc (list str))) -> (list str)
@@ -290,12 +316,15 @@
   (def- gs-index ((xs (list (pair f64 f64))) (fa f64) (sa f64) (i i64)) -> i64
     (cond ((null xs) -1) ((and (f64= (car (car xs)) fa) (f64= (cdr (car xs)) sa)) i) (t (gs-index (cdr xs) fa sa (fx+ i 1)))))
 
-  ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA.
-  (def set-opacity ((fa f64) (sa f64) (w Writer)) -> Writer
-    (let* ((f (if (f64= fa fa) (unit fa) 1.0)) (s (if (f64= sa sa) (unit sa) 1.0)) (xs (reverse (writer-gstates w))) (k (gs-index xs f s 0))
-           (w2 (if (fx< k 0) (writer-with-gstates w (cons (cons f s) (writer-gstates w))) w))
-           (idx (if (fx< k 0) (len xs) k)))
-      (emit (cat "/GS" (str (fx+ idx 1)) " gs\n") w2)))
+  ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA; a new state counts
+  ;; its resource entry in the running output size.
+  (def set-opacity ((fa f64) (sa f64) (w0 Writer)) -> Writer
+    (let ((w (opened w0)))
+      (if (not (ok? w)) w
+        (let* ((f (if (f64= fa fa) (unit fa) 1.0)) (s (if (f64= sa sa) (unit sa) 1.0)) (xs (reverse (writer-gstates w))) (k (gs-index xs f s 0))
+               (idx (if (fx< k 0) (len xs) k))
+               (w2 (if (fx< k 0) (reserve (len (gs-entry (fx+ idx 1) f s)) (writer-with-gstates w (cons (cons f s) (writer-gstates w)))) w)))
+          (emit (cat "/GS" (str (fx+ idx 1)) " gs\n") w2)))))
 
   ;; Saves the graphics state (q).
   (def save-state ((w Writer)) -> Writer (emit "q\n" w))
@@ -584,9 +613,11 @@
 
   ;; "/GSk << ... >>" opacity entries.
   (def- gs-entries ((gs (list (pair f64 f64))) (k i64) (acc (list str))) -> (list str)
-    (if (null gs) (reverse acc)
-      (gs-entries (cdr gs) (fx+ k 1)
-                  (cons (cat " /GS" (str k) " << /Type /ExtGState /ca " (po/fmt-real (car (car gs))) " /CA " (po/fmt-real (cdr (car gs))) " >>") acc))))
+    (if (null gs) (reverse acc) (gs-entries (cdr gs) (fx+ k 1) (cons (gs-entry k (car (car gs)) (cdr (car gs))) acc))))
+
+  ;; One opacity state of the resource dictionary (set-opacity counts its size when the state is added).
+  (def- gs-entry ((k i64) (fa f64) (sa f64)) -> str
+    (cat " /GS" (str k) " << /Type /ExtGState /ca " (po/fmt-real fa) " /CA " (po/fmt-real sa) " >>"))
 
   ;; A standard-font dictionary (no /Encoding for Symbol and ZapfDingbats).
   (def- font-body ((i i64)) -> str
