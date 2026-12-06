@@ -3,7 +3,8 @@
 ;; "Expected integer" when the first two arguments made the fold f64 and a later one was not, while alien-eval and the
 ;; compiled apply/first-class forms raise "expected an f64 value, got <type>". Later fold steps now fall back to
 ;; rt_add2_fold / rt_sub2_fold / rt_mul2_fold; a 2-argument call, an exact leading pair, and BigInt promotion in a
-;; later step are unchanged.
+;; later step are unchanged. Operand exactness is hidden behind `id` because a statically mixed call is now a
+;; compile-time error (Wave-T11 audit F3), and only the runtime fold diagnostics are under test here.
 
 ;; Hide a constant from compile-time specialization.
 (def id (x) x)
@@ -21,7 +22,7 @@
         (msg (xa-try (lambda () (* (id 1.5) (id 2.5) (id "s")))))
         (msg (xa-try (lambda () (+ (id 1.5) (id 2.5) (id 0.5) (id 'q)))))
         (msg (xa-try (lambda () (- (id 1.5) (id 2.5) (id (int "-123456789012345678901234567890"))))))
-        (msg (xa-try (lambda () (+ 1.5 2.5 3))))
+        (msg (xa-try (lambda () (+ 1.5 2.5 (id 3)))))
         (msg (xa-try (lambda () (typed3 1.5 2.5 (id 7)))))
         (msg (xa-try (lambda () (apply - (list 1.5 2.5 3)))))
         (msg (xa-try (lambda () (funcall (id *) 1.5 2.5 (list 1)))))))
