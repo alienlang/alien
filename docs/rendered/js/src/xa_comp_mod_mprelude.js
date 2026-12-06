@@ -2636,7 +2636,8 @@ function xaAirLowerSrcLText(src) {
 
 /**
  * Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
- * jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+ * jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
+ * so `alien-ir-verify` derives exact table span from the slot manifest length.
  */
 function xaDumpAirMirExtractJtbls(cur, stopTail, tgts, tseen, acc) {
   if (((cur === null) || al_eq(cur, stopTail))) {
@@ -2646,11 +2647,7 @@ function xaDumpAirMirExtractJtbls(cur, stopTail, tgts, tseen, acc) {
     const op = ((pairp(it) && numberp(head(it))) ? head(it) : -1n);
     if (((op === 47n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
       const tgt = nth(1n, it);
-      if (tseen.has(tgt)) {
-        return xaDumpAirMirExtractJtbls(tail(cur), stopTail, tgts, tseen, acc);
-      } else {
-        return xaDumpAirMirExtractJtbls(tail(cur), stopTail, cons(tgt, tgts), mapPut(tseen, tgt, true), acc);
-      }
+      return xaDumpAirMirExtractJtbls(tail(cur), stopTail, cons(tgt, tgts), tseen, acc);
     } else if (((op === 0n) &&
       pairp(tail(it)) &&
       stringp(nth(1n, it)) &&

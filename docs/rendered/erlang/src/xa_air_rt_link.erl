@@ -1361,18 +1361,44 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                         BcloTbl,
                                                                         al_cons("rt_prim_oob", Acc)
                                                                     );
-                                                                    false -> case (Hd =:= "trap") of
-                                                                        true -> Kind = xa_air_rt_kw_str(al_nth(1, Form)),
+                                                                    false -> case ((Hd =:= "xa-s-load-w") orelse (Hd =:= "xa-s-put-w")) of
+                                                                        true -> Mode = xa_air_rt_kw_str(al_nth(3, Form)),
+                                                                        W = al_nth(1, Form),
+                                                                        ArgsRem = al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
                                                                         xa_air_rt_raw_scan_body(
-                                                                            Rem,
+                                                                            xa_air_rt_raw_push_list(ArgsRem, Rem),
                                                                             Target,
                                                                             BcloTbl,
-                                                                            al_cons(case (Kind =:= "user") of
-                                                                                true -> "rt_b_error";
-                                                                                false -> xa_air_rt_trap_label(Kind)
-                                                                            end, Acc)
+                                                                            case ((Mode =:= "none") andalso ((Hd =:= "xa-s-load-w") orelse (W == 8))) of
+                                                                                true -> Acc;
+                                                                                false -> al_cons("rt_prim_oob", Acc)
+                                                                            end
                                                                         );
-                                                                        false -> xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(al_cdr(Form), Rem), Target, BcloTbl, Acc)
+                                                                        false -> case (Hd =:= "xa-s-call-leaf") of
+                                                                            true -> Nm_2 = xa_air_rt_lbl_str(al_nth(1, Form)),
+                                                                            xa_air_rt_raw_scan_body(
+                                                                                xa_air_rt_raw_push_list(al_cdr(al_cdr(Form)), Rem),
+                                                                                Target,
+                                                                                BcloTbl,
+                                                                                case is_list(Nm_2) of
+                                                                                    true -> al_cons(Nm_2, Acc);
+                                                                                    false -> Acc
+                                                                                end
+                                                                            );
+                                                                            false -> case (Hd =:= "trap") of
+                                                                                true -> Kind = xa_air_rt_kw_str(al_nth(1, Form)),
+                                                                                xa_air_rt_raw_scan_body(
+                                                                                    Rem,
+                                                                                    Target,
+                                                                                    BcloTbl,
+                                                                                    al_cons(case (Kind =:= "user") of
+                                                                                        true -> "rt_b_error";
+                                                                                        false -> xa_air_rt_trap_label(Kind)
+                                                                                    end, Acc)
+                                                                                );
+                                                                                false -> xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(al_cdr(Form), Rem), Target, BcloTbl, Acc)
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end

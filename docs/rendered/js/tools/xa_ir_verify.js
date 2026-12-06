@@ -63,6 +63,7 @@ function xavPrintHelp() {
   print("Usage: alien-ir-verify [options]");
   print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
+  print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
   print("  --ct-check <fn>:<i,j,...>");
   print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over");
@@ -151,11 +152,12 @@ function xavDefaultCfg() {
   const m_6 = mapPut(m_5, "compiler", null);
   const m_7 = mapPut(m_6, "jobs", 8n);
   const m_8 = mapPut(m_7, "verbose", null);
-  const m_9 = mapPut(m_8, "help", null);
-  const m_10 = mapPut(m_9, "ct-specs", null);
-  const m_11 = mapPut(m_10, "ct-declass", null);
-  const m_12 = mapPut(m_11, "ct-level", "both");
-  return m_12;
+  const m_9 = mapPut(m_8, "strict-unpriv", null);
+  const m_10 = mapPut(m_9, "help", null);
+  const m_11 = mapPut(m_10, "ct-specs", null);
+  const m_12 = mapPut(m_11, "ct-declass", null);
+  const m_13 = mapPut(m_12, "ct-level", "both");
+  return m_13;
 }
 
 /** Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits. */
@@ -183,8 +185,12 @@ function xavParseArgsLoop(args, cfg) {
     const rem = tail(args);
     if ((al_equal(a, "--help") || al_equal(a, "-h"))) {
       return xavParseArgsLoop(rem, mapPut(cfg, "help", true));
-    } else if ((al_equal(a, "--verbose") || al_equal(a, "-v"))) {
+    } else if (al_equal(a, "--verbose")) {
       return xavParseArgsLoop(rem, mapPut(cfg, "verbose", true));
+    } else if (al_equal(a, "-v")) {
+      return xavParseArgsLoop(rem, mapPut(cfg, "verbose", true));
+    } else if (al_equal(a, "--strict-unpriv")) {
+      return xavParseArgsLoop(rem, mapPut(cfg, "strict-unpriv", true));
     } else if (al_equal(a, "--check-encoder")) {
       return xavParseArgsLoop(rem, mapPut(cfg, "check-encoder", true));
     } else if (al_equal(a, "--self-test")) {
@@ -266,7 +272,7 @@ function xavRunFileMode(cfg, td, t0) {
   if ((!al_truthy(xavFileExistsP(lp)))) {
     return xavFinish(td, t0, null, ("source file not found: " + lp));
   } else {
-    const rtTbls = xavMakeRtTables();
+    const rtTbls = xavMakeRtTablesOpts(cfg.get("strict-unpriv"));
     const [ok1, m1, af1, mf1, mi1] = xavVerifyLispAirRt(comp, lp, td, "file_air", null, rtTbls);
     if ((ok1 === null)) {
       return xavFinish(td, t0, null, (lp + " (AIR): " + m1));
@@ -338,7 +344,8 @@ function xaCliMain() {
       return xavRunCtMode(cfg, t0);
     } else if ((!(cfg.get("air-file") === null))) {
       const ap = cfg.get("air-file");
-      const [ok, msg, af, mf, mi] = xavVerifyAirFile(ap);
+      const rtTbls = xavMakeRtTablesOpts(cfg.get("strict-unpriv"));
+      const [ok, msg, af, mf, mi] = xavVerifyAirFileRt(ap, rtTbls);
       if (al_truthy(ok)) {
         return xavFinish(null, t0, true, ("air-file=" + ap + " air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi)));
       } else {

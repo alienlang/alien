@@ -1,0 +1,59 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/test_os_native.aln -- Native E2E test for pure --caps none AlienOS microkernel + shell
+
+(import os_kernel :as k)
+(import os_shell :as sh)
+
+;; Fail loudly with diagnostic message when assertion `cond-p` is false.
+(def- assert-true ((cond-p bool) (msg str)) -> bool
+  (if cond-p t (error (cat "FAIL test_os_native: " msg))))
+
+;; Return true if `sub` occurs inside `hay`.
+(def- contains-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run all pure AlienOS kernel and shell invariant assertions natively.
+(def xa-cli-main () -> i64 !io
+  (let* ((st0 (k/os-boot))
+         ;; 1. Sandbox read allowed, sandbox write denied by capability table
+         (r-cat (sh/os-exec-cmd st0 "cat /etc/motd sandbox"))
+         (_ (assert-true (contains-p (at r-cat 1) "Welcome to AlienOS") "sandbox read motd"))
+         (r-wbad (sh/os-exec-cmd (at r-cat 0) "write /etc/motd sandbox pwned"))
+         (_ (assert-true (contains-p (at r-wbad 1) "ERR_CAP_DENIED") "sandbox write denied"))
+         ;; 2. Shell write allowed & persists in RamFS
+         (r-wok (sh/os-exec-cmd (at r-wbad 0) "write /tmp/note shell hello-alien-os"))
+         (_ (assert-true (contains-p (at r-wok 1) "RAMFS WRITE OK") "shell write ok"))
+         (r-rok (sh/os-exec-cmd (at r-wok 0) "cat /tmp/note sandbox"))
+         (_ (assert-true (equal (at r-rok 1) "hello-alien-os") "ramfs persistence"))
+         ;; 3. Monotonic attenuation + O(1) per-slot & per-object epoch revocation
+         (r-g1 (sh/os-exec-cmd (at r-rok 0) "grant c1 sandbox 255"))
+         (_ (assert-true (contains-p (at r-g1 1) "minted c8") "minted c8"))
+         (_ (assert-true (contains-p (at r-g1 1) "attenuated from 99 & 255") "monotonic clamp"))
+         (r-g2 (sh/os-exec-cmd (at r-g1 0) "grant c1 sandbox 1"))
+         (_ (assert-true (contains-p (at r-g2 1) "minted c9") "minted c9"))
+         (r-rs (sh/os-exec-cmd (at r-g2 0) "revoke-slot c8"))
+         (_ (assert-true (contains-p (at r-rs 1) "REVOKE-SLOT O(1)") "per-slot revoke"))
+         (r-chk8 (sh/os-exec-cmd (at r-rs 0) "check-cap c8 1"))
+         (_ (assert-true (contains-p (at r-chk8 1) "ERR_CAP_REVOKED_SLOT") "c8 revoked"))
+         (r-chk9a (sh/os-exec-cmd (at r-chk8 0) "check-cap c9 1"))
+         (_ (assert-true (contains-p (at r-chk9a 1) "VALID") "sibling c9 still valid"))
+         (r-ro (sh/os-exec-cmd (at r-chk9a 0) "revoke-obj o1"))
+         (_ (assert-true (contains-p (at r-ro 1) "REVOKE-OBJ O(1)") "per-object revoke-all"))
+         (r-chk9b (sh/os-exec-cmd (at r-ro 0) "check-cap c9 1"))
+         (_ (assert-true (contains-p (at r-chk9b 1) "ERR_CAP_STALE_EPOCH") "c9 invalidated by obj epoch"))
+         ;; 4. Zero-copy linear IPC transfer + ERR_MOVED use-after-move trap
+         (r-uam (sh/os-exec-cmd (at r-chk9b 0) "uam-demo"))
+         (_ (assert-true (contains-p (at r-uam 1) "IPC MOVE #1") "ipc move logged"))
+         (_ (assert-true (contains-p (at r-uam 1) "READ OK") "receiver read ok"))
+         (_ (assert-true (contains-p (at r-uam 1) "TRAP ERR_MOVED") "sender UAM trapped"))
+         ;; 5. Driver crash fault isolation + supervisor restart
+         (r-cr (sh/os-exec-cmd (at r-uam 0) "crash nic"))
+         (_ (assert-true (contains-p (at r-cr 1) "CRASH+RECOVERY OK: nic") "nic recovered"))
+         (_ (assert-true (contains-p (at r-cr 1) "restarted #1") "restart count incremented"))
+         (r-kr (sh/os-exec-cmd (at r-cr 0) "crash kernel"))
+         (_ (assert-true (contains-p (at r-kr 1) "REFUSED") "kernel protected"))
+         ;; 6. MIR policy simulation
+         (r-mir (sh/os-exec-cmd (at r-kr 0) "mir-demo jtbl-test-ri"))
+         (_ (assert-true (contains-p (at r-mir 1) "REJECT") "mir-demo test-ri")))
+    (print "[PASS] AlienOS native pure --caps none microkernel + shell E2E passed")
+    0))
