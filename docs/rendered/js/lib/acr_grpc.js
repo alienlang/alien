@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 189 fns, 28 structs | 113 effectful]
-// effects: spawn=12
+// [Alien pure view (js) | 185 fns, 27 structs | 114 effectful]
+// effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -252,12 +252,17 @@ function acr_grpc__codeIndex(names, name, i) {
   }
 }
 
-/** Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol. */
-/** @typedef {{ tag: "AcrGrpc__GrpcTlsKeyUpdate", requestPeer: boolean } | { tag: "AcrGrpc__GrpcTlsPeerUpdated" }} AcrGrpc__GrpcTlsCtl */
+/**
+ * Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol (defined with
+ * the split-direction TLS actors in lib/acr_grpc_tls.aln).
+ */
+/** @typedef {gt.Grpctlsctl} AcrGrpc__GrpcTlsCtl */
+
+/** Ask a TLS transport writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys). */
 /** @param {boolean} requestPeer @returns {AcrGrpc__GrpcTlsCtl} */
-function AcrGrpc__GrpcTlsKeyUpdate(requestPeer) { return { tag: "AcrGrpc__GrpcTlsKeyUpdate", requestPeer }; }
-/** @returns {AcrGrpc__GrpcTlsCtl} */
-function AcrGrpc__GrpcTlsPeerUpdated() { return { tag: "AcrGrpc__GrpcTlsPeerUpdated" }; }
+function acr_grpc__grpctlskeyupdate(requestPeer) {
+  return gt.grpctlskeyupdate(requestPeer);
+}
 
 /**
  * An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
@@ -424,10 +429,20 @@ class AcrGrpc__GrpcServer {
 }
 
 /**
- * Messages handled by a server connection coordinator: frames and end-of-input from its reader,
- * streamed messages and final statuses from handler actors, and the stop signal.
+ * Messages to a pooled handler watcher: run stream sid in a fresh handler actor, or cancel stream sid (0 stops
+ * the watcher; a stale id is ignored).
  */
-/** @typedef {{ tag: "AcrGrpc__GsInFrame", frame: h2.H2frame, atNs: bigint } | { tag: "AcrGrpc__GsInEnd", code: bigint, detail: string } | { tag: "AcrGrpc__GsEmit", sid: bigint, data: string, replyTo: Pid<AcrGrpc__GsAck>, token: bigint } | { tag: "AcrGrpc__GsEmitCancel", sid: bigint, token: bigint } | { tag: "AcrGrpc__GsFinish", sid: bigint, status: bigint, message: string, payload: string, unary: boolean, trailers: ReadonlyMap<string, string> } | { tag: "AcrGrpc__GsStop" }} AcrGrpc__GsMsg */
+/** @typedef {{ tag: "AcrGrpc__GsWatchRun", sid: bigint, path: string, req: string, md: ReadonlyMap<string, string> } | { tag: "AcrGrpc__GsWatchCancel", sid: bigint }} AcrGrpc__GsWatchMsg */
+/** @param {bigint} sid @param {string} path @param {string} req @param {ReadonlyMap<string, string>} md @returns {AcrGrpc__GsWatchMsg} */
+function AcrGrpc__GsWatchRun(sid, path, req, md) { return { tag: "AcrGrpc__GsWatchRun", sid, path, req, md }; }
+/** @param {bigint} sid @returns {AcrGrpc__GsWatchMsg} */
+function AcrGrpc__GsWatchCancel(sid) { return { tag: "AcrGrpc__GsWatchCancel", sid }; }
+
+/**
+ * Messages handled by a server connection coordinator: frames and end-of-input from its reader,
+ * streamed messages and final statuses from handler actors, idle reports from watchers, and the stop signal.
+ */
+/** @typedef {{ tag: "AcrGrpc__GsInFrame", frame: h2.H2frame, atNs: bigint } | { tag: "AcrGrpc__GsInEnd", code: bigint, detail: string } | { tag: "AcrGrpc__GsEmit", sid: bigint, data: string, replyTo: Pid<AcrGrpc__GsAck>, token: bigint } | { tag: "AcrGrpc__GsEmitCancel", sid: bigint, token: bigint } | { tag: "AcrGrpc__GsFinish", sid: bigint, status: bigint, message: string, payload: string, unary: boolean, trailers: ReadonlyMap<string, string> } | { tag: "AcrGrpc__GsWatchIdle", w: Pid<AcrGrpc__GsWatchMsg> } | { tag: "AcrGrpc__GsStop" }} AcrGrpc__GsMsg */
 /** @param {h2.H2frame} frame @param {bigint} atNs @returns {AcrGrpc__GsMsg} */
 function AcrGrpc__GsInFrame(frame, atNs) { return { tag: "AcrGrpc__GsInFrame", frame, atNs }; }
 /** @param {bigint} code @param {string} detail @returns {AcrGrpc__GsMsg} */
@@ -438,6 +453,8 @@ function AcrGrpc__GsEmit(sid, data, replyTo, token) { return { tag: "AcrGrpc__Gs
 function AcrGrpc__GsEmitCancel(sid, token) { return { tag: "AcrGrpc__GsEmitCancel", sid, token }; }
 /** @param {bigint} sid @param {bigint} status @param {string} message @param {string} payload @param {boolean} unary @param {ReadonlyMap<string, string>} trailers @returns {AcrGrpc__GsMsg} */
 function AcrGrpc__GsFinish(sid, status, message, payload, unary, trailers) { return { tag: "AcrGrpc__GsFinish", sid, status, message, payload, unary, trailers }; }
+/** @param {Pid<AcrGrpc__GsWatchMsg>} w @returns {AcrGrpc__GsMsg} */
+function AcrGrpc__GsWatchIdle(w) { return { tag: "AcrGrpc__GsWatchIdle", w }; }
 /** @returns {AcrGrpc__GsMsg} */
 function AcrGrpc__GsStop() { return { tag: "AcrGrpc__GsStop" }; }
 
@@ -450,13 +467,6 @@ function AcrGrpc__GsAckOk(token, ok) { return { tag: "AcrGrpc__GsAckOk", token, 
 /** @typedef {{ tag: "AcrGrpc__GsReadNext" }} AcrGrpc__GsReadAck */
 /** @returns {AcrGrpc__GsReadAck} */
 function AcrGrpc__GsReadNext() { return { tag: "AcrGrpc__GsReadNext" }; }
-
-/** Messages to a handler watcher: the handler finished, or the stream was cancelled. */
-/** @typedef {{ tag: "AcrGrpc__GsHandlerFin" } | { tag: "AcrGrpc__GsWatchCancel" }} AcrGrpc__GsWatchMsg */
-/** @returns {AcrGrpc__GsWatchMsg} */
-function AcrGrpc__GsHandlerFin() { return { tag: "AcrGrpc__GsHandlerFin" }; }
-/** @returns {AcrGrpc__GsWatchMsg} */
-function AcrGrpc__GsWatchCancel() { return { tag: "AcrGrpc__GsWatchCancel" }; }
 
 /** Messages handled by the server manager actor that owns every live connection. */
 /** @typedef {{ tag: "AcrGrpc__GsMgrAccept", tr: h2.H2transport, peerCert: string, acceptor: Pid<AcrGrpc__GsAcceptAck>, deadline: bigint } | { tag: "AcrGrpc__GsMgrAcceptorDone" } | { tag: "AcrGrpc__GsMgrStop", replyTo: Pid<AcrGrpc__GsMgrReply> }} AcrGrpc__GsMgrMsg */
@@ -511,8 +521,11 @@ class AcrGrpc__GsStream {
 }
 
 /**
- * Dispatch thunk of a running server: starts the method registered at path for one stream, in the
- * handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
+ * Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
+ * stream's fresh handler actor. Its !e publishes the handler capabilities, so no dispatch here is dynamic. It should
+ * end by tail-calling grpc-dispatch-unary or grpc-dispatch-stream: work after the final status still holds an
+ * in-flight handler slot, with no stream deadline left to cancel it. A top-level function is spawned directly, so no
+ * closure is copied per call.
  */
 /** @typedef {((a0: Pid<AcrGrpc__GsMsg>, a1: bigint, a2: string, a3: string, a4: ReadonlyMap<string, string>) => boolean)} AcrGrpc__GsDispatchOf */
 
@@ -532,10 +545,11 @@ class AcrGrpc__GsDisp {
 /**
  * Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
  * first), progress-at the last progress event, activity its count, rx-progress the body bytes since
- * the last unit, and watchers every live handler watcher, cancelled ones included.
+ * the last unit, and watchers every live handler watcher (cancelled ones included) with the stream it runs (0 once
+ * its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
  */
 class AcrGrpc__GsConn {
-  constructor(tr, dec, enc, streams, lastSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, gotSettings, goawayIn, wbuf, routesDispatch, routesPaths, opts, peerCert, prefaceUntil, contAt, progressAt, activity, rxProgress, watchers) {
+  constructor(tr, dec, enc, streams, lastSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, gotSettings, goawayIn, wbuf, routesDispatch, routesPaths, opts, peerCert, prefaceUntil, contAt, progressAt, activity, rxProgress, watchers, idle) {
     this.tr = tr;
     this.dec = dec;
     this.enc = enc;
@@ -562,6 +576,7 @@ class AcrGrpc__GsConn {
     this.activity = activity;
     this.rxProgress = rxProgress;
     this.watchers = watchers;
+    this.idle = idle;
     Object.freeze(this);
   }
 }
@@ -786,262 +801,6 @@ function acr_grpc__gsNormOpts(o) {
   );
 }
 
-/** Give each authenticated requested KeyUpdate priority over the next application record. */
-// local
-/** @param {bigint} fd @param {gt.Grpctlsdir} d @param {bigint} until @caps (!io !actors) @returns {(gt.Grpctlsdir | null)} */
-function acr_grpc__tlsWriteOwed(fd, d, until) {
-  const __xar_msg = recvTimeout(0n); // recv-match
-  if (__xar_msg === null) {
-    return d;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GrpcTlsPeerUpdated")) {
-      const next = gt.tlsWriteUpdate(fd, d, null, until);
-      if ((next === null)) {
-        return null;
-      } else {
-        return acr_grpc__tlsWriteOwed(fd, next, until);
-      }
-    }
-    return null;
-  }
-}
-
-/** Chunk a transport write into TLS records, sharing the same deadline throughout. */
-// local
-/** @param {bigint} fd @param {gt.Grpctlsdir} d @param {string} data @param {bigint} off @param {bigint} until @caps (!io !actors) @returns {(gt.Grpctlsdir | null)} */
-function acr_grpc__tlsWriteData(fd, d, data, off, until) {
-  if ((off === al_len(data))) {
-    return d;
-  } else {
-    const end = gc.imin(al_len(data), al_wrap((off + 16384n)));
-    const ready = acr_grpc__tlsWriteOwed(fd, d, until);
-    if (((!(ready === null)) &&
-      al_truthy(gt.tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
-      return acr_grpc__tlsWriteData(fd, gt.tlsDirNext(ready), data, end, until);
-    } else {
-      return null;
-    }
-  }
-}
-
-/**
- * Serialize all writes and close_notify. A failed or partial record write closes the socket
- * without attempting another encrypted record at that record number.
- */
-// local
-/** @param {bigint} fd @param {(gt.Grpctlsdir | null)} d @param {boolean} closed @caps (!io !actors !try) @returns {string} */
-function acr_grpc__tlsWriterLoop(fd, d, closed) {
-  const me = self();
-  const __xar_msg = recv(); // recv-match
-  if (false) {
-    const next = ((d === null) ? null : acr_grpc__tlsWriteData(fd, d, data, 0n, gt.tlsUntil(ms)));
-    const done = (((d === null) || (!(next === null))) ? closed : net.acrTcpClose(fd));
-    if (al_truthy(gt.grpcSend(reply, h2.h2trwriteres(me, ((next === null) ? null : al_len(data)))))) {
-      return acr_grpc__tlsWriterLoop(fd, next, done);
-    } else {
-      if ((next === null)) {
-        null;
-      } else {
-        net.acrTcpClose(fd);
-      }
-      return sym("reply-failed");
-    }
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GrpcTlsKeyUpdate")) {
-    const request = __xar_msg.requestPeer;
-    return acr_grpc__tlsWriterUpdate(fd, d, closed, request);
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GrpcTlsPeerUpdated")) {
-    return acr_grpc__tlsWriterUpdate(fd, d, closed, null);
-  }
-  if (false) {
-    gt.grpcSend(reply, h2.h2trreadres(me, null));
-    return acr_grpc__tlsWriterLoop(fd, d, closed);
-  }
-  if (false) {
-    const done = (
-      (d === null)
-        ? closed
-        : (() => {
-          gt.tlsRecordWrite(fd, d, 21n, gc.u16Be(256n), gt.tlsUntil(500n));
-          return net.acrTcpClose(fd);
-        })()
-    );
-    gt.grpcSend(reply, h2.h2trcloseres(me, done));
-    if (al_truthy(done)) {
-      return sym("closed");
-    } else {
-      throw new Error("TLS socket close unconfirmed");
-    }
-  }
-  return acr_grpc__tlsWriterLoop(fd, d, closed);
-}
-
-/** An explicit or peer-requested update follows the same failure-to-close rule as application writes. */
-// local
-/** @param {bigint} fd @param {(gt.Grpctlsdir | null)} d @param {boolean} closed @param {boolean} request @caps (!io !actors !try) @returns {string} */
-function acr_grpc__tlsWriterUpdate(fd, d, closed, request) {
-  if ((d === null)) {
-    return acr_grpc__tlsWriterLoop(fd, null, closed);
-  } else {
-    const next = gt.tlsWriteUpdate(fd, d, request, gt.tlsUntil(1500n));
-    return acr_grpc__tlsWriterLoop(fd, next, ((next === null) ? net.acrTcpClose(fd) : null));
-  }
-}
-
-/**
- * Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
- * queues exactly one write notification for each update_requested, never for an unrequested update.
- */
-// local
-/** @param {gt.Grpctlsdir} d @param {string} body @param {bigint} off @param {gt.Grpctlspost} p @param {boolean} client @param {Pid<AcrGrpc__GrpcTlsCtl>} writer @caps (!actors !try) @ensures al_truthy(pair(gt.grpctlsdir, gt.grpctlspost)) @returns {P} */
-function acr_grpc__tlsPostRead(d, body, off, p, client, writer) {
-  if ((off === al_len(body))) {
-    return cons(d, p);
-  } else {
-    const have = gt.grpctlspostHave(p);
-    const need = gt.grpctlspostNeed(p);
-    const n = gc.imin(al_wrap((need - have)), al_wrap((al_len(body) - off)));
-    const end = al_wrap((off + n));
-    const parts = cons(al_sub(body, off, end), gt.grpctlspostParts(p));
-    const total = al_wrap((have + n));
-    if ((total < need)) {
-      return cons(d, gt.makeGrpctlspost(parts, total, need));
-    } else if ((need === 4n)) {
-      const hdr = bytesConcat(reverse(parts));
-      const typ = al_at(hdr, 0n);
-      const size = al_wrap((4n + (gc.rdU32(hdr, 0n) & 16777215n)));
-      if (((al_truthy(client) && (typ === 4n) && (size >= 17n) && (size <= 131850n)) ||
-        ((typ === 24n) && (size === 5n)))) {
-        return acr_grpc__tlsPostRead(d, body, end, gt.makeGrpctlspost([hdr], 4n, size), client, writer);
-      } else {
-        return null;
-      }
-    } else {
-      const msg = bytesConcat(reverse(parts));
-      const empty = gt.makeGrpctlspost(null, 0n, 4n);
-      if ((al_at(msg, 0n) === 4n)) {
-        if (al_truthy(gt.tlsTicketOk(msg))) {
-          return acr_grpc__tlsPostRead(d, body, end, empty, client, writer);
-        } else {
-          return null;
-        }
-      } else {
-        const request = al_at(msg, 4n);
-        if (((end === al_len(body)) &&
-          (request <= 1n) &&
-          ((request === 0n) || al_truthy(gt.grpcSend(writer, AcrGrpc__GrpcTlsPeerUpdated()))))) {
-          return cons(gt.tlsDirRotate(d), empty);
-        } else {
-          return null;
-        }
-      }
-    }
-  }
-}
-
-/** Read through post-handshake records while reporting updates immediately, even without HTTP/2 data. */
-// local
-/** @param {bigint} fd @param {gt.Grpctlsdir} d @param {boolean} client @param {Pid<AcrGrpc__GrpcTlsCtl>} writer @param {bigint} until @param {gt.Grpctlspost} p @param {bigint} budget @caps (!io !actors !try) @ensures al_truthy(pair(gt.grpctlsdir, str)) @returns {P} */
-function acr_grpc__tlsReadData(fd, d, client, writer, until, p, budget) {
-  const r = ((budget > 0n) ? gt.tlsRecordRead(fd, d, until) : null);
-  if ((r === null)) {
-    return null;
-  } else {
-    const next = gt.tlsDirNext(d);
-    const typ = head(r);
-    const body = tail(r);
-    if ((typ === 22n)) {
-      const up = acr_grpc__tlsPostRead(next, body, 0n, p, client, writer);
-      if ((up === null)) {
-        return null;
-      } else {
-        return acr_grpc__tlsReadData(fd, head(up), client, writer, until, tail(up), al_wrap((budget - 1n)));
-      }
-    } else if ((!(gt.grpctlspostHave(p) === 0n))) {
-      return null;
-    } else if (((typ === 23n) && (al_len(body) > 0n))) {
-      return cons(next, body);
-    } else if ((typ === 23n)) {
-      return acr_grpc__tlsReadData(fd, next, client, writer, until, p, al_wrap((budget - 1n)));
-    } else if (al_equal(body, gc.u16Be(256n))) {
-      return cons(next, "");
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. */
-// local
-/** @param {bigint} fd @param {gt.Grpctlsdir} d @param {string} buf @param {boolean} client @param {Pid<AcrGrpc__GrpcTlsCtl>} writer @caps (!io !actors !try) @returns {string} */
-function acr_grpc__tlsReaderLoop(fd, d, buf, client, writer) {
-  const me = self();
-  const __xar_msg = recv(); // recv-match
-  if (false) {
-    const r = (
-      (al_len(buf) > 0n)
-        ? cons(d, buf)
-        : acr_grpc__tlsReadData(fd, d, client, writer, gt.tlsUntil(ms), gt.makeGrpctlspost(null, 0n, 4n), 32n)
-    );
-    if (((r === null) || (al_len(tail(r)) === 0n))) {
-      gt.grpcSend(reply, h2.h2trreadres(me, ((r === null) ? null : "")));
-      return sym("input-ended");
-    } else {
-      const data = tail(r);
-      const n = al_len(data);
-      const take = ((maxBytes > 0n) ? gc.imin(n, maxBytes) : n);
-      if (al_truthy(gt.grpcSend(reply, h2.h2trreadres(me, al_sub(data, 0n, take))))) {
-        return acr_grpc__tlsReaderLoop(fd, head(r), al_sub(data, take, n), client, writer);
-      } else {
-        return sym("reply-failed");
-      }
-    }
-  }
-  if (false) {
-    gt.grpcSend(reply, h2.h2trcloseres(me, true));
-    return sym("closed");
-  }
-  if (false) {
-    gt.grpcSend(reply, h2.h2trwriteres(me, null));
-    return acr_grpc__tlsReaderLoop(fd, d, buf, client, writer);
-  }
-  return acr_grpc__tlsReaderLoop(fd, d, buf, client, writer);
-}
-
-/**
- * Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
- * structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
- */
-// local
-/** @param {tls.Tlsconnection} conn @caps (!io !actors !try) @returns {[h2.H2transport, Pid<AcrGrpc__GrpcTlsCtl>]} */
-function acr_grpc__tlsSplit(conn) {
-  const __xar_m = conn;
-  if (false) {
-    const c = gt.makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
-    const s = gt.makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
-    const out = (al_truthy(client) ? c : s);
-    const in_ = (al_truthy(client) ? s : c);
-    const wp = spawn(
-      (() => {
-        return acr_grpc__tlsWriterLoop(fd, out, null);
-      }),
-      null
-    );
-    const wCmd = wp;
-    const wCtl = wp;
-    const rCmd = spawn(
-      (() => {
-        return acr_grpc__tlsReaderLoop(fd, in_, "", client, wCtl);
-      }),
-      null
-    );
-    return cons(h2.h2actortransport(rCmd, wCmd), wCtl);
-  }
-  return null;
-}
-
 /**
  * Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
  * cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
@@ -1049,7 +808,7 @@ function acr_grpc__tlsSplit(conn) {
 /** @param {tls.Tlsconnection} conn @caps (!io !actors !try) @returns {(h2.H2transport | null)} */
 function acr_grpc__grpcH2TlsTransport(conn) {
   if ((al_equal(tls.acrTlsAlpn(conn), "h2") && (!al_truthy(tls.acrTlsUpdateOwed(conn))))) {
-    return head(acr_grpc__tlsSplit(conn));
+    return head(gt.tlsSplit(conn));
   } else {
     const __xar_m = conn;
     if (false) {
@@ -1073,7 +832,7 @@ function acr_grpc__tlsLink(conn) {
     tls.acrTlsClose(conn);
     return null;
   } else {
-    const sp = acr_grpc__tlsSplit(conn);
+    const sp = gt.tlsSplit(conn);
     return acr_grpc__makeGrpctlslink(
       head(sp),
       tail(sp),
@@ -1105,7 +864,7 @@ function acr_grpc__grpcH2ConnectTls(host, port, sni, opts) {
 /** Ask a TLS link's writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys). */
 /** @param {Pid<AcrGrpc__GrpcTlsCtl>} ctl @param {boolean} requestPeer @caps !actors @returns {boolean} */
 function acr_grpc__grpcH2TlsRekey(ctl, requestPeer) {
-  send(ctl, AcrGrpc__GrpcTlsKeyUpdate(requestPeer));
+  send(ctl, gt.grpctlskeyupdate(requestPeer));
   return true;
 }
 
@@ -1238,64 +997,12 @@ function acr_grpc__gsPush(st, wire) {
   return acr_grpc__gsconnWithWbuf(st, cons(wire, acr_grpc__gsconnWbuf(st)));
 }
 
-/** Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame. */
-// local
-/** @param {bigint} sid @param {string} block @param {bigint} off @param {bigint} maxFrame @param {boolean} es @param {boolean} first @param {readonly string[]} acc @returns {string} */
-function acr_grpc__gsHeaderFrames(sid, block, off, maxFrame, es, first, acc) {
-  const n = al_len(block);
-  const take = gc.imin(al_wrap((n - off)), maxFrame);
-  const last = al_bool((al_wrap((off + take)) >= n));
-  const flags = (((al_truthy(first) && al_truthy(es)) ? 1n : 0n) | (al_truthy(last) ? 4n : 0n));
-  const frame = h2.acrH2EncodeFrame(
-    (al_truthy(first) ? 1n : 9n),
-    flags,
-    sid,
-    al_sub(block, off, al_wrap((off + take)))
-  );
-  const acc1 = cons(frame, acc);
-  if (al_truthy(last)) {
-    return bytesConcat(reverse(acc1));
-  } else {
-    return acr_grpc__gsHeaderFrames(sid, block, al_wrap((off + take)), maxFrame, es, null, acc1);
-  }
-}
-
 /** HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames. */
 // local
 /** @param {AcrGrpc__GsConn} st @param {bigint} sid @param {readonly [string, string][]} pairs @param {boolean} es @caps !e @returns {AcrGrpc__GsConn} */
 function acr_grpc__gsEmitHeaders(st, sid, pairs, es) {
   const enc = h2.acrH2HpackEncode(acr_grpc__gsconnEnc(st), pairs, true);
-  return acr_grpc__gsPush(acr_grpc__gsconnWithEnc(st, tail(enc)), acr_grpc__gsHeaderFrames(sid, head(enc), 0n, acr_grpc__gsconnPeerMaxFrame(st), es, true, null));
-}
-
-/** Validated custom trailer pairs from handler metadata (same rules as client metadata). */
-// local
-/** @param {ReadonlyMap<string, string>} md @returns {readonly [string, string][]} */
-function acr_grpc__gsCustomPairs(md) {
-  return gc.mdToWire(md, mapKeys(md), null);
-}
-
-/** Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata. */
-// local
-/** @param {bigint} status @param {string} message @param {ReadonlyMap<string, string>} md @returns {readonly [string, string][]} */
-function acr_grpc__gsStatusPairs(status, message, md) {
-  const base = (
-    (al_len(message) === 0n)
-      ? [cons("grpc-status", al_str(status))]
-      : [cons("grpc-status", al_str(status)), cons("grpc-message", acr_grpc__grpcPctEncode(message))]
-  );
-  return append(base, acr_grpc__gsCustomPairs(md));
-}
-
-/** Initial response header pairs for a gRPC response. */
-// local
-/** @returns {readonly [string, string][]} */
-function acr_grpc__gsRespPairs() {
-  return [
-    cons(":status", "200"),
-    cons("content-type", "application/grpc"),
-    cons("grpc-accept-encoding", "identity")
-  ];
+  return acr_grpc__gsPush(acr_grpc__gsconnWithEnc(st, tail(enc)), gc.headerFrames(sid, head(enc), 0n, acr_grpc__gsconnPeerMaxFrame(st), es, true, null));
 }
 
 /** Tell a waiting streaming handler whether its emit succeeded. */
@@ -1323,7 +1030,7 @@ function acr_grpc__gsDrop(st, sid) {
     if ((w === null)) {
       null;
     } else {
-      send(w, AcrGrpc__GsWatchCancel());
+      send(w, AcrGrpc__GsWatchCancel(sid));
     }
     acr_grpc__gsAck(acr_grpc__gsstreamWaiter(s), null);
     return acr_grpc__gsconnWithStreams(st, mapDel(ss, sid));
@@ -1348,7 +1055,7 @@ function acr_grpc__gsHttpError(st, sid, status) {
 // local
 /** @param {AcrGrpc__GsConn} st @param {bigint} sid @param {bigint} status @param {string} message @param {ReadonlyMap<string, string>} md @caps !e @returns {AcrGrpc__GsConn} */
 function acr_grpc__gsTrailersOnly(st, sid, status, message, md) {
-  return acr_grpc__gsEmitHeaders(st, sid, append(acr_grpc__gsRespPairs(), acr_grpc__gsStatusPairs(status, message, md)), true);
+  return acr_grpc__gsEmitHeaders(st, sid, append(gc.respPairs(), gc.statusPairs(status, message, md)), true);
 }
 
 /**
@@ -1539,7 +1246,7 @@ function acr_grpc__gsQueueMsg(st, sid, s, wire) {
   const st1 = (
     al_truthy(acr_grpc__gsstreamRespStarted(s))
       ? st
-      : acr_grpc__gsEmitHeaders(st, sid, acr_grpc__gsRespPairs(), null)
+      : acr_grpc__gsEmitHeaders(st, sid, gc.respPairs(), null)
   );
   const s1 = acr_grpc__makeGsstream(
     acr_grpc__gsstreamPath(s),
@@ -1636,7 +1343,7 @@ function acr_grpc__gsOnFinish(st, sid, status, message, payload, unary, md) {
       return acr_grpc__gsDrop(acr_grpc__gsTrailersOnly(st1, sid, status1, message1, md), sid);
     } else {
       return acr_grpc__gsDrain(acr_grpc__gsPut(st1, sid, acr_grpc__gsstreamWithFinished(
-        acr_grpc__gsstreamWithTrailers(s1, acr_grpc__gsStatusPairs(status1, message1, md)),
+        acr_grpc__gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)),
         true
       )));
     }
@@ -1758,17 +1465,6 @@ function acr_grpc__gsNoDispatch(coord, sid, path, req, md) {
   return null;
 }
 
-/** Start the method a dispatch source names for stream sid, in the handler actor itself. */
-// local
-/** @param {AcrGrpc__GsDisp} disp @param {Pid<AcrGrpc__GsMsg>} coord @param {bigint} sid @param {string} path @param {string} req @param {ReadonlyMap<string, string>} md @caps (!io !actors !e) @returns {boolean} */
-function acr_grpc__gsRunDisp(disp, coord, sid, path, req, md) {
-  if (al_truthy(acr_grpc__gsdispUseRoutes(disp))) {
-    return acr_grpc__gsRunHandler(coord, sid, acr_grpc__gsdispRoutes(disp), path, req, md);
-  } else {
-    return acr_grpc__gsdispThunk(disp)(coord, sid, path, req, md);
-  }
-}
-
 /**
  * Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
  * watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
@@ -1787,16 +1483,23 @@ function acr_grpc__gsKillHandler(hp) {
   return null;
 }
 
-/** Translate handler crashes and cancel the handler if its stream or coordinator goes away. */
+/**
+ * Supervise the fresh handler of stream sid: kill it when the stream is cancelled or the coordinator exits.
+ * Once it is gone, report the watcher idle after a normal exit (its final status was sent first), or report
+ * any other exit as a crash and exit.
+ */
 // local
-/** @param {Pid<AcrGrpc__GsMsg>} coord @param {bigint} sid @param {Pid<AcrGrpc__GsAck>} hp @caps (!actors !try) @returns {string} */
-function acr_grpc__gsWatch(coord, sid, hp) {
+/** @param {Pid<AcrGrpc__GsMsg>} coord @param {AcrGrpc__GsDisp} dispatch @param {bigint} sid @param {Pid<AcrGrpc__GsAck>} hp @caps (!io !actors !e !try) @returns {string} */
+function acr_grpc__gsWatch(coord, dispatch, sid, hp) {
   const __xar_msg = recv(); // recv-match
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GsHandlerFin")) {
-    return sym("done");
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GsWatchCancel")) {
+    const c = __xar_msg.sid;
+    if (((c === sid) || (c === 0n))) {
+      return acr_grpc__gsKillHandler(hp);
+    }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GsWatchCancel")) {
-    return acr_grpc__gsKillHandler(hp);
+    return acr_grpc__gsWatch(coord, dispatch, sid, hp);
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
     const p = head(tail(__xar_msg));
@@ -1806,39 +1509,200 @@ function acr_grpc__gsWatch(coord, sid, hp) {
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
     const p = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
     if (al_equal(p, hp)) {
-      if (al_truthy(gt.grpcSend(coord, AcrGrpc__GsFinish(sid, 2n, "handler crashed", "", null, new Map())))) {
-        null;
+      if ((!(al_eq(reason, sym("normal"))))) {
+        if (al_truthy(gt.grpcSend(coord, AcrGrpc__GsFinish(sid, 2n, "handler crashed", "", null, new Map())))) {
+          null;
+        } else {
+          sup.exitActor(coord, sym("kill"));
+        }
+        return sym("crashed");
+      } else if (al_truthy(gt.grpcSend(coord, AcrGrpc__GsWatchIdle(self())))) {
+        return acr_grpc__gsWatchIdle(coord, dispatch);
       } else {
         sup.exitActor(coord, sym("kill"));
+        return sym("crashed");
       }
-      return sym("crashed");
     }
   }
   return null;
 }
 
-/** Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid. */
+/**
+ * An idle pooled watcher: run the next stream in a fresh handler actor (so no mailbox, link or monitor of one
+ * call reaches the next), or exit when stopped or when the coordinator exits.
+ */
 // local
-/** @param {Pid<AcrGrpc__GsMsg>} coord @param {bigint} sid @param {AcrGrpc__GsDisp} dispatch @param {string} path @param {string} req @param {ReadonlyMap<string, string>} md @caps (!io !actors !e !try) @returns {Pid<AcrGrpc__GsWatchMsg>} */
-function acr_grpc__gsSpawnHandler(coord, sid, dispatch, path, req, md) {
+/** @param {Pid<AcrGrpc__GsMsg>} coord @param {AcrGrpc__GsDisp} dispatch @caps (!io !actors !e !try) @returns {string} */
+function acr_grpc__gsWatchIdle(coord, dispatch) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GsWatchRun")) {
+    const sid = __xar_msg.sid;
+    const path = __xar_msg.path;
+    const req = __xar_msg.req;
+    const md = __xar_msg.md;
+    const hp = acr_grpc__gsSpawnHandler(coord, dispatch, sid, path, req, md);
+    monitor(hp);
+    return acr_grpc__gsWatch(coord, dispatch, sid, hp);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GsWatchCancel")) {
+    const c = __xar_msg.sid;
+    if ((c === 0n)) {
+      return sym("stopped");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpc__GsWatchCancel")) {
+    return acr_grpc__gsWatchIdle(coord, dispatch);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (al_equal(p, coord)) {
+      return sym("coordinator-down");
+    }
+  }
+  return null;
+}
+
+/**
+ * Spawn a dispatch thunk as the entry of a fresh handler actor with plain arguments: a top-level function is
+ * spawned without copying any closure (a capturing lambda still has its captures copied).
+ */
+// local
+/** @param {AcrGrpc__GsDispatchOf} thunk @param {Pid<AcrGrpc__GsMsg>} coord @param {bigint} sid @param {string} path @param {string} req @param {ReadonlyMap<string, string>} md @caps (!io !actors !e) @returns {Pid<AcrGrpc__GsAck>} */
+function acr_grpc__gsSpawnThunk(thunk, coord, sid, path, req, md) {
+  return spawn(thunk, [coord, sid, path, req, md]);
+}
+
+/**
+ * Spawn the fresh handler actor of one stream: the server's dispatch thunk itself, or a closure over its route
+ * table (spawning a closure copies what it captures). Watchers run no user code.
+ */
+// local
+/** @param {Pid<AcrGrpc__GsMsg>} coord @param {AcrGrpc__GsDisp} disp @param {bigint} sid @param {string} path @param {string} req @param {ReadonlyMap<string, string>} md @caps (!io !actors !e !try) @returns {Pid<AcrGrpc__GsAck>} */
+function acr_grpc__gsSpawnHandler(coord, disp, sid, path, req, md) {
+  if (al_truthy(acr_grpc__gsdispUseRoutes(disp))) {
+    const routes = acr_grpc__gsdispRoutes(disp);
+    return spawn(
+      (() => {
+        return acr_grpc__gsRunHandler(coord, sid, routes, path, req, md);
+      }),
+      null
+    );
+  } else {
+    return acr_grpc__gsSpawnThunk(acr_grpc__gsdispThunk(disp), coord, sid, path, req, md);
+  }
+}
+
+/**
+ * Spawn a pooled watcher. Watchers outlive their streams (only their handlers are per call), so a busy
+ * connection spawns one actor per RPC rather than two.
+ */
+// local
+/** @param {Pid<AcrGrpc__GsMsg>} coord @param {AcrGrpc__GsDisp} dispatch @caps (!io !actors !e !try) @returns {Pid<AcrGrpc__GsWatchMsg>} */
+function acr_grpc__gsSpawnWatcher(coord, dispatch) {
   return spawn(
     (() => {
-      const wme = self();
-      const hp = spawn(
-        (() => {
-          acr_grpc__gsRunDisp(dispatch, coord, sid, path, req, md);
-          send(wme, AcrGrpc__GsHandlerFin());
-          return sym("done");
-        }),
-        null
-      );
-      monitor(hp);
       monitor(coord);
-      return acr_grpc__gsWatch(coord, sid, hp);
+      return acr_grpc__gsWatchIdle(coord, dispatch);
     }),
     null
   );
+}
+
+/**
+ * Idle watchers a connection keeps for reuse (never more than max-streams); a watcher reporting idle past this
+ * bound is stopped.
+ */
+// local
+/** @returns {bigint} */
+function acr_grpc__gsPoolCap() {
+  return 64n;
+}
+
+/** Live watchers that are not idle: running a handler, finishing one, or being cancelled. */
+// local
+/** @param {AcrGrpc__GsConn} st @caps !e @returns {bigint} */
+function acr_grpc__gsBusyHandlers(st) {
+  return al_wrap((al_len(acr_grpc__gsconnWatchers(st)) - al_len(acr_grpc__gsconnIdle(st))));
+}
+
+/** Run stream sid through an idle watcher, or a new monitored one, and record it on the stream. */
+// local
+/** @param {AcrGrpc__GsConn} st @param {bigint} sid @param {AcrGrpc__GsStream} s0 @param {string} req @param {ReadonlyMap<string, string>} md @caps (!io !actors !e !try) @returns {AcrGrpc__GsConn} */
+function acr_grpc__gsStartHandler(st, sid, s0, req, md) {
+  const idle = acr_grpc__gsconnIdle(st);
+  const w = (
+    (idle === null)
+      ? acr_grpc__gsSpawnWatcher(self(), acr_grpc__gsconnRoutesDispatch(st))
+      : head(idle)
+  );
+  if ((idle === null)) {
+    monitor(w);
+  }
+  send(w, AcrGrpc__GsWatchRun(sid, acr_grpc__gsstreamPath(s0), req, md));
+  return acr_grpc__gsPut(acr_grpc__gsBump(acr_grpc__gsconnWithWatchers(
+    acr_grpc__gsconnWithIdle(st, ((idle === null) ? idle : tail(idle))),
+    mapPut(acr_grpc__gsconnWatchers(st), w, sid)
+  )), sid, acr_grpc__gsstreamWithWatcher(s0, w));
+}
+
+/**
+ * Unlink watcher w from stream sid, if the stream still names it, so completing or dropping the stream no
+ * longer cancels a watcher whose handler already finished.
+ */
+// local
+/** @param {AcrGrpc__GsConn} st @param {bigint} sid @param {Pid<AcrGrpc__GsWatchMsg>} w @caps !e @returns {AcrGrpc__GsConn} */
+function acr_grpc__gsDetach(st, sid, w) {
+  const s = al_map_get_or(acr_grpc__gsconnStreams(st), sid, null);
+  if (((s === null) || (!(al_equal(acr_grpc__gsstreamWatcher(s), w))))) {
+    return st;
+  } else {
+    return acr_grpc__gsPut(st, sid, acr_grpc__gsstreamWithWatcher(s, null));
+  }
+}
+
+/**
+ * A handler reported stream sid's final status: unlink the stream's watcher first (it reports idle once the
+ * handler is gone).
+ */
+// local
+/** @param {AcrGrpc__GsConn} st @param {bigint} sid @caps !e @returns {AcrGrpc__GsConn} */
+function acr_grpc__gsFinishedBy(st, sid) {
+  const s = al_map_get_or(acr_grpc__gsconnStreams(st), sid, null);
+  const w = ((s === null) ? null : acr_grpc__gsstreamWatcher(s));
+  if (((w === null) || (!(al_equal(al_map_get_or(acr_grpc__gsconnWatchers(st), w, 0n), sid))))) {
+    return st;
+  } else {
+    return acr_grpc__gsDetach(acr_grpc__gsconnWithWatchers(st, mapPut(acr_grpc__gsconnWatchers(st), w, 0n)), sid, w);
+  }
+}
+
+/**
+ * A watcher's handler exited normally: fail its stream if no final status arrived first (a handler that ended
+ * itself early), then pool the watcher, or stop it past the pool bound.
+ */
+// local
+/** @param {AcrGrpc__GsConn} st @param {Pid<AcrGrpc__GsWatchMsg>} w @caps (!actors !e) @returns {AcrGrpc__GsConn} */
+function acr_grpc__gsWatcherIdle(st, w) {
+  const sid = al_map_get_or(acr_grpc__gsconnWatchers(st), w, -1n);
+  if ((sid < 0n)) {
+    return st;
+  } else {
+    const s = al_map_get_or(acr_grpc__gsconnStreams(st), sid, null);
+    const st0 = acr_grpc__gsconnWithWatchers(st, mapPut(acr_grpc__gsconnWatchers(st), w, 0n));
+    const st1 = (
+      ((s === null) || (!(al_equal(acr_grpc__gsstreamWatcher(s), w))))
+        ? st0
+        : acr_grpc__gsOnFinish(acr_grpc__gsDetach(st0, sid, w), sid, 2n, "handler exited without a status", "", null, new Map())
+    );
+    if ((al_len(acr_grpc__gsconnIdle(st1)) >= gc.imin(acr_grpc__gsPoolCap(), acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st1))))) {
+      send(w, AcrGrpc__GsWatchCancel(0n));
+      return st1;
+    } else {
+      return acr_grpc__gsconnWithIdle(st1, cons(w, acr_grpc__gsconnIdle(st1)));
+    }
+  }
 }
 
 /**
@@ -1893,7 +1757,7 @@ function acr_grpc__gsExpire(st, sid, s) {
   } else if ((acr_grpc__gsstreamOutOff(s) > 0n)) {
     return acr_grpc__gsReset(st, sid, 8n);
   } else {
-    return acr_grpc__gsDrop(acr_grpc__gsEmitHeaders(st, sid, acr_grpc__gsStatusPairs(4n, "deadline exceeded", new Map()), true), sid);
+    return acr_grpc__gsDrop(acr_grpc__gsEmitHeaders(st, sid, gc.statusPairs(4n, "deadline exceeded", new Map()), true), sid);
   }
 }
 
@@ -1915,16 +1779,14 @@ function acr_grpc__gsDispatchBody(st, sid, s0, body) {
       return acr_grpc__gsDrop(acr_grpc__gsTrailersOnly(st, sid, 13n, "compressed message without grpc-encoding", new Map()), sid);
     } else if ((al_len(pb.grpcframePayload(head(frames))) > acr_grpc__grpcserveroptsMaxRecv(acr_grpc__gsconnOpts(st)))) {
       return acr_grpc__gsDrop(acr_grpc__gsTrailersOnly(st, sid, 8n, "request exceeds max receive message size", new Map()), sid);
-    } else if ((al_len(acr_grpc__gsconnWatchers(st)) >= acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st)))) {
+    } else if ((acr_grpc__gsBusyHandlers(st) >= acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st)))) {
       return acr_grpc__gsDrop(acr_grpc__gsTrailersOnly(st, sid, 14n, "too many in-flight handlers", new Map()), sid);
     } else {
       const md = acr_grpc__gsHandlerMd(st, acr_grpc__gsstreamHeaders(s0));
       if (al_truthy(acr_grpc__gsExpiredP(s0, net.acrMonotonicNs()))) {
         return acr_grpc__gsExpire(st, sid, s0);
       } else {
-        const w = acr_grpc__gsSpawnHandler(self(), sid, acr_grpc__gsconnRoutesDispatch(st), acr_grpc__gsstreamPath(s0), pb.grpcframePayload(head(frames)), md);
-        monitor(w);
-        return acr_grpc__gsPut(acr_grpc__gsBump(acr_grpc__gsconnWithWatchers(st, mapPut(acr_grpc__gsconnWatchers(st), w, true))), sid, acr_grpc__gsstreamWithWatcher(s0, w));
+        return acr_grpc__gsStartHandler(st, sid, s0, pb.grpcframePayload(head(frames)), md);
       }
     }
   }
@@ -2036,7 +1898,7 @@ function acr_grpc__gsFinishHeaders(st, sid, block, es, atNs) {
       if (al_truthy(acr_grpc__gsconnGoawayIn(st2))) {
         return acr_grpc__gsPush(st2, h2.acrH2FrameRstStream(sid, 7n));
       } else if (((al_len(acr_grpc__gsconnStreams(st2)) >= acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st2))) ||
-        (al_len(acr_grpc__gsconnWatchers(st2)) >= acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st2))))) {
+        (acr_grpc__gsBusyHandlers(st2) >= acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st2))))) {
         return acr_grpc__gsPush(st2, h2.acrH2FrameRstStream(sid, 7n));
       } else {
         return acr_grpc__gsOpenStream(st2, sid, pairs, es, atNs);
@@ -2424,12 +2286,25 @@ function acr_grpc__gsWriteOut(st) {
   ));
 }
 
-/** Tear the connection down: cancel handlers and close the transport exactly once. */
+/** Tear the connection down: cancel handlers, stop idle watchers and close the transport exactly once. */
 // local
 /** @param {AcrGrpc__GsConn} st @caps (!io !actors !try !e) @returns {boolean} */
 function acr_grpc__gsShutdown(st) {
   acr_grpc__gsCancelAll(st, mapKeys(acr_grpc__gsconnStreams(st)));
+  acr_grpc__gsStopIdle(acr_grpc__gsconnIdle(st));
   return gt.trClose(acr_grpc__gsconnTr(st));
+}
+
+/** Stop every idle pooled watcher. */
+// local
+/** @param {readonly Pid<AcrGrpc__GsWatchMsg>[]} ws @caps !actors @returns {boolean} */
+function acr_grpc__gsStopIdle(ws) {
+  if ((ws === null)) {
+    return true;
+  } else {
+    send(head(ws), AcrGrpc__GsWatchCancel(0n));
+    return acr_grpc__gsStopIdle(tail(ws));
+  }
 }
 
 /**
@@ -2548,11 +2423,41 @@ function acr_grpc__gsCancelEmit(st, sid, token) {
   }
 }
 
-/** Forget a handler watcher that exited, freeing its in-flight handler slot. */
+/**
+ * Forget a watcher that exited, freeing its in-flight slot. A stream it was still running fails with UNKNOWN,
+ * so a stream handed to a watcher that died first never waits for its deadline.
+ */
 // local
-/** @param {AcrGrpc__GsConn} st @param {Pid<AcrGrpc__GsWatchMsg>} w @caps !e @returns {AcrGrpc__GsConn} */
+/** @param {AcrGrpc__GsConn} st @param {Pid<AcrGrpc__GsWatchMsg>} w @caps (!actors !e) @returns {AcrGrpc__GsConn} */
 function acr_grpc__gsWatcherDown(st, w) {
-  return acr_grpc__gsconnWithWatchers(st, mapDel(acr_grpc__gsconnWatchers(st), w));
+  if ((!acr_grpc__gsconnWatchers(st).has(w))) {
+    return st;
+  } else {
+    const sid = acr_grpc__gsconnWatchers(st).get(w);
+    const st1 = acr_grpc__gsconnWithIdle(
+      acr_grpc__gsconnWithWatchers(st, mapDel(acr_grpc__gsconnWatchers(st), w)),
+      acr_grpc__gsWithout(acr_grpc__gsconnIdle(st), w, null)
+    );
+    const s = al_map_get_or(acr_grpc__gsconnStreams(st1), sid, null);
+    if (((s === null) || (!(al_equal(acr_grpc__gsstreamWatcher(s), w))))) {
+      return st1;
+    } else {
+      return acr_grpc__gsOnFinish(acr_grpc__gsDetach(st1, sid, w), sid, 2n, "handler crashed", "", null, new Map());
+    }
+  }
+}
+
+/** ws without w. */
+// local
+/** @param {readonly Pid<AcrGrpc__GsWatchMsg>[]} ws @param {Pid<AcrGrpc__GsWatchMsg>} w @param {readonly Pid<AcrGrpc__GsWatchMsg>[]} acc @returns {readonly Pid<AcrGrpc__GsWatchMsg>[]} */
+function acr_grpc__gsWithout(ws, w, acc) {
+  if ((ws === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(ws), w)) {
+    return acr_grpc__gsWithout(tail(ws), w, acc);
+  } else {
+    return acr_grpc__gsWithout(tail(ws), w, cons(head(ws), acc));
+  }
 }
 
 /**
@@ -2653,7 +2558,11 @@ function acr_grpc__gsLoop(st, reader, seen) {
           const payload = __xar_m.payload;
           const unary = __xar_m.unary;
           const md = __xar_m.trailers;
-          return acr_grpc__gsOnFinish(acr_grpc__gsCheckDeadlines(s1), sid, status, message, payload, unary, md);
+          return acr_grpc__gsOnFinish(acr_grpc__gsFinishedBy(acr_grpc__gsCheckDeadlines(s1), sid), sid, status, message, payload, unary, md);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsWatchIdle")) {
+          const w = __xar_m.w;
+          return acr_grpc__gsWatcherIdle(s1, w);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpc__GsStop")) {
           return acr_grpc__gsFatal(s1, 0n, "server shutdown");
@@ -2724,7 +2633,8 @@ function acr_grpc__gsConnRun(tr, dispatch, paths, opts, peerCert) {
     now,
     0n,
     0n,
-    new Map()
+    new Map(),
+    null
   );
   monitor(reader);
   return acr_grpc__gsLoop(st, reader, 0n);
@@ -3356,38 +3266,6 @@ function acr_grpc__grpcConnectTls(host, port, sni, opts) {
   }
 }
 
-/**
- * Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
- * and validated custom metadata.
- */
-// local
-/** @param {ReadonlyMap<string, string>} md @param {bigint} timeoutMs @returns {ReadonlyMap<string, string>} */
-function acr_grpc__callHeaders(md, timeoutMs) {
-  const base = new Map([
-    ["content-type", "application/grpc"],
-    ["te", "trailers"],
-    ["user-agent", "alien-grpc/1.0"]
-  ]);
-  const b1 = ((timeoutMs > 0n) ? mapPut(base, "grpc-timeout", acr_grpc__grpcFormatTimeout(timeoutMs)) : base);
-  return gc.pairsToMap(gc.mdToWire(md, mapKeys(md), null), b1);
-}
-
-/** Parse a grpc-status value: a decimal code, or -1 when malformed. */
-// local
-/** @param {string} s @returns {bigint} */
-function acr_grpc__parseStatus(s) {
-  if (((al_len(s) === 0n) || (al_len(s) > 2n))) {
-    return -1n;
-  } else {
-    const v = gc.parseDigits(s, 0n, al_len(s), 0n);
-    if ((v > 16n)) {
-      return -1n;
-    } else {
-      return v;
-    }
-  }
-}
-
 /** Build a failed response for paths that have neither messages nor response metadata. */
 // macro
 function acr_grpc__grpcStreamError(code, detail) {
@@ -3406,7 +3284,7 @@ function acr_grpc__interpret(res) {
     const headers = gc.mdDecode(hdrs);
     const trailers = gc.mdDecode(trl);
     const src = (((al_len(trl) === 0n) && (al_len(body) === 0n)) ? hdrs : trl);
-    const code = acr_grpc__parseStatus(al_map_get_or(src, "grpc-status", ""));
+    const code = gc.parseStatus(al_map_get_or(src, "grpc-status", ""));
     const msg = acr_grpc__grpcPctDecode(al_map_get_or(src, "grpc-message", ""));
     if (((!(status === 200n)) && ((code < 0n) || (code === 0n)))) {
       return acr_grpc__makeGrpcstreamresponse(
@@ -3514,7 +3392,7 @@ function acr_grpc__callH2(client, path, body, md, timeoutP, until) {
       client,
       "POST",
       path,
-      acr_grpc__callHeaders(md, (al_truthy(timeoutP) ? left : 0n)),
+      gc.callHeaders(md, (al_truthy(timeoutP) ? left : 0n)),
       body,
       left
     );
@@ -3533,33 +3411,6 @@ function acr_grpc__callH2(client, path, body, md, timeoutP, until) {
     }
     return r;
   }
-}
-
-/** Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection). */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
-function acr_grpc__pathOkLoop(s, i, n) {
-  if ((i >= n)) {
-    return true;
-  } else if (al_truthy((() => {
-    const c = al_at(s, i);
-    return (al_bool((c >= 33n)) && al_bool((c <= 126n)));
-  })())) {
-    return acr_grpc__pathOkLoop(s, al_wrap((i + 1n)), n);
-  } else {
-    return null;
-  }
-}
-
-/** True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes. */
-// local
-/** @param {string} path @returns {boolean} */
-function acr_grpc__grpcPathOk(path) {
-  return (
-    (al_len(path) > 0n)
-      ? ((al_at(path, 0n) === 47n) ? acr_grpc__pathOkLoop(path, 0n, al_len(path)) : null)
-      : null
-  );
 }
 
 /**
@@ -3657,27 +3508,35 @@ function acr_grpc__callAwait(proxy, until) {
 }
 
 /**
+ * Proxy body of one call: reply once if the result made the deadline, then exit. It is spawned with plain
+ * arguments (all serializable), so no closure capture is copied for each call.
+ */
+// local
+/** @param {Pid<AcrGrpc__GrpcCallReply>} me @param {h2.H2client} client @param {string} path @param {string} body @param {ReadonlyMap<string, string>} md @param {boolean} timeoutP @param {bigint} until @caps (!io !actors) @returns {string} */
+function acr_grpc__callProxy(me, client, path, body, md, timeoutP, until) {
+  const r = acr_grpc__callH2(client, path, body, md, timeoutP, until);
+  if ((gc.msUntil(until, net.acrMonotonicNs()) > 0n)) {
+    send(me, AcrGrpc__GrpcCallDone(self(), r));
+  }
+  return sym("done");
+}
+
+/**
  * Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
  * reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
  * reply and down notice are both consumed.
  */
 /** @param {AcrGrpc__GrpcClient} c @param {string} path @param {string} body @param {ReadonlyMap<string, string>} md @param {bigint} timeoutMs @caps (!io !actors) @returns {AcrGrpc__GrpcStreamResponse} */
 function acr_grpc__grpcCallRaw(c, path, body, md, timeoutMs) {
-  if ((!al_truthy(acr_grpc__grpcPathOk(path)))) {
+  if ((!al_truthy(gc.grpcPathOk(path)))) {
     return acr_grpc__grpcStreamError(3n, "invalid grpc request path");
   } else {
     const wait = ((timeoutMs > 0n) ? gc.imin(timeoutMs, 86400000n) : 3600000n);
     const until = al_wrap((net.acrMonotonicNs() + al_wrap((wait * 1000000n))));
     const me = self();
     const proxy = spawn(
-      (() => {
-        const r = acr_grpc__callH2(acr_grpc__grpcclientH2(c), path, body, md, al_bool((timeoutMs > 0n)), until);
-        if ((gc.msUntil(until, net.acrMonotonicNs()) > 0n)) {
-          send(me, AcrGrpc__GrpcCallDone(self(), r));
-        }
-        return sym("done");
-      }),
-      null
+      acr_grpc__callProxy,
+      [me, acr_grpc__grpcclientH2(c), path, body, md, al_bool((timeoutMs > 0n)), until]
     );
     monitor(proxy);
     return acr_grpc__interpret(acr_grpc__callAwait(proxy, until));

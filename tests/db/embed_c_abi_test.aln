@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/db/embed_c_abi_test.aln -- Regression tests for the AlienDB embedded C-ABI exports (lib/exp/db/embed_c.aln)
 ;;;
-;;; R61-1: alndb_bench_pk_500k, alndb_bench_idx_50k and alndb_bench_tao_200k accepted any positive row or user count
+;;; R61-1: alndb_bench_pk_500k, alndb_bench_idx_50k and alndb_bench_graph_200k accepted any positive row or node count
 ;;;        (only the two column exports capped n_rows at 33,554,432): a 33,554,433-row PK request grew the heap to
 ;;;        4 GiB for about 20 s and then failed out of memory, and every later allocating call on that thread failed
 ;;;        the same way. Counts above the bound must return 0 at once with no error, and small valid requests must
 ;;;        still compute.
-;;; R61-2: The PK and TAO probe key (i * 2654435761) mod n wrapped the 61-bit fixnum range from i = 434,337,693 on,
+;;; R61-2: The PK and AlienGraph probe key (i * 2654435761) mod n wrapped the 61-bit fixnum range from i = 434,337,693 on,
 ;;;        so a long run probed other keys than the C baseline, whose bit-exact checksums are the module's contract.
 ;;;        434,337,700 PK lookups over 3 rows must match the closed-form checksum.
 ;;; The module's export-c forms only compile into a --lib object, so tests/db/fixtures/embed_c_abi_harness.c drives

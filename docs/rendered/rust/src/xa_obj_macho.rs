@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -439,40 +439,73 @@ pub fn xa_macho_a64_term_p(w: Val) -> Val {
     )
 }
 
-/// Apply ascending 4-byte instruction word patches (off . u32) to a flat .text payload.
-// local
-fn xa_macho_patch_text_str(s: Val, pos: Val, pats: Val, acc: Val) -> Val {
-    if pats.is_none() {
-        if acc.is_none() {
-            s
+/// Binary search loop for exact integer x in strictly ascending i64-vec v over inclusive [lo, hi].
+pub fn xa_macho_i64v_has_loop(v: Val, x: Val, lo: Val, hi: Val) -> Val {
+    if (lo > hi) {
+        None
+    } else {
+        let mid = (al_wrap((lo + hi)) >> 1);
+        let mv = al_vec_ref(v, mid);
+        if (mv == x) {
+            true
+        } else if (mv < x) {
+            xa_macho_i64v_has_loop(v, x, al_wrap((mid + 1)), hi)
         } else {
-            bytes_concat(reverse(cons((&s[pos..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+            xa_macho_i64v_has_loop(v, x, lo, al_wrap((mid - 1)))
         }
-    } else {
-        let p = head(pats);
-        let off = head(p);
-        xa_macho_patch_text_str(s, al_wrap((off + 4)), tail(pats), cons(
-            bytes_u32(tail(p)),
-            cons((&s[pos..off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-        ))
     }
 }
 
-/// Build an off -> t lookup map for all explicit .text relocation offsets.
-pub fn xa_macho_treloc_pos_set(trelocs: Val, m: Val) -> Val {
+/// Return true if strictly ascending i64-vec v contains integer x.
+pub fn xa_macho_i64v_has_p(v: Val, x: Val) -> Val {
+    let n = v.len();
+    if (n <= 0) {
+        None
+    } else {
+        xa_macho_i64v_has_loop(v, x, 0, al_wrap((n - 1)))
+    }
+}
+
+/// Binary search loop for the largest element <= x in strictly ascending i64-vec v, or best if none.
+pub fn xa_macho_i64v_floor_loop(v: Val, x: Val, lo: Val, hi: Val, best: Val) -> Val {
+    if (lo > hi) {
+        best
+    } else {
+        let mid = (al_wrap((lo + hi)) >> 1);
+        let mv = al_vec_ref(v, mid);
+        if (mv <= x) {
+            xa_macho_i64v_floor_loop(v, x, al_wrap((mid + 1)), hi, mv)
+        } else {
+            xa_macho_i64v_floor_loop(v, x, lo, al_wrap((mid - 1)), best)
+        }
+    }
+}
+
+/// Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x.
+pub fn xa_macho_i64v_floor(v: Val, x: Val) -> Val {
+    let n = v.len();
+    if (n <= 0) {
+        -1
+    } else {
+        xa_macho_i64v_floor_loop(v, x, 0, al_wrap((n - 1)), -1)
+    }
+}
+
+/// Collect all explicit .text relocation byte offsets into a list.
+pub fn xa_macho_collect_trel_offs(trelocs: Val, acc: Val) -> Val {
     if trelocs.is_none() {
-        m
+        acc
     } else {
-        xa_macho_treloc_pos_set(tail(trelocs), map_put(m, xa_obj_tr_off(head(trelocs)), true))
+        xa_macho_collect_trel_offs(tail(trelocs), cons(xa_obj_tr_off(head(trelocs)), acc))
     }
 }
 
-/// Build an x -> t membership map from a list of integers.
-pub fn xa_macho_make_int_set(xs: Val, m: Val) -> Val {
-    if xs.is_none() {
-        m
+/// Advance sorted ascending integer list xs past any elements strictly less than pos.
+pub fn xa_macho_adv_ints(xs: Val, pos: Val) -> Val {
+    if (pairp(xs) && (head(xs) < pos)) {
+        xa_macho_adv_ints(tail(xs), pos)
     } else {
-        xa_macho_make_int_set(tail(xs), map_put(m, head(xs), true))
+        xs
     }
 }
 
@@ -497,36 +530,59 @@ pub fn xa_macho_add_span(pos: Val, tgt: Val, cur_start: Val, cur_next: Val, span
     let lo = (if (pos < tgt) { pos } else { tgt });
     let hi = (if (pos > tgt) { pos } else { tgt });
     if ((lo < hi) && ((lo < cur_start) || (hi >= cur_next))) {
-        cons(cons(lo, hi), spans)
+        if (pairp(spans) && (head(head(spans)) <= lo) && (hi <= tail(head(spans)))) {
+            spans
+        } else {
+            cons(cons(lo, hi), spans)
+        }
     } else {
         spans
     }
 }
 
-/// Decode an AArch64 PC-relative instruction at pos and classify it as B/BL (pair of tgt . is-bl) or non-B26 tgt.
-pub fn xa_macho_decode_pcrel(w: Val, pos: Val) -> Val {
+/// Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
+pub fn xa_macho_scan_word_span(w: Val, pos: Val, end: Val, cur_start: Val, cur_next: Val, cands_vec: Val, spans: Val) -> Val {
     let op6 = (w & 4227858432);
     if ((op6 == 335544320) || (op6 == 2483027968)) {
         let tgt = al_wrap((pos + al_wrap((xa_macho_sext((w & 67108863), 33554432, 67108864) * 4))));
-        cons(sym("b26"), cons(tgt, (op6 == 2483027968)))
+        if ((tgt >= 0) && (tgt < end) && (!(al_truthy(&(xa_macho_i64v_has_p(cands_vec, tgt)))))) {
+            xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        } else {
+            spans
+        }
     } else if (((w & 4278190080) == 1409286144) ||
         ((w & 2113929216) == 872415232) ||
         ((w & 989855744) == 402653184)) {
-        cons(sym("fix"), al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 524287), 262144, 524288) * 4)))))
+        let tgt = al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 524287), 262144, 524288) * 4))));
+        if ((tgt >= 0) && (tgt < end)) {
+            xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        } else {
+            spans
+        }
     } else if ((w & 2113929216) == 905969664) {
-        cons(sym("fix"), al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 16383), 8192, 16384) * 4)))))
+        let tgt = al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 16383), 8192, 16384) * 4))));
+        if ((tgt >= 0) && (tgt < end)) {
+            xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        } else {
+            spans
+        }
     } else if ((w & 2667577344) == 268435456) {
         let imm21 = (al_wrap((((w >> 5) & 524287) << 2)) | ((w >> 29) & 3));
-        cons(sym("fix"), al_wrap((pos + xa_macho_sext(imm21, 1048576, 2097152))))
+        let tgt = al_wrap((pos + xa_macho_sext(imm21, 1048576, 2097152)));
+        if ((tgt >= 0) && (tgt < end)) {
+            xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        } else {
+            spans
+        }
     } else {
-        None
+        spans
     }
 }
 
-/// Scan __TEXT,__text once to collect fall-through/non-relocatable spans and B/BL candidates to known symbols.
-pub fn xa_macho_scan_text(s: Val, pos: Val, end: Val, rem_cands: Val, cur_start: Val, cur_next: Val, trel_set: Val, cand_set: Val, prev_w: Val, spans: Val, b26s: Val) -> Val {
+/// Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
+pub fn xa_macho_scan_spans(s: Val, pos: Val, end: Val, rem_cands: Val, cur_start: Val, cur_next: Val, rem_trels: Val, cands_vec: Val, prev_w: Val, spans: Val) -> Val {
     if (al_wrap((pos + 4)) > end) {
-        cons(spans, reverse(b26s))
+        spans
     } else {
         let hit_cand = (pairp(rem_cands) && (pos == head(rem_cands)));
         let spans0 = if (al_truthy(&(hit_cand)) && (pos > 0) && (!al_truthy(&(xa_macho_a64_term_p(prev_w))))) {
@@ -537,33 +593,16 @@ pub fn xa_macho_scan_text(s: Val, pos: Val, end: Val, rem_cands: Val, cur_start:
         let cur_start1 = (if al_truthy(&(hit_cand)) { head(rem_cands) } else { cur_start });
         let rem1 = (if al_truthy(&(hit_cand)) { tail(rem_cands) } else { rem_cands });
         let cur_next1 = (if al_truthy(&(hit_cand)) { (if pairp(rem1) { head(rem1) } else { end }) } else { cur_next });
+        let rem_tr1 = xa_macho_adv_ints(rem_trels, pos);
+        let has_trel = (pairp(rem_tr1) && (head(rem_tr1) == pos));
+        let rem_tr2 = (if al_truthy(&(has_trel)) { tail(rem_tr1) } else { rem_tr1 });
         let w = xa_macho_u32_at(s, pos);
-        if trel_set.contains_key(pos) {
-            xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
+        let spans1 = if al_truthy(&(has_trel)) {
+            spans0
         } else {
-            let dec = xa_macho_decode_pcrel(w, pos);
-            if dec.is_none() {
-                xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
-            } else if al_eq(head(dec), sym("b26")) {
-                let info = tail(dec);
-                let tgt = head(info);
-                let is_bl = tail(info);
-                if ((tgt < 0) || (tgt >= end)) {
-                    xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
-                } else if cand_set.contains_key(tgt) {
-                    xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, cons(vec![pos, tgt, is_bl], b26s))
-                } else {
-                    xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, xa_macho_add_span(pos, tgt, cur_start1, cur_next1, spans0), b26s)
-                }
-            } else {
-                let tgt = tail(dec);
-                if ((tgt >= 0) && (tgt < end)) {
-                    xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, xa_macho_add_span(pos, tgt, cur_start1, cur_next1, spans0), b26s)
-                } else {
-                    xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
-                }
-            }
-        }
+            xa_macho_scan_word_span(w, pos, end, cur_start1, cur_next1, cands_vec, spans0)
+        };
+        xa_macho_scan_spans(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, rem_tr2, cands_vec, w, spans1)
     }
 }
 
@@ -577,50 +616,116 @@ pub fn xa_macho_adv_spans(spans: Val, c: Val, max_hi: Val) -> Val {
     }
 }
 
-/// Sweep sorted candidate offsets against sorted merge spans to produce (roots root-set cand-to-root).
-pub fn xa_macho_sweep_roots(cands: Val, spans: Val, max_hi: Val, cur_root: Val, roots_acc: Val, root_set: Val, c2r: Val) -> Val {
+/// Sweep sorted candidate offsets against sorted merge spans to produce ascending atom root offsets.
+pub fn xa_macho_sweep_roots(cands: Val, spans: Val, max_hi: Val, roots_acc: Val) -> Val {
     if cands.is_none() {
-        vec![reverse(roots_acc), root_set, c2r]
+        reverse(roots_acc)
     } else {
         let c = head(cands);
         let adv = xa_macho_adv_spans(spans, c, max_hi);
         let sp1 = head(adv);
         let mh1 = tail(adv);
         if ((c == 0) || (c > mh1)) {
-            xa_macho_sweep_roots(tail(cands), sp1, mh1, c, cons(c, roots_acc), map_put(root_set, c, true), map_put(c2r, c, c))
+            xa_macho_sweep_roots(tail(cands), sp1, mh1, cons(c, roots_acc))
         } else {
-            xa_macho_sweep_roots(tail(cands), sp1, mh1, cur_root, roots_acc, root_set, map_put(c2r, c, cur_root))
+            xa_macho_sweep_roots(tail(cands), sp1, mh1, roots_acc)
         }
     }
 }
 
-/// Advance ascending atom roots so (car roots) is the owning root for pos.
-pub fn xa_macho_adv_roots(roots: Val, pos: Val) -> Val {
-    if (pairp(roots) && pairp(tail(roots)) && (head(tail(roots)) <= pos)) {
-        xa_macho_adv_roots(tail(roots), pos)
+/// Decrement root index idx in strictly ascending roots-vec so roots-vec[idx] is the owning root for pos.
+pub fn xa_macho_dec_root_idx(roots_vec: Val, idx: Val, pos: Val) -> Val {
+    if ((idx > 0) && (al_vec_ref(roots_vec, idx) > pos)) {
+        xa_macho_dec_root_idx(roots_vec, al_wrap((idx - 1)), pos)
     } else {
-        roots
+        idx
     }
 }
 
-/// Convert cross-atom B/BL candidates into (ascending-text-patches . extra-BRANCH26-relocs).
-pub fn xa_macho_resolve_b26(b26s: Val, roots: Val, c2r: Val, off_sym: Val, patches_acc: Val, rels_acc: Val) -> Val {
-    if b26s.is_none() {
-        cons(reverse(patches_acc), reverse(rels_acc))
+/// Emit all descending relocations in rem-tr with r_address >= pos into bounded 512-entry string blocks.
+pub fn xa_macho_drain_trels_ge(rem_tr: Val, pos: Val, has_eq: Val, n_trel: Val, rblk: Val, rnblk: Val, rdone: Val) -> Val {
+    if (rem_tr.is_none() || (head(head(rem_tr)) < pos)) {
+        vec![rem_tr, has_eq, n_trel, rblk, rnblk, rdone]
+    } else if (rnblk >= 512) {
+        xa_macho_drain_trels_ge(rem_tr, pos, has_eq, n_trel, None, 0, xa_macho_close_blk(rblk, rdone))
     } else {
-        let e = head(b26s);
-        let pos = nth(0, e);
-        let tgt = nth(1, e);
-        let is_bl = nth(2, e);
-        let r1 = xa_macho_adv_roots(roots, pos);
-        let src_root = head(r1);
-        let dst_root = c2r.get(tgt);
-        if (dst_root.is_none() || (src_root == dst_root)) {
-            xa_macho_resolve_b26(tail(b26s), r1, c2r, off_sym, patches_acc, rels_acc)
+        let r = head(rem_tr);
+        let ra = head(r);
+        let rblk1 = cons(bytes_u32((tail(r) & 4294967295)), cons(bytes_u32((ra & 4294967295)), rblk));
+        xa_macho_drain_trels_ge(tail(rem_tr), pos, (if al_truthy(&(has_eq)) { has_eq } else { (ra == pos) }), al_wrap((n_trel + 1)), rblk1, al_wrap((rnblk + 1)), rdone)
+    }
+}
+
+/// Flush an ascending-order text patch block onto the ascending-order done list when non-empty.
+// local
+fn xa_macho_close_tblk(tblk: Val, tdone: Val) -> Val {
+    if tblk.is_none() {
+        tdone
+    } else {
+        cons(bytes_concat(tblk), tdone)
+    }
+}
+
+/// Stream __TEXT,__text backwards in Pass 2 (when >1 atom root), patching cross-atom B/BL words and merging
+/// BRANCH26 relocations directly with descending trel-base into flat string chunks (zero intermediate reloc/patch lists).
+pub fn xa_macho_stream_b26_back(s: Val, pos: Val, end: Val, rem_tr: Val, roots_vec: Val, ridx: Val, cands_vec: Val, off_sym: Val, next_end: Val, tblk: Val, tnblk: Val, tdone: Val, n_trel: Val, rblk: Val, rnblk: Val, rdone: Val) -> Val {
+    if (pos < 0) {
+        let dr = xa_macho_drain_trels_ge(rem_tr, -1, None, n_trel, rblk, rnblk, rdone);
+        let nt1 = nth(2, dr);
+        let trel_str = xa_macho_join_done(xa_macho_close_blk(nth(3, dr), nth(5, dr)));
+        let text_str2 = if (next_end == end) {
+            s
         } else {
-            let sidx = off_sym.get(tgt);
-            let w0 = (if al_truthy(&(is_bl)) { 2483027968 } else { 335544320 });
-            xa_macho_resolve_b26(tail(b26s), r1, c2r, off_sym, cons(cons(pos, w0), patches_acc), cons(cons(pos, xa_macho_reloc_word1(sidx, 1, 2, 1, 2)), rels_acc))
+            bytes_concat(xa_macho_close_tblk(cons((&s[0..next_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tblk), tdone))
+        };
+        vec![text_str2, nt1, trel_str]
+    } else {
+        let dr = xa_macho_drain_trels_ge(rem_tr, pos, None, n_trel, rblk, rnblk, rdone);
+        let rem_tr1 = nth(0, dr);
+        let has_trel = nth(1, dr);
+        let nt1 = nth(2, dr);
+        let rblk1 = nth(3, dr);
+        let rnblk1 = nth(4, dr);
+        let rdone1 = nth(5, dr);
+        let ridx1 = xa_macho_dec_root_idx(roots_vec, ridx, pos);
+        if al_truthy(&(has_trel)) {
+            xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
+        } else {
+            let w = xa_macho_u32_at(s, pos);
+            let op6 = (w & 4227858432);
+            if ((op6 == 335544320) || (op6 == 2483027968)) {
+                let tgt = al_wrap((pos + al_wrap((xa_macho_sext((w & 67108863), 33554432, 67108864) * 4))));
+                if ((tgt >= 0) && (tgt < end) && al_truthy(&(xa_macho_i64v_has_p(cands_vec, tgt)))) {
+                    let src_root = al_vec_ref(roots_vec, ridx1);
+                    let dst_root = xa_macho_i64v_floor(roots_vec, tgt);
+                    if ((dst_root < 0) || (src_root == dst_root)) {
+                        xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
+                    } else {
+                        let sidx = off_sym.get(tgt);
+                        let w0 = (if (op6 == 2483027968) { 2483027968 } else { 335544320 });
+                        let w1 = xa_macho_reloc_word1(sidx, 1, 2, 1, 2);
+                        let tdone1 = (if (tnblk >= 1024) { xa_macho_close_tblk(tblk, tdone) } else { tdone });
+                        let tblk0 = (if (tnblk >= 1024) { None } else { tblk });
+                        let tnblk0 = (if (tnblk >= 1024) { 0 } else { tnblk });
+                        let tblk1 = cons(
+                            bytes_u32(w0),
+                            cons(
+                                (&s[al_wrap((pos + 4))..next_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                tblk0
+                            )
+                        );
+                        let rdone2 = (if (rnblk1 >= 512) { xa_macho_close_blk(rblk1, rdone1) } else { rdone1 });
+                        let rblk0 = (if (rnblk1 >= 512) { None } else { rblk1 });
+                        let rnblk0 = (if (rnblk1 >= 512) { 0 } else { rnblk1 });
+                        let rblk2 = cons(bytes_u32((w1 & 4294967295)), cons(bytes_u32((pos & 4294967295)), rblk0));
+                        xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, pos, tblk1, al_wrap((tnblk0 + 1)), tdone1, al_wrap((nt1 + 1)), rblk2, al_wrap((rnblk0 + 1)), rdone2)
+                    }
+                } else {
+                    xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
+                }
+            } else {
+                xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
+            }
         }
     }
 }
@@ -636,26 +741,25 @@ pub fn xa_macho_has_unaligned_text_p(defs: Val) -> Val {
     }
 }
 
-/// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+/// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
 /// Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 pub fn xa_macho_analyze_text(text_str: Val, text_sz: Val, locals: Val, globals: Val, trelocs: Val) -> Val {
     if (text_sz <= 0) {
-        vec![None, HashMap::new(), HashMap::new(), None]
+        cons(None.clone(), None.clone())
     } else if ((!((text_sz & 3) == 0)) ||
         al_truthy(&(xa_macho_has_unaligned_text_p(locals))) ||
         al_truthy(&(xa_macho_has_unaligned_text_p(globals)))) {
-        vec![vec![0], map_put(HashMap::new(), 0, true), HashMap::new(), None]
+        cons(vec![0].clone(), None.clone())
     } else {
         let c0 = xa_macho_collect_text_cands(locals, text_sz, xa_macho_collect_text_cands(globals, text_sz, vec![0]));
         let cands = xa_macho_sort_ints_asc(c0);
-        let cand_set = xa_macho_make_int_set(cands, HashMap::new());
-        let trel_set = xa_macho_treloc_pos_set(trelocs, HashMap::new());
+        let cands_vec = cands.clone();
+        let trel_offs = xa_macho_sort_ints_asc(xa_macho_collect_trel_offs(trelocs, None));
         let c_next = (if pairp(tail(cands)) { head(tail(cands)) } else { text_sz });
-        let scan = xa_macho_scan_text(text_str, 0, text_sz, tail(cands), 0, c_next, trel_set, cand_set, 0, None, None);
-        let spans = xa_macho_sort_spans_asc(head(scan));
-        let b26s = tail(scan);
-        let sw = xa_macho_sweep_roots(cands, spans, -1, 0, None, HashMap::new(), HashMap::new());
-        vec![nth(0, sw), nth(1, sw), nth(2, sw), b26s]
+        let spans0 = xa_macho_scan_spans(text_str, 0, text_sz, tail(cands), 0, c_next, trel_offs, cands_vec, 0, None);
+        let spans = xa_macho_sort_spans_asc(spans0);
+        let roots = xa_macho_sweep_roots(cands, spans, -1, None);
+        cons(roots.clone(), cands_vec)
     }
 }
 
@@ -680,12 +784,12 @@ pub fn xa_macho_scan_sym_defs(defs: Val, is_glob: Val, gpos: Val, has_sym: Val, 
 }
 
 /// Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS.
-pub fn xa_macho_atom_root_p(ord: Val, off: Val, root_set: Val, text_sz: Val) -> Val {
+pub fn xa_macho_atom_root_p(ord: Val, off: Val, roots_vec: Val, text_sz: Val) -> Val {
     if (ord == 1) {
         if (text_sz == 0) {
             (off == 0)
         } else {
-            root_set.contains_key(off)
+            xa_macho_i64v_has_p(roots_vec, off)
         }
     } else {
         (off == 0)
@@ -693,7 +797,7 @@ pub fn xa_macho_atom_root_p(ord: Val, off: Val, root_set: Val, text_sz: Val) -> 
 }
 
 /// Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-pub fn xa_macho_add_anchors(ord: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, has_sym: Val, has_zero: Val, prim_used: Val, off_sym: Val, syms_acc: Val) -> Val {
+pub fn xa_macho_add_anchors(ord: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, has_sym: Val, has_zero: Val, need_b26: Val, prim_used: Val, off_sym: Val, syms_acc: Val) -> Val {
     if (ord > 3) {
         vec![idx, prim_used, off_sym, syms_acc]
     } else {
@@ -702,10 +806,10 @@ pub fn xa_macho_add_anchors(ord: Val, idx: Val, data_addr: Val, bss_addr: Val, s
             let val = xa_macho_sec_base(ord, data_addr, bss_addr);
             let mname = concat("l_xa_", idx.to_string());
             let pk = xa_macho_pos_key(ord, 0);
-            let os1 = (if (ord == 1) { map_put(off_sym, 0, idx) } else { off_sym });
-            xa_macho_add_anchors(al_wrap((ord + 1)), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, has_sym, has_zero, map_put(prim_used, pk, true), os1, cons(vec![mname, 14, ord, 0, val], syms_acc))
+            let os1 = (if (al_truthy(&(need_b26)) && (ord == 1)) { map_put(off_sym, 0, idx) } else { off_sym });
+            xa_macho_add_anchors(al_wrap((ord + 1)), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, map_put(prim_used, pk, true), os1, cons(vec![mname, 14, ord, 0, val], syms_acc))
         } else {
-            xa_macho_add_anchors(al_wrap((ord + 1)), idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, prim_used, off_sym, syms_acc)
+            xa_macho_add_anchors(al_wrap((ord + 1)), idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, prim_used, off_sym, syms_acc)
         }
     }
 }
@@ -723,7 +827,7 @@ pub fn xa_macho_sec_size(ord: Val, sec_szs: Val) -> Val {
 
 /// Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 /// marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, root_set: Val, gpos: Val, prim_used: Val, off_sym: Val, loc_map: Val, syms_acc: Val) -> Val {
+pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, roots_vec: Val, need_b26: Val, gpos: Val, prim_used: Val, off_sym: Val, loc_map: Val, syms_acc: Val) -> Val {
     if locals.is_none() {
         vec![idx, loc_map, prim_used, off_sym, reverse(syms_acc)]
     } else {
@@ -736,14 +840,14 @@ pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Va
         let val = al_wrap((xa_macho_sec_base(ord, data_addr, bss_addr) + off));
         let mname = concat("l_xa_", idx.to_string());
         let pk = xa_macho_pos_key(ord, off);
-        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, root_set, nth(0, sec_szs)))) {
+        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, roots_vec, nth(0, sec_szs)))) {
             ((!gpos.contains_key(pk)) && (!prim_used.contains_key(pk)))
         } else {
             None
         };
         let ndesc = (if al_truthy(&(is_prim)) { 0 } else { 512 });
         let pu1 = (if al_truthy(&(is_prim)) { map_put(prim_used, pk, true) } else { prim_used });
-        let os1 = if ((ord == 1) && (!off_sym.contains_key(off))) {
+        let os1 = if (al_truthy(&(need_b26)) && (ord == 1) && (!off_sym.contains_key(off))) {
             map_put(off_sym, off, idx)
         } else {
             off_sym
@@ -753,14 +857,14 @@ pub fn xa_macho_build_locals(locals: Val, idx: Val, data_addr: Val, bss_addr: Va
         } else if loc_map.contains_key(nm) {
             panic!("{}", concat("xa-obj-macho-emit: duplicate local symbol: ", nm.to_string()));
         } else {
-            xa_macho_build_locals(tail(locals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, root_set, gpos, pu1, os1, map_put(loc_map, nm, vec![idx, ord, off]), cons(vec![mname, 14, ord, ndesc, val], syms_acc))
+            xa_macho_build_locals(tail(locals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, pu1, os1, map_put(loc_map, nm, vec![idx, ord, off]), cons(vec![mname, 14, ord, ndesc, val], syms_acc))
         }
     }
 }
 
 /// Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 /// marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, root_set: Val, prim_used: Val, off_sym: Val, glob_seen: Val, syms_acc: Val) -> Val {
+pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: Val, sec_szs: Val, roots_vec: Val, need_b26: Val, prim_used: Val, off_sym: Val, glob_seen: Val, syms_acc: Val) -> Val {
     if globals.is_none() {
         vec![idx, glob_seen, off_sym, reverse(syms_acc)]
     } else {
@@ -773,14 +877,16 @@ pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: 
         let val = al_wrap((xa_macho_sec_base(ord, data_addr, bss_addr) + off));
         let mname = concat("_", nm);
         let pk = xa_macho_pos_key(ord, off);
-        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, root_set, nth(0, sec_szs)))) {
+        let is_prim = if al_truthy(&(xa_macho_atom_root_p(ord, off, roots_vec, nth(0, sec_szs)))) {
             (!prim_used.contains_key(pk))
         } else {
             None
         };
         let ndesc = (if al_truthy(&(is_prim)) { 0 } else { 512 });
         let pu1 = (if al_truthy(&(is_prim)) { map_put(prim_used, pk, true) } else { prim_used });
-        let os1 = if ((ord == 1) && (al_truthy(&(is_prim)) || (!off_sym.contains_key(off)))) {
+        let os1 = if (al_truthy(&(need_b26)) &&
+                (ord == 1) &&
+                (al_truthy(&(is_prim)) || (!off_sym.contains_key(off)))) {
             map_put(off_sym, off, idx)
         } else {
             off_sym
@@ -790,7 +896,7 @@ pub fn xa_macho_build_globals(globals: Val, idx: Val, data_addr: Val, bss_addr: 
         } else if glob_seen.contains_key(nm) {
             panic!("{}", concat("xa-obj-macho-emit: duplicate global symbol: ", nm.to_string()));
         } else {
-            xa_macho_build_globals(tail(globals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, root_set, pu1, os1, map_put(glob_seen, nm, idx), cons(vec![mname, 15, ord, ndesc, val], syms_acc))
+            xa_macho_build_globals(tail(globals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, roots_vec, need_b26, pu1, os1, map_put(glob_seen, nm, idx), cons(vec![mname, 15, ord, ndesc, val], syms_acc))
         }
     }
 }
@@ -1123,19 +1229,19 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
     let trelocs_in = xa_obj_b_trelocs(bundle);
     let sec_szs = vec![text_sz, data_sz, bss_sz];
     let t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in);
-    let t_roots = nth(0, t_ana);
-    let root_set = nth(1, t_ana);
-    let c2r = nth(2, t_ana);
-    let b26s = nth(3, t_ana);
+    let roots_vec = head(t_ana);
+    let cands_vec = tail(t_ana);
+    let rlen = roots_vec.len();
+    let need_b26 = (rlen > 1);
     let si0 = xa_macho_scan_sym_defs(globals_in, true, HashMap::new(), HashMap::new(), HashMap::new());
     let si1 = xa_macho_scan_sym_defs(locals_in, None, nth(0, si0), nth(1, si0), nth(2, si0));
     let gpos = nth(0, si1);
-    let anc_res = xa_macho_add_anchors(1, 0, data_addr, bss_addr, sec_szs, nth(1, si1), nth(2, si1), HashMap::new(), HashMap::new(), None);
-    let loc_res = xa_macho_build_locals(locals_in, nth(0, anc_res), data_addr, bss_addr, sec_szs, root_set, gpos, nth(1, anc_res), nth(2, anc_res), HashMap::new(), nth(3, anc_res));
+    let anc_res = xa_macho_add_anchors(1, 0, data_addr, bss_addr, sec_szs, nth(1, si1), nth(2, si1), need_b26, HashMap::new(), HashMap::new(), None);
+    let loc_res = xa_macho_build_locals(locals_in, nth(0, anc_res), data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, nth(1, anc_res), nth(2, anc_res), HashMap::new(), nth(3, anc_res));
     let n_loc = nth(0, loc_res);
     let loc_map = nth(1, loc_res);
     let loc_syms = nth(4, loc_res);
-    let glob_res = xa_macho_build_globals(globals_in, n_loc, data_addr, bss_addr, sec_szs, root_set, nth(2, loc_res), nth(3, loc_res), HashMap::new(), None);
+    let glob_res = xa_macho_build_globals(globals_in, n_loc, data_addr, bss_addr, sec_szs, roots_vec, need_b26, nth(2, loc_res), nth(3, loc_res), HashMap::new(), None);
     let after_glob = nth(0, glob_res);
     let glob_seen = nth(1, glob_res);
     let off_sym = nth(2, glob_res);
@@ -1148,18 +1254,18 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
     let ext_syms = nth(2, ext_res);
     let n_undef = al_wrap((nsyms - after_glob));
     let all_syms = xa_append_fast(loc_syms, xa_append_fast(glob_syms, ext_syms));
-    let b26_res = xa_macho_resolve_b26(b26s, t_roots, c2r, off_sym, None, None);
-    let text_str2 = xa_macho_patch_text_str(text_str, 0, head(b26_res), None);
     let trel_base = xa_macho_encode_trelocs(trelocs_in, text_sz, loc_map, ext_map, None);
-    let trel_enc = if tail(b26_res).is_none() {
-        trel_base
+    let trel_res = if al_truthy(&(need_b26)) {
+        xa_macho_stream_b26_back(text_str, al_wrap((text_sz - 4)), text_sz, trel_base, roots_vec, al_wrap((rlen - 1)), cands_vec, off_sym, text_sz, None, 0, None, 0, None, 0, None)
     } else {
-        xa_macho_sort_relocs_desc(xa_append_fast(trel_base, tail(b26_res)))
+        vec![text_str, xa_list_len(trel_base), xa_macho_relocs_str_loop(trel_base, None, 0, None)]
     };
+    let text_str2 = nth(0, trel_res);
+    let n_trel = nth(1, trel_res);
+    let trel_str = nth(2, trel_res);
     let drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, loc_map, ext_map, None, None);
     let data_pats = head(drel_res);
     let drel_enc = tail(drel_res);
-    let n_trel = xa_list_len(trel_enc);
     let n_drel = xa_list_len(drel_enc);
     let after_data = al_wrap((data_off + data_sz));
     let rel_base = xa_macho_align_up(after_data, 8);
@@ -1181,7 +1287,7 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
             xa_macho_zeros_str(text_pad),
             xa_macho_patch_data_str(data_str, 0, data_pats, None),
             xa_macho_zeros_str(rel_pad),
-            xa_macho_relocs_str_loop(trel_enc, None, 0, None),
+            trel_str,
             xa_macho_relocs_str_loop(drel_enc, None, 0, None),
             xa_macho_nlists_str_loop(nlists, None, 0, None),
             str_bytes

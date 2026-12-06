@@ -216,11 +216,11 @@ fn xav_tc_catch_stack_overlap_p(off: i64, w: i64) -> bool {
 /// holds a stack address, a TC pointer or a pointer to runtime memory holding either (docs/internals.md lists the
 /// audit of the whole 128 KiB TC block): nursery-start gs:[16] (a GC heap address), nursery-size gs:[32], extra-argc
 /// gs:[200], mv-count gs:[216], the GC-scanned value slots mv-roots gs:[232..264), root-stash gs:[65480] and the reader
-/// cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-depth gs:[65496]
-/// and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch chain and both
-/// catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox unwind record, stack
-/// limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything outside the block)
-/// fails closed: its load is a frame address and a TC pointer of unknown offset.
+/// cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-base/depth
+/// gs:[65488..65504) and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch
+/// chain and both catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox
+/// unwind record, stack limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything
+/// outside the block) fails closed: its load is a frame address and a TC pointer of unknown offset.
 pub fn xav_tc_clean_p(off: i64, w: i64) -> bool {
     let end = al_wrap((off + w));
     (
@@ -238,11 +238,8 @@ pub fn xav_tc_clean_p(off: i64, w: i64) -> bool {
                             (
                                 ((off >= 512) && (end <= 8704)) ||
                                 (
-                                    ((off >= 65480) && (end <= 65488)) ||
-                                    (
-                                        ((off >= 65496) && (end <= 65504)) ||
-                                        (((off >= 69744) && (end <= 69800)) || ((off >= 70016) && (end <= 70032)))
-                                    )
+                                    ((off >= 65480) && (end <= 65504)) ||
+                                    (((off >= 69744) && (end <= 69800)) || ((off >= 70016) && (end <= 70032)))
                                 )
                             )
                         )
@@ -817,10 +814,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
             (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
         }
-        180 => {
-            (0, 0, 0, xav_bit(nth(1, ins)))
-        }
-        82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 | 153 | 154 | 156 | 157 | 159 | 160 | 179 | 181 => {
+        82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 | 153 | 154 | 156 | 157 | 159 | 160 | 179 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
@@ -1682,7 +1676,7 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
         19 => {
             (xav_bit(nth(1, ins)) | 16)
         }
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 => {
             0
         }
         _ => {

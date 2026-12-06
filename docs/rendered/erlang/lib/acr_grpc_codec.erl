@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 58 fns, 1 structs | 0 effectful]
+% [Alien pure view (erlang) | 65 fns, 1 structs | 0 effectful]
 -module(acr_grpc_codec).
--export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2]).
+-export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1]).
 
 %% Validated request header block: err is "" when well-formed.
 -record(gsreqhdrs, {err, pseudo, headers}).
@@ -828,6 +828,101 @@ chunks_len(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
         false -> chunks_len(al_cdr(Xs), al_wrap((Acc + al_len(al_car(Xs)))))
+    end.
+
+%% Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
+% -spec header_frames(integer(), string(), integer(), integer(), boolean(), boolean(), list(string())) -> string().
+header_frames(Sid, Block, Off, MaxFrame, Es, First, Acc) ->
+    N = al_len(Block),
+    Take = imin(al_wrap((N - Off)), MaxFrame),
+    Last = (al_wrap((Off + Take)) >= N),
+    Flags = (case (al_truthy(First) andalso al_truthy(Es)) of
+    true -> 1;
+    false -> 0
+end bor case al_truthy(Last) of
+    true -> 4;
+    false -> 0
+end),
+    Frame = acr_h2:acr_h2_encode_frame(
+        case al_truthy(First) of
+            true -> 1;
+            false -> 9
+        end,
+        Flags,
+        Sid,
+        al_sub(Block, Off, al_wrap((Off + Take)))
+    ),
+    Acc1 = al_cons(Frame, Acc),
+    case al_truthy(Last) of
+        true -> bytes_concat(lists:reverse(Acc1));
+        false -> header_frames(Sid, Block, al_wrap((Off + Take)), MaxFrame, Es, nil, Acc1)
+    end.
+
+%% Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+%% metadata (the same rules as client metadata).
+% -spec status_pairs(integer(), string(), #{string() => string()}) -> list({string(), string()}).
+status_pairs(Status, Message, Md) ->
+    Base = case (al_len(Message) =:= 0) of
+        true -> [al_cons("grpc-status", al_str(Status))];
+        false -> [al_cons("grpc-status", al_str(Status)), al_cons("grpc-message", grpc_pct_encode(Message))]
+    end,
+    (Base ++ md_to_wire(Md, maps:keys(Md), nil)).
+
+%% Initial response header pairs for a gRPC response.
+% -spec resp_pairs() -> list({string(), string()}).
+resp_pairs() ->
+    [
+        al_cons(":status", "200"),
+        al_cons("content-type", "application/grpc"),
+        al_cons("grpc-accept-encoding", "identity")
+    ].
+
+%% Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+%% and validated custom metadata.
+% -spec call_headers(#{string() => string()}, integer()) -> #{string() => string()}.
+call_headers(Md, TimeoutMs) ->
+    Base = #{"content-type" => "application/grpc", "te" => "trailers", "user-agent" => "alien-grpc/1.0"},
+    B1 = case (TimeoutMs > 0) of
+        true -> al_put(Base, "grpc-timeout", grpc_format_timeout(TimeoutMs));
+        false -> Base
+    end,
+    pairs_to_map(md_to_wire(Md, maps:keys(Md), nil), B1).
+
+%% Parse a grpc-status value: a decimal code, or -1 when malformed.
+% -spec parse_status(string()) -> integer().
+parse_status(S) ->
+    case ((al_len(S) =:= 0) orelse (al_len(S) > 2)) of
+        true -> -1;
+        false ->
+            V = parse_digits(S, 0, al_len(S), 0),
+            case (V > 16) of
+                true -> -1;
+                false -> V
+            end
+    end.
+
+%% Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+% local
+% -spec path_ok_loop(string(), integer(), integer()) -> boolean().
+path_ok_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(begin
+            C = al_at(S, I),
+            ((C >= 33) andalso (C =< 126))
+        end) of
+            true -> path_ok_loop(S, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+% -spec grpc_path_ok(string()) -> boolean().
+grpc_path_ok(Path) ->
+    case (al_len(Path) > 0) of
+        true ->
+            case (al_at(Path, 0) =:= 47) of true -> path_ok_loop(Path, 0, al_len(Path)); false -> nil end;
+        false -> nil
     end.
 
 %% Alien semantics helpers

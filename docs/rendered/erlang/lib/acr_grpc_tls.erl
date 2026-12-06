@@ -1,12 +1,17 @@
-% [Alien pure view (erlang) | 19 fns, 2 structs | 11 effectful]
+% [Alien pure view (erlang) | 29 fns, 3 structs | 20 effectful]
+% effects: spawn=2
 -module(acr_grpc_tls).
--export([grpc_send/2, tls_until/1, tls_left/1, tls_dir_live/1, tls_dir_next/1, tls_dir_rotate/1, tls_record_write/5, tls_write_update/4, tls_record_read/3, tls_ticket_ok/1, tr_watch/1, tr_read/2, tr_write_all/3, tr_close/1]).
+-export([grpc_send/2, tls_until/1, tls_left/1, tls_dir_live/1, tls_dir_next/1, tls_dir_rotate/1, tls_record_write/5, tls_write_update/4, tls_record_read/4, tls_ticket_ok/1, tr_watch/1, tr_read/2, tr_write_all/3, tr_close/1, tls_split/1]).
 
 %% A single TLS application direction; each actor owns only its own record keys and sequence.
 -record(grpctlsdir, {secret, key, iv, seq_hi, seq_lo}).
 
 %% A bounded in-progress post-handshake message, with fragments held newest first.
 -record(grpctlspost, {parts, have, need}).
+
+%% Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol: an explicit
+%% KeyUpdate, or the reader's report that the peer requested one.
+%% -type grpctlsctl() :: {grpctlskeyupdate, boolean()} | {grpctlspeerupdated}.
 
 % module acr_grpc_tls
 
@@ -140,23 +145,42 @@ tls_write_update(Fd, D, Request, Until) ->
         false -> nil
     end.
 
-%% Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
+%% Read-ahead chunk: the largest read acr-tcp-read serves from its stack buffer (larger reads map and unmap a
+%% temporary buffer every call).
+% local
+% -spec tls_read_chunk() -> integer().
+tls_read_chunk() ->
+    4096.
+
+%% Read chunks under one absolute deadline until have + the chunks (newest first) reach n bytes, then join them
+%% once; nil on EOF, error or deadline.
 % local
 % !caps: !io
-% -spec tls_read_exact(integer(), integer(), integer(), list(string())) -> string() | nil.
-tls_read_exact(Fd, N, Until, Acc) ->
-    case (N =:= 0) of
+% -spec tls_fill_loop(integer(), integer(), integer(), integer(), list(string())) -> string() | nil.
+tls_fill_loop(Fd, Have, N, Until, Acc) ->
+    case (Have >= N) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
             Left = tls_left(Until),
             C = case (Left =:= 0) of
                 true -> nil;
-                false -> acr_net:acr_tcp_read_opt(Fd, N, Left)
+                false -> acr_net:acr_tcp_read_opt(Fd, tls_read_chunk(), Left)
             end,
             case ((C =:= nil orelse C =:= []) orelse (al_len(C) =:= 0)) of
                 true -> nil;
-                false -> tls_read_exact(Fd, al_wrap((N - al_len(C))), Until, al_cons(C, Acc))
+                false -> tls_fill_loop(Fd, al_wrap((Have + al_len(C))), N, Until, al_cons(C, Acc))
             end
+    end.
+
+%% Buffered input raw extended to at least n bytes. Each socket read asks for a whole chunk, so a small record
+%% (or several queued ones) costs one read instead of two.
+% local
+% !caps: !io
+% -spec tls_fill(integer(), string(), integer(), integer()) -> string() | nil.
+tls_fill(Fd, Raw, N, Until) ->
+    case (al_len(Raw) >= N) of
+        true -> Raw;
+        false -> tls_fill_loop(Fd, al_len(Raw), N, Until, [Raw])
     end.
 
 %% Remove authenticated padding and reject invalid inner types or oversized content.
@@ -177,36 +201,44 @@ tls_inner(S, I) ->
             end
     end.
 
-%% Authenticate exactly one encrypted application-epoch record, keeping its type visible.
+%% Authenticate exactly one encrypted application-epoch record from buffered input raw (read ahead as
+%% needed), returning its (type . content) and the unconsumed input, or nil.
 % !caps: !io
-% -spec tls_record_read(integer(), grpctlsdir(), integer()) -> {integer(), string()} | nil.
-tls_record_read(Fd, D, Until) ->
-    Header = case al_truthy(tls_dir_live(D)) of
-        true -> tls_read_exact(Fd, 5, Until, nil);
+% -spec tls_record_read(integer(), grpctlsdir(), string(), integer()) -> {{integer(), string()}, string()} | nil.
+tls_record_read(Fd, D, Raw, Until) ->
+    Buf = case al_truthy(tls_dir_live(D)) of
+        true -> tls_fill(Fd, Raw, 5, Until);
         false -> nil
     end,
-    case ((Header =:= nil orelse Header =:= []) orelse
-        (not (al_at(Header, 0) =:= 23)) orelse
-        (not (acr_grpc_codec:rd_u16(Header, 1) =:= 771))) of
+    case ((Buf =:= nil orelse Buf =:= []) orelse
+        (not (al_at(Buf, 0) =:= 23)) orelse
+        (not (acr_grpc_codec:rd_u16(Buf, 1) =:= 771))) of
         true -> nil;
         false ->
-            N = acr_grpc_codec:rd_u16(Header, 3),
-            Wire = case ((N >= 17) andalso (N =< 16640)) of
-                true -> tls_read_exact(Fd, N, Until, nil);
+            N = acr_grpc_codec:rd_u16(Buf, 3),
+            All = case ((N >= 17) andalso (N =< 16640)) of
+                true -> tls_fill(Fd, Buf, al_wrap((5 + N)), Until);
                 false -> nil
             end,
-            Key = grpctlsdir_key(D),
-            Nonce = tls_dir_nonce(D),
-            Inner = case (Wire =:= nil orelse Wire =:= []) of
+            case (All =:= nil orelse All =:= []) of
                 true -> nil;
-                false -> case (al_len(Key) =:= 16) of
-                    true -> acr_tls:aes128_gcm_decrypt(Key, Nonce, Header, Wire);
-                    false -> acr_tls:aead_decrypt(Key, Nonce, Header, Wire)
-                end
-            end,
-            case (Inner =:= nil orelse Inner =:= []) of
-                true -> nil;
-                false -> tls_inner(Inner, al_wrap((al_len(Inner) - 1)))
+                false ->
+                    Header = al_sub(All, 0, 5),
+                    Wire = al_sub(All, 5, al_wrap((5 + N))),
+                    Key = grpctlsdir_key(D),
+                    Nonce = tls_dir_nonce(D),
+                    Inner = case (al_len(Key) =:= 16) of
+                        true -> acr_tls:aes128_gcm_decrypt(Key, Nonce, Header, Wire);
+                        false -> acr_tls:aead_decrypt(Key, Nonce, Header, Wire)
+                    end,
+                    Rec = case (Inner =:= nil orelse Inner =:= []) of
+                        true -> nil;
+                        false -> tls_inner(Inner, al_wrap((al_len(Inner) - 1)))
+                    end,
+                    case (Rec =:= nil orelse Rec =:= []) of
+                        true -> nil;
+                        false -> al_cons(Rec, al_sub(All, al_wrap((5 + N)), al_len(All)))
+                    end
             end
     end.
 
@@ -353,6 +385,263 @@ tr_close(Tr) ->
         _ -> nil
     end.
 
+%% Give each authenticated requested KeyUpdate priority over the next application record.
+% local
+% !caps: (!io !actors)
+% -spec tls_write_owed(integer(), grpctlsdir(), integer()) -> grpctlsdir() | nil.
+tls_write_owed(Fd, D, Until) ->
+    receive
+        {grpctlspeerupdated} -> Next = tls_write_update(Fd, D, nil, Until),
+        case (Next =:= nil orelse Next =:= []) of
+            true -> nil;
+            false -> tls_write_owed(Fd, Next, Until)
+        end
+    after 0 ->
+        D
+    end.
+
+%% Chunk a transport write into TLS records, sharing the same deadline throughout.
+% local
+% !caps: (!io !actors)
+% -spec tls_write_data(integer(), grpctlsdir(), string(), integer(), integer()) -> grpctlsdir() | nil.
+tls_write_data(Fd, D, Data, Off, Until) ->
+    case (Off =:= al_len(Data)) of
+        true -> D;
+        false ->
+            End = acr_grpc_codec:imin(al_len(Data), al_wrap((Off + 16384))),
+            Ready = tls_write_owed(Fd, D, Until),
+            case ((not (Ready =:= nil orelse Ready =:= [])) andalso
+                al_truthy(tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
+                true -> tls_write_data(Fd, tls_dir_next(Ready), Data, End, Until);
+                false -> nil
+            end
+    end.
+
+%% Serialize all writes and close_notify. A failed or partial record write closes the socket
+%% without attempting another encrypted record at that record number.
+% local
+% !caps: (!io !actors !try)
+% -spec tls_writer_loop(integer(), grpctlsdir() | nil, boolean()) -> atom().
+tls_writer_loop(Fd, D, Closed) ->
+    Me = self(),
+    receive
+        _ -> Next = case (D =:= nil orelse D =:= []) of
+            true -> nil;
+            false -> tls_write_data(Fd, D, data, 0, tls_until(ms))
+        end,
+        Done = case ((D =:= nil orelse D =:= []) orelse (not (Next =:= nil orelse Next =:= []))) of
+            true -> Closed;
+            false -> acr_net:acr_tcp_close(Fd)
+        end,
+        case al_truthy(grpc_send(
+            reply,
+            acr_h2:h2trwriteres(
+                Me,
+                case (Next =:= nil orelse Next =:= []) of
+                    true -> nil;
+                    false -> al_len(data)
+                end
+            )
+        )) of
+            true -> tls_writer_loop(Fd, Next, Done);
+            false ->
+                case (Next =:= nil orelse Next =:= []) of
+                    true -> nil;
+                    false -> acr_net:acr_tcp_close(Fd)
+                end,
+                'reply-failed'
+        end;
+        {grpctlskeyupdate, Request} -> tls_writer_update(Fd, D, Closed, Request);
+        {grpctlspeerupdated} -> tls_writer_update(Fd, D, Closed, nil);
+        _ -> grpc_send(reply, acr_h2:h2trreadres(Me, nil)),
+        tls_writer_loop(Fd, D, Closed);
+        _ -> Done_1 = case (D =:= nil orelse D =:= []) of
+            true -> Closed;
+            false ->
+                tls_record_write(Fd, D, 21, acr_grpc_codec:u16_be(256), tls_until(500)),
+                acr_net:acr_tcp_close(Fd)
+        end,
+        grpc_send(reply, acr_h2:h2trcloseres(Me, Done_1)),
+        case al_truthy(Done_1) of
+            true -> closed;
+            false -> error("TLS socket close unconfirmed")
+        end;
+        _ -> tls_writer_loop(Fd, D, Closed)
+    end.
+
+%% An explicit or peer-requested update follows the same failure-to-close rule as application writes.
+% local
+% !caps: (!io !actors !try)
+% -spec tls_writer_update(integer(), grpctlsdir() | nil, boolean(), boolean()) -> atom().
+tls_writer_update(Fd, D, Closed, Request) ->
+    case (D =:= nil orelse D =:= []) of
+        true -> tls_writer_loop(Fd, nil, Closed);
+        false ->
+            Next = tls_write_update(Fd, D, Request, tls_until(1500)),
+            tls_writer_loop(
+                Fd,
+                Next,
+                case (Next =:= nil orelse Next =:= []) of
+                    true -> acr_net:acr_tcp_close(Fd);
+                    false -> nil
+                end
+            )
+    end.
+
+%% Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
+%% queues exactly one write notification for each update_requested, never for an unrequested update.
+% local
+% !caps: (!actors !try)
+% -spec tls_post_read(grpctlsdir(), string(), integer(), grpctlspost(), boolean(), pid()) -> {grpctlsdir(), grpctlspost()} | nil.
+tls_post_read(D, Body, Off, P, Client, Writer) ->
+    case (Off =:= al_len(Body)) of
+        true -> al_cons(D, P);
+        false ->
+            Have = grpctlspost_have(P),
+            Need = grpctlspost_need(P),
+            N = acr_grpc_codec:imin(al_wrap((Need - Have)), al_wrap((al_len(Body) - Off))),
+            End = al_wrap((Off + N)),
+            Parts = al_cons(al_sub(Body, Off, End), grpctlspost_parts(P)),
+            Total = al_wrap((Have + N)),
+            case (Total < Need) of
+                true -> al_cons(D, make_grpctlspost(Parts, Total, Need));
+                false -> case (Need =:= 4) of
+                    true -> Hdr = bytes_concat(lists:reverse(Parts)),
+                    Typ = al_at(Hdr, 0),
+                    Size = al_wrap((4 + (acr_grpc_codec:rd_u32(Hdr, 0) band 16777215))),
+                    case ((al_truthy(Client) andalso (Typ =:= 4) andalso (Size >= 17) andalso (Size =< 131850)) orelse
+                        ((Typ =:= 24) andalso (Size =:= 5))) of
+                        true -> tls_post_read(D, Body, End, make_grpctlspost([Hdr], 4, Size), Client, Writer);
+                        false -> nil
+                    end;
+                    false -> Msg = bytes_concat(lists:reverse(Parts)),
+                    Empty = make_grpctlspost(nil, 0, 4),
+                    case (al_at(Msg, 0) =:= 4) of
+                        true ->
+                            case al_truthy(tls_ticket_ok(Msg)) of
+                                true -> tls_post_read(D, Body, End, Empty, Client, Writer);
+                                false -> nil
+                            end;
+                        false ->
+                            Request = al_at(Msg, 4),
+                            case ((End =:= al_len(Body)) andalso
+                                (Request =< 1) andalso
+                                ((Request =:= 0) orelse al_truthy(grpc_send(Writer, {grpctlspeerupdated})))) of
+                                true -> al_cons(tls_dir_rotate(D), Empty);
+                                false -> nil
+                            end
+                    end
+                end
+            end
+    end.
+
+%% Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
+%% Returns the next read epoch, the application data and the input read ahead past it.
+% local
+% !caps: (!io !actors !try)
+% -spec tls_read_data(integer(), grpctlsdir(), string(), boolean(), pid(), integer(), grpctlspost(), integer()) -> {grpctlsdir(), string(), string()} | nil.
+tls_read_data(Fd, D, Raw, Client, Writer, Until, P, Budget) ->
+    Rr = case (Budget > 0) of
+        true -> tls_record_read(Fd, D, Raw, Until);
+        false -> nil
+    end,
+    case (Rr =:= nil orelse Rr =:= []) of
+        true -> nil;
+        false ->
+            Next = tls_dir_next(D),
+            Typ = al_car(al_car(Rr)),
+            Body = al_cdr(al_car(Rr)),
+            Rest = al_cdr(Rr),
+            case (Typ =:= 22) of
+                true -> Up = tls_post_read(Next, Body, 0, P, Client, Writer),
+                case (Up =:= nil orelse Up =:= []) of
+                    true -> nil;
+                    false -> tls_read_data(Fd, al_car(Up), Rest, Client, Writer, Until, al_cdr(Up), al_wrap((Budget - 1)))
+                end;
+                false -> case (not (grpctlspost_have(P) =:= 0)) of
+                    true -> nil;
+                    false -> case ((Typ =:= 23) andalso (al_len(Body) > 0)) of
+                        true -> al_vec([Next, Body, Rest]);
+                        false -> case (Typ =:= 23) of
+                            true -> tls_read_data(Fd, Next, Rest, Client, Writer, Until, P, al_wrap((Budget - 1)));
+                            false -> case (Body =:= acr_grpc_codec:u16_be(256)) of
+                                true -> al_vec([Next, "", Rest]);
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. buf holds
+%% decrypted bytes not yet delivered, raw the ciphertext read ahead.
+% local
+% !caps: (!io !actors !try)
+% -spec tls_reader_loop(integer(), grpctlsdir(), string(), string(), boolean(), pid()) -> atom().
+tls_reader_loop(Fd, D, Buf, Raw, Client, Writer) ->
+    Me = self(),
+    receive
+        _ -> R = case (al_len(Buf) > 0) of
+            true -> al_vec([D, Buf, Raw]);
+            false -> tls_read_data(Fd, D, Raw, Client, Writer, tls_until(ms), make_grpctlspost(nil, 0, 4), 32)
+        end,
+        case ((R =:= nil orelse R =:= []) orelse (al_len(al_at(R, 1)) =:= 0)) of
+            true ->
+                grpc_send(
+                    reply,
+                    acr_h2:h2trreadres(
+                        Me,
+                        case (R =:= nil orelse R =:= []) of
+                            true -> nil;
+                            false -> ""
+                        end
+                    )
+                ),
+                'input-ended';
+            false ->
+                Data = al_at(R, 1),
+                N = al_len(Data),
+                Take = case ('max-bytes' > 0) of
+                    true -> acr_grpc_codec:imin(N, 'max-bytes');
+                    false -> N
+                end,
+                case al_truthy(grpc_send(reply, acr_h2:h2trreadres(Me, al_sub(Data, 0, Take)))) of
+                    true -> tls_reader_loop(Fd, al_at(R, 0), al_sub(Data, Take, N), al_at(R, 2), Client, Writer);
+                    false -> 'reply-failed'
+                end
+        end;
+        _ -> grpc_send(reply, acr_h2:h2trcloseres(Me, true)),
+        closed;
+        _ -> grpc_send(reply, acr_h2:h2trwriteres(Me, nil)),
+        tls_reader_loop(Fd, D, Buf, Raw, Client, Writer);
+        _ -> tls_reader_loop(Fd, D, Buf, Raw, Client, Writer)
+    end.
+
+%% Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
+%% structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+% !caps: (!io !actors !try)
+% -spec tls_split(acr_tls:tlsconnection()) -> {acr_h2:h2transport(), pid()}.
+tls_split(Conn) ->
+    case Conn of
+        _ -> C = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
+        S = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
+        Out = case al_truthy(client) of
+            true -> C;
+            false -> S
+        end,
+        In = case al_truthy(client) of
+            true -> S;
+            false -> C
+        end,
+        Wp = spawn(fun() -> al_apply(fun() -> tls_writer_loop(fd, Out, nil) end, nil) end),
+        WCmd = Wp,
+        WCtl = Wp,
+        RCmd = spawn(fun() -> al_apply(fun() -> tls_reader_loop(fd, In, "", "", client, WCtl) end, nil) end),
+        al_cons(acr_h2:h2actortransport(RCmd, WCmd), WCtl);
+        _ -> nil
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -361,6 +650,8 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -383,6 +674,14 @@ al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

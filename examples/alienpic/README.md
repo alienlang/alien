@@ -17,7 +17,7 @@
 ./build/alien-run --lib-dir lib examples/alienpic/build_web.aln --out-dir dist/alienpic
 ```
 
-Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js`, and immutable `./v/<bundleSha12>/...` assets including the freestanding `alien_mobile_vm.wasm` runtime, `alienpic.ambc`, 7 zero-dependency ES host modules, and deterministic `photo_0..5.png` artwork). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
+Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js`, and immutable `./v/<bundleSha12>/...` assets including the freestanding `alien_mobile_vm.wasm` runtime, `alienpic.ambc`, 7 zero-dependency ES host modules, and `photo_0..11.jpg` alien photos). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
 
 Verify end-to-end with Node:
 
@@ -37,4 +37,4 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 
 ## 3. Native Android Host (Views + Compose Bridge)
 
-Android embeds the same `alienpic.ambc` and `photo_0..5.png` assets using `ext/mobile/android/` (`AlienMobileHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/mobile/android/compose/AlienComposeBridge.kt`).
+Android hosts (`ext/mobile/android/`: `AlienMobileHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/mobile/android/compose/AlienComposeBridge.kt`) can run the same `alienpic.ambc` by bundling `examples/alienpic/assets/photo_0..11.jpg` into `res/drawable/`.

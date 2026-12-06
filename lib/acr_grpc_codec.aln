@@ -8,7 +8,8 @@
     grpc-parse-timeout grpc-format-timeout grpc-http-status-to-code parse-digits
     md-to-wire md-decode pairs-to-map grpc-content-type-p
     GsReqHdrs make-gsreqhdrs gsreqhdrs-err gsreqhdrs-pseudo gsreqhdrs-headers
-    gs-parse-hdrs gs-req-hdrs gs-hpack-decode strip-headers strip-data chunks-len)
+    gs-parse-hdrs gs-req-hdrs gs-hpack-decode strip-headers strip-data chunks-len
+    header-frames status-pairs resp-pairs call-headers parse-status grpc-path-ok)
   (import acr_h2 :as h2)
 
   ;; ---------------------------------------------------------------------------
@@ -476,4 +477,54 @@
 
   ;; Sum of fragment lengths.
   (def chunks-len ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (chunks-len (cdr xs) (fx+ acc (len (car xs)))))))
+    (if (null xs) acc (chunks-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
+  (def header-frames ((sid i64) (block str) (off i64) (max-frame i64) (es bool) (first bool)
+                      (acc (list str))) -> str
+    (let* ((n (len block))
+           (take (imin (fx- n off) max-frame))
+           (last (fx>= (fx+ off take) n))
+           (flags (fxor (if (and first es) 1 0) (if last 4 0)))
+           (frame (h2/acr-h2-encode-frame (if first 1 9) flags sid (sub block off (fx+ off take))))
+           (acc1 (cons frame acc)))
+      (if last
+        (bytes-concat (reverse acc1))
+        (header-frames sid block (fx+ off take) max-frame es nil acc1))))
+
+  ;; Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+  ;; metadata (the same rules as client metadata).
+  (def status-pairs ((status i64) (message str) (md (map str str))) -> (list (pair str str))
+    (let ((base (if (fx= (len message) 0)
+                  (list (cons "grpc-status" (str status)))
+                  (list (cons "grpc-status" (str status)) (cons "grpc-message" (grpc-pct-encode message))))))
+      (append base (md-to-wire md (map-keys md) nil))))
+
+  ;; Initial response header pairs for a gRPC response.
+  (def resp-pairs () -> (list (pair str str))
+    (list (cons ":status" "200") (cons "content-type" "application/grpc")
+          (cons "grpc-accept-encoding" "identity")))
+
+  ;; Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+  ;; and validated custom metadata.
+  (def call-headers ((md (map str str)) (timeout-ms i64)) -> (map str str)
+    (let* ((base (map "content-type" "application/grpc" "te" "trailers" "user-agent" "alien-grpc/1.0"))
+           (b1 (if (fx> timeout-ms 0) (put base "grpc-timeout" (grpc-format-timeout timeout-ms)) base)))
+      (pairs-to-map (md-to-wire md (map-keys md) nil) b1)))
+
+  ;; Parse a grpc-status value: a decimal code, or -1 when malformed.
+  (def parse-status ((s str)) -> i64
+    (if (or (fx= (len s) 0) (fx> (len s) 2)) -1
+      (let ((v (parse-digits s 0 (len s) 0)))
+        (if (fx> v 16) -1 v))))
+
+  ;; Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+  (def- path-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((c (byte s i))) (and (fx>= c 33) (fx<= c 126))) (path-ok-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+  (def grpc-path-ok ((path str)) -> bool
+    (and (fx> (len path) 0) (fx= (byte path 0) 47) (path-ok-loop path 0 (len path)))))

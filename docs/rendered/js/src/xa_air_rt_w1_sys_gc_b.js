@@ -4619,11 +4619,27 @@ function xaAirRtW1sGcArenaRoutinesBPart09() {
             sym("i64"),
             [sym("+"), [sym("if"), [sym("u>"), sym("semi"), sym("k0")], sym("semi"), sym("k0")], sym("yz")]
           ],
-          [sym("pg_m"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16383n, 4095n]],
-          [sym("pg_n"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], -16384n, -4096n]],
-          [sym("keep0"), sym("i64"), [sym("and"), [sym("+"), sym("k1"), sym("pg_m")], sym("pg_n")]],
+          [
+            sym("keep0"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("=="), [sym("arch-id")], 1n],
+              [sym("and"), [sym("+"), sym("k1"), 16383n], -16384n],
+              [sym("and"), [sym("+"), sym("k1"), 4095n], -4096n]
+            ]
+          ],
           [sym("min_raw"), sym("i64"), [sym("+"), sym("live_o"), sym("req")]],
-          [sym("min_k"), sym("i64"), [sym("and"), [sym("+"), sym("min_raw"), sym("pg_m")], sym("pg_n")]],
+          [
+            sym("min_k"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("=="), [sym("arch-id")], 1n],
+              [sym("and"), [sym("+"), sym("min_raw"), 16383n], -16384n],
+              [sym("and"), [sym("+"), sym("min_raw"), 4095n], -4096n]
+            ]
+          ],
           [
             sym("cap_raw"),
             sym("i64"),
@@ -4634,7 +4650,16 @@ function xaAirRtW1sGcArenaRoutinesBPart09() {
               4294967296n
             ]
           ],
-          [sym("cap0"), sym("i64"), [sym("and"), sym("cap_raw"), sym("pg_n")]],
+          [
+            sym("cap0"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("=="), [sym("arch-id")], 1n],
+              [sym("and"), sym("cap_raw"), -16384n],
+              [sym("and"), sym("cap_raw"), -4096n]
+            ]
+          ],
           [
             sym("cap"),
             sym("i64"),

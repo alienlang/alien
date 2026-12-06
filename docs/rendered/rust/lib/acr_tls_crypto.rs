@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 2 structs | 2 effectful]
+// [Alien pure view (rust) | 112 fns, 2 structs | 2 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -256,59 +256,107 @@ pub mod acr_tls_crypto {
         zero_bytes_run(n)
     }
 
-    /// Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-    pub type Field = [i64; 15];
+    /// Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
+    /// modulo p. Limbs are kept nonnegative.
+    pub type Field = [i64; 10];
 
     /// Build the public field constants smaller than one limb.
     pub fn fp_small(x: i64) -> Field {
-        map_put(vec![0; (15) as usize], 0, x)
+        map_put(vec![0; (10) as usize], 0, x)
     }
 
-    /// Load successive 17-bit little-endian digits, ignoring bit 255.
-    pub fn fp_load(s: String, i: i64, v: [i64; 15]) -> Field {
-        if (i == 15) {
+    /// Bit width of limb i.
+    // local
+    fn fp_width(i: i64) -> i64 {
+        if ((i & 1) == 0) {
+            26
+        } else {
+            25
+        }
+    }
+
+    /// Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255.
+    // local
+    fn fp_load_bits(s: String, b: i64, acc: i64, nbits: i64, i: i64, v: [i64; 10]) -> Field {
+        if (i == 10) {
+            v
+        } else if (nbits >= fp_width(i)) {
+            let v_2: [i64; 10] = map_put(v, i, (acc & al_wrap((al_wrap((1 << (fp_width(i) & 63))) - 1))));
+            fp_load_bits(s, b, (acc >> (fp_width(i) & 63)), al_wrap((nbits - fp_width(i))), al_wrap((i + 1)), v_2)
+        } else {
+            fp_load_bits(s, al_wrap((b + 1)), (acc | al_wrap((al_at(s, b) << (nbits & 63)))), al_wrap((nbits + 8)), i, v)
+        }
+    }
+
+    /// Load a 32-byte little-endian field element, ignoring bit 255.
+    pub fn fp_load(s: String) -> Field {
+        fp_load_bits(s, 0, 0, 0, 0, vec![0; (10) as usize])
+    }
+
+    /// Copy limbs i.. of a into the unique vector v.
+    // local
+    fn fp_copy(a: Field, v: [i64; 10], i: i64) -> [i64; 10] {
+        if (i == 10) {
             v
         } else {
-            let bit = al_wrap((i * 17));
-            let off = (bit >> 3);
-            let x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1))) << 8)) | al_wrap((al_at(s, al_wrap((off + 2))) << 16))));
-            let v_2: [i64; 15] = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071));
-            fp_load(s, al_wrap((i + 1)), v_2)
+            let v_2: [i64; 10] = map_put(v, i, al_vec_ref(a, i));
+            fp_copy(a, v_2, al_wrap((i + 1)))
         }
     }
 
-    /// Evaluate whether every limb above limb zero is all ones, without early exits.
+    /// One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
+    /// added back to limb 0 times fold (19, or 0 to drop bit 255).
     // local
-    fn fp_high_difference(v: Field, i: i64, d: i64) -> i64 {
-        if (i == 15) {
-            d
+    fn fp_norm_pass(v: [i64; 10], i: i64, c: i64, fold: i64) -> [i64; 10] {
+        if (i == 10) {
+            let x = al_wrap((v[0] + al_wrap((c * fold))));
+            let v_2: [i64; 10] = map_put(v, 0, x);
+            v_2
         } else {
-            fp_high_difference(v, al_wrap((i + 1)), (d | (al_vec_ref(v, i) ^ 131071)))
+            let x = al_wrap((al_vec_ref(v, i) + c));
+            let v_2: [i64; 10] = map_put(v, i, (x & al_wrap((al_wrap((1 << (fp_width(i) & 63))) - 1))));
+            fp_norm_pass(v_2, al_wrap((i + 1)), (x >> (fp_width(i) & 63)), fold)
         }
     }
 
-    /// Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
+    /// Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
+    /// [0, 2^255) with every limb within its width.
     // local
-    fn fp_store(v: Field, low: i64, high_mask: i64, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    fn fp_normalize(a: Field) -> Field {
+        let v: [i64; 10] = fp_norm_pass(fp_copy(a, vec![0; (10) as usize], 0), 0, 0, 19);
+        fp_norm_pass(v, 0, 0, 19)
+    }
+
+    /// Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p.
+    // local
+    fn fp_ge_p(v: Field, i: i64, c: i64) -> i64 {
+        if (i == 10) {
+            c
         } else {
-            let bit = al_wrap((i * 8));
-            let j = al_wrap(al_div(bit, 17));
-            let shift = al_mod(bit, 17);
-            let a = (if (j == 0) { low } else { (high_mask & al_vec_ref(v, j)) });
-            let b = (if (j == 14) { 0 } else { (high_mask & al_vec_ref(v, al_wrap((j + 1)))) });
-            let x = (a | al_wrap((b << 17)));
-            fp_store(v, low, high_mask, al_wrap((i - 1)), cons(bytes_byte((x >> (shift & 63))), acc))
+            fp_ge_p(v, al_wrap((i + 1)), (al_wrap((al_vec_ref(v, i) + c)) >> (fp_width(i) & 63)))
         }
     }
 
-    /// Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
-    pub fn fp_to_bytes(v: Field) -> String {
-        let lo = v[0];
-        let sub_mask = ((al_wrap((fp_high_difference(v, 1, 0) - 1)) >> 17) & al_wrap((-(al_wrap((lo + 19)) >> 17))));
-        let low = al_wrap((lo - (sub_mask & 131053)));
-        fp_store(v, low, (sub_mask ^ -1), 31, None)
+    /// Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits).
+    // local
+    fn fp_pack(v: Field, i: i64, acc: i64, nbits: i64, out: Vec<String>) -> String {
+        if (nbits >= 8) {
+            fp_pack(v, i, (acc >> 8), al_wrap((nbits - 8)), cons(bytes_byte((acc & 255)), out))
+        } else if (i == 10) {
+            bytes_concat(reverse(cons(bytes_byte(acc), out)))
+        } else {
+            fp_pack(v, al_wrap((i + 1)), (acc | al_wrap((al_vec_ref(v, i) << (nbits & 63)))), al_wrap((nbits + fp_width(i))), out)
+        }
+    }
+
+    /// Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
+    /// (add 19, drop bit 255) exactly when the value is at least p.
+    pub fn fp_to_bytes(a: Field) -> String {
+        let n = fp_normalize(a);
+        let x0 = al_wrap((n[0] + al_wrap((19 * fp_ge_p(n, 0, 19)))));
+        let v: [i64; 10] = fp_copy(n, vec![0; (10) as usize], 0);
+        let v_2: [i64; 10] = map_put(v, 0, x0);
+        fp_pack(fp_norm_pass(v_2, 0, 0, 0), 0, 0, 0, None)
     }
 
     /// Public curve-point validation compares canonical field encodings.
@@ -799,105 +847,69 @@ pub mod acr_tls_crypto {
     /// Twice the Edwards constant, used in the extended-coordinate addition formula.
     pub fn ed_d2() -> Field {
         (vec![
-            61785,
-            4953,
-            108261,
-            56698,
-            15125,
-            54292,
-            98386,
-            24577,
-            62417,
-            31095,
-            25504,
-            105699,
-            93695,
-            52962,
-            36891
+            45281625,
+            27714825,
+            36363642,
+            13898781,
+            229458,
+            15978800,
+            54557047,
+            27058993,
+            29715967,
+            9444199
         ]).clone()
     }
 
     /// Ed25519 curve constant d = -121665 / 121666 mod p.
     pub fn ed_d() -> Field {
         (vec![
-            96419,
-            68012,
-            54130,
-            93885,
-            7562,
-            27146,
+            56195235,
+            13857412,
+            51736253,
+            6949390,
             114729,
-            77824,
-            96744,
-            15547,
-            78288,
-            118385,
-            46847,
-            92017,
-            83981
+            24766616,
+            60832955,
+            30306712,
+            48412415,
+            21499315
         ]).clone()
     }
 
     /// Ed25519 base point y coordinate (4/5 mod p).
     pub fn ed_by() -> Field {
         (vec![
-            26200,
-            78643,
-            104857,
-            52428,
-            26214,
-            78643,
-            104857,
-            52428,
-            26214,
-            78643,
-            104857,
-            52428,
-            26214,
-            78643,
-            104857
+            40265304,
+            26843545,
+            13421772,
+            20132659,
+            26843545,
+            6710886,
+            53687091,
+            13421772,
+            40265318,
+            26843545
         ]).clone()
     }
 
     /// RFC 8032 square root of -1, used when the first root candidate has the opposite square.
     pub fn ed_sqrt_minus_one() -> Field {
-        (vec![
-            41136,
-            107783,
-            100041,
-            71837,
-            65095,
-            13673,
-            68704,
-            85598,
-            130007,
-            19614,
-            54080,
-            123237,
-            64541,
-            74754,
-            44556
-        ]).clone()
+        (vec![34513072, 25610706, 9377949, 3500415, 12389472, 33281959, 41962654, 31548777, 326685, 11406482]).clone()
     }
 
     /// Ed25519 base point x coordinate.
     pub fn ed_bx() -> Field {
         (vec![
-            120090,
-            18322,
-            101208,
-            22826,
-            23163,
-            66729,
-            45853,
-            47314,
-            120540,
-            71934,
-            10552,
-            32728,
-            55013,
-            112286,
-            34212
+            52811034,
+            25909283,
+            16144682,
+            17082669,
+            27570973,
+            30858332,
+            40966398,
+            8378388,
+            20764389,
+            8758491
         ]).clone()
     }
 
@@ -906,12 +918,12 @@ pub mod acr_tls_crypto {
         vec![fp_small(0), fp_small(1), fp_small(1), fp_small(0)]
     }
 
-    /// Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
-    pub fn ed_table_store(tbl: [i64; 960], pt: Vec<Field>, base: i64, i: i64) -> [i64; 960] {
-        if (i == 60) {
+    /// Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table.
+    pub fn ed_table_store(tbl: [i64; 640], pt: Vec<Field>, base: i64, i: i64) -> [i64; 640] {
+        if (i == 40) {
             tbl
         } else {
-            let tbl_2: [i64; 960] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15)), pt), al_mod(i, 15)));
+            let tbl_2: [i64; 640] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 10)), pt), al_mod(i, 10)));
             ed_table_store(tbl_2, pt, base, al_wrap((i + 1)))
         }
     }
@@ -929,39 +941,39 @@ pub mod acr_tls_crypto {
 
     /// OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
     // local
-    fn ed_table_limb(tbl: [i64; 960], masks: [i64; 16], off: i64, j: i64, acc: i64) -> i64 {
+    fn ed_table_limb(tbl: [i64; 640], masks: [i64; 16], off: i64, j: i64, acc: i64) -> i64 {
         if (j == 16) {
             acc
         } else {
-            ed_table_limb(tbl, masks, al_wrap((off + 60)), al_wrap((j + 1)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))))
+            ed_table_limb(tbl, masks, al_wrap((off + 40)), al_wrap((j + 1)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))))
         }
     }
 
     /// Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
     // local
-    fn ed_table_coord(tbl: [i64; 960], masks: Option<[i64; 16]>, digit: i64, c: i64, v: [i64; 15], i: i64) -> Field {
-        if (i == 15) {
+    fn ed_table_coord(tbl: [i64; 640], masks: Option<[i64; 16]>, digit: i64, c: i64, v: [i64; 10], i: i64) -> Field {
+        if (i == 10) {
             v
         } else {
-            let off = al_wrap((al_wrap((c * 15)) + i));
+            let off = al_wrap((al_wrap((c * 10)) + i));
             let x = if masks.is_none() {
-                al_vec_ref(tbl, al_wrap((al_wrap((digit * 60)) + off)))
+                al_vec_ref(tbl, al_wrap((al_wrap((digit * 40)) + off)))
             } else {
                 ed_table_limb(tbl, masks, off, 0, 0)
             };
-            let v_2: [i64; 15] = map_put(v, i, x);
+            let v_2: [i64; 10] = map_put(v, i, x);
             ed_table_coord(tbl, masks, digit, c, v_2, al_wrap((i + 1)))
         }
     }
 
     /// Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
-    pub fn ed_table_entry(tbl: [i64; 960], digit: i64, secret: bool) -> Vec<Field> {
+    pub fn ed_table_entry(tbl: [i64; 640], digit: i64, secret: bool) -> Vec<Field> {
         let masks = (if al_truthy(&(secret)) { ed_digit_masks(digit, vec![0; (16) as usize], 0) } else { None });
         vec![
-            ed_table_coord(tbl, masks, digit, 0, vec![0; (15) as usize], 0),
-            ed_table_coord(tbl, masks, digit, 1, vec![0; (15) as usize], 0),
-            ed_table_coord(tbl, masks, digit, 2, vec![0; (15) as usize], 0),
-            ed_table_coord(tbl, masks, digit, 3, vec![0; (15) as usize], 0)
+            ed_table_coord(tbl, masks, digit, 0, vec![0; (10) as usize], 0),
+            ed_table_coord(tbl, masks, digit, 1, vec![0; (10) as usize], 0),
+            ed_table_coord(tbl, masks, digit, 2, vec![0; (10) as usize], 0),
+            ed_table_coord(tbl, masks, digit, 3, vec![0; (10) as usize], 0)
         ]
     }
 

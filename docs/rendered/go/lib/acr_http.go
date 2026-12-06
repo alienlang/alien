@@ -4245,8 +4245,8 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 // keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsConnActor[V any, W any](cfd int64, certDer string, privSeed string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpsReaperMsg]) AlSym {
-	conn := tls.acrTlsAcceptFd(cfd, certDer, privSeed, alGet(cfg, alSym(":handshake-timeout-ms")))
+func httpsConnActor[V any, W any](cfd int64, tcfg *tls.Tlsservercfg, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpsReaperMsg]) AlSym {
+	conn := func() any { if (tcfg == nil) { return nil }; return tls.acrTlsAcceptFdOpts(cfd, tcfg, alGet(cfg, alSym(":handshake-timeout-ms"))) }()
 	if (conn == nil) {
 		net.acrTcpClose(cfd)
 		send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
@@ -4308,22 +4308,22 @@ func httpsReaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64
 // so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
+func httpsReaperLoop[V any, W any](tcfg *tls.Tlsservercfg, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
 	msg := recv()
 	if (pairp(msg) && alEq(alHead(msg), alSym("accept-fd"))) {
 		cfd := nth(1, msg)
 		cpid := spawn(
 			func() any {
-				return httpsConnActor(cfd, certDer, privSeed, handler, cfg, reaperSelf)
+				return httpsConnActor(cfd, tcfg, handler, cfg, reaperSelf)
 			},
 			nil,
 		)
 		monitor(cpid)
-		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, alPut(active, cpid, cfd))
+		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, alPut(active, cpid, cfd))
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
 		cpid := nth(1, msg)
 		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
-		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, nextActive)
+		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 		cpid := nth(1, msg)
 		reason := nth(2, msg)
@@ -4331,21 +4331,21 @@ func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func
 			if (!(alEq(reason, alSym("normal")))) {
 				net.acrTcpClose(alGet(active, cpid))
 			}
-			return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, alDel(active, cpid))
+			return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, alDel(active, cpid))
 		} else {
-			return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, active)
+			return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active)
 		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
 		nextActive := reaperDrain(active, nth(1, msg), nil, (sysTimeNs() + 3000000000), nil)
 		send(nth(2, msg), []any{alSym("reaper-drained"), reaperSelf})
-		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, nextActive)
+		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
 		reaperKillAll(active, mapKeys(active))
 		httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000))
 		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
 		return alSym("stopped")
 	} else {
-		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, active)
+		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active)
 	}
 }
 
@@ -4387,9 +4387,10 @@ func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlS
 			alSym(":handshake-timeout-ms"): optI64(opts, alSym(":handshake-timeout-ms"), rdTmo),
 		}
 		pollMs := optI64(opts, alSym(":accept-poll-ms"), 200)
+		tcfg := tls.acrTlsServerCfgOpts(certDer, privSeed, map[any]any{})
 		reaper := spawn(
 			func() any {
-				return httpsReaperLoop(certDer, privSeed, handler, cfg, self(), map[any]any{})
+				return httpsReaperLoop(tcfg, handler, cfg, self(), map[any]any{})
 			},
 			nil,
 		)

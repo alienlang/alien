@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 107 fns, 2 structs | 2 effectful]
+% [Alien pure view (erlang) | 112 fns, 2 structs | 2 effectful]
 -module(acr_tls_crypto).
--export([bytes_ct_eq/2, ascii_lower_byte/1, random32/0, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, fp_small/1, fp_load/3, fp_to_bytes/1, fp_eq/2, fp_select_limb/4, scalar_bit/2, x25519_clamp_scalar/1, tls_cipher_key_len/1, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_impl/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, ed_d2/0, ed_d/0, ed_by/0, ed_sqrt_minus_one/0, ed_bx/0, ed_identity/0, ed_table_store/4, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
+-export([bytes_ct_eq/2, ascii_lower_byte/1, random32/0, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, fp_small/1, fp_load/1, fp_to_bytes/1, fp_eq/2, fp_select_limb/4, scalar_bit/2, x25519_clamp_scalar/1, tls_cipher_key_len/1, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_impl/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, ed_d2/0, ed_d/0, ed_by/0, ed_sqrt_minus_one/0, ed_bx/0, ed_identity/0, ed_table_store/4, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 -export_type([field/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
@@ -10,7 +10,8 @@
 %% it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
 -record(p256point, {x, y, z}).
 
-%% Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
+%% Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
+%% modulo p. Limbs are kept nonnegative.
 -type field() :: list(integer()).
 
 % module acr_tls_crypto
@@ -151,59 +152,120 @@ zero_bytes(N) ->
 %% Build the public field constants smaller than one limb.
 % -spec fp_small(integer()) -> field().
 fp_small(X) ->
-    al_put(al_vec(lists:duplicate(15, 0)), 0, X).
+    al_put(al_vec(lists:duplicate(10, 0)), 0, X).
 
-%% Load successive 17-bit little-endian digits, ignoring bit 255.
-% -spec fp_load(string(), integer(), list(integer())) -> field().
-fp_load(S, I, V) ->
-    case (I =:= 15) of
+%% Bit width of limb i.
+% local
+% -spec fp_width(integer()) -> integer().
+fp_width(I) ->
+    case ((I band 1) =:= 0) of
+        true -> 26;
+        false -> 25
+    end.
+
+%% Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255.
+% local
+% -spec fp_load_bits(string(), integer(), integer(), integer(), integer(), list(integer())) -> field().
+fp_load_bits(S, B, Acc, Nbits, I, V) ->
+    case (I =:= 10) of
+        true -> V;
+        false -> case (Nbits >= fp_width(I)) of
+            true -> V_1 = al_put(V, I, (Acc band al_wrap((al_wrap((1 bsl (fp_width(I) band 63))) - 1)))),
+            fp_load_bits(
+                S,
+                B,
+                (Acc bsr (fp_width(I) band 63)),
+                al_wrap((Nbits - fp_width(I))),
+                al_wrap((I + 1)),
+                V_1
+            );
+            false -> fp_load_bits(
+                S,
+                al_wrap((B + 1)),
+                (Acc bor al_wrap((al_at(S, B) bsl (Nbits band 63)))),
+                al_wrap((Nbits + 8)),
+                I,
+                V
+            )
+        end
+    end.
+
+%% Load a 32-byte little-endian field element, ignoring bit 255.
+% -spec fp_load(string()) -> field().
+fp_load(S) ->
+    fp_load_bits(S, 0, 0, 0, 0, al_vec(lists:duplicate(10, 0))).
+
+%% Copy limbs i.. of a into the unique vector v.
+% local
+% -spec fp_copy(field(), list(integer()), integer()) -> list(integer()).
+fp_copy(A, V, I) ->
+    case (I =:= 10) of
         true -> V;
         false ->
-            Bit = al_wrap((I * 17)),
-            Off = (Bit bsr 3),
-            X = (al_at(S, Off) bor (al_wrap((al_at(S, al_wrap((Off + 1))) bsl 8)) bor al_wrap((al_at(S, al_wrap((Off + 2))) bsl 16)))),
-            V_1 = al_put(V, I, ((X bsr ((Bit band 7) band 63)) band 131071)),
-            fp_load(S, al_wrap((I + 1)), V_1)
+            V_1 = al_put(V, I, al_at(A, I)),
+            fp_copy(A, V_1, al_wrap((I + 1)))
     end.
 
-%% Evaluate whether every limb above limb zero is all ones, without early exits.
+%% One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
+%% added back to limb 0 times fold (19, or 0 to drop bit 255).
 % local
-% -spec fp_high_difference(field(), integer(), integer()) -> integer().
-fp_high_difference(V, I, D) ->
-    case (I =:= 15) of
-        true -> D;
-        false -> fp_high_difference(V, al_wrap((I + 1)), (D bor (al_at(V, I) bxor 131071)))
-    end.
-
-%% Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
-% local
-% -spec fp_store(field(), integer(), integer(), integer(), list(string())) -> string().
-fp_store(V, Low, HighMask, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
+% -spec fp_norm_pass(list(integer()), integer(), integer(), integer()) -> list(integer()).
+fp_norm_pass(V, I, C, Fold) ->
+    case (I =:= 10) of
+        true ->
+            X = al_wrap((al_at(V, 0) + al_wrap((C * Fold)))),
+            V_1 = al_put(V, 0, X),
+            V_1;
         false ->
-            Bit = al_wrap((I * 8)),
-            J = al_wrap(al_div(Bit, 17)),
-            Shift = al_mod(Bit, 17),
-            A = case (J =:= 0) of
-                true -> Low;
-                false -> (HighMask band al_at(V, J))
-            end,
-            B = case (J =:= 14) of
-                true -> 0;
-                false -> (HighMask band al_at(V, al_wrap((J + 1))))
-            end,
-            X = (A bor al_wrap((B bsl 17))),
-            fp_store(V, Low, HighMask, al_wrap((I - 1)), al_cons(bytes_byte((X bsr (Shift band 63))), Acc))
+            X_1 = al_wrap((al_at(V, I) + C)),
+            V_2 = al_put(V, I, (X_1 band al_wrap((al_wrap((1 bsl (fp_width(I) band 63))) - 1)))),
+            fp_norm_pass(V_2, al_wrap((I + 1)), (X_1 bsr (fp_width(I) band 63)), Fold)
     end.
 
-%% Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
+%% Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
+%% [0, 2^255) with every limb within its width.
+% local
+% -spec fp_normalize(field()) -> field().
+fp_normalize(A) ->
+    V = fp_norm_pass(fp_copy(A, al_vec(lists:duplicate(10, 0)), 0), 0, 0, 19),
+    fp_norm_pass(V, 0, 0, 19).
+
+%% Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p.
+% local
+% -spec fp_ge_p(field(), integer(), integer()) -> integer().
+fp_ge_p(V, I, C) ->
+    case (I =:= 10) of
+        true -> C;
+        false -> fp_ge_p(V, al_wrap((I + 1)), (al_wrap((al_at(V, I) + C)) bsr (fp_width(I) band 63)))
+    end.
+
+%% Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits).
+% local
+% -spec fp_pack(field(), integer(), integer(), integer(), list(string())) -> string().
+fp_pack(V, I, Acc, Nbits, Out) ->
+    case (Nbits >= 8) of
+        true -> fp_pack(V, I, (Acc bsr 8), al_wrap((Nbits - 8)), al_cons(bytes_byte((Acc band 255)), Out));
+        false -> case (I =:= 10) of
+            true -> bytes_concat(lists:reverse(al_cons(bytes_byte(Acc), Out)));
+            false -> fp_pack(
+                V,
+                al_wrap((I + 1)),
+                (Acc bor al_wrap((al_at(V, I) bsl (Nbits band 63)))),
+                al_wrap((Nbits + fp_width(I))),
+                Out
+            )
+        end
+    end.
+
+%% Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
+%% (add 19, drop bit 255) exactly when the value is at least p.
 % -spec fp_to_bytes(field()) -> string().
-fp_to_bytes(V) ->
-    Lo = al_at(V, 0),
-    SubMask = ((al_wrap((fp_high_difference(V, 1, 0) - 1)) bsr 17) band al_wrap((-(al_wrap((Lo + 19)) bsr 17)))),
-    Low = al_wrap((Lo - (SubMask band 131053))),
-    fp_store(V, Low, (SubMask bxor -1), 31, nil).
+fp_to_bytes(A) ->
+    N = fp_normalize(A),
+    X0 = al_wrap((al_at(N, 0) + al_wrap((19 * fp_ge_p(N, 0, 19))))),
+    V = fp_copy(N, al_vec(lists:duplicate(10, 0)), 0),
+    V_1 = al_put(V, 0, X0),
+    fp_pack(fp_norm_pass(V_1, 0, 0, 0), 0, 0, 0, nil).
 
 %% Public curve-point validation compares canonical field encodings.
 % -spec fp_eq(field(), field()) -> boolean().
@@ -715,120 +777,40 @@ sha512_impl(Msg) ->
 %% Twice the Edwards constant, used in the extended-coordinate addition formula.
 % -spec ed_d2() -> field().
 ed_d2() ->
-    al_vec([
-    61785,
-    4953,
-    108261,
-    56698,
-    15125,
-    54292,
-    98386,
-    24577,
-    62417,
-    31095,
-    25504,
-    105699,
-    93695,
-    52962,
-    36891
-]).
+    al_vec([45281625, 27714825, 36363642, 13898781, 229458, 15978800, 54557047, 27058993, 29715967, 9444199]).
 
 %% Ed25519 curve constant d = -121665 / 121666 mod p.
 % -spec ed_d() -> field().
 ed_d() ->
-    al_vec([
-    96419,
-    68012,
-    54130,
-    93885,
-    7562,
-    27146,
-    114729,
-    77824,
-    96744,
-    15547,
-    78288,
-    118385,
-    46847,
-    92017,
-    83981
-]).
+    al_vec([56195235, 13857412, 51736253, 6949390, 114729, 24766616, 60832955, 30306712, 48412415, 21499315]).
 
 %% Ed25519 base point y coordinate (4/5 mod p).
 % -spec ed_by() -> field().
 ed_by() ->
-    al_vec([
-    26200,
-    78643,
-    104857,
-    52428,
-    26214,
-    78643,
-    104857,
-    52428,
-    26214,
-    78643,
-    104857,
-    52428,
-    26214,
-    78643,
-    104857
-]).
+    al_vec([40265304, 26843545, 13421772, 20132659, 26843545, 6710886, 53687091, 13421772, 40265318, 26843545]).
 
 %% RFC 8032 square root of -1, used when the first root candidate has the opposite square.
 % -spec ed_sqrt_minus_one() -> field().
 ed_sqrt_minus_one() ->
-    al_vec([
-    41136,
-    107783,
-    100041,
-    71837,
-    65095,
-    13673,
-    68704,
-    85598,
-    130007,
-    19614,
-    54080,
-    123237,
-    64541,
-    74754,
-    44556
-]).
+    al_vec([34513072, 25610706, 9377949, 3500415, 12389472, 33281959, 41962654, 31548777, 326685, 11406482]).
 
 %% Ed25519 base point x coordinate.
 % -spec ed_bx() -> field().
 ed_bx() ->
-    al_vec([
-    120090,
-    18322,
-    101208,
-    22826,
-    23163,
-    66729,
-    45853,
-    47314,
-    120540,
-    71934,
-    10552,
-    32728,
-    55013,
-    112286,
-    34212
-]).
+    al_vec([52811034, 25909283, 16144682, 17082669, 27570973, 30858332, 40966398, 8378388, 20764389, 8758491]).
 
 %% Ed25519 identity point.
 % -spec ed_identity() -> list(field()).
 ed_identity() ->
     [fp_small(0), fp_small(1), fp_small(1), fp_small(0)].
 
-%% Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
+%% Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table.
 % -spec ed_table_store(list(integer()), list(field()), integer(), integer()) -> list(integer()).
 ed_table_store(Tbl, Pt, Base, I) ->
-    case (I =:= 60) of
+    case (I =:= 40) of
         true -> Tbl;
         false ->
-            Tbl_1 = al_put(Tbl, al_wrap((Base + I)), al_at(al_nth(al_wrap(al_div(I, 15)), Pt), al_mod(I, 15))),
+            Tbl_1 = al_put(Tbl, al_wrap((Base + I)), al_at(al_nth(al_wrap(al_div(I, 10)), Pt), al_mod(I, 10))),
             ed_table_store(Tbl_1, Pt, Base, al_wrap((I + 1)))
     end.
 
@@ -853,7 +835,7 @@ ed_table_limb(Tbl, Masks, Off, J, Acc) ->
             ed_table_limb(
                 Tbl,
                 Masks,
-                al_wrap((Off + 60)),
+                al_wrap((Off + 40)),
                 al_wrap((J + 1)),
                 (Acc bor (al_at(Masks, J) band al_at(Tbl, Off)))
             )
@@ -863,12 +845,12 @@ ed_table_limb(Tbl, Masks, Off, J, Acc) ->
 % local
 % -spec ed_table_coord(list(integer()), list(integer()) | nil, integer(), integer(), list(integer()), integer()) -> field().
 ed_table_coord(Tbl, Masks, Digit, C, V, I) ->
-    case (I =:= 15) of
+    case (I =:= 10) of
         true -> V;
         false ->
-            Off = al_wrap((al_wrap((C * 15)) + I)),
+            Off = al_wrap((al_wrap((C * 10)) + I)),
             X = case (Masks =:= nil orelse Masks =:= []) of
-                true -> al_at(Tbl, al_wrap((al_wrap((Digit * 60)) + Off)));
+                true -> al_at(Tbl, al_wrap((al_wrap((Digit * 40)) + Off)));
                 false -> ed_table_limb(Tbl, Masks, Off, 0, 0)
             end,
             V_1 = al_put(V, I, X),
@@ -883,10 +865,10 @@ ed_table_entry(Tbl, Digit, Secret) ->
         false -> nil
     end,
     [
-        ed_table_coord(Tbl, Masks, Digit, 0, al_vec(lists:duplicate(15, 0)), 0),
-        ed_table_coord(Tbl, Masks, Digit, 1, al_vec(lists:duplicate(15, 0)), 0),
-        ed_table_coord(Tbl, Masks, Digit, 2, al_vec(lists:duplicate(15, 0)), 0),
-        ed_table_coord(Tbl, Masks, Digit, 3, al_vec(lists:duplicate(15, 0)), 0)
+        ed_table_coord(Tbl, Masks, Digit, 0, al_vec(lists:duplicate(10, 0)), 0),
+        ed_table_coord(Tbl, Masks, Digit, 1, al_vec(lists:duplicate(10, 0)), 0),
+        ed_table_coord(Tbl, Masks, Digit, 2, al_vec(lists:duplicate(10, 0)), 0),
+        ed_table_coord(Tbl, Masks, Digit, 3, al_vec(lists:duplicate(10, 0)), 0)
     ].
 
 %% Expand Ed25519 secret: returns (cons scalar prefix).

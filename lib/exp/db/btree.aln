@@ -232,7 +232,7 @@
   ;; and fixed 32-slot flat child vector for O(1) update & O(log_32 N + K) range scans.
   ;; ---------------------------------------------------------------------------
 
-  ;; Unboxed persistent packed B+Tree keyed by (key:i64, pk:i64) for integer indexes & TAO timestamps.
+  ;; Unboxed persistent packed B+Tree keyed by (key:i64, pk:i64) for integer indexes & AlienGraph timestamps.
   (data IntOrdTree
     (IntOrdEmpty)
     (IntOrdLeaf (sz i64) (kv i64-vec))

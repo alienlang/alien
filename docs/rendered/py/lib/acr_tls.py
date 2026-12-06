@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 2 structs | 50 effectful]
+# [Alien pure view (python) | 159 fns, 2 structs | 50 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -32,14 +32,6 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
-def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
-    if type(a) is int and type(b) is int: return a // b
-    if type(a) is float and type(b) is float:
-        if b == 0.0:
-            if a == 0.0 or a != a: return float("nan")
-            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
-        return a / b
-    raise TypeError("Cannot mix integer and float operands")
 def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
     if type(x) is int: return x
     if type(x) is float:
@@ -91,38 +83,45 @@ def acr_tls__acr_tls_parse_pem(pem: str) -> list[str]:
 def acr_tls__acr_tls_load_system_ca() -> str:
     return pem_load_system_ca()
 
-# Emit n unrolled 15-limb radix-2^17 carry passes folding 2^255 -> 19, then pack into a Field vector.
+# Emit n carry passes over the ten radix-2^25.5 limbs v0..v9 (26 bits for even limbs, 25 for odd; the carry out
+# of v9 folds into v0 as 2^255 = 19 mod p), then one more v0 -> v1 carry, and pack the limbs into a Field vector.
 # macro
 def acr_tls__fp_reduce_passes(n):
     limb = (lambda i: string_to_symbol(("v" + str(i))))
+    width = (lambda i: (26 if al_num_eq((i % 2), 0) else 25))
+    mask = (lambda i: (67108863 if al_num_eq((i % 2), 0) else 33554431))
     add_pass = (lambda self, i, acc: (
         cons([sym("v0"), [sym("fx+"), sym("v0"), [sym("fx*"), sym("c"), 19]]], acc)
-        if (i >= 15)
+        if (i >= 10)
         else (
             lambda v:
                 (
                     lambda acc1:
                         (
                             lambda acc2:
-                                (lambda acc3: self(self, (i + 1), acc3))(cons([v, [sym("fxand"), v, 131071]], acc2))
-                        )(cons([sym("c"), [sym("fxshr"), v, 17]], acc1))
+                                (lambda acc3: self(self, (i + 1), acc3))(cons([v, [sym("fxand"), v, mask(i)]], acc2))
+                        )(cons([sym("c"), [sym("fxshr"), v, width(i)]], acc1))
                 )((acc if al_num_eq(i, 0) else cons([v, [sym("fx+"), v, sym("c")]], acc)))
         )(limb(i))
     ))
     passes = (lambda self, p, acc: (acc if (p >= n) else self(self, (p + 1), add_pass(add_pass, 0, acc))))
+    tail_2 = [
+        [sym("v0"), [sym("fxand"), sym("v0"), 67108863]],
+        [sym("v1"), [sym("fx+"), sym("v1"), [sym("fxshr"), sym("v0"), 26]]]
+    ]
     limbs = (lambda self, i, acc: (acc if (i < 0) else self(self, (i - 1), cons(limb(i), acc))))
     bnds = reverse(
         cons(
             [
-                [sym("r"), [sym("!i64-vec"), 15]],
-                [sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 14, None))]
+                [sym("r"), [sym("!i64-vec"), 10]],
+                [sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 9, None))]
             ],
-            passes(passes, 0, None)
+            append(tail_2, passes(passes, 0, None))
         )
     )
     return [sym("let*"), bnds, sym("r")]
 
-# Emit a 15-limb fp-reduce call applying binary op to corresponding limbs of a and b.
+# Emit a 10-limb fp-reduce call applying binary op to corresponding limbs of a and b.
 # macro
 def acr_tls__fp_binop_reduce(op, a, b):
     go = (lambda self, i, acc: (
@@ -130,9 +129,27 @@ def acr_tls__fp_binop_reduce(op, a, b):
         if (i < 0)
         else self(self, (i - 1), cons([op, [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]], acc))
     ))
-    return go(go, 14, None)
+    return go(go, 9, None)
 
-# Emit a 15-limb fp-reduce call scaling each limb of a by constant or scalar k.
+# Emit a 10-limb fp-reduce call of a - b + 4p, whose limbs (each at least the matching limb of a reduced b)
+# keep every intermediate limb nonnegative.
+# macro
+def acr_tls__fp_sub_reduce(a, b):
+    go = (lambda self, i, acc: (
+        cons(sym("fp-reduce"), acc)
+        if (i < 0)
+        else self(self, (i - 1), cons(
+            [
+                sym("fx+"),
+                [sym("fx-"), [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]],
+                (268435380 if al_num_eq(i, 0) else (268435452 if al_num_eq((i % 2), 0) else 134217724))
+            ],
+            acc
+        ))
+    ))
+    return go(go, 9, None)
+
+# Emit a 10-limb fp-reduce call scaling each limb of a by constant or scalar k.
 # macro
 def acr_tls__fp_scale_reduce(a, k):
     go = (lambda self, i, acc: (
@@ -140,9 +157,9 @@ def acr_tls__fp_scale_reduce(a, k):
         if (i < 0)
         else self(self, (i - 1), cons([sym("fx*"), k, [sym("i64-vec-ref"), a, i]], acc))
     ))
-    return go(go, 14, None)
+    return go(go, 9, None)
 
-# Emit a 15-limb masked selection packed into a Field vector.
+# Emit a 10-limb masked selection packed into a Field vector.
 # macro
 def acr_tls__fp_select_limbs(a, b, mask):
     go = (lambda self, i, acc: (
@@ -150,101 +167,87 @@ def acr_tls__fp_select_limbs(a, b, mask):
         if (i < 0)
         else self(self, (i - 1), cons([sym("fp-select-limb"), a, b, mask, i], acc))
     ))
-    return go(go, 14, None)
+    return go(go, 9, None)
 
-# Emit unrolled 15-limb schoolbook multiplication with left-linear fx+ chains and 2^255 -> 19 folding.
+# Emit the unrolled radix-2^25.5 product. Coefficient k sums a[i]*b[j] over i+j = k plus 19*a[i]*b[j] over
+# i+j = k+10, doubling a[i] when i and j are both odd (two odd limb weights overshoot their sum by one bit);
+# 19*b[j] and 2*a[i] are computed once.
 # macro
 def acr_tls__fp_mul_body(a, b):
     lsym = (lambda pfx, i: string_to_symbol((pfx + str(i))))
     sum_fold = (lambda self, acc, xs: (acc if (xs is None) else self(self, [sym("fx+"), acc, head(xs)], tail(xs))))
     sum_list = (lambda xs: sum_fold(sum_fold, head(xs), tail(xs)))
-    loads = (lambda self, pfx, vec_2, i, acc: (
+    term = (lambda i, j: [
+        sym("fx*"),
+        (lsym("a2_", i) if (al_num_eq((i % 2), 1) and al_num_eq((j % 2), 1)) else lsym("a", i)),
+        (lsym("b19_", j) if ((i + j) >= 10) else lsym("b", j))
+    ])
+    terms = (lambda self, k, i, acc: (reverse(acc) if (i > 9) else self(self, k, (i + 1), cons(term(i, (((k - i) + 10) % 10)), acc))))
+    coeffs = (lambda self, k, acc: (acc if (k < 0) else self(self, (k - 1), cons(sum_list(terms(terms, k, 0, None)), acc))))
+    loads = (lambda self, i, acc: (
         acc
         if (i < 0)
-        else self(self, pfx, vec_2, (i - 1), cons([lsym(pfx, i), [sym("i64-vec-ref"), vec_2, i]], acc))
+        else self(self, (i - 1), cons(
+            [lsym("a", i), [sym("i64-vec-ref"), a, i]],
+            cons([lsym("b", i), [sym("i64-vec-ref"), b, i]], acc)
+        ))
     ))
-    terms = (lambda self, i, hi, k, acc: (
-        reverse(acc)
-        if (i > hi)
-        else self(self, (i + 1), hi, k, cons([sym("fx*"), lsym("a", i), lsym("b", (k - i))], acc))
-    ))
-    coeff = (lambda k: (
-        lambda lo:
-            (
-                lo
-                if al_num_eq(k, 14)
-                else [sym("fx+"), lo, [sym("fx*"), 19, sum_list(terms(terms, (k + 1), 14, (k + 15), None))]]
+    scaled = (lambda self, i, acc: (
+        acc
+        if (i > 9)
+        else self(self, (i + 1), append(
+            acc,
+            cons(
+                [lsym("b19_", i), [sym("fx*"), 19, lsym("b", i)]],
+                ([[lsym("a2_", i), [sym("fx*"), 2, lsym("a", i)]]] if al_num_eq((i % 2), 1) else None)
             )
-    )(sum_list(terms(terms, 0, k, k, None))))
-    coeffs = (lambda self, k, acc: (acc if (k < 0) else self(self, (k - 1), cons(coeff(k), acc))))
-    bnds = loads(loads, "a", a, 14, loads(loads, "b", b, 14, None))
-    return [sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 14, None))]
+        ))
+    ))
+    bnds = scaled(scaled, 1, loads(loads, 9, None))
+    return [sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 9, None))]
 
-# Emit unrolled 15-limb squaring exploiting off-diagonal symmetry (2x low, 38x high, 19x high diagonal).
+# Emit the unrolled radix-2^25.5 square: each pair i < j counts twice, odd-odd pairs double again and pairs with
+# i+j >= 10 fold by 19 (so 55 limb products instead of 100).
 # macro
 def acr_tls__fp_square_body(a):
     asym = (lambda i: string_to_symbol(("a" + str(i))))
     sum_fold = (lambda self, acc, xs: (acc if (xs is None) else self(self, [sym("fx+"), acc, head(xs)], tail(xs))))
     sum_list = (lambda xs: sum_fold(sum_fold, head(xs), tail(xs)))
     loads = (lambda self, i, acc: (acc if (i < 0) else self(self, (i - 1), cons([asym(i), [sym("i64-vec-ref"), a, i]], acc))))
-    pairs = (lambda self, i, hi, sum_2, acc: (
+    term = (lambda i, j: (
+        lambda f, prod:
+            (prod if al_num_eq(f, 1) else [sym("fx*"), f, prod])
+    )(((2 if (i < j) else 1) * (2 if (al_num_eq((i % 2), 1) and al_num_eq((j % 2), 1)) else 1) * (19 if ((i + j) >= 10) else 1)), [sym("fx*"), asym(i), asym(j)]))
+    pairs = (lambda self, k, i, acc: (
         reverse(acc)
-        if (i > hi)
-        else self(self, (i + 1), hi, sum_2, cons([sym("fx*"), asym(i), asym((sum_2 - i))], acc))
+        if (i > 9)
+        else (
+            lambda j:
+                self(self, k, (i + 1), (cons(term(i, j), acc) if (i <= j) else acc))
+        )((((k - i) + 10) % 10))
     ))
-    coeff = (lambda k: (
-        lambda even_k:
-            (
-                lambda lo_diag:
-                    (
-                        lambda lo_hi:
-                            (
-                                lambda lo_ps:
-                                    (
-                                        lambda hi_sum:
-                                            (
-                                                lambda hi_diag:
-                                                    (
-                                                        lambda hi_hi:
-                                                            (
-                                                                lambda hi_ps:
-                                                                    (lambda parts: sum_list(parts))(append(lo_diag, append(lo_ps, append(hi_diag, hi_ps))))
-                                                            )((
-                                                                    [[sym("fx*"), 38, sum_list(pairs(pairs, (k + 1), hi_hi, hi_sum, None))]]
-                                                                    if ((k + 1) <= hi_hi)
-                                                                    else None
-                                                                ))
-                                                    )((al_div((hi_sum - 1), 2) if al_truthy(even_k) else (al_div(hi_sum, 2) - 1)))
-                                            )((
-                                                    None
-                                                    if al_truthy(even_k)
-                                                    else (lambda m: [[sym("fx*"), 19, [sym("fx*"), asym(m), asym(m)]]])(al_div(hi_sum, 2))
-                                                ))
-                                    )((k + 15))
-                            )(([[sym("fx*"), 2, sum_list(pairs(pairs, 0, lo_hi, k, None))]] if (lo_hi >= 0) else None))
-                    )(((al_div(k, 2) - 1) if al_truthy(even_k) else al_div((k - 1), 2)))
-            )(((lambda m: [[sym("fx*"), asym(m), asym(m)]])(al_div(k, 2)) if al_truthy(even_k) else None))
-    )(al_bool(al_num_eq((k % 2), 0))))
-    coeffs = (lambda self, k, acc: (acc if (k < 0) else self(self, (k - 1), cons(coeff(k), acc))))
-    return [sym("let*"), loads(loads, 14, None), cons(sym("fp-reduce"), coeffs(coeffs, 14, None))]
+    coeffs = (lambda self, k, acc: (acc if (k < 0) else self(self, (k - 1), cons(sum_list(pairs(pairs, k, 0, None)), acc))))
+    return [sym("let*"), loads(loads, 9, None), cons(sym("fp-reduce"), coeffs(coeffs, 9, None))]
 
-# Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
+# Carry ten nonnegative limb sums once through every limb (folding 2^255 -> 19) and once more from limb 0 into
+# limb 1, then materialize one Field vector. Each limb ends within its width except limb 1, which may exceed
+# 2^25 by less than 2^13; with such inputs every product coefficient stays below 125*2^52 < 2^59, inside the
+# signed 61-bit fixnum range.
 # local
-def acr_tls__fp_reduce(v0: int, v1: int, v2: int, v3: int, v4: int, v5: int, v6: int, v7: int, v8: int, v9: int, v10: int, v11: int, v12: int, v13: int, v14: int) -> Field:
-    return acr_tls__fp_reduce_passes(3)
+def acr_tls__fp_reduce(v0: int, v1: int, v2: int, v3: int, v4: int, v5: int, v6: int, v7: int, v8: int, v9: int) -> Field:
+    return acr_tls__fp_reduce_passes(1)
 
 # Add two field elements modulo p.
 # local
 def acr_tls__fp_add(a: Field, b: Field) -> Field:
     return acr_tls__fp_binop_reduce(fx_plus_, a, b)
 
-# Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
+# Subtract two field elements modulo p (adding 4p keeps every limb nonnegative).
 # local
 def acr_tls__fp_sub(a: Field, b: Field) -> Field:
-    return acr_tls__fp_binop_reduce(fx_, a, b)
+    return acr_tls__fp_sub_reduce(a, b)
 
-# Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
-# Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
+# Reduced schoolbook product of two reduced elements (see fp-reduce for the coefficient bound).
 # local
 def acr_tls__fp_mul(a: Field, b: Field) -> Field:
     return acr_tls__fp_mul_body(a, b)
@@ -259,11 +262,10 @@ def acr_tls__fp_scale(a: Field, k: int) -> Field:
 # local
 def acr_tls__fp_select(a: Field, b: Field, bit: int) -> Field:
     mask = al_wrap((-bit))
-    r: Annotated[list[int], 15] = acr_tls__fp_select_limbs(a, b, mask)
+    r: Annotated[list[int], 10] = acr_tls__fp_select_limbs(a, b, mask)
     return r
 
-# Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
-# The access pattern is fixed and the coefficient bound matches fp-mul.
+# Square in radix 2^25.5 with a fixed access pattern; the coefficient bound matches fp-mul.
 # local
 def acr_tls__fp_square(a: Field) -> Field:
     return acr_tls__fp_square_body(a)
@@ -332,7 +334,7 @@ def acr_tls__x25519_scalarmult(k: str, u: str) -> str:
     if ((not al_num_eq(al_len(k), 32)) or (not al_num_eq(al_len(u), 32))):
         raise RuntimeError("X25519 requires 32-byte inputs")
     else:
-        coord = fp_load(u, 0, ([0] * 15))
+        coord = fp_load(u)
         return acr_tls__x25519_ladder(x25519_clamp_scalar(k), coord, 254, fp_small(1), fp_small(0), coord, fp_small(1), 0)
 
 # X25519 base-point multiplication (u = 9).
@@ -1183,24 +1185,24 @@ def acr_tls__ed_point_double(p: list[Field]) -> list[Field]:
 
 # Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
 # local
-def acr_tls__ed_table_fill(tbl: Annotated[list[int], 960], p: list[Field], prev: list[Field], j: int) -> Annotated[list[int], 960]:
+def acr_tls__ed_table_fill(tbl: Annotated[list[int], 640], p: list[Field], prev: list[Field], j: int) -> Annotated[list[int], 640]:
     if al_num_eq(j, 16):
         return tbl
     else:
         cur = (acr_tls__ed_point_double(p) if al_num_eq(j, 2) else acr_tls__ed_point_add(prev, p))
-        tbl_2: Annotated[list[int], 960] = ed_table_store(tbl, cur, al_wrap((j * 60)), 0)
+        tbl_2: Annotated[list[int], 640] = ed_table_store(tbl, cur, al_wrap((j * 40)), 0)
         return acr_tls__ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
 
-# Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
+# Precompute [0]P..[15]P as one 640-limb table for the radix-16 fixed-window multiplication.
 # local
-def acr_tls__ed_table(p: list[Field]) -> Annotated[list[int], 960]:
-    tbl: Annotated[list[int], 960] = ed_table_store(([0] * 960), ed_identity(), 0, 0)
-    tbl_2: Annotated[list[int], 960] = ed_table_store(tbl, p, 60, 0)
+def acr_tls__ed_table(p: list[Field]) -> Annotated[list[int], 640]:
+    tbl: Annotated[list[int], 640] = ed_table_store(([0] * 640), ed_identity(), 0, 0)
+    tbl_2: Annotated[list[int], 640] = ed_table_store(tbl, p, 40, 0)
     return acr_tls__ed_table_fill(tbl_2, p, p, 2)
 
 # Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
 # local
-def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 960], secret: bool, w: int, acc: list[Field]) -> list[Field]:
+def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 640], secret: bool, w: int, acc: list[Field]) -> list[Field]:
     if (w < 0):
         return acc
     else:
@@ -1210,7 +1212,7 @@ def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 960], secret:
 
 # Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
 # local
-def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 960], secret: bool) -> list[Field]:
+def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 640], secret: bool) -> list[Field]:
     return acr_tls__ed_window_loop(scalar, tbl, secret, 63, ed_identity())
 
 # The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
@@ -1253,7 +1255,7 @@ def acr_tls__ed_encode_point(pt: list[Field]) -> str:
 # local
 def acr_tls__ed_decode_point(s: str) -> P:
     raw_y = (al_sub(s, 0, 31) + bytes_byte((al_at(s, 31) & 127)))
-    y = fp_load(raw_y, 0, ([0] * 15))
+    y = fp_load(raw_y)
     x_sign = (al_at(s, 31) & 128)
     if (not al_equal(raw_y, fp_to_bytes(y))):
         result = None
@@ -1284,24 +1286,30 @@ def acr_tls__ed25519_pubkey(seed: str) -> str:
     a = head(expanded)
     return acr_tls__ed_encode_point(acr_tls__ed_scalarmult(a, acr_tls__ed_table(acr_tls__ed_b()), True))
 
-# Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
-# share one base-point table and use the masked fixed-window lookup, so no table read depends on a key bit.
+# Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
 def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
     if (not al_num_eq(al_len(seed), 32)):
         raise RuntimeError("Ed25519 requires a 32-byte seed")
     else:
-        expanded = ed_expand_secret(seed)
-        a = head(expanded)
-        prefix = tail(expanded)
-        btbl = acr_tls__ed_table(acr_tls__ed_b())
-        pub = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(a, btbl, True))
-        r_hash = acr_tls__sha512((prefix + msg))
-        r_sc = ed_hash_to_scalar(r_hash)
-        r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(r_sc, btbl, True))
-        k_hash = acr_tls__sha512((r_enc + pub + msg))
-        k = ed_hash_to_scalar(k_hash)
-        sv = decimal_to_le32(str(((al_int(le32_decimal(r_sc)) + (al_int(le32_decimal(k)) * al_int(le32_decimal(a)))) % 7237005577332262213973186563042994240857116359379907606001950938285454250989)))
-        return (r_enc + sv)
+        return acr_tls__ed_sign_core(seed, None, msg)
+
+# Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
+# (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
+# table and the masked fixed-window lookup, so no table read depends on a key bit.
+# local
+def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
+    expanded = ed_expand_secret(seed)
+    a = head(expanded)
+    prefix = tail(expanded)
+    btbl = acr_tls__ed_table(acr_tls__ed_b())
+    pub_2 = (acr_tls__ed_encode_point(acr_tls__ed_scalarmult(a, btbl, True)) if (pub is None) else pub)
+    r_hash = acr_tls__sha512((prefix + msg))
+    r_sc = ed_hash_to_scalar(r_hash)
+    r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(r_sc, btbl, True))
+    k_hash = acr_tls__sha512((r_enc + pub_2 + msg))
+    k = ed_hash_to_scalar(k_hash)
+    sv = decimal_to_le32(str(((al_int(le32_decimal(r_sc)) + (al_int(le32_decimal(k)) * al_int(le32_decimal(a)))) % 7237005577332262213973186563042994240857116359379907606001950938285454250989)))
+    return (r_enc + sv)
 
 # Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
 # local
@@ -1724,7 +1732,7 @@ def acr_tls__tls_aes_alpn_self_check() -> bool:
 # local
 def acr_tls__tls_build_cv(key: str, kind: str, th: str, client: bool) -> str | None:
     ctx = tls_cv_context(th, client)
-    sig = (acr_tls__ecdsa_p256_sign(key, ctx) if al_eq(kind, sym("p256")) else (acr_tls__ed25519_sign(key, ctx) if al_num_eq(al_len(key), 32) else None))
+    sig = (acr_tls__ecdsa_p256_sign(key, ctx) if al_eq(kind, sym("p256")) else (acr_tls__ed25519_sign(key, ctx) if al_num_eq(al_len(key), 32) else (acr_tls__ed_sign_core(al_sub(key, 0, 32), al_sub(key, 32, 64), ctx) if al_num_eq(al_len(key), 64) else None)))
     if (sig is None):
         return None
     else:
@@ -2240,13 +2248,23 @@ def acr_tls__acr_tls_server_cfg_opts(cert_der: str, key: str, opts: dict[str, st
     else:
         return acr_tls__make_tlsservercfg(
             [cert_der],
-            key,
+            ((key + acr_tls__ed25519_pubkey(key)) if al_eq(kind, sym("ed25519")) else key),
             kind,
             tls_alpn_csv(alpn_s, 0, None),
             roots,
             required,
             pref
         )
+
+# A server key is a 32-byte Ed25519 seed or P-256 scalar, or an Ed25519 seed followed by its public key as
+# acr-tls-server-cfg-opts stores it, so each handshake signs with one scalar multiplication.
+# local
+def acr_tls__tls_server_key_ok(cfg: AcrTls__TLSServerCfg) -> bool:
+    n = al_len(acr_tls__tlsservercfg_key(cfg))
+    return (
+        al_bool(al_num_eq(n, 32)) or
+        (al_bool(al_num_eq(n, 64)) and al_eq(acr_tls__tlsservercfg_key_kind(cfg), sym("ed25519")))
+    )
 
 # Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
 # accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
@@ -2291,7 +2309,7 @@ def acr_tls__tls_server_hs(fd: int, cfg: AcrTls__TLSServerCfg, deadline: int) ->
     if ((rec is None) or
         (not al_equal(al_at(rec, 1), "")) or
         (al_len(tls_build_cert(acr_tls__tlsservercfg_chain(cfg))) > 262144) or
-        (not al_num_eq(al_len(acr_tls__tlsservercfg_key(cfg)), 32))):
+        (not al_truthy(acr_tls__tls_server_key_ok(cfg)))):
         return tls_abort(fd)
     else:
         ch = al_at(rec, 0)

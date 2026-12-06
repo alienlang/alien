@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 1 structs | 0 effectful]
+// [Alien pure view (rust) | 65 fns, 1 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -18,7 +18,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_grpc_codec {
-    // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len
+    // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
     use acr_h2 as h2;
 
@@ -786,6 +786,100 @@ pub mod acr_grpc_codec {
             acc
         } else {
             chunks_len(tail(xs), al_wrap((acc + head(xs).len())))
+        }
+    }
+
+    /// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
+    pub fn header_frames(sid: i64, block: String, off: i64, max_frame: i64, es: bool, first: bool, acc: Vec<String>) -> String {
+        let n = block.len();
+        let take = imin(al_wrap((n - off)), max_frame);
+        let last = (al_wrap((off + take)) >= n);
+        let flags = ((if (al_truthy(&(first)) && al_truthy(&(es))) { 1 } else { 0 }) | (if al_truthy(&(last)) { 4 } else { 0 }));
+        let frame = h2::acr_h2_encode_frame(
+            (if al_truthy(&(first)) { 1 } else { 9 }),
+            flags,
+            sid,
+            (&block[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        );
+        let acc1 = cons(frame, acc);
+        if al_truthy(&(last)) {
+            bytes_concat(reverse(acc1))
+        } else {
+            header_frames(sid, block, al_wrap((off + take)), max_frame, es, None, acc1)
+        }
+    }
+
+    /// Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+    /// metadata (the same rules as client metadata).
+    pub fn status_pairs(status: i64, message: String, md: HashMap<String, String>) -> Vec<(String, String)> {
+        let base = if (message.len() == 0) {
+            vec![cons("grpc-status", status.to_string())]
+        } else {
+            vec![cons("grpc-status", status.to_string()), cons("grpc-message", grpc_pct_encode(message))]
+        };
+        append(base, md_to_wire(md, map_keys(md), None))
+    }
+
+    /// Initial response header pairs for a gRPC response.
+    pub fn resp_pairs() -> Vec<(String, String)> {
+        vec![
+            cons(":status", "200"),
+            cons("content-type", "application/grpc"),
+            cons("grpc-accept-encoding", "identity")
+        ]
+    }
+
+    /// Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+    /// and validated custom metadata.
+    pub fn call_headers(md: HashMap<String, String>, timeout_ms: i64) -> HashMap<String, String> {
+        let base = HashMap::from([
+            ("content-type", "application/grpc"),
+            ("te", "trailers"),
+            ("user-agent", "alien-grpc/1.0")
+        ]);
+        let b1 = if (timeout_ms > 0) {
+            map_put(base, "grpc-timeout", grpc_format_timeout(timeout_ms))
+        } else {
+            base
+        };
+        pairs_to_map(md_to_wire(md, map_keys(md), None), b1)
+    }
+
+    /// Parse a grpc-status value: a decimal code, or -1 when malformed.
+    pub fn parse_status(s: String) -> i64 {
+        if ((s.len() == 0) || (s.len() > 2)) {
+            -1
+        } else {
+            let v = parse_digits(s, 0, s.len(), 0);
+            if (v > 16) {
+                -1
+            } else {
+                v
+            }
+        }
+    }
+
+    /// Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+    // local
+    fn path_ok_loop(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else if al_truthy(&({
+            let c = al_at(s, i);
+            ((c >= 33) && (c <= 126))
+        })) {
+            path_ok_loop(s, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+
+    /// True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+    pub fn grpc_path_ok(path: String) -> bool {
+        if (path.len() > 0) {
+            (if (al_at(path, 0) == 47) { path_ok_loop(path, 0, path.len()) } else { None })
+        } else {
+            None
         }
     }
 
