@@ -932,19 +932,19 @@ func gsNormOpts(o GrpcServerOpts) GrpcServerOpts {
 	)
 }
 
-// Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
-// cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
+// Consume an h2 TLS state through the one-shot handoff. On ALPN mismatch, close only if it is still live.
 // !caps: (!io !actors !try)
 func grpcH2TlsTransport(conn tls.Tlsconnection) *h2.H2transport {
-	if (alEqual(tls.acrTlsAlpn(conn), "h2") && (!alTruthy(tls.acrTlsUpdateOwed(conn)))) {
-		return alHead(gt.tlsSplit(conn))
-	} else {
-		_ = conn
-		if false {
-			net.acrTcpClose(fd)
+	if alEqual(tls.acrTlsAlpn(conn), "h2") {
+		sp := gt.tlsSplit(conn)
+		if (sp == nil) {
 			return nil
+		} else {
+			return alHead(sp)
 		}
-		panic("non-exhaustive")
+	} else {
+		tls.acrTlsClose(conn)
+		return nil
 	}
 }
 
@@ -960,13 +960,17 @@ func tlsLink(conn *tls.Tlsconnection) *GrpcTlsLink {
 		return nil
 	} else {
 		sp := gt.tlsSplit(conn)
-		return makeGrpctlslink(
-			alHead(sp),
-			alTail(sp),
-			tls.acrTlsCipher(conn),
-			tls.acrTlsAlpn(conn),
-			tls.acrTlsPeerCert(conn),
-		)
+		if (sp == nil) {
+			return nil
+		} else {
+			return makeGrpctlslink(
+				alHead(sp),
+				alTail(sp),
+				tls.acrTlsCipher(conn),
+				tls.acrTlsAlpn(conn),
+				tls.acrTlsPeerCert(conn),
+			)
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 94 fns, 4 structs | 10 effectful]
+// [Alien pure view (ts) | 111 fns, 4 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,8 +73,12 @@ import * as acr_tls_asn1 from "./acr_tls_asn1";
 
 import * as acr_tls_psk from "./acr_tls_psk";
 
+import * as res from "./result";
+
+import * as kem from "./exp/crypto_mlkem";
+
 export namespace acr_tls_msg {
-  // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths
+  // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
 
   /** Format a decimal length or HTTP status on the wire. */
   export function numberToString(n: bigint): string {
@@ -97,7 +101,8 @@ export namespace acr_tls_msg {
 
   /**
    * Client handshake profile: SNI, optional Ed25519 pin, CA bundle and whether it is enforced, offered
-   * suites in preference order, offered ALPN protocols, and the optional mTLS chain and signing key.
+   * suites in preference order, offered ALPN protocols, the optional mTLS chain and signing key, the key
+   * exchange groups to offer shares for (preference order), and the explicit unauthenticated opt-in.
    */
   export interface TLSClientCfg {
     readonly sni: string;
@@ -109,13 +114,16 @@ export namespace acr_tls_msg {
     readonly certChain: readonly string[];
     readonly key: string;
     readonly keyKind: string;
+    readonly groups: readonly bigint[];
+    readonly insecure: boolean;
   }
 
   /**
-   * Parsed ClientHello: X25519 share ("" asks for a retry), legacy session ID, supported offered suites in
-   * client order, offered ALPN protocols, and the raw signature_algorithms extension.
+   * Parsed ClientHello: X25519 share ("" when absent), legacy session ID, supported offered suites in
+   * client order, offered ALPN protocols, the raw signature_algorithms extension, the X25519MLKEM768 share
+   * ("" when absent) and the supported_groups vector.
    */
-  export type TLSHello = [string, string, readonly bigint[], readonly string[], string];
+  export type TLSHello = [string, string, readonly bigint[], readonly string[], string, string, string];
 
   /** One reassembled handshake message, unconsumed data, and the next record sequence number. */
   export type TLSHandshake = [string, string, Word64];
@@ -395,17 +403,40 @@ export namespace acr_tls_msg {
     }
   }
 
+  /** KeyShareEntry vector body for (group . key_exchange) shares in order. */
+  // local
+  function tlsShareEntries(shares: readonly [bigint, string][], acc: readonly string[]): string {
+    if ((shares === null)) {
+      return bytesConcat(reverse(acc));
+    } else {
+      const e = head(shares);
+      return tlsShareEntries(tail(shares), cons((bytesU16Be(head(e)) + bytesU16Be(al_len(tail(e))) + tail(e)), acc));
+    }
+  }
+
+  /** Group identifiers of shares, in order. */
+  // local
+  function tlsShareGroups(shares: readonly [bigint, string][], acc: readonly bigint[]): readonly bigint[] {
+    if ((shares === null)) {
+      return reverse(acc);
+    } else {
+      return tlsShareGroups(tail(shares), cons(head(head(shares)), acc));
+    }
+  }
+
   /**
-   * Build ClientHello offering ciphers in preference order and ALPN names, omitting RFC 6066 SNI for
+   * Build ClientHello offering ciphers in preference order, one key share per offered group (supported_groups
+   * lists exactly those groups, so a server never needs a retry) and ALPN names, omitting RFC 6066 SNI for
    * empty or IP-literal hosts.
    */
-  export function tlsBuildClientHello(random: string, pubKey: string, sniHost: string, cipherIds: readonly bigint[], alpn: readonly string[]): string {
+  export function tlsBuildClientHello(random: string, shares: readonly [bigint, string][], sniHost: string, cipherIds: readonly bigint[], alpn: readonly string[]): string {
     const ciphers = (bytesU16Be(al_wrap((2n * al_len(cipherIds)))) + tlsU16List(cipherIds, null));
     const comp = (bytesByte(1n) + bytesByte(0n));
     const extVer = (bytesU16Be(43n) + bytesU16Be(3n) + bytesByte(2n) + bytesByte(3n) + bytesByte(4n));
-    const extGrp = (bytesU16Be(10n) + bytesU16Be(4n) + bytesU16Be(2n) + bytesU16Be(29n));
+    const gids = tlsU16List(tlsShareGroups(shares, null), null);
+    const extGrp = (bytesU16Be(10n) + bytesU16Be(al_wrap((2n + al_len(gids)))) + bytesU16Be(al_len(gids)) + gids);
     const extSig = (bytesU16Be(13n) + bytesU16Be(8n) + bytesU16Be(6n) + bytesByte(8n) + bytesByte(7n) + bytesByte(4n) + bytesByte(3n) + bytesByte(8n) + bytesByte(4n));
-    const ke = (bytesU16Be(29n) + bytesU16Be(32n) + pubKey);
+    const ke = tlsShareEntries(shares, null);
     const extKs = (bytesU16Be(51n) + bytesU16Be(al_wrap((2n + al_len(ke)))) + bytesU16Be(al_len(ke)) + ke);
     const extSni = (
       ((al_len(sniHost) === 0n) || al_truthy(hostnameIpLiteral(sniHost)))
@@ -420,19 +451,19 @@ export namespace acr_tls_msg {
     return (bytesByte(1n) + bytesU24Be(al_len(chBody)) + chBody);
   }
 
-  /** Build ServerHello selecting cipher and optional pre_shared_key index (psk-idx < 0 omits extension 41). */
-  export function tlsBuildServerHelloPsk(random: string, pubKey: string, sessionId: string, cipher: bigint, pskIdx: bigint): string {
+  /** Build ServerHello selecting cipher, group/share and optional pre_shared_key index (psk-idx < 0 omits ext 41). */
+  export function tlsBuildServerHelloPsk(random: string, group: bigint, share: string, sessionId: string, cipher: bigint, pskIdx: bigint): string {
     const extVer = (bytesU16Be(43n) + bytesU16Be(2n) + bytesByte(3n) + bytesByte(4n));
-    const extKs = (bytesU16Be(51n) + bytesU16Be(36n) + bytesU16Be(29n) + bytesU16Be(32n) + pubKey);
+    const extKs = (bytesU16Be(51n) + bytesU16Be(al_wrap((4n + al_len(share)))) + bytesU16Be(group) + bytesU16Be(al_len(share)) + share);
     const extPsk = ((pskIdx < 0n) ? "" : (bytesU16Be(41n) + bytesU16Be(2n) + bytesU16Be(pskIdx)));
     const exts = (extVer + extKs + extPsk);
     const shBody = (bytesByte(3n) + bytesByte(3n) + random + bytesByte(al_len(sessionId)) + sessionId + bytesU16Be(cipher) + bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
     return (bytesByte(2n) + bytesU24Be(al_len(shBody)) + shBody);
   }
 
-  /** Build ServerHello selecting cipher (full handshake without pre_shared_key). */
-  export function tlsBuildServerHello(random: string, pubKey: string, sessionId: string, cipher: bigint): string {
-    return tlsBuildServerHelloPsk(random, pubKey, sessionId, cipher, -1n);
+  /** Build ServerHello selecting cipher and answering with this server's share for group (no PSK). */
+  export function tlsBuildServerHello(random: string, group: bigint, share: string, sessionId: string, cipher: bigint): string {
+    return tlsBuildServerHelloPsk(random, group, share, sessionId, cipher, -1n);
   }
 
   /** Parse a vector of TLS extensions into a duplicate-free map of its raw contents. */
@@ -493,25 +524,30 @@ export namespace acr_tls_msg {
   }
 
   /**
-   * Select a correctly sized X25519 share only after validating the entire key_share vector.
-   * A well-formed vector without an X25519 entry yields "", which the server answers with HelloRetryRequest.
+   * Select correctly sized X25519 (32 B) and X25519MLKEM768 (1216 B) shares, as (x25519 . hybrid) with ""
+   * for an absent one, only after validating the entire key_share vector; a duplicate group, an empty entry
+   * or a wrongly sized known share rejects the hello. Missing shares lead to HelloRetryRequest.
    */
   // local
-  function tlsChShare(s: string, off: bigint, pub: string, seen: ReadonlyMap<bigint, boolean>): string | null {
+  function tlsChShare(s: string, off: bigint, xs: string, hs: string, seen: ReadonlyMap<bigint, boolean>): [string, string] | null {
     const end = al_len(s);
     const start = al_wrap((off + 4n));
     if ((off === end)) {
-      return pub;
+      return cons(xs, hs);
     } else if ((start > end)) {
       return null;
     } else {
       const group = u16BeAt(s, off);
       const n = u16BeAt(s, al_wrap((off + 2n)));
       const next = al_wrap((start + n));
-      if (((next > end) || (n === 0n) || seen.has(group) || ((group === 29n) && (!(n === 32n))))) {
+      if (((next > end) ||
+        (n === 0n) ||
+        seen.has(group) ||
+        ((group === 29n) && (!(n === 32n))) ||
+        ((group === 4588n) && (!(n === 1216n))))) {
         return null;
       } else {
-        return tlsChShare(s, next, ((group === 29n) ? al_sub(s, start, next) : pub), mapPut(seen, group, true));
+        return tlsChShare(s, next, ((group === 29n) ? al_sub(s, start, next) : xs), ((group === 4588n) ? al_sub(s, start, next) : hs), mapPut(seen, group, true));
       }
     }
   }
@@ -537,8 +573,8 @@ export namespace acr_tls_msg {
   }
 
   /**
-   * Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
-   * The share is "" when X25519 is offered in supported_groups without a key share (retry needed).
+   * Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID. supported_groups must
+   * list X25519 or X25519MLKEM768; a share is "" when its group has no key share (the server may retry).
    * A present but malformed ALPN extension, or a signature_algorithms list that is not a well-formed
    * vector, rejects the hello; the caller checks the offered schemes against its key.
    */
@@ -565,7 +601,8 @@ export namespace acr_tls_msg {
           const ext = tlsExtAt(ch, al_wrap((cm + 2n)));
           if (((ext === null) ||
             (!(al_truthy(tlsIdOffered(al_map_get_or(ext, 43n, ""), 1n, 772n)))) ||
-            (!(al_truthy(tlsIdOffered(al_map_get_or(ext, 10n, ""), 2n, 29n)))) ||
+            (!(al_truthy(tlsIdOffered(al_map_get_or(ext, 10n, ""), 2n, 29n)) ||
+              al_truthy(tlsIdOffered(al_map_get_or(ext, 10n, ""), 2n, 4588n)))) ||
             (!(al_truthy(tlsSigalgsOk(al_map_get_or(ext, 13n, ""))))) ||
             (!(al_truthy(tlsChPskValid(ch, ext)))))) {
             return null;
@@ -573,14 +610,14 @@ export namespace acr_tls_msg {
             const shares = al_map_get_or(ext, 51n, "");
             const pub = (
               ((al_len(shares) >= 2n) && (u16BeAt(shares, 0n) === al_wrap((al_len(shares) - 2n))))
-                ? tlsChShare(shares, 2n, "", new Map())
+                ? tlsChShare(shares, 2n, "", "", new Map())
                 : null
             );
             const alpn = (ext.has(16n) ? tlsAlpnParse(ext.get(16n)) : null);
             if (((pub === null) || (ext.has(16n) && (alpn === null)))) {
               return null;
             } else {
-              return [pub, al_sub(ch, 39n, off), suites, alpn, ext.get(13n)];
+              return [head(pub), al_sub(ch, 39n, off), suites, alpn, ext.get(13n), tail(pub), ext.get(10n)];
             }
           }
         }
@@ -648,12 +685,12 @@ export namespace acr_tls_msg {
   }
 
   /**
-   * Build a HelloRetryRequest (RFC 8446 4.1.4) that selects X25519 and echoes the legacy session ID.
+   * Build a HelloRetryRequest (RFC 8446 4.1.4) that selects group and echoes the legacy session ID.
    * Its random is the fixed SHA-256("HelloRetryRequest") value that marks a retry.
    * The suite is the one the ServerHello will repeat.
    */
-  export function tlsBuildHrr(sessionId: string, cipher: bigint): string {
-    const exts = (bytesU16Be(43n) + bytesU16Be(2n) + bytesU16Be(772n) + bytesU16Be(51n) + bytesU16Be(2n) + bytesU16Be(29n));
+  export function tlsBuildHrr(sessionId: string, cipher: bigint, group: bigint): string {
+    const exts = (bytesU16Be(43n) + bytesU16Be(2n) + bytesU16Be(772n) + bytesU16Be(51n) + bytesU16Be(2n) + bytesU16Be(group));
     const body = (bytesU16Be(771n) + tlsHrrRandom() + bytesByte(al_len(sessionId)) + sessionId + bytesU16Be(cipher) + bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
     return (bytesByte(2n) + bytesU24Be(al_len(body)) + body);
   }
@@ -733,10 +770,10 @@ export namespace acr_tls_msg {
   }
 
   /**
-   * Require the offered TLS version, one of the offered suites, group, and valid random; when psk-offered is
-   * true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite server-share psk-selected).
+   * Require the offered TLS version, one of the offered suites and groups, and valid random; when psk-offered is
+   * true, also accept pre_shared_key (41) selecting identity 0. Returns #(suite group server-share psk-selected).
    */
-  export function tlsParseServerHelloPsk(sh: string, offered: readonly bigint[], pskOffered: boolean): [bigint, string, boolean] | null {
+  export function tlsParseServerHelloPsk(sh: string, offered: readonly bigint[], groups: readonly bigint[], pskOffered: boolean): [bigint, bigint, string, boolean] | null {
     if (((al_len(sh) < 44n) ||
       (!(u16BeAt(sh, 4n) === 771n)) ||
       (!(al_at(sh, 38n) === 0n)) ||
@@ -758,11 +795,16 @@ export namespace acr_tls_msg {
         );
         const fullOk = (al_bool((!al_truthy(hasPsk))) && al_bool((n === 2n)));
         const share = al_map_get_or(ext, 51n, "");
+        const sn = al_len(share);
+        const group = ((sn >= 4n) ? u16BeAt(share, 0n) : 0n);
+        const want = ((group === 29n) ? 32n : 1120n);
         if (((al_truthy(pskOk) || al_truthy(fullOk)) &&
-          (al_len(share) === 36n) &&
-          (u16BeAt(share, 0n) === 29n) &&
-          (u16BeAt(share, 2n) === 32n))) {
-          return [u16BeAt(sh, 39n), al_sub(share, 4n, 36n), pskOk];
+          (sn >= 4n) &&
+          al_truthy(i64Member(group, groups)) &&
+          ((group === 29n) || (group === 4588n)) &&
+          (u16BeAt(share, 2n) === want) &&
+          (sn === al_wrap((4n + want))))) {
+          return [u16BeAt(sh, 39n), group, al_sub(share, 4n, sn), pskOk];
         } else {
           return null;
         }
@@ -770,16 +812,13 @@ export namespace acr_tls_msg {
     }
   }
 
-  /**
-   * Require the offered TLS version, one of the offered suites, group, and valid random; this client sent
-   * an empty legacy session ID. Returns (cons suite server-share).
-   */
-  export function tlsParseServerHello(sh: string, offered: readonly bigint[]): [bigint, string] | null {
-    const r = tlsParseServerHelloPsk(sh, offered, null);
+  /** Require the offered TLS version, one of the offered suites and groups, and valid random (no PSK). */
+  export function tlsParseServerHello(sh: string, offered: readonly bigint[], groups: readonly bigint[]): [bigint, bigint, string] | null {
+    const r = tlsParseServerHelloPsk(sh, offered, groups, null);
     if ((r === null)) {
       return null;
     } else {
-      return cons(al_at(r, 0n), al_at(r, 1n));
+      return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n)];
     }
   }
 
@@ -797,7 +836,7 @@ export namespace acr_tls_msg {
     const h2Body = al_sub(h2, 4n, al_len(h2));
     const two = tlsAlpnExt(["h2", "http/1.1"]);
     const twoBody = al_sub(two, 4n, al_len(two));
-    const sh = tlsBuildServerHello(zeroBytes(32n), zeroBytes(32n), "", 4865n);
+    const sh = tlsBuildServerHello(zeroBytes(32n), 29n, zeroBytes(32n), "", 4865n);
     const cr = tlsBuildCertRequest();
     return (
       al_equal(tlsEeAlpn(new Map(), null), "")
@@ -814,18 +853,22 @@ export namespace acr_tls_msg {
                             ? (
                               (tlsEeAlpn(new Map([[5n, ""]]), null) === null)
                                 ? (
-                                  (!(tlsParseServerHello(sh, [4867n, 4865n]) === null))
+                                  (!(tlsParseServerHello(sh, [4867n, 4865n], [29n]) === null))
                                     ? (
-                                      (tlsParseServerHello(sh, [4867n]) === null)
+                                      (tlsParseServerHello(sh, [4867n], [29n]) === null)
                                         ? (
-                                          al_equal(tlsParseCertRequest(cr), al_sub(cr, 11n, al_len(cr)))
+                                          (tlsParseServerHello(sh, [4867n, 4865n], [4588n]) === null)
                                             ? (
-                                              (tlsParseCertRequest((al_sub(cr, 0n, 4n) + bytesByte(1n) + al_sub(cr, 5n, al_len(cr)))) === null)
+                                              al_equal(tlsParseCertRequest(cr), al_sub(cr, 11n, al_len(cr)))
                                                 ? (
-                                                  (tlsParseCertRequest((bytesByte(13n) + bytesU24Be(3n) + bytesByte(0n) + bytesU16Be(0n))) === null)
+                                                  (tlsParseCertRequest((al_sub(cr, 0n, 4n) + bytesByte(1n) + al_sub(cr, 5n, al_len(cr)))) === null)
                                                     ? (
-                                                      al_truthy(tlsEmptyCertMsg(tlsBuildCert(null)))
-                                                        ? al_bool((!al_truthy(tlsEmptyCertMsg(tlsBuildCert(["x"])))))
+                                                      (tlsParseCertRequest((bytesByte(13n) + bytesU24Be(3n) + bytesByte(0n) + bytesU16Be(0n))) === null)
+                                                        ? (
+                                                          al_truthy(tlsEmptyCertMsg(tlsBuildCert(null)))
+                                                            ? al_bool((!al_truthy(tlsEmptyCertMsg(tlsBuildCert(["x"])))))
+                                                            : null
+                                                        )
                                                         : null
                                                     )
                                                     : null
@@ -917,7 +960,19 @@ export namespace acr_tls_msg {
 
   /** Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate. */
   export function tlsClientCfg(sni: string, pin: string, caPem: string, requireCa: boolean): TLSClientCfg {
-    return makeTlsclientcfg(sni, pin, caPem, requireCa, [4867n, 4865n], null, null, "", sym("none"));
+    return makeTlsclientcfg(
+      sni,
+      pin,
+      caPem,
+      requireCa,
+      [4867n, 4865n],
+      null,
+      null,
+      "",
+      sym("none"),
+      [29n],
+      null
+    );
   }
 
   /** Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits. */
@@ -968,6 +1023,237 @@ export namespace acr_tls_msg {
       return 4867n;
     } else {
       return -1n;
+    }
+  }
+
+  /** TLS 1.3 NamedGroup x25519 (RFC 8446 4.2.7). */
+  export function tlsGroupX25519(): bigint {
+    return 29n;
+  }
+
+  /** TLS 1.3 NamedGroup X25519MLKEM768 (0x11EC, draft-ietf-tls-ecdhe-mlkem): ML-KEM-768 then X25519. */
+  export function tlsGroupHybrid(): bigint {
+    return 4588n;
+  }
+
+  /** Parse one comma-separated group name list from off ("x25519", "x25519mlkem768", case-insensitive) into ids. */
+  // local
+  function tlsGroupsCsv(s: string, off: bigint, acc: readonly bigint[]): readonly bigint[] | null {
+    const comma = bytesFindByte(s, off, 44n);
+    const stop = ((comma < 0n) ? al_len(s) : comma);
+    const name = bytesAsciiDowncase(al_sub(s, off, stop));
+    const id = (al_equal(name, "x25519") ? 29n : (al_equal(name, "x25519mlkem768") ? 4588n : 0n));
+    if (((id === 0n) || al_truthy(i64Member(id, acc)))) {
+      return null;
+    } else if ((comma < 0n)) {
+      return reverse(cons(id, acc));
+    } else {
+      return tlsGroupsCsv(s, al_wrap((comma + 1n)), cons(id, acc));
+    }
+  }
+
+  /** Key exchange groups option in preference order: "" keeps default; nil for an unknown, empty or repeated name. */
+  export function tlsGroupsOpt(s: string, default_: readonly bigint[]): readonly bigint[] | null {
+    if (al_equal(s, "")) {
+      return default_;
+    } else {
+      return tlsGroupsCsv(s, 0n, null);
+    }
+  }
+
+  /**
+   * X25519MLKEM768 client share ek (1184 B) || X25519 public key (32 B) from a 64-byte ML-KEM seed and the X25519
+   * scalar; nil when either input is malformed.
+   */
+  export function tlsKemClientShare(seed: string, xSk: string): string | null {
+    const __xar_m = kem.x25519Mlkem768ClientShare(seed, xSk);
+    if (false) {
+      return share;
+    }
+    if (false) {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Server side of X25519MLKEM768: (ct (1088 B) || X25519 public key . ss_mlkem768 || ss_x25519), or nil for a
+   * malformed or non-canonical client ek or an all-zero X25519 secret.
+   */
+  export function tlsKemServerEncaps(share: string, m: string, xSk: string): [string, string] | null {
+    const __xar_m = kem.x25519Mlkem768ServerEncaps(share, m, xSk);
+    if (false) {
+      return cons(kem.kemencCt(enc), kem.kemencSs(enc));
+    }
+    if (false) {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Client side of X25519MLKEM768: the 64-byte combined secret from the 1120-byte server share, or nil for a
+   * wrongly sized share or an all-zero X25519 secret (a bad ciphertext yields FO implicit rejection instead).
+   */
+  export function tlsKemClientDecaps(seed: string, xSk: string, share: string): string | null {
+    const __xar_m = kem.x25519Mlkem768ClientDecaps(seed, xSk, share);
+    if (false) {
+      return ss;
+    }
+    if (false) {
+      return null;
+    }
+    return null;
+  }
+
+  /** Saturate the 64-bit record count at the largest supported budget, avoiding fixnum overflow. */
+  export function tlsSeqCount(seq: Word64): bigint {
+    if ((word64Hi(seq) >= 16n)) {
+      return 68719476736n;
+    } else {
+      return al_wrap((al_wrap((word64Hi(seq) * 4294967296n)) + word64Lo(seq)));
+    }
+  }
+
+  /** Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions. */
+  export function tlsRecordLimit(keyLen: bigint, _rx: boolean): bigint {
+    if ((keyLen === 16n)) {
+      return 8388608n;
+    } else {
+      return 68719476736n;
+    }
+  }
+
+  /** Group option parsing, record budgets and one X25519MLKEM768 handshake share round trip with fixed seeds. */
+  export function tlsKexSelfCheck(): boolean {
+    const seed = ("alien-kex-seed" + zeroBytes(50n));
+    const cx = (bytesByte(7n) + zeroBytes(31n));
+    const sx = (bytesByte(9n) + zeroBytes(31n));
+    const m = (bytesByte(3n) + zeroBytes(31n));
+    const share = tlsKemClientShare(seed, cx);
+    const enc = ((share === null) ? null : tlsKemServerEncaps(share, m, sx));
+    const ss = ((enc === null) ? null : tlsKemClientDecaps(seed, cx, head(enc)));
+    return (
+      al_equal(tlsGroupsOpt("", [29n]), [29n]) &&
+      (
+        al_equal(tlsGroupsOpt("X25519MLKEM768,x25519", null), [4588n, 29n]) &&
+        (
+          al_bool((tlsGroupsOpt("x25519,x25519", null) === null)) &&
+          (
+            al_bool((tlsGroupsOpt("x25519,", null) === null)) &&
+            (
+              al_bool((tlsGroupsOpt("secp256r1", null) === null)) &&
+              (
+                al_bool((tlsRecordLimit(16n, null) === 8388608n)) &&
+                (
+                  al_bool((tlsRecordLimit(32n, null) === 68719476736n)) &&
+                  (
+                    al_bool((tlsRecordLimit(16n, true) === 8388608n)) &&
+                    (
+                      al_bool((tlsRecordLimit(32n, true) === 68719476736n)) &&
+                      (
+                        al_bool((tlsSeqCount(makeWord64(4294967295n, 4294967295n)) === 68719476736n)) &&
+                        (
+                          al_bool((tlsSeqCount(makeWord64(1n, 5n)) === 4294967301n)) &&
+                          (
+                            al_bool((!(share === null))) &&
+                            (
+                              al_bool((al_len(share) === 1216n)) &&
+                              (
+                                al_bool((!(enc === null))) &&
+                                (
+                                  al_bool((al_len(head(enc)) === 1120n)) &&
+                                  (
+                                    al_bool((al_len(tail(enc)) === 64n)) &&
+                                    (
+                                      al_equal(ss, tail(enc)) &&
+                                      (
+                                        al_bool((tlsKemServerEncaps(al_sub(share, 0n, 1215n), m, sx) === null)) &&
+                                        al_bool((tlsKemClientDecaps(seed, cx, al_sub(head(enc), 0n, 1119n)) === null))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+
+  /**
+   * Fail closed before connecting unless the server will be authenticated: a usable CA trust store with a valid
+   * identity (require-ca; the chain must then match it by RFC 6125 SAN DNS/IP rules), a 32-byte Ed25519 pin, or
+   * the explicit insecure opt-in of acr-tls-connect-insecure or 'insecure-skip-verify.
+   */
+  export function tlsClientTrustOk(cfg: TLSClientCfg): boolean {
+    if (al_truthy(tlsclientcfgRequireCa(cfg))) {
+      return (
+        al_truthy(httpsWireAtomP(tlsclientcfgSni(cfg)))
+          ? (
+            al_bool((!(al_equal(tlsclientcfgCaPem(cfg), "")))) &&
+            al_bool((!(x509ParseRoots(pemParseCerts(tlsclientcfgCaPem(cfg)), null) === null)))
+          )
+          : null
+      );
+    } else {
+      return ((al_len(tlsclientcfgPin(cfg)) === 32n) ? true : tlsclientcfgInsecure(cfg));
+    }
+  }
+
+  /** System CA bundle text from the conventional Debian-style or Red Hat-style path, or "" when neither is readable. */
+  /** @caps !fs-ro */
+  export function tlsSystemCaPem(): string {
+    if ((!(sysStat("/etc/ssl/certs/ca-certificates.crt") === null))) {
+      return readFile("/etc/ssl/certs/ca-certificates.crt");
+    } else if ((!(sysStat("/etc/pki/tls/certs/ca-bundle.crt") === null))) {
+      return readFile("/etc/pki/tls/certs/ca-bundle.crt");
+    } else {
+      return "";
+    }
+  }
+
+  /** The client's key share for group ("" when it sent none). */
+  export function tlsHelloShare(hello: TLSHello, group: bigint): string {
+    if ((group === tlsGroupHybrid())) {
+      return al_at(hello, 5n);
+    } else {
+      return al_at(hello, 0n);
+    }
+  }
+
+  /**
+   * First enabled group (server preference order) the client both lists in supported_groups and sent a share for,
+   * as (group . share); a share for an unlisted group is never used (RFC 8446 4.2.8).
+   */
+  export function tlsGroupWithShare(hello: TLSHello, groups: readonly bigint[]): [bigint, string] | null {
+    if ((groups === null)) {
+      return null;
+    } else if (((!(al_equal(tlsHelloShare(hello, head(groups)), ""))) &&
+      al_truthy(tlsIdOffered(al_at(hello, 6n), 2n, head(groups))))) {
+      return cons(head(groups), tlsHelloShare(hello, head(groups)));
+    } else {
+      return tlsGroupWithShare(hello, tail(groups));
+    }
+  }
+
+  /** First enabled group listed in the client's supported_groups, as (group . "") asking for HelloRetryRequest. */
+  export function tlsGroupSupported(hello: TLSHello, groups: readonly bigint[]): [bigint, string] | null {
+    if ((groups === null)) {
+      return null;
+    } else if (al_truthy(tlsIdOffered(al_at(hello, 6n), 2n, head(groups)))) {
+      return cons(head(groups), "");
+    } else {
+      return tlsGroupSupported(hello, tail(groups));
     }
   }
 

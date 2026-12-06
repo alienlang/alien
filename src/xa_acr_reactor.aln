@@ -894,6 +894,7 @@
     (list "rt_acr_tcp_read_core" (list "val" "val" "val" "i64") (list "val"))
     (list "rt_acr_tcp_rbuf" nil (list "i64"))
     (list "rt_acr_tcp_write" (list "val" "val" "val") (list "val"))
+    (list "rt_acr_tcp_owner_cas" (list "val" "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_sendfile" (list "val" "val" "val") (list "val"))
     (list "rt_acr_xfer_live" (list "i64" "i64") (list "i64"))
     (list "rt_acr_xfer_deadline" (list "i64") (list "i64"))
