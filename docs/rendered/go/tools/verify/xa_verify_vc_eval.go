@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2154,7 +2154,7 @@ func xanVcCaseOneKey(k any, sv any, sk any, sts any, macc any, facc any) any {
 				alCons(xanStAddEqInt(st, xanLinAdd(xanLinVar(sv), xanLinConst((0 - k)))), macc),
 				alCons(xanStAddLe(st, xanLinAdd(xanLinVarC(sv, -1), xanLinConst((k + 1)))), alCons(xanStAddLe(st, xanLinAdd(xanLinVar(sv), xanLinConst((1 + (0 - k))))), facc)),
 			)
-		} else if (symbolp(k) && alEq(xanT12SymView(sk), alSym("sym"))) {
+		} else if (symbolp(k) && alEq(xanT12SymView(xanStripUtd(sk)), alSym("sym"))) {
 			lr := xanStLit(st, k, alSym("sym"))
 			return xanVcCaseOneKey(
 				k,
@@ -2427,7 +2427,18 @@ func xanVcEvalAdtCtor(cname any, brs any, genv any, expK any, acc any) any {
 						ar := xanStApp(st, alCat("ctor:", alStr(cname)), alCons(alSym("ctor"), cname), aids, rk)
 						cid := alHead(ar)
 						return xanLetOk(
-							(cchk(func() any { if alEq(xanStMode(st), alSym("off")) { return xanVcContractGuardCheck(aks, alTail(fkr), gs, cname) }; return alCons(true, nil) }()))(
+							(_ul(
+								xanT14UtdInvArgs(
+									aks,
+									aids,
+									st,
+									alTail(fkr),
+									xanGeSmap(genv),
+									xanGeDmap(genv),
+									alCat("constructor ", alStr(cname)),
+								),
+							))(
+								cchk(func() any { if alEq(xanStMode(st), alSym("off")) { return xanVcContractGuardCheck(aks, alTail(fkr), gs, cname) }; return alCons(true, nil) }()),
 								se(func() any { if alTruthy(xanAnyUtdP(aks)) { return xanStEvent(alTail(ar), alSym("ctor"), []any{cid}) }; return alCons(true, alTail(ar)) }()),
 								brng(
 									xanVcGuardIntArgs(
@@ -2437,11 +2448,11 @@ func xanVcEvalAdtCtor(cname any, brs any, genv any, expK any, acc any) any {
 										gs,
 										xanFxMin(),
 										xanFxMax(),
-										xanStAddIntFacts(se, aids, aks),
+										xanT12AddUtdFacts(xanStAddIntFacts(se, aids, aks), aids, aks),
 										alCat("ADT ", alStr(cname), " i64 field fix61"),
 									),
 								),
-								finv(xanT12ProveFieldInvs(fspecs, aids, aks, brng, genv, alStr(cname))),
+								finv(xanT12ProveFieldInvsIn(fspecs, tpBind, aids, aks, brng, genv, alStr(cname))),
 							),
 							func() any {
 								sr := xanStSizeof(finv, cid)
@@ -2577,7 +2588,18 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 							gs := xanFieldGuards(fspecs, tps, nil)
 							ar := xanStApp(st, alCat("smake:", alStr(sn)), alCons(alSym("smake"), sn), aids, rk)
 							return xanLetOk(
-								(cchk(func() any { if alEq(xanStMode(st), alSym("off")) { return xanVcContractGuardCheck(aks, alTail(fkr), gs, alCat("make-", alStr(sn))) }; return alCons(true, nil) }()))(
+								(_ul(
+									xanT14UtdInvArgs(
+										aks,
+										aids,
+										st,
+										alTail(fkr),
+										xanGeSmap(genv),
+										xanGeDmap(genv),
+										alCat("make-", alStr(sn)),
+									),
+								))(
+									cchk(func() any { if alEq(xanStMode(st), alSym("off")) { return xanVcContractGuardCheck(aks, alTail(fkr), gs, alCat("make-", alStr(sn))) }; return alCons(true, nil) }()),
 									se(func() any { if alTruthy(xanAnyUtdP(aks)) { return xanStEvent(alTail(ar), alSym("make"), []any{alHead(ar)}) }; return alCons(true, alTail(ar)) }()),
 									brng(
 										xanVcGuardIntArgs(
@@ -2620,7 +2642,9 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 							(!alTruthy(xanBoolOrOptBoolP(fk))) &&
 							(!alTruthy(xanOptKindP(fk))) &&
 							(!alTruthy(xanUnionKindP(fk))) &&
-							(!alTruthy(xanTupleKindP(fk))))
+							(!alTruthy(xanTupleKindP(fk))) &&
+							(!(alTruthy(xanUtdP(nth(0, aks))) &&
+								alTruthy(xanT12KindHasInvP(fk, xanGeSmap(genv), xanGeDmap(genv))))))
 						fieldGuarded := xanFieldTypeGuardedP(fty, tps)
 						rk := func() any { if (alTruthy(checked) && (!alTruthy(inContract))) { return fk }; return xanUtdKind(fk) }()
 						ar := xanStApp(
@@ -2677,83 +2701,115 @@ func xanVcEvalStructOp(sinfo any, brs any, genv any, expK any, acc any) any {
 				}
 			}
 		} else if alEq(kind, alSym("with")) {
-			if (!(xanProperListLen(aids) == 2)) {
-				return xanErrCat("Struct updater expects 2 args for ", alStr(sn))
-			} else {
-				sk := xanStripUtd(nth(0, aks))
-				sid := nth(0, aids)
-				vid := nth(1, aids)
-				vk := nth(1, aks)
-				fidx := alAt(sinfo, 3)
-				fty := alAt(sinfo, 4)
-				if (!(pairp(sk) && alEq(alHead(sk), alSym("struct")) && alEq(alHead(alTail(sk)), sn))) {
-					return xanErrCat("Struct updater type mismatch for ", alStr(sn))
-				} else {
-					tpBind := xanBindTparams(tps, alTail(alTail(sk)), map[any]any{})
-					fk := xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind)
-					fg := xanFieldTypeGuardedP(fty, tps)
-					if ((fk == nil) || (!(alTruthy(xanKindGuardCompatP(vk, fk, true))))) {
-						return xanErrCat("Struct updater value type mismatch for ", alStr(sn))
-					} else {
-						return xanLetOk(
-							(cchk(
-								func() any {
-									if alEq(xanStMode(st), alSym("off")) {
-										return xanVcContractGuardCheck(
-											[]any{nth(0, aks), vk},
-											[]any{sk, fk},
-											[]any{true, fg},
-											alCat(stringDowncase(alStr(sn)), "-with-", alStr(alHead(nth(fidx, fspecs)))),
-										)
-									} else {
-										return alCons(true, nil)
-									}
-								}(),
-							))(
-								se(func() any { if (alTruthy(xanUtdP(nth(0, aks))) || alTruthy(xanUtdP(vk))) { return xanStEvent(st, alCons(alSym("with"), alCat(alStr(sn), ":", alStr(fidx))), []any{sid, vid}) }; return alCons(true, st) }()),
-								brng(
-									xanVcGuardIntArgs(
-										[]any{vid},
-										[]any{vk},
-										[]any{fk},
-										[]any{fg},
-										intLo,
-										intHi,
-										se,
-										alCat(alStr(sn), "-with i64", func() any { if alTruthy(isRaw) { return " raw64" }; return " fix61" }()),
-									),
-								),
-								finv(
-									xanT12ProveFieldInvs(
-										[]any{nth(fidx, fspecs)},
-										[]any{vid},
-										[]any{vk},
-										brng,
-										genv,
-										alCat(stringDowncase(alStr(sn)), "-with-", alStr(alHead(nth(fidx, fspecs)))),
-									),
-								),
-								fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0, finv, genv, nil)),
-							),
-							func() any {
-								fids := alHead(fr)
-								s1 := alTail(fr)
-								rk2 := func() any { if alTruthy(xanUtdP(nth(0, aks))) { return xanUtdKind(sk) }; return sk }()
-								ar := xanStApp(s1, alCat("smake:", alStr(sn)), alCons(alSym("smake"), sn), fids, sk)
-								return xanVcEvalStructOp(
-									sinfo,
-									alTail(brs),
-									genv,
-									expK,
-									alCons([]any{alHead(ar), rk2, alTail(ar)}, acc),
-								)
-							}(),
-						)
-					}
-				}
-			}
+			return xanVcEvalStructWith(
+				sinfo,
+				brs,
+				genv,
+				expK,
+				acc,
+				aids,
+				aks,
+				st,
+				sn,
+				tps,
+				fspecs,
+				isRaw,
+				intLo,
+				intHi,
+			)
 		} else {
 			return alCons(nil, "Unknown struct op")
+		}
+	}
+}
+
+// Symbolically evaluates one `S-with-f` updater branch for `xan-vc-eval-struct-op`, lowering it to `make-S` over the
+// projected fields so every accessor keeps working.
+func xanVcEvalStructWith(sinfo any, brs any, genv any, expK any, acc any, aids any, aks any, st any, sn any, tps any, fspecs any, isRaw any, intLo any, intHi any) any {
+	if (!(xanProperListLen(aids) == 2)) {
+		return xanErrCat("Struct updater expects 2 args for ", alStr(sn))
+	} else {
+		sk := xanStripUtd(nth(0, aks))
+		sid := nth(0, aids)
+		vid := nth(1, aids)
+		vk := nth(1, aks)
+		fidx := alAt(sinfo, 3)
+		fty := alAt(sinfo, 4)
+		if (!(pairp(sk) && alEq(alHead(sk), alSym("struct")) && alEq(alHead(alTail(sk)), sn))) {
+			return xanErrCat("Struct updater type mismatch for ", alStr(sn))
+		} else {
+			tpBind := xanBindTparams(tps, alTail(alTail(sk)), map[any]any{})
+			fk := xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind)
+			fg := xanFieldTypeGuardedP(fty, tps)
+			if ((fk == nil) || (!(alTruthy(xanKindGuardCompatP(vk, fk, true))))) {
+				return xanErrCat("Struct updater value type mismatch for ", alStr(sn))
+			} else {
+				return xanLetOk(
+					(_ul(
+						xanT14UtdInvArgs(
+							[]any{vk},
+							[]any{vid},
+							st,
+							[]any{fk},
+							xanGeSmap(genv),
+							xanGeDmap(genv),
+							alCat(alStr(sn), "-with"),
+						),
+					))(
+						cchk(
+							func() any {
+								if alEq(xanStMode(st), alSym("off")) {
+									return xanVcContractGuardCheck(
+										[]any{nth(0, aks), vk},
+										[]any{sk, fk},
+										[]any{true, fg},
+										alCat(stringDowncase(alStr(sn)), "-with-", alStr(alHead(nth(fidx, fspecs)))),
+									)
+								} else {
+									return alCons(true, nil)
+								}
+							}(),
+						),
+						se(func() any { if (alTruthy(xanUtdP(nth(0, aks))) || alTruthy(xanUtdP(vk))) { return xanStEvent(st, alCons(alSym("with"), alCat(alStr(sn), ":", alStr(fidx))), []any{sid, vid}) }; return alCons(true, st) }()),
+						brng(
+							xanVcGuardIntArgs(
+								[]any{vid},
+								[]any{vk},
+								[]any{fk},
+								[]any{fg},
+								intLo,
+								intHi,
+								se,
+								alCat(alStr(sn), "-with i64", func() any { if alTruthy(isRaw) { return " raw64" }; return " fix61" }()),
+							),
+						),
+						finv(
+							xanT12ProveFieldInvs(
+								[]any{nth(fidx, fspecs)},
+								[]any{vid},
+								[]any{vk},
+								brng,
+								genv,
+								alCat(stringDowncase(alStr(sn)), "-with-", alStr(alHead(nth(fidx, fspecs)))),
+							),
+						),
+						fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0, finv, genv, nil)),
+					),
+					func() any {
+						fids := alHead(fr)
+						s1 := alTail(fr)
+						rk2 := func() any { if alTruthy(xanUtdP(nth(0, aks))) { return xanUtdKind(sk) }; return sk }()
+						ar := xanStApp(s1, alCat("smake:", alStr(sn)), alCons(alSym("smake"), sn), fids, sk)
+						return xanVcEvalStructOp(
+							sinfo,
+							alTail(brs),
+							genv,
+							expK,
+							alCons([]any{alHead(ar), rk2, alTail(ar)}, acc),
+						)
+					}(),
+				)
+			}
 		}
 	}
 }
@@ -2823,6 +2879,8 @@ func xanVcInstFnSig(sig any, aks any, expK any, smap any, dmap any, fname any) a
 				tr := xanResolveTpArgs(fnTps, xanT12BindLengthTps(ptypes, retTy, fnTps, alTail(ur1)), nil)
 				if (alHead(tr) == nil) {
 					return xanErrCat("Cannot infer type parameters in call to ", alStr(fname))
+				} else if alTruthy(xanT12KindsHaveRefP(alTail(tr))) {
+					return xanErrCat("Cannot instantiate polymorphic function with refined type argument: ", alStr(fname))
 				} else {
 					tpBind := xanBindTparams(fnTps, alTail(tr), map[any]any{})
 					pkr := xanTypedParamKindsIn(ptypes, smap, dmap, tpBind, nil)
@@ -2899,8 +2957,19 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 				outK := func() any { if (alTruthy(inContract) && (!alTruthy(xanValuesKindP(resK)))) { return xanUtdKind(resK) }; return resK }()
 				return xanLetOk(
 					(tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(
+						_ul(
+							xanT14UtdInvArgs(
+								aks,
+								aids,
+								st0,
+								pkinds,
+								xanGeSmap(genv),
+								xanGeDmap(genv),
+								alCat("call to ", alStr(fname)),
+							),
+						),
 						cchk(func() any { if alTruthy(inContract) { return xanVcContractGuardCheck(aks, pkinds, xanSigParamGuardedP(sig), fname) }; return alCons(true, nil) }()),
-						stA(
+						stA0(
 							xanVcGuardIntArgs(
 								aids,
 								aks,
@@ -2912,6 +2981,7 @@ func xanVcEvalFnCall(fname any, brs any, genv any, expK any, acc any) any {
 								alCat("call to ", alStr(fname), " i64 arg fix61"),
 							),
 						),
+						stA(func() any { if (instTpBind == nil) { return alCons(true, stA0) }; return xanT12ProveSymsetArgs(aids, aks, pkinds, stA0, gCall, fname) }()),
 					),
 					func() any {
 						cenv := xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, map[any]any{})

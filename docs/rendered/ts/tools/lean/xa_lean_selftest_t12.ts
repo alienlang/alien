@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 5 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 12 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -367,6 +367,200 @@ function xalStFinishT12(leanBin: unknown, tmpDir: unknown, prep: unknown, resMap
         al_truthy(pass)
           ? ("exit=0 sorry=0 warnings=0 theorems=" + al_str(thms) + " defuns=" + al_str(dcnt) + " rejected=" + al_str(rejCnt) + " kernel_refuted=" + al_str(xalProperListLen(xalStT12KernelNegs())))
           : ("rc=" + al_str(rc) + " warn_ok=" + (al_truthy(noWarn) ? "t" : "nil") + " has_model=" + (al_truthy(hasModel) ? "t" : "nil") + " no_false_key=" + (al_truthy(noFalseKey) ? "t" : "nil") + " kernel_refuted=" + (al_truthy(kernOk) ? "t" : "nil") + " err=" + err + " out=" + out)
+      )
+    );
+  }
+}
+
+/**
+ * Shared declarations of the Wave-T14 programs: a refined alias, a closed symbol union, a refined
+ * string alias, and a generic two-variant result type.
+ */
+// local
+function xalStT14Prelude(): string {
+  return ("(type Port (i64 p (and (>= p 1) (<= p 65535))))\n" + "(type Verb (or 'get 'post))\n" + "(data (Result a e) (Good (val a)) (Bad (err e)))\n" + "(def verb-code ((v Verb)) -> i64 (case v ((get) 1) ((post) 2)))\n");
+}
+
+/**
+ * The Wave-T14 positive program: refined-alias, inline, string and symbol-union payloads, wildcard,
+ * nested, generic, constructor-built and module-qualified binders, all proved from the ADT model.
+ */
+// local
+function xalStT14PosSrc(): string {
+  return (xalStT14Prelude() + "(type NE (str s (> (string-length s) 0)))\n" + "(data Res (Err (v Verb)))\n" + "(def rc ((r Res)) -> i64 (match r ((Err v) (verb-code v))))\n" + "(data Ep (Tcp (port Port)) (No))\n" + "(def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))\n" + "(def plret ((e Ep)) -> Port (match e ((Tcp p) p) ((No) 80)))\n" + "(def plw ((e Ep)) -> i64 (ensures (>= result 0)) (match e ((Tcp _) 1) ((No) 0)))\n" + "(data Iv (R (lo i64) (hi (i64 h (>= h 0)))))\n" + "(def ivm ((v Iv)) -> i64 (ensures (>= result 0)) (match v ((R a b) b)))\n" + "(data Span (SpanRange (lo Port) (hi Port)))\n" + "(def plo ((s Span)) -> i64 (ensures (>= result 1)) (match s ((SpanRange lo hi) lo)))\n" + "(data Wrapped (Wrap (inner Span)))\n" + "(def nested-port ((w Wrapped)) -> i64 (ensures (>= result 1)) (match w ((Wrap (SpanRange _ p)) p)))\n" + "(def mkw ((a Port) (b Port)) -> Wrapped (Wrap (SpanRange a b)))\n" + "(def usemk () -> i64 (ensures (>= result 1)) (match (mkw 80 443) ((Wrap (SpanRange a _)) a)))\n" + "(data Hst (Host (hn NE)))\n" + "(def hl ((x Hst)) -> i64 (ensures (>= result 1)) (match x ((Host h) (string-length h))))\n" + "(def generic-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))\n" + "(def generic-verb ((r (Result i64 Verb))) -> i64 (match r ((Good _) 2) ((Bad v) (verb-code v))))\n" + "(def make-generic ((p Port)) -> (Result Port str) (Good p))\n" + "(def rebuild ((e Ep)) -> (Result Port str) (match e ((Tcp p) (Good p)) ((No) (Bad \"none\"))))\n" + "(def epeq ((a Ep) (b Ep)) -> i64 (if (equal a b) 1 0))\n" + "(module t14m (export MCap MYes MNo inside)\n" + "  (type InPort (i64 p (>= p 1)))\n" + "  (data MCap (MYes (port InPort)) (MNo))\n" + "  (def inside ((r MCap)) -> i64 (ensures (>= result 1)) (match r ((MYes p) p) ((MNo) 1))))\n" + "(module t14n (import t14m) (export outside)\n" + "  (def outside ((r t14m/MCap)) -> i64 (ensures (>= result 1))\n" + "    (match r ((t14m/MYes p) p) ((t14m/MNo) 1))))\n");
+}
+
+/**
+ * Wave-T14 programs that must FAIL CLOSED at extraction: a forged proof marker, an untyped
+ * scrutinee, a forged value cast from `any`, an untyped caller, a refined container element, the unextracted
+ * construction paths (C1 top-level calls, C2 untyped or effectful forgery), and the merge-review triggers
+ * (tparam-shadowed symbol union, generic constructors, refined structs and calls at top level, `:after`, `vec-set`).
+ */
+// local
+function xalStT14ExtractNegs(): readonly string[] {
+  const pre = xalStT14Prelude();
+  const ep = "(data Ep (Tcp (port Port)) (No)) (def pl ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))";
+  const gp = "(def generic-port ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))";
+  return [
+    (pre + gp + " (generic-port (Good (- 0 5)))"),
+    (pre + ep + " (pl (Tcp (- 0 5)))"),
+    (pre + ep + " (Tcp (- 0 5))"),
+    (pre + ep + " (def- forge () (Tcp (- 0 5))) (def use () -> i64 (ensures (>= result 1)) (pl (forge)))"),
+    (pre + ep + " (def- forge () (Tcp (- 0 5))) (pl (forge))"),
+    (pre + ep + " (def- forge () !io (pl (Tcp (- 0 5))))"),
+    (pre + "(struct S (r (Result Port str))) (def- mk () (make-S (Good (- 0 5))))"),
+    (pre + "(struct S (r (Result Port str)))" + " (def g ((s S)) -> i64 (ensures (>= result 1)) (match (S-r s) ((Good p) p) ((Bad _) 1)))" + " (g (make-S (Good (- 0 5))))"),
+    "(type a (or 'get 'post)) (data (G a) (Mk (v a))) (def use ((g (G sym))) -> i64 (ensures (<= result 2)) (match g ((Mk v) (case v ((get) 1) ((post) 2) (else 99)))))",
+    (pre + gp + " (def mkbad () -> (Result Port str) (let ((v (vec (- 0 5)))) (Good (vec-ref v 0))))"),
+    (pre + gp + " (def (wrap a) ((x a)) -> (Result a str) (Good x)) (def mkbad () -> (Result Port str) (wrap (- 0 5)))"),
+    (pre + gp + " (def- forge () (Good (- 0 5)))"),
+    (pre + gp + " (Good (- 0 5))"),
+    (pre + "(struct Box (port Port)) (def get-p ((b Box)) -> i64 (ensures (>= result 1)) (Box-port b)) (get-p (make-Box (- 0 5)))"),
+    (pre + "(struct Box (port Port)) (def ok-box () -> Box (make-Box 80))" + " (def get-p ((b Box)) -> i64 (ensures (>= result 1)) (Box-port b)) (get-p (Box-with-port (ok-box) (- 0 5)))"),
+    (pre + "(def pq ((p Port)) -> i64 (ensures (>= result 1)) p) (pq (- 0 5))"),
+    (pre + ep + " (def main () -> i64 (!io !actors) (recv-match ('never 0) ((:after (progn (print (pl (Tcp (- 0 5)))) 0)) 0)))"),
+    (pre + ep + " (def- tamper (e) (vec-set e 1 (- 0 5)))"),
+    (pre + "(def pick ((v (vec (Result Port str)))) -> (Result Port str) (vec-ref v 0))"),
+    "(data D (A (x (__xat_match_field i64 q (>= q 1))))) (def f ((d D)) -> i64 (ensures (>= result 1)) (match d ((A x) x)))",
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def f ((e any)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) (_ 1)))"),
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def- cast ((v any)) -> Ep v)" + " (def f ((x any)) -> i64 (ensures (>= result 1)) (match (cast x) ((Tcp p) p) ((No) 1)))"),
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def g ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))" + " (def- cast ((v any)) -> Ep v) (def f ((x any)) -> i64 (g (cast x)))"),
+    (pre + "(def f ((v (vec Port))) -> i64 (ensures (>= result 1)) (vec-ref v 0))"),
+    (pre + "(def g ((r (Result Port str))) -> i64 (ensures (>= result 1)) (match r ((Good p) p) ((Bad _) 1)))" + " (def h ((x any)) -> i64 (g x))")
+  ];
+}
+
+/**
+ * Wave-T14 programs that must extract and then be REFUTED by the live kernel: a binder proves
+ * exactly its own variant's invariant, never another variant's, a plain field's or a shadow's.
+ */
+// local
+function xalStT14KernelNegs(): readonly string[] {
+  const pre = xalStT14Prelude();
+  return [
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def wrong ((e Ep)) -> i64 (ensures (>= result 99999)) (match e ((Tcp p) p) ((No) 1)))"),
+    "(data Ep (Tcp (port i64)) (No)) (def wrong ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) p) ((No) 1)))",
+    (pre + "(data D (A (x Port)) (B (x i64))) (def wrong ((d D)) -> i64 (ensures (>= result 1)) (match d ((B x) x) ((A x) x)))"),
+    (pre + "(data D (A (x Port)) (B (x i64))) (def wrong ((d D)) -> i64 (ensures (>= result 1)) (match d ((or (A x) (B x)) x)))"),
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def wrong ((e Ep)) -> i64 (ensures (>= result 1)) (match e ((Tcp p) (let ((p (- 0 5))) p)) ((No) 1)))"),
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def wrong ((a i64)) -> Ep (Tcp a))"),
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def wrong ((e Ep)) -> Port (match e ((Tcp p) (- p 1)) ((No) 80)))"),
+    (pre + "(def wrong ((r (Result i64 str))) -> i64 (ensures (>= result 1)) (match r ((Good v) v) ((Bad _) 1)))"),
+    (pre + "(def wrong ((p i64)) -> (Result Port str) (Good p))"),
+    (pre + "(def wrong ((r (Result i64 Verb))) -> i64 (ensures (>= result 2)) (match r ((Good _) 2) ((Bad v) (verb-code v))))"),
+    (pre + "(data Res (Err (v Verb))) (def wrong () -> Res (Err 'delete))"),
+    (pre + "(data Ep (Tcp (port Port)) (No)) (def wrong () -> Ep (let ((e (Tcp (- 0 5)))) e))"),
+    (pre + "(struct S (r (Result Port str))) (def wrong () -> S (make-S (Good (- 0 5))))"),
+    "(type a (i64 p (>= p 100))) (data (G a) (Mk (v a))) (def wrong ((g (G i64))) -> i64 (ensures (>= result 100)) (match g ((Mk v) v)))",
+    "(data Iv (R (lo i64) (hi (i64 h (>= h 0))))) (def wrong ((v Iv)) -> i64 (ensures (>= result 0)) (match v ((R a b) a)))"
+  ];
+}
+
+/** The extracted model must show the proof-carrying representation and every expected theorem. */
+// local
+function xalStT14ModelP(leanCode: string): boolean {
+  return xalListAllP(
+    ((s) => {
+      return xalStrContainsP(leanCode, s);
+    }),
+    [
+      "(Subtype (α := Int) (fun __xal_var_p => (__xal_var_p ≥ 1 ∧ __xal_var_p ≤ 65535)))",
+      "(Subtype (α := AVal)",
+      "_h_t14__xal_var_p⟩",
+      "def rc_typed",
+      "theorem pl_spec",
+      "theorem plret_spec",
+      "theorem plw_spec",
+      "theorem ivm_spec",
+      "theorem plo_spec",
+      "theorem nested_port_spec",
+      "theorem mkw_spec",
+      "theorem usemk_spec",
+      "theorem hl_spec",
+      "theorem generic_port_spec",
+      "def generic_verb_typed",
+      "def make_generic_typed",
+      "def rebuild_typed",
+      "theorem t14m_inside_spec",
+      "theorem t14n_outside_spec"
+    ]
+  );
+}
+
+/** Prepares the Wave-T14 suite: the positive file, the fail-closed rejections and the kernel negatives. */
+// local
+/** @caps !fs */
+function xalStPrepT14(leanBin: unknown, tmpDir: unknown, usePre: unknown): unknown {
+  const negs = xalStT14ExtractNegs();
+  const pres = xalParseLisp(xalStT14PosSrc());
+  if ((xalStAllRejectedP(negs) === null)) {
+    return [sym("done"), null, "T14 negative extraction case was not rejected"];
+  } else if ((head(pres) === null)) {
+    return [sym("done"), null, tail(pres)];
+  } else if ((leanBin === null)) {
+    return [sym("skip")];
+  } else {
+    const [ok, leanCode, dcnt, _lcnt] = xalTranslateProgramOpts(tail(pres), "T14MatchTest", usePre);
+    if ((ok === null)) {
+      return [sym("done"), null, ("T14 positive suite failed to extract: " + leanCode)];
+    } else {
+      const p = (tmpDir + "/t14_match.lean");
+      const thms = xalStCountOcc(leanCode, "\ntheorem ", 0n, 0n);
+      const good = (
+        al_truthy(xalStT14ModelP(leanCode))
+          ? al_bool((!(al_truthy(xalStrContainsP(leanCode, "sorry")))))
+          : null
+      );
+      const nr = (() => {
+        writeFile(p, leanCode);
+        return xalStPrepNegBatches(xalStT14KernelNegs(), tmpDir, "T14Neg", 0n, null, null);
+      })();
+      return [
+        sym("run"),
+        cons(["t14_match", p], head(nr)),
+        [p, dcnt, xalProperListLen(negs), good, thms, tail(nr)]
+      ];
+    }
+  }
+}
+
+/**
+ * Checks the live Lean results for the Wave-T14 suite: 0 sorry, 0 warnings, standard axioms only,
+ * every fail-closed case rejected at extraction and every false claim refuted by the kernel.
+ */
+// local
+/** @caps (!io !exec) */
+function xalStFinishT14(leanBin: unknown, tmpDir: unknown, prep: unknown, resMap: unknown, usePre: unknown): unknown {
+  const tag = al_at(prep, 0n);
+  const name = "t14-match-binders-lean4";
+  if (al_eq(tag, sym("skip"))) {
+    return xalStSkip(name);
+  } else if (al_eq(tag, sym("done"))) {
+    return xalStReport(name, al_at(prep, 1n), al_at(prep, 2n));
+  } else {
+    const st = al_at(prep, 2n);
+    const ex = xalStGetLeanRes(leanBin, tmpDir, resMap, "t14_match", al_at(st, 0n), usePre);
+    const rc = nth(0n, ex);
+    const out = nth(1n, ex);
+    const err = nth(2n, ex);
+    const noWarn = xalStNoWarnP(out, err);
+    const kernOk = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, al_at(st, 5n), usePre);
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(al_at(st, 3n))
+            ? (al_truthy(xalStNoSorryAxP(out, err)) ? (al_truthy(noWarn) ? kernOk : null) : null)
+            : null
+        )
+        : null
+    );
+    return xalStReport(
+      name,
+      pass,
+      (
+        al_truthy(pass)
+          ? ("exit=0 sorry=0 warnings=0 theorems=" + al_str(al_at(st, 4n)) + " defuns=" + al_str(al_at(st, 1n)) + " rejected=" + al_str(al_at(st, 2n)) + " kernel_refuted=" + al_str(xalProperListLen(xalStT14KernelNegs())))
+          : ("rc=" + al_str(rc) + " warn_ok=" + (al_truthy(noWarn) ? "t" : "nil") + " model=" + (al_truthy(al_at(st, 3n)) ? "t" : "nil") + " kernel_refuted=" + (al_truthy(kernOk) ? "t" : "nil") + " err=" + err + " out=" + out)
       )
     );
   }

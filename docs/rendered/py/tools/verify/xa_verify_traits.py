@@ -3502,7 +3502,7 @@ def xan_verify_forms(raw_forms):
             lambda smap, dmap, vmap, defuns, fnmap, laws, tsigs, cg, sopmap, tmap, norm_amap:
                 xan_let_ok(
                     (_cv(xan_t12_check_call_vlens(defuns, fnmap)))(
-                        _ec(xan_t12_check_eff_ctors(defuns, sopmap, vmap)),
+                        _ec(xan_t12_check_eff_ctors_in(defuns, sopmap, vmap, smap, dmap, tsigs)),
                         vd(
                             xan_verify_all_defuns(
                                 defuns,

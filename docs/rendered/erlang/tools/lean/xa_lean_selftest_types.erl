@@ -2564,6 +2564,7 @@ xal_run_self_test_serial(LeanBin, TmpDir) ->
             K27 = xal_st_finish_t12(LeanBin, TmpDir, xal_st_prep_t12(LeanBin, TmpDir, UsePre), nil, UsePre),
             K28 = xal_st_native_prim_reject(),
             K29 = xal_st_finish_bytes(LeanBin, TmpDir, xal_st_prep_bytes(LeanBin, TmpDir, UsePre), nil, UsePre),
+            K30 = xal_st_finish_t14(LeanBin, TmpDir, xal_st_prep_t14(LeanBin, TmpDir, UsePre), nil, UsePre),
             case al_truthy(xal_st_callgraph_cycles()) of
                 true ->
                     case al_truthy(K1) of
@@ -2620,7 +2621,11 @@ xal_run_self_test_serial(LeanBin, TmpDir) ->
                                                                                                                                                                                                                                 true ->
                                                                                                                                                                                                                                     case al_truthy(K27) of
                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                            case al_truthy(K28) of true -> K29; false -> nil end;
+                                                                                                                                                                                                                                            case al_truthy(K28) of
+                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                    case al_truthy(K29) of true -> K30; false -> nil end;
+                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                 false -> nil
@@ -2728,6 +2733,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             P26 = xal_st_prep_t11_intnum(LeanBin, TmpDir, true),
             P27 = xal_st_prep_t12(LeanBin, TmpDir, true),
             P29 = xal_st_prep_bytes(LeanBin, TmpDir, true),
+            P30 = xal_st_prep_t14(LeanBin, TmpDir, true),
             Jobs = xal_st_collect_jobs(
                 [
                     P9,
@@ -2741,6 +2747,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
                     P22,
                     P26,
                     P27,
+                    P30,
                     P15,
                     P4,
                     P7,
@@ -2786,6 +2793,7 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
             K27 = xal_st_finish_t12(LeanBin, TmpDir, P27, ResMap, true),
             K28 = xal_st_native_prim_reject(),
             K29 = xal_st_finish_bytes(LeanBin, TmpDir, P29, ResMap, true),
+            K30 = xal_st_finish_t14(LeanBin, TmpDir, P30, ResMap, true),
             case al_truthy(xal_st_callgraph_cycles()) of
                 true ->
                     case al_truthy(K1) of
@@ -2842,7 +2850,11 @@ xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads) ->
                                                                                                                                                                                                                                 true ->
                                                                                                                                                                                                                                     case al_truthy(K27) of
                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                            case al_truthy(K28) of true -> K29; false -> nil end;
+                                                                                                                                                                                                                                            case al_truthy(K28) of
+                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                    case al_truthy(K29) of true -> K30; false -> nil end;
+                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                 false -> nil

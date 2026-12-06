@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 187 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1732,10 +1732,18 @@ func xanTmapEntry(tps any) any {
 	}
 }
 
-// Read the declared arity of a type name whose tmap entry may be a bare count or a (count . effect-flags) pair.
+// Encode a declared `data` type's arity and effect flags with a `'data` tag so type resolution can distinguish
+// generic ADTs from structs, containers and type aliases before `dmap` is built.
+func xanTmapEntryData(tps any) any {
+	return []any{alSym("data"), xanProperListLen(tps), xanTparamEpflags(tps)}
+}
+
+// Read the declared arity of a type name whose tmap entry may be a bare count, a pair, or a tagged data vector.
 func xanTmapArity(tmap any, tn any) any {
 	v := alGet(tmap, tn)
-	if pairp(v) {
+	if vecp(v) {
+		return alAt(v, 1)
+	} else if pairp(v) {
 		return alHead(v)
 	} else {
 		return v
@@ -1745,11 +1753,21 @@ func xanTmapArity(tmap any, tn any) any {
 // Read the positional effect-binder flags of a declared type name, or nil when it binds only value parameters.
 func xanTmapEpflags(tmap any, tn any) any {
 	v := alGet(tmap, tn)
-	if pairp(v) {
+	if vecp(v) {
+		return alAt(v, 2)
+	} else if pairp(v) {
 		return alTail(v)
 	} else {
 		return nil
 	}
+}
+
+// True when `tn` is registered in `tmap` as a declared `data` (ADT) type.
+func xanTmapDataP(tmap any, tn any) any {
+	return ((!(tmap == nil)) &&
+		alHas(tmap, tn) &&
+		vecp(alGet(tmap, tn)) &&
+		alEq(alAt(alGet(tmap, tn), 0), alSym("data")))
 }
 
 // Type variable one def-header parameter binds: a bare symbol, or the head of a Wave-T9C trait-constraint

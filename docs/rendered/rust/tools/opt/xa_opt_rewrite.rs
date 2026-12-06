@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -477,14 +477,14 @@ pub fn xao_opt_case_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: V
     }
 }
 
-/// Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
-/// is the kind the scrutinee forces on every variable the pattern binds.
+/// Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut` and
+/// `scrut-k` supply the scrutinee expression and kind used to taint pattern binders against declared ADT/struct fields.
 // local
-fn xao_opt_pattern_clause(cl: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, scrut_k: Val) -> Val {
+fn xao_opt_pattern_clause(cl: Val, scrut: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, scrut_k: Val) -> Val {
     let (pat, has_g, guard, body, wkw) = xao_split_match_clause(cl);
     let pvars = xao_collect_match_pat_vars(pat, None);
     let csh = xao_shadow_add_syms(pvars, shadow);
-    let civ = xao_intvars_bind_pat_vars(pvars, scrut_k, int_vars);
+    let civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, int_vars, epset);
     if al_truthy(&(has_g)) {
         let (og, _gs, ok1, chg1, gpc) = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset);
         let civ1 = xao_drop_setq_iv(guard, has_setq, civ);
@@ -516,7 +516,7 @@ fn xao_opt_timeout_clause(cl: Val, laws: Val, max_iters: i64, node_cap: i64, imp
 
 /// Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
 // local
-fn xao_opt_pattern_clauses(clauses: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, recv: bool, scrut_k: Val, acc: Val, certs: Val, all_ok: bool, any_chg: bool) -> Val {
+fn xao_opt_pattern_clauses(clauses: Val, scrut: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, recv: bool, scrut_k: Val, acc: Val, certs: Val, all_ok: bool, any_chg: bool) -> Val {
     if clauses.is_none() {
         (reverse(acc), all_ok, any_chg, vec![sym("opaque"), certs])
     } else {
@@ -524,19 +524,19 @@ fn xao_opt_pattern_clauses(clauses: Val, laws: Val, max_iters: i64, node_cap: i6
         let (out, ok, chg, local_certs) = (if (!(pairp(cl) && al_truthy(&(xao_proper_list_p(cl))))) { (cl, true, None, None) } else { (if (al_truthy(&(recv)) &&
     pairp(head(cl)) &&
     symbolp(head(head(cl))) &&
-    (string_downcase(head(head(cl)).to_string()) == ":after")) { xao_opt_timeout_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset) } else { (if pairp(tail(cl)) { xao_opt_pattern_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_k) } else { (cl, true, None, None) }) }) });
-        xao_opt_pattern_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, recv, scrut_k, cons(out, acc), xao_append_fast(local_certs, certs), (if al_truthy(&(all_ok)) { ok } else { None }), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
+    (string_downcase(head(head(cl)).to_string()) == ":after")) { xao_opt_timeout_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset) } else { (if pairp(tail(cl)) { xao_opt_pattern_clause(cl, scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_k) } else { (cl, true, None, None) }) }) });
+        xao_opt_pattern_clauses(tail(clauses), scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, recv, scrut_k, cons(out, acc), xao_append_fast(local_certs, certs), (if al_truthy(&(all_ok)) { ok } else { None }), (if al_truthy(&(any_chg)) { any_chg } else { chg }))
     }
 }
 
-/// Match patterns inherit the caller's scrutinee classification.
-pub fn xao_opt_match_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, scrut_k: Val, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
-    xao_opt_pattern_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, scrut_k, acc, certs, all_ok, any_chg)
+/// Match patterns inherit the caller's scrutinee expression and classification.
+pub fn xao_opt_match_clauses(clauses: Val, scrut: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, scrut_k: Val, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
+    xao_opt_pattern_clauses(clauses, scrut, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, scrut_k, acc, certs, all_ok, any_chg)
 }
 
-/// Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
+/// Actor messages may be any value including BigInts, and only receive allows an `:after` timeout clause.
 pub fn xao_opt_recv_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
-    xao_opt_pattern_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, true, sym("non-int"), acc, certs, all_ok, any_chg)
+    xao_opt_pattern_clauses(clauses, None, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, true, sym("num"), acc, certs, all_ok, any_chg)
 }
 
 /// Single-pass classification of a regular call's subexpressions:
@@ -633,14 +633,15 @@ pub fn xao_optimize_expr_rec_k(expr: Val, laws: Val, max_iters: Val, node_cap: V
             ((if al_truthy(&(anyc)) { cons(sym("case"), cons(oscrut, ocl)) } else { expr }), None, (if al_truthy(&(ok1)) { ok2 } else { None }), anyc, (if al_truthy(&(anyc)) { vec![sym("opaque"), vec![spc, cpc]] } else { None }))
         } else if (al_eq(hd, sym("match")) && (xao_proper_list_len(expr) >= 2)) {
             let (oscrut, ssteps, ok1, chg1, spc) = xao_optimize_expr_rec(head(tail(expr)), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset);
-            let scrut_k = xao_scrutinee_pvar_kind(
+            let scrut_k = xao_scrutinee_pvar_kind_ctx(
                 head(tail(expr)),
                 xao_expr_may_be_non_int_ctx_p(head(tail(expr)), shadow, int_vars, epset),
                 shadow,
-                int_vars
+                int_vars,
+                epset
             );
             let iv0 = xao_drop_setq_iv(head(tail(expr)), has_setq, int_vars);
-            let (ocl, ok2, chg2, cpc) = xao_opt_match_clauses(tail(tail(expr)), laws, max_iters, node_cap, impure_fns, shadow, iv0, has_setq, epset, scrut_k, None, None, true, None);
+            let (ocl, ok2, chg2, cpc) = xao_opt_match_clauses(tail(tail(expr)), head(tail(expr)), laws, max_iters, node_cap, impure_fns, shadow, iv0, has_setq, epset, scrut_k, None, None, true, None);
             let anyc = (if al_truthy(&(chg1)) { chg1 } else { chg2 });
             ((if al_truthy(&(anyc)) { cons(sym("match"), cons(oscrut, ocl)) } else { expr }), None, (if al_truthy(&(ok1)) { ok2 } else { None }), anyc, (if al_truthy(&(anyc)) { vec![sym("opaque"), vec![spc, cpc]] } else { None }))
         } else if (al_eq(hd, sym("recv-match")) && (xao_proper_list_len(expr) >= 1)) {
@@ -733,7 +734,7 @@ pub fn xao_opt_rec_lambda(expr: Val, laws: Val, max_iters: Val, node_cap: Val, i
         (expr, None, true, None, None)
     } else {
         let psh = xao_shadow_add_params(params, shadow);
-        let piv0 = xao_intvars_update_binder_params_al(params, int_vars, xao_tctx_aliases(epset));
+        let piv0 = xao_intvars_update_binder_params_al(params, int_vars, xao_tctx_caller_aliases(epset));
         let piv = xao_drop_setq_iv_list(body, has_setq, piv0);
         let (obody0, ok, chg0, certs0) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, epset, None, None, true, None);
         let hijack = if al_truthy(&(chg0)) {
@@ -1155,34 +1156,106 @@ fn xao_defun_decl_ret_type(f: Val) -> Val {
     }
 }
 
+/// Lowercased names of a type header's type parameters.
+// local
+fn xao_hdr_tparam_names(hdr: Val) -> Vec<String> {
+    xao_tparam_names_loop(xao_type_hdr_tparams(hdr), None)
+}
+
+/// Lowercases each type parameter name, reading a constrained `(tyvar Trait)` binder as its tyvar.
+// local
+fn xao_tparam_names_loop(tps: Vec<Val>, acc: Vec<String>) -> Vec<String> {
+    if (!pairp(tps)) {
+        acc
+    } else {
+        let tp = (if pairp(head(tps)) { head(head(tps)) } else { head(tps) });
+        xao_tparam_names_loop(tail(tps), (if symbolp(tp) { cons(string_downcase(tp.to_string()), acc) } else { acc }))
+    }
+}
+
+/// Result taint of one field read: an exact `int` for a raw all-`i64` struct slot, a fail-closed `num` for a field
+/// typed by a declaration type parameter (its instantiation is unknown at the call site), else the declared type's.
+// local
+fn xao_field_read_taint(fty: Val, tps: Vec<String>, raw: bool, aliases: Val) -> Val {
+    if al_truthy(&(raw)) {
+        sym("ret-exact-int")
+    } else if (symbolp(fty) &&
+        (!fty.is_none()) &&
+        (!(member(string_downcase(fty.to_string()), tps)).is_none())) {
+        sym("ret-num")
+    } else {
+        xao_decl_result_taint_kind_al(fty, aliases)
+    }
+}
+
 /// Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 /// The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
 // local
-fn xao_taints_fields(pfx: String, fields: Vec<Val>, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
+fn xao_taints_fields(pfx: String, fields: Vec<Val>, acc: XaoSymAnyMap, aliases: Val, tps: Vec<String>, raw: bool) -> XaoSymAnyMap {
     if fields.is_none() {
         acc
     } else {
         let fld = head(fields);
         if (!(pairp(fld) && symbolp(head(fld)) && pairp(tail(fld)))) {
-            xao_taints_fields(pfx, tail(fields), acc, aliases)
+            xao_taints_fields(pfx, tail(fields), acc, aliases, tps, raw)
         } else {
-            xao_taints_fields(pfx, tail(fields), xao_taints_put_sym(acc, string_to_symbol(concat(pfx, "-", head(fld).to_string())), xao_decl_result_taint_kind_al(head(tail(fld)), aliases)), aliases)
+            xao_taints_fields(pfx, tail(fields), xao_taints_put_sym(acc, string_to_symbol(concat(pfx, "-", head(fld).to_string())), xao_field_read_taint(head(tail(fld)), tps, raw, aliases)), aliases, tps, raw)
         }
     }
 }
 
 /// Record the field taints of every variant of an ADT declaration.
 // local
-fn xao_taints_data_variants(vs: Vec<Val>, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
+fn xao_taints_data_variants(vs: Vec<Val>, acc: XaoSymAnyMap, aliases: Val, tps: Vec<String>) -> XaoSymAnyMap {
     if vs.is_none() {
         acc
     } else {
         let v = head(vs);
         if (pairp(v) && symbolp(head(v)) && al_truthy(&(xao_proper_list_p(tail(v))))) {
-            xao_taints_data_variants(tail(vs), xao_taints_fields(head(v).to_string(), tail(v), acc, aliases), aliases)
+            xao_taints_data_variants(tail(vs), xao_taints_fields(head(v).to_string(), tail(v), acc, aliases, tps, None), aliases, tps)
         } else {
-            xao_taints_data_variants(tail(vs), acc, aliases)
+            xao_taints_data_variants(tail(vs), acc, aliases, tps)
         }
+    }
+}
+
+/// True for a struct the compiler stores with raw 64-bit `i64` slots (monomorphic, 1..6 fields, all `i64`).
+// local
+fn xao_raw_i64_struct_fields_p(tps: Vec<String>, fields: Vec<Val>, aliases: Val) -> bool {
+    if tps.is_none() {
+        if al_truthy(&(xao_proper_list_p(fields))) {
+            if al_truthy(&(xao_list_all_pairs_p(fields))) {
+                xao_raw_i64_ftys_p(xao_field_types_loop(fields, None), aliases)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every element is a `(name type)` field spec.
+// local
+fn xao_list_all_pairs_p(xs: Vec<Val>) -> bool {
+    if xs.is_none() {
+        true
+    } else if (pairp(head(xs)) && pairp(tail(head(xs)))) {
+        xao_list_all_pairs_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Declared types of a `(name type)` field-spec list, in order.
+// local
+fn xao_field_types_loop(fs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        xao_field_types_loop(tail(fs), cons(head(tail(head(fs))), acc))
     }
 }
 
@@ -1258,17 +1331,19 @@ pub fn xao_collect_taint_decls_al(forms: Vec<Val>, acc: XaoSymAnyMap, aliases: V
                     xao_collect_taint_decls_al(tail(forms), acc, aliases)
                 } else {
                     let tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), HashMap::new());
+                    let tps = xao_hdr_tparam_names(head(tail(f)));
                     let fields = xao_extract_struct_fields_with(tail(tail(f)), tpset);
+                    let raw = xao_raw_i64_struct_fields_p(tps, fields, aliases);
                     let acc1 = if (xao_struct_ambiguous_extra(tail(tail(f)), tpset)).is_none() {
                         acc
                     } else {
-                        xao_taints_fields(sn_sym.to_string(), tail(tail(f)), acc, aliases)
+                        xao_taints_fields(sn_sym.to_string(), tail(tail(f)), acc, aliases, tps, raw)
                     };
-                    xao_collect_taint_decls_al(tail(forms), xao_taints_fields(sn_sym.to_string(), fields, acc1, aliases), aliases)
+                    xao_collect_taint_decls_al(tail(forms), xao_taints_fields(sn_sym.to_string(), fields, acc1, aliases, tps, raw), aliases)
                 }
             } else if al_eq(hd, sym("data")) {
                 if al_truthy(&(xao_proper_list_p(tail(tail(f))))) {
-                    xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases), aliases)
+                    xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases, xao_hdr_tparam_names(head(tail(f)))), aliases)
                 } else {
                     xao_collect_taint_decls_al(tail(forms), acc, aliases)
                 }
@@ -1994,7 +2069,7 @@ pub fn xao_opt_one_defun_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val
     let fname = xao_fn_hdr_name(fhdr);
     let tpset = xao_tparams_set(xao_fn_hdr_tparams(fhdr), HashMap::new());
     let epset = xao_eparams_set(xao_fn_hdr_eparams(fhdr), HashMap::new());
-    let tctx = xao_make_tctx_full(epset, xao_env_al(aliases), tpset);
+    let tctx = xao_make_tctx_full_ctors(epset, xao_env_al(aliases), tpset, xao_env_ctors(aliases));
     let params = nth(2, f);
     let rest = tail(tail(tail(f)));
     let (pok, _fps, _rp) = xao_parse_params_with(params, true, true, tpset, tctx);
@@ -2025,7 +2100,13 @@ pub fn xao_opt_one_defun_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val
             (f, 1, 0, 0, None)
         } else {
             let allow_big = xao_user_struct_base_with_p(rbase, tpset);
-            let (psh, piv0) = xao_split_param_info_al(params, top_shadow, xao_env_taints(aliases), allow_big, xao_env_al(aliases));
+            let (psh, piv0) = xao_split_param_info_al(
+    params,
+    top_shadow,
+    xao_env_taints(aliases),
+    allow_big,
+    xao_aliases_without_tpset(xao_env_al(aliases), tpset)
+);
             let setq_vars = xao_collect_setq_vars_list(body, None);
             let has_setq = (!setq_vars.is_none());
             let piv = (if al_truthy(&(has_setq)) { xao_intvars_del_mut_syms(setq_vars, piv0) } else { piv0 });

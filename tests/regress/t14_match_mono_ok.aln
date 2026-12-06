@@ -1,0 +1,28 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T14 typed ADT `match` binders: a binder of a monomorphic variant takes the field's declared type, so an
+;; exhaustive `case` on a closed singleton union binder needs no catch-all (in statement and expression position,
+;; nested patterns included), a refined-alias field binder is an `i64`, an untyped field and a wildcard still bind
+;; nothing typed, and a binder re-bound by an inner `let` takes the new value's type.
+(type Verb (or 'get 'post))
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(data Res (Err (v Verb)))
+(data Req (Call (verb Verb) (port Port) (path str)) (Raw body) (Ping))
+(data Env (Wrap (r Req) (tag str)) (Empty))
+(def rc ((r Res)) -> i64 (match r ((Err v) (case v ((get) 1) ((post) 2)))))
+(def rc-expr ((r Res)) -> i64 (match r ((Err v) (+ 10 (case v ((get) 1) ((post) 2))))))
+(def handle ((q Req)) -> i64
+  (match q
+    ((Call v p path) (+ (+ p (string-length path)) (case v ((get) 100) ((post) 200))))
+    ((Raw b) (if (stringp b) (string-length b) -1))
+    (Ping 0)))
+(def nested ((e Env)) -> i64
+  (match e
+    ((Wrap (Call v _ _) tag) (+ (string-length tag) (case v ((get) 1000) ((post) 2000))))
+    ((Wrap _ tag) (string-length tag))
+    (Empty -1)))
+(def rebound ((q Req)) -> i64 (match q ((Call v p path) (let ((p "rebound")) (string-length p))) (_ 0)))
+(def main () -> (list i64)
+  (list (rc (Err 'get)) (rc (Err 'post)) (rc-expr (Err 'post))
+        (handle (Call 'post 8080 "/x")) (handle (Raw "abc")) (handle (Raw 7)) (handle (Ping))
+        (nested (Wrap (Call 'get 1 "/") "ab")) (nested (Wrap (Ping) "abc")) (nested (Empty))
+        (rebound (Call 'get 1 "/")) (rebound (Ping))))

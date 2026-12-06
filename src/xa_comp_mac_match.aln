@@ -257,6 +257,85 @@
            (nstk (if (xa-mac-pat-has-vars-p p) (cons (cons p (list '__xa_b_vec-ref vs idx)) stk) stk)))
       (xa-mac-pb-push-vec (cdr pats) vs (- idx 1) nstk))))
 
+;; Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
+;; reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
+;; binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
+(def xa-mac-adt-fld-proj (vs idx vname stbl)
+  (let* ((proj (list '__xa_b_vec-ref vs idx))
+         (vrec (if (or (null vname) (null (symbolp vs))) nil (xa-sb-get-val (cat "__data_var:" vname) stbl)))
+         (fnm (if (null vrec) nil (xa-nth-safe (- idx 1) (nth 3 vrec))))
+         (drec (if (null fnm) nil (xa-sb-get-val (cat "__data_type:" (nth 0 vrec)) stbl)))
+         (raws (if (null drec) nil (cdr (assoc vname (nth 5 drec)))))
+         (rawt (if (pairp raws) (xa-nth-safe (- idx 1) raws) 0)))
+    (if (or (null fnm) (null rawt) (equal rawt 0))
+      proj
+      (let* ((acc (sym (cat vname (cat "-" (string-downcase (str fnm))))))
+             (hint (if (null (nth 4 drec)) nil (xa-mac-mfld-hint rawt (nth 0 vrec) (nth 4 drec) vs stbl))))
+        (list '__xa_uniq nil proj nil
+          (list 'quote (if (null hint) (list acc (nth 0 vrec)) (list acc (nth 0 vrec) hint))))))))
+
+;; Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
+;; accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
+;; any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
+(def xa-mac-mfld-hint (rawt tname tps vs stbl)
+  (let* ((srt (xa-sb-get-val (cat " ?mvty:" (str vs)) stbl))
+         (targs (if (and (pairp srt) (symbolp (car srt)) (not (null (car srt)))
+                      (equal (string-downcase (str (car srt))) tname))
+                  (cdr srt)
+                  nil))
+         (h (xa-mac-ty-subst-eval rawt tps targs nil)))
+    (if (xa-mac-ty-opaque-p (list h) stbl) nil h)))
+
+;; True when a raw type worklist holds an unknown (0) slot, an effect token, or a type parameter of the enclosing
+;; definition (a trait specialization rewrites those only inside type annotations) outside a quoted symbol.
+(def xa-mac-ty-opaque-p (stk stbl)
+  (cond
+    ((null stk) nil)
+    ((equal (car stk) 0) t)
+    ((and (symbolp (car stk)) (not (null (car stk)))
+       (or (equal (at (str (car stk)) 0) 33) (xa-mac-fn-tparam-p (string-downcase (str (car stk))) stbl)))
+     t)
+    ((and (pairp (car stk)) (equal (car (car stk)) 'quote)) (xa-mac-ty-opaque-p (cdr stk) stbl))
+    ((pairp (car stk)) (xa-mac-ty-opaque-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) stbl))
+    (t (xa-mac-ty-opaque-p (cdr stk) stbl))))
+
+;; Explicit-stack substitution of ADT type parameters `tps` by `targs` at every position of a raw type (an
+;; unbound parameter becomes 0); quoted symbols are left alone.
+(def xa-mac-ty-subst-eval (rt tps targs kstk)
+  (cond
+    ((and (symbolp rt) (not (null rt)))
+     (xa-mac-ty-subst-cont (xa-mac-mat-targ-for (string-downcase (str rt)) rt tps targs) tps targs kstk))
+    ((and (pairp rt) (equal (car rt) 'quote)) (xa-mac-ty-subst-cont rt tps targs kstk))
+    ((pairp rt) (xa-mac-ty-subst-eval (car rt) tps targs (cons (list nil (cdr rt)) kstk)))
+    (t (xa-mac-ty-subst-cont rt tps targs kstk))))
+
+;; Continuation step of `xa-mac-ty-subst-eval` rebuilding each list once its elements are substituted.
+(def xa-mac-ty-subst-cont (val tps targs kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (ndone (cons val (nth 0 fr)))
+           (todo (nth 1 fr)))
+      (if (pairp todo)
+        (xa-mac-ty-subst-eval (car todo) tps targs (cons (list ndone (cdr todo)) (cdr kstk)))
+        (xa-mac-ty-subst-cont (xa-rev-prepend ndone todo) tps targs (cdr kstk))))))
+
+;; Records the declared raw type of a bound match value `vs` as ` ?mvty:<vs>` (from a typed scrutinee parameter or
+;; from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
+(def xa-mac-mvty-note (vs ve stbl)
+  (let ((spec (if (and (pairp ve) (equal (car ve) '__xa_uniq)) (xa-gtyp-mfld-spec (cdr ve)) nil)))
+    (if (and (pairp spec) (pairp (cdr (cdr spec))))
+      (xa-avl-put (cat " ?mvty:" (str vs)) (nth 2 spec) stbl)
+      stbl)))
+
+;; Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads.
+(def xa-mac-pb-push-adt (pats vs idx vname stbl stk)
+  (if (null pats)
+    stk
+    (let* ((p (car pats))
+           (nstk (if (xa-mac-pat-has-vars-p p) (cons (cons p (xa-mac-adt-fld-proj vs idx vname stbl)) stk) stk)))
+      (xa-mac-pb-push-adt (cdr pats) vs (- idx 1) vname stbl nstk))))
+
 ;; Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure.
 (def xa-mac-pb-loop (stk allow-adt bnds stbl gid)
   (if (null stk)
@@ -294,7 +373,7 @@
     (let* ((gp (xa-mac-gensym gid))
            (vs (car gp))
            (gid1 (cdr gp)))
-      (xa-mac-pb-compound-sym hn args vs rem allow-adt (cons (list vs ve) bnds) stbl gid1))))
+      (xa-mac-pb-compound-sym hn args vs rem allow-adt (cons (list vs ve) bnds) (xa-mac-mvty-note vs ve stbl) gid1))))
 
 ;; Dispatches subpattern binding extraction for `cons`, `vec`, struct, and ADT variant patterns.
 (def xa-mac-pb-compound-sym (hn args vs rem allow-adt bnds stbl gid)
@@ -316,7 +395,7 @@
            (if (null vhit)
              (xa-mac-pb-loop rem allow-adt bnds stbl gid)
              (let* ((nf (xa-list-len (nth 3 (cdr vhit))))
-                    (s1 (xa-mac-pb-push-vec (reverse args) vs nf rem)))
+                    (s1 (xa-mac-pb-push-adt (reverse args) vs nf (string-downcase hn) stbl rem)))
                (xa-mac-pb-loop s1 allow-adt bnds stbl gid))))
          (let* ((nf (cdr (cdr shit)))
                 (s1 (xa-mac-pb-push-vec (reverse args) vs nf rem)))
@@ -792,13 +871,13 @@
                    pat)))
       (xa-mac-adt-norm-scls (cdr scls) (cons (list npat (nth 1 scl) (nth 2 scl) (nth 3 scl)) acc)))))
 
-;; Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via `__xa_b_vec-ref`.
-(def xa-mac-adt-build-bnds (pats vsym idx acc)
+;; Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via typed field reads.
+(def xa-mac-adt-build-bnds (pats vsym idx vname stbl acc)
   (if (null pats)
     (reverse acc)
     (let* ((p (car pats))
-           (nacc (if (equal (str p) "_") acc (cons (list p (list '__xa_b_vec-ref vsym idx)) acc))))
-      (xa-mac-adt-build-bnds (cdr pats) vsym (+ idx 1) nacc))))
+           (nacc (if (equal (str p) "_") acc (cons (list p (xa-mac-adt-fld-proj vsym idx vname stbl)) acc))))
+      (xa-mac-adt-build-bnds (cdr pats) vsym (+ idx 1) vname stbl nacc))))
 
 ;; Tests whether a Maranget pattern-matrix cell is a wildcard/binding variable rather than a literal or nullary variant.
 (def xa-mac-mat-is-wild-p (p stbl)
@@ -1016,6 +1095,12 @@
   (if (null subs)
     acc
     (xa-mac-adt-ung-subs-rows (cdr subs) (cons (nth 0 (car subs)) acc))))
+
+;; Declared raw type of a scrutinee naming a typed, never-rebound parameter of the enclosing definition (see
+;; `xa-mac-def-scope-stbl`), or nil.
+(def xa-mac-scrut-rawt (scrut stbl)
+  (let ((pm (if (and (symbolp scrut) (not (null scrut))) (xa-sb-get-val " ?mtparams" stbl) nil)))
+    (if (null pm) nil (xa-sb-get-val (string-downcase (str scrut)) pm))))
 
 ;; Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
 ;; definition (see `xa-mac-def-scope-stbl`) whose type is the matched ADT; nil leaves type parameters open.
@@ -1273,17 +1358,18 @@
            (ntests (if (eq (car tr) t) tests (cons (car tr) tests))))
       (xa-mac-adt-fields-eval (cdr fargs) vsym (+ idx 1) stbl (cdr tr) ntests))))
 
-;; Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with `__xa_b_vec-ref` projections.
-(def xa-mac-adt-fields-push (fargs vsym idx stk)
+;; Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with typed field reads.
+(def xa-mac-adt-fields-push (fargs vsym idx vname stbl stk)
   (if (null fargs)
     stk
     (let* ((fa (car fargs))
-           (nstk (if (xa-mac-pat-has-vars-p fa) (cons (cons fa (list '__xa_b_vec-ref vsym idx)) stk) stk)))
-      (xa-mac-adt-fields-push (cdr fargs) vsym (+ idx 1) nstk))))
+           (nstk (if (xa-mac-pat-has-vars-p fa) (cons (cons fa (xa-mac-adt-fld-proj vsym idx vname stbl)) stk) stk)))
+      (xa-mac-adt-fields-push (cdr fargs) vsym (+ idx 1) vname stbl nstk))))
 
-;; Extracts `let*` variable bindings for all fields of a matched ADT variant.
+;; Extracts `let*` variable bindings for all fields of the matched ADT variant that `xa-mac-adt-build-arms`
+;; records under `" ?mvar"`.
 (def xa-mac-adt-fields-bnds (fargs vsym stbl gid)
-  (let ((stk (reverse (xa-mac-adt-fields-push fargs vsym 1 nil))))
+  (let ((stk (reverse (xa-mac-adt-fields-push fargs vsym 1 (xa-sb-get-val " ?mvar" stbl) stbl nil))))
     (if (null stk)
       (cons nil gid)
       (xa-mac-pb-loop stk t nil stbl gid))))
@@ -1397,13 +1483,13 @@
           (if (and (null (cdr subs))
                 (null (nth 1 s0))
                 (xa-mac-adt-simple-fields-p (nth 0 s0) stbl))
-            (let* ((bnds (xa-mac-adt-build-bnds (nth 0 s0) vsym 1 nil))
+            (let* ((bnds (xa-mac-adt-build-bnds (nth 0 s0) vsym 1 vname stbl nil))
                    (bexpr (xa-mac-mk-progn (nth 3 s0)))
                    (armbody0 (if (null bnds) bexpr (list 'let bnds bexpr)))
                    (armbody (list 'if (list '__xa_b_fx= (list '__xa_b_vec-len vsym) (+ exp 1)) armbody0 (list '__xa_b_error "Match error: corrupted ADT arity")))
                    (arm (list (list tagk) armbody)))
               (xa-mac-adt-build-arms (cdr vmeta) vcls vsym stbl elsebody gid (cons arm arms)))
-            (let* ((cr (xa-mac-adt-subchain-loop (reverse subs) vsym stbl gid elsebody))
+            (let* ((cr (xa-mac-adt-subchain-loop (reverse subs) vsym (xa-avl-put " ?mvar" vname stbl) gid elsebody))
                    (armbody (list 'if (list '__xa_b_fx= (list '__xa_b_vec-len vsym) (+ exp 1)) (car cr) (list '__xa_b_error "Match error: corrupted ADT arity")))
                    (arm (list (list tagk) armbody)))
               (xa-mac-adt-build-arms (cdr vmeta) vcls vsym stbl elsebody (cdr cr) (cons arm arms)))))))))
@@ -1545,14 +1631,16 @@
 
 ;; Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 ;; or `if` chain.
-(def xa-mac-expand-match (scrut clauses stbl gid)
+(def xa-mac-expand-match (scrut clauses stbl0 gid0)
   (let* ((scls0 (xa-mac-split-all-clauses clauses nil))
-         (adt (xa-mac-adt-detect clauses stbl))
-         (allow-adt (or (not (null adt)) (xa-mac-has-any-adt-p clauses stbl)))
-         (_dup (xa-mac-check-clause-dups scls0 allow-adt stbl))
-         (gp (xa-mac-gensym gid))
+         (adt (xa-mac-adt-detect clauses stbl0))
+         (allow-adt (or (not (null adt)) (xa-mac-has-any-adt-p clauses stbl0)))
+         (_dup (xa-mac-check-clause-dups scls0 allow-adt stbl0))
+         (gp (xa-mac-gensym gid0))
          (vsym (car gp))
          (gid1 (cdr gp))
+         (srt (xa-mac-scrut-rawt scrut stbl0))
+         (stbl (if (null srt) stbl0 (xa-avl-put (cat " ?mvty:" (str vsym)) srt stbl0)))
          (res
            (if (null adt)
              (let ((cr (xa-mac-match-scls-loop (reverse scls0) vsym allow-adt stbl gid1 nil)))

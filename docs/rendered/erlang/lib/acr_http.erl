@@ -2585,7 +2585,10 @@ end, Cached}),
         end,
         Retain = ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Live) < Limit)),
         NextIdle = case al_truthy(Retain) of
-            true -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Live));
+            true -> case (Fd =:= nil orelse Fd =:= []) of
+                true -> Idle;
+                false -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Live))
+            end;
             false -> case ((not (Entries_1 =:= nil orelse Entries_1 =:= [])) andalso (Live =:= nil orelse Live =:= [])) of
                 true -> maps:remove(Key_1, Idle);
                 false -> case ((not (Entries_1 =:= nil orelse Entries_1 =:= [])) andalso (al_len(Live) < al_len(Entries_1))) of

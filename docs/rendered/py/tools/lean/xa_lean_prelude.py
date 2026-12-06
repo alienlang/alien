@@ -89,6 +89,11 @@ def xal_ta_expand_type_budget(ty, taenv, subst, active, depth, budget):
         b1 = al_wrap((budget - 1))
         if al_eq(hd, sym("quote")):
             return cons(True, cons(ty, b1))
+        elif al_truthy(xal_t14_ref_type_p(ty)):
+            return xal_let_ok(
+                (er(xal_ta_expand_type_budget(head(tail(ty)), taenv, subst, active, depth, b1)))(),
+                cons(True, cons(cons(hd, cons(head(er), tail(tail(ty)))), tail(er)))
+            )
         elif al_equal(s, "?"):
             if (not al_num_eq(n, 1)):
                 return cons(None, ("Type error: nullable type ? expects 1 type argument, got " + str(n)))
@@ -206,7 +211,7 @@ def xal_ta_expand_type_budget(ty, taenv, subst, active, depth, budget):
             if (pairp(ent) and al_num_eq(n, xal_proper_list_len(ent))):
                 return xal_let_ok(
                     (eargs(xal_ta_expand_app_args_budget(args, ent, taenv, subst, active, depth, b1, None)))(),
-                    cons(True, cons(cons(hd, head(eargs)), tail(eargs)))
+                    cons(True, cons(cons(hd, xal_t14_store_adt_args(hd, head(eargs), amap)), tail(eargs)))
                 )
             else:
                 return xal_let_ok(
@@ -737,7 +742,7 @@ def xal_expand_type_aliases(forms):
                         xal_ta_rw_forms_loop(forms, amap, all_tmap, wave1_tmap, None)
                     )
                 )
-        )(al_at(col, 0), al_at(col, 1), al_at(col, 2), al_at(col, 3), al_at(col, 4))
+        )(map_put(al_at(col, 0), 0, xal_t14_data_names(forms, {})), al_at(col, 1), al_at(col, 2), al_at(col, 3), al_at(col, 4))
     )
 
 # Checks whether a lowercased parameter name already occurs among a function's fixed parameter symbols.

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1303,19 +1303,25 @@ function xaoCenvHasNonIntP(ks, cenv, rawtbl, shadow, intVars) {
   return xaoCenvHasNonIntCtxP(ks, cenv, rawtbl, shadow, intVars, null);
 }
 
-/** Return true if any concretized e-match variable mentions an `int`- or `num`-typed value. */
-/** @param {XaoSymIntMap} cenv @param {XaoRawTable} rawtbl @param {XaoSymAnyMap} intVars @returns {boolean} */
-function xaoCenvHasNonfixTypedP(ks, cenv, rawtbl, intVars) {
+/** Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`. */
+/** @param {XaoSymIntMap} cenv @param {XaoRawTable} rawtbl @param {XaoShadowSet} shadow @param {XaoSymAnyMap} intVars @returns {boolean} */
+function xaoCenvHasNonfixTypedCtxP(ks, cenv, rawtbl, shadow, intVars, tctx) {
   if ((ks === null)) {
     return null;
   } else {
     const nd = rawtbl.get(cenv.get(head(ks)));
-    if (((!(nd === null)) && al_truthy(xaoExprHasNonfixTypedP(xaoNdExpr(nd), intVars)))) {
+    if (((!(nd === null)) && al_truthy(xaoExprHasNonfixTypedCtxP(xaoNdExpr(nd), shadow, intVars, tctx)))) {
       return true;
     } else {
-      return xaoCenvHasNonfixTypedP(tail(ks), cenv, rawtbl, intVars);
+      return xaoCenvHasNonfixTypedCtxP(tail(ks), cenv, rawtbl, shadow, intVars, tctx);
     }
   }
+}
+
+/** Return true if any concretized e-match variable mentions an `int`- or `num`-typed value. */
+/** @param {XaoSymIntMap} cenv @param {XaoRawTable} rawtbl @param {XaoSymAnyMap} intVars @returns {boolean} */
+function xaoCenvHasNonfixTypedP(ks, cenv, rawtbl, intVars) {
+  return xaoCenvHasNonfixTypedCtxP(ks, cenv, rawtbl, new Map(), intVars, null);
 }
 
 /**
@@ -1325,7 +1331,7 @@ function xaoCenvHasNonfixTypedP(ks, cenv, rawtbl, intVars) {
 /** @param {XaoSymIntMap} cenv @param {XaoRawTable} rawtbl @param {XaoShadowSet} shadow @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoMatchTypeOkCtxP(rname, repl, cenv, rawtbl, shadow, intVars, k, tctx) {
   if (((!al_truthy(xaoExactIntSafeLawP(rname))) &&
-    al_truthy(xaoCenvHasNonfixTypedP(mapKeys(cenv), cenv, rawtbl, intVars)))) {
+    al_truthy(xaoCenvHasNonfixTypedCtxP(mapKeys(cenv), cenv, rawtbl, shadow, intVars, tctx)))) {
     return null;
   } else if ((al_truthy(xaoI64LawP(rname)) &&
     al_truthy(xaoCenvHasNonIntCtxP(mapKeys(cenv), cenv, rawtbl, shadow, intVars, tctx)))) {

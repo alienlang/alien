@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 61 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 63 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1475,10 +1475,60 @@ def xa_gtyp_eval_discard_args(args, env, kstk, state, dyn):
             dyn
         )
 
+# `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
+# emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+def xa_gtyp_mfld_spec(args):
+    if (pairp(args) and
+        (head(args) is None) and
+        pairp(tail(args)) and
+        pairp(tail(tail(args))) and
+        (nth(2, args) is None) and
+        pairp(tail(tail(tail(args)))) and
+        (tail(tail(tail(tail(args)))) is None)):
+        q = nth(3, args)
+        if (pairp(q) and
+            al_equal(head(q), sym("quote")) and
+            pairp(tail(q)) and
+            pairp(nth(1, q)) and
+            symbolp(head(nth(1, q))) and
+            pairp(tail(nth(1, q))) and
+            stringp(nth(1, nth(1, q)))):
+            return nth(1, q)
+        else:
+            return None
+    else:
+        return None
+
+# Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
+# carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
+# value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
+# own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
+    vs = (
+        nth(1, rhs)
+        if (pairp(rhs) and pairp(tail(rhs)) and symbolp(nth(1, rhs)) and (not (nth(1, rhs) is None)))
+        else None
+    )
+    acc = str(head(spec))
+    tname = nth(1, spec)
+    av = (None if (vs is None) else xa_gtyp_try_atom_val(vs, head(env)))
+    vt = (None if (av is None) else xa_gtyp_deref(tail(av), head(dyn)))
+    adt_p = (
+        (stringp(vt) and al_equal(vt, ("struct:" + tname))) or
+        (pairp(vt) and (al_equal(head(vt), "g") and al_equal(nth(1, vt), tname)))
+    )
+    shad = al_bool((not (xa_avl_get(acc, head(env)) is None)))
+    if (al_truthy(shad) or (vs is None)):
+        return xa_gtyp_cont(None, env, kstk, state, dyn)
+    else:
+        return xa_gtyp_apply_call(acc, [vs], [(vt if al_truthy(adt_p) else None)], env, kstk, state, dyn)
+
 # Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 # preserving parameter static types across contract snapshot wrappers.
 def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
-    if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
+    if al_truthy(xa_gtyp_mfld_spec(args)):
+        return xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn)
+    elif (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
         return xa_gtyp_eval(nth(1, nth(2, args)), env, kstk, state, dyn)
     elif (pairp(tail(args)) and
         pairp(tail(tail(args))) and

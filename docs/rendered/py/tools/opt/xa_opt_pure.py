@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -481,6 +481,37 @@ def xao_intvars_del_params(params: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
         else:
             return xao_intvars_del_params(tail(params), map_del(iv, ps))
 
+# Build a typed `'non-int` type-env entry carrying the declared type and its defining alias map for match-binder resolution.
+def xao_mk_non_int_iv(ty, aliases):
+    if (ty is None):
+        return sym("non-int")
+    else:
+        return cons(sym("non-int"), cons(ty, aliases))
+
+# Build a typed `'list` type-env entry carrying the declared list type and its defining alias map.
+def xao_mk_list_iv(ty, aliases):
+    if (ty is None):
+        return sym("list")
+    else:
+        return cons(sym("list"), cons(ty, aliases))
+
+# Return true if a type-environment entry represents a non-integer value (bare `'non-int` or typed `('non-int . (ty . al))`).
+def xao_ivk_non_int_p(k) -> bool:
+    return (al_eq(k, sym("non-int")) or (pairp(k) and al_eq(head(k), sym("non-int"))))
+
+# Return true if a type-environment entry represents a list value (bare `'list` or typed `('list . (ty . al))`).
+def xao_ivk_list_p(k) -> bool:
+    return (al_eq(k, sym("list")) or (pairp(k) and al_eq(head(k), sym("list"))))
+
+# Extract the `(ty . aliases)` pair from a typed `'non-int` or `'list` type-environment entry, or nil if untyped.
+def xao_ivk_type_env(k):
+    if (pairp(k) and
+        (al_eq(head(k), sym("non-int")) or al_eq(head(k), sym("list"))) and
+        pairp(tail(k))):
+        return tail(k)
+    else:
+        return None
+
 # Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 # a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
 def xao_intvars_update_binder_params_loop(params: list[Any], iv: XaoSymAnyMap, after_rest: bool, aliases) -> XaoSymAnyMap:
@@ -497,7 +528,7 @@ def xao_intvars_update_binder_params_loop(params: list[Any], iv: XaoSymAnyMap, a
             if (ps is None):
                 return xao_intvars_update_binder_params_loop(tail(params), iv, after_rest, aliases)
             else:
-                return xao_intvars_update_binder_params_loop(tail(params), (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, sym("non-int")) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))), after_rest, aliases)
+                return xao_intvars_update_binder_params_loop(tail(params), (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, xao_mk_non_int_iv(pt, aliases)) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))), after_rest, aliases)
 
 # Update the type environment on lambda or bind/mv-let entry: drop outer facts and mark rest or non-int binders as `'non-int`.
 def xao_intvars_update_binder_params(params: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
@@ -1200,9 +1231,9 @@ def xao_builtin_type_ctor_p(s):
         )
     )
 
-# Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector.
+# Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector.
 def xao_tctx_epset(tctx):
-    if (vecp(tctx) and al_num_eq(al_len(tctx), 4) and al_eq(al_at(tctx, 0), sym("tctx"))):
+    if (vecp(tctx) and (al_len(tctx) >= 4) and al_eq(al_at(tctx, 0), sym("tctx"))):
         return al_at(tctx, 1)
     elif pairp(tctx):
         return head(tctx)
@@ -1211,20 +1242,53 @@ def xao_tctx_epset(tctx):
 
 # Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map.
 def xao_tctx_aliases(tctx):
-    if (vecp(tctx) and al_num_eq(al_len(tctx), 4) and al_eq(al_at(tctx, 0), sym("tctx"))):
+    if (vecp(tctx) and (al_len(tctx) >= 4) and al_eq(al_at(tctx, 0), sym("tctx"))):
         return al_at(tctx, 2)
     elif pairp(tctx):
         return tail(tctx)
     else:
         return None
 
-# Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise.
+# Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset [ctors])` vector, or nil otherwise.
 # local
 def xao_tctx_tpset(tctx):
-    if (vecp(tctx) and al_num_eq(al_len(tctx), 4) and al_eq(al_at(tctx, 0), sym("tctx"))):
+    if (vecp(tctx) and (al_len(tctx) >= 4) and al_eq(al_at(tctx, 0), sym("tctx"))):
         return al_at(tctx, 3)
     else:
         return None
+
+# Remove every key in `ks` from an alias map so generic function type parameters shadow same-named top-level aliases.
+# local
+def xao_del_str_keys_loop(ks: list[Any], al):
+    if (ks is None):
+        return al
+    else:
+        return xao_del_str_keys_loop(tail(ks), map_del(al, head(ks)))
+
+# Return `aliases` with any names bound by `tpset` removed (O(1) no-op when `tpset` is empty).
+def xao_aliases_without_tpset(aliases, tpset):
+    if ((aliases is None) or (tpset is None) or al_num_eq(al_len(tpset), 0)):
+        return aliases
+    else:
+        return xao_del_str_keys_loop(map_keys(tpset), aliases)
+
+# Extract the caller-scoped alias map from `tctx` with any enclosing generic type parameters shadowed out.
+def xao_tctx_caller_aliases(tctx):
+    return xao_aliases_without_tpset(xao_tctx_aliases(tctx), xao_tctx_tpset(tctx))
+
+# Extract the cached ADT/struct constructor index from `tctx`, building it from `aliases` on demand when absent.
+def xao_tctx_ctors(tctx):
+    if (vecp(tctx) and
+        (al_len(tctx) >= 5) and
+        al_eq(al_at(tctx, 0), sym("tctx")) and
+        (not (al_at(tctx, 4) is None))):
+        return al_at(tctx, 4)
+    else:
+        al = xao_tctx_aliases(tctx)
+        if (al is None):
+            return {}
+        else:
+            return xao_build_ctors_from_aliases(al)
 
 # Build a compact `(epset . aliases)` type context pair (nil when both components are absent).
 def xao_make_tctx(epset, aliases):
@@ -1242,6 +1306,14 @@ def xao_make_tctx_full(epset, aliases, tpset):
         return cons(epset, aliases)
     else:
         return [sym("tctx"), epset, aliases, tpset]
+
+# Build a full type context also carrying the precomputed ADT/struct constructor index for match-binder typing.
+# local
+def xao_make_tctx_full_ctors(epset, aliases, tpset, ctors):
+    if (ctors is None):
+        return xao_make_tctx_full(epset, aliases, tpset)
+    else:
+        return [sym("tctx"), epset, aliases, tpset, ctors]
 
 # Iterative worklist checking that an `(or ...)` union contains at least one non-nil member after flattening nested `(or ...)`.
 def xao_or_has_non_nil_loop(stk) -> bool:
@@ -2030,11 +2102,7 @@ def xao_project_exported_tdecls_loop(ks, al, has_exp, exp_map, acc):
             return xao_project_exported_tdecls_loop(tail(ks), al, has_exp, exp_map, acc)
         else:
             ent = al.get(k)
-            e2 = (
-                [sym("alias"), al_at(ent, 1), al_at(ent, 2), al]
-                if al_eq(al_at(ent, 0), sym("alias"))
-                else ent
-            )
+            e2 = ([sym("alias"), al_at(ent, 1), al_at(ent, 2), al] if al_eq(al_at(ent, 0), sym("alias")) else ([sym("nominal"), al_at(ent, 1), al_at(ent, 2), al_at(ent, 3), al] if al_eq(al_at(ent, 0), sym("nominal")) else ent))
             return xao_project_exported_tdecls_loop(tail(ks), al, has_exp, exp_map, map_put(acc, k, e2))
 
 # Insert qualified `pfx/tname` entries for every exported type declaration in `tmap` into `aliases`.
@@ -2626,7 +2694,7 @@ def xao_split_param_info_loop(params, shadow, iv, allow_big, after_rest: bool, a
                 return xao_split_param_info_loop(tail(params), shadow, iv, allow_big, after_rest, aliases)
             else:
                 sh1 = map_put(shadow, ps, True)
-                iv1 = (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, (sym("int") if al_truthy(allow_big) else sym("fix"))) if al_truthy(xao_i64_type_p(pt)) else (map_put(iv, ps, sym("non-int")) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))))
+                iv1 = (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, (sym("int") if al_truthy(allow_big) else sym("fix"))) if al_truthy(xao_i64_type_p(pt)) else (map_put(iv, ps, xao_mk_non_int_iv(pt, aliases)) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))))
                 return xao_split_param_info_loop(tail(params), sh1, iv1, allow_big, after_rest, aliases)
 
 # Extend lexical shadow and known integer/non-int type maps from a defun's parameter list, following declared
@@ -3299,10 +3367,98 @@ def xao_pure_expr_with_p(expr, impure_fns):
 def xao_pure_expr_p(expr):
     return xao_pure_expr_loop_ctx([cons(expr, {})], None, None)
 
-# Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle.
+# Return the module qualifier prefix up to and including the last `'/'` of a type key, or `""` when unqualified.
+# local
+def xao_key_mod_prefix(k: str) -> str:
+    idx = xao_last_slash(k, al_wrap((al_len(k) - 1)))
+    if (idx < 0):
+        return ""
+    else:
+        return al_sub(k, 0, al_wrap((idx + 1)))
+
+# Map struct or ADT variant field specs to their declared type expressions, using `'any` for untyped fields.
+# local
+def xao_extract_field_types(fields: list[Any], acc) -> list[Any]:
+    if (fields is None):
+        return reverse(acc)
+    else:
+        sp = head(fields)
+        return xao_extract_field_types(tail(fields), cons(
+            (
+                head(tail(sp))
+                if (pairp(sp) and al_truthy(xao_list_len_eq(sp, 2)) and symbolp(head(sp)))
+                else sym("any")
+            ),
+            acc
+        ))
+
+# Insert one constructor record into the constructor index, marking conflicting duplicate keys `'ambiguous` so callers fail closed.
+# local
+def xao_ctors_put(ctors, key: str, info):
+    if (not (key in ctors)):
+        return map_put(ctors, key, info)
+    else:
+        prev = ctors.get(key)
+        if ((not al_eq(prev, sym("ambiguous"))) and al_equal(prev, info)):
+            return ctors
+        else:
+            return map_put(ctors, key, sym("ambiguous"))
+
+# Index every variant of a `(data ...)` declaration under `pfx` as `#(tname tparams field-types def-al nil)`.
+# local
+def xao_ctors_add_variants(vs: list[Any], pfx: str, tname: str, tparams, def_al, ctors):
+    if (vs is None):
+        return ctors
+    else:
+        v = head(vs)
+        if al_truthy(xao_non_nil_sym_p(v)):
+            k = (pfx + string_downcase(str(v)))
+            return xao_ctors_add_variants(tail(vs), pfx, tname, tparams, def_al, xao_ctors_put(ctors, k, [tname, tparams, None, def_al, None]))
+        elif (pairp(v) and al_truthy(xao_proper_list_p(v)) and al_truthy(xao_non_nil_sym_p(head(v)))):
+            k = (pfx + string_downcase(str(head(v))))
+            ftys = xao_extract_field_types(tail(v), None)
+            return xao_ctors_add_variants(tail(vs), pfx, tname, tparams, def_al, xao_ctors_put(ctors, k, [tname, tparams, ftys, def_al, None]))
+        else:
+            return xao_ctors_add_variants(tail(vs), pfx, tname, tparams, def_al, ctors)
+
+# Index one `'nominal` struct or ADT entry from `aliases` into the match constructor table.
+# local
+def xao_ctors_add_entry(k: str, ent, aliases, ctors):
+    if (not (vecp(ent) and (al_len(ent) >= 4) and al_eq(al_at(ent, 0), sym("nominal")))):
+        return ctors
+    else:
+        tparams = al_at(ent, 1)
+        raw = al_at(ent, 2)
+        kind = al_at(ent, 3)
+        def_al = (al_at(ent, 4) if ((al_len(ent) > 4) and (not (al_at(ent, 4) is None))) else aliases)
+        if al_eq(kind, sym("struct")):
+            psets = xao_split_param_sets_loop(tparams, {}, {})
+            fields = xao_extract_struct_fields_with_aliases(raw, head(psets), def_al)
+            ftys = xao_extract_field_types(fields, None)
+            return xao_ctors_put(ctors, k, [k, tparams, ftys, def_al, True])
+        else:
+            return xao_ctors_add_variants(raw, xao_key_mod_prefix(k), k, tparams, def_al, ctors)
+
+# Fold over `aliases` keys to populate the ADT variant and struct constructor index for match-binder typing.
+# local
+def xao_build_ctors_loop(ks: list[Any], aliases, ctors):
+    if (ks is None):
+        return ctors
+    else:
+        k = head(ks)
+        return xao_build_ctors_loop(tail(ks), aliases, (xao_ctors_add_entry(k, aliases.get(k), aliases, ctors) if stringp(k) else ctors))
+
+# Build the constructor index mapping lowercased variant/struct names (plain and module-qualified) to field-type records.
+def xao_build_ctors_from_aliases(aliases):
+    if (aliases is None):
+        return {}
+    else:
+        return xao_build_ctors_loop(map_keys(aliases), aliases, {})
+
+# Recognize the `#(tdecls aliases mod-tdecls taints [ctors])` type-declaration bundle.
 # local
 def xao_tdecls_bundle_p(env) -> bool:
-    return (vecp(env) and (al_bool(al_num_eq(al_len(env), 4)) and al_eq(al_at(env, 0), sym("tdecls"))))
+    return (vecp(env) and (al_bool((al_len(env) >= 4)) and al_eq(al_at(env, 0), sym("tdecls"))))
 
 # Unwrap the active type-declaration map from either a bare map or a type-declaration bundle.
 # local
@@ -3329,10 +3485,18 @@ def xao_env_taints(env):
     else:
         return {}
 
-# Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle.
+# Unwrap the precomputed ADT/struct constructor index from a type-declaration bundle, or nil if absent.
+# local
+def xao_env_ctors(env):
+    if (al_truthy(xao_tdecls_bundle_p(env)) and (al_len(env) >= 5)):
+        return al_at(env, 4)
+    else:
+        return None
+
+# Pack a type-declaration map, module type-declaration table, declared-taint map and constructor index into one opaque bundle.
 # local
 def xao_pack_tdecls(al, mt, taints):
-    return [sym("tdecls"), al, mt, taints]
+    return [sym("tdecls"), al, mt, taints, xao_build_ctors_from_aliases(al)]
 
 # Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.
 def xao_scan_defuns_impure_pass_mod_a(forms: list[Any], mod_pfx, imp: XaoSymSet, chg: bool, aliases) -> tuple[bool, XaoSymSet]:

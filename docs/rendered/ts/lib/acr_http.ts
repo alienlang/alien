@@ -2366,7 +2366,7 @@ export namespace acr_http {
           : entries
       );
       const retain = (al_bool((!(fd === null))) && (al_bool((idleNs > 0n)) && al_bool((al_len(live) < limit))));
-      const nextIdle = (al_truthy(retain) ? mapPut(idle, key, cons(cons(fd, al_wrap((now + idleNs))), live)) : (((!(entries === null)) && (live === null)) ? mapDel(idle, key) : (((!(entries === null)) && (al_len(live) < al_len(entries))) ? mapPut(idle, key, live) : idle)));
+      const nextIdle = (al_truthy(retain) ? ((fd === null) ? idle : mapPut(idle, key, cons(cons(fd, al_wrap((now + idleNs))), live))) : (((!(entries === null)) && (live === null)) ? mapDel(idle, key) : (((!(entries === null)) && (al_len(live) < al_len(entries))) ? mapPut(idle, key, live) : idle)));
       if (((!(fd === null)) && (!al_truthy(retain)))) {
         net.acrTcpClose(fd);
       }

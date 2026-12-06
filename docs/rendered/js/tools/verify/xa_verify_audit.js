@@ -291,6 +291,8 @@ function xanTypeMentionsFutureP(ty, smap, dmap, visited) {
     const s = stringDowncase(al_str(hd));
     if (al_equal(s, "future")) {
       return true;
+    } else if ((al_eq(hd, sym("__xan_ref")) && (xanProperListLen(ty) >= 4n))) {
+      return xanTypeMentionsFutureP(head(tail(ty)), smap, dmap, visited);
     } else if (((al_eq(hd, sym("__xan_nom")) || al_equal(s, "struct")) &&
       (xanProperListLen(ty) === 2n) &&
       symbolp(head(tail(ty))))) {
@@ -481,7 +483,7 @@ function xanTypeExprPIn(expr, tmap, tparams, epSet, intarg, allowNom, allowVal) 
     } else if (((!(tmap === null)) && tmap.has(hd) && (xanTmapArity(tmap, hd) > 0n))) {
       return (
         (n === xanTmapArity(tmap, hd))
-          ? xanTypeArgsP(args, xanTmapEpflags(tmap, hd), tmap, tparams, epSet, allowNom)
+          ? xanTypeArgsP(args, xanTmapEpflags(tmap, hd), tmap, tparams, epSet, allowNom, ((intarg === null) ? xanTmapDataP(tmap, hd) : null))
           : null
       );
     } else {
@@ -494,9 +496,10 @@ function xanTypeExprPIn(expr, tmap, tparams, epSet, intarg, allowNom, allowVal) 
 
 /**
  * Validate the arguments of a declared parameterized type, checking effect binder positions as effects
- * (an in-scope !e, a concrete capability, a capability list, or nil for pure) and all others as types.
+ * (an in-scope !e, a concrete capability, a capability list, or nil for pure), admitting closed singleton symbol
+ * unions directly as top-level `data` type arguments when `allow-data-arg` is true, and all others as nested types.
  */
-function xanTypeArgsP(args, flags, tmap, tparams, epSet, allowNom) {
+function xanTypeArgsP(args, flags, tmap, tparams, epSet, allowNom, allowDataArg) {
   if ((args === null)) {
     return true;
   } else if ((!pairp(args))) {
@@ -504,13 +507,16 @@ function xanTypeArgsP(args, flags, tmap, tparams, epSet, allowNom) {
   } else if ((pairp(flags) && al_truthy(head(flags)))) {
     return (
       al_truthy(xanValidFnEffP(head(args), epSet))
-        ? xanTypeArgsP(tail(args), tail(flags), tmap, tparams, epSet, allowNom)
+        ? xanTypeArgsP(tail(args), tail(flags), tmap, tparams, epSet, allowNom, allowDataArg)
         : null
     );
   } else {
     return (
-      al_truthy(xanTypeExprPIn(head(args), tmap, tparams, epSet, true, allowNom, null))
-        ? xanTypeArgsP(tail(args), (pairp(flags) ? tail(flags) : null), tmap, tparams, epSet, allowNom)
+      al_truthy(al_or(
+        (al_truthy(allowDataArg) ? xanT12ClosedSymsetTypeP(head(args)) : null),
+        () => xanTypeExprPIn(head(args), tmap, tparams, epSet, true, allowNom, null)
+      ))
+        ? xanTypeArgsP(tail(args), (pairp(flags) ? tail(flags) : null), tmap, tparams, epSet, allowNom, allowDataArg)
         : null
     );
   }
@@ -690,12 +696,24 @@ function xanTypeKindName(expr, smap, dmap) {
 
 /**
  * Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
- * before falling back to the ordinary type-name table.
+ * before falling back to the ordinary type-name table. A refined or closed-symbol-union type parameter strips to
+ * its runtime base at top-level field position and fails closed inside unchecked nested containers (`intarg` true).
  */
 // local
 function xanTypeKindSym(expr, smap, dmap, tpBind, intarg) {
   if (((!(tpBind === null)) && tpBind.has(expr))) {
-    return tpBind.get(expr);
+    const k = tpBind.get(expr);
+    if (al_truthy(xanT12RefKP(k))) {
+      if (al_truthy(intarg)) {
+        return null;
+      } else {
+        return xanT12RefKBase(k);
+      }
+    } else if ((al_truthy(intarg) && al_truthy(xanT12SymsetKP(k)))) {
+      return null;
+    } else {
+      return k;
+    }
   } else if (al_truthy(xanSymBangP(expr))) {
     if ((al_truthy(intarg) || (!al_truthy(xanValidBangTypeP(expr))))) {
       return null;
@@ -728,7 +746,11 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
     if ((al_eq(hd, sym("quote")) && (n === 1n) && (intarg === null) && al_truthy(xanT12SymlitP(expr)))) {
       return cons(sym("symset"), [xanT12SymlitName(expr)]);
     } else if ((al_eq(hd, sym("__xan_ref")) && (n >= 3n))) {
-      return xanTypeKindIn(head(args), smap, dmap, tpBind, intarg);
+      if (al_truthy(intarg)) {
+        return null;
+      } else {
+        return xanTypeKindIn(head(args), smap, dmap, tpBind, intarg);
+      }
     } else if ((al_eq(hd, sym("__xan_nom")) && (n === 1n) && symbolp(head(args)))) {
       const nm = head(args);
       if (((!(smap === null)) && smap.has(nm) && (xanProperListLen(al_at(smap.get(nm), 0n)) === 0n))) {
@@ -873,7 +895,7 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
       smap.has(hd) &&
       (n > 0n) &&
       (n === xanProperListLen(al_at(smap.get(hd), 0n))))) {
-      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at(smap.get(hd), 0n)), smap, dmap, tpBind, null);
+      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at(smap.get(hd), 0n)), smap, dmap, tpBind, null, null);
       if ((head(kr) === null)) {
         return null;
       } else {
@@ -883,7 +905,7 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
       dmap.has(hd) &&
       (n > 0n) &&
       (n === xanProperListLen(al_at(dmap.get(hd), 0n))))) {
-      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at(dmap.get(hd), 0n)), smap, dmap, tpBind, null);
+      const kr = xanTypeKindArgsIn(args, xanTparamEpflags(al_at(dmap.get(hd), 0n)), smap, dmap, tpBind, al_bool((intarg === null)), null);
       if ((head(kr) === null)) {
         return null;
       } else {
@@ -898,10 +920,11 @@ function xanTypeKindIn(expr, smap, dmap, tpBind, intarg) {
 }
 
 /**
- * Canonicalize a declared type's arguments, turning effect binder positions into opaque (eff . names) kinds so an
- * impure instantiation never collapses onto the pure one, and leaving value positions as ordinary kinds.
+ * Canonicalize a declared type's arguments, turning effect binder positions into opaque `(eff . names)` kinds,
+ * preserving refined and closed-symbol-union arguments on top-level `data` types (`allow-data-arg`), and keeping
+ * ordinary value arguments as plain kinds.
  */
-function xanTypeKindArgsIn(args, flags, smap, dmap, tpBind, acc) {
+function xanTypeKindArgsIn(args, flags, smap, dmap, tpBind, allowDataArg, acc) {
   if ((args === null)) {
     return cons(true, reverse(acc));
   } else if ((pairp(flags) && al_truthy(head(flags)))) {
@@ -909,14 +932,23 @@ function xanTypeKindArgsIn(args, flags, smap, dmap, tpBind, acc) {
     if ((head(er) === null)) {
       return cons(null, null);
     } else {
-      return xanTypeKindArgsIn(tail(args), tail(flags), smap, dmap, tpBind, cons(cons(sym("eff"), tail(er)), acc));
+      return xanTypeKindArgsIn(tail(args), tail(flags), smap, dmap, tpBind, allowDataArg, cons(cons(sym("eff"), tail(er)), acc));
     }
   } else {
-    const k = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+    const a = head(args);
+    const k = ((al_truthy(allowDataArg) && symbolp(a) && (!(tpBind === null)) && tpBind.has(a)) ? tpBind.get(a) : ((al_truthy(allowDataArg) && (!(xanT12FtyRef(a) === null))) ? (() => {
+      const bk = xanTypeKindIn(head(tail(a)), smap, dmap, tpBind, null);
+      const ref = xanT12FtyRef(a);
+      if ((bk === null)) {
+        return null;
+      } else {
+        return xanT12RefKMake(bk, al_at(ref, 0n), al_at(ref, 1n));
+      }
+    })() : ((al_truthy(allowDataArg) && al_truthy(xanT12ClosedSymsetTypeP(a))) ? xanT12SymsetKind(xanT12ClosedSymsetNames(a)) : xanTypeKindIn(a, smap, dmap, tpBind, true))));
     if ((k === null)) {
       return cons(null, null);
     } else {
-      return xanTypeKindArgsIn(tail(args), (pairp(flags) ? tail(flags) : null), smap, dmap, tpBind, cons(k, acc));
+      return xanTypeKindArgsIn(tail(args), (pairp(flags) ? tail(flags) : null), smap, dmap, tpBind, allowDataArg, cons(k, acc));
     }
   }
 }
@@ -1115,6 +1147,8 @@ function xanKindHasAnyP(k) {
       return al_or(xanKindHasAnyListP(head(tail(k))), () => xanKindHasAnyP(tail(tail(k))));
     } else if (al_eq(tag, sym("fn-eff"))) {
       return al_or(xanKindHasAnyListP(head(tail(tail(k)))), () => xanKindHasAnyP(tail(tail(tail(k)))));
+    } else if (al_eq(tag, sym("ref"))) {
+      return xanKindHasAnyP(head(tail(k)));
     } else if ((al_eq(tag, sym("struct")) || al_eq(tag, sym("data")))) {
       return xanKindHasAnyListP(tail(tail(k)));
     } else {
@@ -1396,7 +1430,7 @@ function xanCollectTypeArities(forms, tmap, amap, anames, seenLow) {
             const tlow = stringDowncase(al_str(tn));
             return xanLetOk(
               (_tc(xanCheckTypeDecl(tn, tps, tlow, tmap, seenLow, (al_str(hd) + " " + al_str(tn)))))(),
-              xanCollectTypeArities(tail(forms), mapPut(tmap, tn, xanTmapEntry(tps)), amap, anames, mapPut(seenLow, tlow, true))
+              xanCollectTypeArities(tail(forms), mapPut(tmap, tn, (al_eq(hd, sym("data")) ? xanTmapEntryData(tps) : xanTmapEntry(tps))), amap, anames, mapPut(seenLow, tlow, true))
             );
           }
         }
@@ -1826,6 +1860,8 @@ function xanTylenFreeLoop(stk, tpSet) {
     const rem = tail(stk);
     if ((!pairp(e))) {
       return xanTylenFreeLoop(rem, tpSet);
+    } else if ((al_eq(head(e), sym("__xan_ref")) && pairp(tail(e)))) {
+      return xanTylenFreeLoop(cons(head(tail(e)), rem), tpSet);
     } else if (al_truthy(xanTylenIndexedP(e, tpSet))) {
       return null;
     } else {
@@ -1865,6 +1901,8 @@ function xanTylenUnmodelledLoop(stk, tpSet) {
     const rem = tail(stk);
     if ((!pairp(e))) {
       return xanTylenUnmodelledLoop(rem, tpSet);
+    } else if ((al_eq(head(e), sym("__xan_ref")) && pairp(tail(e)))) {
+      return xanTylenUnmodelledLoop(cons(head(tail(e)), rem), tpSet);
     } else if (al_truthy(xanTylenUnmodelledP(e, tpSet))) {
       return true;
     } else {
@@ -1916,7 +1954,7 @@ function xanResolveTypeExprIn(ty, tmap, normAmap, tpSet, epSet, ctx, allowLen) {
     return cons(null, ("Invalid type in " + ctx + ": " + al_str(ty)));
   } else {
     return xanLetOk(
-      (_rf(xanT12CheckRefinePos(ty, normAmap, ctx, allowLen)))(exp(xanExpandType(ty, normAmap, tpSet))),
+      (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
       (
         (!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, null))))
           ? cons(null, ("Invalid expanded type in " + ctx + ": " + al_str(exp)))
@@ -1945,7 +1983,7 @@ function xanResolveRetTypeExprIn(ty, tmap, normAmap, tpSet, epSet, ctx, allowLen
     return cons(null, ("Invalid return type in " + ctx + ": " + al_str(ty)));
   } else {
     return xanLetOk(
-      (_rf(xanT12CheckRefinePos(ty, normAmap, ctx, allowLen)))(exp(xanExpandType(ty, normAmap, tpSet))),
+      (_rf(xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowLen)))(exp(xanT12ExpandType(ty, tmap, normAmap, tpSet, allowLen))),
       (
         (!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true))))
           ? cons(null, ("Invalid expanded return type in " + ctx + ": " + al_str(exp)))
@@ -2678,8 +2716,8 @@ function xanParseDefun(f, tmap, normAmap) {
                   } else {
                     return xanLetOk(
                       (vlr(xanT12VlenSigFacts(pnames, ptypes, retTy, tps, al_str(nm))))(
-                        rfp(xanT12RefineParamFacts(ps, normAmap, al_str(nm), null)),
-                        rfr(xanT12RefineRetEns(rawRetTy, normAmap, al_str(nm)))
+                        rfp(xanT12RefineParamFactsIn(ps, normAmap, tpSet, al_str(nm), null)),
+                        rfr(xanT12RefineRetEnsIn(rawRetTy, normAmap, tpSet, al_str(nm)))
                       ),
                       (() => {
                         const rest2 = (al_truthy(hasCap) ? tail(rest1) : rest1);

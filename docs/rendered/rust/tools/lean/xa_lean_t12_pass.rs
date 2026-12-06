@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -429,10 +429,9 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
     }
 }
 
-/// Rewrites a field specification list, returning the rewritten fields, the accessor-keyed
-/// invariant entries and the constructor-argument-indexed entries.
+/// Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
 // local
-fn xal_t12_rw_fields(fs: Val, idx: i64, accfn: impl Fn(Val) -> Val, amap: HashMap<Val, Val>, tmap: Val, facc: Vec<Val>, iacc: Vec<Val>, cacc: Vec<Val>) -> (bool, Val) {
+fn xal_t12_rw_fields(fs: Val, idx: i64, accfn: impl Fn(Val) -> Val, amap: HashMap<Val, Val>, tmap: Val, adt: bool, facc: Vec<Val>, iacc: Vec<Val>, cacc: Vec<Val>) -> (bool, Val) {
     if (!pairp(fs)) {
         cons(true, vec![reverse(facc), reverse(iacc), reverse(cacc)])
     } else {
@@ -442,18 +441,22 @@ fn xal_t12_rw_fields(fs: Val, idx: i64, accfn: impl Fn(Val) -> Val, amap: HashMa
             (xal_proper_list_len(fld) == 2) &&
             symbolp(head(fld)) &&
             (!head(fld).is_none()))) {
-            xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, cons(fld, facc), iacc, cacc)
+            xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, adt, cons(fld, facc), iacc, cacc)
         } else {
             let r = xal_t12_rw_field_type(head(tail(fld)), amap, tmap);
             if (al_at(r, 0)).is_none() {
                 xal_t12_err(al_at(r, 1))
             } else if (al_at(r, 2)).is_none() {
-                xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, cons(fld, facc), iacc, cacc)
+                xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, adt, cons(fld, facc), iacc, cacc)
             } else {
-                let nf = vec![head(fld), al_at(r, 1)];
-                let ent = cons(accfn(head(fld)), cons(al_at(r, 2), al_at(r, 3)));
-                let cent = cons(idx, cons(al_at(r, 2), al_at(r, 3)));
-                xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, cons(nf, facc), cons(ent, iacc), cons(cent, cacc))
+                let base = al_at(r, 1);
+                let binder = al_at(r, 2);
+                let preds = al_at(r, 3);
+                let ty = (if al_truthy(&(adt)) { xal_t14_ref_type(base, binder, preds) } else { base });
+                let nf = vec![head(fld), ty];
+                let ent = cons(accfn(head(fld)), cons(binder, preds));
+                let cent = cons(idx, cons(binder, preds));
+                xal_t12_rw_fields(tail(fs), al_wrap((idx + 1)), accfn, amap, tmap, adt, cons(nf, facc), cons(ent, iacc), cons(cent, cacc))
             }
         }
     }
@@ -471,7 +474,7 @@ fn xal_t12_rw_struct(f: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: HashMap<
         let fields = xal_defstruct_raw_fields_with(tail(tail(f)), tmap, al_at(hdr, 2));
         let r = xal_t12_rw_fields(fields, 0, (|fn_| {
             xal_struct_op_sym_get(sn, fn_)
-        }), amap, tmap, None, None, None);
+        }), xal_t12_amap_minus_tparams(amap, al_at(hdr, 1)), tmap, None, None, None, None);
         if head(r).is_none() {
             r
         } else {
@@ -500,6 +503,19 @@ fn xal_t12_rw_struct(f: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: HashMap<
     }
 }
 
+/// A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
+/// `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
+// local
+fn xal_t12_amap_minus_tparams(amap: HashMap<Val, Val>, tps: Val) -> HashMap<Val, Val> {
+    if (!pairp(tps)) {
+        amap
+    } else if (symbolp(head(tps)) && amap.contains_key(head(tps))) {
+        xal_t12_amap_minus_tparams(map_del(amap, head(tps)), tail(tps))
+    } else {
+        xal_t12_amap_minus_tparams(amap, tail(tps))
+    }
+}
+
 /// Registers the `-with-<field>` obligation of every refined field: the setter takes the record
 /// first, so the checked argument sits at index 1.
 // local
@@ -524,7 +540,7 @@ fn xal_t12_rw_variant(v: Val, amap: HashMap<Val, Val>, tmap: Val, crefs: HashMap
         let vn = head(v);
         let r = xal_t12_rw_fields(tail(v), 0, (|fn_| {
             xal_sym_perm(concat(vn.to_string(), "-", fn_.to_string()))
-        }), amap, tmap, None, None, None);
+        }), amap, tmap, true, None, None, None);
         if head(r).is_none() {
             r
         } else {
@@ -555,7 +571,8 @@ fn xal_t12_rw_variants(vs: Val, amap: HashMap<Val, Val>, tmap: Val, crefs: HashM
 /// The original form is kept untouched when no variant field carried a Wave-T12 annotation.
 // local
 fn xal_t12_rw_data(f: Val, amap: HashMap<Val, Val>, tmap: Val, crefs: HashMap<Val, Val>) -> (bool, Val) {
-    let r = xal_t12_rw_variants(tail(tail(f)), amap, tmap, crefs, None);
+    let hdr = (if pairp(tail(f)) { xal_parse_type_header(head(tail(f))) } else { None });
+    let r = xal_t12_rw_variants(tail(tail(f)), xal_t12_amap_minus_tparams(amap, (if hdr.is_none() { None } else { al_at(hdr, 1) })), tmap, crefs, None);
     if head(r).is_none() {
         r
     } else if (tail(tail(r)) == crefs) {
@@ -1730,7 +1747,12 @@ fn xal_t12_pass_defuns(forms: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: Ha
             symbolp(head(tail(f))) &&
             amap.contains_key(head(tail(f))) &&
             al_eq(head(amap.get(head(tail(f)))), sym("refine"))) {
-            xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, acc)
+            let r = xal_t12_rw_field_type(head(tail(f)), amap, tmap);
+            if (al_at(r, 0)).is_none() {
+                xal_t12_err(al_at(r, 1))
+            } else {
+                xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons(vec![sym("type"), head(tail(f)), xal_t14_ref_type(al_at(r, 1), al_at(r, 2), al_at(r, 3))], acc))
+            }
         } else if al_truthy(&(xal_t12_defun_form_p(f))) {
             let r = xal_t12_rw_defun(f, amap, tmap, srefs, crefs, decls, lvsigs);
             if head(r).is_none() {
@@ -2036,6 +2058,34 @@ fn xal_t12_check_binders(forms: Val, tmap: Val, blocked: HashMap<Val, bool>) -> 
         } else {
             msg
         }
+    }
+}
+
+/// Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
+/// the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
+/// the main pass reports them.
+pub fn xal_t12_ctor_ref_names(forms: Val) -> HashMap<Val, bool> {
+    let tmap = xal_t12_add_alias_names(forms, xal_collect_type_names_loop(forms, HashMap::new()));
+    let ar = xal_t12_collect_aliases(forms, tmap, HashMap::new());
+    if head(ar).is_none() {
+        HashMap::new()
+    } else {
+        let d1 = xal_t12_pass_decls(forms, xal_t12_forward_aliases(forms, tail(ar), 8), tmap, None, HashMap::new(), HashMap::new());
+        if head(d1).is_none() {
+            HashMap::new()
+        } else {
+            xal_t12_keys_set(map_keys(al_at(tail(d1), 2)), HashMap::new())
+        }
+    }
+}
+
+/// Folds a key list into a name set.
+// local
+fn xal_t12_keys_set(ks: Vec<Val>, acc: HashMap<Val, bool>) -> HashMap<Val, bool> {
+    if ks.is_none() {
+        acc
+    } else {
+        xal_t12_keys_set(tail(ks), map_put(acc, head(ks), true))
     }
 }
 

@@ -42,6 +42,9 @@
            ;; Wave-T12 #4: a singleton symbol literal type is ATOMIC.  Its quoted symbol is a datum,
            ;; not a type argument, so descending into it would read a type alias that is not there.
            ((eq hd 'quote) (cons t (cons ty b1)))
+           ((xal-t14-ref-type-p ty)
+            (xal-let-ok ((er (xal-ta-expand-type-budget (cadr ty) taenv subst active depth b1)))
+              (cons t (cons (cons hd (cons (car er) (cddr ty))) (cdr er)))))
            ((equal s "?")
             (if (not (fx= n 1))
               (cons nil (cat "Type error: nullable type ? expects 1 type argument, got " (str n)))
@@ -120,7 +123,7 @@
             (let ((ent (if (null tmap) nil (get tmap hd))))
               (if (and (pairp ent) (fx= n (xal-proper-list-len ent)))
                 (xal-let-ok ((eargs (xal-ta-expand-app-args-budget args ent taenv subst active depth b1 nil)))
-                  (cons t (cons (cons hd (car eargs)) (cdr eargs))))
+                  (cons t (cons (cons hd (xal-t14-store-adt-args hd (car eargs) amap)) (cdr eargs))))
                 (xal-let-ok ((eargs (xal-ta-expand-type-list-budget args taenv subst active depth b1 nil)))
                   (cons t (cons (cons hd (car eargs)) (cdr eargs))))))))))
       (t (cons t (cons ty (fx- budget 1)))))))
@@ -469,7 +472,7 @@
 ;; Validates function type-parameter headers, expands `(type ...)` aliases, and normalizes `(? (? T))`, `(or ...)`, and `(pid M)` before purity/type checks.
 (def xal-expand-type-aliases (forms)
   (xal-let-ok ((col (xal-ta-collect-loop forms (map) nil (map) (map) nil)))
-    (let ((amap (at col 0))
+    (let ((amap (put (at col 0) 0 (xal-t14-data-names forms (map))))
           (aorder (at col 1))
           (base-tmap (at col 2))
           (all-tmap (at col 3))

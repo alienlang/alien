@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -403,6 +403,140 @@ pub fn xa_mac_pb_push_vec(pats: Val, vs: Val, idx: Val, stk: Val) -> Val {
     }
 }
 
+/// Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
+/// reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
+/// binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
+pub fn xa_mac_adt_fld_proj(vs: Val, idx: Val, vname: Val, stbl: Val) -> Val {
+    let proj = vec![sym("__xa_b_vec-ref"), vs, idx];
+    let vrec = if (vname.is_none() || symbolp(vs).is_none()) {
+        None
+    } else {
+        xa_sb_get_val(concat("__data_var:", vname), stbl)
+    };
+    let fnm = (if vrec.is_none() { None } else { xa_nth_safe((idx - 1), nth(3, vrec)) });
+    let drec = (if fnm.is_none() { None } else { xa_sb_get_val(concat("__data_type:", nth(0, vrec)), stbl) });
+    let raws = (if drec.is_none() { None } else { tail(assoc(vname, nth(5, drec))) });
+    let rawt = (if pairp(raws) { xa_nth_safe((idx - 1), raws) } else { 0 });
+    if (fnm.is_none() || rawt.is_none() || (rawt == 0)) {
+        proj
+    } else {
+        let acc = string_to_symbol(concat(vname, concat("-", string_downcase(fnm.to_string()))));
+        let hint = if (nth(4, drec)).is_none() {
+            None
+        } else {
+            xa_mac_mfld_hint(rawt, nth(0, vrec), nth(4, drec), vs, stbl)
+        };
+        vec![
+            sym("__xa_uniq"),
+            None,
+            proj,
+            None,
+            vec![
+                sym("quote"),
+                (if hint.is_none() { vec![acc, nth(0, vrec)] } else { vec![acc, nth(0, vrec), hint] })
+            ]
+        ]
+    }
+}
+
+/// Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
+/// accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
+/// any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
+pub fn xa_mac_mfld_hint(rawt: Val, tname: Val, tps: Val, vs: Val, stbl: Val) -> Val {
+    let srt = xa_sb_get_val(concat(" ?mvty:", vs.to_string()), stbl);
+    let targs = if (pairp(srt) &&
+            symbolp(head(srt)) &&
+            (!head(srt).is_none()) &&
+            (string_downcase(head(srt).to_string()) == tname)) {
+        tail(srt)
+    } else {
+        None
+    };
+    let h = xa_mac_ty_subst_eval(rawt, tps, targs, None);
+    if al_truthy(&(xa_mac_ty_opaque_p(vec![h], stbl))) {
+        None
+    } else {
+        h
+    }
+}
+
+/// True when a raw type worklist holds an unknown (0) slot, an effect token, or a type parameter of the enclosing
+/// definition (a trait specialization rewrites those only inside type annotations) outside a quoted symbol.
+pub fn xa_mac_ty_opaque_p(stk: Val, stbl: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if (head(stk) == 0) {
+        true
+    } else if (symbolp(head(stk)) &&
+        (!head(stk).is_none()) &&
+        ((al_at(head(stk).to_string(), 0) == 33) ||
+            al_truthy(&(xa_mac_fn_tparam_p(string_downcase(head(stk).to_string()), stbl))))) {
+        true
+    } else if (pairp(head(stk)) && (head(head(stk)) == sym("quote"))) {
+        xa_mac_ty_opaque_p(tail(stk), stbl)
+    } else if pairp(head(stk)) {
+        xa_mac_ty_opaque_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), stbl)
+    } else {
+        xa_mac_ty_opaque_p(tail(stk), stbl)
+    }
+}
+
+/// Explicit-stack substitution of ADT type parameters `tps` by `targs` at every position of a raw type (an
+/// unbound parameter becomes 0); quoted symbols are left alone.
+pub fn xa_mac_ty_subst_eval(rt: Val, tps: Val, targs: Val, kstk: Val) -> Val {
+    if (symbolp(rt) && (!rt.is_none())) {
+        xa_mac_ty_subst_cont(xa_mac_mat_targ_for(string_downcase(rt.to_string()), rt, tps, targs), tps, targs, kstk)
+    } else if (pairp(rt) && (head(rt) == sym("quote"))) {
+        xa_mac_ty_subst_cont(rt, tps, targs, kstk)
+    } else if pairp(rt) {
+        xa_mac_ty_subst_eval(head(rt), tps, targs, cons(vec![None, tail(rt)], kstk))
+    } else {
+        xa_mac_ty_subst_cont(rt, tps, targs, kstk)
+    }
+}
+
+/// Continuation step of `xa-mac-ty-subst-eval` rebuilding each list once its elements are substituted.
+pub fn xa_mac_ty_subst_cont(val: Val, tps: Val, targs: Val, kstk: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let ndone = cons(val, nth(0, fr));
+        let todo = nth(1, fr);
+        if pairp(todo) {
+            xa_mac_ty_subst_eval(head(todo), tps, targs, cons(vec![ndone, tail(todo)], tail(kstk)))
+        } else {
+            xa_mac_ty_subst_cont(xa_rev_prepend(ndone, todo), tps, targs, tail(kstk))
+        }
+    }
+}
+
+/// Records the declared raw type of a bound match value `vs` as ` ?mvty:<vs>` (from a typed scrutinee parameter or
+/// from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
+pub fn xa_mac_mvty_note(vs: Val, ve: Val, stbl: Val) -> Val {
+    let spec = (if (pairp(ve) && (head(ve) == sym("__xa_uniq"))) { xa_gtyp_mfld_spec(tail(ve)) } else { None });
+    if (pairp(spec) && pairp(tail(tail(spec)))) {
+        xa_avl_put(concat(" ?mvty:", vs.to_string()), nth(2, spec), stbl)
+    } else {
+        stbl
+    }
+}
+
+/// Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads.
+pub fn xa_mac_pb_push_adt(pats: Val, vs: Val, idx: Val, vname: Val, stbl: Val, stk: Val) -> Val {
+    if pats.is_none() {
+        stk
+    } else {
+        let p = head(pats);
+        let nstk = if al_truthy(&(xa_mac_pat_has_vars_p(p))) {
+            cons(cons(p, xa_mac_adt_fld_proj(vs, idx, vname, stbl)), stk)
+        } else {
+            stk
+        };
+        xa_mac_pb_push_adt(tail(pats), vs, (idx - 1), vname, stbl, nstk)
+    }
+}
+
 /// Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure.
 pub fn xa_mac_pb_loop(stk: Val, allow_adt: Val, bnds: Val, stbl: Val, gid: Val) -> Val {
     if stk.is_none() {
@@ -452,7 +586,7 @@ pub fn xa_mac_pb_compound(hn: Val, args: Val, ve: Val, rem: Val, allow_adt: Val,
         let gp = xa_mac_gensym(gid);
         let vs = head(gp);
         let gid1 = tail(gp);
-        xa_mac_pb_compound_sym(hn, args, vs, rem, allow_adt, cons(vec![vs, ve], bnds), stbl, gid1)
+        xa_mac_pb_compound_sym(hn, args, vs, rem, allow_adt, cons(vec![vs, ve], bnds), xa_mac_mvty_note(vs, ve, stbl), gid1)
     }
 }
 
@@ -484,7 +618,7 @@ pub fn xa_mac_pb_compound_sym(hn: Val, args: Val, vs: Val, rem: Val, allow_adt: 
                 xa_mac_pb_loop(rem, allow_adt, bnds, stbl, gid)
             } else {
                 let nf = xa_list_len(nth(3, tail(vhit)));
-                let s1 = xa_mac_pb_push_vec(reverse(args), vs, nf, rem);
+                let s1 = xa_mac_pb_push_adt(reverse(args), vs, nf, string_downcase(hn), stbl, rem);
                 xa_mac_pb_loop(s1, allow_adt, bnds, stbl, gid)
             }
         } else {
@@ -1172,8 +1306,8 @@ pub fn xa_mac_adt_norm_scls(scls: Val, acc: Val) -> Val {
     }
 }
 
-/// Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via `__xa_b_vec-ref`.
-pub fn xa_mac_adt_build_bnds(pats: Val, vsym: Val, idx: Val, acc: Val) -> Val {
+/// Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via typed field reads.
+pub fn xa_mac_adt_build_bnds(pats: Val, vsym: Val, idx: Val, vname: Val, stbl: Val, acc: Val) -> Val {
     if pats.is_none() {
         reverse(acc)
     } else {
@@ -1181,9 +1315,9 @@ pub fn xa_mac_adt_build_bnds(pats: Val, vsym: Val, idx: Val, acc: Val) -> Val {
         let nacc = if (p.to_string() == "_") {
             acc
         } else {
-            cons(vec![p, vec![sym("__xa_b_vec-ref"), vsym, idx]], acc)
+            cons(vec![p, xa_mac_adt_fld_proj(vsym, idx, vname, stbl)], acc)
         };
-        xa_mac_adt_build_bnds(tail(pats), vsym, (idx + 1), nacc)
+        xa_mac_adt_build_bnds(tail(pats), vsym, (idx + 1), vname, stbl, nacc)
     }
 }
 
@@ -1505,6 +1639,17 @@ pub fn xa_mac_adt_ung_subs_rows(subs: Val, acc: Val) -> Val {
         acc
     } else {
         xa_mac_adt_ung_subs_rows(tail(subs), cons(nth(0, head(subs)), acc))
+    }
+}
+
+/// Declared raw type of a scrutinee naming a typed, never-rebound parameter of the enclosing definition (see
+/// `xa-mac-def-scope-stbl`), or nil.
+pub fn xa_mac_scrut_rawt(scrut: Val, stbl: Val) -> Val {
+    let pm = (if (symbolp(scrut) && (!scrut.is_none())) { xa_sb_get_val(" ?mtparams", stbl) } else { None });
+    if pm.is_none() {
+        None
+    } else {
+        xa_sb_get_val(string_downcase(scrut.to_string()), pm)
     }
 }
 
@@ -1845,24 +1990,25 @@ pub fn xa_mac_adt_fields_eval(fargs: Val, vsym: Val, idx: Val, stbl: Val, gid: V
     }
 }
 
-/// Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with `__xa_b_vec-ref` projections.
-pub fn xa_mac_adt_fields_push(fargs: Val, vsym: Val, idx: Val, stk: Val) -> Val {
+/// Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with typed field reads.
+pub fn xa_mac_adt_fields_push(fargs: Val, vsym: Val, idx: Val, vname: Val, stbl: Val, stk: Val) -> Val {
     if fargs.is_none() {
         stk
     } else {
         let fa = head(fargs);
         let nstk = if al_truthy(&(xa_mac_pat_has_vars_p(fa))) {
-            cons(cons(fa, vec![sym("__xa_b_vec-ref"), vsym, idx]), stk)
+            cons(cons(fa, xa_mac_adt_fld_proj(vsym, idx, vname, stbl)), stk)
         } else {
             stk
         };
-        xa_mac_adt_fields_push(tail(fargs), vsym, (idx + 1), nstk)
+        xa_mac_adt_fields_push(tail(fargs), vsym, (idx + 1), vname, stbl, nstk)
     }
 }
 
-/// Extracts `let*` variable bindings for all fields of a matched ADT variant.
+/// Extracts `let*` variable bindings for all fields of the matched ADT variant that `xa-mac-adt-build-arms`
+/// records under `" ?mvar"`.
 pub fn xa_mac_adt_fields_bnds(fargs: Val, vsym: Val, stbl: Val, gid: Val) -> Val {
-    let stk = reverse(xa_mac_adt_fields_push(fargs, vsym, 1, None));
+    let stk = reverse(xa_mac_adt_fields_push(fargs, vsym, 1, xa_sb_get_val(" ?mvar", stbl), stbl, None));
     if stk.is_none() {
         cons(None, gid)
     } else {
@@ -2014,7 +2160,7 @@ pub fn xa_mac_adt_build_arms(vmeta: Val, vcls: Val, vsym: Val, stbl: Val, elsebo
             if (tail(subs).is_none() &&
                 (nth(1, s0)).is_none() &&
                 al_truthy(&(xa_mac_adt_simple_fields_p(nth(0, s0), stbl)))) {
-                let bnds = xa_mac_adt_build_bnds(nth(0, s0), vsym, 1, None);
+                let bnds = xa_mac_adt_build_bnds(nth(0, s0), vsym, 1, vname, stbl, None);
                 let bexpr = xa_mac_mk_progn(nth(3, s0));
                 let armbody0 = (if bnds.is_none() { bexpr } else { vec![sym("let"), bnds, bexpr] });
                 let armbody = vec![
@@ -2026,7 +2172,7 @@ pub fn xa_mac_adt_build_arms(vmeta: Val, vcls: Val, vsym: Val, stbl: Val, elsebo
                 let arm = vec![vec![tagk], armbody];
                 xa_mac_adt_build_arms(tail(vmeta), vcls, vsym, stbl, elsebody, gid, cons(arm, arms))
             } else {
-                let cr = xa_mac_adt_subchain_loop(reverse(subs), vsym, stbl, gid, elsebody);
+                let cr = xa_mac_adt_subchain_loop(reverse(subs), vsym, xa_avl_put(" ?mvar", vname, stbl), gid, elsebody);
                 let armbody = vec![
                     sym("if"),
                     vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), vsym], (exp + 1)],
@@ -2240,14 +2386,20 @@ pub fn xa_mac_subst_sym_cont(val: Val, target: Val, rep: Val, kstk: Val) -> Val 
 
 /// Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 /// or `if` chain.
-pub fn xa_mac_expand_match(scrut: Val, clauses: Val, stbl: Val, gid: Val) -> Val {
+pub fn xa_mac_expand_match(scrut: Val, clauses: Val, stbl0: Val, gid0: Val) -> Val {
     let scls0 = xa_mac_split_all_clauses(clauses, None);
-    let adt = xa_mac_adt_detect(clauses, stbl);
-    let allow_adt = (if (!adt.is_none()) { true } else { xa_mac_has_any_adt_p(clauses, stbl) });
-    let _dup = xa_mac_check_clause_dups(scls0, allow_adt, stbl);
-    let gp = xa_mac_gensym(gid);
+    let adt = xa_mac_adt_detect(clauses, stbl0);
+    let allow_adt = (if (!adt.is_none()) { true } else { xa_mac_has_any_adt_p(clauses, stbl0) });
+    let _dup = xa_mac_check_clause_dups(scls0, allow_adt, stbl0);
+    let gp = xa_mac_gensym(gid0);
     let vsym = head(gp);
     let gid1 = tail(gp);
+    let srt = xa_mac_scrut_rawt(scrut, stbl0);
+    let stbl = if srt.is_none() {
+        stbl0
+    } else {
+        xa_avl_put(concat(" ?mvty:", vsym.to_string()), srt, stbl0)
+    };
     let res = if adt.is_none() {
         {
             let cr = xa_mac_match_scls_loop(reverse(scls0), vsym, allow_adt, stbl, gid1, None);
