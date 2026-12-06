@@ -1,5 +1,6 @@
 ;;; Phase 1 kernel differential replay. See test_phase1_diff_fuzz_c.c for the
 ;;; corpus format and build/run commands. Only the shell reads or prints files.
+;;; Cases 520 and above replay under AM_PROFILE_UI_V1, all earlier ones under LEGACY_V1.
 
 (import exp.mobile.proto_ids :as p)
 (import exp.mobile.ui :as ui)
@@ -152,22 +153,28 @@
                                 (lay/scrollviewinfo-jump-seq si)))))))))
     (lay/make-layoutctx scale reset measure-text (res/Some render-row) lists scrolls)))
 
-;; Lay out each presentation root with the same viewport as the main root.
-(def- layout-screens ((screens (list ui/PresentEntry)) (w i64) (h i64) (ctx lay/LayoutCtx)
+;; Return the wire profile a fixture case replays under (the C harness uses the same split).
+(def- case-profile ((id i64)) -> i64
+  (if (>= id 520) (p/AM-PROFILE-UI-V1) (p/AM-PROFILE-LEGACY-V1)))
+
+;; Lay out each presentation root with the main viewport width and its profile's logical height.
+(def- layout-screens ((profile i64) (screens (list ui/PresentEntry)) (w i64) (h i64) (ctx lay/LayoutCtx)
                        (acc (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result (list (tuple i64 lay/LayoutNode i64 str)) i64)
   (if (null screens)
     (res/Ok (reverse acc))
-    (let ((entry (car screens)))
-      (match (lay/layout-tree (ui/presententry-root entry) w h ctx)
+    (let* ((entry (car screens))
+           (pk (ui/presententry-pres-kind entry)))
+      (match (lay/layout-tree (ui/presententry-root entry) w (lay/pres-root-h-q4 profile pk h) ctx)
         ((res/Err e) (res/Err e))
         ((res/Ok ln)
-         (layout-screens (cdr screens) w h ctx
-                         (cons (vec (ui/presententry-screen-id entry) ln
-                                    (ui/presententry-pres-kind entry) (ui/presententry-title entry)) acc)))))))
+         (layout-screens profile (cdr screens) w h ctx
+                         (cons (vec (ui/presententry-screen-id entry) ln pk
+                                    (ui/presententry-title entry)) acc)))))))
 
 ;; Run both production kernels, returning their original encoded AMBP or error.
 (def- execute-frame ((input str) (snap rec/TreeSnapshot) (frame i64)) -> (res/Result rec/ReconcileOutput i64)
-  (let* ((w (word input 8))
+  (let* ((profile (case-profile (word input 0)))
+         (w (word input 8))
          (h (word input 12))
          (ctx (context snap (word input 16) (not (= (word input 20) 0)) (word input 24) (word input 28)))
          (root (read-node input 36 0))
@@ -177,11 +184,11 @@
       (match (lay/layout-tree (car root) w h ctx)
         ((res/Err e) (res/Err e))
         ((res/Ok ln)
-         (match (layout-screens (car screens) w h ctx nil)
+         (match (layout-screens profile (car screens) w h ctx nil)
            ((res/Err e) (res/Err e))
            ((res/Ok pres)
-            (rec/reconcile-trees snap (res/Some ln) pres (lay/layoutctx-is-full-reset ctx)
-                                 (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil))))))))
+            (rec/reconcile-trees-profile profile snap (res/Some ln) pres (lay/layoutctx-is-full-reset ctx)
+                                         (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil))))))))
 
 ;; Render every byte, including NUL, as exactly two lowercase hex digits.
 (def- hex-loop ((bytes str) (pos i64) (acc (list str))) -> str
@@ -197,7 +204,7 @@
 (def- replay ((corpus str) (pos i64) (prev rec/TreeSnapshot)) -> i64 !io
   (if (= pos (len corpus))
     0
-    (let* ((n (count-at corpus pos 65532))
+    (let* ((n (count-at corpus pos 131068))
            (end (+ pos 4 n))
            (input (if (> end (len corpus)) (error "truncated differential fixture frame") (sub corpus (+ pos 4) end)))
            (id (word input 0))

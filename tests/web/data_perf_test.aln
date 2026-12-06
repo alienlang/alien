@@ -249,6 +249,272 @@
          (chk "helper-release-ok" rel-ok)
          (chk "helper-pins-zero" (fx= pins 0)))))
 
+;; Messages for the refresh-fallback regression owner actor.
+(data RefreshMsg
+  (RefreshPing (reply (pid i64)))
+  (RefreshCheck (reply (pid bool)))
+  (RefreshStop (reply (pid bool))))
+
+;; Owner loop answering pings with its live lease id or a lease-check-read of its cap; stops by releasing it.
+(def- refresh-owner-loop ((la (pid wdata/LeaseCmd)) (cap wdata/DbReadCap)) -> bool (!io !actors)
+  (recv-match
+    ((RefreshPing reply)
+     (send reply (wdata/dbreadcap-lease-id cap))
+     (refresh-owner-loop la cap))
+    ((RefreshCheck reply)
+     (send reply (wdata/lease-check-read la cap))
+     (refresh-owner-loop la cap))
+    ((RefreshStop reply)
+     (wdata/lease-release la cap nil)
+     (send reply t)
+     t)))
+
+;; Test lease-refresh of a helper-pinned lease: the authority drops the owner from the stale lease's readers and
+;; mints a fresh lease in one turn, so the stale TTL fence kills only the helper, never the owner, and exactly
+;; one pin (the fresh lease) survives. The W6 fallback once re-acquired without releasing.
+(def- test-refresh-fallback-releases () -> bool (!io !actors)
+  (let* ((la (wdata/lease-authority-start))
+         ((ready (pid i64)) (self))
+         ((h (pid sym)) (spawn (lambda () (recv-match ('never 0))) nil))
+         ((owner (pid RefreshMsg))
+          (spawn (lambda ()
+                   (let* ((cap0 (match (wdata/lease-acquire la "t1" "alice" 1 600) ((res/Ok c) c) (_ (error "rf-acq"))))
+                          (_add (wdata/lease-add-reader la cap0 h))
+                          (cap1 (match (wdata/lease-refresh la cap0 2 60000)
+                                  ((res/Ok c) c)
+                                  (_ (error "rf-refresh")))))
+                     (send ready (wdata/dbreadcap-lease-id cap1))
+                     (refresh-owner-loop la cap1))) nil))
+         (new-lid (recv-match (n n) ((:after 3000) -1)))
+         (_sleep (recv-match ((:after 900) t)))
+         (_exp (wdata/lease-expire-ttl la))
+         (_drain (recv-match ((:after 60) t)))
+         ((rep (pid i64)) (self))
+         (_ping (send owner (RefreshPing rep)))
+         (alive (recv-match (n (fx= n new-lid)) ((:after 3000) nil)))
+         (pins-live (wdata/lease-pinned-count la))
+         ((stop-rep (pid bool)) (self))
+         (_stop-req (send owner (RefreshStop stop-rep)))
+         (stopped (recv-match (b b) ((:after 3000) nil)))
+         (pins-end (wdata/lease-pinned-count la))
+         (_stop (wdata/lease-stop la)))
+    (and (chk "refresh-new-lease" (fx> new-lid 1))
+         (chk "refresh-owner-survives-stale-ttl" alive)
+         (chk "refresh-one-pin-live" (fx= pins-live 1))
+         (chk "refresh-stopped" stopped)
+         (chk "refresh-pins-zero" (fx= pins-end 0)))))
+
+;; Acquire a "t1"/"alice" lease from la, aborting with label on refusal.
+(def- acquire-or-fail ((la (pid wdata/LeaseCmd)) (snap-tx i64) (ttl-ms i64) (label str))
+  -> wdata/DbReadCap (!io !actors)
+  (match (wdata/lease-acquire la "t1" "alice" snap-tx ttl-ms)
+    ((res/Ok c) c)
+    (_ (error label))))
+
+;; Test lease-refresh refusals leave the live lease untouched: invalid TTLs, a snap-tx behind the lease (once
+;; rolled back by release + re-acquire) and a non-owner caller all fail with the old cap still pinned and
+;; readable; an accepted refresh of a helper-free lease advances it in place.
+(def- test-refresh-refusals-keep-cap () -> bool (!io !actors)
+  (let* ((la (wdata/lease-authority-start))
+         (cap0 (acquire-or-fail la 10 60000 "rr-acq"))
+         (lid0 (wdata/dbreadcap-lease-id cap0))
+         (bad-ttl (and (res/err-p (wdata/lease-refresh la cap0 11 0))
+                       (res/err-p (wdata/lease-refresh la cap0 11 -1))
+                       (res/err-p (wdata/lease-refresh la cap0 11 86400001))))
+         (ttl-kept (and (wdata/lease-check-read la cap0) (fx= (wdata/lease-pinned-count la) 1)))
+         (back-refused (res/err-p (wdata/lease-refresh la cap0 5 60000)))
+         (back-kept (and (wdata/lease-check-read la cap0) (fx= (wdata/lease-pinned-count la) 1)))
+         ((me (pid bool)) (self))
+         (_other (spawn (lambda () (send me (res/err-p (wdata/lease-refresh la cap0 12 60000)))) nil))
+         (non-owner-denied (recv-match (b b) ((:after 3000) nil)))
+         (owner-kept (wdata/lease-check-read la cap0))
+         (cap1 (match (wdata/lease-refresh la cap0 12 60000) ((res/Ok c) c) (_ (error "rr-refresh"))))
+         (in-place (and (fx= (wdata/dbreadcap-lease-id cap1) lid0)
+                        (fx= (wdata/dbreadcap-snap-tx cap1) 12)
+                        (fx>= (wdata/dbreadcap-deadline-ms cap1) (wdata/dbreadcap-deadline-ms cap0))
+                        (wdata/lease-check-read la cap1)
+                        (not (wdata/lease-check-read la cap0))))
+         (rel-ok (match (wdata/lease-release la cap1 nil) ((res/Ok _) t) (_ nil)))
+         (pins (wdata/lease-pinned-count la))
+         (_stop (wdata/lease-stop la)))
+    (and (chk "refresh-bad-ttl-refused" bad-ttl)
+         (chk "refresh-bad-ttl-keeps-cap" ttl-kept)
+         (chk "refresh-backward-refused" back-refused)
+         (chk "refresh-backward-keeps-cap" back-kept)
+         (chk "refresh-non-owner-denied" non-owner-denied)
+         (chk "refresh-non-owner-keeps-cap" owner-kept)
+         (chk "refresh-in-place" in-place)
+         (chk "refresh-release-ok" rel-ok)
+         (chk "refresh-refusal-pins-zero" (fx= pins 0)))))
+
+;; Test lease-refresh on revoked and vanished caps: a lease its owner released while a helper still pins it is
+;; replaced by a fresh lease and never resurrected, and a cap whose lease is gone is refused without minting.
+(def- test-refresh-revoked-cap () -> bool (!io !actors)
+  (let* ((la (wdata/lease-authority-start))
+         (capr (acquire-or-fail la 4 60000 "rv-acq"))
+         (lid (wdata/dbreadcap-lease-id capr))
+         ((done-ack (pid bool)) (self))
+         ((h (pid sym))
+          (spawn (lambda ()
+                   (recv-match
+                     ('done
+                      (wdata/lease-done-reader la lid)
+                      (send done-ack t)))) nil))
+         (add-ok (match (wdata/lease-add-reader la capr h) ((res/Ok _) t) (_ nil)))
+         (rel-ok (match (wdata/lease-release la capr nil) ((res/Ok _) t) (_ nil)))
+         (capn (match (wdata/lease-refresh la capr 5 60000) ((res/Ok c) c) (_ (error "rv-refresh"))))
+         (fresh (and (not (fx= (wdata/dbreadcap-lease-id capn) lid))
+                     (fx= (wdata/dbreadcap-snap-tx capn) 5)
+                     (wdata/lease-check-read la capn)))
+         (old-revoked (and (not (wdata/lease-check-read la capr))
+                           (res/err-p (wdata/lease-renew la capr 60000))))
+         (pins-both (wdata/lease-pinned-count la))
+         (_tell-h (send h 'done))
+         (h-done (recv-match (b b) ((:after 3000) nil)))
+         (_wait (recv-match ((:after 20) t)))
+         (pins-fresh (wdata/lease-pinned-count la))
+         (capg (acquire-or-fail la 6 60000 "rv-acq-gone"))
+         (_relg (wdata/lease-release la capg nil))
+         (gone-refused (res/err-p (wdata/lease-refresh la capg 7 60000)))
+         (pins-no-mint (wdata/lease-pinned-count la))
+         (_reln (wdata/lease-release la capn nil))
+         (pins (wdata/lease-pinned-count la))
+         (_stop (wdata/lease-stop la)))
+    (and (chk "revoked-add-ok" add-ok)
+         (chk "revoked-release-ok" rel-ok)
+         (chk "revoked-refresh-mints-fresh" fresh)
+         (chk "revoked-old-not-resurrected" old-revoked)
+         (chk "revoked-helper-keeps-old-pin" (fx= pins-both 2))
+         (chk "revoked-helper-done" h-done)
+         (chk "revoked-one-pin-after-helper" (fx= pins-fresh 1))
+         (chk "revoked-gone-cap-refused" gone-refused)
+         (chk "revoked-gone-cap-no-mint" (fx= pins-no-mint 1))
+         (chk "revoked-pins-zero" (fx= pins 0)))))
+
+;; Helper reader for the race test: deregisters from lid on 'go, then idles so a fence kill stays observable.
+(def- race-helper ((la (pid wdata/LeaseCmd)) (lid i64)) -> bool !actors
+  (recv-match
+    ('go
+     (wdata/lease-done-reader la lid)
+     (recv-match ('never t)))))
+
+;; Spawn n race helpers registered as readers of cap (owner-only registration, so the owner calls this).
+(def- spawn-race-helpers ((la (pid wdata/LeaseCmd)) (cap wdata/DbReadCap) (n i64) (acc (list (pid sym))))
+  -> (list (pid sym)) (!io !actors)
+  (if (fx= n 0)
+    acc
+    (let* ((lid (wdata/dbreadcap-lease-id cap))
+           ((h (pid sym)) (spawn (lambda () (race-helper la lid)) nil)))
+      (wdata/lease-add-reader la cap h)
+      (spawn-race-helpers la cap (fx- n 1) (cons h acc)))))
+
+;; Send sig to every pid in ps.
+(def- send-all ((ps (list (pid sym))) (sig sym)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) sig) (send-all (cdr ps) sig))))
+
+;; Monitor every pid in ps.
+(def- monitor-all ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps) t (progn (monitor (car ps)) (monitor-all (cdr ps)))))
+
+;; Test 24 helpers deregistering while the owner refreshes its 1 s lease: whichever order the authority sees
+;; (in-place advance or fresh lease), after the old TTL passes no helper and not the owner was fenced, the owner's
+;; cap stays readable and exactly one pin remains.
+(def- test-refresh-helper-race () -> bool (!io !actors)
+  (let* ((la (wdata/lease-authority-start))
+         ((ready (pid (pair (list (pid sym)) i64))) (self))
+         ((owner (pid RefreshMsg))
+          (spawn (lambda ()
+                   (let* ((cap0 (acquire-or-fail la 1 1000 "race-acq"))
+                          (hs (spawn-race-helpers la cap0 24 nil))
+                          (_go (send-all hs 'go))
+                          (cap1 (match (wdata/lease-refresh la cap0 2 60000)
+                                  ((res/Ok c) c)
+                                  (_ (error "race-refresh")))))
+                     (send ready (cons hs (wdata/dbreadcap-lease-id cap1)))
+                     (refresh-owner-loop la cap1))) nil))
+         (rep (recv-match (p p) ((:after 5000) (cons nil -1))))
+         (_mon (progn (monitor owner) (monitor-all (car rep))))
+         (_sleep (recv-match ((:after 1300) t)))
+         (no-fence (recv-match ((list 'down _ _) nil) ((:after 50) t)))
+         ((chk-rep (pid bool)) (self))
+         (_ping (send owner (RefreshCheck chk-rep)))
+         (readable (recv-match (b b) ((:after 3000) nil)))
+         (pins-live (wdata/lease-pinned-count la))
+         ((stop-rep (pid bool)) (self))
+         (_stop-req (send owner (RefreshStop stop-rep)))
+         (stopped (recv-match (b b) ((:after 3000) nil)))
+         (owner-down (recv-match ((list 'down _ _) t) ((:after 3000) nil)))
+         (pins-end (wdata/lease-pinned-count la))
+         (_stop (wdata/lease-stop la)))
+    (and (chk "race-refresh-ok" (fx> (cdr rep) 0))
+         (chk "race-helpers-registered" (fx= (len (car rep)) 24))
+         (chk "race-no-fence-kill" no-fence)
+         (chk "race-owner-readable" readable)
+         (chk "race-one-pin-live" (fx= pins-live 1))
+         (chk "race-stopped" stopped)
+         (chk "race-owner-exit-observed" owner-down)
+         (chk "race-pins-zero" (fx= pins-end 0)))))
+
+;; Stalled-authority stand-in: forwards each LeaseCmd to real only delay-ms after receiving it.
+(def- delay-proxy-loop ((real (pid wdata/LeaseCmd)) (delay-ms i64)) -> bool !actors
+  (recv-match
+    (m
+     (recv-match ((:after delay-ms) t))
+     (send real m)
+     (delay-proxy-loop real delay-ms))))
+
+;; Spawn an owner of a fresh 60 s lease on la (pinned by an idle helper too when pin-helper) that refreshes it
+;; through via to snap-tx 2 with a 300 ms TTL, reports (refused . elapsed-ms) to ready, then serves its old cap.
+(def- spawn-stalled-owner ((la (pid wdata/LeaseCmd)) (via (pid wdata/LeaseCmd)) (pin-helper bool)
+                           (ready (pid (pair bool i64)))) -> (pid RefreshMsg) (!io !actors)
+  (spawn (lambda ()
+           (let* ((cap0 (acquire-or-fail la 1 60000 "stall-acq"))
+                  ((h (pid sym)) (spawn (lambda () (recv-match ('never 0))) nil))
+                  (_add (if pin-helper (wdata/lease-add-reader la cap0 h) (res/Ok t)))
+                  (t0 (mono-ms))
+                  (r (wdata/lease-refresh via cap0 2 300)))
+             (send ready (cons (res/err-p r) (fx- (mono-ms) t0)))
+             (refresh-owner-loop la cap0))) nil))
+
+;; True iff a stalled refresh report is a refusal after one 5 s round trip (never three chained timeouts).
+(def- single-rtt-timeout-p ((rep (pair bool i64))) -> bool
+  (and (car rep) (fx>= (cdr rep) 4900) (fx< (cdr rep) 7000)))
+
+;; Ask owner for a lease-check-read of its current cap (nil when it is dead or the read is denied).
+(def- owner-readable-p ((owner (pid RefreshMsg))) -> bool (!io !actors)
+  (let (((rep (pid bool)) (self)))
+    (send owner (RefreshCheck rep))
+    (recv-match (b b) ((:after 3000) nil))))
+
+;; Test lease-refresh against a stalled authority: it fails after ONE 5 s round trip, and a request the
+;; authority reaches after its caller gave up (or within 1 s of that) is dropped unapplied: no orphan lease
+;; whose 300 ms TTL would fence the owner, no in-place advance that would stale the owner's cap.
+(def- test-refresh-stalled-authority () -> bool (!io !actors)
+  (let* ((la (wdata/lease-authority-start))
+         ((pa (pid wdata/LeaseCmd)) (spawn (lambda () (delay-proxy-loop la 5600)) nil))
+         ((pb (pid wdata/LeaseCmd)) (spawn (lambda () (delay-proxy-loop la 5600)) nil))
+         ((pc (pid wdata/LeaseCmd)) (spawn (lambda () (delay-proxy-loop la 4500)) nil))
+         ((ready (pid (pair bool i64))) (self))
+         (oa (spawn-stalled-owner la pa t ready))
+         (ob (spawn-stalled-owner la pb nil ready))
+         (oc (spawn-stalled-owner la pc nil ready))
+         (r1 (recv-match (p p) ((:after 9000) (cons nil -1))))
+         (r2 (recv-match (p p) ((:after 9000) (cons nil -1))))
+         (r3 (recv-match (p p) ((:after 9000) (cons nil -1))))
+         (_sleep (recv-match ((:after 1200) t)))
+         (a-ok (owner-readable-p oa))
+         (b-ok (owner-readable-p ob))
+         (c-ok (owner-readable-p oc))
+         (pins (wdata/lease-pinned-count la))
+         (_stop (wdata/lease-stop la)))
+    (and (chk "stall-single-rtt-1" (single-rtt-timeout-p r1))
+         (chk "stall-single-rtt-2" (single-rtt-timeout-p r2))
+         (chk "stall-single-rtt-3" (single-rtt-timeout-p r3))
+         (chk "stall-no-orphan-fence" a-ok)
+         (chk "stall-no-late-advance" b-ok)
+         (chk "stall-margin-drop" c-ok)
+         (chk "stall-pins-unchanged" (fx= pins 3)))))
+
 ;; Entrypoint running all LeaseAuthority performance and safety regression tests.
 (def main () -> i64 (!io !actors)
   (if (and (test-local-fence-bounds)
@@ -257,6 +523,11 @@
            (test-lease-advance-async)
            (test-fencing-and-ttl)
            (test-idle-lease-renewal)
-           (test-advance-blocked-by-helper))
+           (test-advance-blocked-by-helper)
+           (test-refresh-fallback-releases)
+           (test-refresh-refusals-keep-cap)
+           (test-refresh-revoked-cap)
+           (test-refresh-helper-race)
+           (test-refresh-stalled-authority))
     (progn (print "ALL DATA PERF & LEASE SAFETY TESTS PASSED!") 42)
     1))
