@@ -145,13 +145,9 @@
   (def i32-to-u32 ((x i64)) -> i64
     (fxand x 4294967295))
 
-  ;; Builds a list of n copies of v for f64-vec initialization.
-  (def- f64-fill-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) acc (f64-fill-list (fx- n 1) v (cons v acc))))
-
   ;; Allocates an affine !f64-vec of length n initialized to v.
   (def f64-vec-fill ((n i64) (v f64)) -> !f64-vec
-    (f64-vec-from-list (f64-fill-list n v nil)))
+    (if (fx<= n 0) (f64-vec-make 0 0.0) (f64-vec-make n v)))
 
   ;; Allocates an affine !f64-vec of n zeros.
   (def f64-vec-zeros ((n i64)) -> !f64-vec

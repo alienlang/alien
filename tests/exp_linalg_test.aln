@@ -496,10 +496,30 @@
 (def- make-wilkinson ((n i64)) -> la/Matrix
   (ok-m (la/mat-new n n (wilk-fill-loop (f64-vec-make (fx* n n) 0.0) 0 0 n)) "wilkinson"))
 
+;; Verifies Wave-T14-2 length-indexed vec-dot-n, vec-axpy-n, and vec-norm2-n kernels in exp.linalg_core.
+(def- test-vecn-kernels () -> bool
+  (let* ((a (f64-vec-from-list (list 3.0 4.0 0.0)))
+         (b (f64-vec-from-list (list 1.0 -2.0 5.0)))
+         (e0 (f64-vec-make 0 0.0))
+         (ax (lc/vec-axpy-n 2.0 a b))
+         (hi (f64-vec-from-list (list 3.0e200 4.0e200)))
+         (lo (f64-vec-from-list (list 3.0e-200 4.0e-200)))
+         (nv (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0)))))
+    (assert-true (f64= (lc/vec-dot-n a b) -5.0) "vec-dot-n")
+    (assert-true (f64= (lc/vec-dot-n e0 e0) 0.0) "vec-dot-n empty")
+    (assert-true (equal ax (f64-vec-from-list (list 7.0 6.0 5.0))) "vec-axpy-n")
+    (assert-true (fx= (f64-vec-len (lc/vec-axpy-n 2.0 e0 e0)) 0) "vec-axpy-n empty")
+    (assert-true (f64= (lc/vec-norm2-n a) 5.0) "vec-norm2-n 3-4-5")
+    (assert-true (f64= (lc/vec-norm2-n e0) 0.0) "vec-norm2-n empty")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (lc/vec-norm2-n hi) 5.0e200)) 5.0e200) 1.0e-14) "vec-norm2-n 1e200")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (lc/vec-norm2-n lo) 5.0e-200)) 5.0e-200) 1.0e-14) "vec-norm2-n 1e-200")
+    (assert-true (not (f64= (lc/vec-norm2-n nv) (lc/vec-norm2-n nv))) "vec-norm2-n NaN")))
+
 ;; Runs all exp.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
     (test-utils)
+    (test-vecn-kernels)
     (test-gemm)
     (test-gemm-column-bands)
     (test-lu)

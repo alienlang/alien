@@ -2,6 +2,7 @@
 (import result :as res)
 (import exp.timeseries :as ts)
 (import exp.kalman :as k)
+(import exp.kalman_num :as kn)
 (import exp.linalg :as la)
 (import exp.stats_num :as num)
 (import exp.ml.math_pure :as math)
@@ -250,12 +251,34 @@
       (diff-max (ts/forecast-mean pred) (product-series 36 0 (f64-vec-make 11 0.0)) 0 0.0)
       (error "ARMA recurrence disagreement"))))
 
+;; Verifies length-indexed dot-n and combine-n parity with dot/combine including empty and signed-zero vectors.
+(def- test-kalman-vecn () -> bool
+  (let* ((a (f64-vec-from-list (list 1.5 -2.0 4.0)))
+         (b (f64-vec-from-list (list 3.0 0.5 -1.25)))
+         (mz (f64* -1.0 0.0))
+         (za (f64-vec-from-list (list mz 0.0)))
+         (zb (f64-vec-from-list (list 0.0 mz)))
+         (e0 (f64-vec-make 0 0.0))
+         (sum-n (kn/combine-n a b nil))
+         (diff-n (kn/combine-n a b t))
+         (zdiff (kn/combine-n za zb t))
+         (sum-0 (kn/combine-n e0 e0 nil)))
+    (and (check "dot-n" (f64- (kn/dot-n a b) (kn/dot a b)) 1e-15)
+         (check "dot-n empty" (kn/dot-n e0 e0) 1e-15)
+         (check "combine-n add" (diff-max sum-n (kn/combine a b nil) 0 0.0) 1e-15)
+         (check "combine-n sub" (diff-max diff-n (kn/combine a b t) 0 0.0) 1e-15)
+         (if (equal (f64->bits (f64-vec-ref zdiff 0)) (f64->bits (f64-vec-ref (kn/combine za zb t) 0)))
+           t
+           (error "combine-n signed zero mismatch"))
+         (if (fx= (f64-vec-len sum-0) 0) t (error "combine-n empty length")))))
+
 ;; Emits measured residuals so the cross-mode digest covers actual numerical results.
 (def main () -> str
   (let* ((lim (ts/ts-default-limits)) (a (dare 2 lim)) (b (dare 4 lim)) (g (batch lim))
          (u (num/max-f (cdr g) (missing lim))) (nonlin (nonlinear lim)) (hw-mult (forecast-extra lim))
          (s (series-tests lim)) (work (partitions 0 lim 0)))
-    (if (and (check "DARE 2D" a 1e-12) (check "DARE 4D" b 1e-12) (check "batch log likelihood" (car g) 1e-11)
+    (if (and (test-kalman-vecn)
+             (check "DARE 2D" a 1e-12) (check "DARE 4D" b 1e-12) (check "batch log likelihood" (car g) 1e-11)
              (check "linear UKF" u 1e-11) (check "nonlinear UKF" nonlin 1e-11) (check "YW" (car s) 1e-12)
              (check "HW additive" (cdr s) 1e-12) (check "HW multiplicative" hw-mult 1e-12))
       (cat "TIMESERIES_OK DARE2=" (str a) " DARE4=" (str b) " LL=" (str (car g)) " UKF=" (str u)
