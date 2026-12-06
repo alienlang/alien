@@ -14633,27 +14633,14 @@
 
 ;; Collects pair-chain elements in reverse order for iterative f64-literal AST traversal.
 (def xae-nfl-rev-kids (x acc)
-  (if (pairp x)
-    (xae-nfl-rev-kids (cdr x) (cons (car x) acc))
-    acc))
+  (if (pairp x) (xae-nfl-rev-kids (cdr x) (cons (car x) acc)) acc))
 
 ;; Pushes reversed list children onto the f64-literal normalization stack with distinct modes for positions 0, 1, and >=2.
 (def xae-nfl-pk3 (rev i ma mb mc stk)
   (if (null rev)
     stk
-    (xae-nfl-pk3 (cdr rev)
-      (fx- i 1)
-      ma
-      mb
-      mc
-      (cons
-        (cons
-          (cond
-            ((fx= i 0) ma)
-            ((fx= i 1) mb)
-            (t mc))
-          (car rev))
-        stk))))
+    (let ((m (cond ((fx= i 0) ma) ((fx= i 1) mb) (t mc))))
+      (xae-nfl-pk3 (cdr rev) (fx- i 1) ma mb mc (cons (cons m (car rev)) stk)))))
 
 ;; Counts cons cells along the spine of a possibly improper list for iterative f64-literal reconstruction.
 (def xae-nfl-list-len (x n)
@@ -14665,9 +14652,18 @@
 
 ;; Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom).
 (def xae-nfl-pop-n ((n i64) (vals list) acc) -> pair
-  (if (fx= n 0)
-    (cons acc vals)
-    (xae-nfl-pop-n (fx- n 1) (cdr vals) (cons (car vals) acc))))
+  (if (fx= n 0) (cons acc vals) (xae-nfl-pop-n (fx- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+(def xae-nfl-same-p (a b)
+  (cond
+    ((eq a b) t)
+    ((and (pairp a) (pairp b) (eq (car a) (car b))) (xae-nfl-same-p (cdr a) (cdr b)))
+    (t nil)))
+
+;; True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+(def xae-nfl-vec-same-p (xs v i)
+  (if (null xs) t (and (eq (car xs) (at v i)) (xae-nfl-vec-same-p (cdr xs) v (fx+ i 1)))))
 
 ;; Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data and quasiquote templates, and rejects it as a case key.
 (def xae-nfl-f64-atom (kind x)
@@ -14707,8 +14703,8 @@
        (let* ((n (xae-nfl-list-len x 0))
               (dtl (xae-nfl-list-tail x))
               (stk1 (if (not (null dtl))
-                      (cons (cons kind dtl) (cons (cons 7 n) stk))
-                      (cons (cons 2 (cons n nil)) stk))))
+                      (cons (cons kind dtl) (cons (cons 7 (cons n x)) stk))
+                      (cons (cons 2 (list n nil x)) stk))))
          (xae-nfl-loop
            (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) kind kind kind stk1)
            vals)))
@@ -14716,15 +14712,15 @@
             (pairp tl) (null (cdr tl)))
        (let ((nk (if (fx= kind 10) 1 (fx- kind 1))))
          (xae-nfl-loop
-           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
            vals)))
       ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
        (xae-nfl-loop
-         (cons (cons 1 hd) (cons (cons (fx+ kind 1) (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+         (cons (cons 1 hd) (cons (cons (fx+ kind 1) (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
          vals))
       (t
        (xae-nfl-loop
-         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 nil) stk)))
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 x) stk)))
          vals)))))
 
 ;; Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
@@ -14738,8 +14734,8 @@
            (stk1 (if (and (not (null tl))
                           (or (fx= kind 4)
                               (and (fx= kind 6) (f64p tl))))
-                   (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
-                   (cons (cons 2 (cons n tl)) stk))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 (cons n x)) stk))
+                   (cons (cons 2 (list n tl x)) stk))))
       (xae-nfl-loop
         (xae-nfl-pk3 (xae-nfl-rev-kids x nil) (fx- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
         vals))))
@@ -14750,11 +14746,12 @@
     ((pairp x) (xae-nfl-visit-pair kind x stk vals))
     ((vecp x)
      (let ((n (len x)))
-       (xae-nfl-loop (xae-nfl-push-vec-elems x (fx- n 1) (xae-nfl-vec-mode kind) (cons (cons 3 n) stk)) vals)))
+       (xae-nfl-loop (xae-nfl-push-vec-elems x (fx- n 1) (xae-nfl-vec-mode kind) (cons (cons 3 (cons n x)) stk)) vals)))
     ((f64p x) (xae-nfl-loop stk (cons (xae-nfl-f64-atom kind x) vals)))
     (t (xae-nfl-loop stk (cons x vals)))))
 
-;; Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys.
+;; Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+;; reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
 (def xae-nfl-loop (stk vals)
   (if (null stk)
     (car vals)
@@ -14763,16 +14760,18 @@
            (x (cdr fr)))
       (cond
         ((fx= kind 2)
-         (let ((pr (xae-nfl-pop-n (car x) vals (cdr x))))
-           (xae-nfl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xae-nfl-pop-n (car x) vals (nth 1 x))))
+           (xae-nfl-loop (cdr stk) (cons (if (xae-nfl-same-p (car pr) (nth 2 x)) (nth 2 x) (car pr)) (cdr pr)))))
         ((fx= kind 3)
-         (let ((pr (xae-nfl-pop-n x vals nil)))
-           (xae-nfl-loop (cdr stk) (cons (apply vec (car pr)) (cdr pr)))))
+         (let ((pr (xae-nfl-pop-n (car x) vals nil)))
+           (xae-nfl-loop (cdr stk) (cons (if (xae-nfl-vec-same-p (car pr) (cdr x) 0) (cdr x) (apply vec (car pr))) (cdr pr)))))
         ((fx= kind 7)
-         (let ((pr (xae-nfl-pop-n x (cdr vals) (car vals))))
-           (xae-nfl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xae-nfl-pop-n (car x) (cdr vals) (car vals))))
+           (xae-nfl-loop (cdr stk) (cons (if (xae-nfl-same-p (car pr) (cdr x)) (cdr x) (car pr)) (cdr pr)))))
         ((fx= kind 8)
-         (xae-nfl-loop (cdr stk) (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
+         (let ((a (car (cdr vals)))
+               (d (car vals)))
+           (xae-nfl-loop (cdr stk) (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))))))
         (t (xae-nfl-visit kind x (cdr stk) vals))))))
 
 ;; Fast-path entry normalizing code-position f64 literals only when the program actually contains an f64 value.

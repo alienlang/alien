@@ -5151,7 +5151,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 
 ;; Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 (def- xac-macro-key ((ctx any) (kind str) (src str)) -> str
-  (xac-macro-digest (cat (if (equal kind "prog") "alien-macro-cache-v4\n" "alien-macro-cache-v5\n")
+  (xac-macro-digest (cat (if (equal kind "prog") "alien-macro-cache-v7\n" "alien-macro-cache-v5\n")
                          kind "\n" (cdr ctx) "\n" src)))
 
 ;; Give an entry's payload and sidecar the same basename.
@@ -5276,23 +5276,22 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
         (if (eq (at r 0) 'ok) (at r 1) (list 1 "" (format-sexp (at r 1)))))
       (list 1 "" (cdr st)))))
 
-;; Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
-;; compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
-;; so a later build compiles the original source instead of reusing privacy-losing text.
-(def- xac-macro-program ((runner any) (ctx any) (path str) (src str)) -> any (!fs !exec !try)
+;; Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
+(def- xac-macro-program ((runner any) (ctx any) (path str) (src str) (required bool)) -> any (!fs !exec !try)
   (if (null ctx)
     (xac-macro-run runner "xa-expand-program-source" path)
     (let* ((entry (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog" src)))
            (hit (xac-macro-read entry)))
       (if (stringp hit)
         (list 0 hit "")
-        (let ((r (xac-macro-run-snapshot runner "xa-expand-program-source" src)))
-          (if (and (fx= (nth 0 r) 0) (not (xac-macro-nocache-p (nth 1 r)))) (xac-macro-publish ctx entry (nth 1 r)) nil)
-          r)))))
-
-;; Whether an expansion carries the compiler's non-cacheable marker line.
-(def- xac-macro-nocache-p ((txt str)) -> bool
-  (string-eq-at txt 0 ";; xa-mod-flat:"))
+        (let* ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "prog-skip" src)))
+               (r (if (equal (xac-macro-read skip) "skip") (list 1 "" "")
+                    (xac-macro-run-snapshot runner "xa-expand-program-source-cacheable" src))))
+          (cond
+            ((and (fx= (nth 0 r) 0) (not (string-eq-at (nth 1 r) 0 ";; xa-nocache:")))
+             (xac-macro-publish ctx entry (nth 1 r)) r)
+            (t (if (fx= (nth 0 r) 0) (xac-macro-publish ctx skip "skip") nil)
+               (if required (xac-macro-run-snapshot runner "xa-expand-program-source" src) (list 1 "" "")))))))))
 
 ;; Release the staging snapshot of an expansion. It never points at a cache entry.
 (def xac-cleanup-mac ((mpair any)) -> nil (!fs !exec !try)
@@ -5317,11 +5316,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 (def- xac-expand-macro-input ((opts xac-Opts) (runner any) (src-path str) (src str) (bundle any) (required bool)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((ctx (if bundle (at (car bundle) 1) (xac-macro-context opts (cdr runner)))))
     (if (or ctx required)
-      (let ((r (xac-macro-program runner ctx src-path src)))
+      (let ((r (xac-macro-program runner ctx src-path src required)))
         (cond
           ((fx= (nth 0 r) 0)
-           (if (and (not required)
-                    (or (xac-expanded-has-defmacro-p (nth 1 r)) (xac-macro-nocache-p (nth 1 r))))
+           (if (and (not required) (xac-expanded-has-defmacro-p (nth 1 r)))
              (cons 'direct src-path)
              (xac-let-ok-with (e (if required (cons 'err e) (cons 'direct src-path)))
                ((stage (xac-stage-source (nth 1 r))))
@@ -5434,7 +5432,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
                                        (let* ((src (read-file work-path))
                                               (ctx (if bpair (at (car bpair) 1)
                                                      (if (xac-may-have-defmacro-p src) (xac-macro-context opts compiler) nil))))
-                                         (xac-macro-program (cons nil compiler) ctx work-path src)))))
+                                         (xac-macro-program (cons nil compiler) ctx work-path src t)))))
                       (ex (if (eq (at probe 0) 'ok) (at probe 1)
                             (list 1 "" (format-sexp (at probe 1)))))
                       (rc (nth 0 ex))
