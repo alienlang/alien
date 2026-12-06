@@ -11677,38 +11677,38 @@
 
 ;; Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
 ;; `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
-;; constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
-;; implemented by two units, while the same trait implemented for two types stays legal.
+;; constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)` or
+;; one `(trait, constructor)` blanket impl provided by two units, while two types stay legal.
 (def xal-st-xif-t9c-cross-unit ((comp str)) (!io !fs !exec !actors !try)
   (let ((trait-u "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n")
         (impl-i64 "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n")
+        (bimpl-l "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (- (len x) (len y))))\n")
         (impl-str "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"))
     (or
-      ;; Unit 1 has no trait syntax at all: its `(cmp 9 2)` and its own constrained generic both resolve
-      ;; through unit 0's published interface.
+      ;; Unit 1 has no trait syntax at all: its `(cmp 9 2)` and its own constrained generic resolve through unit 0.
       (xal-st-xif-build comp "cross-unit trait call and constrained generic"
         (list (cat trait-u impl-i64)
-          (cat "(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"
-            "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n"))
+          (cat "(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n" "(def main () -> (list i64) (list (cmp 9 2) (mx 3 8)))\n"))
         "(7 8)" nil)
       ;; An effect-polymorphic constrained generic keeps its `!e` parameter through monomorphization.
       (xal-st-xif-build comp "cross-unit effect-polymorphic constrained generic"
         (list (cat trait-u impl-i64)
-          (cat "(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n"
-            "(def main () -> i64 (mx 7 3))\n"))
+          (cat "(def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n" "(def main () -> i64 (mx 7 3))\n"))
         "7" nil)
       ;; One trait implemented for two types by two units is legal and dispatches per type.
       (xal-st-xif-build comp "one trait implemented for two types across units"
-        (list trait-u impl-i64 impl-str
-          "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n")
+        (list trait-u impl-i64 impl-str "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n")
         "(7 2)" nil)
-      ;; Two units implementing (Ord i64) are incoherent: the linker rejects them instead of silently
-      ;; letting the manifest order pick a winner.
+      ;; Two units implementing (Ord i64) are incoherent: the linker rejects them instead of letting manifest order win.
       (xal-st-xif-build comp "duplicate cross-unit impl rejected"
-        (list trait-u
-          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n"
-          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n"
-          "(def main () -> i64 (cmp 1 2))\n")
+        (list trait-u "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n"
+          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n" "(def main () -> i64 (cmp 1 2))\n")
+        "duplicate impl of trait" t)
+      ;; Wave-T11 audit F5: two units declaring the same blanket impl of one constructor are incoherent too, and
+      ;; each unit's `(trait, constructor)` coherence record makes the linker say so instead of linking both.
+      (xal-st-xif-build comp "duplicate cross-unit blanket impl rejected"
+        (list (cat trait-u impl-i64 bimpl-l "(def h1 () -> i64 (cmp (list 1) (list 2)))\n")
+          (cat bimpl-l "(def main () -> i64 (+ (h1) (cmp (list 3) (list 4))))\n"))
         "duplicate impl of trait" t))))
 
 ;; Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):

@@ -22767,7 +22767,7 @@ func xatP19Src() any {
 			"        (xa-try (lambda () (+ (p19-id 2) (p19-id (f64 \"1.5\")))))",
 			"        (xa-try (lambda () (< (p19-id (f64 \"1.5\")) (p19-id 2))))",
 			"        (xa-try (lambda () (/ (p19-id 3) (p19-id (f64 \"1.5\")))))",
-			"        (xa-try (lambda () (* (f64 \"1.5\") 2)))))",
+			"        (xa-try (lambda () (* (f64 \"1.5\") (p19-id 2))))))",
 			"(def p19-f64-unsup () !try (let ((a (f64 \"1.5\")) (b (f64 \"2.5\")) (da (p19-id (f64 \"1.5\"))) (db (p19-id (f64 \"2.5\")))) (list (xa-try (lambda () (<= a b))) (xa-try (lambda () (>= a b))) (xa-try (lambda () (- a))) (xa-try (lambda () (<= da db))) (xa-try (lambda () (>= da db))) (xa-try (lambda () (- da))) (xa-try (lambda () (if (<= da db) 1 2))) (xa-try (lambda () (if (>= da db) 1 2))))))",
 			"(def p19-ap1 (n) (if (= n 0) 0 (apply p19-ap1 (list (- n 1)))))",
 			"(def p19-ap2 (n acc) (if (= n 0) acc (apply p19-ap2 (- n 1) (list (+ acc 1)))))",

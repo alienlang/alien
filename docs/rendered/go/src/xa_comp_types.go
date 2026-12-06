@@ -1917,7 +1917,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 			} else if (alEqual(argc, 1) && alEqual(hn, "symbol-to-string")) {
 				return "sym"
 			} else if (alEqual(argc, 1) && alEqual(hn, "number-to-string")) {
-				return "num"
+				return "int"
 			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "send")) {
 				return "pid"
 			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "has")) {
@@ -2327,13 +2327,13 @@ func xaTypPairpEnvLoop(stk any, env any, state any) any {
 	}
 }
 
-// Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+// Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 // `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 func xaTypChkBiArgs(hn any, argc any, args any, idx any, env any, state any) any {
 	if (args == nil) {
 		return true
 	} else {
-		tk := xaTypBuiltinArgType(hn, argc, idx)
+		tk := xaTypBiArgk(hn, argc, args, idx, env, state)
 		if (!(alEqual(tk, 0))) {
 			ta := xaTypInferVal(alHead(args), env, state)
 			ok := func() any { if (alEqual(hn, "symbol-to-string") && alEqual(argc, 1)) { return alOr(xaTypCompatP(ta, "sym"), func() any { return xaTypCompatP(ta, "bool") }) }; return xaTypCompatP(ta, tk) }()
@@ -6794,6 +6794,8 @@ func xaGtypEvScan(stk any, tbl any, bad any, n any) any {
 			)
 		} else if ((pairp(x) == nil) || (xaProperListP(x) == nil)) {
 			return xaGtypEvScan(rem, tbl, bad, n1)
+		} else if alTruthy(xaEffListTargP(x)) {
+			return xaGtypEvScan(xaGtypEvPush(x, pol, rem), tbl, bad, n1)
 		} else if (symbolp(alHead(x)) == nil) {
 			return xaGtypEvScan(xaGtypEvPush(x, alSym("inv"), rem), tbl, bad, n1)
 		} else {
@@ -6867,11 +6869,11 @@ func xaGtypEvPass(decls any, tbl any, changed any) any {
 	}
 }
 
-// Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
-// reaches a stable table.
+// Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+// (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
 func xaGtypEvFix(decls any, tbl any, rounds any) any {
 	if (rounds <= 0) {
-		return tbl
+		return nil
 	} else {
 		r := xaGtypEvPass(decls, tbl, nil)
 		if alTruthy(alHead(r)) {
@@ -6904,7 +6906,7 @@ func xaGtypEffvarTbl(keys any, st0 any) any {
 		if (decls == nil) {
 			return nil
 		} else {
-			return xaGtypEvFix(decls, xaGtypEvSeed(decls, nil), (xaListLen(decls) + 1))
+			return xaGtypEvFix(decls, xaGtypEvSeed(decls, nil), (xaGtypEvNparams(decls, 0) + 1))
 		}
 	}
 }
@@ -8669,9 +8671,9 @@ func xaGtypMemberKind(m any) any {
 }
 
 // Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
-// conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
-// empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
-// union narrowing sound.
+// conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+// vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+// are what keeps false-branch union narrowing sound.
 func xaGtypPredKindMustP(bn any, k any) any {
 	if (k == nil) {
 		return nil
@@ -8683,8 +8685,6 @@ func xaGtypPredKindMustP(bn any, k any) any {
 		return (alEqual(k, "i64") || alEqual(k, "int"))
 	} else if alEqual(bn, "integerp") {
 		return (alEqual(k, "i64") || alEqual(k, "int"))
-	} else if alEqual(bn, "fixnump") {
-		return alEqual(k, "i64")
 	} else if alEqual(bn, "symbolp") {
 		return alEqual(k, "sym")
 	} else if alEqual(bn, "slicep") {
@@ -17058,10 +17058,10 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 									}
 								}(), dyn1)
 							} else if alTruthy(xaStrIn(hn_2, "+", "-", "*", "/")) {
-								dyn2 := xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1)
+								dyn2 := xaGtypChkNumOps(hn_2, arg_vals, state, dyn1)
 								return alCons(func() any { if (argc > 0) { return xaGtypNumResType(arg_vals, alHead(dyn2), "i64") }; return "i64" }(), dyn2)
-							} else if alTruthy(xaStrIn(hn_2, "<", "<=", ">", ">=")) {
-								dyn2 := xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1)
+							} else if alTruthy(xaStrIn(hn_2, "<", "<=", ">", ">=", "=")) {
+								dyn2 := xaGtypChkNumOps(hn_2, arg_vals, state, dyn1)
 								return alCons("bool", dyn2)
 							} else {
 								return alCons(xaGtypNormBase(xaTypBuiltinRet(hn_2, argc)), dyn1)

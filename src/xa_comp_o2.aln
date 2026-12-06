@@ -2529,3 +2529,22 @@
                     (cons (list '__xa_slice_chk s i j) rw)))
                 nil))
             nil))))))
+
+;; Lowercase constructor name of a parameterized impl's target `(C a ...)`, or nil when the target is not one.
+(def xa-tr-bimpl-chead (ty)
+  (if (and (pairp ty) (xa-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))
+    (string-downcase (str (car ty)))
+    nil))
+
+;; Metadata record of one `(impl ...)` form for the unit's XIF1 interface: a concrete impl keys its record by the
+;; target type, a parameterized one by the target constructor plus its own constraint slot, which is what lets the
+;; linker reject two units implementing one trait for one whole constructor.
+(def xa-tr-impl-any-meta (f hdr)
+  (cond
+    ((xa-tr-pimpl-form-p f)
+     (let ((th (nth 2 f)))
+       (xa-tr-impl-meta f (string-downcase (str (car th)))
+         (xa-tr-bimpl-chead (if (pairp (cdr th)) (nth 1 th) nil)) (nth 1 f))))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp (cdr hdr)))
+     (xa-tr-impl-meta f (string-downcase (str (car hdr))) (xa-tr-tyname (nth 1 hdr)) nil))
+    (t nil)))
