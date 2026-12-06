@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 2 structs | 21 effectful]
+// [Alien pure view (go) | 99 fns, 2 structs | 22 effectful]
 package acr_http_parse
 
 // Alien semantics helpers used below
@@ -181,7 +181,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_parse
 
-// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+// export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
 // import acr_net as net
 
@@ -594,94 +594,101 @@ func eqCiSliceP(raw string, lo int64, hi int64, target string) bool {
 		(alTruthy(stringEqAt(raw, lo, target)) || alTruthy(eqCiSliceLoop(raw, lo, target, 0, n))))
 }
 
-// Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy.
+// Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
+// length n. OR-ing 0x20 folds an ASCII letter onto its lowercase form and keeps '-'; the only other byte that
+// folds onto either is CR (onto '-'), and a field name never holds one, so folded 4-byte words compare exactly.
+// local
+func ciNameEqLoop(raw string, lo int64, target string, i int64, n int64) bool {
+	if (alWrap((i + 4)) <= n) {
+		return (((bytesU32At(raw, alWrap((lo + i))) | 538976288) == bytesU32At(target, i)) &&
+			alTruthy(ciNameEqLoop(raw, lo, target, alWrap((i + 4)), n)))
+	} else if (i < n) {
+		return (((alAt(raw, alWrap((lo + i))) | 32) == alAt(target, i)) &&
+			alTruthy(ciNameEqLoop(raw, lo, target, alWrap((i + 1)), n)))
+	} else {
+		return true
+	}
+}
+
+// Returns target when field name raw[lo..lo+len(target)) equals it case-insensitively (see ci-name-eq-loop).
+// local
+func ciNameMatch(raw string, lo int64, target string) *string {
+	if alTruthy(ciNameEqLoop(raw, lo, target, 0, alLen(target))) {
+		return target
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. The caller passes a
+// name range with no CR, as ci-name-eq-loop requires; a matched name proves token syntax.
 // local
 func commonHeaderName(raw string, lo int64, hi int64) *string {
 	__xar_case_k := alWrap((hi - lo))
 	switch __xar_case_k {
 	case 4:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "host")) {
-			return "host"
-		} else {
-			panic("non-exhaustive")
-		}
+		return ciNameMatch(raw, lo, "host")
 	case 6:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "accept")) {
-			return "accept"
-		} else {
-			panic("non-exhaustive")
-		}
+		return ciNameMatch(raw, lo, "accept")
 	case 10:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "user-agent")) {
-			return "user-agent"
-		} else if alTruthy(eqCiSliceP(raw, lo, hi, "connection")) {
-			return "connection"
-		} else if alTruthy(eqCiSliceP(raw, lo, hi, "set-cookie")) {
-			return "set-cookie"
+		b := (alAt(raw, lo) | 32)
+		if (b == 99) {
+			return ciNameMatch(raw, lo, "connection")
+		} else if (b == 117) {
+			return ciNameMatch(raw, lo, "user-agent")
+		} else if (b == 115) {
+			return ciNameMatch(raw, lo, "set-cookie")
 		} else {
 			return nil
 		}
 	case 12:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "content-type")) {
-			return "content-type"
-		} else {
-			panic("non-exhaustive")
-		}
+		return ciNameMatch(raw, lo, "content-type")
 	case 14:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "content-length")) {
-			return "content-length"
-		} else {
-			panic("non-exhaustive")
-		}
+		return ciNameMatch(raw, lo, "content-length")
 	case 15:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "accept-encoding")) {
-			return "accept-encoding"
-		} else {
-			panic("non-exhaustive")
-		}
+		return ciNameMatch(raw, lo, "accept-encoding")
 	case 17:
-		if alTruthy(eqCiSliceP(raw, lo, hi, "transfer-encoding")) {
-			return "transfer-encoding"
-		} else {
-			panic("non-exhaustive")
-		}
+		return ciNameMatch(raw, lo, "transfer-encoding")
 	default:
 		return nil
 	}
 }
 
-// Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
+// Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent): ALPHA, DIGIT and
+// !#$%&'*+-.^_`|~, tested by byte range so a letter costs two or three compares.
 // local
 func tcharP(b int64) bool {
-	return (((b >= 97) && (b <= 122)) ||
-		((b >= 65) && (b <= 90)) ||
-		((b >= 48) && (b <= 57)) ||
-		(b == 45) ||
-		(b == 95) ||
-		(b == 46) ||
-		(b == 33) ||
-		(b == 35) ||
-		(b == 36) ||
-		(b == 37) ||
-		(b == 38) ||
-		(b == 39) ||
-		(b == 42) ||
-		(b == 43) ||
-		(b == 94) ||
-		(b == 96) ||
-		(b == 124) ||
-		(b == 126))
+	if (b >= 97) {
+		return ((b <= 122) || (b == 124) || (b == 126))
+	} else if (b >= 65) {
+		return ((b <= 90) || (b == 94) || (b == 95) || (b == 96))
+	} else if (b >= 48) {
+		return (b <= 57)
+	} else {
+		return ((b == 45) ||
+			(b == 46) ||
+			(b == 33) ||
+			(b == 35) ||
+			(b == 36) ||
+			(b == 37) ||
+			(b == 38) ||
+			(b == 39) ||
+			(b == 42) ||
+			(b == 43))
+	}
 }
 
-// Returns t if every byte of s[i..n) is a tchar.
+// Returns t if every byte of s[i..n) is a tchar. Letters (OR-ing 0x20 folds exactly A-Z onto a-z) and '-',
+// nearly every field-name byte, are tested inline before the full tchar-p class test.
 // local
 func tokenLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
-	} else if alTruthy(tcharP(alAt(s, i))) {
-		return tokenLoop(s, alWrap((i + 1)), n)
 	} else {
-		return nil
+		b := alAt(s, i)
+		f := (b | 32)
+		return ((((f >= 97) && (f <= 122)) || (b == 45) || alTruthy(tcharP(b))) &&
+			alTruthy(tokenLoop(s, alWrap((i + 1)), n)))
 	}
 }
 
@@ -897,10 +904,22 @@ func requestQueryOffset(raw string, pos int64, end int64) int64 {
 	}
 }
 
+// Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
+// repeats the previous one on the connection shares its string and needs no record update.
+// local
+func reuseRange(raw string, lo int64, hi int64, old string) string {
+	if ((alLen(old) == alWrap((hi - lo))) && alTruthy(stringEqAt(raw, lo, old))) {
+		return old
+	} else {
+		return alSub(raw, lo, hi)
+	}
+}
+
 // The fixed-width HTTP version places the second space without scanning the target twice.
 // GET/HEAD prove their method token by matching the literal; other methods still need validation.
+// old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
 // local
-func parseRequestLineRange(raw string, start int64, n int64) ReqLine {
+func parseRequestLineRange(raw string, start int64, n int64, oldPath string, oldQuery string) ReqLine {
 	known := func() any {
 		if alTruthy(stringEqAt(raw, start, "GET ")) {
 			return "GET"
@@ -927,8 +946,8 @@ func parseRequestLineRange(raw string, start int64, n int64) ReqLine {
 			return []any{
 				alSym("ok"),
 				func() any { if (known == nil) { return internMethod(raw, start, sp1) }; return known }(),
-				alSub(raw, tlo, qidx),
-				func() any { if (qidx == sp2) { return "" }; return alSub(raw, alWrap((qidx + 1)), sp2) }(),
+				reuseRange(raw, tlo, qidx, oldPath),
+				func() any { if (qidx == sp2) { return "" }; return reuseRange(raw, alWrap((qidx + 1)), sp2, oldQuery) }(),
 				internVersion(raw, alWrap((sp2 + 1)), n),
 			}
 		}
@@ -1019,27 +1038,19 @@ func shouldKeepAliveP(version string, headers HttpHeaders) bool {
 	}
 }
 
-// Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+// Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
+// duplicate Host lines are rejected separately.
 // local
 func hostNameByteP(b int64) bool {
-	return (((b >= 65) && (b <= 90)) ||
-		((b >= 97) && (b <= 122)) ||
-		((b >= 48) && (b <= 57)) ||
-		(b == 45) ||
-		(b == 46) ||
-		(b == 95) ||
-		(b == 126) ||
-		(b == 33) ||
-		(b == 36) ||
-		(b == 38) ||
-		(b == 39) ||
-		(b == 40) ||
-		(b == 41) ||
-		(b == 42) ||
-		(b == 43) ||
-		(b == 44) ||
-		(b == 59) ||
-		(b == 61))
+	if (b >= 97) {
+		return ((b <= 122) || (b == 126))
+	} else if (b >= 65) {
+		return ((b <= 90) || (b == 95))
+	} else if (b >= 48) {
+		return ((b <= 57) || (b == 59) || (b == 61))
+	} else {
+		return ((b == 45) || (b == 46) || (b == 33) || (b == 36) || ((b >= 38) && (b <= 44)))
+	}
 }
 
 // Validates a URI registered name in place, including well-formed percent escapes.
@@ -1151,6 +1162,20 @@ func targetAuthorityP(method string, path string) bool {
 					},
 				)
 			}())))
+}
+
+// t when this request's Host value is nonempty and equals the one of pr, the previous request accepted on the
+// connection: request-host-ok-p already validated those bytes, and a nonempty value's validity depends on
+// them alone, so a client repeating its Host is not validated again on every request.
+// local
+func hostRepeatsP(pr *HttpParseReq, headers HttpHeaders) bool {
+	if (pr == nil) {
+		return nil
+	} else {
+		h := alGet(headers, "host")
+		ph := alGet(alGet(pr, alSym(":headers")), "host")
+		return (stringp(h) && stringp(ph) && (alLen(h) > 0) && alEqual(h, ph))
+	}
 }
 
 // Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
@@ -1910,18 +1935,62 @@ func readTcpRequestBody(fd int64, rest string, te *string, cl *string, maxBody i
 	}
 }
 
-// Validates a delimited head and copies the unread suffix only for a framed body.
+// The request record of one parse. prev is the previous result on the same connection: when its request holds
+// exactly the nine plain fields it is the template, and only the fields whose values differ are put, which is
+// much cheaper than building a fresh nine-field record; otherwise a fresh record is built.
+// local
+func buildTcpReq(prev TcpReq, method string, path string, query string, version string, headers HttpHeaders, body string, fd int64, ka bool, wrTmo int64) HttpParseReq {
+	pr := alAt(prev, 2)
+	if ((pr == nil) || (!(alLen(pr) == 9))) {
+		return map[any]any{
+			alSym(":method"): method,
+			alSym(":path"): path,
+			alSym(":query"): query,
+			alSym(":version"): version,
+			alSym(":headers"): headers,
+			alSym(":body"): body,
+			alSym(":fd"): fd,
+			alSym(":keep-alive"): ka,
+			alSym(":write-timeout-ms"): wrTmo,
+		}
+	} else {
+		r0 := func() any { if alEq(alGet(pr, alSym(":method")), method) { return pr }; return alPut(pr, alSym(":method"), method) }()
+		r1 := func() any { if alEq(alGet(r0, alSym(":path")), path) { return r0 }; return alPut(r0, alSym(":path"), path) }()
+		r2 := func() any { if alEq(alGet(r1, alSym(":query")), query) { return r1 }; return alPut(r1, alSym(":query"), query) }()
+		r3 := func() any { if alEq(alGet(r2, alSym(":version")), version) { return r2 }; return alPut(r2, alSym(":version"), version) }()
+		r4 := func() any { if alEq(alGet(r3, alSym(":headers")), headers) { return r3 }; return alPut(r3, alSym(":headers"), headers) }()
+		r5 := func() any { if alEq(alGet(r4, alSym(":body")), body) { return r4 }; return alPut(r4, alSym(":body"), body) }()
+		r6 := func() any { if (alGet(r5, alSym(":fd")) == fd) { return r5 }; return alPut(r5, alSym(":fd"), fd) }()
+		r7 := func() any { if alEq(alGet(r6, alSym(":keep-alive")), ka) { return r6 }; return alPut(r6, alSym(":keep-alive"), ka) }()
+		if (alGet(r7, alSym(":write-timeout-ms")) == wrTmo) {
+			return r7
+		} else {
+			return alNarrow[HttpParseReq](alPut(r7, alSym(":write-timeout-ms"), wrTmo))
+		}
+	}
+}
+
+// Validates a delimited head and copies the unread suffix only for a framed body. prev is the previous result on
+// the connection (see build-tcp-req), whose target strings are reused when the new request repeats them.
 // local
 // !caps: !io
-func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, cfg HttpCfg) TcpReq {
+func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, maxBody int64, wrTmo int64, prev TcpReq) TcpReq {
+	pr := alAt(prev, 2)
 	rlineEnd := stringFind(raw, "\r\n", base)
-	rl := parseRequestLineRange(raw, base, rlineEnd)
+	rl := parseRequestLineRange(
+		raw,
+		base,
+		rlineEnd,
+		func() any { if (pr == nil) { return "" }; return alGet(pr, alSym(":path")) }(),
+		func() any { if (pr == nil) { return "" }; return alGet(pr, alSym(":query")) }(),
+	)
 	headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(raw, alWrap((rlineEnd + 2)), end, map[any]any{}, nil, true) }; return nil }()
 	if (!(alEq(alAt(rl, 0), alSym("ok")))) {
 		return tcpReqError(alSym("bad-request"), alAt(rl, 1))
 	} else if (headers == nil) {
 		return tcpReqError(alSym("bad-request"), "invalid header field")
-	} else if (!(alTruthy(requestHostOkP(alAt(rl, 4), alAt(rl, 1), alAt(rl, 2), headers)))) {
+	} else if (!(alTruthy(hostRepeatsP(pr, headers)) ||
+		alTruthy(requestHostOkP(alAt(rl, 4), alAt(rl, 1), alAt(rl, 2), headers)))) {
 		return tcpReqError(alSym("bad-request"), "missing or invalid Host")
 	} else {
 		method := alAt(rl, 1)
@@ -1934,20 +2003,7 @@ func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, c
 		cl := func() any { if stringp(cl0) { return cl0 }; return nil }()
 		framed := alOr(hasTe, func() any { return (!(cl == nil)) })
 		next := alWrap((end + 4))
-		br := func() any {
-			if alTruthy(framed) {
-				return readTcpRequestBody(
-					fd,
-					afterHeader(raw, end),
-					te,
-					cl,
-					alNarrow[int64](alGet(cfg, alSym(":max-body-bytes"))),
-					rdTmo,
-				)
-			} else {
-				return nil
-			}
-		}()
+		br := func() any { if alTruthy(framed) { return readTcpRequestBody(fd, afterHeader(raw, end), te, cl, maxBody, rdTmo) }; return nil }()
 		if ((!(br == nil)) && (!(alEq(alAt(br, 0), alSym("ok"))))) {
 			return tcpReqError(
 				func() any { if alEq(alAt(br, 0), alSym("body-too-large")) { return alSym("body-too-large") }; return alSym("bad-request") }(),
@@ -1957,17 +2013,18 @@ func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, c
 			return []any{
 				alSym("ok"),
 				"",
-				map[any]any{
-					alSym(":method"): method,
-					alSym(":path"): alAt(rl, 2),
-					alSym(":query"): alAt(rl, 3),
-					alSym(":version"): version,
-					alSym(":headers"): headers,
-					alSym(":body"): func() any { if (br == nil) { return "" }; return alAt(br, 1) }(),
-					alSym(":fd"): fd,
-					alSym(":keep-alive"): ka,
-					alSym(":write-timeout-ms"): alNarrow[int64](alGet(cfg, alSym(":write-timeout-ms"))),
-				},
+				buildTcpReq(
+					prev,
+					method,
+					alAt(rl, 2),
+					alAt(rl, 3),
+					version,
+					headers,
+					func() any { if (br == nil) { return "" }; return alAt(br, 1) }(),
+					fd,
+					ka,
+					wrTmo,
+				),
 				func() any { if (br == nil) { return raw }; return alAt(br, 2) }(),
 				func() any { if (br == nil) { return next }; return 0 }(),
 				alAnd(
@@ -1990,23 +2047,37 @@ func parseTcpRequest(fd int64, raw string, base int64, end int64, rdTmo int64, c
 	}
 }
 
-// Delimits the current request and dispatches it to the strict parser without copying the head.
+// A placeholder previous result for a connection's first request: no template request.
+func noPrevReq() TcpReq {
+	return []any{alSym("none"), "", nil, "", 0, nil}
+}
+
+// read-http-request with the connection limits passed directly (no record to check per request) and prev, the
+// previous result this function returned on the same connection (no-prev-req for the first): the new record
+// is built from its request (see build-tcp-req), and a repeated Host value is not validated again.
 // !caps: !io
-func readHttpRequest(fd int64, buf string, start int64, cfg HttpCfg) TcpReq {
-	rdTmo := alNarrow[int64](alGet(cfg, alSym(":read-timeout-ms")))
-	hr := readHeaderRange(
-		fd,
-		buf,
-		start,
-		alNarrow[int64](alGet(cfg, alSym(":max-header-bytes"))),
-		rdTmo,
-		start,
-	)
+func readHttpRequestFrom(fd int64, buf string, start int64, rdTmo int64, maxHdr int64, maxBody int64, wrTmo int64, prev TcpReq) TcpReq {
+	hr := readHeaderRange(fd, buf, start, maxHdr, rdTmo, start)
 	if alEq(alAt(hr, 0), alSym("ok")) {
-		return parseTcpRequest(fd, alAt(hr, 1), alAt(hr, 3), alAt(hr, 2), rdTmo, cfg)
+		return parseTcpRequest(fd, alAt(hr, 1), alAt(hr, 3), alAt(hr, 2), rdTmo, maxBody, wrTmo, prev)
 	} else {
 		return tcpReqError(alAt(hr, 0), alAt(hr, 1))
 	}
+}
+
+// Delimits the current request and dispatches it to the strict parser without copying the head.
+// !caps: !io
+func readHttpRequest(fd int64, buf string, start int64, cfg HttpCfg) TcpReq {
+	return readHttpRequestFrom(
+		fd,
+		buf,
+		start,
+		alNarrow[int64](alGet(cfg, alSym(":read-timeout-ms"))),
+		alNarrow[int64](alGet(cfg, alSym(":max-header-bytes"))),
+		alNarrow[int64](alGet(cfg, alSym(":max-body-bytes"))),
+		alNarrow[int64](alGet(cfg, alSym(":write-timeout-ms"))),
+		noPrevReq(),
+	)
 }
 
 // Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
@@ -2038,7 +2109,7 @@ func tlsReadHttpRequest(conn tls.Tlsconnection, buf string, cfg HttpCfg) []any {
 		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
 		rlineEnd := func() any { if (firstCrlf >= 0) { return firstCrlf }; return hblen }()
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
-		rl := func() any { if alTruthy(headFramingOkP(hdrBlock)) { return parseRequestLineRange(hdrBlock, 0, rlineEnd) }; return []any{alSym("err"), "invalid header framing", "", "", ""} }()
+		rl := func() any { if alTruthy(headFramingOkP(hdrBlock)) { return parseRequestLineRange(hdrBlock, 0, rlineEnd, "", "") }; return []any{alSym("err"), "invalid header framing", "", "", ""} }()
 		headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, nil, true) }; return nil }()
 		if (!(alEq(alAt(rl, 0), alSym("ok")))) {
 			return []any{alSym("bad-request"), alAt(rl, 1), nil, "", c1}

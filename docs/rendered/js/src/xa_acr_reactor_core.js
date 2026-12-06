@@ -569,9 +569,27 @@ function xaAcrReactorCoreHeapRoutines() {
             sym("let*"),
             [
               [
+                sym("nws"),
+                sym("i64"),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0n]
+              ],
+              [
                 sym("want"),
                 sym("i64"),
-                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72n], 1n]
+                [
+                  sym("if"),
+                  [sym(">"), sym("nws"), 1n],
+                  [
+                    sym("+"),
+                    [
+                      sym("urem"),
+                      [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_home_rr"]], 0n, 1n],
+                      sym("nws")
+                    ],
+                    1n
+                  ],
+                  [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72n], 1n]
+                ]
               ],
               [
                 sym("shs"),
@@ -581,15 +599,7 @@ function xaAcrReactorCoreHeapRoutines() {
             ],
             [
               sym("if"),
-              [
-                sym("and"),
-                [sym("!="), sym("shs"), 0n],
-                [
-                  sym("<="),
-                  sym("want"),
-                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0n]
-                ]
-              ],
+              [sym("and"), [sym("!="), sym("shs"), 0n], [sym("<="), sym("want"), sym("nws")]],
               [
                 sym("let"),
                 [[sym("sp"), sym("i64"), [sym("+"), sym("shs"), [sym("shl"), [sym("-"), sym("want"), 1n], 7n]]]],

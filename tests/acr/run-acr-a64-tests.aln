@@ -886,9 +886,12 @@
                       (run-a64-lib-case t139 acr-comp alien-cli qemu "t_w11b_scale_wake_n4" "1" 240 verbose)
                       (record-skip t139 "t_w11b_scale_wake_n4 W=1 [aarch64]: build/alien CLI not found")))
               ;; Wave 11C: io_uring Phase 3 opt-in multishot UDP & SEND_ZC cells.
-              (t141 (run-a64-w11c t140 acr-comp alien-cli qemu verbose (a64-w11c-cells))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t141 0))
-                     " FAIL=" (str (at t141 1)) " SKIP=" (str (at t141 2)) " ==="))
+              (t141 (run-a64-w11c t140 acr-comp alien-cli qemu verbose (a64-w11c-cells)))
+              (t142 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t141 acr-comp alien-cli qemu "t_perf_acr_http_home_rr" "4" 120 verbose)
+                      (record-skip t141 "t_perf_acr_http_home_rr [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t142 0))
+                     " FAIL=" (str (at t142 1)) " SKIP=" (str (at t142 2)) " ==="))
          (if (fx= (at t141 1) 0) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
