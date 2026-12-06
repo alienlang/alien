@@ -382,39 +382,40 @@
                   (put-wire (put-varint sb 0 (fxor (fxshl (pbfield-num f) 3) (pb-wire-type (pbfield-wire f))))
                             (pbfield-wire f))))))
 
-  ;; Raw records of a proper list of PbField values (at most 2^28), or nil for any other item or tail.
-  (def- (as-fields a) ((xs a) (acc (list PbField)) (n i64)) -> (? (list PbField))
+  ;; Raw records of a proper list of PbField values (at most 2^28), or None for any other item or tail.
+  (def- (as-fields a) ((xs a) (acc (list PbField)) (n i64)) -> (res/Option (list PbField))
     (let ((p (vec-ref (vec 0 xs) 1)))
       (cond
-        ((null p) (reverse acc))
-        ((or (not (pairp p)) (fx>= n 268435456)) nil)
+        ((null p) (res/Some (reverse acc)))
+        ((or (not (pairp p)) (fx>= n 268435456)) (res/None))
         (t (let ((x (car p)))
-             (if (pbfield-p x) (as-fields (cdr p) (cons x acc) (fx+ n 1)) nil))))))
+             (if (pbfield-p x) (as-fields (cdr p) (cons x acc) (fx+ n 1)) (res/None)))))))
 
   ;; Encodes a proper list of raw records after checking field numbers, fixed32 ranges and the exact 64 MiB cap.
   (def (pb-encode-fields a) ((xs a)) -> (res/Result str str)
-    (let ((fs (as-fields xs nil 0)))
-      (if (null fs)
-        (perr "expected a proper list of PbField records")
-        (let ((n (raw-size fs 0 67108864)))
-          (cond
-            ((fx= n -1) (perr "field number out of range"))
-            ((fx= n -2) (perr "fixed32 value out of range"))
-            ((fx> n 67108864) (perr "output exceeds 64 MiB"))
-            (t (res/Ok (strbuf-to-str (raw-emit fs (strbuf-new n))))))))))
+    (match (as-fields xs nil 0)
+      ((res/None) (perr "expected a proper list of PbField records"))
+      ((res/Some fs)
+       (let ((n (raw-size fs 0 67108864)))
+         (cond
+           ((fx= n -1) (perr "field number out of range"))
+           ((fx= n -2) (perr "fixed32 value out of range"))
+           ((fx> n 67108864) (perr "output exceeds 64 MiB"))
+           (t (res/Ok (strbuf-to-str (raw-emit fs (strbuf-new n))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Packed repeated payloads (no tag or length prefix)
   ;; ---------------------------------------------------------------------------
 
   ;; Encodes converted elements as a packed payload of kind after the exact 64 MiB size check.
-  (def- pack-vals ((kind i64) (vs (? (list PbVal))) (err-msg str)) -> (res/Result str str)
-    (if (null vs)
-      (perr err-msg)
-      (let ((n (vals-size kind vs 0)))
-        (if (fx> n 67108864)
-          (perr "packed payload exceeds 64 MiB")
-          (res/Ok (strbuf-to-str (vals-emit kind vs (strbuf-new n))))))))
+  (def- pack-vals ((kind i64) (vs (res/Option (list PbVal))) (err-msg str)) -> (res/Result str str)
+    (match vs
+      ((res/None) (perr err-msg))
+      ((res/Some xs)
+       (let ((n (vals-size kind xs 0)))
+         (if (fx> n 67108864)
+           (perr "packed payload exceeds 64 MiB")
+           (res/Ok (strbuf-to-str (vals-emit kind xs (strbuf-new n)))))))))
 
   ;; Sums the element sizes of a packed payload, stopping once past 64 MiB.
   (def- vals-size ((kind i64) (vs (list PbVal)) (acc i64)) -> i64
@@ -429,12 +430,12 @@
     (pack-vals 4 (as-items xs 0 0 0 nil nil 0) "expected a proper list of PbU64 values"))
 
   ;; Packed items of a proper list of at most 2^28 values (mode 0 PbU64, 1 integers in [lo, hi] compared exactly,
-  ;; 2 binary32 and 3 binary64 numbers), or nil for any other item or an improper tail.
-  (def- (as-items a) ((xs a) (mode i64) (lo i64) (hi i64) (mask bool) (acc (list PbVal)) (n i64)) -> (? (list PbVal))
+  ;; 2 binary32 and 3 binary64 numbers), or None for any other item or an improper tail.
+  (def- (as-items a) ((xs a) (mode i64) (lo i64) (hi i64) (mask bool) (acc (list PbVal)) (n i64)) -> (res/Option (list PbVal))
     (let ((p (vec-ref (vec 0 xs) 1)))
       (cond
-        ((null p) (reverse acc))
-        ((or (not (pairp p)) (fx>= n 268435456)) nil)
+        ((null p) (res/Some (reverse acc)))
+        ((or (not (pairp p)) (fx>= n 268435456)) (res/None))
         (t (let* ((x (car p))
                   (v (case mode
                        (0 (if (pbu64-p x) (PbLong x) nil))
@@ -443,7 +444,7 @@
                             nil))
                        (2 (if (or (f64p x) (numberp x)) (PbFloat (pb-f32-bits (any-f64 x))) nil))
                        (else (if (or (f64p x) (numberp x)) (PbDouble (pb-f64-bits (any-f64 x))) nil)))))
-             (if (null v) nil (as-items (cdr p) mode lo hi mask (cons v acc) (fx+ n 1))))))))
+             (if (null v) (res/None) (as-items (cdr p) mode lo hi mask (cons v acc) (fx+ n 1))))))))
 
   ;; Packs a proper list of exact integers in the int32 range with ZigZag32 (sint32).
   (def (pb-pack-sint32 a) ((xs a)) -> (res/Result str str)
