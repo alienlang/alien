@@ -1776,7 +1776,8 @@
                          "bench/spice/alien_arm.aln" "bench/spice/run.aln"
                          "bench/quant/alien_arm.aln" "bench/quant/run.aln"
                          "bench/html5/alien_arm.aln" "bench/html5/run.aln"
-                         "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"))
+                         "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
+                         "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1868,7 +1869,8 @@
                         "tests/exp_quant_test.aln" "tests/exp_quant_hostile_test.aln" "tests/exp_quant_regress_test.aln"
                         "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
                         "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
-                        "tests/exp_jsonschema_regress_test.aln")))
+                        "tests/exp_jsonschema_regress_test.aln"
+                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -2099,7 +2101,8 @@
     (xrt-cmd-job "exp-html5-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "html5")) env-s wd nil)
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
     (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
-    (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)))
+    (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)
+    (xrt-cmd-job "exp-datalog-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "datalog")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
