@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 1 structs | 0 effectful]
+// [Alien pure view (rust) | 77 fns, 1 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,23 +12,88 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_crypto {
-    // export: cipher-aes-128-gcm, cipher-chacha20-poly1305, aes128-ecb-block, aes128-hp-mask, quic-hp-mask, quic-aead-encrypt, quic-aead-decrypt, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+    // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
 
     use acr_tls as tls;
 
     use acr_quic_wire as w;
+
+    use result as res;
+
+    use exp::crypto_mlkem as kem;
+
+    use exp::crypto_aes_ct as aesct;
 
     /// RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
     pub fn cipher_aes_128_gcm() -> i64 {
         4865
     }
 
+    /// RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it).
+    pub fn cipher_aes_256_gcm() -> i64 {
+        4866
+    }
+
     /// RFC 8446 TLS_CHACHA20_POLY1305_SHA256 (0x1303).
     pub fn cipher_chacha20_poly1305() -> i64 {
         4867
+    }
+
+    /// TLS 1.3 NamedGroup x25519 (0x001d).
+    pub fn group_x25519() -> i64 {
+        29
+    }
+
+    /// TLS 1.3 NamedGroup X25519MLKEM768 (0x11EC): ML-KEM-768 share first, then X25519.
+    pub fn group_x25519_mlkem768() -> i64 {
+        4588
+    }
+
+    /// Preference bit OR-ed into cipher-pref: the client offers X25519MLKEM768 and X25519 key shares.
+    pub fn kex_pq_flag() -> i64 {
+        65536
+    }
+
+    /// Preference bit: the client offers only X25519MLKEM768 and the server accepts only X25519MLKEM768.
+    pub fn kex_pq_only_flag() -> i64 {
+        262144
+    }
+
+    /// Preference bit: X25519 only (the client offers X25519 alone, the server ignores hybrid shares).
+    pub fn kex_classic_flag() -> i64 {
+        131072
+    }
+
+    /// Cipher suite part of a combined cipher/key-exchange preference (0 = any).
+    // local
+    fn pref_cipher(pref: i64) -> i64 {
+        (pref & 65535)
+    }
+
+    /// True when the preference is restricted to X25519.
+    // local
+    fn pref_classic(pref: i64) -> bool {
+        ((pref & 131072) == 131072)
+    }
+
+    /// True when the preference is restricted to X25519MLKEM768 (and not overridden by the classic bit).
+    // local
+    fn pref_pq_only(pref: i64) -> bool {
+        ((!al_truthy(&(pref_classic(pref)))) && ((pref & 262144) == 262144))
+    }
+
+    /// True when a client with this preference offers an X25519MLKEM768 key share.
+    // local
+    fn pref_offer_pq(pref: i64) -> bool {
+        if (!al_truthy(&(pref_classic(pref)))) {
+            al_or(pref_pq_only(pref), || ((pref & 65536) == 65536))
+        } else {
+            None
+        }
     }
 
     /// Encode low 16 bits of v big-endian.
@@ -67,131 +132,23 @@ pub mod acr_quic_crypto {
         concat(u16be(etype), vec16(body))
     }
 
-    /// Build a 16-byte string from 16 byte values using two 64-bit little-endian words (2 chunks, not 16).
-    // local
-    fn b16(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64, a12: i64, a13: i64, a14: i64, a15: i64) -> String {
-        let lo = (a0 | (al_wrap((a1 << 8)) | (al_wrap((a2 << 16)) | (al_wrap((a3 << 24)) | (al_wrap((a4 << 32)) | (al_wrap((a5 << 40)) | al_wrap((a6 << 48))))))));
-        let hi = (a8 | (al_wrap((a9 << 8)) | (al_wrap((a10 << 16)) | (al_wrap((a11 << 24)) | (al_wrap((a12 << 32)) | (al_wrap((a13 << 40)) | al_wrap((a14 << 48))))))));
-        concat((&bytes_u64(lo)[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(a7), (&bytes_u64(hi)[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */), bytes_byte(a15))
-    }
-
-    /// FIPS 197 AES forward S-box as a 256-byte string.
-    // local
-    fn aes_sbox() -> String {
-        bytes_concat(
-            vec![
-                b16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-                b16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-                b16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-                b16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-                b16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-                b16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-                b16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-                b16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-                b16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-                b16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-                b16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-                b16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-                b16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-                b16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-                b16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-                b16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22)
-            ]
-        )
-    }
-
-    /// AES round constant for rounds 1..10.
-    // local
-    fn aes_rcon(r: i64) -> i64 {
-        if (r == 1) {
-            1
-        } else if (r == 2) {
-            2
-        } else if (r == 3) {
-            4
-        } else if (r == 4) {
-            8
-        } else if (r == 5) {
-            16
-        } else if (r == 6) {
-            32
-        } else if (r == 7) {
-            64
-        } else if (r == 8) {
-            128
-        } else if (r == 9) {
-            27
-        } else {
-            54
-        }
-    }
-
-    /// Multiply byte b by 2 in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b), branch-free.
-    // local
-    fn xtime(b: i64) -> i64 {
-        ((al_wrap((b << 1)) & 255) ^ (27 & al_wrap((0 - (b >> 7)))))
-    }
-
-    /// Apply SubWord(RotWord(w)) XOR (rcon << 24) for one AES-128 key schedule step.
-    // local
-    fn aes_key_core(sb: String, w: i64, r: i64) -> i64 {
-        let b0 = al_at(sb, ((w >> 16) & 255));
-        let b1 = al_at(sb, ((w >> 8) & 255));
-        let b2 = al_at(sb, (w & 255));
-        let b3 = al_at(sb, ((w >> 24) & 255));
-        (al_wrap(((b0 ^ aes_rcon(r)) << 24)) | (al_wrap((b1 << 16)) | (al_wrap((b2 << 8)) | b3)))
-    }
-
-    /// SubBytes + ShiftRows + MixColumns for one 32-bit state column (rounds 1..9).
-    // local
-    fn aes_mix_col(sb: String, x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
-        let a0 = al_at(sb, ((x0 >> 24) & 255));
-        let a1 = al_at(sb, ((x1 >> 16) & 255));
-        let a2 = al_at(sb, ((x2 >> 8) & 255));
-        let a3 = al_at(sb, (x3 & 255));
-        let t0 = ((a0 ^ a1) ^ (a2 ^ a3));
-        let b0 = (a0 ^ (t0 ^ xtime((a0 ^ a1))));
-        let b1 = (a1 ^ (t0 ^ xtime((a1 ^ a2))));
-        let b2 = (a2 ^ (t0 ^ xtime((a2 ^ a3))));
-        let b3 = (a3 ^ (t0 ^ xtime((a3 ^ a0))));
-        (al_wrap((b0 << 24)) | (al_wrap((b1 << 16)) | (al_wrap((b2 << 8)) | b3)))
-    }
-
-    /// SubBytes + ShiftRows without MixColumns for one 32-bit column (final round 10).
-    // local
-    fn aes_fin_col(sb: String, x0: i64, x1: i64, x2: i64, x3: i64) -> i64 {
-        let a0 = al_at(sb, ((x0 >> 24) & 255));
-        let a1 = al_at(sb, ((x1 >> 16) & 255));
-        let a2 = al_at(sb, ((x2 >> 8) & 255));
-        let a3 = al_at(sb, (x3 & 255));
-        (al_wrap((a0 << 24)) | (al_wrap((a1 << 16)) | (al_wrap((a2 << 8)) | a3)))
-    }
-
-    /// Tail-recursive 10-round AES-128 block encryption in register-sized 32-bit column words.
-    // local
-    fn aes_rounds(sb: String, r: i64, c0: i64, c1: i64, c2: i64, c3: i64, k0: i64, k1: i64, k2: i64, k3: i64) -> String {
-        let nk0 = (k0 ^ aes_key_core(sb, k3, r));
-        let nk1 = (k1 ^ nk0);
-        let nk2 = (k2 ^ nk1);
-        let nk3 = (k3 ^ nk2);
-        if (r == 10) {
-            concat(w::be32((aes_fin_col(sb, c0, c1, c2, c3) ^ nk0)), w::be32((aes_fin_col(sb, c1, c2, c3, c0) ^ nk1)), w::be32((aes_fin_col(sb, c2, c3, c0, c1) ^ nk2)), w::be32((aes_fin_col(sb, c3, c0, c1, c2) ^ nk3)))
-        } else {
-            aes_rounds(sb, al_wrap((r + 1)), (aes_mix_col(sb, c0, c1, c2, c3) ^ nk0), (aes_mix_col(sb, c1, c2, c3, c0) ^ nk1), (aes_mix_col(sb, c2, c3, c0, c1) ^ nk2), (aes_mix_col(sb, c3, c0, c1, c2) ^ nk3), nk0, nk1, nk2, nk3)
-        }
-    }
-
-    /// Encrypt one 16-byte block under a 16-byte key using FIPS 197 AES-128-ECB.
+    /// AES-128 single block on the bytes-aes128-ecb-block builtin (AES-NI / AArch64 AESE, constant-time portable
+    /// fallback under ALIEN_NO_HW_AEAD=1); other key or block lengths are fatal.
     pub fn aes128_ecb_block(key: String, block: String) -> String {
         if ((!(key.len() == 16)) || (!(block.len() == 16))) {
             panic!("{}", "acr_quic_crypto: AES-128-ECB requires 16-byte key and block");
         } else {
-            let sb = aes_sbox();
-            let k0 = w::rd32(key, 0);
-            let k1 = w::rd32(key, 4);
-            let k2 = w::rd32(key, 8);
-            let k3 = w::rd32(key, 12);
-            aes_rounds(sb, 1, (w::rd32(block, 0) ^ k0), (w::rd32(block, 4) ^ k1), (w::rd32(block, 8) ^ k2), (w::rd32(block, 12) ^ k3), k0, k1, k2, k3)
+            bytes_aes128_ecb_block(key, block)
+        }
+    }
+
+    /// AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+    /// branches); other key or block lengths are fatal.
+    pub fn aes256_ecb_block(key: String, block: String) -> String {
+        if ((!(key.len() == 32)) || (!(block.len() == 16))) {
+            panic!("{}", "acr_quic_crypto: AES-256-ECB requires 32-byte key and 16-byte block");
+        } else {
+            aesct::aes256_ct_block(key, block)
         }
     }
 
@@ -200,39 +157,114 @@ pub mod acr_quic_crypto {
         (&(aes128_ecb_block(hp, sample))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     }
 
+    /// RFC 9001 Section 5.4.3 AES-256-ECB header protection mask (5 bytes).
+    pub fn aes256_hp_mask(hp: String, sample: String) -> String {
+        (&(aes256_ecb_block(hp, sample))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+
+    /// Legacy key-length cipher inference used by callers without an explicit suite: 16 B is AES-128-GCM,
+    /// anything else ChaCha20-Poly1305 (whose helpers reject non-32-byte keys).
+    // local
+    fn cipher_for_key(key: String) -> i64 {
+        if (key.len() == 16) {
+            cipher_aes_128_gcm()
+        } else {
+            cipher_chacha20_poly1305()
+        }
+    }
+
+    /// Packet protection key length of a suite: 16 bytes for AES-128-GCM, 32 for AES-256-GCM and ChaCha20.
+    pub fn quic_key_len(cipher: i64) -> i64 {
+        if (cipher == cipher_aes_128_gcm()) {
+            16
+        } else {
+            32
+        }
+    }
+
+    /// Header protection mask for an explicit suite: AES-128-ECB, AES-256-ECB or the RFC 9001 Section 5.4.4
+    /// ChaCha20 block; an unknown suite is fatal.
+    pub fn quic_hp_mask_for(cipher: i64, hp: String, sample: String) -> String {
+        if (cipher == cipher_aes_128_gcm()) {
+            aes128_hp_mask(hp, sample)
+        } else if (cipher == cipher_aes_256_gcm()) {
+            aes256_hp_mask(hp, sample)
+        } else if (cipher == cipher_chacha20_poly1305()) {
+            w::hp_mask(hp, sample)
+        } else {
+            panic!("{}", "acr_quic_crypto: unsupported header protection suite");
+        }
+    }
+
+    /// AEAD seal for an explicit suite on the hardware builtins, returning ciphertext || 16-byte tag; bad key or
+    /// nonce lengths and unknown suites are fatal.
+    pub fn quic_aead_seal(cipher: i64, key: String, nonce: String, aad: String, pt: String) -> String {
+        if (cipher == cipher_aes_128_gcm()) {
+            tls::aes128_gcm_encrypt(key, nonce, aad, pt)
+        } else if (cipher == cipher_chacha20_poly1305()) {
+            tls::aead_encrypt(key, nonce, aad, pt)
+        } else if ((cipher == cipher_aes_256_gcm()) && (key.len() == 32) && (nonce.len() == 12)) {
+            bytes_aes256_gcm_seal(key, nonce, aad, pt)
+        } else {
+            panic!("{}", "acr_quic_crypto: unsupported AEAD suite or bad key/nonce length");
+        }
+    }
+
+    /// AEAD open for an explicit suite: the plaintext, or nil on authentication failure, malformed input or an
+    /// unknown suite (the full tag is checked before any plaintext is released).
+    pub fn quic_aead_open(cipher: i64, key: String, nonce: String, aad: String, ct: String) -> Option<String> {
+        if (cipher == cipher_aes_128_gcm()) {
+            tls::aes128_gcm_decrypt(key, nonce, aad, ct)
+        } else if (cipher == cipher_chacha20_poly1305()) {
+            tls::aead_decrypt(key, nonce, aad, ct)
+        } else if ((cipher == cipher_aes_256_gcm()) &&
+            (key.len() == 32) &&
+            (nonce.len() == 12) &&
+            (ct.len() >= 16)) {
+            bytes_aes256_gcm_open(key, nonce, aad, ct)
+        } else {
+            None
+        }
+    }
+
     /// Dispatch header protection mask by key length: 16 B -> AES-128-ECB, 32 B -> ChaCha20.
     pub fn quic_hp_mask(hp: String, sample: String) -> String {
-        if (hp.len() == 16) {
-            aes128_hp_mask(hp, sample)
-        } else {
-            w::hp_mask(hp, sample)
-        }
+        quic_hp_mask_for(cipher_for_key(hp), hp, sample)
     }
 
     /// Dispatch AEAD encryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
     pub fn quic_aead_encrypt(key: String, nonce: String, aad: String, pt: String) -> String {
-        if (key.len() == 16) {
-            tls::aes128_gcm_encrypt(key, nonce, aad, pt)
-        } else {
-            tls::aead_encrypt(key, nonce, aad, pt)
-        }
+        quic_aead_seal(cipher_for_key(key), key, nonce, aad, pt)
     }
 
     /// Dispatch AEAD decryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
     pub fn quic_aead_decrypt(key: String, nonce: String, aad: String, ct: String) -> Option<String> {
-        if (key.len() == 16) {
-            tls::aes128_gcm_decrypt(key, nonce, aad, ct)
-        } else {
-            tls::aead_decrypt(key, nonce, aad, ct)
-        }
+        quic_aead_open(cipher_for_key(key), key, nonce, aad, ct)
     }
 
-    /// Encrypt payload under hdr and apply RFC 9001 header protection.
+    /// RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
+    /// HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
+    /// TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
+    pub fn quic_packet_keys(cipher: i64, secret: String) -> Vec<String> {
+        let n = quic_key_len(cipher);
+        vec![
+            tls::hkdf_expand_label(secret, "quic key", "", n),
+            tls::hkdf_expand_label(secret, "quic iv", "", 12),
+            tls::hkdf_expand_label(secret, "quic hp", "", n)
+        ]
+    }
+
+    /// RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
+    pub fn quic_ku_secret(secret: String) -> String {
+        tls::hkdf_expand_label(secret, "quic ku", "", 32)
+    }
+
+    /// Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
     // local
-    fn protect_raw(hdr: String, pnoff: i64, pnlen: i64, pn: i64, payload: String, key: String, iv: String, hp: String, long: bool) -> String {
-        let ct = quic_aead_encrypt(key, w::pn_nonce(iv, pn), hdr, payload);
+    fn protect_raw(cipher: i64, hdr: String, pnoff: i64, pnlen: i64, pn: i64, payload: String, key: String, iv: String, hp: String, long: bool) -> String {
+        let ct = quic_aead_seal(cipher, key, w::pn_nonce(iv, pn), hdr, payload);
         let soff = al_wrap((4 - pnlen));
-        let mask = quic_hp_mask(hp, (&ct[soff..al_wrap((soff + 16))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        let mask = quic_hp_mask_for(cipher, hp, (&ct[soff..al_wrap((soff + 16))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let b0 = (al_at(hdr, 0) ^ (al_at(mask, 0) & (if al_truthy(&(long)) { 15 } else { 31 })));
         let pnm = w::xor_bytes(
             (&hdr[pnoff..al_wrap((pnoff + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
@@ -241,32 +273,42 @@ pub mod acr_quic_crypto {
         concat(w::b1(b0), (&hdr[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnm, ct)
     }
 
-    /// Build a protected 1-RTT short header packet.
-    pub fn protect_short_raw(dcid: String, pn: i64, largest_acked: i64, payload: String, key: String, iv: String, hp: String) -> String {
+    /// Build a protected 1-RTT short header packet for an explicit suite; phase is the RFC 9001 Section 6
+    /// Key Phase bit (0 or 1).
+    pub fn protect_short_cipher(cipher: i64, phase: i64, dcid: String, pn: i64, largest_acked: i64, payload: String, key: String, iv: String, hp: String) -> String {
         let pnlen = w::pn_encode_len(pn, largest_acked);
-        let hdr = concat(w::b1((64 | al_wrap((pnlen - 1)))), dcid, w::pn_bytes(pn, pnlen));
-        protect_raw(hdr, al_wrap((1 + dcid.len())), pnlen, pn, w::pad_min(payload, al_wrap((4 - pnlen))), key, iv, hp, None)
+        let hdr = concat(w::b1((64 | (al_wrap(((phase & 1) << 2)) | al_wrap((pnlen - 1))))), dcid, w::pn_bytes(pn, pnlen));
+        protect_raw(cipher, hdr, al_wrap((1 + dcid.len())), pnlen, pn, w::pad_min(payload, al_wrap((4 - pnlen))), key, iv, hp, None)
     }
 
-    /// Build a protected long header packet (ptype 0 Initial, 2 Handshake).
-    pub fn protect_long_raw(ptype: i64, dcid: String, scid: String, token: String, pn: i64, largest_acked: i64, payload: String, key: String, iv: String, hp: String) -> String {
+    /// Build a protected 1-RTT short header packet (Key Phase 0, suite inferred from the key length).
+    pub fn protect_short_raw(dcid: String, pn: i64, largest_acked: i64, payload: String, key: String, iv: String, hp: String) -> String {
+        protect_short_cipher(cipher_for_key(key), 0, dcid, pn, largest_acked, payload, key, iv, hp)
+    }
+
+    /// Build a protected long header packet (ptype 0 Initial, 2 Handshake) for an explicit suite.
+    pub fn protect_long_cipher(cipher: i64, ptype: i64, dcid: String, scid: String, token: String, pn: i64, largest_acked: i64, payload: String, key: String, iv: String, hp: String) -> String {
         let pnlen = w::pn_encode_len(pn, largest_acked);
         let pl = w::pad_min(payload, al_wrap((4 - pnlen)));
         let h0 = concat(w::b1((192 | (al_wrap((ptype << 4)) | al_wrap((pnlen - 1))))), w::be32(1), w::b1(dcid.len()), dcid, w::b1(scid.len()), scid, (if (ptype == 0) { concat(w::vlq(token.len()), token) } else { "" }));
         let lenv = w::vlq(al_wrap((pnlen + al_wrap((pl.len() + 16)))));
         let hdr = concat(h0, lenv, w::pn_bytes(pn, pnlen));
-        protect_raw(hdr, al_wrap((h0.len() + lenv.len())), pnlen, pn, pl, key, iv, hp, true)
+        protect_raw(cipher, hdr, al_wrap((h0.len() + lenv.len())), pnlen, pn, pl, key, iv, hp, true)
     }
 
-    /// Remove header protection and authenticate pkt without rejecting reserved header bits (for
-    /// RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
-    pub fn unprotect_raw_any(pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64) -> Option<(i64, (String, i64))> {
-        if (((!(key.len() == 16)) && (!(key.len() == 32))) ||
-            (al_wrap((pnoff + 20)) > end) ||
-            (end > pkt.len())) {
+    /// Build a protected long header packet (suite inferred from the key length).
+    pub fn protect_long_raw(ptype: i64, dcid: String, scid: String, token: String, pn: i64, largest_acked: i64, payload: String, key: String, iv: String, hp: String) -> String {
+        protect_long_cipher(cipher_for_key(key), ptype, dcid, scid, token, pn, largest_acked, payload, key, iv, hp)
+    }
+
+    /// Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
+    /// nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
+    // local
+    fn unprotect_core(cipher: i64, pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64, kp_ok: bool) -> Option<(i64, (String, i64))> {
+        if ((!(key.len() == quic_key_len(cipher))) || (al_wrap((pnoff + 20)) > end) || (end > pkt.len())) {
             None
         } else {
-            let mask = quic_hp_mask(hp, (&pkt[al_wrap((pnoff + 4))..al_wrap((pnoff + 20))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let mask = quic_hp_mask_for(cipher, hp, (&pkt[al_wrap((pnoff + 4))..al_wrap((pnoff + 20))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             let b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & (if al_truthy(&(long)) { 15 } else { 31 })));
             let pnlen = al_wrap(((b0 & 3) + 1));
             let pnraw = w::xor_bytes(
@@ -274,11 +316,11 @@ pub mod acr_quic_crypto {
                 (&mask[1..al_wrap((1 + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             );
             let pn = w::pn_decode(largest, w::be_int(pnraw, 0, pnraw.len(), 0), al_wrap((8 * pnlen)));
-            if ((!al_truthy(&(long))) && ((b0 & 4) == 4)) {
+            if ((!al_truthy(&(long))) && (!al_truthy(&(kp_ok))) && ((b0 & 4) == 4)) {
                 None
             } else {
                 let hdr = concat(w::b1(b0), (&pkt[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnraw);
-                let pt = quic_aead_decrypt(key, w::pn_nonce(iv, pn), hdr, (&pkt[al_wrap((pnoff + pnlen))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                let pt = quic_aead_open(cipher, key, w::pn_nonce(iv, pn), hdr, (&pkt[al_wrap((pnoff + pnlen))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                 if pt.is_none() {
                     None
                 } else {
@@ -288,24 +330,45 @@ pub mod acr_quic_crypto {
         }
     }
 
+    /// True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
+    /// strict additionally rejects a short header Key Phase of 1.
+    // local
+    fn reserved_ok(b0: i64, strict: bool) -> bool {
+        if (!((b0 & 128) == 0)) {
+            ((b0 & 12) == 0)
+        } else {
+            ((b0 & (if al_truthy(&(strict)) { 28 } else { 24 })) == 0)
+        }
+    }
+
+    /// Remove header protection and authenticate pkt without rejecting reserved header bits (for
+    /// RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
+    pub fn unprotect_raw_any(pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64) -> Option<(i64, (String, i64))> {
+        if ((!(key.len() == 16)) && (!(key.len() == 32))) {
+            None
+        } else {
+            unprotect_core(cipher_for_key(key), pkt, pnoff, end, long, key, iv, hp, largest, None)
+        }
+    }
+
     /// Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
     pub fn unprotect_raw(pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64) -> Option<(i64, (String, i64))> {
         let r = unprotect_raw_any(pkt, pnoff, end, long, key, iv, hp, largest);
-        if r.is_none() {
+        if (r.is_none() || (!(al_truthy(&(reserved_ok(tail(tail(r)), true)))))) {
             None
         } else {
-            let b0 = tail(tail(r));
-            if (!((b0 & 128) == 0)) {
-                if (!((b0 & 12) == 0)) {
-                    None
-                } else {
-                    r
-                }
-            } else if (!((b0 & 28) == 0)) {
-                None
-            } else {
-                r
-            }
+            r
+        }
+    }
+
+    /// Explicit-suite unprotect that accepts either Key Phase (bit 0x04 of the returned first byte, RFC 9001
+    /// Section 6) and rejects non-zero reserved bits; nil on any failure.
+    pub fn unprotect_cipher(cipher: i64, pkt: String, pnoff: i64, end: i64, long: bool, key: String, iv: String, hp: String, largest: i64) -> Option<(i64, (String, i64))> {
+        let r = unprotect_core(cipher, pkt, pnoff, end, long, key, iv, hp, largest, true);
+        if (r.is_none() || (!(al_truthy(&(reserved_ok(tail(tail(r)), None)))))) {
+            None
+        } else {
+            r
         }
     }
 
@@ -355,6 +418,7 @@ pub mod acr_quic_crypto {
     }
 
     /// Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
+    /// peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
     pub struct TlsChParsed {
         pub session_id: String,
         pub cipher: i64,
@@ -368,18 +432,25 @@ pub mod acr_quic_crypto {
         TlsChParsed { session_id, cipher, peer_pub, alpn, tp, err }
     }
 
-    /// Build a standard RFC 8446 TLS 1.3 ClientHello carrying ALPN and quic_transport_parameters (0x0039).
-    /// cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
-    pub fn tls_build_ch(random: String, pub_: String, alpn: String, tp: String, cipher_pref: i64) -> String {
-        let suites = (if (cipher_pref == cipher_aes_128_gcm()) { u16be(cipher_aes_128_gcm()) } else { (if (cipher_pref == cipher_chacha20_poly1305()) { u16be(cipher_chacha20_poly1305()) } else { concat(u16be(cipher_aes_128_gcm()), u16be(cipher_chacha20_poly1305())) }) });
+    /// Assemble a TLS 1.3 ClientHello from key_share entries ks and the supported_groups list groups.
+    // local
+    fn build_ch(random: String, ks: String, groups: String, alpn: String, tp: String, cipher_pref: i64) -> String {
+        let cp = pref_cipher(cipher_pref);
+        let suites = (if (cp == cipher_aes_128_gcm()) { u16be(cipher_aes_128_gcm()) } else { (if (cp == cipher_chacha20_poly1305()) { u16be(cipher_chacha20_poly1305()) } else { concat(u16be(cipher_aes_128_gcm()), u16be(cipher_chacha20_poly1305())) }) });
         let e_ver = tls_ext(43, concat(bytes_byte(2), u16be(772)));
-        let e_grp = tls_ext(10, vec16(u16be(29)));
+        let e_grp = tls_ext(10, vec16(groups));
         let e_sig = tls_ext(13, vec16(u16be(2055)));
-        let e_ks = tls_ext(51, vec16(concat(u16be(29), vec16(pub_))));
+        let e_ks = tls_ext(51, vec16(ks));
         let e_alpn = tls_ext(16, vec16(w::alpn_bytes(alpn)));
         let e_tp = tls_ext(57, tp);
         let body = concat(u16be(771), random, bytes_byte(0), vec16(suites), bytes_byte(1), bytes_byte(0), vec16(concat(e_ver, e_grp, e_sig, e_ks, e_alpn, e_tp)));
         w::hs_wrap(1, body)
+    }
+
+    /// Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
+    /// cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+    pub fn tls_build_ch(random: String, pub_: String, alpn: String, tp: String, cipher_pref: i64) -> String {
+        build_ch(random, concat(u16be(29), vec16(pub_)), u16be(29), alpn, tp, cipher_pref)
     }
 
     /// Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
@@ -423,21 +494,119 @@ pub mod acr_quic_crypto {
         }
     }
 
-    /// Scan client key_share entries for X25519 (group 0x001d, 32-byte key), returning the key or "".
+    /// Scan client key_share entries for the X25519 (32 B) and X25519MLKEM768 (1216 B) shares as (x25519 hybrid ok);
+    /// ok is "0" for truncation, a wrongly sized share of either group or a repeated group (RFC 8446 Section 4.2.8).
     // local
-    fn find_x25519_share(s: String, p: i64, end: i64) -> String {
-        if (al_wrap((p + 4)) > end) {
-            ""
+    fn find_shares(s: String, p: i64, end: i64, x: String, h: String) -> Vec<String> {
+        if (p == end) {
+            vec![x, h, "1"]
+        } else if (al_wrap((p + 4)) > end) {
+            vec!["", "", "0"]
         } else {
             let grp = rd16(s, p);
             let kl = rd16(s, al_wrap((p + 2)));
             let nxt = al_wrap((al_wrap((p + 4)) + kl));
             if (nxt > end) {
-                ""
-            } else if ((grp == 29) && (kl == 32)) {
-                (&s[al_wrap((p + 4))..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                vec!["", "", "0"]
+            } else if (grp == 29) {
+                if ((!(kl == 32)) || (x.len() > 0)) {
+                    vec!["", "", "0"]
+                } else {
+                    find_shares(s, nxt, end, (&s[al_wrap((p + 4))..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */), h)
+                }
+            } else if (grp == 4588) {
+                if ((!(kl == 1216)) || (h.len() > 0)) {
+                    vec!["", "", "0"]
+                } else {
+                    find_shares(s, nxt, end, x, (&s[al_wrap((p + 4))..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                }
             } else {
-                find_x25519_share(s, nxt, end)
+                find_shares(s, nxt, end, x, h)
+            }
+        }
+    }
+
+    /// Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share).
+    // local
+    fn ch_err(m: String) -> Vec<String> {
+        vec![m, "", "", "", "0", "", "0"]
+    }
+
+    /// Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
+    /// QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
+    /// Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+    // local
+    fn scan_ch_exts(s: String, p: i64, end: i64, want_alpn: String, seen: HashMap<i64, bool>, cnt: i64, v13: bool, pub_: String, alpn: String, tp: String, got_tp: bool, hyb: String, ghyb: bool) -> Vec<String> {
+        if (p >= end) {
+            vec![
+                (if al_truthy(&(v13)) { "1" } else { "0" }),
+                pub_,
+                alpn,
+                tp,
+                (if al_truthy(&(got_tp)) { "1" } else { "0" }),
+                hyb,
+                (if al_truthy(&(ghyb)) { "1" } else { "0" })
+            ]
+        } else if ((al_wrap((p + 4)) > end) || (cnt >= 64)) {
+            ch_err("E")
+        } else {
+            let et = rd16(s, p);
+            let el = rd16(s, al_wrap((p + 2)));
+            let b0 = al_wrap((p + 4));
+            let nxt = al_wrap((b0 + el));
+            let sn = map_put(seen, et, true);
+            let c1 = al_wrap((cnt + 1));
+            if (nxt > end) {
+                ch_err("E")
+            } else if seen.contains_key(et) {
+                ch_err("I")
+            } else if (et == 43) {
+                let ok = if (el >= 3) {
+                    if (al_wrap((1 + al_at(s, b0))) == el) {
+                        has_u16(s, al_wrap((b0 + 1)), nxt, 772)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                scan_ch_exts(s, nxt, end, want_alpn, sn, c1, (if al_truthy(&(v13)) { v13 } else { ok }), pub_, alpn, tp, got_tp, hyb, ghyb)
+            } else if (et == 13) {
+                if ((el < 4) || (!((el & 1) == 0)) || (!(al_wrap((2 + rd16(s, b0))) == el))) {
+                    ch_err("E")
+                } else if (!(al_truthy(&(has_u16(s, al_wrap((b0 + 2)), nxt, 2055))))) {
+                    ch_err("S")
+                } else {
+                    scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub_, alpn, tp, got_tp, hyb, ghyb)
+                }
+            } else if (et == 10) {
+                if ((el < 4) || (!((el & 1) == 0)) || (!(al_wrap((2 + rd16(s, b0))) == el))) {
+                    ch_err("E")
+                } else {
+                    scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub_, alpn, tp, got_tp, hyb, has_u16(s, al_wrap((b0 + 2)), nxt, 4588))
+                }
+            } else if (et == 51) {
+                let k = if ((el >= 2) && (al_wrap((2 + rd16(s, b0))) == el)) {
+                    find_shares(s, al_wrap((b0 + 2)), nxt, "", "")
+                } else {
+                    vec!["", "", "0"]
+                };
+                if (!(nth(2, k) == "1")) {
+                    ch_err("P")
+                } else {
+                    scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, nth(0, k), alpn, tp, got_tp, nth(1, k), ghyb)
+                }
+            } else if (et == 16) {
+                let a = if ((el >= 2) && (al_wrap((2 + rd16(s, b0))) == el)) {
+                    find_alpn(s, al_wrap((b0 + 2)), nxt, want_alpn)
+                } else {
+                    ""
+                };
+                scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub_, (if (a.len() > 0) { a } else { alpn }), tp, got_tp, hyb, ghyb)
+            } else if (et == 57) {
+                scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub_, alpn, (&s[b0..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true, hyb, ghyb)
+            } else {
+                scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub_, alpn, tp, got_tp, hyb, ghyb)
             }
         }
     }
@@ -460,71 +629,53 @@ pub mod acr_quic_crypto {
         }
     }
 
-    /// Walk ClientHello extensions extracting supported_versions, X25519 key_share, ALPN, sig_algs and QUIC TP.
-    /// Rejects duplicate extension types (RFC 8446 Section 4.2), > 64 extensions (DoS cap), and missing Ed25519 sig_alg.
+    /// Choose the key share from a scanned ClientHello under the server preference: X25519MLKEM768 when offered
+    /// (and listed in supported_groups) unless the preference is classic-only, else X25519; "" when none fits.
     // local
-    fn scan_ch_exts(s: String, p: i64, end: i64, want_alpn: String, seen: HashMap<i64, bool>, cnt: i64, v13: bool, pub_: String, alpn: String, tp: String, got_tp: bool) -> Vec<String> {
-        if (p >= end) {
-            vec![
-                (if al_truthy(&(v13)) { "1" } else { "0" }),
-                pub_,
-                alpn,
-                tp,
-                (if al_truthy(&(got_tp)) { "1" } else { "0" })
-            ]
-        } else if ((al_wrap((p + 4)) > end) || (cnt >= 64)) {
-            vec!["E", "", "", "", "0"]
+    fn select_share(xpub: String, hyb: String, pref: i64) -> String {
+        if ((hyb.len() == 1216) && (!al_truthy(&(pref_classic(pref))))) {
+            hyb
+        } else if al_truthy(&(pref_pq_only(pref))) {
+            ""
         } else {
-            let et = rd16(s, p);
-            let el = rd16(s, al_wrap((p + 2)));
-            let b0 = al_wrap((p + 4));
-            let nxt = al_wrap((b0 + el));
-            if (nxt > end) {
-                vec!["E", "", "", "", "0"]
-            } else if seen.contains_key(et) {
-                vec!["I", "", "", "", "0"]
-            } else if (et == 43) {
-                let ok = if (el >= 3) {
-                    if (al_wrap((1 + al_at(s, b0))) == el) {
-                        has_u16(s, al_wrap((b0 + 1)), nxt, 772)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, true), al_wrap((cnt + 1)), (if al_truthy(&(v13)) { v13 } else { ok }), pub_, alpn, tp, got_tp)
-            } else if (et == 13) {
-                if ((el < 4) || (!((el & 1) == 0)) || (!(al_wrap((2 + rd16(s, b0))) == el))) {
-                    vec!["E", "", "", "", "0"]
-                } else if (!(al_truthy(&(has_u16(s, al_wrap((b0 + 2)), nxt, 2055))))) {
-                    vec!["S", "", "", "", "0"]
-                } else {
-                    scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, true), al_wrap((cnt + 1)), v13, pub_, alpn, tp, got_tp)
-                }
-            } else if (et == 51) {
-                let k = if ((el >= 2) && (al_wrap((2 + rd16(s, b0))) == el)) {
-                    find_x25519_share(s, al_wrap((b0 + 2)), nxt)
-                } else {
-                    ""
-                };
-                scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, true), al_wrap((cnt + 1)), v13, (if (k.len() == 32) { k } else { pub_ }), alpn, tp, got_tp)
-            } else if (et == 16) {
-                let a = if ((el >= 2) && (al_wrap((2 + rd16(s, b0))) == el)) {
-                    find_alpn(s, al_wrap((b0 + 2)), nxt, want_alpn)
-                } else {
-                    ""
-                };
-                scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, true), al_wrap((cnt + 1)), v13, pub_, (if (a.len() > 0) { a } else { alpn }), tp, got_tp)
-            } else if (et == 57) {
-                scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, true), al_wrap((cnt + 1)), v13, pub_, alpn, (&s[b0..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
-            } else {
-                scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, true), al_wrap((cnt + 1)), v13, pub_, alpn, tp, got_tp)
-            }
+            xpub
+        }
+    }
+
+    /// Map a ClientHello extension scan to the parsed result, checking versions, cipher, key share, ALPN and TP.
+    // local
+    fn ch_from_scan(ex: Vec<String>, sid: String, cipher: i64, want_alpn: String, pref: i64) -> TlsChParsed {
+        let v13 = nth(0, ex);
+        let hyb = nth(5, ex);
+        let share = select_share(nth(1, ex), hyb, pref);
+        let alpn = nth(2, ex);
+        if (v13 == "E") {
+            make_tlschparsed("", 0, "", "", "", 306)
+        } else if (v13 == "I") {
+            make_tlschparsed("", 0, "", "", "", 303)
+        } else if (v13 == "P") {
+            make_tlschparsed("", 0, "", "", "", 303)
+        } else if (v13 == "S") {
+            make_tlschparsed("", 0, "", "", "", 296)
+        } else if (!(v13 == "1")) {
+            make_tlschparsed("", 0, "", "", "", 326)
+        } else if ((hyb.len() > 0) && (!(nth(6, ex) == "1"))) {
+            make_tlschparsed("", 0, "", "", "", 303)
+        } else if (cipher == 0) {
+            make_tlschparsed("", 0, "", "", "", 296)
+        } else if (share.len() == 0) {
+            make_tlschparsed("", 0, "", "", "", 296)
+        } else if (!(alpn == want_alpn)) {
+            make_tlschparsed("", 0, "", "", "", 376)
+        } else if (!(nth(4, ex) == "1")) {
+            make_tlschparsed("", 0, "", "", "", 365)
+        } else {
+            make_tlschparsed(sid, cipher, share, alpn, nth(3, ex), 0)
         }
     }
 
     /// Parse a standard RFC 8446 TLS 1.3 ClientHello body; err != 0 carries the RFC 9001 CRYPTO_ERROR code.
+    /// cipher-pref may carry the kex-* preference bits selecting which offered key share the server accepts.
     pub fn tls_parse_ch(body: String, want_alpn: String, cipher_pref: i64) -> TlsChParsed {
         let n = body.len();
         if ((n < 39) || (!(rd16(body, 0) == 771))) {
@@ -541,7 +692,7 @@ pub mod acr_quic_crypto {
                 if ((csl < 2) || (!((csl & 1) == 0)) || (al_wrap((p2 + 1)) > n)) {
                     make_tlschparsed("", 0, "", "", "", 306)
                 } else {
-                    let cipher = pick_cipher(body, al_wrap((p1 + 2)), p2, cipher_pref, None, None);
+                    let cipher = pick_cipher(body, al_wrap((p1 + 2)), p2, pref_cipher(cipher_pref), None, None);
                     let cml = al_at(body, p2);
                     let p3 = al_wrap((al_wrap((p2 + 1)) + cml));
                     if ((!(cml == 1)) || (al_wrap((p3 + 2)) > n) || (!(al_at(body, al_wrap((p2 + 1))) == 0))) {
@@ -552,31 +703,7 @@ pub mod acr_quic_crypto {
                         if (!(al_wrap((e0 + extl)) == n)) {
                             make_tlschparsed("", 0, "", "", "", 306)
                         } else {
-                            let ex = scan_ch_exts(body, e0, n, want_alpn, HashMap::new(), 0, None, "", "", "", None);
-                            let v13 = nth(0, ex);
-                            let pub_ = nth(1, ex);
-                            let alpn = nth(2, ex);
-                            let tp = nth(3, ex);
-                            let got_tp = (nth(4, ex) == "1");
-                            if (v13 == "E") {
-                                make_tlschparsed("", 0, "", "", "", 306)
-                            } else if (v13 == "I") {
-                                make_tlschparsed("", 0, "", "", "", 303)
-                            } else if (v13 == "S") {
-                                make_tlschparsed("", 0, "", "", "", 296)
-                            } else if (!(v13 == "1")) {
-                                make_tlschparsed("", 0, "", "", "", 326)
-                            } else if (cipher == 0) {
-                                make_tlschparsed("", 0, "", "", "", 296)
-                            } else if (!(pub_.len() == 32)) {
-                                make_tlschparsed("", 0, "", "", "", 296)
-                            } else if (!(alpn == want_alpn)) {
-                                make_tlschparsed("", 0, "", "", "", 376)
-                            } else if (!al_truthy(&(got_tp))) {
-                                make_tlschparsed("", 0, "", "", "", 365)
-                            } else {
-                                make_tlschparsed(sid, cipher, pub_, alpn, tp, 0)
-                            }
+                            ch_from_scan(scan_ch_exts(body, e0, n, want_alpn, HashMap::new(), 0, None, "", "", "", None, "", None), sid, cipher, want_alpn, cipher_pref)
                         }
                     }
                 }
@@ -584,19 +711,35 @@ pub mod acr_quic_crypto {
         }
     }
 
-    /// Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and X25519 key_share.
+    /// Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and the selected key share: a
+    /// 32-byte X25519 key or a 1120-byte X25519MLKEM768 share (ML-KEM-768 ciphertext || X25519 key).
     pub fn tls_build_sh(random: String, session_id: String, cipher: i64, pub_: String) -> String {
         let e_ver = tls_ext(43, u16be(772));
-        let e_ks = tls_ext(51, concat(u16be(29), vec16(pub_)));
+        let e_ks = tls_ext(51, concat(u16be((if (pub_.len() == 1120) { 4588 } else { 29 })), vec16(pub_)));
         let body = concat(u16be(771), random, bytes_byte(session_id.len()), session_id, u16be(cipher), bytes_byte(0), vec16(concat(e_ver, e_ks)));
         w::hs_wrap(2, body)
     }
 
-    /// Walk ServerHello extensions extracting supported_versions (0x0304) and X25519 key_share; rejects duplicates and > 64 extensions.
+    /// True when a ServerHello key_share body of el bytes at b0 is a group the client offered with its exact size.
     // local
-    fn scan_sh_exts(s: String, p: i64, end: i64, seen: HashMap<i64, bool>, cnt: i64, v13: bool, pub_: String) -> Option<String> {
+    fn sh_share_ok(s: String, b0: i64, el: i64, pref: i64) -> bool {
+        let grp = rd16(s, b0);
+        let kl = rd16(s, al_wrap((b0 + 2)));
+        if ((el == 36) && (grp == 29) && (kl == 32)) {
+            (!al_truthy(&(pref_pq_only(pref))))
+        } else if ((el == 1124) && (grp == 4588) && (kl == 1120)) {
+            pref_offer_pq(pref)
+        } else {
+            None
+        }
+    }
+
+    /// Walk ServerHello extensions extracting supported_versions (0x0304) and the key share; rejects duplicates,
+    /// > 64 extensions and a group the client did not offer.
+    // local
+    fn scan_sh_exts(s: String, p: i64, end: i64, seen: HashMap<i64, bool>, cnt: i64, v13: bool, pub_: String, pref: i64) -> Option<String> {
         if (p >= end) {
-            if (al_truthy(&(v13)) && (pub_.len() == 32)) {
+            if (al_truthy(&(v13)) && (pub_.len() > 0)) {
                 pub_
             } else {
                 None
@@ -612,18 +755,18 @@ pub mod acr_quic_crypto {
                 None
             } else if (et == 43) {
                 if ((el == 2) && (rd16(s, b0) == 772)) {
-                    scan_sh_exts(s, nxt, end, map_put(seen, et, true), al_wrap((cnt + 1)), true, pub_)
+                    scan_sh_exts(s, nxt, end, map_put(seen, et, true), al_wrap((cnt + 1)), true, pub_, pref)
                 } else {
                     None
                 }
             } else if (et == 51) {
-                if ((el == 36) && (rd16(s, b0) == 29) && (rd16(s, al_wrap((b0 + 2))) == 32)) {
-                    scan_sh_exts(s, nxt, end, map_put(seen, et, true), al_wrap((cnt + 1)), v13, (&s[al_wrap((b0 + 4))..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                if ((el >= 4) && al_truthy(&(sh_share_ok(s, b0, el, pref)))) {
+                    scan_sh_exts(s, nxt, end, map_put(seen, et, true), al_wrap((cnt + 1)), v13, (&s[al_wrap((b0 + 4))..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pref)
                 } else {
                     None
                 }
             } else {
-                scan_sh_exts(s, nxt, end, map_put(seen, et, true), al_wrap((cnt + 1)), v13, pub_)
+                scan_sh_exts(s, nxt, end, map_put(seen, et, true), al_wrap((cnt + 1)), v13, pub_, pref)
             }
         }
     }
@@ -634,10 +777,12 @@ pub mod acr_quic_crypto {
         w::hexc("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
     }
 
-    /// Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-x25519-pub), or nil.
+    /// Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-share), or nil; the share is a 32-byte
+    /// X25519 key or (only when cipher-pref offered it) a 1120-byte X25519MLKEM768 share.
     /// Rejects HelloRetryRequest sentinel random and non-empty legacy_session_id_echo.
     pub fn tls_parse_sh(body: String, cipher_pref: i64) -> Option<(i64, String)> {
         let n = body.len();
+        let cp = pref_cipher(cipher_pref);
         if ((n < 40) ||
             (!(rd16(body, 0) == 771)) ||
             ((&body[2..34] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == hrr_random())) {
@@ -654,12 +799,12 @@ pub mod acr_quic_crypto {
                 let e0 = al_wrap((p1 + 5));
                 let cs_ok = (
                     ((cs == cipher_aes_128_gcm()) || (cs == cipher_chacha20_poly1305())) &&
-                    ((cipher_pref == 0) || (cs == cipher_pref))
+                    ((cp == 0) || (cs == cp))
                 );
                 if ((!al_truthy(&(cs_ok))) || (!(comp == 0)) || (!(al_wrap((e0 + extl)) == n))) {
                     None
                 } else {
-                    let pub_ = scan_sh_exts(body, e0, n, HashMap::new(), 0, None, "");
+                    let pub_ = scan_sh_exts(body, e0, n, HashMap::new(), 0, None, "", cipher_pref);
                     if pub_.is_none() {
                         None
                     } else {
@@ -811,6 +956,127 @@ pub mod acr_quic_crypto {
             } else {
                 cons(alg, (&body[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
             }
+        }
+    }
+
+    /// Per-connection key material from the CSPRNG-derived X25519 private scalar under a distinct label, so
+    /// the hybrid's ML-KEM seed, encapsulation message and X25519 scalar are independent of the classic share.
+    // local
+    fn kex_derive(priv_: String, label: String, n: i64) -> String {
+        tls::hkdf_expand_label(priv_, label, "", n)
+    }
+
+    /// True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
+    /// constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+    // local
+    fn hybrid_ss_ok(ss: String) -> bool {
+        (
+            (ss.len() == 64) &&
+            (
+                (!(al_truthy(&(w::ct_eq(
+                    (&ss[32..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    w::zeros(32)
+                ))))) &&
+                (!(al_truthy(&(w::ct_eq((&ss[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */), w::zeros(32))))))
+            )
+        )
+    }
+
+    /// Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
+    pub fn quic_hybrid_client_share(priv_: String) -> String {
+        let __xar_m = kem::x25519_mlkem768_client_share(
+        kex_derive(priv_, "quic mlkem seed", 64),
+        kex_derive(priv_, "quic hybrid x25519", 32)
+    );
+        if false {
+            s
+        } else if false {
+            ""
+        } else {
+            None
+        }
+    }
+
+    /// Server key agreement on the selected client share as (server-share . shared-secret): a 32-byte X25519 key
+    /// gives the classic share and secret, a 1216-byte hybrid share is validated (FIPS 203 Section 7.2 length and
+    /// modulus check, non-zero X25519 output) and encapsulated into a 1120-byte share and 64-byte secret.
+    /// Any failure returns ("" . "").
+    pub fn quic_srv_kex(priv_: String, peer: String) -> (String, String) {
+        if (peer.len() == 32) {
+            let ss = tls::x25519_scalarmult(priv_, peer);
+            if al_truthy(&(w::ct_eq(ss, w::zeros(32)))) {
+                cons("", "")
+            } else {
+                cons(tls::x25519_base(priv_), ss)
+            }
+        } else if (peer.len() == 1216) {
+            let __xar_m = kem::x25519_mlkem768_server_encaps(
+        peer,
+        kex_derive(priv_, "quic mlkem m", 32),
+        kex_derive(priv_, "quic hybrid x25519", 32)
+    );
+            if false {
+                if al_truthy(&(hybrid_ss_ok(kem::kemenc_ss(enc)))) {
+                    cons(kem::kemenc_ct(enc), kem::kemenc_ss(enc))
+                } else {
+                    cons("", "")
+                }
+            } else if false {
+                cons("", "")
+            } else {
+                None
+            }
+        } else {
+            cons("", "")
+        }
+    }
+
+    /// Client shared secret from the ServerHello share (32-byte X25519 or 1120-byte hybrid), or "" for a
+    /// degenerate X25519 output or a malformed share; a tampered ML-KEM ciphertext yields the FIPS 203 implicit
+    /// rejection secret, which then fails the server Finished check.
+    pub fn quic_cli_kex(priv_: String, peer: String) -> String {
+        if (peer.len() == 32) {
+            let ss = tls::x25519_scalarmult(priv_, peer);
+            if al_truthy(&(w::ct_eq(ss, w::zeros(32)))) {
+                ""
+            } else {
+                ss
+            }
+        } else if (peer.len() == 1120) {
+            let __xar_m = kem::x25519_mlkem768_client_decaps(
+        kex_derive(priv_, "quic mlkem seed", 64),
+        kex_derive(priv_, "quic hybrid x25519", 32),
+        peer
+    );
+            if false {
+                if al_truthy(&(hybrid_ss_ok(ss))) {
+                    ss
+                } else {
+                    ""
+                }
+            } else if false {
+                ""
+            } else {
+                None
+            }
+        } else {
+            ""
+        }
+    }
+
+    /// Build the QUIC ClientHello for the X25519 scalar priv under cipher-pref: X25519 alone by default, the
+    /// X25519MLKEM768 share followed by X25519 with kex-pq-flag, or the hybrid share alone with kex-pq-only-flag.
+    /// The hybrid ClientHello exceeds one 1200-byte Initial and is carried in several CRYPTO frames.
+    pub fn quic_build_ch(random: String, priv_: String, alpn: String, tp: String, cipher_pref: i64) -> String {
+        let xks = concat(u16be(29), vec16(tls::x25519_base(priv_)));
+        let hyb = (if al_truthy(&(pref_offer_pq(cipher_pref))) { quic_hybrid_client_share(priv_) } else { "" });
+        let hks = (if (hyb.len() == 1216) { concat(u16be(4588), vec16(hyb)) } else { "" });
+        if (hks.len() == 0) {
+            build_ch(random, xks, u16be(29), alpn, tp, cipher_pref)
+        } else if al_truthy(&(pref_pq_only(cipher_pref))) {
+            build_ch(random, hks, u16be(4588), alpn, tp, cipher_pref)
+        } else {
+            build_ch(random, concat(hks, xks), concat(u16be(4588), u16be(29)), alpn, tp, cipher_pref)
         }
     }
 
