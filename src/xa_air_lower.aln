@@ -1804,6 +1804,8 @@
     ((equal hn "ffi-skip-json-ws") (list 3 3  "rt_ffi_skip_json_ws" "ffi"))
     ((equal hn "ffi-span-eq")      (list 3 3  "rt_ffi_span_eq" "ffi"))
     ((equal hn "ffi-copy-at")      (list 5 5  "rt_ffi_copy_at" "ffi"))
+    ((equal hn "ffi-scan-copy-json-str") (list 6 6 "rt_ffi_scan_copy_json_str" "ffi"))
+    ((equal hn "ffi-parse-i64-to") (list 5 5 "rt_ffi_parse_i64_to" "ffi"))
     ((equal hn "ffi-read-f64-vec")       (list 2 2  "rt_ffi_read_f64_vec" "ffi"))
     ((equal hn "ffi-read-f64-vec-into!") (list 3 3  "rt_ffi_read_f64_vec_into" "ffi"))
     ((equal hn "ffi-write-f64-vec")      (list 3 3  "rt_ffi_write_f64_vec" "ffi"))
@@ -1825,6 +1827,13 @@
     ((equal hn "fd-ftruncate")     (list 2 2  "rt_b_fd_ftruncate" "fs-rw"))
     ((equal hn "fd-fsync-dir")     (list 1 1  "rt_b_fd_fsync_dir" "fs-rw"))
     ((equal hn "fd-flock")         (list 2 2  "rt_b_fd_flock" "fs-rw"))
+    ((equal hn "fd-mmap-ro")       (list 3 3  "rt_b_fd_mmap_ro" "fs-ro"))
+    ((equal hn "fd-munmap")        (list 1 1  "rt_b_fd_munmap" "fs-ro"))
+    ((equal hn "fd-mmap-len")      (list 1 1  "rt_b_fd_mmap_len" "fs-ro"))
+    ((equal hn "fd-mmap-read-u8")  (list 3 3  "rt_b_fd_mmap_read_u8" "fs-ro"))
+    ((equal hn "fd-mmap-read-i64") (list 2 2  "rt_b_fd_mmap_read_i64" "fs-ro"))
+    ((equal hn "fd-mmap-read-i64-vec") (list 3 3 "rt_b_fd_mmap_read_i64_vec" "fs-ro"))
+    ((equal hn "fd-mmap-read-f64-vec") (list 3 3 "rt_b_fd_mmap_read_f64_vec" "fs-ro"))
     ((equal hn "__xa_b_f64")       (list 1 1  "rt_b_f64" nil))
     ((equal hn "__xa_slice_chk")         (list 3 3 "rt_slice_chk" nil))
     ((equal hn "__xa_str_range_to_str")  (list 3 3 "rt_str_range_to_str" nil))
@@ -1886,7 +1895,8 @@
     ((equal hn "write-file")       (list 2 2  "rt_b_write_file" "fs-rw"))
     ((equal hn "write-stdout")     (list 1 1  "rt_b_write_stdout" "io"))
     ((equal hn "xa-try")           (list 1 1  "rt_b_xa_try" "try"))
-    (t nil)))
+    ((equal hn "uring-probe") (list 0 0 "rt_b_uring_probe" "fs-ro")) ((equal hn "uring-batch-pwrite-sync") (list 4 4 "rt_b_uring_batch_pwrite_sync" "fs-rw"))
+    ((equal hn "uring-batch-pread-u8") (list 3 3 "rt_b_uring_batch_pread_u8" "fs-ro")) (t nil)))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` or nil, dispatched by first character before general fallback.
 (def xa-air-l-rt-builtin (hn)
@@ -3097,9 +3107,7 @@
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv t b-cold st0))
               (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
                      (list (list 'var (car gr))) (list (list "tag0" t)) (cdr gr)))
-              (stf (xa-air-l-close-blk
-                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil)
-                     (cdr fwr))))
+              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
       ((equal rt-name "rt_ffi_read_i64")
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
@@ -3118,9 +3126,7 @@
               (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
                      (list (list 'var (car sh))) (list (list "tag0" t))
                      (xa-air-l-open-blk (car bok) nil nil st1)))
-              (stf (xa-air-l-close-blk
-                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil)
-                     (cdr fwr))))
+              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
       ((equal rt-name "rt_ffi_write_i64")
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
@@ -3130,9 +3136,7 @@
               (sts (xa-air-l-emit-0 "l.store"
                      (list (list 'imm-type "i64") (list 'var (car ptr)) (list 'imm-i 0) (list 'var (car iv))) (cdr iv)))
               (nr (xa-air-l-emit-nil sts))
-              (stf (xa-air-l-close-blk
-                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil)
-                     (cdr nr))))
+              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil) (cdr nr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
       ((equal rt-name "rt_ffi_read_u8")
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
@@ -3144,9 +3148,7 @@
               (sh (xa-air-l-emit1 "ffh" "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr)))
               (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
                      (list (list 'var (car sh))) (list (list "tag0" t)) (cdr sh)))
-              (stf (xa-air-l-close-blk
-                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil)
-                     (cdr fwr))))
+              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
       ((equal rt-name "rt_ffi_write_f64")
        (let* ((gr (xa-air-l-emit-ffi-addr-guard pv offv nil b-cold st0))
@@ -3187,9 +3189,7 @@
               (sts (xa-air-l-emit-0 "l.store"
                      (list (list 'imm-type "i8") (list 'var (car ptr)) (list 'imm-i 0) (list 'var (car bv))) (cdr bv)))
               (nr (xa-air-l-emit-nil sts))
-              (stf (xa-air-l-close-blk
-                     (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil)
-                     (cdr nr))))
+              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car nr))))) nil nil) (cdr nr))))
          (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf))))))
 
 ;; Emit the AIR-H instruction or terminator for a planned primitive, raw-struct op, direct call, runtime

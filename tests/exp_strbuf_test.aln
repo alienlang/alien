@@ -25,6 +25,22 @@
   (if (fx= rounds 0) t
     (and (check-growth) (stress (fx- rounds 1)))))
 
+;; Checks shared/closure semantics and affine overlap through a capacity growth.
+(def- backrefs () -> bool
+  (let* ((seed "abcdefghijklmnopqrstuvwxyz")
+         (shared (strbuf-push-str! (strbuf-new 32) seed))
+         ((copy (fn (strbuf i64 i64) strbuf)) strbuf-push-backref!)
+         (back (funcall copy shared 5 12))
+         ((owned !strbuf) (strbuf-push-str! (strbuf-new 32) seed))
+         ((grow !strbuf) (strbuf-push-backref! owned 1 77))
+         ((keep !strbuf) (strbuf-push-backref! grow 8 0))
+         ((bulk !strbuf) (strbuf-push-backref! keep 103 21)))
+    (and (equal (strbuf-to-str shared) seed)
+         (equal (strbuf-to-str back) (cat seed "vwxyzvwxyzvw"))
+         (fx= (strbuf-len bulk) 124)
+         (bytes-span-eq (strbuf-to-str bulk) 26 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+         (bytes-span-eq (strbuf-to-str bulk) 103 "abcdefghijklmnopqrstu"))))
+
 ;; Pin the shared fallback, signed decimal limits, byte wrapping, and empty slices.
 (def main () -> str
   (let* ((shared (strbuf-new 0))
@@ -40,7 +56,7 @@
              (equal (strbuf-to-str a) "A") (equal (strbuf-to-str b) "B")
              (fx= (strbuf-len shared) 0) (fx= (strbuf-len clear) 0)
              (equal (strbuf-to-str unchanged) "-9223372036854775808,9223372036854775807")
-             (stress 8))
+             (backrefs) (stress 8))
       "ALL_TESTS_PASSED"
       (error "strbuf regression"))))
 
@@ -51,3 +67,9 @@
 ;; Trigger the runtime span check using nonconstant input.
 (def bad-slice ((start i64) (end i64)) -> i64
   (strbuf-len (strbuf-push-slice! (strbuf-new 0) "abc" start end)))
+
+;; Traps at the checked builtin boundary before any source byte is read or the builder grows.
+(def bad-backref ((distance i64) (count i64)) -> i64
+  (let* (((buf !strbuf) (strbuf-push-str! (strbuf-new 0) "abc"))
+         ((next !strbuf) (strbuf-push-backref! buf distance count)))
+    (strbuf-len next)))

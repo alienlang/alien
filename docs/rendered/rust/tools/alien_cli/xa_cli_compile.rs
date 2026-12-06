@@ -654,7 +654,7 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
     let r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"));
     let r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
-    let lse_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
+    let lse_f = (if al_truthy(&(xac_any_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
     let r2d = (if (!lse_f.is_none()) { cons(lse_f, r2c) } else { r2c });
     let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2d);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));

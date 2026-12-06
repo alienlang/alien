@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus R16 (Neon review 702923da CRITICAL): the Wave-47 guards read only the TOP level of a contravariant or
+;; invariant type argument, so wrapping the gradual `any` one level deeper slipped past them: `(list any)` and
+;; `(list HO)` are both `("g" "list" ...)`, and `xa-gtyp-inv-eq-loop` reads the nested `any` as equal to
+;; anything. `xa-gtyp-any-claim-pair-bad-p` now walks both arguments in parallel, so the forged sink is
+;; rejected wherever the `any` hides.
+(struct (Sink !e a) (f (fn (a) i64 !e)))
+
+;; Pure consumer trusting the `!pure` claim of the callback the sink hands it.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+;; The `!io` callback an `any` sink substitutes for the promised pure one.
+(def io-cb ((x i64)) -> i64 !io (progn (print "LIVE-IO-IN-PURE") (+ x 1)))
+
+;; A sink accepting a list of anything, which calls the first element with an effectful callback.
+(def mk-any-sink () -> (Sink !dyn (list any)) (!io !dyn)
+  (make-Sink (lambda ((hs (list any))) (funcall (car hs) io-cb))))
+
+;; The unsound cast: the claim sits one level inside the contravariant argument.
+(def forge ((s (Sink !dyn (list any)))) -> (Sink !dyn (list (fn ((fn (i64) i64 !pure)) i64 !dyn))) s)
+
+(def main () -> i64 (!io !dyn)
+  (funcall (Sink-f (forge (mk-any-sink))) (list pure-g)))

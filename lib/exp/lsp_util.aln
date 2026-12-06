@@ -397,11 +397,15 @@
               (u (if (and (fx= k 4) (fx= enc 16)) 2 1)))
          (if (or (fx> u want) (fx> (fx+ i k) e)) i (walk-units s (fx+ i k) e enc (fx- want u)))))))
 
-  ;; Copies plain runs and decoded escapes from i; seg starts the pending plain run.
-  (def pct-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (r/Result str str)
+  ;; Copies plain runs and decoded escapes from i into one buffer (seg starts the pending plain run); a list cell and
+  ;; a one-byte string per escape held 250 MB for 8 MB of %41. The 64 MiB check mirrors the old string-join limit.
+  (def pct-loop ((s str) (i i64) (n i64) (seg i64) (out !strbuf)) -> (r/Result str str)
     (if (fx>= i n)
-      (let ((out (cat-rev (if (fx> i seg) (cons (sub s seg i) acc) acc))))
-        (if (valid-utf8-p out) (r/Ok out) (r/Err "URI path is not valid UTF-8")))
+      (let (((done !strbuf) (strbuf-push-slice! out s seg i)))
+        (if (and (fx> seg 0) (fx> (strbuf-len done) 67108864))
+          (error "String length limit exceeded (limit 67108864 bytes)\n")
+          (let ((res (strbuf-to-str done)))
+            (if (valid-utf8-p res) (r/Ok res) (r/Err "URI path is not valid UTF-8")))))
       (let ((b (byte s i)))
         (cond
           ((or (fx< b 32) (fx= b 127)) (r/Err "control character in URI"))
@@ -410,14 +414,13 @@
                  (lo (if (fx< (fx+ i 2) n) (hex-val (byte s (fx+ i 2))) -1)))
              (if (or (fx< hi 0) (fx< lo 0))
                (r/Err "malformed percent-escape in URI")
-               (let ((v (fx+ (fxshl hi 4) lo))
-                     (acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+               (let ((v (fx+ (fxshl hi 4) lo)))
                  (cond
                    ((fx= v 0) (r/Err "NUL byte in URI"))
                    ((fx= v 47) (r/Err "encoded '/' in URI path"))
                    ((or (fx< v 32) (fx= v 127)) (r/Err "control character in URI"))
-                   (t (pct-loop s (fx+ i 3) n (fx+ i 3) (cons (bytes-byte v) acc1))))))))
-          (t (pct-loop s (fx+ i 1) n seg acc))))))
+                   (t (pct-loop s (fx+ i 3) n (fx+ i 3) (strbuf-push-byte! (strbuf-push-slice! out s seg i) v))))))))
+          (t (pct-loop s (fx+ i 1) n seg out))))))
 
   ;; True when a decoded path holds a "." or ".." segment.
   (def dot-seg-p ((segs (list str))) -> bool

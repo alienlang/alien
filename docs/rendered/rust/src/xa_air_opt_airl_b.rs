@@ -4141,9 +4141,9 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 }
 
 /// Public AIR-L Entry Points
-/// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
-/// availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-/// and alloc coalescing.
+/// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+/// folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+/// merge when edges changed, pruning, DCE, and alloc coalescing.
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     let fn_ = xa_air_opt_l_kind_guard_fold(fn0);
     let blocks0 = xa_air_fn_blocks(fn_);
@@ -4162,15 +4162,26 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
         xa_air_opt_l_jump_thread_core_opt(sr_blks, has_hcase)
     };
     let rr0 = (if (al_truthy(&(tail(tr))) || al_truthy(&(has_hcase))) { None } else { sr_rr });
+    let sp = if (nb <= 1) {
+        cons(head(tr), None)
+    } else {
+        xa_air_opt_l_sb_pos_core(head(tr), blkidx0, rr0, has_hnd, has_hcase)
+    };
+    let tr0 = if al_truthy(&(tail(sp))) {
+        xa_air_opt_l_jump_thread_core_opt(head(sp), has_hcase)
+    } else {
+        cons(head(sp), None)
+    };
+    let rr1 = (if al_truthy(&(tail(sp))) { None } else { rr0 });
     let sc = if (nb <= 1) {
         vec![
-            head(tr),
+            head(tr0),
             blkidx0,
             None,
             (if (nb == 1) { cons(vec![0], map_put(HashMap::new(), 0, 0)) } else { None })
         ]
     } else {
-        xa_air_opt_l_simp_cfg_core(head(tr), blocks0, blkidx0, valtbl0, rr0, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }), has_hcase)
+        xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx0, valtbl0, rr1, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }), has_hcase)
     };
     let sc_blks = nth(0, sc);
     let sc_blkidx = nth(1, sc);
@@ -4192,6 +4203,8 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     let cr = xa_air_opt_l_coalesce_blks(head(dr), 0, head(dr).len(), None, None);
     if (al_truthy(&(sr_chg)) ||
         al_truthy(&(tail(tr))) ||
+        al_truthy(&(tail(sp))) ||
+        al_truthy(&(tail(tr0))) ||
         al_truthy(&(sc_chg)) ||
         al_truthy(&(nth(1, gv))) ||
         al_truthy(&(tail(tr1))) ||

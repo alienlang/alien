@@ -975,7 +975,7 @@
 ;; Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs tools/bootstrap/stage0_vm.c builtins.
 (def xrt-stage0-map-check ((repo-root str)) -> xrt-cmd-res !fs-ro
   (let ((vm-path (sh/path-join repo-root "tools/bootstrap/stage0_vm.c"))
-        (st-path (sh/path-join repo-root "tools/xa_self_test.aln")))
+        (st-path (sh/path-join repo-root "tools/self_test/xa_st_core.aln")))
     (cond
       ((not (sh/file-p vm-path)) (vec 1 "" (cat "missing " vm-path "\n")))
       ((not (sh/file-p st-path)) (vec 1 "" (cat "missing " st-path "\n")))
@@ -1040,12 +1040,12 @@
   (list "src/xa_ir_asm.aln" "src/xa_ir_asm_enc.aln" "src/xa_obj_elf.aln" "src/xa_obj_macho.aln" "src/xa_obj_coff.aln" "src/xa_obj_wasm.aln" "src/xa_stdlib.aln"
         "src/xa_stdlib_embed.aln" "src/xa_air.aln" "src/xa_air_fmt.aln" "src/xa_air_verify.aln" "src/xa_air_selftest.aln" "src/xa_air_lower.aln" "src/xa_ffi_abi.aln"
         "src/xa_air_rt.aln" "src/xa_air_rt_expand.aln" "src/xa_air_rt_core.aln" "src/xa_air_rt_core_str.aln" "src/xa_air_rt_link.aln" "src/xa_air_rt_pal.aln" "src/xa_air_rt_pal_ffi.aln" "src/xa_air_rt_pal_lib.aln" "src/xa_air_rt_pal_win.aln" "src/xa_air_rt_w1_num.aln" "src/xa_air_rt_w1_num_big.aln" "src/xa_air_rt_w1_data.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_hamt_b.aln" "src/xa_air_rt_w1_data_str.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_data_bytes.aln" "src/xa_air_rt_w1_data_poly.aln"
-        "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w1_sys_gc.aln" "src/xa_air_rt_w1_sys_gc_b.aln" "src/xa_air_rt_w1_sys_io.aln" "src/xa_air_rt_w1_fd.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_sb_iso.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_w2_par_lock.aln" "src/xa_air_rt_w2_par_pool.aln" "src/xa_air_rt_w2_par_tcp.aln" "src/xa_air_rt_x64_tmpl.aln"
+        "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w1_sys_gc.aln" "src/xa_air_rt_w1_sys_gc_b.aln" "src/xa_air_rt_w1_sys_io.aln" "src/xa_air_rt_w1_fd.aln" "src/xa_air_rt_w1_uring.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_sb_iso.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_w2_par_lock.aln" "src/xa_air_rt_w2_par_pool.aln" "src/xa_air_rt_w2_par_tcp.aln" "src/xa_air_rt_x64_tmpl.aln"
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
         "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
-        "src/xa_comp_mac.aln" "src/xa_comp_traits.aln" "src/xa_comp_types.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln"
+        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_selftest_a.aln" "src/xa_be_x64_selftest_b.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
+        "src/xa_comp_mac.aln" "src/xa_comp_traits.aln" "src/xa_comp_types.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln" "src/xa_comp_effclaim.aln"
         "src/xa_comp_mod.aln" "src/xa_comp_modscope.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
         "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_runtime_core.aln"
@@ -1760,6 +1760,7 @@
                         "tests/exp_regex_test.aln" "tests/exp_regex_redos_test.aln" "tests/exp_regex_diff_test.aln"
                         "tests/exp_regex_perf_time.aln"
                         "tests/exp_deflate_test.aln" "tests/exp_deflate_bomb_time.aln"
+                        "tests/exp_zstd_test.aln" "tests/exp_lz4_test.aln" "tests/exp_compression_scale_test.aln" "tests/exp_compression_mutations_test.aln"
                         "tests/exp_crypto_test.aln" "tests/exp_crypto_mem_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
                         "tests/exp_wasm_scale_test.aln"
                         "tests/exp_archive_test.aln" "tests/exp_archive_bomb_time.aln"
@@ -1777,7 +1778,8 @@
                         "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln"
                         "tests/exp_sketch_test.aln" "tests/exp_sketch_scale_test.aln"
                         "tests/exp_mime_test.aln" "tests/exp_mime_scale_test.aln"
-                        "tests/exp_cron_test.aln" "tests/exp_cron_scale_test.aln")))
+                        "tests/exp_cron_test.aln" "tests/exp_cron_scale_test.aln"
+                        "tests/exp_unicode_test.aln" "tests/exp_unicode_scale_test.aln" "tests/exp_unicode_python_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1787,6 +1789,17 @@
                 (append ex-fs
                   (append bench-fs
                     (append script-fs test-fs)))))))))))
+
+;; Adds the experimental compression gates to the regular test wave.
+(def xrt-compression-jobs (cfg)
+  (let* ((repo (get cfg "repo"))
+         (wd (if (get cfg "need-cd") repo nil))
+         (env (list (cons "PATH" (get cfg "script-path")))))
+    (list
+      (xrt-cmd-job "exp-zstd-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "zstd")) env wd nil)
+      (xrt-cmd-job "exp-lz4-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lz4")) env wd nil))))
 
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
@@ -1932,7 +1945,9 @@
     (xrt-cmd-job "exp-mime-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mime")) env-s wd nil)
     (xrt-cmd-job "exp-cron-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cron")) env-s wd nil)))
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cron")) env-s wd nil)
+    (xrt-cmd-job "exp-unicode-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "unicode")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
@@ -2023,7 +2038,7 @@
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
       (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
-      (let* ((w1 (xrt-wave1-jobs cfg irv-log))
+      (let* ((w1 (append (xrt-wave1-jobs cfg irv-log) (xrt-compression-jobs cfg)))
              (st1 (if (> jobs 1)
                     (xrt-run-wave st jobs w1)
                     (xrt-run-serial-list st w1)))

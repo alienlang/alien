@@ -1,0 +1,89 @@
+;;; LZ4 raw block, linked history, and frame integrity regressions. Runs with --caps none.
+(import exp.lz4 :as l)
+(import result :as res)
+
+;; Converts a trusted lowercase hex fixture without importing another experimental package.
+(def- hex-nibble ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Materializes a fixture's bytes in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2) (strbuf-push-byte! out
+                          (fxor (fxshl (hex-nibble (byte s i)) 4) (hex-nibble (byte s (fx+ i 1))))))))
+
+;; Accepts the even-length constant hexadecimal strings used by the tests.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Asserts a successful round trip of arbitrary byte strings.
+(def- expect ((label str) (r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok got) (if (equal got want) t (error (cat label ": decoded bytes differ"))))
+    ((res/Err msg) (error (cat label ": " msg)))))
+
+;; Requires a clean error, optionally matching an exact diagnostic.
+(def- reject ((label str) (r (res/Result str str)) (msg str)) -> bool
+  (match r
+    ((res/Ok _) (error (cat label ": unexpected success")))
+    ((res/Err got) (if (or (equal msg "") (equal msg got)) t (error (cat label ": " got))))))
+
+;; Adds the frame descriptor checksum; BD=0x40 selects 64 KiB maximum blocks.
+(def- header ((flg i64) (extra str)) -> str
+  (let ((d (cat (bytes-byte flg) (hex "40") extra)))
+    (cat (hex "04224d18") d (bytes-byte (fxshr (l/xxh32 d) 8)))))
+
+;; The first block is stored; the second can only resolve its first match in linked mode.
+(def- linked ((flg i64)) -> str
+  (cat (header flg "") (bytes-u32 2147483661) "ABCDEFGHIJKLM"
+       (bytes-u32 9) (hex "030d00506162636465") (bytes-u32 0)))
+
+;; Checks both block modes, metadata skipping, dictionary rejection, and frame length caps.
+(def- frames () -> bool
+  (let ((want "ABCDEFGHIJKLMABCDEFGabcde")
+        (skip (hex "502a4d18020000005859")))
+    (and (expect "linked blocks" (l/frame-decompress (linked 64)) want)
+         (reject "independent mode" (l/frame-decompress (linked 96)) "lz4: invalid match offset")
+         (expect "multiple frames" (l/frame-decompress (cat skip (linked 64) skip (linked 64))) (cat want want))
+         (reject "combined budget" (l/frame-decompress-limit (cat (linked 64) (linked 64)) 49) "compression: output exceeds limit")
+         (reject "dictionary ID" (l/frame-decompress (header 65 (bytes-u32 44))) "lz4: dictionary frames are unsupported")
+         (reject "huge unsigned size" (l/frame-decompress (header 104 (hex "ffffffffffffffff")))
+                 "String length limit exceeded (limit 67108864 bytes)")
+         (reject "mismatched declared size" (l/frame-decompress (cat (header 104 (bytes-u64 1)) (bytes-u32 0))) "lz4: content size mismatch")
+         (expect "empty stored block" (l/frame-decompress (cat (header 96 "") (bytes-u32 2147483648) (bytes-u32 0))) "")
+         (reject "trailing junk" (l/frame-decompress (cat (linked 64) "x")) "")
+         (reject "descriptor checksum" (l/frame-decompress (hex "04224d18604000")) "lz4: header checksum mismatch"))))
+
+;; Verifies the extension convention, offset validation, and final-literal constraints.
+(def- blocks () -> bool
+  (and (expect "empty block" (l/block-decompress (hex "00")) "")
+       (expect "unused low nibble" (l/block-decompress (hex "1f78")) "x")
+       (expect "overlap" (l/block-decompress (hex "14610100506263646566")) "aaaaaaaaabcdef")
+       (reject "zero offset" (l/block-decompress (hex "14610000506263646566")) "lz4: invalid match offset")
+       (reject "early match" (l/block-decompress (hex "14610200506263646566")) "lz4: invalid match offset")
+       (reject "invalid last literals" (l/block-decompress (hex "146101004062636465")) "lz4: invalid final literals")
+       (reject "unterminated extension" (l/block-decompress (hex "f0ff")) "lz4: truncated literals")
+       (reject "literal cap" (l/block-decompress-limit (hex "30616263") 2) "compression: output exceeds limit")))
+
+;; Tests deterministic compression and preservation of an embedded NUL and high byte.
+(def- round-trip ((s str)) -> bool
+  (match (l/block-compress s)
+    ((res/Err msg) (error msg))
+    ((res/Ok wire) (expect "block encoder" (l/block-decompress wire) s))))
+
+;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
+(def main () -> str
+  (if (and (frames) (blocks) (round-trip "") (round-trip (hex "00"))
+           (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
+           (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
+    "ALL_TESTS_PASSED lz4" "FAIL lz4"))
+
+;; Verifies CLI-generated frame bytes and both integrity layers against a known exact output.
+(def fixture ((encoded str) (expected str)) -> str
+  (let* ((last (fx- (len encoded) 1))
+         (bad-content (cat (sub encoded 0 last) (bytes-byte (fxxor (byte encoded last) 1))))
+         (payload (fx+ 4 (if (fx= (fxand (byte encoded 4) 8) 0) 7 15)))
+         (bad-block (cat (sub encoded 0 payload) (bytes-byte (fxxor (byte encoded payload) 1))
+                        (sub encoded (fx+ payload 1) (len encoded)))))
+    (if (and (expect "lz4 CLI fixture" (l/frame-decompress encoded) expected)
+             (reject "check content corruption" (l/frame-decompress bad-content) "lz4: content checksum mismatch")
+             (reject "check block corruption" (l/frame-decompress bad-block) "lz4: block checksum mismatch"))
+      "ORACLE_FIXTURE_OK" "FAIL lz4 fixture")))

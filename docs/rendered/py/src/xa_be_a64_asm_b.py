@@ -1821,7 +1821,9 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                             return None
                     elif al_equal(__xar_case_k_2, 109):
                         __xar_case_k_3 = n
-                        if al_equal(__xar_case_k_3, 14):
+                        if al_equal(__xar_case_k_3, 11):
+                            return al_equal(lbl, "rt_mmap_tab")
+                        elif al_equal(__xar_case_k_3, 14):
                             return al_equal(lbl, "rt_mon_fl_lock")
                         elif al_equal(__xar_case_k_3, 15):
                             return (al_equal(lbl, "rt_mon_freelist") or al_equal(lbl, "rt_msg_slab_cnt"))

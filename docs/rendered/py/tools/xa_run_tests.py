@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 89 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 89 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1307,7 +1307,7 @@ def xrt_filter_have(names: XrtStrList, have: XrtStrSet, want_present: bool, acc:
 # !caps: !fs-ro
 def xrt_stage0_map_check(repo_root: str) -> XrtCmdRes:
     vm_path = sh.path_join(repo_root, "tools/bootstrap/stage0_vm.c")
-    st_path = sh.path_join(repo_root, "tools/xa_self_test.aln")
+    st_path = sh.path_join(repo_root, "tools/self_test/xa_st_core.aln")
     if (not al_truthy(sh.file_p(vm_path))):
         return [1, "", ("missing " + vm_path + "\n")]
     elif (not al_truthy(sh.file_p(st_path))):
@@ -1429,6 +1429,7 @@ def xrt_compiler_modules():
         "src/xa_air_rt_w1_sys_gc_b.aln",
         "src/xa_air_rt_w1_sys_io.aln",
         "src/xa_air_rt_w1_fd.aln",
+        "src/xa_air_rt_w1_uring.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_sb_iso.aln",
         "src/xa_air_rt_w2_par.aln",
@@ -1453,6 +1454,16 @@ def xrt_compiler_modules():
         "src/xa_air_ra_alloc.aln",
         "src/xa_air_ra_emit.aln",
         "src/xa_be_x64.aln",
+        "src/xa_be_x64_isel_a.aln",
+        "src/xa_be_x64_isel_b.aln",
+        "src/xa_be_x64_term.aln",
+        "src/xa_be_x64_peep.aln",
+        "src/xa_be_x64_opts_a.aln",
+        "src/xa_be_x64_opts_b.aln",
+        "src/xa_be_x64_api.aln",
+        "src/xa_be_x64_selftest_a.aln",
+        "src/xa_be_x64_selftest_b.aln",
+        "src/xa_be_x64_leaf.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_a64_asm_a.aln",
         "src/xa_be_a64_asm_b.aln",
@@ -1477,6 +1488,7 @@ def xrt_compiler_modules():
         "src/xa_comp_o2_fbip.aln",
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
+        "src/xa_comp_effclaim.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_acr_driver.aln",
@@ -2295,6 +2307,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_regex_perf_time.aln",
         "tests/exp_deflate_test.aln",
         "tests/exp_deflate_bomb_time.aln",
+        "tests/exp_zstd_test.aln",
+        "tests/exp_lz4_test.aln",
+        "tests/exp_compression_scale_test.aln",
+        "tests/exp_compression_mutations_test.aln",
         "tests/exp_crypto_test.aln",
         "tests/exp_crypto_mem_test.aln",
         "tests/exp_webauth_test.aln",
@@ -2350,7 +2366,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_mime_test.aln",
         "tests/exp_mime_scale_test.aln",
         "tests/exp_cron_test.aln",
-        "tests/exp_cron_scale_test.aln"
+        "tests/exp_cron_scale_test.aln",
+        "tests/exp_unicode_test.aln",
+        "tests/exp_unicode_scale_test.aln",
+        "tests/exp_unicode_python_test.aln"
     ]
     return append(
         src_fs,
@@ -2365,6 +2384,16 @@ def xrt_fmt_check_files(repo_root):
             )
         )
     )
+
+# Adds the experimental compression gates to the regular test wave.
+def xrt_compression_jobs(cfg):
+    repo = cfg.get("repo")
+    wd = (repo if al_truthy(cfg.get("need-cd")) else None)
+    env = [cons("PATH", cfg.get("script-path"))]
+    return [
+        xrt_cmd_job("exp-zstd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["zstd"]), env, wd, None),
+        xrt_cmd_job("exp-lz4-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, None)
+    ]
 
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 # local
@@ -2455,7 +2484,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), env_s, wd, None),
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), env_s, wd, None),
         xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mime"]), env_s, wd, None),
-        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cron"]), env_s, wd, None)
+        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cron"]), env_s, wd, None),
+        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
@@ -2575,7 +2605,7 @@ def xrt_do_linux_test_body(st, cfg, jobs, lean_log, irv_log):
     if (test_config is None):
         return xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
     else:
-        w1 = xrt_wave1_jobs(cfg, irv_log)
+        w1 = append(xrt_wave1_jobs(cfg, irv_log), xrt_compression_jobs(cfg))
         st1 = (xrt_run_wave(st, jobs, w1) if (jobs > 1) else xrt_run_serial_list(st, w1))
         st2 = ((
             lambda q:

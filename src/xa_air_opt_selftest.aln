@@ -24,6 +24,48 @@
 (def xa-air-opt-st-count-op (fn opname)
   (xa-air-opt-st-count-op-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) opname 0))
 
+;; Self-test helper: true when an instruction is a direct `call`/`call.u` to a specific symbolic callee.
+(def xa-air-opt-st-is-callee-ins-p (ins callee)
+  (let ((op (str (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins)))
+    (and (or (equal op "call") (equal op "call.u"))
+         (pairp args)
+         (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+         (equal (str (xa-air-v-op-arg1 (car args))) callee))))
+
+;; Self-test helper: true when a terminator is a `tailcall`/`tailcall.u` to a specific symbolic callee.
+(def xa-air-opt-st-is-callee-term-p (term callee)
+  (if (null term)
+    nil
+    (let ((op (str (xa-air-term-op term)))
+          (targs (xa-air-term-args term)))
+      (and (or (equal op "tailcall") (equal op "tailcall.u"))
+           (pairp targs)
+           (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+           (equal (str (xa-air-v-op-arg1 (car targs))) callee)))))
+
+;; Self-test helper counting `(call|tailcall ... (sym <callee>) ...)` sites across one function.
+(def xa-air-opt-st-count-callee-insts (insts i n callee acc)
+  (if (fx>= i n)
+    acc
+    (xa-air-opt-st-count-callee-insts insts (fx+ i 1) n callee
+      (if (xa-air-opt-st-is-callee-ins-p (vec-ref insts i) callee) (fx+ acc 1) acc))))
+
+;; Tail-recursive block loop backing xa-air-opt-st-count-callee.
+(def xa-air-opt-st-count-callee-blks (blocks b nb callee acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (ic (xa-air-opt-st-count-callee-insts insts 0 (vec-len insts) callee acc))
+           (tc (if (xa-air-opt-st-is-callee-term-p term callee) (fx+ ic 1) ic)))
+      (xa-air-opt-st-count-callee-blks blocks (fx+ b 1) nb callee tc))))
+
+;; Self-test helper counting `(call (sym <callee>) ...)` or tail `(tailcall (sym <callee>) ...)` sites across one function.
+(def xa-air-opt-st-count-callee (fn callee)
+  (xa-air-opt-st-count-callee-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) callee 0))
+
 ;; Tail-recursive block loop backing xa-air-opt-st-count-op.
 (def xa-air-opt-st-count-op-blks (blocks b nb opname acc)
   (if (fx>= b nb)
@@ -854,7 +896,44 @@
              "      (= (mc val) (h.check (kind map) m))\n"
              "      (= (y val) (call.rt (sym rt_b_sym) sc))\n"
              "      (= (yc val) (h.check (kind symbol) y))\n"
-             "      (ret fc sc nc mc yc)))"))
+             "      (ret fc sc nc mc yc)))\n"
+             ;; W6A fast-path / cold-slow-path tailcall inlining: `h_tc_fast`'s cold block tailcalls
+             ;; `h_tc_cold` (a different leaf), which `xa-air-opt-h-inline-clone-term-tc` rewrites into
+             ;; `(call h_tc_cold ...)` + `(jump post ...)` when `h_tc_fast` is inlined into `h_tc_caller`.
+             "  (func h_tc_cold ((n val)) -> (val)\n"
+             "    (block entry ((n val))\n"
+             "      (= (c val) (h.const (i 9)))\n"
+             "      (ret c)))\n"
+             "  (func h_tc_fast ((n val)) -> (val)\n"
+             "    (block entry ((n val))\n"
+             "      (= (c b1) (h.null? n))\n"
+             "      (br c cold fast))\n"
+             "    (block fast ()\n"
+             "      (= (r val) (h.const (i 7)))\n"
+             "      (ret r))\n"
+             "    (block cold ()\n"
+             "      (tailcall (sym h_tc_cold) n)))\n"
+             "  (func h_tc_caller ((n val)) -> (val)\n"
+             "    (attrs (effects read write alloc move hp trap div))\n"
+             "    (block entry ((n val))\n"
+             "      (= (r val) (call (sym h_tc_fast) n))\n"
+             "      (ret r)))\n"
+             ;; W6A self-recursion guard: `h_tc_self` tailcalls itself, so `xa-air-opt-h-inline-term-ok-p`
+             ;; must REJECT it; `h_tc_self_caller` must retain its `(call (sym h_tc_self))`.
+             "  (func h_tc_self ((n val)) -> (val)\n"
+             "    (attrs (effects div trap))\n"
+             "    (block entry ((n val))\n"
+             "      (= (c b1) (h.null? n))\n"
+             "      (br c done rec))\n"
+             "    (block rec ()\n"
+             "      (tailcall (sym h_tc_self) n))\n"
+             "    (block done ()\n"
+             "      (ret n)))\n"
+             "  (func h_tc_self_caller ((n val)) -> (val)\n"
+             "    (attrs (effects read write alloc move hp trap div))\n"
+             "    (block entry ((n val))\n"
+             "      (= (r val) (call (sym h_tc_self) n))\n"
+             "      (ret r)))"))
 
 ;; Assemble the shared AIR-H fixture as one module for optimization and verification.
 (def- xa-air-opt-st-h-src ()
@@ -1326,9 +1405,20 @@
                                        (fx= (xa-air-opt-st-count-op fn-cbk "l.select") 1)) "l-cbr-keep-multi-use")))
 
 ;; Check which AIR-H calls inline and which checks survive propagation in suite order.
-(def- xa-air-opt-st-h-inline-checks (fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf)
+(def- xa-air-opt-st-h-inline-checks (fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf fn-tcc fn-tcs)
   (list
              (xa-air-opt-st-check (xa-air-opt-st-call-specialization-p) "h-known-call-specialization")
+             ;; W6A: the fast-path/cold-tailcall helper `h_tc_fast` must be inlined into `h_tc_caller`,
+             ;; leaving ZERO `(call (sym h_tc_fast)` in the caller (the tailcall-rewritten `h_tc_cold`
+             ;; call may remain, or may be further inlined/folded by subsequent AIR-H passes).
+             (xa-air-opt-st-check (and (not (null fn-tcc))
+                                       (fx= (xa-air-opt-st-count-callee fn-tcc "h_tc_fast") 0))
+               "h-inline-cold-tailcall-helper")
+             ;; W6A self-recursion guard: `h_tc_self` tailcalls itself, so it is NEVER a candidate;
+             ;; `h_tc_self_caller` must retain its `(call (sym h_tc_self)` after optimization.
+             (xa-air-opt-st-check (and (not (null fn-tcs))
+                                       (fx>= (xa-air-opt-st-count-callee fn-tcs "h_tc_self") 1))
+               "h-inline-no-self-tailcall")
              (xa-air-opt-st-check (and (not (null fn-inlc))
                                        (fx= (xa-air-opt-st-count-op fn-inlc "call") 1)
                                        (fx>= (vec-len (xa-air-fn-blocks fn-inlc)) 5)
@@ -1627,6 +1717,8 @@
          (fn-inls (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_inl_self")))
          (fn-inlio (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_inl_cap_ok")))
          (fn-inlrj (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_inl_rej_multi")))
+         (fn-tc-caller (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_tc_caller")))
+         (fn-tc-selfc (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_tc_self_caller")))
          (fn-fxshr (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_fxshr_add_fix")))
          (fn-rtf (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_rt_facts")))
          (cl-hnd-insts (if (and (not (null fn-cl)) (fx>= (vec-len (xa-air-fn-blocks fn-cl)) 2))
@@ -1696,7 +1788,7 @@
                      fn-cl cl-hnd-chk-kept fn-vs refined-flist fn-eq eq-insts))
          (l-checks (xa-air-opt-st-l-strength-checks lver fn-ls fn-lc fn-lb fn-lvc shl-lvc fn-lms
                      fn-sum2 fn-lud fn-cbr fn-cbk))
-         (inline-checks (xa-air-opt-st-h-inline-checks fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf))
+         (inline-checks (xa-air-opt-st-h-inline-checks fn-inlc fn-inlrj fn-fxshr fn-inls fn-inlio fn-cap-rej fn-rtf fn-tc-caller fn-tc-selfc))
          (numeric-checks (xa-air-opt-st-l-numeric-checks fn-ltg fn-lff fn-lfb fn-lss fn-lsd fn-las fn-ltc))
          (edge-checks (xa-air-opt-st-edge-checks fn-gvh fn-gvf fn-gvg fn-gvs fn-gva fn-gvi fn-jtj fn-jtloop
                         fn-ccc fn-eqf fn-gvv fn-jtl fn-crt))
