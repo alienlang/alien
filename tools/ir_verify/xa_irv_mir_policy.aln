@@ -23,73 +23,126 @@
         (xav-amir-build-jspan-map (cdr jtbls) (put acc (car jt) (xav-list-len (cdr jt))))
         (xav-amir-build-jspan-map (cdr jtbls) acc)))))
 
-;; Delete every unsigned upper bound key (40 + r) whose register bit is set in `mask`.
-(def xav-ubnd-del-mask-loop ((fpm xai-fp-map) (mask i64) (r i64)) -> xai-fp-map
-  (cond
-    ((or (fx>= r 16) (fx= mask 0)) fpm)
-    ((and (not (fx= (fxand mask (xav-bit r)) 0)) (has fpm (fx+ 40 r)))
-     (xav-ubnd-del-mask-loop (del fpm (fx+ 40 r)) mask (fx+ r 1)))
-    (t (xav-ubnd-del-mask-loop fpm mask (fx+ r 1)))))
+;; Delete a single register `r`'s exclusive unsigned upper bound from `(ubnds, um)` in O(1).
+(def xav-ubnd-del-reg ((ubnds xai-int-int-map) (um i64) (r i64)) -> (values xai-int-int-map i64)
+  (let ((bit (xav-bitm r)))
+    (if (fx= (fxand um bit) 0)
+      (values ubnds um)
+      (values (del ubnds r) (fxand um (fxxor bit 65535))))))
 
-;; Clear all unsigned upper bounds (fpm keys 40..55), used on catch-handler entry edges.
-(def xav-ubnd-clear-all ((fpm xai-fp-map)) -> xai-fp-map
-  (xav-ubnd-del-mask-loop fpm 65535 0))
+;; Delete every register whose bit is set in `kill` from `ubnds`, stopping as soon as `kill` reaches zero.
+(def- xav-ubnd-del-kill-loop ((ubnds xai-int-int-map) (kill i64) (r i64)) -> xai-int-int-map
+  (cond
+    ((fx= kill 0) ubnds)
+    ((fx= (fxand kill 1) 0) (xav-ubnd-del-kill-loop ubnds (fxshr kill 1) (fx+ r 1)))
+    (t (xav-ubnd-del-kill-loop (del ubnds r) (fxshr kill 1) (fx+ r 1)))))
+
+;; Clear all unsigned upper bounds in bitmask `mask` from `(ubnds, um)`, skipping in O(1) when disjoint.
+(def xav-ubnd-del-mask ((ubnds xai-int-int-map) (um i64) (mask i64)) -> (values xai-int-int-map i64)
+  (let ((kill (fxand um mask)))
+    (if (fx= kill 0)
+      (values ubnds um)
+      (values (xav-ubnd-del-kill-loop ubnds kill 0) (fxand um (fxxor kill 65535))))))
 
 ;; Tighten GPR `r`'s exclusive unsigned upper bound (`0 <= unsigned(r) < u`, `u > 0`) to `min(old, u)`.
-(def xav-ubnd-tighten ((fpm xai-fp-map) (r i64) (u i64)) -> xai-fp-map
+(def xav-ubnd-tighten ((ubnds xai-int-int-map) (um i64) (r i64) (u i64)) -> (values xai-int-int-map i64)
   (if (or (fx< r 0) (fx>= r 16) (fx<= u 0))
-    fpm
-    (let ((k (fx+ 40 r)))
-      (if (has fpm k)
-        (let ((old (get fpm k)))
-          (if (fx< u old) (put fpm k u) fpm))
-        (put fpm k u)))))
+    (values ubnds um)
+    (let ((bit (xav-bitm r)))
+      (if (not (fx= (fxand um bit) 0))
+        (let ((old (get ubnds r)))
+          (if (fx< u old) (values (put ubnds r u) um) (values ubnds um)))
+        (values (put ubnds r u) (fxor um bit))))))
+
+;; Compare active unsigned upper bounds for bitmask `m` across two maps without generic HAMT NaN scans.
+(def- xav-ubnd-eq-loop ((u1 xai-int-int-map) (u2 xai-int-int-map) (m i64) (r i64)) -> bool
+  (cond
+    ((fx= m 0) t)
+    ((fx= (fxand m 1) 0) (xav-ubnd-eq-loop u1 u2 (fxshr m 1) (fx+ r 1)))
+    ((fx= (get u1 r) (get u2 r)) (xav-ubnd-eq-loop u1 u2 (fxshr m 1) (fx+ r 1)))
+    (t nil)))
+
+;; Fast pointer- and bitmask-first equality for separate `(ubnds, um)` pairs.
+(def xav-ubnd-eq-p ((u1 xai-int-int-map) (m1 i64) (u2 xai-int-int-map) (m2 i64)) -> bool
+  (cond
+    ((not (fx= m1 m2)) nil)
+    ((or (fx= m1 0) (eq u1 u2)) t)
+    (t (xav-ubnd-eq-loop u1 u2 m1 0))))
+
+;; Update common keys in `acc` (started from `u1` with dropped keys removed) to `max(u1[r], u2[r])`.
+(def- xav-ubnd-merge-common ((acc xai-int-int-map) (u2 xai-int-int-map) (common i64) (r i64)) -> xai-int-int-map
+  (cond
+    ((fx= common 0) acc)
+    ((fx= (fxand common 1) 0) (xav-ubnd-merge-common acc u2 (fxshr common 1) (fx+ r 1)))
+    (t
+     (let ((va (get acc r)) (vb (get u2 r)))
+       (xav-ubnd-merge-common (if (fx> vb va) (put acc r vb) acc) u2 (fxshr common 1) (fx+ r 1))))))
+
+;; Merge two `(ubnds, um)` pairs at a CFG join (`max` on common registers, drop others), keeping `u1` eq when unchanged.
+(def xav-ubnd-merge ((u1 xai-int-int-map) (m1 i64) (u2 xai-int-int-map) (m2 i64)) -> (values xai-int-int-map i64)
+  (cond
+    ((and (fx= m1 m2) (eq u1 u2)) (values u1 m1))
+    (t
+     (let ((common (fxand m1 m2)))
+       (if (fx= common 0)
+         (values
+           (cond
+             ((fx= m1 0) u1)
+             ((fx= m2 0) u2)
+             (t (map)))
+           0)
+         (let* ((drop (fxand m1 (fxxor common 65535)))
+                (u1d (if (fx= drop 0) u1 (xav-ubnd-del-kill-loop u1 drop 0))))
+           (values (xav-ubnd-merge-common u1d u2 common 0) common)))))))
 
 ;; Compute `1 << sh` for `sh` in `1..31` (logical right shift upper-bound width for `shr-ri`).
 (def- xav-ubnd-pow2 ((sh i64)) -> i64
   (fxshl 1 sh))
 
-;; Advance per-GPR exclusive unsigned upper bounds (`fpm` keys `40..55`) across one MIR instruction.
+;; Advance per-GPR exclusive unsigned upper bounds `(ubnds, um)` across one MIR instruction.
 ;; Opcodes verified against `src/xa_ir_asm.aln`: 1=mov-rr, 4=mov-ri, 10=cmp-ri, 13=test-ri (flag-only),
 ;; 24=sub-rr, 27=xor-rr, 31=and-ri, 35=shr-ri (logical), 36=sar-ri (signed, clears), 141=movzx-rb,
 ;; 163=xor-rr32. All other GPR writes clear via fail-closed `xav-gpr-write-superset`.
-(def xav-ubnd-step-inst ((ins list) (fpm xai-fp-map)) -> xai-fp-map
+(def xav-ubnd-step-inst ((ins list) (ubnds xai-int-int-map) (um i64)) -> (values xai-int-int-map i64)
   (let ((op (car ins)))
-    (cond
-      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 10) (fx= op 13)
-           (fx= op 22) (fx= op 28) (fx= op 21) (fx= op 60))
-       fpm)
-      ((fx= op 4)
-       (let ((d (nth 1 ins)) (imm (nth 2 ins)))
+    (case op
+      ((0 5 6 7 8 10 13 21 22 28 60) (values ubnds um))
+      (4
+       (let ((d (xav-i1 ins)) (imm (xav-i2 ins)))
          (if (and (numberp imm) (>= imm 0) (<= imm 2147483646))
-           (put fpm (fx+ 40 d) (fx+ imm 1))
-           (xav-ubnd-del-mask-loop fpm (xav-bit d) 0))))
-      ((or (and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal (nth 1 ins) (nth 2 ins))))
-       (put fpm (fx+ 40 (nth 1 ins)) 1))
-      ((fx= op 1)
-       (let ((d (nth 1 ins)) (s (nth 2 ins)))
-         (if (has fpm (fx+ 40 s))
-           (put fpm (fx+ 40 d) (get fpm (fx+ 40 s)))
-           (xav-ubnd-del-mask-loop fpm (xav-bit d) 0))))
-      ((fx= op 31)
-       (let ((d (nth 1 ins)) (m (nth 2 ins)))
+           (values (put ubnds d (fx+ imm 1)) (fxor um (xav-bitm d)))
+           (xav-ubnd-del-reg ubnds um d))))
+      ((24 27 163)
+       (let ((d (xav-i1 ins)))
+         (if (equal d (xav-i2 ins))
+           (values (put ubnds d 1) (fxor um (xav-bitm d)))
+           (xav-ubnd-del-reg ubnds um d))))
+      (1
+       (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+         (if (not (fx= (fxand um (xav-bitm s)) 0))
+           (values (put ubnds d (get ubnds s)) (fxor um (xav-bitm d)))
+           (xav-ubnd-del-reg ubnds um d))))
+      (31
+       (let ((d (xav-i1 ins)) (m (xav-i2 ins)))
          (if (and (numberp m) (>= m 0) (<= m 2147483646))
-           (put fpm (fx+ 40 d) (fx+ m 1))
-           (xav-ubnd-del-mask-loop fpm (xav-bit d) 0))))
-      ((fx= op 35)
-       (let* ((d (nth 1 ins))
-              (k (if (numberp (nth 2 ins)) (fxand (nth 2 ins) 63) 0)))
+           (values (put ubnds d (fx+ m 1)) (fxor um (xav-bitm d)))
+           (xav-ubnd-del-reg ubnds um d))))
+      (35
+       (let* ((d (xav-i1 ins))
+              (imm (xav-i2 ins))
+              (k (if (numberp imm) (fxand imm 63) 0)))
          (if (and (fx>= k 33) (fx<= k 63))
-           (put fpm (fx+ 40 d) (xav-ubnd-pow2 (fx- 64 k)))
-           (xav-ubnd-del-mask-loop fpm (xav-bit d) 0))))
-      ((fx= op 141)
-       (put fpm (fx+ 40 (nth 1 ins)) 256))
-      ((or (fx= op 9) (fx= op 59))
-       (xav-ubnd-del-mask-loop fpm 4039 0))
-      ((fx= op 53)
-       (xav-ubnd-del-mask-loop fpm 4039 0))
-      (t
-       (xav-ubnd-del-mask-loop fpm (xav-gpr-write-superset ins) 0)))))
+           (values (put ubnds d (xav-ubnd-pow2 (fx- 64 k))) (fxor um (xav-bitm d)))
+           (xav-ubnd-del-reg ubnds um d))))
+      (141
+       (let ((d (xav-i1 ins)))
+         (values (put ubnds d 256) (fxor um (xav-bitm d)))))
+      ((9 59 53)
+       (xav-ubnd-del-mask ubnds um 4039))
+      (else
+       (if (fx= um 0)
+         (values ubnds 0)
+         (xav-ubnd-del-mask ubnds um (xav-gpr-write-superset ins)))))))
 
 ;; Detect an adjacent `cmp-ri r, K` (`op 10`, `0 <= K < 2^31`) immediately followed by an unsigned conditional
 ;; jump (`op 5|6`, cc in ae/a/b/be/e) ending block `[s, e)` with distinct taken and fallthrough blocks.
@@ -103,13 +156,13 @@
              (op0 (car ins0))
              (op1 (car ins1)))
         (if (not (and (fx= op1 10) (or (fx= op0 5) (fx= op0 6))
-                      (numberp (nth 1 ins1)) (fx>= (nth 1 ins1) 0) (fx< (nth 1 ins1) 16)
-                      (numberp (nth 2 ins1)) (>= (nth 2 ins1) 0) (<= (nth 2 ins1) 2147483646)))
+                      (numberp (xav-i1 ins1)) (fx>= (xav-i1 ins1) 0) (fx< (xav-i1 ins1) 16)
+                      (numberp (xav-i2 ins1)) (>= (xav-i2 ins1) 0) (<= (xav-i2 ins1) 2147483646)))
           (values -1 -1 0)
-          (let* ((r (nth 1 ins1))
-                 (k (nth 2 ins1))
-                 (cc (nth 1 ins0))
-                 (tk (xav-lbl-key (nth 2 ins0)))
+          (let* ((r (xav-i1 ins1))
+                 (k (xav-i2 ins1))
+                 (cc (xav-i1 ins0))
+                 (tk (xav-lbl-key (xav-i2 ins0)))
                  (tblk (if (has l2b tk) (get l2b tk) -1)))
             (cond
               ((or (fx< tblk 0) (fx= tblk fall-blk)) (values -1 -1 0))
@@ -128,10 +181,10 @@
            (b (car ed))
            (st (cdr ed)))
       (if (fx= b tgt-blk)
-        (let ((nfpm (xav-ubnd-tighten (nth 10 st) r u)))
+        (bind (nub num) (xav-ubnd-tighten (at st 11) (at st 12) r u)
           (xav-ubnd-mark-edges (cdr edges) tgt-blk r u
-            (cons (cons b (xav-amir-mk-st (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st)
-                            (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) (nth 9 st) nfpm))
+            (cons (cons b (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
+                            (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) nub num))
                   acc)))
         (xav-ubnd-mark-edges (cdr edges) tgt-blk r u (cons ed acc))))))
 
@@ -144,70 +197,107 @@
      (let* ((ins (at imap cur))
             (op (car ins)))
        (cond
-         ((and (fx= op 44) (fx= (nth 1 ins) dst-reg))
+         ((and (fx= op 44) (fx= (xav-i1 ins) dst-reg))
           (if (and (fx> cur s) (fx= (xav-list-len ins) 4))
             (let ((i2 (at imap (fx- cur 1))))
-              (if (and (fx= (car i2) 15) (fx= (nth 1 i2) (nth 2 ins))
-                       (stringp (nth 2 i2)) (xav-amir-user-ns-p (nth 2 i2) "xjtbl_"))
-                (values cur (nth 2 i2))
+              (if (and (fx= (car i2) 15) (fx= (xav-i1 i2) (xav-i2 ins))
+                       (stringp (xav-i2 i2)) (xav-amir-user-ns-p (xav-i2 i2) "xjtbl_"))
+                (values cur (xav-i2 i2))
                 (values -1 nil)))
             (values -1 nil)))
          ((or (fx= op 9) (fx= op 59) (fx= op 53) (fx= op 54) (fx= op 55)) (values -1 nil))
-         ((not (fx= (fxand (xav-gpr-write-superset ins) (xav-bit dst-reg)) 0)) (values -1 nil))
+         ((not (fx= (fxand (xav-gpr-write-superset ins) (xav-bitm dst-reg)) 0)) (values -1 nil))
          (t (xav-amir-jtbl-load-site imap s (fx- cur 1) dst-reg (fx- rem 1))))))))
 
 ;; Verify pre-step at a jump-table `(44 dst base idx)` load that `0 <= unsigned(idx) < span` holds in `st`.
-(def xav-amir-jtbl-bounds-err ((ins list) (st list) (tlbl str) (span i64) (fn-name str) (idx i64)) -> str
-  (let* ((ireg (nth 3 ins))
-         (fpm (nth 10 st))
-         (k (fx+ 40 ireg)))
+(def xav-amir-jtbl-bounds-err ((ins list) (st xai-amir-st) (tlbl str) (span i64) (fn-name str) (idx i64)) -> str
+  (let* ((ireg (xav-i3 ins))
+         (ubnds (at st 11))
+         (um (at st 12)))
     (cond
       ((fx<= span 0)
        (cat fn-name "@" (str idx) ": jump-table dispatch " tlbl " has non-positive span"))
-      ((not (has fpm k))
+      ((fx= (fxand um (xav-bitm ireg)) 0)
        (cat fn-name "@" (str idx) ": jump-table dispatch " tlbl " index " (xav-reg-name ireg)
             " not proven in [0, " (str span) ")"))
-      ((fx> (get fpm k) span)
+      ((fx> (get ubnds ireg) span)
        (cat fn-name "@" (str idx) ": jump-table dispatch " tlbl " index " (xav-reg-name ireg)
-            " bound " (str (get fpm k)) " exceeds table span " (str span)))
+            " bound " (str (get ubnds ireg)) " exceeds table span " (str span)))
       (t ""))))
 
 ;;; ---- V1.2: Two-Tier User-Callable rt_* Allowlist & Argument Provenance ----
 
 ;; Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
+;; Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation.
 (def- xav-amir-rt-core-allow-p ((lbl str)) -> bool
-  (xav-amir-str-in-p lbl
-    (list "rt_alloc" "rt_alloc_slow" "rt_alloc_clo" "rt_call_clo" "rt_call_clo_vec"
-          "rt_tail_guard" "rt_tail_guard_chk" "rt_unwind_return" "rt_bad_ret"
-          "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv"
-          "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
-          "rt_gc_oom" "rt_div_zero" "rt_fx_ovf" "rt_type_err" "rt_error" "rt_fatal_str"
-          "rt_sandbox_fuel_err" "rt_sandbox_tick" "rt_sb_cap_err" "rt_sb_stack_err"
-          "rt_add2" "rt_add2_fold" "rt_sub2" "rt_sub2_fold" "rt_mul2" "rt_mul2_fold"
-          "rt_div2" "rt_mod2" "rt_neg" "rt_cmp" "rt_cmp_i" "rt_equal_bool" "rt_big_cmp_abs"
-          "rt_f64_both" "rt_f64_box" "rt_f64_box_slow" "rt_f64_to_str_raw" "rt_f64_unbox"
-          "rt_i64_to_val" "rt_u64_to_val" "rt_val_to_i64" "rt_val_to_raw_i64" "rt_cstr_to_num"
-          "rt_el_core" "rt_ryu_ent_mv" "rt_crc32c_hw" "rt_sha256_blocks_shani"
-          "rt_rem_slot" "rt_slice_chk" "rt_map_get_str_range"
-          "rt_str_append2" "rt_str_range_eq" "rt_str_range_to_str" "rt_str_range_to_sym"
-          "rt_vref_f64s" "rt_vref_i64s"
-          "rt_w1d_in_nursery" "rt_w1d_vec_writable" "rt_w1d_strbuf_writable")))
+  (if (fx< (len lbl) 6)
+    nil
+    (case (at lbl 3)
+      (97 (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_alloc_clo")
+              (equal lbl "rt_arena_enter") (equal lbl "rt_arena_exit") (equal lbl "rt_arena_exit_mv")
+              (equal lbl "rt_arena_unwind_to") (equal lbl "rt_arena_unwind_to_depth")
+              (equal lbl "rt_add2") (equal lbl "rt_add2_fold")))
+      (98 (or (equal lbl "rt_bad_ret") (equal lbl "rt_big_cmp_abs")))
+      (99 (or (equal lbl "rt_call_clo") (equal lbl "rt_call_clo_vec") (equal lbl "rt_cmp")
+              (equal lbl "rt_cmp_i") (equal lbl "rt_cstr_to_num") (equal lbl "rt_crc32c_hw")))
+      (100 (or (equal lbl "rt_div_zero") (equal lbl "rt_div2")))
+      (101 (or (equal lbl "rt_error") (equal lbl "rt_equal_bool") (equal lbl "rt_el_core")))
+      (102 (or (equal lbl "rt_fx_ovf") (equal lbl "rt_fatal_str") (equal lbl "rt_f64_both")
+               (equal lbl "rt_f64_box") (equal lbl "rt_f64_box_slow")
+               (equal lbl "rt_f64_to_str_raw") (equal lbl "rt_f64_unbox")))
+      (103 (equal lbl "rt_gc_oom"))
+      (105 (equal lbl "rt_i64_to_val"))
+      (109 (or (equal lbl "rt_mul2") (equal lbl "rt_mul2_fold") (equal lbl "rt_mod2")
+               (equal lbl "rt_map_get_str_range")))
+      (110 (equal lbl "rt_neg"))
+      (114 (or (equal lbl "rt_ryu_ent_mv") (equal lbl "rt_rem_slot")))
+      (115 (or (equal lbl "rt_sandbox_fuel_err") (equal lbl "rt_sandbox_tick")
+               (equal lbl "rt_sb_cap_err") (equal lbl "rt_sb_stack_err")
+               (equal lbl "rt_sub2") (equal lbl "rt_sub2_fold") (equal lbl "rt_sha256_blocks_shani")
+               (equal lbl "rt_slice_chk") (equal lbl "rt_str_append2") (equal lbl "rt_str_range_eq")
+               (equal lbl "rt_str_range_to_str") (equal lbl "rt_str_range_to_sym")))
+      (116 (or (equal lbl "rt_tail_guard") (equal lbl "rt_tail_guard_chk") (equal lbl "rt_type_err")))
+      (117 (or (equal lbl "rt_unwind_return") (equal lbl "rt_u64_to_val")))
+      (118 (or (equal lbl "rt_val_to_i64") (equal lbl "rt_val_to_raw_i64")
+               (equal lbl "rt_vref_f64s") (equal lbl "rt_vref_i64s")))
+      (119 (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable")
+               (equal lbl "rt_w1d_strbuf_writable")))
+      (else nil))))
 
 ;; Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR
 ;; (excludes scheduler/slab/uring/reactor/ctx/tc/desc internals).
 (def- xav-amir-rt-acr-allow-p ((lbl str)) -> bool
-  (or (xav-str-starts-with-p lbl "rt_acr_io_")
-      (xav-str-starts-with-p lbl "rt_acr_tcp")
-      (xav-str-starts-with-p lbl "rt_acr_udp_")
-      (xav-str-starts-with-p lbl "rt_acr_unix_")
-      (xav-str-starts-with-p lbl "rt_acr_node_")
-      (xav-str-starts-with-p lbl "rt_acr_recv")
-      (xav-amir-str-in-p lbl
-        (list "rt_acr_poll" "rt_acr_spawn" "rt_acr_send" "rt_acr_send_move" "rt_acr_self"
-              "rt_acr_link" "rt_acr_unlink" "rt_acr_monitor" "rt_acr_demonitor"
-              "rt_acr_trap_exit" "rt_acr_exit_signal" "rt_acr_pid_alive"
-              "rt_acr_future" "rt_acr_force" "rt_acr_pmap" "rt_acr_pmap_vec"
-              "rt_acr_pfold" "rt_acr_par_run" "rt_acr_monotonic_ns" "rt_acr_epoll_wait_fd"))))
+  (if (fx< (len lbl) 10)
+    nil
+    (case (at lbl 7)
+      (100 (equal lbl "rt_acr_demonitor"))
+      (101 (or (equal lbl "rt_acr_exit_signal") (equal lbl "rt_acr_epoll_wait_fd")))
+      (102 (or (equal lbl "rt_acr_future") (equal lbl "rt_acr_force")))
+      (105 (string-eq-at lbl 0 "rt_acr_io_"))
+      (108 (equal lbl "rt_acr_link"))
+      (109 (or (equal lbl "rt_acr_monitor") (equal lbl "rt_acr_monotonic_ns")))
+      (110 (string-eq-at lbl 0 "rt_acr_node_"))
+      (112 (or (equal lbl "rt_acr_poll") (equal lbl "rt_acr_pid_alive") (equal lbl "rt_acr_pmap")
+               (equal lbl "rt_acr_pmap_vec") (equal lbl "rt_acr_pfold") (equal lbl "rt_acr_par_run")))
+      (114 (string-eq-at lbl 0 "rt_acr_recv"))
+      (115 (or (equal lbl "rt_acr_spawn") (equal lbl "rt_acr_send")
+               (equal lbl "rt_acr_send_move") (equal lbl "rt_acr_self")))
+      (116 (or (string-eq-at lbl 0 "rt_acr_tcp") (equal lbl "rt_acr_trap_exit")))
+      (117 (or (string-eq-at lbl 0 "rt_acr_udp_") (string-eq-at lbl 0 "rt_acr_unix_")
+               (equal lbl "rt_acr_unlink")))
+      (else nil))))
+
+;; Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
+(def- xav-amir-rt-callable-fast-p ((lbl str)) -> bool
+  (cond
+    ((string-eq-at lbl 0 "rt_b_") t)
+    ((xav-trap-label-p lbl) t)
+    ((string-eq-at lbl 0 "rt_err_") t)
+    ((string-eq-at lbl 0 "rt_prim_") t)
+    ((string-eq-at lbl 0 "rt_fbip_") t)
+    ((string-eq-at lbl 0 "rt_ffi_") t)
+    ((string-eq-at lbl 0 "rt_acr_") (xav-amir-rt-acr-allow-p lbl))
+    (t (xav-amir-rt-core-allow-p lbl))))
 
 ;; Tier A (default): true when `lbl` is an audited user-callable `rt_*` runtime entrypoint.
 ;; Rejects all `rt_pal_*`, `rt_gc_run`, `rt_old_alloc`, `rt_w1s_*`, `rt_w2s_*`, `rt_w2p_*`,
@@ -216,63 +306,49 @@
 (def xav-amir-rt-callable-p (lbl) -> bool
   (cond
     ((not (stringp lbl)) nil)
-    ((not (xav-str-starts-with-p lbl "rt_")) t)
+    ((not (string-eq-at lbl 0 "rt_")) t)
     ((xav-amir-internal-unwind-p lbl) nil)
     ((xav-amir-rt-data-lbl-p lbl) nil)
-    ((xav-trap-label-p lbl) t)
-    ((xav-str-starts-with-p lbl "rt_b_") t)
-    ((xav-str-starts-with-p lbl "rt_err_") t)
-    ((xav-str-starts-with-p lbl "rt_prim_") t)
-    ((xav-str-starts-with-p lbl "rt_fbip_") t)
-    ((xav-str-starts-with-p lbl "rt_ffi_") t)
-    ((xav-str-starts-with-p lbl "rt_acr_") (xav-amir-rt-acr-allow-p lbl))
-    (t (xav-amir-rt-core-allow-p lbl))))
+    (t (xav-amir-rt-callable-fast-p lbl))))
 
 ;; True when a `rt_b_*` or `rt_clo_*` suffix names an effectful builtin (IO/FS/Net/Exec/Actors/JIT/FFI).
+;; Dispatches on the first byte of `suf` so pure builtins reject in 1-4 prefix checks.
 (def- xav-amir-effectful-builtin-suffix-p ((suf str)) -> bool
-  (or (xav-str-starts-with-p suf "sys_")
-      (xav-str-starts-with-p suf "tcp_")
-      (xav-str-starts-with-p suf "tcp6_")
-      (xav-str-starts-with-p suf "udp_")
-      (xav-str-starts-with-p suf "unix_")
-      (xav-str-starts-with-p suf "node_")
-      (xav-str-starts-with-p suf "proc_")
-      (xav-str-starts-with-p suf "fd_")
-      (xav-str-starts-with-p suf "shm_")
-      (xav-str-starts-with-p suf "uring_")
-      (xav-str-starts-with-p suf "ffi_")
-      (xav-str-starts-with-p suf "xa_jit_")
-      (xav-str-starts-with-p suf "print")
-      (xav-str-starts-with-p suf "read_")
-      (xav-str-starts-with-p suf "write_")
-      (xav-str-starts-with-p suf "append_file")
-      (xav-str-starts-with-p suf "bytes_write_file")
-      (xav-str-starts-with-p suf "mmap_")
-      (xav-str-starts-with-p suf "spawn")
-      (xav-str-starts-with-p suf "send")
-      (xav-str-starts-with-p suf "recv")
-      (xav-str-starts-with-p suf "monitor")
-      (xav-str-starts-with-p suf "demonitor")
-      (xav-str-starts-with-p suf "link")
-      (xav-str-starts-with-p suf "unlink")
-      (xav-str-starts-with-p suf "trap_exit")
-      (xav-str-starts-with-p suf "exit_signal")
-      (xav-str-starts-with-p suf "pid_alive")
-      (xav-str-starts-with-p suf "self")
-      (xav-str-starts-with-p suf "sleep")
-      (xav-str-starts-with-p suf "monotonic_")
-      (xav-str-starts-with-p suf "wall_")
-      (xav-str-starts-with-p suf "cli_args")
-      (xav-str-starts-with-p suf "getenv")
-      (xav-str-starts-with-p suf "future")
-      (xav-str-starts-with-p suf "force")
-      (xav-str-starts-with-p suf "par_run")
-      (xav-str-starts-with-p suf "pmap")
-      (xav-str-starts-with-p suf "pfold")
-      (xav-str-starts-with-p suf "xa_try")
-      (xav-str-starts-with-p suf "eval")
-      (xav-str-starts-with-p suf "load")
-      (xav-str-starts-with-p suf "exit")))
+  (if (fx= (len suf) 0)
+    nil
+    (case (at suf 0)
+      (97 (string-eq-at suf 0 "append_file"))
+      (98 (string-eq-at suf 0 "bytes_write_file"))
+      (99 (string-eq-at suf 0 "cli_args"))
+      (100 (string-eq-at suf 0 "demonitor"))
+      (101 (or (string-eq-at suf 0 "exit_signal") (string-eq-at suf 0 "eval") (string-eq-at suf 0 "exit")))
+      (102 (or (string-eq-at suf 0 "fd_") (string-eq-at suf 0 "ffi_")
+               (string-eq-at suf 0 "future") (string-eq-at suf 0 "force")))
+      (103 (string-eq-at suf 0 "getenv"))
+      (108 (or (string-eq-at suf 0 "link") (string-eq-at suf 0 "load")))
+      (109 (or (string-eq-at suf 0 "mmap_") (string-eq-at suf 0 "monitor") (string-eq-at suf 0 "monotonic_")))
+      (110 (string-eq-at suf 0 "node_"))
+      (112 (or (string-eq-at suf 0 "proc_") (string-eq-at suf 0 "print") (string-eq-at suf 0 "pid_alive")
+               (string-eq-at suf 0 "par_run") (string-eq-at suf 0 "pmap") (string-eq-at suf 0 "pfold")))
+      (114 (or (string-eq-at suf 0 "read_") (string-eq-at suf 0 "recv")))
+      (115 (or (string-eq-at suf 0 "sys_") (string-eq-at suf 0 "shm_") (string-eq-at suf 0 "spawn")
+               (string-eq-at suf 0 "send") (string-eq-at suf 0 "self") (string-eq-at suf 0 "sleep")))
+      (116 (or (string-eq-at suf 0 "tcp_") (string-eq-at suf 0 "tcp6_") (string-eq-at suf 0 "trap_exit")))
+      (117 (or (string-eq-at suf 0 "udp_") (string-eq-at suf 0 "unix_")
+               (string-eq-at suf 0 "uring_") (string-eq-at suf 0 "unlink")))
+      (119 (or (string-eq-at suf 0 "write_") (string-eq-at suf 0 "wall_")))
+      (120 (or (string-eq-at suf 0 "xa_jit_") (string-eq-at suf 0 "xa_try")))
+      (else nil))))
+
+;; Tier B fast path for an `rt_*` string already cleared by Tier A (`xav-amir-rt-callable-fast-p`).
+(def- xav-amir-rt-strict-unpriv-fast-p ((lbl str)) -> bool
+  (cond
+    ((string-eq-at lbl 0 "rt_b_")
+     (not (xav-amir-effectful-builtin-suffix-p (sub lbl 5 (len lbl)))))
+    ((string-eq-at lbl 0 "rt_ffi_") nil)
+    ((string-eq-at lbl 0 "rt_fbip_ffi_") nil)
+    ((string-eq-at lbl 0 "rt_acr_") nil)
+    (t t)))
 
 ;; Tier B (`--strict-unpriv`): true when `lbl` is permitted in capability-free pure unprivileged MIR.
 ;; Rejects all `rt_ffi_*`, `rt_fbip_ffi_*`, `rt_acr_*`, and effectful `rt_b_*` entrypoints.
@@ -280,48 +356,40 @@
   (cond
     ((not (xav-amir-rt-callable-p lbl)) nil)
     ((not (stringp lbl)) nil)
-    ((not (xav-str-starts-with-p lbl "rt_")) t)
-    ((xav-str-starts-with-p lbl "rt_ffi_") nil)
-    ((xav-str-starts-with-p lbl "rt_fbip_ffi_") nil)
-    ((xav-str-starts-with-p lbl "rt_acr_") nil)
-    ((xav-str-starts-with-p lbl "rt_b_")
-     (not (xav-amir-effectful-builtin-suffix-p (sub lbl 5 (len lbl)))))
-    (t t)))
+    ((not (string-eq-at lbl 0 "rt_")) t)
+    (t (xav-amir-rt-strict-unpriv-fast-p lbl))))
 
 ;; Tier B (`--strict-unpriv`): true when static builtin closure `lbl` (`rt_clo_*`) is pure and may be materialized.
 (def xav-amir-clo-strict-unpriv-p (lbl) -> bool
   (cond
     ((not (stringp lbl)) t)
-    ((xav-str-starts-with-p lbl "rt_acr_clo_") nil)
-    ((not (xav-str-starts-with-p lbl "rt_clo_")) t)
+    ((string-eq-at lbl 0 "rt_acr_clo_") nil)
+    ((not (string-eq-at lbl 0 "rt_clo_")) t)
     (t (not (xav-amir-effectful-builtin-suffix-p (sub lbl 7 (len lbl)))))))
 
 ;; Variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
 (def xav-amir-rt-variadic-p ((lbl str)) -> bool
-  (xav-amir-str-in-p lbl
-    (list "rt_b_append" "rt_b_apply" "rt_b_add" "rt_b_error" "rt_b_funcall" "rt_b_fx_sub_v"
-          "rt_b_list" "rt_b_mul" "rt_b_map_new" "rt_b_print" "rt_b_print_err"
-          "rt_b_string_append" "rt_b_sub" "rt_b_vec"
-          "rt_b_xa_jit_sandbox" "rt_b_xa_jit_sandbox_stats" "rt_b_xa_jit_sandbox_isolated")))
+  (xav-rt-variadic-name-p lbl))
 
 ;; Check staged-argument frame window for `(count-reg, base-reg)`: fails closed unless `count-reg` has a proven
 ;; unsigned upper bound `N = ub - 1`. When `N == 0`, `base-reg` is never dereferenced; when `N > 0`, `base-reg`
 ;; MUST be a tracked frame pointer at an aligned offset inside the counted GC-slot window `[rbp - 8*(nslots+1) .. rbp - 8)`
 ;; whose entire non-wrapping footprint `[off .. off + 8*N)` stays strictly below `-8`.
-(def- xav-amir-staged-window-err ((st list) (cnt-reg i64) (base-reg i64) (tgt str) (fn-name str) (idx i64)) -> str
-  (let* ((fpm (nth 10 st))
-         (flags (nth 2 st))
-         (framed (xav-flag-p flags 1))
-         (has-pushi (xav-flag-p flags 2))
-         (nslots (nth 1 st))
-         (be (get-or fpm base-reg nil))
-         (ck (fx+ 40 cnt-reg)))
+(def- xav-amir-staged-window-err ((st xai-amir-st) (cnt-reg i64) (base-reg i64) (tgt str) (fn-name str) (idx i64)) -> str
+  (let* ((fpm (at st 10))
+         (ubnds (at st 11))
+         (um (at st 12))
+         (flags (at st 2))
+         (framed (xav-flag-pm flags 1))
+         (has-pushi (xav-flag-pm flags 2))
+         (nslots (at st 1))
+         (be (if (fx= (map-len fpm) 0) nil (get-or fpm base-reg nil))))
     (cond
-      ((not (has fpm ck))
+      ((fx= (fxand um (xav-bitm cnt-reg)) 0)
        (cat fn-name "@" (str idx) ": staged-array count in " (xav-reg-name cnt-reg)
             " has no proven upper bound for " tgt))
       (t
-       (let ((max-cnt (fx- (get fpm ck) 1)))
+       (let ((max-cnt (fx- (get ubnds cnt-reg) 1)))
          (cond
            ((fx<= max-cnt 0) "")
            ((or (null be) (not framed) (not has-pushi) (not (numberp be)))
@@ -340,42 +408,61 @@
                 (t ""))))))))))
 
 ;; Check one SysV/closure argument register `r` at a call/jmp to `tgt` (or indirect when `tgt` is nil).
-(def- xav-amir-check-arg-reg ((r i64) (st list) tgt (allow-frame-r i64) (allow-elbl-r i64)
+(def- xav-amir-check-arg-reg ((r i64) (fpm xai-fp-map) tgt (allow-frame-r i64) (allow-elbl-r i64)
                               (allow-tc-r i64) (fn-name str) (idx i64)) -> str
-  (let* ((fpm (nth 10 st))
-         (bit (xav-bit r))
-         (tstr (if (null tgt) "<indirect>" (str tgt))))
+  (let ((bit (xav-bitm r)))
     (cond
       ((and (not (fx= r allow-tc-r)) (has fpm (fx+ r 16)))
-       (cat fn-name "@" (str idx) ": thread-context pointer passed in " (xav-reg-name r) " to " tstr))
+       (cat fn-name "@" (str idx) ": thread-context pointer passed in " (xav-reg-name r) " to "
+            (if (null tgt) "<indirect>" (str tgt))))
       ((not (fx= (fxand (get-or fpm 36 0) bit) 0))
-       (cat fn-name "@" (str idx) ": local code label passed in " (xav-reg-name r) " to " tstr))
+       (cat fn-name "@" (str idx) ": local code label passed in " (xav-reg-name r) " to "
+            (if (null tgt) "<indirect>" (str tgt))))
       ((and (not (fx= r allow-elbl-r)) (not (fx= (fxand (get-or fpm 37 0) bit) 0)))
-       (cat fn-name "@" (str idx) ": rip-relative label address passed in " (xav-reg-name r) " to " tstr))
+       (cat fn-name "@" (str idx) ": rip-relative label address passed in " (xav-reg-name r) " to "
+            (if (null tgt) "<indirect>" (str tgt))))
       ((and (not (fx= r allow-frame-r)) (has fpm r))
-       (cat fn-name "@" (str idx) ": frame pointer passed in " (xav-reg-name r) " to " tstr))
+       (cat fn-name "@" (str idx) ": frame pointer passed in " (xav-reg-name r) " to "
+            (if (null tgt) "<indirect>" (str tgt))))
       (t ""))))
 
-;; Check a list of argument registers for provenance leaks at a call/jmp site.
-(def- xav-amir-check-arg-regs ((regs xai-int-list) (st list) tgt (allow-frame-r i64) (allow-elbl-r i64)
-                               (allow-tc-r i64) (fn-name str) (idx i64)) -> str
-  (if (null regs)
+;; Check the first `n` SysV GPR argument registers (`rdi, rsi, rdx, rcx, r8, r9`) in exact order with zero list allocation.
+(def- xav-amir-check-sysv-n ((n i64) (fpm xai-fp-map) tgt (allow-frame-r i64) (allow-elbl-r i64)
+                             (allow-tc-r i64) (fn-name str) (idx i64)) -> str
+  (if (fx<= n 0)
     ""
-    (let ((e (xav-amir-check-arg-reg (car regs) st tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))
-      (if (not (equal e ""))
-        e
-        (xav-amir-check-arg-regs (cdr regs) st tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))))
+    (let ((e1 (xav-amir-check-arg-reg 7 fpm tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))
+      (if (or (not (equal e1 "")) (fx<= n 1))
+        e1
+        (let ((e2 (xav-amir-check-arg-reg 6 fpm tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))
+          (if (or (not (equal e2 "")) (fx<= n 2))
+            e2
+            (let ((e3 (xav-amir-check-arg-reg 2 fpm tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))
+              (if (or (not (equal e3 "")) (fx<= n 3))
+                e3
+                (let ((e4 (xav-amir-check-arg-reg 1 fpm tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))
+                  (if (or (not (equal e4 "")) (fx<= n 4))
+                    e4
+                    (let ((e5 (xav-amir-check-arg-reg 8 fpm tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))
+                      (if (or (not (equal e5 "")) (fx<= n 5))
+                        e5
+                        (xav-amir-check-arg-reg 9 fpm tgt allow-frame-r allow-elbl-r allow-tc-r fn-name idx)))))))))))))
 
-;; Map fixed arity `n` (0..6) to the x86-64 System V GPR argument registers read by the callee.
-(def- xav-amir-arity-regs ((n i64)) -> xai-int-list
-  (case n
-    (0 nil)
-    (1 (list 7))
-    (2 (list 7 6))
-    (3 (list 7 6 2))
-    (4 (list 7 6 2 1))
-    (5 (list 7 6 2 1 8))
-    (else (list 7 6 2 1 8 9))))
+;; Check closure-call argument registers `(7, 6, 2, 10)` in exact order with zero list allocation.
+(def- xav-amir-check-clo-regs ((fpm xai-fp-map) tgt (allow-frame-r i64) (fn-name str) (idx i64)) -> str
+  (let ((e (xav-amir-check-sysv-n 3 fpm tgt allow-frame-r -1 -1 fn-name idx)))
+    (if (not (equal e "")) e (xav-amir-check-arg-reg 10 fpm tgt allow-frame-r -1 -1 fn-name idx))))
+
+;; Check `rt_tail_guard` argument registers `(7, 6, 2, 1, 8, 9, 10, 0, 11)` in exact order with zero list allocation.
+(def- xav-amir-check-tg-regs ((fpm xai-fp-map) tgt (fn-name str) (idx i64)) -> str
+  (let ((e (xav-amir-check-sysv-n 6 fpm tgt -1 11 -1 fn-name idx)))
+    (if (not (equal e ""))
+      e
+      (let ((e7 (xav-amir-check-arg-reg 10 fpm tgt -1 11 -1 fn-name idx)))
+        (if (not (equal e7 ""))
+          e7
+          (let ((e8 (xav-amir-check-arg-reg 0 fpm tgt -1 11 -1 fn-name idx)))
+            (if (not (equal e8 "")) e8 (xav-amir-check-arg-reg 11 fpm tgt -1 11 -1 fn-name idx))))))))
 
 ;; Exact fixed arity for `rt_b_*` helpers (low char buckets 'a'..'i', mirroring `xa-be-x64-rt-fixed-arity-b-lo`).
 (def- xav-amir-rt-arity-b-lo ((nm str) (c5 i64)) -> i64
@@ -498,25 +585,19 @@
     (120 (cond ((equal nm "rt_b_xa_try") 1) ((equal nm "rt_b_xa_jit_call") 3) (t -1)))
     (else -1)))
 
-;; Return the SysV argument registers read by an `rt_*` target (using exact arity tables to avoid
+;; Return the fixed SysV argument count (`0..6`) for an `rt_*` target (using exact arity tables to avoid
 ;; false positives on dead scratch registers left by `h.catch.enter` or prior operations).
-(def- xav-amir-rt-check-regs (tgt) -> xai-int-list
+(def- xav-amir-rt-arity ((tgt str)) -> i64
   (cond
-    ((not (stringp tgt)) (list 7 6 2 1 8 9))
-    ((xav-trap-label-p tgt) nil)
-    ((equal tgt "rt_tail_guard") (list 7 6 2 1 8 9 10 0 11))
-    ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")) (list 7 6 2 10))
-    ((xav-amir-rt-variadic-p tgt) (list 7 6))
-    ((equal tgt "rt_arena_unwind_to") (list 7 6))
-    ((equal tgt "rt_alloc_clo") (list 7 6 2 1))
-    ((and (fx>= (len tgt) 6) (xav-str-starts-with-p tgt "rt_b_"))
+    ((xav-trap-label-p tgt) 0)
+    ((and (fx>= (len tgt) 6) (string-eq-at tgt 0 "rt_b_"))
      (let* ((c5 (at tgt 5))
             (ar (if (fx< c5 108) (xav-amir-rt-arity-b-lo tgt c5) (xav-amir-rt-arity-b-hi tgt c5))))
-       (if (fx>= ar 0) (xav-amir-arity-regs ar) (list 7 6 2 1 8 9))))
+       (if (fx>= ar 0) ar 6)))
     ((or (equal tgt "rt_arena_enter") (equal tgt "rt_arena_exit_mv")
          (equal tgt "rt_sandbox_tick") (equal tgt "rt_acr_poll") (equal tgt "rt_acr_self")
          (equal tgt "rt_freeze_const_globals") (equal tgt "rt_gc_entry"))
-     nil)
+     0)
     ((or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow") (equal tgt "rt_arena_exit")
          (equal tgt "rt_tail_guard_chk") (equal tgt "rt_unwind_return") (equal tgt "rt_bad_ret")
          (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_vec_writable") (equal tgt "rt_w1d_strbuf_writable")
@@ -524,58 +605,63 @@
          (equal tgt "rt_f64_to_str_raw") (equal tgt "rt_i64_to_val") (equal tgt "rt_u64_to_val")
          (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_neg")
          (equal tgt "rt_fbip_reverse") (equal tgt "rt_ffi_alloc_buf"))
-     (list 7))
+     1)
     ((or (equal tgt "rt_add2") (equal tgt "rt_add2_fold") (equal tgt "rt_sub2") (equal tgt "rt_sub2_fold")
          (equal tgt "rt_mul2") (equal tgt "rt_mul2_fold") (equal tgt "rt_div2") (equal tgt "rt_mod2")
          (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool") (equal tgt "rt_str_append2")
          (equal tgt "rt_rem_slot") (equal tgt "rt_f64_both") (equal tgt "rt_arena_unwind_to_depth")
          (equal tgt "rt_cstr_to_num") (equal tgt "rt_ffi_free_buf"))
-     (list 7 6))
+     2)
     ((or (equal tgt "rt_fbip_map_put") (equal tgt "rt_fbip_vec_set") (equal tgt "rt_slice_chk")
          (equal tgt "rt_str_range_to_str") (equal tgt "rt_str_range_to_sym") (equal tgt "rt_sha256_blocks_shani")
          (equal tgt "rt_crc32c_hw"))
-     (list 7 6 2))
-    ((or (equal tgt "rt_map_get_str_range") (equal tgt "rt_str_range_eq"))
-     (list 7 6 2 1))
-    (t (list 7 6 2 1 8 9))))
+     3)
+    ((or (equal tgt "rt_map_get_str_range") (equal tgt "rt_str_range_eq")) 4)
+    (t 6)))
 
 ;; Check indirect `call-r` / `jmp-r` target register `treg` for frame-pointer or TC-pointer targets
 ;; (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
-(def- xav-amir-check-ind-tgt ((treg i64) (st list) (fn-name str) (idx i64)) -> str
-  (let ((fpm (nth 10 st)))
-    (cond
-      ((has fpm (fx+ treg 16))
-       (cat fn-name "@" (str idx) ": forbidden indirect transfer to thread-context pointer in " (xav-reg-name treg)))
-      ((has fpm treg)
-       (cat fn-name "@" (str idx) ": forbidden indirect transfer to frame pointer in " (xav-reg-name treg)))
-      (t ""))))
+(def- xav-amir-check-ind-tgt ((treg i64) (fpm xai-fp-map) (fn-name str) (idx i64)) -> str
+  (cond
+    ((fx= (map-len fpm) 0) "")
+    ((has fpm (fx+ treg 16))
+     (cat fn-name "@" (str idx) ": forbidden indirect transfer to thread-context pointer in " (xav-reg-name treg)))
+    ((has fpm treg)
+     (cat fn-name "@" (str idx) ": forbidden indirect transfer to frame pointer in " (xav-reg-name treg)))
+    (t "")))
 
 ;; Intra-procedural argument provenance check for direct `rt_*` calls/jumps and indirect `call-r`/`jmp-r`.
 ;; Enforces TC, local-code-label, exact-label, and frame-pointer rules (with audited exceptions for
 ;; `rt_arena_unwind_to`, `rt_alloc_clo`, `rt_tail_guard`, `rt_call_clo`, and variadic staged arrays).
-(def xav-amir-call-prov-err ((op i64) tgt (st list) (fn-name str) (idx i64)) -> str
-  (cond
-    ((or (fx= op 59) (fx= op 60))
-     (if (numberp tgt) (xav-amir-check-ind-tgt tgt st fn-name idx) ""))
-    ((or (not (stringp tgt)) (not (xav-str-starts-with-p tgt "rt_"))) "")
-    ((xav-trap-label-p tgt) "")
-    ((equal tgt "rt_arena_unwind_to")
-     ;; Legitimate compiler calls live inside the structurally verified `xav-amir-catch-arena-unwind-p` block
-     ;; which bypasses `xav-amir-step-call`; any standalone call to `rt_arena_unwind_to` is rejected.
-     (cat fn-name "@" (str idx) ": forbidden standalone call to rt_arena_unwind_to outside verified catch-arena-unwind block"))
-    ((equal tgt "rt_alloc_clo")
-     (xav-amir-check-arg-regs (list 7 6 2 1) st tgt -1 7 -1 fn-name idx))
-    ((equal tgt "rt_tail_guard")
-     (xav-amir-check-arg-regs (list 7 6 2 1 8 9 10 0 11) st tgt -1 11 -1 fn-name idx))
-    ((equal tgt "rt_call_clo")
-     (let ((we (xav-amir-staged-window-err st 6 2 tgt fn-name idx)))
-       (if (not (equal we ""))
-         we
-         (xav-amir-check-arg-regs (list 7 6 2 10) st tgt 2 -1 -1 fn-name idx))))
-    ((xav-amir-rt-variadic-p tgt)
-     (let ((we (xav-amir-staged-window-err st 7 6 tgt fn-name idx)))
-       (if (not (equal we ""))
-         we
-         (xav-amir-check-arg-regs (list 7 6) st tgt 6 -1 -1 fn-name idx))))
-    (t
-     (xav-amir-check-arg-regs (xav-amir-rt-check-regs tgt) st tgt -1 -1 -1 fn-name idx))))
+(def xav-amir-call-prov-err ((op i64) tgt (st xai-amir-st) (fn-name str) (idx i64)) -> str
+  (let ((fpm (at st 10)))
+    (cond
+      ((or (fx= op 59) (fx= op 60))
+       (if (numberp tgt) (xav-amir-check-ind-tgt tgt fpm fn-name idx) ""))
+      ((or (not (stringp tgt)) (not (string-eq-at tgt 0 "rt_"))) "")
+      ((xav-trap-label-p tgt) "")
+      ((equal tgt "rt_arena_unwind_to")
+       ;; Legitimate compiler calls live inside the structurally verified `xav-amir-catch-arena-unwind-p` block
+       ;; which bypasses `xav-amir-step-call`; any standalone call to `rt_arena_unwind_to` is rejected.
+       (cat fn-name "@" (str idx) ": forbidden standalone call to rt_arena_unwind_to outside verified catch-arena-unwind block"))
+      ((equal tgt "rt_call_clo")
+       (let ((we (xav-amir-staged-window-err st 6 2 tgt fn-name idx)))
+         (cond
+           ((not (equal we "")) we)
+           ((fx= (map-len fpm) 0) "")
+           (t (xav-amir-check-clo-regs fpm tgt 2 fn-name idx)))))
+      ((xav-rt-variadic-name-p tgt)
+       (let ((we (xav-amir-staged-window-err st 7 6 tgt fn-name idx)))
+         (cond
+           ((not (equal we "")) we)
+           ((fx= (map-len fpm) 0) "")
+           (t (xav-amir-check-sysv-n 2 fpm tgt 6 -1 -1 fn-name idx)))))
+      ((fx= (map-len fpm) 0) "")
+      ((equal tgt "rt_alloc_clo")
+       (xav-amir-check-sysv-n 4 fpm tgt -1 7 -1 fn-name idx))
+      ((equal tgt "rt_tail_guard")
+       (xav-amir-check-tg-regs fpm tgt fn-name idx))
+      ((equal tgt "rt_call_clo_vec")
+       (xav-amir-check-clo-regs fpm tgt -1 fn-name idx))
+      (t
+       (xav-amir-check-sysv-n (xav-amir-rt-arity tgt) fpm tgt -1 -1 -1 fn-name idx)))))
