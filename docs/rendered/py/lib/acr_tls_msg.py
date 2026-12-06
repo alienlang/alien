@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 4 structs | 11 effectful]
+# [Alien pure view (python) | 116 fns, 4 structs | 11 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -60,7 +60,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_msg
 
-# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+# export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-plain-record, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-ee-cache, tls-ee-cache-get, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
 
 import acr_net
 
@@ -122,13 +122,22 @@ type AcrTlsMsg__TLSPostHs = tuple[list[str], list[str], int, int]
 def acr_tls_msg__tls_header(ct: int, n: int) -> str:
     return (bytes_byte(ct) + bytes_byte(3) + bytes_byte(3) + bytes_u16_be(n))
 
+# Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+def acr_tls_msg__tls_plain_record(ct: int, body: str) -> str | None:
+    n = al_len(body)
+    if ((n > 0) and (n <= 16384)):
+        return (acr_tls_msg__tls_header(ct, n) + body)
+    else:
+        return None
+
 # Write a bounded nonempty TLSPlaintext record.
 # !caps: !io
 def acr_tls_msg__tls_write_record(fd: int, ct: int, body: str) -> int | None:
-    if (al_num_eq(al_len(body), 0) or (al_len(body) > 16384)):
+    wire = acr_tls_msg__tls_plain_record(ct, body)
+    if (wire is None):
         return None
     else:
-        return acr_tcp_write(fd, (acr_tls_msg__tls_header(ct, al_len(body)) + body), 10000)
+        return acr_tcp_write(fd, wire, 10000)
 
 # Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
 def acr_tls_msg__tls_seq_ok(seq: Word64) -> bool:
@@ -830,6 +839,29 @@ def acr_tls_msg__tls_cert_msg_self_check() -> bool:
             al_bool((tls_extract_cert_chain(acr_tls_msg__tls_cert_msg_fixture(der, (bytes_u16_be(5) + bytes_u16_be(0)))) is None))
         )
     )
+
+# Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+# so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+# local
+def acr_tls_msg__tls_ee_cache_loop(names: list[str], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if (names is None):
+        return reverse(acc)
+    else:
+        return acr_tls_msg__tls_ee_cache_loop(tail(names), cons(cons(head(names), acr_tls_msg__tls_build_ee(head(names))), acc))
+
+# Cache the no-ALPN message as well as the server's configured ALPN choices.
+def acr_tls_msg__tls_ee_cache(names: list[str]) -> list[tuple[str, str]]:
+    return cons(cons("", acr_tls_msg__tls_build_ee("")), acr_tls_msg__tls_ee_cache_loop(names, None))
+
+# Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+# selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+def acr_tls_msg__tls_ee_cache_get(cache: list[tuple[str, str]], alpn: str) -> str:
+    if (cache is None):
+        return acr_tls_msg__tls_build_ee(alpn)
+    elif al_equal(head(head(cache)), alpn):
+        return tail(head(cache))
+    else:
+        return acr_tls_msg__tls_ee_cache_get(tail(cache), alpn)
 
 # Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 def acr_tls_msg__tls_build_ee(alpn: str) -> str:

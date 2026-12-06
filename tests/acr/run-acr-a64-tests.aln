@@ -215,7 +215,9 @@
                             (verbose bool) (flags StrList) (env (list any)) (tag-extra str) (pre StrList))
   -> Tally (!io !fs-ro !exec)
   (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
-         (label (cat name " [aarch64 O1 via alien --acr" (if (null flags) "" " --strict-types") tag-extra " --lib-dir lib]"))
+         (o2 (member "-O2" flags))
+         (label (cat name (if o2 " [aarch64 O2" " [aarch64 O1") " via alien --acr"
+                     (if (member "--strict-types" flags) " --strict-types" "") tag-extra " --lib-dir lib]"))
          (t0 (sys-time-ns))
          (rr (sh/exec-timeout tsecs (cons (cons "QEMU_AARCH64" qemu) env)
                (append pre
@@ -829,6 +831,22 @@
                      " FAIL=" (str (at t135 1)) " SKIP=" (str (at t135 2)) " ==="))
          (if (fx= (at t135 1) 0) 0 1))))))
 
+;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
+(def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
+  (let* ((qemu (resolve-qemu (get opts "qemu")))
+         (compiler (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
+         (cli (resolve-tool (get opts "cli") "alien"))
+         (verbose (get opts "verbose"))
+         (name "t_w11a_cfg_http_tls"))
+    (if (or (null qemu) (not (sh/exec-p qemu)) (null cli) (not (sh/exec-p cli))
+            (null compiler) (not (sh/exec-p compiler)))
+      (progn (print (cat "[SKIP] " name " [aarch64]: qemu-aarch64 or compiler/CLI not found")) 0)
+      (let* ((o1 (run-a64-lib-case-flags (mk-tally) compiler cli qemu name "4" 180 verbose
+                   (list "--strict-types")))
+             (o2 (run-a64-lib-case-flags o1 compiler cli qemu name "4" 180 verbose
+                   (list "--strict-types" "-O2"))))
+        (if (fx= (at o2 1) 0) 0 1)))))
+
 ;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
 ;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.
 (def- script-args () -> (list str) !io
@@ -872,8 +890,9 @@
            (progn
              (print-err "ERROR: failed to create scratch work directory")
              1)
-           (let ((rc (run-suite opts work-dir)))
+           (let* ((cfg-rc (run-a64-cfg-regression opts))
+                  (rc (run-suite opts work-dir)))
              (if (and auto-wd (not (get opts "keep-tmp")))
                (sh/rm-rf work-dir)
                (print (cat "[INFO] scratch outputs kept in: " work-dir)))
-             rc)))))))
+             (if (fx= cfg-rc 0) rc cfg-rc))))))))
