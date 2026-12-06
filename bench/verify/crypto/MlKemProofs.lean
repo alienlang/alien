@@ -611,6 +611,65 @@ theorem alienZetas_bounds_all (i : Nat) (hi : i < 128) :
 
 theorem invntt_factor_spec : (F_INVNTT * 128) % Q = (65536 * 65536) % Q := by decide
 
+/-- Pre-fused inverse-NTT scale constant `1397 = mont-red(1441 * -758)` used in `invntt-pass3`
+    (`lib/exp/crypto_mlkem_ntt.aln`). -/
+def F_INVNTT_Z1 : Int := 1397
+
+/-- Exact equivalence and zero-overflow bound for `invntt-pass3`'s fused `1397` scale factor:
+    `fxMontRed (1441 * zetaAt 1) = 1397`, and for any `|x| < 4q` (the layer-64 butterfly difference),
+    `fxMontRed (1397 * x)` matches `montRed (1441 * montRed (zetaAt 1 * x))` mod `q` in `(-q, q)`. -/
+theorem invntt_fused_scale_spec (x : Int) (hlo : -(4 * Q) < x) (hhi : x < 4 * Q) :
+    fxMontRed (fxMul F_INVNTT (zetaAt 1)) = F_INVNTT_Z1 ∧
+    fxMontRed (fxMul F_INVNTT_Z1 x) = montRed (F_INVNTT_Z1 * x) ∧
+    montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q ∧
+    -Q < montRed (F_INVNTT_Z1 * x) ∧ montRed (F_INVNTT_Z1 * x) < Q := by
+  have hconst : fxMontRed (fxMul F_INVNTT (zetaAt 1)) = F_INVNTT_Z1 := by decide
+  have hm1 : montRed (F_INVNTT * zetaAt 1) = F_INVNTT_Z1 := by decide
+  have hmul : fxMul F_INVNTT_Z1 x = F_INVNTT_Z1 * x :=
+    fxMul_eq F_INVNTT_Z1 x (by unfold F_INVNTT_Z1 Q at *; omega) (by unfold F_INVNTT_Z1 Q at *; omega)
+  have hprod : -(Q * 32768) < F_INVNTT_Z1 * x ∧ F_INVNTT_Z1 * x < Q * 32768 := by
+    unfold F_INVNTT_Z1 Q at *; omega
+  have hfx : fxMontRed (fxMul F_INVNTT_Z1 x) = montRed (F_INVNTT_Z1 * x) := by
+    rw [hmul]
+    exact fxMontRed_eq (F_INVNTT_Z1 * x) hprod.1 hprod.2
+  have hbnd := montRed_bounds (F_INVNTT_Z1 * x) hprod.1 hprod.2
+  have hcong : montRed (F_INVNTT_Z1 * x) % Q = montRed (F_INVNTT * montRed (zetaAt 1 * x)) % Q := by
+    have h1 : (montRed (F_INVNTT_Z1 * x) * 65536) % Q = (F_INVNTT_Z1 * x) % Q :=
+      montRed_cong (F_INVNTT_Z1 * x)
+    have h2 : (F_INVNTT_Z1 * 65536) % Q = (F_INVNTT * zetaAt 1) % Q := by
+      rw [← hm1]; exact montRed_cong (F_INVNTT * zetaAt 1)
+    have h3 : (montRed (F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q =
+        (F_INVNTT * montRed (zetaAt 1 * x)) % Q :=
+      montRed_cong (F_INVNTT * montRed (zetaAt 1 * x))
+    have h4 : (montRed (zetaAt 1 * x) * 65536) % Q = (zetaAt 1 * x) % Q :=
+      montRed_cong (zetaAt 1 * x)
+    have hcancel : ∀ a b : Int, (a * 65536) % Q = (b * 65536) % Q → a % Q = b % Q := by
+      intro a b hab
+      have hinv : (65536 * 169 : Int) % 3329 = 1 := by decide
+      unfold Q at *
+      have h1' : ((a * 65536) * 169) % 3329 = ((b * 65536) * 169) % 3329 := by
+        rw [Int.mul_emod, hab, ← Int.mul_emod]
+      have h2' : ((a * 65536) * 169) % 3329 = a % 3329 := by
+        rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
+      have h3' : ((b * 65536) * 169) % 3329 = b % 3329 := by
+        rw [Int.mul_assoc, Int.mul_emod, hinv, Int.mul_one, Int.emod_emod]
+      omega
+    apply hcancel
+    rw [h1, h3]
+    apply hcancel
+    calc ((F_INVNTT_Z1 * x) * 65536) % Q
+        = ((F_INVNTT_Z1 * 65536) * x) % Q := by
+            congr 1; rw [Int.mul_right_comm]
+      _ = ((F_INVNTT * zetaAt 1) * x) % Q := by
+            rw [Int.mul_emod, h2, ← Int.mul_emod]
+      _ = (F_INVNTT * (zetaAt 1 * x)) % Q := by
+            rw [Int.mul_assoc]
+      _ = (F_INVNTT * (montRed (zetaAt 1 * x) * 65536)) % Q := by
+            rw [Int.mul_emod, ← h4, ← Int.mul_emod]
+      _ = ((F_INVNTT * montRed (zetaAt 1 * x)) * 65536) % Q := by
+            rw [Int.mul_assoc]
+  exact ⟨hconst, hfx, hcong, hbnd.1, hbnd.2⟩
+
 theorem tomont_factor_spec : R2_MOD_Q = (65536 * 65536) % Q := by decide
 
 /-- Cooley-Tukey forward butterfly `(a, b) -> (a + montRed(z * b), a - montRed(z * b))`. -/
@@ -1240,6 +1299,111 @@ theorem basemulAcc_bounds (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (
   have hb1' := barrettRed_bounds (basemulAcc k a0 a1 b0 b1 z).2
     (by unfold Q at hstrict; omega) (by unfold Q at hstrict; omega)
   exact ⟨hstrict.1, hstrict.2.1, hstrict.2.2.1, hstrict.2.2.2, hb0'.1, hb0'.2, hb1'.1, hb1'.2⟩
+
+/-- Exact inner product `sum_{j < k} a(j) * b(j)` used by Alien's deferred-reduction `bm-pairs-k{1,3,4}`
+    and `bm-k3-{row,col}` fast paths in `lib/exp/crypto_mlkem_ntt.aln`. -/
+def sumProd (k : Nat) (a b : Nat → Int) : Int :=
+  match k with
+  | 0 => 0
+  | j + 1 => sumProd j a b + a j * b j
+
+private theorem sumProd_bound (k : Nat) (a b : Nat → Int) (A B : Int) (hA : 0 ≤ A) (hB : 0 ≤ B)
+    (ha : ∀ j < k, -A ≤ a j ∧ a j ≤ A) (hb : ∀ j < k, -B ≤ b j ∧ b j ≤ B) :
+    -((k : Int) * (A * B)) ≤ sumProd k a b ∧ sumProd k a b ≤ (k : Int) * (A * B) := by
+  induction k with
+  | zero => simp [sumProd]
+  | succ j ih =>
+    have ih' := ih (fun i hi => ha i (by omega)) (fun i hi => hb i (by omega))
+    have hp := int_mul_bound (a j) (b j) A B hA (ha j (by omega)).1 (ha j (by omega)).2
+      (hb j (by omega)).1 (hb j (by omega)).2
+    have hAB : 0 ≤ A * B := Int.mul_nonneg hA hB
+    have hcast : ((j + 1 : Nat) : Int) * (A * B) = (j : Int) * (A * B) + A * B := by
+      rw [Int.natCast_add, Int.natCast_one, Int.add_mul, Int.one_mul]
+    simp only [sumProd]
+    rw [hcast]
+    omega
+
+/-- Deferred-`mont-red` BaseCaseMultiply inner product from `bm-pairs-k1`, `bm-pairs-k3`, `bm-pairs-k4`,
+    `bm-k3-row`, and `bm-k3-col` in `lib/exp/crypto_mlkem_ntt.aln`:
+    `r0 = mont-red(s00 + mont-red(s11) * z)`, `r1 = mont-red(s01)`. -/
+def basemulDeferred (k : Nat) (a0 a1 b0 b1 : Nat → Int) (z : Int) : Int × Int :=
+  let s00 := sumProd k a0 b0
+  let s11 := sumProd k a1 b1
+  let s01 := sumProd k a0 b1 + sumProd k a1 b0
+  (fxMontRed (fxAdd s00 (fxMul (fxMontRed s11) z)), fxMontRed s01)
+
+/-- Exact `Z_q[X]/(X^2 - gamma)` inner-product congruence, zero 61-bit/Montgomery overflow, and tight
+    `(-q, q)` output bounds for Alien's shipped deferred-`mont-red` `basemul-acc-at` (`k <= 4`),
+    even with unchecked 12-bit decoded `a` (`|a| < 4096`) and NTT-domain `b` (`|b| < q`). -/
+theorem basemulDeferred_spec (k : Nat) (hk : k ≤ 4) (a0 a1 b0 b1 : Nat → Int) (gamma z : Int)
+    (ha0 : ∀ j < k, -4096 < a0 j ∧ a0 j < 4096) (ha1 : ∀ j < k, -4096 < a1 j ∧ a1 j < 4096)
+    (hb0 : ∀ j < k, -Q < b0 j ∧ b0 j < Q) (hb1 : ∀ j < k, -Q < b1 j ∧ b1 j < Q)
+    (hz : -1664 ≤ z ∧ z ≤ 1664) (hgz : (gamma * 65536) % Q = z % Q) :
+    ((basemulDeferred k a0 a1 b0 b1 z).1 * 65536) % Q =
+      (sumProd k a0 b0 + sumProd k a1 b1 * gamma) % Q ∧
+    ((basemulDeferred k a0 a1 b0 b1 z).2 * 65536) % Q =
+      (sumProd k a0 b1 + sumProd k a1 b0) % Q ∧
+    -Q < (basemulDeferred k a0 a1 b0 b1 z).1 ∧ (basemulDeferred k a0 a1 b0 b1 z).1 < Q ∧
+    -Q < (basemulDeferred k a0 a1 b0 b1 z).2 ∧ (basemulDeferred k a0 a1 b0 b1 z).2 < Q := by
+  have h00 := sumProd_bound k a0 b0 4095 3328 (by decide) (by decide)
+    (fun j hj => by have := ha0 j hj; omega) (fun j hj => by have := hb0 j hj; unfold Q at this; omega)
+  have h11 := sumProd_bound k a1 b1 4095 3328 (by decide) (by decide)
+    (fun j hj => by have := ha1 j hj; omega) (fun j hj => by have := hb1 j hj; unfold Q at this; omega)
+  have h01a := sumProd_bound k a0 b1 4095 3328 (by decide) (by decide)
+    (fun j hj => by have := ha0 j hj; omega) (fun j hj => by have := hb1 j hj; unfold Q at this; omega)
+  have h10a := sumProd_bound k a1 b0 4095 3328 (by decide) (by decide)
+    (fun j hj => by have := ha1 j hj; omega) (fun j hj => by have := hb0 j hj; unfold Q at this; omega)
+  have hk4 : (k : Int) * (4095 * 3328 : Int) ≤ 4 * (4095 * 3328 : Int) := by omega
+  have hs11_lo : -(Q * 32768) < sumProd k a1 b1 := by unfold Q; omega
+  have hs11_hi : sumProd k a1 b1 < Q * 32768 := by unfold Q; omega
+  have hm11_eq : fxMontRed (sumProd k a1 b1) = montRed (sumProd k a1 b1) :=
+    fxMontRed_eq _ hs11_lo hs11_hi
+  have hm11_bnd := montRed_bounds (sumProd k a1 b1) hs11_lo hs11_hi
+  have hpz := int_mul_bound (montRed (sumProd k a1 b1)) z Q 1664 (by unfold Q; omega)
+    (by omega) (by omega) hz.1 hz.2
+  have hmul_eq : fxMul (montRed (sumProd k a1 b1)) z = montRed (sumProd k a1 b1) * z :=
+    fxMul_eq _ _ (by unfold Q at hpz; omega) (by unfold Q at hpz; omega)
+  have hadd_eq : fxAdd (sumProd k a0 b0) (montRed (sumProd k a1 b1) * z) =
+      sumProd k a0 b0 + montRed (sumProd k a1 b1) * z :=
+    fxAdd_eq _ _ (by unfold Q at hpz; omega) (by unfold Q at hpz; omega)
+  have hr0_lo : -(Q * 32768) < sumProd k a0 b0 + montRed (sumProd k a1 b1) * z := by
+    unfold Q at hpz ⊢; omega
+  have hr0_hi : sumProd k a0 b0 + montRed (sumProd k a1 b1) * z < Q * 32768 := by
+    unfold Q at hpz ⊢; omega
+  have hr0_eq : fxMontRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z) =
+      montRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z) :=
+    fxMontRed_eq _ hr0_lo hr0_hi
+  have hr0_bnd := montRed_bounds _ hr0_lo hr0_hi
+  have hs01_lo : -(Q * 32768) < sumProd k a0 b1 + sumProd k a1 b0 := by unfold Q; omega
+  have hs01_hi : sumProd k a0 b1 + sumProd k a1 b0 < Q * 32768 := by unfold Q; omega
+  have hr1_eq : fxMontRed (sumProd k a0 b1 + sumProd k a1 b0) =
+      montRed (sumProd k a0 b1 + sumProd k a1 b0) :=
+    fxMontRed_eq _ hs01_lo hs01_hi
+  have hr1_bnd := montRed_bounds _ hs01_lo hs01_hi
+  have hsimp : basemulDeferred k a0 a1 b0 b1 z =
+      (montRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z),
+       montRed (sumProd k a0 b1 + sumProd k a1 b0)) := by
+    unfold basemulDeferred
+    dsimp only
+    rw [hm11_eq, hmul_eq, hadd_eq, hr0_eq, hr1_eq]
+  rw [hsimp]
+  have hc1 : (montRed (sumProd k a0 b1 + sumProd k a1 b0) * 65536) % Q =
+      (sumProd k a0 b1 + sumProd k a1 b0) % Q := montRed_cong _
+  have hc0 : (montRed (sumProd k a0 b0 + montRed (sumProd k a1 b1) * z) * 65536) % Q =
+      (sumProd k a0 b0 + sumProd k a1 b1 * gamma) % Q := by
+    rw [montRed_cong]
+    have hprod_z : (montRed (sumProd k a1 b1) * z) % Q = (sumProd k a1 b1 * gamma) % Q := by
+      have hm11_c : (montRed (sumProd k a1 b1) * 65536) % Q = (sumProd k a1 b1) % Q :=
+        montRed_cong _
+      calc (montRed (sumProd k a1 b1) * z) % Q
+          = (montRed (sumProd k a1 b1) * (gamma * 65536)) % Q := by
+              rw [Int.mul_emod, ← hgz, ← Int.mul_emod]
+        _ = ((montRed (sumProd k a1 b1) * 65536) * gamma) % Q := by
+              congr 1; rw [Int.mul_comm gamma 65536, ← Int.mul_assoc]
+        _ = (sumProd k a1 b1 * gamma) % Q := by
+              rw [Int.mul_emod, hm11_c, ← Int.mul_emod]
+    rw [Int.add_emod, hprod_z, ← Int.add_emod]
+  exact ⟨hc0, hc1, hr0_bnd.1, hr0_bnd.2, hr1_bnd.1, hr1_bnd.2⟩
 
 /-! ## Section 5: Division-Free Barrett `Compress_d` / `Decompress_d` (anti-KyberSlash!) -/
 
@@ -1872,6 +2036,148 @@ theorem fxDecLoop12_prefix (bs suffix : List Nat) (m : Nat) (hlen : bs.length = 
   apply fxDecLoopFuel12_eq_byteDecode12 bs suffix m _ hlen _ hbytes
   rw [List.length_append]
   omega
+
+/-- Exact 4-coefficient, 6-byte fast-path block from `enc-d12` in `lib/exp/crypto_mlkem_ntt.aln`
+    (dispatched by `byte-encode` when `d = 12`): packs 4 coefficients into `w0` (u32) + `w1` (u16). -/
+def fxEncD12Block (c0 c1 c2 c3 : Int) : List Nat :=
+  let v0 := fxAnd (fxCaddQ c0) 4095
+  let v1 := fxAnd (fxCaddQ c1) 4095
+  let v2 := fxAnd (fxCaddQ c2) 4095
+  let v3 := fxAnd (fxCaddQ c3) 4095
+  let w0 := fxOr v0 (fxOr (fxShl v1 12) (fxShl (fxAnd v2 255) 24))
+  let w1 := fxOr (fxShr v2 8) (fxShl v3 4)
+  let u0 := w0.toNat
+  let u1 := w1.toNat
+  [u0 % 256, (u0 / 256) % 256, (u0 / 65536) % 256, (u0 / 16777216) % 256,
+   u1 % 256, (u1 / 256) % 256]
+
+private theorem encD12_nat_eq (n0 n1 n2 n3 : Nat)
+    (hn0 : n0 < 4096) (hn1 : n1 < 4096) (hn2 : n2 < 4096) :
+    let u0 := n0 + (n1 + (n2 % 256) * 2 ^ 12) * 2 ^ 12
+    let u1 := n2 / 2 ^ 8 + n3 * 2 ^ 4
+    [u0 % 256, (u0 / 256) % 256, (u0 / 65536) % 256, (u0 / 16777216) % 256,
+     u1 % 256, (u1 / 256) % 256] = byteEncode12 [n0, n1, n2, n3] := by
+  simp only [byteEncode12, List.cons.injEq, and_true]
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega⟩
+
+private theorem fxEncD12Block_of_nat (n0 n1 n2 n3 : Nat)
+    (hn0 : n0 < 4096) (hn1 : n1 < 4096) (hn2 : n2 < 4096) (hn3 : n3 < 4096) :
+    let v0 := fxAnd (n0 : Int) 4095
+    let v1 := fxAnd (n1 : Int) 4095
+    let v2 := fxAnd (n2 : Int) 4095
+    let v3 := fxAnd (n3 : Int) 4095
+    let w0 := fxOr v0 (fxOr (fxShl v1 12) (fxShl (fxAnd v2 255) 24))
+    let w1 := fxOr (fxShr v2 8) (fxShl v3 4)
+    let u0 := w0.toNat
+    let u1 := w1.toNat
+    [u0 % 256, (u0 / 256) % 256, (u0 / 65536) % 256, (u0 / 16777216) % 256,
+     u1 % 256, (u1 / 256) % 256] = byteEncode12 [n0, n1, n2, n3] := by
+  dsimp only
+  have hv0 : fxAnd (n0 : Int) 4095 = (n0 : Int) := by
+    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
+        fxAnd_mask_nat n0 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
+  have hv1 : fxAnd (n1 : Int) 4095 = (n1 : Int) := by
+    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
+        fxAnd_mask_nat n1 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
+  have hv2 : fxAnd (n2 : Int) 4095 = (n2 : Int) := by
+    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
+        fxAnd_mask_nat n2 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
+  have hv3 : fxAnd (n3 : Int) 4095 = (n3 : Int) := by
+    rw [show (4095 : Int) = ((2 ^ 12 - 1 : Nat) : Int) by decide,
+        fxAnd_mask_nat n3 12 (by omega) (by decide), Nat.mod_eq_of_lt (by omega)]
+  have hv2_lo : fxAnd (n2 : Int) 255 = ((n2 % 256 : Nat) : Int) := by
+    rw [show (255 : Int) = ((2 ^ 8 - 1 : Nat) : Int) by decide,
+        fxAnd_mask_nat n2 8 (by omega) (by decide)]
+  rw [hv0, hv1, hv2, hv3, hv2_lo,
+      fxShl_nat_small n1 12 (by omega),
+      fxShl_nat_small (n2 % 256) 24 (by omega),
+      fxShr_nat n2 8,
+      fxShl_nat_small n3 4 (by omega)]
+  have hor_inner : fxOr ((n1 * 2 ^ 12 : Nat) : Int) (((n2 % 256) * 2 ^ 24 : Nat) : Int) =
+      ((n1 * 2 ^ 12 + (n2 % 256) * 2 ^ 24 : Nat) : Int) :=
+    fxOr_mul_two_pow (n1 * 2 ^ 12) (n2 % 256) 24 (by omega) (by omega) (by decide)
+  have hor_w0 : fxOr (n0 : Int) ((n1 * 2 ^ 12 + (n2 % 256) * 2 ^ 24 : Nat) : Int) =
+      ((n0 + (n1 + (n2 % 256) * 2 ^ 12) * 2 ^ 12 : Nat) : Int) := by
+    have heq : n1 * 2 ^ 12 + (n2 % 256) * 2 ^ 24 = (n1 + (n2 % 256) * 2 ^ 12) * 2 ^ 12 := by omega
+    rw [heq]
+    exact fxOr_mul_two_pow n0 (n1 + (n2 % 256) * 2 ^ 12) 12 (by omega) (by omega) (by decide)
+  have hor_w1 : fxOr ((n2 / 2 ^ 8 : Nat) : Int) ((n3 * 2 ^ 4 : Nat) : Int) =
+      ((n2 / 2 ^ 8 + n3 * 2 ^ 4 : Nat) : Int) :=
+    fxOr_mul_two_pow (n2 / 2 ^ 8) n3 4 (by omega) (by omega) (by decide)
+  rw [hor_inner, hor_w0, hor_w1, Int.toNat_natCast, Int.toNat_natCast]
+  exact encD12_nat_eq n0 n1 n2 n3 hn0 hn1 hn2
+
+/-- Exact equivalence between Alien's fast 6-byte `enc-d12` block and `byteEncode12` for all
+    4 coefficients in `[-q, q)`. -/
+theorem fxEncD12Block_eq_byteEncode12 (c0 c1 c2 c3 : Int)
+    (h0 : -Q ≤ c0 ∧ c0 < Q) (h1 : -Q ≤ c1 ∧ c1 < Q)
+    (h2 : -Q ≤ c2 ∧ c2 < Q) (h3 : -Q ≤ c3 ∧ c3 < Q) :
+    fxEncD12Block c0 c1 c2 c3 =
+      byteEncode12 [(fxCaddQ c0).toNat, (fxCaddQ c1).toNat, (fxCaddQ c2).toNat, (fxCaddQ c3).toNat] := by
+  have r0 := fxCaddQ_spec c0 h0.1 h0.2
+  have r1 := fxCaddQ_spec c1 h1.1 h1.2
+  have r2 := fxCaddQ_spec c2 h2.1 h2.2
+  have r3 := fxCaddQ_spec c3 h3.1 h3.2
+  have hc0 : fxCaddQ c0 = ((fxCaddQ c0).toNat : Int) := by omega
+  have hc1 : fxCaddQ c1 = ((fxCaddQ c1).toNat : Int) := by omega
+  have hc2 : fxCaddQ c2 = ((fxCaddQ c2).toNat : Int) := by omega
+  have hc3 : fxCaddQ c3 = ((fxCaddQ c3).toNat : Int) := by omega
+  unfold fxEncD12Block
+  dsimp only
+  rw [hc0, hc1, hc2, hc3]
+  exact fxEncD12Block_of_nat (fxCaddQ c0).toNat (fxCaddQ c1).toNat (fxCaddQ c2).toNat (fxCaddQ c3).toNat
+    (by unfold Q at r0; omega) (by unfold Q at r1; omega)
+    (by unfold Q at r2; omega) (by unfold Q at r3; omega)
+
+/-- Exact 6-byte, 4-coefficient fast-path block from `dec-d12` in `lib/exp/crypto_mlkem_ntt.aln`
+    (dispatched by `byte-decode` when `d = 12`): unpacks `w0` (u32) + `w1` (u16) into 4 coefficients. -/
+def fxDecD12Block (b0 b1 b2 b3 b4 b5 : Nat) : List Nat :=
+  let w0 : Int := ((b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 : Nat) : Int)
+  let w1 : Int := ((b4 + b5 * 256 : Nat) : Int)
+  [(fxAnd w0 4095).toNat,
+   (fxAnd (fxShr w0 12) 4095).toNat,
+   (fxOr (fxShr w0 24) (fxShl (fxAnd w1 15) 8)).toNat,
+   (fxShr w1 4).toNat]
+
+private theorem decD12_nat_eq (b0 b1 b2 b3 b4 b5 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256)
+    (h3 : b3 < 256) (h4 : b4 < 256) (h5 : b5 < 256) :
+    let u0 := b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+    let u1 := b4 + b5 * 256
+    [u0 % 4096, (u0 / 2 ^ 12) % 4096, u0 / 2 ^ 24 + (u1 % 16) * 2 ^ 8, u1 / 2 ^ 4] =
+      byteDecode12 [b0, b1, b2, b3, b4, b5] := by
+  have hp12 : (2 ^ 12 : Nat) = 4096 := by decide
+  have hp24 : (2 ^ 24 : Nat) = 16777216 := by decide
+  have hp8 : (2 ^ 8 : Nat) = 256 := by decide
+  have hp4 : (2 ^ 4 : Nat) = 16 := by decide
+  simp only [byteDecode12, List.cons.injEq, and_true, hp12, hp24, hp8, hp4]
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+/-- Exact equivalence between Alien's fast 6-byte `dec-d12` block and `byteDecode12` for every
+    6-byte input. -/
+theorem fxDecD12Block_eq_byteDecode12 (b0 b1 b2 b3 b4 b5 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256)
+    (h3 : b3 < 256) (h4 : b4 < 256) (h5 : b5 < 256) :
+    fxDecD12Block b0 b1 b2 b3 b4 b5 = byteDecode12 [b0, b1, b2, b3, b4, b5] := by
+  unfold fxDecD12Block
+  dsimp only
+  let u0 : Nat := b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+  let u1 : Nat := b4 + b5 * 256
+  have hu0 : u0 < 2 ^ 32 := by omega
+  have hu1 : u1 < 2 ^ 16 := by omega
+  have h15 : fxAnd (u1 : Int) 15 = ((u1 % 16 : Nat) : Int) := by
+    rw [show (15 : Int) = ((2 ^ 4 - 1 : Nat) : Int) by decide,
+        fxAnd_mask_nat u1 4 (by omega) (by decide)]
+  change [(fxAnd (u0 : Int) 4095).toNat,
+          (fxAnd (fxShr (u0 : Int) 12) 4095).toNat,
+          (fxOr (fxShr (u0 : Int) 24) (fxShl (fxAnd (u1 : Int) 15) 8)).toNat,
+          (fxShr (u1 : Int) 4).toNat] = byteDecode12 [b0, b1, b2, b3, b4, b5]
+  rw [fxAnd_4095_nat u0 (by omega),
+      fxShr_nat u0 12, fxAnd_4095_nat (u0 / 2 ^ 12) (by omega),
+      fxShr_nat u0 24, h15, fxShl_nat_small (u1 % 16) 8 (by omega),
+      fxOr_mul_two_pow (u0 / 2 ^ 24) (u1 % 16) 8 (by omega) (by omega) (by decide),
+      fxShr_nat u1 4, Int.toNat_natCast, Int.toNat_natCast]
+  exact decD12_nat_eq b0 b1 b2 b3 b4 b5 h0 h1 h2 h3 h4 h5
 
 theorem byteDecode12_range (bs : List Nat) :
     ∀ c ∈ byteDecode12 bs, c < 4096 := by
@@ -2651,6 +2957,7 @@ end MlKemProofs
 #print axioms MlKemProofs.alienZetas_exact_all
 #print axioms MlKemProofs.alienZetas_bounds_all
 #print axioms MlKemProofs.invntt_factor_spec
+#print axioms MlKemProofs.invntt_fused_scale_spec
 #print axioms MlKemProofs.tomont_factor_spec
 #print axioms MlKemProofs.ct_gs_butterfly_cancel
 #print axioms MlKemProofs.ntt_zeta_pair_product_all
@@ -2668,6 +2975,7 @@ end MlKemProofs
 #print axioms MlKemProofs.invnttPoly_bounds
 #print axioms MlKemProofs.basemulPair_bounds
 #print axioms MlKemProofs.basemulAcc_bounds
+#print axioms MlKemProofs.basemulDeferred_spec
 #print axioms MlKemProofs.barrett_div_q_exact
 #print axioms MlKemProofs.barrett_div_q_tight
 #print axioms MlKemProofs.fips_round_div_q
@@ -2687,6 +2995,8 @@ end MlKemProofs
 #print axioms MlKemProofs.fxEncLoop12_canonical_eq_byteEncode12
 #print axioms MlKemProofs.fxDecLoop12_eq_byteDecode12
 #print axioms MlKemProofs.fxDecLoop12_prefix
+#print axioms MlKemProofs.fxEncD12Block_eq_byteEncode12
+#print axioms MlKemProofs.fxDecD12Block_eq_byteDecode12
 #print axioms MlKemProofs.byteDecode12_range
 #print axioms MlKemProofs.byteDecode12_length
 #print axioms MlKemProofs.byteEncode12_byteDecode12_eq
