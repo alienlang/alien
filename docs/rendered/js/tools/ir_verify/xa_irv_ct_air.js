@@ -833,7 +833,7 @@ function xctRtKind(name) {
     al_equal(name, "rt_fbip_strbuf_push_u16") ||
     al_equal(name, "rt_fbip_strbuf_push_byte"))) {
     return "sbpush";
-  } else if (al_equal(name, "rt_b_strbuf_to_str")) {
+  } else if ((al_equal(name, "rt_b_strbuf_to_str") || al_equal(name, "rt_fbip_strbuf_to_str"))) {
     return "sbstr";
   } else if ((al_equal(name, "rt_w1d_vec_writable") ||
     al_equal(name, "rt_w1d_strbuf_writable") ||
@@ -844,6 +844,7 @@ function xctRtKind(name) {
   } else if ((al_equal(name, "rt_prim_oob") ||
     al_equal(name, "rt_b_error") ||
     al_equal(name, "rt_sb_stack_err") ||
+    al_equal(name, "rt_div_zero") ||
     al_truthy(xavStrStartsWithP(name, "rt_err_")))) {
     return "abort";
   } else {
@@ -924,7 +925,11 @@ function xctRtWrite(c, kind, name, args, site, where) {
     const c1 = xctNeedPub(c, a0, ("buffer pointer passed to " + name), where);
     const [ms, mfx] = xctRgReadLoop(c1, xctBaseIds(a0), 8n, null, true);
     const [cs, cfx] = xctRgReadLoop(c1, xctBaseIds(a0), 24n, null, true);
-    return [xctRgPut(c1, site, ms, cs, null, "str"), xctPtrAv(site, "str")];
+    return [xctRgPut((
+      al_truthy(ms)
+        ? xctViol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+        : c1
+    ), site, ms, cs, null, "str"), xctPtrAv(site, "str")];
   }
 }
 
@@ -2472,9 +2477,13 @@ function xctGetParsed(c, name) {
   }
 }
 
-/** Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion. */
+/**
+ * Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+ * once a function has many contexts, bounding recursion: the widened values range over a finite set.
+ */
 function xctWiden(v) {
-  return xctMk(xctS(v), (xctKz(v) & 7n), (xctKo(v) & 7n), null, xctFx(v), xctRs(v), xctSo(v));
+  const p = xctPo(v);
+  return xctWithPo(xctMk(xctS(v), (xctKz(v) & 7n), (xctKo(v) & 7n), null, xctFx(v), xctRs(v), xctSo(v)), ((numberp(p) && (p >= 0n) && (p < 8n)) ? p : null));
 }
 
 /** Serialize an argument list into a context key suffix. */
