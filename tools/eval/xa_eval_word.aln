@@ -2,7 +2,7 @@
 ;;; The string word loads check the string and offset before calling the native builtin, so they raise the
 ;;; compiled-code errors ("Expected string", "Index out of bounds"); `fxmulhi` checks fixnum operands like `fxxor`;
 ;;; the strbuf integer appends run the native shared-copy builtins through xae-dispatch-strbuf, keeping their errors.
-;;; Concatenated after tools/xa_eval_ext.aln (EVAL_MODULES), whose handler macros it uses.
+;;; EVAL_MODULES puts this shard after xa_eval_builtins.aln, whose handler macros it uses.
 
 ;; Little-endian 16-bit, little-endian 56-bit and big-endian 16/32-bit string loads with exact bounds checks.
 (xae-def-b-bytes-at xae-b-bytes-u16-at "bytes-u16-at" 2 bytes-u16-at)
