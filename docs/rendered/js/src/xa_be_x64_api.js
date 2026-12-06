@@ -4989,7 +4989,8 @@ function xaBeX64CompileJit(forms, symalist, jitvbase) {
  * compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
  * budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
  * `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
- * user macros reach (`xa-umac-scratch-shake`).
+ * user macros reach (`xa-umac-scratch-shake`), and when its helpers shadow builtins its generated code calls them by
+ * their `__xa_b_` aliases (`xa-umac-shield-forms`).
  */
 /** @caps !io */
 function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
@@ -5009,15 +5010,17 @@ function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const expanded = xaExpandMacrosLim(mforms, (al_truthy(mscratch) ? 0n : 20000n));
   const _dchk2 = (al_truthy(mscratch) ? true : xaSbxCheckDepth(expanded));
   const _nstd = xaSbCheckNoStdRedef(expanded);
-  const stdforms = xaPrepStdForms(expanded);
-  const pforms = xaAppendFast(stdforms, expanded);
+  const snames = xaPrepShadowNames(expanded, null);
+  const uforms = ((al_truthy(mscratch) && (!(snames === null))) ? xaUmacShieldForms(expanded, snames) : expanded);
+  const stdforms = xaPrepStdFormsSn(snames);
+  const pforms = xaAppendFast(stdforms, uforms);
   const cspec = xaSandboxCapsSpec(caps);
   const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
   const mod0 = xaBeX64CmodSetPureO2(mod0a, [null, null, null, cf]);
   const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
-  const mod1s = (al_truthy(mscratch) ? xaUmacScratchShake(mod1u, expanded, stdforms) : xaShakeMod(mod1u, null));
+  const mod1s = (al_truthy(mscratch) ? xaUmacScratchShake(mod1u, uforms, stdforms) : xaShakeMod(mod1u, null));
   const mod1c = xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true));
   const mod1f = xaInferFixparams(mod1c);
   const mod1ty = xaInferTypesMod(mod1f);
