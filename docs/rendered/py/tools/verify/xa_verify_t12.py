@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -179,9 +179,22 @@ def xan_t12_symset_kind(names):
     else:
         return cons(sym("symset"), names)
 
-# True for the singleton-symbol-union semantic kind (symset "a" "b" ...).
+# True for a singleton-symbol-union semantic kind: declared `(symset "a" ...)` or inferred/narrowed `(symset-inf "a" ...)`.
 def xan_t12_symset_k_p(k):
-    return (pairp(k) and (al_eq(head(k), sym("symset")) and (pairp(tail(k)) and stringp(head(tail(k))))))
+    return (
+        pairp(k) and
+        (
+            (al_eq(head(k), sym("symset")) or al_eq(head(k), sym("symset-inf"))) and
+            (pairp(tail(k)) and stringp(head(tail(k))))
+        )
+    )
+
+# True when a singleton-symbol-union kind comes from inference or flow narrowing rather than a declared annotation.
+def xan_t12_symset_inf_p(k):
+    return (
+        pairp(k) and
+        (al_eq(head(k), sym("symset-inf")) and (pairp(tail(k)) and stringp(head(tail(k)))))
+    )
 
 # A singleton-symbol-union value is exactly a symbol at runtime, so every runtime value-shape query views one as
 # a plain sym; the closed membership refinement rides on the implicit requires fact, never on the runtime shape.
@@ -191,11 +204,11 @@ def xan_t12_sym_view(k):
     else:
         return k
 
-# Semantic kind of a quoted symbol literal VALUE: the singleton set holding exactly that symbol, so a literal
-# flows into a declared singleton or closed-union type without widening to the open sym kind.
+# Semantic kind of a quoted symbol literal VALUE: an inferred singleton set holding that symbol, so a literal
+# flows into a declared singleton or closed-union type while staying open under a catch-all `case`.
 def xan_t12_sym_lit_kind(qv):
     if al_truthy(xan_name_sym_p(qv)):
-        return cons(sym("symset"), [string_downcase(str(qv))])
+        return cons(sym("symset-inf"), [string_downcase(str(qv))])
     else:
         return sym("sym")
 
@@ -361,14 +374,21 @@ def xan_t12_case_missing(names, cov):
     else:
         return head(names)
 
-# Enforce feature #4's case rules on a scrutinee of symbol kind: no unreachable or never-matching key, and full
-# coverage of a closed union unless a t/else arm is present. A plain sym scrutinee keeps today's sound
-# fallthrough model (an unmatched case yields nil, which no contract can then silently satisfy).
+# Enforce feature #4's case rules on a scrutinee of symbol kind: declared 2+ member unions keep the
+# unreachable-arm check even under a `t`/`else` catch-all, while inferred/narrowed unions (`symset-inf`) and
+# lone singletons stay open under a catch-all (still rejecting quoted keys and enforcing coverage without one).
 def xan_t12_case_symset_check(cls, sk):
     k = xan_strip_utd(sk)
     if al_truthy(xan_t12_symset_k_p(k)):
+        hasdef = xan_t12_case_has_default_p(cls)
+        isopen = (
+            al_or(xan_t12_symset_inf_p(k), lambda: al_bool((not pairp(tail(tail(k))))))
+            if al_truthy(hasdef)
+            else None
+        )
+        chk_names = (None if al_truthy(isopen) else tail(k))
         return xan_let_ok(
-            (cv(xan_t12_case_scan_clauses(cls, tail(k), None)))(),
+            (cv(xan_t12_case_scan_clauses(cls, chk_names, None)))(),
             (
                 lambda miss:
                     (
@@ -379,12 +399,82 @@ def xan_t12_case_symset_check(cls, sk):
                             ("Non-exhaustive case over closed symbol union: no arm covers '" + miss + "' and there is no t/else arm")
                         )
                     )
-            )((None if al_truthy(xan_t12_case_has_default_p(cls)) else xan_t12_case_missing(tail(k), cv)))
+            )((None if al_truthy(hasdef) else xan_t12_case_missing(tail(k), cv)))
         )
     elif al_eq(k, sym("sym")):
         return xan_t12_case_scan_clauses(cls, None, None)
     else:
         return cons(True, None)
+
+# Drop one symbol name from a sorted symset member list, used by false-branch `(eq x 'nm)` narrowing.
+def xan_t12_drop_sym_name(ms, nm, acc):
+    if (ms is None):
+        return reverse(acc)
+    elif al_equal(head(ms), nm):
+        return xan_t12_drop_sym_name(tail(ms), nm, acc)
+    else:
+        return xan_t12_drop_sym_name(tail(ms), nm, cons(head(ms), acc))
+
+# Narrow one symbol-kinded variable binding under `(eq v 'nm)` / `(equal v 'nm)` and branch polarity.
+def xan_t12_narrow_sym_kind(k, nm, polarity):
+    utd = xan_utd_p(k)
+    bk = xan_strip_utd(k)
+    isopt = (pairp(bk) and al_eq(head(bk), sym("opt")))
+    in_ = (tail(bk) if al_truthy(isopt) else bk)
+    if al_truthy(xan_t12_symset_k_p(in_)):
+        ms = tail(in_)
+        if al_truthy(polarity):
+            if al_truthy(member(nm, ms)):
+                nk = [sym("symset-inf"), nm]
+                if al_truthy(utd):
+                    return cons(sym("utd"), nk)
+                else:
+                    return nk
+            else:
+                return k
+        else:
+            rest = xan_t12_drop_sym_name(ms, nm, None)
+            if (rest is None):
+                return k
+            else:
+                nk0 = cons(sym("symset-inf"), rest)
+                nk1 = (cons(sym("opt"), nk0) if al_truthy(isopt) else nk0)
+                if al_truthy(utd):
+                    return cons(sym("utd"), nk1)
+                else:
+                    return nk1
+    elif (al_truthy(polarity) and al_eq(in_, sym("sym"))):
+        nk = [sym("symset-inf"), nm]
+        if al_truthy(utd):
+            return cons(sym("utd"), nk)
+        else:
+            return nk
+    else:
+        return k
+
+# Narrow a local variable in `(env . state)` pairs through an `(eq v 's)` / `(equal 's v)` test.
+def xan_t12_narrow_sym_eq_ests(a, b, polarity, ests, acc):
+    v = (a if (symbolp(a) and al_truthy(xan_t12_symlit_p(b))) else (b if (symbolp(b) and al_truthy(xan_t12_symlit_p(a))) else None))
+    nm = (xan_t12_symlit_name(b) if (symbolp(a) and al_truthy(xan_t12_symlit_p(b))) else (xan_t12_symlit_name(a) if (symbolp(b) and al_truthy(xan_t12_symlit_p(a))) else None))
+    if ((v is None) or (nm is None)):
+        return ests
+    else:
+        return xan_t12_narrow_sym_eq_loop(v, nm, polarity, ests, acc)
+
+# Worker rewriting `v`'s kind in each `(env . state)` pair.
+def xan_t12_narrow_sym_eq_loop(v, nm, polarity, ests, acc):
+    if (ests is None):
+        return reverse(acc)
+    else:
+        es = head(ests)
+        env = head(es)
+        st = tail(es)
+        if (not (v in env)):
+            return xan_t12_narrow_sym_eq_loop(v, nm, polarity, tail(ests), cons(es, acc))
+        else:
+            bk = env.get(v)
+            nk = xan_t12_narrow_sym_kind(tail(bk), nm, polarity)
+            return xan_t12_narrow_sym_eq_loop(v, nm, polarity, tail(ests), cons(cons(map_put(env, v, cons(head(bk), nk)), st), acc))
 
 # Every implicit entry assumption a pure function's parameter types contribute, in declaration order: the
 # Wave-T9B literal length indexes first, then the Wave-T12 singleton symbol memberships.
@@ -915,7 +1005,7 @@ def xan_t12_refine_shape_p(ty, tmap):
 
 # Validate and split one refined alias target into its base type, binder and predicate list, rejecting the
 # parameterized and zero-predicate forms the grammar lock excludes.
-def xan_t12_split_refine(an, tps, ty, tmap):
+def xan_t12_split_refine(an, tps, ty, tmap, amap):
     bad = xan_t12_pred_free_bad(tail(tail(ty)), head(tail(ty)))
     if (not (tps is None)):
         return cons(None, ("Refinement type alias '" + str(an) + "' cannot take type parameters"))
@@ -926,7 +1016,7 @@ def xan_t12_split_refine(an, tps, ty, tmap):
             None,
             ("Refinement type alias '" + str(an) + "' declares more than " + str(xan_t12_max_ref_preds()) + " predicates")
         )
-    elif al_truthy(xan_t12_bad_binder_p(head(tail(ty)), tmap, an)):
+    elif al_truthy(xan_t12_bad_binder_p(head(tail(ty)), tmap, amap, an)):
         return cons(
             None,
             ("Refinement binder '" + str(head(tail(ty))) + "' of type alias '" + str(an) + "' shadows a declared type or a builtin operation")
@@ -973,7 +1063,7 @@ def xan_t12_collect_refines(anames, tmap, amap, rawmap):
             return xan_t12_collect_refines(tail(anames), tmap, amap, rawmap)
         else:
             return xan_let_ok(
-                (sp(xan_t12_split_refine(an, tps, tgt, tmap)))(),
+                (sp(xan_t12_split_refine(an, tps, tgt, tmap, amap)))(),
                 xan_t12_collect_refines(tail(anames), tmap, map_put(amap, an, [tps, al_at(sp, 2)]), map_put(rawmap, an, sp))
             )
 
@@ -1145,11 +1235,37 @@ def xan_t12_mentions_refine_loop(stk, norm_amap):
         else:
             return xan_t12_mentions_refine_loop(rem, norm_amap)
 
-# A refined alias is admitted only where the caller discharges its predicate: the whole type of a parameter or
-# of a def return type. Anywhere else (nested in a container, a let annotation, a field until field invariants
-# model it) the predicate would be silently dropped, so it fails closed.
+# The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one.
+def xan_t12_opt_type_refine(ty, norm_amap):
+    if (pairp(ty) and
+        al_truthy(xan_proper_list_p(ty)) and
+        al_num_eq(xan_proper_list_len(ty), 2) and
+        symbolp(head(ty)) and
+        al_equal(string_downcase(str(head(ty))), "?")):
+        return xan_t12_type_refine(head(tail(ty)), norm_amap)
+    else:
+        return None
+
+# Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`.
+def xan_t12_opt_wrap_facts(fs, subj):
+    if (fs is None):
+        return None
+    elif (tail(fs) is None):
+        return [[sym("or"), [sym("null"), subj], head(fs)]]
+    else:
+        return [[sym("or"), [sym("null"), subj], cons(sym("and"), fs)]]
+
+# A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
+# of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
 def xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_top):
-    top = (al_bool((not (xan_t12_type_refine(ty, norm_amap) is None))) if al_truthy(allow_top) else None)
+    top = (
+        (
+            al_bool((not (xan_t12_type_refine(ty, norm_amap) is None))) or
+            al_bool((not (xan_t12_opt_type_refine(ty, norm_amap) is None)))
+        )
+        if al_truthy(allow_top)
+        else None
+    )
     if (al_truthy(top) or (not al_truthy(xan_t12_mentions_refine_loop([ty], norm_amap)))):
         return cons(True, ty)
     else:
@@ -1158,8 +1274,8 @@ def xan_t12_check_refine_pos(ty, norm_amap, ctx, allow_top):
             ("Refinement type alias in " + ctx + " where nothing discharges its predicate: " + str(ty))
         )
 
-# Collect the implicit requires a function's refined parameter types contribute, reading the RAW parameter
-# specs so the alias name, and therefore its predicate, is still visible before alias expansion.
+# Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
+# reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
 def xan_t12_refine_param_facts(ps, norm_amap, ctx, acc):
     if (not pairp(ps)):
         return cons(True, reverse(acc))
@@ -1172,24 +1288,36 @@ def xan_t12_refine_param_facts(ps, norm_amap, ctx, acc):
             (xan_proper_list_len(p) >= 2) and
             al_truthy(xan_name_sym_p(head(p)))):
             ref = xan_t12_type_refine(head(tail(p)), norm_amap)
-            if (ref is None):
-                return xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, acc)
-            else:
+            oref = xan_t12_opt_type_refine(head(tail(p)), norm_amap)
+            if (not (ref is None)):
                 return xan_let_ok(
                     (fs(xan_t12_refine_facts(ref, head(p), ctx, None)))(),
                     xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, xan_rev_append(fs, acc))
                 )
+            elif (not (oref is None)):
+                return xan_let_ok(
+                    (fs(xan_t12_refine_facts(oref, head(p), ctx, None)))(),
+                    xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, xan_rev_append(xan_t12_opt_wrap_facts(fs, head(p)), acc))
+                )
+            else:
+                return xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, acc)
         else:
             return xan_t12_refine_param_facts(tail(ps), norm_amap, ctx, acc)
 
-# The implicit ensures a refined def return type contributes, so the result is PROVEN to satisfy the predicate
-# instead of being assumed to.
+# The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
+# to satisfy the predicate instead of being assumed to.
 def xan_t12_refine_ret_ens(ty, norm_amap, ctx):
     ref = xan_t12_type_refine(ty, norm_amap)
-    if (ref is None):
-        return cons(True, None)
-    else:
+    oref = xan_t12_opt_type_refine(ty, norm_amap)
+    if (not (ref is None)):
         return xan_t12_refine_facts(ref, sym("result"), ctx, None)
+    elif (not (oref is None)):
+        return xan_let_ok(
+            (fs(xan_t12_refine_facts(oref, sym("result"), ctx, None)))(),
+            cons(True, xan_t12_opt_wrap_facts(fs, sym("result")))
+        )
+    else:
+        return cons(True, None)
 
 # A raw positional write to a declared struct or ADT value could install a field violating a refinement
 # invariant, so it is named explicitly rather than falling through to the generic unmodelled-op message.
@@ -1206,7 +1334,7 @@ def xan_t12_struct_valued_p(a, env, smap, dmap):
 
 # Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
 # The distinguished head keeps a refined field unambiguous everywhere a field type is inspected.
-def xan_t12_mk_refined_field(base, binder, preds, tmap, tp_set, ctx):
+def xan_t12_mk_refined_field(base, binder, preds, tmap, amap, tp_set, ctx):
     if (preds is None):
         return cons(None, ("Refined field in " + ctx + " declares no predicate"))
     elif (xan_proper_list_len(preds) > xan_t12_max_ref_preds()):
@@ -1214,7 +1342,7 @@ def xan_t12_mk_refined_field(base, binder, preds, tmap, tp_set, ctx):
             None,
             ("Refined field in " + ctx + " declares more than " + str(xan_t12_max_ref_preds()) + " predicates")
         )
-    elif al_truthy(xan_t12_bad_binder_p(binder, tmap, None)):
+    elif al_truthy(xan_t12_bad_binder_p(binder, tmap, amap, None)):
         return cons(
             None,
             ("Refinement binder '" + str(binder) + "' in " + ctx + " shadows a declared type or a builtin operation")
@@ -1232,12 +1360,14 @@ def xan_t12_mk_refined_field(base, binder, preds, tmap, tp_set, ctx):
         return cons(True, cons(sym("__xan_ref"), cons(base, cons(binder, preds))))
 
 # Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
-# accessor may ASSUME it. A refined alias and an inline `(Base binder pred ...)` field are both admitted here,
-# and only here: every other position still fails closed.
+# accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
 def xan_t12_resolve_field_type(fty, tmap, norm_amap, tp_set, ctx):
     ref = xan_t12_type_refine(fty, norm_amap)
+    oref = xan_t12_opt_type_refine(fty, norm_amap)
     if (not (ref is None)):
-        return xan_t12_mk_refined_field(al_at(norm_amap.get(fty), 1), al_at(ref, 0), al_at(ref, 1), tmap, tp_set, ctx)
+        return xan_t12_mk_refined_field(al_at(norm_amap.get(fty), 1), al_at(ref, 0), al_at(ref, 1), tmap, norm_amap, tp_set, ctx)
+    elif (not (oref is None)):
+        return xan_t12_mk_refined_field([sym("?"), al_at(norm_amap.get(head(tail(fty))), 1)], al_at(oref, 0), xan_t12_opt_wrap_facts(al_at(oref, 1), al_at(oref, 0)), tmap, norm_amap, tp_set, ctx)
     elif al_truthy(xan_t12_refine_shape_p(fty, tmap)):
         if (not (xan_t12_type_refine(head(fty), norm_amap) is None)):
             return cons(
@@ -1247,7 +1377,7 @@ def xan_t12_resolve_field_type(fty, tmap, norm_amap, tp_set, ctx):
         else:
             return xan_let_ok(
                 (base(xan_resolve_type_expr(head(fty), tmap, norm_amap, tp_set, tp_set, ctx)))(),
-                xan_t12_mk_refined_field(base, head(tail(fty)), tail(tail(fty)), tmap, tp_set, ctx)
+                xan_t12_mk_refined_field(base, head(tail(fty)), tail(tail(fty)), tmap, norm_amap, tp_set, ctx)
             )
     else:
         return xan_let_ok(
@@ -1438,12 +1568,16 @@ def xan_t12_check_alias_refines(anames, amap, rawmap):
                 ("Type alias '" + str(an) + "' mentions a refinement type alias where its predicate would be erased: " + str(tgt))
             )
 
-# Reject a refinement binder that shadows a declared type, struct or ADT name, or a builtin operation: the
-# predicate would then read as if it constrained that declaration rather than the refined value. The alias's
-# OWN name is exempt, because module flattening qualifies a binder and its alias to the same symbol.
-def xan_t12_bad_binder_p(b, tmap, own):
+# Reject a refinement binder that shadows a declared nominal struct/ADT name or a builtin operation: the
+# predicate would then read as if it constrained that declaration rather than the refined value. Type aliases
+# (`amap`) are scoped per declaration and do not block binders in other aliases.
+def xan_t12_bad_binder_p(b, tmap, amap, own):
     return (
-        (True if ((not (tmap is None)) and (b in tmap)) else xan_reserved_op_p(b))
+        (
+            True
+            if ((not (tmap is None)) and (b in tmap) and ((amap is None) or (not (b in amap))))
+            else xan_reserved_op_p(b)
+        )
         if (not al_eq(b, own))
         else None
     )

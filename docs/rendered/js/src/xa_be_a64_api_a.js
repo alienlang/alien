@@ -892,11 +892,22 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
+    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
+    case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-rev32"):
+    case sym("v-sha256h"):
+    case sym("v-sha256h2"):
+    case sym("v-sha256su0"):
+    case sym("v-sha256su1"):
+    case sym("crc32cb"):
+    case sym("crc32ch"):
+    case sym("crc32cw"):
+    case sym("crc32cx"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1464,11 +1475,18 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
+    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
+    case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-rev32"):
+    case sym("v-sha256h"):
+    case sym("v-sha256h2"):
+    case sym("v-sha256su0"):
+    case sym("v-sha256su1"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1670,6 +1688,10 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("asrv"):
     case sym("rorv"):
     case sym("rorv32"):
+    case sym("crc32cb"):
+    case sym("crc32ch"):
+    case sym("crc32cw"):
+    case sym("crc32cx"):
     case sym("stlxr-x"):
     case sym("stlxr-w"):
     case sym("stlxr-h"):
@@ -1871,11 +1893,18 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
+    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
+    case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-rev32"):
+    case sym("v-sha256h"):
+    case sym("v-sha256h2"):
+    case sym("v-sha256su0"):
+    case sym("v-sha256su1"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):

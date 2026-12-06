@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; `(apply vec xs)` is a fresh `!vec` only when `vec` is the builtin: a user function named vec may return anything
+;; (here an aliased global vector), so binding its result as `!vec` stays a uniqueness error.
+(def vec (a b) (vec-ref (vec-make 1 (list a b)) 0))
+(def- f ((xs (list i64))) (let (((v (!vec i64)) (apply vec xs))) (put v 0 9)))
+(def main () (f (list 1 2)))

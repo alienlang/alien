@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2891,6 +2891,1238 @@ func xaTrSeedLoop(forms any, ctx any) any {
 		} else {
 			return xaTrSeedLoop(alTail(forms), ctx)
 		}
+	}
+}
+
+// Unwraps a definition module flattening left inside a `__xa_mod_top` wrapper.
+func xaTgxUnwrap(f any) any {
+	if (pairp(f) &&
+		alEqual(alHead(f), alSym("__xa_mod_top")) &&
+		pairp(alTail(f)) &&
+		pairp(alTail(alTail(f)))) {
+		return nth(2, f)
+	} else {
+		return f
+	}
+}
+
+// Lowercase name of a well-formed `def`/`def-`/`defun`/`defun-local` form, or nil for any other form.
+func xaTgxDefName(f any) any {
+	if (pairp(f) &&
+		symbolp(alHead(f)) &&
+		pairp(alTail(f)) &&
+		pairp(alTail(alTail(f))) &&
+		alTruthy(xaStrIn(stringDowncase(alStr(alHead(f))), "def", "def-", "defun", "defun-local"))) {
+		return xaTrDefName(f)
+	} else {
+		return nil
+	}
+}
+
+// Maps every definition name of an expanded unit to its form (a later definition wins, as it does when compiled);
+// generated `__xat_` names (impl helpers, blanket templates) never cross a unit boundary this way.
+func xaTgxDefTable(forms any, acc any) any {
+	if (pairp(forms) == nil) {
+		return acc
+	} else {
+		f := xaTgxUnwrap(alHead(forms))
+		nm := xaTgxDefName(f)
+		return xaTgxDefTable(
+			alTail(forms),
+			func() any { if ((nm == nil) || alTruthy(xaTrReservedNameP(nm))) { return acc }; return xaAvlPut(nm, f, acc) }(),
+		)
+	}
+}
+
+// Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
+func xaTgxPubP(f any, nm any, privmap any) any {
+	return alAnd(
+		xaStrIn(stringDowncase(alStr(alHead(f))), "def", "defun"),
+		func() any {
+			return ((privmap == nil) || (xaModPrivHit(nm, privmap) == nil))
+		},
+	)
+}
+
+// Tests whether a definition is a trait-constrained generic template.
+func xaTgxTmplP(f any) any {
+	return xaTrCparamHdrP(nth(1, f))
+}
+
+// Pushes every element of a (possibly dotted) list onto a walk stack, a non-nil dotted tail included.
+func xaTgxPushElems(xs any, stk any) any {
+	if pairp(xs) {
+		return xaTgxPushElems(alTail(xs), alCons(alHead(xs), stk))
+	} else if (xs == nil) {
+		return stk
+	} else {
+		return alCons(xs, stk)
+	}
+}
+
+// Explicit-stack walk collecting the lowercase names of every symbol a form mentions outside quoted data.
+func xaTgxSyms(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (symbolp(x) && (!(x == nil))) {
+			return xaTgxSyms(rem, xaAvlPut(stringDowncase(alStr(x)), true, acc))
+		} else if (pairp(x) == nil) {
+			return xaTgxSyms(rem, acc)
+		} else if (symbolp(alHead(x)) &&
+			(!(alHead(x) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(x))), "quote")) {
+			return xaTgxSyms(rem, acc)
+		} else {
+			return xaTgxSyms(xaTgxPushElems(x, rem), acc)
+		}
+	}
+}
+
+// Sorted lowercase names one definition's parameters, signature and body mention.
+func xaTgxDefSyms(f any) any {
+	return xaAvlKeysStk([]any{xaTgxSyms([]any{alTail(alTail(f))}, nil)}, nil)
+}
+
+// Sorts the names one template body mentions into templates still to visit and ordinary unit functions.
+func xaTgxClassify(ks any, self any, dtab any, work any, fs any) any {
+	if (ks == nil) {
+		return alCons(work, fs)
+	} else {
+		k := alHead(ks)
+		hit := func() any { if alEqual(k, self) { return nil }; return xaAvlGet(k, dtab) }()
+		if (hit == nil) {
+			return xaTgxClassify(alTail(ks), self, dtab, work, fs)
+		} else if alTruthy(xaTgxTmplP(alTail(hit))) {
+			return xaTgxClassify(alTail(ks), self, dtab, alCons(k, work), fs)
+		} else {
+			return xaTgxClassify(alTail(ks), self, dtab, work, xaAvlPut(k, true, fs))
+		}
+	}
+}
+
+// Template closure of a worklist: `(templates . functions)`, the templates reachable through template bodies and
+// the ordinary unit functions those bodies name, both as AVL name sets.
+func xaTgxClosure(work any, dtab any, ts any, fs any) any {
+	if (work == nil) {
+		return alCons(ts, fs)
+	} else {
+		nm := alHead(work)
+		if alTruthy(xaSbHasP(nm, ts)) {
+			return xaTgxClosure(alTail(work), dtab, ts, fs)
+		} else {
+			r := xaTgxClassify(xaTgxDefSyms(alTail(xaAvlGet(nm, dtab))), nm, dtab, alTail(work), fs)
+			return xaTgxClosure(alHead(r), dtab, xaAvlPut(nm, true, ts), alTail(r))
+		}
+	}
+}
+
+// Tests whether an ordinary function a template calls can be linked from a sibling unit: a private one only when
+// module-qualified, and never a variadic or effect-polymorphic definition whose calling convention an untyped
+// extern call cannot reproduce (its `&rest` packing and effect instantiation live in the defining unit).
+func xaTgxLinkableP(nm any, f any, privmap any) any {
+	hdr := nth(1, f)
+	ps := nth(2, f)
+	return alAnd(
+		xaProperListP(ps),
+		func() any {
+			return alAnd(
+				(xaRestMarkerIdx(ps, 0) < 0),
+				func() any {
+					return alAnd(
+						((pairp(hdr) == nil) || (xaXifHdrHasEffvarP(alTail(hdr)) == nil)),
+						func() any {
+							return alOr(xaTgxPubP(f, nm, privmap), func() any { return (stringFind(nm, "/", 0) > 0) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests every function of a closure with `xa-tgx-linkable-p`.
+func xaTgxAllLinkableP(ks any, dtab any, privmap any) any {
+	if (ks == nil) {
+		return true
+	} else if alTruthy(xaTgxLinkableP(alHead(ks), alTail(xaAvlGet(alHead(ks), dtab)), privmap)) {
+		return xaTgxAllLinkableP(alTail(ks), dtab, privmap)
+	} else {
+		return nil
+	}
+}
+
+// Adds every name of a list to an AVL set.
+func xaTgxUnion(ks any, set any) any {
+	if (ks == nil) {
+		return set
+	} else {
+		return xaTgxUnion(alTail(ks), xaAvlPut(alHead(ks), true, set))
+	}
+}
+
+// Names of the public constrained generics of a unit, the roots of everything it publishes.
+func xaTgxPubRoots(ks any, dtab any, privmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		f := alTail(xaAvlGet(alHead(ks), dtab))
+		return xaTgxPubRoots(
+			alTail(ks),
+			dtab,
+			privmap,
+			func() any { if (alTruthy(xaTgxTmplP(f)) && alTruthy(xaTgxPubP(f, alHead(ks), privmap))) { return alCons(alHead(ks), acc) }; return acc }(),
+		)
+	}
+}
+
+// Unions the closures of the roots whose closure is entirely linkable: `(templates functions refused)`, where
+// `refused` pairs every other root with the first function of its closure a sibling unit cannot link.
+func xaTgxPlanRoots(roots any, dtab any, privmap any, ts any, fs any, bad any) any {
+	if (roots == nil) {
+		return []any{ts, fs, reverse(bad)}
+	} else {
+		c := xaTgxClosure([]any{alHead(roots)}, dtab, nil, nil)
+		fks := xaAvlKeysStk([]any{alTail(c)}, nil)
+		nk := xaTgxFirstUnlinkable(fks, dtab, privmap)
+		return xaTgxPlanRoots(
+			alTail(roots),
+			dtab,
+			privmap,
+			func() any { if (nk == nil) { return xaTgxUnion(xaAvlKeysStk([]any{alHead(c)}, nil), ts) }; return ts }(),
+			func() any { if (nk == nil) { return xaTgxUnion(fks, fs) }; return fs }(),
+			func() any { if (nk == nil) { return bad }; return alCons(alCons(alHead(roots), nk), bad) }(),
+		)
+	}
+}
+
+// First function of a closure that fails `xa-tgx-linkable-p`, or nil when all of them link.
+func xaTgxFirstUnlinkable(ks any, dtab any, privmap any) any {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaTgxLinkableP(alHead(ks), alTail(xaAvlGet(alHead(ks), dtab)), privmap)) {
+		return xaTgxFirstUnlinkable(alTail(ks), dtab, privmap)
+	} else {
+		return alHead(ks)
+	}
+}
+
+// `(__xa_tgen_none "<name>" "<reason>")` records for the public constrained generics a unit cannot publish, so a
+// sibling that calls one gets this diagnostic at compile time instead of an unresolved symbol at link time.
+func xaTgxNoneRecords(bad any, acc any) any {
+	if (bad == nil) {
+		return reverse(acc)
+	} else {
+		return xaTgxNoneRecords(
+			alTail(bad),
+			alCons([]any{
+				alSym("__xa_tgen_none"),
+				alHead(alHead(bad)),
+				alCat("it calls ", alCat(alTail(alHead(bad)), ", which no sibling unit can link (a private top-level helper, or a variadic or effect-polymorphic one)")),
+			}, acc),
+		)
+	}
+}
+
+// Link-list entry `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` of one ordinary function a published template
+// calls: the arity, unique-parameter mask and declared capability mask its compiled export carries, and its
+// body-less signature stub (parameters, return type and capability spec), from which a caller's Pass B infers the
+// types the call returns and its compile records the unique, typed and effectful signature, exactly as a sibling's
+// `S` line would (`xa-tgx-ext-items`).
+func xaTgxLinkEntry(nm any, f any, privmap any) any {
+	ps := nth(2, f)
+	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+	caps := func() any { if alTruthy(nth(2, sig)) { return alHead(alHead(xaParseFnCapSpecIn(nth(3, sig), nil))) }; return nil }()
+	sp := xaXifStripParams(ps, nil)
+	ctail := func() any { if alTruthy(nth(2, sig)) { return []any{nth(3, sig), nil} }; return []any{nil} }()
+	stub := alCons(alSym("defun"), alCons(nth(1, f), alCons(sp, func() any { if alTruthy(nth(0, sig)) { return alCons(alSym("->"), alCons(nth(1, sig), ctail)) }; return ctail }())))
+	return []any{
+		nm,
+		xaXifParamCount(ps, 0),
+		xaXaoPuMask(alHead(xaParseParamUniques(ps, nil, nil)), 0, 0),
+		xaCapsToMask(caps),
+		func() any { if alTruthy(xaTgxPubP(f, nm, privmap)) { return true }; return nil }(),
+		stub,
+	}
+}
+
+// Link list of one template: an entry for every ordinary unit function its body names.
+func xaTgxLinks(ks any, self any, dtab any, privmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		hit := func() any { if alEqual(alHead(ks), self) { return nil }; return xaAvlGet(alHead(ks), dtab) }()
+		return xaTgxLinks(
+			alTail(ks),
+			self,
+			dtab,
+			privmap,
+			func() any { if ((hit == nil) || alTruthy(xaTgxTmplP(alTail(hit)))) { return acc }; return alCons(xaTgxLinkEntry(alHead(ks), alTail(hit), privmap), acc) }(),
+		)
+	}
+}
+
+// Builds the `__xa_tgen_meta` records of a set of template names.
+func xaTgxRecords(ks any, dtab any, privmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		f := alTail(xaAvlGet(alHead(ks), dtab))
+		return xaTgxRecords(
+			alTail(ks),
+			dtab,
+			privmap,
+			alCons([]any{
+				alSym("__xa_tgen_meta"),
+				alHead(ks),
+				func() any { if alTruthy(xaTgxPubP(f, alHead(ks), privmap)) { return true }; return nil }(),
+				f,
+				xaTgxLinks(xaTgxDefSyms(f), alHead(ks), dtab, privmap, nil),
+				xaTgxFrees(f, dtab),
+			}, acc),
+		)
+	}
+}
+
+// Free references of a template outside its own unit's definitions, sorted and lowercased: the stdlib, builtin
+// and sibling-unit names its instances call in the caller's scope. The linker turns exactly these (with the link
+// list) into the caller's candidate references, and the caller refuses to define any of them, so every instance of
+// one specialization resolves them to the same symbols whichever unit emits it.
+func xaTgxFrees(f any, dtab any) any {
+	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
+	bnd := xaSymSetAddList(xaPureParamNames(nth(2, f), nil), nil)
+	fv := xaFreeVarsLoop(xaPushExprsWith(bnd, nil, nth(4, sig)), nil, nil, nil)
+	return xaTgxFreesKeep(xaAvlKeysStk([]any{xaTgxLowerSet(alTail(fv), nil)}, nil), dtab, nil)
+}
+
+// Lowercases a list of names into an AVL set.
+func xaTgxLowerSet(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaTgxLowerSet(alTail(xs), xaAvlPut(stringDowncase(alStr(alHead(xs))), true, acc))
+	}
+}
+
+// Keeps the free names that are not definitions of the template's own unit (templates and linked functions
+// travel by their own records), nor the reserved `__xat_` names Pass B generates.
+func xaTgxFreesKeep(ks any, dtab any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else if ((!(xaAvlGet(alHead(ks), dtab) == nil)) ||
+		alTruthy(xaTrReservedNameP(alHead(ks))) ||
+		alEqual(alHead(ks), "")) {
+		return xaTgxFreesKeep(alTail(ks), dtab, acc)
+	} else {
+		return xaTgxFreesKeep(alTail(ks), dtab, alCons(alHead(ks), acc))
+	}
+}
+
+// The private functions of a set, which the defining unit must compile as linkable symbols.
+func xaTgxPrivateFns(ks any, dtab any, privmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		return xaTgxPrivateFns(
+			alTail(ks),
+			dtab,
+			privmap,
+			func() any { if alTruthy(xaTgxPubP(alTail(xaAvlGet(alHead(ks), dtab)), alHead(ks), privmap)) { return acc }; return alCons(alHead(ks), acc) }(),
+		)
+	}
+}
+
+// Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
+// records, every unit function they call and the private ones among those. Interface derivation and the unit's
+// own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
+func xaTgxPlan(forms any, privmap any) any {
+	dtab := xaTgxDefTable(forms, nil)
+	roots := xaTgxPubRoots(xaAvlKeysStk([]any{dtab}, nil), dtab, privmap, nil)
+	if (roots == nil) {
+		return []any{nil, nil, nil}
+	} else {
+		pr := xaTgxPlanRoots(roots, dtab, privmap, nil, nil, nil)
+		fks := xaAvlKeysStk([]any{nth(1, pr)}, nil)
+		return []any{
+			xaAppendFast(
+				xaTgxRecords(xaAvlKeysStk([]any{nth(0, pr)}, nil), dtab, privmap, nil),
+				xaTgxNoneRecords(nth(2, pr), nil),
+			),
+			fks,
+			xaTgxPrivateFns(fks, dtab, privmap, nil),
+		}
+	}
+}
+
+// Cheap gate: does a unit's source (a `module` body included) define any public constrained generic?
+func xaTgxMaybeP(forms any) any {
+	if (pairp(forms) == nil) {
+		return nil
+	} else if (pairp(alHead(forms)) && symbolp(alHead(alHead(forms))) && pairp(alTail(alHead(forms)))) {
+		hn := stringDowncase(alStr(alHead(alHead(forms))))
+		if (alTruthy(xaStrIn(hn, "def", "defun")) && alTruthy(xaTrCparamHdrP(nth(1, alHead(forms))))) {
+			return true
+		} else if (alEqual(hn, "module") && alTruthy(xaProperListP(alHead(forms)))) {
+			return xaTgxMaybeP(xaAppendFast(alTail(alTail(alHead(forms))), alTail(forms)))
+		} else {
+			return xaTgxMaybeP(alTail(forms))
+		}
+	} else {
+		return xaTgxMaybeP(alTail(forms))
+	}
+}
+
+// Whole-program (sibling-free) expansion entry of a unit compile: `(forms . linked)` as
+// `xa-expand-macros-seeded-x` returns it.
+func xaTgxExpandPlain(forms any, privmap any, planP any) any {
+	if ((xaMacTopNeedsP(forms) == nil) && (xaTrNeedsP(forms) == nil)) {
+		return alCons(forms, nil)
+	} else if ((planP == nil) || (xaTgxMaybeP(forms) == nil)) {
+		return alCons(xaExpandMacrosBody(forms, 0), nil)
+	} else {
+		pre := xaExpandMacrosPreB(forms, 0)
+		return alCons(xaExpandMacrosPostB(pre, 0), func() any { if (nth(1, pre) == nil) { return nil }; return alTail(xaTgxPlan(nth(0, pre), privmap)) }())
+	}
+}
+
+// Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
+// (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+// !caps: !jit
+func xaTgxIfacePreB(forms0 any, ifm any, pins any) any {
+	mf0 := xaExpandProgramIf(forms0, ifm)
+	mf := func() any { if alTruthy(xaModHasFormsP(mf0)) { return xaExpandModulesIf(mf0, ifm) }; return mf0 }()
+	ifa := xaAppendFast(ifm, pins)
+	if ((xaMacTopNeedsP(mf) == nil) && (xaTrNeedsP(mf) == nil)) {
+		return nil
+	} else if (ifa == nil) {
+		pre := xaExpandMacrosPreB(mf, 0)
+		if (nth(1, pre) == nil) {
+			return nil
+		} else {
+			return nth(0, pre)
+		}
+	} else {
+		pre := xaExpandSeededPreB(mf, ifa, nil)
+		if (alTail(pre) == nil) {
+			return nil
+		} else {
+			return alHead(pre)
+		}
+	}
+}
+
+// The `__xa_tgen_meta` records a unit publishes. Without sibling metas (interface phase 1, `partial`) a unit whose
+// templates need sibling declarations cannot expand yet: the attempt is trapped, and the unit publishes the
+// `(__xa_tgen_retry)` marker instead, which makes the linker re-derive its interface with sibling metas (phase 2),
+// where any failure is the real diagnostic its own compile would report.
+// !caps: (!jit !try)
+func xaTgxIfaceRecords(forms0 any, ifm any, pins any, privmap any, partial any) any {
+	if (xaTgxMaybeP(forms0) == nil) {
+		return nil
+	} else if alTruthy(partial) {
+		r := xaTry(
+			func() any {
+				return xaTgxIfaceRecordsCore(forms0, ifm, pins, privmap)
+			},
+		)
+		if alEqual(alAt(r, 0), alSym("ok")) {
+			return alAt(r, 1)
+		} else {
+			return []any{[]any{alSym("__xa_tgen_retry")}}
+		}
+	} else {
+		return xaTgxIfaceRecordsCore(forms0, ifm, pins, privmap)
+	}
+}
+
+// Untrapped body of `xa-tgx-iface-records`.
+// !caps: !jit
+func xaTgxIfaceRecordsCore(forms0 any, ifm any, pins any, privmap any) any {
+	pre := xaTgxIfacePreB(forms0, ifm, pins)
+	if (pre == nil) {
+		return nil
+	} else {
+		return alHead(xaTgxPlan(pre, privmap))
+	}
+}
+
+// Lowercase names of the published templates of a record list, the extra `T` triggers of their unit.
+func xaTgxTriggerNames(recs any, acc any) any {
+	if (recs == nil) {
+		return acc
+	} else if (alTruthy(xaStrIn(stringDowncase(alStr(alHead(alHead(recs)))), "__xa_tgen_meta", "__xa_tgen_none")) &&
+		stringp(nth(1, alHead(recs)))) {
+		return xaTgxTriggerNames(alTail(recs), alCons(nth(1, alHead(recs)), acc))
+	} else {
+		return xaTgxTriggerNames(alTail(recs), acc)
+	}
+}
+
+// The `__xa_tgen_meta` records of a list of interface items, the template imports of a unit compile.
+func xaTgxPickItems(items any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		m := func() any { if (alTruthy(xaXifItemKindP(it, "xif-meta")) && pairp(alTail(it))) { return nth(1, it) }; return nil }()
+		return xaTgxPickItems(
+			alTail(items),
+			func() any { if alTruthy(xaTgxMetaP(m)) { return alCons(m, acc) }; return acc }(),
+		)
+	}
+}
+
+// Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
+// `__xa_tgen_retry` marker), case-insensitively.
+func xaTgxMetaP(m any) any {
+	return alAnd(
+		pairp(m),
+		func() any {
+			return alAnd(
+				symbolp(alHead(m)),
+				func() any {
+					return alAnd(
+						(!(alHead(m) == nil)),
+						func() any {
+							return xaStrIn(stringDowncase(alStr(alHead(m))), "__xa_tgen_meta", "__xa_tgen_none", "__xa_tgen_retry")
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether a Wave-T14 record is a refusal (`__xa_tgen_none`).
+func xaTgxNoneP(m any) any {
+	return alEqual(stringDowncase(alStr(alHead(m))), "__xa_tgen_none")
+}
+
+// Splits Wave-T14 records into `(templates . refusals)`.
+func xaTgxSplitNone(recs any, ts any, ns any) any {
+	if (recs == nil) {
+		return alCons(reverse(ts), reverse(ns))
+	} else if alTruthy(xaTgxNoneP(alHead(recs))) {
+		return xaTgxSplitNone(alTail(recs), ts, alCons(alHead(recs), ns))
+	} else {
+		return xaTgxSplitNone(alTail(recs), alCons(alHead(recs), ts), ns)
+	}
+}
+
+// Rejects this unit's call of a constrained generic its defining unit could not publish, with that unit's reason.
+func xaTgxChkNone(ns any, used any) any {
+	if (ns == nil) {
+		return true
+	} else if alTruthy(xaSbHasP(nth(1, alHead(ns)), used)) {
+		panic(alCat("Trait error: constrained generic ", alCat(nth(1, alHead(ns)), alCat(" of a separately compiled unit cannot be instantiated across units: ", nth(2, alHead(ns))))))
+	} else {
+		return xaTgxChkNone(alTail(ns), used)
+	}
+}
+
+// Validates a `(__xa_tgen_none "<name>" "<reason>")` record.
+func xaTgxValidNoneP(m any) any {
+	return alAnd(
+		pairp(m),
+		func() any {
+			return alAnd(
+				xaProperListP(m),
+				func() any {
+					return alAnd(
+						alEqual(xaListLen(m), 3),
+						func() any {
+							return alAnd(
+								symbolp(alHead(m)),
+								func() any {
+									return alAnd(
+										xaTgxNoneP(m),
+										func() any {
+											return alAnd(
+												xaTgxValidNameP(nth(1, m)),
+												func() any {
+													return (stringp(nth(2, m)) && (alLen(nth(2, m)) > 0))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether an imported template or linked function is private to its unit: its record says so, or it is
+// module-qualified and its module's `__xa_mod_meta` (when this unit sees it) does not export it, which wins over a
+// record claiming otherwise.
+func xaTgxPrivP(nm any, pub any, mods any) any {
+	return alOr(
+		(pub == nil),
+		func() any {
+			return func() any {
+				m := xaTrNameMod(nm)
+				if (m == nil) {
+					return nil
+				} else {
+					hit := xaAvlGet(m, mods)
+					return ((!(hit == nil)) && (xaSbHasP(alTail(xaSplitModPrefix(nm)), nth(0, alTail(hit))) == nil))
+				}
+			}()
+		},
+	)
+}
+
+// Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
+// in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
+func xaTgxChkCapture(nm any, own any) any {
+	if alTruthy(xaSbHasP(nm, own)) {
+		panic(alCat("Trait error: this unit defines ", alCat(nm, ", which a constrained generic of a separately compiled unit calls; rename the local definition")))
+	} else {
+		return true
+	}
+}
+
+// Rejects every free reference of an imported template that this unit defines privately (`def-`, `defun-local`, a
+// private module member, a private stdlib override): the instance would call this unit's local definition instead
+// of the one every other instance of the same specialization calls. A public definition is the one global symbol of
+// that name in the manifest, so it is exactly what the reference means in every unit.
+func xaTgxChkCaptureAll(names any, own any) any {
+	if (pairp(names) == nil) {
+		return true
+	} else {
+		hit := xaAvlGet(alHead(names), own)
+		_c := func() any { if (alTruthy(hit) && (xaTgxPubP(alTail(hit), alHead(names), nil) == nil)) { return xaTgxChkCapture(alHead(names), own) }; return true }()
+		return xaTgxChkCaptureAll(alTail(names), own)
+	}
+}
+
+// Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+func xaTgxLinkPrivs(ls any, own any, mods any, priv any) any {
+	if (pairp(ls) == nil) {
+		return priv
+	} else {
+		e := alHead(ls)
+		_cap := xaTgxChkCapture(nth(0, e), own)
+		return xaTgxLinkPrivs(
+			alTail(ls),
+			own,
+			mods,
+			func() any { if alTruthy(xaTgxPrivP(nth(0, e), nth(4, e), mods)) { return xaAvlPut(nth(0, e), true, priv) }; return priv }(),
+		)
+	}
+}
+
+// Prepends the signature stubs of one template's link list onto `acc`.
+func xaTgxLinkStubs(ls any, acc any) any {
+	if (pairp(ls) == nil) {
+		return acc
+	} else {
+		return xaTgxLinkStubs(alTail(ls), alCons(nth(5, alHead(ls)), acc))
+	}
+}
+
+// Collects the imported template definitions with the signature stubs of the functions they link, and the private
+// names among them: `(defs . private-set)`.
+func xaTgxImports(recs any, own any, mods any, defs any, priv any) any {
+	if (recs == nil) {
+		return alCons(reverse(defs), priv)
+	} else {
+		r := alHead(recs)
+		nm := nth(1, r)
+		_cap := xaTgxChkCapture(nm, own)
+		_fcap := xaTgxChkCaptureAll(nth(5, r), own)
+		priv1 := func() any { if alTruthy(xaTgxPrivP(nm, nth(2, r), mods)) { return xaAvlPut(nm, true, priv) }; return priv }()
+		return xaTgxImports(
+			alTail(recs),
+			own,
+			mods,
+			xaTgxLinkStubs(nth(4, r), alCons(nth(3, r), defs)),
+			xaTgxLinkPrivs(nth(4, r), own, mods, priv1),
+		)
+	}
+}
+
+// First name of a sorted list that a private set holds, or nil.
+func xaTgxFirstPriv(ks any, priv any) any {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaSbHasP(alHead(ks), priv)) {
+		return alHead(ks)
+	} else {
+		return xaTgxFirstPriv(alTail(ks), priv)
+	}
+}
+
+// Templates imported from sibling units for Pass B (`xa-tr-pass-b-x`). This unit's own code (`forms`, before the
+// templates join it) may name neither a private template nor a private linked function, exactly as module privacy
+// forbids in a whole-program build, while the instances Pass B builds from a template keep its module-qualified
+// name and so belong to the template's own module.
+func xaTgxInject(forms any, ifm any, tgen any) any {
+	if (tgen == nil) {
+		return nil
+	} else {
+		own := xaTgxDefTable(forms, nil)
+		sp := xaTgxSplitNone(tgen, nil, nil)
+		used := xaTgxSyms([]any{forms}, nil)
+		_none := xaTgxChkNone(alTail(sp), used)
+		r := xaTgxImports(alHead(sp), own, xaModIfmMods(ifm, nil), nil, nil)
+		hit := func() any { if (alTail(r) == nil) { return nil }; return xaTgxFirstPriv(xaAvlKeysStk([]any{used}, nil), alTail(r)) }()
+		if (hit == nil) {
+			return alHead(r)
+		} else {
+			panic(alCat("Module error: ", alCat(hit, " is private to the separately compiled unit that defines it")))
+		}
+	}
+}
+
+// Rewrites the definitions of a unit's linked private functions to the public `defun` head, after privacy checks
+// and module-private localization ran, so the object defines them as linkable symbols with the ordinary calling
+// convention and guards (no closed-world assumption about their callers).
+func xaTgxGlobalize(forms any, names any, acc any) any {
+	if (names == nil) {
+		return forms
+	} else if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		nm := xaTgxDefName(f)
+		return xaTgxGlobalize(
+			alTail(forms),
+			names,
+			alCons(func() any { if (alTruthy(nm) && alTruthy(xaSbHasP(nm, names))) { return alCons(alSym("defun"), alTail(f)) }; return f }(), acc),
+		)
+	}
+}
+
+// Records a unit's linked functions `(linked private)` in its globals: every one under `" ?tgx-keep"`, the roots tree
+// shaking keeps (`xa-shake-mod-opts`), and the private ones under `" ?tgx"`, which the name-addressable export table
+// leaves out (`xa-export-names-for`).
+func xaTgxMarkMod(lk any, mod any) any {
+	if (alHead(lk) == nil) {
+		return mod
+	} else {
+		return xaCmodUpd(
+			mod,
+			_globs,
+			xaSbPut(" ?tgx-keep", alHead(lk), xaSbPut(" ?tgx", nth(1, lk), xaCmodXcmglobs(mod))),
+		)
+	}
+}
+
+// The linked private functions recorded by `xa-tgx-mark-mod` (left out of the export table), or nil.
+func xaTgxMarked(mod any) any {
+	globs := xaCmodXcmglobs(mod)
+	if (globs == nil) {
+		return nil
+	} else {
+		return xaSbGetVal(" ?tgx", globs)
+	}
+}
+
+// Every linked function recorded by `xa-tgx-mark-mod`, public ones included (tree-shaking roots), or nil.
+func xaTgxKeep(mod any) any {
+	globs := xaCmodXcmglobs(mod)
+	if (globs == nil) {
+		return nil
+	} else {
+		return xaSbGetVal(" ?tgx-keep", globs)
+	}
+}
+
+// Tests whether a value is an integer in `[lo, hi)` (fixnum bounds, so the value is a fixnum).
+func xaTgxFxInP(x any, lo any, hi any) any {
+	return (numberp(x) && (f64p(x) == nil) && (x >= lo) && (x < hi))
+}
+
+// Validates one generic header entry of a published template: a bare type or effect parameter, or a constrained
+// `(a Trait ...)` list of symbols.
+func xaTgxValidTpP(x any) any {
+	return alOr(
+		(symbolp(x) && (!(x == nil))),
+		func() any {
+			return alAnd(
+				pairp(x),
+				func() any {
+					return alAnd(
+						xaProperListP(x),
+						func() any {
+							return alAnd(pairp(alTail(x)), func() any { return xaTgxAllSymsP(x) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether a proper list holds only non-nil symbols.
+func xaTgxAllSymsP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
+		return xaTgxAllSymsP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Tests every entry of a generic header tail with `xa-tgx-valid-tp-p`.
+func xaTgxValidTpsP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && alTruthy(xaTgxValidTpP(alHead(xs)))) {
+		return xaTgxValidTpsP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Validates a published name: a non-empty lowercase string outside the reserved `__xat_` namespace.
+func xaTgxValidNameP(nm any) any {
+	return (stringp(nm) &&
+		(alLen(nm) > 0) &&
+		alEqual(nm, stringDowncase(nm)) &&
+		(xaTrReservedNameP(nm) == nil))
+}
+
+// Validates the template definition of a `__xa_tgen_meta` record: a proper `def`/`def-`/`defun`/`defun-local`
+// form defining exactly `nm` under a constrained generic header, with a proper parameter list and a body.
+func xaTgxValidDefP(f any, nm any) any {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				xaProperListP(f),
+				func() any {
+					return alAnd(
+						(xaListLen(f) >= 4),
+						func() any {
+							return alAnd(
+								symbolp(alHead(f)),
+								func() any {
+									return alAnd(
+										(!(alHead(f) == nil)),
+										func() any {
+											return alAnd(
+												xaStrIn(stringDowncase(alStr(alHead(f))), "def", "def-", "defun", "defun-local"),
+												func() any {
+													return alAnd(
+														pairp(nth(1, f)),
+														func() any {
+															return alAnd(
+																xaProperListP(nth(1, f)),
+																func() any {
+																	return alAnd(
+																		symbolp(alHead(nth(1, f))),
+																		func() any {
+																			return alAnd(
+																				(!(alHead(nth(1, f)) == nil)),
+																				func() any {
+																					return alAnd(
+																						alEqual(stringDowncase(alStr(alHead(nth(1, f)))), nm),
+																						func() any {
+																							return alAnd(
+																								xaTgxValidTpsP(alTail(nth(1, f))),
+																								func() any {
+																									return alAnd(
+																										xaTrCparamHdrP(nth(1, f)),
+																										func() any {
+																											return alAnd(xaProperListP(nth(2, f)), func() any { return xaTgxHasBodyP(alTail(alTail(alTail(f)))) })
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether a body follows a definition's parameters, an optional `-> <ret>` and an optional capability spec,
+// mirroring the linker's `xal-tgen-has-body-p`.
+func xaTgxHasBodyP(xs any) any {
+	r1 := func() any { if (pairp(xs) && alEqual(alHead(xs), alSym("->")) && pairp(alTail(xs))) { return alTail(alTail(xs)) }; return xs }()
+	r2 := func() any { if (pairp(r1) && pairp(alTail(r1)) && alTruthy(xaTgxCapSpecP(alHead(r1)))) { return alTail(r1) }; return r1 }()
+	return pairp(r2)
+}
+
+// Validates a template's link list: `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` entries naming functions of the
+// template's own module (a top-level template may link only public top-level functions), with an in-range arity,
+// a unique mask of at most 60 parameter bits, a capability mask of defined bits (0..9) and a body-less `defun` stub
+// of exactly that name and arity.
+func xaTgxValidLinksP(ls any, mod any) any {
+	if (ls == nil) {
+		return true
+	} else if (pairp(ls) == nil) {
+		return nil
+	} else {
+		e := alHead(ls)
+		return alAnd(
+			pairp(e),
+			func() any {
+				return alAnd(
+					xaProperListP(e),
+					func() any {
+						return alAnd(
+							alEqual(xaListLen(e), 6),
+							func() any {
+								return alAnd(
+									xaTgxValidNameP(nth(0, e)),
+									func() any {
+										return alAnd(
+											alEqual(xaTrNameMod(nth(0, e)), mod),
+											func() any {
+												return alAnd(
+													xaTgxFxInP(nth(1, e), 0, 4096),
+													func() any {
+														return alAnd(
+															numberp(nth(2, e)),
+															func() any {
+																return alAnd(
+																	(f64p(nth(2, e)) == nil),
+																	func() any {
+																		return alAnd(
+																			xaFixnumFits(nth(2, e)),
+																			func() any {
+																				return alAnd(
+																					(nth(2, e) >= 0),
+																					func() any {
+																						return alAnd(
+																							xaTgxFxInP(nth(3, e), 0, 1024),
+																							func() any {
+																								return alAnd(
+																									((nth(4, e) == nil) || alEqual(nth(4, e), true)),
+																									func() any {
+																										return alAnd(
+																											((!(mod == nil)) || alEqual(nth(4, e), true)),
+																											func() any {
+																												return alAnd(
+																													xaTgxValidStubP(nth(5, e), nth(0, e), nth(1, e)),
+																													func() any {
+																														return xaTgxValidLinksP(alTail(ls), mod)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Validates a link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` (a
+// plain or generic header without trait constraints) with `ar` parameters and no `&rest` tail.
+// Validates the tail of a signature stub after its parameter list: an optional `-> <ret>`, an optional capability
+// spec (a `!cap` symbol or a proper list of them), then the `nil` body and nothing else.
+func xaTgxValidStubTailP(xs any) any {
+	r1 := func() any { if (pairp(xs) && alEqual(alHead(xs), alSym("->")) && pairp(alTail(xs))) { return alTail(alTail(xs)) }; return xs }()
+	r2 := func() any { if (pairp(r1) && pairp(alTail(r1)) && alTruthy(xaTgxCapSpecP(alHead(r1)))) { return alTail(r1) }; return r1 }()
+	return (pairp(r2) && (alHead(r2) == nil) && (alTail(r2) == nil))
+}
+
+// A capability spec: a `!cap` symbol or a non-empty proper list of them.
+func xaTgxCapSpecP(x any) any {
+	return alOr(
+		xaSymBangP(x),
+		func() any {
+			return alAnd(
+				pairp(x),
+				func() any {
+					return alAnd(xaProperListP(x), func() any { return xaTgxAllBangP(x) })
+				},
+			)
+		},
+	)
+}
+
+// Tests whether a proper list holds only `!`-prefixed symbols.
+func xaTgxAllBangP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if alTruthy(xaSymBangP(alHead(xs))) {
+		return xaTgxAllBangP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+func xaTgxValidStubP(st any, nm any, ar any) any {
+	return alAnd(
+		pairp(st),
+		func() any {
+			return alAnd(
+				xaProperListP(st),
+				func() any {
+					return alAnd(
+						symbolp(alHead(st)),
+						func() any {
+							return alAnd(
+								alEqual(alHead(st), alSym("defun")),
+								func() any {
+									return alAnd(
+										(xaListLen(st) >= 4),
+										func() any {
+											return alAnd(
+												xaTgxValidStubTailP(alTail(alTail(alTail(st)))),
+												func() any {
+													return alAnd(
+														func() any {
+															hdr := nth(1, st)
+															return alOr(
+																(symbolp(hdr) && (!(hdr == nil)) && alEqual(stringDowncase(alStr(hdr)), nm)),
+																func() any {
+																	return alAnd(
+																		pairp(hdr),
+																		func() any {
+																			return alAnd(
+																				xaProperListP(hdr),
+																				func() any {
+																					return alAnd(
+																						symbolp(alHead(hdr)),
+																						func() any {
+																							return alAnd(
+																								(!(alHead(hdr) == nil)),
+																								func() any {
+																									return alAnd(
+																										alEqual(stringDowncase(alStr(alHead(hdr))), nm),
+																										func() any {
+																											return xaTgxAllSymsP(alTail(hdr))
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														}(),
+														func() any {
+															return alAnd(
+																xaProperListP(nth(2, st)),
+																func() any {
+																	return ((xaRestMarkerIdx(nth(2, st), 0) < 0) && alEqual(xaXifParamCount(nth(2, st), 0), ar))
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Validates a sibling's `__xa_tgen_meta` record before it may join this unit's Pass B, mirroring
+// `xal-tgen-valid-p` in `tools/xao_linker/xa_xao_build.aln`, so both ends accept the same records.
+func xaTgxValidMetaP(m any) any {
+	return alAnd(
+		pairp(m),
+		func() any {
+			return alAnd(
+				xaProperListP(m),
+				func() any {
+					return alAnd(
+						alEqual(xaListLen(m), 6),
+						func() any {
+							return alAnd(
+								symbolp(alHead(m)),
+								func() any {
+									return alAnd(
+										alEqual(stringDowncase(alStr(alHead(m))), "__xa_tgen_meta"),
+										func() any {
+											return alAnd(
+												xaTgxValidNameP(nth(1, m)),
+												func() any {
+													return alAnd(
+														((nth(2, m) == nil) || alEqual(nth(2, m), true)),
+														func() any {
+															return alAnd(
+																xaTgxValidDefP(nth(3, m), nth(1, m)),
+																func() any {
+																	return alAnd(
+																		xaTgxValidLinksP(nth(4, m), xaTrNameMod(nth(1, m))),
+																		func() any {
+																			return xaTgxValidFreesP(nth(5, m))
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Validates a template's free-reference list: a proper list of non-empty lowercase names outside `__xat_`.
+func xaTgxValidFreesP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && alTruthy(xaTgxValidNameP(alHead(xs)))) {
+		return xaTgxValidFreesP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Drops every name an AVL set holds from a list, keeping order.
+func xaTgxDropNames(names any, set any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaSbHasP(alHead(names), set)) {
+		return xaTgxDropNames(alTail(names), set, acc)
+	} else {
+		return xaTgxDropNames(alTail(names), set, alCons(alHead(names), acc))
+	}
+}
+
+// Check-copy stubs for the imported templates this unit's own template check copies call. A check copy rewrites a
+// call of another template to that template's `<fn>__xat__chk` copy (`xa-tr-rw-generic`), which an imported
+// template never gets here (its defining unit checked it), so each one named is declared as a never-called
+// `defun-local` with the template's abstract header, parameters, return type and capability spec, enough for the
+// caller's check copy to typecheck and capability-check against.
+func xaTgxChkStubs(out any, extra any, ctx any) any {
+	used := xaTgxSyms([]any{out}, nil)
+	return xaTgxChkStubsLoop(extra, used, ctx, nil)
+}
+
+// Builds one stub per imported template definition whose check-copy name `used` holds.
+func xaTgxChkStubsLoop(defs any, used any, ctx any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		nm := xaTgxDefName(alHead(defs))
+		hit := func() any { if ((nm == nil) || (xaTgxTmplP(alHead(defs)) == nil)) { return nil }; return xaAvlGet(alCat("g:", nm), ctx) }()
+		return xaTgxChkStubsLoop(
+			alTail(defs),
+			used,
+			ctx,
+			func() any { if (alTruthy(hit) && alTruthy(xaSbHasP(xaTrChkName(nm), used))) { return alCons(xaTgxChkStub(nm, alTail(hit)), acc) }; return acc }(),
+		)
+	}
+}
+
+// The check-copy stub of one imported template from its Pass B signature record `g`.
+func xaTgxChkStub(nm any, g any) any {
+	hps := xaAppendFast(xaTrSyms(nth(10, g), nil), xaTrEffSyms(nth(11, g), nil))
+	nhdr := alCons(alSym(xaTrChkName(nm)), hps)
+	body := []any{[]any{alSym("error"), "unreachable: cross-unit template check stub"}}
+	tail := func() any { if alTruthy(nth(5, g)) { return alCons(nth(6, g), body) }; return body }()
+	full := func() any { if alTruthy(nth(3, g)) { return alCons(alSym("->"), alCons(alHead(xaTrSplitRet(nth(4, g))), tail)) }; return tail }()
+	return alCons(alSym("defun-local"), alCons(nhdr, alCons(nth(2, g), full)))
+}
+
+// Interface items of a unit compile extended with one `(xif-sig "<fn>" <arity> <stub>)` item per function the link
+// lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
+// return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
+func xaTgxExtItems(items any) any {
+	recs := xaTgxPickItems(items, nil)
+	if (recs == nil) {
+		return items
+	} else {
+		return xaAppendFast(items, xaTgxLinkSigItems(recs, xaTgxSigNames(items, nil), nil))
+	}
+}
+
+// Names the `xif-sig` items of an item list declare, as an AVL set.
+func xaTgxSigNames(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else if (alTruthy(xaXifItemKindP(alHead(items), "xif-sig")) && stringp(nth(1, alHead(items)))) {
+		return xaTgxSigNames(alTail(items), xaAvlPut(stringDowncase(nth(1, alHead(items))), true, acc))
+	} else {
+		return xaTgxSigNames(alTail(items), acc)
+	}
+}
+
+// Builds the `xif-sig` items of the link lists of a record list, skipping names `seen` already holds.
+func xaTgxLinkSigItems(recs any, seen any, acc any) any {
+	if (recs == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaTgxNoneP(alHead(recs))) {
+		return xaTgxLinkSigItems(alTail(recs), seen, acc)
+	} else {
+		r := xaTgxLinkSigOne(nth(4, alHead(recs)), seen, acc)
+		return xaTgxLinkSigItems(alTail(recs), alHead(r), alTail(r))
+	}
+}
+
+// Adds one link list's `xif-sig` items: `(seen . acc)`.
+func xaTgxLinkSigOne(ls any, seen any, acc any) any {
+	if (pairp(ls) == nil) {
+		return alCons(seen, acc)
+	} else if alTruthy(xaSbHasP(nth(0, alHead(ls)), seen)) {
+		return xaTgxLinkSigOne(alTail(ls), seen, acc)
+	} else {
+		return xaTgxLinkSigOne(
+			alTail(ls),
+			xaAvlPut(nth(0, alHead(ls)), true, seen),
+			alCons([]any{alSym("xif-sig"), nth(0, alHead(ls)), nth(1, alHead(ls)), nth(5, alHead(ls))}, acc),
+		)
 	}
 }
 

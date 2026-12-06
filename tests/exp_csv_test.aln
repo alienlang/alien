@@ -240,6 +240,18 @@
       ((not (err-has (csv/csv-parse-opts (repeat-csv-fixture "x" 1048577) o) "max-field-bytes")) "FAIL: hard field cap")
       (t "CSV_CAPS_OK"))))
 
+;; Covers direct strbuf table serialization preserving any caller prefix.
+(def- finish-append-tests ((o csv/CsvOpts)) -> bool
+  (match (csv/csv-parse-records "a,b\n1,\"x,y\"\n2,\"q\"\"r\"\n")
+    ((res/Err _) nil)
+    ((res/Ok tbl)
+     (let* (((sb0 !strbuf) (strbuf-new 64))
+            ((sb !strbuf) (strbuf-push-str! sb0 "HDR\n"))
+            (r1 (csv/csv-format-table-finish tbl o sb))
+            (r2 (csv/csv-format-table tbl)))
+       (and (res/ok-p r1) (res/ok-p r2)
+            (equal (res/result-unwrap-or r1 "") (cat "HDR\n" (res/result-unwrap-or r2 ""))))))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -250,4 +262,5 @@
       ((not (format-tests o)) "FAIL: formatter")
       ((not (table-tests)) "FAIL: table queries")
       ((not (numeric-tests)) "FAIL: numeric boundaries")
+      ((not (finish-append-tests o)) "FAIL: csv-format-table-finish")
       (t "ALL_TESTS_PASSED"))))

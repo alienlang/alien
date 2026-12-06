@@ -1943,7 +1943,13 @@ export function xaXaoChkIfitems(xs: unknown): unknown {
                                 (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null),
                                 () => al_or(
                                   (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null),
-                                  () => (al_truthy(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta")) ? xaTrValidMetaP(m) : null)
+                                  () => al_or(
+                                    (al_truthy(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta")) ? xaTrValidMetaP(m) : null),
+                                    () => al_or(
+                                      (al_equal(mh, "__xa_tgen_meta") ? xaTgxValidMetaP(m) : null),
+                                      () => (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null)
+                                    )
+                                  )
                                 )
                               )
                             )
@@ -2210,7 +2216,7 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
   );
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
-  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
+  const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
   const mod1 = xaRstlLowerCmod(
     (
       (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
@@ -2234,7 +2240,7 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
       : cons(cons("xa-std-proper-list-p", 1n), extalist)
   );
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
-  const mvRetMap = xaXaoA64MvRetMap(ifitems, aliasMetas, new Map());
+  const mvRetMap = xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, new Map());
   const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());
   const fnLblMapExt = xaXaoA64ExtLblsLoop(extalist1, localSet, new Map());
   const topFn = xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, ("xa_top_" + objid), 0n);

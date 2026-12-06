@@ -1911,6 +1911,14 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word((237036544n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
     }
+    case sym("v-cmgt"):
+    {
+      return xaBeA64Dproc2Word((236991488n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
+    }
+    case sym("v-fcmgt"):
+    {
+      return xaBeA64Dproc2Word((782296064n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
+    }
     case sym("v-orr"):
     {
       return xaBeA64Dproc2Word((245373952n | (() => {
@@ -2103,6 +2111,42 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("fmsub-s"):
     {
       return xaBeA64Dproc3Word(520126464n, a1, a2, a3, a4);
+    }
+    case sym("crc32cb"):
+    {
+      return xaBeA64Dproc2Word(448811008n, a1, a2, a3);
+    }
+    case sym("crc32ch"):
+    {
+      return xaBeA64Dproc2Word(448812032n, a1, a2, a3);
+    }
+    case sym("crc32cw"):
+    {
+      return xaBeA64Dproc2Word(448813056n, a1, a2, a3);
+    }
+    case sym("crc32cx"):
+    {
+      return xaBeA64Dproc2Word(2596297728n, a1, a2, a3);
+    }
+    case sym("v-rev32"):
+    {
+      return xaBeA64Dproc2Word(1847592960n, a1, a2, 0n);
+    }
+    case sym("v-sha256h"):
+    {
+      return xaBeA64Dproc2Word(1577074688n, a1, a2, a3);
+    }
+    case sym("v-sha256h2"):
+    {
+      return xaBeA64Dproc2Word(1577078784n, a1, a2, a3);
+    }
+    case sym("v-sha256su0"):
+    {
+      return xaBeA64Dproc2Word(1579689984n, a1, a2, 0n);
+    }
+    case sym("v-sha256su1"):
+    {
+      return xaBeA64Dproc2Word(1577082880n, a1, a2, a3);
     }
     default:
     {

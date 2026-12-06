@@ -819,6 +819,14 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
             "compile",
             ("--acr on " + opts.get("target") + " does not support --strict-types or --no-typecheck")
         )
+    elif (al_truthy(xac_acr_obj_target_p(opts)) and
+        (al_truthy(opts.get("check-contracts")) or
+            al_truthy(opts.get("debug-info")) or
+            ((not (opts.get("caps") is None)) and (not al_equal(opts.get("caps"), "all"))))):
+        return cons(
+            "compile",
+            ("--acr on " + al_or(opts.get("target"), lambda: "x86-64-linux") + " does not support --caps (other than all), --check-contracts or -g")
+        )
     elif ((not al_truthy(xac_acr_obj_target_p(opts))) and (not al_truthy(xac_elf_exe_target_p(opts)))):
         return cons(
             "compile",
@@ -855,13 +863,6 @@ def xac_acr_conflict_err(opts: XacOpts) -> Any:
         (not (opts.get("setup-git-diff") is None)) or
         al_truthy(opts.get("reader-self-test"))):
         return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
-    elif ((not (opts.get("caps") is None)) and (not al_equal(opts.get("caps"), "all"))):
-        return cons(
-            "compile",
-            ("--acr does not support --caps " + opts.get("caps") + " (ACR builds are not capability-restricted; omit --caps or use --caps all)")
-        )
-    elif al_truthy(opts.get("check-contracts")):
-        return cons("compile", "--acr does not support --check-contracts")
     elif (not (opts.get("trace") is None)):
         return cons("compile", "--acr does not support --trace")
     elif al_truthy(opts.get("profile")):

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -673,7 +673,7 @@ def xa_air_l_uniq_sym_base(e, env, st):
 def xa_air_l_uniq_fresh_base(bn, argc):
     if (al_num_eq(argc, 1) and al_equal(bn, "strbuf-new")):
         return "strbuf"
-    elif al_equal(bn, "vec"):
+    elif (al_equal(bn, "vec") or (al_num_eq(argc, 2) and al_equal(bn, "vec-make"))):
         return "vec"
     elif ((al_equal(bn, "make-map") or al_equal(bn, "map")) and al_num_eq(argc, 0)):
         return "map"
@@ -774,8 +774,47 @@ def xa_air_l_uniq_expr_base(e, env, st):
                 return fp
             elif (ui >= 0):
                 return xa_air_l_uniq_expr_base(nth(ui, args), env, st)
+            elif al_truthy(xa_air_l_apply_vec_p(bn, args, env, st)):
+                return "vec"
             else:
                 return None
+
+# `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
+# shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
+def xa_air_l_apply_vec_p(bn, args, env, st):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            lambda fnm:
+                                (
+                                    al_equal(fnm, "__xa_b_vec") or
+                                    (
+                                        al_equal(fnm, "vec") and
+                                        (
+                                            al_bool((not al_truthy(xa_sb_has_p(fnm, env)))) and
+                                            al_bool((not al_truthy(xa_sb_has_p(fnm, xa_air_l_st_fnsigs(st)))))
+                                        )
+                                    )
+                                )
+                        )(symbol_to_string(head(args)))
+                        if (not (head(args) is None))
+                        else None
+                    )
+                    if symbolp(head(args))
+                    else None
+                )
+                if pairp(tail(args))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+        if al_equal(bn, "apply")
+        else None
+    )
 
 # Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
 # uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.

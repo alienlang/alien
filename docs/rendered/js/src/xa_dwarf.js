@@ -774,13 +774,16 @@ function xaDwLineKey(name) {
 }
 
 /**
- * CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
- * the trampoline continuation labels entered inside an established rbp frame, else 0.
+ * CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+ * entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+ * frame, else 0.
  */
 function xaDwSeedKind(lbls) {
   if ((lbls === null)) {
     return 0n;
-  } else if (al_equal(head(lbls), "_start")) {
+  } else if ((al_equal(head(lbls), "_start") ||
+    al_equal(head(lbls), "rt_acr_ctx_trampoline") ||
+    al_equal(head(lbls), "rt_acr_a64_ctx_trampoline"))) {
     return 2n;
   } else if ((al_equal(head(lbls), "rt_tail_guard_ret") || al_equal(head(lbls), "rt_try_catch"))) {
     return 1n;
