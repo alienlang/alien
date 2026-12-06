@@ -1087,6 +1087,43 @@ def lora_train_step_bang(sess, cfg, lora_cfg, rt_base, ad_ks, adapters, opt_stat
     return [loss_val, ad1, opt1]
 ```
 
+### GGUF `Q8_0` / `Q4_0` Llama Inference (Head-to-Head with llama.cpp)
+
+Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quantized weights:
+
+- **Formats and numerics (`ext/ml/rt_qdecode.h`)**: `ggml_q8_0` and `ggml_q4_0` weights are GGUF blocks of 32 along K with an fp16 scale (`w = d * q`, Q4 nibbles offset by 8). `QGEMM ggml_q8_0|ggml_q4_0` quantizes each activation row to Q8_0 blocks exactly like llama.cpp's x86 path, computes exact int32 block dot products (AVX-512 VNNI `vpdpbusd`, an AVX2 tier, or scalar), and sums `isum * (d_w * d_a)` per block in order. The AVX-512 VNNI tier (AVX-512F + VNNI, no BW/DQ needed), the AVX2 tier and the scalar tier, every thread count and every M are bit-identical ([`tests/ml/m14_qdecode_ggml_test.aln`](../tests/ml/m14_qdecode_ggml_test.aln) checks them against a pure-Alien reference; [`tests/ml/m14_qdecode_isa_subset_test.aln`](../tests/ml/m14_qdecode_isa_subset_test.aln) runs five ISA-subset daemon builds plus GCC and Clang builds with `-ffp-contract=fast`, which the header's pragmas keep bit-identical). Blocks whose fp16 scale rounds to zero quantize to exactly zero on every tier, scales that would be fp16 infinities and NaN / Inf inputs are rejected without raising FP exceptions, and [`tests/ml/m14_qdecode_hardening_test.aln`](../tests/ml/m14_qdecode_hardening_test.aln) checks those cases, extents near `INT64_MAX`, and the session-owned QGEMM scratch under ASan, UBSan, LeakSanitizer and FP traps, plus hostile GGUF headers (50,000 seeded mutations).
+- **Loader (`lib/exp/ml/gguf.aln`)**: `gguf-open-rt` parses the header through the daemon's `FILE_READ`, and `gguf-load-llama!` streams tensors straight from the file into daemon slots: `Q8_0` / `Q4_0` stay quantized (including a tied embedding, gathered with `QGATHER`), `F32` / `F16` / `BF16` become f32, llama.cpp's Q/K RoPE row permutation is undone at pack time, and Llama 3 `rope_freqs.weight` scales the RoPE frequencies.
+- **Generation (`lib/exp/ml/static_gen.aln`)**: `static-gen-init!` captures a static decode plan, `static-gen-prefill!` runs the prompt as one ragged batch, and `static-gen-generate!` decodes inside the daemon with `PLAN_DECODE_GREEDY` (no client round trip between tokens).
+
+```lisp
+(import exp.ml.gguf :as gg)
+(import exp.ml.static_gen :as sg)
+;; sess is a CPU rt/RtSession; ids are the prompt's token ids (BOS first).
+(let* ((g (cdr (gg/gguf-open-rt sess "llama32-1b-q4_0.gguf")))
+       (mw (cdr (gg/gguf-load-llama! sess g)))
+       (gen (cdr (sg/static-gen-init! sess mw 512 16)))
+       (r (sg/static-gen-generate! gen ids 64)))   ; (ok . (tokens prefill-ns decode-ns))
+  (car (cdr r)))
+```
+
+[`bench/ml/bench_qdecode_llamacpp.aln`](../bench/ml/bench_qdecode_llamacpp.aln) measures both engines on the same GGUF files and the same CPU list, alternating them rep by rep, and checks greedy token agreement (free-running and teacher-forced, where any disagreement must be a near-tie of both engines' logits). Llama-3.2-1B-Instruct, `llama-quantize --pure` files (every 2-D tensor in the named format), prefill = 128-token batch, decode = 128 greedy tokens, medians of 5 interleaved reps on the 16 most idle CPUs of a shared 192-vCPU AMD EPYC Genoa host (1-minute load 39 to 59 during the run). RSS is the Alien daemon's peak resident set and llama-bench's maximum RSS; Q4_0 needs about half of llama.cpp's memory because Alien reads tensors into packed buffers instead of mapping the whole file. Greedy decoding of "The capital of France is" agrees on 32 of 32 tokens for Q4_0; for Q8_0 the engines agree teacher-forced on 30 of 32 steps, and both disagreements are near-ties (llama.cpp's top-2 logit gap 0.071 and 0.014, Alien's margin 0.011 and 0.030), the size of the shift that changing only Alien's KV page size causes:
+
+| Weights | Threads | Alien decode tok/s | llama.cpp decode tok/s | Decode | Alien prefill tok/s | llama.cpp prefill tok/s | Prefill | Alien RSS MiB | llama.cpp RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q8_0 | 1 | 26.2 | 17.5 | 1.50x | 210 | 49.2 | 4.27x | 1,335 | 1,353 |
+| Q8_0 | 8 | 104.7 | 89.4 | 1.17x | 1,119 | 354 | 3.16x | 1,330 | 1,349 |
+| Q8_0 | 16 | 130.0 | 114.9 | 1.13x | 2,012 | 653 | 3.08x | 1,330 | 1,346 |
+| Q4_0 | 1 | 42.8 | 30.1 | 1.42x | 219 | 104 | 2.11x | 740 | 1,419 |
+| Q4_0 | 8 | 157.7 | 134.1 | 1.18x | 1,236 | 639 | 1.93x | 736 | 1,419 |
+| Q4_0 | 16 | 192.9 | 178.8 | 1.08x | 2,170 | 1,117 | 1.94x | 736 | 1,419 |
+
+Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json). Reproduce (weights and llama.cpp are downloaded and built outside the repository):
+
+```bash
+./bench/ml/bench_qdecode_llamacpp.aln --model /m/llama32-1b-q8_0.gguf,/m/llama32-1b-q4_0.gguf \
+  --llama-cpp /path/to/llama.cpp --threads 1,8,16 --prompt-len 128 --gen 128 --reps 5 --json /tmp/qd.json
+```
+
 ---
 
 ## Certifying Triton-Like Tile GPU DSL (`exp.ml.triton` / `deftile`)

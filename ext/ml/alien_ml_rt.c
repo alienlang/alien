@@ -8,6 +8,7 @@
 #include "rt_neon_ops.h"
 #include "rt_metal_ops.h"
 #include "rt_metal_dispatch.h"
+#include "rt_qdecode.h"
 #include "rt_ops.h"
 #include "rt_gemm.h"
 /* CR1-W3 begin */
@@ -844,6 +845,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_tbe_scratch_free(st);
     /* CR1-W2 end */
     rt_qgemm_scratch_free(st);
+    rt_qd_scratch_free(st);
     rt_hstu_scratch_free(st);
     /* CR1-W4 begin */
     rt_ann_release_all();
@@ -1754,6 +1756,71 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_dispatch_qgemm(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hqw),
                                  rt_lookup_handle(st, hsc), m, n, k, out_h, errcode, errbuf, errsz);
     }
+    /* GGML block formats (rt_qdecode.h): QD_PACK_W / QD_PACK_S <fmt> <raw> <n> <k> <heads>. */
+    if (strcmp(verb, "QD_PACK_W") == 0 || strcmp(verb, "QD_PACK_S") == 0) {
+        if (ntoks != 6) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "%s expects 5 args", verb);
+            return false;
+        }
+        uint64_t hr = 0;
+        int64_t n = 0, k = 0, heads = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hr, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[3], &n) || !rt_parse_i64(toks[4], &k) || !rt_parse_i64(toks[5], &heads)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad %s dims", verb);
+            return false;
+        }
+        return rt_qd_op_pack(st, verb[8] == 'W', toks[1], rt_lookup_handle(st, hr), n, k, heads,
+                             out_h, errcode, errbuf, errsz);
+    }
+    /* FILE_READ <path> <offset> <dtype> <numel>: tensor bytes straight from a regular file. */
+    if (strcmp(verb, "FILE_READ") == 0) {
+        int64_t off = 0, numel = 0;
+        if (ntoks != 5 || !rt_parse_i64(toks[2], &off) || !rt_parse_i64(toks[4], &numel)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "FILE_READ expects <path> <offset> <dtype> <numel>");
+            return false;
+        }
+        return rt_qd_op_file_read(st, toks[1], off, toks[3], numel, out_h, errcode, errbuf, errsz);
+    }
+    /* QD_QUANTIZE <fmt> <src f32> <n> <k>: llama.cpp-reference GGUF blocks of f32 rows. */
+    if (strcmp(verb, "QD_QUANTIZE") == 0) {
+        if (ntoks != 5) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "QD_QUANTIZE expects 4 args");
+            return false;
+        }
+        uint64_t hs = 0;
+        int64_t n = 0, k = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[3], &n) || !rt_parse_i64(toks[4], &k)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QD_QUANTIZE dims");
+            return false;
+        }
+        return rt_qd_op_quantize(st, toks[1], rt_lookup_handle(st, hs), n, k, out_h, errcode, errbuf, errsz);
+    }
+    /* QGATHER <fmt> <qw> <sc> <ids> <rows> <cols>: dequantized rows of a packed GGML table. */
+    if (strcmp(verb, "QGATHER") == 0) {
+        if (ntoks != 7) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "QGATHER expects 6 args");
+            return false;
+        }
+        uint64_t hw = 0, hs = 0, hi = 0;
+        int64_t rows = 0, cols = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hs, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[5], &rows) || !rt_parse_i64(toks[6], &cols)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QGATHER dims");
+            return false;
+        }
+        return rt_qd_op_gather(st, toks[1], rt_lookup_handle(st, hw), rt_lookup_handle(st, hs),
+                               rt_lookup_handle(st, hi), rows, cols, out_h, errcode, errbuf, errsz);
+    }
     if (strcmp(verb, "PAGED_ATTN") == 0) {
         if (ntoks != 13) {
             strcpy(errcode, "BAD_ARGS");
@@ -2403,7 +2470,7 @@ static bool is_compute_verb(const char *v) {
                    strcmp(v, "EW_TERNARY") == 0 || strcmp(v, "EMBEDDING_BAG") == 0 ||
                    strcmp(v, "EMBEDDING_BAG_BWD") == 0 || strcmp(v, "EW_CHAIN") == 0;
         case 'F':
-            return strcmp(v, "FILL") == 0;
+            return strcmp(v, "FILL") == 0 || strcmp(v, "FILE_READ") == 0;
         case 'G':
             return strcmp(v, "GEMM") == 0 || strcmp(v, "GEMM_EPI") == 0 ||
                    strcmp(v, "GEMV_ROWS") == 0 || strcmp(v, "GATHER") == 0;
@@ -2421,7 +2488,9 @@ static bool is_compute_verb(const char *v) {
             return strcmp(v, "PAGED_ATTN") == 0 || strcmp(v, "PADDED_TO_JAGGED") == 0;
         case 'Q':
             return strcmp(v, "QGEMM") == 0 || strcmp(v, "QUANT_PACK_W") == 0 ||
-                   strcmp(v, "QUANT_PACK_S") == 0 || fp_verb(v);
+                   strcmp(v, "QUANT_PACK_S") == 0 || strcmp(v, "QD_PACK_W") == 0 ||
+                   strcmp(v, "QD_PACK_S") == 0 || strcmp(v, "QGATHER") == 0 ||
+                   strcmp(v, "QD_QUANTIZE") == 0 || fp_verb(v);
         case 'R':
             return strcmp(v, "REDUCE_AXIS") == 0 ||
                    strcmp(v, "ROWWISE_ADAGRAD_STATE") == 0 ||
@@ -3124,6 +3193,7 @@ static bool rt_parse_header3(char *line, char **t0, char **t1, char **t2, char *
 }
 
 #include "rt_plan.h"
+#include "rt_qdecode_loop.h"
 #include "rt_parquet_ops.h"
 
 _Static_assert((RT_PLAN_MAX_IO + 63) / 64 <= RT_PLAN_MMAP_MAX_IO_WORDS,
@@ -3340,6 +3410,17 @@ static bool handle_line(RtState *st, int fd, char *line) {
                     return true;
                 }
                 handle_plan_run(st, fd, req_id, ptoks, 3 + nr);
+                return true;
+            }
+            if (strcmp(verb, "PLAN_DECODE_GREEDY") == 0) {
+                static char *gtoks[RT_PLAN_MAX_IO * 2 + 16];
+                gtoks[0] = t0; gtoks[1] = t1; gtoks[2] = t2;
+                int nr = split_ws(rest, gtoks + 3, RT_PLAN_MAX_IO * 2 + 13);
+                if (nr < 0) {
+                    send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_DECODE_GREEDY too many tokens");
+                    return true;
+                }
+                rt_qd_plan_decode_greedy(st, fd, req_id, gtoks, 3 + nr);
                 return true;
             }
             if (strcmp(verb, "PLAN_CREATE_INLINE") == 0) {

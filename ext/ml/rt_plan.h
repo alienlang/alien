@@ -59,8 +59,9 @@ typedef enum {
     POP_PAGED_ATTN_APPEND,
     /* CR3-W1 begin */
     POP_ALLOC,
-    POP_TOPK_F32
+    POP_TOPK_F32,
     /* CR3-W1 end */
+    POP_QGATHER
 } RtPlanOpKind;
 
 typedef enum {
@@ -601,7 +602,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
             || (k == POP_QGEMM && !rt_is_fp8(op->sub_op)) ||
             k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
             /* CR1-W3 end */
-            || k == POP_CPU_FUSED || k == POP_PAGED_ATTN_APPEND) return false;
+            || k == POP_CPU_FUSED || k == POP_PAGED_ATTN_APPEND || k == POP_QGATHER) return false;
         /* The in-place TBE backward replays against its weight / accumulator buffers, so they
          * must be plan handles or registers: a plan input is copied into a capture-private
          * buffer and the update would never reach the caller's tensor. Stochastic rounding
@@ -1145,6 +1146,20 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             return false;
         }
         op->kind = POP_GATHER;
+        return true;
+    }
+    /* Dequantizing row gather from a packed GGML table (rt_qdecode.h). */
+    if (strcmp(v, "QGATHER") == 0) {
+        if (ntoks != 7 || strlen(toks[1]) >= sizeof(op->sub_op) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_parse_i64(toks[5], &op->dims[0]) || !rt_parse_i64(toks[6], &op->dims[1])) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan QGATHER");
+            return false;
+        }
+        op->kind = POP_QGATHER;
+        strcpy(op->sub_op, toks[1]);
         return true;
     }
     if (strcmp(v, "SCATTER_ADD") == 0) {
@@ -2363,6 +2378,14 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
 
             if (!stbl || !sidx) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_gather(st, stbl, sidx, op->dims[0], op->dims[1], out_h, errcode, errbuf, errsz);
+        }
+        case POP_QGATHER: {
+            RtSlot *sqw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *ssc = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sidx = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+
+            if (!sqw || !ssc || !sidx) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
+            return rt_qd_op_gather(st, op->sub_op, sqw, ssc, sidx, op->dims[0], op->dims[1], out_h, errcode, errbuf, errsz);
         }
         case POP_SCATTER_ADD: {
             RtSlot *sidx = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
