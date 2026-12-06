@@ -476,6 +476,7 @@
     (data "acr_d_msg_not_pid" "string" "Expected pid\n")
     (data "acr_d_msg_sched_err" "string" "ACR scheduler initialization error\n")
     (data "acr_d_msg_spawn_err" "string" "ACR actor spawn error\n")
+    (data "acr_d_spawn_list" "string" "spawn: expected proper list, got ")
     (data "acr_d_msg_max_live" "string" "ACR max live actors limit exceeded\n")
     (data "acr_d_msg_cap_err" "string" "ACR actor capture copy error\n")
     (data "acr_d_msg_net_err" "string" "Remote actor send is not supported in ACR mode\n")
@@ -1134,6 +1135,13 @@
         (progn (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err")) (ret (nil))))
       (if (!= (and (val->i64 fn) 7) 4)
         (progn (call-void "rt_err_notfn") (ret (nil))))
+      ;; The argument list must be a proper list, as rt_b_spawn and alien-eval check: otherwise the caller gets a pid
+      ;; and the child dies applying it. Reports the type of the improper tail like apply.
+      (let ((cur i64 (val->i64 args)))
+        (while (== (and cur 7) 1)
+          (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
+        (if (!= cur 7)
+          (progn (call-void "rt_err_expects" (data "acr_d_spawn_list") cur) (ret (nil)))))
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0)
         (call-void "rt_acr_ensure_sched"))
       (let* ((fn_keep val fn)
