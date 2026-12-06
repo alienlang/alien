@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 240" width="390" height="240" role="img" aria-label="AlienDW: String Filter &amp; Group (Q5)">
+  <title>AlienDW: String Filter &amp; Group (Q5)</title>
+  <desc>1M-row string filter and group-by at 1 thread.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="236.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">AlienDW: String Filter &amp; Group (Q5)</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#57606a">T=1 single thread · Lower is better</text>
+  <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienDW</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">2.87 ms</text>
+  <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="63.5" width="8.8" height="9.5" rx="3" fill="#0f766e"/>
+  <text x="16.0" y="86.0" font-size="10.6" font-weight="600" fill="#57606a">DuckDB</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">16.30 ms</text>
+  <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="91.5" width="49.8" height="9.5" rx="3" fill="#0284c7"/>
+  <text x="16.0" y="114.0" font-size="10.6" font-weight="600" fill="#57606a">Polars</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">31.06 ms</text>
+  <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="119.5" width="95.0" height="9.5" rx="3" fill="#b45309"/>
+  <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#57606a">DataFusion</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">9.77 ms</text>
+  <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="147.5" width="29.9" height="9.5" rx="3" fill="#4f46e5"/>
+  <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#57606a">SQLite</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">115.80 ms</text>
+  <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#475569"/>
+  <rect x="16.0" y="208.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">3.40x faster vs DataFusion · 5.68x vs DuckDB · 40x vs SQLite</text>
+</svg>
