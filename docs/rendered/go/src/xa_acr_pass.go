@@ -206,6 +206,10 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_udp_send_to", "io", 5}
 		} else if alEqual(b, "__acr_rt_udp_recv_from") {
 			return []any{"rt_acr_udp_recv_from", "io", 3}
+		} else if alEqual(b, "__acr_rt_udp_recv_batch") {
+			return []any{"rt_acr_udp_recv_batch", "io", 4}
+		} else if alEqual(b, "__acr_rt_udp_send_batch") {
+			return []any{"rt_acr_udp_send_batch", "io", 5}
 		} else if alEqual(b, "__acr_rt_udp_close") {
 			return []any{"rt_acr_udp_close", "io", 1}
 		} else if alEqual(b, "__acr_rt_recv_i64_vec") {

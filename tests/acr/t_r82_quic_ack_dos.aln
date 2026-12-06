@@ -33,12 +33,22 @@
 ;; 1. Reference set model
 ;; ---------------------------------------------------------------------------
 
+;; Independent RFC 9438 CUBIC + RFC 9406 HyStart++ congestion state (no calls into acr_quic_cc).
+(struct RefCc
+  (cwnd i64) (ssthresh i64) (recovery i64) (srtt i64) (rttvar i64) (latest i64)
+  (w-max i64) (w-last-max i64) (epoch i64) (origin i64) (k-ms i64) (w-est i64)
+  (min-rtt i64) (curr-rtt-min i64) (rtt-samples i64) (css-rounds i64))
+
+;; Fresh independent CUBIC state matching RFC 9438 / RFC 9002 initial parameters.
+(def- ref-new-cc () -> RefCc
+  (make-refcc 12000 1000000000000 0 333000000 166000000 0 0 0 0 0 0 12000 0 0 0 0))
+
 ;; Model state for the application space of quic-debug-acks at time 2. Packet pn has 1000 + 50 * (pn mod 5)
 ;; bytes and was sent at time 10 + pn, so every RTT sample clamps to 1 us, the time threshold never fires and
 ;; every packet postdates each recovery period. Fields: packets in flight (ascending), bytes in flight, largest
-;; acknowledged, congestion window and slow-start threshold, lost count, requeued MAX_DATA limits (front
-;; first), error code (-1 while open), whether an RTT sample was taken and the PTO count.
-(struct AckModel (fl (list i64)) (bif i64) (la i64) (cwnd i64) (ssthresh i64) (lost i64) (pend (list i64))
+;; acknowledged, independent CUBIC congestion state, lost count, requeued MAX_DATA limits (front first),
+;; error code (-1 while open), whether an RTT sample was taken and the PTO count.
+(struct AckModel (fl (list i64)) (bif i64) (la i64) (cc RefCc) (lost i64) (pend (list i64))
   (err i64) (sampled bool) (ptoc i64))
 
 ;; Larger of a and b.
@@ -47,6 +57,99 @@
 ;; Smaller of a and b.
 (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
+;; Binary search for floor(cbrt(n)) over [lo, hi].
+(def- ref-icbrt-loop ((n i64) (lo i64) (hi i64)) -> i64
+  (if (fx> lo hi) hi
+    (let* ((mid (fxshr (fx+ lo hi) 1))
+           (cube (fx* (fx* mid mid) mid)))
+      (cond
+        ((fx= cube n) mid)
+        ((fx< cube n) (ref-icbrt-loop n (fx+ mid 1) hi))
+        (t (ref-icbrt-loop n lo (fx- mid 1)))))))
+
+;; Independent integer floor cube root for RFC 9438 K calculation.
+(def- ref-icbrt ((n i64)) -> i64
+  (cond ((fx<= n 0) 0) ((fx<= n 1) 1) (t (ref-icbrt-loop n 1 (imin n 1048575)))))
+
+;; Independent RFC 9438 Section 4.1 W_cubic(t) in bytes.
+(def- ref-w-cubic ((w-max i64) (k-ms i64) (t-ms i64)) -> i64
+  (let* ((d (imax -100000 (imin 100000 (fx- t-ms k-ms))))
+         (delta (if (and (fx>= d -10000) (fx<= d 10000))
+                  (fx/ (fx* (fx* (fx* d d) d) 480) 1000000000)
+                  (fx/ (fx* (fx* (fx/ (fx* d d) 1000) d) 480) 1000000))))
+    (imax 2400 (fx+ w-max delta))))
+
+;; Independent RFC 9002 RTT + RFC 9406 HyStart++ update.
+(def- ref-rtt-update ((c RefCc) (sample i64)) -> RefCc
+  (let* ((s (imax sample 1000))
+         (c1 (if (fx= (refcc-latest c) 0)
+               (refcc-with-latest (refcc-with-rttvar (refcc-with-srtt c s) (fx/ s 2)) s)
+               (let ((var (fx+ (fx/ (fx* 3 (refcc-rttvar c)) 4) (fx/ (imax (fx- (refcc-srtt c) s) (fx- s (refcc-srtt c))) 4))))
+                 (refcc-with-latest (refcc-with-rttvar (refcc-with-srtt c (fx+ (fx/ (fx* 7 (refcc-srtt c)) 8) (fx/ s 8))) var) s))))
+         (mr0 (refcc-min-rtt c1))
+         (mr (if (or (fx<= mr0 0) (fx< s mr0)) s mr0))
+         (c2 (refcc-with-min-rtt c1 mr)))
+    (if (or (fx>= (refcc-cwnd c2) (refcc-ssthresh c2)) (fx< (refcc-cwnd c2) 19200))
+      c2
+      (let* ((cm0 (refcc-curr-rtt-min c2))
+             (cm (if (or (fx<= cm0 0) (fx< s cm0)) s cm0))
+             (n (fx+ (refcc-rtt-samples c2) 1)))
+        (if (fx< n 8)
+          (refcc-with-rtt-samples (refcc-with-curr-rtt-min c2 cm) n)
+          (let* ((thresh (imax 4000000 (imin 16000000 (fx/ mr 8))))
+                 (spike (fx>= cm (fx+ mr thresh)))
+                 (css (refcc-css-rounds c2))
+                 (c3 (refcc-with-rtt-samples (refcc-with-curr-rtt-min c2 0) 0)))
+            (cond
+              ((and spike (fx= css 0)) (refcc-with-css-rounds c3 5))
+              ((and spike (fx= css 1)) (refcc-with-css-rounds (refcc-with-ssthresh c3 (refcc-cwnd c3)) 0))
+              ((fx> css 0) (refcc-with-css-rounds c3 (fx- css 1)))
+              (t c3))))))))
+
+;; Independent RFC 9438 CUBIC congestion avoidance step on one ACKed packet of size sz at now.
+(def- ref-ca-ack ((c RefCc) (sz i64) (now i64)) -> RefCc
+  (let* ((cw (refcc-cwnd c))
+         (c1 (if (fx> (refcc-epoch c) 0) c
+               (let* ((wm (refcc-w-max c))
+                      (orig (if (fx< cw wm) wm cw))
+                      (kms (if (fx< cw wm) (if (fx<= wm 0) 0 (ref-icbrt (fx* (imin wm 1000000000) 625000))) 0)))
+                 (refcc-with-w-est (refcc-with-k-ms (refcc-with-origin (refcc-with-epoch c (imax 1 now)) orig) kms) cw))))
+         (t-ms (imax 0 (fx/ (fx- now (refcc-epoch c1)) 1000000)))
+         (rtt-ms (imax 1 (fx/ (refcc-srtt c1) 1000000)))
+         (wt (ref-w-cubic (refcc-origin c1) (refcc-k-ms c1) (fx+ t-ms rtt-ms)))
+         (cw-safe (imax 1200 cw))
+         (west (fx+ (refcc-w-est c1) (imax 1 (fx/ (fx* (fx* sz 1200) 9) (fx* 17 cw-safe)))))
+         (target (imin (fx/ (fx* cw 3) 2) (imax wt west)))
+         (inc (if (fx> target cw)
+                (imax 1 (fx/ (fx* (fx- target cw) sz) cw-safe))
+                (imax 1 (fx/ (fx* sz 1200) (fx* 100 cw-safe))))))
+    (refcc-with-w-est (refcc-with-cwnd c1 (fx+ cw inc)) west)))
+
+;; Independent RFC 9438 CUBIC ACK handler for one packet (sent-time, sz) at now.
+(def- ref-on-ack ((c RefCc) (sent-time i64) (sz i64) (now i64)) -> RefCc
+  (cond
+    ((fx<= sent-time (refcc-recovery c)) c)
+    ((fx< (refcc-cwnd c) (refcc-ssthresh c))
+     (let ((g (if (fx> (refcc-css-rounds c) 0) (imax 1 (fxshr sz 2)) sz)))
+       (refcc-with-cwnd c (fx+ (refcc-cwnd c) g))))
+    (t (ref-ca-ack c sz now))))
+
+;; Independent RFC 9438 CUBIC loss event (beta = 0.7 with fast convergence).
+(def- ref-on-loss ((c RefCc) (sent-time i64) (now i64)) -> RefCc
+  (if (fx<= sent-time (refcc-recovery c)) c
+    (let* ((cw (refcc-cwnd c))
+           (wmax (if (fx< cw (refcc-w-last-max c)) (fx/ (fx* cw 85) 100) cw))
+           (ncw (imax 2400 (fx/ (fx* cw 7) 10))))
+      (refcc-with-css-rounds
+        (refcc-with-epoch
+          (refcc-with-w-last-max
+            (refcc-with-w-max
+              (refcc-with-cwnd (refcc-with-ssthresh (refcc-with-recovery c now) ncw) ncw)
+              wmax)
+            cw)
+          0)
+        0))))
+
 ;; Size of packet pn in quic-debug-acks.
 (def- psize ((pn i64)) -> i64 (fx+ 1000 (fx* 50 (fxmod pn 5))))
 
@@ -54,13 +157,11 @@
 (def- sizes ((pns (list i64)) (acc i64)) -> i64
   (if (null pns) acc (sizes (cdr pns) (fx+ acc (psize (car pns))))))
 
-;; NewReno growth for the acknowledged packets pns in order: slow start below ssthresh, else congestion
-;; avoidance (at least 1 byte per packet).
-(def- grow ((cwnd i64) (ssthresh i64) (pns (list i64))) -> i64
-  (cond
-    ((null pns) cwnd)
-    ((fx< cwnd ssthresh) (grow (fx+ cwnd (psize (car pns))) ssthresh (cdr pns)))
-    (t (grow (fx+ cwnd (imax 1 (fx/ (fx* 1200 (psize (car pns))) cwnd))) ssthresh (cdr pns)))))
+;; Independent CUBIC growth for the acknowledged packets pns in order at time 2.
+(def- grow ((cc RefCc) (pns (list i64))) -> RefCc
+  (if (null pns) cc
+    (let ((pn (car pns)))
+      (grow (ref-on-ack cc (fx+ 10 pn) (psize pn) 2) (cdr pns)))))
 
 ;; True when pn lies in one of the ranges (hi . lo) of rs.
 (def- in-any ((rs (list (pair i64 i64))) (pn i64)) -> bool
@@ -98,13 +199,14 @@
               (acked (cdr sp)))
          (if (null acked) m
            (let* ((la (imax largest (ackmodel-la m)))
-                  (cw (grow (ackmodel-cwnd m) (ackmodel-ssthresh m) (reverse acked)))
+                  (cc1 (grow (ackmodel-cc m) (reverse acked)))
+                  (cc2 (if (mem (ackmodel-fl m) largest) (ref-rtt-update cc1 1000) cc1))
                   (sp2 (split-pns (car sp) (lambda ((pn i64)) -> bool (or (fx>= pn la) (fx< (fx- la pn) 3))) nil nil))
                   (lost (cdr sp2))
-                  (half (imax 2400 (fx/ cw 2)))
-                  (cut (not (null lost))))
+                  (cut (not (null lost)))
+                  (cc3 (if cut (ref-on-loss cc2 (fx+ 10 (lmax lost 0)) 2) cc2)))
              (make-ackmodel (car sp2) (fx- (ackmodel-bif m) (fx+ (sizes acked 0) (sizes lost 0))) la
-                            (if cut half cw) (if cut half (ackmodel-ssthresh m)) (fx+ (ackmodel-lost m) (len lost))
+                            cc3 (fx+ (ackmodel-lost m) (len lost))
                             (prepend-each (reverse lost) (ackmodel-pend m)) -1
                             (or (ackmodel-sampled m) (mem (ackmodel-fl m) largest)) 0))))))))
 
@@ -148,7 +250,7 @@
          (loss-delay (if (ackmodel-sampled m) 1000000 374625000))
          (pto-period (if (ackmodel-sampled m) 6001000 1002000000))
          (below (car (split-pns fl (lambda ((pn i64)) -> bool (fx< pn la)) nil nil))))
-    (list (ackmodel-err m) (len fl) (ackmodel-bif m) la (ackmodel-cwnd m) (ackmodel-lost m) (len (ackmodel-pend m))
+    (list (ackmodel-err m) (len fl) (ackmodel-bif m) la (refcc-cwnd (ackmodel-cc m)) (ackmodel-lost m) (len (ackmodel-pend m))
           (sum fl 0) (if (null below) -1 (fx+ (fx+ 10 (car below)) loss-delay))
           (if (null fl) -1 (fx+ (fx+ 10 (lmax fl -1)) (fx* pto-period (fxshl 1 (imin 10 (ackmodel-ptoc m))))))
           (digest (ackmodel-pend m) 0 0))))
@@ -197,7 +299,7 @@
          (ptos (pick (nxt (nxt (nxt s))) 4))
          (frs (rand-acks (nxt (nxt (nxt (nxt s)))) n k nil))
          (fl (start-pns 0 n step nil))
-         (m (model-run (make-ackmodel fl (sizes fl 0) -1 12000 1000000000000 0 nil -1 nil 0) frs n ptos))
+         (m (model-run (make-ackmodel fl (sizes fl 0) -1 (ref-new-cc) 0 nil -1 nil 0) frs n ptos))
          (r (q/quic-debug-acks (dbg-cfg) n step (ack-frames frs nil) 2 ptos)))
     (equal r (model-report m))))
 

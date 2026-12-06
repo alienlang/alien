@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 10 structs | 28 effectful]
+// [Alien pure view (go) | 124 fns, 10 structs | 28 effectful]
 // effects: spawn=6
 package acr_h3
 
@@ -484,19 +484,46 @@ func stFind(ns []string, vs []string, name string, value string, wantValue bool,
 	}
 }
 
+// Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
+// local
+func encFieldFast(name string, value string) string {
+	if (alEqual(name, ":method") && alEqual(value, "GET")) {
+		return bytesByte(209)
+	} else if (alEqual(name, ":method") && alEqual(value, "POST")) {
+		return bytesByte(212)
+	} else if (alEqual(name, ":scheme") && alEqual(value, "https")) {
+		return bytesByte(215)
+	} else if (alEqual(name, ":status") && alEqual(value, "200")) {
+		return bytesByte(217)
+	} else if (alEqual(name, ":path") && alEqual(value, "/")) {
+		return bytesByte(193)
+	} else if alEqual(name, ":path") {
+		return alCat(bytesByte(81), qstr(0, 7, value))
+	} else if (alEqual(name, ":authority") && (alLen(value) > 0)) {
+		return alCat(bytesByte(80), qstr(0, 7, value))
+	} else {
+		return ""
+	}
+}
+
 // Encode one field line: indexed (static) when exact, else literal with static name reference,
 // else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
 // local
 func encField(ns []string, vs []string, name string, value string) string {
-	exact := stFind(ns, vs, name, value, true, 0)
-	if (exact >= 0) {
-		return qpackEncodeInt(192, 6, exact)
+	fast := encFieldFast(name, value)
+	if (alLen(fast) > 0) {
+		return fast
 	} else {
-		ni := stFind(ns, vs, name, "", nil, 0)
-		if (ni >= 0) {
-			return alCat(qpackEncodeInt(80, 4, ni), qstr(0, 7, value))
+		exact := stFind(ns, vs, name, value, true, 0)
+		if (exact >= 0) {
+			return qpackEncodeInt(192, 6, exact)
 		} else {
-			return alCat(qstr(32, 3, name), qstr(0, 7, value))
+			ni := stFind(ns, vs, name, "", nil, 0)
+			if (ni >= 0) {
+				return alCat(qpackEncodeInt(80, 4, ni), qstr(0, 7, value))
+			} else {
+				return alCat(qstr(32, 3, name), qstr(0, 7, value))
+			}
 		}
 	}
 }

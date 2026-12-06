@@ -1248,6 +1248,20 @@ xa_acr_lib_free_routines() ->
                 ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 4194304]],
                 ['if', ['!=', rbufs, 0], ['call-void', "rt_pal_munmap_raw", rbufs, 12451840]],
                 [
+                    'let',
+                    [[ub, i64, ['sym-addr', "acr_udp_batch_cache"]], [us, i64, 0]],
+                    [
+                        while,
+                        ['<', us, 4],
+                        [
+                            'let',
+                            [[up, i64, [xchg, i64, ['i64->ptr', ['+', ub, [shl, us, 3]]], 0, 0]]],
+                            ['if', ['!=', up, 0], ['call-void', "rt_pal_munmap_raw", up, 65536]]
+                        ],
+                        ['set!', us, ['+', us, 1]]
+                    ]
+                ],
+                [
                     'if',
                     ['!=', tbl, 0],
                     [
