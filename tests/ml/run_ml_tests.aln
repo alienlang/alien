@@ -1685,12 +1685,15 @@
                  "M14_GAP4_CPU_PACKS_OK" (list 'o1) env-rt-bin t3)))
          (t5 (run-modes-entry-env repo-dir alien "m14_gap5_a100_train_parity_test"
                "tests/ml/m14_gap5_a100_train_parity_test.aln" nil "xa-cli-main"
-               "M14_GAP5_A100_TRAIN_PARITY_PASSED" (list 'o1) env-rt t4)))
-    (if (not (null miss-cc))
-      (skip-modes "m14_gap6_multigpu_dlpack_test" miss-cc (list 'o1) t5)
-      (run-modes-entry-env repo-dir alien "m14_gap6_multigpu_dlpack_test"
-        "tests/ml/m14_gap6_multigpu_dlpack_test.aln" nil "main"
-        "M14_GAP6_MULTIGPU_DLPACK_PASSED" (list 'o1) env-rt-bin t5))))
+               "M14_GAP5_A100_TRAIN_PARITY_PASSED" (list 'o1) env-rt t4))
+         (t6 (if (not (null miss-cc))
+               (skip-modes "m14_gap6_multigpu_dlpack_test" miss-cc (list 'o1) t5)
+               (run-modes-entry-env repo-dir alien "m14_gap6_multigpu_dlpack_test"
+                 "tests/ml/m14_gap6_multigpu_dlpack_test.aln" nil "main"
+                 "M14_GAP6_MULTIGPU_DLPACK_PASSED" (list 'o1) env-rt-bin t5))))
+    (run-marker-check repo-dir "m14_r62_wpack_release_test (CPU_WPACK registry released on session teardown and fork)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_r62_wpack_release_test.aln") nil
+      "[PASS] m14_r62_wpack_release_test" t6)))
 
 ;; Dispatches section to run-section plus the M13 and M14 suites when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
