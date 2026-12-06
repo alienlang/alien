@@ -21,7 +21,7 @@
     db-snap-get db-snap-put db-snap-put-direct db-snap-del db-snap-count db-snap-all-rows
     db-index-eq db-index-range db-index-range-desc db-pk-range
     db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
-    db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del
+    db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del db-txn-overwrite-batch
     db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired
     single-overwrite-p total-snap-rows)
 
@@ -649,6 +649,59 @@
          (res/Ok (make-dbtxn (dbtxn-base-snap tx) s2
                              (cons (TxnPut tid (dbt/dbrow-pk row) row) (dbtxn-ops tx))
                              tk tt lid (dbtxn-lease-deadline tx)))))))
+
+  ;; Finish an unindexed batch with one table/snapshot rebuild, sharing the unchanged PK order tree.
+  (def- finish-overwrites ((tx DbTxn) (td TableData) (tid i64) (rows (map i64 dbt/DbRow))
+                            (ops (list TxnOp)) (keys (? (map str bool)))) -> DbTxn
+    (let* ((snap (dbtxn-staging-snap tx))
+           (td1 (tabledata-with-rows td rows))
+           (td2 (if (fx= (len (tabledata-col-segs td)) 0) td1 (tabledata-with-col-segs td1 (map))))
+           (snap1 (dbsnap-with-tables snap (put (dbsnap-tables snap) tid td2)))
+           (lid (dbtxn-lease-id tx))
+           (tt (if (fx= lid 0) (dbtxn-touched-tables tx)
+                 (mark-touched-table (dbtxn-base-snap tx) (dbtxn-touched-tables tx) tid))))
+      (make-dbtxn (dbtxn-base-snap tx) snap1 ops keys tt lid (dbtxn-lease-deadline tx))))
+
+  ;; Stage unindexed overwrites in request order, retaining the reverse op log used by ordinary commits.
+  (def- overwrite-unindexed ((tx DbTxn) (td TableData) (tid i64) (batch (list dbt/DbRow))
+                              (rows (map i64 dbt/DbRow)) (ops (list TxnOp)) (keys (? (map str bool))))
+    -> (res/Result DbTxn dbt/DbErr)
+    (if (null batch)
+      (res/Ok (finish-overwrites tx td tid rows ops keys))
+      (let* ((row (car batch)) (pk (dbt/dbrow-pk row)) (vs (dbt/dbrow-vals row)) (ncols (tabledata-ncols td)))
+        (cond
+          ((not (fx= (len vs) ncols))
+           (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs))))))
+          ((not (validate-row-vals-p vs 0 ncols)) (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
+          (t
+           (let ((next (put rows pk row)))
+             (if (fx= (len next) (len rows))
+               (overwrite-unindexed tx td tid (cdr batch) next (cons (TxnPut tid pk row) ops)
+                 (if (fx= (dbtxn-lease-id tx) 0) keys (put (if (null keys) (map) keys) (conflict-key tid pk) t)))
+               (res/Err (dbt/DbErrNotFound (cat "pk not found: " (str pk)))))))))))
+
+  ;; Keep the normal index-maintenance path for tables with secondary indexes.
+  (def- overwrite-indexed ((tx DbTxn) (tid i64) (batch (list dbt/DbRow))) -> (res/Result DbTxn dbt/DbErr)
+    (if (null batch)
+      (res/Ok tx)
+      (let ((row (car batch)))
+        (match (db-snap-get (dbtxn-staging-snap tx) tid (dbt/dbrow-pk row))
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (match (db-txn-put tx tid row)
+             ((res/Err e) (res/Err e))
+             ((res/Ok next) (overwrite-indexed next tid (cdr batch)))))))))
+
+  ;; Replace existing rows as one staged batch, preserving index, WAL and SI bookkeeping. Last duplicate wins.
+  (def db-txn-overwrite-batch ((tx DbTxn) (tid i64) (batch (list dbt/DbRow))) -> (res/Result DbTxn dbt/DbErr)
+    (if (null batch)
+      (res/Ok tx)
+      (match (db-table-by-id (dbtxn-staging-snap tx) tid)
+        ((res/Err e) (res/Err e))
+        ((res/Ok td)
+         (if (null (dbt/tableschema-indexes (tabledata-schema td)))
+           (overwrite-unindexed tx td tid batch (tabledata-rows td) (dbtxn-ops tx) (dbtxn-touched-keys tx))
+           (overwrite-indexed tx tid batch))))))
 
   ;; Stage a delete of pk from table tid inside pure transaction tx.
   (def db-txn-del ((tx DbTxn) (tid i64) (pk i64)) -> (res/Result DbTxn dbt/DbErr)
