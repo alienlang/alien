@@ -634,7 +634,7 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                         true -> URefs1;
                         false -> xa_append_fast(AsmRefs, URefs1)
                     end,
-                    S2 = xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, nil, BcloRefs1, nil, nil),
+                    S2 = xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, nil, BcloRefs1, nil, nil, nil),
                     Cmod0d = al_nth(0, S2),
                     Sst2 = al_nth(1, S2),
                     BcloRefs = al_nth(2, S2),
