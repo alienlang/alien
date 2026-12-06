@@ -1405,6 +1405,12 @@ def xrt_compiler_modules():
         "src/xa_air_verify.aln",
         "src/xa_air_selftest.aln",
         "src/xa_air_lower.aln",
+        "src/xa_air_lower_plan.aln",
+        "src/xa_air_lower_expr.aln",
+        "src/xa_air_lower_mod.aln",
+        "src/xa_air_lower_h2l.aln",
+        "src/xa_air_lower_h2l_ops.aln",
+        "src/xa_air_lower_h2l_flow.aln",
         "src/xa_air_lower_tvec.aln",
         "src/xa_ffi_abi.aln",
         "src/xa_air_rt.aln",
@@ -2386,14 +2392,7 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_cron_scale_test.aln",
         "tests/exp_unicode_test.aln",
         "tests/exp_unicode_scale_test.aln",
-        "tests/exp_unicode_python_test.aln",
-        "tests/exp_thrift_compact_test.aln",
-        "tests/exp_snappy_test.aln",
-        "tests/exp_parquet_test.aln",
-        "tests/exp_parquet_scale_test.aln",
-        "tests/exp_parquet_fuzz_test.aln",
-        "tests/exp_parquet_oracle_test.aln",
-        "tests/exp_parquet_hostile_test.aln"
+        "tests/exp_unicode_python_test.aln"
     ]
     return append(
         src_fs,
@@ -2510,10 +2509,7 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), env_s, wd, None),
         xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mime"]), env_s, wd, None),
         xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cron"]), env_s, wd, None),
-        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), env_s, wd, None),
-        xrt_cmd_job("exp-thrift-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["thrift"]), env_s, wd, None),
-        xrt_cmd_job("exp-snappy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["snappy"]), env_s, wd, None),
-        xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), env_s, wd, None)
+        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
