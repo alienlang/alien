@@ -262,13 +262,15 @@
   ;; Computes rfft of even-length n >= 4 real input using a precomputed length-(n/2) FftPlan.
   (def- rfft-even-exec ((x f64-vec) (n i64) (plan fp/FftPlan)) -> fp/ComplexVec
     (let* ((m (fxshr n 1))
-           (zre (rfft-pack-re x (f64-vec-make m 0.0) 0 m))
-           (zim (rfft-pack-im x (f64-vec-make m 0.0) 0 m))
-           (zf (fc/fft-exec-fwd zre zim plan))
+           (pow2-p (eq (fp/fftplan-kind plan) 'pow2))
+           (zf (if (and pow2-p (fx>= m 4096))
+                 (fc/fft-exec-real-pairs x plan)
+                 (fc/fft-exec-fwd (rfft-pack-re x (f64-vec-make m 0.0) 0 m)
+                   (rfft-pack-im x (f64-vec-make m 0.0) 0 m) plan)))
            (fre (fp/complexvec-re zf))
            (fim (fp/complexvec-im zf))
            (m1 (fx+ m 1))
-           (has-avx (and (eq (fp/fftplan-kind plan) 'pow2)
+           (has-avx (and pow2-p
                          (fx= (f64-vec-len (fp/fftplan-chirp-re plan)) m))))
       (if has-avx
         (rfft-unpack-avx fre fim (fp/fftplan-chirp-re plan) (fp/fftplan-chirp-im plan) m)
@@ -516,7 +518,7 @@
                                    (zw (fp/alloc-zeros-f64 w))
                                    (rre (fc/split-rows-slice re zw rows cols c0 w))
                                    (rim (fc/split-rows-slice im zw rows cols c0 w)))
-                              (fc/stockham-rows-fwd rre rim (car twr) (cdr twr) rows 1)))
+                              (fc/stockham-rows-fwd-worker rre rim (car twr) (cdr twr) rows 1)))
                           cranges))
                (mid (merge-col-strips cstrips cranges 0 n-strips rows cols
                       (f64-vec-scale re 0.0) (f64-vec-scale im 0.0)))
@@ -532,7 +534,7 @@
                                    (rim (fc/split-rows-slice mim zc h cols (fx* r0 cols) cols))
                                    (tre (transpose-vec-rows rre zh 0 cols h nil))
                                    (tim (transpose-vec-rows rim zh 0 cols h nil))
-                                   (f2 (fc/stockham-rows-fwd tre tim (car twc) (cdr twc) cols 1)))
+                                   (f2 (fc/stockham-rows-fwd-worker tre tim (car twc) (cdr twc) cols 1)))
                               (cons (scatter-transposed (car f2) (fp/alloc-zeros-f64 (fx* h cols)) 0 h cols)
                                     (scatter-transposed (cdr f2) (fp/alloc-zeros-f64 (fx* h cols)) 0 h cols))))
                           rranges))
