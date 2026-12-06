@@ -21,7 +21,10 @@ function makeWasmImports() {
   };
 }
 
-function callWasm(exp, fn, payloadBytes = null, initCap = 65536) {
+let outputCapacity = 65536;
+const maxRememberedCapacity = 2 * 1024 * 1024;
+
+function callWasm(exp, fn, payloadBytes = null) {
   const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
   let inPtr = 0;
   let inLen = 0;
@@ -31,7 +34,7 @@ function callWasm(exp, fn, payloadBytes = null, initCap = 65536) {
     if (!inPtr) throw new Error("wasm alloc OOM (in)");
     if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(payloadBytes);
   }
-  let cap = initCap;
+  let cap = outputCapacity;
   let outPtr = alloc(cap);
   if (!outPtr) {
     if (inPtr) free(inPtr, Math.max(1, inLen));
@@ -55,8 +58,9 @@ function callWasm(exp, fn, payloadBytes = null, initCap = 65536) {
           : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap))
       );
     }
-    if (rc < 0) throw new Error(`wasm error rc=${rc}`);
-    return TD.decode(new Uint8Array(memory.buffer, outPtr, rc).slice());
+    if (rc < 0 || rc > cap) throw new Error(`wasm error rc=${rc}`);
+    outputCapacity = Math.min(maxRememberedCapacity, cap);
+    return TD.decode(new Uint8Array(memory.buffer, outPtr, rc));
   } finally {
     if (outPtr) free(outPtr, cap);
     if (inPtr) free(inPtr, Math.max(1, inLen));
@@ -149,8 +153,8 @@ async function main() {
         doms.map((d) =>
           `<tr><td><strong>${esc(d.name)}</strong></td><td>${esc(d.role)}</td><td>${esc(d.supervisor)}</td>` +
           `<td><span class="pill pill-ok">${esc(d.status)}</span></td>` +
-          `<td>${d.restarts > 0 ? `<span class="pill pill-warn">${d.restarts}</span>` : "0"}</td>` +
-          `<td>${d.heap_kb} KiB</td></tr>`
+          `<td>${d.restarts > 0 ? `<span class="pill pill-warn">${esc(d.restarts)}</span>` : "0"}</td>` +
+          `<td>${esc(d.heap_kb)} KiB</td></tr>`
         ).join("") +
         `</tbody></table>` +
         `<div class="section-title">RamFS Files (Capability-Gated Object o1)</div>` +
@@ -161,27 +165,31 @@ async function main() {
         `</tbody></table>`;
     } else if (activeTab === "caps") {
       const objs = osState.objects || {};
-      const caps = Object.values(osState.caps || {}).sort((a, b) => a.id.localeCompare(b.id));
+      const caps = Object.values(osState.caps || {}).sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
+      // Slots are ordered by creation, so every parent's flag is already known.
+      const liveSlots = new Map();
+      for (const c of caps) liveSlots.set(c.id, c.active && (!c.parent || liveSlots.get(c.parent)));
       inspBody.innerHTML =
         `<div class="section-title">Authoritative ObjectTable (64-bit Monotonic Epochs)</div>` +
         `<table><thead><tr><th>Obj</th><th>Kind</th><th>Name</th><th>Owner</th><th>Epoch</th></tr></thead><tbody>` +
         Object.values(objs).sort((a, b) => a.id.localeCompare(b.id)).map((o) =>
           `<tr><td><strong>${esc(o.id)}</strong></td><td>${esc(o.kind)}</td><td>${esc(o.name)}</td>` +
-          `<td>${esc(o.owner)}</td><td><span class="pill pill-info">ep=${o.epoch}</span></td></tr>`
+          `<td>${esc(o.owner)}</td><td><span class="pill pill-info">ep=${esc(o.epoch)}</span></td></tr>`
         ).join("") +
         `</tbody></table>` +
         `<div class="section-title">CapTable Slots (Monotonic Attenuation & Epoch Validation)</div>` +
         `<table><thead><tr><th>Cap</th><th>Owner</th><th>Obj</th><th>Cap Ep</th><th>Rights</th><th>State</th></tr></thead><tbody>` +
         caps.map((c) => {
           const obj = objs[c.obj_id];
-          const valid = c.active && obj && obj.active && c.obj_epoch === obj.epoch;
-          const badge = !c.active
+          const slotLive = liveSlots.get(c.id);
+          const valid = obj?.active && c.obj_epoch === obj.epoch;
+          const badge = !slotLive
             ? `<span class="pill pill-bad">SLOT REVOKED</span>`
             : !valid
               ? `<span class="pill pill-bad">STALE EPOCH</span>`
               : `<span class="pill pill-ok">VALID</span>`;
           return `<tr><td><strong>${esc(c.id)}</strong></td><td>${esc(c.owner)}</td><td>${esc(c.obj_id)}</td>` +
-            `<td>${c.obj_epoch}</td><td>${esc(fmtRights(c.rights))}</td><td>${badge}</td></tr>`;
+            `<td>${esc(c.obj_epoch)}</td><td>${esc(fmtRights(c.rights))}</td><td>${badge}</td></tr>`;
         }).join("") +
         `</tbody></table>`;
     } else if (activeTab === "frames") {
@@ -193,7 +201,7 @@ async function main() {
         frames.map((f) => {
           const cls = f.state === "moved" ? "pill-info" : f.state === "reclaimed" ? "pill-warn" : "pill-ok";
           return `<tr><td><strong>${esc(f.id)}</strong></td><td>${esc(f.owner)}</td>` +
-            `<td><span class="pill ${cls}">${esc(f.state)}</span></td><td>${f.moves}</td>` +
+            `<td><span class="pill ${cls}">${esc(f.state)}</span></td><td>${esc(f.moves)}</td>` +
             `<td>${f.prev_owner ? `<span class="pill pill-bad">${esc(f.prev_owner)} (ERR_MOVED)</span>` : "-"}</td>` +
             `<td>${esc(f.label)}</td></tr>`;
         }).join("") +
@@ -203,7 +211,7 @@ async function main() {
           ? `<div style="color:var(--muted)">No cross-domain frame transfers yet. Try clicking "Linear IPC + UAM Trap".</div>`
           : `<table><thead><tr><th>Seq</th><th>Route</th><th>Frame</th><th>Size</th></tr></thead><tbody>` +
             ipcs.slice().reverse().map((m) =>
-              `<tr><td>#${m.seq}</td><td>${esc(m.src)} -&gt; ${esc(m.dst)}</td><td><strong>${esc(m.frame)}</strong></td><td>${m.bytes} B</td></tr>`
+              `<tr><td>#${esc(m.seq)}</td><td>${esc(m.src)} -&gt; ${esc(m.dst)}</td><td><strong>${esc(m.frame)}</strong></td><td>${esc(m.bytes)} B</td></tr>`
             ).join("") +
             `</tbody></table>`);
     } else {
@@ -220,7 +228,7 @@ async function main() {
   function runCmd(cmd) {
     if (!wasmExp || !osState) return;
     try {
-      const req = TE.encode(JSON.stringify({ state: osState, cmd }));
+      const req = TE.encode(JSON.stringify(cmd === "reset" ? { cmd } : { state: osState, cmd }));
       const raw = callWasm(wasmExp, wasmExp.os_step_json, req);
       const resp = JSON.parse(raw);
       if (resp.state) osState = resp.state;
