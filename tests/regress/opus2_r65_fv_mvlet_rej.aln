@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-2): the inline spec of a typed `mv-let` variable inside an alias predicate is checked where the
+;; binder is bound, so its free `y` read the use site's `y`; the scan never looked at binder specs.
+(type Sneak (i64 p (= (mv-let ((a (i64 q (= q y))) b) (values p 1) a) p)))
+(def f ((x Sneak) (y i64)) -> i64 x)
+(def main () -> i64 (f 5 6))
