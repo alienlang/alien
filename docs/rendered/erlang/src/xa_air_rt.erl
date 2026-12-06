@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_add_off/3, xa_air_rt_s_load_w/7, xa_air_rt_s_put_w/8, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_pcache/1, xa_air_rt_st_set_pcache/2, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_st_set_pcache_to/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_addr/4, xa_air_rt_s_load_w/7, xa_air_rt_s_imm_fits_p/2, xa_air_rt_s_put_w/8, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -164,6 +164,32 @@ xa_air_rt_st_rets(St) ->
 %% Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 xa_air_rt_st_asids(St) ->
     al_at(al_at(St, 3), 8).
+
+%% Returns the open block's typed Alien-S address cache (alist of `"ptr idx"` keys to `l.ptr.add` results), or nil.
+%% Each entry was computed in this block or in a block that dominates it (see xa-air-rt-s-guarded).
+xa_air_rt_st_pcache(St) ->
+    B = al_at(St, 6),
+    case ((B =:= nil orelse B =:= []) orelse (al_len(B) < 4)) of
+        true -> nil;
+        false -> al_at(B, 3)
+    end.
+
+%% Replaces the open block's address cache; a closed block keeps no cache.
+xa_air_rt_st_set_pcache(St, C) ->
+    B = al_at(St, 6),
+    case (B =:= nil orelse B =:= []) of
+        true -> St;
+        false ->
+            al_vec([
+                al_at(St, 0),
+                al_at(St, 1),
+                al_at(St, 2),
+                al_at(St, 3),
+                al_at(St, 4),
+                al_at(St, 5),
+                al_vec([al_at(B, 0), al_at(B, 1), al_at(B, 2), C])
+            ])
+    end.
 
 %% Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 xa_air_rt_st_with_cold(St, Ncold) ->
@@ -1524,7 +1550,8 @@ xa_air_rt_s_guard(Opc, A, B, ErrRef, St) ->
     Br = xa_air_mk_term("br", [al_car(al_car(C)), ErrRef, ['blk-ref', al_car(Nx), nil]], nil, nil),
     al_cons(al_car(Nx), xa_air_rt_close_blk(Br, al_cdr(Nx))).
 
-%% Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
+%% Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k and
+%% `("addk" x k)` sets tmp = x + k.
 %% Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 xa_air_rt_s_guards_loop(Specs, Tmp, ErrRef, Nxt, St) ->
     case (Specs =:= nil orelse Specs =:= []) of
@@ -1535,9 +1562,18 @@ xa_air_rt_s_guards_loop(Specs, Tmp, ErrRef, Nxt, St) ->
                 false -> xa_air_rt_open_blk(Nxt, nil, nil, St)
             end,
             Sp = al_car(Specs),
-            case (al_car(Sp) =:= "subk") of
+            case ((al_car(Sp) =:= "subk") orelse (al_car(Sp) =:= "addk")) of
                 true ->
-                    R = xa_air_rt_emit1("lm_", "i64", "l.sub", [al_nth(1, Sp), ['imm-i', al_nth(2, Sp)]], St1),
+                    R = xa_air_rt_emit1(
+                        "lm_",
+                        "i64",
+                        case (al_car(Sp) =:= "subk") of
+                            true -> "l.sub";
+                            false -> "l.add"
+                        end,
+                        [al_nth(1, Sp), ['imm-i', al_nth(2, Sp)]],
+                        St1
+                    ),
                     xa_air_rt_s_guards_loop(al_cdr(Specs), al_car(al_car(R)), ErrRef, nil, al_cdr(R));
                 false ->
                     G = xa_air_rt_s_guard(
@@ -1562,31 +1598,44 @@ xa_air_rt_s_guarded(Specs, St) ->
         false -> true
     end,
     Err = xa_air_rt_fresh_blk("soob_", St),
+    Pc = xa_air_rt_st_pcache(St),
     R = xa_air_rt_s_guards_loop(Specs, nil, ['blk-ref', al_car(Err), nil], nil, al_cdr(Err)),
     _Th1 = xa_air_rt_open_blk(al_car(Err), nil, ["cold"], al_cdr(R)),
     _Th2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [['imm-sym', "bounds"]], nil, nil), _Th1),
-    xa_air_rt_open_blk(al_car(R), nil, nil, _Th2).
+    _Th3 = xa_air_rt_open_blk(al_car(R), nil, nil, _Th2),
+    xa_air_rt_st_set_pcache_to(Pc, _Th3).
+
+%% Argument-order adapter of xa-air-rt-st-set-pcache for `->>` pipelines.
+xa_air_rt_st_set_pcache_to(C, St) ->
+    xa_air_rt_st_set_pcache(St, C).
 
 %% Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
 %% len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
+%% "bounded" (index proven in a small nonnegative range) needs only `len < idx + span`, which cannot wrap.
 xa_air_rt_s_idx_specs(Mode, Len, Idx, Span) ->
     Neg = ["l.lt", Idx, ['imm-i', 0]],
     HasEnd = ((Mode =:= "both") orelse (Mode =:= "end")),
     case ((Span > 1) andalso (Mode =:= "range")) of
         true -> [["subk", Len, Span], ["l.ugt", Idx, tmp]];
-        false -> case (not (al_truthy(HasEnd) orelse (Mode =:= "neg") orelse (Mode =:= "none"))) of
-            true -> error(("xa-air-rt: unknown typed Alien-S check mode " ++ al_str(Mode)));
-            false -> case ((Span > 1) andalso al_truthy(HasEnd)) of
-                true -> [["l.lt", Len, ['imm-i', Span]], ["subk", Len, Span], ["l.ugt", Idx, tmp]];
-                false -> case (Mode =:= "none") of
-                    true -> nil;
-                    false -> case (Span > 1) of
-                        true -> [Neg];
-                        false -> case (Mode =:= "both") of
-                            true -> [Neg, ["l.ge", Idx, Len]];
-                            false -> case (Mode =:= "end") of
-                                true -> [["l.ge", Idx, Len]];
-                                false -> [Neg]
+        false -> case ((Span > 1) andalso (Mode =:= "bounded") andalso (xa_air_v_op_tag(Idx) =:= 'imm-i')) of
+            true -> [["l.lt", Len, ['imm-i', (xa_air_v_op_arg1(Idx) + Span)]]];
+            false -> case ((Span > 1) andalso (Mode =:= "bounded")) of
+                true -> [["addk", Idx, Span], ["l.lt", Len, tmp]];
+                false -> case (not (al_truthy(HasEnd) orelse (Mode =:= "neg") orelse (Mode =:= "none"))) of
+                    true -> error(("xa-air-rt: unknown typed Alien-S check mode " ++ al_str(Mode)));
+                    false -> case ((Span > 1) andalso al_truthy(HasEnd)) of
+                        true -> [["l.lt", Len, ['imm-i', Span]], ["subk", Len, Span], ["l.ugt", Idx, tmp]];
+                        false -> case (Mode =:= "none") of
+                            true -> nil;
+                            false -> case (Span > 1) of
+                                true -> [Neg];
+                                false -> case (Mode =:= "both") of
+                                    true -> [Neg, ["l.ge", Idx, Len]];
+                                    false -> case (Mode =:= "end") of
+                                        true -> [["l.ge", Idx, Len]];
+                                        false -> [Neg]
+                                    end
+                                end
                             end
                         end
                     end
@@ -1630,14 +1679,26 @@ xa_air_rt_s_width_ty(W) ->
         end
     end.
 
-%% Adds the field offset after checking the base. A literal base index stays a single displacement.
-xa_air_rt_s_add_off(Idx, Off, St) ->
+%% Forms the `(base . offset)` address of a checked access once the base index is validated. A literal base index
+%% stays a single displacement; a variable one with a field offset becomes `ptr + idx` plus an immediate offset, so
+%% the backend folds the field offset into the memory operand instead of materializing `idx + off` and `ptr + that`.
+xa_air_rt_s_addr(Ptr, Idx, Off, St) ->
     case (Off == 0) of
-        true -> al_cons(Idx, St);
+        true -> al_cons(al_cons(Ptr, Idx), St);
         false -> case (xa_air_v_op_tag(Idx) =:= 'imm-i') of
-            true -> al_cons(['imm-i', xa_air_opt_i64_wrap((xa_air_v_op_arg1(Idx) + Off))], St);
-            false -> R = xa_air_rt_emit1("fo_", "i64", "l.add", [Idx, ['imm-i', Off]], St),
-            al_cons(al_car(al_car(R)), al_cdr(R))
+            true -> al_cons([Ptr | ['imm-i', xa_air_opt_i64_wrap((xa_air_v_op_arg1(Idx) + Off))]], St);
+            false -> Key = (al_str(Ptr) ++ (" " ++ al_str(Idx))),
+            Pc = xa_air_rt_st_pcache(St),
+            Hit = case ((xa_air_v_op_tag(Ptr) =:= var) andalso (xa_air_v_op_tag(Idx) =:= var)) of
+                true -> assoc(Key, Pc);
+                false -> nil
+            end,
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> al_cons([al_cdr(Hit) | ['imm-i', Off]], St);
+                false ->
+                    R = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", [Ptr, Idx], St),
+                    al_cons([al_car(al_car(R)) | ['imm-i', Off]], xa_air_rt_st_set_pcache(al_cdr(R), al_cons(al_cons(Key, al_car(al_car(R))), Pc)))
+            end
         end
     end.
 
@@ -1654,16 +1715,29 @@ xa_air_rt_s_load_w(W, Off, Mode, Ptr, Len, Idx, St) ->
         true -> St;
         false -> xa_air_rt_s_guarded(Specs, St)
     end,
-    Aoff = xa_air_rt_s_add_off(Idx, Off, St1),
+    Ad = xa_air_rt_s_addr(Ptr, Idx, Off, St1),
     Mty = xa_air_rt_s_width_ty(W),
-    Ld = xa_air_rt_emit1("ld_", Mty, "l.load", [['imm-type', Mty], Ptr, al_car(Aoff)], al_cdr(Aoff)),
+    Ld = xa_air_rt_emit1(
+        "ld_",
+        Mty,
+        "l.load",
+        [['imm-type', Mty], al_car(al_car(Ad)), al_cdr(al_car(Ad))],
+        al_cdr(Ad)
+    ),
     case (W == 8) of
         true -> Ld;
         false -> xa_air_rt_emit1("cv_", "i64", "l.zext", [['imm-type', "i64"], al_car(al_car(Ld))], al_cdr(Ld))
     end.
 
+%% True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
+xa_air_rt_s_imm_fits_p(Val, Vmax) ->
+    ((xa_air_v_op_tag(Val) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(Val) >= 0) andalso
+        (xa_air_v_op_arg1(Val) =< Vmax)).
+
 %% Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
-%% Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+%% Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
+%% storing; an in-range literal needs no value guard.
 xa_air_rt_s_put_w(W, Off, Mode, Ptr, Len, Idx, Val, St) ->
     OkOff = case (is_number(Off) andalso (Off >= 0) andalso ((Off + W) =< 65544)) of
         true -> true;
@@ -1680,7 +1754,8 @@ xa_air_rt_s_put_w(W, Off, Mode, Ptr, Len, Idx, Val, St) ->
             end
         end
     end,
-    Specs = case (Vmax >= 0) of
+    LitP = case (Vmax >= 0) of true -> xa_air_rt_s_imm_fits_p(Val, Vmax); false -> nil end,
+    Specs = case ((Vmax >= 0) andalso (not al_truthy(LitP))) of
         true -> xa_append_fast(Ispecs, [["l.ugt", Val, ['imm-i', Vmax]]]);
         false -> Ispecs
     end,
@@ -1688,15 +1763,20 @@ xa_air_rt_s_put_w(W, Off, Mode, Ptr, Len, Idx, Val, St) ->
         true -> St;
         false -> xa_air_rt_s_guarded(Specs, St)
     end,
-    Aoff = xa_air_rt_s_add_off(Idx, Off, St1),
+    Ad = xa_air_rt_s_addr(Ptr, Idx, Off, St1),
     Mty = xa_air_rt_s_width_ty(W),
     case (W == 8) of
-        true -> xa_air_rt_emit0("l.store", [['imm-type', "i64"], Ptr, al_car(Aoff), Val], al_cdr(Aoff));
-        false ->
-            Tval = xa_air_rt_emit1("cv_", Mty, "l.trunc", [['imm-type', Mty], Val], al_cdr(Aoff)),
+        true ->
             xa_air_rt_emit0(
                 "l.store",
-                [['imm-type', Mty], Ptr, al_car(Aoff), al_car(al_car(Tval))],
+                [['imm-type', Mty], al_car(al_car(Ad)), al_cdr(al_car(Ad)), Val],
+                al_cdr(Ad)
+            );
+        false ->
+            Tval = xa_air_rt_emit1("cv_", Mty, "l.trunc", [['imm-type', Mty], Val], al_cdr(Ad)),
+            xa_air_rt_emit0(
+                "l.store",
+                [['imm-type', Mty], al_car(al_car(Ad)), al_cdr(al_car(Ad)), al_car(al_car(Tval))],
                 al_cdr(Tval)
             )
     end.
@@ -3995,6 +4075,12 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
