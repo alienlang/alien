@@ -21,6 +21,7 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 - **[Typed Alien-S](ALIEN-S.md)**: No-GC typed subset (`i64`, borrowed `(slice u8)` / `(slice u8 mut)`, bitwise/shift ops, checked `at`/`put!`) for authoring portable runtime leaves lowered through AIR-L.
 - **[Alien-ML Practical Guide (`exp.ml`)](ML-GUIDE.md)**: End-to-end user and GPU guide covering tensors, reverse-mode autodiff, kernel fusion, `MiniGPT` training, `.safetensors` checkpoints, CUDA/cuBLAS/NCCL GPU execution, and distributed DDP/ZeRO-1/FSDP/1D-TP workflows.
 - **[Experimental Full-Stack ML Extension (`exp.ml`)](EXP-ML.md)**: Converged design specification for the opt-in Alien-ML stack (`lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`), spanning Alien-S-GPU -> PTX/C11, strided tensors, pure reverse-mode autodiff, automatic kernel fusion, `MiniGPT` training, and distributed DDP/ZeRO-1/FSDP/1D-TP.
+- **[Experimental Native Mobile UI Engine (`exp.mobile`)](EXP-MOBILE.md)**: Architecture, binary protocols (`AMBP`/`AMEV`/`AMBC`), formal verification, `AM_SLAB_WIDGET` (`<=512 KiB`) / `wasm32` freestanding C11 core, and 50 FPS live-device [`AlienPic`](../examples/mobile/alienpic.aln) showcase ([Examples & CLI](../examples/mobile/README.md)).
 - **[AIR (Alien Intermediate Representation)](AIR.md)**: Specification of the compiler's typed two-level SSA IR: pipeline, value model, AIR-H/AIR-L operations, GC and calling-convention contracts, and the x86-64 and AArch64 backend kits.
 
 ## Benchmarks & Examples

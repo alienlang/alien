@@ -578,6 +578,25 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+## Alien-Mobile: Cross-Platform Native iOS & Android UI (`exp.mobile`)
+
+**Alien-Mobile (`exp.mobile`)** is an opt-in experimental mobile UI engine ([`lib/exp/mobile/`](lib/exp/mobile/), [`ext/mobile/`](ext/mobile/), [`examples/mobile/`](examples/mobile/)) that compiles one checked pure S-expression app (`--strict-types --caps none`) to both a verified hot-reload register bytecode VM (`AMBC v1`, zero W^X JIT) and freestanding native AOT C11 (`arm64-apple-ios17.0` / `aarch64-linux-android29` / `wasm32-unknown-unknown`) driving native **UIKit** and **Android View** widgets via a single binary patch buffer per frame (`AMBP v1`), adding zero bytes to core Alien (`src/xa_*.aln`).
+
+Below are real **50 FPS** live-device captures (transcoded from 60 FPS Apple Silicon **iPhone 17 Pro / iOS 26.2** and **Android 15 Cuttlefish** recordings) running the 10,000-photo **[`AlienPic`](examples/mobile/alienpic.aln)** feed: fast scroll, hardware GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, double-tap heart burst, and a 1-line live theme hot reload mid-zoom vs. native SwiftUI and native Android SDK rebuilds:
+
+![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](docs/assets/mobile-iteration-ios.gif)
+
+![AlienPic vs Native Android 15: 50 FPS Live Capture](docs/assets/mobile-iteration-android.gif)
+
+| Live Device Capture (`AlienPic`, 10K Photo Feed) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
+|---|---:|---:|---:|---|
+| **iOS (`iPhone 17 Pro / iOS 26.2`, UIKit)** | **0.11 ms** p50 (`0.64 ms` max, 74x under 120Hz) | **0.23 ms** p50 | **21.9 ms** vs. **2.61 s** warm `swiftc` (**119x faster**) | **2.4x zoom & likes kept** (SwiftUI wiped) |
+| **Android (`Android 15 Cuttlefish`, View+JNI)** | **0.46 ms** p50 (`4.31 ms` max, 18x under 120Hz) | **0.69 ms** p50 | **12.4 ms** (`245 ms` adb) vs. **12.12 s** SDK (**978x faster**) | **2.4x zoom & likes kept** (Android wiped) |
+
+**Start here:** **[Alien-Mobile Architecture & Showcase](docs/EXP-MOBILE.md)** · **[Runnable Examples & Unified CLI (`mobile_cli.aln`)](examples/mobile/README.md)** · **[`AlienPic` 10K-Photo App Source](examples/mobile/alienpic.aln)** (raw JSON timings in [`bench/mobile/iteration_timings_ios.json`](bench/mobile/iteration_timings_ios.json) and [`bench/mobile/iteration_timings_android.json`](bench/mobile/iteration_timings_android.json)).
+
+---
+
 ## Benchmarks at a Glance
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
@@ -649,6 +668,7 @@ For full 7-language steady-state, 6-language concurrency, Alien-ML, verification
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md)) |
+| **[Alien-Mobile (`exp.mobile`)](docs/EXP-MOBILE.md)** | Opt-in cross-platform native iOS UIKit & Android View UI engine (`lib/exp/mobile/`, `ext/mobile/`): checked pure frontend, verified `AMBC v1` hot-reload VM & freestanding AOT C11 (`ios-arm64`, `android-arm64`, `wasm32`), `<=512 KiB` widget slab, and 50 FPS live-device [`AlienPic`](examples/mobile/alienpic.aln) showcase ([Examples & CLI](examples/mobile/README.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |
 | **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning for `--acr`, WebSocket/HTTPS libraries, distributed actor registry, and x86-64 and AArch64 verification |
 | **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 12 embedded stdlib functions (6 `pvec-*` + 6 safe lookup/parse helpers), 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln) (`16` macros), [`lib/result.aln`](lib/result.aln) / [`lib/result_io.aln`](lib/result_io.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
