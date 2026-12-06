@@ -1285,6 +1285,22 @@
       m0
       (xa-sb-put top-fn (list (cat "xfn_" top-fn) (cat "xclo_" top-fn) 0 nil) m0))))
 
+;; Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
+;; `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+;; mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
+(def xa-air-add-scan-def-lbls (sr lbl-map)
+  (if (xa-air-err-p sr) lbl-map (xa-air-add-def-lbls-loop (nth 1 (cdr sr)) lbl-map)))
+
+;; Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions.
+(def xa-air-add-def-lbls-loop (defs m)
+  (cond
+    ((null defs) m)
+    ((xa-sb-has-p (nth 0 (car defs)) m) (xa-air-add-def-lbls-loop (cdr defs) m))
+    (t
+     (let ((n (nth 0 (car defs))))
+       (xa-air-add-def-lbls-loop (cdr defs)
+         (xa-sb-put n (list (cat "xfn_" n) (cat "xclo_" n) (xa-list-len (nth 1 (car defs))) nil) m))))))
+
 ;; Index AIR module data items by label into `(kind payload)` entries for backend data lowering.
 (def xa-air-build-data-map-loop (items acc)
   (if (null items)
