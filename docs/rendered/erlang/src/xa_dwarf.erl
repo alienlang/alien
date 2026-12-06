@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 131 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb_rev/2, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_zeros_loop/2, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_digits_loop/4, xa_dw_skip_ws/3, xa_dw_skip_delim/4, xa_dw_skip_datum/4, xa_dw_unbar/4, xa_dw_read_sym/3, xa_dw_read_def_name/3, xa_dw_def_head_p/1, xa_dw_decl_head_p/1, xa_dw_struct_names/3, xa_dw_struct_fields/4, xa_dw_add_names/4, xa_dw_form_entries/7, xa_dw_data_names/4, xa_dw_variant_names/3, xa_dw_impl_entries/4, xa_dw_impl_methods/6, xa_dw_scan_module/5, xa_dw_scan_top/6, xa_dw_offs_lines/5, xa_dw_lines_map/4, xa_dw_scan_source/3, xa_dw_forms_offs/2, xa_dw_forms_lines/3, xa_dw_ents_offs/2, xa_dw_ents_names/2, xa_dw_ents_lines/3, xa_dw_off_line_map/3, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_code_labels/5, xa_dw_fid_names/3, xa_dw_chunk_split/1, xa_dw_lam_owners/2, xa_dw_lam_key/2, xa_dw_user_name/3, xa_dw_strip_lam/3, xa_dw_line_key/1, xa_dw_seed_kind/1, xa_dw_primary_label/2, xa_dw_str_less_p/3, xa_dw_rt_line/3, xa_dw_fn_records/4, xa_dw_user_fl/2, xa_dw_get2/3, xa_dw_rec_fid/1, xa_dw_known_fids/2, xa_dw_below/3, xa_dw_above/2, xa_dw_form_between/3, xa_dw_fallback_line/4, xa_dw_with_line/2, xa_dw_fill_pass/6, xa_dw_name_lines/2, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_files/5, xa_dw_min_pos/2, xa_dw_rt_entries/4, xa_dw_scan_rt_source/3, xa_dw_scan_rt_sources/3, xa_dw_norm_path/1, xa_dw_norm_segs/4, xa_dw_norm_join/2, xa_dw_norm_all/2, xa_dw_resolve_maps/3, xa_dw_map_find/2, xa_dw_dir_prefix_p/2, xa_dw_map_path/2, xa_dw_map_all/3, xa_dw_rel_all/3, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_abbrev/0, xa_dw_base_type_die/0, xa_dw_param_dies/3, xa_dw_subprogram_die/1, xa_dw_subprogram_die_params/3, xa_dw_subprogram_dies/4, xa_dw_cu_info/6, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_aranges_tuples/2, xa_dw_line_close/1, xa_dw_line_row_at/4, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_debug_sections/8, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_shdr/2, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_symtab/5, xa_dw_fn_syms/2, xa_dw_label_syms/4, xa_dw_patch_ehdr/4, xa_dw_assemble/2, xa_dw_butlast/2, xa_dw_last/1, xa_dw_set_data/2, xa_dw_word_str/1, xa_dw_pvec_str/7, xa_dw_chunk_str/1, xa_dw_flatten/4, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_elf_sections/4, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
+-export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb_rev/2, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_zeros_loop/2, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_digits_loop/4, xa_dw_skip_ws/3, xa_dw_skip_delim/4, xa_dw_skip_datum/4, xa_dw_unbar/4, xa_dw_read_sym/3, xa_dw_read_def_name/3, xa_dw_def_head_p/1, xa_dw_decl_head_p/1, xa_dw_struct_names/3, xa_dw_struct_fields/4, xa_dw_add_names/4, xa_dw_form_entries/7, xa_dw_data_names/4, xa_dw_variant_names/3, xa_dw_impl_entries/4, xa_dw_impl_methods/6, xa_dw_scan_module/5, xa_dw_scan_top/6, xa_dw_offs_lines/5, xa_dw_lines_map/4, xa_dw_scan_source/3, xa_dw_forms_offs/2, xa_dw_forms_lines/3, xa_dw_ents_offs/2, xa_dw_ents_names/2, xa_dw_ents_lines/3, xa_dw_off_line_map/3, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_code_labels/5, xa_dw_fid_names/3, xa_dw_chunk_split/1, xa_dw_lam_owners/2, xa_dw_lam_key/2, xa_dw_user_name/3, xa_dw_strip_lam/3, xa_dw_line_key/1, xa_dw_seed_kind/1, xa_dw_primary_label/2, xa_dw_str_less_p/3, xa_dw_rt_line/3, xa_dw_fn_records/4, xa_dw_user_fl/2, xa_dw_get2/3, xa_dw_rec_fid/1, xa_dw_known_fids/2, xa_dw_below/3, xa_dw_above/2, xa_dw_form_between/3, xa_dw_fallback_line/4, xa_dw_with_line/2, xa_dw_fill_pass/6, xa_dw_name_lines/2, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_files/5, xa_dw_min_pos/2, xa_dw_rt_entries/5, xa_dw_scan_rt_source/4, xa_dw_scan_rt_sources/4, xa_dw_norm_path/1, xa_dw_norm_segs/4, xa_dw_norm_join/2, xa_dw_norm_all/2, xa_dw_resolve_maps/3, xa_dw_map_find/2, xa_dw_dir_prefix_p/2, xa_dw_map_path/2, xa_dw_map_all/3, xa_dw_rel_all/3, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_abbrev/0, xa_dw_base_type_die/0, xa_dw_param_dies/3, xa_dw_subprogram_die/1, xa_dw_subprogram_die_params/3, xa_dw_subprogram_dies/4, xa_dw_cu_info/6, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_aranges_tuples/2, xa_dw_line_close/1, xa_dw_line_row_at/4, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_debug_sections/8, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_shdr/2, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_symtab/5, xa_dw_fn_syms/2, xa_dw_label_syms/4, xa_dw_patch_ehdr/4, xa_dw_assemble/2, xa_dw_butlast/2, xa_dw_last/1, xa_dw_set_data/2, xa_dw_word_str/1, xa_dw_pvec_str/7, xa_dw_chunk_str/1, xa_dw_flatten/4, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_elf_sections/4, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
 
 %% One-byte string.
 xa_dw_u8(V) ->
@@ -1124,16 +1124,30 @@ xa_dw_min_pos(A, B) ->
     end.
 
 %% Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-%% v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-%% (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
-%% (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
-xa_dw_rt_entries(S, I, N, Acc) ->
+%% v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+%% (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+%% definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+xa_dw_rt_entries(S, I, N, A64, Acc) ->
     R = string_find(S, "routine \"", I),
-    L = string_find(S, "(label \"", I),
+    L = case al_truthy(A64) of
+        true -> -1;
+        false -> string_find(S, "(label \"", I)
+    end,
+    A = case al_truthy(A64) of
+        true -> string_find(S, "\n    (list 'lbl \"", I);
+        false -> -1
+    end,
+    C = case al_truthy(A64) of
+        true -> string_find(S, "(cons '(lbl \"", I);
+        false -> -1
+    end,
     D = string_find(S, "(def rt_", I),
     U = string_find(S, "(defun ", I),
     K = string_find(S, "(defun-local ", I),
-    J = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(R, L), D), xa_dw_min_pos(U, K)),
+    J = xa_dw_min_pos(
+        xa_dw_min_pos(xa_dw_min_pos(R, L), xa_dw_min_pos(A, C)),
+        xa_dw_min_pos(D, xa_dw_min_pos(U, K))
+    ),
     case (J < 0) of
         true -> lists:reverse(Acc);
         false -> case ((J =:= D) orelse (J =:= U) orelse (J =:= K)) of
@@ -1152,6 +1166,7 @@ end)),
                 S,
                 E,
                 N,
+                A64,
                 case ((B >= N) orelse al_truthy(xa_std_is_delim(al_at(S, B)))) of
                     true -> Acc;
                     false -> al_cons(al_cons(al_sub(S, B, E), J), Acc)
@@ -1159,24 +1174,28 @@ end)),
             );
             false -> Q = al_wrap((string_find(S, "\"", J) + 1)),
             E_1 = string_find(S, "\"", Q),
+            Off = case (J =:= A) of
+                true -> al_wrap((J + 1));
+                false -> J
+            end,
             case (E_1 < 0) of
                 true -> lists:reverse(Acc);
-                false -> xa_dw_rt_entries(S, al_wrap((E_1 + 1)), N, al_cons(al_cons(al_sub(S, Q, E_1), J), Acc))
+                false -> xa_dw_rt_entries(S, al_wrap((E_1 + 1)), N, A64, al_cons(al_cons(al_sub(S, Q, E_1), Off), Acc))
             end
         end
     end.
 
-%% Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
-%% replaces an earlier one, as `xa-dw-lines-map` adds them).
-xa_dw_scan_rt_source(S, File, M) ->
-    Ents = xa_dw_rt_entries(S, 0, al_len(S), nil),
+%% Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+%% (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+xa_dw_scan_rt_source(S, File, M, A64) ->
+    Ents = xa_dw_rt_entries(S, 0, al_len(S), A64, nil),
     Offs = xa_dw_ents_offs(Ents, nil),
     Lm = xa_dw_off_line_map(Offs, xa_dw_offs_lines(S, Offs, 0, 1, nil), #{}),
     xa_dw_lines_map(xa_dw_ents_names(Ents, nil), xa_dw_ents_lines(Ents, Lm, nil), File, M).
 
-%% Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map.
+%% Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
 % !caps: (!fs-ro !try)
-xa_dw_scan_rt_sources(Paths, File, M) ->
+xa_dw_scan_rt_sources(Paths, File, M, A64) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> M;
         false ->
@@ -1190,8 +1209,9 @@ xa_dw_scan_rt_sources(Paths, File, M) ->
                 al_wrap((File + 1)),
                 case (Txt =:= nil orelse Txt =:= []) of
                     true -> M;
-                    false -> xa_dw_scan_rt_source(Txt, File, M)
-                end
+                    false -> xa_dw_scan_rt_source(Txt, File, M, A64)
+                end,
+                A64
             )
     end.
 
@@ -2179,7 +2199,7 @@ xa_dwarf_elf_from_capture(Cap, Dbg, A64) ->
         xa_dw_lam_owners(maps:keys(Tbl), #{}),
         al_at(Sc, 0),
         al_at(Sc, 1),
-        xa_dw_scan_rt_sources(Rsrcs, 1, #{}),
+        xa_dw_scan_rt_sources(Rsrcs, 1, #{}, A64),
         al_wrap((al_len(Rsrcs) + 1))
     ]),
     Fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(maps:keys(Lmap)), Hi, Ctx, nil), al_at(Sc, 2)),

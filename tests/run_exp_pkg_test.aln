@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas] ...
 ;;;   (default: all)
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
@@ -264,6 +264,15 @@
 ;;;   pathfind  strict pure 2D grid (A*, JPS, Theta*, Flow Field) and road-network (Bidir Dijkstra/A*, CH)
 ;;;         exact optimality oracles with pinned SHA-256 parity across all modes and AArch64, plus 60,000
 ;;;         crafted and randomized hostile fuzz trials at -O2, GC64K, and AArch64 (0 raises).
+;;;   cas      exp.decimal, exp.rational and exp.cas: zero-caps strict compile checks of every module, the
+;;;         deterministic suite (--strict-types --caps none: Python-computed decimal answers, Hilbert H_10/H_12
+;;;         solves, 130 finite-difference derivative checks, polynomial identities, a golden digest pinning every
+;;;         mode) in every mode and AArch64 -O2 under qemu-aarch64, the hostile suite (--caps io,fs-ro,try:
+;;;         crafted inputs plus 66,000 mutants, no raise, 3 s per-input bound, peak RSS bounded) in every mode with
+;;;         20,000 mutants on AArch64 -O2, the review regression suite (--caps io,try: one group per finding of
+;;;         the adversarial review, each under a 5 s bound) in every mode, and the live oracle against Python
+;;;         decimal and fractions (2,300 decimal and 1,725 rational cases per mode; ALIEN_PYTHON_BIN, else python3;
+;;;         [SKIP] without Python).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -3430,8 +3439,9 @@
          (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76))
          (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
          (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78))
-         (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79)))
-    (if (or all-p (equal section "pathfind")) (run-pathfind repo-dir alien tmp-dir t80) t80)))
+         (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79))
+         (t81 (if (or all-p (equal section "pathfind")) (run-pathfind repo-dir alien tmp-dir t80) t80)))
+    (if (or all-p (equal section "cas")) (run-cas repo-dir alien tmp-dir t81) t81)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3575,6 +3585,37 @@
     (run-tsdb-hostile-a64 repo-dir alien tmp-dir)
     (run-tsdb-c-sanitizer repo-dir alien tmp-dir)))
 
+;; Section cas: zero-caps compile checks of every exp.decimal, exp.rational and exp.cas module, the deterministic
+;; suite in every mode and on AArch64, the hostile suite in every mode (20,000 mutants on AArch64), the review
+;; regression suite and the live Python decimal/fractions oracle in every mode.
+(def run-cas ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir
+      (list "decimal_core" "decimal_math" "decimal" "rational" "rational_mat" "cas_expr" "cas_print" "cas_parse" "cas_calc" "cas_poly" "cas"))
+    (run-modes repo-dir alien "exp_cas decimal + rational + CAS suite --strict-types --caps none" "tests/exp_cas_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_cas" "tests/exp_cas_test.aln")
+    (run-modes repo-dir alien "exp_cas_hostile crafted cases + 66,000 mutants (no raise, < 3 s each)" "tests/exp_cas_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-cas-hostile-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_cas_regress review regressions (C1-C3, H1-H7, M1-M4)" "tests/exp_cas_regress_test.aln"
+      (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_cas_oracle live Python decimal + fractions oracle" "tests/exp_cas_oracle_test.aln" nil
+      "CAS_ORACLE_OK" (all-modes))))
+
+;; The cas hostile suite on aarch64-linux -O2 under qemu-aarch64 with 20,000 mutants (the emulated budget).
+(def run-cas-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_cas_hostile_a64")))
+    (if (null qemu) (progn (print "[SKIP] exp_cas_hostile aarch64 -O2: qemu-aarch64 not found") tally)
+      (let ((t1 (run-marker-check repo-dir "exp_cas_hostile build aarch64 -O2"
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib" "--file"
+                        "tests/exp_cas_hostile_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_cas_hostile 20,000 mutants aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "main" "--" "20000" "20261206" "15000") nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
 ;; The first compiler of cands (absolute paths) that builds and runs a sanitizer probe in dir, or nil.
 (def- sanitizer-cc ((cands (list (? str))) (dir str)) -> (? str) (!fs !exec)
   (cond
@@ -3707,7 +3748,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3779,7 +3820,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
