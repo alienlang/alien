@@ -1,5 +1,5 @@
 ;;; Native-only statistical check of the executable's linked crypto entry points.
-;;; Compile with --gc-stats, use a large fixed heap and pin to an idle CPU.
+;;; Enable runtime --gc-stats and pin to an idle CPU; see tests/crypto/README.md.
 ;;; Pass -- --timing only on a native CPU. The default is functional smoke.
 (import exp.crypto :as c)
 (import exp.crypto_mlkem :as k)
@@ -34,10 +34,10 @@
     (let ((y (rng x)))
       (random-bytes y (fx- n 1) (strbuf-push-byte! out (fxand (fxshr y 24) 255))))))
 
-;; Make many inputs per class and keep the corpus shape identical across classes.
+;; Keep each case, not the scratch allocations used to build it, in the fixed-shape corpus.
 (def- make-cases ((i i64) (f (fn (i64) Case)) (out (pvec Case))) -> (pvec Case)
   (if (fx= i 64) out
-    (make-cases (fx+ i 1) f (pvec-push out (funcall f i)))))
+    (make-cases (fx+ i 1) f (pvec-push out (with-arena (funcall f i))))))
 
 ;; Set up fixed versus random keys and equal-length messages.
 (def- pairs ((width i64) (n i64) (f (fn (str str str str) Case))) -> (pvec Case)
@@ -218,24 +218,30 @@
 (def- shape-ok ((v (? str)) (n i64)) -> bool
   (if (null v) (fx< n 0) (fx= (len v) n)))
 
-;; Validate every sampled input's result shape and warm the linked code.
+;; Warm the linked code and check both outcomes without retaining scratch from the calls.
+(def- validate-pair ((e Experiment) (p Case)) -> bool
+  (with-arena
+    (let* ((a (funcall (experiment-op e) (case-a p))) (b (funcall (experiment-op e) (case-b p))))
+      (and (shape-ok a (experiment-a-size e)) (shape-ok b (experiment-b-size e))))))
+
+;; Validate every sampled input before timing; mirror the measured scratch lifetimes.
 (def- validate ((e Experiment) (i i64)) -> i64
-  (if (fx= i 64) 64
-    (let* ((p (pvec-ref (experiment-cases e) i))
-           (a (funcall (experiment-op e) (case-a p))) (b (funcall (experiment-op e) (case-b p))))
-      (if (and (shape-ok a (experiment-a-size e)) (shape-ok b (experiment-b-size e)))
-        (validate e (fx+ i 1))
-        (error (cat "unexpected result path: " (experiment-name e)))))))
+  (cond
+    ((fx= i 64) 64)
+    ((validate-pair e (pvec-ref (experiment-cases e) i))
+     (validate e (fx+ i 1)))
+    (t (error (cat "unexpected result path: " (experiment-name e))))))
 
 ;; Traverse all experiments without depending on a separately ordered size list.
 (def- preflight ((es (list Experiment)) (total i64)) -> i64
   (if (null es) total (preflight (cdr es) (fx+ total (validate (car es) 0)))))
 
-;; Keep the returned value live without counting result consumption in elapsed time.
+;; Reclaim each call's scratch allocations outside the timed interval, retaining only elapsed time and a checksum.
 (def- measure ((op (fn (Input) (? str))) (x Input)) -> (pair i64 i64) !io
-  (let* ((start (sys-time-ns)) (v (funcall op x)) (end (sys-time-ns))
-         (sink (if (or (null v) (fx= (len v) 0)) 0 (byte v 0))))
-    (cons (fx- end start) sink)))
+  (with-arena
+    (let* ((start (sys-time-ns)) (v (funcall op x)) (end (sys-time-ns))
+           (sink (if (or (null v) (fx= (len v) 0)) 0 (byte v 0))))
+      (cons (fx- end start) sink))))
 
 ;; Measure one pair per iteration. Random order prevents coupling the class to position.
 (def- collect ((op (fn (Input) (? str))) (cases (pvec Case)) (n i64) (seed i64) (s Samples)) -> Samples !io
@@ -333,17 +339,17 @@
            ((fx> invalid 0)
             (print "INCONCLUSIVE: noisiness, unusable statistics or weak early-exit control")
             nil)
-           (t (print "NO SIGNAL in sampled trials; check GC_COLLECTIONS=0 before accepting") t)))
+           (t (print "NO SIGNAL in sampled trials; require zero minor and major collections in the runtime log") t)))
     ((fx> i 3) (run-trials (cdr es) 1 signals invalid))
-    (t (let ((r (trial (car es) 400 i)))
+    (t (let ((r (with-arena (trial (car es) 400 i))))
          (run-trials es (fx+ i 1) (fx+ signals (if (fx= r 1) 1 0)) (fx+ invalid (if (fx= r 2) 1 0)))))))
 
 ;; Opt into timing explicitly; emulation and GC stress runs should use the default smoke mode.
 (def- timing-arg ((xs (list str))) -> bool
   (and (not (null xs)) (or (equal (car xs) "--timing") (timing-arg (cdr xs)))))
 
-;; Exercise all built-in fixture paths on any target; collect timings only when requested.
-(def main () -> bool !io
+;; Exercise all built-in fixture paths before collecting any timings.
+(def- run-suite ((timing bool)) -> bool !io
   (known-answers)
   (let* ((key (hex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
          (chacha (hex "74d12c5ac88286a57612285a178e843ed0110573db17fb5f5c3cef")))
@@ -354,7 +360,11 @@
   (let* ((all (experiments)) (warm (preflight all 0)))
     (print (cat "Validated and warmed " (str warm) " fixture pairs"))
     (print "[SKIP] QUIC AES header-protection timing: no linked AES HP API on this branch")
-    (if (timing-arg (sys-argv)) (run-trials all 1 0 0)
+    (if timing (run-trials all 1 0 0)
       (let ((_ (print "PASS linked smoke (no timing claim)"))) t))))
+
+;; Keep fixture and warmup allocations in a region, only for native timing.
+(def main () -> bool !io
+  (if (timing-arg (sys-argv)) (with-arena (run-suite t)) (run-suite nil)))
 
 (main)
