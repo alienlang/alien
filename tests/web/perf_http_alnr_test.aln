@@ -228,6 +228,52 @@
            (expect-closed fd3))
          (srv/web-server-stop server))))))
 
+;; Non-final and out-of-range statuses probed by the W5-S1 regression.
+(def- bad-statuses () -> (list i64)
+  (list 100 101 0 -1 600 1000))
+
+;; Reply with the status named by the path, reusing one (eq) header list so a cached prefix could be hit.
+(def- status-http ((json (list (pair str str))) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+  (let* ((path (wt/webreq-path req))
+         (st (cond
+               ((equal path "/s100") 100) ((equal path "/s101") 101) ((equal path "/s0") 0)
+               ((equal path "/s-1") -1) ((equal path "/s600") 600) ((equal path "/s1000") 1000)
+               (t 200))))
+    (wt/make-webresp st json nil (wt/RespBytes "{}") nil)))
+
+;; Each bad status must get a 500 and close, both on a cold cache and right after the same list was cached as 200,
+;; and the standalone serializer must reject it too.
+(def- test-status-cases ((p i64) (sts (list i64)) (ok-json str)) -> bool (!io !fs-ro)
+  (if (null sts)
+    t
+    (let* ((st (car sts))
+           (req (cat "GET /s" (str st) " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+           (fd (connect p)))
+      (send-wire fd (cat req "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+      (expect-wire fd (response 500 "Internal Server Error" nil nil) (cat "HTTP status " (str st) " rejected cold"))
+      (expect-closed fd)
+      (let ((fd2 (connect p)))
+        (send-wire fd2 (cat "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" req "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        (expect-wire fd2 (cat ok-json (response 500 "Internal Server Error" nil nil))
+          (cat "HTTP status " (str st) " rejected after cache hit"))
+        (expect-closed fd2))
+      (check (cat "serializer rejects status " (str st))
+        (match (srv/web-serialize-h1-response (wt/make-webresp st nil nil (wt/RespEmpty) nil) nil t)
+          ((res/Err _) t)
+          ((res/Ok _) nil)))
+      (test-status-cases p (cdr sts) ok-json))))
+
+;; W5-S1: handler statuses outside 200..599 are never serialized or cached; they fail closed with 500.
+(def- test-http-bad-status () -> bool (!io !fs-ro !actors)
+  (let ((json (list (cons "content-type" "application/json; charset=utf-8") (cons "x-frame-options" "DENY"))))
+    (match (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (status-http json req env)))
+      ((res/Err e) (error e))
+      ((res/Ok server)
+       (let ((ok (test-status-cases (srv/web-server-port server) (bad-statuses)
+                   (cached-response "HTTP/1.1 200 OK" "application/json; charset=utf-8" "{}"))))
+         (srv/web-server-stop server)
+         ok)))))
+
 ;; Accept exactly when every target byte is visible ASCII (33..126) at each probed offset of the word-wise scan.
 (def- target-bytes-loop ((b i64) (offs (list i64))) -> bool
   (cond
@@ -394,6 +440,7 @@
   (test-router-canonical)
   (test-http)
   (test-http-hdr-cache)
+  (test-http-bad-status)
   (test-alnr)
   (print "PASS: HTTP/1.1 and ALNR buffered pipelines")
   0)
