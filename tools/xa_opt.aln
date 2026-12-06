@@ -6,11 +6,16 @@
   (let ((n (xao-prog-ast-size forms)))
     (values forms (vec (xao-count-defuns forms 0) 0 0 n n 0) nil)))
 
-;; Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import or when a
-;; top-level macro call or macro-generating macro (here or in an imported file) may define, or shadow, any built-in;
-;; otherwise defs that call known macros are kept verbatim and restored by position.
+;; Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes.
 (def xao-optimize-program-guarded-res ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (res vec))
-  (if (or (at res 1) (at res 4))
+  (xao-optimize-program-guarded-res-lg forms laws max-iters node-cap require-lean-cert res (not require-lean-cert)))
+
+;; Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+;; trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+;; macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+;; known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+(def xao-optimize-program-guarded-res-lg ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (res vec) (litget bool))
+  (if (or (at res 1) (at res 4) (xao-t15-unsafe-forms-p forms))
     (xao-guard-keep-all forms)
     (let* ((sc (xao-mg-scan-toplevel forms nil (at res 0)))
            (macros (cdr sc)))
@@ -20,11 +25,11 @@
                (mod-tdecls (if (fx> (len res) 5) (at res 5) (map)))
                (shadow (xao-shadow-merge (at res 3) (xao-collect-top-shadow forms (map)))))
           (if (fx= (len macros) 0)
-            (xao-optimize-program-cert-with-shadow-ex-t forms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls)
+            (xao-optimize-program-cert-with-shadow-ex-tl forms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls litget)
             (bind (pforms n) (xao-mg-protect-loop forms macros nil 0)
               (if (fx= n 0)
-                (xao-optimize-program-cert-with-shadow-ex-t forms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls)
-                (bind (oforms sv crecs) (xao-optimize-program-cert-with-shadow-ex-t pforms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls)
+                (xao-optimize-program-cert-with-shadow-ex-tl forms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls litget)
+                (bind (oforms sv crecs) (xao-optimize-program-cert-with-shadow-ex-tl pforms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls litget)
                   (let ((rr (xao-mg-restore-loop forms oforms macros nil)))
                     (if (null (car rr))
                       (xao-guard-keep-all forms)
@@ -107,7 +112,8 @@
                  (out-path (get opts "out"))
                  (want-stats (get opts "stats")))
              (bind (oforms sv crecs)
-               (xao-optimize-program-guarded-res (at pf 0) laws iters ncap (not (null lean-proof-path)) (at pf 1))
+               (xao-optimize-program-guarded-res-lg (at pf 0) laws iters ncap (not (null lean-proof-path)) (at pf 1)
+                                                    (and (null lean-proof-path) (not (get opts "equiv-orig"))))
                (let* ((dcnt (at sv 0))
                       (rcnt (at sv 1))
                       (vcnt (at sv 2))

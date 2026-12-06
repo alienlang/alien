@@ -367,13 +367,14 @@
       nil
       (xao-write-stderr (cat "custom law " (str (xao-law-name law)) ": not checked (uses unsupported operator " u "); trusted\n")))))
 
-;; Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
+;; Parse custom law forms, rejecting built-in name collisions, reserved space-led names (the Wave-T15 literal-get
+;; sentinel) and laws failing the differential sanity check.
 (def xao-parse-law-forms-loop ((forms (list any)) (bmap xao-sym-set) (acc (list vec))) -> (pair bool any)
   (if (null forms)
     (cons t (reverse acc))
     (xao-let-ok ((law (xao-parse-law-form (car forms))))
       (let ((lname (xao-law-name law)))
-        (if (or (eq lname 'const-fold) (has bmap lname))
+        (if (or (eq lname 'const-fold) (has bmap lname) (xao-t15-space-name-p (str lname)))
           (cons nil (cat "custom law name collides with built-in law: " (str lname)))
           (let ((bad (xao-law-sanity law)))
             (if (null bad)
@@ -1875,3 +1876,33 @@
 ;; Independently verify an equational proof certificate under default empty environments.
 (def xao-verify-rewrite (orig-expr opt-expr proof-steps laws)
   (xao-verify-rewrite-ctx orig-expr opt-expr proof-steps laws nil (map) (map)))
+
+;;; ============================================================================
+;;; Wave-T15 literal-get law verifier
+;;; ============================================================================
+
+;; Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
+;; subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be
+;; untouched, and every other node must keep its head and arity with each subform re-checked under the binders it
+;; sees. Any mismatch rejects the whole rewrite of the def.
+(def xao-litget-verify (o n shadow int-vars impure-fns) -> bool
+  (cond
+    ((equal o n) t)
+    ((not (and (pairp o) (xao-proper-list-p o))) nil)
+    ((xao-t15-lg-opaque-head-p (car o)) nil)
+    (t
+     (let ((v (if (symbolp (car o)) (xao-t15-litget-step o shadow int-vars impure-fns) 'none)))
+       (if (not (eq v 'none))
+         (xao-litget-verify v n shadow int-vars impure-fns)
+         (and (pairp n) (xao-proper-list-p n) (equal (car o) (car n))
+              (fx= (xao-proper-list-len o) (xao-proper-list-len n))
+              (xao-litget-verify-list (cdr o) (cdr n) (xao-t15-form-shadow o shadow) int-vars impure-fns)))))))
+
+;; Pairwise xao-litget-verify over two equal-length lists of forms.
+(def xao-litget-verify-list (os ns shadow int-vars impure-fns) -> bool
+  (cond
+    ((and (null os) (null ns)) t)
+    ((not (and (pairp os) (pairp ns))) nil)
+    ((xao-litget-verify (car os) (car ns) shadow int-vars impure-fns)
+     (xao-litget-verify-list (cdr os) (cdr ns) shadow int-vars impure-fns))
+    (t nil)))
