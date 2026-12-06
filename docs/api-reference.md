@@ -743,25 +743,25 @@ Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streamin
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse-chunk-line`](../lib/exp/sse.aln#L267) | `(parse-chunk-line line)` | `pure` | Decode UTF-8 with replacement and classify one SSE line as `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'retry`, or `'other`). For `'other`, `val` is `(cons field field-value)`. |
-| [`sse-state-init`](../lib/exp/sse.aln#L271) | `(sse-state-init)` | `pure` | Create an empty incremental SSE parser state map. |
-| [`sse-state-retry`](../lib/exp/sse.aln#L279) | `(sse-state-retry st)` | `pure` | Return the last valid WHATWG `retry:` interval in milliseconds from an SSE line or chunk state, or `nil`. |
-| [`sse-feed-line`](../lib/exp/sse.aln#L389) | `(sse-feed-line st line)` | `pure` | Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values). |
-| [`sse-feed-lf-line`](../lib/exp/sse.aln#L404) | `(sse-feed-lf-line st line)` | `pure` | Feed one pre-chomped line from an LF-based reader (e.g. `proc-read-line` or `read-line`), splitting any embedded CR terminators and returning `(cons next-st events-list)`. |
-| [`sse-flush`](../lib/exp/sse.aln#L301) | `(sse-flush st)` | `pure` | Explicitly dispatch buffered `data:` lines in line or chunk state, returning `(cons next-st event-or-nil)`. This does not process a partial line. `parse-events` instead discards incomplete events at EOF. |
-| [`sse-chunk-state-init`](../lib/exp/sse.aln#L512) | `(sse-chunk-state-init)` | `pure` | Create an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF. |
-| [`sse-feed-chunk`](../lib/exp/sse.aln#L629) | `(sse-feed-chunk st chunk)` | `pure` | Feed one raw byte chunk, handling arbitrary UTF-8, BOM, and CRLF splits. Returns `(cons next-st events)` and does not accumulate dispatched events from earlier calls. |
-| [`sse-chunk-events`](../lib/exp/sse.aln#L521) | `(sse-chunk-events st)` | `pure` | Return the list of SSE event maps emitted by the most recent `sse-feed-chunk` or `sse-flush` call in stream order. |
-| [`parse-events`](../lib/exp/sse.aln#L498) | `(parse-events raw-text)` | `pure` | Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, dispatching on blank lines and discarding incomplete events at EOF. |
-| [`openai-state-init`](../lib/exp/sse.aln#L670) | `(openai-state-init)` | `pure` | Create an empty OpenAI Chat Completions stream accumulator state map. |
-| [`openai-state-content`](../lib/exp/sse.aln#L684) | `(openai-state-content state)` | `pure` | Join all accumulated `choices[0].delta.content` chunks into the complete text string. |
-| [`openai-state-tool-calls`](../lib/exp/sse.aln#L712) | `(openai-state-tool-calls state)` | `pure` | Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`). |
-| [`openai-state-choice`](../lib/exp/sse.aln#L726) | `(openai-state-choice state index)` | `pure` | Return the finalized choice map (`content`, `tool-calls`, `finish-reason`) for a given integer choice `index`. |
-| [`openai-state-choices`](../lib/exp/sse.aln#L742) | `(openai-state-choices state)` | `pure` | Return all observed OpenAI choices sorted by ascending integer index as `(cons idx choice-map)` pairs. |
-| [`openai-done-p`](../lib/exp/sse.aln#L688) | `(openai-done-p state)` | `pure` | Return `t` once the `[DONE]` sentinel has been processed. |
-| [`openai-finish-reason`](../lib/exp/sse.aln#L692) | `(openai-finish-reason state)` | `pure` | Return the last non-empty `choices[0].finish_reason` string, or `""`. |
-| [`accumulate-openai-event`](../lib/exp/sse.aln#L912) | `(accumulate-openai-event state data-str)` | `pure` | Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`. |
-| [`parse-openai-stream`](../lib/exp/sse.aln#L945) | `(parse-openai-stream raw-sse)` | `pure` | Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`. |
+| [`parse-chunk-line`](../lib/exp/sse.aln#L268) | `(parse-chunk-line line)` | `pure` | Decode UTF-8 with replacement and classify one SSE line as `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'retry`, or `'other`). For `'other`, `val` is `(cons field field-value)`. |
+| [`sse-state-init`](../lib/exp/sse.aln#L272) | `(sse-state-init)` | `pure` | Create an empty incremental SSE parser state map. |
+| [`sse-state-retry`](../lib/exp/sse.aln#L280) | `(sse-state-retry st)` | `pure` | Return the last valid WHATWG `retry:` interval in milliseconds from an SSE line or chunk state, or `nil`. |
+| [`sse-feed-line`](../lib/exp/sse.aln#L390) | `(sse-feed-line st line)` | `pure` | Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values). |
+| [`sse-feed-lf-line`](../lib/exp/sse.aln#L405) | `(sse-feed-lf-line st line)` | `pure` | Feed one pre-chomped line from an LF-based reader (e.g. `proc-read-line` or `read-line`), splitting any embedded CR terminators and returning `(cons next-st events-list)`. |
+| [`sse-flush`](../lib/exp/sse.aln#L302) | `(sse-flush st)` | `pure` | Explicitly dispatch buffered `data:` lines in line or chunk state, returning `(cons next-st event-or-nil)`. This does not process a partial line. `parse-events` instead discards incomplete events at EOF. |
+| [`sse-chunk-state-init`](../lib/exp/sse.aln#L513) | `(sse-chunk-state-init)` | `pure` | Create an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF. |
+| [`sse-feed-chunk`](../lib/exp/sse.aln#L630) | `(sse-feed-chunk st chunk)` | `pure` | Feed one raw byte chunk, handling arbitrary UTF-8, BOM, and CRLF splits. Returns `(cons next-st events)` and does not accumulate dispatched events from earlier calls. |
+| [`sse-chunk-events`](../lib/exp/sse.aln#L522) | `(sse-chunk-events st)` | `pure` | Return the list of SSE event maps emitted by the most recent `sse-feed-chunk` or `sse-flush` call in stream order. |
+| [`parse-events`](../lib/exp/sse.aln#L499) | `(parse-events raw-text)` | `pure` | Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, dispatching on blank lines and discarding incomplete events at EOF. |
+| [`openai-state-init`](../lib/exp/sse.aln#L671) | `(openai-state-init)` | `pure` | Create an empty OpenAI Chat Completions stream accumulator state map. |
+| [`openai-state-content`](../lib/exp/sse.aln#L685) | `(openai-state-content state)` | `pure` | Join all accumulated `choices[0].delta.content` chunks into the complete text string. |
+| [`openai-state-tool-calls`](../lib/exp/sse.aln#L713) | `(openai-state-tool-calls state)` | `pure` | Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`). |
+| [`openai-state-choice`](../lib/exp/sse.aln#L727) | `(openai-state-choice state index)` | `pure` | Return the finalized choice map (`content`, `tool-calls`, `finish-reason`) for a given integer choice `index`. |
+| [`openai-state-choices`](../lib/exp/sse.aln#L743) | `(openai-state-choices state)` | `pure` | Return all observed OpenAI choices sorted by ascending integer index as `(cons idx choice-map)` pairs. |
+| [`openai-done-p`](../lib/exp/sse.aln#L689) | `(openai-done-p state)` | `pure` | Return `t` once the `[DONE]` sentinel has been processed. |
+| [`openai-finish-reason`](../lib/exp/sse.aln#L693) | `(openai-finish-reason state)` | `pure` | Return the last non-empty `choices[0].finish_reason` string, or `""`. |
+| [`accumulate-openai-event`](../lib/exp/sse.aln#L913) | `(accumulate-openai-event state data-str)` | `pure` | Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`. |
+| [`parse-openai-stream`](../lib/exp/sse.aln#L946) | `(parse-openai-stream raw-sse)` | `pure` | Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`. |
 
 ### `exp.jsonrpc` ([`lib/exp/jsonrpc.aln`](../lib/exp/jsonrpc.aln))
 

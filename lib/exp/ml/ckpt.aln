@@ -525,56 +525,67 @@
                       (t (bytes-byte (val-to-bool-byte v))))))
         (pack-elems-loop dt (cdr xs) (cons chunk acc)))))
 
+  ;; Joins a backward packer's loose chunks (words) in front of its finished blocks, in output order.
+  (def- blocks-done ((words (list str)) (blocks (list str))) -> str
+    (if (null blocks) (bytes-concat words) (bytes-concat (cons (bytes-concat words) blocks))))
+
   ;; Packs the range backwards in blocks, keeping at most 256 loose words live instead of one per element.
   (def- pack-f32-pvec ((pv any) (i i64) (start i64) (count i64) (words (list str)) (blocks (list str))) -> str
     (cond
-      ((fx< i start)
-       (if (null blocks) (bytes-concat words) (bytes-concat (cons (bytes-concat words) blocks))))
+      ((fx< i start) (blocks-done words blocks))
       ((fx= count 256) (pack-f32-pvec pv i start 0 nil (cons (bytes-concat words) blocks)))
       (t
        (let ((word (bytes-u32 (bc/f32-rounded-to-bits (val-to-f64 (pvec-ref pv i))))))
          (pack-f32-pvec pv (fx- i 1) start (fx+ count 1) (cons word words) blocks)))))
 
-  ;; Packs a contiguous f64 pvec range into 4-byte LE limb chunks without intermediate cat.
-  (def- pack-f64-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
-    (if (fx< i start)
-      (bytes-concat acc)
-      (let ((b (bc/f64-to-bits (val-to-f64 (pvec-ref pv i)))))
-        (pack-f64-pvec pv (fx- i 1) start (cons (bytes-u32 (car b)) (cons (bytes-u32 (cdr b)) acc))))))
+  ;; Packs a contiguous f64 pvec range into 4-byte LE limb chunks, blocked like pack-f32-pvec (one chunk pair and
+  ;; list cells per element held 309 MB for 2M elements).
+  (def- pack-f64-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
+    (cond
+      ((fx< i start) (blocks-done acc blocks))
+      ((fx>= count 256) (pack-f64-pvec pv i start 0 nil (cons (bytes-concat acc) blocks)))
+      (t
+       (let ((b (bc/f64-to-bits (val-to-f64 (pvec-ref pv i)))))
+         (pack-f64-pvec pv (fx- i 1) start (fx+ count 2) (cons (bytes-u32 (car b)) (cons (bytes-u32 (cdr b)) acc))
+                        blocks)))))
 
-  ;; Emits the backward halfword packer with a single-halfword tail for odd ranges.
+  ;; Emits the backward halfword packer (blocked every 256 words) with a single-halfword tail for odd ranges.
   (defmacro pack-halfwords-body (loop-name to-bits)
     `(cond
-       ((fx< i start) (bytes-concat acc))
+       ((fx< i start) (blocks-done acc blocks))
+       ((fx>= count 256) (,loop-name pv i start 0 nil (cons (bytes-concat acc) blocks)))
        ((fx= i start)
-        (bytes-concat (cons (pack-u16-le (,to-bits (val-to-f64 (pvec-ref pv i)))) acc)))
+        (blocks-done (cons (pack-u16-le (,to-bits (val-to-f64 (pvec-ref pv i)))) acc) blocks))
        (t
         (let* ((u1 (,to-bits (val-to-f64 (pvec-ref pv i))))
                (u0 (,to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
-          (,loop-name pv (fx- i 2) start (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc))))))
+          (,loop-name pv (fx- i 2) start (fx+ count 1) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc) blocks)))))
 
   ;; Packs a contiguous f16 pvec range backwards, two elements per 4-byte LE word.
-  (def- pack-f16-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
+  (def- pack-f16-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
     (pack-halfwords-body pack-f16-pvec bc/f16-to-bits))
 
   ;; Packs a contiguous bf16 pvec range backwards, two elements per 4-byte LE word.
-  (def- pack-bf16-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
+  (def- pack-bf16-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
     (pack-halfwords-body pack-bf16-pvec bc/bf16-to-bits))
 
-  ;; Packs a contiguous i32 pvec range backwards into ordered 4-byte LE chunks.
-  (def- pack-i32-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
-    (if (fx< i start)
-      (bytes-concat acc)
-      (pack-i32-pvec pv (fx- i 1) start
-                     (cons (bytes-u32 (num/i32-to-u32 (val-to-i64 (pvec-ref pv i)))) acc))))
+  ;; Packs a contiguous i32 pvec range backwards into ordered 4-byte LE chunks, blocked every 256 chunks.
+  (def- pack-i32-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
+    (cond
+      ((fx< i start) (blocks-done acc blocks))
+      ((fx>= count 256) (pack-i32-pvec pv i start 0 nil (cons (bytes-concat acc) blocks)))
+      (t (pack-i32-pvec pv (fx- i 1) start (fx+ count 1)
+                        (cons (bytes-u32 (num/i32-to-u32 (val-to-i64 (pvec-ref pv i)))) acc) blocks))))
 
-  ;; Packs a contiguous i64 pvec range backwards into ordered 8-byte LE chunks.
-  (def- pack-i64-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
-    (if (fx< i start)
-      (bytes-concat acc)
-      (pack-i64-pvec pv (fx- i 1) start (cons (bytes-u64 (val-to-i64 (pvec-ref pv i))) acc))))
+  ;; Packs a contiguous i64 pvec range backwards into ordered 8-byte LE chunks, blocked every 256 chunks.
+  (def- pack-i64-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
+    (cond
+      ((fx< i start) (blocks-done acc blocks))
+      ((fx>= count 256) (pack-i64-pvec pv i start 0 nil (cons (bytes-concat acc) blocks)))
+      (t (pack-i64-pvec pv (fx- i 1) start (fx+ count 1) (cons (bytes-u64 (val-to-i64 (pvec-ref pv i))) acc) blocks))))
 
-  ;; Emits the range byte packer, specializing conversion while retaining the four-byte fast path.
+  ;; Emits the range byte packer (blocked every 256 chunks), specializing conversion while retaining the four-byte
+  ;; fast path.
   (defmacro pack-byte-words-body (loop-name bool-byte)
     (let ((octet (lambda (idx)
                    (let ((value (list 'pvec-ref 'pv idx)))
@@ -582,23 +593,24 @@
                        (list 'val-to-bool-byte value)
                        (list 'fxand (list 'val-to-i64 value) 255))))))
       `(cond
-         ((fx< i start) (bytes-concat acc))
+         ((fx< i start) (blocks-done acc blocks))
+         ((fx>= count 256) (,loop-name pv i start 0 nil (cons (bytes-concat acc) blocks)))
          ((fx< (fx- i start) 3)
-          (,loop-name pv (fx- i 1) start (cons (bytes-byte ,(octet 'i)) acc)))
+          (,loop-name pv (fx- i 1) start (fx+ count 1) (cons (bytes-byte ,(octet 'i)) acc) blocks))
          (t
           (let* ((b3 ,(octet 'i))
                  (b2 ,(octet '(fx- i 1)))
                  (b1 ,(octet '(fx- i 2)))
                  (b0 ,(octet '(fx- i 3)))
                  (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-            (,loop-name pv (fx- i 4) start (cons (bytes-u32 w) acc)))))))
+            (,loop-name pv (fx- i 4) start (fx+ count 1) (cons (bytes-u32 w) acc) blocks))))))
 
   ;; Packs a contiguous u8 pvec range backwards, four bytes per 4-byte LE word.
-  (def- pack-u8-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
+  (def- pack-u8-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
     (pack-byte-words-body pack-u8-pvec nil))
 
   ;; Packs a contiguous bool pvec range backwards, four booleans per 4-byte LE word.
-  (def- pack-bool-pvec ((pv any) (i i64) (start i64) (acc (list str))) -> str
+  (def- pack-bool-pvec ((pv any) (i i64) (start i64) (count i64) (acc (list str)) (blocks (list str))) -> str
     (pack-byte-words-body pack-bool-pvec t))
 
   ;; Reads a contiguous tensor view directly from the backing pvec, even at a nonzero offset.
@@ -612,13 +624,13 @@
           (cond
             ((fx<= n 0) "")
             ((eq dt 'f32) (pack-f32-pvec pv last start 0 nil nil))
-            ((eq dt 'f64) (pack-f64-pvec pv last start nil))
-            ((eq dt 'f16) (pack-f16-pvec pv last start nil))
-            ((eq dt 'bf16) (pack-bf16-pvec pv last start nil))
-            ((eq dt 'i32) (pack-i32-pvec pv last start nil))
-            ((eq dt 'i64) (pack-i64-pvec pv last start nil))
-            ((eq dt 'u8) (pack-u8-pvec pv last start nil))
-            (t (pack-bool-pvec pv last start nil))))
+            ((eq dt 'f64) (pack-f64-pvec pv last start 0 nil nil))
+            ((eq dt 'f16) (pack-f16-pvec pv last start 0 nil nil))
+            ((eq dt 'bf16) (pack-bf16-pvec pv last start 0 nil nil))
+            ((eq dt 'i32) (pack-i32-pvec pv last start 0 nil nil))
+            ((eq dt 'i64) (pack-i64-pvec pv last start 0 nil nil))
+            ((eq dt 'u8) (pack-u8-pvec pv last start 0 nil nil))
+            (t (pack-bool-pvec pv last start 0 nil nil))))
         (pack-elems-loop dt (ten/tensor-to-list real) nil))))
 
   ;; ---------------------------------------------------------------------------
