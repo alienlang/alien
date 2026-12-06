@@ -622,7 +622,15 @@ pub fn xav_fpm_merge_keys(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap, acc: XaiFpMa
             } else {
                 map_put(acc, k, m)
             }
-        } } else { (if al_truthy(&(same)) { map_put(acc, k, a.get(k)) } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) }) }))
+        } } else { (if ((k >= 40) && (k <= 55)) { if (a.contains_key(k) && b.contains_key(k)) {
+            {
+                let va = a.get(k);
+                let vb = b.get(k);
+                map_put(acc, k, (if (va > vb) { va } else { vb }))
+            }
+        } else {
+            acc
+        } } else { (if al_truthy(&(same)) { map_put(acc, k, a.get(k)) } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) }) }) }))
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1563,7 +1563,7 @@ func xaAirRtSGuard(opc any, a any, b any, errRef any, st any) any {
 	return alCons(alHead(nx), xaAirRtCloseBlk(br, alTail(nx)))
 }
 
-// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
 // Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 func xaAirRtSGuardsLoop(specs any, tmp any, errRef any, nxt any, st any) any {
 	if (specs == nil) {
@@ -1571,8 +1571,8 @@ func xaAirRtSGuardsLoop(specs any, tmp any, errRef any, nxt any, st any) any {
 	} else {
 		st1 := func() any { if (nxt == nil) { return st }; return xaAirRtOpenBlk(nxt, nil, nil, st) }()
 		sp := alHead(specs)
-		if alEqual(alHead(sp), "sub8") {
-			r := xaAirRtEmit1("lm_", "i64", "l.sub", []any{nth(1, sp), []any{alSym("imm-i"), 8}}, st1)
+		if alEqual(alHead(sp), "subk") {
+			r := xaAirRtEmit1("lm_", "i64", "l.sub", []any{nth(1, sp), []any{alSym("imm-i"), nth(2, sp)}}, st1)
 			return xaAirRtSGuardsLoop(alTail(specs), alHead(alHead(r)), errRef, nil, alTail(r))
 		} else {
 			g := xaAirRtSGuard(
@@ -1598,24 +1598,24 @@ func xaAirRtSGuarded(specs any, st any) any {
 	return xaAirRtOpenBlk(alHead(r), nil, nil, __th_2)
 }
 
-// Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-// "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
-// rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
-// traps and then idx u> len - 8 rejects both negative and too-large idx.
-func xaAirRtSIdxSpecs(mode any, len_2 any, idx any, w any) any {
+// Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+// "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
+// Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
+// and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+func xaAirRtSIdxSpecs(mode any, len_2 any, idx any, span any) any {
 	neg := []any{"l.lt", idx, []any{alSym("imm-i"), 0}}
 	hasEnd := (alEqual(mode, "both") || alEqual(mode, "end"))
 	if (!(alTruthy(hasEnd) || alEqual(mode, "neg") || alEqual(mode, "none"))) {
 		panic(alCat("xa-air-rt: unknown typed Alien-S check mode ", alStr(mode)))
-	} else if ((w == 8) && alTruthy(hasEnd)) {
+	} else if ((span > 1) && alTruthy(hasEnd)) {
 		return []any{
-			[]any{"l.lt", len_2, []any{alSym("imm-i"), 8}},
-			[]any{"sub8", len_2},
+			[]any{"l.lt", len_2, []any{alSym("imm-i"), span}},
+			[]any{"subk", len_2, span},
 			[]any{"l.ugt", idx, alSym("tmp")},
 		}
 	} else if alEqual(mode, "none") {
 		return nil
-	} else if (w == 8) {
+	} else if (span > 1) {
 		return []any{neg}
 	} else if alEqual(mode, "both") {
 		return []any{neg, []any{"l.ge", idx, len_2}}
@@ -1658,6 +1658,109 @@ func xaAirRtSBytePut(mode any, ptr any, len_2 any, idx any, val any, st any) any
 		"l.store",
 		[]any{[]any{alSym("imm-type"), "i8"}, ptr, idx, alHead(alHead(bval))},
 		alTail(bval),
+	)
+}
+
+// Maps typed Alien-S access byte width (1, 2, 4, or 8) to its AIR-L integer memory type string.
+func xaAirRtSWidthTy(w any) any {
+	if (w == 1) {
+		return "i8"
+	} else if (w == 2) {
+		return "i16"
+	} else if (w == 4) {
+		return "i32"
+	} else if (w == 8) {
+		return "i64"
+	} else {
+		panic(alCat("xa-air-rt: unsupported Alien-S width ", alStr(w)))
+	}
+}
+
+// Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+func xaAirRtSAddOff(idx any, off any, st any) any {
+	if (off == 0) {
+		return alCons(idx, st)
+	} else {
+		r := xaAirRtEmit1("fo_", "i64", "l.add", []any{idx, []any{alSym("imm-i"), off}}, st)
+		return alCons(alHead(alHead(r)), alTail(r))
+	}
+}
+
+// Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
+// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
+// and zero-extends sub-64-bit loads.
+func xaAirRtSLoadW(w any, off any, mode any, ptr any, len_2 any, idx any, st any) any {
+	okOff := func() any { if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) { return true }; return func() any { panic(alCat("xa-air-rt: invalid Alien-S field offset ", alStr(off))) }() }()
+	specs := xaAirRtSIdxSpecs(mode, len_2, idx, (off + w))
+	st1 := func() any { if (specs == nil) { return st }; return xaAirRtSGuarded(specs, st) }()
+	aoff := xaAirRtSAddOff(idx, off, st1)
+	mty := xaAirRtSWidthTy(w)
+	ld := xaAirRtEmit1(
+		"ld_",
+		mty,
+		"l.load",
+		[]any{[]any{alSym("imm-type"), mty}, ptr, alHead(aoff)},
+		alTail(aoff),
+	)
+	if (w == 8) {
+		return ld
+	} else {
+		return xaAirRtEmit1(
+			"cv_",
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(ld))},
+			alTail(ld),
+		)
+	}
+}
+
+// Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
+// Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+func xaAirRtSPutW(w any, off any, mode any, ptr any, len_2 any, idx any, val any, st any) any {
+	okOff := func() any { if (numberp(off) && (off >= 0) && ((off + w) <= 65544)) { return true }; return func() any { panic(alCat("xa-air-rt: invalid Alien-S field offset ", alStr(off))) }() }()
+	ispecs := xaAirRtSIdxSpecs(mode, len_2, idx, (off + w))
+	vmax := func() any {
+		if (w == 1) {
+			return 255
+		} else if (w == 2) {
+			return 65535
+		} else if (w == 4) {
+			return 4294967295
+		} else {
+			return -1
+		}
+	}()
+	specs := func() any { if (vmax >= 0) { return xaAppendFast(ispecs, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), vmax}}}) }; return ispecs }()
+	st1 := func() any { if (specs == nil) { return st }; return xaAirRtSGuarded(specs, st) }()
+	aoff := xaAirRtSAddOff(idx, off, st1)
+	mty := xaAirRtSWidthTy(w)
+	if (w == 8) {
+		return xaAirRtEmit0(
+			"l.store",
+			[]any{[]any{alSym("imm-type"), "i64"}, ptr, alHead(aoff), val},
+			alTail(aoff),
+		)
+	} else {
+		tval := xaAirRtEmit1("cv_", mty, "l.trunc", []any{[]any{alSym("imm-type"), mty}, val}, alTail(aoff))
+		return xaAirRtEmit0(
+			"l.store",
+			[]any{[]any{alSym("imm-type"), mty}, ptr, alHead(aoff), alHead(alHead(tval))},
+			alTail(tval),
+		)
+	}
+}
+
+// Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
+func xaAirRtSCallLeaf(fnm any, vals any, st any) any {
+	ops := xaAirRtCollectOps(vals, nil)
+	return xaAirRtEmit1Attrs(
+		"sl_",
+		"i64",
+		"call.rt",
+		alCons([]any{alSym("imm-sym"), fnm}, ops),
+		[]any{[]any{"nogc", true}, []any{"eff", 99}},
+		st,
 	)
 }
 
@@ -1718,6 +1821,18 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 		return xaAirRtSByteAt(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
 	} else if alEqual(kind, alSym("s-load-u64")) {
 		return xaAirRtSLoadU64(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
+	} else if alEqual(kind, alSym("s-load-w")) {
+		return xaAirRtSLoadW(
+			nth(0, extra),
+			nth(1, extra),
+			nth(2, extra),
+			alHead(nth(0, vals)),
+			alHead(nth(1, vals)),
+			alHead(nth(2, vals)),
+			st,
+		)
+	} else if alEqual(kind, alSym("s-call-leaf")) {
+		return xaAirRtSCallLeaf(extra, vals, st)
 	} else if alEqual(kind, alSym("load")) {
 		return xaAirRtEmit1(
 			"ld_",
@@ -1948,6 +2063,17 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 	if alEqual(kind, alSym("s-byte-put")) {
 		return xaAirRtSBytePut(
 			extra,
+			alHead(nth(0, vals)),
+			alHead(nth(1, vals)),
+			alHead(nth(2, vals)),
+			alHead(nth(3, vals)),
+			st,
+		)
+	} else if alEqual(kind, alSym("s-put-w")) {
+		return xaAirRtSPutW(
+			nth(0, extra),
+			nth(1, extra),
+			nth(2, extra),
 			alHead(nth(0, vals)),
 			alHead(nth(1, vals)),
 			alHead(nth(2, vals)),
@@ -3008,6 +3134,24 @@ func xaAirRtStepExprMem(hd any, form any, kstk any, st any) any {
 			kstk,
 			st,
 		)
+	} else if alEqual(hd, "xa-s-load-w") {
+		return xaAirRtEvalArgs(
+			alSym("s-load-w"),
+			[]any{nth(1, form), nth(2, form), xaAirRtKwStr(nth(3, form))},
+			alTail(alTail(alTail(alTail(form)))),
+			nil,
+			kstk,
+			st,
+		)
+	} else if alEqual(hd, "xa-s-call-leaf") {
+		return xaAirRtEvalArgs(
+			alSym("s-call-leaf"),
+			xaAirRtLblStr(nth(1, form)),
+			alTail(alTail(form)),
+			nil,
+			kstk,
+			st,
+		)
 	} else if alEqual(hd, "load") {
 		mty := xaAirRtParseTy(nth(1, form))
 		fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
@@ -3505,6 +3649,15 @@ func xaAirRtStepStmtCtl(hd any, form any, kstk any, st any) any {
 			alSym("s-byte-put"),
 			xaAirRtKwStr(nth(1, form)),
 			alTail(alTail(form)),
+			true,
+			kstk,
+			st,
+		)
+	} else if alEqual(hd, "xa-s-put-w") {
+		return xaAirRtEvalArgs(
+			alSym("s-put-w"),
+			[]any{nth(1, form), nth(2, form), xaAirRtKwStr(nth(3, form))},
+			alTail(alTail(alTail(alTail(form)))),
 			true,
 			kstk,
 			st,

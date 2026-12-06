@@ -858,6 +858,8 @@ function xavAmirStepCall(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         );
       })()))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: heap-register-clobbering call " + ((tgt === null) ? "<indirect>" : tgt) + " while r12/r13 borrowed")];
+    } else if ((al_truthy(isTrap) && (!(al_equal(xavAmirCallProvErr(op, tgt, st, fnName, idx), ""))))) {
+      return [null, st, xavAmirCallProvErr(op, tgt, st, fnName, idx)];
     } else if (al_truthy(isTrap)) {
       return [true, st, null];
     } else if ((al_truthy(isGcCall) && (!(al_truthy(framed) && al_truthy(hasPushi))))) {
@@ -885,6 +887,8 @@ function xavAmirStepCall(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
       (metaNgc > 0n) &&
       (!(al_equal(xavAmirFpmUncountedGcErr(fpm, 0n, nslots, metaNgc, gcLo), ""))))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirFpmUncountedGcErr(fpm, 0n, nslots, metaNgc, gcLo))];
+    } else if ((!(al_equal(xavAmirCallProvErr(op, ((op === 59n) ? nth(1n, ins) : tgt), st, fnName, idx), "")))) {
+      return [null, st, xavAmirCallProvErr(op, ((op === 59n) ? nth(1n, ins) : tgt), st, fnName, idx)];
     } else {
       const [gset, _gclr, _xset, _xclr] = xavCallClobberMasks(tgt, rtTbls, new Map());
       const isAllocCall = (al_equal(tgt, "rt_alloc") || al_equal(tgt, "rt_alloc_slow"));
@@ -911,9 +915,13 @@ function xavAmirStepCall(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
       const naux = xavAmirPackAux(0n, nauxFx, 0n);
       const nnfx0 = (nfx & ((gset ^ 65535n) & 65535n));
       const nnfx = xavNfxPut(nnfx0, 0n, xavRtNonfxRetP(tgt));
-      const nfpm = xavAmirLlblClr(
-        xavFpmCatchChanged(xavFpmDelMask(fpm, (gset | 1n))),
-        (al_equal(tgt, "rt_tail_guard_chk") ? 0n : 1n)
+      const nfpm = xavUbndDelMaskLoop(
+        xavAmirLlblClr(
+          xavFpmCatchChanged(xavFpmDelMask(fpm, (gset | 1n))),
+          (al_equal(tgt, "rt_tail_guard_chk") ? 0n : 1n)
+        ),
+        (gset | 1n),
+        0n
       );
       const nflCall = (() => {
         const fc = xavFlagClr(f4, 31232n);
@@ -984,6 +992,10 @@ function xavAmirStepCtl(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx,
     return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: trap jump " + al_str(nth(2n, ins)) + " before declared r12/r13 save")];
   } else if ((((op === 5n) || (op === 6n)) &&
     (!(l2b.has(xavLblKey(nth(2n, ins))))) &&
+    (!(al_equal(xavAmirCallProvErr(op, nth(2n, ins), st, fnName, idx), ""))))) {
+    return [null, st, xavAmirCallProvErr(op, nth(2n, ins), st, fnName, idx)];
+  } else if ((((op === 5n) || (op === 6n)) &&
+    (!(l2b.has(xavLblKey(nth(2n, ins))))) &&
     (!(al_truthy(xavTrapLabelP(nth(2n, ins))))) &&
     ((!(rsp === 0n)) ||
       al_truthy(framed) ||
@@ -1012,6 +1024,8 @@ function xavAmirStepCtl(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx,
       return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: trap jump " + al_str(tgt) + " before declared r12/r13 save")];
     } else if (al_truthy(xavAmirLlblRegP(fpm, xavAmirTrampTargetReg(tgt)))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect transfer through " + tgt + " to local code label in " + xavRegName(xavAmirTrampTargetReg(tgt)))];
+    } else if ((!(al_equal(xavAmirCallProvErr(op, tgt, st, fnName, idx), "")))) {
+      return [null, st, xavAmirCallProvErr(op, tgt, st, fnName, idx)];
     } else if ((l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
       return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
     } else if ((!(rsp === 0n))) {
@@ -1030,6 +1044,8 @@ function xavAmirStepCtl(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx,
       return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
     } else if ((!((al_map_get_or(fpm, 36n, 0n) & xavBit(nth(1n, ins))) === 0n))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect jmp-r to local code label")];
+    } else if ((!(al_equal(xavAmirCallProvErr(op, nth(1n, ins), st, fnName, idx), "")))) {
+      return [null, st, xavAmirCallProvErr(op, nth(1n, ins), st, fnName, idx)];
     } else if ((!(rsp === 0n))) {
       return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with rsp=" + al_str(rsp))];
     } else if ((al_truthy(framed) || al_truthy(rbpSaved))) {
@@ -1491,9 +1507,10 @@ function xavAmirSkipLbls(imap, idx, end) {
  * `next-tail-k` is the MV count (`2..8`) of the block's sole fallthrough `xav-amir-catch-ret-tail-p` successor (or `0`
  * when the successor is not an immediate catch-ret unwind tail, rejecting non-tail `xav-amir-catch-arena-unwind-p`).
  * `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
+ * `jinfo` is `nil` or `(list load-idx tlbl span)` for verified jump-table blocks (enforcing `0 <= idx < span` pre-step).
  */
 /** @param {bigint} idx @param {bigint} end @param {XaiInstVec} imap @param {readonly unknown[]} st @param {string} fnName @param {boolean} isJtbl @param {bigint} nextTailK @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {XaiEdgeList} catchEdges @param {bigint} prevVk @param {bigint} prevAux @param {bigint} prevNfx @param {readonly unknown[]} lrip */
-function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, nextTailK, l2b, rtTbls, codeLbls, catchEdges, prevIns, prevVk, prevAux, prevNfx, lrip) {
+function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, jinfo, nextTailK, l2b, rtTbls, codeLbls, catchEdges, prevIns, prevVk, prevAux, prevNfx, lrip) {
   if ((idx >= end)) {
     return [true, st, catchEdges, null];
   } else if ((al_truthy(xavAmirCatchArenaUnwindP(imap, idx, end)) &&
@@ -1545,7 +1562,7 @@ function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, nextTailK, 
         nth(7n, st),
         xavAmirPackAux(0n, ((nth(8n, st) >> 16n) & 49160n), 0n),
         (nth(9n, st) & 62398n),
-        xavFpmCatchChanged(f4)
+        xavUbndDelMaskLoop(xavFpmCatchChanged(f4), 4039n, 0n)
       );
       if (al_equal(derr, "")) {
         return [true, nst, catchEdges, null];
@@ -1591,45 +1608,68 @@ function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, nextTailK, 
     const curVk = nth(5n, st);
     const curAux = nth(8n, st);
     const curNfx = nth(9n, st);
-    const [ok, nst0, err] = xavAmirStepInst(ins, xavAmirLripPrev(ins, prevIns, lrip), prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, codeLbls);
-    if ((ok === null)) {
-      return [null, st, catchEdges, err];
+    const jberr = (
+      (pairp(jinfo) && (idx === nth(0n, jinfo)))
+        ? xavAmirJtblBoundsErr(ins, st, nth(1n, jinfo), nth(2n, jinfo), fnName, idx)
+        : ""
+    );
+    if ((!(al_equal(jberr, "")))) {
+      return [null, st, catchEdges, jberr];
     } else {
-      const nst = xavAmirLlblRawSt(nst0);
-      const [tok, ce1, terr] = xavAmirThrowEdge(ins, st, nst, null, l2b, fnName, idx, catchEdges);
-      if ((tok === null)) {
-        return [null, st, catchEdges, terr];
+      const [ok, nst0, err] = xavAmirStepInst(ins, xavAmirLripPrev(ins, prevIns, lrip), prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, codeLbls);
+      if ((ok === null)) {
+        return [null, st, catchEdges, err];
       } else {
-        const ce2 = (
-          ((head(ins) === 15n) &&
-            l2b.has(xavLblKey(nth(2n, ins))) &&
-            (l2b.get(xavLblKey(nth(2n, ins))) > 0n))
-            ? cons(
-              cons(
-                l2b.get(xavLblKey(nth(2n, ins))),
-                xavAmirHandlerSt(
-                  xavAmirMkSt(
-                    nth(0n, nst),
-                    nth(1n, nst),
-                    nth(2n, nst),
-                    nth(3n, nst),
-                    nth(4n, nst),
-                    nth(5n, nst),
-                    xavRslotsDropFx(nth(6n, nst)),
-                    nth(7n, nst),
-                    nth(8n, nst),
-                    nth(9n, nst),
-                    nth(10n, nst)
-                  ),
-                  nth(0n, st),
-                  al_map_get_or(nth(10n, st), 35n, null)
-                )
-              ),
-              ce1
-            )
-            : ce1
+        const nst1 = xavAmirLlblRawSt(nst0);
+        const nfpmU = xavUbndStepInst(ins, nth(10n, nst1));
+        const nst = xavAmirMkSt(
+          nth(0n, nst1),
+          nth(1n, nst1),
+          nth(2n, nst1),
+          nth(3n, nst1),
+          nth(4n, nst1),
+          nth(5n, nst1),
+          nth(6n, nst1),
+          nth(7n, nst1),
+          nth(8n, nst1),
+          nth(9n, nst1),
+          nfpmU
         );
-        return xavAmirExecBlk(al_wrap((idx + 1n)), end, imap, nst, fnName, metaNgc, isJtbl, nextTailK, l2b, rtTbls, codeLbls, ce2, ins, curVk, curAux, curNfx, xavAmirLripStep(ins, lrip, nth(0n, st)));
+        const [tok, ce1, terr] = xavAmirThrowEdge(ins, st, nst, null, l2b, fnName, idx, catchEdges);
+        if ((tok === null)) {
+          return [null, st, catchEdges, terr];
+        } else {
+          const ce2 = (
+            ((head(ins) === 15n) &&
+              l2b.has(xavLblKey(nth(2n, ins))) &&
+              (l2b.get(xavLblKey(nth(2n, ins))) > 0n))
+              ? cons(
+                cons(
+                  l2b.get(xavLblKey(nth(2n, ins))),
+                  xavAmirHandlerSt(
+                    xavAmirMkSt(
+                      nth(0n, nst),
+                      nth(1n, nst),
+                      nth(2n, nst),
+                      nth(3n, nst),
+                      nth(4n, nst),
+                      nth(5n, nst),
+                      xavRslotsDropFx(nth(6n, nst)),
+                      nth(7n, nst),
+                      nth(8n, nst),
+                      nth(9n, nst),
+                      nth(10n, nst)
+                    ),
+                    nth(0n, st),
+                    al_map_get_or(nth(10n, st), 35n, null)
+                  )
+                ),
+                ce1
+              )
+              : ce1
+          );
+          return xavAmirExecBlk(al_wrap((idx + 1n)), end, imap, nst, fnName, metaNgc, isJtbl, jinfo, nextTailK, l2b, rtTbls, codeLbls, ce2, ins, curVk, curAux, curNfx, xavAmirLripStep(ins, lrip, nth(0n, st)));
+        }
       }
     }
   }
@@ -1825,12 +1865,7 @@ function xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, j
           }
         }
       } else {
-        const js = xavAmirCollectXjtaLoop(llist, l2b, null);
-        if ((js === null)) {
-          return [null, null, null, null];
-        } else {
-          return [js, true, null, null];
-        }
+        return [null, null, (fnName + "@" + al_str(lastIdx) + ": jump-table dispatch " + tlbl + " missing jump-table metadata"), null];
       }
     } else {
       return [null, null, null, null];
@@ -2054,9 +2089,9 @@ function xavAmirMarkFacts(edges, cb, facts, acc) {
   }
 }
 
-/** Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges. */
-/** @param {XaiIntList} wl @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {XaiStateMap} inStates @param {string} fnName @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @param {XaiStrSet} seenJtbls @param {bigint} steps @param {ReadonlyMap<unknown, unknown>} eqM */
-function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc, rtTbls, codeLbls, hasJtblMeta, jtblMap, seenJtbls, steps, eqM) {
+/** Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges. */
+/** @param {XaiIntList} wl @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {XaiStateMap} inStates @param {string} fnName @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @param {XaiStrIntMap} jspanMap @param {XaiStrSet} seenJtbls @param {bigint} steps @param {ReadonlyMap<unknown, unknown>} eqM */
+function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc, rtTbls, codeLbls, hasJtblMeta, jtblMap, jspanMap, seenJtbls, steps, eqM) {
   if ((wl === null)) {
     if (al_truthy(hasJtblMeta)) {
       const uerr = xavAmirCheckUnreachedJtbls(mapKeys(jtblMap), seenJtbls, fnName);
@@ -2082,6 +2117,22 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
     } else {
       const seen2 = ((dispTlbl === null) ? seenJtbls : mapPut(seenJtbls, dispTlbl, true));
       const nb1 = al_wrap((b + 1n));
+      const jinfo = (
+        al_truthy(isJtbl)
+          ? (
+            ((dispTlbl === null) || (!jspanMap.has(dispTlbl)))
+              ? sym("jtbl-err")
+              : (() => {
+                const [jlidx, jtl] = xavAmirJtblLoadSite(imap, s, al_wrap((e - 2n)), nth(1n, al_at(imap, al_wrap((e - 1n)))), 3n);
+                if (((jlidx >= 0n) && al_equal(jtl, dispTlbl))) {
+                  return [jlidx, jtl, jspanMap.get(dispTlbl)];
+                } else {
+                  return sym("jtbl-err");
+                }
+              })()
+          )
+          : null
+      );
       const nextTailK = (
         ((nb1 < nb) && al_equal(succs, [nb1]))
           ? (() => {
@@ -2095,11 +2146,14 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
           })()
           : 0n
       );
-      const [okB, outSt, cedges, errB] = xavAmirExecBlk(s, e, imap, inStates.get(b), fnName, metaNgc, isJtbl, nextTailK, l2b, rtTbls, codeLbls, null, null, 0n, 0n, 0n, null);
-      if ((okB === null)) {
-        return [null, errB];
+      if (al_eq(jinfo, sym("jtbl-err"))) {
+        return [null, (fnName + ": jump-table dispatch " + al_str(dispTlbl) + " failed bounds-site match")];
       } else {
-        const [fxBlk, fxMask, zBlk, zMask] = (() => {
+        const [okB, outSt, cedges, errB] = xavAmirExecBlk(s, e, imap, inStates.get(b), fnName, metaNgc, isJtbl, jinfo, nextTailK, l2b, rtTbls, codeLbls, null, null, 0n, 0n, 0n, null);
+        if ((okB === null)) {
+          return [null, errB];
+        } else {
+          const [fxBlk, fxMask, zBlk, zMask] = (() => {
   const pre = eqM.get(b);
   const [gb, gm] = xavFxGuardEdge(imap, s, e, l2b, al_wrap((b + 1n)), (pairp(pre) ? head(pre) : null));
   if ((gb >= 0n)) {
@@ -2114,32 +2168,35 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
     }
   }
 })();
-        const catchFallP = xavAmirFallthroughCatchPtrP(imap, s, e);
-        const mvFallP = xavAmirFallthroughMvMarkerP(imap, s, e, l2b, al_wrap((b + 1n)));
-        const fxSlot = ((fxBlk < 0n) ? null : xavFxGuardSlot(imap, s, e));
-        const ceBlk = xavAmirCemptyBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
-        const cnBlk = xavAmirCnonemptyBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
-        const cbBlk = xavAmirCboundBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
-        const fxEdges = xavAmirMakeEdgesFx(succs, outSt, al_wrap((b + 1n)), fxBlk, fxMask, fxSlot, zBlk, zMask, catchFallP, mvFallP, null);
-        const ceEdges0 = (
-          (ceBlk < 0n)
-            ? fxEdges
-            : xavAmirMarkFacts(fxEdges, ceBlk, [cons(32n, sym("cempty")), cons(34n, sym("cbound"))], null)
-        );
-        const ceEdges = (
-          (cnBlk < 0n)
-            ? ceEdges0
-            : xavAmirMarkFacts(ceEdges0, cnBlk, [cons(32n, sym("cnonempty"))], null)
-        );
-        const allEdges = xavAppendFast(
-          ((cbBlk < 0n) ? ceEdges : xavAmirMarkFacts(ceEdges, cbBlk, [cons(34n, sym("cbound"))], null)),
-          cedges
-        );
-        const [okP, is2, wl2, errP] = xavAmirPropEdges(allEdges, inStates, rem, fnName);
-        if ((okP === null)) {
-          return [null, errP];
-        } else {
-          return xavAmirWlLoop(wl2, nb, bmap, imap, llist, l2b, is2, fnName, metaNgc, rtTbls, codeLbls, hasJtblMeta, jtblMap, seen2, al_wrap((steps - 1n)), eqM);
+          const [ubBlk, ubReg, ubLim] = xavUbndBranchEdge(imap, s, e, l2b, al_wrap((b + 1n)));
+          const catchFallP = xavAmirFallthroughCatchPtrP(imap, s, e);
+          const mvFallP = xavAmirFallthroughMvMarkerP(imap, s, e, l2b, al_wrap((b + 1n)));
+          const fxSlot = ((fxBlk < 0n) ? null : xavFxGuardSlot(imap, s, e));
+          const ceBlk = xavAmirCemptyBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
+          const cnBlk = xavAmirCnonemptyBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
+          const cbBlk = xavAmirCboundBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
+          const fxEdges = xavAmirMakeEdgesFx(succs, outSt, al_wrap((b + 1n)), fxBlk, fxMask, fxSlot, zBlk, zMask, catchFallP, mvFallP, null);
+          const ubEdges = ((ubBlk < 0n) ? fxEdges : xavUbndMarkEdges(fxEdges, ubBlk, ubReg, ubLim, null));
+          const ceEdges0 = (
+            (ceBlk < 0n)
+              ? ubEdges
+              : xavAmirMarkFacts(ubEdges, ceBlk, [cons(32n, sym("cempty")), cons(34n, sym("cbound"))], null)
+          );
+          const ceEdges = (
+            (cnBlk < 0n)
+              ? ceEdges0
+              : xavAmirMarkFacts(ceEdges0, cnBlk, [cons(32n, sym("cnonempty"))], null)
+          );
+          const allEdges = xavAppendFast(
+            ((cbBlk < 0n) ? ceEdges : xavAmirMarkFacts(ceEdges, cbBlk, [cons(34n, sym("cbound"))], null)),
+            cedges
+          );
+          const [okP, is2, wl2, errP] = xavAmirPropEdges(allEdges, inStates, rem, fnName);
+          if ((okP === null)) {
+            return [null, errP];
+          } else {
+            return xavAmirWlLoop(wl2, nb, bmap, imap, llist, l2b, is2, fnName, metaNgc, rtTbls, codeLbls, hasJtblMeta, jtblMap, jspanMap, seen2, al_wrap((steps - 1n)), eqM);
+          }
         }
       }
     }
@@ -2251,7 +2308,8 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
       return [null, (fnName + ": missing entry stack guard (gs:[504])"), 0n];
     } else {
       const localLbls = xavCollectLabelsLoop(insts, new Map());
-      const berr = xavAmirCheckBoundsLoop(insts, 0n, fnName, localLbls, fnEntries, codeLbls);
+      const strictP = xavRtStrictUnprivP(rtTbls);
+      const berr = xavAmirCheckBoundsLoop(insts, 0n, fnName, localLbls, fnEntries, codeLbls, strictP);
       if ((!(berr === null))) {
         return [null, berr, 0n];
       } else {
@@ -2273,10 +2331,11 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
             return [null, jerr, n];
           } else {
             const cerr = xavAmirCheckUnclaimedJtblLbls(llist, claimed, fnName);
+            const jspanMap = xavAmirBuildJspanMap(nth(5n, fent), new Map());
             if ((!(cerr === null))) {
               return [null, cerr, n];
             } else {
-              const [ok, msg] = xavAmirWlLoop([0n], nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, true, jtblMap, new Map(), 40000n, xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, true, jtblMap));
+              const [ok, msg] = xavAmirWlLoop([0n], nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, true, jtblMap, jspanMap, new Map(), 40000n, xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, true, jtblMap));
               if (al_truthy(ok)) {
                 return [true, "OK", n];
               } else {
@@ -2285,7 +2344,7 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
             }
           }
         } else {
-          const [ok, msg] = xavAmirWlLoop([0n], nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, null, new Map(), new Map(), 40000n, xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, null, new Map()));
+          const [ok, msg] = xavAmirWlLoop([0n], nb, bmap, imap, llist, l2b, in0, fnName, metaNgc, rtTbls, codeLbls, null, new Map(), new Map(), new Map(), 40000n, xavAmirCopyEq(n, nb, bmap, imap, llist, l2b, fnName, null, new Map()));
           if (al_truthy(ok)) {
             return [true, "OK", n];
           } else {
@@ -2576,7 +2635,15 @@ function xavVerifyAirFormRt(form, rtTbls) {
               ? new Map()
               : xavAmirComputeNhrSet(mirFns, nth(0n, rtTbls))
           );
-          const rtTblsNhr = append(rtTbls, [mirNhr]);
+          const rtTblsNhr = [
+            nth(0n, rtTbls),
+            nth(1n, rtTbls),
+            nth(2n, rtTbls),
+            nth(3n, rtTbls),
+            nth(4n, rtTbls),
+            mirNhr,
+            xavRtStrictUnprivP(rtTbls)
+          ];
           const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTblsNhr, codeLbls, 0n, 0n)));
           if ((okM === null)) {
             return [null, ("[" + al_str(mode) + " MIR] " + msgM), al_wrap((nfH + nfL)), mFns, mInsts];
