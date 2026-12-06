@@ -1485,8 +1485,11 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["v.load", 3, 3, None],
         vec!["v.store", 4, 4, None],
         vec!["v.add", 2, 2, None],
+        vec!["v.sub", 2, 2, None],
         vec!["v.mul", 2, 2, None],
         vec!["v.or", 2, 2, None],
+        vec!["v.and", 2, 2, None],
+        vec!["v.xor", 2, 2, None],
         vec!["v.fma", 3, 3, None],
         vec!["v.broadcast", 1, 2, None],
         vec!["v.cmpeq", 2, 2, None],
@@ -3072,11 +3075,14 @@ pub fn xav_air_v_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty:
     let rem = xav_air_after_ty(args);
     let d0 = (if pairp(dsts) { tail(head(dsts)) } else { None });
     if ((op == "v.add") ||
+        (op == "v.sub") ||
         (op == "v.mul") ||
         (op == "v.fma") ||
         (op == "v.cmpeq") ||
         (op == "v.cmpgt") ||
-        (op == "v.or")) {
+        (op == "v.or") ||
+        (op == "v.and") ||
+        (op == "v.xor")) {
         al_or(xav_air_dst1_err(dsts, "vec", op), || xav_air_opnds_in_err(args, "vec", val_ty, op, 0))
     } else if (op == "v.broadcast") {
         al_or(

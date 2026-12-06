@@ -1680,8 +1680,11 @@ func xavAirOpRows() []any {
 		[]any{"v.load", 3, 3, nil},
 		[]any{"v.store", 4, 4, nil},
 		[]any{"v.add", 2, 2, nil},
+		[]any{"v.sub", 2, 2, nil},
 		[]any{"v.mul", 2, 2, nil},
 		[]any{"v.or", 2, 2, nil},
+		[]any{"v.and", 2, 2, nil},
+		[]any{"v.xor", 2, 2, nil},
 		[]any{"v.fma", 3, 3, nil},
 		[]any{"v.broadcast", 1, 2, nil},
 		[]any{"v.cmpeq", 2, 2, nil},
@@ -3255,11 +3258,14 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 	rem := xavAirAfterTy(args)
 	d0 := func() any { if pairp(dsts) { return alTail(alHead(dsts)) }; return nil }()
 	if (alEqual(op, "v.add") ||
+		alEqual(op, "v.sub") ||
 		alEqual(op, "v.mul") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
-		alEqual(op, "v.or")) {
+		alEqual(op, "v.or") ||
+		alEqual(op, "v.and") ||
+		alEqual(op, "v.xor")) {
 		return alOr(
 			xavAirDst1Err(dsts, "vec", op),
 			func() any {

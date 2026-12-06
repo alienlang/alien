@@ -3958,16 +3958,20 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
       }
     }
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     {
       if ((al_truthy(xaBeA64ChkVArrP(op, nth(1n, ins))) &&
         al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -4094,6 +4098,7 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
 function xaBeA64ChkVArrP(op, arr) {
   switch (op) {
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
@@ -4128,6 +4133,8 @@ function xaBeA64ChkVArrP(op, arr) {
       );
     }
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     {
       return (al_eq(arr, sym("b8")) || al_eq(arr, sym("b16")));
     }

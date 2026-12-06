@@ -2932,14 +2932,23 @@ pub fn xa_air_v_typing_vec_a_op_p(opstr: Val) -> bool {
             (
                 (opstr == "v.add") ||
                 (
-                    (opstr == "v.mul") ||
+                    (opstr == "v.sub") ||
                     (
-                        (opstr == "v.fma") ||
+                        (opstr == "v.mul") ||
                         (
-                            (opstr == "v.cmpeq") ||
+                            (opstr == "v.fma") ||
                             (
-                                (opstr == "v.cmpgt") ||
-                                ((opstr == "v.or") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                (opstr == "v.cmpeq") ||
+                                (
+                                    (opstr == "v.cmpgt") ||
+                                    (
+                                        (opstr == "v.or") ||
+                                        (
+                                            (opstr == "v.and") ||
+                                            ((opstr == "v.xor") || ((opstr == "v.broadcast") || (opstr == "v.widen")))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -3018,11 +3027,14 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
             xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
         }
     } else if ((opstr == "v.add") ||
+        (opstr == "v.sub") ||
         (opstr == "v.mul") ||
         (opstr == "v.fma") ||
         (opstr == "v.cmpeq") ||
         (opstr == "v.cmpgt") ||
-        (opstr == "v.or")) {
+        (opstr == "v.or") ||
+        (opstr == "v.and") ||
+        (opstr == "v.xor")) {
         let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_vec_type_p(d0ty)))) {
             errs
         } else {

@@ -1508,7 +1508,7 @@ def xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, op_c, loc_map, vma
         lambda __th_1:
             (
                 lambda __th_2:
-                    (lambda __th_3: xa_be_x64_emit([12, 4, -32], __th_3))(xa_be_x64_emit([97, tx, 4, 0], __th_2))
+                    (lambda __th_3: xa_be_x64_emit([11, 4, 32], __th_3))(xa_be_x64_emit([97, tx, 4, 0], __th_2))
             )(xa_be_x64_emit([97, t2, 4, 16], __th_1))
     )(s5)
     dx = xa_be_x64_op_xmm_id(d0_xloc)
@@ -1517,7 +1517,7 @@ def xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, op_c, loc_map, vma
     else:
         return xa_be_x64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp0), fr, s6)
 
-# Lower v.add, v.mul, and v.cmpeq using native SSE2 (addpd, mulpd, pcmpeqb) when available, else lane emulation.
+# Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 def xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st):
     op_a = nth(0, args)
     op_b = nth(1, args)
@@ -1525,16 +1525,9 @@ def xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data
     vi = xa_be_x64_vec_info(vty)
     ety = nth(0, vi)
     lanes = nth(1, vi)
-    if (al_equal(opstr, "v.add") and al_equal(ety, "f64") and al_num_eq(lanes, 2)):
-        return xa_be_x64_emit_xmm_binop_ex(99, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "f64", None, True)
-    elif (al_equal(opstr, "v.mul") and al_equal(ety, "f64") and al_num_eq(lanes, 2)):
-        return xa_be_x64_emit_xmm_binop_ex(100, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "f64", None, True)
-    elif (al_equal(opstr, "v.add") and al_equal(ety, "i8") and al_num_eq(lanes, 16)):
-        return xa_be_x64_emit_xmm_binop_ex(179, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, True)
-    elif (al_equal(opstr, "v.cmpeq") and al_equal(ety, "i8") and al_num_eq(lanes, 16)):
-        return xa_be_x64_emit_xmm_binop_ex(82, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, True)
-    elif (al_equal(opstr, "v.cmpgt") and al_equal(ety, "i8") and al_num_eq(lanes, 16)):
-        return xa_be_x64_emit_xmm_binop_ex(181, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, True)
+    opc = ((99 if al_equal(opstr, "v.add") else (194 if al_equal(opstr, "v.sub") else (100 if al_equal(opstr, "v.mul") else 0))) if (al_equal(ety, "f64") and al_num_eq(lanes, 2)) else ((192 if al_equal(opstr, "v.add") else (193 if al_equal(opstr, "v.sub") else 0)) if (al_equal(ety, "i64") and al_num_eq(lanes, 2)) else ((179 if al_equal(opstr, "v.add") else (82 if al_equal(opstr, "v.cmpeq") else (181 if al_equal(opstr, "v.cmpgt") else 0))) if (al_equal(ety, "i8") and al_num_eq(lanes, 16)) else 0)))
+    if (opc > 0):
+        return xa_be_x64_emit_xmm_binop_ex(opc, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, ("f64" if al_equal(ety, "f64") else "i64"), None, True)
     else:
         return xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
 
@@ -1950,7 +1943,7 @@ def xa_be_x64_emit_v_reduce(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, 
                         (
                             lambda __th_3:
                                 xa_be_x64_store_xmm(d0_xloc, tx, fr, __th_3)
-                        )(xa_be_x64_emit([12, 4, -16], __th_2))
+                        )(xa_be_x64_emit([11, 4, 16], __th_2))
                 )(xa_be_x64_emit([97, t2, 4, 0], __th_1))
         )(s4)
         if (dx < 0):
@@ -1971,7 +1964,7 @@ def xa_be_x64_emit_v_reduce(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, 
                                     lambda __th_4:
                                         (
                                             lambda __th_5:
-                                                (lambda __th_6: xa_be_x64_emit([12, 4, -16], __th_6))(xa_be_x64_emit([97, tx, 4, 0], __th_5))
+                                                (lambda __th_6: xa_be_x64_emit([11, 4, 16], __th_6))(xa_be_x64_emit([97, tx, 4, 0], __th_5))
                                         )(xa_be_x64_emit([98, 5, tmp0, tx], __th_4))
                                 )(xa_be_x64_load_op_xmm(src_op, tx, loc_map, vmap, fr, data_map, __th_3))
                         )(xa_be_x64_emit([98, 4, 0, tx], __th_2))
@@ -2301,8 +2294,17 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return 169
             elif al_equal(ety, "i32"):
                 return 154
+            elif al_equal(ety, "i64"):
+                return 192
             elif al_equal(ety, "i8"):
                 return 179
+            else:
+                return None
+        elif al_equal(opstr, "v.sub"):
+            if al_equal(ety, "f64"):
+                return 194
+            elif al_equal(ety, "i64"):
+                return 193
             else:
                 return None
         elif al_equal(opstr, "v.mul"):
@@ -2324,6 +2326,10 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return None
         elif al_equal(opstr, "v.or"):
             return 83
+        elif al_equal(opstr, "v.and"):
+            return 195
+        elif al_equal(opstr, "v.xor"):
+            return 168
         else:
             return None
     else:
@@ -2364,7 +2370,9 @@ def xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, f
         __th_2 = xa_be_x64_emit([152, dx, ax], __th_1)
         return xa_be_x64_emit([opc, dx, bx], __th_2)
     elif (al_equal(opstr, "v.cmpgt") or
-        (al_truthy(xa_be_x64_v_float_p(ety)) and (not al_equal(opstr, "v.or")))):
+        al_equal(opstr, "v.sub") or
+        (al_truthy(xa_be_x64_v_float_p(ety)) and
+            (not (al_equal(opstr, "v.or") or al_equal(opstr, "v.and") or al_equal(opstr, "v.xor"))))):
         return None
     else:
         return xa_be_x64_emit([opc, dx, ax], st)
@@ -2528,10 +2536,13 @@ def xa_be_x64_emit_v_fast(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr
         else:
             return xa_be_x64_emit([opc, nth(0, ad), nth(1, ad), sx], nth(2, ad))
     elif (al_equal(opstr, "v.add") or
+        al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt") or
-        al_equal(opstr, "v.or")):
+        al_equal(opstr, "v.or") or
+        al_equal(opstr, "v.and") or
+        al_equal(opstr, "v.xor")):
         return xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr, st)
     elif al_equal(opstr, "v.fma"):
         return xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st)
@@ -2693,7 +2704,7 @@ def xa_be_x64_emit_v_extract_mem(src_op, k, d0_xloc, d0_ty, valtbl, loc_map, vma
     )
     __th_1 = s1
     __th_2 = xa_be_x64_emit([97, tx, 4, 0], __th_1)
-    return xa_be_x64_emit([12, 4, -16], __th_2)
+    return xa_be_x64_emit([11, 4, 16], __th_2)
 
 # Memory-staged `v.widen` into a destination of at most 16 bytes (f32 lanes to f64, i32 lanes to i64, sign-extended)
 # for operands in any location: the source is staged into tmp0 through a saved XMM temp, each low lane is
@@ -2723,7 +2734,7 @@ def xa_be_x64_emit_v_widen_mem(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, data_m
     __th_3 = xa_be_x64_emit([97, tx, 5, tmp1], __th_2)
     __th_4 = xa_be_x64_store_xmm(d0_xloc, tx, fr, __th_3)
     __th_5 = xa_be_x64_emit([97, tx, 4, 0], __th_4)
-    return xa_be_x64_emit([12, 4, -16], __th_5)
+    return xa_be_x64_emit([11, 4, 16], __th_5)
 
 # Converts staged lanes k..lanes-1 of `xa-be-x64-emit-v-widen-mem` (4-byte sources in tmp0, 8-byte results in tmp1).
 def xa_be_x64_emit_v_widen_lanes(k, lanes, fl_p, tmp0, tmp1, tx, st):
@@ -4344,6 +4355,7 @@ def xa_be_x64_lower_inst_op_v(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
         vty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else xa_air_v_op_type(nth(2, rem), valtbl))
         return xa_be_x64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st)
     elif (al_equal(opstr, "v.add") or
+        al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt")):
@@ -4360,8 +4372,8 @@ def xa_be_x64_lower_inst_op_v(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
         return xa_be_x64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "v.reduce"):
         return xa_be_x64_emit_v_reduce(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
-    elif al_equal(opstr, "v.or"):
-        return xa_be_x64_emit_xmm_binop_ex(83, d0_xloc, nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st, "i64", None, True)
+    elif (al_equal(opstr, "v.or") or al_equal(opstr, "v.and") or al_equal(opstr, "v.xor")):
+        return xa_be_x64_emit_xmm_binop_ex((83 if al_equal(opstr, "v.or") else (195 if al_equal(opstr, "v.and") else 168)), d0_xloc, nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st, "i64", None, True)
     elif al_equal(opstr, "v.widen"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         src_op = (nth(1, args) if al_truthy(has_ty) else head(args))

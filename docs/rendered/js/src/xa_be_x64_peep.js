@@ -1030,6 +1030,10 @@ function xaBeX64PeepFlagTranspP(op) {
     case 168n:
     case 180n:
     case 181n:
+    case 192n:
+    case 193n:
+    case 194n:
+    case 195n:
     {
       return true;
     }

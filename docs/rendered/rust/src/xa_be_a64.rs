@@ -1316,6 +1316,8 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word(238139392, a1, a2, 0)
     } else if __xar_case_k == sym("v-add") {
         xa_be_a64_dproc2_word((237011968 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-sub") {
+        xa_be_a64_dproc2_word((773882880 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
     } else if __xar_case_k == sym("v-mul") {
         xa_be_a64_dproc2_word((237018112 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
     } else if __xar_case_k == sym("v-mla") {
@@ -1324,6 +1326,8 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word((773884928 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fadd") {
         xa_be_a64_dproc2_word((237032448 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fsub") {
+        xa_be_a64_dproc2_word((245421056 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fmul") {
         xa_be_a64_dproc2_word((773905408 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else {
@@ -1353,6 +1357,28 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
                 1073741824
             } else {
                 panic!("{}", "Invalid AArch64 NEON orr arrangement");
+            }
+        }), a2, a3, a4)
+    } else if __xar_case_k == sym("v-and") {
+        xa_be_a64_dproc2_word((236985344 | {
+            let __xar_case_k_2 = a1;
+            if __xar_case_k_2 == sym("b8") {
+                0
+            } else if __xar_case_k_2 == sym("b16") {
+                1073741824
+            } else {
+                panic!("{}", "Invalid AArch64 NEON and arrangement");
+            }
+        }), a2, a3, a4)
+    } else if __xar_case_k == sym("v-eor") {
+        xa_be_a64_dproc2_word((773856256 | {
+            let __xar_case_k_2 = a1;
+            if __xar_case_k_2 == sym("b8") {
+                0
+            } else if __xar_case_k_2 == sym("b16") {
+                1073741824
+            } else {
+                panic!("{}", "Invalid AArch64 NEON eor arrangement");
             }
         }), a2, a3, a4)
     } else if __xar_case_k == sym("v-mov") {

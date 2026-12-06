@@ -825,6 +825,15 @@
         (let ((r (f64+ fa fb))) (if (equal ety "f32") (xaire-round-f32 r) r))))
     (xaire-int-wrap (+ a b) (xaire-type-bits ety))))
 
+;; Computes single-lane SIMD subtraction with binary32/binary64 float rounding or width-masked integer wrap.
+(def xaire-simd-lane-sub ((ety str) (a any) (b any))
+  (if (or (equal ety "f64") (equal ety "f32"))
+    (let ((fa (xaire-simd-lane-to-f64 ety a))
+          (fb (xaire-simd-lane-to-f64 ety b)))
+      (xaire-simd-f64-to-lane ety
+        (let ((r (f64- fa fb))) (if (equal ety "f32") (xaire-round-f32 r) r))))
+    (xaire-int-wrap (- a b) (xaire-type-bits ety))))
+
 ;; Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
 (def xaire-simd-lane-mul ((ety str) (a any) (b any))
   (if (or (equal ety "f64") (equal ety "f32"))
@@ -879,20 +888,22 @@
            (r
              (cond
                ((equal op "v.add") (xaire-simd-lane-add ety a b))
+               ((equal op "v.sub") (xaire-simd-lane-sub ety a b))
                ((equal op "v.mul") (xaire-simd-lane-mul ety a b))
                ((equal op "v.cmpgt") (xaire-simd-lane-cmpgt ety a b))
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
 
-;; Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns.
-(def xaire-simd-or-loop (ety xs ys acc)
+;; Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
+(def xaire-simd-bit-loop (op ety xs ys acc)
   (if (or (null xs) (null ys))
     (reverse acc)
-    (let ((r (if (or (equal ety "f64") (equal ety "f32"))
-               (xaire-u64-or (car xs) (car ys))
-               (let ((w (xaire-type-bits ety)))
-                 (xaire-int-wrap (xaire-u64-or (xaire-uwrap (car xs) w) (xaire-uwrap (car ys) w)) w)))))
-      (xaire-simd-or-loop ety (cdr xs) (cdr ys) (cons r acc)))))
+    (let* ((k (cond ((equal op "v.and") 0) ((equal op "v.or") 1) (t 2)))
+           (r (if (or (equal ety "f64") (equal ety "f32"))
+                (xaire-u64-binop (car xs) (car ys) k)
+                (let ((w (xaire-type-bits ety)))
+                  (xaire-int-wrap (xaire-u64-binop (xaire-uwrap (car xs) w) (xaire-uwrap (car ys) w) k) w)))))
+      (xaire-simd-bit-loop op ety (cdr xs) (cdr ys) (cons r acc)))))
 
 ;; Widens the n low lanes for `v.widen`: f32 bit patterns to f64 bit patterns, i32 lanes (already sign-wrapped) to i64.
 (def xaire-simd-widen-loop (sety dety xs n acc)
@@ -1384,7 +1395,7 @@
                                  (values t (xaire-int-wrap iv (xaire-type-bits ety)))))))
                (xaire-finish1 st dsts (xaire-mk-vec ety (xaire-simd-bcast-loop lanes sv nil)) facts))))))
 
-      (("v.add" "v.mul" "v.cmpeq" "v.cmpgt" "v.or")
+      (("v.add" "v.sub" "v.mul" "v.cmpeq" "v.cmpgt" "v.or" "v.and" "v.xor")
        (if (< (xaire-list-len args) 2)
          (xaire-trap "arity" (cat op " expects 2 vectors"))
          (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))
@@ -1396,8 +1407,8 @@
                      (not (= (xaire-list-len (nth 2 v0)) (xaire-list-len (nth 2 v1)))))
                (xaire-trap "type" (cat op " expects matching xaire-vec operands"))
                (let* ((ety (nth 1 v0))
-                      (lanes (if (equal op "v.or")
-                               (xaire-simd-or-loop ety (nth 2 v0) (nth 2 v1) nil)
+                      (lanes (if (or (equal op "v.or") (equal op "v.and") (equal op "v.xor"))
+                               (xaire-simd-bit-loop op ety (nth 2 v0) (nth 2 v1) nil)
                                (xaire-simd-map2 op ety (nth 2 v0) (nth 2 v1) nil))))
                  (xaire-finish1 st dsts (xaire-mk-vec ety lanes) facts)))))))
 

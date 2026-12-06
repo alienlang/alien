@@ -1840,35 +1840,47 @@ xa_be_a64_v_neon_mn(Opstr, Ety) ->
             true -> 'v-fadd';
             false -> 'v-add'
         end;
-        false -> case (Opstr =:= "v.mul") of
+        false -> case (Opstr =:= "v.sub") of
             true -> case al_truthy(Fl) of
-                true -> 'v-fmul';
-                false -> case (Ety =:= "i64") of
-                    true -> nil;
-                    false -> 'v-mul'
-                end
+                true -> 'v-fsub';
+                false -> 'v-sub'
             end;
-            false -> case (Opstr =:= "v.cmpeq") of
+            false -> case (Opstr =:= "v.mul") of
                 true -> case al_truthy(Fl) of
-                    true -> 'v-fcmeq';
-                    false -> 'v-cmeq'
+                    true -> 'v-fmul';
+                    false -> case (Ety =:= "i64") of
+                        true -> nil;
+                        false -> 'v-mul'
+                    end
                 end;
-                false -> case (Opstr =:= "v.cmpgt") of
+                false -> case (Opstr =:= "v.cmpeq") of
                     true -> case al_truthy(Fl) of
-                        true -> 'v-fcmgt';
-                        false -> 'v-cmgt'
+                        true -> 'v-fcmeq';
+                        false -> 'v-cmeq'
                     end;
-                    false -> case (Opstr =:= "v.fma") of
+                    false -> case (Opstr =:= "v.cmpgt") of
                         true -> case al_truthy(Fl) of
-                            true -> 'v-fmla';
-                            false -> case (Ety =:= "i64") of
-                                true -> nil;
-                                false -> 'v-mla'
-                            end
+                            true -> 'v-fcmgt';
+                            false -> 'v-cmgt'
                         end;
-                        false -> case (Opstr =:= "v.or") of
-                            true -> 'v-orr';
-                            false -> nil
+                        false -> case (Opstr =:= "v.fma") of
+                            true -> case al_truthy(Fl) of
+                                true -> 'v-fmla';
+                                false -> case (Ety =:= "i64") of
+                                    true -> nil;
+                                    false -> 'v-mla'
+                                end
+                            end;
+                            false -> case (Opstr =:= "v.or") of
+                                true -> 'v-orr';
+                                false -> case (Opstr =:= "v.and") of
+                                    true -> 'v-and';
+                                    false -> case (Opstr =:= "v.xor") of
+                                        true -> 'v-eor';
+                                        false -> nil
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -1878,7 +1890,7 @@ xa_be_a64_v_neon_mn(Opstr, Ety) ->
 
 %% Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
 xa_be_a64_v_op_arr(Opstr, Vty) ->
-    case (Opstr =:= "v.or") of
+    case ((Opstr =:= "v.or") orelse (Opstr =:= "v.and") orelse (Opstr =:= "v.xor")) of
         true ->
             case (al_nth(3, xa_be_a64_vec_info(Vty)) > 8) of
                 true -> b16;
@@ -3089,10 +3101,13 @@ xa_be_a64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0) ->
                                 end,
                                 xa_be_a64_emit_v_store(Vty, Rem_1, LocMap, Vmap, Fr, DataMap, St);
                                 false -> case ((Opstr =:= "v.add") orelse
+                                    (Opstr =:= "v.sub") orelse
                                     (Opstr =:= "v.mul") orelse
                                     (Opstr =:= "v.cmpeq") orelse
                                     (Opstr =:= "v.cmpgt") orelse
-                                    (Opstr =:= "v.or")) of
+                                    (Opstr =:= "v.or") orelse
+                                    (Opstr =:= "v.and") orelse
+                                    (Opstr =:= "v.xor")) of
                                     true -> OpA = al_nth(0, Args),
                                     OpB = al_nth(1, Args),
                                     Vty_1 = xa_air_v_op_type(OpA, Valtbl),
