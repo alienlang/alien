@@ -88,8 +88,10 @@
   (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
     (if (null fd)
       nil
-      (let* ((req (cat "GET /__alien_dev/ws HTTP/1.1\r\n"
-                       "Host: localhost\r\n"
+      (let* ((ps (str port))
+             (req (cat "GET /__alien_dev/ws HTTP/1.1\r\n"
+                       "Host: 127.0.0.1:" ps "\r\n"
+                       "Origin: http://127.0.0.1:" ps "\r\n"
                        "Upgrade: websocket\r\n"
                        "Connection: Upgrade\r\n"
                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
@@ -121,7 +123,7 @@
          (_sub (lacr/cdc-subscribe cdc 1 me-cdc 4))
          (svc (build-task-service))
          (router (build-app-router))
-         (cfg0 (dhost/dev-host-default-cfg))
+         (cfg0 (dhost/make-devhostcfg (map) (map) t nil nil "/__alien_dev/ws"))
          (cfg1 (match (dhost/dev-host-add-asset cfg0 "/dist" "/app.wasm" "\0asm" "\"v1\"" nil)
                  ((res/Ok c) c)
                  ((res/Err e) (error e)))))
@@ -165,7 +167,7 @@
                            ((lacr/CdcBatch b) (fx= (lacr/dbcommitbatch-tx b) 2))
                            ((:after 1000) nil)))
                  (r-sse (http-probe app-p "GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
-                 (r-wasm (http-probe dev-p "GET /app.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                 (r-wasm (http-probe dev-p (cat "GET /app.wasm HTTP/1.1\r\nHost: 127.0.0.1:" (str dev-p) "\r\nConnection: close\r\n\r\n")))
                  (ws-ok (probe-ws-reload dev-p (dhost/dev-host-ws-hub dev-srv)))
                  (_s1 (srv/web-server-stop app-srv))
                  (_s2 (dhost/dev-host-ws-stop dev-srv))
