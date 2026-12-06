@@ -1,0 +1,139 @@
+;;; Adaptive, exact orientation and incircle signs on finite binary64 coordinates.
+(module exp.delaunay_pred
+  (import result :as r)
+  (export Point2 make-point2 point2-x point2-y finite? finite-point?
+          orient2d incircle orient-sign incircle-sign diameter-sign)
+
+  ;; Cartesian coordinates with no implicit normalization or tolerance.
+  (struct Point2 (x f64) (y f64))
+
+  ;; Reject both infinities and NaNs without converting to an integer.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Make domain validation available to polygon and mesh entry points.
+  (def finite-point? ((p Point2)) -> bool
+    (and (finite? (point2-x p)) (finite? (point2-y p))))
+
+  ;; One exact coefficient times a power of two. Zero does not constrain the common scale.
+  (struct Dyadic (m i64) (e i64))
+
+  ;; Decode IEEE-754, including the implicit bit of normals and the subnormal exponent.
+  (def- decode ((x f64)) -> Dyadic
+    (let* ((u (f64->bits x)) (q (/ u 4503599627370496))
+           (top (if (fixnump q) (fx+ q 0) 0)) (e (fxand top 2047))
+           (frac (mod u 4503599627370496)) (f (if (fixnump frac) (fx+ frac 0) 0))
+           (m (if (fx= e 0) f (fx+ f 4503599627370496))))
+      (make-dyadic (if (fx= (fxand top 2048) 0) m (fx- 0 m))
+                   (cond ((fx= m 0) 2048) ((fx= e 0) -1074) (t (fx- e 1075))))))
+
+  ;; Decode once, tracking the lowest exponent across the nonzero coordinates.
+  (def- parts ((xs (list f64)) (ys (list Dyadic)) (e i64)) -> (pair (list Dyadic) i64)
+    (if (null xs) (cons ys e)
+      (let* ((d (decode (car xs))) (k (dyadic-e d)))
+        (parts (cdr xs) (cons d ys) (if (fx< k e) k e)))))
+
+  ;; Scale the coefficient without narrowing the product to a fixnum.
+  (def- times-power2 ((m int) (k i64) (p int)) -> int
+    (cond ((fx= k 0) m) ((fx= k 1) (* m p))
+          (t (times-power2 (if (fx= (fxand k 1) 0) m (* m p)) (fxshr k 1) (* p p)))))
+
+  ;; Restore input order while moving all parts onto a common exact dyadic grid.
+  (def- lift ((xs (list Dyadic)) (e i64) (out (list int))) -> (list int)
+    (if (null xs) out
+      (let* ((d (car xs)) (m (dyadic-m d)))
+        (lift (cdr xs) e (cons (if (fx= m 0) 0 (times-power2 m (fx- (dyadic-e d) e) 2)) out)))))
+
+  ;; Exact integer sign, irrespective of representation width.
+  (def- sign ((x int)) -> int
+    (cond ((> x 0) 1) ((< x 0) -1) (t 0)))
+
+  ;; Cross product on integer displacements in the common dyadic grid.
+  (def- cross ((x int) (y int) (u int) (v int)) -> int
+    (- (* x v) (* y u)))
+
+  ;; Squared norm on the integer grid.
+  (def- norm2 ((x int) (y int)) -> int (+ (* x x) (* y y)))
+
+  ;; Decide the orientation from original coordinate bits, never rounded differences.
+  (def- orient-exact ((xs (list f64))) -> int
+    (let* ((ds (parts xs nil 2048)) (v (lift (car ds) (cdr ds) nil))
+           (x (nth 4 v)) (y (nth 5 v)))
+      (sign (cross (- (nth 0 v) x) (- (nth 1 v) y) (- (nth 2 v) x) (- (nth 3 v) y)))))
+
+  ;; Translation to d lowers the exact 4 by 4 determinant to three products.
+  (def- incircle-exact ((xs (list f64))) -> int
+    (let* ((ds (parts xs nil 2048)) (v (lift (car ds) (cdr ds) nil))
+           (x (nth 6 v)) (y (nth 7 v))
+           (ax (- (nth 0 v) x)) (ay (- (nth 1 v) y))
+           (bx (- (nth 2 v) x)) (by (- (nth 3 v) y))
+           (cx (- (nth 4 v) x)) (cy (- (nth 5 v) y)))
+      (sign (+ (+ (* (norm2 ax ay) (cross bx by cx cy)) (* (norm2 bx by) (cross cx cy ax ay)))
+               (* (norm2 cx cy) (cross ax ay bx by))))))
+
+  ;; Absolute magnitude for the floating error bounds.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Keep all nonzero fourth-degree factors well inside the binary64 exponent range.
+  (def- safe-lane? ((x f64)) -> bool
+    (let ((a (absf x))) (or (f64= a 0.0) (and (f64> a 1.0e-70) (f64< a 1.0e70)))))
+
+  ;; Fast orientation with Shewchuk's bound and absolute slack for gradual underflow.
+  ;; On nonfinite input the raw interface returns 0; use orient2d for validation.
+  (def orient-sign ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> int
+    (let* ((l (f64* (f64- ax cx) (f64- by cy))) (r (f64* (f64- ay cy) (f64- bx cx)))
+           (d (f64- l r)) (b (f64+ (f64* 3.330669073875472e-16 (f64+ (absf l) (absf r))) 1.0e-300)))
+      (cond ((f64> d b) 1) ((f64< d (f64- 0.0 b)) -1)
+            ((and (finite? ax) (finite? ay) (finite? bx) (finite? by) (finite? cx) (finite? cy))
+             (orient-exact (list ax ay bx by cx cy)))
+            (t 0))))
+
+  ;; Compute Shewchuk's incircle filter on already checked differences; 2 means uncertain.
+  (def- circle-filter ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> int
+    (let* ((al (f64+ (f64* ax ax) (f64* ay ay))) (bl (f64+ (f64* bx bx) (f64* by by)))
+           (cl (f64+ (f64* cx cx) (f64* cy cy)))
+           (bc (f64* bx cy)) (cb (f64* cx by)) (ca (f64* cx ay)) (ac (f64* ax cy))
+           (ab (f64* ax by)) (ba (f64* bx ay))
+           (det (f64+ (f64+ (f64* al (f64- bc cb)) (f64* bl (f64- ca ac))) (f64* cl (f64- ab ba))))
+           (perm (f64+ (f64+ (f64* al (f64+ (absf bc) (absf cb))) (f64* bl (f64+ (absf ca) (absf ac))))
+                   (f64* cl (f64+ (absf ab) (absf ba)))))
+           (b (f64* 1.110223024625158e-15 perm)))
+      (cond ((f64> det b) 1) ((f64< det (f64- 0.0 b)) -1) (t 2))))
+
+  ;; Fast circle sign, switching to exact dyadic arithmetic on ties or extreme inputs.
+  ;; On nonfinite input the raw interface returns 0; use incircle for validation.
+  (def incircle-sign ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64) (dx f64) (dy f64)) -> int
+    (let* ((u (f64- ax dx)) (v (f64- ay dy)) (w (f64- bx dx)) (x (f64- by dy))
+           (y (f64- cx dx)) (z (f64- cy dy))
+           (s (if (and (safe-lane? u) (safe-lane? v) (safe-lane? w) (safe-lane? x) (safe-lane? y) (safe-lane? z))
+                (circle-filter u v w x y z) 2)))
+      (cond ((not (= s 2)) s)
+            ((and (finite? ax) (finite? ay) (finite? bx) (finite? by) (finite? cx) (finite? cy) (finite? dx) (finite? dy))
+             (incircle-exact (list ax ay bx by cx cy dx dy)))
+            (t 0))))
+
+  ;; Exact diametral-circle sign from (p-a) dot (p-b) on one integer grid.
+  (def- diameter-exact ((xs (list f64))) -> int
+    (let* ((ds (parts xs nil 2048)) (v (lift (car ds) (cdr ds) nil)) (x (nth 4 v)) (y (nth 5 v)))
+      (sign (+ (* (- x (nth 0 v)) (- x (nth 2 v))) (* (- y (nth 1 v)) (- y (nth 3 v)))))))
+
+  ;; Negative strictly inside segment ab's diametral disk; ties and nonfinite inputs yield zero.
+  (def diameter-sign ((ax f64) (ay f64) (bx f64) (by f64) (x f64) (y f64)) -> int
+    (let* ((u (f64* (f64- x ax) (f64- x bx))) (v (f64* (f64- y ay) (f64- y by)))
+           (d (f64+ u v)) (b (f64+ (f64* 4.0e-16 (f64+ (absf u) (absf v))) 1.0e-300)))
+      (cond ((f64> d b) 1) ((f64< d (f64- 0.0 b)) -1)
+            ((and (finite? ax) (finite? ay) (finite? bx) (finite? by) (finite? x) (finite? y))
+             (diameter-exact (list ax ay bx by x y)))
+            (t 0))))
+
+  ;; Positive for a counter-clockwise triple; nonfinite points are outside the domain.
+  (def orient2d ((a Point2) (b Point2) (c Point2)) -> (r/Result int str)
+    (if (and (finite-point? a) (finite-point? b) (finite-point? c))
+      (r/Ok (orient-sign (point2-x a) (point2-y a) (point2-x b) (point2-y b) (point2-x c) (point2-y c)))
+      (r/Err "delaunay: nonfinite point")))
+
+  ;; Positive inside an oriented CCW circle, zero on it, negative outside. Reversing the triple negates the sign.
+  (def incircle ((a Point2) (b Point2) (c Point2) (d Point2)) -> (r/Result int str)
+    (if (and (finite-point? a) (finite-point? b) (finite-point? c) (finite-point? d))
+      (r/Ok (incircle-sign (point2-x a) (point2-y a) (point2-x b) (point2-y b) (point2-x c) (point2-y c)
+              (point2-x d) (point2-y d)))
+      (r/Err "delaunay: nonfinite point"))))
