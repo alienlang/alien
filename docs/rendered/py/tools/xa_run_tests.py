@@ -2403,7 +2403,9 @@ def xrt_fmt_check_bench_files():
         "bench/slam/alien_arm.aln",
         "bench/slam/run.aln",
         "bench/control/alien_arm.aln",
-        "bench/control/run.aln"
+        "bench/control/run.aln",
+        "bench/wavelet/alien_arm.aln",
+        "bench/wavelet/run.aln"
     ]
 
 # Static test source paths checked by alien-fmt --check.
@@ -2679,7 +2681,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_datalog_test.aln",
         "tests/exp_datalog_hostile_test.aln",
         "tests/exp_control_test.aln",
-        "tests/exp_control_edge_test.aln"
+        "tests/exp_control_edge_test.aln",
+        "tests/exp_wavelet_test.aln",
+        "tests/exp_wavelet_edge_test.aln"
     ]
 
 # Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -2884,7 +2888,8 @@ def xrt_wave1_exp_jobs_b(repo, env_s, wd):
         xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None),
         xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), env_s, wd, None),
         xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["slam"]), env_s, wd, None),
-        xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["control"]), env_s, wd, None)
+        xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["control"]), env_s, wd, None),
+        xrt_cmd_job("exp-wavelet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["wavelet"]), env_s, wd, None)
     ]
 
 # Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
