@@ -2922,7 +2922,10 @@ xa_be_x64_compile_fn_ra_sv_td_nhr(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Che
             UseCntM = xa_be_x64_count_fn_uses(Blks, Nblks, Vmap, al_len(xa_air_ra_mfn_vregs(Mfn))),
             BjoinM = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(Blks, 0, Nblks, UseCntM, #{})),
             EmitOrd = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(RaRes), Blks, BjoinM, nil, nil),
-            Fr0 = xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'try-frameless'),
+            Fr0 = xa_be_x64_fr_with_scratch(
+                xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'try-frameless'),
+                Target
+            ),
             Res0 = xa_be_x64_emit_fn_body_sv_td(
                 AirLFn,
                 RaRes,
@@ -2951,7 +2954,11 @@ xa_be_x64_compile_fn_ra_sv_td_nhr(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Che
                 false -> nil
             end,
             Fr = case al_truthy(NeedRetry) of
-                true -> xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'force-frame');
+                true ->
+                    xa_be_x64_fr_with_scratch(
+                        xa_be_x64_build_frame_opts(AirLFn, Mfn, RaRes, VrepM, 'force-frame'),
+                        Target
+                    );
                 false -> Fr0
             end,
             Res1 = case al_truthy(NeedRetry) of

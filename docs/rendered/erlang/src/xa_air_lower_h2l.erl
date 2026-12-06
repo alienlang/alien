@@ -301,7 +301,8 @@ xa_air_h2l_emit_trap_blk(Bname, TrapKind, Src, St) ->
 
 %% Fact / kind helpers for H->L
 %% Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-%% payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`.
+%% payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+%% payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
 xa_air_h2l_build_data_kinds(Data, Acc) ->
     case (Data =:= nil orelse Data =:= []) of
         true -> Acc;
@@ -311,13 +312,18 @@ xa_air_h2l_build_data_kinds(Data, Acc) ->
                 al_cdr(Data),
                 case ((is_list(D) andalso D =/= []) andalso al_pairp(al_cdr(D)) andalso is_list(al_nth(0, D))) of
                     true ->
-                        Acc1 = xa_sb_put(al_nth(0, D), al_str(al_nth(1, D)), Acc),
-                        case ((al_str(al_nth(1, D)) =:= "string") andalso
-                            al_pairp(al_cdr(al_cdr(D))) andalso
+                        K = al_str(al_nth(1, D)),
+                        PlP = al_pairp(al_cdr(al_cdr(D))),
+                        Acc1 = xa_sb_put(al_nth(0, D), K, Acc),
+                        case ((K =:= "string") andalso
+                            al_truthy(PlP) andalso
                             is_list(al_nth(2, D)) andalso
                             (al_len(al_nth(2, D)) =< 32)) of
                             true -> xa_sb_put(("$s:" ++ al_nth(0, D)), al_nth(2, D), Acc1);
-                            false -> Acc1
+                            false -> case ((K =:= "f64") andalso al_truthy(PlP) andalso is_float(al_nth(2, D))) of
+                                true -> xa_sb_put(("$f:" ++ al_nth(0, D)), al_nth(2, D), Acc1);
+                                false -> Acc1
+                            end
                         end;
                     false -> Acc
                 end

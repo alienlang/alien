@@ -215,35 +215,41 @@
          (st-op (if (or simd16-p (xa-be-x64-fr-has-simd fr)) 98 96))
          (imm-b-f32 (and (equal ety "f32") (not b-var-p)))
          (r-d (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp (if (fx>= bx 0) (list bx) nil))))
-         (st0 (if (fx< dx 0) (xa-be-x64-emit (list st-op 5 tmp0 r-d) st) st)))
-    (if (or f32-cvt-p imm-b-f32 (and (fx>= bx 0) (fx= bx r-d) (not (equal a-xloc b-xloc))))
-      (let* ((t1 (xa-be-x64-pick-xmm-temp (list r-d (if (fx>= ax 0) ax -1) (if (fx>= bx 0) bx -1))))
-             (s1 (->> st0
-                   (xa-be-x64-emit (list st-op 5 tmp1 t1))
-                   (xa-be-x64-load-op-xmm-typed op-b ety t1 loc-map vmap fr data-map)
-                   (xa-be-x64-load-op-xmm-typed op-a ety r-d loc-map vmap fr data-map)))
-             (s2 (if f32-cvt-p
-                   (->> s1
-                     (xa-be-x64-emit (list 116 r-d r-d))
-                     (xa-be-x64-emit (list 116 t1 t1))
-                     (xa-be-x64-emit (list xx-op r-d t1))
-                     (xa-be-x64-emit (list 117 r-d r-d)))
-                   (xa-be-x64-emit (list xx-op r-d t1) s1)))
-             (s3 (->> s2
-                   (xa-be-x64-emit (list ld-op t1 5 tmp1))
-                   (xa-be-x64-store-xmm dst-xloc r-d fr))))
-        (if (fx< dx 0) (xa-be-x64-emit (list ld-op r-d 5 tmp0) s3) s3))
-      (let* ((st1 (xa-be-x64-load-op-xmm-typed op-a ety r-d loc-map vmap fr data-map st0))
-             (st2 (if (fx>= bx 0)
-                    (xa-be-x64-emit (list xx-op r-d bx) st1)
-                    (let ((t1 (xa-be-x64-pick-xmm-temp (list r-d))))
-                      (->> st1
-                        (xa-be-x64-emit (list st-op 5 tmp1 t1))
-                        (xa-be-x64-load-op-xmm-typed op-b ety t1 loc-map vmap fr data-map)
-                        (xa-be-x64-emit (list xx-op r-d t1))
-                        (xa-be-x64-emit (list ld-op t1 5 tmp1))))))
-             (st3 (xa-be-x64-store-xmm dst-xloc r-d fr st2)))
-        (if (fx< dx 0) (xa-be-x64-emit (list ld-op r-d 5 tmp0) st3) st3)))))
+         (st0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save-op fr st-op tmp0 r-d st) st)))
+    (cond
+      ((and (fx>= bx 0) (fx= bx r-d) (fx>= ax 0) (not (fx= ax bx)) (not f32-cvt-p) (not simd16-p)
+            (or (fx= xx-op 86) (fx= xx-op 88) (fx= xx-op 118) (fx= xx-op 119)))
+       ;; Commutative scalar add/mul whose second operand already sits in the register destination: dst op= a.
+       (xa-be-x64-emit (list xx-op r-d ax) st0))
+      ((or f32-cvt-p imm-b-f32 (and (fx>= bx 0) (fx= bx r-d) (not (equal a-xloc b-xloc))))
+       (let* ((t1 (xa-be-x64-pick-xmm-temp (list r-d (if (fx>= ax 0) ax -1) (if (fx>= bx 0) bx -1))))
+              (s1 (->> st0
+                    (xa-be-x64-emit-xmm-tmp-save-op fr st-op tmp1 t1)
+                    (xa-be-x64-load-op-xmm-typed op-b ety t1 loc-map vmap fr data-map)
+                    (xa-be-x64-load-op-xmm-typed op-a ety r-d loc-map vmap fr data-map)))
+              (s2 (if f32-cvt-p
+                    (->> s1
+                      (xa-be-x64-emit (list 116 r-d r-d))
+                      (xa-be-x64-emit (list 116 t1 t1))
+                      (xa-be-x64-emit (list xx-op r-d t1))
+                      (xa-be-x64-emit (list 117 r-d r-d)))
+                    (xa-be-x64-emit (list xx-op r-d t1) s1)))
+              (s3 (->> s2
+                    (xa-be-x64-emit-xmm-tmp-rest-op fr ld-op t1 tmp1)
+                    (xa-be-x64-store-xmm dst-xloc r-d fr))))
+         (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest-op fr ld-op r-d tmp0 s3) s3)))
+      (t
+       (let* ((st1 (xa-be-x64-load-op-xmm-typed op-a ety r-d loc-map vmap fr data-map st0))
+              (st2 (if (fx>= bx 0)
+                     (xa-be-x64-emit (list xx-op r-d bx) st1)
+                     (let ((t1 (xa-be-x64-pick-xmm-temp (list r-d))))
+                       (->> st1
+                         (xa-be-x64-emit-xmm-tmp-save-op fr st-op tmp1 t1)
+                         (xa-be-x64-load-op-xmm-typed op-b ety t1 loc-map vmap fr data-map)
+                         (xa-be-x64-emit (list xx-op r-d t1))
+                         (xa-be-x64-emit-xmm-tmp-rest-op fr ld-op t1 tmp1)))))
+              (st3 (xa-be-x64-store-xmm dst-xloc r-d fr st2)))
+         (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest-op fr ld-op r-d tmp0 st3) st3))))))
 
 ;; Emit `ucomisd` (promoting f32 operands via cvtss2sd and swapping operands for lt/le/ugt/uge)
 ;; without clobbering live XMM vregs, returning the normalized predicate.
@@ -277,19 +283,19 @@
          (tr (if (not need-tr) rx (xa-be-x64-pick-xmm-temp (list tl (if (fx>= lx 0) lx -1)))))
          (s0 (if need-tl
                (->> st
-                 (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tl))
+                 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tl)
                  (xa-be-x64-load-op-xmm-typed lhs (if f32-p "f32" "f64") tl loc-map vmap fr data-map))
                st))
          (s0b (if f32-p (xa-be-x64-emit (list 116 tl tl) s0) s0))
          (s1 (if need-tr
                (->> s0b
-                 (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp1 tr))
+                 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 tr)
                  (xa-be-x64-load-op-xmm-typed rhs (if f32-p "f32" "f64") tr loc-map vmap fr data-map))
                s0b))
          (s1b (if f32-p (xa-be-x64-emit (list 116 tr tr) s1) s1))
          (s2 (xa-be-x64-emit (list 91 tl tr) s1b))
-         (s3 (if need-tr (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tr 5 tmp1) s2) s2))
-         (s4 (if need-tl (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tl 5 tmp0) s3) s3)))
+         (s3 (if need-tr (xa-be-x64-emit-xmm-tmp-rest fr tr 5 tmp1 s2) s2))
+         (s4 (if need-tl (xa-be-x64-emit-xmm-tmp-rest fr tl 5 tmp0 s3) s3)))
     (cons pred s4)))
 
 ;; Materialize an IEEE-754 floating-point comparison (ordered/unordered NaN semantics) to 0/1 in a GPR.
@@ -1045,10 +1051,10 @@
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (tmp1 (xa-be-x64-fr-tmp1 fr))
          (tmp2 (xa-be-x64-fr-tmp2 fr))
-         (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 r-d) st) st))
+         (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 r-d st) st))
          (s1 (->> s0
-               (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp1 t1))
-               (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp2 t2))
+               (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 t1)
+               (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 t2)
                (xa-be-x64-load-op-xmm-typed op-a ety t1 loc-map vmap fr data-map)
                (xa-be-x64-load-op-xmm-typed op-b ety t2 loc-map vmap fr data-map)
                (xa-be-x64-load-op-xmm-typed op-c ety r-d loc-map vmap fr data-map)))
@@ -1070,10 +1076,10 @@
                   (xa-be-x64-emit (list 100 t1 t2))
                   (xa-be-x64-emit (list 99 r-d t1))))))
          (s3 (->> s2
-               (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr t2 5 tmp2))
-               (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr t1 5 tmp1))
+               (xa-be-x64-emit-xmm-tmp-rest fr t2 5 tmp2)
+               (xa-be-x64-emit-xmm-tmp-rest fr t1 5 tmp1)
                (xa-be-x64-store-xmm d0-xloc r-d fr))))
-    (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr r-d 5 tmp0) s3) s3)))
+    (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr r-d 5 tmp0 s3) s3)))
 
 ;; Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
 (def xa-be-x64-emit-soft-fma (simd16-p ety d0-xloc op-a op-b op-c loc-map vmap fr data-map st)
@@ -1107,15 +1113,15 @@
          (tmp1 (xa-be-x64-fr-tmp1 fr))
          (tmp2 (xa-be-x64-fr-tmp2 fr))
          (tmp3 (xa-be-x64-fr-tmp3 fr))
-         (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 rd) st) st))
+         (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 rd st) st))
          (s1 (if save-a
                (->> s0
-                 (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp1 ra))
+                 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 ra)
                  (xa-be-x64-load-op-xmm-typed op-a ety ra loc-map vmap fr data-map))
                s0))
          (s2 (if save-b
                (->> s1
-                 (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp2 rb))
+                 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 rb)
                  (xa-be-x64-load-op-xmm-typed op-b ety rb loc-map vmap fr data-map))
                s1))
          (s2b (if neg-b-p (xa-be-x64-neg-xmm-sign rb ety tmp3 s2) s2))
@@ -1129,10 +1135,10 @@
                (xa-be-x64-emit (list opc rd ra rb))))
          ;; Only the 256-bit form dirties upper YMM state before legacy SSE.
          (s3a (if packed-p (xa-be-x64-emit (list 105) s3) s3))
-         (s4 (if save-b (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr rb 5 tmp2) s3a) s3a))
-         (s5 (if save-a (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr ra 5 tmp1) s4) s4))
+         (s4 (if save-b (xa-be-x64-emit-xmm-tmp-rest fr rb 5 tmp2 s3a) s3a))
+         (s5 (if save-a (xa-be-x64-emit-xmm-tmp-rest fr ra 5 tmp1 s4) s4))
          (s6 (xa-be-x64-store-xmm dst rd fr s5)))
-    (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr rd 5 tmp0) s6) s6)))
+    (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr rd 5 tmp0 s6) s6)))
 
 ;; Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
 (def xa-be-x64-emit-hw-fma (packed-p ety dst op-a op-b op-c loc-map vmap fr data-map st)
@@ -2233,15 +2239,19 @@
                     (src-op (if has-ty (nth 1 args) (car args)))
                     (dty (str d0-ty)))
                (cond
+                 ((and (equal dty "f64") (eq (xa-air-v-op-tag src-op) 'imm-i) (equal (xa-air-v-op-arg1 src-op) 0)
+                       (fx>= (xa-be-x64-op-xmm-id d0-xloc) 0))
+                  ;; +0.0 (all bits clear; never -0.0, whose sign bit is set) is the dependency-breaking pxor idiom.
+                  (let ((dx (xa-be-x64-op-xmm-id d0-xloc))) (xa-be-x64-emit (list 168 dx dx) st)))
                  ((and (equal dty "f32") (eq (xa-air-v-op-tag src-op) 'imm-f))
                   (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                          (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
                          (tmp0 (xa-be-x64-fr-tmp0 fr))
-                         (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx) st) st))
+                         (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx st) st))
                          (s1 (->> s0
                                (xa-be-x64-load-op-xmm-typed src-op "f32" tx loc-map vmap fr data-map)
                                (xa-be-x64-store-xmm d0-xloc tx fr))))
-                    (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0) s1) s1)))
+                    (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0 s1) s1)))
                  ((equal dty "i32")
                   (let ((s1 (xa-be-x64-move-op-to-xloc d0-xloc src-op loc-map vmap fr nil data-map st))
                         (dg (xa-be-x64-op-gpr-id d0-xloc)))
@@ -2344,41 +2354,41 @@
                     (s0 (if (fx>= sx 0)
                           (xa-be-x64-emit (list 93 r-d sx) st)
                           (->> st
-                            (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx))
+                            (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx)
                             (xa-be-x64-load-op-xmm (car args) tx loc-map vmap fr data-map)
                             (xa-be-x64-emit (list 93 r-d tx))
-                            (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0))))))
+                            (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0)))))
                (xa-be-x64-store-gpr d0-xloc r-d s0)))
             ((equal opstr "l.cvt.f64.i64")
              (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                     (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
                     (tmp0 (xa-be-x64-fr-tmp0 fr))
-                    (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx) st) st))
+                    (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx st) st))
                     (s1 (->> s0
                           (xa-be-x64-load-op-gpr (car args) 11 loc-map vmap fr nil data-map)
                           (xa-be-x64-emit (list 92 tx 11))
                           (xa-be-x64-store-xmm d0-xloc tx fr))))
-               (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0) s1) s1)))
+               (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0 s1) s1)))
             ((equal opstr "l.cvt.f32.f64")
              (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                     (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
                     (tmp0 (xa-be-x64-fr-tmp0 fr))
-                    (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx) st) st))
+                    (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx st) st))
                     (s1 (->> s0
                           (xa-be-x64-load-op-xmm (car args) tx loc-map vmap fr data-map)
                           (xa-be-x64-emit (list 117 tx tx))
                           (xa-be-x64-store-xmm d0-xloc tx fr))))
-               (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0) s1) s1)))
+               (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0 s1) s1)))
             ((equal opstr "l.cvt.f64.f32")
              (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
                     (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
                     (tmp0 (xa-be-x64-fr-tmp0 fr))
-                    (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx) st) st))
+                    (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx st) st))
                     (s1 (->> s0
                           (xa-be-x64-load-op-xmm (car args) tx loc-map vmap fr data-map)
                           (xa-be-x64-emit (list 116 tx tx))
                           (xa-be-x64-store-xmm d0-xloc tx fr))))
-               (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0) s1) s1)))
+               (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0 s1) s1)))
             ((equal opstr "l.cas")
              (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
                     (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
@@ -2451,13 +2461,13 @@
                     (dx (xa-be-x64-op-xmm-id d0-xloc))
                     (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
                     (tmp0 (xa-be-x64-fr-tmp0 fr))
-                    (s0 (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp0 tx) st) st))
+                    (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 tx st) st))
                     (s1 (xa-be-x64-load-op-xmm-typed (car args) ety tx loc-map vmap fr data-map s0))
                     (s2 (if f32-p (xa-be-x64-emit (list 116 tx tx) s1) s1))
                     (s3 (xa-be-x64-emit (list 90 tx tx) s2))
                     (s4 (if f32-p (xa-be-x64-emit (list 117 tx tx) s3) s3))
                     (s5 (xa-be-x64-store-xmm d0-xloc tx fr s4)))
-               (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr tx 5 tmp0) s5) s5)))
+               (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0 s5) s5)))
             ((or (equal opstr "l.fma") (equal opstr "l.fmsub"))
              (if (equal opstr "l.fmsub")
                (xa-be-x64-emit-fmsub d0-xloc d0-ty (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st)
@@ -2942,8 +2952,9 @@
          (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
 
-;; `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` to keep the main dispatcher under the 150-LOC fn cap.
-(def xa-be-x64-lower-inst-op-c (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
+;; `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` (argument setup, call, results; see
+;; `xa-be-x64-lower-inst-op-c` for the cold-block save plan around it).
+(def xa-be-x64-lower-call-op (ins ctx st opstr args dsts data-map loc-map vmap fr valtbl)
 ;; 'c': call, call.u, call.clo, call.rt
        (let ((rdsts (xa-be-x64-mv-live-dsts dsts (vec-ref ctx 8))))
          (cond

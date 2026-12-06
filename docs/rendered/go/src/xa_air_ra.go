@@ -1149,9 +1149,9 @@ func xaAirRaTgtRegClass(tgt []any, r any) AlSym {
 	}
 }
 
-// Shared x86-64 target descriptor builder parameterized by root, volatile-FP, and pinned register sets.
+// Shared x86-64 target descriptor builder parameterized by root, volatile-FP, pinned and reserved register sets.
 // local
-func xaAirRaMkTargetX64(roots any, fps any, pinned any) any {
+func xaAirRaMkTargetX64(roots any, fps any, pinned any, reserved any) any {
 	return xaAirRaMkTarget(
 		"x86-64",
 		roots,
@@ -1160,14 +1160,15 @@ func xaAirRaMkTargetX64(roots any, fps any, pinned any) any {
 		fps,
 		nil,
 		pinned,
-		[]any{"r11"},
+		reserved,
 		8,
 		[]any{"rdi", "rsi", "rdx", "rcx", "r8", "r9"},
 		[]any{"rax", "rdx", "rcx", "r8"},
 	)
 }
 
-// Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11`).
+// Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11` and
+// the scalar FP scratch `xmm15`, which every SysV caller-saved lowering temporary may clobber without a save).
 func xaAirRaTargetX64() any {
 	return xaAirRaMkTargetX64(
 		[]any{"rbx", "r14", "r15"},
@@ -1187,13 +1188,14 @@ func xaAirRaTargetX64() any {
 			"xmm12",
 			"xmm13",
 			"xmm14",
-			"xmm15",
 		},
 		[]any{"r12", "r13", "rbp", "rsp"},
+		[]any{"r11", "xmm15"},
 	)
 }
 
-// Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`).
+// Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, reserved
+// `r11` and the FP scratch `xmm15`).
 func xaAirRaTargetX64R15() any {
 	return xaAirRaMkTargetX64(
 		[]any{"rbx", "r14"},
@@ -1213,22 +1215,25 @@ func xaAirRaTargetX64R15() any {
 			"xmm12",
 			"xmm13",
 			"xmm14",
-			"xmm15",
 		},
 		[]any{"r12", "r13", "r15", "rbp", "rsp"},
+		[]any{"r11", "xmm15"},
 	)
 }
 
-// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
+// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only;
+// `xmm15` is callee-saved there, so lowering temporaries keep saving it).
 func xaAirRaTargetWin64() any {
 	return xaAirRaMkTargetX64(
 		[]any{"rbx", "r14"},
 		[]any{"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"},
 		[]any{"r12", "r13", "r15", "rbp", "rsp"},
+		[]any{"r11"},
 	)
 }
 
-// Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`).
+// Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`;
+// reserved `r11` and the FP scratch `xmm15`, as in `xa-air-ra-target-x64`).
 func xaAirRaTargetX64Nhr() any {
 	return xaAirRaMkTargetX64(
 		[]any{"rbx", "r14", "r15", "r12", "r13"},
@@ -1248,13 +1253,14 @@ func xaAirRaTargetX64Nhr() any {
 			"xmm12",
 			"xmm13",
 			"xmm14",
-			"xmm15",
 		},
 		[]any{"rbp", "rsp"},
+		[]any{"r11", "xmm15"},
 	)
 }
 
-// Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`).
+// Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, reserved `r11`
+// and the FP scratch `xmm15`).
 func xaAirRaTargetX64R15Nhr() any {
 	return xaAirRaMkTargetX64(
 		[]any{"rbx", "r14", "r12", "r13"},
@@ -1274,18 +1280,20 @@ func xaAirRaTargetX64R15Nhr() any {
 			"xmm12",
 			"xmm13",
 			"xmm14",
-			"xmm15",
 		},
 		[]any{"r15", "rbp", "rsp"},
+		[]any{"r11", "xmm15"},
 	)
 }
 
-// Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`).
+// Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`;
+// `xmm15` stays callee-saved, as in `xa-air-ra-target-win64`).
 func xaAirRaTargetWin64Nhr() any {
 	return xaAirRaMkTargetX64(
 		[]any{"rbx", "r14", "r12", "r13"},
 		[]any{"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"},
 		[]any{"r15", "rbp", "rsp"},
+		[]any{"r11"},
 	)
 }
 

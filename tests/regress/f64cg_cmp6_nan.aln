@@ -1,0 +1,43 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; All six IEEE orderings of f64 compares (f64< f64> f64= and their negations, i.e. olt ogt oeq uge ule une), as
+;; values and as branch conditions selecting unboxed f64 joins, over NaN, signed zeros, infinities and subnormals.
+(def- nan () -> f64 (f64/ 0.0 0.0))
+(def- fresh ((n i64)) -> !f64-vec (f64-vec-make n 0.0))
+(def- fill ((v !f64-vec) (xs list) (i i64)) -> f64-vec
+  (if (null xs) v (fill (f64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+;; One bit per predicate, as plain booleans folded into an integer mask.
+(def- bits ((a f64) (b f64)) -> i64
+  (fx+ (if (f64< a b) 1 0)
+    (fx+ (if (f64> a b) 2 0)
+      (fx+ (if (f64= a b) 4 0)
+        (fx+ (if (not (f64< a b)) 8 0)
+          (fx+ (if (not (f64> a b)) 16 0) (if (not (f64= a b)) 32 0)))))))
+;; The same predicates selecting between two f64 values; a branch picks the operand, so NaN must take the else arm
+;; for the ordered predicates and the then arm for their negations.
+(def- sel ((a f64) (b f64) (k i64)) -> f64
+  (cond ((fx= k 0) (if (f64< a b) a b))
+        ((fx= k 1) (if (f64> a b) a b))
+        ((fx= k 2) (if (f64= a b) a b))
+        ((fx= k 3) (if (not (f64< a b)) a b))
+        ((fx= k 4) (if (not (f64> a b)) a b))
+        (t (if (not (f64= a b)) a b))))
+;; Index of the selected operand (0 = a, 1 = b) for every predicate, computed through `sel` and an identity test that
+;; distinguishes the two inputs by their bits (`f64->str`, so -0.0 and NaN are told apart from the other operand).
+(def- which ((a f64) (b f64) (k i64) (acc list)) -> list
+  (if (fx> k 5)
+    (reverse acc)
+    (let ((r (sel a b k)))
+      (which a b (fx+ k 1) (cons (if (equal (f64->str r) (f64->str a)) 0 1) acc)))))
+;; Masks over all ordered pairs of the sample vector.
+(def- grid ((v f64-vec) (i i64) (j i64) (acc list)) -> list
+  (let ((n (f64-vec-len v)))
+    (cond ((fx>= i n) (reverse acc))
+          ((fx>= j n) (grid v (fx+ i 1) 0 acc))
+          (t (grid v i (fx+ j 1) (cons (bits (f64-vec-ref v i) (f64-vec-ref v j)) acc))))))
+(def main ()
+  (let* ((n (nan))
+         (inf (f64/ 1.0 0.0))
+         (v (fill (fresh 7) (list n -0.0 0.0 5e-324 1.5 inf (f64- 0.0 inf)) 0)))
+    (list (grid v 0 0 nil)
+          (which n 1.0 0 nil) (which 1.0 n 0 nil) (which -0.0 0.0 0 nil) (which 0.0 -0.0 0 nil)
+          (which 5e-324 0.0 0 nil) (which inf inf 0 nil))))
