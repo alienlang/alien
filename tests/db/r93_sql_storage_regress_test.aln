@@ -12,6 +12,8 @@
 ;;;     another type (a bool next to a mistyped column, an integer in a str column) failed or was rewritten by an
 ;;;     unrelated statement; a NaN CHECK result compared equal; an integer was rounded to 53 bits against a real;
 ;;;     if and raise went unquoted; and CHECK string, f64 and t/nil literals rendered and evaluated differently.
+;;; (4) Round 97: db-render-ddl emitted a bare CHECK atom without parentheses (CHECK active, CHECK TRUE), which sqlite3
+;;;     and PostgreSQL reject.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -393,6 +395,34 @@
                  (constraint-err-p (lit-exec "(!= owner \"a'b\")" "" "INSERT INTO lit VALUES (1, 'a''b', true)")
                                    "CHECK constraint failed on owner"))))))
 
+;; Table bc(id, active bool with CHECK b-chk, n i64 with CHECK n-chk) with table id 19.
+(def- bc-schema ((b-chk str) (n-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 19 "bc" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "active" 'bool nil b-chk) (dbt/make-coldef "n" 'i64 nil n-chk))
+    nil 'raft))
+
+;; Rendered DDL of bc in dialect d with the given CHECKs, or "ERR: <message>".
+(def- bc-ddl ((d sr/SqlDialect) (b-chk str) (n-chk str)) -> str
+  (match (sr/db-render-ddl d (bc-schema b-chk n-chk))
+    ((res/Ok x) x)
+    ((res/Err e) (cat "ERR: " (dbt/db-err-msg e)))))
+
+;; Section 9: a bare CHECK atom (a bool column, t, nil) renders parenthesized, compound CHECKs keep one pair, and a
+;; bare bool column CHECK is enforced.
+(def- test-check-atoms () -> bool !io
+  (let ((e0 (st/make-dbengine (snap-with (bc-schema "active" "") nil) nil 0 (map) 1 nil 0)))
+    (all-ok
+      (list (chk "bare bool column CHECK rendered as CHECK (active)"
+                 (has-sub (bc-ddl (sr/DialectSqlite) "active" "") "active INTEGER NOT NULL CHECK (active)"))
+            (chk "t rendered as CHECK (TRUE)" (has-sub (bc-ddl (sr/DialectPostgres) "t" "") "BOOLEAN NOT NULL CHECK (TRUE)"))
+            (chk "nil rendered as CHECK (FALSE)" (has-sub (bc-ddl (sr/DialectSqlite) "nil" "") "NOT NULL CHECK (FALSE)"))
+            (chk "a compound CHECK keeps a single pair of parentheses"
+                 (let ((d (bc-ddl (sr/DialectPostgres) "" "(>= n 0)")))
+                   (and (has-sub d "CHECK (n >= 0)") (not (has-sub d "CHECK ((")))))
+            (chk "bare bool column CHECK accepts true" (ok-p (exec-sql e0 "INSERT INTO bc VALUES (1, true, 0)")))
+            (chk "bare bool column CHECK rejects false"
+                 (constraint-err-p (exec-sql e0 "INSERT INTO bc VALUES (1, false, 0)") "CHECK constraint failed on active"))))))
+
 ;; Runs every section and returns 0 only when all pass.
 (def main () -> i64 !io
   (let* ((t1 (test-reserved-identifiers))
@@ -403,7 +433,8 @@
          (t5 (test-sql-untouched-images))
          (t6 (test-sql-check-nan))
          (t7 (test-sql-check-mixed-order))
-         (t8 (test-check-literals)))
-    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8)
+         (t8 (test-check-literals))
+         (t9 (test-check-atoms)))
+    (if (and t1 t2 t3 t3b t4 t5 t6 t7 t8 t9)
       (progn (print "[PASS] AlienDB r93 SQL render/write validation regressions ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB r93 regressions had failures") 1))))

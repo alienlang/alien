@@ -320,6 +320,11 @@
            (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
       (t (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))))
 
+  ;; Body of a CHECK clause for rendered expression cs of form expr: a compound form already renders parenthesized,
+  ;; while a bare column reference or literal is wrapped (CHECK (active), CHECK (TRUE)), since SQL requires CHECK (e).
+  (def- check-clause ((expr any) (cs str)) -> str
+    (if (pairp expr) cs (cat "(" cs ")")))
+
   ;; Render one column DDL line including PRIMARY KEY, NOT NULL, and optional CHECK (...).
   (def- render-col-ddl ((d SqlDialect) (pk-col str) (c dbt/ColDef)) -> (res/Result str dbt/DbErr)
     (match (sql-quote-ident (dbt/coldef-name c))
@@ -340,7 +345,8 @@
                     (if (and (pairp forms) (null (cdr forms)))
                       (match (render-check-sexp (car forms))
                         ((res/Err e) (res/Err e))
-                        ((res/Ok cs) (res/Ok (cat "  " cname " " tname pk-s nn-s " CHECK " cs))))
+                        ((res/Ok cs)
+                         (res/Ok (cat "  " cname " " tname pk-s nn-s " CHECK " (check-clause (car forms) cs)))))
                       (res/Err (dbt/DbErrSql "malformed CHECK expression AST"))))
                   (res/Err (dbt/DbErrSql "malformed CHECK expression AST")))))))))))
 
