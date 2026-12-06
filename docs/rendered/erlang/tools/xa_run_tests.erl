@@ -2770,6 +2770,8 @@ xrt_fmt_check_bench_files() ->
         "bench/scicomp/bench_scicomp.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
+        "bench/cfd/run.aln",
+        "bench/cfd/alien.aln",
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
@@ -2834,6 +2836,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_bio_edge_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
+        "tests/exp_cfd_test.aln",
+        "tests/exp_cfd_edge_test.aln",
+        "tests/exp_cfd_ns_regress_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -3684,6 +3689,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-stats-trees-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-cfd-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cfd"]),
             EnvS,
             Wd,
             nil
