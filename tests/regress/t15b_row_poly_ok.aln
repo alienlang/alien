@@ -2,7 +2,8 @@
 ;; Wave-T15 Feature B: a row variable binds the caller's remaining fields, so a generic updater returns the exact
 ;; record it was given (closed rows stay closed), and the result keeps every field type.
 (type Cfg (record (:host str) (:port i64) (:tag :opt sym)))
-(def (with-host r) ((cfg (record (:host str) &open r)) (h str)) -> (record (:host str) &open r)
+(def (with-host r) ((cfg (record (:host str) &open r)) (h str))
+  -> (record (:host str) &open r)
   (put cfg ':host h))
 (def use ((c Cfg)) -> i64 (get c ':port))
 (def main () -> (list any)
