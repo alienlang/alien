@@ -2255,7 +2255,7 @@ pub fn xa_air_opt_h_inline_params_ok_p(params: Val, valtbl: Val) -> Val {
     }
 }
 
-/// Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
+/// Ensures every imm-data operand in a candidate callee references immutable data (vector literals; boxed f64 if `rt-ok`).
 pub fn xa_air_opt_h_inline_data_ok_p(args: Val, data_kinds: Val) -> Val {
     if args.is_none() {
         true
@@ -2263,7 +2263,11 @@ pub fn xa_air_opt_h_inline_data_ok_p(args: Val, data_kinds: Val) -> Val {
         let a = head(args);
         if al_eq(xa_air_v_op_tag(a), sym("imm-data")) {
             let dk = data_kinds.get(xa_air_v_op_arg1(a).to_string());
-            if ((dk == "string") || (dk == "symbol") || (dk == "bigint") || (dk == "vec")) {
+            if ((dk == "string") ||
+                (dk == "symbol") ||
+                (dk == "bigint") ||
+                (dk == "vec") ||
+                ((dk == "f64") && al_truthy(&(data_kinds.get(sym("rt-ok")))))) {
                 xa_air_opt_h_inline_data_ok_p(tail(args), data_kinds)
             } else {
                 None
@@ -2420,12 +2424,12 @@ pub fn xa_air_opt_h_inline_dir_call_ok_p(opstr: Val, callee_name: Val, valtbl: V
     }
 }
 
-/// True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+/// True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
 /// `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 pub fn xa_air_opt_h_inline_call_rt_ok_p(ins: Val, valtbl: Val, data_kinds: Val, args: Val, attrs: Val, facts: Val, dsts: Val) -> Val {
     if pairp(args) {
         if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
-            if al_truthy(&(xa_air_opt_h_inline_leaf_rt_p(xa_air_v_op_arg1(head(args)).to_string()))) {
+            if al_truthy(&(xa_air_opt_sroa_inl_rt_p(xa_air_v_op_arg1(head(args)).to_string(), data_kinds))) {
                 if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ret-guard"))))) {
                     if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "handler"))))) {
                         if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "noinline"))))) {
@@ -2593,10 +2597,10 @@ pub fn xa_air_opt_h_inline_insts_ok_p(insts: Val, i: Val, n: Val, valtbl: Val, d
     }
 }
 
-/// Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
-/// is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
-/// (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
-/// `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+/// Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
+/// `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
+/// `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
+/// rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
 pub fn xa_air_opt_h_inline_term_ok_p(term: Val, nrets: Val, data_kinds: Val, allow_ctrl_p: Val, callee_name: Val) -> Val {
     if term.is_none() {
         None
@@ -2605,7 +2609,11 @@ pub fn xa_air_opt_h_inline_term_ok_p(term: Val, nrets: Val, data_kinds: Val, all
         let targs = xa_air_term_args(term);
         let tattrs = xa_air_term_attrs(term);
         if al_truthy(&(xa_air_opt_h_inline_data_ok_p(targs, data_kinds))) {
-            (if (opstr == "ret") { (xa_list_len(targs) == nrets) } else { (if (al_truthy(&(allow_ctrl_p)) && ((opstr == "jump") || (opstr == "br") || (opstr == "switch"))) { true } else { (if (al_truthy(&(allow_ctrl_p)) && ((opstr == "tailcall") || (opstr == "tailcall.u"))) { if pairp(targs) {
+            (if (opstr == "ret") { (xa_list_len(targs) == nrets) } else { (if (al_truthy(&(allow_ctrl_p)) &&
+                ((opstr == "jump") ||
+                    (opstr == "br") ||
+                    (opstr == "switch") ||
+                    ((opstr == "trap") && al_truthy(&(data_kinds.get(sym("trap-ok"))))))) { true } else { (if (al_truthy(&(allow_ctrl_p)) && ((opstr == "tailcall") || (opstr == "tailcall.u"))) { if pairp(targs) {
                 if al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) {
                     if (!(xa_air_v_op_arg1(head(targs)).to_string() == callee_name)) {
                         if (!(al_truthy(&(xa_air_v_has_attr_p(tattrs, "ret-guard"))))) {
@@ -2821,7 +2829,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             let blk0 = blocks[0];
             let blkidx = xa_air_fn_blkidx(fn_);
             if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
-                if al_truthy(&(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, data_kinds, 0, 0, max_insts, xa_air_fn_name(fn_)))) {
+                if al_truthy(&(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, xa_air_opt_sroa_inl_kinds(fn_, data_kinds), 0, 0, max_insts, xa_air_fn_name(fn_)))) {
                     xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
                 } else {
                     None
@@ -4450,9 +4458,9 @@ pub fn xa_air_opt_h_fn_with_literals(fn_: Val, literals: Val) -> Val {
     }
 }
 
-/// Optimizes an isolated function without information about the enclosing module's data declarations.
+/// Optimizes an isolated function (after `-O2` SROA) without information about the module's data declarations.
 pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
-    xa_air_opt_h_fn_with_literals(fn_, None)
+    xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(fn_), None)
 }
 
 /// Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
@@ -4509,7 +4517,7 @@ pub fn xa_air_opt_h_fns_loop(fns: Val, literals: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(head(fns), literals), acc))
+        xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(head(fns)), literals), acc))
     }
 }
 

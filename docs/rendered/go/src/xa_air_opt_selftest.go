@@ -2256,7 +2256,10 @@ func xaAirOptSelftest() any {
 	)
 	fails := append(
 		xaAirOptStCollectFails(append(checks, xaAirOptStLoopRp8c3Checks()), nil),
-		append(xaAirOptLicmSelftest(), append(xaAirOptKbSelftest(), xaAirOptLoopSelftest())),
+		append(
+			xaAirOptLicmSelftest(),
+			append(xaAirOptKbSelftest(), append(xaAirOptLoopSelftest(), xaAirSroaSelftest())),
+		),
 	)
 	if (fails == nil) {
 		return []any{true, "xa-air-opt-selftest", alWrap((xaListLen(checks) + 2))}
