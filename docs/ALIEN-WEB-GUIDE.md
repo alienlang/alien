@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-web-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-web-icon.svg">
+    <img src="assets/alien-web-icon.svg" alt="AlienWeb icon" width="44">
+  </picture>
+</p>
+
 # AlienWeb User Guide (`exp.web`)
 
 AlienWeb is an opt-in web stack built on [ACR](ACR.md). Use the same typed request and response values for a JSON API, server-rendered HTML, or HTTP-encapsulated RPC, served over HTTP/1.1, TLS 1.3 + HTTP/2 or HTTP/3 over QUIC. The native server and wire codecs are written in Alien and need no C library or reverse proxy. The browser client uses an Alien Wasm codec and a small JavaScript transport bridge. Pure modules add JWT, CSRF, PKCE and rate limiting, streaming multipart uploads, byte ranges with precompressed variants, and W3C Trace Context with Prometheus metrics and health probes.
