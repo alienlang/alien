@@ -28,6 +28,9 @@
       ;; Multi-parameter traits: a return-only parameter fixed by a typed let, an argument-determined call with a
       ;; contract proved through the instance, and a :where generic instantiated per impl tuple.
       (cat c " (def demo () -> bool (let (((s bool) (convert 42))) s))")
+      ;; Wave-T15 and legacy Wave-T9C traits in one program (generated names never collide with __xat_).
+      (cat c " (trait (Show a) (shw ((x a)) -> i64)) (impl (Show i64) (def shw ((x i64)) -> i64 x))"
+           " (def demo ((x i64)) -> bool (if (> (shw x) 0) (convert x) nil))")
       (cat c " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))")
       (cat c " (def (to2 a b :where (Convert a b)) ((x a)) -> b (convert x)) (def demo () -> bool (to2 5))")
       (cat c " (def demo () -> bool (convert 7))")
@@ -71,7 +74,33 @@
       (cons (cat c " (def demo () -> i64 (convert \"s\"))") "do not implement trait convert")
       (cons (cat c " (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def ok ((x a) (y b)) -> bool t)) (impl (Bij i64 str))")
             "required by the impl of bij")
-      (cons "(trait (D a b) (def dd ((x a) (y b)) -> i64 1))" "default methods of trait d have zero checked instances")
+      (cons "(trait (D a b) (def dd ((x a) (y b)) -> i64 1))" "default method dd of trait d has zero checked instances")
+      ;; Adversarial-review regressions (T15-VLO red team): each previously verified or slipped through.
+      (cons (cat "(type Flags (record (:flag :opt bool))) (def ub ((f Flags)) -> i64 (requires (has f ':flag))"
+                 " (requires (null (get f ':flag))) (ensures (= result 1)) (if (null (get-or f ':flag t)) 0 1))")
+            "could not prove ensures in ub")
+      (cons "(type Cfg (record (:timeout :opt i64))) (def bad-put ((c Cfg)) -> Cfg (put c ':timeout nil))" "Type mismatch in let binding __xan_ov")
+      (cons "(type Cfg (record (:timeout :opt i64))) (def bad-lit () -> Cfg (map ':timeout nil))" "Type mismatch in let binding __xan_ov")
+      (cons (cat "(type R (record (:x i64))) (def bad-bind () -> i64 (ensures (= result 10)) (let (((r R) (map ':x 10)))"
+                 " (bind (get y) (values (lambda (m k) 999) 1) (get r ':x))))")
+            "record value passed to get")
+      (cons (cat "(trait (T a b) (def m ((x a) (y b)) -> i64 (ensures (= result 999)) 0))"
+                 " (impl (T i64 bool) (def m ((x i64) (y bool)) -> i64 (ensures (= result 999)) 999)) (def demo () -> i64 (m 1 t))")
+            "default method m of trait t has zero checked instances")
+      (cons "(type Port (i64 p (>= p 1))) (type Inner (record (:port Port))) (type Outer (record (:in Inner))) (def mk () -> Outer (map ':in (map ':port 0)))"
+            "record with refined fields nested in record field :in")
+      (cons (cat "(type I i64) (trait (C a b) (cv ((x a) (y b)) -> i64)) (impl (C i64 bool) (def cv ((x i64) (y bool)) -> i64 1))"
+                 " (impl (C I bool) (def cv ((x I) (y bool)) -> i64 2)) (def demo ((x I)) -> i64 (ensures (= result 2)) (cv x t))")
+            "names a type alias")
+      (cons (cat "(trait (T1 a b) (:type Elem) (foo ((x a) (y b)) -> i64)) (trait (T2 a b) (:type Elem) (foo ((x a) (y b)) -> i64))"
+                 " (impl (T1 i64 bool) (:type Elem i64) (def foo ((x i64) (y bool)) -> i64 1))"
+                 " (impl (T2 i64 bool) (:type Elem bool) (def foo ((x i64) (y bool)) -> i64 2)) (def demo () -> i64 (foo 1 t))")
+            "method foo is declared by traits t1 and t2")
+      (cons (cat "(trait (Show a) (shw ((x a)) -> i64)) (impl ((a Show)) (Show (list a)) (def shw ((x (list a))) -> i64 1))"
+                 " (struct Unshow (v i64)) (trait (Wrap a b) (wrp ((x a)) -> b)) (impl ((a Show)) (Wrap a i64) (def wrp ((x a)) -> i64 42))"
+                 " (def demo ((xs (list Unshow))) -> i64 (wrp xs))")
+            "do not implement trait wrap")
+      (cons "(type Cfg (record (:host i64))) (def del-missing ((c Cfg)) -> Cfg (del c ':nonexistent))" "record has no key :nonexistent to delete")
       (cons "(trait (C a b) (f ((x a)) -> i64))" "does not mention type parameter b")
       (cons "(trait (C a a) (f ((x a)) -> a))" "declares type parameter a twice")
       (cons "(trait (C a :b) (f ((x a)) -> a))" "keyword :b is not a type parameter")

@@ -332,6 +332,39 @@
            (null (xao-litget-verify '(g 1 2) '(g 1) (map) (map) nil)))
       "independent re-check of every literal-get rewrite")))
 
+;; Adversarial-review regressions (T15-VLO red team): binder scoping of the literal-get law (a rebound i64 name, a
+;; `bind` producer, lambda type annotations), a module-qualified `:where` header shadowing builtins, and taint through
+;; nested associated types, module-scoped record aliases and generic structs holding records.
+(def- xao-st-t15-review (laws) -> bool (!io !fs-ro !try)
+  (xao-all-pass
+    (xao-st-t15-chk "t15-review-litget-binder-scope"
+      (cat "(def boom ((x i64)) -> i64 (let ((x \"nf\")) (get (map ':a (fx+ x 1) ':b 42) ':b)))\n"
+           "(def f () (bind (a b) (values (get (map ':k a ':m 1) ':m) 2) (+ a b)))\n"
+           "(def g () (lambda ((x i64)) (get (map ':a i64 ':b 2) ':b)))\n" (xao-st-t15-sib))
+      (list "(get (map ':a (fx+ x 1) ':b 42) ':b)" "(values (get (map ':k a ':m 1) ':m) 2)" "(get (map ':a i64 ':b 2) ':b)"
+            "(def sib ((x i64)) -> i64 7)")
+      nil 1 laws)
+    (xao-st-t15-chk "t15-review-qualified-where-shadow"
+      (cat "(module M (export Seq seq-len) (trait (Seq c) (seq-len ((xs c)) -> i64)) (impl (Seq str) (def seq-len ((xs str)) -> i64 (len xs))))\n"
+           "(def (get c :where (M/Seq c)) ((m any) (k any)) -> i64 99)\n(def (fx+ c :where (M/Seq c)) ((a i64) (b i64)) -> i64 777)\n"
+           "(def f () -> i64 (get (map ':a 1 ':b 2) ':b))\n(def g () -> i64 (fx+ 1 2))\n")
+      (list "(def f nil -> i64 (get (map ':a 1 ':b 2) ':b))" "(def g nil -> i64 (fx+ 1 2))")
+      nil 0 laws)
+    (xao-st-t15-check "t15-review-taint-nested-assoc-scoped-alias-generic-struct"
+      (cat "(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))\n"
+           "(impl (Seq str) (:type Elem num) (def seq-head ((xs str)) -> (? num) 1.5))\n"
+           "(def (f c :where (Seq c)) ((xs c) (d (? (Elem c)))) -> any (- (+ d 1) 1))\n"
+           "(def (g c :where (Seq c)) ((xs c)) -> any (- (+ (seq-head xs) 1) 1))\n"
+           "(module M (export Cfg) (type Inner num) (type Cfg (record (:n Inner))))\n(type Outer (record (:c M/Cfg)))\n"
+           "(def h ((o Outer)) -> any (- (+ (get (get o ':c) ':n) 1) 1))\n"
+           "(struct (Box a) (r (record (:v a))))\n(def k ((b (Box num))) -> any (- (+ (get (box-r b) ':v) 1) 1))\n"
+           "(def u2 (x) (- (+ x 1) 1))\n")
+      (list "(def (f c :where (seq c)) ((xs c) (d (? (elem c)))) -> any (- (+ d 1) 1))"
+            "(def (g c :where (seq c)) ((xs c)) -> any (- (+ (seq-head xs) 1) 1))"
+            "(def h ((o outer)) -> any (- (+ (get (get o ':c) ':n) 1) 1))"
+            "(def k ((b (box num))) -> any (- (+ (get (box-r b) ':v) 1) 1))" "(def u2 (x) x)")
+      nil 1 0 (xao-st-t15-claws laws) nil t)))
+
 ;; Wave-T15 gate for alien-opt: acceptance, rejection, taint safety and literal-get totality/mode safety.
 (def xao-st-test-t15 (laws) -> bool (!io !fs-ro !try)
   (xao-all-pass
@@ -344,4 +377,5 @@
     (xao-st-t15-litget-ok laws)
     (xao-st-t15-litget-rej laws)
     (xao-st-t15-litget-modes laws)
-    (xao-st-t15-litget-verifier)))
+    (xao-st-t15-litget-verifier)
+    (xao-st-t15-review laws)))

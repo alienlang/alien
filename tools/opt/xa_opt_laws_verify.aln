@@ -1896,7 +1896,7 @@
          (xao-litget-verify v n shadow int-vars impure-fns)
          (and (pairp n) (xao-proper-list-p n) (equal (car o) (car n))
               (fx= (xao-proper-list-len o) (xao-proper-list-len n))
-              (xao-litget-verify-list (cdr o) (cdr n) (xao-t15-form-shadow o shadow) int-vars impure-fns)))))))
+              (xao-litget-verify-list (cdr o) (cdr n) (xao-t15-form-shadow o shadow) (xao-t15-form-iv o int-vars) impure-fns)))))))
 
 ;; Pairwise xao-litget-verify over two equal-length lists of forms.
 (def xao-litget-verify-list (os ns shadow int-vars impure-fns) -> bool
