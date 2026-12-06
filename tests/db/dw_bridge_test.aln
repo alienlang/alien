@@ -453,11 +453,39 @@
               (match final-snap-res ((res/Ok pr) (dw-matches-dbsnap-p (cdr pr) (dbst/dbengine-snap e-final) 1)) ((res/Err _) nil)))
          (chk "acr-actor-stop-ok" stop-ok))))
 
+;; Regression test for late-reply mailbox isolation (R64): stale HtapAggRes in caller mailbox must never corrupt next query.
+(def- test-acr-htap-stale-reply-isolation () -> bool (!io !actors)
+  (let* ((e0 (dbst/db-empty-engine "1111222233334444" 100000))
+         (r1 (dbst/db-exec-txn e0
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-create-table tx (make-orders-schema))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1) (seed-txn-loop tx1 1 10))))))
+         (e1 (match r1 ((res/Ok tup) (vec-ref tup 0)) ((res/Err _) e0)))
+         (v0 (match (br/htap-open (dbst/dbengine-snap e1) 1)
+               ((res/Ok v) v)
+               ((res/Err _) (br/make-htapview 1 1 1 0 (dwc/dw-table-from-stripes (dws/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty)) nil (pvec-empty) 0))))
+         (apid (br/htap-actor-start v0))
+         ;; Inject stale late replies matching both legacy ref 2 and ref 1 directly into caller's own mailbox.
+         (_s1 (send (self) (br/HtapAggRes 2 999 (list (cons (dws/DwValI64 0) (dws/DwValI64 4242))))))
+         (_s2 (send (self) (br/HtapAggRes 1 999 (list (cons (dws/DwValI64 0) (dws/DwValI64 4242))))))
+         (agg-res (br/htap-actor-query-agg apid 1 2))
+         (cnt-res (br/htap-actor-query-count apid 2 0 1000000))
+         (stop-ok (br/htap-actor-stop apid))
+         (ref-rows (dbst/db-snap-all-rows (dbst/dbengine-snap e1) 1))
+         (ref-agg (ref-group-sums-loop ref-rows 1 2 (map))))
+    (and (chk "r64-htap-stale-agg-isolated"
+              (match agg-res ((res/Ok pairs) (group-pairs-match-ref-p pairs ref-agg)) ((res/Err _) nil)))
+         (chk "r64-htap-stale-count-exact"
+              (match cnt-res ((res/Ok c) (fx= c 10)) ((res/Err _) nil)))
+         (chk "r64-htap-stop-ok" stop-ok))))
+
 ;; Run all AlienDB <-> AlienDW bridge and live ACR HTAP tests.
 (def main () -> i64 (!io !actors)
   (let ((ok (and (test-fast-columnar-handoff)
                  (test-cdc-stream-and-htap-queries)
-                 (test-acr-htap-actor))))
+                 (test-acr-htap-actor)
+                 (test-acr-htap-stale-reply-isolation))))
     (if ok
       (progn (print "[PASS] dw_bridge_test: all AlienDB <-> AlienDW & ACR HTAP checks passed") 0)
       (progn (print "[FAIL] dw_bridge_test") 1))))
