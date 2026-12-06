@@ -1,6 +1,6 @@
 ;;; Internal sorted-key trie shared by the FST and Aho-Corasick. IDs are breadth first.
 (module exp.automata_trie
-  (export Trie build node-count trie-shape trie-max-depth first-child end-child parent label lower upper terminal child walk)
+  (export Trie preflight-count build node-count trie-shape trie-max-depth first-child end-child parent label lower upper terminal child walk)
   (import result :as res)
   (import exp.automata_limits :as lim)
 
@@ -46,13 +46,17 @@
                     ((s3 !i32-vec) (create-children xs (if exact (fx+ lo 1) lo) hi depth node next s2)))
                (expand xs (fx+ node 1) level-end depth (i32-vec-ref s3 (fx+ lane 1)) s3)))))
 
+  ;; Shares the exact BFS admission budget with alternate layouts of the same prefixes.
+  (def (preflight-count a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result i64 str)
+    (if (fx> (len xs) (lim/automatalimits-lanes limits)) (res/Err "trie: key count limit")
+      (preflight xs 0 "" 1 0 limits)))
+
   ;; Builds only after exact preflight. The edge labels are unsigned bytes, including NUL.
   (def (build a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result Trie str)
-    (if (fx> (len xs) (lim/automatalimits-lanes limits)) (res/Err "trie: key count limit")
-      (match (preflight xs 0 "" 1 0 limits)
-        ((res/Err e) (res/Err e))
-        ((res/Ok n)
-         (res/Ok (expand xs 0 1 0 1 (i32-vec-set (i32-vec-make (fx* n 5) 0) 4 (len xs))))))))
+    (match (preflight-count xs limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (res/Ok (expand xs 0 1 0 1 (i32-vec-set (i32-vec-make (fx* n 5) 0) 4 (len xs)))))))
 
   ;; Gives callers a bounded row count for auxiliary flat tables.
   (def node-count ((tr Trie)) -> i64 (fx/ (len (trie-shape tr)) 5))
