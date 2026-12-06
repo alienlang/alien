@@ -1,5 +1,8 @@
 package com.alien.mobile;
 
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * Full Android host coordinator bridging AlienJniBridge, AlienViewReconciler,
  * AlienViewBackend, AMEV v1 encoding, AMMQ/AMMR synchronous measurement, AMEF v1
@@ -31,9 +34,15 @@ public final class AlienMobileHost implements AutoCloseable {
         public boolean hasPendingScroll;
     }
 
+    private static final AtomicLong NEXT_INSTANCE_GEN = new AtomicLong(1L);
+
+    private final long instanceGen;
     private final Thread ownerThread;
     private final AlienViewBackend backend;
     private final AlienViewReconciler reconciler;
+    private final AlienInsetsTracker insetsTracker = new AlienInsetsTracker();
+    private final AlienDeepLinkQueue deepLinkQueue;
+    private final AmProtocol.LongSet outstandingRefreshNodes = new AmProtocol.LongSet(4);
     private long handle;
     private long hostMeasureEnvGen = 1L;
     private long committedMeasureEnvGen = 0L;
@@ -85,6 +94,8 @@ public final class AlienMobileHost implements AutoCloseable {
         if (!AmProtocol.isValidProfile(profile)) {
             throw new IllegalArgumentException("Invalid profile: " + profile);
         }
+        this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
+        this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();
         this.backend = backend;
         this.reconciler = new AlienViewReconciler(profile);
@@ -95,6 +106,7 @@ public final class AlienMobileHost implements AutoCloseable {
             throw new IllegalStateException("am_app_create failed (handle == 0)");
         }
         try {
+            backend.setProfile(profile);
             installBackendListeners();
         } catch (RuntimeException | Error e) {
             try {
@@ -167,6 +179,31 @@ public final class AlienMobileHost implements AutoCloseable {
                 }
             }
         });
+        backend.setLongPressListener(new AlienViewBackend.LongPressListener() {
+            @Override
+            public void onLongPress(long nodeId, long handlerId, long viewEpoch) {
+                if (canDispatchBackendEvent()) {
+                    sendLongPress(nodeId, handlerId, viewEpoch);
+                }
+            }
+        });
+        backend.setSwipeListener(new AlienViewBackend.SwipeListener() {
+            @Override
+            public void onSwipe(long nodeId, long handlerId, int direction, int dxQ4, int dyQ4,
+                                int elapsedMs, long viewEpoch) {
+                if (canDispatchBackendEvent()) {
+                    sendSwipe(nodeId, handlerId, direction, dxQ4, dyQ4, elapsedMs, viewEpoch);
+                }
+            }
+        });
+        backend.setRefreshListener(new AlienViewBackend.RefreshListener() {
+            @Override
+            public void onRefresh(long nodeId, long handlerId, int pullQ4, long viewEpoch) {
+                if (canDispatchBackendEvent()) {
+                    sendRefresh(nodeId, handlerId, pullQ4, viewEpoch);
+                }
+            }
+        });
     }
 
     private void clearBackendListeners() {
@@ -176,6 +213,9 @@ public final class AlienMobileHost implements AutoCloseable {
         backend.setTextSubmitListener(null);
         backend.setToggleListener(null);
         backend.setDismissModalListener(null);
+        backend.setLongPressListener(null);
+        backend.setSwipeListener(null);
+        backend.setRefreshListener(null);
     }
 
     private void clearTrackingTables() {
@@ -183,6 +223,19 @@ public final class AlienMobileHost implements AutoCloseable {
         textMaxRevByNode.clear();
         committedTextByNode.clear();
         committedCheckedByNode.clear();
+        outstandingRefreshNodes.clear();
+    }
+
+    public long getInstanceGen() {
+        return instanceGen;
+    }
+
+    public AlienInsetsTracker getInsetsTracker() {
+        return insetsTracker;
+    }
+
+    public AlienDeepLinkQueue getDeepLinkQueue() {
+        return deepLinkQueue;
     }
 
     public long getHandle() {
@@ -258,6 +311,12 @@ public final class AlienMobileHost implements AutoCloseable {
     public int registerAot(String moduleName) {
         checkOwnerAndOpen();
         return AlienJniBridge.nativeRegisterAot(handle, moduleName);
+    }
+
+    /** Bind the fixed-linked embedded AOT module (Wave 3 / AOT-only release admission). */
+    public int bindEmbeddedAot() {
+        checkOwnerAndOpen();
+        return AlienJniBridge.nativeBindEmbeddedAot(handle);
     }
 
     /** Dev-only transactional hot reload (omitted in release builds). */
@@ -386,6 +445,176 @@ public final class AlienMobileHost implements AutoCloseable {
             hasViewport = true;
         }
         return status;
+    }
+
+    /** Dispatch a Wave 3 paired VIEWPORT(1) + INSETS(13) environment batch. */
+    public int sendViewportAndInsets(int displayScaleQ4, int widthQ4, int heightQ4,
+                                     int safeTopQ4, int safeBotQ4,
+                                     int safeLeftQ4, int safeRightQ4,
+                                     int keyboardBotQ4) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        insetsTracker.setPendingFromAbsolutes(displayScaleQ4, widthQ4, heightQ4,
+            safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4);
+        AlienInsetsTracker.Env staged = insetsTracker.getPending();
+        int vr = insetsTracker.validateStaged(staged);
+        if (vr != AmProtocol.AM_OK) {
+            return vr;
+        }
+        long gen = staged.measureEnvGen;
+        if (insetsTracker.isEnvGenFaulted(activeCodeEpoch, gen)) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        boolean hasCommittedTree = reconciler.getCommittedViewEpoch() > 0L;
+        boolean envChanged = (committedScaleQ4 != displayScaleQ4) || (gen != committedMeasureEnvGen);
+        int flags = (hasCommittedTree && envChanged) ? AmProtocol.AM_EV_FLAG_REQUEST_RESET : 0;
+        int need = AmProtocol.AM_AMEV_HDR_SIZE + 2 * AmProtocol.AM_AMEV_REC_HDR_SIZE;
+        if (scratchAmev.length < need) {
+            scratchAmev = new byte[Math.max(need, scratchAmev.length * 2)];
+        }
+        int amevLen = AmProtocol.encodeViewportAndInsetsInto(
+            scratchAmev, reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(),
+            flags, 0L, displayScaleQ4, widthQ4, heightQ4,
+            safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4, gen);
+        int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
+        if (status == AmProtocol.AM_OK && !closed) {
+            AlienInsetsTracker.Env committed = insetsTracker.commitTuple();
+            insetsTracker.clearFaultedEnv();
+            if (hostMeasureEnvGen < committed.measureEnvGen) {
+                hostMeasureEnvGen = committed.measureEnvGen;
+            }
+            committedMeasureEnvGen = committed.measureEnvGen;
+            committedScaleQ4 = displayScaleQ4;
+            lastViewportWQ4 = widthQ4;
+            lastViewportHQ4 = heightQ4;
+            lastSafeTopQ4 = safeTopQ4;
+            lastSafeBotQ4 = safeBotQ4;
+            hasViewport = true;
+        } else if (isDeterministicAppTrap(status)) {
+            insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);
+        }
+        return status;
+    }
+
+    private static boolean isDeterministicAppTrap(int status) {
+        return status == AmProtocol.AM_ERR_OVERFLOW
+            || status == AmProtocol.AM_ERR_DIV_ZERO
+            || status == AmProtocol.AM_ERR_SHIFT
+            || status == AmProtocol.AM_ERR_FUEL
+            || status == AmProtocol.AM_ERR_STACK
+            || status == AmProtocol.AM_ERR_OOM;
+    }
+
+    /** Dispatch Wave 3 EV_LONG_PRESS(3) on a mounted node. */
+    public int sendLongPress(long nodeId, long handlerId, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        long committedEpoch = reconciler.getCommittedViewEpoch();
+        AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
+        Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_LONG_PRESS) : null;
+        if (committedEpoch <= 0L || originViewEpoch != committedEpoch
+                || node == null || !node.enabled || handlerId == 0L
+                || bound == null || bound.longValue() != handlerId) {
+            return AmProtocol.AM_ERR_STALE_EVENT;
+        }
+        int amevLen = encodeSingleEventScratch(
+            committedEpoch, reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_LONG_PRESS, nodeId, handlerId, 0L,
+            0L, 0, 0, (int) originViewEpoch, 0, 0L, null);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
+    /** Dispatch Wave 3 EV_SWIPE(11) on a mounted node after wire-grammar validation. */
+    public int sendSwipe(long nodeId, long handlerId, int direction, int dxQ4, int dyQ4,
+                         int elapsedMs, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (!AlienGestureClassifier.isSwipeRecordValid(dxQ4, dyQ4, direction, elapsedMs)) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        long committedEpoch = reconciler.getCommittedViewEpoch();
+        AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
+        Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_SWIPE) : null;
+        if (committedEpoch <= 0L || originViewEpoch != committedEpoch
+                || node == null || !node.enabled || handlerId == 0L
+                || bound == null || bound.longValue() != handlerId) {
+            return AmProtocol.AM_ERR_STALE_EVENT;
+        }
+        int amevLen = encodeSingleEventScratch(
+            committedEpoch, reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_SWIPE, nodeId, handlerId, 0L,
+            (long) dxQ4, direction, dyQ4, (int) originViewEpoch, elapsedMs, 0L, null);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+    }
+
+    /** Dispatch Wave 3 EV_REFRESH(12) on an eligible scroll container with one-refresh gating. */
+    public int sendRefresh(long nodeId, long handlerId, int pullQ4, long originViewEpoch) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        if (!AlienGestureClassifier.isRefreshRecordValid(pullQ4)) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        long committedEpoch = reconciler.getCommittedViewEpoch();
+        AlienViewReconciler.ShadowNode node = reconciler.getCommittedNode(nodeId);
+        Long bound = (node != null) ? node.bindings.get(AmProtocol.EV_REFRESH) : null;
+        if (committedEpoch <= 0L || originViewEpoch != committedEpoch
+                || node == null || !node.enabled || node.refreshing
+                || (node.kind != AmProtocol.VIEW_SCROLL_VIEW && node.kind != AmProtocol.VIEW_LAZY_LIST)
+                || handlerId == 0L || bound == null || bound.longValue() != handlerId) {
+            return AmProtocol.AM_ERR_STALE_EVENT;
+        }
+        if (outstandingRefreshNodes.contains(nodeId)) {
+            return AmProtocol.AM_ERR_BUSY;
+        }
+        outstandingRefreshNodes.add(nodeId);
+        try {
+            int amevLen = encodeSingleEventScratch(
+                committedEpoch, reconciler.getCommittedFrameSeq(), 0,
+                AmProtocol.EV_REFRESH, nodeId, handlerId, 0L,
+                (long) pullQ4, 0, 0, (int) originViewEpoch, 0, 0L, null);
+            return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+        } finally {
+            outstandingRefreshNodes.remove(nodeId);
+        }
+    }
+
+    /** Enqueue a validated canonical deep-link route into the bounded 16-entry host FIFO. */
+    public long enqueueDeepLinkRoute(String route) {
+        checkOwnerAndOpen();
+        return deepLinkQueue.enqueue(route);
+    }
+
+    /** Validate a verified HTTPS App Link URL against exact host/route allowlists and enqueue its route. */
+    public long enqueueVerifiedDeepLinkUrl(String httpsUrl, Set<String> allowedHosts,
+                                           Set<String> allowedRoutes) {
+        checkOwnerAndOpen();
+        return deepLinkQueue.enqueueVerifiedUrl(httpsUrl, allowedHosts, allowedRoutes);
+    }
+
+    /**
+     * Drain at most one deep-link FIFO head entry as an in-sync flags-0 singleton
+     * EV_DEEP_LINK(14) batch. Retires the exact head token only on commit.
+     */
+    public int drainNextDeepLink() {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        AlienDeepLinkQueue.Entry head = deepLinkQueue.peekDrainable();
+        if (head == null) {
+            return AmProtocol.AM_OK;
+        }
+        long committedEpoch = reconciler.getCommittedViewEpoch();
+        if (committedEpoch <= 0L) {
+            return AmProtocol.AM_ERR_INVALID;
+        }
+        int amevLen = encodeSingleEventScratch(
+            committedEpoch, reconciler.getCommittedFrameSeq(), 0,
+            AmProtocol.EV_DEEP_LINK, 0L, 0L, 0L,
+            0L, 0, 0, (int) head.codeEpoch, 0, 0L, head.route);
+        int rc = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
+        if (rc == AmProtocol.AM_OK && !closed) {
+            deepLinkQueue.retireHead(head.ingressId);
+        }
+        return rc;
     }
 
     /** Dispatch a user tap event (EV_TAP) on a mounted node and apply the resulting frame. */
@@ -919,12 +1148,24 @@ public final class AlienMobileHost implements AutoCloseable {
         }
 
         if (commitRes < 0) {
+            backend.onCandidateAborted();
             return commitRes;
         }
 
+        long prevCodeEpoch = activeCodeEpoch;
         activeCodeEpoch = codeEpoch;
+        if (codeEpoch > 0L) {
+            if (!deepLinkQueue.isMounted() && reconciler.getCommittedViewEpoch() > 0L) {
+                deepLinkQueue.markFirstMountCommitted(codeEpoch);
+            } else if (codeEpoch > prevCodeEpoch) {
+                deepLinkQueue.onCodeEpochAdvanced(codeEpoch);
+                insetsTracker.clearFaultedEnv();
+            }
+        }
         committedMeasureEnvGen = measureEnvGen;
         syncCommittedStateAfterCommitScratch(validated);
+        backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(),
+            reconciler.getCommittedFrameSeq());
 
         /* Read and optionally acknowledge committed AMEF effects ONLY when non-empty (commitRes == 1). */
         if (commitRes > 0) {
@@ -948,6 +1189,7 @@ public final class AlienMobileHost implements AutoCloseable {
 
     private void discardFailedApply(long pendingToken, Throwable failure) {
         try {
+            backend.onCandidateAborted();
             backend.clearAll();
         } catch (RuntimeException | Error cleanup) {
             if (cleanup != failure) failure.addSuppressed(cleanup);
@@ -1007,8 +1249,11 @@ public final class AlienMobileHost implements AutoCloseable {
         if (commitRc >= 0) {
             committedMeasureEnvGen = measureEnvGen;
             syncCommittedStateAfterCommitScratch(validated);
+            backend.onCommitPublished(activeCodeEpoch, reconciler.getCommittedViewEpoch(),
+                reconciler.getCommittedFrameSeq());
             return AmProtocol.AM_OK;
         }
+        backend.onCandidateAborted();
         return commitRc;
     }
 
@@ -1289,6 +1534,7 @@ public final class AlienMobileHost implements AutoCloseable {
 
     private void closeNow() {
         closed = true;
+        deepLinkQueue.tearDown();
         AlienJniBridge.nativeDestroy(handle);
         handle = 0L;
         effectHandler = null;

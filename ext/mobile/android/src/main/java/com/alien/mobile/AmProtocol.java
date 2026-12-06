@@ -195,7 +195,26 @@ public final class AmProtocol {
     public static final int EV_TIMER                  = 8;
     public static final int EV_EFFECT_RESULT          = 9;
     public static final int EV_KIND_MAX               = 9;
-    public static final int EV_TEXT_SUBMIT            = 10; /* Host IME submit event */
+    /** Host-only IME submit token (deprecated in place; reserved hole 10 on the wire). */
+    public static final int EV_TEXT_SUBMIT            = 10;
+
+    /* Wave 3 image fit, navigation transition, swipe direction, and accessibility trait constants */
+    public static final int IMAGE_FIT_CONTAIN         = 0;
+    public static final int IMAGE_FIT_COVER           = 1;
+    public static final int IMAGE_FIT_STRETCH         = 2;
+
+    public static final int NAV_TRANSITION_NONE       = 0;
+    public static final int NAV_TRANSITION_FADE       = 1;
+    public static final int NAV_TRANSITION_SLIDE      = 2;
+
+    public static final int A11Y_TRAIT_HEADING        = 0x01;
+    public static final int A11Y_TRAIT_SELECTED       = 0x02;
+    public static final int A11Y_TRAIT_HIDDEN         = 0x04;
+
+    public static final int SWIPE_DIR_LEFT            = 1;
+    public static final int SWIPE_DIR_RIGHT           = 2;
+    public static final int SWIPE_DIR_UP              = 3;
+    public static final int SWIPE_DIR_DOWN            = 4;
 
     /* AMEF v1 effect kinds */
     public static final int EFF_TIMER                 = 1;
@@ -356,6 +375,24 @@ public final class AmProtocol {
 
     public static boolean isStrProp(int propId) {
         return propId >= PROP_TEXT && propId <= PROP_TEST_ID;
+    }
+
+    /**
+     * Exact Wave 3 per-kind binding eligibility (docs/EXP-MOBILE-WAVE3.md sections A.4 & A.5.2):
+     * admits only {2,3,4,5,6,11,12}, restricts REFRESH(12) to SCROLL_VIEW/LAZY_LIST,
+     * and rejects LONG_PRESS(3)/SWIPE(11) on SPACER.
+     */
+    public static boolean isWave3EventBindable(int viewKind, int evKind) {
+        if (!isProfileEventBindable(PROFILE_WAVE3_V1, viewKind, evKind)) {
+            return false;
+        }
+        if (evKind == EV_REFRESH) {
+            return viewKind == VIEW_SCROLL_VIEW || viewKind == VIEW_LAZY_LIST;
+        }
+        if ((evKind == EV_LONG_PRESS || evKind == EV_SWIPE) && viewKind == VIEW_SPACER) {
+            return false;
+        }
+        return true;
     }
 
     public static int i32PropDefault(int propId) {
@@ -702,6 +739,73 @@ public final class AmProtocol {
         byte[] buf = new byte[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE + strBytes.length];
         encodeSingleEventInto(buf, viewEpoch, lastFrameSeq, flags, kind, targetNodeId,
             handlerId, timestampMs, arg0, arg1, arg2, arg3, arg4, auxSeq, strBytes);
+        return buf;
+    }
+
+    /**
+     * Write a Wave 3 paired 2-record AMEV v1 environment batch (VIEWPORT=1 then INSETS=13)
+     * into dst[0..108) with matching timestampMs and auxSeq=measureEnvGen. Returns 108, or -108
+     * if dst is too small.
+     */
+    public static int encodeViewportAndInsetsInto(byte[] dst,
+                                                  long viewEpoch, long lastFrameSeq, int flags,
+                                                  long timestampMs, int displayScaleQ4,
+                                                  int wQ4, int hQ4,
+                                                  int safeTopQ4, int safeBotQ4,
+                                                  int safeLeftQ4, int safeRightQ4,
+                                                  int keyboardBotQ4, long measureEnvGen) {
+        int total = AM_AMEV_HDR_SIZE + 2 * AM_AMEV_REC_HDR_SIZE;
+        if (dst == null || dst.length < total) {
+            return -total;
+        }
+        wrU32(dst, 0, AM_MAGIC_AMEV & 0xFFFFFFFFL);
+        wrU16(dst, 4, AM_PROTO_VERSION);
+        wrU16(dst, 6, flags);
+        wrU32(dst, 8, viewEpoch);
+        wrU32(dst, 12, lastFrameSeq);
+        wrU32(dst, 16, 2L);
+
+        int r0 = AM_AMEV_HDR_SIZE;
+        dst[r0]     = (byte) EV_VIEWPORT;
+        dst[r0 + 1] = 0;
+        wrU16(dst, r0 + 2, 0);
+        wrU32(dst, r0 + 4, 0L);
+        wrU32(dst, r0 + 8, 0L);
+        wrU32(dst, r0 + 12, timestampMs);
+        wrI64(dst, r0 + 16, displayScaleQ4);
+        wrI32(dst, r0 + 24, wQ4);
+        wrI32(dst, r0 + 28, hQ4);
+        wrI32(dst, r0 + 32, safeTopQ4);
+        wrI32(dst, r0 + 36, safeBotQ4);
+        wrU32(dst, r0 + 40, measureEnvGen);
+
+        int r1 = r0 + AM_AMEV_REC_HDR_SIZE;
+        dst[r1]     = (byte) EV_INSETS;
+        dst[r1 + 1] = 0;
+        wrU16(dst, r1 + 2, 0);
+        wrU32(dst, r1 + 4, 0L);
+        wrU32(dst, r1 + 8, 0L);
+        wrU32(dst, r1 + 12, timestampMs);
+        wrI64(dst, r1 + 16, 0L);
+        wrI32(dst, r1 + 24, safeLeftQ4);
+        wrI32(dst, r1 + 28, safeRightQ4);
+        wrI32(dst, r1 + 32, keyboardBotQ4);
+        wrI32(dst, r1 + 36, 0);
+        wrU32(dst, r1 + 40, measureEnvGen);
+        return total;
+    }
+
+    /** Encode a Wave 3 paired VIEWPORT(1) + INSETS(13) AMEV v1 packet (108 bytes). */
+    public static byte[] encodeViewportAndInsets(long viewEpoch, long lastFrameSeq, int flags,
+                                                 long timestampMs, int displayScaleQ4,
+                                                 int wQ4, int hQ4,
+                                                 int safeTopQ4, int safeBotQ4,
+                                                 int safeLeftQ4, int safeRightQ4,
+                                                 int keyboardBotQ4, long measureEnvGen) {
+        byte[] buf = new byte[AM_AMEV_HDR_SIZE + 2 * AM_AMEV_REC_HDR_SIZE];
+        encodeViewportAndInsetsInto(buf, viewEpoch, lastFrameSeq, flags, timestampMs,
+            displayScaleQ4, wQ4, hQ4, safeTopQ4, safeBotQ4,
+            safeLeftQ4, safeRightQ4, keyboardBotQ4, measureEnvGen);
         return buf;
     }
 

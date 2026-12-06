@@ -107,6 +107,18 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #define AM_META_PAYLOAD_LEN      9
 #define AM_META_EXT_LEN          10
 
+#if defined(ALIEN_MOBILE_EMBED_AOT) || defined(ALIEN_MOBILE_ANDROID_EMBED_AOT)
+#define AM_JNI_HAS_EMBED_AOT 1
+#endif
+
+#if !defined(ALIEN_MOBILE_WAVE3_SHELL) && !defined(ALIEN_MOBILE_AOT_ONLY)
+#define AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY 1
+#endif
+
+#if !defined(ALIEN_MOBILE_AOT_ONLY)
+#define AM_JNI_ALLOW_BYTECODE_LOAD 1
+#endif
+
 typedef struct {
     bool     in_use;
     bool     busy;
@@ -117,15 +129,18 @@ typedef struct {
     AmApp   *app;
 } AmJniSlot;
 
+static am_mutex_t    g_slots_mu = AM_MUTEX_INIT;
+static AmJniSlot     g_slots[AM_JNI_MAX_SLOTS];
+
+#ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
 typedef struct {
     bool               in_use;
     char               name[AM_JNI_AOT_NAME_MAX];
     const AmAotVTable *vtable;
 } AmJniAotEntry;
 
-static am_mutex_t    g_slots_mu = AM_MUTEX_INIT;
-static AmJniSlot     g_slots[AM_JNI_MAX_SLOTS];
 static AmJniAotEntry g_aot_entries[AM_JNI_MAX_AOT_ENTRIES];
+#endif
 
 /* Invalidate the handle under the table lock before destroying outside it. */
 static AmApp *slot_detach(AmJniSlot *slot) {
@@ -168,13 +183,14 @@ static uint64_t jni_claim_owner(void) {
 #endif
 }
 
-#ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
+#ifdef AM_JNI_HAS_EMBED_AOT
 #ifndef AM_ANDROID_EMBEDDED_AOT_SYMBOL
 #define AM_ANDROID_EMBEDDED_AOT_SYMBOL am_aot_vtable
 #endif
 extern const AmAotVTable AM_ANDROID_EMBEDDED_AOT_SYMBOL;
 #endif
 
+#ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
 static bool jni_streq(const char *a, const char *b) {
     size_t i = 0;
     while (a[i] != '\0' && b[i] != '\0') {
@@ -241,7 +257,7 @@ static const AmAotVTable *lookup_aot_vtable(const char *name) {
         }
     }
     am_mutex_unlock(&g_slots_mu);
-#ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
+#ifdef AM_JNI_HAS_EMBED_AOT
     if (found == NULL && (name == NULL || name[0] == '\0' || jni_streq(name, "default")
 #ifdef AM_ANDROID_EMBEDDED_AOT_NAME
             || jni_streq(name, AM_ANDROID_EMBEDDED_AOT_NAME)
@@ -252,6 +268,7 @@ static const AmAotVTable *lookup_aot_vtable(const char *name) {
 #endif
     return found;
 }
+#endif /* AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY */
 
 static inline jlong encode_handle(uint32_t gen, uint32_t idx) {
     return (jlong)((((uint64_t)gen) << 32) | (uint64_t)idx);
@@ -385,6 +402,7 @@ static inline void free_copied_bytes(uint8_t *buf, uint8_t *stack_buf) {
     }
 }
 
+#if defined(AM_JNI_ALLOW_BYTECODE_LOAD) || !defined(ALIEN_MOBILE_RELEASE)
 static int copy_in_bytecode(JNIEnv *env, const AmApp *app, jbyteArray arr,
                             uint8_t **out_buf, size_t *out_len) {
     if (arr == NULL) return AM_ERR_INVALID;
@@ -395,6 +413,7 @@ static int copy_in_bytecode(JNIEnv *env, const AmApp *app, jbyteArray arr,
     return copy_in_bytes_slice(env, arr, len, false, app->cfg.bc_max_bytes,
                                NULL, 0U, out_buf, out_len);
 }
+#endif
 
 static bool write_meta_n(JNIEnv *env, jlongArray out_meta, const jlong *vals,
                          jsize expected_len, bool require_full) {
@@ -750,21 +769,32 @@ Java_com_alien_mobile_AlienJniBridge_nativeCreateWithTier(JNIEnv *env, jclass cl
                                                      jni_tier_to_cfg(tier)));
 }
 
-/* 1c. nativeCreateWithTierProfile (AM_PROFILE_UI_V1). */
+/* 1c. nativeCreateWithTierProfile (Wave 3 & AM_PROFILE_UI_V1).
+ * Unknown profile or tier fails closed with handle 0; Wave 3 also rejects
+ * unknown capability policy bits outside am_profile_cap_mask(AM_PROFILE_WAVE3_V1). */
 JNIEXPORT jlong JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeCreateWithTierProfile(JNIEnv *env, jclass cls,
                                                                  jint hostPolicyMask,
                                                                  jint tier, jint profile) {
     (void)env;
     (void)cls;
+    if (tier < 0 || tier > 3) {
+        return 0;
+    }
     if (profile < 0 || !am_profile_valid((uint32_t)profile)) {
         return 0;
     }
+    uint32_t uprof = (uint32_t)profile;
+    uint32_t umask = (uint32_t)hostPolicyMask;
+    if (uprof == AM_PROFILE_WAVE3_V1 && (umask & ~am_profile_cap_mask(uprof)) != 0U) {
+        return 0;
+    }
     return jni_install_app(am_app_create_with_config_profile(
-        (uint32_t)profile, (uint32_t)hostPolicyMask, jni_tier_to_cfg(tier)));
+        uprof, umask, jni_tier_to_cfg(tier)));
 }
 
-/* 2. nativeLoadBytecode */
+/* 2. nativeLoadBytecode (excluded under -DALIEN_MOBILE_AOT_ONLY). */
+#ifdef AM_JNI_ALLOW_BYTECODE_LOAD
 JNIEXPORT jint JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeLoadBytecode(JNIEnv *env, jclass cls,
                                                         jlong handle, jbyteArray ambc) {
@@ -786,8 +816,10 @@ Java_com_alien_mobile_AlienJniBridge_nativeLoadBytecode(JNIEnv *env, jclass cls,
     slot_release(idx);
     return (jint)rc;
 }
+#endif /* AM_JNI_ALLOW_BYTECODE_LOAD */
 
-/* 3. nativeRegisterAot */
+/* 3. nativeRegisterAot (excluded under -DALIEN_MOBILE_WAVE3_SHELL / -DALIEN_MOBILE_AOT_ONLY). */
+#ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
 JNIEXPORT jint JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeRegisterAot(JNIEnv *env, jclass cls,
                                                        jlong handle, jstring moduleName) {
@@ -832,8 +864,30 @@ Java_com_alien_mobile_AlienJniBridge_nativeRegisterAot(JNIEnv *env, jclass cls,
     slot_release(idx);
     return (jint)rc;
 }
+#endif /* AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY */
 
-/* 4. nativeHotReload -- completely omitted in -DALIEN_MOBILE_RELEASE builds! */
+/* 3b. nativeBindEmbeddedAot -- fixed-linked embedded AOT admission (no caller-selected name). */
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeBindEmbeddedAot(JNIEnv *env, jclass cls,
+                                                           jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return (jint)rc;
+    }
+#ifdef AM_JNI_HAS_EMBED_AOT
+    rc = am_app_register_aot(app, &AM_ANDROID_EMBEDDED_AOT_SYMBOL);
+#else
+    rc = AM_ERR_UNAVAILABLE;
+#endif
+    slot_release(idx);
+    return (jint)rc;
+}
+
+/* 4. nativeHotReload -- legacy-only; omitted in -DALIEN_MOBILE_RELEASE builds! */
 #ifndef ALIEN_MOBILE_RELEASE
 JNIEXPORT jbyteArray JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
@@ -847,6 +901,14 @@ Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
     int rc = slot_acquire(handle, &app, &idx);
     if (rc != AM_OK) {
         return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+
+    /* Wave 3 dev-reload boundary (EXP-MOBILE-WAVE3 §A.2): legacy reload rejects Wave 3 instances. */
+    if (am_app_profile(app) == AM_PROFILE_WAVE3_V1) {
+        jbyteArray res = finish_staged_response(
+            env, app, AM_ERR_INVALID, NULL, NULL, outMeta, outReceipts);
+        slot_release(idx);
+        return res;
     }
 
     uint8_t *bc_buf = NULL;
@@ -1275,11 +1337,26 @@ Java_com_alien_mobile_AlienJniBridge_nativeIsReleaseBuild(JNIEnv *env, jclass cl
 #endif
 }
 
+JNIEXPORT jint JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCommittedProfile(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return -1;
+    }
+    uint32_t prof = am_app_profile(app);
+    slot_release(idx);
+    return (jint)prof;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeHasEmbeddedAot(JNIEnv *env, jclass cls) {
     (void)env;
     (void)cls;
-#ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
+#ifdef AM_JNI_HAS_EMBED_AOT
     return JNI_TRUE;
 #else
     return JNI_FALSE;
