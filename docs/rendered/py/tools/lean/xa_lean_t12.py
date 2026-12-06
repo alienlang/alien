@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -932,6 +932,43 @@ def xal_t12_last_as_else(cls: Any, acc: list[Any]) -> Any:
         return xal_rev_append(acc, [cons(sym("else"), tail(head(cls)))])
     else:
         return xal_t12_last_as_else(tail(cls), cons(head(cls), acc))
+
+# Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing.
+def xal_t12_drop_member(nm: str, xs: list[str], acc: list[str]) -> list[str]:
+    if (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), nm):
+        return xal_t12_drop_member(nm, tail(xs), acc)
+    else:
+        return xal_t12_drop_member(nm, tail(xs), cons(head(xs), acc))
+
+# Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity.
+def xal_t12_vt_narrow_sym_eq(a: Any, b: Any, truth: bool, vt: dict[Any, Any]) -> dict[Any, Any]:
+    an = xal_t12_symlit_name(a)
+    bn = xal_t12_symlit_name(b)
+    v = (a if (symbolp(a) and (not (bn is None))) else (b if (symbolp(b) and (not (an is None))) else None))
+    nm = (bn if (an is None) else an)
+    if ((v is None) or (nm is None) or (not (v in vt))):
+        return vt
+    else:
+        k = vt.get(v)
+        if al_truthy(xal_t12_symset_kind_p(k)):
+            ms = xal_t12_symset_members(k)
+            if al_truthy(truth):
+                if al_truthy(xal_t12_member_p(nm, ms)):
+                    return map_put(vt, v, [sym("symset"), nm])
+                else:
+                    return vt
+            else:
+                rest = xal_t12_drop_member(nm, ms, None)
+                if (rest is None):
+                    return vt
+                else:
+                    return map_put(vt, v, cons(sym("symset"), rest))
+        elif (al_truthy(truth) and al_eq(k, sym("sym"))):
+            return map_put(vt, v, [sym("symset"), nm])
+        else:
+            return vt
 
 # Turns the LAST arm of a `case` that is exhaustive over a closed singleton symbol union into the
 # final `else` branch.  Sound only because the audit pass statically enforces exhaustiveness and

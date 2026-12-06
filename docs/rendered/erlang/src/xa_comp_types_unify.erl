@@ -1544,7 +1544,7 @@ xa_gtyp_strip_vec_tp_ev(T0, Kstk) ->
                             xa_gtyp_strip_vec_tp_ev(al_car(Ts), al_cons([5, nil, al_cdr(Ts), Expl], Kstk));
                             false -> case al_truthy(xa_gtyp_or_p(T0)) of
                                 true -> Ms = al_nth(1, T0),
-                                xa_gtyp_strip_vec_tp_ev(al_car(Ms), al_cons([9, nil, al_cdr(Ms)], Kstk));
+                                xa_gtyp_strip_vec_tp_ev(al_car(Ms), al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, T0)], Kstk));
                                 false -> case (al_car(T0) =:= "?") of
                                     true -> xa_gtyp_strip_vec_tp_ev(al_nth(1, T0), al_cons([6, xa_nth_safe(2, T0)], Kstk));
                                     false -> case (al_car(T0) =:= "fn") of
@@ -1658,9 +1658,10 @@ xa_gtyp_strip_vec_tp_cont(Val, Kstk) ->
                                             false -> case (Kind =:= 9) of
                                                 true -> Ndone_4 = al_cons(Val, al_nth(1, Fr)),
                                                 Rest_4 = al_nth(2, Fr),
+                                                Inf = al_nth(3, Fr),
                                                 case (Rest_4 =:= nil orelse Rest_4 =:= []) of
-                                                    true -> xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_or(lists:reverse(Ndone_4)), Rem);
-                                                    false -> xa_gtyp_strip_vec_tp_ev(al_car(Rest_4), al_cons([9, Ndone_4, al_cdr(Rest_4)], Rem))
+                                                    true -> xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_or_k(lists:reverse(Ndone_4), Inf), Rem);
+                                                    false -> xa_gtyp_strip_vec_tp_ev(al_car(Rest_4), al_cons([9, Ndone_4, al_cdr(Rest_4), Inf], Rem))
                                                 end;
                                                 false -> case (Kind =:= 10) of
                                                     true -> xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_vn_k(al_nth(1, Fr), Val, al_nth(2, Fr), al_nth(3, Fr)), Rem);

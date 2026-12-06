@@ -215,7 +215,7 @@ pub fn xa_gtyp_erase_uvset_eval(t0: Val, uvset: Val, kstk: Val) -> Val {
         xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons(vec![6], kstk))
     } else if al_truthy(&(xa_gtyp_or_p(t0))) {
         let ms = nth(1, t0);
-        xa_gtyp_erase_uvset_eval(head(ms), uvset, cons(vec![9, None, tail(ms)], kstk))
+        xa_gtyp_erase_uvset_eval(head(ms), uvset, cons(vec![9, None, tail(ms), xa_nth_safe(2, t0)], kstk))
     } else if (head(t0) == "u") {
         xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons(vec![3, nth(2, t0)], kstk))
     } else if (head(t0) == "vn") {
@@ -271,10 +271,11 @@ pub fn xa_gtyp_erase_uvset_cont(val: Val, uvset: Val, kstk: Val) -> Val {
         } else if (kind == 9) {
             let ndone = cons(val, nth(1, fr));
             let rest = nth(2, fr);
+            let inf = nth(3, fr);
             if rest.is_none() {
-                xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or(reverse(ndone)), uvset, rem)
+                xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), uvset, rem)
             } else {
-                xa_gtyp_erase_uvset_eval(head(rest), uvset, cons(vec![9, ndone, tail(rest)], rem))
+                xa_gtyp_erase_uvset_eval(head(rest), uvset, cons(vec![9, ndone, tail(rest), inf], rem))
             }
         } else if (kind == 10) {
             xa_gtyp_erase_uvset_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
