@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2332,7 +2332,13 @@ func xaAirM4bStage1User(forms any, capsStr any, shk any, pure any, o2 any) any {
 // `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64).
 // !caps: (!jit !io !try)
 func xaAirM4bStage1UserMt(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any) any {
-	cmod0 := func() any {
+	return xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, nil)
+}
+
+// `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+// !caps: (!jit !io !try)
+func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any, preemptP any) any {
+	cmod00 := func() any {
 		if (mtOpts == nil) {
 			return xaAirPrepCmodOpts(forms, capsStr, shk, nil, pure, o2, nil, nil, true)
 		} else {
@@ -2353,6 +2359,7 @@ func xaAirM4bStage1UserMt(forms any, capsStr any, shk any, pure any, o2 any, mtO
 			)
 		}
 	}()
+	cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod00) }; return cmod00 }()
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
