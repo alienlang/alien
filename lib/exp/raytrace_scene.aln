@@ -117,10 +117,20 @@
   ;; Length of a 3-lane vector (power-of-two rescaled, so it neither overflows nor underflows).
   (def- len3 ((a f64-vec)) -> f64 (mc/norm3 (f64-vec-ref a 0) (f64-vec-ref a 1) (f64-vec-ref a 2)))
 
-  ;; Unit vector of a 3-lane vector (the zero vector for a zero or non-finite length).
+  ;; Unit vector of a 3-lane vector (zero for zero/non-finite length; rescales by 2^+-1000 outside (1e-300, 1e300)).
   (def- unit3 ((a f64-vec)) -> f64-vec
-    (let* ((l (len3 a)) (inv (if (and (f64> l 0.0) (mc/f64-finite? l)) (f64/ 1.0 l) 0.0)))
-      (f64-vec-from-list (list (f64* (f64-vec-ref a 0) inv) (f64* (f64-vec-ref a 1) inv) (f64* (f64-vec-ref a 2) inv)))))
+    (let ((x (f64-vec-ref a 0)) (y (f64-vec-ref a 1)) (z (f64-vec-ref a 2))
+          (l (len3 a)))
+      (cond
+        ((and (f64> l 1.0e-300) (f64< l 1.0e300))
+         (let ((inv (f64/ 1.0 l)))
+           (f64-vec-from-list (list (f64* x inv) (f64* y inv) (f64* z inv)))))
+        ((and (f64> l 0.0) (mc/f64-finite? l))
+         (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+                (sx (f64* x s)) (sy (f64* y s)) (sz (f64* z s))
+                (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))))
+           (f64-vec-from-list (list (f64* sx si) (f64* sy si) (f64* sz si)))))
+        (t (f64-vec-from-list (list 0.0 0.0 0.0))))))
 
   ;; True iff all three lanes of a are zero.
   (def- zero3? ((a f64-vec)) -> bool
@@ -227,19 +237,37 @@
   ;; Writes light j (16 lanes: v0, e1, e2, unit normal, area, emission rgb) for mesh triangle k with doubled area da
   ;; and material mi (packed materials mats).
   (def- put-light ((out !f64-vec) (j i64) (p f64-vec) (tr i32-vec) (k i64) (da f64) (mi i64) (mats f64-vec)) -> !f64-vec
-    (let* ((a (fx* 3 (i32-vec-ref tr (fx* k 3)))) (b (fx* 3 (i32-vec-ref tr (fx+ (fx* k 3) 1)))) (c (fx* 3 (i32-vec-ref tr (fx+ (fx* k 3) 2))))
-           (o (fx* j 16)) (mo (fx* mi 9))
-           (e1x (f64- (f64-vec-ref p b) (f64-vec-ref p a))) (e1y (f64- (f64-vec-ref p (fx+ b 1)) (f64-vec-ref p (fx+ a 1))))
+    (let* ((a (fx* 3 (i32-vec-ref tr (fx* k 3))))
+           (b (fx* 3 (i32-vec-ref tr (fx+ (fx* k 3) 1))))
+           (c (fx* 3 (i32-vec-ref tr (fx+ (fx* k 3) 2))))
+           (o (fx* j 16))
+           (mo (fx* mi 9))
+           (e1x (f64- (f64-vec-ref p b) (f64-vec-ref p a)))
+           (e1y (f64- (f64-vec-ref p (fx+ b 1)) (f64-vec-ref p (fx+ a 1))))
            (e1z (f64- (f64-vec-ref p (fx+ b 2)) (f64-vec-ref p (fx+ a 2))))
-           (e2x (f64- (f64-vec-ref p c) (f64-vec-ref p a))) (e2y (f64- (f64-vec-ref p (fx+ c 1)) (f64-vec-ref p (fx+ a 1))))
+           (e2x (f64- (f64-vec-ref p c) (f64-vec-ref p a)))
+           (e2y (f64- (f64-vec-ref p (fx+ c 1)) (f64-vec-ref p (fx+ a 1))))
            (e2z (f64- (f64-vec-ref p (fx+ c 2)) (f64-vec-ref p (fx+ a 2))))
-           (inv (f64/ 1.0 da)))
+           (nx (f64- (f64* e1y e2z) (f64* e1z e2y)))
+           (ny (f64- (f64* e1z e2x) (f64* e1x e2z)))
+           (nz (f64- (f64* e1x e2y) (f64* e1y e2x)))
+           (u
+             (cond
+               ((and (f64> da 1.0e-300) (f64< da 1.0e300))
+                (let ((inv (f64/ 1.0 da)))
+                  (f64-vec-from-list (list (f64* nx inv) (f64* ny inv) (f64* nz inv)))))
+               ((and (f64> da 0.0) (mc/f64-finite? da))
+                (let* ((s (if (f64< da 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+                       (sx (f64* nx s)) (sy (f64* ny s)) (sz (f64* nz s))
+                       (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))))
+                  (f64-vec-from-list (list (f64* sx si) (f64* sy si) (f64* sz si)))))
+               (t (f64-vec-from-list (list 0.0 0.0 0.0))))))
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
           o (f64-vec-ref p a)) (fx+ o 1) (f64-vec-ref p (fx+ a 1))) (fx+ o 2) (f64-vec-ref p (fx+ a 2)))
           (fx+ o 3) e1x) (fx+ o 4) e1y) (fx+ o 5) e1z) (fx+ o 6) e2x) (fx+ o 7) e2y) (fx+ o 8) e2z)
-        (fx+ o 9) (f64* (f64- (f64* e1y e2z) (f64* e1z e2y)) inv)) (fx+ o 10) (f64* (f64- (f64* e1z e2x) (f64* e1x e2z)) inv))
-        (fx+ o 11) (f64* (f64- (f64* e1x e2y) (f64* e1y e2x)) inv)) (fx+ o 12) (f64* 0.5 da))
+        (fx+ o 9) (f64-vec-ref u 0)) (fx+ o 10) (f64-vec-ref u 1))
+        (fx+ o 11) (f64-vec-ref u 2)) (fx+ o 12) (f64* 0.5 da))
         (fx+ o 13) (f64-vec-ref mats (fx+ mo 6))) (fx+ o 14) (f64-vec-ref mats (fx+ mo 7))) (fx+ o 15) (f64-vec-ref mats (fx+ mo 8)))))
 
   ;; Light list under construction: 16-lane lights, cumulative areas, count and total area.
