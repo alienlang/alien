@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -528,15 +528,15 @@ export function xaoOptCaseClauses(clauses: unknown, laws: unknown, maxIters: unk
 }
 
 /**
- * Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut` and
- * `scrut-k` supply the scrutinee expression and kind used to taint pattern binders against declared ADT/struct fields.
+ * Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
+ * is the kind the scrutinee forces on every variable the pattern binds.
  */
 // local
-function xaoOptPatternClause(cl: unknown, scrut: unknown, laws: unknown, maxIters: bigint, nodeCap: bigint, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: boolean, epset: unknown, scrutK: unknown): unknown {
+function xaoOptPatternClause(cl: unknown, laws: unknown, maxIters: bigint, nodeCap: bigint, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: boolean, epset: unknown, scrutK: unknown): unknown {
   const [pat, hasG, guard, body, wkw] = xaoSplitMatchClause(cl);
   const pvars = xaoCollectMatchPatVars(pat, null);
   const csh = xaoShadowAddSyms(pvars, shadow);
-  const civ = xaoMatchClauseIv(pat, scrut, scrutK, shadow, intVars, epset);
+  const civ = xaoIntvarsBindPatVars(pvars, scrutK, intVars);
   if (al_truthy(hasG)) {
     const [og, _gs, ok1, chg1, gpc] = xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset);
     const civ1 = xaoDropSetqIv(guard, hasSetq, civ);
@@ -568,7 +568,7 @@ function xaoOptTimeoutClause(cl: unknown, laws: unknown, maxIters: bigint, nodeC
 
 /** Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact. */
 // local
-function xaoOptPatternClauses(clauses: unknown, scrut: unknown, laws: unknown, maxIters: bigint, nodeCap: bigint, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: boolean, epset: unknown, recv: boolean, scrutK: unknown, acc: unknown, certs: unknown, allOk: boolean, anyChg: boolean): unknown {
+function xaoOptPatternClauses(clauses: unknown, laws: unknown, maxIters: bigint, nodeCap: bigint, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: boolean, epset: unknown, recv: boolean, scrutK: unknown, acc: unknown, certs: unknown, allOk: boolean, anyChg: boolean): unknown {
   if ((clauses === null)) {
     return [reverse(acc), allOk, anyChg, [sym("opaque"), certs]];
   } else {
@@ -576,19 +576,19 @@ function xaoOptPatternClauses(clauses: unknown, scrut: unknown, laws: unknown, m
     const [out, ok, chg, localCerts] = ((!(pairp(cl) && al_truthy(xaoProperListP(cl)))) ? [cl, true, null, null] : ((al_truthy(recv) &&
   pairp(head(cl)) &&
   symbolp(head(head(cl))) &&
-  al_equal(stringDowncase(al_str(head(head(cl)))), ":after")) ? xaoOptTimeoutClause(cl, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset) : (pairp(tail(cl)) ? xaoOptPatternClause(cl, scrut, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, scrutK) : [cl, true, null, null])));
-    return xaoOptPatternClauses(tail(clauses), scrut, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, recv, scrutK, cons(out, acc), xaoAppendFast(localCerts, certs), (al_truthy(allOk) ? ok : null), (al_truthy(anyChg) ? anyChg : chg));
+  al_equal(stringDowncase(al_str(head(head(cl)))), ":after")) ? xaoOptTimeoutClause(cl, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset) : (pairp(tail(cl)) ? xaoOptPatternClause(cl, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, scrutK) : [cl, true, null, null])));
+    return xaoOptPatternClauses(tail(clauses), laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, recv, scrutK, cons(out, acc), xaoAppendFast(localCerts, certs), (al_truthy(allOk) ? ok : null), (al_truthy(anyChg) ? anyChg : chg));
   }
 }
 
-/** Match patterns inherit the caller's scrutinee expression and classification. */
-export function xaoOptMatchClauses(clauses: unknown, scrut: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: unknown, epset: unknown, scrutK: unknown, acc: unknown, certs: unknown, allOk: unknown, anyChg: unknown): unknown {
-  return xaoOptPatternClauses(clauses, scrut, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, null, scrutK, acc, certs, allOk, anyChg);
+/** Match patterns inherit the caller's scrutinee classification. */
+export function xaoOptMatchClauses(clauses: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: unknown, epset: unknown, scrutK: unknown, acc: unknown, certs: unknown, allOk: unknown, anyChg: unknown): unknown {
+  return xaoOptPatternClauses(clauses, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, null, scrutK, acc, certs, allOk, anyChg);
 }
 
-/** Actor messages may be any value including BigInts, and only receive allows an `:after` timeout clause. */
+/** Actor messages may be non-integer, and only receive allows an `:after` timeout clause. */
 export function xaoOptRecvClauses(clauses: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, impureFns: unknown, shadow: unknown, intVars: unknown, hasSetq: unknown, epset: unknown, acc: unknown, certs: unknown, allOk: unknown, anyChg: unknown): unknown {
-  return xaoOptPatternClauses(clauses, null, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, true, sym("num"), acc, certs, allOk, anyChg);
+  return xaoOptPatternClauses(clauses, laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset, true, sym("non-int"), acc, certs, allOk, anyChg);
 }
 
 /**
@@ -689,15 +689,14 @@ export function xaoOptimizeExprRecK(expr: unknown, laws: unknown, maxIters: unkn
       return [(al_truthy(anyc) ? cons(sym("case"), cons(oscrut, ocl)) : expr), null, (al_truthy(ok1) ? ok2 : null), anyc, (al_truthy(anyc) ? [sym("opaque"), [spc, cpc]] : null)];
     } else if ((al_eq(hd, sym("match")) && (xaoProperListLen(expr) >= 2n))) {
       const [oscrut, ssteps, ok1, chg1, spc] = xaoOptimizeExprRec(head(tail(expr)), laws, maxIters, nodeCap, impureFns, shadow, intVars, hasSetq, epset);
-      const scrutK = xaoScrutineePvarKindCtx(
+      const scrutK = xaoScrutineePvarKind(
         head(tail(expr)),
         xaoExprMayBeNonIntCtxP(head(tail(expr)), shadow, intVars, epset),
         shadow,
-        intVars,
-        epset
+        intVars
       );
       const iv0 = xaoDropSetqIv(head(tail(expr)), hasSetq, intVars);
-      const [ocl, ok2, chg2, cpc] = xaoOptMatchClauses(tail(tail(expr)), head(tail(expr)), laws, maxIters, nodeCap, impureFns, shadow, iv0, hasSetq, epset, scrutK, null, null, true, null);
+      const [ocl, ok2, chg2, cpc] = xaoOptMatchClauses(tail(tail(expr)), laws, maxIters, nodeCap, impureFns, shadow, iv0, hasSetq, epset, scrutK, null, null, true, null);
       const anyc = (al_truthy(chg1) ? chg1 : chg2);
       return [(al_truthy(anyc) ? cons(sym("match"), cons(oscrut, ocl)) : expr), null, (al_truthy(ok1) ? ok2 : null), anyc, (al_truthy(anyc) ? [sym("opaque"), [spc, cpc]] : null)];
     } else if ((al_eq(hd, sym("recv-match")) && (xaoProperListLen(expr) >= 1n))) {
@@ -796,7 +795,7 @@ export function xaoOptRecLambda(expr: unknown, laws: unknown, maxIters: unknown,
     return [expr, null, true, null, null];
   } else {
     const psh = xaoShadowAddParams(params, shadow);
-    const piv0 = xaoIntvarsUpdateBinderParamsAl(params, intVars, xaoTctxCallerAliases(epset));
+    const piv0 = xaoIntvarsUpdateBinderParamsAl(params, intVars, xaoTctxAliases(epset));
     const piv = xaoDropSetqIvList(body, hasSetq, piv0);
     const [obody0, ok, chg0, certs0] = xaoOptExprList(body, laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, epset, null, null, true, null);
     const hijack = (
@@ -1218,108 +1217,36 @@ function xaoDefunDeclRetType(f: unknown): unknown {
   }
 }
 
-/** Lowercased names of a type header's type parameters. */
-// local
-function xaoHdrTparamNames(hdr: unknown): readonly string[] {
-  return xaoTparamNamesLoop(xaoTypeHdrTparams(hdr), null);
-}
-
-/** Lowercases each type parameter name, reading a constrained `(tyvar Trait)` binder as its tyvar. */
-// local
-function xaoTparamNamesLoop(tps: readonly unknown[], acc: readonly string[]): readonly string[] {
-  if ((!pairp(tps))) {
-    return acc;
-  } else {
-    const tp = (pairp(head(tps)) ? head(head(tps)) : head(tps));
-    return xaoTparamNamesLoop(tail(tps), (symbolp(tp) ? cons(stringDowncase(al_str(tp)), acc) : acc));
-  }
-}
-
-/**
- * Result taint of one field read: an exact `int` for a raw all-`i64` struct slot, a fail-closed `num` for a field
- * typed by a declaration type parameter (its instantiation is unknown at the call site), else the declared type's.
- */
-// local
-function xaoFieldReadTaint(fty: unknown, tps: readonly string[], raw: boolean, aliases: unknown): unknown {
-  if (al_truthy(raw)) {
-    return sym("ret-exact-int");
-  } else if ((symbolp(fty) && (!(fty === null)) && (!(member(stringDowncase(al_str(fty)), tps) === null)))) {
-    return sym("ret-num");
-  } else {
-    return xaoDeclResultTaintKindAl(fty, aliases);
-  }
-}
-
 /**
  * Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
  * The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
  */
 // local
-function xaoTaintsFields(pfx: string, fields: readonly unknown[], acc: XaoSymAnyMap, aliases: unknown, tps: readonly string[], raw: boolean): XaoSymAnyMap {
+function xaoTaintsFields(pfx: string, fields: readonly unknown[], acc: XaoSymAnyMap, aliases: unknown): XaoSymAnyMap {
   if ((fields === null)) {
     return acc;
   } else {
     const fld = head(fields);
     if ((!(pairp(fld) && symbolp(head(fld)) && pairp(tail(fld))))) {
-      return xaoTaintsFields(pfx, tail(fields), acc, aliases, tps, raw);
+      return xaoTaintsFields(pfx, tail(fields), acc, aliases);
     } else {
-      return xaoTaintsFields(pfx, tail(fields), xaoTaintsPutSym(acc, stringToSymbol((pfx + "-" + al_str(head(fld)))), xaoFieldReadTaint(head(tail(fld)), tps, raw, aliases)), aliases, tps, raw);
+      return xaoTaintsFields(pfx, tail(fields), xaoTaintsPutSym(acc, stringToSymbol((pfx + "-" + al_str(head(fld)))), xaoDeclResultTaintKindAl(head(tail(fld)), aliases)), aliases);
     }
   }
 }
 
 /** Record the field taints of every variant of an ADT declaration. */
 // local
-function xaoTaintsDataVariants(vs: readonly unknown[], acc: XaoSymAnyMap, aliases: unknown, tps: readonly string[]): XaoSymAnyMap {
+function xaoTaintsDataVariants(vs: readonly unknown[], acc: XaoSymAnyMap, aliases: unknown): XaoSymAnyMap {
   if ((vs === null)) {
     return acc;
   } else {
     const v = head(vs);
     if ((pairp(v) && symbolp(head(v)) && al_truthy(xaoProperListP(tail(v))))) {
-      return xaoTaintsDataVariants(tail(vs), xaoTaintsFields(al_str(head(v)), tail(v), acc, aliases, tps, null), aliases, tps);
+      return xaoTaintsDataVariants(tail(vs), xaoTaintsFields(al_str(head(v)), tail(v), acc, aliases), aliases);
     } else {
-      return xaoTaintsDataVariants(tail(vs), acc, aliases, tps);
+      return xaoTaintsDataVariants(tail(vs), acc, aliases);
     }
-  }
-}
-
-/** True for a struct the compiler stores with raw 64-bit `i64` slots (monomorphic, 1..6 fields, all `i64`). */
-// local
-function xaoRawI64StructFieldsP(tps: readonly string[], fields: readonly unknown[], aliases: unknown): boolean {
-  return (
-    (tps === null)
-      ? (
-        al_truthy(xaoProperListP(fields))
-          ? (
-            al_truthy(xaoListAllPairsP(fields))
-              ? xaoRawI64FtysP(xaoFieldTypesLoop(fields, null), aliases)
-              : null
-          )
-          : null
-      )
-      : null
-  );
-}
-
-/** True when every element is a `(name type)` field spec. */
-// local
-function xaoListAllPairsP(xs: readonly unknown[]): boolean {
-  if ((xs === null)) {
-    return true;
-  } else if ((pairp(head(xs)) && pairp(tail(head(xs))))) {
-    return xaoListAllPairsP(tail(xs));
-  } else {
-    return null;
-  }
-}
-
-/** Declared types of a `(name type)` field-spec list, in order. */
-// local
-function xaoFieldTypesLoop(fs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
-  if ((fs === null)) {
-    return reverse(acc);
-  } else {
-    return xaoFieldTypesLoop(tail(fs), cons(head(tail(head(fs))), acc));
   }
 }
 
@@ -1399,19 +1326,17 @@ export function xaoCollectTaintDeclsAl(forms: readonly unknown[], acc: XaoSymAny
           return xaoCollectTaintDeclsAl(tail(forms), acc, aliases);
         } else {
           const tpset = xaoTparamsSet(xaoTypeHdrTparams(head(tail(f))), new Map());
-          const tps = xaoHdrTparamNames(head(tail(f)));
           const fields = xaoExtractStructFieldsWith(tail(tail(f)), tpset);
-          const raw = xaoRawI64StructFieldsP(tps, fields, aliases);
           const acc1 = (
             (xaoStructAmbiguousExtra(tail(tail(f)), tpset) === null)
               ? acc
-              : xaoTaintsFields(al_str(snSym), tail(tail(f)), acc, aliases, tps, raw)
+              : xaoTaintsFields(al_str(snSym), tail(tail(f)), acc, aliases)
           );
-          return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsFields(al_str(snSym), fields, acc1, aliases, tps, raw), aliases);
+          return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsFields(al_str(snSym), fields, acc1, aliases), aliases);
         }
       } else if (al_eq(hd, sym("data"))) {
         if (al_truthy(xaoProperListP(tail(tail(f))))) {
-          return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsDataVariants(tail(tail(f)), acc, aliases, xaoHdrTparamNames(head(tail(f)))), aliases);
+          return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsDataVariants(tail(tail(f)), acc, aliases), aliases);
         } else {
           return xaoCollectTaintDeclsAl(tail(forms), acc, aliases);
         }
@@ -2147,7 +2072,7 @@ export function xaoOptOneDefunFormA(f: unknown, laws: unknown, maxIters: unknown
   const fname = xaoFnHdrName(fhdr);
   const tpset = xaoTparamsSet(xaoFnHdrTparams(fhdr), new Map());
   const epset = xaoEparamsSet(xaoFnHdrEparams(fhdr), new Map());
-  const tctx = xaoMakeTctxFullCtors(epset, xaoEnvAl(aliases), tpset, xaoEnvCtors(aliases));
+  const tctx = xaoMakeTctxFull(epset, xaoEnvAl(aliases), tpset);
   const params = nth(2n, f);
   const rest = tail(tail(tail(f)));
   const [pok, _fps, _rp] = xaoParseParamsWith(params, true, true, tpset, tctx);
@@ -2174,13 +2099,7 @@ export function xaoOptOneDefunFormA(f: unknown, laws: unknown, maxIters: unknown
       return [f, 1n, 0n, 0n, null];
     } else {
       const allowBig = xaoUserStructBaseWithP(rbase, tpset);
-      const [psh, piv0] = xaoSplitParamInfoAl(
-  params,
-  topShadow,
-  xaoEnvTaints(aliases),
-  allowBig,
-  xaoAliasesWithoutTpset(xaoEnvAl(aliases), tpset)
-);
+      const [psh, piv0] = xaoSplitParamInfoAl(params, topShadow, xaoEnvTaints(aliases), allowBig, xaoEnvAl(aliases));
       const setqVars = xaoCollectSetqVarsList(body, null);
       const hasSetq = al_bool((!(setqVars === null)));
       const piv = (al_truthy(hasSetq) ? xaoIntvarsDelMutSyms(setqVars, piv0) : piv0);

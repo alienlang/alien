@@ -1657,7 +1657,6 @@
 ;; Recognizes valid built-in, nullable, union, parameterized pid, length-indexed vec, tuple, future, effect-annotated fn, and user Alien type expressions.
 (def xal-type-expr-p-with-eff (expr tmap epset allow-bang in-arg)
   (cond
-    ((xal-t14-ref-type-p expr) (xal-type-expr-p-with-eff (cadr expr) tmap epset nil nil))
     ((null expr) (null in-arg))
     ((symbolp expr)
      (cond

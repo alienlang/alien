@@ -1475,6 +1475,7 @@ function xaBeX64GsGrowP(ins) {
     case 132n:
     case 135n:
     case 137n:
+    case 183n:
     case 138n:
     case 139n:
     case 141n:

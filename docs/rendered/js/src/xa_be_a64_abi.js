@@ -827,13 +827,15 @@ function xaBeA64RtFixedArity1G2(rtName) {
     {
       if ((al_equal(rtName, "rt_b_recv_deadline") ||
         al_equal(rtName, "rt_b_recv_mbox_raw") ||
-        al_equal(rtName, "rt_b_string_length"))) {
+        al_equal(rtName, "rt_b_string_length") ||
+        al_equal(rtName, "rt_b_f64_vec_sum_u"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_arena_unwind_to") ||
         al_equal(rtName, "rt_b_bytes_skip_ws") ||
         al_equal(rtName, "rt_b_f32_vec_scale") ||
         al_equal(rtName, "rt_b_f64_vec_scale") ||
-        al_equal(rtName, "rt_b_write_elf_raw"))) {
+        al_equal(rtName, "rt_b_write_elf_raw") ||
+        al_equal(rtName, "rt_b_f64_vec_dot_u"))) {
         return 2n;
       } else if (al_equal(rtName, "rt_b_shm_ring_call")) {
         return 3n;

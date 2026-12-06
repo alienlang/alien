@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: quoted case key 'get cannot match symbol scrutinee; write bare key (get)

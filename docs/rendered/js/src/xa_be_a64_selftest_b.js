@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 40 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1777,6 +1777,7 @@ function xaBeA64SelftestEncoderBitPatternSpot() {
       : (() => { throw new Error("a64 mixed GPR/FP parcopy selftest failed"); })()
   );
   const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
+  const _rotateCheck = xaBeA64RotateSelftest();
   const _r11PeepFail = xaBeA64R11PeepEdgeSelftest();
   const _r11PeepCheck = (
     (_r11PeepFail === null)
@@ -3722,5 +3723,62 @@ function xaBeA64SelftestAdversarialAuditRegressionsBjoin(cmod0, sbTrIr) {
       : null
   );
   return [r15Ok, advOk];
+}
+
+/** Counts of the 64-bit rotates `(ror-i64 rd rn k)` in an AArch64 IR list, in order. */
+// local
+function xaBeA64StRor64Cnts(ir, acc) {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(ir)) && al_eq(head(head(ir)), sym("ror-i64")))) {
+    return xaBeA64StRor64Cnts(tail(ir), cons(nth(3n, head(ir)), acc));
+  } else {
+    return xaBeA64StRor64Cnts(tail(ir), acc);
+  }
+}
+
+/**
+ * The rotate idiom of `xa-be-x64-rot-selftest-src` lowers to one `ror xd, xn, #(64-k)` (EXTR, full and fast RA)
+ * and the near misses (BigInt shift counts included, Neon 98cef53d MEDIUM-1) get none; the EXTR words match GNU
+ * objdump and clang for sample registers and counts.
+ */
+function xaBeA64RotateSelftest() {
+  const pr = xaAirParseStr(xaBeX64RotSelftestSrc());
+  const full = (
+    al_truthy(head(pr))
+      ? xaBeA64CompileModOpts(tail(pr), new Map(), xaCmodNew(), null, true)
+      : xaAirErr("rot parse")
+  );
+  const fast = (
+    al_truthy(head(pr))
+      ? xaBeA64CompileModOpts(tail(pr), new Map(), xaCmodNew(), true, true)
+      : xaAirErr("rot parse")
+  );
+  const fi = (al_truthy(xaAirErrP(full)) ? null : nth(0n, tail(full)));
+  const ai = (al_truthy(xaAirErrP(fast)) ? null : nth(0n, tail(fast)));
+  if (((!al_truthy(xaAirErrP(full))) &&
+    (!al_truthy(xaAirErrP(fast))) &&
+    al_equal(xaBeA64StRor64Cnts(nth(0n, fi), null), [33n]) &&
+    al_equal(xaBeA64StRor64Cnts(nth(1n, fi), null), [1n]) &&
+    al_equal(xaBeA64StRor64Cnts(nth(2n, fi), null), [57n]) &&
+    al_equal(xaBeA64StRor64Cnts(nth(0n, ai), null), [33n]) &&
+    al_equal(xaBeA64StRor64Cnts(nth(2n, ai), null), [57n]) &&
+    (xaBeA64StRor64Cnts(nth(3n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(4n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(5n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(6n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(7n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(8n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(9n, fi), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(8n, ai), null) === null) &&
+    (xaBeA64StRor64Cnts(nth(9n, ai), null) === null) &&
+    (xaBeA64InstWord([sym("ror-i64"), 0n, 1n, 33n], 0n, null) === 2478933024n) &&
+    (xaBeA64InstWord([sym("ror-i64"), 28n, 28n, 1n], 0n, null) === 2480670620n) &&
+    (xaBeA64InstWord([sym("ror-i64"), 5n, 30n, 63n], 0n, null) === 2480865221n) &&
+    (xaBeA64InstWord([sym("ror-i64"), 17n, 16n, 32n], 0n, null) === 2479915537n))) {
+    return true;
+  } else {
+    throw new Error("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression");
+  }
 }
 

@@ -8713,6 +8713,26 @@ func xavAirNegGroup38() []any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-r16-ror64-count-64",
+			"xfn_r16r_675",
+			0,
+			true,
+			[]any{0, "xfn_r16r_675"},
+			[]any{1, 0, 7},
+			[]any{183, 0, 64},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r16-win64-probe-op182",
+			"xfn_r16r_676",
+			0,
+			true,
+			[]any{0, "xfn_r16r_676"},
+			[]any{1, 0, 7},
+			[]any{182, 0, 33},
+			[]any{21},
+		),
 	}
 }
 

@@ -708,16 +708,7 @@ export function xalUnifyTypelist(fts: unknown, aks: unknown, tps: unknown, tpEnv
 
 /** Unifies one generic type expression against an inferred argument kind, extending or checking `tp-env`. */
 export function xalUnifyTypeTerm(ft: unknown, argK: unknown, tps: unknown, tpEnv: unknown, smap: unknown, dmap: unknown): unknown {
-  if (al_truthy(xalT14RefTypeP(ft))) {
-    const rk = xalT14RefKind(ft, tpEnv, smap, dmap);
-    if ((rk === null)) {
-      return xalUnifyTypeTerm(head(tail(ft)), argK, tps, tpEnv, smap, dmap);
-    } else if (al_truthy(xalKindBoundaryOkP(argK, xalT14ValueKind(rk), true))) {
-      return cons(true, tpEnv);
-    } else {
-      return cons(null, null);
-    }
-  } else if ((symbolp(ft) && (!(member(ft, tps) === null)))) {
+  if ((symbolp(ft) && (!(member(ft, tps) === null)))) {
     if (tpEnv.has(ft)) {
       if (al_equal(tpEnv.get(ft), argK)) {
         return cons(true, tpEnv);
@@ -782,11 +773,6 @@ export function xalTypedInferCtorArgs(args: unknown, ftypes: unknown, tps: unkno
     return cons(null, null);
   } else {
     const ft = head(ftypes);
-    const ref = (
-      al_truthy(xalT14RefTypeP(ft))
-        ? xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv))
-        : null
-    );
     const ek = ((symbolp(ft) && al_truthy(member(ft, tps)) && tpEnv.has(ft)) ? tpEnv.get(ft) : null);
     const ar = xalTypedExpr(head(args), vt, tsigs, tenv, null, ek);
     if ((ar === null)) {
@@ -795,7 +781,7 @@ export function xalTypedInferCtorArgs(args: unknown, ftypes: unknown, tps: unkno
       return xalLetOkOr(
         xalFailCons,
         (ur(xalUnifyTypeTerm(ft, xalStripUtd(head(ar)), tps, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv))))(),
-        xalTypedInferCtorArgs(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(xalT14Pack(ref, tail(ar)), astrs))
+        xalTypedInferCtorArgs(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(tail(ar), astrs))
       );
     }
   }
@@ -809,11 +795,6 @@ export function xalContractInferCtorArgs(args: unknown, ftypes: unknown, tps: un
     return cons(null, null);
   } else {
     const ft = head(ftypes);
-    const ref = (
-      al_truthy(xalT14RefTypeP(ft))
-        ? xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv))
-        : null
-    );
     const ek = ((symbolp(ft) && al_truthy(member(ft, tps)) && tpEnv.has(ft)) ? tpEnv.get(ft) : null);
     const ar = xalContractTerm(head(args), vt, tsigs, tenv, ek);
     if ((ar === null)) {
@@ -822,7 +803,7 @@ export function xalContractInferCtorArgs(args: unknown, ftypes: unknown, tps: un
       return xalLetOkOr(
         xalFailCons,
         (ur(xalUnifyTypeTerm(ft, xalStripUtd(head(ar)), tps, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv))))(),
-        xalContractInferCtorArgs(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(xalT14Pack(ref, tail(ar)), astrs))
+        xalContractInferCtorArgs(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(tail(ar), astrs))
       );
     }
   }
@@ -1251,13 +1232,11 @@ export function xalTypedCallArgs(args: unknown, paramKinds: unknown, vt: unknown
   } else if (((args === null) || (paramKinds === null))) {
     return cons(null, null);
   } else {
-    const storage = head(paramKinds);
-    const base = xalT14ValueKind(storage);
-    const r = xalTypedExpr(head(args), vt, tsigs, tenv, null, base);
-    if (((r === null) || (!(al_truthy(xalKindBoundaryOkP(head(r), base, true)))))) {
+    const r = xalTypedExpr(head(args), vt, tsigs, tenv, null, head(paramKinds));
+    if (((r === null) || (!(al_truthy(xalKindBoundaryOkP(head(r), head(paramKinds), true)))))) {
       return cons(null, null);
     } else {
-      return xalTypedCallArgs(tail(args), tail(paramKinds), vt, tsigs, tenv, cons(xalT14Pack(storage, tail(r)), acc));
+      return xalTypedCallArgs(tail(args), tail(paramKinds), vt, tsigs, tenv, cons(tail(r), acc));
     }
   }
 }
@@ -1854,7 +1833,10 @@ export function xalFilterMissingUnguarded(seen: unknown, remCtors: unknown, acc:
   }
 }
 
-/** Lowers constructor fields, opening proof-carrying payloads and leaving ordinary fields unvalidated. */
+/**
+ * Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
+ * binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
+ */
 export function xalTypedMatchSubpats(pats: unknown, ftypes: unknown, tpEnv: unknown, vt: unknown, tenv: unknown, acc: unknown): unknown {
   if (((pats === null) && (ftypes === null))) {
     return cons(true, [reverse(acc), vt]);
@@ -1863,10 +1845,10 @@ export function xalTypedMatchSubpats(pats: unknown, ftypes: unknown, tpEnv: unkn
   } else {
     const smap = xalTenvSmap(tenv);
     const dmap = xalTenvDmap(tenv);
-    const fk = xalFieldTypeKindIn(head(ftypes), tpEnv, smap, dmap);
+    const fk = xalUtdKind(xalFieldTypeKindIn(head(ftypes), tpEnv, smap, dmap));
     return xalLetOkOr(
       xalFailCons,
-      (pinfo(xalT14Subpat(head(pats), fk, vt, tenv)))(),
+      (pinfo(xalTypedMatchPat(head(pats), fk, vt, tenv, null, null)))(),
       (() => {
         const pstr = al_at(pinfo, 0n);
         const vt1 = al_at(pinfo, 1n);

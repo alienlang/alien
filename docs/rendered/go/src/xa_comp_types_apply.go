@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1887,67 +1887,10 @@ func xaGtypEvalDiscardArgs(args any, env any, kstk any, state any, dyn any) any 
 	}
 }
 
-// `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-// emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
-func xaGtypMfldSpec(args any) any {
-	if (pairp(args) &&
-		(alHead(args) == nil) &&
-		pairp(alTail(args)) &&
-		pairp(alTail(alTail(args))) &&
-		(nth(2, args) == nil) &&
-		pairp(alTail(alTail(alTail(args)))) &&
-		(alTail(alTail(alTail(alTail(args)))) == nil)) {
-		q := nth(3, args)
-		if (pairp(q) &&
-			alEqual(alHead(q), alSym("quote")) &&
-			pairp(alTail(q)) &&
-			pairp(nth(1, q)) &&
-			symbolp(alHead(nth(1, q))) &&
-			pairp(alTail(nth(1, q))) &&
-			stringp(nth(1, nth(1, q)))) {
-			return nth(1, q)
-		} else {
-			return nil
-		}
-	} else {
-		return nil
-	}
-}
-
-// Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
-// carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
-// value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
-// own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
-func xaGtypEvalMfld(rhs any, spec any, env any, kstk any, state any, dyn any) any {
-	vs := func() any { if (pairp(rhs) && pairp(alTail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs) == nil))) { return nth(1, rhs) }; return nil }()
-	acc := alStr(alHead(spec))
-	tname := nth(1, spec)
-	av := func() any { if (vs == nil) { return nil }; return xaGtypTryAtomVal(vs, alHead(env)) }()
-	vt := func() any { if (av == nil) { return nil }; return xaGtypDeref(alTail(av), alHead(dyn)) }()
-	adtP := ((stringp(vt) && alEqual(vt, alCat("struct:", tname))) ||
-		(pairp(vt) && alEqual(alHead(vt), "g") && alEqual(nth(1, vt), tname)))
-	shad := (!(xaAvlGet(acc, alHead(env)) == nil))
-	if (alTruthy(shad) || (vs == nil)) {
-		return xaGtypCont(nil, env, kstk, state, dyn)
-	} else {
-		return xaGtypApplyCall(
-			acc,
-			[]any{vs},
-			[]any{func() any { if alTruthy(adtP) { return vt }; return nil }()},
-			env,
-			kstk,
-			state,
-			dyn,
-		)
-	}
-}
-
 // Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 // preserving parameter static types across contract snapshot wrappers.
 func xaGtypEvalUniq(args any, env any, kstk any, state any, dyn any) any {
-	if alTruthy(xaGtypMfldSpec(args)) {
-		return xaGtypEvalMfld(nth(1, args), xaGtypMfldSpec(args), env, kstk, state, dyn)
-	} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
+	if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {
 		return xaGtypEval(nth(1, nth(2, args)), env, kstk, state, dyn)
 	} else if (pairp(alTail(args)) &&
 		pairp(alTail(alTail(args))) &&

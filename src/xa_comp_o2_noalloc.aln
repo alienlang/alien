@@ -2486,7 +2486,7 @@
                               (error (cat "Pure error: __xa_setq requires unboxed local slot: " vnm))
                               (xa-o2-pre-loop (cons (cons (nth 1 args) lex) rem) funs globs cspec intop)))))
                        ((equal hn "__xa_uniq")
-                        (if (or (fx< argc 2) (fx> argc 4))
+                        (if (or (fx< argc 2) (fx> argc 3))
                           (error "Malformed __xa_uniq form")
                           (xa-o2-pre-loop (cons (cons (nth 1 args) lex) rem) funs globs cspec intop)))
                        ((equal hn "__xa_while")

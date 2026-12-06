@@ -562,7 +562,7 @@
 (def xa-be-x64-peep-single-gpr-def-p (op)
   (case op
     ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
-      56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148) t)
+      56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 183 138 139 141 143 148) t)
     (else nil)))
 
 ;; Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result.
@@ -1026,7 +1026,7 @@
                 (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))
                 (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const d const-m nil))))
            (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))))
-    ((23 24 29 30 34 35 36 37 57 58 61 62 67 69 78 137 138 139 163)
+    ((23 24 29 30 34 35 36 37 57 58 61 62 67 69 78 137 183 138 139 163)
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))

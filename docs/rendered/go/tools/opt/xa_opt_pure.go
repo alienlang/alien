@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -659,45 +659,6 @@ func xaoIntvarsDelParams(params []any, iv XaoSymAnyMap) XaoSymAnyMap {
 	}
 }
 
-// Build a typed `'non-int` type-env entry carrying the declared type and its defining alias map for match-binder resolution.
-func xaoMkNonIntIv(ty any, aliases any) any {
-	if (ty == nil) {
-		return alSym("non-int")
-	} else {
-		return alCons(alSym("non-int"), alCons(ty, aliases))
-	}
-}
-
-// Build a typed `'list` type-env entry carrying the declared list type and its defining alias map.
-func xaoMkListIv(ty any, aliases any) any {
-	if (ty == nil) {
-		return alSym("list")
-	} else {
-		return alCons(alSym("list"), alCons(ty, aliases))
-	}
-}
-
-// Return true if a type-environment entry represents a non-integer value (bare `'non-int` or typed `('non-int . (ty . al))`).
-func xaoIvkNonIntP(k any) bool {
-	return (alEq(k, alSym("non-int")) || (pairp(k) && alEq(alHead(k), alSym("non-int"))))
-}
-
-// Return true if a type-environment entry represents a list value (bare `'list` or typed `('list . (ty . al))`).
-func xaoIvkListP(k any) bool {
-	return (alEq(k, alSym("list")) || (pairp(k) && alEq(alHead(k), alSym("list"))))
-}
-
-// Extract the `(ty . aliases)` pair from a typed `'non-int` or `'list` type-environment entry, or nil if untyped.
-func xaoIvkTypeEnv(k any) any {
-	if (pairp(k) &&
-		(alEq(alHead(k), alSym("non-int")) || alEq(alHead(k), alSym("list"))) &&
-		pairp(alTail(k))) {
-		return alTail(k)
-	} else {
-		return nil
-	}
-}
-
 // Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 // a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
 func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest bool, aliases any) XaoSymAnyMap {
@@ -722,7 +683,7 @@ func xaoIntvarsUpdateBinderParamsLoop(params []any, iv XaoSymAnyMap, afterRest b
 						} else if (!(dk == nil)) {
 							return alPut(iv, ps, dk)
 						} else if alTruthy(xaoNonIntTypeP(pt)) {
-							return alPut(iv, ps, xaoMkNonIntIv(pt, aliases))
+							return alPut(iv, ps, alSym("non-int"))
 						} else {
 							return alDel(iv, ps)
 						}
@@ -1420,9 +1381,9 @@ func xaoBuiltinTypeCtorP(s any) any {
 	)
 }
 
-// Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector.
+// Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector.
 func xaoTctxEpset(tctx any) any {
-	if (vecp(tctx) && (alLen(tctx) >= 4) && alEq(alAt(tctx, 0), alSym("tctx"))) {
+	if (vecp(tctx) && (alLen(tctx) == 4) && alEq(alAt(tctx, 0), alSym("tctx"))) {
 		return alAt(tctx, 1)
 	} else if pairp(tctx) {
 		return alHead(tctx)
@@ -1433,7 +1394,7 @@ func xaoTctxEpset(tctx any) any {
 
 // Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map.
 func xaoTctxAliases(tctx any) any {
-	if (vecp(tctx) && (alLen(tctx) >= 4) && alEq(alAt(tctx, 0), alSym("tctx"))) {
+	if (vecp(tctx) && (alLen(tctx) == 4) && alEq(alAt(tctx, 0), alSym("tctx"))) {
 		return alAt(tctx, 2)
 	} else if pairp(tctx) {
 		return alTail(tctx)
@@ -1442,54 +1403,13 @@ func xaoTctxAliases(tctx any) any {
 	}
 }
 
-// Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset [ctors])` vector, or nil otherwise.
+// Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise.
 // local
 func xaoTctxTpset(tctx any) any {
-	if (vecp(tctx) && (alLen(tctx) >= 4) && alEq(alAt(tctx, 0), alSym("tctx"))) {
+	if (vecp(tctx) && (alLen(tctx) == 4) && alEq(alAt(tctx, 0), alSym("tctx"))) {
 		return alAt(tctx, 3)
 	} else {
 		return nil
-	}
-}
-
-// Remove every key in `ks` from an alias map so generic function type parameters shadow same-named top-level aliases.
-// local
-func xaoDelStrKeysLoop(ks []any, al any) any {
-	if (ks == nil) {
-		return al
-	} else {
-		return xaoDelStrKeysLoop(alTail(ks), alDel(al, alHead(ks)))
-	}
-}
-
-// Return `aliases` with any names bound by `tpset` removed (O(1) no-op when `tpset` is empty).
-func xaoAliasesWithoutTpset(aliases any, tpset any) any {
-	if ((aliases == nil) || (tpset == nil) || (alLen(tpset) == 0)) {
-		return aliases
-	} else {
-		return xaoDelStrKeysLoop(mapKeys(tpset), aliases)
-	}
-}
-
-// Extract the caller-scoped alias map from `tctx` with any enclosing generic type parameters shadowed out.
-func xaoTctxCallerAliases(tctx any) any {
-	return xaoAliasesWithoutTpset(xaoTctxAliases(tctx), xaoTctxTpset(tctx))
-}
-
-// Extract the cached ADT/struct constructor index from `tctx`, building it from `aliases` on demand when absent.
-func xaoTctxCtors(tctx any) any {
-	if (vecp(tctx) &&
-		(alLen(tctx) >= 5) &&
-		alEq(alAt(tctx, 0), alSym("tctx")) &&
-		(!(alAt(tctx, 4) == nil))) {
-		return alAt(tctx, 4)
-	} else {
-		al := xaoTctxAliases(tctx)
-		if (al == nil) {
-			return map[any]any{}
-		} else {
-			return xaoBuildCtorsFromAliases(al)
-		}
 	}
 }
 
@@ -1511,16 +1431,6 @@ func xaoMakeTctxFull(epset any, aliases any, tpset any) any {
 		return alCons(epset, aliases)
 	} else {
 		return []any{alSym("tctx"), epset, aliases, tpset}
-	}
-}
-
-// Build a full type context also carrying the precomputed ADT/struct constructor index for match-binder typing.
-// local
-func xaoMakeTctxFullCtors(epset any, aliases any, tpset any, ctors any) any {
-	if (ctors == nil) {
-		return xaoMakeTctxFull(epset, aliases, tpset)
-	} else {
-		return []any{alSym("tctx"), epset, aliases, tpset, ctors}
 	}
 }
 
@@ -2692,15 +2602,7 @@ func xaoProjectExportedTdeclsLoop(ks any, al any, hasExp any, expMap any, acc an
 			return xaoProjectExportedTdeclsLoop(alTail(ks), al, hasExp, expMap, acc)
 		} else {
 			ent := alGet(al, k)
-			e2 := func() any {
-				if alEq(alAt(ent, 0), alSym("alias")) {
-					return []any{alSym("alias"), alAt(ent, 1), alAt(ent, 2), al}
-				} else if alEq(alAt(ent, 0), alSym("nominal")) {
-					return []any{alSym("nominal"), alAt(ent, 1), alAt(ent, 2), alAt(ent, 3), al}
-				} else {
-					return ent
-				}
-			}()
+			e2 := func() any { if alEq(alAt(ent, 0), alSym("alias")) { return []any{alSym("alias"), alAt(ent, 1), alAt(ent, 2), al} }; return ent }()
 			return xaoProjectExportedTdeclsLoop(alTail(ks), al, hasExp, expMap, alPut(acc, k, e2))
 		}
 	}
@@ -3346,7 +3248,7 @@ func xaoSplitParamInfoLoop(params any, shadow any, iv any, allowBig any, afterRe
 					} else if alTruthy(xaoI64TypeP(pt)) {
 						return alPut(iv, ps, func() any { if alTruthy(allowBig) { return alSym("int") }; return alSym("fix") }())
 					} else if alTruthy(xaoNonIntTypeP(pt)) {
-						return alPut(iv, ps, xaoMkNonIntIv(pt, aliases))
+						return alPut(iv, ps, alSym("non-int"))
 					} else {
 						return alDel(iv, ps)
 					}
@@ -4085,129 +3987,10 @@ func xaoPureExprP(expr any) any {
 	return xaoPureExprLoopCtx([]any{alCons(expr, map[any]any{})}, nil, nil)
 }
 
-// Return the module qualifier prefix up to and including the last `'/'` of a type key, or `""` when unqualified.
-// local
-func xaoKeyModPrefix(k string) string {
-	idx := xaoLastSlash(k, alWrap((alLen(k) - 1)))
-	if (idx < 0) {
-		return ""
-	} else {
-		return alSub(k, 0, alWrap((idx + 1)))
-	}
-}
-
-// Map struct or ADT variant field specs to their declared type expressions, using `'any` for untyped fields.
-// local
-func xaoExtractFieldTypes(fields []any, acc any) []any {
-	if (fields == nil) {
-		return reverse(acc)
-	} else {
-		sp := alHead(fields)
-		return xaoExtractFieldTypes(
-			alTail(fields),
-			alCons(func() any { if (pairp(sp) && alTruthy(xaoListLenEq(sp, 2)) && symbolp(alHead(sp))) { return alHead(alTail(sp)) }; return alSym("any") }(), acc),
-		)
-	}
-}
-
-// Insert one constructor record into the constructor index, marking conflicting duplicate keys `'ambiguous` so callers fail closed.
-// local
-func xaoCtorsPut(ctors any, key string, info any) any {
-	if (!(alHas(ctors, key))) {
-		return alPut(ctors, key, info)
-	} else {
-		prev := alGet(ctors, key)
-		if ((!(alEq(prev, alSym("ambiguous")))) && alEqual(prev, info)) {
-			return ctors
-		} else {
-			return alPut(ctors, key, alSym("ambiguous"))
-		}
-	}
-}
-
-// Index every variant of a `(data ...)` declaration under `pfx` as `#(tname tparams field-types def-al nil)`.
-// local
-func xaoCtorsAddVariants(vs []any, pfx string, tname string, tparams any, defAl any, ctors any) any {
-	if (vs == nil) {
-		return ctors
-	} else {
-		v := alHead(vs)
-		if alTruthy(xaoNonNilSymP(v)) {
-			k := alCat(pfx, stringDowncase(alStr(v)))
-			return xaoCtorsAddVariants(
-				alTail(vs),
-				pfx,
-				tname,
-				tparams,
-				defAl,
-				xaoCtorsPut(ctors, k, []any{tname, tparams, nil, defAl, nil}),
-			)
-		} else if (pairp(v) && alTruthy(xaoProperListP(v)) && alTruthy(xaoNonNilSymP(alHead(v)))) {
-			k := alCat(pfx, stringDowncase(alStr(alHead(v))))
-			ftys := xaoExtractFieldTypes(alTail(v), nil)
-			return xaoCtorsAddVariants(
-				alTail(vs),
-				pfx,
-				tname,
-				tparams,
-				defAl,
-				xaoCtorsPut(ctors, k, []any{tname, tparams, ftys, defAl, nil}),
-			)
-		} else {
-			return xaoCtorsAddVariants(alTail(vs), pfx, tname, tparams, defAl, ctors)
-		}
-	}
-}
-
-// Index one `'nominal` struct or ADT entry from `aliases` into the match constructor table.
-// local
-func xaoCtorsAddEntry(k string, ent any, aliases any, ctors any) any {
-	if (!(vecp(ent) && (alLen(ent) >= 4) && alEq(alAt(ent, 0), alSym("nominal")))) {
-		return ctors
-	} else {
-		tparams := alAt(ent, 1)
-		raw := alAt(ent, 2)
-		kind := alAt(ent, 3)
-		defAl := func() any { if ((alLen(ent) > 4) && (!(alAt(ent, 4) == nil))) { return alAt(ent, 4) }; return aliases }()
-		if alEq(kind, alSym("struct")) {
-			psets := xaoSplitParamSetsLoop(tparams, map[any]any{}, map[any]any{})
-			fields := xaoExtractStructFieldsWithAliases(raw, alHead(psets), defAl)
-			ftys := xaoExtractFieldTypes(fields, nil)
-			return xaoCtorsPut(ctors, k, []any{k, tparams, ftys, defAl, true})
-		} else {
-			return xaoCtorsAddVariants(raw, xaoKeyModPrefix(k), k, tparams, defAl, ctors)
-		}
-	}
-}
-
-// Fold over `aliases` keys to populate the ADT variant and struct constructor index for match-binder typing.
-// local
-func xaoBuildCtorsLoop(ks []any, aliases any, ctors any) any {
-	if (ks == nil) {
-		return ctors
-	} else {
-		k := alHead(ks)
-		return xaoBuildCtorsLoop(
-			alTail(ks),
-			aliases,
-			func() any { if stringp(k) { return xaoCtorsAddEntry(k, alGet(aliases, k), aliases, ctors) }; return ctors }(),
-		)
-	}
-}
-
-// Build the constructor index mapping lowercased variant/struct names (plain and module-qualified) to field-type records.
-func xaoBuildCtorsFromAliases(aliases any) any {
-	if (aliases == nil) {
-		return map[any]any{}
-	} else {
-		return xaoBuildCtorsLoop(mapKeys(aliases), aliases, map[any]any{})
-	}
-}
-
-// Recognize the `#(tdecls aliases mod-tdecls taints [ctors])` type-declaration bundle.
+// Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle.
 // local
 func xaoTdeclsBundleP(env any) bool {
-	return (vecp(env) && (alLen(env) >= 4) && alEq(alAt(env, 0), alSym("tdecls")))
+	return (vecp(env) && (alLen(env) == 4) && alEq(alAt(env, 0), alSym("tdecls")))
 }
 
 // Unwrap the active type-declaration map from either a bare map or a type-declaration bundle.
@@ -4241,20 +4024,10 @@ func xaoEnvTaints(env any) any {
 	}
 }
 
-// Unwrap the precomputed ADT/struct constructor index from a type-declaration bundle, or nil if absent.
-// local
-func xaoEnvCtors(env any) any {
-	if (alTruthy(xaoTdeclsBundleP(env)) && (alLen(env) >= 5)) {
-		return alAt(env, 4)
-	} else {
-		return nil
-	}
-}
-
-// Pack a type-declaration map, module type-declaration table, declared-taint map and constructor index into one opaque bundle.
+// Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle.
 // local
 func xaoPackTdecls(al any, mt any, taints any) any {
-	return []any{alSym("tdecls"), al, mt, taints, xaoBuildCtorsFromAliases(al)}
+	return []any{alSym("tdecls"), al, mt, taints}
 }
 
 // Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.

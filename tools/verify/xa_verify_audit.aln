@@ -165,8 +165,6 @@
             (s (string-downcase (str hd))))
        (cond
          ((equal s "future") t)
-         ((and (eq hd '__xan_ref) (fx>= (xan-proper-list-len ty) 4))
-          (xan-type-mentions-future-p (cadr ty) smap dmap visited))
          ((and (or (eq hd '__xan_nom) (equal s "struct")) (fx= (xan-proper-list-len ty) 2) (symbolp (cadr ty)))
           (xan-type-mentions-future-p (cadr ty) smap dmap visited))
          ((and (equal s "fn") (or (fx= (xan-proper-list-len ty) 3) (fx= (xan-proper-list-len ty) 4))
@@ -261,25 +259,22 @@
                (or (fx= n 2) (xan-valid-fn-eff-p (nth 2 args) ep-set))))
          ((and (not (null tmap)) (has tmap hd) (fx> (xan-tmap-arity tmap hd) 0))
           (and (fx= n (xan-tmap-arity tmap hd))
-               (xan-type-args-p args (xan-tmap-epflags tmap hd) tmap tparams ep-set allow-nom
-                 (and (null intarg) (xan-tmap-data-p tmap hd)))))
+               (xan-type-args-p args (xan-tmap-epflags tmap hd) tmap tparams ep-set allow-nom)))
          (t nil))))
     (t nil)))
 
 ;; Validate the arguments of a declared parameterized type, checking effect binder positions as effects
-;; (an in-scope !e, a concrete capability, a capability list, or nil for pure), admitting closed singleton symbol
-;; unions directly as top-level `data` type arguments when `allow-data-arg` is true, and all others as nested types.
-(def xan-type-args-p (args flags tmap tparams ep-set allow-nom allow-data-arg)
+;; (an in-scope !e, a concrete capability, a capability list, or nil for pure) and all others as types.
+(def xan-type-args-p (args flags tmap tparams ep-set allow-nom)
   (cond
     ((null args) t)
     ((not (pairp args)) nil)
     ((and (pairp flags) (car flags))
      (and (xan-valid-fn-eff-p (car args) ep-set)
-          (xan-type-args-p (cdr args) (cdr flags) tmap tparams ep-set allow-nom allow-data-arg)))
+          (xan-type-args-p (cdr args) (cdr flags) tmap tparams ep-set allow-nom)))
     (t
-     (and (or (and allow-data-arg (xan-t12-closed-symset-type-p (car args)))
-              (xan-type-expr-p-in (car args) tmap tparams ep-set t allow-nom nil))
-          (xan-type-args-p (cdr args) (if (pairp flags) (cdr flags) nil) tmap tparams ep-set allow-nom allow-data-arg)))))
+     (and (xan-type-expr-p-in (car args) tmap tparams ep-set t allow-nom nil)
+          (xan-type-args-p (cdr args) (if (pairp flags) (cdr flags) nil) tmap tparams ep-set allow-nom)))))
 
 ;; Check whether a raw top-level syntactic type expression is well-formed (forbidding internal __xan_nom wrappers).
 (def xan-type-expr-p (expr tmap tparams ep-set allow-val)
@@ -396,16 +391,10 @@
       (t nil))))
 
 ;; Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
-;; before falling back to the ordinary type-name table. A refined or closed-symbol-union type parameter strips to
-;; its runtime base at top-level field position and fails closed inside unchecked nested containers (`intarg` true).
+;; before falling back to the ordinary type-name table.
 (def- xan-type-kind-sym (expr smap dmap tp-bind intarg)
   (cond
-    ((and (not (null tp-bind)) (has tp-bind expr))
-     (let ((k (get tp-bind expr)))
-       (cond
-         ((xan-t12-ref-k-p k) (if intarg nil (xan-t12-ref-k-base k)))
-         ((and intarg (xan-t12-symset-k-p k)) nil)
-         (t k))))
+    ((and (not (null tp-bind)) (has tp-bind expr)) (get tp-bind expr))
     ((xan-sym-bang-p expr)
      (if (or intarg (not (xan-valid-bang-type-p expr)))
        nil
@@ -430,7 +419,7 @@
          ((and (eq hd 'quote) (fx= n 1) (null intarg) (xan-t12-symlit-p expr))
           (cons 'symset (list (xan-t12-symlit-name expr))))
          ((and (eq hd '__xan_ref) (fx>= n 3))
-          (if intarg nil (xan-type-kind-in (car args) smap dmap tp-bind intarg)))
+          (xan-type-kind-in (car args) smap dmap tp-bind intarg))
          ((and (eq hd '__xan_nom) (fx= n 1) (symbolp (car args)))
           (let ((nm (car args)))
             (cond
@@ -509,42 +498,31 @@
           (cons 'struct (cons (car args) nil)))
          ((and (not (null smap)) (has smap hd) (fx> n 0)
                (fx= n (xan-proper-list-len (at (get smap hd) 0))))
-          (let ((kr (xan-type-kind-args-in args (xan-tparam-epflags (at (get smap hd) 0)) smap dmap tp-bind nil nil)))
+          (let ((kr (xan-type-kind-args-in args (xan-tparam-epflags (at (get smap hd) 0)) smap dmap tp-bind nil)))
             (if (null (car kr)) nil (cons 'struct (cons hd (cdr kr))))))
          ((and (not (null dmap)) (has dmap hd) (fx> n 0)
                (fx= n (xan-proper-list-len (at (get dmap hd) 0))))
-          (let ((kr (xan-type-kind-args-in args (xan-tparam-epflags (at (get dmap hd) 0)) smap dmap tp-bind (null intarg) nil)))
+          (let ((kr (xan-type-kind-args-in args (xan-tparam-epflags (at (get dmap hd) 0)) smap dmap tp-bind nil)))
             (if (null (car kr)) nil (cons 'data (cons hd (cdr kr))))))
          (t nil))))
     (t nil)))
 
-;; Canonicalize a declared type's arguments, turning effect binder positions into opaque `(eff . names)` kinds,
-;; preserving refined and closed-symbol-union arguments on top-level `data` types (`allow-data-arg`), and keeping
-;; ordinary value arguments as plain kinds.
-(def xan-type-kind-args-in (args flags smap dmap tp-bind allow-data-arg acc)
+;; Canonicalize a declared type's arguments, turning effect binder positions into opaque (eff . names) kinds so an
+;; impure instantiation never collapses onto the pure one, and leaving value positions as ordinary kinds.
+(def xan-type-kind-args-in (args flags smap dmap tp-bind acc)
   (cond
     ((null args) (cons t (reverse acc)))
     ((and (pairp flags) (car flags))
      (let ((er (xan-norm-fn-eff-bound (car args) tp-bind)))
        (if (null (car er))
          (cons nil nil)
-         (xan-type-kind-args-in (cdr args) (cdr flags) smap dmap tp-bind allow-data-arg
+         (xan-type-kind-args-in (cdr args) (cdr flags) smap dmap tp-bind
            (cons (cons 'eff (cdr er)) acc)))))
     (t
-     (let* ((a (car args))
-            (k (cond
-                 ((and allow-data-arg (symbolp a) (not (null tp-bind)) (has tp-bind a))
-                  (get tp-bind a))
-                 ((and allow-data-arg (not (null (xan-t12-fty-ref a))))
-                  (let ((bk (xan-type-kind-in (cadr a) smap dmap tp-bind nil))
-                        (ref (xan-t12-fty-ref a)))
-                    (if (null bk) nil (xan-t12-ref-k-make bk (at ref 0) (at ref 1)))))
-                 ((and allow-data-arg (xan-t12-closed-symset-type-p a))
-                  (xan-t12-symset-kind (xan-t12-closed-symset-names a)))
-                 (t (xan-type-kind-in a smap dmap tp-bind t)))))
+     (let ((k (xan-type-kind-in (car args) smap dmap tp-bind t)))
        (if (null k)
          (cons nil nil)
-         (xan-type-kind-args-in (cdr args) (if (pairp flags) (cdr flags) nil) smap dmap tp-bind allow-data-arg (cons k acc)))))))
+         (xan-type-kind-args-in (cdr args) (if (pairp flags) (cdr flags) nil) smap dmap tp-bind (cons k acc)))))))
 
 ;; Map a packed vector base name to its internal semantic kind.
 (def xan-packed-vec-kind (s)
@@ -678,8 +656,6 @@
           (or (xan-kind-has-any-list-p (cadr k)) (xan-kind-has-any-p (cddr k))))
          ((eq tag 'fn-eff)
           (or (xan-kind-has-any-list-p (car (cddr k))) (xan-kind-has-any-p (cdr (cddr k)))))
-         ((eq tag 'ref)
-          (xan-kind-has-any-p (cadr k)))
          ((or (eq tag 'struct) (eq tag 'data))
           (xan-kind-has-any-list-p (cddr k)))
          (t nil))))))
@@ -876,9 +852,7 @@
                           (tps (cdr hdr))
                           (tlow (string-downcase (str tn))))
                      (xan-let-ok ((_tc (xan-check-type-decl tn tps tlow tmap seen-low (cat (str hd) " " (str tn)))))
-                       (xan-collect-type-arities (cdr forms)
-                         (put tmap tn (if (eq hd 'data) (xan-tmap-entry-data tps) (xan-tmap-entry tps)))
-                         amap anames
+                       (xan-collect-type-arities (cdr forms) (put tmap tn (xan-tmap-entry tps)) amap anames
                          (put seen-low tlow t))))))))
             ((eq hd 'type)
              (if (not (fx= (xan-proper-list-len f) 3))
@@ -1162,7 +1136,6 @@
           (rem (cdr stk)))
       (cond
         ((not (pairp e)) (xan-tylen-free-loop rem tp-set))
-        ((and (eq (car e) '__xan_ref) (pairp (cdr e))) (xan-tylen-free-loop (cons (cadr e) rem) tp-set))
         ((xan-tylen-indexed-p e tp-set) nil)
         (t (xan-tylen-free-loop (cons (car e) (cons (cdr e) rem)) tp-set))))))
 
@@ -1185,7 +1158,6 @@
           (rem (cdr stk)))
       (cond
         ((not (pairp e)) (xan-tylen-unmodelled-loop rem tp-set))
-        ((and (eq (car e) '__xan_ref) (pairp (cdr e))) (xan-tylen-unmodelled-loop (cons (cadr e) rem) tp-set))
         ((xan-tylen-unmodelled-p e tp-set) t)
         (t (xan-tylen-unmodelled-loop (cons (car e) (cons (cdr e) rem)) tp-set))))))
 
@@ -1217,8 +1189,8 @@
 (def xan-resolve-type-expr-in (ty tmap norm-amap tp-set ep-set ctx allow-len)
   (if (not (xan-type-expr-p ty tmap tp-set ep-set nil))
     (cons nil (cat "Invalid type in " ctx ": " (str ty)))
-    (xan-let-ok ((_rf (xan-t12-check-refine-pos-in ty tmap norm-amap tp-set ctx allow-len))
-                 (exp (xan-t12-expand-type ty tmap norm-amap tp-set allow-len)))
+    (xan-let-ok ((_rf (xan-t12-check-refine-pos ty norm-amap ctx allow-len))
+                 (exp (xan-expand-type ty norm-amap tp-set)))
       (if (not (xan-type-expr-expanded-p exp tmap tp-set ep-set nil))
         (cons nil (cat "Invalid expanded type in " ctx ": " (str exp)))
         (xan-check-tylen-exp exp ctx allow-len tp-set)))))
@@ -1236,8 +1208,8 @@
 (def xan-resolve-ret-type-expr-in (ty tmap norm-amap tp-set ep-set ctx allow-len)
   (if (not (xan-type-expr-p ty tmap tp-set ep-set t))
     (cons nil (cat "Invalid return type in " ctx ": " (str ty)))
-    (xan-let-ok ((_rf (xan-t12-check-refine-pos-in ty tmap norm-amap tp-set ctx allow-len))
-                 (exp (xan-t12-expand-type ty tmap norm-amap tp-set allow-len)))
+    (xan-let-ok ((_rf (xan-t12-check-refine-pos ty norm-amap ctx allow-len))
+                 (exp (xan-expand-type ty norm-amap tp-set)))
       (if (not (xan-type-expr-expanded-p exp tmap tp-set ep-set t))
         (cons nil (cat "Invalid expanded return type in " ctx ": " (str exp)))
         (xan-check-tylen-exp exp ctx allow-len tp-set)))))
@@ -1669,8 +1641,8 @@
                        (if (not (null (at cinfo 1)))
                          (cons nil (at cinfo 1))
                          (xan-let-ok ((vlr (xan-t12-vlen-sig-facts pnames ptypes ret-ty tps (str nm)))
-                                      (rfp (xan-t12-refine-param-facts-in ps norm-amap tp-set (str nm) nil))
-                                      (rfr (xan-t12-refine-ret-ens-in raw-ret-ty norm-amap tp-set (str nm))))
+                                      (rfp (xan-t12-refine-param-facts ps norm-amap (str nm) nil))
+                                      (rfr (xan-t12-refine-ret-ens raw-ret-ty norm-amap (str nm))))
                            (let* ((rest2 (if has-cap (cdr rest1) rest1))
                                 (pure-p (eq (at cinfo 0) 'pure))
                                 (lreqs (if pure-p (xan-append-fast (xan-t12-implicit-param-facts pnames ptypes)

@@ -8459,6 +8459,26 @@ function xavAirNegGroup38(): readonly unknown[] {
       [1n, 4n, 5n],
       [19n, 5n],
       [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r16-ror64-count-64",
+      "xfn_r16r_675",
+      0n,
+      true,
+      [0n, "xfn_r16r_675"],
+      [1n, 0n, 7n],
+      [183n, 0n, 64n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r16-win64-probe-op182",
+      "xfn_r16r_676",
+      0n,
+      true,
+      [0n, "xfn_r16r_676"],
+      [1n, 0n, 7n],
+      [182n, 0n, 33n],
+      [21n]
     )
   ];
 }

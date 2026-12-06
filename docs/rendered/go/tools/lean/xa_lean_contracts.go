@@ -400,20 +400,11 @@ func xalContractCallArgs(args any, paramKinds any, vt any, tsigs any, tenv any, 
 	} else if ((args == nil) || (paramKinds == nil)) {
 		return alCons(nil, nil)
 	} else {
-		storage := alHead(paramKinds)
-		base := xalT14ValueKind(storage)
-		r := xalContractTerm(alHead(args), vt, tsigs, tenv, base)
-		if ((r == nil) || (!(alTruthy(xalKindBoundaryOkP(alHead(r), base, true))))) {
+		r := xalContractTerm(alHead(args), vt, tsigs, tenv, alHead(paramKinds))
+		if ((r == nil) || (!(alTruthy(xalKindBoundaryOkP(alHead(r), alHead(paramKinds), true))))) {
 			return alCons(nil, nil)
 		} else {
-			return xalContractCallArgs(
-				alTail(args),
-				alTail(paramKinds),
-				vt,
-				tsigs,
-				tenv,
-				alCons(xalT14Pack(storage, alTail(r)), acc),
-			)
+			return xalContractCallArgs(alTail(args), alTail(paramKinds), vt, tsigs, tenv, alCons(alTail(r), acc))
 		}
 	}
 }

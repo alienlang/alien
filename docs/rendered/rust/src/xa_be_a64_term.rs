@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2866,9 +2866,25 @@ pub fn xa_be_a64_emit_fused_mul_addsub(m: Val, ctx: Val, st: Val) -> Val {
     xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
 }
 
-/// Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
+/// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
+/// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
 fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st: Val, ins: Val, op0: Val, c0: Val) -> Val {
+    let rot = if ((c0 == 108) && (op0.len() > 2) && (al_at(op0, 2) == 115)) {
+        xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st)
+    } else {
+        None
+    };
+    if rot.is_none() {
+        xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0)
+    } else {
+        xa_be_a64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
+    }
+}
+
+/// Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
+// local
+fn xa_be_a64_lower_blk_insts_fuse(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st: Val, ins: Val, op0: Val, c0: Val) -> Val {
     if (i >= n) {
         st
     } else if (al_wrap((i + 1)) < n) {
@@ -3013,6 +3029,35 @@ pub fn xa_be_a64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         let op0 = xa_be_a64_op_str(xa_air_inst_op(ins));
         let c0 = (if (op0.len() > 0) { al_at(op0, 0) } else { 0 });
         xa_be_a64_lower_blk_insts_op(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0)
+    }
+}
+
+/// Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
+/// one `ror xd, xn, #(64-k)` (EXTR) from x's register into the destination's (x16 when spilled). Returns the new
+/// state, or nil. Writing d two instructions early is safe: only x and the dead halves end their lives in the window.
+pub fn xa_be_a64_try_rotate(insts: Val, i: Val, n: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
+    let m = xa_air_rotl_match(insts, i, n, xa_air_fn_valtbl(air_fn));
+    if (m.is_none() ||
+        (!(xa_be_a64_use_cnt_get(al_at(ctx, 8), nth(3, m)) == 1)) ||
+        (!(xa_be_a64_use_cnt_get(al_at(ctx, 8), nth(4, m)) == 1))) {
+        None
+    } else {
+        let loc_map = al_at(ctx, 2);
+        let vmap = al_at(ctx, 3);
+        let fr = al_at(ctx, 4);
+        let d_xloc = xa_be_a64_vreg_loc(nth(2, m), loc_map, vmap, fr);
+        let dg = xa_be_a64_op_gpr_id(d_xloc);
+        let rd = (if (dg >= 0) { dg } else { 16 });
+        let xg = xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(head(m), loc_map, vmap, fr));
+        let rn = (if (xg >= 0) { xg } else { rd });
+        let st1 = if (xg >= 0) {
+            st
+        } else {
+            xa_be_a64_load_op_gpr(vec![sym("var"), head(m)], rd, loc_map, vmap, fr, None, al_at(ctx, 1), st)
+        };
+        let __th_1 = st1;
+        let __th_2 = xa_be_a64_emit(vec![sym("ror-i64"), rd, rn, al_wrap((64 - nth(1, m)))], __th_1);
+        xa_be_a64_store_gpr(d_xloc, rd, __th_2)
     }
 }
 
@@ -3429,6 +3474,16 @@ pub fn xa_be_a64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
                 errs
             } else {
                 cons(concat("invalid ror-i32 operand at #", idx.to_string()), errs)
+            }
+        } else if __xar_case_k == sym("ror-i64") {
+            if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&
+                al_truthy(&(xa_be_a64_chk_reg31_p(nth(2, ins)))) &&
+                al_truthy(&(xa_be_a64_chk_fx_p(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 63)) {
+                errs
+            } else {
+                cons(concat("invalid ror-i64 operand at #", idx.to_string()), errs)
             }
         } else if __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") {
             if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&

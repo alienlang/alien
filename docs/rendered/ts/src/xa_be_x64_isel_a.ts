@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3095,6 +3095,49 @@ export function xaBeX64EmitCallClo(dsts: unknown, args: unknown, locMap: unknown
 }
 
 /**
+ * Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
+ * (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
+ * only clean TC slots and clobbers r10 and RFLAGS.
+ */
+// local
+function xaBeX64EmitNurseryWin(ro: unknown, lmiss: unknown, lastCc: unknown, lastLbl: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([70n, 10n, 16n], __th_1);
+  const __th_3 = xaBeX64Emit([22n, ro, 10n], __th_2);
+  const __th_4 = xaBeX64Emit([5n, "b", lmiss], __th_3);
+  const __th_5 = xaBeX64Emit([70n, 10n, 65488n], __th_4);
+  const __th_6 = xaBeX64Emit([22n, ro, 10n], __th_5);
+  const __th_7 = xaBeX64Emit([5n, "b", lmiss], __th_6);
+  const __th_8 = xaBeX64Emit([22n, ro, 13n], __th_7);
+  return xaBeX64Emit([5n, lastCc, lastLbl], __th_8);
+}
+
+/**
+ * Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
+ * (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
+ * through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+ */
+// local
+function xaBeX64EmitOldWin(ro: unknown, lno: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([70n, 10n, 65488n], __th_1);
+  const __th_3 = xaBeX64Emit([28n, 10n, 10n], __th_2);
+  const __th_4 = xaBeX64Emit([5n, "ne", lno], __th_3);
+  const __th_5 = xaBeX64Emit([70n, 10n, 65496n], __th_4);
+  const __th_6 = xaBeX64Emit([28n, 10n, 10n], __th_5);
+  const __th_7 = xaBeX64Emit([5n, "ne", lno], __th_6);
+  const __th_8 = xaBeX64Emit([70n, 10n, 320n], __th_7);
+  const __th_9 = xaBeX64Emit([28n, 10n, 10n], __th_8);
+  const __th_10 = xaBeX64Emit([5n, "ne", lno], __th_9);
+  const __th_11 = xaBeX64Emit([70n, 10n, 40n], __th_10);
+  const __th_12 = xaBeX64Emit([22n, ro, 10n], __th_11);
+  const __th_13 = xaBeX64Emit([5n, "b", lno], __th_12);
+  const __th_14 = xaBeX64Emit([70n, 10n, 56n], __th_13);
+  const __th_15 = xaBeX64Emit([22n, ro, 10n], __th_14);
+  return xaBeX64Emit([5n, "ae", lno], __th_15);
+}
+
+/**
  * Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
  * Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
  * `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
@@ -3112,20 +3155,13 @@ function xaBeX64EmitInNursery(d0: unknown, opObj: unknown, locMap: unknown, vmap
   const ldn = head(ldnR);
   const __th_1 = tail(ldnR);
   const __th_2 = xaBeX64LoadOpGpr(opObj, 11n, locMap, vmap, fr, null, dataMap, __th_1);
-  const __th_3 = xaBeX64Emit([70n, 10n, 16n], __th_2);
-  const __th_4 = xaBeX64Emit([22n, 11n, 10n], __th_3);
-  const __th_5 = xaBeX64Emit([5n, "b", lno], __th_4);
-  const __th_6 = xaBeX64Emit([70n, 10n, 65488n], __th_5);
-  const __th_7 = xaBeX64Emit([22n, 11n, 10n], __th_6);
-  const __th_8 = xaBeX64Emit([5n, "b", lno], __th_7);
-  const __th_9 = xaBeX64Emit([22n, 11n, 13n], __th_8);
-  const __th_10 = xaBeX64Emit([5n, "ae", lno], __th_9);
-  const __th_11 = xaBeX64Emit([4n, rd, 1n], __th_10);
-  const __th_12 = xaBeX64Emit([7n, ldn], __th_11);
-  const __th_13 = xaBeX64Emit([0n, lno], __th_12);
-  const __th_14 = xaBeX64Emit([4n, rd, 0n], __th_13);
-  const __th_15 = xaBeX64Emit([0n, ldn], __th_14);
-  return xaBeX64StoreGpr(dloc, rd, __th_15);
+  const __th_3 = xaBeX64EmitNurseryWin(11n, lno, "ae", lno, __th_2);
+  const __th_4 = xaBeX64Emit([4n, rd, 1n], __th_3);
+  const __th_5 = xaBeX64Emit([7n, ldn], __th_4);
+  const __th_6 = xaBeX64Emit([0n, lno], __th_5);
+  const __th_7 = xaBeX64Emit([4n, rd, 0n], __th_6);
+  const __th_8 = xaBeX64Emit([0n, ldn], __th_7);
+  return xaBeX64StoreGpr(dloc, rd, __th_8);
 }
 
 /**
@@ -3146,38 +3182,52 @@ function xaBeX64EmitVecWritable(d0: unknown, opObj: unknown, locMap: unknown, vm
   const ldn = head(ldnR);
   const __th_1 = tail(ldnR);
   const __th_2 = xaBeX64LoadOpGpr(opObj, 11n, locMap, vmap, fr, null, dataMap, __th_1);
-  const __th_3 = xaBeX64Emit([70n, 10n, 16n], __th_2);
-  const __th_4 = xaBeX64Emit([22n, 11n, 10n], __th_3);
-  const __th_5 = xaBeX64Emit([5n, "b", lold], __th_4);
-  const __th_6 = xaBeX64Emit([70n, 10n, 65488n], __th_5);
-  const __th_7 = xaBeX64Emit([22n, 11n, 10n], __th_6);
-  const __th_8 = xaBeX64Emit([5n, "b", lold], __th_7);
-  const __th_9 = xaBeX64Emit([22n, 11n, 13n], __th_8);
-  const __th_10 = xaBeX64Emit([5n, "ae", lold], __th_9);
-  const __th_11 = xaBeX64Emit([4n, rd, 1n], __th_10);
-  const __th_12 = xaBeX64Emit([7n, ldn], __th_11);
-  const __th_13 = xaBeX64Emit([0n, lold], __th_12);
-  const __th_14 = xaBeX64Emit([70n, 10n, 65488n], __th_13);
-  const __th_15 = xaBeX64Emit([28n, 10n, 10n], __th_14);
-  const __th_16 = xaBeX64Emit([5n, "ne", lno], __th_15);
-  const __th_17 = xaBeX64Emit([70n, 10n, 65496n], __th_16);
-  const __th_18 = xaBeX64Emit([28n, 10n, 10n], __th_17);
-  const __th_19 = xaBeX64Emit([5n, "ne", lno], __th_18);
-  const __th_20 = xaBeX64Emit([70n, 10n, 320n], __th_19);
-  const __th_21 = xaBeX64Emit([28n, 10n, 10n], __th_20);
-  const __th_22 = xaBeX64Emit([5n, "ne", lno], __th_21);
-  const __th_23 = xaBeX64Emit([70n, 10n, 40n], __th_22);
-  const __th_24 = xaBeX64Emit([22n, 11n, 10n], __th_23);
-  const __th_25 = xaBeX64Emit([5n, "b", lno], __th_24);
-  const __th_26 = xaBeX64Emit([70n, 10n, 56n], __th_25);
-  const __th_27 = xaBeX64Emit([22n, 11n, 10n], __th_26);
-  const __th_28 = xaBeX64Emit([5n, "ae", lno], __th_27);
-  const __th_29 = xaBeX64Emit([4n, rd, 1n], __th_28);
-  const __th_30 = xaBeX64Emit([7n, ldn], __th_29);
-  const __th_31 = xaBeX64Emit([0n, lno], __th_30);
-  const __th_32 = xaBeX64Emit([4n, rd, 0n], __th_31);
-  const __th_33 = xaBeX64Emit([0n, ldn], __th_32);
-  return xaBeX64StoreGpr(dloc, rd, __th_33);
+  const __th_3 = xaBeX64EmitNurseryWin(11n, lold, "ae", lold, __th_2);
+  const __th_4 = xaBeX64Emit([4n, rd, 1n], __th_3);
+  const __th_5 = xaBeX64Emit([7n, ldn], __th_4);
+  const __th_6 = xaBeX64Emit([0n, lold], __th_5);
+  const __th_7 = xaBeX64EmitOldWin(11n, lno, __th_6);
+  const __th_8 = xaBeX64Emit([4n, rd, 1n], __th_7);
+  const __th_9 = xaBeX64Emit([7n, ldn], __th_8);
+  const __th_10 = xaBeX64Emit([0n, lno], __th_9);
+  const __th_11 = xaBeX64Emit([4n, rd, 0n], __th_10);
+  const __th_12 = xaBeX64Emit([0n, ldn], __th_11);
+  return xaBeX64StoreGpr(dloc, rd, __th_12);
+}
+
+/**
+ * Branch-fused form of the two probes above (`vw-p`: `rt_w1d_vec_writable`, else `rt_w1d_in_nursery`) for a
+ * `br` on `w != 0`: jumps straight to the writable edge `wlbl` and the miss edge `nlbl` with no 0/1 result, `test` or
+ * `jz`. A nursery hit takes one forward `jb wlbl` over the inline old-space half (which falls through to the writable
+ * edge when `w-fall-p`); the in-nursery probe falls through on a hit instead. Kept inline so a frameless leaf never
+ * needs a cold-section frame bridge. The object address is read from its own GPR when it has one (else loaded into
+ * r11); only r10, r11 and RFLAGS are clobbered.
+ */
+export function xaBeX64EmitWrProbeBr(vwP: unknown, opObj: unknown, wlbl: unknown, nlbl: unknown, wFallP: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const g = (
+    al_eq(xaAirVOpTag(opObj), sym("var"))
+      ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opObj), locMap, vmap, fr))
+      : -1n
+  );
+  const ro = (((g >= 0n) && (!(g === 4n)) && (!(g === 10n))) ? g : 11n);
+  const st0 = ((ro === 11n) ? xaBeX64LoadOpGpr(opObj, 11n, locMap, vmap, fr, null, dataMap, st) : st);
+  const loldR = (al_truthy(vwP) ? xaBeX64NewLbl(".Lvwo_", st0) : cons(nlbl, st0));
+  const lold = head(loldR);
+  const st1 = (
+    al_truthy(vwP)
+      ? (() => {
+        const __th_1 = tail(loldR);
+        const __th_2 = xaBeX64EmitNurseryWin(ro, lold, "b", wlbl, __th_1);
+        const __th_3 = xaBeX64Emit([0n, lold], __th_2);
+        return xaBeX64EmitOldWin(ro, nlbl, __th_3);
+      })()
+      : xaBeX64EmitNurseryWin(ro, nlbl, "ae", nlbl, tail(loldR))
+  );
+  if (al_truthy(wFallP)) {
+    return st1;
+  } else {
+    return xaBeX64Emit([7n, wlbl], st1);
+  }
 }
 
 export function xaBeX64EmitCallRt(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
