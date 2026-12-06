@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 110 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 111 fns, 0 structs | 57 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -374,6 +374,19 @@ func xacAirFullProfArgs(opts XacOpts) string {
 	return alCat("(", xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "no-shake")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "profile")) { return "t " }; return "nil " }(), "t ", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), traceEnc, ")")
 }
 
+// Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
+// local
+func xacA64LseFlag(opts XacOpts) any {
+	v := alGet(opts, "a64-lse")
+	if alEqual(v, "on") {
+		return "--a64-lse"
+	} else if alEqual(v, "off") {
+		return "--no-a64-lse"
+	} else {
+		return nil
+	}
+}
+
 // Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 // the `*-full-prof` entry with the flag argument list.
 // !caps: !exec
@@ -402,7 +415,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		inFlags := xacInputFlags(opts)
 		gcszS := alGet(opts, "gc-size")
 		tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--out-elf", binPath, "--gc-size", gcszS} }; return []any{"--out-elf", binPath} }()
-		tail := func() any {
+		tail1 := func() any {
 			if alTruthy(alGet(opts, "no-typecheck")) {
 				return append(tail0, []any{"--no-typecheck"})
 			} else if alTruthy(alGet(opts, "strict-types")) {
@@ -411,6 +424,8 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 				return tail0
 			}
 		}()
+		lseF := func() any { if alTruthy(isA64) { return xacA64LseFlag(opts) }; return nil }()
+		tail := func() any { if (!(lseF == nil)) { return append(tail1, []any{"--", lseF}) }; return tail1 }()
 		cmd := func() any {
 			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 				coop := alGet(opts, "acr-coop")
@@ -737,7 +752,9 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
 	r2b := xacPushOptKv(r2a, "--emit-header", alGet(opts, "emit-header"))
 	r2c := xacPushOptKv(r2b, "--emit-modulemap", alGet(opts, "emit-modulemap"))
-	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2c)
+	lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
+	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2c) }; return r2c }()
+	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2d)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))
 	return reverse(r4)
 }
@@ -785,8 +802,10 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 	}()
 	r9 := alCons(func() any { if alTruthy(alGet(opts, "no-shake")) { return "--no-shake" }; return "--shake" }(), r8)
 	r10 := xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts"))
+	lseF := xacA64LseFlag(opts)
+	r10a := func() any { if (!(lseF == nil)) { return alCons(lseF, r10) }; return r10 }()
 	man := alGet(opts, "manifest")
-	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10, "--aln-manifest", man) }; return xacPushOptKv(r10, "--file", alGet(opts, "file")) }()
+	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10a, "--aln-manifest", man) }; return xacPushOptKv(r10a, "--file", alGet(opts, "file")) }()
 	return reverse(r11)
 }
 

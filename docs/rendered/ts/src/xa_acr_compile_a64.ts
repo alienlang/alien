@@ -1341,8 +1341,8 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const initIr = tail(ipr);
       const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
       const trampIr = xaAppendFast(xaObjA64RtTramps(pthreadP, (al_truthy(libP1) ? libP1 : hasFfi)), tail(pswap));
-      const expIr = xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, null);
-      const cbIr = xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap);
+      const expIr = xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null);
+      const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b));
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
       const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
       const entryIr = (al_truthy(libP1) ? xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));

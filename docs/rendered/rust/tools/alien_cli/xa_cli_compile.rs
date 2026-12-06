@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 110 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 111 fns, 0 structs | 57 effectful]
 // effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -263,6 +263,19 @@ pub fn xac_air_full_prof_args(opts: XacOpts) -> String {
     concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(&(opts.get("no-shake"))) { "nil " } else { "t " }), (if al_truthy(&(opts.get("profile"))) { "t " } else { "nil " }), "t ", (if al_truthy(&(opts.get("o2"))) { "t " } else { "nil " }), (if al_truthy(&(opts.get("check-contracts"))) { "t " } else { "nil " }), trace_enc, ")")
 }
 
+/// Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
+// local
+fn xac_a64_lse_flag(opts: XacOpts) -> Val {
+    let v = opts.get("a64-lse");
+    if (v == "on") {
+        "--a64-lse"
+    } else if (v == "off") {
+        "--no-a64-lse"
+    } else {
+        None
+    }
+}
+
 /// Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 /// the `*-full-prof` entry with the flag argument list.
 // !caps: !exec
@@ -291,7 +304,9 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         } else {
             vec!["--out-elf", bin_path]
         };
-        let tail_2 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
+        let tail1 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
+        let lse_f = (if al_truthy(&(is_a64)) { xac_a64_lse_flag(opts) } else { None });
+        let tail_2 = (if (!lse_f.is_none()) { append(tail1, vec!["--", lse_f]) } else { tail1 });
         let cmd = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
             let coop = opts.get("acr-coop");
             let o2 = opts.get("o2");
@@ -639,7 +654,9 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
     let r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"));
     let r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
-    let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2c);
+    let lse_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
+    let r2d = (if (!lse_f.is_none()) { cons(lse_f, r2c) } else { r2c });
+    let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2d);
     let r4 = xac_push_opt_kv(r3, "--file", opts.get("file"));
     reverse(r4)
 }
@@ -679,11 +696,13 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     let r8 = (if al_truthy(&(opts.get("no-typecheck"))) { cons("--no-typecheck", r7) } else { (if al_truthy(&(opts.get("strict-types"))) { cons("--strict-types", r7) } else { r7 }) });
     let r9 = cons((if al_truthy(&(opts.get("no-shake"))) { "--no-shake" } else { "--shake" }), r8);
     let r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"));
+    let lse_f = xac_a64_lse_flag(opts);
+    let r10a = (if (!lse_f.is_none()) { cons(lse_f, r10) } else { r10 });
     let man = opts.get("manifest");
     let r11 = if (!man.is_none()) {
-        xac_push_opt_kv(r10, "--aln-manifest", man)
+        xac_push_opt_kv(r10a, "--aln-manifest", man)
     } else {
-        xac_push_opt_kv(r10, "--file", opts.get("file"))
+        xac_push_opt_kv(r10a, "--file", opts.get("file"))
     };
     reverse(r11)
 }

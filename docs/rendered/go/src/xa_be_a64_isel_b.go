@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 88 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -58,6 +58,7 @@ func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { r
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -958,9 +959,42 @@ func xaBeA64EmitFcmp(dstXloc any, args any, valtbl any, locMap any, vmap any, fr
 	return xaBeA64StoreGpr(dstXloc, rD, s1)
 }
 
-// Return `mt-opts` with slot 6 (`a64-lse-p`) set when `lse-p` is non-nil; otherwise return `mo` unchanged.
-func xaBeA64MtOptsWithLse(mo any, lseP any) any {
-	if (lseP == nil) {
+// Parse leading decimal digits from `s` starting at `i` until `.` or end of string.
+// local
+func xaBeA64ParseMajorLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xaBeA64ParseMajorLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+		} else {
+			return acc
+		}
+	}
+}
+
+// Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+// local
+func xaBeA64MinosMajor(v any) any {
+	if (v == nil) {
+		return 17
+	} else if numberp(v) {
+		if (v > 0) {
+			return alShr(v, 16)
+		} else {
+			return 17
+		}
+	} else if (stringp(v) && (alLen(v) > 0)) {
+		return xaBeA64ParseMajorLoop(v, 0, alLen(v), 0)
+	} else {
+		return 17
+	}
+}
+
+// Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged.
+func xaBeA64MtOptsWithLse(mo any, lseMode any) any {
+	if (lseMode == nil) {
 		return mo
 	} else {
 		return []any{
@@ -970,57 +1004,71 @@ func xaBeA64MtOptsWithLse(mo any, lseP any) any {
 			func() any { if pairp(mo) { return xaNthSafe(3, mo) }; return "" }(),
 			func() any { if pairp(mo) { return xaNthSafe(4, mo) }; return 0 }(),
 			func() any { if pairp(mo) { return xaNthSafe(5, mo) }; return 0 }(),
-			true,
+			func() any { if alEq(lseMode, alSym("off")) { return alSym("off") }; return alSym("on") }(),
 		}
 	}
 }
 
-// Return `cmod` with ARMv8.1-A LSE atomics enabled in `mt-opts` slot 6 when `lse-p` is non-nil.
-func xaBeA64CmodWithLse(cmod any, lseP any) any {
-	if ((lseP == nil) || (cmod == nil)) {
+// Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
+func xaBeA64CmodWithLse(cmod any, lseMode any) any {
+	if ((lseMode == nil) || (cmod == nil)) {
 		return cmod
 	} else {
 		cf := xaCmodCflags(cmod)
-		mo1 := xaBeA64MtOptsWithLse(xaCmodMtOpts(cmod), true)
+		mo1 := xaBeA64MtOptsWithLse(xaCmodMtOpts(cmod), lseMode)
 		return xaCmodSetCflags(cmod, xaCflagsWithMt(cf, mo1))
 	}
 }
 
-// Return true when `cmod` should emit ARMv8.1-A LSE atomics (Apple Silicon targets or explicit `--a64-lse`).
+// Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
+// Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
 func xaBeA64UseLseP(cmod any) any {
 	if (cmod == nil) {
 		return nil
 	} else {
 		mo := xaCmodMtOpts(cmod)
-		return alOr(
-			(pairp(mo) && (!(xaNthSafe(6, mo) == nil))),
-			func() any {
-				return func() any {
-					td := xaCmodTargetDesc(cmod)
-					return alAnd((!(td == nil)), func() any { return xaTgtAppleP(td) })
-				}()
-			},
-		)
-	}
-}
-
-// Scan argv tail for `--a64-lse` after `--` (so native runtime flag validation never rejects it).
-func xaBeA64CliLseAfterDdP(argv any, seenDd any) any {
-	if (!pairp(argv)) {
-		return nil
-	} else {
-		a := alHead(argv)
-		if (alTruthy(seenDd) && alEqual(a, "--a64-lse")) {
+		mode := func() any { if pairp(mo) { return xaNthSafe(6, mo) }; return nil }()
+		if alEq(mode, alSym("off")) {
+			return nil
+		} else if (!(mode == nil)) {
 			return true
-		} else if alEqual(a, "--") {
-			return xaBeA64CliLseAfterDdP(alTail(argv), true)
 		} else {
-			return xaBeA64CliLseAfterDdP(alTail(argv), seenDd)
+			td := xaCmodTargetDesc(cmod)
+			if (td == nil) {
+				return nil
+			} else {
+				os := xaTgtOs(td)
+				if (alEqual(os, "darwin") || alEqual(os, "ios-sim")) {
+					return true
+				} else if alEqual(os, "ios") {
+					return (xaBeA64MinosMajor(func() any { if pairp(mo) { return xaNthSafe(4, mo) }; return nil }()) >= 16)
+				} else {
+					return nil
+				}
+			}
 		}
 	}
 }
 
-// Return true when `--a64-lse` (after `--`) is present in the compiler process argv (Stage-0 safe).
+// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+func xaBeA64CliLseAfterDdP(argv any, seenDd any, mode any) any {
+	if (!pairp(argv)) {
+		return mode
+	} else {
+		a := alHead(argv)
+		if (alTruthy(seenDd) && alEqual(a, "--a64-lse")) {
+			return xaBeA64CliLseAfterDdP(alTail(argv), true, alSym("on"))
+		} else if (alTruthy(seenDd) && alEqual(a, "--no-a64-lse")) {
+			return xaBeA64CliLseAfterDdP(alTail(argv), true, alSym("off"))
+		} else if alEqual(a, "--") {
+			return xaBeA64CliLseAfterDdP(alTail(argv), true, mode)
+		} else {
+			return xaBeA64CliLseAfterDdP(alTail(argv), seenDd, mode)
+		}
+	}
+}
+
+// Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 // !caps: (!io !try)
 func xaBeA64CliLseP() any {
 	r := xaTry(
@@ -1029,7 +1077,7 @@ func xaBeA64CliLseP() any {
 		},
 	)
 	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
-		return xaBeA64CliLseAfterDdP(alTail(alVecRef(r, 1)), nil)
+		return xaBeA64CliLseAfterDdP(alTail(alVecRef(r, 1)), nil, nil)
 	} else {
 		return nil
 	}

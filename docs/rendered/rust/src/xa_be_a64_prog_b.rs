@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 117 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 120 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1996,9 +1996,9 @@ pub fn xa_be_a64_tramp_clear_err_onto(lib_p: Val, lse_p: Val, done: Val, retry: 
     }
 }
 
-/// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
-/// Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
-pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val) -> Val {
+/// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
+/// with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
+pub fn xa_be_a64_emit_c_tramp_core_lse(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val, lse_p: Val) -> Val {
     let m = xa_list_len(params);
     let cls_list = xa_be_a64_classify_args(params, tgt_desc, 0);
     let gc_bytes = xa_be_a64_align_up(al_wrap((al_wrap((m + 3)) * 8)), 16);
@@ -2041,7 +2041,7 @@ pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_t
     let a7 = {
         let __th_1 = a6;
         let __th_2 = xa_be_a64_tramp_save_tc_loop(tc_specs, base, __th_1);
-        let __th_3 = xa_be_a64_tramp_clear_err_onto(lib_p, (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None }), concat(".Ltramp_clre_", c_sym), concat(".Ltramp_retre_", c_sym), __th_2);
+        let __th_3 = xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, concat(".Ltramp_clre_", c_sym), concat(".Ltramp_retre_", c_sym), __th_2);
         let __th_4 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_3);
         let __th_5 = cons(vec![sym("add-i"), 16, 16, 1], __th_4);
         xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_5)
@@ -2106,7 +2106,7 @@ pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_t
         let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_1);
         let __th_3 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
         let __th_4 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_3);
-        let __th_5 = xa_be_a64_tramp_clear_err_onto(lib_p, (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None }), concat(".Ltramp_clrx_", c_sym), concat(".Ltramp_retrx_", c_sym), __th_4);
+        let __th_5 = xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, concat(".Ltramp_clrx_", c_sym), concat(".Ltramp_retrx_", c_sym), __th_4);
         let __th_6 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_5);
         let __th_7 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_6);
         let __th_8 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_7);
@@ -2975,8 +2975,17 @@ pub fn xa_be_a64_leaf_selftest() -> Val {
     concat("OK ", (al_wrap((nm + na))).to_string())
 }
 
-/// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
-pub fn xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, tgt_desc: Val, alien_fn_lbl: Val, lib_p: Val) -> Val {
+/// Emit an AArch64 C-ABI entry trampoline using target-default LSE (Darwin/iOS-sim on, else LL/SC).
+pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val) -> Val {
+    let lse_p = (
+        (!tgt_desc.is_none()) &&
+        ((xa_tgt_os(tgt_desc) == "darwin") || (xa_tgt_os(tgt_desc) == "ios-sim"))
+    );
+    xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p)
+}
+
+/// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+pub fn xa_be_a64_emit_export_c_tramp_lbl_opts_lse(export_decl: Val, lib_pfx: Val, tgt_desc: Val, alien_fn_lbl: Val, lib_p: Val, lse_p: Val) -> Val {
     let c_sym = xa_ffi_exp_c_sym(export_decl);
     let alien_fn = if stringp(alien_fn_lbl) {
         alien_fn_lbl
@@ -2985,7 +2994,16 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, tg
     };
     let params = xa_ffi_exp_params(export_decl);
     let ret_ty = xa_ffi_exp_ret(export_decl);
-    xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc)
+    xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p)
+}
+
+/// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
+pub fn xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, tgt_desc: Val, alien_fn_lbl: Val, lib_p: Val) -> Val {
+    let lse_p = (
+        (!tgt_desc.is_none()) &&
+        ((xa_tgt_os(tgt_desc) == "darwin") || (xa_tgt_os(tgt_desc) == "ios-sim"))
+    );
+    xa_be_a64_emit_export_c_tramp_lbl_opts_lse(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p, lse_p)
 }
 
 /// Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode).
@@ -2994,7 +3012,7 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, tgt_des
 }
 
 /// Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
-pub fn xa_be_a64_emit_callback_tramps_loop(cbs: Val, lib_p: Val, tgt_desc: Val, fn_lbl_map: Val, acc: Val) -> Val {
+pub fn xa_be_a64_emit_callback_tramps_loop(cbs: Val, lib_p: Val, tgt_desc: Val, fn_lbl_map: Val, lse_p: Val, acc: Val) -> Val {
     if cbs.is_none() {
         reverse(acc)
     } else {
@@ -3006,14 +3024,23 @@ pub fn xa_be_a64_emit_callback_tramps_loop(cbs: Val, lib_p: Val, tgt_desc: Val, 
         let k = string_downcase(afn.to_string());
         let hit = (if fn_lbl_map.is_none() { None } else { xa_sb_get(k, fn_lbl_map) });
         let flbl = (if hit.is_none() { xa_be_a64_fn_lbl(k, fn_lbl_map) } else { head(tail(hit)) });
-        let tir = xa_be_a64_emit_c_tramp_core(cb_lbl, flbl, params, ret_ty, lib_p, tgt_desc);
-        xa_be_a64_emit_callback_tramps_loop(tail(cbs), lib_p, tgt_desc, fn_lbl_map, xa_rev_prepend(tir, acc))
+        let tir = xa_be_a64_emit_c_tramp_core_lse(cb_lbl, flbl, params, ret_ty, lib_p, tgt_desc, lse_p);
+        xa_be_a64_emit_callback_tramps_loop(tail(cbs), lib_p, tgt_desc, fn_lbl_map, lse_p, xa_rev_prepend(tir, acc))
     }
+}
+
+/// Emit AArch64 static internal-linkage C-ABI callback trampolines with explicit LSE toggle.
+pub fn xa_be_a64_emit_callback_tramps_lse(cbs: Val, lib_p: Val, tgt_desc: Val, fn_lbl_map: Val, lse_p: Val) -> Val {
+    xa_be_a64_emit_callback_tramps_loop(cbs, lib_p, tgt_desc, fn_lbl_map, lse_p, None)
 }
 
 /// Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
 pub fn xa_be_a64_emit_callback_tramps(cbs: Val, lib_p: Val, tgt_desc: Val, fn_lbl_map: Val) -> Val {
-    xa_be_a64_emit_callback_tramps_loop(cbs, lib_p, tgt_desc, fn_lbl_map, None)
+    let lse_p = (
+        (!tgt_desc.is_none()) &&
+        ((xa_tgt_os(tgt_desc) == "darwin") || (xa_tgt_os(tgt_desc) == "ios-sim"))
+    );
+    xa_be_a64_emit_callback_tramps_loop(cbs, lib_p, tgt_desc, fn_lbl_map, lse_p, None)
 }
 
 /// Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.

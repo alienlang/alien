@@ -1559,6 +1559,7 @@ func xavAirOpRows() []any {
 		[]any{"l.fdiv", 2, 2, nil},
 		[]any{"l.fsqrt", 1, 1, nil},
 		[]any{"l.fma", 3, 3, nil},
+		[]any{"l.fmsub", 3, 3, nil},
 		[]any{"l.fcmp", 2, 3, nil},
 		[]any{"l.fence", 0, 1, nil},
 		[]any{"l.fp.get", 0, 0, true},
@@ -2749,7 +2750,8 @@ func xavAirLMiscTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStr
 		alEqual(op, "l.fmul") ||
 		alEqual(op, "l.fdiv") ||
 		alEqual(op, "l.fsqrt") ||
-		alEqual(op, "l.fma")) {
+		alEqual(op, "l.fma") ||
+		alEqual(op, "l.fmsub")) {
 		return alOr(
 			xavAirDst1Err(dsts, "float", op),
 			func() any {

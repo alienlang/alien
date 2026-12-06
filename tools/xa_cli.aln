@@ -718,9 +718,14 @@
        (xac-let-ok-with (e (if (xac-list-contains-p args "--json")
                              (xac-emit-json-err "cli" e 1 t0)
                              (xac-err e)))
-         ((opts0 (xac-host-darwin-result (xac-parse-args-loop args (xac-default-opts))))
-          (_args (xac-validate-args (get opts0 "args"))))
-         (let* ((source-output-err (xac-source-output-conflict-err opts0))
+         ((opts00 (xac-host-darwin-result (xac-parse-args-loop args (xac-default-opts))))
+          (_args (xac-validate-args (get opts00 "args"))))
+         (let* ((lse-env (if (null (get opts00 "a64-lse")) (xac-getenv "ALIEN_A64_LSE") nil))
+                (opts0 (cond
+                         ((equal lse-env "1") (put opts00 "a64-lse" "on"))
+                         ((equal lse-env "0") (put opts00 "a64-lse" "off"))
+                         (t opts00)))
+                (source-output-err (xac-source-output-conflict-err opts0))
                 (pre-err
                  (cond
                    ((get opts0 "help") nil)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1356,6 +1356,13 @@ func xaireF64Fma(a float64, b float64, c float64) float64 {
 // Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
 func xaireF32Fma(a float64, b float64, c float64) float64 {
 	return xaireFmaCore(a, b, c, true)
+}
+
+// Flip the IEEE-754 sign bit of `x` without rounding (exact for signed zeros, subnormals, Infs, and NaNs).
+func xaireF64NegBits(x float64) float64 {
+	u := xaireF64ToBits(x)
+	h := xaireI64Half()
+	return xaireBitsToF64(func() any { if (u >= h) { return (u - h) }; return (u + h) }())
 }
 
 // Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
