@@ -932,24 +932,48 @@
         "static (0 libc)"
         (cat "dynamic (" (str (count-ldd-libs (s/split-lines out) 0)) " libs)")))))
 
-;; Query Python version label ("CPython X.Y.Z...") from python3 --version.
+;; Advance past non-whitespace, non-')' bytes of a '+' build metadata suffix starting at i.
+(def- scan-build-meta-end (src i n)
+  (if (and (fx< i n) (not (ws-p (byte src i))) (not (fx= (byte src i) 41)))
+    (scan-build-meta-end src (fx+ i 1) n)
+    i))
+
+;; Tail-recursively strip '+<suffix>' vendor build metadata tokens from version strings.
+(def- strip-build-meta-loop (src i n seg acc)
+  (cond
+    ((fx>= i n)
+     (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc))))
+    ((and (fx= (byte src i) 43)
+          (fx< (fx+ i 1) n)
+          (not (ws-p (byte src (fx+ i 1))))
+          (not (fx= (byte src (fx+ i 1)) 41)))
+     (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
+           (nxt (scan-build-meta-end src (fx+ i 1) n)))
+       (strip-build-meta-loop src nxt n nxt acc2)))
+    (t (strip-build-meta-loop src (fx+ i 1) n seg acc))))
+
+;; Remove '+meta' and other vendor build metadata suffixes from tool version strings.
+(def- strip-build-meta (ver)
+  (s/trim (strip-build-meta-loop ver 0 (len ver) 0 nil)))
+
+;; Query Python version label ("CPython X.Y.Z") from python3 --version, stripping vendor build suffixes.
 (def query-py-label (py-bin) !exec
   (if (null py-bin)
     ""
     (let* ((r (sh/exec-cmd (list py-bin "--version") ""))
-           (raw (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2)))))
+           (raw (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2))))))
       (cond
         ((not (fx= (at r 0) 0)) "CPython")
         ((s/starts-with raw "Python ") (cat "CPython " (sub raw 7 (len raw))))
         ((fx> (len raw) 0) raw)
         (t "CPython")))))
 
-;; Query raw Node.js version string (e.g. "v24.19.0") from `node --version`.
+;; Query raw Node.js version string (e.g. "v24.19.0") from `node --version`, stripping vendor build suffixes.
 (def query-node-version (node-bin) !exec
   (if (null node-bin)
     ""
     (let* ((r (sh/exec-cmd (list node-bin "--version") ""))
-           (raw (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2)))))
+           (raw (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2))))))
       (if (and (fx= (at r 0) 0) (fx> (len raw) 0)) raw ""))))
 
 ;; Resolve Node.js process.execPath when node-bin is a wrapper script, validating ownership and permissions.
@@ -978,19 +1002,19 @@
           (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout py-bin))
         py-bin))))
 
-;; Query Go version string via `go version`.
+;; Query Go version string via `go version`, stripping vendor build suffixes.
 (def query-go-version (go-bin) !exec
   (if (null go-bin)
     ""
     (let ((r (sh/exec-cmd (list go-bin "version") "")))
-      (if (fx= (at r 0) 0) (s/trim (at r 1)) "go (unknown)"))))
+      (if (fx= (at r 0) 0) (strip-build-meta (s/trim (at r 1))) "go (unknown)"))))
 
-;; Query Erlang/OTP release label ("BEAM OTP NN") using +S 4:4.
+;; Query Erlang/OTP release label ("BEAM OTP NN") using +S 4:4, stripping vendor build suffixes.
 (def query-erl-label (erl-bin) !exec
   (if (null erl-bin)
     "BEAM OTP"
     (let* ((r (sh/exec-cmd (list erl-bin "+S" "4:4" "-noshell" "-eval" "io:format(\"~s\", [erlang:system_info(otp_release)]), halt().") ""))
-           (rel (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+           (rel (if (fx= (at r 0) 0) (strip-build-meta (s/trim (at r 1))) "")))
       (if (fx> (len rel) 0) (cat "BEAM OTP " rel) "BEAM OTP"))))
 
 ;; Run argv (optionally with env-pairs) rem times via sys-time-ns, returning #(ok med-ms min-ms trimmed-stdout err-msg).
