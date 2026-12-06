@@ -116,17 +116,71 @@
                                  (lay/listwindowinfo-jump-seq lw)))
            "reconciler preserves verified endpoint order on the wire")))
 
-;; Run the independent Lean model and fail on missing or placeholder-backed proofs.
+;; Permit only the standard Lean axioms used by the integer proofs.
+(def- standard-axioms? ((axioms (list str))) -> bool
+  (or (null axioms)
+      (and (let ((a (s/trim (car axioms))))
+             (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound")))
+           (standard-axioms? (cdr axioms)))))
+
+;; Keep only names with a complete, admissible #print axioms report.
+(def- audited-name ((line str)) -> str
+  (let* ((name-end (s/index-of line "' "))
+         (prefix "depends on axioms: ["))
+    (if (and (s/starts-with line "'") (> name-end 1))
+      (let ((report (sub line (+ name-end 2) (len line))))
+        (if (or (equal report "does not depend on any axioms")
+                (and (s/starts-with report prefix) (s/ends-with report "]")
+                     (standard-axioms?
+                       (s/split-char (sub report (len prefix) (- (len report) 1)) 44))))
+          (sub line 1 name-end)
+          ""))
+      "")))
+
+;; Consume every diagnostic so an unexpected axiom or warning fails the audit.
+(def- collect-audits ((lines (list str)) (seen (map str bool))) -> (map str bool)
+  (if (null lines)
+    seen
+    (let* ((line (s/trim (car lines)))
+           (name (audited-name line)))
+      (cond
+        ((equal line "") (collect-audits (cdr lines) seen))
+        ((equal name "")
+         (error (cat "Lean theorem audit: unexpected diagnostic: " line)))
+        (t (collect-audits (cdr lines) (put seen name t)))))))
+
+;; Require both agreement lemmas and every public lazy-window safety proof.
+(def- require-mobile-audits ((names (list str)) (seen (map str bool))) -> i64
+  (if (null names)
+    0
+    (let ((name (cat "AlienMobile." (car names))))
+      (check (has seen name) (cat "missing audited theorem: " name))
+      (require-mobile-audits (cdr names) seen))))
+
+;; Cover untrusted axioms and misleading diagnostics without changing the model.
+(def- audit-regressions () -> i64
+  (check (equal (audited-name "'T' depends on axioms: [propext, Classical.choice, Quot.sound]") "T")
+         "standard axioms are permitted")
+  (check (equal (audited-name "'T' does not depend on any axioms") "T") "axiom-free proof is permitted")
+  (check (equal (audited-name "'T' depends on axioms: [propext, Assumed.proof]") "")
+         "nonstandard axiom is rejected")
+  (check (equal (audited-name "'T' depends on axioms: [sorryAx]") "") "sorryAx is rejected")
+  (check (equal (audited-name "warning: 'T' was not audited") "") "a name alone is not a report"))
+
+;; Run the independent Lean model and fail on missing or untrusted proofs.
 (def- lean-check ((lean str)) -> i64 !exec
   (let* ((path (cat (sh/getenv-or "HOME" "") "/.local/bin:" (sh/getenv-or "PATH" "/usr/bin:/bin")))
          (verdict (sh/exec-env (list (cons "PATH" path) (cons "LEAN_NUM_THREADS" "1"))
                     (list lean "lib/exp/mobile/verify_mobile_theorems.lean") ""))
          (out (cat (at verdict 1) (at verdict 2))))
-    (check (and (= (at verdict 0) 0) (not (s/contains out "sorry"))) (cat "Lean theorem audit failed: " out))
-    (check (s/contains out "'AlienMobile.mob_lazy_guard_theorem'") "missing audited guard theorem")
-    (check (s/contains out "'AlienMobile.mob_lazy_vis_le_worst'") "missing audited visibility theorem")
-    (check (s/contains out "'AlienMobile.mob_lazy_success_bounds'") "missing audited window theorem")
-    (check (s/contains out "'AlienMobile.mob_lazy_surface_runway'") "missing audited surface theorem")))
+    (check (= (at verdict 0) 0) (cat "Lean theorem audit failed: " out))
+    ;; Lean may wrap long axiom lists onto indented continuation lines.
+    (let ((seen (collect-audits (s/split-lines (s/replace-all out "\n " " ")) (map))))
+      (require-mobile-audits
+        (list "mob_lazy_max_rows_agrees" "mob_lazy_worst_vis_agrees" "mob_lazy_guard_theorem"
+              "mob_lazy_vis_le_worst" "mob_lazy_success_bounds" "mob_lazy_surface_runway"
+              "mob_lazy_window_runway")
+        seen))))
 
 ;; Stop before spawning subprocesses when a required gate dependency is absent.
 (def- missing-tool ((paths (list str))) -> str !fs-ro
@@ -139,6 +193,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (runtime-checks)
   (window-ast-check)
+  (audit-regressions)
   (let ((missing (missing-tool (list "build/alien" "build/alien-compiler" "build/alien-verify"
                                     "/usr/bin/env" "/bin/sh" "/usr/bin/mktemp" "/bin/chmod" "/bin/rm"))))
     (if (equal missing "")
