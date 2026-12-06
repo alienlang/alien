@@ -30101,10 +30101,14 @@ func xaBeX64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 // error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 // !caps: (!jit !io !try)
 func xaBeX64JitFrontend(forms any) any {
-	uforms := xaExpandUserMacros(forms)
-	mforms := xaPrepFormsWith(
-		uforms,
-		alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+	upm := xaExpandUserMacrosPm(forms, nil, nil)
+	uforms := alHead(upm)
+	mforms := xaModLocalizeGenPrivs(
+		xaPrepFormsWith(
+			uforms,
+			alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+		),
+		alTail(upm),
 	)
 	noTc := xaCliNoTypecheckP()
 	strictTc := xaCliStrictTypesP()
