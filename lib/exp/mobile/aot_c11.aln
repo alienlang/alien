@@ -1748,8 +1748,9 @@
   ;; VTable wrapper functions for fn_init/fn_update/fn_view/fn_render_row/fn_migrate
   ;; ---------------------------------------------------------------------------
 
-  ;; Emit the C wrapper calling a specific entry helper per AmAotVTable signature.
-  (def- emit-vtable-wrappers ((m fe/MirMod) (sym-prefix str)) -> (list str)
+  ;; Emit the C wrapper calling a specific entry helper per AmAotVTable signature; fn_init first reserves the
+  ;; module's n-strs interned literal slots, so registration rejects an over-budget pool like the VM loader.
+  (def- emit-vtable-wrappers ((m fe/MirMod) (sym-prefix str) (n-strs i64)) -> (list str)
     (let* ((e-init (fe/mirmod-entry-init m))
            (e-upd (fe/mirmod-entry-update m))
            (e-view (fe/mirmod-entry-view m))
@@ -1758,8 +1759,12 @@
            (has-mig (not (= e-mig 65535)))
            (has-rrow (not (= e-rrow 65535))))
       (append
+        (cons (cat "static int " sym-prefix "_init(AmExecCtx *ctx, AmVal *out_state) {")
+              (if (= n-strs 0)
+                nil
+                (list (cat "    { int __rc = am_rt_const_str_reserve(ctx, " (cu32 n-strs)
+                           "); if (__rc != AM_OK) return __rc; }"))))
         (list
-          (cat "static int " sym-prefix "_init(AmExecCtx *ctx, AmVal *out_state) {")
           (cat "    return " sym-prefix "_fn_" (d e-init) "(ctx, out_state);")
           "}"
           ""
@@ -1917,7 +1922,7 @@
              (if (> n-strs 65536)
                (AotErr (p/AM-ERR-VERIFY) "AOT string literal pool exceeds AM_BC_MAX_STRS (65536)")
                (let* ((str-decls (emit-const-str-decls pool nil))
-                      (wrappers (emit-vtable-wrappers m sym-prefix))
+                      (wrappers (emit-vtable-wrappers m sym-prefix n-strs))
                       (tail (emit-tail-sections m sym-prefix))
                       (all-lines (append header
                                   (append forward-decls
