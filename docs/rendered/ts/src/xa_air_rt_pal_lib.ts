@@ -749,7 +749,7 @@ function xaAirRtPalLibThreadContexts(): unknown {
         ],
         [
           sym("let"),
-          [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 131072n]]],
+          [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 135168n]]],
           [
             sym("if"),
             [sym("or"), [sym("<="), sym("tab"), 0n], [sym("u>"), sym("tab"), -4096n]],
@@ -808,7 +808,7 @@ function xaAirRtPalLibInitAndRollback(): unknown {
       ],
       [
         sym("let"),
-        [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 131072n]]],
+        [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 135168n]]],
         [
           sym("if"),
           [sym("or"), [sym("<="), sym("tab"), 0n], [sym("u>"), sym("tab"), -4096n]],
@@ -869,7 +869,7 @@ function xaAirRtPalLibInitAndRollback(): unknown {
               [
                 sym("progn"),
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n, 0n],
-                [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072n]
+                [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168n]
               ]
             ]
           ],

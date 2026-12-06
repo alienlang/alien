@@ -719,7 +719,7 @@ xa_air_rt_w2p_lock_part_04() ->
                     [store, i64, pp, 24, head],
                     ['call-void', "rt_rem_slot", ['+', p, 8], ['val->i64', nm]],
                     ['store-rel', i64, ['i64->ptr', slot_a], 0, p],
-                    ['tc-store', 'weak-sym-dirty', ['or', ['tc-load', 'weak-sym-dirty'], 1]],
+                    ['call-void', "rt_w2p_sym_young", bkt],
                     [ret, ['i64->val', ['or', p, 3]]]
                 ]
             ]
@@ -900,7 +900,7 @@ xa_air_rt_w2p_lock_part_05() ->
                             ]
                         ],
                         ['tc-store', 'weak-sym-head', 0],
-                        ['tc-store', 'weak-sym-dirty', 0]
+                        ['call-void', "rt_w2p_sym_young_clear"]
                     ],
                     [
                         'let',

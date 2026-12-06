@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 43 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1719,7 +1719,7 @@ function xaAirRtW2pSymTailPart02() {
           [sym("store"), sym("i64"), sym("pp"), 24n, sym("head")],
           [sym("call-void"), "rt_rem_slot", [sym("+"), sym("p"), 8n], [sym("val->i64"), sym("nm")]],
           [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("slot_a")], 0n, sym("p")],
-          [sym("tc-store"), sym("weak-sym-dirty"), [sym("or"), [sym("tc-load"), sym("weak-sym-dirty")], 1n]],
+          [sym("call-void"), "rt_w2p_sym_young", sym("bkt")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 3n]]]
         ]
       ]
@@ -4803,6 +4803,243 @@ function xaAirRtW2pActorRoutines() {
 }
 
 /**
+ * Returns the young-symbol sweep routines: interning a nursery symbol marks its bucket in a bitmap that follows the
+ * symbol table, so a single-core minor collection sweeps only the marked buckets instead of all 16384 chains.
+ */
+function xaAirRtW2pSymSweepRoutines() {
+  return [
+    [
+      sym("routine"),
+      "rt_w2p_sym_young",
+      [[sym("bkt"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [
+            sym("wa"),
+            sym("i64"),
+            [
+              sym("+"),
+              [
+                sym("+"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n],
+                131072n
+              ],
+              [sym("shl"), [sym("shr"), sym("bkt"), 6n], 3n]
+            ]
+          ]
+        ],
+        [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), sym("wa")],
+          0n,
+          [
+            sym("or"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wa")], 0n],
+            [sym("shl"), 1n, [sym("and"), sym("bkt"), 63n]]
+          ]
+        ],
+        [sym("tc-store"), sym("weak-sym-dirty"), [sym("or"), [sym("tc-load"), sym("weak-sym-dirty")], 1n]]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2p_sym_young_clear",
+      null,
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [sym("tc-store"), sym("weak-sym-dirty"), 0n],
+      [
+        sym("memset"),
+        [
+          sym("i64->ptr"),
+          [
+            sym("+"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n],
+            131072n
+          ]
+        ],
+        [sym("trunc"), sym("i8"), 0n],
+        2048n
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2p_sym_sweep_chain",
+      [
+        [sym("bp"), sym("i64")],
+        [sym("ns"), sym("i64")],
+        [sym("nsz"), sym("i64")],
+        [sym("os"), sym("i64")],
+        [sym("osz"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("scur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bp")], 0n]],
+          [sym("pa"), sym("i64"), sym("bp")],
+          [sym("any_surv"), sym("i64"), 0n]
+        ],
+        [
+          sym("while"),
+          [sym("!="), sym("scur"), 0n],
+          [
+            sym("let"),
+            [
+              [
+                sym("snxt"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("scur"), 24n]], 0n]
+              ]
+            ],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("u<"), [sym("-"), sym("scur"), sym("ns")], sym("nsz")],
+                [sym("u<"), [sym("-"), sym("scur"), sym("os")], sym("osz")]
+              ],
+              [
+                sym("let"),
+                [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("scur")], 0n]]],
+                [
+                  sym("if"),
+                  [sym("!="), [sym("and"), sym("hdr"), 1n], 0n],
+                  [
+                    sym("let"),
+                    [[sym("moved"), sym("i64"), [sym("-"), sym("hdr"), 1n]]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("pa")], 0n, sym("moved")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("moved"), 24n]], 0n, sym("snxt")],
+                    [sym("set!"), sym("pa"), [sym("+"), sym("moved"), 24n]],
+                    [sym("set!"), sym("any_surv"), 1n]
+                  ],
+                  [
+                    sym("let"),
+                    [[sym("wsp"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_weak_swept"]]]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("pa")], 0n, sym("snxt")],
+                    [
+                      sym("store"),
+                      sym("i64"),
+                      sym("wsp"),
+                      0n,
+                      [sym("+"), [sym("load"), sym("i64"), sym("wsp"), 0n], 1n]
+                    ]
+                  ]
+                ]
+              ],
+              [sym("set!"), sym("pa"), [sym("+"), sym("scur"), 24n]]
+            ],
+            [sym("set!"), sym("scur"), sym("snxt")]
+          ]
+        ],
+        [sym("ret"), sym("any_surv")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2p_sym_sweep_table",
+      [
+        [sym("ns"), sym("i64")],
+        [sym("nsz"), sym("i64")],
+        [sym("os"), sym("i64")],
+        [sym("osz"), sym("i64")],
+        [sym("is_maj"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [
+            sym("bkts"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n]
+          ],
+          [sym("bm"), sym("i64"), [sym("+"), sym("bkts"), 131072n]],
+          [sym("keep"), sym("i64"), [sym("if"), [sym("=="), [sym("tc-load"), sym("old-start")], 0n], 1n, 0n]],
+          [sym("any_surv"), sym("i64"), 0n],
+          [sym("w"), sym("i64"), 0n]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("is_maj"), 0n],
+          [
+            sym("progn"),
+            [sym("memset"), [sym("i64->ptr"), sym("bm")], [sym("trunc"), sym("i8"), 0n], 2048n],
+            [sym("ret"), 0n]
+          ]
+        ],
+        [
+          sym("while"),
+          [sym("<"), sym("w"), 256n],
+          [
+            sym("let*"),
+            [
+              [sym("wa"), sym("i64"), [sym("+"), sym("bm"), [sym("shl"), sym("w"), 3n]]],
+              [sym("bits"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wa")], 0n]],
+              [sym("left"), sym("i64"), 0n]
+            ],
+            [
+              sym("if"),
+              [sym("!="), sym("bits"), 0n],
+              [
+                sym("progn"),
+                [
+                  sym("while"),
+                  [sym("!="), sym("bits"), 0n],
+                  [
+                    sym("let"),
+                    [[sym("b"), sym("i64"), [sym("ctz"), sym("bits")]]],
+                    [
+                      sym("if"),
+                      [
+                        sym("!="),
+                        [
+                          sym("call"),
+                          "rt_w2p_sym_sweep_chain",
+                          [sym("+"), sym("bkts"), [sym("shl"), [sym("+"), [sym("shl"), sym("w"), 6n], sym("b")], 3n]],
+                          sym("ns"),
+                          sym("nsz"),
+                          sym("os"),
+                          sym("osz")
+                        ],
+                        0n
+                      ],
+                      [
+                        sym("progn"),
+                        [sym("set!"), sym("any_surv"), 1n],
+                        [
+                          sym("if"),
+                          [sym("!="), sym("keep"), 0n],
+                          [sym("set!"), sym("left"), [sym("or"), sym("left"), [sym("shl"), 1n, sym("b")]]]
+                        ]
+                      ]
+                    ],
+                    [sym("set!"), sym("bits"), [sym("and"), sym("bits"), [sym("-"), sym("bits"), 1n]]]
+                  ]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wa")], 0n, sym("left")]
+              ]
+            ]
+          ],
+          [sym("set!"), sym("w"), [sym("+"), sym("w"), 1n]]
+        ],
+        [sym("ret"), sym("any_surv")]
+      ]
+    ]
+  ];
+}
+
+/**
  * Public export concatenating all Wave 2 Parallel Alien-S v2 routines across the 4 shards
  * in exact template order.
  */
@@ -4814,7 +5051,8 @@ function xaAirRtW2pRoutines() {
     xaAirRtW2pPoolRoutines(),
     xaAirRtW2pActorRoutines(),
     xaAirRtW2pTcpRoutines(),
-    xaAirRtW2pPoolGrowRoutines()
+    xaAirRtW2pPoolGrowRoutines(),
+    xaAirRtW2pSymSweepRoutines()
   ]);
 }
 

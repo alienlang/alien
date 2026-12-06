@@ -4404,6 +4404,7 @@ fn xa_air_rt_w1s_cli_routines_part_06() -> Val {
                         vec![sym("and"), vec![sym("=="), sym("kind"), 1], vec![sym("u>="), sym("start"), sym("end")]],
                         vec![sym("ret"), -1]
                     ],
+                    vec![sym("call-void"), "rt_w1s_helper_reap", 0],
                     vec![
                         sym("let"),
                         vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, 131072, 3, 34, -1, 0]]],
@@ -4647,38 +4648,48 @@ fn xa_air_rt_w1s_cli_routines_part_07() -> Val {
                                 sym("if"),
                                 vec![sym("=="), sym("kind"), 1],
                                 vec![
-                                    sym("while"),
-                                    vec![sym("u<"), sym("p"), sym("end")],
-                                    vec![
-                                        sym("if"),
-                                        vec![
-                                            sym("=="),
-                                            vec![
-                                                sym("load-acq"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_base"]],
-                                                0
-                                            ],
-                                            0
-                                        ],
-                                        vec![sym("break")]
-                                    ],
-                                    vec![
-                                        sym("if"),
-                                        vec![
-                                            sym("and"),
-                                            vec![sym("=="), vec![sym("and"), sym("p"), 1048575], 0],
-                                            vec![sym("!="), vec![sym("sys"), sym("getppid")], sym("ppid")]
-                                        ],
-                                        vec![sym("break")]
-                                    ],
+                                    sym("progn"),
                                     vec![
                                         sym("let-mv"),
-                                        vec![vec![sym("old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                                        vec![vec![sym("old0"), sym("i64")], vec![sym("ok0"), sym("b1")]],
                                         vec![sym("cas"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0, 0, 0],
                                         vec![sym("set!"), sym("n"), vec![sym("+"), sym("n"), 1]]
                                     ],
-                                    vec![sym("set!"), sym("p"), vec![sym("+"), sym("p"), 4096]]
+                                    vec![sym("set!"), sym("p"), vec![sym("+"), vec![sym("and"), sym("p"), -4096], 4096]],
+                                    vec![
+                                        sym("while"),
+                                        vec![sym("u<"), sym("p"), sym("end")],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("=="),
+                                                vec![
+                                                    sym("load-acq"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_base"]],
+                                                    0
+                                                ],
+                                                0
+                                            ],
+                                            vec![sym("break")]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("=="), vec![sym("and"), sym("p"), 1048575], 0],
+                                                vec![sym("!="), vec![sym("sys"), sym("getppid")], sym("ppid")]
+                                            ],
+                                            vec![sym("break")]
+                                        ],
+                                        vec![
+                                            sym("let-mv"),
+                                            vec![vec![sym("old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                                            vec![sym("cas"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0, 0, 0],
+                                            vec![sym("set!"), sym("n"), vec![sym("+"), sym("n"), 1]]
+                                        ],
+                                        vec![sym("set!"), sym("p"), vec![sym("+"), sym("p"), 4096]]
+                                    ]
                                 ]
                             ],
                             vec![
@@ -4790,6 +4801,13 @@ fn xa_air_rt_w1s_cli_routines_part_07() -> Val {
                     vec![sym("ret")]
                 ],
                 vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 176]],
+                    0,
+                    1
+                ],
+                vec![
                     sym("let*"),
                     vec![
                         vec![sym("start"), sym("i64"), vec![sym("+"), sym("base"), 524288]],
@@ -4799,7 +4817,11 @@ fn xa_air_rt_w1s_cli_routines_part_07() -> Val {
                             vec![
                                 sym("+"),
                                 sym("base"),
-                                vec![sym("+"), vec![sym("+"), sym("span"), vec![sym("shr"), sym("span"), 1]], sym("sz")]
+                                vec![
+                                    sym("+"),
+                                    vec![sym("+"), sym("span"), vec![sym("shr"), sym("span"), 1]],
+                                    vec![sym("call"), "rt_w1s_nursery_soft0", sym("sz")]
+                                ]
                             ]
                         ],
                         vec![
@@ -4860,6 +4882,13 @@ fn xa_air_rt_w1s_cli_routines_part_07() -> Val {
                 vec![sym("ret")]
             ],
             vec![
+                sym("store"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 176]],
+                0,
+                1
+            ],
+            vec![
                 sym("let*"),
                 vec![
                     vec![sym("start"), sym("i64"), vec![sym("+"), vec![sym("tc-load"), sym("nursery-start")], 262144]],
@@ -4882,10 +4911,73 @@ fn xa_air_rt_w1s_cli_routines_part_07() -> Val {
     ]
 }
 
-/// Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 2 routines.
+/// Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 3 routines.
 // local
 fn xa_air_rt_w1s_cli_routines_part_08() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_w1s_compile_run_p",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("argc"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_cli_argc"]], 0]
+                    ],
+                    vec![
+                        sym("argv"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_cli_argv"]], 0]
+                    ],
+                    vec![sym("i"), sym("i64"), 1]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("argv"), 0], vec![sym("ret"), 0]],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("i"), sym("argc")],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("a"),
+                                sym("i64"),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("argv"), vec![sym("shl"), sym("i"), 3]]],
+                                    0
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![
+                                    sym("!="),
+                                    vec![sym("call"), "rt_cli_cstr_eq_str", sym("a"), vec![sym("data"), "rt_d_w1s_fl_outelf"]],
+                                    0
+                                ],
+                                vec![
+                                    sym("!="),
+                                    vec![sym("call"), "rt_cli_cstr_eq_str", sym("a"), vec![sym("data"), "rt_d_w1s_fl_outhex"]],
+                                    0
+                                ]
+                            ],
+                            vec![sym("ret"), 1]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
         vec![
             sym("routine"),
             "rt_w1s_exit_detach",
@@ -5180,7 +5272,8 @@ pub fn xa_air_rt_w1s_routines() -> Val {
         xa_air_rt_w1s_unix_routines(),
         xa_air_rt_w1s_proc_routines(),
         xa_air_rt_w1s_lisp_io_routines(),
-        xa_air_rt_w1s_cli_routines()
+        xa_air_rt_w1s_cli_routines(),
+        xa_air_rt_w1s_nursery_routines()
     )
 }
 

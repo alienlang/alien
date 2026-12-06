@@ -1036,7 +1036,17 @@ fn xa_air_rt_w1s_rt_gc_run_path_b_form() -> Val {
                         vec![sym("tc-store"), sym("old-alt-end"), 0]
                     ]
                 ],
-                vec![sym("set!"), sym("ne"), vec![sym("call"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]],
+                vec![
+                    sym("set!"),
+                    sym("ne"),
+                    vec![
+                        sym("call"),
+                        "rt_w1s_nursery_next_end",
+                        sym("ns"),
+                        sym("ne"),
+                        vec![sym("-"), sym("new_ob"), sym("scan_s")]
+                    ]
+                ],
                 vec![sym("tc-store"), sym("nursery-end"), sym("ne")],
                 vec![sym("hp-set"), sym("ns")],
                 vec![sym("hl-set"), sym("ne")],
@@ -4273,9 +4283,25 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_06() -> Val {
                                         sym("i64"),
                                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0]
                                     ],
-                                    vec![sym("bend"), sym("i64"), vec![sym("+"), sym("bkts"), 131072]],
+                                    vec![
+                                        sym("bend"),
+                                        sym("i64"),
+                                        vec![sym("if"), vec![sym("!="), sym("is_maj"), 0], vec![sym("+"), sym("bkts"), 131072], sym("bkts")]
+                                    ],
                                     vec![sym("bp"), sym("i64"), sym("bkts")],
-                                    vec![sym("any_surv"), sym("i64"), 0]
+                                    vec![
+                                        sym("any_surv"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("call"),
+                                            "rt_w2p_sym_sweep_table",
+                                            sym("ns"),
+                                            sym("nsz"),
+                                            sym("os"),
+                                            sym("osz"),
+                                            sym("is_maj")
+                                        ]
+                                    ]
                                 ],
                                 vec![
                                     sym("while"),
@@ -6887,10 +6913,14 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_14() -> Val {
                     sym("nb")
                 ],
                 vec![sym("tc-store"), sym("nursery-start"), sym("nb")],
-                vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("nb"), sym("nsz")]],
+                vec![
+                    sym("tc-store"),
+                    sym("nursery-end"),
+                    vec![sym("call"), "rt_w2s_nursery_soft_init", sym("ns"), sym("nb"), sym("nsz")]
+                ],
                 vec![sym("hp-set"), sym("nb")],
-                vec![sym("hl-set"), vec![sym("+"), sym("nb"), sym("nsz")]],
-                vec![sym("tc-store"), sym("weak-sym-dirty"), 0],
+                vec![sym("hl-set"), vec![sym("tc-load"), sym("nursery-end")]],
+                vec![sym("call-void"), "rt_w2p_sym_young_clear"],
                 vec![sym("ret"), 1]
             ]
         ]
@@ -7367,7 +7397,7 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_15() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("=="), sym("has_heap_sym"), 0],
-                                vec![sym("tc-store"), sym("weak-sym-dirty"), 0]
+                                vec![sym("call-void"), "rt_w2p_sym_young_clear"]
                             ]
                         ]
                     ]

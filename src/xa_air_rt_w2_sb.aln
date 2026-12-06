@@ -1948,6 +1948,80 @@
       (xa-air-rt-w2s-pool-part-02)
       )))
 
+;; Returns the soft main-nursery huge-page routines: the soft young space of a program that stays small keeps 4 KiB
+;; pages instead of faulting a partly used 2 MiB page past the hinted boundary of the main nursery reservation.
+(def xa-air-rt-w2s-nursery-thp-routines ()
+  '(
+    ;; Soft young end for a main nursery restarting at nb in the reservation based at base: nb + soft0
+    ;; (rt_w1s_nursery_soft0), unless that reaches past base + 2 MiB, where rt_w1s_map_nursery's huge-page hint starts.
+    ;; Then the first segment ends at that boundary (rt_w1s_nursery_next_end extends a program that stays small with
+    ;; 4 KiB pages, and one that grows keeps its 2 MiB pages); a segment under 64 KiB instead withdraws the hint on the
+    ;; 2 MiB blocks from nb's next boundary up to the end's, which then keep 4 KiB pages.
+    (routine "rt_w2s_nursery_soft_init" ((base i64) (nb i64) (nsz i64)) -> (i64)
+      (attrs noguard)
+      (let* ((e i64 (+ nb (call "rt_w1s_nursery_soft0" nsz)))
+             (thp i64 (and (+ base 4194303) -2097152)))
+        (if (or (u<= e thp) (u>= e (+ nb nsz)))
+          (ret e))
+        (if (u>= thp (+ nb 65536))
+          (ret thp))
+        (call-void "rt_w2s_thp_advise" (and (+ nb 2097151) -2097152) (and (+ e 2097151) -2097152) 15)
+        (ret e)))
+
+    ;; madvise(advice) on [lo, hi) under rt_w1s_thp_hint's guards (Linux only; never in a Tier-1 sandbox, on an ACR TC
+    ;; or in a --sandbox-worker, whose seccomp filter kills madvise). Errors are ignored.
+    (routine "rt_w2s_thp_advise" ((lo i64) (hi i64) (advice i64)) -> ()
+      (attrs noguard)
+      (impl
+        (linux-kernel
+          (let ((tcb i64 (tc-load base)))
+            (if (and (u< lo hi) (!= (tc-load sandbox) 2)
+                     (== (load i64 (i64->ptr (+ tcb 122888)) 0) 0)
+                     (== (load i64 (i64->ptr (+ tcb 123000)) 0) 0)
+                     (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+              (sys-void madvise lo (- hi lo) advice))))
+        (portable (ret))))
+   ))
+
+;; Returns the static quote image prefault routines that a program's `xa-qs-prefault-ir` / `xa_qs_chk` stubs call.
+(def xa-air-rt-w2s-qs-prefault-routines ()
+  '(
+    ;; Startup prefault for a program with static quote images, first in xa_init_program: unless this is a sandbox
+    ;; worker or ALIEN_NO_PREFAULT=1 is set, a kind-1 helper write-faults the nursery a small init program
+    ;; (rt_w1s_init_code_span 0) first allocates into, [rt_nur_rsv_base + 512 KiB, + soft0 + 1 MiB) capped at the
+    ;; reservation end and 64 MiB, the image pre-COW helper state word at pf is armed (1) for rt_w2s_qs_pf_kick, and
+    ;; TC+176 marks the program so its nursery growth is prefaulted too (rt_w1s_nursery_grow_pf). A compile run, which
+    ;; reads its images at once, starts pre-COWing the image range [lo, hi) now, ahead of the init program.
+    (routine "rt_w2s_qs_prefault" ((pf i64) (lo i64) (hi i64)) -> ()
+      (attrs noguard)
+      (if (or (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+              (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0))
+        (ret))
+      (store i64 (i64->ptr (+ (tc-load base) 176)) 0 1)
+      (let* ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+             (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
+             (start i64 (+ rb 524288))
+             (e0 i64 (+ (+ rb (call "rt_w1s_nursery_soft0" (tc-load nursery-size))) 1048576))
+             (e1 i64 (if (u< e0 re) e0 re))
+             (end i64 (if (u< (+ start 67108864) e1) (+ start 67108864) e1)))
+        (if (and (!= rb 0) (u< start end) (== (call "rt_w1s_init_code_span") 0))
+          (call-void "rt_w1s_helper_spawn" 1 start end)))
+      (store-rel i64 (i64->ptr pf) 0 1)
+      (if (!= (call "rt_w1s_compile_run_p") 0)
+        (call-void "rt_w2s_qs_pf_kick" pf lo hi)))
+
+    ;; Called by every xa_qs_chk slow path with the image pre-COW state word pf and the image range [lo, hi): the first
+    ;; caller outside a Tier-1 sandbox that finds it armed claims it (1 -> 2) and starts the kind-1 helper pre-COWing
+    ;; the range, so programs that never touch an image never copy it.
+    (routine "rt_w2s_qs_pf_kick" ((pf i64) (lo i64) (hi i64)) -> ()
+      (attrs noguard)
+      (if (and (== (load-acq i64 (i64->ptr pf) 0) 1) (!= (tc-load sandbox) 2))
+        (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr pf) 0 1 2)
+          (if (== old 1)
+            (call-void "rt_w1s_helper_spawn" 1 lo hi))))
+      (ret))
+   ))
+
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Sandbox Routine Forms
 ;;; ----------------------------------------------------------------------------
@@ -1964,5 +2038,7 @@
         (xa-air-rt-w2s-sb-routines)
         (xa-air-rt-w2s-iso-codec-routines)
         (xa-air-rt-w2s-iso-routines)
-        (xa-air-rt-w2s-pool-routines)))
+        (xa-air-rt-w2s-pool-routines)
+        (xa-air-rt-w2s-nursery-thp-routines)
+        (xa-air-rt-w2s-qs-prefault-routines)))
     nil))

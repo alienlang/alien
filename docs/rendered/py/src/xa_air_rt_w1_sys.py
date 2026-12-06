@@ -3775,6 +3775,7 @@ def xa_air_rt_w1s_cli_routines_part_06():
                         [sym("and"), [sym("=="), sym("kind"), 1], [sym("u>="), sym("start"), sym("end")]],
                         [sym("ret"), -1]
                     ],
+                    [sym("call-void"), "rt_w1s_helper_reap", 0],
                     [
                         sym("let"),
                         [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 131072, 3, 34, -1, 0]]],
@@ -3999,33 +4000,43 @@ def xa_air_rt_w1s_cli_routines_part_07():
                                 sym("if"),
                                 [sym("=="), sym("kind"), 1],
                                 [
-                                    sym("while"),
-                                    [sym("u<"), sym("p"), sym("end")],
-                                    [
-                                        sym("if"),
-                                        [
-                                            sym("=="),
-                                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0],
-                                            0
-                                        ],
-                                        [sym("break")]
-                                    ],
-                                    [
-                                        sym("if"),
-                                        [
-                                            sym("and"),
-                                            [sym("=="), [sym("and"), sym("p"), 1048575], 0],
-                                            [sym("!="), [sym("sys"), sym("getppid")], sym("ppid")]
-                                        ],
-                                        [sym("break")]
-                                    ],
+                                    sym("progn"),
                                     [
                                         sym("let-mv"),
-                                        [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                                        [[sym("old0"), sym("i64")], [sym("ok0"), sym("b1")]],
                                         [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("p")], 0, 0, 0],
                                         [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
                                     ],
-                                    [sym("set!"), sym("p"), [sym("+"), sym("p"), 4096]]
+                                    [sym("set!"), sym("p"), [sym("+"), [sym("and"), sym("p"), -4096], 4096]],
+                                    [
+                                        sym("while"),
+                                        [sym("u<"), sym("p"), sym("end")],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("=="),
+                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0],
+                                                0
+                                            ],
+                                            [sym("break")]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("=="), [sym("and"), sym("p"), 1048575], 0],
+                                                [sym("!="), [sym("sys"), sym("getppid")], sym("ppid")]
+                                            ],
+                                            [sym("break")]
+                                        ],
+                                        [
+                                            sym("let-mv"),
+                                            [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                                            [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("p")], 0, 0, 0],
+                                            [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
+                                        ],
+                                        [sym("set!"), sym("p"), [sym("+"), sym("p"), 4096]]
+                                    ]
                                 ]
                             ],
                             [
@@ -4119,6 +4130,7 @@ def xa_air_rt_w1s_cli_routines_part_07():
                     [sym("!="), [sym("call"), "rt_w1s_env_flag1", [sym("data"), "rt_d_w1s_env_noprefault"], 18], 0],
                     [sym("ret")]
                 ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 176]], 0, 1],
                 [
                     sym("let*"),
                     [
@@ -4129,7 +4141,11 @@ def xa_air_rt_w1s_cli_routines_part_07():
                             [
                                 sym("+"),
                                 sym("base"),
-                                [sym("+"), [sym("+"), sym("span"), [sym("shr"), sym("span"), 1]], sym("sz")]
+                                [
+                                    sym("+"),
+                                    [sym("+"), sym("span"), [sym("shr"), sym("span"), 1]],
+                                    [sym("call"), "rt_w1s_nursery_soft0", sym("sz")]
+                                ]
                             ]
                         ],
                         [sym("end1"), sym("i64"), [sym("if"), [sym("u<"), sym("end0"), sym("re")], sym("end0"), sym("re")]],
@@ -4181,6 +4197,7 @@ def xa_air_rt_w1s_cli_routines_part_07():
                 [sym("!="), [sym("call"), "rt_w1s_env_flag1", [sym("data"), "rt_d_w1s_env_noprefault"], 18], 0],
                 [sym("ret")]
             ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 176]], 0, 1],
             [
                 sym("let*"),
                 [
@@ -4203,10 +4220,60 @@ def xa_air_rt_w1s_cli_routines_part_07():
         ]
     ]
 
-# Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 2 routines.
+# Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 3 routines.
 # local
 def xa_air_rt_w1s_cli_routines_part_08():
     return [
+        [
+            sym("routine"),
+            "rt_w1s_compile_run_p",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [
+                        sym("argc"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argc"]], 0]
+                    ],
+                    [
+                        sym("argv"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0]
+                    ],
+                    [sym("i"), sym("i64"), 1]
+                ],
+                [sym("if"), [sym("=="), sym("argv"), 0], [sym("ret"), 0]],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("argc")],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("a"),
+                                sym("i64"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("argv"), [sym("shl"), sym("i"), 3]]], 0]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("!="), [sym("call"), "rt_cli_cstr_eq_str", sym("a"), [sym("data"), "rt_d_w1s_fl_outelf"]], 0],
+                                [sym("!="), [sym("call"), "rt_cli_cstr_eq_str", sym("a"), [sym("data"), "rt_d_w1s_fl_outhex"]], 0]
+                            ],
+                            [sym("ret"), 1]
+                        ]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
         [
             sym("routine"),
             "rt_w1s_exit_detach",
@@ -4486,6 +4553,7 @@ def xa_air_rt_w1s_routines():
         xa_air_rt_w1s_unix_routines(),
         xa_air_rt_w1s_proc_routines(),
         xa_air_rt_w1s_lisp_io_routines(),
-        xa_air_rt_w1s_cli_routines()
+        xa_air_rt_w1s_cli_routines(),
+        xa_air_rt_w1s_nursery_routines()
     )
 
