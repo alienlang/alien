@@ -705,6 +705,7 @@
                                  "t13_lifecycle"
                                  "t14_kill_during_io"
                                  "t15_acr_par_future"
+                                 "t_pmap_adopted_capture"
                                  "t16_acr_http"
                                  "t17_acr_net_udp_dns_v6"
                                  "t18_acr_proc_readline"

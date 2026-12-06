@@ -401,7 +401,19 @@ def xa_air_rt_w1d_pvec_part_01():
                         [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
                         [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5]]
                     ],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 8]],
+                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                        [sym("-"), sym("totb"), 8]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("p")],
+                        0,
+                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                    ],
                     [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("p")], sym("i"), 8, 16, sym("nv")],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
                 ]
@@ -473,7 +485,19 @@ def xa_air_rt_w1d_pvec_part_02():
                                             [
                                                 sym("progn"),
                                                 [sym("hp-set"), sym("nxt")],
-                                                [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                                                [
+                                                    sym("memcpy"),
+                                                    [sym("i64->ptr"), [sym("+"), sym("cur"), 8]],
+                                                    [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                                                    [sym("-"), sym("totb"), 8]
+                                                ],
+                                                [
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    [sym("i64->ptr"), sym("cur")],
+                                                    0,
+                                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                                                ],
                                                 [
                                                     sym("storex"),
                                                     sym("i64"),
@@ -947,7 +971,19 @@ def xa_air_rt_w1d_pvec_part_03():
                         [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
                         [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5]]
                     ],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 8]],
+                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                        [sym("-"), sym("totb"), 8]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("p")],
+                        0,
+                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                    ],
                     [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("p")], sym("i"), 8, 16, sym("fv")],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
                 ]
@@ -1036,7 +1072,19 @@ def xa_air_rt_w1d_pvec_part_03():
                                                 [
                                                     sym("progn"),
                                                     [sym("hp-set"), sym("nxt")],
-                                                    [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                                                    [
+                                                        sym("memcpy"),
+                                                        [sym("i64->ptr"), [sym("+"), sym("cur"), 8]],
+                                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                                                        [sym("-"), sym("totb"), 8]
+                                                    ],
+                                                    [
+                                                        sym("store"),
+                                                        sym("i64"),
+                                                        [sym("i64->ptr"), sym("cur")],
+                                                        0,
+                                                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                                                    ],
                                                     [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("cur")], sym("i"), 8, 16, sym("fv")],
                                                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
                                                 ]
@@ -3434,7 +3482,19 @@ def xa_air_rt_w1d_pvec_part_10():
                         [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
                         [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5]]
                     ],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 8]],
+                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                        [sym("-"), sym("totb"), 8]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("p")],
+                        0,
+                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                    ],
                     [sym("storex"), sym("i32"), [sym("i64->ptr"), sym("p")], sym("i"), 4, 16, sym("fb")],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
                 ]
@@ -3516,7 +3576,19 @@ def xa_air_rt_w1d_pvec_part_10():
                                             [
                                                 sym("progn"),
                                                 [sym("hp-set"), sym("nxt")],
-                                                [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                                                [
+                                                    sym("memcpy"),
+                                                    [sym("i64->ptr"), [sym("+"), sym("cur"), 8]],
+                                                    [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                                                    [sym("-"), sym("totb"), 8]
+                                                ],
+                                                [
+                                                    sym("store"),
+                                                    sym("i64"),
+                                                    [sym("i64->ptr"), sym("cur")],
+                                                    0,
+                                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                                                ],
                                                 [sym("storex"), sym("i32"), [sym("i64->ptr"), sym("cur")], sym("i"), 4, 16, sym("fb")],
                                                 [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
                                             ]
@@ -5266,7 +5338,19 @@ def xa_air_rt_w1d_pvec_part_15():
                         [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
                         [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5]]
                     ],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 8]],
+                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                        [sym("-"), sym("totb"), 8]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("p")],
+                        0,
+                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                    ],
                     [sym("storex"), sym("i32"), [sym("i64->ptr"), sym("p")], sym("i"), 4, 16, sym("iv")],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
                 ]
@@ -5349,7 +5433,19 @@ def xa_air_rt_w1d_pvec_part_15():
                                                 [
                                                     sym("progn"),
                                                     [sym("hp-set"), sym("nxt")],
-                                                    [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                                                    [
+                                                        sym("memcpy"),
+                                                        [sym("i64->ptr"), [sym("+"), sym("cur"), 8]],
+                                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                                                        [sym("-"), sym("totb"), 8]
+                                                    ],
+                                                    [
+                                                        sym("store"),
+                                                        sym("i64"),
+                                                        [sym("i64->ptr"), sym("cur")],
+                                                        0,
+                                                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                                                    ],
                                                     [
                                                         sym("storex"),
                                                         sym("i32"),
@@ -6438,7 +6534,19 @@ def xa_air_rt_w1d_pvec_part_19():
                         [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
                         [sym("ov"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5]]
                     ],
-                    [sym("memcpy"), [sym("i64->ptr"), sym("p")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("p"), 8]],
+                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                        [sym("-"), sym("totb"), 8]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("p")],
+                        0,
+                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                    ],
                     [sym("storex"), sym("i8"), [sym("i64->ptr"), sym("p")], sym("i"), 1, 16, sym("bv")],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
                 ]
@@ -6513,7 +6621,19 @@ def xa_air_rt_w1d_pvec_part_19():
                                                 [
                                                     sym("progn"),
                                                     [sym("hp-set"), sym("nxt")],
-                                                    [sym("memcpy"), [sym("i64->ptr"), sym("cur")], [sym("i64->ptr"), sym("ov")], sym("totb")],
+                                                    [
+                                                        sym("memcpy"),
+                                                        [sym("i64->ptr"), [sym("+"), sym("cur"), 8]],
+                                                        [sym("i64->ptr"), [sym("+"), sym("ov"), 8]],
+                                                        [sym("-"), sym("totb"), 8]
+                                                    ],
+                                                    [
+                                                        sym("store"),
+                                                        sym("i64"),
+                                                        [sym("i64->ptr"), sym("cur")],
+                                                        0,
+                                                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0], -5]
+                                                    ],
                                                     [
                                                         sym("storex"),
                                                         sym("i8"),
@@ -6739,10 +6859,21 @@ def xa_air_rt_w1d_pvec_part_19():
                             ],
                             [sym("set!"), sym("obj"), [sym("call"), "rt_alloc", sym("total")]],
                             [
-                                sym("memcpy"),
-                                [sym("i64->ptr"), sym("obj")],
-                                [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5]],
-                                sym("total")
+                                sym("let"),
+                                [[sym("src"), sym("i64"), [sym("-"), [sym("val->i64"), sym("v")], 5]]],
+                                [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), [sym("+"), sym("obj"), 8]],
+                                    [sym("i64->ptr"), [sym("+"), sym("src"), 8]],
+                                    [sym("-"), sym("total"), 8]
+                                ],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), sym("obj")],
+                                    0,
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0], -5]
+                                ]
                             ]
                         ]
                     ],
