@@ -246512,7 +246512,7 @@ zE U2 ^ !zE0 #AA
 
 ;; Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 ;; so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
-(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
@@ -246571,8 +246571,8 @@ zE U2 ^ !zE0 #AA
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
-                     (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) rt-data-pal)))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs jit-syms) rt-data-pal)
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil tgt-desc minos) rt-data-pal)))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms tgt-desc minos) rt-data-pal)
                      'lbl
                      'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
@@ -246600,7 +246600,7 @@ zE U2 ^ !zE0 #AA
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
   (let ((bundle (xa-obj-a64-build-bundle
-                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes)
                   lib-p lib-pfx minos sdk exts tgt-desc)))
     (if (xa-tgt-apple-p tgt-desc)
       (xa-obj-macho-emit bundle)

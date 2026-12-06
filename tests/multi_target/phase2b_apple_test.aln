@@ -489,15 +489,26 @@
         "_posix_spawnattr_init" "_posix_spawn_file_actions_init" "_accept" "_bind" "_listen" "_socket" "_fcntl"
         "_close" "_stat" "_lstat" "_fstat" "_poll" "_shutdown" "_pipe"))
 
-;; Labels of the `mov x0, #-0x1; ret` stubs (the stripped Linux rt_clone_thread placeholder on Apple).
-(def p2b-stub-labels ((chunks (list any)) (acc (list str))) -> (list str)
+;; True when the last instruction of a non-empty chunk terminates control flow (no fall-through to next label).
+(def- p2b-term-p ((ins (list str))) -> bool
+  (let ((last (s/trim-right (nth (fx- (len ins) 1) ins))))
+    (or (s/ends-with last "\tret") (p2b-has-p last "\tb\t")
+        (p2b-has-p last "\tbr\t") (p2b-has-p last "\tbrk\t"))))
+
+;; Standalone 2-instruction `mov x0, #-1; ret` stub labels (not fallen into from the preceding block).
+(def- p2b-stub-labels-loop ((chunks (list any)) (after-term bool) (acc (list str))) -> (list str)
   (if (null chunks)
     acc
-    (let ((ins (p2b-insns (s/split-lines (cdr (car chunks))) nil)))
-      (if (and (fx= (len ins) 2) (p2b-has-p (car ins) "\tmov\tx0, #-0x1")
-               (s/ends-with (s/trim-right (nth 1 ins)) "\tret"))
-        (p2b-stub-labels (cdr chunks) (cons (car (car chunks)) acc))
-        (p2b-stub-labels (cdr chunks) acc)))))
+    (let* ((ins (p2b-insns (s/split-lines (cdr (car chunks))) nil))
+           (stub-p (and after-term (fx= (len ins) 2) (p2b-has-p (car ins) "\tmov\tx0, #-0x1")
+                        (s/ends-with (s/trim-right (nth 1 ins)) "\tret")))
+           (next-term (if (null ins) after-term (p2b-term-p ins))))
+      (p2b-stub-labels-loop (cdr chunks) next-term
+        (if stub-p (cons (car (car chunks)) acc) acc)))))
+
+;; Labels of standalone `mov x0, #-0x1; ret` stubs (the stripped Linux rt_clone_thread placeholder on Apple).
+(def p2b-stub-labels ((chunks (list any)) (acc (list str))) -> (list str)
+  (p2b-stub-labels-loop chunks t acc))
 
 ;; True when no instruction of dis branches to any of labels (a reference ends its line with `<label>`).
 (def p2b-unref-p ((dis str) (labels (list str))) -> bool
