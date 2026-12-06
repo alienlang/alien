@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 91 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -29,6 +29,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
@@ -125,7 +128,8 @@ def xa_air_opt_licm_sandbox_tc_p(op, args):
         )
     )
 
-# True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+# True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
+# kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
 def xa_air_opt_licm_vec_len_args_p(args, valtbl):
     return (
         (
@@ -135,8 +139,11 @@ def xa_air_opt_licm_vec_len_args_p(args, valtbl):
                         (
                             (
                                 (
-                                    xa_air_opt_licm_pvec_kind_p(xa_air_opt_licm_facts_of(nth(1, nth(1, args)), valtbl))
-                                    if al_num_eq(nth(1, nth(2, args)), 3)
+                                    (
+                                        lambda off, facts:
+                                            (xa_air_opt_licm_pvec_kind_p(facts) if al_equal(off, 3) else (xa_air_opt_licm_str_kind_p(facts) if al_equal(off, 6) else None))
+                                    )(nth(1, nth(2, args)), xa_air_opt_licm_facts_of(nth(1, nth(1, args)), valtbl))
+                                    if numberp(nth(1, nth(2, args)))
                                     else None
                                 )
                                 if al_eq(head(nth(2, args)), sym("imm-i"))
@@ -160,6 +167,18 @@ def xa_air_opt_licm_vec_len_args_p(args, valtbl):
         if pairp(args)
         else None
     )
+
+# True when an AIR fact list proves a string (whose +8 length word never changes once the object is a string).
+def xa_air_opt_licm_str_kind_p(facts):
+    if (facts is None):
+        return None
+    elif (pairp(head(facts)) and
+        al_equal(head(head(facts)), "kind") and
+        pairp(tail(head(facts))) and
+        al_equal(nth(1, head(facts)), "string")):
+        return True
+    else:
+        return xa_air_opt_licm_str_kind_p(tail(facts))
 
 # Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 def xa_air_opt_licm_op_class(op):
@@ -382,11 +401,26 @@ def xa_air_opt_licm_outside_preds(ps, body, acc):
     else:
         return xa_air_opt_licm_outside_preds(tail(ps), body, cons(head(ps), acc))
 
-# Folds one opcode into a loop summary `(sp mem bar)`: safepoint/alloc, memory write/call/volatile, region barrier.
+# Folds one opcode into a loop summary `(sp mem bar call)`: safepoint/alloc, memory write/call/volatile, region
+# barrier, and any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
+# A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
 def xa_air_opt_licm_sum_op(op, sum_2):
     info = xa_air_op_info(op)
+    call = al_or(
+        nth(3, sum_2),
+        lambda: (
+            al_bool((al_len(op) >= 4)) and
+            (
+                al_bool(al_num_eq(al_at(op, 0), 99)) and
+                (
+                    al_bool(al_num_eq(al_at(op, 1), 97)) and
+                    (al_bool(al_num_eq(al_at(op, 2), 108)) and al_bool(al_num_eq(al_at(op, 3), 108)))
+                )
+            )
+        )
+    )
     if (info is None):
-        return [nth(0, sum_2), nth(1, sum_2), True]
+        return [nth(0, sum_2), nth(1, sum_2), True, call]
     else:
         eff = nth(4, info)
         fl = nth(5, info)
@@ -396,7 +430,8 @@ def xa_air_opt_licm_sum_op(op, sum_2):
         return [
             (sp if al_truthy(sp) else nth(0, sum_2)),
             (mem if al_truthy(mem) else nth(1, sum_2)),
-            (bar if al_truthy(bar) else nth(2, sum_2))
+            (bar if al_truthy(bar) else nth(2, sum_2)),
+            call
         ]
 
 # Folds every instruction of one block into a loop summary.
@@ -406,18 +441,34 @@ def xa_air_opt_licm_sum_insts(insts, i: int, n: int, sum_2):
     else:
         return xa_air_opt_licm_sum_insts(insts, al_wrap((i + 1)), n, xa_air_opt_licm_sum_op(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i))), sum_2))
 
-# Summary `(sp mem bar)` of all loop body blocks; a terminator with effects counts as a barrier.
+# Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
+# `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
 def xa_air_opt_licm_summary(bids, bm, blocks, sum_2):
     if (bids is None):
         return sum_2
     else:
         b = head(bids)
         insts = bm.get(b)
-        term = xa_air_blk_term(al_vec_ref(blocks, b))
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
         tinfo = (None if (term is None) else xa_air_op_info(xa_air_opt_licm_opstr(xa_air_term_op(term))))
         tbar = (al_bool((tinfo is None)) or al_bool((not al_num_eq(nth(4, tinfo), 0))))
-        s1 = xa_air_opt_licm_sum_insts(insts, 0, al_len(insts), sum_2)
-        return xa_air_opt_licm_summary(tail(bids), bm, blocks, ([nth(0, s1), nth(1, s1), True] if al_truthy(tbar) else s1))
+        s1 = xa_air_opt_licm_sum_insts(insts, 0, al_len(insts), [nth(0, sum_2), nth(1, sum_2), nth(2, sum_2), None])
+        hot = al_or(
+            nth(4, sum_2),
+            lambda: (
+                al_bool((not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold"))))
+                if al_truthy(nth(3, s1))
+                else None
+            )
+        )
+        return xa_air_opt_licm_summary(tail(bids), bm, blocks, [
+            nth(0, s1),
+            nth(1, s1),
+            (tbar if al_truthy(tbar) else nth(2, s1)),
+            al_or(nth(3, sum_2), lambda: nth(3, s1)),
+            hot
+        ])
 
 # Edge-argument lists of every `blk-ref` / `sw-arm` operand of a terminator that targets block `hname`.
 def xa_air_opt_licm_refs_to(args, hname, acc):
@@ -490,9 +541,18 @@ def xa_air_opt_licm_inv_params(params, k: int, latch_args, pre_args, entry_p, va
         )
         return xa_air_opt_licm_inv_params(tail(params), al_wrap((k + 1)), latch_args, pre_args, entry_p, valtbl, (map_put(ps, pn, x) if al_truthy(ok) else ps))
 
-# Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p).
-def xa_air_opt_licm_mk_cx(body, ovr, ps, valtbl, blocks, sp, mem, jump_p):
-    return [body, ovr, ps, valtbl, blocks, sp, mem, jump_p]
+# Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
+# `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
+# marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
+def xa_air_opt_licm_mk_cx(body, ovr, ps, valtbl, blocks, sp, mem, jump_p, merged, blkidx, call, hot_call):
+    return [body, ovr, ps, valtbl, blocks, sp, mem, jump_p, merged, blkidx, call, hot_call]
+
+# Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
+def xa_air_opt_licm_resolve(vn, merged, k: int):
+    if ((k >= 64) or (not (vn in merged))):
+        return vn
+    else:
+        return xa_air_opt_licm_resolve(nth(1, merged.get(vn)), merged, al_wrap((k + 1)))
 
 # True when a block parameter list declares `vn`.
 def xa_air_opt_licm_param_has_p(params, vn):
@@ -556,19 +616,23 @@ def xa_air_opt_licm_nonptr_vn_p(vn, cx):
         else None
     )
 
-# Rewrites one operand through the invariant-parameter map, or returns 'no when it is not loop invariant.
+# Rewrites one operand through the merged-duplicate and invariant-parameter maps, or returns 'no when it is not
+# loop invariant.
 def xa_air_opt_licm_map_opnd(a, cx, sel):
     if (not al_truthy(xa_air_opt_licm_var_p(a))):
         return a
     else:
-        vn = nth(1, a)
+        vn0 = nth(1, a)
+        merged = cx[8]
+        vn = (vn0 if al_num_eq(al_len(merged), 0) else xa_air_opt_licm_resolve(vn0, merged, 0))
+        a1 = (a if al_eq(vn, vn0) else [sym("var"), vn])
         ps = cx[2]
         if (vn in ps):
             return ps.get(vn)
         elif (vn in sel):
-            return a
+            return a1
         elif al_truthy(xa_air_opt_licm_outside_p(vn, cx)):
-            return a
+            return a1
         else:
             return sym("no")
 
@@ -663,7 +727,9 @@ def xa_air_opt_licm_cand(ins, cx, sel, prefix_ok):
 
 # Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
 # Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
-# and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
+# and immutable length words (xa-air-opt-licm-vec-len-args-p) of invariant packed vectors and strings: from the
+# header's load prefix, or from any block of a loop without calls outside its cold blocks (across a hot call the
+# moved length would only trade the load from the object for a reload of its spill slot).
 def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
     cls = xa_air_opt_licm_op_class(op)
     args = xa_air_inst_args(ins)
@@ -678,7 +744,7 @@ def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
             if al_equal(op, "l.load")
             else None
         )
-        if al_truthy(prefix_ok)
+        if al_truthy((prefix_ok if al_truthy(prefix_ok) else al_bool((not al_truthy(cx[11])))))
         else None
     )
     if ((cls is None) or
@@ -722,7 +788,10 @@ def xa_air_opt_licm_prefix_safe_p(ins):
     )
 
 # Walks one body block's instructions, collecting preheader copies of invariant instructions in order.
-# State `st` is (list sel-rev sel-set); `skip-p` marks a cold block (only constant computations considered).
+# State `st` is (list sel-rev sel-set want-set late-set); `skip-p` marks a cold block (only constant computations
+# considered). `want-set` collects the `f64` constants that move on their own (xa-air-opt-licm-fconst-p) out of a
+# non-cold block of a loop without calls or safepoints, `late-set` the length loads moved from outside the header's
+# load prefix; both kinds are optional under the register budget (xa-air-opt-licm-budget).
 def xa_air_opt_licm_sel_insts(insts, i: int, n: int, cx, st, prefix_ok, skip_p):
     if (i >= n):
         return st
@@ -734,10 +803,36 @@ def xa_air_opt_licm_sel_insts(insts, i: int, n: int, cx, st, prefix_ok, skip_p):
             if (al_truthy(skip_p) and (not al_truthy(const_p)))
             else xa_air_opt_licm_cand(ins, cx, nth(1, st), prefix_ok)
         )
+        dn = (None if (c is None) else nth(0, head(xa_air_inst_dsts(ins))))
+        want = (
+            (
+                (
+                    (xa_air_opt_licm_fconst_p(c) if (not al_truthy(cx[10])) else None)
+                    if (not al_truthy(cx[5]))
+                    else None
+                )
+                if (not al_truthy(skip_p))
+                else None
+            )
+            if (not (c is None))
+            else None
+        )
+        late = (
+            al_bool((not (c is None))) and
+            (
+                al_bool((not al_truthy(prefix_ok))) and
+                al_eq(xa_air_opt_licm_op_class(xa_air_opt_licm_opstr(xa_air_inst_op(c))), sym("load"))
+            )
+        )
         st1 = (
             st
             if (c is None)
-            else [cons(c, nth(0, st)), map_put(nth(1, st), nth(0, head(xa_air_inst_dsts(ins))), True)]
+            else [
+                cons(c, nth(0, st)),
+                map_put(nth(1, st), dn, True),
+                (map_put(nth(2, st), dn, True) if al_truthy(want) else nth(2, st)),
+                (map_put(nth(3, st), dn, True) if al_truthy(late) else nth(3, st))
+            ]
         )
         pok = (
             (True if (not (c is None)) else xa_air_opt_licm_prefix_safe_p(ins))
@@ -745,6 +840,24 @@ def xa_air_opt_licm_sel_insts(insts, i: int, n: int, cx, st, prefix_ok, skip_p):
             else None
         )
         return xa_air_opt_licm_sel_insts(insts, al_wrap((i + 1)), n, cx, st1, pok, skip_p)
+
+# True for an `f64` constant materialization `(l.bitcast (type f64) (i bits))`: a two-instruction immediate load on
+# x86-64 (`movabs` + `movq`) that a loop repeats on every iteration unless it moves to the preheader.
+def xa_air_opt_licm_fconst_p(ins):
+    dsts = xa_air_inst_dsts(ins)
+    return (
+        (
+            (
+                xa_air_opt_licm_no_vars_p(xa_air_inst_args(ins))
+                if al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.bitcast")
+                else None
+            )
+            if al_equal(nth(1, head(dsts)), "f64")
+            else None
+        )
+        if pairp(dsts)
+        else None
+    )
 
 # Walks the loop body in RPO; only the header starts with an open load prefix.
 def xa_air_opt_licm_sel_blks(bids, hdr, bm, blocks, cx, st):
@@ -775,9 +888,10 @@ def xa_air_opt_licm_add_fact_uses(facts, need):
         return xa_air_opt_licm_add_fact_uses(tail(facts), need)
 
 # Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-# kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
-# later kept load move ahead of it. Returns the kept instructions in original order.
-def xa_air_opt_licm_keep(sel_rev, need, acc):
+# kept instruction uses them as an operand or `len-of` fact, or when they are wanted on their own (`want`, see
+# xa-air-opt-licm-sel-insts). Loads are never free, since dropping one would let a later kept load move ahead of it.
+# Returns the kept instructions in original order.
+def xa_air_opt_licm_keep(sel_rev, need, acc, want):
     if (sel_rev is None):
         return acc
     else:
@@ -787,7 +901,11 @@ def xa_air_opt_licm_keep(sel_rev, need, acc):
         dn = nth(0, head(xa_air_inst_dsts(ins)))
         free = (
             (
-                al_or(xa_air_opt_licm_no_vars_p(args), lambda: xa_air_opt_licm_free_op_p(op))
+                (
+                    al_bool((not (dn in want)))
+                    if al_truthy(al_or(xa_air_opt_licm_no_vars_p(args), lambda: xa_air_opt_licm_free_op_p(op)))
+                    else None
+                )
                 if (not al_eq(xa_air_opt_licm_op_class(op), sym("tc-load")))
                 else None
             )
@@ -795,16 +913,9 @@ def xa_air_opt_licm_keep(sel_rev, need, acc):
             else None
         )
         if (al_truthy(free) and (not (dn in need))):
-            return xa_air_opt_licm_keep(tail(sel_rev), need, acc)
+            return xa_air_opt_licm_keep(tail(sel_rev), need, acc, want)
         else:
-            return xa_air_opt_licm_keep(tail(sel_rev), xa_air_opt_licm_add_fact_uses(xa_air_inst_facts(ins), xa_air_opt_licm_add_uses(args, need)), cons(ins, acc))
-
-# Name set of the destinations of a list of instructions.
-def xa_air_opt_licm_dst_set(insts, m):
-    if (insts is None):
-        return m
-    else:
-        return xa_air_opt_licm_dst_set(tail(insts), map_put(m, nth(0, head(xa_air_inst_dsts(head(insts)))), True))
+            return xa_air_opt_licm_keep(tail(sel_rev), xa_air_opt_licm_add_fact_uses(xa_air_inst_facts(ins), xa_air_opt_licm_add_uses(args, need)), cons(ins, acc), want)
 
 # Copies the instructions of a block whose single destination is not in the hoisted set.
 def xa_air_opt_licm_drop_insts(insts, i: int, n: int, hs, acc, changed):
@@ -827,13 +938,6 @@ def xa_air_opt_licm_drop_blks(bids, bm, hs):
         insts = bm.get(head(bids))
         return xa_air_opt_licm_drop_blks(tail(bids), map_put(bm, head(bids), xa_air_opt_licm_drop_insts(insts, 0, al_len(insts), hs, None, None)), hs)
 
-# Points the def-block entries of hoisted destinations at the preheader.
-def xa_air_opt_licm_move_defs(kept, pre, dm):
-    if (kept is None):
-        return dm
-    else:
-        return xa_air_opt_licm_move_defs(tail(kept), pre, map_put(dm, nth(0, head(xa_air_inst_dsts(head(kept)))), pre))
-
 # Appends a list to the elements of a vector, returning a new vector.
 def xa_air_opt_licm_vec_append(v, i: int, n: int, tail_2, acc):
     if (i >= n):
@@ -841,14 +945,15 @@ def xa_air_opt_licm_vec_append(v, i: int, n: int, tail_2, acc):
     else:
         return xa_air_opt_licm_vec_append(v, al_wrap((i + 1)), n, tail_2, cons(al_vec_ref(v, i), acc))
 
-# Loop analysis for header `h`: `(bids pre ps sp mem bar)` with pre = preheader id, 'entry or nil (not transformable).
+# Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
+# (not transformable, including loops with a region barrier).
 def xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl):
     body = xa_air_opt_licm_body_wl(hm.get(h), map_put({}, h, True), preds_m, rn)
     bids = xa_air_opt_licm_body_order(rpo, body, None)
     outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None)
     entry_p = al_bool(al_num_eq(h, 0))
     pre = ((sym("entry") if (outs is None) else None) if al_truthy(entry_p) else (head(outs) if (pairp(outs) and (tail(outs) is None)) else None))
-    sum_2 = xa_air_opt_licm_summary(bids, bm, blocks, [None, None, None])
+    sum_2 = xa_air_opt_licm_summary(bids, bm, blocks, [None, None, None, None, None])
     hblk = al_vec_ref(blocks, h)
     hname = xa_air_blk_name(hblk)
     latch_args = xa_air_opt_licm_edge_args(hm.get(h), blocks, hname, None)
@@ -858,7 +963,16 @@ def xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtb
         if ((pre is None) or al_truthy(nth(2, sum_2)))
         else xa_air_opt_licm_inv_params(xa_air_blk_params(hblk), 0, latch_args, pre_args, entry_p, valtbl, {})
     )
-    return [body, bids, (None if al_truthy(nth(2, sum_2)) else pre), ps, nth(0, sum_2), nth(1, sum_2)]
+    return [
+        body,
+        bids,
+        (None if al_truthy(nth(2, sum_2)) else pre),
+        ps,
+        nth(0, sum_2),
+        nth(1, sum_2),
+        nth(3, sum_2),
+        nth(4, sum_2)
+    ]
 
 # True when the preheader's terminator is an unconditional `jump` (so its only successor is the header).
 def xa_air_opt_licm_pre_jump_p(pre, blocks):
@@ -871,7 +985,7 @@ def xa_air_opt_licm_pre_jump_p(pre, blocks):
             al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "jump")
         )
 
-# Processes one loop. State `gs` is (vec bm overrides entry-hoisted count); returns the updated state.
+# Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
 def xa_air_opt_licm_one(h, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs):
     bm = gs[0]
     dm = gs[1]
@@ -880,25 +994,63 @@ def xa_air_opt_licm_one(h, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs):
     if (pre is None):
         return gs
     else:
-        cx = xa_air_opt_licm_mk_cx(nth(0, li), dm, nth(3, li), valtbl, blocks, nth(4, li), nth(5, li), xa_air_opt_licm_pre_jump_p(pre, blocks))
-        st = xa_air_opt_licm_sel_blks(nth(1, li), h, bm, blocks, cx, [None, {}])
-        kept = xa_air_opt_licm_keep(nth(0, st), {}, None)
+        cx = xa_air_opt_licm_mk_cx(nth(0, li), dm, nth(3, li), valtbl, blocks, nth(4, li), nth(5, li), xa_air_opt_licm_pre_jump_p(pre, blocks), gs[4], blkidx, nth(6, li), nth(7, li))
+        st = xa_air_opt_licm_sel_blks(nth(1, li), h, bm, blocks, cx, [None, {}, {}, {}])
+        kept = xa_air_opt_licm_keep(nth(0, st), {}, None, nth(2, st))
         if (kept is None):
             return gs
         else:
-            hs = xa_air_opt_licm_dst_set(kept, {})
-            bm1 = xa_air_opt_licm_drop_blks(nth(1, li), bm, hs)
-            cnt = al_wrap((gs[3] + xa_list_len(kept)))
-            if al_eq(pre, sym("entry")):
-                return [bm1, dm, kept, cnt]
-            else:
-                pv = bm1.get(pre)
-                return [
-                    map_put(bm1, pre, xa_air_opt_licm_vec_append(pv, 0, al_len(pv), kept, None)),
-                    xa_air_opt_licm_move_defs(kept, pre, dm),
-                    gs[2],
-                    cnt
-                ]
+            dd = xa_air_opt_licm_dedupe(kept, {}, {}, {}, None)
+            return xa_air_opt_licm_commit(pre, nth(1, li), dd, xa_air_opt_licm_optional(nth(0, dd), nth(2, st), nth(3, st)), bm, cx, gs)
+
+# Names of the optional moves of a deduplicated kept list: the new-kind length loads (`late`) and the wanted `f64`
+# constants (`want`) that no other kept instruction reads (after merging, so a constant whose duplicate is read is
+# not optional), i.e. those the original cost model would have left in the loop.
+def xa_air_opt_licm_optional(kept, want, late):
+    need = xa_air_opt_licm_need_set(kept, {})
+    return xa_air_opt_licm_optional_loop(map_keys(want), need, ({} if al_num_eq(al_len(late), 0) else xa_air_opt_licm_name_set(map_keys(late), {})))
+
+# Adds every wanted constant not in `need` to the optional set.
+def xa_air_opt_licm_optional_loop(ws, need, opt):
+    if (ws is None):
+        return opt
+    elif (head(ws) in need):
+        return xa_air_opt_licm_optional_loop(tail(ws), need, opt)
+    else:
+        return xa_air_opt_licm_optional_loop(tail(ws), need, map_put(opt, head(ws), True))
+
+# Names read (as operands or `len-of` facts) by the instructions of a list.
+def xa_air_opt_licm_need_set(insts, need):
+    if (insts is None):
+        return need
+    else:
+        return xa_air_opt_licm_need_set(tail(insts), xa_air_opt_licm_add_fact_uses(xa_air_inst_facts(head(insts)), xa_air_opt_licm_add_uses(xa_air_inst_args(head(insts)), need)))
+
+# Applies one loop's budgeted hoist (xa-air-opt-licm-budget over the merged list `dd` of xa-air-opt-licm-dedupe,
+# with the optional names `opt`): drops the moved instructions and their merged duplicates from the body, appends
+# the moved ones to the preheader (or records them for the new entry preheader), points their def-block overrides at
+# it and records the merges.
+def xa_air_opt_licm_commit(pre, bids, dd, opt, bm, cx, gs):
+    groups = nth(2, dd)
+    us = xa_air_opt_licm_budget(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx)
+    if (us is None):
+        return gs
+    else:
+        names = xa_air_opt_licm_dst_names(us, groups, None)
+        bm1 = xa_air_opt_licm_drop_blks(bids, bm, xa_air_opt_licm_name_set(names, {}))
+        merged = xa_air_opt_licm_merge_kept(us, groups, gs[4])
+        cnt = al_wrap((gs[3] + xa_list_len(names)))
+        if al_eq(pre, sym("entry")):
+            return [bm1, gs[1], us, cnt, merged]
+        else:
+            pv = bm1.get(pre)
+            return [
+                map_put(bm1, pre, xa_air_opt_licm_vec_append(pv, 0, al_len(pv), us, None)),
+                xa_air_opt_licm_move_names(names, pre, gs[1]),
+                gs[2],
+                cnt,
+                merged
+            ]
 
 # Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
 def xa_air_opt_licm_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs):
@@ -997,13 +1149,22 @@ def xa_air_opt_licm_run(fn, blocks, blkidx, valtbl):
         return fn
     else:
         rn = xa_air_opt_build_rpo_num(rpo, 0, {})
-        gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, [xa_air_opt_licm_bm_init(blocks, 0, nb, {}), {}, None, 0])
+        gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, [xa_air_opt_licm_bm_init(blocks, 0, nb, {}), {}, None, 0, {}])
         if al_num_eq(gs[3], 0):
             return fn
         else:
             blks = xa_air_opt_licm_blks_from_bm(blocks, 0, nb, gs[0], None)
             blks2 = (blks if (gs[2] is None) else xa_air_opt_licm_entry_pre(blks, gs[2], blkidx, valtbl))
-            return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(blks2))
+            bv = xa_air_list_to_vec(blks2)
+            merged = gs[4]
+            return xa_air_opt_rebuild_fn(
+                fn,
+                (
+                    bv
+                    if al_num_eq(al_len(merged), 0)
+                    else xa_air_opt_apply_subst_blks(bv, 0, al_len(bv), merged, None)
+                )
+            )
 
 # Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
 # Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
@@ -1046,6 +1207,464 @@ def xa_air_opt_licm_fns(fns, acc):
         return reverse(acc)
     else:
         return xa_air_opt_licm_fns(tail(fns), cons(xa_air_opt_licm_fn(head(fns)), acc))
+
+# Merge key of a hoisted instruction: opcode, preheader operands (GVN fragments, xa-air-opt-gvn-arith-key), result
+# type, facts and attributes; nil (never merged) when an operand is neither a variable nor a plain immediate.
+def xa_air_opt_licm_dd_key(ins):
+    k = xa_air_opt_gvn_arith_key(xa_air_inst_args(ins), (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) + "|"))
+    ty = nth(1, head(xa_air_inst_dsts(ins)))
+    facts = xa_air_inst_facts(ins)
+    attrs = xa_air_inst_attrs(ins)
+    if (k is None):
+        return None
+    else:
+        return (k + "|" + (ty if stringp(ty) else format_sexp(ty)) + "|" + ("" if (facts is None) else format_sexp(facts)) + "|" + ("" if (attrs is None) else format_sexp(attrs)))
+
+# Merges identical instructions of the kept list in order (operands first rewritten through the merges so far):
+# returns `(unique subst groups)`, where `subst` maps each merged duplicate to `(var first-copy)` and `groups` maps a
+# first copy to its duplicates. Both copies compute the same invariant value in the same preheader.
+def xa_air_opt_licm_dedupe(kept, seen, subst, groups, acc):
+    if (kept is None):
+        return [reverse(acc), subst, groups]
+    else:
+        ins = (head(kept) if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_inst(head(kept), subst))
+        dn = nth(0, head(xa_air_inst_dsts(ins)))
+        key = xa_air_opt_licm_dd_key(ins)
+        first = (None if (key is None) else seen.get(key))
+        if (first is None):
+            return xa_air_opt_licm_dedupe(tail(kept), (seen if (key is None) else map_put(seen, key, dn)), subst, groups, cons(ins, acc))
+        else:
+            return xa_air_opt_licm_dedupe(tail(kept), seen, map_put(subst, dn, [sym("var"), first]), map_put(groups, first, cons(dn, groups.get(first))), acc)
+
+# Destination names of the moved instructions `us` followed by their merged duplicates (from `groups`).
+def xa_air_opt_licm_dst_names(us, groups, acc):
+    if (us is None):
+        return acc
+    else:
+        dn = nth(0, head(xa_air_inst_dsts(head(us))))
+        return xa_air_opt_licm_dst_names(tail(us), groups, cons(dn, xa_append_fast(groups.get(dn), acc)))
+
+# Name set of a list of names.
+def xa_air_opt_licm_name_set(names, m):
+    if (names is None):
+        return m
+    else:
+        return xa_air_opt_licm_name_set(tail(names), map_put(m, head(names), True))
+
+# Points the def-block overrides of every name at the preheader `pre`.
+def xa_air_opt_licm_move_names(names, pre, dm):
+    if (names is None):
+        return dm
+    else:
+        return xa_air_opt_licm_move_names(tail(names), pre, map_put(dm, head(names), pre))
+
+# Adds the duplicates of every moved instruction of `us` to the function-wide merge map (duplicate -> `(var copy)`).
+def xa_air_opt_licm_merge_kept(us, groups, merged):
+    if (us is None):
+        return merged
+    else:
+        dn = nth(0, head(xa_air_inst_dsts(head(us))))
+        return xa_air_opt_licm_merge_kept(tail(us), groups, xa_air_opt_licm_merge_dups(groups.get(dn), dn, merged))
+
+# Maps each duplicate name to `(var dn)`.
+def xa_air_opt_licm_merge_dups(dups, dn, merged):
+    if (dups is None):
+        return merged
+    else:
+        return xa_air_opt_licm_merge_dups(tail(dups), dn, map_put(merged, head(dups), [sym("var"), dn]))
+
+# Peak live-value caps of a loop for optional moves: x86-64 keeps hot-loop values in its 8 caller-saved GPRs (the
+# 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
+# themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
+def xa_air_opt_licm_gp_cap() -> int:
+    return 8
+
+# FP register cap (see xa-air-opt-licm-gp-cap).
+def xa_air_opt_licm_fp_cap() -> int:
+    return 8
+
+# Register class of a value type: 'fp for floats and SIMD vectors, nil for `b1` (flags) and unknown types, 'gp else.
+def xa_air_opt_licm_rclass(ty):
+    if pairp(ty):
+        return sym("fp")
+    elif (not stringp(ty)):
+        return None
+    elif (al_equal(ty, "f64") or al_equal(ty, "f32")):
+        return sym("fp")
+    elif al_equal(ty, "b1"):
+        return None
+    else:
+        return sym("gp")
+
+# Variable names read by terminator operands: the condition and every edge argument (a worklist, so edge argument
+# lists are scanned without recursion).
+def xa_air_opt_licm_term_vars(args, acc):
+    if (args is None):
+        return acc
+    else:
+        a = head(args)
+        if al_truthy(xa_air_opt_licm_var_p(a)):
+            return xa_air_opt_licm_term_vars(tail(args), cons(nth(1, a), acc))
+        elif (pairp(a) and al_eq(head(a), sym("blk-ref"))):
+            return xa_air_opt_licm_term_vars(xa_append_fast(nth(2, a), tail(args)), acc)
+        elif (pairp(a) and
+            al_eq(head(a), sym("sw-arm")) and
+            pairp(nth(2, a)) and
+            al_eq(head(nth(2, a)), sym("blk-ref"))):
+            return xa_air_opt_licm_term_vars(xa_append_fast(nth(2, nth(2, a)), tail(args)), acc)
+        else:
+            return xa_air_opt_licm_term_vars(tail(args), acc)
+
+# True when an instruction moves out of the loop (its single destination is in the hoisted set `hs`).
+def xa_air_opt_licm_moved_p(ins, hs):
+    dsts = xa_air_inst_dsts(ins)
+    return (pairp(dsts) and (al_bool((tail(dsts) is None)) and al_bool((nth(0, head(dsts)) in hs))))
+
+# Names of a destination or parameter list.
+def xa_air_opt_licm_dst_list(dsts, acc):
+    if (dsts is None):
+        return acc
+    else:
+        return xa_air_opt_licm_dst_list(tail(dsts), cons(nth(0, head(dsts)), acc))
+
+# Forward scan of a block's staying instructions: names read before any definition in the block are added to
+# `uses` (resolved through the merge map `msub`), destinations to `defs`. Returns `(uses defs)`.
+def xa_air_opt_licm_lv_insts(insts, i: int, n: int, hs, msub, uses, defs):
+    if (i >= n):
+        return [uses, defs]
+    else:
+        ins = al_vec_ref(insts, i)
+        if al_truthy(xa_air_opt_licm_moved_p(ins, hs)):
+            return xa_air_opt_licm_lv_insts(insts, al_wrap((i + 1)), n, hs, msub, uses, defs)
+        else:
+            return xa_air_opt_licm_lv_insts(insts, al_wrap((i + 1)), n, hs, msub, xa_air_opt_licm_lv_add_uses(xa_air_opt_licm_term_vars(xa_air_inst_args(ins), None), msub, uses, defs), xa_air_opt_licm_name_set(xa_air_opt_licm_dst_list(xa_air_inst_dsts(ins), None), defs))
+
+# Adds the names of `vs` (resolved through `msub`) that `defs` does not define to `uses`.
+def xa_air_opt_licm_lv_add_uses(vs, msub, uses, defs):
+    if (vs is None):
+        return uses
+    else:
+        v = xa_air_opt_licm_resolve(head(vs), msub, 0)
+        return xa_air_opt_licm_lv_add_uses(tail(vs), msub, (uses if (v in defs) else map_put(uses, v, True)), defs)
+
+# Liveness summary `(vec uses defs succs exits)` of block `b` with the instructions of `hs` moved out: the names it
+# reads before defining them, its parameters and staying destinations, and its successor ids inside and outside the
+# loop `body`.
+def xa_air_opt_licm_lv_blk(b, bm, blocks, blkidx, body, hs, msub):
+    blk = al_vec_ref(blocks, b)
+    insts = bm.get(b)
+    term = xa_air_blk_term(blk)
+    r = xa_air_opt_licm_lv_insts(insts, 0, al_len(insts), hs, msub, {}, xa_air_opt_licm_name_set(xa_air_opt_licm_dst_list(xa_air_blk_params(blk), None), {}))
+    uses = xa_air_opt_licm_lv_add_uses((None if (term is None) else xa_air_opt_licm_term_vars(xa_air_term_args(term), None)), msub, nth(0, r), nth(1, r))
+    ss = xa_air_opt_blk_succs_opt(blk, blkidx, None)
+    return [
+        uses,
+        nth(1, r),
+        xa_air_opt_licm_lv_split(ss, body, True, None),
+        xa_air_opt_licm_lv_split(ss, body, None, None)
+    ]
+
+# Successor ids inside (`in-p`) or outside the loop body.
+def xa_air_opt_licm_lv_split(ss, body, in_p, acc):
+    if (ss is None):
+        return acc
+    elif al_eq(al_bool((head(ss) in body)), in_p):
+        return xa_air_opt_licm_lv_split(tail(ss), body, in_p, cons(head(ss), acc))
+    else:
+        return xa_air_opt_licm_lv_split(tail(ss), body, in_p, acc)
+
+# Liveness summaries of the body blocks `bids` (map id -> summary), plus the exit blocks' read-before-definition
+# sets under 'exit keys (map id -> uses), one level of the code after the loop.
+def xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, msub, sums):
+    if (bids is None):
+        return sums
+    else:
+        s = xa_air_opt_licm_lv_blk(head(bids), bm, blocks, blkidx, body, hs, msub)
+        return xa_air_opt_licm_lv_sums(tail(bids), bm, blocks, blkidx, body, hs, msub, xa_air_opt_licm_lv_exits(s[3], bm, blocks, blkidx, body, msub, map_put(sums, head(bids), s)))
+
+# Records the read-before-definition set of every exit block not yet summarized (negative key -1 - id).
+def xa_air_opt_licm_lv_exits(es, bm, blocks, blkidx, body, msub, sums):
+    if (es is None):
+        return sums
+    elif (al_wrap((-1 - head(es))) in sums):
+        return xa_air_opt_licm_lv_exits(tail(es), bm, blocks, blkidx, body, msub, sums)
+    else:
+        return xa_air_opt_licm_lv_exits(tail(es), bm, blocks, blkidx, body, msub, map_put(sums, al_wrap((-1 - head(es))), (xa_air_opt_licm_lv_blk(head(es), bm, blocks, blkidx, body, {}, msub))[0]))
+
+# Adds every key of `src` to the set `dst` unless `minus` holds it.
+def xa_air_opt_licm_lv_union(ks, src, minus, dst):
+    if (ks is None):
+        return dst
+    elif ((head(ks) in minus) or (head(ks) in dst)):
+        return xa_air_opt_licm_lv_union(tail(ks), src, minus, dst)
+    else:
+        return xa_air_opt_licm_lv_union(tail(ks), src, minus, map_put(dst, head(ks), True))
+
+# Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks.
+def xa_air_opt_licm_lv_out(succs, exits, sums, lin, acc):
+    if (not (succs is None)):
+        li = lin.get(head(succs))
+        return xa_air_opt_licm_lv_out(tail(succs), exits, sums, lin, (acc if (li is None) else xa_air_opt_licm_lv_union(map_keys(li), li, {}, acc)))
+    elif (not (exits is None)):
+        eu = sums.get(al_wrap((-1 - head(exits))))
+        return xa_air_opt_licm_lv_out(None, tail(exits), sums, lin, (acc if (eu is None) else xa_air_opt_licm_lv_union(map_keys(eu), eu, {}, acc)))
+    else:
+        return acc
+
+# One backward pass over the body (`rbids`, reverse RPO): live-in = uses + (live-out - defs). Returns
+# `(lin changed)`; sets only grow, so a size change is a change.
+def xa_air_opt_licm_lv_pass(rbids, sums, lin, chg):
+    if (rbids is None):
+        return [lin, chg]
+    else:
+        b = head(rbids)
+        s = sums.get(b)
+        old = lin.get(b)
+        out = xa_air_opt_licm_lv_out(s[2], s[3], sums, lin, {})
+        li = xa_air_opt_licm_lv_union(map_keys(out), out, s[1], xa_air_opt_licm_lv_union(map_keys(s[0]), s[0], {}, {}))
+        grew = (al_bool((old is None)) or al_bool((not al_num_eq(al_len(li), al_len(old)))))
+        return xa_air_opt_licm_lv_pass(tail(rbids), sums, map_put(lin, b, li), (chg if al_truthy(chg) else grew))
+
+# Iterates xa-air-opt-licm-lv-pass to a fixpoint (at most 24 passes).
+def xa_air_opt_licm_lv_fix(rbids, sums, lin, k: int):
+    r = xa_air_opt_licm_lv_pass(rbids, sums, lin, None)
+    if ((not al_truthy(nth(1, r))) or (k >= 24)):
+        return nth(0, r)
+    else:
+        return xa_air_opt_licm_lv_fix(rbids, sums, nth(0, r), al_wrap((k + 1)))
+
+# Pressure counters `(vec live gp fp gpk fpk)` after making the names `vs` (resolved through `msub`) live.
+def xa_air_opt_licm_pk_add(vs, msub, valtbl, pk):
+    if (vs is None):
+        return pk
+    else:
+        v = xa_air_opt_licm_resolve(head(vs), msub, 0)
+        return xa_air_opt_licm_pk_add(tail(vs), msub, valtbl, (
+            pk
+            if (v in pk[0])
+            else (
+                lambda c:
+                    [
+                        map_put(pk[0], v, True),
+                        (al_wrap((pk[1] + 1)) if al_eq(c, sym("gp")) else pk[1]),
+                        (al_wrap((pk[2] + 1)) if al_eq(c, sym("fp")) else pk[2]),
+                        pk[3],
+                        pk[4]
+                    ]
+            )(xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(v, valtbl)))
+        ))
+
+# Pressure counters after killing the destinations `ds` (not live above their definition).
+def xa_air_opt_licm_pk_kill(ds, valtbl, pk):
+    if (ds is None):
+        return pk
+    else:
+        return xa_air_opt_licm_pk_kill(tail(ds), valtbl, (
+            pk
+            if (not (head(ds) in pk[0]))
+            else (
+                lambda c:
+                    [
+                        map_del(pk[0], head(ds)),
+                        (al_wrap((pk[1] - 1)) if al_eq(c, sym("gp")) else pk[1]),
+                        (al_wrap((pk[2] - 1)) if al_eq(c, sym("fp")) else pk[2]),
+                        pk[3],
+                        pk[4]
+                    ]
+            )(xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(head(ds), valtbl)))
+        ))
+
+# Records the current counts in the peaks.
+def xa_air_opt_licm_pk_mark(pk):
+    return [pk[0], pk[1], pk[2], (pk[1] if (pk[1] > pk[3]) else pk[3]), (pk[2] if (pk[2] > pk[4]) else pk[4])]
+
+# Backward walk over a block's staying instructions from index `i`, measuring the live counts above each one.
+def xa_air_opt_licm_pk_back(insts, i: int, hs, msub, valtbl, pk):
+    if (i < 0):
+        return pk
+    else:
+        ins = al_vec_ref(insts, i)
+        return xa_air_opt_licm_pk_back(insts, al_wrap((i - 1)), hs, msub, valtbl, (
+            pk
+            if al_truthy(xa_air_opt_licm_moved_p(ins, hs))
+            else xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add(xa_air_opt_licm_term_vars(xa_air_inst_args(ins), None), msub, valtbl, xa_air_opt_licm_pk_kill(xa_air_opt_licm_dst_list(xa_air_inst_dsts(ins), None), valtbl, pk)))
+        ))
+
+# Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
+def xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, gpk: int, fpk: int):
+    if (bids is None):
+        return cons(gpk, fpk)
+    else:
+        b = head(bids)
+        blk = al_vec_ref(blocks, b)
+        if al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold")):
+            return xa_air_opt_licm_pk_blks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, gpk, fpk)
+        else:
+            s = sums.get(b)
+            out = xa_air_opt_licm_lv_out(s[2], s[3], sums, lin, {})
+            term = xa_air_blk_term(blk)
+            pk0 = xa_air_opt_licm_pk_mark(xa_air_opt_licm_pk_add(map_keys(out), {}, valtbl, xa_air_opt_licm_pk_add((None if (term is None) else xa_air_opt_licm_term_vars(xa_air_term_args(term), None)), msub, valtbl, [{}, 0, 0, 0, 0])))
+            insts = bm.get(b)
+            pk = xa_air_opt_licm_pk_back(insts, al_wrap((al_len(insts) - 1)), hs, msub, valtbl, pk0)
+            return xa_air_opt_licm_pk_blks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, (pk[3] if (pk[3] > gpk) else gpk), (pk[4] if (pk[4] > fpk) else fpk))
+
+# Peak register pressure `(gp . fp)` of a loop whose instructions named in `hs` move out: a backward liveness
+# fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
+# number of simultaneously live GP and FP values at any point of a non-cold block.
+def xa_air_opt_licm_pressure(bids, bm, blocks, blkidx, body, hs, msub, valtbl):
+    sums = xa_air_opt_licm_lv_sums(bids, bm, blocks, blkidx, body, hs, msub, {})
+    lin = xa_air_opt_licm_lv_fix(reverse(bids), sums, {}, 0)
+    return xa_air_opt_licm_pk_blks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0, 0)
+
+# Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
+# of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
+def xa_air_opt_licm_victims(rev, i: int, cls, want: int, opt, need, valtbl, acc):
+    if ((rev is None) or (want <= 0)):
+        return acc
+    else:
+        dn = nth(0, head(xa_air_inst_dsts(head(rev))))
+        hit = (
+            al_bool((dn in opt)) and
+            (
+                al_bool((dn in need)) and
+                al_eq(xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(dn, valtbl)), cls)
+            )
+        )
+        return xa_air_opt_licm_victims(tail(rev), al_wrap((i - 1)), cls, (al_wrap((want - 1)) if al_truthy(hit) else want), opt, need, valtbl, (map_put(acc, i, True) if al_truthy(hit) else acc))
+
+# True when an instruction reads a name of the set `dropped`.
+def xa_air_opt_licm_reads_p(args, dropped):
+    if (args is None):
+        return None
+    elif (al_truthy(xa_air_opt_licm_var_p(head(args))) and (nth(1, head(args)) in dropped)):
+        return True
+    else:
+        return xa_air_opt_licm_reads_p(tail(args), dropped)
+
+# True when a fact list carries a `(len-of vn)` naming a value in `dropped`.
+def xa_air_opt_licm_facts_read_p(facts, dropped):
+    if (facts is None):
+        return None
+    elif (pairp(head(facts)) and
+        al_equal(head(head(facts)), "len-of") and
+        pairp(tail(head(facts))) and
+        (nth(1, head(facts)) in dropped)):
+        return True
+    else:
+        return xa_air_opt_licm_facts_read_p(tail(facts), dropped)
+
+# True when an instruction names a value in `dropped` as an operand or through a `len-of` fact: a moved
+# instruction must never name a value that stays in the loop, which would not dominate it.
+def xa_air_opt_licm_uses_dropped_p(ins, dropped):
+    return al_or(
+        xa_air_opt_licm_reads_p(xa_air_inst_args(ins), dropped),
+        lambda: xa_air_opt_licm_facts_read_p(xa_air_inst_facts(ins), dropped)
+    )
+
+# The moved list without the instructions whose index is in `idx` and every later instruction that reads a dropped
+# value (an instruction can move only with all its moved operands).
+def xa_air_opt_licm_drop_idx(us, i: int, idx, dropped, acc):
+    if (us is None):
+        return reverse(acc)
+    else:
+        ins = head(us)
+        drop = (True if (i in idx) else xa_air_opt_licm_uses_dropped_p(ins, dropped))
+        return xa_air_opt_licm_drop_idx(tail(us), al_wrap((i + 1)), idx, (map_put(dropped, nth(0, head(xa_air_inst_dsts(ins))), True) if al_truthy(drop) else dropped), (acc if al_truthy(drop) else cons(ins, acc)))
+
+# Register-pressure budget over the merged hoist list `us`: the loop's peak GP and FP pressure with `us` and its
+# duplicates moved out (xa-air-opt-licm-pressure) is compared with the caps, and for each register over a cap the
+# latest optional move (`opt`: a new-kind length load or a constant moved on its own) of that class whose value the
+# loop reads stays in the loop instead (each one moved back frees a register around the whole cycle), together with
+# every later move reading it. The other moves always happen: an invariant chain moved out saves its work on every
+# iteration even when its result is spilled (one reload per use). Loops over the size bound
+# (xa-air-opt-licm-small-p) drop every optional move without measuring: their pressure is high and one saved load
+# is little next to their body. Returns the instructions to move, in order.
+def xa_air_opt_licm_budget(us, groups, subst, opt, bids, bm, cx):
+    if ((us is None) or al_num_eq(al_len(opt), 0)):
+        return us
+    elif (not al_truthy(xa_air_opt_licm_small_p(bids, bm, 0, 0))):
+        return xa_air_opt_licm_drop_opt(us, opt, {}, None)
+    else:
+        return xa_air_opt_licm_budget_measure(us, groups, subst, opt, bids, bm, cx)
+
+# True for a loop of at most 32 blocks and 320 instructions, the size the pressure liveness is computed for.
+def xa_air_opt_licm_small_p(bids, bm, nb: int, ni: int):
+    if ((nb > 32) or (ni > 320)):
+        return None
+    elif (bids is None):
+        return True
+    else:
+        return xa_air_opt_licm_small_p(tail(bids), bm, al_wrap((nb + 1)), al_wrap((ni + al_len(bm.get(head(bids))))))
+
+# The moved list without its optional instructions and every later instruction reading a dropped value.
+def xa_air_opt_licm_drop_opt(us, opt, dropped, acc):
+    if (us is None):
+        return reverse(acc)
+    else:
+        ins = head(us)
+        dn = nth(0, head(xa_air_inst_dsts(ins)))
+        drop = (True if (dn in opt) else xa_air_opt_licm_uses_dropped_p(ins, dropped))
+        return xa_air_opt_licm_drop_opt(tail(us), opt, (map_put(dropped, dn, True) if al_truthy(drop) else dropped), (acc if al_truthy(drop) else cons(ins, acc)))
+
+# Measuring half of xa-air-opt-licm-budget for a small loop.
+def xa_air_opt_licm_budget_measure(us, groups, subst, opt, bids, bm, cx):
+    valtbl = cx[3]
+    msub = xa_air_opt_licm_merge_subst(subst, cx[8])
+    hs = xa_air_opt_licm_name_set(xa_air_opt_licm_dst_names(us, groups, None), {})
+    pk = xa_air_opt_licm_pressure(bids, bm, cx[4], cx[9], cx[0], hs, msub, valtbl)
+    gpx = al_wrap((head(pk) - xa_air_opt_licm_gp_cap()))
+    fpx = al_wrap((tail(pk) - xa_air_opt_licm_fp_cap()))
+    if ((gpx <= 0) and (fpx <= 0)):
+        return us
+    else:
+        need = xa_air_opt_licm_loop_reads(bids, bm, hs, msub, cx[4], {})
+        rev = reverse(us)
+        top = al_wrap((xa_list_len(us) - 1))
+        vi = xa_air_opt_licm_victims(rev, top, sym("fp"), fpx, opt, need, valtbl, xa_air_opt_licm_victims(rev, top, sym("gp"), gpx, opt, need, valtbl, {}))
+        if al_num_eq(al_len(vi), 0):
+            return us
+        else:
+            return xa_air_opt_licm_drop_idx(us, 0, vi, {}, None)
+
+# Names read (resolved through `msub`) by the staying instructions and terminators of the non-cold body blocks.
+def xa_air_opt_licm_loop_reads(bids, bm, hs, msub, blocks, acc):
+    if (bids is None):
+        return acc
+    else:
+        blk = al_vec_ref(blocks, head(bids))
+        insts = bm.get(head(bids))
+        term = xa_air_blk_term(blk)
+        return xa_air_opt_licm_loop_reads(tail(bids), bm, hs, msub, blocks, (
+            acc
+            if al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold"))
+            else xa_air_opt_licm_lv_add_uses((None if (term is None) else xa_air_opt_licm_term_vars(xa_air_term_args(term), None)), msub, xa_air_opt_licm_reads_insts(insts, 0, al_len(insts), hs, msub, acc), {})
+        ))
+
+# Adds the names read by a block's staying instructions to `acc`.
+def xa_air_opt_licm_reads_insts(insts, i: int, n: int, hs, msub, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        return xa_air_opt_licm_reads_insts(insts, al_wrap((i + 1)), n, hs, msub, (
+            acc
+            if al_truthy(xa_air_opt_licm_moved_p(ins, hs))
+            else xa_air_opt_licm_lv_add_uses(xa_air_opt_licm_term_vars(xa_air_inst_args(ins), None), msub, acc, {})
+        ))
+
+# The merge map of this loop's duplicates (`subst`) layered over the function-wide one.
+def xa_air_opt_licm_merge_subst(subst, merged):
+    if al_num_eq(al_len(subst), 0):
+        return merged
+    else:
+        return xa_air_opt_licm_merge_subst_loop(map_keys(subst), subst, merged)
+
+# Tail-recursive key loop backing xa-air-opt-licm-merge-subst.
+def xa_air_opt_licm_merge_subst_loop(ks, subst, m):
+    if (ks is None):
+        return m
+    else:
+        return xa_air_opt_licm_merge_subst_loop(tail(ks), subst, map_put(m, head(ks), subst.get(head(ks))))
 
 # Self-test assertion: nil on pass, the check name on failure.
 def xa_air_opt_licm_st_check(ok, name):
@@ -1116,9 +1735,98 @@ def xa_air_opt_licm_st_neg_src():
 def xa_air_opt_licm_st_r2_src():
     return ("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n" + "    (attrs (effects trap div))\n" + "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (q8 i8) (l.sdiv x8 (i 256)))\n" + "      (= (q16 i16) (l.udiv x16 (i 65536)))\n" + "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n" + "      (= (q8n i8) (l.urem x8 (i -256)))\n" + "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n" + "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x val) (k i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xb i64) (l.val.bits x))\n" + "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n" + "      (= (i2 i64) (l.add i y))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n" + "      (= (ln i64) (l.load (type i64) p (i 8)))\n" + "      (= (c b1) (l.lt i ln))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n")
 
+# Round-3 fixtures: `f64` constants moved on their own (and kept in loops with calls), merged duplicates, length
+# words of packed vectors and strings moved from body blocks (kept across hot calls and for non-length offsets), and
+# a register-pressure-bound loop whose optional length load stays.
+def xa_air_opt_licm_st_r3_src():
+    return ("  (func licm_fc ((n i64) (x f64)) -> (f64)\n" + "    (attrs (effects div))\n" + "    (block entry ((n i64) (x f64))\n" + "      (jump (hdr (i 0) x)))\n" + "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (a1 f64) (l.fmul acc k1))\n" + "      (= (c2 b1) (l.lt i (i 7)))\n" + "      (br c2 two (lt a1)))\n" + "    (block two ()\n" + "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (a2 f64) (l.fadd a1 k2))\n" + "      (jump (lt a2)))\n" + "    (block lt ((a3 f64))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a3)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_fc_call ((n i64) (v val) (x f64)) -> (f64)\n" + "    (attrs (effects read alloc move hp trap div))\n" + "    (block entry ((n i64) (v val) (x f64))\n" + "      (jump (hdr (i 0) x)))\n" + "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (kc f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (a1 f64) (l.fmul acc kc))\n" + "      (= (r val) (call helper v))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a1)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_len ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (lv i64) (l.load (type i64) v (i 3)))\n" + "      (= (ls i64) (l.load (type i64) s (i 6)))\n" + "      (= (dw i64) (l.load (type i64) w (i 11)))\n" + "      (= (t1 i64) (l.add lv ls))\n" + "      (= (t2 i64) (l.add t1 dw))\n" + "      (= (a2 i64) (l.add acc t2))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_len_call ((v val ((kind f64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read alloc move hp trap div))\n" + "    (block entry ((v val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (lc i64) (l.load (type i64) v (i 3)))\n" + "      (= (r val) (call helper v))\n" + "      (= (a2 i64) (l.add acc lc))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + xa_air_opt_licm_st_press_src())
+
+# A loop carrying nine `i64` values next to an invariant vector: its optional length load would push the GP pressure
+# past the cap (xa-air-opt-licm-gp-cap), so it stays in the body.
+def xa_air_opt_licm_st_press_src():
+    return ("  (func licm_press ((v val ((kind f64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n" + "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (lp i64) (l.load (type i64) v (i 3)))\n" + "      (= (b2 i64) (l.add b lp))\n" + "      (= (c2 i64) (l.add c b))\n" + "      (= (d2 i64) (l.add d c))\n" + "      (= (e2 i64) (l.add e d))\n" + "      (= (f2 i64) (l.add f e))\n" + "      (= (g2 i64) (l.add g f))\n" + "      (= (h2 i64) (l.add h g))\n" + "      (= (j2 i64) (l.add j h))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n" + "    (block done ()\n" + "      (ret j)))\n")
+
+# Round-3 checks over the transformed module `m`.
+def xa_air_opt_licm_st_r3_checks(m):
+    fc = xa_air_opt_licm_st_find_fn(m, "licm_fc")
+    return [
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_fc", "k1", "entry"), "licm-fconst-hoisted"),
+        xa_air_opt_licm_st_check((al_bool((not (fc is None))) and al_bool((xa_air_opt_licm_st_def_blk(fc, "k2") is None))), "licm-fconst-merged"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_fc_call", "kc", "body"), "licm-fconst-call-stays"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_len", "lv", "entry"), "licm-vlen-late"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_len", "ls", "entry"), "licm-slen-late"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_len", "dw", "body"), "licm-vdata-stays"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_len", "t1", "entry"), "licm-vlen-user"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_len_call", "lc", "body"), "licm-vlen-hot-call"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_press", "lp", "body"), "licm-budget-keeps")
+    ]
+
+# Round-4 fixtures (budget drops and `len-of` facts): a moved instruction whose only link to a length load the
+# budget leaves in the loop is a `(len-of ..)` fact, once under register pressure and once in a loop over the size
+# bound; and an `f64` constant whose merged duplicate a moved addition reads, under FP pressure.
+def xa_air_opt_licm_st_r4_src():
+    return ("  (func licm_press_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind string))) (k i64) (n i64))\n" + "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n" + "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (lp i64) (l.load (type i64) v (i 6)))\n" + "      (= (y i64) (l.add k (i 7)) (facts (len-of lp)))\n" + "      (= (b2 i64) (l.add b lp))\n" + "      (= (c2 i64) (l.add c y))\n" + "      (= (d2 i64) (l.add d c))\n" + "      (= (e2 i64) (l.add e d))\n" + "      (= (f2 i64) (l.add f e))\n" + "      (= (g2 i64) (l.add g f))\n" + "      (= (h2 i64) (l.add h g))\n" + "      (= (j2 i64) (l.add j h))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n" + "    (block done ()\n" + "      (ret j)))\n" + "  (func licm_big_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind string))) (k i64) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (lq i64) (l.load (type i64) v (i 6)))\n" + "      (= (yq i64) (l.add k (i 7)) (facts (len-of lq)))\n" + "      (= (a2 i64) (l.add acc yq))\n" + "      (jump (c0)))\n" + xa_air_opt_licm_st_chain(0, 33, "") + "    (block c33 ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + xa_air_opt_licm_st_fdup_src())
+
+# Blocks `c<k>` .. `c<n-1>` of a straight chain, each jumping to the next (so `c<n>` closes it).
+def xa_air_opt_licm_st_chain(k: int, n: int, acc):
+    if (k >= n):
+        return acc
+    else:
+        return xa_air_opt_licm_st_chain(al_wrap((k + 1)), n, (acc + "    (block c" + str(k) + " ()\n      (jump (c" + str(al_wrap((k + 1))) + ")))\n"))
+
+# Nine `f64` values carried around a loop that reads a constant twice: once by itself, once through an invariant
+# addition; the merged constant is read by a moved instruction, so it is not an optional move.
+def xa_air_opt_licm_st_fdup_src():
+    return ("  (func licm_fdup ((x f64) (n i64)) -> (f64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x f64) (n i64))\n" + "      (jump (hdr (i 0) x x x x x x x x x)))\n" + "    (block hdr ((i i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64) (p8 f64))\n" + "      (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (q0 f64) (l.fmul p0 k1))\n" + "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (fa f64) (l.fadd x k2))\n" + "      (= (q1 f64) (l.fadd p1 fa))\n" + "      (= (q2 f64) (l.fadd p2 p1))\n" + "      (= (q3 f64) (l.fadd p3 p2))\n" + "      (= (q4 f64) (l.fadd p4 p3))\n" + "      (= (q5 f64) (l.fadd p5 p4))\n" + "      (= (q6 f64) (l.fadd p6 p5))\n" + "      (= (q7 f64) (l.fadd p7 p6))\n" + "      (= (q8 f64) (l.fadd p8 p7))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 q0 q1 q2 q3 q4 q5 q6 q7 q8)))\n" + "    (block done ()\n" + "      (ret p8)))\n")
+
+# Round-4 checks over the transformed module `m`.
+def xa_air_opt_licm_st_r4_checks(m):
+    return [
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_press_lenof", "lp", "body"), "licm-press-lenof-victim"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_press_lenof", "y", "body"), "licm-press-lenof-fact"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_big_lenof", "lq", "body"), "licm-big-lenof-stays"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_big_lenof", "yq", "body"), "licm-big-lenof-fact"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_fdup", "fa", "entry"), "licm-fdup-merged-need")
+    ]
+
+# AIR-L GVN fixtures for arithmetic: a duplicate untag in one block, a dominating add reused by a later block, a
+# duplicate kept across a call (raw bits die at a barrier), a pre-loop untag recomputed inside a loop and an untag a
+# `cold` block recomputes rather than stretching the hot one across the hot path.
+def xa_air_opt_licm_st_gvn_src():
+    return ("(air-module licm_gvn_st (attrs privileged)\n" + "  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n" + "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n" + "  (func g_dup ((x i64) (f b1)) -> (i64)\n" + "    (block entry ((x i64) (f b1))\n" + "      (= (s1 i64) (l.sar x (i 3)))\n" + "      (= (s2 i64) (l.sar x (i 3)))\n" + "      (= (a1 i64) (l.add x (i 8)))\n" + "      (= (m i64) (l.mul s1 s2))\n" + "      (br f yes no))\n" + "    (block yes ()\n" + "      (= (a2 i64) (l.add x (i 8)))\n" + "      (= (r1 i64) (l.add a2 m))\n" + "      (ret r1))\n" + "    (block no ()\n" + "      (= (r2 i64) (l.add a1 m))\n" + "      (ret r2)))\n" + "  (func g_call ((x i64) (v val)) -> (i64)\n" + "    (attrs (effects alloc move hp trap))\n" + "    (block entry ((x i64) (v val))\n" + "      (= (s1 i64) (l.shl x (i 3)))\n" + "      (= (r val) (call helper v))\n" + "      (= (s2 i64) (l.shl x (i 3)))\n" + "      (= (tt i64) (l.add s1 s2))\n" + "      (ret tt)))\n" + "  (func g_loop ((x i64) (n i64)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x i64) (n i64))\n" + "      (= (s0 i64) (l.sar x (i 2)))\n" + "      (jump (hdr (i 0) s0)))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (s3 i64) (l.sar x (i 2)))\n" + "      (= (a2 i64) (l.xor acc s3))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func g_cold ((x i64) (f b1)) -> (i64)\n" + "    (block entry ((x i64) (f b1))\n" + "      (= (s1 i64) (l.sar x (i 3)))\n" + "      (= (n1 i64) (l.neg x))\n" + "      (= (f1 f64) (l.cvt.f64.i64 x))\n" + "      (br f hot slow))\n" + "    (block hot ()\n" + "      (= (h1 i64) (l.cvt.i64.f64 f1))\n" + "      (= (h2 i64) (l.add s1 n1))\n" + "      (= (h3 i64) (l.add h2 h1))\n" + "      (ret h3))\n" + "    (block slow () (attrs cold)\n" + "      (= (s2 i64) (l.sar x (i 3)))\n" + "      (= (n2 i64) (l.neg x))\n" + "      (= (f2 f64) (l.cvt.f64.i64 x))\n" + "      (= (k2 i64) (l.cvt.i64.f64 f2))\n" + "      (= (r1 i64) (l.add s2 n2))\n" + "      (= (r i64) (l.add r1 k2))\n" + "      (ret r))))\n")
+
+# Runs the GVN fixtures through the AIR-L pipeline: returns failing check names (nil on success).
+def xa_air_opt_licm_gvn_selftest():
+    pr = xa_air_parse_str(xa_air_opt_licm_st_gvn_src())
+    lr = (pr if al_truthy(xa_air_err_p(pr)) else xa_air_opt_l_mod(tail(pr)))
+    m = (None if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    v = (None if (m is None) else head(xa_air_verify_mod_opts(m, True)))
+    fd = (None if (m is None) else xa_air_opt_licm_st_find_fn(m, "g_dup"))
+    fc = (None if (m is None) else xa_air_opt_licm_st_find_fn(m, "g_call"))
+    fl = (None if (m is None) else xa_air_opt_licm_st_find_fn(m, "g_loop"))
+    fk = (None if (m is None) else xa_air_opt_licm_st_find_fn(m, "g_cold"))
+    if (m is None):
+        return ["gvn-arith-parse"]
+    else:
+        return xa_air_opt_licm_st_fails([
+            xa_air_opt_licm_st_check(al_bool((not (v is None))), "gvn-arith-verify"),
+            xa_air_opt_licm_st_check((al_bool((not (fd is None))) and al_bool(al_num_eq(xa_air_opt_st_count_op(fd, "l.sar"), 1))), "gvn-arith-same-blk"),
+            xa_air_opt_licm_st_check((al_bool((not (fd is None))) and al_bool((xa_air_opt_licm_st_def_blk(fd, "a2") is None))), "gvn-arith-dom"),
+            xa_air_opt_licm_st_check((al_bool((not (fc is None))) and al_bool(al_num_eq(xa_air_opt_st_count_op(fc, "l.shl"), 2))), "gvn-arith-barrier"),
+            xa_air_opt_licm_st_check((al_bool((not (fl is None))) and al_bool(al_num_eq(xa_air_opt_st_count_op(fl, "l.sar"), 2))), "gvn-arith-loop-hdr"),
+            xa_air_opt_licm_st_check((al_bool((not (fk is None))) and al_bool(al_num_eq(xa_air_opt_st_count_op(fk, "l.sar"), 2))), "gvn-arith-cold"),
+            xa_air_opt_licm_st_check((
+                al_bool((not (fk is None))) and
+                (
+                    al_bool(al_num_eq(xa_air_opt_st_count_op(fk, "l.neg"), 2)) and
+                    al_bool(al_num_eq(xa_air_opt_st_count_op(fk, "l.cvt.f64.i64"), 2))
+                )
+            ), "gvn-arith-cold-1arg")
+        ], None)
+
 # Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 def xa_air_opt_licm_st_mod():
-    src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" + (xa_air_opt_licm_st_pos_src() + (xa_air_opt_licm_st_neg_src() + (xa_air_opt_licm_st_r2_src() + ")\n"))))
+    src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" + (xa_air_opt_licm_st_pos_src() + (xa_air_opt_licm_st_neg_src() + (xa_air_opt_licm_st_r2_src() + (xa_air_opt_licm_st_r3_src() + (xa_air_opt_licm_st_r4_src() + ")\n"))))))
     pr = xa_air_parse_str(src)
     if al_truthy(xa_air_err_p(pr)):
         return None
@@ -1187,5 +1895,14 @@ def xa_air_opt_licm_selftest():
             xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
             xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_nopre", "kk", "hdr"), "licm-no-preheader")
         ]
-        return xa_air_opt_licm_st_fails(append(checks, xa_air_opt_licm_st_r2_checks(m)), None)
+        return append(
+            xa_air_opt_licm_st_fails(append(
+                checks,
+                append(
+                    xa_air_opt_licm_st_r2_checks(m),
+                    append(xa_air_opt_licm_st_r3_checks(m), xa_air_opt_licm_st_r4_checks(m))
+                )
+            ), None),
+            xa_air_opt_licm_gvn_selftest()
+        )
 

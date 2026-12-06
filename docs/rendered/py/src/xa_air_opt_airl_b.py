@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -315,10 +315,98 @@ def xa_air_opt_gvn_op_p(op, hi):
             )
         else:
             return (
-                (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None))))))))
+                al_or(
+                    (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None)))))))),
+                    lambda: xa_air_opt_gvn_arith_op_p(op)
+                )
                 if al_num_eq(c0, 108)
                 else None
             )
+
+# Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
+# GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
+# computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+def xa_air_opt_gvn_arith_op_p(op):
+    c2 = (0 if (al_len(op) < 4) else al_at(op, 2))
+    if al_num_eq(c2, 97):
+        return (al_equal(op, "l.add") or al_equal(op, "l.and"))
+    elif al_num_eq(c2, 98):
+        return al_equal(op, "l.bitcast")
+    elif al_num_eq(c2, 99):
+        return (al_equal(op, "l.cvt.f64.i64") or al_equal(op, "l.cvt.i64.f64"))
+    elif al_num_eq(c2, 102):
+        return (
+            al_equal(op, "l.fadd") or
+            (
+                al_equal(op, "l.fmul") or
+                (
+                    al_equal(op, "l.fsub") or
+                    (
+                        al_equal(op, "l.fdiv") or
+                        (
+                            al_equal(op, "l.fsqrt") or
+                            (
+                                al_equal(op, "l.fma") or
+                                (al_equal(op, "l.fmsub") or (al_equal(op, "l.fmin") or al_equal(op, "l.fmax")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    elif al_num_eq(c2, 109):
+        return (al_equal(op, "l.mul") or al_equal(op, "l.mulh"))
+    elif al_num_eq(c2, 110):
+        return (al_equal(op, "l.neg") or al_equal(op, "l.not"))
+    elif al_num_eq(c2, 111):
+        return al_equal(op, "l.or")
+    elif al_num_eq(c2, 115):
+        return (
+            al_equal(op, "l.sar") or
+            (
+                al_equal(op, "l.shl") or
+                (al_equal(op, "l.shr") or (al_equal(op, "l.sub") or al_equal(op, "l.sext")))
+            )
+        )
+    elif al_num_eq(c2, 116):
+        return al_equal(op, "l.trunc")
+    elif al_num_eq(c2, 117):
+        return al_equal(op, "l.umulh")
+    elif al_num_eq(c2, 120):
+        return al_equal(op, "l.xor")
+    elif al_num_eq(c2, 122):
+        return al_equal(op, "l.zext")
+    else:
+        return None
+
+# Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
+# `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+def xa_air_opt_gvn_arith_opnd_key(a):
+    tag = xa_air_v_op_tag(a)
+    x = xa_air_v_op_arg1(a)
+    if (al_eq(tag, sym("var")) and stringp(x)):
+        return ("v" + str(al_len(x)) + ":" + x)
+    elif (al_eq(tag, sym("imm-i")) and numberp(x)):
+        return ("i" + str(x) + ";")
+    elif (al_eq(tag, sym("imm-f")) and stringp(x)):
+        return ("f" + x + ";")
+    elif (al_eq(tag, sym("imm-type")) and stringp(x)):
+        return ("t" + x + ";")
+    else:
+        return None
+
+# GVN key of an arithmetic op (xa-air-opt-gvn-arith-op-p): `acc` (`#`, the opcode and `|`) followed by every
+# operand's self-delimiting fragment, so distinct operand lists never share a key; nil when an operand has no
+# fragment. The `#` prefix marks the entry barrier-sensitive (xa-air-opt-gvn-barrier-safe-key-p) whatever its type.
+def xa_air_opt_gvn_arith_key(args, acc):
+    if (args is None):
+        return acc
+    else:
+        k = xa_air_opt_gvn_arith_opnd_key(head(args))
+        if (k is None):
+            return None
+        else:
+            return xa_air_opt_gvn_arith_key(tail(args), (acc + k))
 
 # Keys a proven-fixnum AIR-H comparison under canonical `h.fxcmp.<op>:` prefixes.
 def xa_air_opt_gvn_fxcmp_key(op, a, b):
@@ -351,13 +439,17 @@ def xa_air_opt_gvn_test_key(op, a, b):
     else:
         return None
 
-# Keys an eligible expression; length-prefix the arbitrary part of a two-name key.
+# Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
+# (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
 def xa_air_opt_gvn_key(op, args, attrs, hi, valtbl):
     a = head(args)
     b = head(tail(args))
     atag = xa_air_v_op_tag(a)
     btag = xa_air_v_op_tag(b)
-    if (pairp(args) and (tail(args) is None) and al_eq(atag, sym("var"))):
+    if (pairp(args) and
+        (tail(args) is None) and
+        al_eq(atag, sym("var")) and
+        (al_truthy(hi) or (not al_truthy(xa_air_opt_gvn_arith_op_p(op))))):
         return (op + ":" + xa_air_v_op_arg1(a))
     elif (al_truthy(hi) and
         al_equal(op, "h.is") and
@@ -387,7 +479,7 @@ def xa_air_opt_gvn_key(op, args, attrs, hi, valtbl):
         elif al_equal(k, 248):
             return ("l.and:248:" + xa_air_v_op_arg1(a))
         else:
-            return None
+            return xa_air_opt_gvn_arith_key(args, "#l.and|")
     elif ((not al_truthy(hi)) and
         (al_equal(op, "l.eq") or al_equal(op, "l.ne") or al_equal(op, "l.ult"))):
         return xa_air_opt_gvn_test_key(op, a, b)
@@ -408,6 +500,8 @@ def xa_air_opt_gvn_key(op, args, attrs, hi, valtbl):
             al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(b), valtbl), "immutable")))):
         ty = xa_air_v_op_arg1(a)
         return (op + (":var:" if al_eq(btag, sym("var")) else ":data:") + str(xa_air_v_op_arg1(nth(2, args))) + ":" + (ty if stringp(ty) else format_sexp(ty)) + ":" + xa_air_v_op_arg1(b))
+    elif ((not al_truthy(hi)) and al_truthy(xa_air_opt_gvn_arith_op_p(op))):
+        return xa_air_opt_gvn_arith_key(args, ("#" + op + "|"))
     else:
         return None
 
@@ -608,7 +702,7 @@ def xa_air_opt_gvn_filter_keys(keys, src, acc):
         keep = (
             (
                 xa_air_opt_gvn_entry_safe_across_call_p(ent)
-                if (not al_truthy(xa_air_opt_gvn_key_mem_p(k)))
+                if al_truthy(xa_air_opt_gvn_barrier_safe_key_p(k))
                 else None
             )
             if (not (ent is None))
@@ -640,12 +734,24 @@ def xa_air_opt_gvn_safe_p(key, ent):
     return (
         (
             xa_air_opt_gvn_entry_safe_across_call_p(ent)
-            if (not al_truthy(xa_air_opt_gvn_key_mem_p(key)))
+            if al_truthy(xa_air_opt_gvn_barrier_safe_key_p(key))
             else None
         )
         if (not (ent is None))
         else None
     )
+
+# True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
+# key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+def xa_air_opt_gvn_barrier_safe_key_p(key):
+    return (
+        al_bool((not al_truthy(xa_air_opt_gvn_key_mem_p(key)))) and
+        al_bool((not al_truthy(xa_air_opt_gvn_arith_key_p(key))))
+    )
+
+# True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
+def xa_air_opt_gvn_arith_key_p(key):
+    return (stringp(key) and (al_bool((al_len(key) > 0)) and al_bool(al_num_eq(al_at(key, 0), 35))))
 
 # Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
 def xa_air_opt_gvn_av_safe(av):
@@ -701,9 +807,12 @@ def xa_air_opt_gvn_sandbox_key(args, attrs):
     else:
         return None
 
-# Reuses an available definition or materializes a predicate whose outcome is known on this path.
+# Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
+# block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
+# stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
+# rarely runs.
 # local
-def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc, chg, hi, valtbl):
+def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, tests, acc, chg, hi, valtbl):
     if (i >= n):
         return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), av, subst, tests, chg]
     else:
@@ -730,7 +839,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
             if (al_truthy(one) or al_truthy(av_nonempty))
             else None
         )
-        key = (
+        key0 = (
             (
                 xa_air_opt_gvn_sandbox_key(iargs, attrs)
                 if al_truthy(sb_load)
@@ -743,6 +852,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
                 (not al_truthy(xa_air_opt_gvn_special_attrs_p(attrs))))
             else None
         )
+        key = (None if (al_truthy(cold) and al_truthy(xa_air_opt_gvn_arith_key_p(key0))) else key0)
         sub_chg = (chg if al_truthy(chg) else al_bool((not al_eq(orig, ins))))
         if (key is None):
             next = (
@@ -751,7 +861,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
                 else av
             )
             nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-            return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, subst, tests, nacc, sub_chg, hi, valtbl)
+            return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl)
         else:
             dst = head(dsts)
             name = xa_air_v_dst_name(dst)
@@ -776,7 +886,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
                 src = (head(ie) if pairp(ie) else None)
                 truth = al_eq(known, sym("true"))
                 prefix = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
-                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, subst, map_put(tests, name, known), cons(
+                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, subst, map_put(tests, name, known), cons(
                     (
                         xa_air_opt_h_b1_fold_inst(dsts, src, attrs, truth)
                         if al_truthy(hi)
@@ -787,10 +897,10 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
             elif (pairp(hit) and
                 al_truthy(xa_air_type_eq_p(xa_air_v_dst_type(dst), nth(1, hit))) and
                 ((facts is None) or al_equal(facts, nth(2, hit)))):
-                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, map_put(subst, name, [sym("var"), head(hit)]), tests, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True, hi, valtbl)
+                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, map_put(subst, name, [sym("var"), head(hit)]), tests, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True, hi, valtbl)
             else:
                 nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts)) if (hit is None) else av), subst, (map_put(tests, name, key) if al_truthy(pred) else tests), nacc, sub_chg, hi, valtbl)
+                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts)) if (hit is None) else av), cold, subst, (map_put(tests, name, key) if al_truthy(pred) else tests), nacc, sub_chg, hi, valtbl)
 
 # Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
 def xa_air_opt_gvn_in_edge(state, bname):
@@ -935,7 +1045,7 @@ def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests,
                 else pred_m.get(b)
             )
             in_ = xa_air_opt_gvn_in(preds, exit_m, bname)
-            ir = xa_air_opt_gvn_insts(insts, 0, ni, in_, subst, tests, None, None, hi, valtbl)
+            ir = xa_air_opt_gvn_insts(insts, 0, ni, in_, (xa_air_opt_tags_has_p(battrs, "cold") if (not al_truthy(hi)) else None), subst, tests, None, None, hi, valtbl)
             av = nth(1, ir)
             nsubst = nth(2, ir)
             ntests = nth(3, ir)

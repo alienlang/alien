@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -288,10 +288,99 @@ pub fn xa_air_opt_gvn_op_p(op: Val, hi: Val) -> Val {
             }
         } else {
             if (c0 == 108) {
-                (if (c2 == 97) { (op == "l.and") } else { (if (c2 == 101) { (op == "l.eq") } else { (if (c2 == 102) { (op == "l.fix.word") } else { (if (c2 == 103) { ((op == "l.gt") || (op == "l.ge")) } else { (if (c2 == 108) { ((op == "l.load.imm") || (op == "l.load")) } else { (if (c2 == 110) { (op == "l.ne") } else { (if (c2 == 117) { (op == "l.ult") } else { (if (c2 == 118) { (op == "l.val.bits") } else { None }) }) }) }) }) }) }) })
+                al_or(
+                    (if (c2 == 97) { (op == "l.and") } else { (if (c2 == 101) { (op == "l.eq") } else { (if (c2 == 102) { (op == "l.fix.word") } else { (if (c2 == 103) { ((op == "l.gt") || (op == "l.ge")) } else { (if (c2 == 108) { ((op == "l.load.imm") || (op == "l.load")) } else { (if (c2 == 110) { (op == "l.ne") } else { (if (c2 == 117) { (op == "l.ult") } else { (if (c2 == 118) { (op == "l.val.bits") } else { None }) }) }) }) }) }) }) }),
+                    || xa_air_opt_gvn_arith_op_p(op)
+                )
             } else {
                 None
             }
+        }
+    }
+}
+
+/// Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
+/// GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
+/// computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+pub fn xa_air_opt_gvn_arith_op_p(op: Val) -> Val {
+    let c2 = (if (op.len() < 4) { 0 } else { al_at(op, 2) });
+    if (c2 == 97) {
+        ((op == "l.add") || (op == "l.and"))
+    } else if (c2 == 98) {
+        (op == "l.bitcast")
+    } else if (c2 == 99) {
+        ((op == "l.cvt.f64.i64") || (op == "l.cvt.i64.f64"))
+    } else if (c2 == 102) {
+        (
+            (op == "l.fadd") ||
+            (
+                (op == "l.fmul") ||
+                (
+                    (op == "l.fsub") ||
+                    (
+                        (op == "l.fdiv") ||
+                        (
+                            (op == "l.fsqrt") ||
+                            ((op == "l.fma") || ((op == "l.fmsub") || ((op == "l.fmin") || (op == "l.fmax"))))
+                        )
+                    )
+                )
+            )
+        )
+    } else if (c2 == 109) {
+        ((op == "l.mul") || (op == "l.mulh"))
+    } else if (c2 == 110) {
+        ((op == "l.neg") || (op == "l.not"))
+    } else if (c2 == 111) {
+        (op == "l.or")
+    } else if (c2 == 115) {
+        (
+            (op == "l.sar") ||
+            ((op == "l.shl") || ((op == "l.shr") || ((op == "l.sub") || (op == "l.sext"))))
+        )
+    } else if (c2 == 116) {
+        (op == "l.trunc")
+    } else if (c2 == 117) {
+        (op == "l.umulh")
+    } else if (c2 == 120) {
+        (op == "l.xor")
+    } else if (c2 == 122) {
+        (op == "l.zext")
+    } else {
+        None
+    }
+}
+
+/// Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
+/// `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+pub fn xa_air_opt_gvn_arith_opnd_key(a: Val) -> Val {
+    let tag = xa_air_v_op_tag(a);
+    let x = xa_air_v_op_arg1(a);
+    if (al_eq(tag, sym("var")) && stringp(x)) {
+        concat("v", x.len().to_string(), ":", x)
+    } else if (al_eq(tag, sym("imm-i")) && numberp(x)) {
+        concat("i", x.to_string(), ";")
+    } else if (al_eq(tag, sym("imm-f")) && stringp(x)) {
+        concat("f", x, ";")
+    } else if (al_eq(tag, sym("imm-type")) && stringp(x)) {
+        concat("t", x, ";")
+    } else {
+        None
+    }
+}
+
+/// GVN key of an arithmetic op (xa-air-opt-gvn-arith-op-p): `acc` (`#`, the opcode and `|`) followed by every
+/// operand's self-delimiting fragment, so distinct operand lists never share a key; nil when an operand has no
+/// fragment. The `#` prefix marks the entry barrier-sensitive (xa-air-opt-gvn-barrier-safe-key-p) whatever its type.
+pub fn xa_air_opt_gvn_arith_key(args: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else {
+        let k = xa_air_opt_gvn_arith_opnd_key(head(args));
+        if k.is_none() {
+            None
+        } else {
+            xa_air_opt_gvn_arith_key(tail(args), concat(acc, k))
         }
     }
 }
@@ -331,13 +420,17 @@ pub fn xa_air_opt_gvn_test_key(op: Val, a: Val, b: Val) -> Val {
     }
 }
 
-/// Keys an eligible expression; length-prefix the arbitrary part of a two-name key.
+/// Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
+/// (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
 pub fn xa_air_opt_gvn_key(op: Val, args: Val, attrs: Val, hi: Val, valtbl: Val) -> Val {
     let a = head(args);
     let b = head(tail(args));
     let atag = xa_air_v_op_tag(a);
     let btag = xa_air_v_op_tag(b);
-    if (pairp(args) && tail(args).is_none() && al_eq(atag, sym("var"))) {
+    if (pairp(args) &&
+        tail(args).is_none() &&
+        al_eq(atag, sym("var")) &&
+        (al_truthy(&(hi)) || (!al_truthy(&(xa_air_opt_gvn_arith_op_p(op)))))) {
         concat(op, ":", xa_air_v_op_arg1(a))
     } else if (al_truthy(&(hi)) && (op == "h.is") && al_eq(atag, sym("imm-kind")) && al_eq(btag, sym("var"))) {
         concat(op, ":", xa_air_v_op_arg1(a), ":", xa_air_v_op_arg1(b))
@@ -362,7 +455,7 @@ pub fn xa_air_opt_gvn_key(op: Val, args: Val, attrs: Val, hi: Val, valtbl: Val) 
         } else if (k == 248) {
             concat("l.and:248:", xa_air_v_op_arg1(a))
         } else {
-            None
+            xa_air_opt_gvn_arith_key(args, "#l.and|")
         }
     } else if ((!al_truthy(&(hi))) && ((op == "l.eq") || (op == "l.ne") || (op == "l.ult"))) {
         xa_air_opt_gvn_test_key(op, a, b)
@@ -383,6 +476,8 @@ pub fn xa_air_opt_gvn_key(op: Val, args: Val, attrs: Val, hi: Val, valtbl: Val) 
             al_truthy(&(xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(b), valtbl), "immutable"))))) {
         let ty = xa_air_v_op_arg1(a);
         concat(op, (if al_eq(btag, sym("var")) { ":var:" } else { ":data:" }), (xa_air_v_op_arg1(nth(2, args))).to_string(), ":", (if stringp(ty) { ty } else { format_sexp(ty) }), ":", xa_air_v_op_arg1(b))
+    } else if ((!al_truthy(&(hi))) && al_truthy(&(xa_air_opt_gvn_arith_op_p(op)))) {
+        xa_air_opt_gvn_arith_key(args, concat("#", op, "|"))
     } else {
         None
     }
@@ -609,7 +704,7 @@ pub fn xa_air_opt_gvn_filter_keys(keys: Val, src: Val, acc: Val) -> Val {
         let h = xa_sb_get(k, src);
         let ent = (if h.is_none() { None } else { tail(h) });
         let keep = if (!ent.is_none()) {
-            if (!al_truthy(&(xa_air_opt_gvn_key_mem_p(k)))) {
+            if al_truthy(&(xa_air_opt_gvn_barrier_safe_key_p(k))) {
                 xa_air_opt_gvn_entry_safe_across_call_p(ent)
             } else {
                 None
@@ -647,7 +742,7 @@ pub fn xa_air_opt_gvn_av_empty() -> Val {
 /// True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
 pub fn xa_air_opt_gvn_safe_p(key: Val, ent: Val) -> Val {
     if (!ent.is_none()) {
-        if (!al_truthy(&(xa_air_opt_gvn_key_mem_p(key)))) {
+        if al_truthy(&(xa_air_opt_gvn_barrier_safe_key_p(key))) {
             xa_air_opt_gvn_entry_safe_across_call_p(ent)
         } else {
             None
@@ -655,6 +750,20 @@ pub fn xa_air_opt_gvn_safe_p(key: Val, ent: Val) -> Val {
     } else {
         None
     }
+}
+
+/// True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
+/// key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+pub fn xa_air_opt_gvn_barrier_safe_key_p(key: Val) -> Val {
+    (
+        (!al_truthy(&(xa_air_opt_gvn_key_mem_p(key)))) &&
+        (!al_truthy(&(xa_air_opt_gvn_arith_key_p(key))))
+    )
+}
+
+/// True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
+pub fn xa_air_opt_gvn_arith_key_p(key: Val) -> Val {
+    (stringp(key) && ((key.len() > 0) && (al_at(key, 0) == 35)))
 }
 
 /// Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
@@ -725,9 +834,12 @@ pub fn xa_air_opt_gvn_sandbox_key(args: Val, attrs: Val) -> Val {
     }
 }
 
-/// Reuses an available definition or materializes a predicate whose outcome is known on this path.
+/// Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
+/// block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
+/// stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
+/// rarely runs.
 // local
-fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, tests: Val, acc: Val, chg: Val, hi: Val, valtbl: Val) -> Val {
+fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, subst: Val, tests: Val, acc: Val, chg: Val, hi: Val, valtbl: Val) -> Val {
     if (i >= n) {
         vec![
             (if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }),
@@ -767,7 +879,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
         } else {
             None
         };
-        let key = if (al_truthy(&(one)) &&
+        let key0 = if (al_truthy(&(one)) &&
                 (facts.is_none() ||
                     (!(al_truthy(&(xa_air_opt_tags_has_p(facts, "unique"))) ||
                         al_truthy(&(xa_air_opt_tags_has_p(facts, "young")))))) &&
@@ -780,6 +892,11 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
         } else {
             None
         };
+        let key = if (al_truthy(&(cold)) && al_truthy(&(xa_air_opt_gvn_arith_key_p(key0)))) {
+            None
+        } else {
+            key0
+        };
         let sub_chg = (if al_truthy(&(chg)) { chg } else { (!(al_eq(orig, ins))) });
         if key.is_none() {
             let next = if (al_truthy(&(av_nonempty)) && al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs)))) {
@@ -788,7 +905,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
                 av
             };
             let nacc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
-            xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, subst, tests, nacc, sub_chg, hi, valtbl)
+            xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl)
         } else {
             let dst = head(dsts);
             let name = xa_air_v_dst_name(dst);
@@ -811,7 +928,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
                 let src = (if pairp(ie) { head(ie) } else { None });
                 let truth = al_eq(known, sym("true"));
                 let prefix = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
-                xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, subst, map_put(tests, name, known), cons(
+                xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, subst, map_put(tests, name, known), cons(
                     if al_truthy(&(hi)) {
                         xa_air_opt_h_b1_fold_inst(dsts, src, attrs, truth)
                     } else {
@@ -822,14 +939,14 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
             } else if (pairp(hit) &&
                 al_truthy(&(xa_air_type_eq_p(xa_air_v_dst_type(dst), nth(1, hit)))) &&
                 (facts.is_none() || (facts == nth(2, hit)))) {
-                xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, map_put(subst, name, vec![sym("var"), head(hit)]), tests, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) }), true, hi, valtbl)
+                xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, map_put(subst, name, vec![sym("var"), head(hit)]), tests, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) }), true, hi, valtbl)
             } else {
                 let nacc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
                 xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, if hit.is_none() {
                     xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts))
                 } else {
                     av
-                }, subst, (if al_truthy(&(pred)) { map_put(tests, name, key) } else { tests }), nacc, sub_chg, hi, valtbl)
+                }, cold, subst, (if al_truthy(&(pred)) { map_put(tests, name, key) } else { tests }), nacc, sub_chg, hi, valtbl)
             }
         }
     }
@@ -997,7 +1114,7 @@ fn xa_air_opt_gvn_rpo_opt(rpo: Val, blocks: Vec<Val>, pred_m: Val, exit_m: Val, 
                 pred_m.get(b)
             };
             let in_ = xa_air_opt_gvn_in(preds, exit_m, bname);
-            let ir = xa_air_opt_gvn_insts(insts, 0, ni, in_, subst, tests, None, None, hi, valtbl);
+            let ir = xa_air_opt_gvn_insts(insts, 0, ni, in_, (if (!al_truthy(&(hi))) { xa_air_opt_tags_has_p(battrs, "cold") } else { None }), subst, tests, None, None, hi, valtbl);
             let av = nth(1, ir);
             let nsubst = nth(2, ir);
             let ntests = nth(3, ir);
