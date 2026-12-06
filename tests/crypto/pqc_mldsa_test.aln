@@ -88,6 +88,29 @@
   (or (fx= i 256)
       (and (fx= (n/freeze (i64-vec-ref v i)) 0) (tail-zero v (fx+ i 1)))))
 
+;; Check the exact centered Montgomery representative in each production table slot.
+(def- check-zetas ((exponent i64) (r i64)) -> bool
+  (if (fx= exponent 256)
+    (fx= r (fx- 8380417 (fxmod 4294967296 8380417)))
+    (let ((idx (reverse-bits exponent 8 0))
+          (centered (if (fx> r 4190208) (fx- r 8380417) r)))
+      (and (fx= (n/zeta idx) centered)
+           (check-zetas (fx+ exponent 1) (fxmod (fx* r 1753) 8380417))))))
+
+;; Reverse the public exponent's eight bits to find its FIPS table index.
+(def- reverse-bits ((x i64) (bits i64) (out i64)) -> i64
+  (if (fx= bits 0) out
+    (reverse-bits (fxshr x 1) (fx- bits 1) (fxor (fxshl out 1) (fxand x 1)))))
+
+;; Exercise the verifier's shared z mask at both signs of the strict cutoff.
+(def- check-z-bound ((gamma1 i64) (beta i64) (count i64)) -> bool
+  (let* ((b (fx- gamma1 beta))
+         (good (put (i64-vec-make count (fx- b 1)) 0 (fx- 1 b)))
+         (last (fx- count 1)))
+    (and (fx= (n/z-norm-mask good count gamma1 beta) 0)
+         (fx= (n/z-norm-mask (put good last b) count gamma1 beta) -1)
+         (fx= (n/z-norm-mask (put good last (fx- 0 b)) count gamma1 beta) -1))))
+
 ;; Check rounding ties, decomposition wraparound, canonical hints, and sampler failure paths.
 (def- boundaries () -> bool
   (let* ((a (n/power2-round 4096))
@@ -98,7 +121,9 @@
          (fx= (n/parts-hi c0) 0) (fx= (n/parts-lo c0) -1)
          (fx= (n/use-hint 1 8380416 95232) 43)
          (fx= (n/use-hint 1 8380416 261888) 15)
-         (check-ntt) (ball-fixture) (small-fixture 2 0) (small-fixture 4 -3)
+         (check-ntt) (check-zetas 0 (fxmod 4294967296 8380417))
+         (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
+         (ball-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
          (fx= (n/norm-mask (i64-vec-make 2 -6) 2 7) 0)
          (not (vec-error (n/hint-unpack (hx "00ff02") 1 2)))

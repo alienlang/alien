@@ -1,5 +1,9 @@
 #!/usr/bin/python3
-"""Live FIPS 204 oracle (external OpenSSL CLI, no Python crypto dependencies)."""
+"""External OpenSSL oracle under the design's Section 5.1 scripting exception.
+
+All Alien regressions run in the pure Alien test binary. Python only drives
+that binary and the OpenSSL CLI, with no Python crypto dependencies.
+"""
 
 import argparse
 import json
@@ -11,7 +15,8 @@ import subprocess
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SETS = ((44, 17, 32, 80, 4), (65, 18, 48, 55, 6), (87, 19, 64, 75, 8))
+# (parameter set, OID suffix, challenge bytes, omega, rows, z width, beta)
+SETS = ((44, 17, 32, 80, 4, 18, 78), (65, 18, 48, 55, 6, 20, 196), (87, 19, 64, 75, 8, 20, 120))
 
 
 def run(*argv, reject=False):
@@ -51,8 +56,38 @@ def check(condition, label):
         raise RuntimeError(label)
 
 
+def malformed_hints(signatures, omega, k):
+    """Keep the challenge and z intact, changing only the signature's hint encoding."""
+    cases = {}
+    for sig in signatures:
+        start = len(sig) - omega - k
+        ends = sig[-k:]
+        used = ends[-1]
+        if used < omega and "nonzero hint tail" not in cases:
+            bad = bytearray(sig)
+            bad[start + used] = 1
+            cases["nonzero hint tail"] = bad
+        lo = 0
+        for row, hi in enumerate(ends):
+            pos = start + lo
+            if lo < hi and used < omega and "duplicate hint index" not in cases:
+                bad = bytearray(sig)
+                # Insert a duplicate without removing any index. A decoder that
+                # tolerates duplicates will reconstruct the original hint vector.
+                bad[pos + 1:start + used + 1] = sig[pos:start + used]
+                bad[-k + row:] = bytes(end + 1 for end in ends[row:])
+                cases["duplicate hint index"] = bad
+            if lo + 1 < hi and "descending hint pair" not in cases:
+                bad = bytearray(sig)
+                bad[pos], bad[pos + 1] = bad[pos + 1], bad[pos]
+                cases["descending hint pair"] = bad
+            lo = hi
+    check(len(cases) == 3, f"no suitable signature fixtures for all hint mutations: {list(cases)}")
+    return cases.items()
+
+
 def trial(ossl, binary, work, params, seed, msg, ctx, rnd):
-    level, oid, cbytes, omega, k = params
+    level, oid, cbytes, omega, k, bits, beta = params
     private, public, message, signature = (work / n for n in ("key.pem", "pub.der", "msg", "sig"))
     message.write_bytes(msg)
     run(ossl, "genpkey", "-algorithm", f"ML-DSA-{level}", "-pkeyopt", f"hexseed:{seed.hex()}", "-out", private)
@@ -66,6 +101,7 @@ def trial(ossl, binary, work, params, seed, msg, ctx, rnd):
     sign = (ossl, "pkeyutl", "-sign", "-inkey", private, "-in", message, *ctx_opts)
     verify = (ossl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", public,
               "-in", message, "-sigfile", signature, *ctx_opts)
+    valid = []
     for entropy, opts in ((bytes(32), ("-pkeyopt", "deterministic:1")),
                           (rnd, ("-pkeyopt", f"hextest-entropy:{rnd.hex()}"))):
         ours = bytes.fromhex(rpc(binary, "oracle-sign", level, seed, msg, ctx, entropy))
@@ -74,18 +110,31 @@ def trial(ossl, binary, work, params, seed, msg, ctx, rnd):
         signature.write_bytes(ours)
         run(*verify)
         check(rpc(binary, "oracle-verify", level, pk, msg, ctx, theirs) == 1, f"{level}: OpenSSL signature rejected")
+        valid.append(theirs)
     randomized = run(*sign)
     check(rpc(binary, "oracle-verify", level, pk, msg, ctx, randomized) == 1, f"{level}: DRBG signature rejected")
-    for bad in (bytes([randomized[0] ^ 1]) + randomized[1:],
-                randomized[:cbytes] + bytes(3) + randomized[cbytes + 3:],
-                randomized[:-k] + bytes([omega + 1]) + randomized[1-k:]):
+    # Encode z[0] = gamma1 - beta exactly, preserving the neighboring packed bits.
+    z0 = int.from_bytes(valid[0][cbytes:cbytes + 3], "little")
+    boundary = ((z0 & ~((1 << bits) - 1)) | beta).to_bytes(3, "little")
+    bad_cases = (
+        ("changed challenge", bytes([valid[0][0] ^ 1]) + valid[0][1:]),
+        ("z at strict bound", valid[0][:cbytes] + boundary + valid[0][cbytes + 3:]),
+        ("hint endpoint above omega", valid[0][:-k] + bytes([omega + 1]) + valid[0][1-k:]),
+        *malformed_hints(valid, omega, k),
+    )
+    for label, bad in bad_cases:
         signature.write_bytes(bad)
-        run(*verify, reject=True)
-        check(rpc(binary, "oracle-verify", level, pk, msg, ctx, bad) == 0, f"{level}: invalid signature accepted")
-    return 15
+        try:
+            run(*verify, reject=True)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{level}: OpenSSL did not reject {label}") from exc
+        check(rpc(binary, "oracle-verify", level, pk, msg, ctx, bad) == 0, f"{level}: Alien accepted {label}")
+    return 9 + 2 * len(bad_cases)
 
 
 def run_cases(ossl, binary, work, args, mode):
+    check(rpc(binary, "main") == "PASS: ML-DSA functional regressions", f"{mode}: functional regression marker missing")
+    print(f"[PASS] {mode}: ML-DSA functional regressions", flush=True)
     rng = random.Random(args.seed)
     for params in SETS:
         count = 0
@@ -117,7 +166,8 @@ def main():
     qemu = shutil.which("qemu-aarch64")
     with tempfile.TemporaryDirectory(prefix="alien-mldsa-") as directory:
         work = pathlib.Path(directory)
-        for opt, target in (("-O1", "x86-64-linux"), ("-O2", "x86-64-linux"), ("-O2", "aarch64-linux")):
+        for opt, target in (("-O1", "x86-64-linux"), ("-O2", "x86-64-linux"),
+                            ("-O1", "aarch64-linux"), ("-O2", "aarch64-linux")):
             emulated = target == "aarch64-linux"
             if emulated and not qemu:
                 print("[SKIP] ML-DSA aarch64: qemu-aarch64 not found")

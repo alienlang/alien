@@ -4,7 +4,7 @@
   (import result :as res)
   (export mldsa-q montgomery-reduce reduce32 caddq freeze zeta ntt-at invntt-at
           product-at power2-round high-bits low-bits decompose make-hint use-hint
-          sign-mask eq-mask select-mask norm-mask pack unpack hint-pack hint-unpack
+          sign-mask eq-mask select-mask norm-mask z-norm-mask pack unpack hint-pack hint-unpack
           Parts parts-hi parts-lo)
 
   ;; Return the FIPS 204 prime modulus 2^23 - 2^13 + 1.
@@ -209,6 +209,10 @@
   ;; Return -1 iff any coefficient has absolute value >= the strict bound, otherwise zero.
   (def norm-mask ((v i64-vec) (count i64) (bound i64)) -> i64
     (norm-loop v 0 count bound 0))
+
+  ;; Apply the same strict FIPS z bound in signing and verification.
+  (def z-norm-mask ((z i64-vec) (count i64) (gamma1 i64) (beta i64)) -> i64
+    (norm-mask z count (fx- gamma1 beta)))
 
   ;; Pack coefficients with offset representation (top - x) or direct representation via public mul=1, top=0.
   (def- emit-bits ((v i64-vec) (i i64) (end i64) (d i64) (mul i64) (top i64) (a i64) (n i64) (s !strbuf))

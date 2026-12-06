@@ -1,7 +1,10 @@
 import Init
 
-/-! Hand-modeled arithmetic and signing decisions for FIPS 204. These theorems
-    do not model Alien code generation, SHAKE, or runtime timing. -/
+/-! Hand-modeled arithmetic and signing decisions for FIPS 204, not extracted
+    Alien code. The mask proof starts at the three absolute maxima and the hint
+    weight; it does not prove the production scans or their evaluation order.
+    `zeta_256` checks the root, not the emitted table (the Alien regression checks
+    all 256 slots). This file does not prove code generation or runtime timing. -/
 
 namespace MlDsa
 
@@ -139,12 +142,46 @@ theorem frame_exact (ctx msg : List UInt8) :
     (255 < ctx.length → frame ctx msg = none) := by
   constructor <;> intro h <;> simp [frame, h, Nat.not_le_of_gt]
 
--- The OR of four sign bits represents the bitwise OR of the corresponding zero/-1 masks.
-theorem reject_mask (z r0 ct0 weight gamma1 gamma2 beta omegaCap : Int) :
-    ((decide (z ≥ gamma1 - beta) || decide (r0 ≥ gamma2 - beta)) ||
-     (decide (ct0 ≥ gamma2) || decide (weight > omegaCap))) = true ↔
-    z ≥ gamma1 - beta ∨ r0 ≥ gamma2 - beta ∨ ct0 ≥ gamma2 ∨ weight > omegaCap := by
-  simp [or_assoc]
+-- Sign extension matches Alien's fxshr by 60 on the signed fixnum domain.
+def fitsFixnum (x : Int) : Prop := -1152921504606846976 ≤ x ∧ x < 1152921504606846976
+
+def signMaskWord (x : Int) : BitVec 61 := BitVec.ofInt 61 (x >>> 60)
+
+theorem sign_mask_word (x : Int) (hx : fitsFixnum x) :
+    signMaskWord x = if x < 0 then -1 else 0 := by
+  unfold fitsFixnum at hx
+  unfold signMaskWord
+  rw [Int.shiftRight_eq_div_pow]
+  change BitVec.ofInt 61 (x / 1152921504606846976) = _
+  by_cases h : x < 0
+  · have he : x / 1152921504606846976 = -1 := by omega
+    rw [he, ite_eq_left h]
+    rfl
+  · have he : x / 1152921504606846976 = 0 := by omega
+    rw [he, ite_eq_right h]
+    rfl
+
+-- For a nonempty scan, OR-ing every norm violation is equivalent to testing its maximum.
+-- Use the same b - 1 - abs(x) and omega - weight offsets as the Alien code.
+def rejectMaskWord (z r0 ct0 weight gamma1 gamma2 beta omegaCap : Int) : BitVec 61 :=
+  (signMaskWord (gamma1 - beta - 1 - z) ||| signMaskWord (gamma2 - beta - 1 - r0)) |||
+  (signMaskWord (gamma2 - 1 - ct0) ||| signMaskWord (omegaCap - weight))
+
+theorem reject_mask (z r0 ct0 weight gamma1 gamma2 beta omegaCap : Int)
+    (hz : fitsFixnum (gamma1 - beta - 1 - z)) (hr : fitsFixnum (gamma2 - beta - 1 - r0))
+    (ht : fitsFixnum (gamma2 - 1 - ct0)) (hw : fitsFixnum (omegaCap - weight)) :
+    rejectMaskWord z r0 ct0 weight gamma1 gamma2 beta omegaCap =
+      if z ≥ gamma1 - beta ∨ r0 ≥ gamma2 - beta ∨ ct0 ≥ gamma2 ∨ weight > omegaCap then -1 else 0 := by
+  unfold rejectMaskWord
+  rw [sign_mask_word _ hz, sign_mask_word _ hr, sign_mask_word _ ht, sign_mask_word _ hw]
+  have hz' : gamma1 - beta - 1 - z < 0 ↔ z ≥ gamma1 - beta := by omega
+  have hr' : gamma2 - beta - 1 - r0 < 0 ↔ r0 ≥ gamma2 - beta := by omega
+  have ht' : gamma2 - 1 - ct0 < 0 ↔ ct0 ≥ gamma2 := by omega
+  have hw' : omegaCap - weight < 0 ↔ weight > omegaCap := by omega
+  simp only [hz', hr', ht', hw']
+  by_cases a : z ≥ gamma1 - beta <;> by_cases b : r0 ≥ gamma2 - beta <;>
+    by_cases c : ct0 ≥ gamma2 <;> by_cases d : weight > omegaCap <;>
+    simp [a, b, c, d] <;> decide
 
 #print axioms small_nonfactor
 #print axioms q_prime
@@ -157,6 +194,7 @@ theorem reject_mask (z r0 ct0 weight gamma1 gamma2 beta omegaCap : Int) :
 #print axioms reciprocal_exact
 #print axioms use_make_hint
 #print axioms frame_exact
+#print axioms sign_mask_word
 #print axioms reject_mask
 
 end MlDsa
