@@ -67,12 +67,13 @@
     (gate-audit root dir "nested_id"
       "namespace A\ndef B.id (_ : Nat) : Nat := 0\nnamespace B.C\ntheorem bad : id 5 = 0 := rfl\n#print axioms bad\nend B.C\nend A\n")))
 
-;; Controls that must stay accepted (exit 0): ACR-style `Inv` invariants and a session `flip`, and a
-;; `GCReloc.id`-style method whose namespace the file never enters.
+;; Controls that must stay accepted (exit 0): ACR-style `Inv` invariants and a SessionSafety-style `GraphConfig.flip`
+;; member (opus1-rev-r51 MED-1 refuses a bare `def flip`, which shadows core `flip`), and a `GCReloc.id`-style method
+;; whose namespace the file never enters.
 (def control-cases (root dir) (!fs-rw !exec)
   (list
     (gate-audit root dir "ctl_inv"
-      "namespace Acr\nstructure Inv where\n  ok : Nat\ndef flip (b : Bool) : Bool := !b\ntheorem ok : True := trivial\n#print axioms ok\nend Acr\n")
+      "namespace Acr\nstructure Inv where\n  ok : Nat\ndef GraphConfig.flip (b : Bool) : Bool := !b\ntheorem ok : True := trivial\n#print axioms ok\nend Acr\n")
     (gate-audit root dir "ctl_method_id"
       "namespace OkSuite\nstructure GCReloc where\n  f : Nat → Nat\ndef GCReloc.id : GCReloc := ⟨fun n => n⟩\ntheorem ok : True := trivial\n#print axioms ok\nend OkSuite\nnamespace Other\ntheorem ok2 : True := trivial\n#print axioms ok2\nend Other\n")))
 
