@@ -1,1 +1,1 @@
-COMPILE-ERROR: Trait error: trait pair expects exactly 1 type parameter
+COMPILE-ERROR: Trait error: invalid trait name pair

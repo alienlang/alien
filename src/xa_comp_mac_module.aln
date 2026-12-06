@@ -145,7 +145,27 @@
   (cond
     ((null ps) (reverse acc))
     ((not (pairp ps)) (xa-rev-prepend acc ps))
+    ((xa-trmp-kw-p (car ps))
+     (xa-rev-prepend acc (cons (car ps) (xa-mod-rw-where-cons (cdr ps) (xa-mod-pimpl-tp-set (reverse acc) (xa-nth-safe 11 env)) env nil))))
     (t (xa-mod-rw-hdr-tcons (cdr ps) env (cons (xa-mod-rw-hdr-tcon (car ps) env) acc)))))
+
+;; Resolves the Wave-T15 `:where` constraints of a generic header in the module's scope: each trait name, and
+;; the associated type names and types of their arguments, with the header's own type parameters `tpset` kept.
+(def xa-mod-rw-where-cons (cs tpset env acc)
+  (if (null (pairp cs))
+    (reverse acc)
+    (let ((c (car cs)))
+      (xa-mod-rw-where-cons (cdr cs) tpset env
+        (cons (cond
+                ((xa-trmp-eq-con-p c) (cons (car c) (xa-mod-rw-type-all (cdr c) tpset env nil)))
+                ((and (pairp c) (xa-proper-list-p c) (symbolp (car c)) (not (null (car c))))
+                 (cons (xa-mod-rw-sym (car c) nil nil env) (xa-mod-rw-type-all (cdr c) tpset env nil)))
+                (t c))
+          acc)))))
+
+;; Qualifies every type of a list in the module's scope.
+(def xa-mod-rw-type-all (ts tpset env acc)
+  (if (null (pairp ts)) (reverse acc) (xa-mod-rw-type-all (cdr ts) tpset env (cons (xa-mod-rw-type (car ts) tpset env) acc))))
 
 ;; Resolves the trait constraints of a definition header before it is qualified.
 (def xa-mod-rw-def-hdr-cons (hdr env)
@@ -333,6 +353,8 @@
     ((and (xa-tr-super-kw-p (car ms)) (pairp (cdr ms)))
      (xa-mod-rw-trait-methods (cdr (cdr ms)) curmod tpset env tdisp
        (cons (xa-mod-rw-super-spec (nth 1 ms) env) (cons (car ms) acc))))
+    ((xa-trmp-assoc-entry-p (car ms))
+     (xa-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp (cons (xa-mod-rw-assoc-decl (car ms) curmod env tdisp) acc)))
     (t
      (xa-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp
        (cons (xa-mod-rw-trait-method (car ms) curmod tpset env tdisp) acc)))))
@@ -380,7 +402,7 @@
 ;; module writing the impl, and its signature, contracts and body are resolved in that module's scope.
 (def xa-mod-rw-impl-method (d curmod env tdisp)
   (if (null (and (pairp d) (symbolp (car d)) (xa-proper-list-p d)
-               (xa-str-in (string-downcase (str (car d))) "def" "defun")
+               (xa-str-in (string-downcase (str (car d))) "def" "defun" "def-" "defun-local")
                (pairp (cdr d)) (symbolp (nth 1 d)) (not (null (nth 1 d))) (pairp (cdr (cdr d)))))
     d
     (let* ((nm (xa-mod-rw-method-name (nth 1 d) curmod tdisp))
@@ -400,7 +422,22 @@
   (if (null (pairp ds))
     (reverse acc)
     (xa-mod-rw-impl-methods (cdr ds) curmod env tdisp
-      (cons (xa-mod-rw-impl-method (car ds) curmod env tdisp) acc))))
+      (cons (if (xa-trmp-assoc-entry-p (car ds)) (xa-mod-rw-assoc-bind (car ds) env) (xa-mod-rw-impl-method (car ds) curmod env tdisp))
+        acc))))
+
+;; Qualifies a trait's `(:type Name Bound ...)` entry inside a module: the name becomes the member `m/Name` (the
+;; spelling the module's type scope resolves `Name` to) and each bound resolves as a trait.
+(def xa-mod-rw-assoc-decl (e curmod env tdisp)
+  (if (and (xa-proper-list-p e) (pairp (cdr e)) (symbolp (nth 1 e)) (not (null (nth 1 e))))
+    (cons (car e) (cons (xa-mod-rw-method-name (nth 1 e) curmod tdisp) (xa-mod-rw-hdr-tnames (cdr (cdr e)) env nil)))
+    e))
+
+;; Qualifies an impl's `(:type Name T)` binding: the name resolves as a type-scope member, `T` as a type (the
+;; impl's own type parameters are already in the environment's type-parameter scope).
+(def xa-mod-rw-assoc-bind (e env)
+  (if (and (xa-proper-list-p e) (equal (xa-list-len e) 3) (symbolp (nth 1 e)) (not (null (nth 1 e))))
+    (list (car e) (xa-mod-rw-sym (nth 1 e) (xa-nth-safe 11 env) t env) (xa-mod-rw-type (nth 2 e) (xa-nth-safe 11 env) env))
+    e))
 
 ;; Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
 ;; one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
@@ -416,14 +453,14 @@
   (let* ((curmod (nth 0 env))
          (hdr (if (pairp (cdr f)) (nth 1 f) nil))
          (_sh (if (and (xa-proper-list-p f) (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr))
-                    (pairp (cdr hdr)) (null (cdr (cdr hdr))))
+                    (pairp (cdr hdr)))
                 t
                 (error "Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")))
          (tdisp (string-downcase (str (car hdr))))
          (ntr (xa-mod-rw-sym (car hdr) nil nil env))
-         (nty (xa-mod-rw-type (nth 1 hdr) nil env))
+         (ntys (xa-mod-rw-type-all (cdr hdr) nil env nil))
          (nds (xa-mod-rw-impl-methods (cdr (cdr f)) curmod env tdisp nil)))
-    (cons (car f) (cons (list ntr nty) nds))))
+    (cons (car f) (cons (cons ntr ntys) nds))))
 
 ;; Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
 ;; bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
@@ -435,7 +472,7 @@
          (tpsraw (nth 1 f))
          (hdr (nth 2 f))
          (_sh (if (and (xa-proper-list-p f) (xa-proper-list-p tpsraw) (xa-proper-list-p hdr)
-                    (symbolp (car hdr)) (pairp (cdr hdr)) (null (cdr (cdr hdr))))
+                    (symbolp (car hdr)) (pairp (cdr hdr)))
                 t
                 (error "Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")))
          (tpset (xa-mod-pimpl-tp-set tpsraw (xa-nth-safe 11 env)))
@@ -443,9 +480,9 @@
          (tdisp (string-downcase (str (car hdr))))
          (ntps (xa-mod-rw-pimpl-tps tpsraw env nil))
          (ntr (xa-mod-rw-sym (car hdr) nil nil env))
-         (nty (xa-mod-rw-type (nth 1 hdr) tpset env1))
+         (ntys (xa-mod-rw-type-all (cdr hdr) tpset env1 nil))
          (nds (xa-mod-rw-impl-methods (cdr (cdr (cdr f))) curmod env1 tdisp nil)))
-    (cons (car f) (cons ntps (cons (list ntr nty) nds)))))
+    (cons (car f) (cons ntps (cons (cons ntr ntys) nds)))))
 
 ;; Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
 ;; `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
@@ -2305,7 +2342,7 @@
   (let* ((forms0 (xa-ref-desugar forms00))
          (_pre (xa-mod-chk-privs-pre forms0))
          (need (xa-tr-needs-p forms0))
-         (pa (if need (xa-tr-pass-a forms0 nil) nil))
+         (pa (if need (xa-tr-pass-a forms0 (xa-trat-refined-seed forms00)) nil))
          (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
          (stbl0 (xa-mac-collect-structs forms nil))
          (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
