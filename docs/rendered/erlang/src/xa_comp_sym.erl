@@ -86,17 +86,21 @@ xa_sym_wd_ctor_p(C) ->
 xa_sym_wd_cont_node_p(Tp) ->
     case (is_list(Tp) andalso Tp =/= []) of
         true ->
-            case al_truthy(xa_proper_list_p(Tp)) of
+            case ((al_car(Tp) =:= "g") orelse (al_car(Tp) =:= "m")) of
                 true ->
-                    case (xa_list_len(Tp) >= 3) of
+                    case al_pairp(al_cdr(Tp)) of
                         true ->
-                            case ((al_car(Tp) =:= "g") orelse (al_car(Tp) =:= "m")) of
+                            case al_pairp(al_cdr(al_cdr(Tp))) of
                                 true ->
-                                    case is_list(al_nth(1, Tp)) of
+                                    case al_truthy(xa_proper_list_p(Tp)) of
                                         true ->
-                                            case al_truthy(xa_sym_wd_ctor_p(al_nth(1, Tp))) of
+                                            case is_list(al_nth(1, Tp)) of
                                                 true ->
-                                                    al_pairp(al_nth(2, Tp));
+                                                    case al_truthy(xa_sym_wd_ctor_p(al_nth(1, Tp))) of
+                                                        true ->
+                                                            al_pairp(al_nth(2, Tp));
+                                                        false -> nil
+                                                    end;
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -114,9 +118,9 @@ xa_sym_wd_cont_node_p(Tp) ->
 xa_sym_wd_opt_node_p(Tp) ->
     case (is_list(Tp) andalso Tp =/= []) of
         true ->
-            case al_truthy(xa_proper_list_p(Tp)) of
+            case (al_car(Tp) =:= "?") of
                 true ->
-                    ((xa_list_len(Tp) >= 2) andalso (al_car(Tp) =:= "?"));
+                    case al_pairp(al_cdr(Tp)) of true -> xa_proper_list_p(Tp); false -> nil end;
                 false -> nil
             end;
         false -> nil
@@ -126,9 +130,13 @@ xa_sym_wd_opt_node_p(Tp) ->
 xa_sym_wd_values_node_p(Tp) ->
     case (is_list(Tp) andalso Tp =/= []) of
         true ->
-            case al_truthy(xa_proper_list_p(Tp)) of
+            case (al_car(Tp) =:= "values") of
                 true ->
-                    ((xa_list_len(Tp) >= 2) andalso (al_car(Tp) =:= "values") andalso al_pairp(al_nth(1, Tp)));
+                    case al_pairp(al_cdr(Tp)) of
+                        true ->
+                            case al_truthy(xa_proper_list_p(Tp)) of true -> al_pairp(al_nth(1, Tp)); false -> nil end;
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -831,11 +831,95 @@ func xaAirOptGvnFilterKeys(keys any, src any, acc any) any {
 // survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
 // Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
 func xaAirOptGvnFilterPure(pm any) any {
-	m := alVecRef(pm, 0)
-	if (alLen(m) == 0) {
+	if (alLen(alVecRef(pm, 0)) == 0) {
 		return pm
 	} else {
+		return xaAirOptGvnAvOf(xaAirOptGvnAvSafe(pm))
+	}
+}
+
+// GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
+// (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+func xaAirOptGvnAvOf(spm any) any {
+	return []any{alVecRef(spm, 0), alVecRef(spm, 1), alVecRef(spm, 2), spm}
+}
+
+// The empty GVN availability state.
+func xaAirOptGvnAvEmpty() any {
+	return xaAirOptGvnAvOf(xaAirOptPmapEmpty())
+}
+
+// True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
+func xaAirOptGvnSafeP(key any, ent any) any {
+	return alAnd(
+		(!(ent == nil)),
+		func() any {
+			return alAnd(
+				(!alTruthy(xaAirOptGvnKeyMemP(key))),
+				func() any {
+					return xaAirOptGvnEntrySafeAcrossCallP(ent)
+				},
+			)
+		},
+	)
+}
+
+// Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
+func xaAirOptGvnAvSafe(av any) any {
+	m := alVecRef(av, 0)
+	if (alLen(av) > 3) {
+		return alVecRef(av, 3)
+	} else if (alLen(m) == 0) {
+		return av
+	} else {
 		return xaAirOptGvnFilterKeys(mapKeys(m), m, xaAirOptPmapEmpty())
+	}
+}
+
+// Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
+func xaAirOptGvnAvAdd(av any, key any, ent any) any {
+	f := xaAirOptPmapAdd(av, key, ent)
+	s := xaAirOptGvnAvSafe(av)
+	return []any{
+		alVecRef(f, 0),
+		alVecRef(f, 1),
+		alVecRef(f, 2),
+		func() any {
+			if (!(alTruthy(xaAirOptGvnSafeP(key, ent)))) {
+				return s
+			} else if alEq(alVecRef(s, 0), alVecRef(av, 0)) {
+				return f
+			} else {
+				return xaAirOptPmapAdd(s, key, ent)
+			}
+		}(),
+	}
+}
+
+// Inserts an entry into a GVN state only when its key is absent.
+func xaAirOptGvnAvPut(av any, key any, ent any) any {
+	if alHas(alVecRef(av, 0), key) {
+		return av
+	} else {
+		return xaAirOptGvnAvAdd(av, key, ent)
+	}
+}
+
+// Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
+// subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+func xaAirOptGvnAvInter(a1 any, a2 any) any {
+	f := xaAirOptPmapInter(a1, a2)
+	if alEq(f, a1) {
+		return a1
+	} else if (alVecRef(f, 2) == 0) {
+		return xaAirOptGvnAvEmpty()
+	} else {
+		return []any{
+			alVecRef(f, 0),
+			alVecRef(f, 1),
+			alVecRef(f, 2),
+			xaAirOptPmapInter(xaAirOptGvnAvSafe(a1), xaAirOptGvnAvSafe(a2)),
+		}
 	}
 }
 
@@ -991,7 +1075,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 					insts,
 					alWrap((i + 1)),
 					n,
-					func() any { if (hit == nil) { return xaAirOptPmapAdd(av, key, xaAirOptGvnDef(dst, facts)) }; return av }(),
+					func() any { if (hit == nil) { return xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) }; return av }(),
 					subst,
 					func() any { if alTruthy(pred) { return alPut(tests, name, key) }; return tests }(),
 					nacc,
@@ -1025,14 +1109,14 @@ func xaAirOptGvnInEdge(state any, bname any) any {
 			return av
 		} else {
 			def := alGet(alVecRef(av, 0), key)
-			av1 := xaAirOptPmapPut(av, alCat("?", key), []any{alHead(def), nth(1, def), nth(2, def), truth})
+			av1 := xaAirOptGvnAvPut(av, alCat("?", key), []any{alHead(def), nth(1, def), nth(2, def), truth})
 			nkey := xaAirOptGvnNegKey(key)
 			if (nkey == nil) {
 				return av1
 			} else {
 				ndef := alGet(alVecRef(av, 0), nkey)
 				origin := func() any { if (ndef == nil) { return def }; return ndef }()
-				return xaAirOptPmapPut(
+				return xaAirOptGvnAvPut(
 					av1,
 					alCat("?", nkey),
 					[]any{
@@ -1055,13 +1139,13 @@ func xaAirOptGvnInRest(preds any, exitM any, bname any, av any) any {
 	} else {
 		state := alGet(exitM, alHead(preds))
 		if (state == nil) {
-			return xaAirOptPmapEmpty()
+			return xaAirOptGvnAvEmpty()
 		} else {
 			return xaAirOptGvnInRest(
 				alTail(preds),
 				exitM,
 				bname,
-				xaAirOptPmapInter(av, xaAirOptGvnInEdge(state, bname)),
+				xaAirOptGvnAvInter(av, xaAirOptGvnInEdge(state, bname)),
 			)
 		}
 	}
@@ -1070,11 +1154,11 @@ func xaAirOptGvnInRest(preds any, exitM any, bname any, av any) any {
 // Starts handler or loop-entry paths without facts not proven on each incoming edge.
 func xaAirOptGvnIn(preds any, exitM any, bname any) any {
 	if (!pairp(preds)) {
-		return xaAirOptPmapEmpty()
+		return xaAirOptGvnAvEmpty()
 	} else {
 		state := alGet(exitM, alHead(preds))
 		if (state == nil) {
-			return xaAirOptPmapEmpty()
+			return xaAirOptGvnAvEmpty()
 		} else {
 			av0 := xaAirOptGvnInEdge(state, bname)
 			if (alTail(preds) == nil) {

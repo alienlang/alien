@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 198 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -615,11 +615,70 @@ def xa_air_opt_gvn_filter_keys(keys, src, acc):
 # survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
 # Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
 def xa_air_opt_gvn_filter_pure(pm):
-    m = pm[0]
-    if al_num_eq(al_len(m), 0):
+    if al_num_eq(al_len(pm[0]), 0):
         return pm
     else:
+        return xa_air_opt_gvn_av_of(xa_air_opt_gvn_av_safe(pm))
+
+# GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
+# (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+def xa_air_opt_gvn_av_of(spm):
+    return [spm[0], spm[1], spm[2], spm]
+
+# The empty GVN availability state.
+def xa_air_opt_gvn_av_empty():
+    return xa_air_opt_gvn_av_of(xa_air_opt_pmap_empty())
+
+# True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
+def xa_air_opt_gvn_safe_p(key, ent):
+    return (
+        (
+            xa_air_opt_gvn_entry_safe_across_call_p(ent)
+            if (not al_truthy(xa_air_opt_gvn_key_mem_p(key)))
+            else None
+        )
+        if (not (ent is None))
+        else None
+    )
+
+# Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
+def xa_air_opt_gvn_av_safe(av):
+    m = av[0]
+    if (al_len(av) > 3):
+        return av[3]
+    elif al_num_eq(al_len(m), 0):
+        return av
+    else:
         return xa_air_opt_gvn_filter_keys(map_keys(m), m, xa_air_opt_pmap_empty())
+
+# Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
+def xa_air_opt_gvn_av_add(av, key, ent):
+    f = xa_air_opt_pmap_add(av, key, ent)
+    s = xa_air_opt_gvn_av_safe(av)
+    return [
+        f[0],
+        f[1],
+        f[2],
+        (s if (not al_truthy(xa_air_opt_gvn_safe_p(key, ent))) else (f if al_eq(s[0], av[0]) else xa_air_opt_pmap_add(s, key, ent)))
+    ]
+
+# Inserts an entry into a GVN state only when its key is absent.
+def xa_air_opt_gvn_av_put(av, key, ent):
+    if (key in av[0]):
+        return av
+    else:
+        return xa_air_opt_gvn_av_add(av, key, ent)
+
+# Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
+# subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+def xa_air_opt_gvn_av_inter(a1, a2):
+    f = xa_air_opt_pmap_inter(a1, a2)
+    if al_eq(f, a1):
+        return a1
+    elif al_num_eq(f[2], 0):
+        return xa_air_opt_gvn_av_empty()
+    else:
+        return [f[0], f[1], f[2], xa_air_opt_pmap_inter(xa_air_opt_gvn_av_safe(a1), xa_air_opt_gvn_av_safe(a2))]
 
 # Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 # invalidate it (including raw stores that may alias TC), and joins require a common definition.
@@ -725,7 +784,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
                 return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, map_put(subst, name, [sym("var"), head(hit)]), tests, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True, hi, valtbl)
             else:
                 nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (xa_air_opt_pmap_add(av, key, xa_air_opt_gvn_def(dst, facts)) if (hit is None) else av), subst, (map_put(tests, name, key) if al_truthy(pred) else tests), nacc, sub_chg, hi, valtbl)
+                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts)) if (hit is None) else av), subst, (map_put(tests, name, key) if al_truthy(pred) else tests), nacc, sub_chg, hi, valtbl)
 
 # Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
 def xa_air_opt_gvn_in_edge(state, bname):
@@ -740,23 +799,19 @@ def xa_air_opt_gvn_in_edge(state, bname):
             return av
         else:
             def_ = av[0].get(key)
-            av1 = xa_air_opt_pmap_put(av, ("?" + key), [head(def_), nth(1, def_), nth(2, def_), truth])
+            av1 = xa_air_opt_gvn_av_put(av, ("?" + key), [head(def_), nth(1, def_), nth(2, def_), truth])
             nkey = xa_air_opt_gvn_neg_key(key)
             if (nkey is None):
                 return av1
             else:
                 ndef = av[0].get(nkey)
                 origin = (def_ if (ndef is None) else ndef)
-                return xa_air_opt_pmap_put(
-                    av1,
-                    ("?" + nkey),
-                    [
-                        head(origin),
-                        nth(1, origin),
-                        nth(2, origin),
-                        (sym("false") if al_eq(truth, sym("true")) else sym("true"))
-                    ]
-                )
+                return xa_air_opt_gvn_av_put(av1, ("?" + nkey), [
+                    head(origin),
+                    nth(1, origin),
+                    nth(2, origin),
+                    (sym("false") if al_eq(truth, sym("true")) else sym("true"))
+                ])
 
 # Intersects available definitions at a CFG join. An unvisited predecessor (including a backedge)
 # supplies no facts. Equality of the defining SSA name ensures every retained value dominates.
@@ -766,18 +821,18 @@ def xa_air_opt_gvn_in_rest(preds, exit_m, bname, av):
     else:
         state = exit_m.get(head(preds))
         if (state is None):
-            return xa_air_opt_pmap_empty()
+            return xa_air_opt_gvn_av_empty()
         else:
-            return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_pmap_inter(av, xa_air_opt_gvn_in_edge(state, bname)))
+            return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_gvn_av_inter(av, xa_air_opt_gvn_in_edge(state, bname)))
 
 # Starts handler or loop-entry paths without facts not proven on each incoming edge.
 def xa_air_opt_gvn_in(preds, exit_m, bname):
     if (not pairp(preds)):
-        return xa_air_opt_pmap_empty()
+        return xa_air_opt_gvn_av_empty()
     else:
         state = exit_m.get(head(preds))
         if (state is None):
-            return xa_air_opt_pmap_empty()
+            return xa_air_opt_gvn_av_empty()
         else:
             av0 = xa_air_opt_gvn_in_edge(state, bname)
             if (tail(preds) is None):

@@ -3554,33 +3554,36 @@ pub fn xa_air_opt_l_sbpos_map_inter_loop(ks: Val, other: Val, acc: Val) -> Val {
     }
 }
 
-/// Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+/// True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`.
+pub fn xa_air_opt_l_sbpos_sub_p(m1: Val, m2: Val) -> Val {
+    (al_eq(m1, m2) || ((map_merge(m2, m1)).len() == m2.len()))
+}
+
+/// Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+/// the result as is; otherwise the smaller map's keys are scanned.
 pub fn xa_air_opt_l_sbpos_map_inter(m1: Val, m2: Val) -> Val {
     let n1 = m1.len();
     let n2 = m2.len();
-    if ((n1 == 0) || (n2 == 0)) {
+    if al_eq(m1, m2) {
+        m1
+    } else if ((n1 == 0) || (n2 == 0)) {
         HashMap::new()
     } else if (n1 <= n2) {
-        xa_air_opt_l_sbpos_map_inter_loop(map_keys(m1), m2, HashMap::new())
+        if al_truthy(&(xa_air_opt_l_sbpos_sub_p(m1, m2))) {
+            m1
+        } else {
+            xa_air_opt_l_sbpos_map_inter_loop(map_keys(m1), m2, HashMap::new())
+        }
+    } else if al_truthy(&(xa_air_opt_l_sbpos_sub_p(m2, m1))) {
+        m2
     } else {
         xa_air_opt_l_sbpos_map_inter_loop(map_keys(m2), m1, HashMap::new())
     }
 }
 
-/// True when every key in `ks` is present in `other`.
-pub fn xa_air_opt_l_sbpos_keys_in_p(ks: Val, other: Val) -> Val {
-    if ks.is_none() {
-        true
-    } else if (!other.contains_key(head(ks))) {
-        None
-    } else {
-        xa_air_opt_l_sbpos_keys_in_p(tail(ks), other)
-    }
-}
-
 /// True when two boolean fact maps contain the exact same key set.
 pub fn xa_air_opt_l_sbpos_map_eq_p(m1: Val, m2: Val) -> Val {
-    (if (m1.len() == m2.len()) { xa_air_opt_l_sbpos_keys_in_p(map_keys(m1), m2) } else { None })
+    (if (m1.len() == m2.len()) { xa_air_opt_l_sbpos_sub_p(m1, m2) } else { None })
 }
 
 /// Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
@@ -3590,7 +3593,7 @@ pub fn xa_air_opt_l_sbpos_bot() -> Val {
 
 /// Lattice meet of two dataflow states (`'top` is the identity element).
 pub fn xa_air_opt_l_sbpos_meet(s1: Val, s2: Val) -> Val {
-    if al_eq(s1, sym("top")) {
+    if (al_eq(s1, sym("top")) || al_eq(s1, s2)) {
         s2
     } else if al_eq(s2, sym("top")) {
         s1
@@ -3703,11 +3706,7 @@ pub fn xa_air_opt_l_sbpos_bind_params_loop(params: Val, eargs: Val, old_fix: Val
             xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"),
             || xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_fix)
         );
-        let nf = if al_truthy(&(ok)) {
-            map_put(cur_fix, pn, true)
-        } else {
-            (if cur_fix.contains_key(pn) { map_del(cur_fix, pn) } else { cur_fix })
-        };
+        let nf = (if al_truthy(&(ok)) { map_put(cur_fix, pn, true) } else { (if cur_fix.contains_key(pn) { map_del(cur_fix, pn) } else { cur_fix }) });
         xa_air_opt_l_sbpos_bind_params_loop(tail(params), tail(eargs), old_fix, nf)
     }
 }

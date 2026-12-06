@@ -1433,6 +1433,7 @@ func xatStage0VmNames() any {
 		"map-del",
 		"map-len",
 		"map-keys",
+		"map-merge",
 		"mapp",
 		"fx+",
 		"fx-",
