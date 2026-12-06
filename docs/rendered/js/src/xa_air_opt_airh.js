@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3337,13 +3337,185 @@ function xaAirOptHInlineCloneBlksRpoTc(crpo, cblocks, bnameMap, postBname, callS
   }
 }
 
-/** Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls. */
-function xaAirOptHInlinePostParams(dsts, facts, acc) {
+/** Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix". */
+function xaAirOptHOpProvenFixP(opnd, valtbl) {
+  const tag = xaAirVOpTag(opnd);
+  if (al_eq(tag, sym("imm-i"))) {
+    const v = xaAirVOpArg1(opnd);
+    return (numberp(v) ? ((!f64p(v)) ? xaAirLFixnumFits(v) : null) : null);
+  } else if (al_eq(tag, sym("var"))) {
+    return xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(opnd), valtbl), "fix");
+  } else {
+    return null;
+  }
+}
+
+/** Builds a list of n booleans, all `v` (v=t seeds GFP all-true, v=nil marks unprovable exits). */
+function xaAirOptHMkbs(n, v, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAirOptHMkbs(al_wrap((n - 1n)), v, cons(v, acc));
+  }
+}
+
+/** Pairwise-AND of two equal-length boolean lists. */
+function xaAirOptHAndBools(xs, ys, acc) {
+  if (((xs === null) || (ys === null))) {
+    return reverse(acc);
+  } else {
+    return xaAirOptHAndBools(tail(xs), tail(ys), cons((al_truthy(head(xs)) ? head(ys) : null), acc));
+  }
+}
+
+/** Per-slot fix booleans for a `ret` operand list; args shorter than nrets fill with nil. */
+function xaAirOptHRetArgsFix(args, valtbl, i, nrets, acc) {
+  if ((i >= nrets)) {
+    return reverse(acc);
+  } else {
+    const a = ((i < xaListLen(args)) ? nth(i, args) : null);
+    return xaAirOptHRetArgsFix(args, valtbl, al_wrap((i + 1n)), nrets, cons(((!(a === null)) ? xaAirOptHOpProvenFixP(a, valtbl) : null), acc));
+  }
+}
+
+/** Per-slot fix booleans for one exit (`ret` or direct `tailcall`/`tailcall.u`); nil if target unprovable. */
+function xaAirOptHRetSlotFix(term, valtbl, fnFixMap, nrets) {
+  const op = al_str(xaAirTermOp(term));
+  const args = xaAirTermArgs(term);
+  if (al_equal(op, "ret")) {
+    return xaAirOptHRetArgsFix(args, valtbl, 0n, nrets, null);
+  } else if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u"))) {
+    const cn = (
+      (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(args)))
+        : null
+    );
+    const entry = ((cn === null) ? null : fnFixMap.get(cn));
+    if (((!(entry === null)) && (xaListLen(entry) === nrets))) {
+      return entry;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Visits every block of one function AND-ing per-slot fix contributions across all exits. Internal
+ * terminators (jump/br/switch/null) contribute nothing; unknown exits (tailcall.clo etc.) force all-false.
+ */
+function xaAirOptHFnSlotFixVisitBlks(blocks, b, nb, valtbl, fnFixMap, nrets, acc) {
+  if ((b >= nb)) {
+    if ((acc === null)) {
+      return xaAirOptHMkbs(nrets, null, null);
+    } else {
+      return acc;
+    }
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const op = ((term === null) ? null : al_str(xaAirTermOp(term)));
+    if (((op === null) || al_equal(op, "jump") || al_equal(op, "br") || al_equal(op, "switch"))) {
+      return xaAirOptHFnSlotFixVisitBlks(blocks, al_wrap((b + 1n)), nb, valtbl, fnFixMap, nrets, acc);
+    } else if ((al_equal(op, "ret") || al_equal(op, "tailcall") || al_equal(op, "tailcall.u"))) {
+      const this_ = xaAirOptHRetSlotFix(term, valtbl, fnFixMap, nrets);
+      const this2 = ((this_ === null) ? xaAirOptHMkbs(nrets, null, null) : this_);
+      const nacc = ((acc === null) ? this2 : xaAirOptHAndBools(acc, this2, null));
+      return xaAirOptHFnSlotFixVisitBlks(blocks, al_wrap((b + 1n)), nb, valtbl, fnFixMap, nrets, nacc);
+    } else {
+      return xaAirOptHMkbs(nrets, null, null);
+    }
+  }
+}
+
+/** Seeds GFP with all-true booleans for every local fn with at least one return. */
+function xaAirOptHFnSlotFixInit(funcs, acc) {
+  if ((funcs === null)) {
+    return acc;
+  } else {
+    const fn = head(funcs);
+    const nrets = xaListLen(xaAirFnRets(fn));
+    return xaAirOptHFnSlotFixInit(tail(funcs), ((nrets <= 0n) ? acc : mapPut(acc, xaAirFnName(fn), xaAirOptHMkbs(nrets, true, null))));
+  }
+}
+
+/** One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups. */
+function xaAirOptHFnSlotFixIter(funcs, acc, chg, prevMap) {
+  if ((funcs === null)) {
+    return cons(acc, chg);
+  } else {
+    const fn = head(funcs);
+    const nrets = xaListLen(xaAirFnRets(fn));
+    if ((nrets <= 0n)) {
+      return xaAirOptHFnSlotFixIter(tail(funcs), acc, chg, prevMap);
+    } else {
+      const bs = xaAirOptHFnSlotFixVisitBlks(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), xaAirFnValtbl(fn), prevMap, nrets, null);
+      const name = xaAirFnName(fn);
+      const diff = al_bool((!(al_equal(prevMap.get(name), bs))));
+      return xaAirOptHFnSlotFixIter(tail(funcs), mapPut(acc, name, bs), (al_truthy(chg) ? chg : diff), prevMap);
+    }
+  }
+}
+
+/**
+ * Bounded (<=8 sweeps) GFP of `fn-name -> (list bool_0 ...)`; AND across every returning exit so a slot's
+ * bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
+ * function whose matching slot is not proven fix.
+ */
+function xaAirOptHFnSlotFixFp(funcs, prev, iter, maxi) {
+  if ((iter >= maxi)) {
+    return new Map();
+  } else {
+    const r = xaAirOptHFnSlotFixIter(funcs, new Map(), null, prev);
+    if ((!al_truthy(tail(r)))) {
+      return head(r);
+    } else {
+      return xaAirOptHFnSlotFixFp(funcs, head(r), al_wrap((iter + 1n)), maxi);
+    }
+  }
+}
+
+/** Public builder: returns the converged fn-slot-fix-map keyed by local fn name. */
+function xaAirOptHFnSlotFixBuild(funcs) {
+  return xaAirOptHFnSlotFixFp(funcs, xaAirOptHFnSlotFixInit(funcs, new Map()), 0n, 8n);
+}
+
+/** Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil. */
+function xaAirOptHInlineMvSlotFacts(fixBs, dsts, acc) {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptHInlineMvSlotFacts((pairp(fixBs) ? tail(fixBs) : null), tail(dsts), cons(((pairp(fixBs) && al_truthy(head(fixBs))) ? ["fix"] : null), acc));
+  }
+}
+
+/**
+ * Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
+ * multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
+ */
+function xaAirOptHInlinePostSlotFacts(dsts, calleeName, fnFixM, scalarFacts) {
+  if ((dsts === null)) {
+    return null;
+  } else if ((tail(dsts) === null)) {
+    return [scalarFacts];
+  } else {
+    return xaAirOptHInlineMvSlotFacts(fnFixM.get(calleeName), dsts, null);
+  }
+}
+
+/**
+ * Makes one continuation parameter per call result; `per-slot-facts` lists the facts attached to each dst in
+ * order. Scalar calls use the instruction's full fact list; multi-value calls use per-slot fix bits from
+ * `fn-fix-m` so proven-fix return slots retain their refinement across the inlined boundary.
+ */
+function xaAirOptHInlinePostParams(dsts, perSlotFacts, acc) {
   if ((dsts === null)) {
     return reverse(acc);
   } else {
     const d0 = head(dsts);
-    return xaAirOptHInlinePostParams(tail(dsts), null, cons([xaAirVDstName(d0), xaAirVDstType(d0), facts], acc));
+    const sf = (pairp(perSlotFacts) ? head(perSlotFacts) : null);
+    return xaAirOptHInlinePostParams(tail(dsts), (pairp(perSlotFacts) ? tail(perSlotFacts) : null), cons([xaAirVDstName(d0), xaAirVDstType(d0), sf], acc));
   }
 }
 
@@ -3351,7 +3523,7 @@ function xaAirOptHInlinePostParams(dsts, facts, acc) {
  * Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
  * types and a caller growth budget of 360 for pure callees or 200 for impure ones.
  */
-function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, curBid, curBname, curBparams, curBattrs, origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, acc, chg) {
+function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, fnFixM, curBid, curBname, curBparams, curBattrs, origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, acc, chg) {
   if ((i >= n)) {
     return [
       xaAirListToVec(reverse(acc)),
@@ -3401,7 +3573,7 @@ function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, curB
         : null
     );
     if ((callee === null)) {
-      return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, curBid, curBname, curBparams, curBattrs, origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, cons(ins, acc), (al_truthy(chg) ? chg : subChg));
+      return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, fnFixM, curBid, curBname, curBparams, curBattrs, origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, cons(ins, acc), (al_truthy(chg) ? chg : subChg));
     } else {
       const calleeCaps = (() => {
         const c = xaAirFnCaps(callee);
@@ -3441,7 +3613,7 @@ function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, curB
           : null
       );
       if ((canInline === null)) {
-        return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, curBid, curBname, curBparams, curBattrs, origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, cons(ins, acc), (al_truthy(chg) ? chg : subChg));
+        return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, fnFixM, curBid, curBname, curBparams, curBattrs, origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, cons(ins, acc), (al_truthy(chg) ? chg : subChg));
       } else if ((cnb === 1n)) {
         const cinsts = xaAirBlkInsts(cblk0);
         const cni = al_len(cinsts);
@@ -3452,7 +3624,7 @@ function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, curB
         const srets = xaAirOptHInlineSubstOps(retArgs, nth(3n, cl), null);
         const br = xaAirOptHInlineBindRets(dsts, srets, csrc, retSubst, nth(4n, cl), 0n);
         const netAdded = al_wrap((al_wrap((cni + al_wrap((nth(5n, bp) + nth(2n, br))))) - 1n));
-        return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, curBid, curBname, curBparams, curBattrs, origNb, nth(0n, cl), nth(1n, cl), nth(2n, cl), usedBnames, bCnt, nextBid, nth(0n, br), al_wrap((added + netAdded)), blksM, extraBlksM, nth(1n, br), true);
+        return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, fnFixM, curBid, curBname, curBparams, curBattrs, origNb, nth(0n, cl), nth(1n, cl), nth(2n, cl), usedBnames, bCnt, nextBid, nth(0n, br), al_wrap((added + netAdded)), blksM, extraBlksM, nth(1n, br), true);
       } else {
         const csrc = xaAirInstSrc(ins);
         const bp = xaAirOptHInlineBindParams(cparams, cargs, csrc, usedNames, curVt, cnt, new Map(), acc, 0n);
@@ -3484,23 +3656,23 @@ function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, curB
         const ex2 = nth(5n, clb);
         const postBid = nextBid1;
         const nextBid2 = al_wrap((postBid + 1n));
-        const postParams = xaAirOptHInlinePostParams(dsts, ((tail(dsts) === null) ? xaAirInstFacts(ins) : null), null);
+        const postParams = xaAirOptHInlinePostParams(dsts, xaAirOptHInlinePostSlotFacts(dsts, xaAirFnName(callee), fnFixM, xaAirInstFacts(ins)), null);
         const netAdded = al_wrap((totCni + al_wrap((bpEmit + cnb))));
-        return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, postBid, postBn, postParams, null, origNb, u2, vt2, cnt2, ub2, bc2, nextBid2, retSubst, al_wrap((added + netAdded)), blksM1, ex2, null, true);
+        return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, fnFixM, postBid, postBn, postParams, null, origNb, u2, vt2, cnt2, ub2, bc2, nextBid2, retSubst, al_wrap((added + netAdded)), blksM1, ex2, null, true);
       }
     }
   }
 }
 
 /** Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks. */
-function xaAirOptHInlineRpoLoop(rpo, blocks, origNb, callerName, callerCaps, candMap, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM) {
+function xaAirOptHInlineRpoLoop(rpo, blocks, origNb, callerName, callerCaps, candMap, fnFixM, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM) {
   if ((rpo === null)) {
     return [retSubst, blksM, extraBlksM, nextBid];
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const ir = xaAirOptHInlineInsts(insts, 0n, al_len(insts), callerName, callerCaps, candMap, b, xaAirBlkName(blk), xaAirBlkParams(blk), xaAirBlkAttrs(blk), origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, null, null);
+    const ir = xaAirOptHInlineInsts(insts, 0n, al_len(insts), callerName, callerCaps, candMap, fnFixM, b, xaAirBlkName(blk), xaAirBlkParams(blk), xaAirBlkAttrs(blk), origNb, usedNames, curVt, cnt, usedBnames, bCnt, nextBid, retSubst, added, blksM, extraBlksM, null, null);
     const ninsts = nth(0n, ir);
     const finBid = nth(1n, ir);
     const finBn = nth(2n, ir);
@@ -3527,7 +3699,7 @@ function xaAirOptHInlineRpoLoop(rpo, blocks, origNb, callerName, callerCaps, can
     );
     const nblksM = (((finBid < origNb) && (!(finBlk === null))) ? mapPut(blksM1, finBid, finBlk) : blksM1);
     const nex = ((finBid >= origNb) ? mapPut(ex1, finBid, finBlk) : ex1);
-    return xaAirOptHInlineRpoLoop(tail(rpo), blocks, origNb, callerName, callerCaps, candMap, u1, vt1, cnt1, ub1, bc1, nbid1, rsub1, add1, nblksM, nex);
+    return xaAirOptHInlineRpoLoop(tail(rpo), blocks, origNb, callerName, callerCaps, candMap, fnFixM, u1, vt1, cnt1, ub1, bc1, nbid1, rsub1, add1, nblksM, nex);
   }
 }
 
@@ -3550,7 +3722,7 @@ function xaAirOptHInlineAppendExtra(b, endB, extraBlksM, acc) {
 }
 
 /** Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified. */
-function xaAirOptHInlineFn(fn, candMap) {
+function xaAirOptHInlineFn(fn, candMap, fnFixM) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   if ((nb <= 0n)) {
@@ -3575,7 +3747,7 @@ function xaAirOptHInlineFn(fn, candMap) {
       }
     })();
     const rpo = ((nb === 1n) ? [0n] : head(xaAirOptBlksRpo(blocks, xaAirFnBlkidx(fn))));
-    const rr = xaAirOptHInlineRpoLoop(rpo, blocks, nb, xaAirFnName(fn), callerCaps, candMap, usedNames, valtbl, 0n, usedBnames, 0n, nb, new Map(), 0n, new Map(), new Map());
+    const rr = xaAirOptHInlineRpoLoop(rpo, blocks, nb, xaAirFnName(fn), callerCaps, candMap, fnFixM, usedNames, valtbl, 0n, usedBnames, 0n, nb, new Map(), 0n, new Map(), new Map());
     const retSubst = nth(0n, rr);
     const blksM = nth(1n, rr);
     const extraBlksM = nth(2n, rr);
@@ -3600,7 +3772,7 @@ function xaAirOptHInlineFn(fn, candMap) {
 }
 
 /** Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged. */
-function xaAirOptHInlineFnsLoop(fns, orig, candMap, acc, chg) {
+function xaAirOptHInlineFnsLoop(fns, orig, candMap, fnFixM, acc, chg) {
   if ((fns === null)) {
     if (al_truthy(chg)) {
       return reverse(acc);
@@ -3609,8 +3781,8 @@ function xaAirOptHInlineFnsLoop(fns, orig, candMap, acc, chg) {
     }
   } else {
     const fn = head(fns);
-    const nfn = xaAirOptHInlineFn(fn, candMap);
-    return xaAirOptHInlineFnsLoop(tail(fns), orig, candMap, cons(nfn, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
+    const nfn = xaAirOptHInlineFn(fn, candMap, fnFixM);
+    return xaAirOptHInlineFnsLoop(tail(fns), orig, candMap, fnFixM, cons(nfn, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
   }
 }
 
@@ -3811,17 +3983,19 @@ function xaAirOptHInlineLocalFns(funcs, dataKinds) {
   } else {
     const devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, null, null);
     const candMap2 = (al_eq(devirtFns, funcs) ? candMap : xaAirOptHInlineBuildCands(devirtFns, dataKinds, new Map()));
-    const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, null, null);
+    const fixM1 = xaAirOptHFnSlotFixBuild(devirtFns);
+    const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, null, null);
     if (al_eq(pass1, devirtFns)) {
       return pass1;
     } else {
       const candP1 = xaAirOptHInlineBuildCands(pass1, dataKinds, new Map());
       const devirt2 = ((al_len(candP1) === 0n) ? pass1 : xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, null, null));
       const candMap3 = (al_eq(devirt2, pass1) ? candP1 : xaAirOptHInlineBuildCands(devirt2, dataKinds, new Map()));
+      const fixM2 = xaAirOptHFnSlotFixBuild(devirt2);
       if ((al_len(candMap3) === 0n)) {
         return devirt2;
       } else {
-        return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, null, null);
+        return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, fixM2, null, null);
       }
     }
   }
