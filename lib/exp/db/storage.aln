@@ -54,6 +54,26 @@
     (CkptFenced (db DiskDb) (err dbt/DbErr))
     (CkptFailed (err dbt/DbErr)))
 
+  ;; Recovered manifest replay state: snapshot, epoch, valid WAL end offset, and torn-tail rollover flag.
+  (struct ManifestRec
+    (snap st/DbSnap)
+    (epoch i64)
+    (wal-off i64)
+    (needs-rollover bool))
+
+  ;; Encoded single batch transaction: updated engine, boolean return, and serialized WAL frame bytes.
+  (struct EncodedTxn
+    (eng st/DbEngine)
+    (ret bool)
+    (frame str))
+
+  ;; Queued batch transaction record prior to arena-based WAL frame encoding.
+  (struct BatchRec
+    (snap st/DbSnap)
+    (lsn i64)
+    (txid i64)
+    (ops (list st/TxnOp)))
+
   ;; Return the current committed immutable DbSnap from handle ddb.
   (def diskdb-snap ((ddb DiskDb)) -> st/DbSnap
     (st/dbengine-snap (diskdb-engine ddb)))
@@ -220,15 +240,15 @@
 
   ;; Size of the reserved wal-scratch buffer: 0, since a u8-vec held in the shared handle cannot be updated in place
   ;; (value semantics would copy it per byte), so each commit encodes into one fresh exact-size nursery u8-vec instead.
-  (def- WAL-SCRATCH-SIZE () 0)
+  (def- WAL-SCRATCH-SIZE () -> i64 0)
 
   ;; Tier 2 WAL extent preallocation chunk size (256 KiB, one fallocate per ~1,700 single-row commits).
-  (def- WAL-PREALLOC-CHUNK () 262144)
+  (def- WAL-PREALLOC-CHUNK () -> i64 262144)
 
   ;; Tier 1 WAL extent preallocation chunk size (4 MiB). One btrfs/XFS fallocate costs about 0.2-0.5 ms whatever its
   ;; length, so buffered commits reserve in large steps (one fallocate per ~39,000 single-row commits) and every later
   ;; pwrite lands in already allocated blocks instead of growing the extent tree per write.
-  (def- WAL-T1-PREALLOC-CHUNK () 4194304)
+  (def- WAL-T1-PREALLOC-CHUNK () -> i64 4194304)
 
   ;; Rebuild the DiskDb struct with updated fields.
   (def- ddb-with ((ddb DiskDb) (eng st/DbEngine) (ep i64) (wb i64) (wfd i64)) -> DiskDb
@@ -392,7 +412,7 @@
     (disk-db-open-mode dir max-rows ckpt-thresh (DurableWalBuffered)))
 
   ;; Read MANIFEST, replay checkpoint + WAL, return recovered (rsnap, ep, wal-off, needs-rollover).
-  (def- recover-manifest ((dir str) (max-rows i64)) -> (res/Result vec dbt/DbErr) (!fs !fs-ro !try)
+  (def- recover-manifest ((dir str) (max-rows i64)) -> (res/Result ManifestRec dbt/DbErr) (!fs !fs-ro !try)
     (match (safe-read (pjoin dir "MANIFEST"))
       ((res/Err e) (res/Err e))
       ((res/Ok m-bs)
@@ -412,9 +432,9 @@
                      (match (wal/wal-replay ck-snap ep w-bs)
                        ((res/Err e) (res/Err e))
                        ((res/Ok rec)
-                        (res/Ok (vec (wal/walrecovery-snap rec) ep
-                                     (wal/walrecovery-last-valid-off rec)
-                                     (wal/walrecovery-needs-rollover rec)))))))))))))))))
+                        (res/Ok (make-manifestrec (wal/walrecovery-snap rec) ep
+                                                  (wal/walrecovery-last-valid-off rec)
+                                                  (wal/walrecovery-needs-rollover rec)))))))))))))))))
 
   ;; Open in DurableMemory mode (no lock, no WAL fd).
   (def- open-mode-memory ((dir str) (max-rows i64) (ckpt-thresh i64))
@@ -422,7 +442,8 @@
     (match (recover-manifest dir max-rows)
       ((res/Err e) (res/Err e))
       ((res/Ok rv)
-       (let* ((rsnap (vec-ref rv 0)) (ep (vec-ref rv 1)) (woff (vec-ref rv 2)) (rollp (vec-ref rv 3))
+       (let* ((rsnap (manifestrec-snap rv)) (ep (manifestrec-epoch rv))
+              (woff (manifestrec-wal-off rv)) (rollp (manifestrec-needs-rollover rv))
               (eng (st/make-dbengine rsnap nil (st/dbsnap-tx-id rsnap) (map) 1 nil max-rows))
               (ddb (make-diskdb dir (DurableMemory) ep woff ckpt-thresh eng (dbt/crc32c-make-table) (NO-FD) (NO-FD)
                                    (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0)))
@@ -438,7 +459,8 @@
        (match (recover-manifest dir max-rows)
          ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
          ((res/Ok rv)
-          (let* ((rsnap (vec-ref rv 0)) (ep (vec-ref rv 1)) (woff (vec-ref rv 2)) (rollp (vec-ref rv 3)))
+          (let* ((rsnap (manifestrec-snap rv)) (ep (manifestrec-epoch rv))
+                 (woff (manifestrec-wal-off rv)) (rollp (manifestrec-needs-rollover rv)))
             (match (open-wal-fd (wal-path dir ep))
               ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
               ((res/Ok wfd)
@@ -684,7 +706,7 @@
   ;; Encode one WAL frame for a transaction body, returning (eng ret fbs) or error.
   (def- encode-one-txn ((ddb DiskDb) (eng st/DbEngine) (lsn i64) (txid i64)
                         (body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
-      -> (res/Result vec dbt/DbErr)
+      -> (res/Result EncodedTxn dbt/DbErr)
     (match (st/db-exec-txn eng body)
       ((res/Err e) (res/Err e))
       ((res/Ok tup)
@@ -693,7 +715,7 @@
              (ops (vec-ref tup 2)))
          (match (wal/wal-encode-txn-with-table (diskdb-crc-tbl ddb) (st/dbengine-snap eng) lsn txid ops)
            ((res/Err e) (res/Err e))
-           ((res/Ok fbs) (res/Ok (vec eng1 bret fbs))))))))
+           ((res/Ok fbs) (res/Ok (make-encodedtxn eng1 bret fbs))))))))
 
   ;; Group-commit: batch multiple txn bodies into one WAL write per 64 MiB chunk (+ ONE fdatasync in Tier 2).
   (def disk-db-exec-batch-checked ((ddb DiskDb) (bodies (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))) -> (DiskTxnOut (list bool)) (!fs !try)
@@ -732,7 +754,7 @@
   ;; Encode reversed batch records (newest first) into chronological frames inside the caller's arena, then write them,
   ;; in chunks below the 64 MiB string cap when tot exceeds it, and sync once. Returns the bytes written, -1 on an
   ;; encode error (nothing written) or -2 on a write or sync error.
-  (def- batch-encode-str-arena ((tbl i64-vec) (recs (list vec)) (acc (list str)) (tot i64)
+  (def- batch-encode-str-arena ((tbl i64-vec) (recs (list BatchRec)) (acc (list str)) (tot i64)
                                 (wfd i64) (sync-p bool)) -> i64 (!fs)
     (if (null recs)
       (let ((n (if (fx<= tot (BATCH-CHUNK-BYTES))
@@ -743,10 +765,10 @@
           (sync-p (if (< (fd-fdatasync wfd) 0) -2 n))
           (t n)))
       (let* ((rec (car recs))
-             (snap (vec-ref rec 0))
-             (lsn (vec-ref rec 1))
-             (txid (vec-ref rec 2))
-             (ops (vec-ref rec 3)))
+             (snap (batchrec-snap rec))
+             (lsn (batchrec-lsn rec))
+             (txid (batchrec-txid rec))
+             (ops (batchrec-ops rec)))
         (match (wal/wal-encode-txn-with-table tbl snap lsn txid ops)
           ((res/Err _) -1)
           ((res/Ok fbs)
@@ -755,7 +777,7 @@
   ;; Execute all batched txn bodies, then encode + flush the entire batch inside a scratch arena.
   (def- batch-exec-u8-loop ((ddb DiskDb) (eng st/DbEngine) (snap st/DbSnap)
                             (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
-                            (acc (list bool)) (recs (list vec)))
+                            (acc (list bool)) (recs (list BatchRec)))
       -> (DiskTxnOut (list bool)) (!fs !try)
     (if (null bs)
       (let* ((wfd (diskdb-wal-fd ddb))
@@ -778,7 +800,7 @@
                  (bret (vec-ref tup 1))
                  (ops (vec-ref tup 2)))
              (batch-exec-u8-loop ddb eng1 (st/dbengine-snap eng1) (cdr bs)
-               (cons bret acc) (cons (vec snap lsn txid ops) recs))))))))
+               (cons bret acc) (cons (make-batchrec snap lsn txid ops) recs))))))))
 
   ;; Loop executing batch bodies in memory mode.
   (def- batch-mem-loop ((ddb DiskDb) (eng st/DbEngine)
@@ -801,9 +823,9 @@
              (txid (fx+ (st/dbsnap-tx-id snap) 1)))
         (match (encode-one-txn ddb eng lsn txid (car bs))
           ((res/Err e) (DiskTxnErr ddb e))
-          ((res/Ok tup)
-           (batch-encode-loop ddb (vec-ref tup 0) (st/dbengine-snap (vec-ref tup 0))
-                              (cdr bs) (cons (vec-ref tup 1) acc) (cons (vec-ref tup 2) frames)))))))
+          ((res/Ok et)
+           (batch-encode-loop ddb (encodedtxn-eng et) (st/dbengine-snap (encodedtxn-eng et))
+                              (cdr bs) (cons (encodedtxn-ret et) acc) (cons (encodedtxn-frame et) frames)))))))
 
   ;; Join WAL frame strings (oldest first) into write chunks of at most BATCH-CHUNK-BYTES each, split only between
   ;; transactions. One transaction's frames never exceed that cap, so a batch of any total size commits.
@@ -890,7 +912,7 @@
            (disk-db-exec-batch-uring-loop ddb frames wal-fd do-sync (diskdb-wal-bytes ddb) 0))))))
 
   ;; Build sequential offsets for batch write starting at base-off.
-  (def- disk-db-build-offsets ((bufs vec) (n i64) (i i64) (off i64) (acc (list i64)))
+  (def- disk-db-build-offsets ((bufs (vec str)) (n i64) (i i64) (off i64) (acc (list i64)))
       -> (list i64)
     (if (fx>= i n)
       (reverse acc)
