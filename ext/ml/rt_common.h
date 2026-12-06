@@ -620,6 +620,8 @@ typedef struct {
     CUfunction fn_plan_unique_cons;
     /* CR2-W3 begin: built-in PTX 7.0 GPU plan RecSys kernels (RT_CUDA_PLAN_RECSYS_PTX), lazy-loaded */
     CUmodule plan_recsys_mod;
+    CUmodule fp8_mod;
+    CUfunction fn_fp8_qgemm, fn_fp8_lt_pack;
     CUfunction fn_pr_tbe_fwd;
     CUfunction fn_pr_tbe_insert;
     CUfunction fn_pr_tbe_assign;

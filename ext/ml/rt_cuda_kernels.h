@@ -300,6 +300,11 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.plan_ops_mod);
             st->cu.plan_ops_mod = NULL;
         }
+        if (st->cu.fp8_mod) {
+            st->cu.cuModuleUnload(st->cu.fp8_mod);
+            st->cu.fp8_mod = NULL;
+            st->cu.fn_fp8_qgemm = st->cu.fn_fp8_lt_pack = NULL;
+        }
         if (st->cu.plan_recsys_mod) {
             st->cu.cuModuleUnload(st->cu.plan_recsys_mod);
             st->cu.plan_recsys_mod = NULL;

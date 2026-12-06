@@ -59,7 +59,8 @@ typedef enum {
     CUDA_R_32F = 0,
     CUDA_R_64F = 1,
     CUDA_R_16F = 2,
-    CUDA_R_16BF = 14
+    CUDA_R_16BF = 14,
+    CUDA_R_8F_E4M3 = 28
 } cudaDataType_t;
 
 typedef enum {
