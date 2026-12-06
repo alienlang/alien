@@ -1,0 +1,964 @@
+;;; bench/db/bench_alienql_vs_sql.aln -- Paired AlienDB AlienQL vs AlienDB SQL benchmark on identical datasets
+;;; Every workload runs the native typed AlienQL API and the AlienDB SQL front end over the SAME in-memory snapshot,
+;;; pager directory layout or document set, in the same process and run window. Each timed loop runs 3 times and the
+;;; median is printed; every run's checksum must equal a ground truth computed outside the timers from the generators
+;;; (or, for vectors, from an exact flat scan), else the row is marked FAIL. Disk phases use mktemp -d + rm -rf --.
+;;; SQL here is the in-process AlienDB SQL layer (exp.db.sql_compat, exp.db.sql_w9_engine, exp.db.vector_sql and the
+;;; exp.db.pg_w7_dispatch rewriter behind the PG v3 server), without wire or socket costs.
+;;; Run: build/alien --strict-types -O2 --lib-dir lib --file bench/db/bench_alienql_vs_sql.aln --run main
+;;; (--run main-pager-1m repeats section 5 at 1,000,000 rows in a 4,096-frame 16 MiB pool, the bench_pager_alndb scale)
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.sql_compat :as sqlc)
+(import exp.db.sql_w9_engine :as w9)
+(import exp.db.pager :as pg)
+(import exp.db.vector :as vec)
+(import exp.db.vector_sql :as vs)
+(import exp.db.fts :as fts)
+(import exp.db.jsonb :as jb)
+(import exp.db.pg_w7_dispatch :as w7)
+(import exp.db.pg_w8_ext :as w8)
+
+;; AlienQL typed table and queries. These are the exact definitions `(dsl/deftable Acct ...)`,
+;; `(dsl/defquery-pk q-acct-pk Acct "id")` and `(dsl/defquery-sum-ge q-acct-sum-ge Acct "bal")` emit (lib/exp/db/dsl.aln),
+;; written out because the SQL front ends import exp.db.pg_w8_ext, whose import closure exhausts the compile-time
+;; macro-expansion fuel as soon as the program invokes any user macro (a toolchain limit, not an AlienDB one).
+
+;; Typed acct row (dsl/deftable struct): id pk, code (hash index idx_code), bal >= 0, composite columns a and b.
+(struct Acct (id i64) (code i64) (bal i64) (a i64) (b i64))
+
+;; acct TableSchema (dsl/deftable acct-schema): table id 1, version 1, raft sync, CHECK (>= bal 0), hash idx_code.
+(def- acct-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "acct" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "code" 'i64 nil "")
+          (dbt/make-coldef "bal" 'i64 nil "(>= bal 0)") (dbt/make-coldef "a" 'i64 nil "") (dbt/make-coldef "b" 'i64 nil ""))
+    (list (dbt/make-indexdef "idx_code" "code" nil))
+    'raft))
+
+;; DbRow codec of a typed row (dsl/deftable acct->dbrow).
+(def- acct->dbrow ((r Acct)) -> dbt/DbRow
+  (dbt/make-dbrow (acct-id r) (vec (dbt/DbInt (acct-id r)) (dbt/DbInt (acct-code r)) (dbt/DbInt (acct-bal r))
+                                   (dbt/DbInt (acct-a r)) (dbt/DbInt (acct-b r)))))
+
+;; Typed PK point lookup (dsl/defquery-pk q-acct-pk): one zero-SQL HAMT probe, nil when absent.
+(def- q-acct-pk ((tbl (map i64 Acct)) (pk i64)) -> (? Acct)
+  (get tbl pk))
+
+;; 4-way unrolled filtered SUM loop over a packed column (dsl/defquery-sum-ge q-acct-sum-ge-loop).
+(def- q-acct-sum-ge-loop ((v i64-vec) (i i64) (n i64) (thresh i64) (acc i64)) -> i64
+  (cond
+    ((fx<= (fx+ i 4) n)
+     (let* ((x0 (i64-vec-ref v i))
+            (x1 (i64-vec-ref v (fx+ i 1)))
+            (x2 (i64-vec-ref v (fx+ i 2)))
+            (x3 (i64-vec-ref v (fx+ i 3)))
+            (a0 (if (fx>= x0 thresh) (fx+ acc x0) acc))
+            (a1 (if (fx>= x1 thresh) (fx+ a0 x1) a0))
+            (a2 (if (fx>= x2 thresh) (fx+ a1 x2) a1))
+            (a3 (if (fx>= x3 thresh) (fx+ a2 x3) a2)))
+       (q-acct-sum-ge-loop v (fx+ i 4) n thresh a3)))
+    ((fx>= i n) acc)
+    (t (let ((x (i64-vec-ref v i))) (q-acct-sum-ge-loop v (fx+ i 1) n thresh (if (fx>= x thresh) (fx+ acc x) acc))))))
+
+;; Filtered SUM of col-v values >= thresh (dsl/defquery-sum-ge q-acct-sum-ge).
+(def- q-acct-sum-ge ((col-v i64-vec) (thresh i64)) -> i64
+  (q-acct-sum-ge-loop col-v 0 (i64-vec-len col-v) thresh 0))
+
+;; ---------------------------------------------------------------------------
+;; 0. Generators, timing and report formatting
+;; ---------------------------------------------------------------------------
+
+;; Timed repetitions per measurement (the median is reported).
+(def- RUNS () -> i64 3)
+
+;; Balance of row id (same generator as bench/db/bench_aliendb.aln and bench_c_baselines.c).
+(def- gen-bal ((id i64)) -> i64 (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+;; Secondary code of row id (same generator as bench/db/bench_aliendb.aln).
+(def- gen-code ((id i64)) -> i64 (fxmod (fx+ (fx* id 31337) 7) 50000))
+
+;; Composite column a of row id (a, b repeats every 2,500 rows, so each (a, b) pair holds 4 of 10,000 rows).
+(def- gen-a ((id i64)) -> i64 (fxmod id 50))
+
+;; Composite column b of row id.
+(def- gen-b ((id i64)) -> i64 (fxmod (fx/ id 50) 50))
+
+;; Scattered probe key i over [0, n) (Knuth multiplicative hash, as in bench_aliendb W1).
+(def- probe ((i i64) (n i64)) -> i64 (fxmod (fx* i 2654435761) n))
+
+;; 30-bit LCG step (same constants as bench_fts_oss.c and bench_vector_oss.cpp).
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+;; Integer payload of a DbVal (0 for anything else).
+(def- dv-int ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt x) x) (_ 0)))
+
+;; Integer in the first column of the first SQL result row, or -1 on error or empty result.
+(def- sql-first-int ((r (res/Result sqlc/SqlCompatResult dbt/DbErr))) -> i64
+  (match r
+    ((res/Ok qr) (let ((rows (sqlc/sqlcompatresult-rows qr))) (if (null rows) -1 (dv-int (car (car rows))))))
+    ((res/Err _) -1)))
+
+;; Sum of the first column over every SQL result row (-1000000 on error).
+(def- sql-sum-col0 ((r (res/Result sqlc/SqlCompatResult dbt/DbErr))) -> i64
+  (match r
+    ((res/Ok qr) (sum-col0 (sqlc/sqlcompatresult-rows qr) 0))
+    ((res/Err _) -1000000)))
+
+;; Sum of the first column of rows.
+(def- sum-col0 ((rows (list (list dbt/DbVal))) (acc i64)) -> i64
+  (if (null rows) acc (sum-col0 (cdr rows) (fx+ acc (dv-int (car (car rows)))))))
+
+;; Median of three.
+(def- med3 ((a i64) (b i64) (c i64)) -> i64
+  (cond ((or (and (fx<= a b) (fx<= b c)) (and (fx<= c b) (fx<= b a))) b)
+        ((or (and (fx<= b a) (fx<= a c)) (and (fx<= c a) (fx<= a b))) a)
+        (t c)))
+
+;; Run th RUNS (3) times: (median ns . checksum), the checksum forced to -1 when the runs disagree.
+(def- (time3 !e) ((th (fn () i64 !e))) -> (pair i64 i64) (!io !e)
+  (let* ((t0 (sys-time-ns)) (c0 (funcall th)) (d0 (fx- (sys-time-ns) t0))
+         (t1 (sys-time-ns)) (c1 (funcall th)) (d1 (fx- (sys-time-ns) t1))
+         (t2 (sys-time-ns)) (c2 (funcall th)) (d2 (fx- (sys-time-ns) t2)))
+    (cons (med3 d0 d1 d2) (if (and (fx= c0 c1) (fx= c1 c2)) c0 -1))))
+
+;; x / 10^d rendered with d decimals (x >= 0).
+(def- fixd ((x i64) (d i64)) -> str
+  (let* ((p
+           (cond
+             ((fx= d 3) 1000)
+             ((fx= d 2) 100)
+             (t 10)))
+         (fr (str (fxmod x p)))
+         (pad
+           (cond
+             ((fx= d 3)
+              (cond
+                ((fx< (fxmod x p) 10) "00")
+                ((fx< (fxmod x p) 100) "0")
+                (t "")))
+             ((and (fx= d 2) (fx< (fxmod x p) 10)) "0")
+             (t ""))))
+    (cat (str (fx/ x p)) "." pad fr)))
+
+;; Milliseconds of ns with 2 decimals.
+(def- ms ((ns i64)) -> str (fixd (fx/ ns 10000) 2))
+
+;; Microseconds per operation with 3 decimals.
+(def- us-op ((ns i64) (n i64)) -> str (fixd (fx/ ns (if (fx< n 1) 1 n)) 3))
+
+;; Operations per second.
+(def- qps ((ns i64) (n i64)) -> str (str (fx/ (fx* n 1000000000) (if (fx< ns 1) 1 ns))))
+
+;; Million rows per second with 1 decimal.
+(def- mrows ((ns i64) (rows i64)) -> str (fixd (fx/ (fx* rows 10000) (if (fx< ns 1) 1 ns)) 1))
+
+;; SQL per-op latency over AlienQL per-op latency, as "N.Nx".
+(def- ratio ((nq i64) (tq i64) (ns i64) (ts i64)) -> str
+  (let ((q (fx/ (fx* tq 1000) (if (fx< nq 1) 1 nq)))
+        (s (fx/ (fx* ts 1000) (if (fx< ns 1) 1 ns))))
+    (cat (fixd (fx/ (fx* s 10) (if (fx< q 1) 1 q)) 1) "x")))
+
+;; Print one paired Markdown table row with a precomputed verdict; returns 0 when ok, else 1.
+(def- row-ok ((wl str) (ql str) (nq i64) (q (pair i64 i64)) (sq str) (ns i64) (s (pair i64 i64)) (ok bool)) -> i64 !io
+  (let ((_ (print (cat "| " wl " | `" ql "` | " (str nq) " | " (ms (car q)) " | " (us-op (car q) nq) " | "
+                       (qps (car q) nq) " | `" sq "` | " (str ns) " | " (ms (car s)) " | " (us-op (car s) ns)
+                       " | " (qps (car s) ns) " | " (ratio nq (car q) ns (car s)) " | " (if ok "ok" "FAIL") " |"))))
+    (if ok 0 1)))
+
+;; Print one paired row whose AlienQL and SQL checksums must equal the ground truths gq and gs.
+(def- row ((wl str) (ql str) (nq i64) (q (pair i64 i64)) (sq str) (ns i64) (s (pair i64 i64))
+           (gq i64) (gs i64)) -> i64 !io
+  (row-ok wl ql nq q sq ns s (and (fx= (cdr q) gq) (fx= (cdr s) gs))))
+
+;; Print an AlienQL-only row (no SQL counterpart at this scale) checked against gq.
+(def- row-ql ((wl str) (ql str) (nq i64) (q (pair i64 i64)) (why str) (gq i64)) -> i64 !io
+  (let* ((ok (fx= (cdr q) gq))
+         (_ (print (cat "| " wl " | `" ql "` | " (str nq) " | " (ms (car q)) " | " (us-op (car q) nq) " | "
+                        (qps (car q) nq) " | " why " | - | - | - | - | - | " (if ok "ok" "FAIL") " |"))))
+    (if ok 0 1)))
+
+;; Print the paired table header.
+(def- header ((title str)) -> i64 !io
+  (let* ((_ (print ""))
+         (_ (print (cat "### " title)))
+         (_ (print "| Workload | AlienQL API | N | ms | us/op | ops/s | SQL | N | ms | us/op | ops/s | SQL/AlienQL | check |"))
+         (_ (print "|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---|")))
+    0))
+
+;; Create a unique mktemp -d scratch directory under /tmp, raising when mktemp fails.
+(def- scratch ((label str)) -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/alienql_vs_sql_" label ".XXXXXXXX")) ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (d (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> (len d) 0)) d (error "mktemp -d failed"))))
+
+;; Remove a scratch directory with rm -rf --; returns the exit status.
+(def- unscratch ((dir str)) -> i64 !exec
+  (nth 0 (sys-exec (list "rm" "-rf" "--" dir) "")))
+
+;; ---------------------------------------------------------------------------
+;; 1. Relational datasets: 50,000-row and 10,000-row acct snapshots (+ typed HAMT)
+;; ---------------------------------------------------------------------------
+
+;; Typed Acct record for row id.
+(def- acct-of ((id i64)) -> Acct (make-acct id (gen-code id) (gen-bal id) (gen-a id) (gen-b id)))
+
+;; Typed native table of rows [i, n) through affine in-place HAMT updates.
+(def- fill-typed ((tbl (!map i64 Acct)) (i i64) (n i64)) -> (map i64 Acct)
+  (if (fx>= i n) tbl (fill-typed (put tbl i (acct-of i)) (fx+ i 1) n)))
+
+;; Snapshot rows [i, n) of table 1 (acct), skipping rows the store rejects (none for these generators).
+(def- fill-snap ((s st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n)
+    s
+    (fill-snap (res/result-unwrap-or (st/db-snap-put s 1 (acct->dbrow (acct-of i))) s) (fx+ i 1) n)))
+
+;; acct snapshot with n rows.
+(def- acct-snap ((n i64)) -> st/DbSnap
+  (let ((s0 (st/db-empty-snap "alienqlvssql0001")))
+    (fill-snap (res/result-unwrap-or (st/db-create-table s0 (acct-schema)) s0) 0 n)))
+
+;; Snapshot s with the composite (a, b) B+Tree index created through SQL DDL (s unchanged on failure).
+(def- with-cidx ((s st/DbSnap)) -> st/DbSnap
+  (match (w9/w9-stage-pure-ddl (st/db-txn-begin s 0 0) "CREATE INDEX idx_ab ON acct (a, b)")
+    ((res/Ok pr) (st/dbtxn-staging-snap (car pr)))
+    ((res/Err _) s)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Point PK, secondary and composite lookups
+;; ---------------------------------------------------------------------------
+
+;; Ground truth: sum of gen-bal over probe keys 0..cnt-1 of an n-row table.
+(def- gt-pk ((i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt) acc (gt-pk (fx+ i 1) cnt n (fx+ acc (gen-bal (probe i n))))))
+
+;; AlienQL typed PK lookups (dsl/defquery-pk over the typed HAMT).
+(def- ql-pk-typed ((tbl (map i64 Acct)) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((r (q-acct-pk tbl (probe i n))))
+      (ql-pk-typed tbl (fx+ i 1) cnt n (if (null r) acc (fx+ acc (acct-bal r)))))))
+
+;; AlienQL PK lookups through the authoritative snapshot (st/db-snap-get).
+(def- ql-pk-snap ((s st/DbSnap) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((v (match (st/db-snap-get s 1 (probe i n)) ((res/Ok rw) (dv-int (at (dbt/dbrow-vals rw) 2))) ((res/Err _) 0))))
+      (ql-pk-snap s (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; SQL PK lookups (parameterized SELECT through exp.db.sql_compat).
+(def- sql-pk ((s st/DbSnap) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((v (sql-first-int (sqlc/db-sql-query s "SELECT bal FROM acct WHERE id = ?" (list (dbt/DbInt (probe i n)))))))
+      (sql-pk s (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; Ground-truth code -> summed ids map of rows [i, n) (built from the generator, not the engine).
+(def- gt-code-map ((m (!map i64 i64)) (i i64) (n i64)) -> (map i64 i64)
+  (if (fx>= i n) m (gt-code-map (put m (gen-code i) (fx+ (map-get-or m (gen-code i) 0) i)) (fx+ i 1) n)))
+
+;; Ground truth for secondary probes 0..cnt-1: summed ids of rows sharing the code of row probe(i).
+(def- gt-sec ((m (map i64 i64)) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt) acc (gt-sec m (fx+ i 1) cnt n (fx+ acc (map-get-or m (gen-code (probe i n)) 0)))))
+
+;; Sum of pks of rows.
+(def- sum-pks ((rows (list dbt/DbRow)) (acc i64)) -> i64
+  (if (null rows) acc (sum-pks (cdr rows) (fx+ acc (dbt/dbrow-pk (car rows))))))
+
+;; AlienQL secondary hash-index equality lookups (st/db-index-eq).
+(def- ql-sec ((s st/DbSnap) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (ql-sec s (fx+ i 1) cnt n (sum-pks (st/db-index-eq s 1 "idx_code" (dbt/DbInt (gen-code (probe i n)))) acc))))
+
+;; SQL secondary equality lookups.
+(def- sql-sec ((s st/DbSnap) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((v (sql-sum-col0 (sqlc/db-sql-query s "SELECT id FROM acct WHERE code = ?"
+                             (list (dbt/DbInt (gen-code (probe i n))))))))
+      (sql-sec s (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; Ground truth for composite probes: ids with a = gen-a(p), b = gen-b(p) are (p mod 2500) + 2500 j below n.
+(def- gt-cidx ((i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((base (fxmod (probe i n) 2500)))
+      (gt-cidx (fx+ i 1) cnt n (fx+ acc (gt-cidx-ids base n 0))))))
+
+;; Sum of base + 2500 j below n.
+(def- gt-cidx-ids ((x i64) (n i64) (acc i64)) -> i64
+  (if (fx>= x n) acc (gt-cidx-ids (fx+ x 2500) n (fx+ acc x))))
+
+;; AlienQL composite (a, b) B+Tree seeks (w9/w9-cidx-seek).
+(def- ql-cidx ((s st/DbSnap) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let* ((p (probe i n))
+           (v (match (w9/w9-cidx-seek s "idx_ab" (list (dbt/DbInt (gen-a p)) (dbt/DbInt (gen-b p))))
+                ((res/Ok rows) (sum-pks rows 0))
+                ((res/Err _) -1000000))))
+      (ql-cidx s (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; SQL composite equality lookups.
+(def- sql-cidx ((s st/DbSnap) (i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let* ((p (probe i n))
+           (v (sql-sum-col0 (sqlc/db-sql-query s "SELECT id FROM acct WHERE a = ? AND b = ?"
+                              (list (dbt/DbInt (gen-a p)) (dbt/DbInt (gen-b p)))))))
+      (sql-cidx s (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; Section 1-2: point PK on 50,000 rows; secondary and composite on 10,000 rows (the SQL scan projection cap).
+(def- bench-lookups ((tbl (map i64 Acct)) (s50 st/DbSnap) (s10 st/DbSnap)) -> i64 !io
+  (let* ((_h (header "1-2. Point PK (50,000 rows), secondary and composite (a, b) lookups (10,000 rows)"))
+         (q1 (time3 (lambda () -> i64 (ql-pk-typed tbl 0 500000 50000 0))))
+         (q1s (time3 (lambda () -> i64 (ql-pk-snap s50 0 500000 50000 0))))
+         (s1 (time3 (lambda () -> i64 (sql-pk s50 0 50000 50000 0))))
+         (f1 (row "PK lookup, 50k rows" "dsl/defquery-pk" 500000 q1 "SELECT bal FROM acct WHERE id = ?" 50000 s1
+                  (gt-pk 0 500000 50000 0) (gt-pk 0 50000 50000 0)))
+         (f1s (row "PK lookup, 50k rows" "st/db-snap-get" 500000 q1s "SELECT bal FROM acct WHERE id = ?" 50000 s1
+                   (gt-pk 0 500000 50000 0) (gt-pk 0 50000 50000 0)))
+         (cm (gt-code-map (map) 0 10000))
+         (q2 (time3 (lambda () -> i64 (ql-sec s10 0 10000 10000 0))))
+         (s2 (time3 (lambda () -> i64 (sql-sec s10 0 100 10000 0))))
+         (f2 (row "Secondary idx_code =, 10k rows" "st/db-index-eq" 10000 q2 "SELECT id FROM acct WHERE code = ?" 100 s2
+                  (gt-sec cm 0 10000 10000 0) (gt-sec cm 0 100 10000 0)))
+         (q3 (time3 (lambda () -> i64 (ql-cidx s10 0 10000 10000 0))))
+         (s3 (time3 (lambda () -> i64 (sql-cidx s10 0 100 10000 0))))
+         (f3 (row "Composite (a, b) =, 10k rows" "w9/w9-cidx-seek" 10000 q3 "SELECT id FROM acct WHERE a = ? AND b = ?"
+                  100 s3 (gt-cidx 0 10000 10000 0) (gt-cidx 0 100 10000 0))))
+    (fx+ (fx+ f1 f1s) (fx+ f2 f3))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Analytical filtered SUM scans
+;; ---------------------------------------------------------------------------
+
+;; Ground truth: sum of gen-bal(i) >= th over [0, n).
+(def- gt-sum ((i i64) (n i64) (th i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (gt-sum (fx+ i 1) n th (let ((b (gen-bal i))) (if (fx>= b th) (fx+ acc b) acc)))))
+
+;; Packed balance column of n rows.
+(def- bal-col ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (bal-col (i64-vec-set v i (gen-bal i)) (fx+ i 1) n)))
+
+;; reps AlienQL SIMD filtered sums (dsl/defquery-sum-ge) over a packed column.
+(def- ql-sum-col ((col i64-vec) (r i64) (reps i64) (acc i64)) -> i64
+  (if (fx>= r reps) acc (ql-sum-col col (fx+ r 1) reps (fx+ acc (q-acct-sum-ge col 50000)))))
+
+;; reps AlienQL filtered sums over the snapshot's ColSegment (st/db-col-sum-where-ge).
+(def- ql-sum-seg ((seg st/ColSegment) (r i64) (reps i64) (acc i64)) -> i64
+  (if (fx>= r reps)
+    acc
+    (ql-sum-seg seg (fx+ r 1) reps
+      (fx+ acc (match (st/db-col-sum-where-ge seg 50000) ((res/Ok pr) (car pr)) ((res/Err _) -1000000))))))
+
+;; reps SQL filtered sums.
+(def- sql-sum ((s st/DbSnap) (r i64) (reps i64) (acc i64)) -> i64
+  (if (fx>= r reps)
+    acc
+    (sql-sum s (fx+ r 1) reps
+      (fx+ acc (sql-first-int (sqlc/db-sql-query s "SELECT SUM(bal) FROM acct WHERE bal >= ?" (list (dbt/DbInt 50000))))))))
+
+;; ColSegment of the bal column (index 2) of table 1 (an empty segment on failure).
+(def- bal-seg ((s st/DbSnap)) -> st/ColSegment
+  (res/result-unwrap-or (st/db-build-col-segment s 1 2)
+                        (st/make-colsegment "" 1 0 2 (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0))))
+
+;; Print one scan throughput line (rows visited per second).
+(def- scan-line ((label str) (rows i64) (ns i64)) -> i64 !io
+  (let ((_ (print (cat "  " label ": " (str rows) " row visits in " (ms ns) " ms = " (mrows ns rows) " M rows/s")))) 0))
+
+;; Section 3: 1M-row AlienQL column, 20 x 50,000-row and 100 x 10,000-row AlienQL vs SQL filtered SUMs.
+(def- bench-sum ((s50 st/DbSnap) (s10 st/DbSnap)) -> i64 !io
+  (let* ((_h (header "3. Analytical filtered SUM(bal) WHERE bal >= 50000"))
+         (c1m (bal-col (i64-vec-make 1000000 0) 0 1000000))
+         (seg50 (bal-seg s50))
+         (seg10 (bal-seg s10))
+         (g1m (gt-sum 0 1000000 50000 0))
+         (g50 (gt-sum 0 50000 50000 0))
+         (g10 (gt-sum 0 10000 50000 0))
+         (q1m (time3 (lambda () -> i64 (ql-sum-col c1m 0 10 0))))
+         (q50 (time3 (lambda () -> i64 (ql-sum-seg seg50 0 20 0))))
+         (s50r (time3 (lambda () -> i64 (sql-sum s50 0 20 0))))
+         (q10 (time3 (lambda () -> i64 (ql-sum-seg seg10 0 100 0))))
+         (s10r (time3 (lambda () -> i64 (sql-sum s10 0 100 0))))
+         (f1 (row-ql "SUM scan, 1M-row column (10 scans)" "dsl/defquery-sum-ge" 10 q1m
+                     "(no SQL row: 1M rows exceed the 10,000-row SQL scan cap)" (fx* 10 g1m)))
+         (f2 (row "SUM scan, 50k rows (20 scans = 1M visits)" "st/db-col-sum-where-ge" 20 q50
+                  "SELECT SUM(bal) FROM acct WHERE bal >= ?" 20 s50r (fx* 20 g50) (fx* 20 g50)))
+         (f3 (row "SUM scan, 10k rows (100 scans = 1M visits)" "st/db-col-sum-where-ge" 100 q10
+                  "SELECT SUM(bal) FROM acct WHERE bal >= ?" 100 s10r (fx* 100 g10) (fx* 100 g10)))
+         (_ (scan-line "AlienQL 1M column" 10000000 (car q1m)))
+         (_ (scan-line "AlienQL 50k ColSegment" 1000000 (car q50)))
+         (_ (scan-line "SQL 50k table" 1000000 (car s50r)))
+         (_ (scan-line "AlienQL 10k ColSegment" 1000000 (car q10)))
+         (_ (scan-line "SQL 10k table" 1000000 (car s10r))))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Equi-join 5,000 x 5,000
+;; ---------------------------------------------------------------------------
+
+;; Join rows [i, n) as (id, k = 37 i mod n, v = 3 i), reversed into acc.
+(def- jrows ((i i64) (n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx>= i n)
+    (reverse acc)
+    (jrows (fx+ i 1) n (cons (vec (dbt/DbInt i) (dbt/DbInt (fxmod (fx* i 37) n)) (dbt/DbInt (fx* i 3))) acc))))
+
+;; Table (id, k, v) with id tid and name nm.
+(def- jschema ((tid i64) (nm str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid nm 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil ""))
+    nil 'local))
+
+;; Put every join row into table tid.
+(def- jput ((s st/DbSnap) (tid i64) (rows (list (vec dbt/DbVal)))) -> st/DbSnap
+  (if (null rows)
+    s
+    (jput (res/result-unwrap-or (st/db-snap-put s tid (dbt/make-dbrow (dv-int (at (car rows) 0)) (car rows))) s)
+          tid (cdr rows))))
+
+;; Snapshot holding jl (table 1) and jr (table 2) with the same rows.
+(def- join-snap ((rows (list (vec dbt/DbVal)))) -> st/DbSnap
+  (let* ((s0 (st/db-empty-snap "alienqlvssqljoin"))
+         (s1 (res/result-unwrap-or (st/db-create-table s0 (jschema 1 "jl")) s0))
+         (s2 (res/result-unwrap-or (st/db-create-table s1 (jschema 2 "jr")) s1)))
+    (jput (jput s2 1 rows) 2 rows)))
+
+;; Checksum of joined rows: count * 10^9 + sum of the right v (column 5).
+(def- jsum ((rows (list (vec dbt/DbVal))) (cnt i64) (acc i64)) -> i64
+  (if (null rows) (fx+ (fx* cnt 1000000000) acc) (jsum (cdr rows) (fx+ cnt 1) (fx+ acc (dv-int (at (car rows) 5))))))
+
+;; SQL join checksum in the same encoding from SELECT COUNT(*), SUM(jr.v).
+(def- sql-join ((s st/DbSnap)) -> i64
+  (match (sqlc/db-sql-query s "SELECT COUNT(*), SUM(jr.v) FROM jl JOIN jr ON jl.k = jr.k" nil)
+    ((res/Ok qr) (let ((r (car (sqlc/sqlcompatresult-rows qr))))
+                   (fx+ (fx* (dv-int (car r)) 1000000000) (dv-int (car (cdr r))))))
+    ((res/Err _) -1)))
+
+;; Section 4: AlienQL hash and sort-merge joins vs SQL JOIN over the same 5,000 x 5,000 rows.
+(def- bench-join () -> i64 !io
+  (let* ((n 5000)
+         (_h (header "4. Equi-join jl.k = jr.k, 5,000 x 5,000 rows (5,000 matches)"))
+         (rows (jrows 0 n nil))
+         (s (join-snap rows))
+         (g (fx+ (fx* n 1000000000) (fx/ (fx* 3 (fx* n (fx- n 1))) 2)))
+         (qh (time3 (lambda () -> i64 (jsum (w9/w9-hash-join (w9/JoinInner) rows rows (list 1) (list 1) 3 3) 0 0))))
+         (qm (time3 (lambda () -> i64 (jsum (w9/w9-sort-merge-join (w9/JoinInner) rows rows (list 1) (list 1) 3 3) 0 0))))
+         (sj (time3 (lambda () -> i64 (sql-join s))))
+         (f1 (row "Equi-join 5k x 5k" "w9/w9-hash-join" 1 qh "SELECT COUNT(*), SUM(jr.v) FROM jl JOIN jr ON jl.k = jr.k"
+                  1 sj g g))
+         (f2 (row "Equi-join 5k x 5k" "w9/w9-sort-merge-join" 1 qm "SELECT COUNT(*), SUM(jr.v) FROM jl JOIN jr ON jl.k = jr.k"
+                  1 sj g g)))
+    (fx+ f1 f2)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Larger-than-pool pager B+Tree: 100,000 rows in a 128-frame (512 KiB) pool (main-pager-1m: 1M rows, 16 MiB)
+;; ---------------------------------------------------------------------------
+
+;; Pager value of key k.
+(def- pv ((k i64)) -> i64 (fx+ (fx* k 3) 1))
+
+;; Scattered load key of load index i over [0, n).
+(def- lkey ((i i64) (n i64)) -> i64 (fxmod (fx* i 7919) n))
+
+;; Batch key buffer: the m load keys from load index b.
+(def- fill-keys ((ks !i64-vec) (b i64) (j i64) (m i64) (n i64)) -> !i64-vec
+  (if (fx>= j m) ks (fill-keys (i64-vec-set ks j (lkey (fx+ b j) n)) b (fx+ j 1) m n)))
+
+;; Batch value buffer for keys ks.
+(def- fill-vals ((vv !i64-vec) (ks i64-vec) (j i64) (m i64)) -> !i64-vec
+  (if (fx>= j m) vv (fill-vals (i64-vec-set vv j (pv (i64-vec-ref ks j))) ks (fx+ j 1) m)))
+
+;; AlienQL load: pager-put-batch of 1,000 rows plus one WAL commit per batch.
+(def- ql-load ((s !i64-vec) (b i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= b n)
+    s
+    (let* ((ks (fill-keys (i64-vec-make 1000 0) b 0 1000 n))
+           (vv (fill-vals (i64-vec-make 1000 0) ks 0 1000)))
+      (ql-load (pg/pager-commit (pg/pager-put-batch s ks vv)) (fx+ b 1000) n))))
+
+;; AlienQL point gets of probe keys 0..cnt-1; the value sum goes to the scan-n register.
+(def- ql-get ((s !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set s (pg/pager-ix-scan-n) acc)
+    (let* (((s1 !i64-vec) (pg/pager-get s (probe i n)))
+           (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) 0)))
+      (ql-get s1 (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; AlienQL range scans [lo, lo + 99] for cnt scattered lo; the value sum goes to the scan-n register.
+(def- ql-scan ((s !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i cnt)
+    (i64-vec-set s (pg/pager-ix-scan-n) acc)
+    (let* ((lo (probe i (fx- n 100)))
+           ((s1 !i64-vec) (pg/pager-scan-range s lo (fx+ lo 99) 1000))
+           (v (i64-vec-ref s1 (pg/pager-ix-val))))
+      (ql-scan s1 (fx+ i 1) cnt n (fx+ acc v)))))
+
+;; Ground truth: sum of pv over probe keys 0..cnt-1.
+(def- gt-pget ((i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt) acc (gt-pget (fx+ i 1) cnt n (fx+ acc (pv (probe i n))))))
+
+;; Ground truth: sum of pv over [lo, lo + 99] for scan i of cnt.
+(def- gt-pscan ((i i64) (cnt i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (let ((lo (probe i (fx- n 100))))
+      (gt-pscan (fx+ i 1) cnt n (fx+ acc (fx+ (fx* 100 (fx+ (fx* 3 lo) 1)) (fx* 3 4950)))))))
+
+;; Ground truth: sum of pv over [0, n).
+(def- gt-pall ((n i64)) -> i64 (fx+ (fx/ (fx* 3 (fx* n (fx- n 1))) 2) n))
+
+;; One AlienQL pager run in a fresh directory: (load ns, get ns, scan ns, sum ns, get sum, scan sum, full sum, err).
+(def- ql-pager-run ((n i64) (pool i64) (ng i64) (nsc i64)) -> (vec i64) (!fs !fs-ro !try !exec !io)
+  (let* ((dir (scratch "ql_pager"))
+         ((s0 !i64-vec) (pg/pager-open (cat dir "/db") pool 0))
+         (t0 (sys-time-ns))
+         ((s1 !i64-vec) (ql-load s0 0 n))
+         (t1 (sys-time-ns))
+         ((s2 !i64-vec) (ql-get s1 0 ng n 0))
+         (gsum (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         (t2 (sys-time-ns))
+         ((s3 !i64-vec) (ql-scan s2 0 nsc n 0))
+         (ssum (i64-vec-ref s3 (pg/pager-ix-scan-n)))
+         (t3 (sys-time-ns))
+         ((s4 !i64-vec) (pg/pager-scan-range s3 0 n (fx+ n 1)))
+         (fsum (i64-vec-ref s4 (pg/pager-ix-val)))
+         (t4 (sys-time-ns))
+         (err (i64-vec-ref s4 (pg/pager-ix-err)))
+         (rc (pg/pager-close s4))
+         (_rm (unscratch dir)))
+    (vec (fx- t1 t0) (fx- t2 t1) (fx- t3 t2) (fx- t4 t3) gsum ssum fsum (fx+ err rc))))
+
+;; "(k, v), ..." SQL VALUES list for load indexes [b + j, b + m).
+(def- values-sql ((sb !strbuf) (b i64) (j i64) (m i64) (n i64)) -> str
+  (if (fx>= j m)
+    (strbuf-to-str sb)
+    (let* ((k (lkey (fx+ b j) n))
+           ((s1 !strbuf) (strbuf-push-str! (if (fx> j 0) (strbuf-push-str! sb ", ") sb)
+                                           (cat "(" (str k) ", " (str (pv k)) ")"))))
+      (values-sql s1 b (fx+ j 1) m n))))
+
+;; Prebuilt multi-row INSERT statements of 1,000 rows each covering the n load keys.
+(def- insert-stmts ((b i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= b n)
+    (reverse acc)
+    (insert-stmts (fx+ b 1000) n (cons (cat "INSERT INTO kv (id, val) VALUES " (values-sql (strbuf-new 16384) b 0 1000 n)) acc))))
+
+;; Execute every statement against env; returns the final env or nil after the first error.
+(def- sql-exec-all ((env w9/W9PagerEnv) (stmts (list str))) -> (? w9/W9PagerEnv) (!fs !fs-ro !try)
+  (if (null stmts)
+    env
+    (match (w9/w9-pager-exec env (car stmts))
+      ((res/Ok pr) (sql-exec-all (car pr) (cdr stmts)))
+      ((res/Err _) nil))))
+
+;; Sum over statements of the first-column-or-second-column integer of each SQL result (col picks the column).
+(def- sql-pager-sum ((env w9/W9PagerEnv) (stmts (list str)) (col i64) (acc i64)) -> i64 (!fs !fs-ro !try)
+  (if (null stmts)
+    acc
+    (let ((v (match (w9/w9-pager-exec env (car stmts))
+               ((res/Ok pr) (sum-rows-col (sqlc/sqlcompatresult-rows (cdr pr)) col 0))
+               ((res/Err _) -1000000))))
+      (sql-pager-sum env (cdr stmts) col (fx+ acc v)))))
+
+;; Sum of column col over rows.
+(def- sum-rows-col ((rows (list (list dbt/DbVal))) (col i64) (acc i64)) -> i64
+  (if (null rows) acc (sum-rows-col (cdr rows) col (fx+ acc (dv-int (nth col (car rows)))))))
+
+;; Point SELECT statements for probe keys 0..cnt-1.
+(def- get-stmts ((i i64) (cnt i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i cnt)
+    (reverse acc)
+    (get-stmts (fx+ i 1) cnt n (cons (cat "SELECT val FROM kv WHERE id = " (str (probe i n))) acc))))
+
+;; BETWEEN range statements matching ql-scan.
+(def- scan-stmts ((i i64) (cnt i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i cnt)
+    (reverse acc)
+    (let ((lo (probe i (fx- n 100))))
+      (scan-stmts (fx+ i 1) cnt n (cons (cat "SELECT SUM(val) FROM kv WHERE id BETWEEN " (str lo) " AND " (str (fx+ lo 99))) acc)))))
+
+;; One SQL pager run in a fresh directory, same tuple layout as ql-pager-run (statements prebuilt untimed).
+(def- sql-pager-run ((pool i64) (ins (list str)) (gets (list str)) (scans (list str))) -> (vec i64)
+    (!fs !fs-ro !try !exec !io)
+  (let* ((dir (scratch "sql_pager"))
+         (env0 (w9/w9-pager-env-new dir pool 0))
+         (env1 (match (w9/w9-pager-exec env0 "CREATE TABLE kv (id INTEGER PRIMARY KEY, val INTEGER) USING pager")
+                 ((res/Ok pr) (car pr)) ((res/Err _) env0)))
+         (t0 (sys-time-ns))
+         (env2 (sql-exec-all env1 ins))
+         (env (if (null env2) env1 env2))
+         (t1 (sys-time-ns))
+         (gsum (sql-pager-sum env gets 0 0))
+         (t2 (sys-time-ns))
+         (ssum (sql-pager-sum env scans 0 0))
+         (t3 (sys-time-ns))
+         (fsum (sql-pager-sum env (list "SELECT SUM(val) FROM kv") 0 0))
+         (t4 (sys-time-ns))
+         (_rm (unscratch dir)))
+    (vec (fx- t1 t0) (fx- t2 t1) (fx- t3 t2) (fx- t4 t3) gsum ssum fsum (if (null env2) 1 0))))
+
+;; Median of field i over three run tuples.
+(def- fmed ((a (vec i64)) (b (vec i64)) (c (vec i64)) (i i64)) -> i64 (med3 (at a i) (at b i) (at c i)))
+
+;; Checksum of field i when the three runs agree and their error field is 0, else -1.
+(def- fchk ((a (vec i64)) (b (vec i64)) (c (vec i64)) (i i64)) -> i64
+  (if (and (fx= (at a i) (at b i)) (fx= (at b i) (at c i)) (fx= (at a 7) 0) (fx= (at b 7) 0) (fx= (at c 7) 0)) (at a i) -1))
+
+;; (median ns . checksum) of phase i (time field i, checksum field cf, -2 for no checksum).
+(def- phase ((a (vec i64)) (b (vec i64)) (c (vec i64)) (i i64) (cf i64)) -> (pair i64 i64)
+  (cons (fmed a b c i) (if (fx< cf 0) (if (and (fx= (at a 7) 0) (fx= (at b 7) 0) (fx= (at c 7) 0)) 0 -1) (fchk a b c cf))))
+
+;; Section 5: AlienQL pager calls vs SQL statements on a USING pager table (n rows, pool frames), 3 fresh directories
+;; each; ng / nsc AlienQL and sng / snsc SQL point gets and 100-key scans.
+(def- bench-pager ((n i64) (pool i64) (ng i64) (sng i64) (nsc i64) (snsc i64)) -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((_h (header (cat "5. Larger-than-pool pager B+Tree: " (str n) " rows, " (str pool) "-frame (" (str (fx* pool 4))
+                          " KiB) pool")))
+         (ins (insert-stmts 0 n nil))
+         (gets (get-stmts 0 sng n nil))
+         (scans (scan-stmts 0 snsc n nil))
+         (qa (ql-pager-run n pool ng nsc)) (qb (ql-pager-run n pool ng nsc)) (qc (ql-pager-run n pool ng nsc))
+         (sa (sql-pager-run pool ins gets scans)) (sb (sql-pager-run pool ins gets scans))
+         (sc (sql-pager-run pool ins gets scans))
+         (f1 (row (cat "Pager load " (str n) " (1,000-row batches)") "pg/pager-put-batch + commit" n (phase qa qb qc 0 -2)
+                  "INSERT INTO kv VALUES (..) x 1,000 rows" n (phase sa sb sc 0 -2) 0 0))
+         (f2 (row "Pager point get" "pg/pager-get" ng (phase qa qb qc 1 4) "SELECT val FROM kv WHERE id = k" sng
+                  (phase sa sb sc 1 4) (gt-pget 0 ng n 0) (gt-pget 0 sng n 0)))
+         (f3 (row "Pager range scan 100 keys" "pg/pager-scan-range" nsc (phase qa qb qc 2 5)
+                  "SELECT SUM(val) FROM kv WHERE id BETWEEN lo AND lo+99" snsc (phase sa sb sc 2 5)
+                  (gt-pscan 0 nsc n 0) (gt-pscan 0 snsc n 0)))
+         (f4 (row (cat "Pager full SUM " (str n) " rows") "pg/pager-scan-range 0..n" 1 (phase qa qb qc 3 6) "SELECT SUM(val) FROM kv" 1
+                  (phase sa sb sc 3 6) (gt-pall n) (gt-pall n))))
+    (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Vector search: 10,000 x 128-d HNSW, unfiltered and 1% filtered
+;; ---------------------------------------------------------------------------
+
+;; Fill lanes [i, dim) of v with uniform [-1, 1) values; returns (vector . state).
+(def- gv ((dim i64) (i i64) (s i64) (v !f32-vec)) -> (pair f32-vec i64)
+  (if (fx>= i dim) (cons v s) (let ((ns (lcg s))) (gv dim (fx+ i 1) ns (f32-vec-set v i (f64- (f64/ (f64 ns) 536870912.0) 1.0))))))
+
+;; n uniform vectors from state s, in order.
+(def- gvs ((n i64) (dim i64) (s i64) (acc (list f32-vec))) -> (pair (vec f32-vec) i64)
+  (if (fx<= n 0)
+    (cons (apply vec (reverse acc)) s)
+    (let ((p (gv dim 0 s (f32-vec-make dim 0.0)))) (gvs (fx- n 1) dim (cdr p) (cons (car p) acc)))))
+
+;; Ids 0..n-1 as an i64-vec.
+(def- iota ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (iota (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; Vector items table: (id, cat = id mod 100, emb pgvector text).
+(def- items-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "items" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'i64 nil "") (dbt/make-coldef "emb" 'str nil ""))
+    nil 'local))
+
+;; Put rows [i, n) of the items table.
+(def- items-put ((s st/DbSnap) (data (vec f32-vec)) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n)
+    s
+    (items-put (res/result-unwrap-or
+                 (st/db-snap-put s 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fxmod i 100))
+                                                           (dbt/DbText (vs/vec-sql-format-vector (at data i))))))
+                 s)
+               data (fx+ i 1) n)))
+
+;; Exact top-10 id sets (row-major nq * 10) from a flat index, never timed.
+(def- gt-ids ((f vec/FlatVecIndex) (qs (vec f32-vec)) (i i64) (acc (list (list i64)))) -> (vec (list i64))
+  (if (fx>= i (len qs)) (apply vec (reverse acc)) (gt-ids f qs (fx+ i 1) (cons (pair-ids (vec/flat-vec-search f (at qs i) 10)) acc))))
+
+;; Ids of (id . dist) pairs.
+(def- pair-ids ((xs (list (pair i64 f64)))) -> (list i64)
+  (if (null xs) nil (cons (car (car xs)) (pair-ids (cdr xs)))))
+
+;; Number of ids in xs that occur in ys.
+(def- hits ((xs (list i64)) (ys (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (hits (cdr xs) ys (if (member (car xs) ys) (fx+ acc 1) acc))))
+
+;; Total Recall@10 hits of AlienQL HNSW queries [i, nq) (filtered when filt).
+(def- ql-vec ((h vec/HnswIndex) (qs (vec f32-vec)) (gt (vec (list i64))) (filt bool) (i i64) (nq i64) (acc i64)) -> i64
+  (if (fx>= i nq)
+    acc
+    (let ((got (pair-ids (if filt
+                           (vec/hnsw-search-filtered-adaptive h (at qs i) 10 64 (lambda ((u i64)) -> bool (fx= (fxmod u 100) 7)))
+                           (vec/hnsw-search h (at qs i) 10 64)))))
+      (ql-vec h qs gt filt (fx+ i 1) nq (hits got (at gt i) acc)))))
+
+;; Ids of SQL vector results.
+(def- vr-ids ((xs (list vs/VecResult))) -> (list i64)
+  (if (null xs) nil (cons (vs/vecresult-pk (car xs)) (vr-ids (cdr xs)))))
+
+;; Total Recall@10 hits of SQL vector queries [i, nq).
+(def- sql-vec ((s st/DbSnap) (bs (list vs/VecBinding)) (sqls (vec str)) (gt (vec (list i64))) (i i64) (nq i64) (acc i64)) -> i64
+  (if (fx>= i nq)
+    acc
+    (let ((got (match (vs/vec-sql-query s bs (at sqls i)) ((res/Ok rs) (vr-ids rs)) ((res/Err _) nil))))
+      (sql-vec s bs sqls gt (fx+ i 1) nq (hits got (at gt i) acc)))))
+
+;; SQL k-NN statements for every query (filtered adds WHERE cat = 7), built untimed.
+(def- vec-sqls ((qs (vec f32-vec)) (filt bool) (i i64) (acc (list str))) -> (vec str)
+  (if (fx>= i (len qs))
+    (apply vec (reverse acc))
+    (vec-sqls qs filt (fx+ i 1)
+      (cons (cat "SELECT id FROM items " (if filt "WHERE cat = 7 " "") "ORDER BY emb <-> '"
+                 (vs/vec-sql-format-vector (at qs i)) "' LIMIT 10") acc))))
+
+;; Vectors and ids of the rows with id mod 100 = 7 (the 1% filter), for exact filtered ground truth.
+(def- filt-sub ((data (vec f32-vec)) (i i64) (vs0 (list f32-vec)) (ids (list i64))) -> (pair (vec f32-vec) i64-vec)
+  (if (fx>= i (len data))
+    (cons (apply vec (reverse vs0)) (i64-vec-from-list (reverse ids)))
+    (filt-sub data (fx+ i 100) (cons (at data i) vs0) (cons i ids))))
+
+;; Print a recall line.
+(def- recall-line ((label str) (hitsn i64) (nq i64)) -> i64 !io
+  (let ((_ (print (cat "  " label " Recall@10 = " (fixd (fx/ (fx* hitsn 1000) (fx* nq 10)) 3))))) 0))
+
+;; Section 6: AlienQL HNSW vs SQL ORDER BY emb <-> '[...]' LIMIT 10 over the same 10,000 vectors.
+(def- bench-vector () -> i64 !io
+  (let* ((n 10000) (dim 128) (nq 500)
+         (dp (gvs n dim 42 nil))
+         (data (car dp))
+         (qs (car (gvs nq dim (cdr dp) nil)))
+         (flat (vec/flat-vec-build (vec/VecDistL2) dim (iota (i64-vec-make n 0) 0 n) data))
+         (gt (gt-ids flat qs 0 nil))
+         (sub (filt-sub data 7 nil nil))
+         (gtf (gt-ids (vec/flat-vec-build (vec/VecDistL2) dim (cdr sub) (car sub)) qs 0 nil))
+         (tb0 (sys-time-ns))
+         (h (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 data))
+         (tb1 (sys-time-ns))
+         (s (items-put (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "alienqlvssqlvec1") (items-schema))
+                                             (st/db-empty-snap "alienqlvssqlvec1"))
+                       data 0 n))
+         (tb2 (sys-time-ns))
+         (bs (match (vs/vec-sql-create-index s (cat "CREATE INDEX items_emb ON items USING hnsw (emb vector_l2_ops) "
+                                                    "WITH (m = 16, ef_construction = 100, ef_search = 64)"))
+               ((res/Ok b) (list b)) ((res/Err _) nil)))
+         (tb3 (sys-time-ns))
+         (_ (print (cat "  build: AlienQL vec/hnsw-build-batch " (ms (fx- tb1 tb0)) " ms; SQL CREATE INDEX ... USING hnsw "
+                        (ms (fx- tb3 tb2)) " ms (indexes " (str (len bs)) ")")))
+         (_h (header "6. Vector k-NN, 10,000 x 128-d HNSW (M=16, ef_construction=100, ef_search=64, K=10), 500 queries"))
+         (sq (vec-sqls qs nil 0 nil))
+         (sqf (vec-sqls qs t 0 nil))
+         (q1 (time3 (lambda () -> i64 (ql-vec h qs gt nil 0 nq 0))))
+         (s1 (time3 (lambda () -> i64 (sql-vec s bs sq gt 0 nq 0))))
+         (q2 (time3 (lambda () -> i64 (ql-vec h qs gtf t 0 nq 0))))
+         (s2 (time3 (lambda () -> i64 (sql-vec s bs sqf gtf 0 nq 0))))
+         (f1 (row-ok "HNSW top-10" "vec/hnsw-search" nq q1 "SELECT id FROM items ORDER BY emb <-> '[...]' LIMIT 10" nq s1
+                     (and (fx>= (cdr q1) (fx* nq 6)) (fx>= (cdr s1) (fx* nq 6)))))
+         (f2 (row "HNSW top-10, 1% filter" "vec/hnsw-search-filtered-adaptive" nq q2
+                  "SELECT id FROM items WHERE cat = 7 ORDER BY emb <-> '[...]' LIMIT 10" nq s2 (fx* nq 10) (fx* nq 10)))
+         (_ (recall-line "AlienQL unfiltered" (cdr q1) nq))
+         (_ (recall-line "SQL unfiltered" (cdr s1) nq))
+         (_ (recall-line "AlienQL 1% filtered" (cdr q2) nq))
+         (_ (recall-line "SQL 1% filtered" (cdr s2) nq)))
+    (fx+ f1 f2)))
+
+;; ---------------------------------------------------------------------------
+;; 7. Full-text BM25 and binary JSONB GIN containment
+;; ---------------------------------------------------------------------------
+
+;; Vocabulary word w (deterministic 5-letter base-26 word).
+(def- word ((w i64)) -> str
+  (cat "w" (str (fxmod w 26)) "x" (str (fx/ w 26))))
+
+;; Zipf-ish document of wcnt words from LCG state s; returns (text . state).
+(def- doc-words ((i i64) (wcnt i64) (s i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i wcnt)
+    (cons (strbuf-to-str sb) s)
+    (let* ((ns (lcg s))
+           (u (fxand ns 16383))
+           (w0 (fxshr (fx* (fxshr (fx* u u) 14) 5000) 14))
+           ((s1 !strbuf) (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 32) sb) (word (if (fx>= w0 5000) 4999 w0)))))
+      (doc-words (fx+ i 1) wcnt ns s1))))
+
+;; n documents of 40-80 words.
+(def- corpus ((rem i64) (s i64) (acc (list str))) -> (vec str)
+  (if (fx<= rem 0)
+    (apply vec (reverse acc))
+    (let* ((ns (lcg s)) (p (doc-words 0 (fx+ 40 (fxmod ns 41)) ns (strbuf-new 512))))
+      (corpus (fx- rem 1) (cdr p) (cons (car p) acc)))))
+
+;; JSON text of document i.
+(def- jtext ((i i64)) -> str
+  (cat "{\"id\":" (str i) ",\"category\":\"cat_" (str (fxmod i 50)) "\",\"region\":\"reg_" (str (fxmod i 20))
+       "\",\"active\":" (if (fx= (fxand i 1) 1) "true" "false") ",\"score\":" (str (fxmod (fx* i 7) 1000))
+       ",\"meta\":{\"tier\":" (str (fxmod i 5)) ",\"owner\":\"u_" (str (fxmod i 200)) "\"}}"))
+
+;; JSON containment needle of query q (matches documents i with i = q mod 100).
+(def- jneedle ((q i64)) -> str
+  (cat "{\"category\":\"cat_" (str (fxmod q 50)) "\",\"region\":\"reg_" (str (fxmod q 20)) "\",\"meta\":{\"tier\":"
+       (str (fxmod q 5)) "}}"))
+
+;; Text table (id, body) and JSONB table (id, doc), as table ids 1 and 2.
+(def- text-schema ((tid i64) (nm str) (col str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid nm 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef col 'str nil "")) nil 'local))
+
+;; Put (i, texts[i]) rows [i, n) into table tid.
+(def- text-put ((s st/DbSnap) (tid i64) (texts (vec str)) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n)
+    s
+    (text-put (res/result-unwrap-or (st/db-snap-put s tid (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbText (at texts i))))) s)
+              tid texts (fx+ i 1) n)))
+
+;; JSON texts of documents [i, n).
+(def- jtexts ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc)) (jtexts (fx+ i 1) n (cons (jtext i) acc))))
+
+;; Parsed JSONB documents of texts (an unparsable text becomes an empty object).
+(def- jparse-all ((ts (vec str)) (i i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i (len ts))
+    (apply vec (reverse acc))
+    (jparse-all ts (fx+ i 1) (cons (jparse1 (at ts i)) acc))))
+
+;; Parsed JSONB of a generator text (the generators only emit valid JSON, so a failure raises).
+(def- jparse1 ((t0 str)) -> jb/Jsonb
+  (match (jb/jsonb-parse t0) ((res/Ok j) j) ((res/Err _) (error (cat "jsonb-parse failed: " t0)))))
+
+;; Query word of FTS query q.
+(def- qword ((q i64)) -> str (word (fxmod (fx+ (fx* q 7) 50) 400)))
+
+;; Score in thousandths, rounded (BM25 ties make top-10 ids order-dependent, so the checksum sums scores).
+(def- milli ((x f64)) -> i64 (f64->int (f64+ (f64* x 1000.0) 0.5)))
+
+;; Sum of rounded milli-scores of a BM25 hit list.
+(def- hit-sum ((xs (list (pair i64 f64))) (acc i64)) -> i64
+  (if (null xs) acc (hit-sum (cdr xs) (fx+ acc (milli (cdr (car xs)))))))
+
+;; Sum of rounded milli-scores in column 1 of SQL rows (DbReal scores; anything else counts as -10^9).
+(def- score-sum ((rows (list (list dbt/DbVal))) (acc i64)) -> i64
+  (if (null rows)
+    acc
+    (score-sum (cdr rows) (fx+ acc (match (nth 1 (car rows)) ((dbt/DbReal x) (milli x)) (_ -1000000000))))))
+
+;; AlienQL BM25 top-10 queries [i, nq); ids summed.
+(def- ql-fts ((ix fts/FtsIndex) (i i64) (nq i64) (acc i64)) -> i64
+  (if (fx>= i nq) acc (ql-fts ix (fx+ i 1) nq (hit-sum (fts/fts-search-bm25 ix (qword i) 10) acc))))
+
+;; Sum of a GIN id list.
+(def- id-sum ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (id-sum (cdr xs) (fx+ acc (car xs)))))
+
+;; AlienQL GIN containment queries [i, nq).
+(def- ql-gin ((g jb/JsonbGinIndex) (ns (vec jb/Jsonb)) (i i64) (nq i64) (acc i64)) -> i64
+  (if (fx>= i nq) acc (ql-gin g ns (fx+ i 1) nq (id-sum (jb/jsonb-gin-contains g (at ns i)) acc))))
+
+;; Ground truth for GIN query q over n docs: sum of ids i < n with i = q mod 100.
+(def- gt-gin ((i i64) (nq i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i nq) acc (gt-gin (fx+ i 1) nq n (fx+ acc (gt-cidx-ids-step (fxmod i 100) n 100 0)))))
+
+;; Sum of x, x + step, ... below n.
+(def- gt-cidx-ids-step ((x i64) (n i64) (step i64) (acc i64)) -> i64
+  (if (fx>= x n) acc (gt-cidx-ids-step (fx+ x step) n step (fx+ acc x))))
+
+;; Run one SQL statement through the PG v3 W7 rewriter (cached server path); (checksum . next session), the
+;; checksum summing column 0 ids, or column 1 milli-scores for two-column results.
+(def- w7-run ((s st/DbSnap) (sess w7/W7Sess) (sql str)) -> (pair i64 w7/W7Sess) (!actors !io)
+  (match (w7/w7-query s sess sql nil t)
+    ((res/Ok q) (let ((rows (w7/w7q-rows q)))
+                  (cons (if (and (not (null rows)) (fx= (len (car rows)) 2)) (score-sum rows 0) (sum-col0 rows 0)) (w7/w7q-sess q))))
+    ((res/Err _) (cons -1000000 sess))
+    (_ (cons -2000000 sess))))
+
+;; SQL statements [i, nq) through w7-run; summed ids.
+(def- sql-w7 ((s st/DbSnap) (sess w7/W7Sess) (sqls (vec str)) (i i64) (nq i64) (acc i64)) -> i64 (!actors !io)
+  (if (fx>= i nq)
+    acc
+    (let ((p (w7-run s sess (at sqls i))))
+      (sql-w7 s (cdr p) sqls (fx+ i 1) nq (fx+ acc (car p))))))
+
+;; SQL BM25 top-10 statements.
+(def- fts-sqls ((i i64) (nq i64) (acc (list str))) -> (vec str)
+  (if (fx>= i nq)
+    (apply vec (reverse acc))
+    (fts-sqls (fx+ i 1) nq (cons (cat "SELECT id, fts_bm25(body, '" (qword i) "') AS s FROM docs WHERE fts_match(body, '"
+                                      (qword i) "') ORDER BY s DESC, id LIMIT 10") acc))))
+
+;; SQL JSONB containment statements.
+(def- gin-sqls ((i i64) (nq i64) (acc (list str))) -> (vec str)
+  (if (fx>= i nq)
+    (apply vec (reverse acc))
+    (gin-sqls (fx+ i 1) nq (cons (cat "SELECT id FROM jdocs WHERE doc @> '" (jneedle i) "'") acc))))
+
+;; Parsed needles of queries [i, nq).
+(def- needles ((i i64) (nq i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i nq)
+    (apply vec (reverse acc))
+    (needles (fx+ i 1) nq (cons (jparse1 (jneedle i)) acc))))
+
+;; Idle stand-in for the SERIALIZABLE coordinator: these read-only autocommit SELECTs never message it.
+(def- idle-hub ((_ i64)) -> bool !actors t)
+
+;; Start the idle coordinator stand-in.
+(def- idle-hub-start () -> (pid w7/W7Cmd) !actors (spawn idle-hub (list 0)))
+
+;; Section 7: AlienQL BM25 and GIN vs SQL fts_match/fts_bm25 and @> over the same 10,000 documents each.
+(def- bench-text () -> i64 (!io !actors !try)
+  (let* ((n 10000) (nq 500) (sq 100) (jq 1000) (sjq 20)
+         (docs (corpus n 7 nil))
+         (jt (jtexts 0 n nil))
+         (jd (jparse-all jt 0 nil))
+         (s0 (st/db-empty-snap "alienqlvssqltext"))
+         (s1 (res/result-unwrap-or (st/db-create-table s0 (text-schema 1 "docs" "body")) s0))
+         (s2 (res/result-unwrap-or (st/db-create-table s1 (text-schema 2 "jdocs" "doc")) s1))
+         (s (text-put (text-put s2 1 docs 0 n) 2 jt 0 n))
+         (tb0 (sys-time-ns))
+         (ix (fts/fts-build (fts/fts-config-default) docs))
+         (tb1 (sys-time-ns))
+         (g (jb/jsonb-gin-build jd))
+         (tb2 (sys-time-ns))
+         (w8h (w8/w8-hub-start))
+         (sess0 (w7/w7-sess-new (idle-hub-start) w8h))
+         (fsq (fts-sqls 0 sq nil))
+         (tc0 (sys-time-ns))
+         (warm (w7-run s sess0 (at fsq 0)))
+         (tc1 (sys-time-ns))
+         (sess (cdr warm))
+         (_ (print (cat "  build: AlienQL fts/fts-build " (ms (fx- tb1 tb0)) " ms, jb/jsonb-gin-build " (ms (fx- tb2 tb1))
+                        " ms; SQL first fts_bm25 query (server FTS cache build) " (ms (fx- tc1 tc0)) " ms")))
+         (_h (header "7. Full-text BM25 top-10 (10,000 docs) and JSONB containment @> (10,000 docs)"))
+         (q1 (time3 (lambda () -> i64 (ql-fts ix 0 nq 0))))
+         (s1r (time3 (lambda () -> i64 (sql-w7 s sess fsq 0 sq 0))))
+         (gq (ql-fts ix 0 sq 0))
+         (ns (needles 0 jq nil))
+         (gsq (gin-sqls 0 sjq nil))
+         (q2 (time3 (lambda () -> i64 (ql-gin g ns 0 jq 0))))
+         (s2r (time3 (lambda () -> i64 (sql-w7 s sess gsq 0 sjq 0))))
+         (_ (w8/w8-hub-stop w8h))
+         (f1 (row "BM25 1-term top-10" "fts/fts-search-bm25" nq q1 "SELECT id, fts_bm25(body, q) AS s FROM docs WHERE fts_match(body, q) ORDER BY s DESC, id LIMIT 10"
+                  sq s1r (cdr q1) gq))
+         (f2 (row "JSONB containment" "jb/jsonb-gin-contains" jq q2 "SELECT id FROM jdocs WHERE doc @> '{...}'" sjq s2r
+                  (gt-gin 0 jq n 0) (gt-gin 0 sjq n 0))))
+    (fx+ f1 f2)))
+
+;; ---------------------------------------------------------------------------
+;; Entry
+;; ---------------------------------------------------------------------------
+
+;; Run every paired section; prints Markdown tables and returns the number of checksum failures.
+(def main () -> i64 (!io !fs !fs-ro !try !exec !actors)
+  (let* ((_ (print "AlienDB paired AlienQL vs SQL benchmark (median of 3 runs, -O2 --strict-types)"))
+         (tbl (fill-typed (map) 0 50000))
+         (s50 (acct-snap 50000))
+         (s10 (with-cidx (acct-snap 10000)))
+         (f12 (bench-lookups tbl s50 s10))
+         (f3 (bench-sum s50 s10))
+         (f4 (bench-join))
+         (f5 (bench-pager 100000 128 20000 500 1000 100))
+         (f6 (bench-vector))
+         (f7 (bench-text))
+         (bad (fx+ (fx+ f12 f3) (fx+ (fx+ f4 f5) (fx+ f6 f7))))
+         (_ (print ""))
+         (_ (print (if (fx= bad 0) "ALIENQL_VS_SQL_OK (every checksum matched its ground truth)"
+                     (cat "ALIENQL_VS_SQL_FAIL (" (str bad) " mismatched rows)")))))
+    bad))
+
+;; Section 5 alone at the bench_pager_alndb.aln scale: 1,000,000 rows in a 4,096-frame (16 MiB) pool.
+(def main-pager-1m () -> i64 (!io !fs !fs-ro !try !exec)
+  (bench-pager 1000000 4096 1000000 500 10000 100))
