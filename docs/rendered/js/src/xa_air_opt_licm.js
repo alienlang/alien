@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,6 +31,13 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
 function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -145,7 +152,10 @@ function xaAirOptLicmSandboxTcP(op, args) {
   );
 }
 
-/** True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind. */
+/**
+ * True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
+ * kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
+ */
 function xaAirOptLicmVecLenArgsP(args, valtbl) {
   return (
     pairp(args)
@@ -162,8 +172,18 @@ function xaAirOptLicmVecLenArgsP(args, valtbl) {
                           ? (
                             al_eq(head(nth(2n, args)), sym("imm-i"))
                               ? (
-                                (nth(1n, nth(2n, args)) === 3n)
-                                  ? xaAirOptLicmPvecKindP(xaAirOptLicmFactsOf(nth(1n, nth(1n, args)), valtbl))
+                                numberp(nth(1n, nth(2n, args)))
+                                  ? (() => {
+                                    const off = nth(1n, nth(2n, args));
+                                    const facts = xaAirOptLicmFactsOf(nth(1n, nth(1n, args)), valtbl);
+                                    if (al_equal(off, 3n)) {
+                                      return xaAirOptLicmPvecKindP(facts);
+                                    } else if (al_equal(off, 6n)) {
+                                      return xaAirOptLicmStrKindP(facts);
+                                    } else {
+                                      return null;
+                                    }
+                                  })()
                                   : null
                               )
                               : null
@@ -180,6 +200,20 @@ function xaAirOptLicmVecLenArgsP(args, valtbl) {
       )
       : null
   );
+}
+
+/** True when an AIR fact list proves a string (whose +8 length word never changes once the object is a string). */
+function xaAirOptLicmStrKindP(facts) {
+  if ((facts === null)) {
+    return null;
+  } else if ((pairp(head(facts)) &&
+    al_equal(head(head(facts)), "kind") &&
+    pairp(tail(head(facts))) &&
+    al_equal(nth(1n, head(facts)), "string"))) {
+    return true;
+  } else {
+    return xaAirOptLicmStrKindP(tail(facts));
+  }
 }
 
 /** Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil. */
@@ -451,11 +485,28 @@ function xaAirOptLicmOutsidePreds(ps, body, acc) {
   }
 }
 
-/** Folds one opcode into a loop summary `(sp mem bar)`: safepoint/alloc, memory write/call/volatile, region barrier. */
+/**
+ * Folds one opcode into a loop summary `(sp mem bar call)`: safepoint/alloc, memory write/call/volatile, region
+ * barrier, and any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
+ * A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
+ */
 function xaAirOptLicmSumOp(op, sum_2) {
   const info = xaAirOpInfo(op);
+  const call = al_or(
+    nth(3n, sum_2),
+    () => (
+      al_bool((al_len(op) >= 4n)) &&
+      (
+        al_bool((al_at(op, 0n) === 99n)) &&
+        (
+          al_bool((al_at(op, 1n) === 97n)) &&
+          (al_bool((al_at(op, 2n) === 108n)) && al_bool((al_at(op, 3n) === 108n)))
+        )
+      )
+    )
+  );
   if ((info === null)) {
-    return [nth(0n, sum_2), nth(1n, sum_2), true];
+    return [nth(0n, sum_2), nth(1n, sum_2), true, call];
   } else {
     const eff = nth(4n, info);
     const fl = nth(5n, info);
@@ -465,7 +516,8 @@ function xaAirOptLicmSumOp(op, sum_2) {
     return [
       (al_truthy(sp) ? sp : nth(0n, sum_2)),
       (al_truthy(mem) ? mem : nth(1n, sum_2)),
-      (al_truthy(bar) ? bar : nth(2n, sum_2))
+      (al_truthy(bar) ? bar : nth(2n, sum_2)),
+      call
     ];
   }
 }
@@ -480,18 +532,36 @@ function xaAirOptLicmSumInsts(insts, i, n, sum_2) {
   }
 }
 
-/** Summary `(sp mem bar)` of all loop body blocks; a terminator with effects counts as a barrier. */
+/**
+ * Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
+ * `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
+ */
 function xaAirOptLicmSummary(bids, bm, blocks, sum_2) {
   if ((bids === null)) {
     return sum_2;
   } else {
     const b = head(bids);
     const insts = (bm.get(b) ?? null);
-    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
     const tinfo = ((term === null) ? null : xaAirOpInfo(xaAirOptLicmOpstr(xaAirTermOp(term))));
     const tbar = (al_bool((tinfo === null)) || al_bool((!(nth(4n, tinfo) === 0n))));
-    const s1 = xaAirOptLicmSumInsts(insts, 0n, al_len(insts), sum_2);
-    return xaAirOptLicmSummary(tail(bids), bm, blocks, (al_truthy(tbar) ? [nth(0n, s1), nth(1n, s1), true] : s1));
+    const s1 = xaAirOptLicmSumInsts(insts, 0n, al_len(insts), [nth(0n, sum_2), nth(1n, sum_2), nth(2n, sum_2), null]);
+    const hot = al_or(
+      nth(4n, sum_2),
+      () => (
+        al_truthy(nth(3n, s1))
+          ? al_bool((!(al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")))))
+          : null
+      )
+    );
+    return xaAirOptLicmSummary(tail(bids), bm, blocks, [
+      nth(0n, s1),
+      nth(1n, s1),
+      (al_truthy(tbar) ? tbar : nth(2n, s1)),
+      al_or(nth(3n, sum_2), () => nth(3n, s1)),
+      hot
+    ]);
   }
 }
 
@@ -582,9 +652,23 @@ function xaAirOptLicmInvParams(params, k, latchArgs, preArgs, entryP, valtbl, ps
   }
 }
 
-/** Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p). */
-function xaAirOptLicmMkCx(body, ovr, ps, valtbl, blocks, sp, mem, jumpP) {
-  return [body, ovr, ps, valtbl, blocks, sp, mem, jumpP];
+/**
+ * Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
+ * `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
+ * marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
+ */
+function xaAirOptLicmMkCx(body, ovr, ps, valtbl, blocks, sp, mem, jumpP, merged, blkidx, call, hotCall) {
+  return [body, ovr, ps, valtbl, blocks, sp, mem, jumpP, merged, blkidx, call, hotCall];
+}
+
+/** Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve). */
+/** @param {bigint} k */
+function xaAirOptLicmResolve(vn, merged, k) {
+  if (((k >= 64n) || (!merged.has(vn)))) {
+    return vn;
+  } else {
+    return xaAirOptLicmResolve(nth(1n, (merged.get(vn) ?? null)), merged, al_wrap((k + 1n)));
+  }
 }
 
 /** True when a block parameter list declares `vn`. */
@@ -663,19 +747,25 @@ function xaAirOptLicmNonptrVnP(vn, cx) {
   );
 }
 
-/** Rewrites one operand through the invariant-parameter map, or returns 'no when it is not loop invariant. */
+/**
+ * Rewrites one operand through the merged-duplicate and invariant-parameter maps, or returns 'no when it is not
+ * loop invariant.
+ */
 function xaAirOptLicmMapOpnd(a, cx, sel) {
   if ((!al_truthy(xaAirOptLicmVarP(a)))) {
     return a;
   } else {
-    const vn = nth(1n, a);
+    const vn0 = nth(1n, a);
+    const merged = al_vec_ref(cx, 8n);
+    const vn = ((al_len(merged) === 0n) ? vn0 : xaAirOptLicmResolve(vn0, merged, 0n));
+    const a1 = (al_eq(vn, vn0) ? a : [sym("var"), vn]);
     const ps = al_vec_ref(cx, 2n);
     if (ps.has(vn)) {
       return (ps.get(vn) ?? null);
     } else if (sel.has(vn)) {
-      return a;
+      return a1;
     } else if (al_truthy(xaAirOptLicmOutsideP(vn, cx))) {
-      return a;
+      return a1;
     } else {
       return sym("no");
     }
@@ -787,7 +877,9 @@ function xaAirOptLicmCand(ins, cx, sel, prefixOk) {
 /**
  * Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
  * Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
- * and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
+ * and immutable length words (xa-air-opt-licm-vec-len-args-p) of invariant packed vectors and strings: from the
+ * header's load prefix, or from any block of a loop without calls outside its cold blocks (across a hot call the
+ * moved length would only trade the load from the object for a reload of its spill slot).
  */
 function xaAirOptLicmCandOp(ins, dsts, dty, op, cx, sel, prefixOk) {
   const cls = xaAirOptLicmOpClass(op);
@@ -798,7 +890,7 @@ function xaAirOptLicmCandOp(ins, dsts, dty, op, cx, sel, prefixOk) {
       : null
   );
   const vlP = (
-    al_truthy(prefixOk)
+    al_truthy((al_truthy(prefixOk) ? prefixOk : al_bool((!(al_truthy(al_vec_ref(cx, 11n)))))))
       ? (
         al_equal(op, "l.load")
           ? (al_equal(dty, "i64") ? xaAirOptLicmVecLenArgsP(args, al_vec_ref(cx, 3n)) : null)
@@ -849,7 +941,10 @@ function xaAirOptLicmPrefixSafeP(ins) {
 
 /**
  * Walks one body block's instructions, collecting preheader copies of invariant instructions in order.
- * State `st` is (list sel-rev sel-set); `skip-p` marks a cold block (only constant computations considered).
+ * State `st` is (list sel-rev sel-set want-set late-set); `skip-p` marks a cold block (only constant computations
+ * considered). `want-set` collects the `f64` constants that move on their own (xa-air-opt-licm-fconst-p) out of a
+ * non-cold block of a loop without calls or safepoints, `late-set` the length loads moved from outside the header's
+ * load prefix; both kinds are optional under the register budget (xa-air-opt-licm-budget).
  */
 /** @param {bigint} i @param {bigint} n */
 function xaAirOptLicmSelInsts(insts, i, n, cx, st, prefixOk, skipP) {
@@ -863,14 +958,61 @@ function xaAirOptLicmSelInsts(insts, i, n, cx, st, prefixOk, skipP) {
         ? null
         : xaAirOptLicmCand(ins, cx, nth(1n, st), prefixOk)
     );
+    const dn = ((c === null) ? null : nth(0n, head(xaAirInstDsts(ins))));
+    const want = (
+      (!(c === null))
+        ? (
+          (!al_truthy(skipP))
+            ? (
+              (!(al_truthy(al_vec_ref(cx, 5n))))
+                ? ((!(al_truthy(al_vec_ref(cx, 10n)))) ? xaAirOptLicmFconstP(c) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const late = (
+      al_bool((!(c === null))) &&
+      (
+        al_bool((!al_truthy(prefixOk))) &&
+        al_eq(xaAirOptLicmOpClass(xaAirOptLicmOpstr(xaAirInstOp(c))), sym("load"))
+      )
+    );
     const st1 = (
       (c === null)
         ? st
-        : [cons(c, nth(0n, st)), mapPut(nth(1n, st), nth(0n, head(xaAirInstDsts(ins))), true)]
+        : [
+          cons(c, nth(0n, st)),
+          mapPut(nth(1n, st), dn, true),
+          (al_truthy(want) ? mapPut(nth(2n, st), dn, true) : nth(2n, st)),
+          (al_truthy(late) ? mapPut(nth(3n, st), dn, true) : nth(3n, st))
+        ]
     );
     const pok = (al_truthy(prefixOk) ? ((!(c === null)) ? true : xaAirOptLicmPrefixSafeP(ins)) : null);
     return xaAirOptLicmSelInsts(insts, al_wrap((i + 1n)), n, cx, st1, pok, skipP);
   }
+}
+
+/**
+ * True for an `f64` constant materialization `(l.bitcast (type f64) (i bits))`: a two-instruction immediate load on
+ * x86-64 (`movabs` + `movq`) that a loop repeats on every iteration unless it moves to the preheader.
+ */
+function xaAirOptLicmFconstP(ins) {
+  const dsts = xaAirInstDsts(ins);
+  return (
+    pairp(dsts)
+      ? (
+        al_equal(nth(1n, head(dsts)), "f64")
+          ? (
+            al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.bitcast")
+              ? xaAirOptLicmNoVarsP(xaAirInstArgs(ins))
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Walks the loop body in RPO; only the header starts with an open load prefix. */
@@ -909,10 +1051,11 @@ function xaAirOptLicmAddFactUses(facts, need) {
 
 /**
  * Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
- * kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
- * later kept load move ahead of it. Returns the kept instructions in original order.
+ * kept instruction uses them as an operand or `len-of` fact, or when they are wanted on their own (`want`, see
+ * xa-air-opt-licm-sel-insts). Loads are never free, since dropping one would let a later kept load move ahead of it.
+ * Returns the kept instructions in original order.
  */
-function xaAirOptLicmKeep(selRev, need, acc) {
+function xaAirOptLicmKeep(selRev, need, acc, want) {
   if ((selRev === null)) {
     return acc;
   } else {
@@ -924,25 +1067,20 @@ function xaAirOptLicmKeep(selRev, need, acc) {
       (!(al_eq(xaAirOptLicmOpClass(op), sym("load"))))
         ? (
           (!(al_eq(xaAirOptLicmOpClass(op), sym("tc-load"))))
-            ? al_or(xaAirOptLicmNoVarsP(args), () => xaAirOptLicmFreeOpP(op))
+            ? (
+              al_truthy(al_or(xaAirOptLicmNoVarsP(args), () => xaAirOptLicmFreeOpP(op)))
+                ? al_bool((!want.has(dn)))
+                : null
+            )
             : null
         )
         : null
     );
     if ((al_truthy(free) && (!need.has(dn)))) {
-      return xaAirOptLicmKeep(tail(selRev), need, acc);
+      return xaAirOptLicmKeep(tail(selRev), need, acc, want);
     } else {
-      return xaAirOptLicmKeep(tail(selRev), xaAirOptLicmAddFactUses(xaAirInstFacts(ins), xaAirOptLicmAddUses(args, need)), cons(ins, acc));
+      return xaAirOptLicmKeep(tail(selRev), xaAirOptLicmAddFactUses(xaAirInstFacts(ins), xaAirOptLicmAddUses(args, need)), cons(ins, acc), want);
     }
-  }
-}
-
-/** Name set of the destinations of a list of instructions. */
-function xaAirOptLicmDstSet(insts, m) {
-  if ((insts === null)) {
-    return m;
-  } else {
-    return xaAirOptLicmDstSet(tail(insts), mapPut(m, nth(0n, head(xaAirInstDsts(head(insts)))), true));
   }
 }
 
@@ -973,15 +1111,6 @@ function xaAirOptLicmDropBlks(bids, bm, hs) {
   }
 }
 
-/** Points the def-block entries of hoisted destinations at the preheader. */
-function xaAirOptLicmMoveDefs(kept, pre, dm) {
-  if ((kept === null)) {
-    return dm;
-  } else {
-    return xaAirOptLicmMoveDefs(tail(kept), pre, mapPut(dm, nth(0n, head(xaAirInstDsts(head(kept)))), pre));
-  }
-}
-
 /** Appends a list to the elements of a vector, returning a new vector. */
 /** @param {bigint} i @param {bigint} n */
 function xaAirOptLicmVecAppend(v, i, n, tail_2, acc) {
@@ -992,14 +1121,17 @@ function xaAirOptLicmVecAppend(v, i, n, tail_2, acc) {
   }
 }
 
-/** Loop analysis for header `h`: `(bids pre ps sp mem bar)` with pre = preheader id, 'entry or nil (not transformable). */
+/**
+ * Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
+ * (not transformable, including loops with a region barrier).
+ */
 function xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl) {
   const body = xaAirOptLicmBodyWl((hm.get(h) ?? null), mapPut(new Map(), h, true), predsM, rn);
   const bids = xaAirOptLicmBodyOrder(rpo, body, null);
   const outs = xaAirOptLicmOutsidePreds((predsM.get(h) ?? null), body, null);
   const entryP = al_bool((h === 0n));
   const pre = (al_truthy(entryP) ? ((outs === null) ? sym("entry") : null) : ((pairp(outs) && (tail(outs) === null)) ? head(outs) : null));
-  const sum_2 = xaAirOptLicmSummary(bids, bm, blocks, [null, null, null]);
+  const sum_2 = xaAirOptLicmSummary(bids, bm, blocks, [null, null, null, null, null]);
   const hblk = al_vec_ref(blocks, h);
   const hname = xaAirBlkName(hblk);
   const latchArgs = xaAirOptLicmEdgeArgs((hm.get(h) ?? null), blocks, hname, null);
@@ -1009,7 +1141,16 @@ function xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl
       ? new Map()
       : xaAirOptLicmInvParams(xaAirBlkParams(hblk), 0n, latchArgs, preArgs, entryP, valtbl, new Map())
   );
-  return [body, bids, (al_truthy(nth(2n, sum_2)) ? null : pre), ps, nth(0n, sum_2), nth(1n, sum_2)];
+  return [
+    body,
+    bids,
+    (al_truthy(nth(2n, sum_2)) ? null : pre),
+    ps,
+    nth(0n, sum_2),
+    nth(1n, sum_2),
+    nth(3n, sum_2),
+    nth(4n, sum_2)
+  ];
 }
 
 /** True when the preheader's terminator is an unconditional `jump` (so its only successor is the header). */
@@ -1022,7 +1163,7 @@ function xaAirOptLicmPreJumpP(pre, blocks) {
   }
 }
 
-/** Processes one loop. State `gs` is (vec bm overrides entry-hoisted count); returns the updated state. */
+/** Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state. */
 function xaAirOptLicmOne(h, hm, predsM, rn, rpo, blocks, blkidx, valtbl, gs) {
   const bm = al_vec_ref(gs, 0n);
   const dm = al_vec_ref(gs, 1n);
@@ -1031,26 +1172,75 @@ function xaAirOptLicmOne(h, hm, predsM, rn, rpo, blocks, blkidx, valtbl, gs) {
   if ((pre === null)) {
     return gs;
   } else {
-    const cx = xaAirOptLicmMkCx(nth(0n, li), dm, nth(3n, li), valtbl, blocks, nth(4n, li), nth(5n, li), xaAirOptLicmPreJumpP(pre, blocks));
-    const st = xaAirOptLicmSelBlks(nth(1n, li), h, bm, blocks, cx, [null, new Map()]);
-    const kept = xaAirOptLicmKeep(nth(0n, st), new Map(), null);
+    const cx = xaAirOptLicmMkCx(nth(0n, li), dm, nth(3n, li), valtbl, blocks, nth(4n, li), nth(5n, li), xaAirOptLicmPreJumpP(pre, blocks), al_vec_ref(gs, 4n), blkidx, nth(6n, li), nth(7n, li));
+    const st = xaAirOptLicmSelBlks(nth(1n, li), h, bm, blocks, cx, [null, new Map(), new Map(), new Map()]);
+    const kept = xaAirOptLicmKeep(nth(0n, st), new Map(), null, nth(2n, st));
     if ((kept === null)) {
       return gs;
     } else {
-      const hs = xaAirOptLicmDstSet(kept, new Map());
-      const bm1 = xaAirOptLicmDropBlks(nth(1n, li), bm, hs);
-      const cnt = al_wrap((al_vec_ref(gs, 3n) + xaListLen(kept)));
-      if (al_eq(pre, sym("entry"))) {
-        return [bm1, dm, kept, cnt];
-      } else {
-        const pv = (bm1.get(pre) ?? null);
-        return [
-          mapPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0n, al_len(pv), kept, null)),
-          xaAirOptLicmMoveDefs(kept, pre, dm),
-          al_vec_ref(gs, 2n),
-          cnt
-        ];
-      }
+      const dd = xaAirOptLicmDedupe(kept, new Map(), new Map(), new Map(), null);
+      return xaAirOptLicmCommit(pre, nth(1n, li), dd, xaAirOptLicmOptional(nth(0n, dd), nth(2n, st), nth(3n, st)), bm, cx, gs);
+    }
+  }
+}
+
+/**
+ * Names of the optional moves of a deduplicated kept list: the new-kind length loads (`late`) and the wanted `f64`
+ * constants (`want`) that no other kept instruction reads (after merging, so a constant whose duplicate is read is
+ * not optional), i.e. those the original cost model would have left in the loop.
+ */
+function xaAirOptLicmOptional(kept, want, late) {
+  const need = xaAirOptLicmNeedSet(kept, new Map());
+  return xaAirOptLicmOptionalLoop(mapKeys(want), need, ((al_len(late) === 0n) ? new Map() : xaAirOptLicmNameSet(mapKeys(late), new Map())));
+}
+
+/** Adds every wanted constant not in `need` to the optional set. */
+function xaAirOptLicmOptionalLoop(ws, need, opt) {
+  if ((ws === null)) {
+    return opt;
+  } else if (need.has(head(ws))) {
+    return xaAirOptLicmOptionalLoop(tail(ws), need, opt);
+  } else {
+    return xaAirOptLicmOptionalLoop(tail(ws), need, mapPut(opt, head(ws), true));
+  }
+}
+
+/** Names read (as operands or `len-of` facts) by the instructions of a list. */
+function xaAirOptLicmNeedSet(insts, need) {
+  if ((insts === null)) {
+    return need;
+  } else {
+    return xaAirOptLicmNeedSet(tail(insts), xaAirOptLicmAddFactUses(xaAirInstFacts(head(insts)), xaAirOptLicmAddUses(xaAirInstArgs(head(insts)), need)));
+  }
+}
+
+/**
+ * Applies one loop's budgeted hoist (xa-air-opt-licm-budget over the merged list `dd` of xa-air-opt-licm-dedupe,
+ * with the optional names `opt`): drops the moved instructions and their merged duplicates from the body, appends
+ * the moved ones to the preheader (or records them for the new entry preheader), points their def-block overrides at
+ * it and records the merges.
+ */
+function xaAirOptLicmCommit(pre, bids, dd, opt, bm, cx, gs) {
+  const groups = nth(2n, dd);
+  const us = xaAirOptLicmBudget(nth(0n, dd), groups, nth(1n, dd), opt, bids, bm, cx);
+  if ((us === null)) {
+    return gs;
+  } else {
+    const names = xaAirOptLicmDstNames(us, groups, null);
+    const bm1 = xaAirOptLicmDropBlks(bids, bm, xaAirOptLicmNameSet(names, new Map()));
+    const merged = xaAirOptLicmMergeKept(us, groups, al_vec_ref(gs, 4n));
+    const cnt = al_wrap((al_vec_ref(gs, 3n) + xaListLen(names)));
+    if (al_eq(pre, sym("entry"))) {
+      return [bm1, al_vec_ref(gs, 1n), us, cnt, merged];
+    } else {
+      const pv = (bm1.get(pre) ?? null);
+      return [
+        mapPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0n, al_len(pv), us, null)),
+        xaAirOptLicmMoveNames(names, pre, al_vec_ref(gs, 1n)),
+        al_vec_ref(gs, 2n),
+        cnt,
+        merged
+      ];
     }
   }
 }
@@ -1170,7 +1360,7 @@ function xaAirOptLicmRun(fn, blocks, blkidx, valtbl) {
     return fn;
   } else {
     const rn = xaAirOptBuildRpoNum(rpo, 0n, new Map());
-    const gs = xaAirOptLicmLoops(xaAirOptLicmHeaders(rpo, hm, null), hm, predsM, rn, rpo, blocks, blkidx, valtbl, [xaAirOptLicmBmInit(blocks, 0n, nb, new Map()), new Map(), null, 0n]);
+    const gs = xaAirOptLicmLoops(xaAirOptLicmHeaders(rpo, hm, null), hm, predsM, rn, rpo, blocks, blkidx, valtbl, [xaAirOptLicmBmInit(blocks, 0n, nb, new Map()), new Map(), null, 0n, new Map()]);
     if ((al_vec_ref(gs, 3n) === 0n)) {
       return fn;
     } else {
@@ -1180,7 +1370,12 @@ function xaAirOptLicmRun(fn, blocks, blkidx, valtbl) {
           ? blks
           : xaAirOptLicmEntryPre(blks, al_vec_ref(gs, 2n), blkidx, valtbl)
       );
-      return xaAirOptRebuildFn(fn, xaAirListToVec(blks2));
+      const bv = xaAirListToVec(blks2);
+      const merged = al_vec_ref(gs, 4n);
+      return xaAirOptRebuildFn(
+        fn,
+        ((al_len(merged) === 0n) ? bv : xaAirOptApplySubstBlks(bv, 0n, al_len(bv), merged, null))
+      );
     }
   }
 }
@@ -1234,6 +1429,585 @@ function xaAirOptLicmFns(fns, acc) {
     return reverse(acc);
   } else {
     return xaAirOptLicmFns(tail(fns), cons(xaAirOptLicmFn(head(fns)), acc));
+  }
+}
+
+/**
+ * Merge key of a hoisted instruction: opcode, preheader operands (GVN fragments, xa-air-opt-gvn-arith-key), result
+ * type, facts and attributes; nil (never merged) when an operand is neither a variable nor a plain immediate.
+ */
+function xaAirOptLicmDdKey(ins) {
+  const k = xaAirOptGvnArithKey(xaAirInstArgs(ins), (xaAirOptLicmOpstr(xaAirInstOp(ins)) + "|"));
+  const ty = nth(1n, head(xaAirInstDsts(ins)));
+  const facts = xaAirInstFacts(ins);
+  const attrs = xaAirInstAttrs(ins);
+  if ((k === null)) {
+    return null;
+  } else {
+    return (k + "|" + (stringp(ty) ? ty : formatSexp(ty)) + "|" + ((facts === null) ? "" : formatSexp(facts)) + "|" + ((attrs === null) ? "" : formatSexp(attrs)));
+  }
+}
+
+/**
+ * Merges identical instructions of the kept list in order (operands first rewritten through the merges so far):
+ * returns `(unique subst groups)`, where `subst` maps each merged duplicate to `(var first-copy)` and `groups` maps a
+ * first copy to its duplicates. Both copies compute the same invariant value in the same preheader.
+ */
+function xaAirOptLicmDedupe(kept, seen, subst, groups, acc) {
+  if ((kept === null)) {
+    return [reverse(acc), subst, groups];
+  } else {
+    const ins = ((al_len(subst) === 0n) ? head(kept) : xaAirOptSubstInst(head(kept), subst));
+    const dn = nth(0n, head(xaAirInstDsts(ins)));
+    const key = xaAirOptLicmDdKey(ins);
+    const first = ((key === null) ? null : (seen.get(key) ?? null));
+    if ((first === null)) {
+      return xaAirOptLicmDedupe(tail(kept), ((key === null) ? seen : mapPut(seen, key, dn)), subst, groups, cons(ins, acc));
+    } else {
+      return xaAirOptLicmDedupe(tail(kept), seen, mapPut(subst, dn, [sym("var"), first]), mapPut(groups, first, cons(dn, (groups.get(first) ?? null))), acc);
+    }
+  }
+}
+
+/** Destination names of the moved instructions `us` followed by their merged duplicates (from `groups`). */
+function xaAirOptLicmDstNames(us, groups, acc) {
+  if ((us === null)) {
+    return acc;
+  } else {
+    const dn = nth(0n, head(xaAirInstDsts(head(us))));
+    return xaAirOptLicmDstNames(tail(us), groups, cons(dn, xaAppendFast((groups.get(dn) ?? null), acc)));
+  }
+}
+
+/** Name set of a list of names. */
+function xaAirOptLicmNameSet(names, m) {
+  if ((names === null)) {
+    return m;
+  } else {
+    return xaAirOptLicmNameSet(tail(names), mapPut(m, head(names), true));
+  }
+}
+
+/** Points the def-block overrides of every name at the preheader `pre`. */
+function xaAirOptLicmMoveNames(names, pre, dm) {
+  if ((names === null)) {
+    return dm;
+  } else {
+    return xaAirOptLicmMoveNames(tail(names), pre, mapPut(dm, head(names), pre));
+  }
+}
+
+/** Adds the duplicates of every moved instruction of `us` to the function-wide merge map (duplicate -> `(var copy)`). */
+function xaAirOptLicmMergeKept(us, groups, merged) {
+  if ((us === null)) {
+    return merged;
+  } else {
+    const dn = nth(0n, head(xaAirInstDsts(head(us))));
+    return xaAirOptLicmMergeKept(tail(us), groups, xaAirOptLicmMergeDups((groups.get(dn) ?? null), dn, merged));
+  }
+}
+
+/** Maps each duplicate name to `(var dn)`. */
+function xaAirOptLicmMergeDups(dups, dn, merged) {
+  if ((dups === null)) {
+    return merged;
+  } else {
+    return xaAirOptLicmMergeDups(tail(dups), dn, mapPut(merged, head(dups), [sym("var"), dn]));
+  }
+}
+
+/**
+ * Peak live-value caps of a loop for optional moves: x86-64 keeps hot-loop values in its 8 caller-saved GPRs (the
+ * 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
+ * themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
+ */
+/** @returns {bigint} */
+function xaAirOptLicmGpCap() {
+  return 8n;
+}
+
+/** FP register cap (see xa-air-opt-licm-gp-cap). */
+/** @returns {bigint} */
+function xaAirOptLicmFpCap() {
+  return 8n;
+}
+
+/** Register class of a value type: 'fp for floats and SIMD vectors, nil for `b1` (flags) and unknown types, 'gp else. */
+function xaAirOptLicmRclass(ty) {
+  if (pairp(ty)) {
+    return sym("fp");
+  } else if ((!stringp(ty))) {
+    return null;
+  } else if ((al_equal(ty, "f64") || al_equal(ty, "f32"))) {
+    return sym("fp");
+  } else if (al_equal(ty, "b1")) {
+    return null;
+  } else {
+    return sym("gp");
+  }
+}
+
+/**
+ * Variable names read by terminator operands: the condition and every edge argument (a worklist, so edge argument
+ * lists are scanned without recursion).
+ */
+function xaAirOptLicmTermVars(args, acc) {
+  if ((args === null)) {
+    return acc;
+  } else {
+    const a = head(args);
+    if (al_truthy(xaAirOptLicmVarP(a))) {
+      return xaAirOptLicmTermVars(tail(args), cons(nth(1n, a), acc));
+    } else if ((pairp(a) && al_eq(head(a), sym("blk-ref")))) {
+      return xaAirOptLicmTermVars(xaAppendFast(nth(2n, a), tail(args)), acc);
+    } else if ((pairp(a) &&
+      al_eq(head(a), sym("sw-arm")) &&
+      pairp(nth(2n, a)) &&
+      al_eq(head(nth(2n, a)), sym("blk-ref")))) {
+      return xaAirOptLicmTermVars(xaAppendFast(nth(2n, nth(2n, a)), tail(args)), acc);
+    } else {
+      return xaAirOptLicmTermVars(tail(args), acc);
+    }
+  }
+}
+
+/** True when an instruction moves out of the loop (its single destination is in the hoisted set `hs`). */
+function xaAirOptLicmMovedP(ins, hs) {
+  const dsts = xaAirInstDsts(ins);
+  return (pairp(dsts) && (al_bool((tail(dsts) === null)) && al_bool(hs.has(nth(0n, head(dsts))))));
+}
+
+/** Names of a destination or parameter list. */
+function xaAirOptLicmDstList(dsts, acc) {
+  if ((dsts === null)) {
+    return acc;
+  } else {
+    return xaAirOptLicmDstList(tail(dsts), cons(nth(0n, head(dsts)), acc));
+  }
+}
+
+/**
+ * Forward scan of a block's staying instructions: names read before any definition in the block are added to
+ * `uses` (resolved through the merge map `msub`), destinations to `defs`. Returns `(uses defs)`.
+ */
+/** @param {bigint} i @param {bigint} n */
+function xaAirOptLicmLvInsts(insts, i, n, hs, msub, uses, defs) {
+  if ((i >= n)) {
+    return [uses, defs];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    if (al_truthy(xaAirOptLicmMovedP(ins, hs))) {
+      return xaAirOptLicmLvInsts(insts, al_wrap((i + 1n)), n, hs, msub, uses, defs);
+    } else {
+      return xaAirOptLicmLvInsts(insts, al_wrap((i + 1n)), n, hs, msub, xaAirOptLicmLvAddUses(xaAirOptLicmTermVars(xaAirInstArgs(ins), null), msub, uses, defs), xaAirOptLicmNameSet(xaAirOptLicmDstList(xaAirInstDsts(ins), null), defs));
+    }
+  }
+}
+
+/** Adds the names of `vs` (resolved through `msub`) that `defs` does not define to `uses`. */
+function xaAirOptLicmLvAddUses(vs, msub, uses, defs) {
+  if ((vs === null)) {
+    return uses;
+  } else {
+    const v = xaAirOptLicmResolve(head(vs), msub, 0n);
+    return xaAirOptLicmLvAddUses(tail(vs), msub, (defs.has(v) ? uses : mapPut(uses, v, true)), defs);
+  }
+}
+
+/**
+ * Liveness summary `(vec uses defs succs exits)` of block `b` with the instructions of `hs` moved out: the names it
+ * reads before defining them, its parameters and staying destinations, and its successor ids inside and outside the
+ * loop `body`.
+ */
+function xaAirOptLicmLvBlk(b, bm, blocks, blkidx, body, hs, msub) {
+  const blk = al_vec_ref(blocks, b);
+  const insts = (bm.get(b) ?? null);
+  const term = xaAirBlkTerm(blk);
+  const r = xaAirOptLicmLvInsts(insts, 0n, al_len(insts), hs, msub, new Map(), xaAirOptLicmNameSet(xaAirOptLicmDstList(xaAirBlkParams(blk), null), new Map()));
+  const uses = xaAirOptLicmLvAddUses(((term === null) ? null : xaAirOptLicmTermVars(xaAirTermArgs(term), null)), msub, nth(0n, r), nth(1n, r));
+  const ss = xaAirOptBlkSuccsOpt(blk, blkidx, null);
+  return [
+    uses,
+    nth(1n, r),
+    xaAirOptLicmLvSplit(ss, body, true, null),
+    xaAirOptLicmLvSplit(ss, body, null, null)
+  ];
+}
+
+/** Successor ids inside (`in-p`) or outside the loop body. */
+function xaAirOptLicmLvSplit(ss, body, inP, acc) {
+  if ((ss === null)) {
+    return acc;
+  } else if (al_eq(al_bool(body.has(head(ss))), inP)) {
+    return xaAirOptLicmLvSplit(tail(ss), body, inP, cons(head(ss), acc));
+  } else {
+    return xaAirOptLicmLvSplit(tail(ss), body, inP, acc);
+  }
+}
+
+/**
+ * Liveness summaries of the body blocks `bids` (map id -> summary), plus the exit blocks' read-before-definition
+ * sets under 'exit keys (map id -> uses), one level of the code after the loop.
+ */
+function xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, msub, sums) {
+  if ((bids === null)) {
+    return sums;
+  } else {
+    const s = xaAirOptLicmLvBlk(head(bids), bm, blocks, blkidx, body, hs, msub);
+    return xaAirOptLicmLvSums(tail(bids), bm, blocks, blkidx, body, hs, msub, xaAirOptLicmLvExits(al_vec_ref(s, 3n), bm, blocks, blkidx, body, msub, mapPut(sums, head(bids), s)));
+  }
+}
+
+/** Records the read-before-definition set of every exit block not yet summarized (negative key -1 - id). */
+function xaAirOptLicmLvExits(es, bm, blocks, blkidx, body, msub, sums) {
+  if ((es === null)) {
+    return sums;
+  } else if (sums.has(al_wrap((-1n - head(es))))) {
+    return xaAirOptLicmLvExits(tail(es), bm, blocks, blkidx, body, msub, sums);
+  } else {
+    return xaAirOptLicmLvExits(tail(es), bm, blocks, blkidx, body, msub, mapPut(sums, al_wrap((-1n - head(es))), al_vec_ref(xaAirOptLicmLvBlk(head(es), bm, blocks, blkidx, body, new Map(), msub), 0n)));
+  }
+}
+
+/** Adds every key of `src` to the set `dst` unless `minus` holds it. */
+function xaAirOptLicmLvUnion(ks, src, minus, dst) {
+  if ((ks === null)) {
+    return dst;
+  } else if ((minus.has(head(ks)) || dst.has(head(ks)))) {
+    return xaAirOptLicmLvUnion(tail(ks), src, minus, dst);
+  } else {
+    return xaAirOptLicmLvUnion(tail(ks), src, minus, mapPut(dst, head(ks), true));
+  }
+}
+
+/** Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks. */
+function xaAirOptLicmLvOut(succs, exits, sums, lin, acc) {
+  if ((!(succs === null))) {
+    const li = (lin.get(head(succs)) ?? null);
+    return xaAirOptLicmLvOut(tail(succs), exits, sums, lin, ((li === null) ? acc : xaAirOptLicmLvUnion(mapKeys(li), li, new Map(), acc)));
+  } else if ((!(exits === null))) {
+    const eu = (sums.get(al_wrap((-1n - head(exits)))) ?? null);
+    return xaAirOptLicmLvOut(null, tail(exits), sums, lin, ((eu === null) ? acc : xaAirOptLicmLvUnion(mapKeys(eu), eu, new Map(), acc)));
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * One backward pass over the body (`rbids`, reverse RPO): live-in = uses + (live-out - defs). Returns
+ * `(lin changed)`; sets only grow, so a size change is a change.
+ */
+function xaAirOptLicmLvPass(rbids, sums, lin, chg) {
+  if ((rbids === null)) {
+    return [lin, chg];
+  } else {
+    const b = head(rbids);
+    const s = (sums.get(b) ?? null);
+    const old = (lin.get(b) ?? null);
+    const out = xaAirOptLicmLvOut(al_vec_ref(s, 2n), al_vec_ref(s, 3n), sums, lin, new Map());
+    const li = xaAirOptLicmLvUnion(mapKeys(out), out, al_vec_ref(s, 1n), xaAirOptLicmLvUnion(mapKeys(al_vec_ref(s, 0n)), al_vec_ref(s, 0n), new Map(), new Map()));
+    const grew = (al_bool((old === null)) || al_bool((!(al_len(li) === al_len(old)))));
+    return xaAirOptLicmLvPass(tail(rbids), sums, mapPut(lin, b, li), (al_truthy(chg) ? chg : grew));
+  }
+}
+
+/** Iterates xa-air-opt-licm-lv-pass to a fixpoint (at most 24 passes). */
+/** @param {bigint} k */
+function xaAirOptLicmLvFix(rbids, sums, lin, k) {
+  const r = xaAirOptLicmLvPass(rbids, sums, lin, null);
+  if (((!(al_truthy(nth(1n, r)))) || (k >= 24n))) {
+    return nth(0n, r);
+  } else {
+    return xaAirOptLicmLvFix(rbids, sums, nth(0n, r), al_wrap((k + 1n)));
+  }
+}
+
+/** Pressure counters `(vec live gp fp gpk fpk)` after making the names `vs` (resolved through `msub`) live. */
+function xaAirOptLicmPkAdd(vs, msub, valtbl, pk) {
+  if ((vs === null)) {
+    return pk;
+  } else {
+    const v = xaAirOptLicmResolve(head(vs), msub, 0n);
+    return xaAirOptLicmPkAdd(tail(vs), msub, valtbl, (
+      (al_vec_ref(pk, 0n)).has(v)
+        ? pk
+        : (() => {
+          const c = xaAirOptLicmRclass(xaAirOptLicmTypeOf(v, valtbl));
+          return [
+            mapPut(al_vec_ref(pk, 0n), v, true),
+            (al_eq(c, sym("gp")) ? al_wrap((al_vec_ref(pk, 1n) + 1n)) : al_vec_ref(pk, 1n)),
+            (al_eq(c, sym("fp")) ? al_wrap((al_vec_ref(pk, 2n) + 1n)) : al_vec_ref(pk, 2n)),
+            al_vec_ref(pk, 3n),
+            al_vec_ref(pk, 4n)
+          ];
+        })()
+    ));
+  }
+}
+
+/** Pressure counters after killing the destinations `ds` (not live above their definition). */
+function xaAirOptLicmPkKill(ds, valtbl, pk) {
+  if ((ds === null)) {
+    return pk;
+  } else {
+    return xaAirOptLicmPkKill(tail(ds), valtbl, (
+      (!(al_vec_ref(pk, 0n)).has(head(ds)))
+        ? pk
+        : (() => {
+          const c = xaAirOptLicmRclass(xaAirOptLicmTypeOf(head(ds), valtbl));
+          return [
+            mapDel(al_vec_ref(pk, 0n), head(ds)),
+            (al_eq(c, sym("gp")) ? al_wrap((al_vec_ref(pk, 1n) - 1n)) : al_vec_ref(pk, 1n)),
+            (al_eq(c, sym("fp")) ? al_wrap((al_vec_ref(pk, 2n) - 1n)) : al_vec_ref(pk, 2n)),
+            al_vec_ref(pk, 3n),
+            al_vec_ref(pk, 4n)
+          ];
+        })()
+    ));
+  }
+}
+
+/** Records the current counts in the peaks. */
+function xaAirOptLicmPkMark(pk) {
+  return [
+    al_vec_ref(pk, 0n),
+    al_vec_ref(pk, 1n),
+    al_vec_ref(pk, 2n),
+    ((al_vec_ref(pk, 1n) > al_vec_ref(pk, 3n)) ? al_vec_ref(pk, 1n) : al_vec_ref(pk, 3n)),
+    ((al_vec_ref(pk, 2n) > al_vec_ref(pk, 4n)) ? al_vec_ref(pk, 2n) : al_vec_ref(pk, 4n))
+  ];
+}
+
+/** Backward walk over a block's staying instructions from index `i`, measuring the live counts above each one. */
+/** @param {bigint} i */
+function xaAirOptLicmPkBack(insts, i, hs, msub, valtbl, pk) {
+  if ((i < 0n)) {
+    return pk;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirOptLicmPkBack(insts, al_wrap((i - 1n)), hs, msub, valtbl, (
+      al_truthy(xaAirOptLicmMovedP(ins, hs))
+        ? pk
+        : xaAirOptLicmPkMark(xaAirOptLicmPkAdd(xaAirOptLicmTermVars(xaAirInstArgs(ins), null), msub, valtbl, xaAirOptLicmPkKill(xaAirOptLicmDstList(xaAirInstDsts(ins), null), valtbl, pk)))
+    ));
+  }
+}
+
+/** Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards. */
+/** @param {bigint} gpk @param {bigint} fpk */
+function xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, msub, valtbl, gpk, fpk) {
+  if ((bids === null)) {
+    return cons(gpk, fpk);
+  } else {
+    const b = head(bids);
+    const blk = al_vec_ref(blocks, b);
+    if (al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold"))) {
+      return xaAirOptLicmPkBlks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, gpk, fpk);
+    } else {
+      const s = (sums.get(b) ?? null);
+      const out = xaAirOptLicmLvOut(al_vec_ref(s, 2n), al_vec_ref(s, 3n), sums, lin, new Map());
+      const term = xaAirBlkTerm(blk);
+      const pk0 = xaAirOptLicmPkMark(xaAirOptLicmPkAdd(mapKeys(out), new Map(), valtbl, xaAirOptLicmPkAdd(((term === null) ? null : xaAirOptLicmTermVars(xaAirTermArgs(term), null)), msub, valtbl, [new Map(), 0n, 0n, 0n, 0n])));
+      const insts = (bm.get(b) ?? null);
+      const pk = xaAirOptLicmPkBack(insts, al_wrap((al_len(insts) - 1n)), hs, msub, valtbl, pk0);
+      return xaAirOptLicmPkBlks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, ((al_vec_ref(pk, 3n) > gpk) ? al_vec_ref(pk, 3n) : gpk), ((al_vec_ref(pk, 4n) > fpk) ? al_vec_ref(pk, 4n) : fpk));
+    }
+  }
+}
+
+/**
+ * Peak register pressure `(gp . fp)` of a loop whose instructions named in `hs` move out: a backward liveness
+ * fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
+ * number of simultaneously live GP and FP values at any point of a non-cold block.
+ */
+function xaAirOptLicmPressure(bids, bm, blocks, blkidx, body, hs, msub, valtbl) {
+  const sums = xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, msub, new Map());
+  const lin = xaAirOptLicmLvFix(reverse(bids), sums, new Map(), 0n);
+  return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0n, 0n);
+}
+
+/**
+ * Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
+ * of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
+ */
+/** @param {bigint} i @param {bigint} want */
+function xaAirOptLicmVictims(rev, i, cls, want, opt, need, valtbl, acc) {
+  if (((rev === null) || (want <= 0n))) {
+    return acc;
+  } else {
+    const dn = nth(0n, head(xaAirInstDsts(head(rev))));
+    const hit = (
+      al_bool(opt.has(dn)) &&
+      (al_bool(need.has(dn)) && al_eq(xaAirOptLicmRclass(xaAirOptLicmTypeOf(dn, valtbl)), cls))
+    );
+    return xaAirOptLicmVictims(tail(rev), al_wrap((i - 1n)), cls, (al_truthy(hit) ? al_wrap((want - 1n)) : want), opt, need, valtbl, (al_truthy(hit) ? mapPut(acc, i, true) : acc));
+  }
+}
+
+/** True when an instruction reads a name of the set `dropped`. */
+function xaAirOptLicmReadsP(args, dropped) {
+  if ((args === null)) {
+    return null;
+  } else if ((al_truthy(xaAirOptLicmVarP(head(args))) && dropped.has(nth(1n, head(args))))) {
+    return true;
+  } else {
+    return xaAirOptLicmReadsP(tail(args), dropped);
+  }
+}
+
+/** True when a fact list carries a `(len-of vn)` naming a value in `dropped`. */
+function xaAirOptLicmFactsReadP(facts, dropped) {
+  if ((facts === null)) {
+    return null;
+  } else if ((pairp(head(facts)) &&
+    al_equal(head(head(facts)), "len-of") &&
+    pairp(tail(head(facts))) &&
+    dropped.has(nth(1n, head(facts))))) {
+    return true;
+  } else {
+    return xaAirOptLicmFactsReadP(tail(facts), dropped);
+  }
+}
+
+/**
+ * True when an instruction names a value in `dropped` as an operand or through a `len-of` fact: a moved
+ * instruction must never name a value that stays in the loop, which would not dominate it.
+ */
+function xaAirOptLicmUsesDroppedP(ins, dropped) {
+  return al_or(
+    xaAirOptLicmReadsP(xaAirInstArgs(ins), dropped),
+    () => xaAirOptLicmFactsReadP(xaAirInstFacts(ins), dropped)
+  );
+}
+
+/**
+ * The moved list without the instructions whose index is in `idx` and every later instruction that reads a dropped
+ * value (an instruction can move only with all its moved operands).
+ */
+/** @param {bigint} i */
+function xaAirOptLicmDropIdx(us, i, idx, dropped, acc) {
+  if ((us === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(us);
+    const drop = (idx.has(i) ? true : xaAirOptLicmUsesDroppedP(ins, dropped));
+    return xaAirOptLicmDropIdx(tail(us), al_wrap((i + 1n)), idx, (al_truthy(drop) ? mapPut(dropped, nth(0n, head(xaAirInstDsts(ins))), true) : dropped), (al_truthy(drop) ? acc : cons(ins, acc)));
+  }
+}
+
+/**
+ * Register-pressure budget over the merged hoist list `us`: the loop's peak GP and FP pressure with `us` and its
+ * duplicates moved out (xa-air-opt-licm-pressure) is compared with the caps, and for each register over a cap the
+ * latest optional move (`opt`: a new-kind length load or a constant moved on its own) of that class whose value the
+ * loop reads stays in the loop instead (each one moved back frees a register around the whole cycle), together with
+ * every later move reading it. The other moves always happen: an invariant chain moved out saves its work on every
+ * iteration even when its result is spilled (one reload per use). Loops over the size bound
+ * (xa-air-opt-licm-small-p) drop every optional move without measuring: their pressure is high and one saved load
+ * is little next to their body. Returns the instructions to move, in order.
+ */
+function xaAirOptLicmBudget(us, groups, subst, opt, bids, bm, cx) {
+  if (((us === null) || (al_len(opt) === 0n))) {
+    return us;
+  } else if ((!(al_truthy(xaAirOptLicmSmallP(bids, bm, 0n, 0n))))) {
+    return xaAirOptLicmDropOpt(us, opt, new Map(), null);
+  } else {
+    return xaAirOptLicmBudgetMeasure(us, groups, subst, opt, bids, bm, cx);
+  }
+}
+
+/** True for a loop of at most 32 blocks and 320 instructions, the size the pressure liveness is computed for. */
+/** @param {bigint} nb @param {bigint} ni */
+function xaAirOptLicmSmallP(bids, bm, nb, ni) {
+  if (((nb > 32n) || (ni > 320n))) {
+    return null;
+  } else if ((bids === null)) {
+    return true;
+  } else {
+    return xaAirOptLicmSmallP(tail(bids), bm, al_wrap((nb + 1n)), al_wrap((ni + al_len((bm.get(head(bids)) ?? null)))));
+  }
+}
+
+/** The moved list without its optional instructions and every later instruction reading a dropped value. */
+function xaAirOptLicmDropOpt(us, opt, dropped, acc) {
+  if ((us === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(us);
+    const dn = nth(0n, head(xaAirInstDsts(ins)));
+    const drop = (opt.has(dn) ? true : xaAirOptLicmUsesDroppedP(ins, dropped));
+    return xaAirOptLicmDropOpt(tail(us), opt, (al_truthy(drop) ? mapPut(dropped, dn, true) : dropped), (al_truthy(drop) ? acc : cons(ins, acc)));
+  }
+}
+
+/** Measuring half of xa-air-opt-licm-budget for a small loop. */
+function xaAirOptLicmBudgetMeasure(us, groups, subst, opt, bids, bm, cx) {
+  const valtbl = al_vec_ref(cx, 3n);
+  const msub = xaAirOptLicmMergeSubst(subst, al_vec_ref(cx, 8n));
+  const hs = xaAirOptLicmNameSet(xaAirOptLicmDstNames(us, groups, null), new Map());
+  const pk = xaAirOptLicmPressure(bids, bm, al_vec_ref(cx, 4n), al_vec_ref(cx, 9n), al_vec_ref(cx, 0n), hs, msub, valtbl);
+  const gpx = al_wrap((head(pk) - xaAirOptLicmGpCap()));
+  const fpx = al_wrap((tail(pk) - xaAirOptLicmFpCap()));
+  if (((gpx <= 0n) && (fpx <= 0n))) {
+    return us;
+  } else {
+    const need = xaAirOptLicmLoopReads(bids, bm, hs, msub, al_vec_ref(cx, 4n), new Map());
+    const rev = reverse(us);
+    const top = al_wrap((xaListLen(us) - 1n));
+    const vi = xaAirOptLicmVictims(rev, top, sym("fp"), fpx, opt, need, valtbl, xaAirOptLicmVictims(rev, top, sym("gp"), gpx, opt, need, valtbl, new Map()));
+    if ((al_len(vi) === 0n)) {
+      return us;
+    } else {
+      return xaAirOptLicmDropIdx(us, 0n, vi, new Map(), null);
+    }
+  }
+}
+
+/** Names read (resolved through `msub`) by the staying instructions and terminators of the non-cold body blocks. */
+function xaAirOptLicmLoopReads(bids, bm, hs, msub, blocks, acc) {
+  if ((bids === null)) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blocks, head(bids));
+    const insts = (bm.get(head(bids)) ?? null);
+    const term = xaAirBlkTerm(blk);
+    return xaAirOptLicmLoopReads(tail(bids), bm, hs, msub, blocks, (
+      al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold"))
+        ? acc
+        : xaAirOptLicmLvAddUses(((term === null) ? null : xaAirOptLicmTermVars(xaAirTermArgs(term), null)), msub, xaAirOptLicmReadsInsts(insts, 0n, al_len(insts), hs, msub, acc), new Map())
+    ));
+  }
+}
+
+/** Adds the names read by a block's staying instructions to `acc`. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirOptLicmReadsInsts(insts, i, n, hs, msub, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    return xaAirOptLicmReadsInsts(insts, al_wrap((i + 1n)), n, hs, msub, (
+      al_truthy(xaAirOptLicmMovedP(ins, hs))
+        ? acc
+        : xaAirOptLicmLvAddUses(xaAirOptLicmTermVars(xaAirInstArgs(ins), null), msub, acc, new Map())
+    ));
+  }
+}
+
+/** The merge map of this loop's duplicates (`subst`) layered over the function-wide one. */
+function xaAirOptLicmMergeSubst(subst, merged) {
+  if ((al_len(subst) === 0n)) {
+    return merged;
+  } else {
+    return xaAirOptLicmMergeSubstLoop(mapKeys(subst), subst, merged);
+  }
+}
+
+/** Tail-recursive key loop backing xa-air-opt-licm-merge-subst. */
+function xaAirOptLicmMergeSubstLoop(ks, subst, m) {
+  if ((ks === null)) {
+    return m;
+  } else {
+    return xaAirOptLicmMergeSubstLoop(tail(ks), subst, mapPut(m, head(ks), (subst.get(head(ks)) ?? null)));
   }
 }
 
@@ -1326,9 +2100,120 @@ function xaAirOptLicmStR2Src() {
   return ("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n" + "    (attrs (effects trap div))\n" + "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (q8 i8) (l.sdiv x8 (i 256)))\n" + "      (= (q16 i16) (l.udiv x16 (i 65536)))\n" + "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n" + "      (= (q8n i8) (l.urem x8 (i -256)))\n" + "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n" + "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x val) (k i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xb i64) (l.val.bits x))\n" + "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n" + "      (= (i2 i64) (l.add i y))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n" + "      (= (ln i64) (l.load (type i64) p (i 8)))\n" + "      (= (c b1) (l.lt i ln))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n");
 }
 
+/**
+ * Round-3 fixtures: `f64` constants moved on their own (and kept in loops with calls), merged duplicates, length
+ * words of packed vectors and strings moved from body blocks (kept across hot calls and for non-length offsets), and
+ * a register-pressure-bound loop whose optional length load stays.
+ */
+function xaAirOptLicmStR3Src() {
+  return ("  (func licm_fc ((n i64) (x f64)) -> (f64)\n" + "    (attrs (effects div))\n" + "    (block entry ((n i64) (x f64))\n" + "      (jump (hdr (i 0) x)))\n" + "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (a1 f64) (l.fmul acc k1))\n" + "      (= (c2 b1) (l.lt i (i 7)))\n" + "      (br c2 two (lt a1)))\n" + "    (block two ()\n" + "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (a2 f64) (l.fadd a1 k2))\n" + "      (jump (lt a2)))\n" + "    (block lt ((a3 f64))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a3)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_fc_call ((n i64) (v val) (x f64)) -> (f64)\n" + "    (attrs (effects read alloc move hp trap div))\n" + "    (block entry ((n i64) (v val) (x f64))\n" + "      (jump (hdr (i 0) x)))\n" + "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (kc f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (a1 f64) (l.fmul acc kc))\n" + "      (= (r val) (call helper v))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a1)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_len ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (lv i64) (l.load (type i64) v (i 3)))\n" + "      (= (ls i64) (l.load (type i64) s (i 6)))\n" + "      (= (dw i64) (l.load (type i64) w (i 11)))\n" + "      (= (t1 i64) (l.add lv ls))\n" + "      (= (t2 i64) (l.add t1 dw))\n" + "      (= (a2 i64) (l.add acc t2))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_len_call ((v val ((kind f64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read alloc move hp trap div))\n" + "    (block entry ((v val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (lc i64) (l.load (type i64) v (i 3)))\n" + "      (= (r val) (call helper v))\n" + "      (= (a2 i64) (l.add acc lc))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + xaAirOptLicmStPressSrc());
+}
+
+/**
+ * A loop carrying nine `i64` values next to an invariant vector: its optional length load would push the GP pressure
+ * past the cap (xa-air-opt-licm-gp-cap), so it stays in the body.
+ */
+function xaAirOptLicmStPressSrc() {
+  return ("  (func licm_press ((v val ((kind f64-vec))) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n" + "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (lp i64) (l.load (type i64) v (i 3)))\n" + "      (= (b2 i64) (l.add b lp))\n" + "      (= (c2 i64) (l.add c b))\n" + "      (= (d2 i64) (l.add d c))\n" + "      (= (e2 i64) (l.add e d))\n" + "      (= (f2 i64) (l.add f e))\n" + "      (= (g2 i64) (l.add g f))\n" + "      (= (h2 i64) (l.add h g))\n" + "      (= (j2 i64) (l.add j h))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n" + "    (block done ()\n" + "      (ret j)))\n");
+}
+
+/** Round-3 checks over the transformed module `m`. */
+function xaAirOptLicmStR3Checks(m) {
+  const fc = xaAirOptLicmStFindFn(m, "licm_fc");
+  return [
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_fc", "k1", "entry"), "licm-fconst-hoisted"),
+    xaAirOptLicmStCheck((al_bool((!(fc === null))) && al_bool((xaAirOptLicmStDefBlk(fc, "k2") === null))), "licm-fconst-merged"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_fc_call", "kc", "body"), "licm-fconst-call-stays"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "lv", "entry"), "licm-vlen-late"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "ls", "entry"), "licm-slen-late"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "dw", "body"), "licm-vdata-stays"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "t1", "entry"), "licm-vlen-user"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len_call", "lc", "body"), "licm-vlen-hot-call"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_press", "lp", "body"), "licm-budget-keeps")
+  ];
+}
+
+/**
+ * Round-4 fixtures (budget drops and `len-of` facts): a moved instruction whose only link to a length load the
+ * budget leaves in the loop is a `(len-of ..)` fact, once under register pressure and once in a loop over the size
+ * bound; and an `f64` constant whose merged duplicate a moved addition reads, under FP pressure.
+ */
+function xaAirOptLicmStR4Src() {
+  return ("  (func licm_press_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind string))) (k i64) (n i64))\n" + "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n" + "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (lp i64) (l.load (type i64) v (i 6)))\n" + "      (= (y i64) (l.add k (i 7)) (facts (len-of lp)))\n" + "      (= (b2 i64) (l.add b lp))\n" + "      (= (c2 i64) (l.add c y))\n" + "      (= (d2 i64) (l.add d c))\n" + "      (= (e2 i64) (l.add e d))\n" + "      (= (f2 i64) (l.add f e))\n" + "      (= (g2 i64) (l.add g f))\n" + "      (= (h2 i64) (l.add h g))\n" + "      (= (j2 i64) (l.add j h))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n" + "    (block done ()\n" + "      (ret j)))\n" + "  (func licm_big_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((v val ((kind string))) (k i64) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (lq i64) (l.load (type i64) v (i 6)))\n" + "      (= (yq i64) (l.add k (i 7)) (facts (len-of lq)))\n" + "      (= (a2 i64) (l.add acc yq))\n" + "      (jump (c0)))\n" + xaAirOptLicmStChain(0n, 33n, "") + "    (block c33 ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + xaAirOptLicmStFdupSrc());
+}
+
+/** Blocks `c<k>` .. `c<n-1>` of a straight chain, each jumping to the next (so `c<n>` closes it). */
+/** @param {bigint} k @param {bigint} n */
+function xaAirOptLicmStChain(k, n, acc) {
+  if ((k >= n)) {
+    return acc;
+  } else {
+    return xaAirOptLicmStChain(al_wrap((k + 1n)), n, (acc + "    (block c" + al_str(k) + " ()\n      (jump (c" + al_str(al_wrap((k + 1n))) + ")))\n"));
+  }
+}
+
+/**
+ * Nine `f64` values carried around a loop that reads a constant twice: once by itself, once through an invariant
+ * addition; the merged constant is read by a moved instruction, so it is not an optional move.
+ */
+function xaAirOptLicmStFdupSrc() {
+  return ("  (func licm_fdup ((x f64) (n i64)) -> (f64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x f64) (n i64))\n" + "      (jump (hdr (i 0) x x x x x x x x x)))\n" + "    (block hdr ((i i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64) (p8 f64))\n" + "      (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (q0 f64) (l.fmul p0 k1))\n" + "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" + "      (= (fa f64) (l.fadd x k2))\n" + "      (= (q1 f64) (l.fadd p1 fa))\n" + "      (= (q2 f64) (l.fadd p2 p1))\n" + "      (= (q3 f64) (l.fadd p3 p2))\n" + "      (= (q4 f64) (l.fadd p4 p3))\n" + "      (= (q5 f64) (l.fadd p5 p4))\n" + "      (= (q6 f64) (l.fadd p6 p5))\n" + "      (= (q7 f64) (l.fadd p7 p6))\n" + "      (= (q8 f64) (l.fadd p8 p7))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 q0 q1 q2 q3 q4 q5 q6 q7 q8)))\n" + "    (block done ()\n" + "      (ret p8)))\n");
+}
+
+/** Round-4 checks over the transformed module `m`. */
+function xaAirOptLicmStR4Checks(m) {
+  return [
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_press_lenof", "lp", "body"), "licm-press-lenof-victim"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_press_lenof", "y", "body"), "licm-press-lenof-fact"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_big_lenof", "lq", "body"), "licm-big-lenof-stays"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_big_lenof", "yq", "body"), "licm-big-lenof-fact"),
+    xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_fdup", "fa", "entry"), "licm-fdup-merged-need")
+  ];
+}
+
+/**
+ * AIR-L GVN fixtures for arithmetic: a duplicate untag in one block, a dominating add reused by a later block, a
+ * duplicate kept across a call (raw bits die at a barrier), a pre-loop untag recomputed inside a loop and an untag a
+ * `cold` block recomputes rather than stretching the hot one across the hot path.
+ */
+function xaAirOptLicmStGvnSrc() {
+  return ("(air-module licm_gvn_st (attrs privileged)\n" + "  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n" + "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n" + "  (func g_dup ((x i64) (f b1)) -> (i64)\n" + "    (block entry ((x i64) (f b1))\n" + "      (= (s1 i64) (l.sar x (i 3)))\n" + "      (= (s2 i64) (l.sar x (i 3)))\n" + "      (= (a1 i64) (l.add x (i 8)))\n" + "      (= (m i64) (l.mul s1 s2))\n" + "      (br f yes no))\n" + "    (block yes ()\n" + "      (= (a2 i64) (l.add x (i 8)))\n" + "      (= (r1 i64) (l.add a2 m))\n" + "      (ret r1))\n" + "    (block no ()\n" + "      (= (r2 i64) (l.add a1 m))\n" + "      (ret r2)))\n" + "  (func g_call ((x i64) (v val)) -> (i64)\n" + "    (attrs (effects alloc move hp trap))\n" + "    (block entry ((x i64) (v val))\n" + "      (= (s1 i64) (l.shl x (i 3)))\n" + "      (= (r val) (call helper v))\n" + "      (= (s2 i64) (l.shl x (i 3)))\n" + "      (= (tt i64) (l.add s1 s2))\n" + "      (ret tt)))\n" + "  (func g_loop ((x i64) (n i64)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x i64) (n i64))\n" + "      (= (s0 i64) (l.sar x (i 2)))\n" + "      (jump (hdr (i 0) s0)))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (s3 i64) (l.sar x (i 2)))\n" + "      (= (a2 i64) (l.xor acc s3))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func g_cold ((x i64) (f b1)) -> (i64)\n" + "    (block entry ((x i64) (f b1))\n" + "      (= (s1 i64) (l.sar x (i 3)))\n" + "      (= (n1 i64) (l.neg x))\n" + "      (= (f1 f64) (l.cvt.f64.i64 x))\n" + "      (br f hot slow))\n" + "    (block hot ()\n" + "      (= (h1 i64) (l.cvt.i64.f64 f1))\n" + "      (= (h2 i64) (l.add s1 n1))\n" + "      (= (h3 i64) (l.add h2 h1))\n" + "      (ret h3))\n" + "    (block slow () (attrs cold)\n" + "      (= (s2 i64) (l.sar x (i 3)))\n" + "      (= (n2 i64) (l.neg x))\n" + "      (= (f2 f64) (l.cvt.f64.i64 x))\n" + "      (= (k2 i64) (l.cvt.i64.f64 f2))\n" + "      (= (r1 i64) (l.add s2 n2))\n" + "      (= (r i64) (l.add r1 k2))\n" + "      (ret r))))\n");
+}
+
+/** Runs the GVN fixtures through the AIR-L pipeline: returns failing check names (nil on success). */
+function xaAirOptLicmGvnSelftest() {
+  const pr = xaAirParseStr(xaAirOptLicmStGvnSrc());
+  const lr = (al_truthy(xaAirErrP(pr)) ? pr : xaAirOptLMod(tail(pr)));
+  const m = (al_truthy(xaAirErrP(lr)) ? null : tail(lr));
+  const v = ((m === null) ? null : head(xaAirVerifyModOpts(m, true)));
+  const fd = ((m === null) ? null : xaAirOptLicmStFindFn(m, "g_dup"));
+  const fc = ((m === null) ? null : xaAirOptLicmStFindFn(m, "g_call"));
+  const fl = ((m === null) ? null : xaAirOptLicmStFindFn(m, "g_loop"));
+  const fk = ((m === null) ? null : xaAirOptLicmStFindFn(m, "g_cold"));
+  if ((m === null)) {
+    return ["gvn-arith-parse"];
+  } else {
+    return xaAirOptLicmStFails([
+      xaAirOptLicmStCheck(al_bool((!(v === null))), "gvn-arith-verify"),
+      xaAirOptLicmStCheck((al_bool((!(fd === null))) && al_bool((xaAirOptStCountOp(fd, "l.sar") === 1n))), "gvn-arith-same-blk"),
+      xaAirOptLicmStCheck((al_bool((!(fd === null))) && al_bool((xaAirOptLicmStDefBlk(fd, "a2") === null))), "gvn-arith-dom"),
+      xaAirOptLicmStCheck((al_bool((!(fc === null))) && al_bool((xaAirOptStCountOp(fc, "l.shl") === 2n))), "gvn-arith-barrier"),
+      xaAirOptLicmStCheck((al_bool((!(fl === null))) && al_bool((xaAirOptStCountOp(fl, "l.sar") === 2n))), "gvn-arith-loop-hdr"),
+      xaAirOptLicmStCheck((al_bool((!(fk === null))) && al_bool((xaAirOptStCountOp(fk, "l.sar") === 2n))), "gvn-arith-cold"),
+      xaAirOptLicmStCheck((
+        al_bool((!(fk === null))) &&
+        (
+          al_bool((xaAirOptStCountOp(fk, "l.neg") === 2n)) &&
+          al_bool((xaAirOptStCountOp(fk, "l.cvt.f64.i64") === 2n))
+        )
+      ), "gvn-arith-cold-1arg")
+    ], null);
+  }
+}
+
 /** Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name. */
 function xaAirOptLicmStMod() {
-  const src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" + (xaAirOptLicmStPosSrc() + (xaAirOptLicmStNegSrc() + (xaAirOptLicmStR2Src() + ")\n"))));
+  const src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" + (xaAirOptLicmStPosSrc() + (xaAirOptLicmStNegSrc() + (xaAirOptLicmStR2Src() + (xaAirOptLicmStR3Src() + (xaAirOptLicmStR4Src() + ")\n"))))));
   const pr = xaAirParseStr(src);
   if (al_truthy(xaAirErrP(pr))) {
     return null;
@@ -1405,7 +2290,13 @@ function xaAirOptLicmSelftest() {
       xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
       xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_nopre", "kk", "hdr"), "licm-no-preheader")
     ];
-    return xaAirOptLicmStFails(append(checks, xaAirOptLicmStR2Checks(m)), null);
+    return append(
+      xaAirOptLicmStFails(append(
+        checks,
+        append(xaAirOptLicmStR2Checks(m), append(xaAirOptLicmStR3Checks(m), xaAirOptLicmStR4Checks(m)))
+      ), null),
+      xaAirOptLicmGvnSelftest()
+    );
   }
 }
 

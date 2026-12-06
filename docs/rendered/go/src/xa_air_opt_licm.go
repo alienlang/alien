@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -145,6 +145,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Normalizes an AIR opcode (string or symbol) to its string spelling.
 func xaAirOptLicmOpstr(op any) any {
@@ -241,7 +248,8 @@ func xaAirOptLicmSandboxTcP(op any, args any) any {
 		alEqual(alStr(nth(1, nth(1, args))), "sandbox"))
 }
 
-// True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+// True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
+// kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
 func xaAirOptLicmVecLenArgsP(args any, valtbl any) any {
 	return alAnd(
 		pairp(args),
@@ -265,9 +273,19 @@ func xaAirOptLicmVecLenArgsP(args any, valtbl any) any {
 														alEq(alHead(nth(2, args)), alSym("imm-i")),
 														func() any {
 															return alAnd(
-																(nth(1, nth(2, args)) == 3),
+																numberp(nth(1, nth(2, args))),
 																func() any {
-																	return xaAirOptLicmPvecKindP(xaAirOptLicmFactsOf(nth(1, nth(1, args)), valtbl))
+																	return func() any {
+																		off := nth(1, nth(2, args))
+																		facts := xaAirOptLicmFactsOf(nth(1, nth(1, args)), valtbl)
+																		if alEqual(off, 3) {
+																			return xaAirOptLicmPvecKindP(facts)
+																		} else if alEqual(off, 6) {
+																			return xaAirOptLicmStrKindP(facts)
+																		} else {
+																			return nil
+																		}
+																	}()
 																},
 															)
 														},
@@ -284,6 +302,20 @@ func xaAirOptLicmVecLenArgsP(args any, valtbl any) any {
 			)
 		},
 	)
+}
+
+// True when an AIR fact list proves a string (whose +8 length word never changes once the object is a string).
+func xaAirOptLicmStrKindP(facts any) any {
+	if (facts == nil) {
+		return nil
+	} else if (pairp(alHead(facts)) &&
+		alEqual(alHead(alHead(facts)), "kind") &&
+		pairp(alTail(alHead(facts))) &&
+		alEqual(nth(1, alHead(facts)), "string")) {
+		return true
+	} else {
+		return xaAirOptLicmStrKindP(alTail(facts))
+	}
 }
 
 // Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
@@ -558,11 +590,23 @@ func xaAirOptLicmOutsidePreds(ps any, body any, acc any) any {
 	}
 }
 
-// Folds one opcode into a loop summary `(sp mem bar)`: safepoint/alloc, memory write/call/volatile, region barrier.
+// Folds one opcode into a loop summary `(sp mem bar call)`: safepoint/alloc, memory write/call/volatile, region
+// barrier, and any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
+// A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
 func xaAirOptLicmSumOp(op any, sum any) any {
 	info := xaAirOpInfo(op)
+	call := alOr(
+		nth(3, sum),
+		func() any {
+			return ((alLen(op) >= 4) &&
+				(alAt(op, 0) == 99) &&
+				(alAt(op, 1) == 97) &&
+				(alAt(op, 2) == 108) &&
+				(alAt(op, 3) == 108))
+		},
+	)
 	if (info == nil) {
-		return []any{nth(0, sum), nth(1, sum), true}
+		return []any{nth(0, sum), nth(1, sum), true, call}
 	} else {
 		eff := nth(4, info)
 		fl := nth(5, info)
@@ -573,6 +617,7 @@ func xaAirOptLicmSumOp(op any, sum any) any {
 			alOr(sp, func() any { return nth(0, sum) }),
 			alOr(mem, func() any { return nth(1, sum) }),
 			alOr(bar, func() any { return nth(2, sum) }),
+			call,
 		}
 	}
 }
@@ -591,22 +636,41 @@ func xaAirOptLicmSumInsts(insts any, i int64, n int64, sum any) any {
 	}
 }
 
-// Summary `(sp mem bar)` of all loop body blocks; a terminator with effects counts as a barrier.
+// Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
+// `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
 func xaAirOptLicmSummary(bids any, bm any, blocks any, sum any) any {
 	if (bids == nil) {
 		return sum
 	} else {
 		b := alHead(bids)
 		insts := alGet(bm, b)
-		term := xaAirBlkTerm(alVecRef(blocks, b))
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
 		tinfo := func() any { if (term == nil) { return nil }; return xaAirOpInfo(xaAirOptLicmOpstr(xaAirTermOp(term))) }()
 		tbar := ((tinfo == nil) || (!(nth(4, tinfo) == 0)))
-		s1 := xaAirOptLicmSumInsts(insts, 0, alLen(insts), sum)
+		s1 := xaAirOptLicmSumInsts(insts, 0, alLen(insts), []any{nth(0, sum), nth(1, sum), nth(2, sum), nil})
+		hot := alOr(
+			nth(4, sum),
+			func() any {
+				return alAnd(
+					nth(3, s1),
+					func() any {
+						return (!(alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold"))))
+					},
+				)
+			},
+		)
 		return xaAirOptLicmSummary(
 			alTail(bids),
 			bm,
 			blocks,
-			func() any { if alTruthy(tbar) { return []any{nth(0, s1), nth(1, s1), true} }; return s1 }(),
+			[]any{
+				nth(0, s1),
+				nth(1, s1),
+				alOr(tbar, func() any { return nth(2, s1) }),
+				alOr(nth(3, sum), func() any { return nth(3, s1) }),
+				hot,
+			},
 		)
 	}
 }
@@ -729,9 +793,20 @@ func xaAirOptLicmInvParams(params any, k int64, latchArgs any, preArgs any, entr
 	}
 }
 
-// Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p).
-func xaAirOptLicmMkCx(body any, ovr any, ps any, valtbl any, blocks any, sp any, mem any, jumpP any) any {
-	return []any{body, ovr, ps, valtbl, blocks, sp, mem, jumpP}
+// Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
+// `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
+// marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
+func xaAirOptLicmMkCx(body any, ovr any, ps any, valtbl any, blocks any, sp any, mem any, jumpP any, merged any, blkidx any, call any, hotCall any) any {
+	return []any{body, ovr, ps, valtbl, blocks, sp, mem, jumpP, merged, blkidx, call, hotCall}
+}
+
+// Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
+func xaAirOptLicmResolve(vn any, merged any, k int64) any {
+	if ((k >= 64) || (!(alHas(merged, vn)))) {
+		return vn
+	} else {
+		return xaAirOptLicmResolve(nth(1, alGet(merged, vn)), merged, alWrap((k + 1)))
+	}
 }
 
 // True when a block parameter list declares `vn`.
@@ -809,19 +884,23 @@ func xaAirOptLicmNonptrVnP(vn any, cx any) any {
 	)
 }
 
-// Rewrites one operand through the invariant-parameter map, or returns 'no when it is not loop invariant.
+// Rewrites one operand through the merged-duplicate and invariant-parameter maps, or returns 'no when it is not
+// loop invariant.
 func xaAirOptLicmMapOpnd(a any, cx any, sel any) any {
 	if (!alTruthy(xaAirOptLicmVarP(a))) {
 		return a
 	} else {
-		vn := nth(1, a)
+		vn0 := nth(1, a)
+		merged := alVecRef(cx, 8)
+		vn := func() any { if (alLen(merged) == 0) { return vn0 }; return xaAirOptLicmResolve(vn0, merged, 0) }()
+		a1 := func() any { if alEq(vn, vn0) { return a }; return []any{alSym("var"), vn} }()
 		ps := alVecRef(cx, 2)
 		if alHas(ps, vn) {
 			return alGet(ps, vn)
 		} else if alHas(sel, vn) {
-			return a
+			return a1
 		} else if alTruthy(xaAirOptLicmOutsideP(vn, cx)) {
-			return a
+			return a1
 		} else {
 			return alSym("no")
 		}
@@ -943,7 +1022,9 @@ func xaAirOptLicmCand(ins any, cx any, sel any, prefixOk any) any {
 
 // Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
 // Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
-// and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
+// and immutable length words (xa-air-opt-licm-vec-len-args-p) of invariant packed vectors and strings: from the
+// header's load prefix, or from any block of a loop without calls outside its cold blocks (across a hot call the
+// moved length would only trade the load from the object for a reload of its spill slot).
 func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, prefixOk any) any {
 	cls := xaAirOptLicmOpClass(op)
 	args := xaAirInstArgs(ins)
@@ -954,7 +1035,7 @@ func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, pre
 		},
 	)
 	vlP := alAnd(
-		prefixOk,
+		alOr(prefixOk, func() any { return (!(alTruthy(alVecRef(cx, 11)))) }),
 		func() any {
 			return alAnd(
 				alEqual(op, "l.load"),
@@ -1003,7 +1084,10 @@ func xaAirOptLicmPrefixSafeP(ins any) any {
 }
 
 // Walks one body block's instructions, collecting preheader copies of invariant instructions in order.
-// State `st` is (list sel-rev sel-set); `skip-p` marks a cold block (only constant computations considered).
+// State `st` is (list sel-rev sel-set want-set late-set); `skip-p` marks a cold block (only constant computations
+// considered). `want-set` collects the `f64` constants that move on their own (xa-air-opt-licm-fconst-p) out of a
+// non-cold block of a loop without calls or safepoints, `late-set` the length loads moved from outside the header's
+// load prefix; both kinds are optional under the register budget (xa-air-opt-licm-budget).
 func xaAirOptLicmSelInsts(insts any, i int64, n int64, cx any, st any, prefixOk any, skipP any) any {
 	if (i >= n) {
 		return st
@@ -1011,7 +1095,38 @@ func xaAirOptLicmSelInsts(insts any, i int64, n int64, cx any, st any, prefixOk 
 		ins := alVecRef(insts, i)
 		constP := xaAirOptLicmNoVarsP(xaAirInstArgs(ins))
 		c := func() any { if (alTruthy(skipP) && (!alTruthy(constP))) { return nil }; return xaAirOptLicmCand(ins, cx, nth(1, st), prefixOk) }()
-		st1 := func() any { if (c == nil) { return st }; return []any{alCons(c, nth(0, st)), alPut(nth(1, st), nth(0, alHead(xaAirInstDsts(ins))), true)} }()
+		dn := func() any { if (c == nil) { return nil }; return nth(0, alHead(xaAirInstDsts(ins))) }()
+		want := alAnd(
+			(!(c == nil)),
+			func() any {
+				return alAnd(
+					(!alTruthy(skipP)),
+					func() any {
+						return alAnd(
+							(!(alTruthy(alVecRef(cx, 5)))),
+							func() any {
+								return alAnd((!(alTruthy(alVecRef(cx, 10)))), func() any { return xaAirOptLicmFconstP(c) })
+							},
+						)
+					},
+				)
+			},
+		)
+		late := ((!(c == nil)) &&
+			(!alTruthy(prefixOk)) &&
+			alEq(xaAirOptLicmOpClass(xaAirOptLicmOpstr(xaAirInstOp(c))), alSym("load")))
+		st1 := func() any {
+			if (c == nil) {
+				return st
+			} else {
+				return []any{
+					alCons(c, nth(0, st)),
+					alPut(nth(1, st), dn, true),
+					func() any { if alTruthy(want) { return alPut(nth(2, st), dn, true) }; return nth(2, st) }(),
+					func() any { if alTruthy(late) { return alPut(nth(3, st), dn, true) }; return nth(3, st) }(),
+				}
+			}
+		}()
 		pok := alAnd(
 			prefixOk,
 			func() any {
@@ -1020,6 +1135,28 @@ func xaAirOptLicmSelInsts(insts any, i int64, n int64, cx any, st any, prefixOk 
 		)
 		return xaAirOptLicmSelInsts(insts, alWrap((i + 1)), n, cx, st1, pok, skipP)
 	}
+}
+
+// True for an `f64` constant materialization `(l.bitcast (type f64) (i bits))`: a two-instruction immediate load on
+// x86-64 (`movabs` + `movq`) that a loop repeats on every iteration unless it moves to the preheader.
+func xaAirOptLicmFconstP(ins any) any {
+	dsts := xaAirInstDsts(ins)
+	return alAnd(
+		pairp(dsts),
+		func() any {
+			return alAnd(
+				alEqual(nth(1, alHead(dsts)), "f64"),
+				func() any {
+					return alAnd(
+						alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.bitcast"),
+						func() any {
+							return xaAirOptLicmNoVarsP(xaAirInstArgs(ins))
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Walks the loop body in RPO; only the header starts with an open load prefix.
@@ -1066,9 +1203,10 @@ func xaAirOptLicmAddFactUses(facts any, need any) any {
 }
 
 // Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-// kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
-// later kept load move ahead of it. Returns the kept instructions in original order.
-func xaAirOptLicmKeep(selRev any, need any, acc any) any {
+// kept instruction uses them as an operand or `len-of` fact, or when they are wanted on their own (`want`, see
+// xa-air-opt-licm-sel-insts). Loads are never free, since dropping one would let a later kept load move ahead of it.
+// Returns the kept instructions in original order.
+func xaAirOptLicmKeep(selRev any, need any, acc any, want any) any {
 	if (selRev == nil) {
 		return acc
 	} else {
@@ -1082,29 +1220,26 @@ func xaAirOptLicmKeep(selRev any, need any, acc any) any {
 				return alAnd(
 					(!(alEq(xaAirOptLicmOpClass(op), alSym("tc-load")))),
 					func() any {
-						return alOr(xaAirOptLicmNoVarsP(args), func() any { return xaAirOptLicmFreeOpP(op) })
+						return alAnd(
+							alOr(xaAirOptLicmNoVarsP(args), func() any { return xaAirOptLicmFreeOpP(op) }),
+							func() any {
+								return (!(alHas(want, dn)))
+							},
+						)
 					},
 				)
 			},
 		)
 		if (alTruthy(free) && (!(alHas(need, dn)))) {
-			return xaAirOptLicmKeep(alTail(selRev), need, acc)
+			return xaAirOptLicmKeep(alTail(selRev), need, acc, want)
 		} else {
 			return xaAirOptLicmKeep(
 				alTail(selRev),
 				xaAirOptLicmAddFactUses(xaAirInstFacts(ins), xaAirOptLicmAddUses(args, need)),
 				alCons(ins, acc),
+				want,
 			)
 		}
-	}
-}
-
-// Name set of the destinations of a list of instructions.
-func xaAirOptLicmDstSet(insts any, m any) any {
-	if (insts == nil) {
-		return m
-	} else {
-		return xaAirOptLicmDstSet(alTail(insts), alPut(m, nth(0, alHead(xaAirInstDsts(alHead(insts)))), true))
 	}
 }
 
@@ -1145,19 +1280,6 @@ func xaAirOptLicmDropBlks(bids any, bm any, hs any) any {
 	}
 }
 
-// Points the def-block entries of hoisted destinations at the preheader.
-func xaAirOptLicmMoveDefs(kept any, pre any, dm any) any {
-	if (kept == nil) {
-		return dm
-	} else {
-		return xaAirOptLicmMoveDefs(
-			alTail(kept),
-			pre,
-			alPut(dm, nth(0, alHead(xaAirInstDsts(alHead(kept)))), pre),
-		)
-	}
-}
-
 // Appends a list to the elements of a vector, returning a new vector.
 func xaAirOptLicmVecAppend(v any, i int64, n int64, tail any, acc any) any {
 	if (i >= n) {
@@ -1167,7 +1289,8 @@ func xaAirOptLicmVecAppend(v any, i int64, n int64, tail any, acc any) any {
 	}
 }
 
-// Loop analysis for header `h`: `(bids pre ps sp mem bar)` with pre = preheader id, 'entry or nil (not transformable).
+// Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
+// (not transformable, including loops with a region barrier).
 func xaAirOptLicmLoopInfo(h any, hm any, predsM any, rn any, rpo any, bm any, blocks any, blkidx any, valtbl any) any {
 	body := xaAirOptLicmBodyWl(alGet(hm, h), alPut(map[any]any{}, h, true), predsM, rn)
 	bids := xaAirOptLicmBodyOrder(rpo, body, nil)
@@ -1186,7 +1309,7 @@ func xaAirOptLicmLoopInfo(h any, hm any, predsM any, rn any, rpo any, bm any, bl
 			return nil
 		}
 	}()
-	sum := xaAirOptLicmSummary(bids, bm, blocks, []any{nil, nil, nil})
+	sum := xaAirOptLicmSummary(bids, bm, blocks, []any{nil, nil, nil, nil, nil})
 	hblk := alVecRef(blocks, h)
 	hname := xaAirBlkName(hblk)
 	latchArgs := xaAirOptLicmEdgeArgs(alGet(hm, h), blocks, hname, nil)
@@ -1213,6 +1336,8 @@ func xaAirOptLicmLoopInfo(h any, hm any, predsM any, rn any, rpo any, bm any, bl
 		ps,
 		nth(0, sum),
 		nth(1, sum),
+		nth(3, sum),
+		nth(4, sum),
 	}
 }
 
@@ -1226,7 +1351,7 @@ func xaAirOptLicmPreJumpP(pre any, blocks any) any {
 	}
 }
 
-// Processes one loop. State `gs` is (vec bm overrides entry-hoisted count); returns the updated state.
+// Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
 func xaAirOptLicmOne(h any, hm any, predsM any, rn any, rpo any, blocks any, blkidx any, valtbl any, gs any) any {
 	bm := alVecRef(gs, 0)
 	dm := alVecRef(gs, 1)
@@ -1244,25 +1369,99 @@ func xaAirOptLicmOne(h any, hm any, predsM any, rn any, rpo any, blocks any, blk
 			nth(4, li),
 			nth(5, li),
 			xaAirOptLicmPreJumpP(pre, blocks),
+			alVecRef(gs, 4),
+			blkidx,
+			nth(6, li),
+			nth(7, li),
 		)
-		st := xaAirOptLicmSelBlks(nth(1, li), h, bm, blocks, cx, []any{nil, map[any]any{}})
-		kept := xaAirOptLicmKeep(nth(0, st), map[any]any{}, nil)
+		st := xaAirOptLicmSelBlks(
+			nth(1, li),
+			h,
+			bm,
+			blocks,
+			cx,
+			[]any{nil, map[any]any{}, map[any]any{}, map[any]any{}},
+		)
+		kept := xaAirOptLicmKeep(nth(0, st), map[any]any{}, nil, nth(2, st))
 		if (kept == nil) {
 			return gs
 		} else {
-			hs := xaAirOptLicmDstSet(kept, map[any]any{})
-			bm1 := xaAirOptLicmDropBlks(nth(1, li), bm, hs)
-			cnt := alWrap((alVecRef(gs, 3) + xaListLen(kept)))
-			if alEq(pre, alSym("entry")) {
-				return []any{bm1, dm, kept, cnt}
-			} else {
-				pv := alGet(bm1, pre)
-				return []any{
-					alPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0, alLen(pv), kept, nil)),
-					xaAirOptLicmMoveDefs(kept, pre, dm),
-					alVecRef(gs, 2),
-					cnt,
-				}
+			dd := xaAirOptLicmDedupe(kept, map[any]any{}, map[any]any{}, map[any]any{}, nil)
+			return xaAirOptLicmCommit(
+				pre,
+				nth(1, li),
+				dd,
+				xaAirOptLicmOptional(nth(0, dd), nth(2, st), nth(3, st)),
+				bm,
+				cx,
+				gs,
+			)
+		}
+	}
+}
+
+// Names of the optional moves of a deduplicated kept list: the new-kind length loads (`late`) and the wanted `f64`
+// constants (`want`) that no other kept instruction reads (after merging, so a constant whose duplicate is read is
+// not optional), i.e. those the original cost model would have left in the loop.
+func xaAirOptLicmOptional(kept any, want any, late any) any {
+	need := xaAirOptLicmNeedSet(kept, map[any]any{})
+	return xaAirOptLicmOptionalLoop(
+		mapKeys(want),
+		need,
+		func() any { if (alLen(late) == 0) { return map[any]any{} }; return xaAirOptLicmNameSet(mapKeys(late), map[any]any{}) }(),
+	)
+}
+
+// Adds every wanted constant not in `need` to the optional set.
+func xaAirOptLicmOptionalLoop(ws any, need any, opt any) any {
+	if (ws == nil) {
+		return opt
+	} else if alHas(need, alHead(ws)) {
+		return xaAirOptLicmOptionalLoop(alTail(ws), need, opt)
+	} else {
+		return xaAirOptLicmOptionalLoop(alTail(ws), need, alPut(opt, alHead(ws), true))
+	}
+}
+
+// Names read (as operands or `len-of` facts) by the instructions of a list.
+func xaAirOptLicmNeedSet(insts any, need any) any {
+	if (insts == nil) {
+		return need
+	} else {
+		return xaAirOptLicmNeedSet(
+			alTail(insts),
+			xaAirOptLicmAddFactUses(
+				xaAirInstFacts(alHead(insts)),
+				xaAirOptLicmAddUses(xaAirInstArgs(alHead(insts)), need),
+			),
+		)
+	}
+}
+
+// Applies one loop's budgeted hoist (xa-air-opt-licm-budget over the merged list `dd` of xa-air-opt-licm-dedupe,
+// with the optional names `opt`): drops the moved instructions and their merged duplicates from the body, appends
+// the moved ones to the preheader (or records them for the new entry preheader), points their def-block overrides at
+// it and records the merges.
+func xaAirOptLicmCommit(pre any, bids any, dd any, opt any, bm any, cx any, gs any) any {
+	groups := nth(2, dd)
+	us := xaAirOptLicmBudget(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx)
+	if (us == nil) {
+		return gs
+	} else {
+		names := xaAirOptLicmDstNames(us, groups, nil)
+		bm1 := xaAirOptLicmDropBlks(bids, bm, xaAirOptLicmNameSet(names, map[any]any{}))
+		merged := xaAirOptLicmMergeKept(us, groups, alVecRef(gs, 4))
+		cnt := alWrap((alVecRef(gs, 3) + xaListLen(names)))
+		if alEq(pre, alSym("entry")) {
+			return []any{bm1, alVecRef(gs, 1), us, cnt, merged}
+		} else {
+			pv := alGet(bm1, pre)
+			return []any{
+				alPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0, alLen(pv), us, nil)),
+				xaAirOptLicmMoveNames(names, pre, alVecRef(gs, 1)),
+				alVecRef(gs, 2),
+				cnt,
+				merged,
 			}
 		}
 	}
@@ -1410,14 +1609,19 @@ func xaAirOptLicmRun(fn any, blocks any, blkidx any, valtbl any) any {
 			blocks,
 			blkidx,
 			valtbl,
-			[]any{xaAirOptLicmBmInit(blocks, 0, nb, map[any]any{}), map[any]any{}, nil, 0},
+			[]any{xaAirOptLicmBmInit(blocks, 0, nb, map[any]any{}), map[any]any{}, nil, 0, map[any]any{}},
 		)
 		if (alVecRef(gs, 3) == 0) {
 			return fn
 		} else {
 			blks := xaAirOptLicmBlksFromBm(blocks, 0, nb, alVecRef(gs, 0), nil)
 			blks2 := func() any { if (alVecRef(gs, 2) == nil) { return blks }; return xaAirOptLicmEntryPre(blks, alVecRef(gs, 2), blkidx, valtbl) }()
-			return xaAirOptRebuildFn(fn, xaAirListToVec(blks2))
+			bv := xaAirListToVec(blks2)
+			merged := alVecRef(gs, 4)
+			return xaAirOptRebuildFn(
+				fn,
+				func() any { if (alLen(merged) == 0) { return bv }; return xaAirOptApplySubstBlks(bv, 0, alLen(bv), merged, nil) }(),
+			)
 		}
 	}
 }
@@ -1468,6 +1672,743 @@ func xaAirOptLicmFns(fns any, acc any) any {
 		return reverse(acc)
 	} else {
 		return xaAirOptLicmFns(alTail(fns), alCons(xaAirOptLicmFn(alHead(fns)), acc))
+	}
+}
+
+// Merge key of a hoisted instruction: opcode, preheader operands (GVN fragments, xa-air-opt-gvn-arith-key), result
+// type, facts and attributes; nil (never merged) when an operand is neither a variable nor a plain immediate.
+func xaAirOptLicmDdKey(ins any) any {
+	k := xaAirOptGvnArithKey(xaAirInstArgs(ins), alCat(xaAirOptLicmOpstr(xaAirInstOp(ins)), "|"))
+	ty := nth(1, alHead(xaAirInstDsts(ins)))
+	facts := xaAirInstFacts(ins)
+	attrs := xaAirInstAttrs(ins)
+	if (k == nil) {
+		return nil
+	} else {
+		return alCat(k, "|", func() any { if stringp(ty) { return ty }; return formatSexp(ty) }(), "|", func() any { if (facts == nil) { return "" }; return formatSexp(facts) }(), "|", func() any { if (attrs == nil) { return "" }; return formatSexp(attrs) }())
+	}
+}
+
+// Merges identical instructions of the kept list in order (operands first rewritten through the merges so far):
+// returns `(unique subst groups)`, where `subst` maps each merged duplicate to `(var first-copy)` and `groups` maps a
+// first copy to its duplicates. Both copies compute the same invariant value in the same preheader.
+func xaAirOptLicmDedupe(kept any, seen any, subst any, groups any, acc any) any {
+	if (kept == nil) {
+		return []any{reverse(acc), subst, groups}
+	} else {
+		ins := func() any { if (alLen(subst) == 0) { return alHead(kept) }; return xaAirOptSubstInst(alHead(kept), subst) }()
+		dn := nth(0, alHead(xaAirInstDsts(ins)))
+		key := xaAirOptLicmDdKey(ins)
+		first := func() any { if (key == nil) { return nil }; return alGet(seen, key) }()
+		if (first == nil) {
+			return xaAirOptLicmDedupe(
+				alTail(kept),
+				func() any { if (key == nil) { return seen }; return alPut(seen, key, dn) }(),
+				subst,
+				groups,
+				alCons(ins, acc),
+			)
+		} else {
+			return xaAirOptLicmDedupe(
+				alTail(kept),
+				seen,
+				alPut(subst, dn, []any{alSym("var"), first}),
+				alPut(groups, first, alCons(dn, alGet(groups, first))),
+				acc,
+			)
+		}
+	}
+}
+
+// Destination names of the moved instructions `us` followed by their merged duplicates (from `groups`).
+func xaAirOptLicmDstNames(us any, groups any, acc any) any {
+	if (us == nil) {
+		return acc
+	} else {
+		dn := nth(0, alHead(xaAirInstDsts(alHead(us))))
+		return xaAirOptLicmDstNames(alTail(us), groups, alCons(dn, xaAppendFast(alGet(groups, dn), acc)))
+	}
+}
+
+// Name set of a list of names.
+func xaAirOptLicmNameSet(names any, m any) any {
+	if (names == nil) {
+		return m
+	} else {
+		return xaAirOptLicmNameSet(alTail(names), alPut(m, alHead(names), true))
+	}
+}
+
+// Points the def-block overrides of every name at the preheader `pre`.
+func xaAirOptLicmMoveNames(names any, pre any, dm any) any {
+	if (names == nil) {
+		return dm
+	} else {
+		return xaAirOptLicmMoveNames(alTail(names), pre, alPut(dm, alHead(names), pre))
+	}
+}
+
+// Adds the duplicates of every moved instruction of `us` to the function-wide merge map (duplicate -> `(var copy)`).
+func xaAirOptLicmMergeKept(us any, groups any, merged any) any {
+	if (us == nil) {
+		return merged
+	} else {
+		dn := nth(0, alHead(xaAirInstDsts(alHead(us))))
+		return xaAirOptLicmMergeKept(alTail(us), groups, xaAirOptLicmMergeDups(alGet(groups, dn), dn, merged))
+	}
+}
+
+// Maps each duplicate name to `(var dn)`.
+func xaAirOptLicmMergeDups(dups any, dn any, merged any) any {
+	if (dups == nil) {
+		return merged
+	} else {
+		return xaAirOptLicmMergeDups(alTail(dups), dn, alPut(merged, alHead(dups), []any{alSym("var"), dn}))
+	}
+}
+
+// Peak live-value caps of a loop for optional moves: x86-64 keeps hot-loop values in its 8 caller-saved GPRs (the
+// 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
+// themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
+func xaAirOptLicmGpCap() int64 {
+	return 8
+}
+
+// FP register cap (see xa-air-opt-licm-gp-cap).
+func xaAirOptLicmFpCap() int64 {
+	return 8
+}
+
+// Register class of a value type: 'fp for floats and SIMD vectors, nil for `b1` (flags) and unknown types, 'gp else.
+func xaAirOptLicmRclass(ty any) any {
+	if pairp(ty) {
+		return alSym("fp")
+	} else if (!stringp(ty)) {
+		return nil
+	} else if (alEqual(ty, "f64") || alEqual(ty, "f32")) {
+		return alSym("fp")
+	} else if alEqual(ty, "b1") {
+		return nil
+	} else {
+		return alSym("gp")
+	}
+}
+
+// Variable names read by terminator operands: the condition and every edge argument (a worklist, so edge argument
+// lists are scanned without recursion).
+func xaAirOptLicmTermVars(args any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		a := alHead(args)
+		if alTruthy(xaAirOptLicmVarP(a)) {
+			return xaAirOptLicmTermVars(alTail(args), alCons(nth(1, a), acc))
+		} else if (pairp(a) && alEq(alHead(a), alSym("blk-ref"))) {
+			return xaAirOptLicmTermVars(xaAppendFast(nth(2, a), alTail(args)), acc)
+		} else if (pairp(a) &&
+			alEq(alHead(a), alSym("sw-arm")) &&
+			pairp(nth(2, a)) &&
+			alEq(alHead(nth(2, a)), alSym("blk-ref"))) {
+			return xaAirOptLicmTermVars(xaAppendFast(nth(2, nth(2, a)), alTail(args)), acc)
+		} else {
+			return xaAirOptLicmTermVars(alTail(args), acc)
+		}
+	}
+}
+
+// True when an instruction moves out of the loop (its single destination is in the hoisted set `hs`).
+func xaAirOptLicmMovedP(ins any, hs any) any {
+	dsts := xaAirInstDsts(ins)
+	return (pairp(dsts) && (alTail(dsts) == nil) && alHas(hs, nth(0, alHead(dsts))))
+}
+
+// Names of a destination or parameter list.
+func xaAirOptLicmDstList(dsts any, acc any) any {
+	if (dsts == nil) {
+		return acc
+	} else {
+		return xaAirOptLicmDstList(alTail(dsts), alCons(nth(0, alHead(dsts)), acc))
+	}
+}
+
+// Forward scan of a block's staying instructions: names read before any definition in the block are added to
+// `uses` (resolved through the merge map `msub`), destinations to `defs`. Returns `(uses defs)`.
+func xaAirOptLicmLvInsts(insts any, i int64, n int64, hs any, msub any, uses any, defs any) any {
+	if (i >= n) {
+		return []any{uses, defs}
+	} else {
+		ins := alVecRef(insts, i)
+		if alTruthy(xaAirOptLicmMovedP(ins, hs)) {
+			return xaAirOptLicmLvInsts(insts, alWrap((i + 1)), n, hs, msub, uses, defs)
+		} else {
+			return xaAirOptLicmLvInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				hs,
+				msub,
+				xaAirOptLicmLvAddUses(xaAirOptLicmTermVars(xaAirInstArgs(ins), nil), msub, uses, defs),
+				xaAirOptLicmNameSet(xaAirOptLicmDstList(xaAirInstDsts(ins), nil), defs),
+			)
+		}
+	}
+}
+
+// Adds the names of `vs` (resolved through `msub`) that `defs` does not define to `uses`.
+func xaAirOptLicmLvAddUses(vs any, msub any, uses any, defs any) any {
+	if (vs == nil) {
+		return uses
+	} else {
+		v := xaAirOptLicmResolve(alHead(vs), msub, 0)
+		return xaAirOptLicmLvAddUses(
+			alTail(vs),
+			msub,
+			func() any { if alHas(defs, v) { return uses }; return alPut(uses, v, true) }(),
+			defs,
+		)
+	}
+}
+
+// Liveness summary `(vec uses defs succs exits)` of block `b` with the instructions of `hs` moved out: the names it
+// reads before defining them, its parameters and staying destinations, and its successor ids inside and outside the
+// loop `body`.
+func xaAirOptLicmLvBlk(b any, bm any, blocks any, blkidx any, body any, hs any, msub any) any {
+	blk := alVecRef(blocks, b)
+	insts := alGet(bm, b)
+	term := xaAirBlkTerm(blk)
+	r := xaAirOptLicmLvInsts(
+		insts,
+		0,
+		alLen(insts),
+		hs,
+		msub,
+		map[any]any{},
+		xaAirOptLicmNameSet(xaAirOptLicmDstList(xaAirBlkParams(blk), nil), map[any]any{}),
+	)
+	uses := xaAirOptLicmLvAddUses(
+		func() any { if (term == nil) { return nil }; return xaAirOptLicmTermVars(xaAirTermArgs(term), nil) }(),
+		msub,
+		nth(0, r),
+		nth(1, r),
+	)
+	ss := xaAirOptBlkSuccsOpt(blk, blkidx, nil)
+	return []any{
+		uses,
+		nth(1, r),
+		xaAirOptLicmLvSplit(ss, body, true, nil),
+		xaAirOptLicmLvSplit(ss, body, nil, nil),
+	}
+}
+
+// Successor ids inside (`in-p`) or outside the loop body.
+func xaAirOptLicmLvSplit(ss any, body any, inP any, acc any) any {
+	if (ss == nil) {
+		return acc
+	} else if alEq(alHas(body, alHead(ss)), inP) {
+		return xaAirOptLicmLvSplit(alTail(ss), body, inP, alCons(alHead(ss), acc))
+	} else {
+		return xaAirOptLicmLvSplit(alTail(ss), body, inP, acc)
+	}
+}
+
+// Liveness summaries of the body blocks `bids` (map id -> summary), plus the exit blocks' read-before-definition
+// sets under 'exit keys (map id -> uses), one level of the code after the loop.
+func xaAirOptLicmLvSums(bids any, bm any, blocks any, blkidx any, body any, hs any, msub any, sums any) any {
+	if (bids == nil) {
+		return sums
+	} else {
+		s := xaAirOptLicmLvBlk(alHead(bids), bm, blocks, blkidx, body, hs, msub)
+		return xaAirOptLicmLvSums(
+			alTail(bids),
+			bm,
+			blocks,
+			blkidx,
+			body,
+			hs,
+			msub,
+			xaAirOptLicmLvExits(
+				alVecRef(s, 3),
+				bm,
+				blocks,
+				blkidx,
+				body,
+				msub,
+				alPut(sums, alHead(bids), s),
+			),
+		)
+	}
+}
+
+// Records the read-before-definition set of every exit block not yet summarized (negative key -1 - id).
+func xaAirOptLicmLvExits(es any, bm any, blocks any, blkidx any, body any, msub any, sums any) any {
+	if (es == nil) {
+		return sums
+	} else if alHas(sums, alWrap((-1 - alHead(es)))) {
+		return xaAirOptLicmLvExits(alTail(es), bm, blocks, blkidx, body, msub, sums)
+	} else {
+		return xaAirOptLicmLvExits(
+			alTail(es),
+			bm,
+			blocks,
+			blkidx,
+			body,
+			msub,
+			alPut(sums, alWrap((-1 - alHead(es))), alVecRef(xaAirOptLicmLvBlk(alHead(es), bm, blocks, blkidx, body, map[any]any{}, msub), 0)),
+		)
+	}
+}
+
+// Adds every key of `src` to the set `dst` unless `minus` holds it.
+func xaAirOptLicmLvUnion(ks any, src any, minus any, dst any) any {
+	if (ks == nil) {
+		return dst
+	} else if (alHas(minus, alHead(ks)) || alHas(dst, alHead(ks))) {
+		return xaAirOptLicmLvUnion(alTail(ks), src, minus, dst)
+	} else {
+		return xaAirOptLicmLvUnion(alTail(ks), src, minus, alPut(dst, alHead(ks), true))
+	}
+}
+
+// Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks.
+func xaAirOptLicmLvOut(succs any, exits any, sums any, lin any, acc any) any {
+	if (!(succs == nil)) {
+		li := alGet(lin, alHead(succs))
+		return xaAirOptLicmLvOut(
+			alTail(succs),
+			exits,
+			sums,
+			lin,
+			func() any { if (li == nil) { return acc }; return xaAirOptLicmLvUnion(mapKeys(li), li, map[any]any{}, acc) }(),
+		)
+	} else if (!(exits == nil)) {
+		eu := alGet(sums, alWrap((-1 - alHead(exits))))
+		return xaAirOptLicmLvOut(
+			nil,
+			alTail(exits),
+			sums,
+			lin,
+			func() any { if (eu == nil) { return acc }; return xaAirOptLicmLvUnion(mapKeys(eu), eu, map[any]any{}, acc) }(),
+		)
+	} else {
+		return acc
+	}
+}
+
+// One backward pass over the body (`rbids`, reverse RPO): live-in = uses + (live-out - defs). Returns
+// `(lin changed)`; sets only grow, so a size change is a change.
+func xaAirOptLicmLvPass(rbids any, sums any, lin any, chg any) any {
+	if (rbids == nil) {
+		return []any{lin, chg}
+	} else {
+		b := alHead(rbids)
+		s := alGet(sums, b)
+		old := alGet(lin, b)
+		out := xaAirOptLicmLvOut(alVecRef(s, 2), alVecRef(s, 3), sums, lin, map[any]any{})
+		li := xaAirOptLicmLvUnion(
+			mapKeys(out),
+			out,
+			alVecRef(s, 1),
+			xaAirOptLicmLvUnion(mapKeys(alVecRef(s, 0)), alVecRef(s, 0), map[any]any{}, map[any]any{}),
+		)
+		grew := ((old == nil) || (!(alLen(li) == alLen(old))))
+		return xaAirOptLicmLvPass(
+			alTail(rbids),
+			sums,
+			alPut(lin, b, li),
+			alOr(chg, func() any { return grew }),
+		)
+	}
+}
+
+// Iterates xa-air-opt-licm-lv-pass to a fixpoint (at most 24 passes).
+func xaAirOptLicmLvFix(rbids any, sums any, lin any, k int64) any {
+	r := xaAirOptLicmLvPass(rbids, sums, lin, nil)
+	if ((!(alTruthy(nth(1, r)))) || (k >= 24)) {
+		return nth(0, r)
+	} else {
+		return xaAirOptLicmLvFix(rbids, sums, nth(0, r), alWrap((k + 1)))
+	}
+}
+
+// Pressure counters `(vec live gp fp gpk fpk)` after making the names `vs` (resolved through `msub`) live.
+func xaAirOptLicmPkAdd(vs any, msub any, valtbl any, pk any) any {
+	if (vs == nil) {
+		return pk
+	} else {
+		v := xaAirOptLicmResolve(alHead(vs), msub, 0)
+		return xaAirOptLicmPkAdd(
+			alTail(vs),
+			msub,
+			valtbl,
+			func() any {
+				if alHas(alVecRef(pk, 0), v) {
+					return pk
+				} else {
+					c := xaAirOptLicmRclass(xaAirOptLicmTypeOf(v, valtbl))
+					return []any{
+						alPut(alVecRef(pk, 0), v, true),
+						func() any { if alEq(c, alSym("gp")) { return alWrap((alVecRef(pk, 1) + 1)) }; return alVecRef(pk, 1) }(),
+						func() any { if alEq(c, alSym("fp")) { return alWrap((alVecRef(pk, 2) + 1)) }; return alVecRef(pk, 2) }(),
+						alVecRef(pk, 3),
+						alVecRef(pk, 4),
+					}
+				}
+			}(),
+		)
+	}
+}
+
+// Pressure counters after killing the destinations `ds` (not live above their definition).
+func xaAirOptLicmPkKill(ds any, valtbl any, pk any) any {
+	if (ds == nil) {
+		return pk
+	} else {
+		return xaAirOptLicmPkKill(
+			alTail(ds),
+			valtbl,
+			func() any {
+				if (!(alHas(alVecRef(pk, 0), alHead(ds)))) {
+					return pk
+				} else {
+					c := xaAirOptLicmRclass(xaAirOptLicmTypeOf(alHead(ds), valtbl))
+					return []any{
+						alDel(alVecRef(pk, 0), alHead(ds)),
+						func() any { if alEq(c, alSym("gp")) { return alWrap((alVecRef(pk, 1) - 1)) }; return alVecRef(pk, 1) }(),
+						func() any { if alEq(c, alSym("fp")) { return alWrap((alVecRef(pk, 2) - 1)) }; return alVecRef(pk, 2) }(),
+						alVecRef(pk, 3),
+						alVecRef(pk, 4),
+					}
+				}
+			}(),
+		)
+	}
+}
+
+// Records the current counts in the peaks.
+func xaAirOptLicmPkMark(pk any) any {
+	return []any{
+		alVecRef(pk, 0),
+		alVecRef(pk, 1),
+		alVecRef(pk, 2),
+		func() any { if (alVecRef(pk, 1) > alVecRef(pk, 3)) { return alVecRef(pk, 1) }; return alVecRef(pk, 3) }(),
+		func() any { if (alVecRef(pk, 2) > alVecRef(pk, 4)) { return alVecRef(pk, 2) }; return alVecRef(pk, 4) }(),
+	}
+}
+
+// Backward walk over a block's staying instructions from index `i`, measuring the live counts above each one.
+func xaAirOptLicmPkBack(insts any, i int64, hs any, msub any, valtbl any, pk any) any {
+	if (i < 0) {
+		return pk
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirOptLicmPkBack(
+			insts,
+			alWrap((i - 1)),
+			hs,
+			msub,
+			valtbl,
+			func() any {
+				if alTruthy(xaAirOptLicmMovedP(ins, hs)) {
+					return pk
+				} else {
+					return xaAirOptLicmPkMark(
+						xaAirOptLicmPkAdd(
+							xaAirOptLicmTermVars(xaAirInstArgs(ins), nil),
+							msub,
+							valtbl,
+							xaAirOptLicmPkKill(xaAirOptLicmDstList(xaAirInstDsts(ins), nil), valtbl, pk),
+						),
+					)
+				}
+			}(),
+		)
+	}
+}
+
+// Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
+func xaAirOptLicmPkBlks(bids any, bm any, blocks any, sums any, lin any, hs any, msub any, valtbl any, gpk int64, fpk int64) any {
+	if (bids == nil) {
+		return alCons(gpk, fpk)
+	} else {
+		b := alHead(bids)
+		blk := alVecRef(blocks, b)
+		if alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")) {
+			return xaAirOptLicmPkBlks(alTail(bids), bm, blocks, sums, lin, hs, msub, valtbl, gpk, fpk)
+		} else {
+			s := alGet(sums, b)
+			out := xaAirOptLicmLvOut(alVecRef(s, 2), alVecRef(s, 3), sums, lin, map[any]any{})
+			term := xaAirBlkTerm(blk)
+			pk0 := xaAirOptLicmPkMark(
+				xaAirOptLicmPkAdd(
+					mapKeys(out),
+					map[any]any{},
+					valtbl,
+					xaAirOptLicmPkAdd(
+						func() any { if (term == nil) { return nil }; return xaAirOptLicmTermVars(xaAirTermArgs(term), nil) }(),
+						msub,
+						valtbl,
+						[]any{map[any]any{}, 0, 0, 0, 0},
+					),
+				),
+			)
+			insts := alGet(bm, b)
+			pk := xaAirOptLicmPkBack(insts, alWrap((alLen(insts) - 1)), hs, msub, valtbl, pk0)
+			return xaAirOptLicmPkBlks(
+				alTail(bids),
+				bm,
+				blocks,
+				sums,
+				lin,
+				hs,
+				msub,
+				valtbl,
+				func() any { if (alVecRef(pk, 3) > gpk) { return alVecRef(pk, 3) }; return gpk }(),
+				func() any { if (alVecRef(pk, 4) > fpk) { return alVecRef(pk, 4) }; return fpk }(),
+			)
+		}
+	}
+}
+
+// Peak register pressure `(gp . fp)` of a loop whose instructions named in `hs` move out: a backward liveness
+// fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
+// number of simultaneously live GP and FP values at any point of a non-cold block.
+func xaAirOptLicmPressure(bids any, bm any, blocks any, blkidx any, body any, hs any, msub any, valtbl any) any {
+	sums := xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, msub, map[any]any{})
+	lin := xaAirOptLicmLvFix(reverse(bids), sums, map[any]any{}, 0)
+	return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0, 0)
+}
+
+// Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
+// of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
+func xaAirOptLicmVictims(rev any, i int64, cls any, want int64, opt any, need any, valtbl any, acc any) any {
+	if ((rev == nil) || (want <= 0)) {
+		return acc
+	} else {
+		dn := nth(0, alHead(xaAirInstDsts(alHead(rev))))
+		hit := (alHas(opt, dn) &&
+			alHas(need, dn) &&
+			alEq(xaAirOptLicmRclass(xaAirOptLicmTypeOf(dn, valtbl)), cls))
+		return xaAirOptLicmVictims(
+			alTail(rev),
+			alWrap((i - 1)),
+			cls,
+			func() any { if alTruthy(hit) { return alWrap((want - 1)) }; return want }(),
+			opt,
+			need,
+			valtbl,
+			func() any { if alTruthy(hit) { return alPut(acc, i, true) }; return acc }(),
+		)
+	}
+}
+
+// True when an instruction reads a name of the set `dropped`.
+func xaAirOptLicmReadsP(args any, dropped any) any {
+	if (args == nil) {
+		return nil
+	} else if (alTruthy(xaAirOptLicmVarP(alHead(args))) && alHas(dropped, nth(1, alHead(args)))) {
+		return true
+	} else {
+		return xaAirOptLicmReadsP(alTail(args), dropped)
+	}
+}
+
+// True when a fact list carries a `(len-of vn)` naming a value in `dropped`.
+func xaAirOptLicmFactsReadP(facts any, dropped any) any {
+	if (facts == nil) {
+		return nil
+	} else if (pairp(alHead(facts)) &&
+		alEqual(alHead(alHead(facts)), "len-of") &&
+		pairp(alTail(alHead(facts))) &&
+		alHas(dropped, nth(1, alHead(facts)))) {
+		return true
+	} else {
+		return xaAirOptLicmFactsReadP(alTail(facts), dropped)
+	}
+}
+
+// True when an instruction names a value in `dropped` as an operand or through a `len-of` fact: a moved
+// instruction must never name a value that stays in the loop, which would not dominate it.
+func xaAirOptLicmUsesDroppedP(ins any, dropped any) any {
+	return alOr(
+		xaAirOptLicmReadsP(xaAirInstArgs(ins), dropped),
+		func() any {
+			return xaAirOptLicmFactsReadP(xaAirInstFacts(ins), dropped)
+		},
+	)
+}
+
+// The moved list without the instructions whose index is in `idx` and every later instruction that reads a dropped
+// value (an instruction can move only with all its moved operands).
+func xaAirOptLicmDropIdx(us any, i int64, idx any, dropped any, acc any) any {
+	if (us == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(us)
+		drop := alOr(alHas(idx, i), func() any { return xaAirOptLicmUsesDroppedP(ins, dropped) })
+		return xaAirOptLicmDropIdx(
+			alTail(us),
+			alWrap((i + 1)),
+			idx,
+			func() any { if alTruthy(drop) { return alPut(dropped, nth(0, alHead(xaAirInstDsts(ins))), true) }; return dropped }(),
+			func() any { if alTruthy(drop) { return acc }; return alCons(ins, acc) }(),
+		)
+	}
+}
+
+// Register-pressure budget over the merged hoist list `us`: the loop's peak GP and FP pressure with `us` and its
+// duplicates moved out (xa-air-opt-licm-pressure) is compared with the caps, and for each register over a cap the
+// latest optional move (`opt`: a new-kind length load or a constant moved on its own) of that class whose value the
+// loop reads stays in the loop instead (each one moved back frees a register around the whole cycle), together with
+// every later move reading it. The other moves always happen: an invariant chain moved out saves its work on every
+// iteration even when its result is spilled (one reload per use). Loops over the size bound
+// (xa-air-opt-licm-small-p) drop every optional move without measuring: their pressure is high and one saved load
+// is little next to their body. Returns the instructions to move, in order.
+func xaAirOptLicmBudget(us any, groups any, subst any, opt any, bids any, bm any, cx any) any {
+	if ((us == nil) || (alLen(opt) == 0)) {
+		return us
+	} else if (!(alTruthy(xaAirOptLicmSmallP(bids, bm, 0, 0)))) {
+		return xaAirOptLicmDropOpt(us, opt, map[any]any{}, nil)
+	} else {
+		return xaAirOptLicmBudgetMeasure(us, groups, subst, opt, bids, bm, cx)
+	}
+}
+
+// True for a loop of at most 32 blocks and 320 instructions, the size the pressure liveness is computed for.
+func xaAirOptLicmSmallP(bids any, bm any, nb int64, ni int64) any {
+	if ((nb > 32) || (ni > 320)) {
+		return nil
+	} else if (bids == nil) {
+		return true
+	} else {
+		return xaAirOptLicmSmallP(
+			alTail(bids),
+			bm,
+			alWrap((nb + 1)),
+			alWrap((ni + alLen(alGet(bm, alHead(bids))))),
+		)
+	}
+}
+
+// The moved list without its optional instructions and every later instruction reading a dropped value.
+func xaAirOptLicmDropOpt(us any, opt any, dropped any, acc any) any {
+	if (us == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(us)
+		dn := nth(0, alHead(xaAirInstDsts(ins)))
+		drop := alOr(alHas(opt, dn), func() any { return xaAirOptLicmUsesDroppedP(ins, dropped) })
+		return xaAirOptLicmDropOpt(
+			alTail(us),
+			opt,
+			func() any { if alTruthy(drop) { return alPut(dropped, dn, true) }; return dropped }(),
+			func() any { if alTruthy(drop) { return acc }; return alCons(ins, acc) }(),
+		)
+	}
+}
+
+// Measuring half of xa-air-opt-licm-budget for a small loop.
+func xaAirOptLicmBudgetMeasure(us any, groups any, subst any, opt any, bids any, bm any, cx any) any {
+	valtbl := alVecRef(cx, 3)
+	msub := xaAirOptLicmMergeSubst(subst, alVecRef(cx, 8))
+	hs := xaAirOptLicmNameSet(xaAirOptLicmDstNames(us, groups, nil), map[any]any{})
+	pk := xaAirOptLicmPressure(
+		bids,
+		bm,
+		alVecRef(cx, 4),
+		alVecRef(cx, 9),
+		alVecRef(cx, 0),
+		hs,
+		msub,
+		valtbl,
+	)
+	gpx := alWrap((alHead(pk) - xaAirOptLicmGpCap()))
+	fpx := alWrap((alTail(pk) - xaAirOptLicmFpCap()))
+	if ((gpx <= 0) && (fpx <= 0)) {
+		return us
+	} else {
+		need := xaAirOptLicmLoopReads(bids, bm, hs, msub, alVecRef(cx, 4), map[any]any{})
+		rev := reverse(us)
+		top := alWrap((xaListLen(us) - 1))
+		vi := xaAirOptLicmVictims(
+			rev,
+			top,
+			alSym("fp"),
+			fpx,
+			opt,
+			need,
+			valtbl,
+			xaAirOptLicmVictims(rev, top, alSym("gp"), gpx, opt, need, valtbl, map[any]any{}),
+		)
+		if (alLen(vi) == 0) {
+			return us
+		} else {
+			return xaAirOptLicmDropIdx(us, 0, vi, map[any]any{}, nil)
+		}
+	}
+}
+
+// Names read (resolved through `msub`) by the staying instructions and terminators of the non-cold body blocks.
+func xaAirOptLicmLoopReads(bids any, bm any, hs any, msub any, blocks any, acc any) any {
+	if (bids == nil) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, alHead(bids))
+		insts := alGet(bm, alHead(bids))
+		term := xaAirBlkTerm(blk)
+		return xaAirOptLicmLoopReads(
+			alTail(bids),
+			bm,
+			hs,
+			msub,
+			blocks,
+			func() any {
+				if alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")) {
+					return acc
+				} else {
+					return xaAirOptLicmLvAddUses(
+						func() any { if (term == nil) { return nil }; return xaAirOptLicmTermVars(xaAirTermArgs(term), nil) }(),
+						msub,
+						xaAirOptLicmReadsInsts(insts, 0, alLen(insts), hs, msub, acc),
+						map[any]any{},
+					)
+				}
+			}(),
+		)
+	}
+}
+
+// Adds the names read by a block's staying instructions to `acc`.
+func xaAirOptLicmReadsInsts(insts any, i int64, n int64, hs any, msub any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirOptLicmReadsInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			hs,
+			msub,
+			func() any { if alTruthy(xaAirOptLicmMovedP(ins, hs)) { return acc }; return xaAirOptLicmLvAddUses(xaAirOptLicmTermVars(xaAirInstArgs(ins), nil), msub, acc, map[any]any{}) }(),
+		)
+	}
+}
+
+// The merge map of this loop's duplicates (`subst`) layered over the function-wide one.
+func xaAirOptLicmMergeSubst(subst any, merged any) any {
+	if (alLen(subst) == 0) {
+		return merged
+	} else {
+		return xaAirOptLicmMergeSubstLoop(mapKeys(subst), subst, merged)
+	}
+}
+
+// Tail-recursive key loop backing xa-air-opt-licm-merge-subst.
+func xaAirOptLicmMergeSubstLoop(ks any, subst any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		return xaAirOptLicmMergeSubstLoop(alTail(ks), subst, alPut(m, alHead(ks), alGet(subst, alHead(ks))))
 	}
 }
 
@@ -1556,9 +2497,142 @@ func xaAirOptLicmStR2Src() any {
 	return alCat("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n", "    (attrs (effects trap div))\n", "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (q8 i8) (l.sdiv x8 (i 256)))\n", "      (= (q16 i16) (l.udiv x16 (i 65536)))\n", "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n", "      (= (q8n i8) (l.urem x8 (i -256)))\n", "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n", "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n", "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n", "    (attrs (effects div))\n", "    (block entry ((x val) (k i64) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (xb i64) (l.val.bits x))\n", "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n", "      (= (i2 i64) (l.add i y))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n", "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n", "    (attrs (effects read div))\n", "    (block entry ((p ptr) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n", "      (= (ln i64) (l.load (type i64) p (i 8)))\n", "      (= (c b1) (l.lt i ln))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n")
 }
 
+// Round-3 fixtures: `f64` constants moved on their own (and kept in loops with calls), merged duplicates, length
+// words of packed vectors and strings moved from body blocks (kept across hot calls and for non-length offsets), and
+// a register-pressure-bound loop whose optional length load stays.
+func xaAirOptLicmStR3Src() any {
+	return alCat("  (func licm_fc ((n i64) (x f64)) -> (f64)\n", "    (attrs (effects div))\n", "    (block entry ((n i64) (x f64))\n", "      (jump (hdr (i 0) x)))\n", "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n", "      (= (a1 f64) (l.fmul acc k1))\n", "      (= (c2 b1) (l.lt i (i 7)))\n", "      (br c2 two (lt a1)))\n", "    (block two ()\n", "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n", "      (= (a2 f64) (l.fadd a1 k2))\n", "      (jump (lt a2)))\n", "    (block lt ((a3 f64))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a3)))\n", "    (block done ()\n", "      (ret acc)))\n", "  (func licm_fc_call ((n i64) (v val) (x f64)) -> (f64)\n", "    (attrs (effects read alloc move hp trap div))\n", "    (block entry ((n i64) (v val) (x f64))\n", "      (jump (hdr (i 0) x)))\n", "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (kc f64) (l.bitcast (type f64) (i 4609434218613702656)))\n", "      (= (a1 f64) (l.fmul acc kc))\n", "      (= (r val) (call helper v))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a1)))\n", "    (block done ()\n", "      (ret acc)))\n", "  (func licm_len ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64)) -> (i64)\n", "    (attrs (effects read div))\n", "    (block entry ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64))\n", "      (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (lv i64) (l.load (type i64) v (i 3)))\n", "      (= (ls i64) (l.load (type i64) s (i 6)))\n", "      (= (dw i64) (l.load (type i64) w (i 11)))\n", "      (= (t1 i64) (l.add lv ls))\n", "      (= (t2 i64) (l.add t1 dw))\n", "      (= (a2 i64) (l.add acc t2))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a2)))\n", "    (block done ()\n", "      (ret acc)))\n", "  (func licm_len_call ((v val ((kind f64-vec))) (n i64)) -> (i64)\n", "    (attrs (effects read alloc move hp trap div))\n", "    (block entry ((v val ((kind f64-vec))) (n i64))\n", "      (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (lc i64) (l.load (type i64) v (i 3)))\n", "      (= (r val) (call helper v))\n", "      (= (a2 i64) (l.add acc lc))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a2)))\n", "    (block done ()\n", "      (ret acc)))\n", xaAirOptLicmStPressSrc())
+}
+
+// A loop carrying nine `i64` values next to an invariant vector: its optional length load would push the GP pressure
+// past the cap (xa-air-opt-licm-gp-cap), so it stays in the body.
+func xaAirOptLicmStPressSrc() any {
+	return alCat("  (func licm_press ((v val ((kind f64-vec))) (n i64)) -> (i64)\n", "    (attrs (effects read div))\n", "    (block entry ((v val ((kind f64-vec))) (n i64))\n", "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n", "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n", "      (= (cc b1) (l.lt i n))\n", "      (br cc body done))\n", "    (block body ()\n", "      (= (lp i64) (l.load (type i64) v (i 3)))\n", "      (= (b2 i64) (l.add b lp))\n", "      (= (c2 i64) (l.add c b))\n", "      (= (d2 i64) (l.add d c))\n", "      (= (e2 i64) (l.add e d))\n", "      (= (f2 i64) (l.add f e))\n", "      (= (g2 i64) (l.add g f))\n", "      (= (h2 i64) (l.add h g))\n", "      (= (j2 i64) (l.add j h))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n", "    (block done ()\n", "      (ret j)))\n")
+}
+
+// Round-3 checks over the transformed module `m`.
+func xaAirOptLicmStR3Checks(m any) any {
+	fc := xaAirOptLicmStFindFn(m, "licm_fc")
+	return []any{
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_fc", "k1", "entry"), "licm-fconst-hoisted"),
+		xaAirOptLicmStCheck(
+			((!(fc == nil)) && (xaAirOptLicmStDefBlk(fc, "k2") == nil)),
+			"licm-fconst-merged",
+		),
+		xaAirOptLicmStCheck(
+			xaAirOptLicmStAtP(m, "licm_fc_call", "kc", "body"),
+			"licm-fconst-call-stays",
+		),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "lv", "entry"), "licm-vlen-late"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "ls", "entry"), "licm-slen-late"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "dw", "body"), "licm-vdata-stays"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len", "t1", "entry"), "licm-vlen-user"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_len_call", "lc", "body"), "licm-vlen-hot-call"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_press", "lp", "body"), "licm-budget-keeps"),
+	}
+}
+
+// Round-4 fixtures (budget drops and `len-of` facts): a moved instruction whose only link to a length load the
+// budget leaves in the loop is a `(len-of ..)` fact, once under register pressure and once in a loop over the size
+// bound; and an `f64` constant whose merged duplicate a moved addition reads, under FP pressure.
+func xaAirOptLicmStR4Src() any {
+	return alCat("  (func licm_press_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n", "    (attrs (effects read div))\n", "    (block entry ((v val ((kind string))) (k i64) (n i64))\n", "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n", "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n", "      (= (cc b1) (l.lt i n))\n", "      (br cc body done))\n", "    (block body ()\n", "      (= (lp i64) (l.load (type i64) v (i 6)))\n", "      (= (y i64) (l.add k (i 7)) (facts (len-of lp)))\n", "      (= (b2 i64) (l.add b lp))\n", "      (= (c2 i64) (l.add c y))\n", "      (= (d2 i64) (l.add d c))\n", "      (= (e2 i64) (l.add e d))\n", "      (= (f2 i64) (l.add f e))\n", "      (= (g2 i64) (l.add g f))\n", "      (= (h2 i64) (l.add h g))\n", "      (= (j2 i64) (l.add j h))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n", "    (block done ()\n", "      (ret j)))\n", "  (func licm_big_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n", "    (attrs (effects read div))\n", "    (block entry ((v val ((kind string))) (k i64) (n i64))\n", "      (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n", "      (= (cc b1) (l.lt i n))\n", "      (br cc body done))\n", "    (block body ()\n", "      (= (lq i64) (l.load (type i64) v (i 6)))\n", "      (= (yq i64) (l.add k (i 7)) (facts (len-of lq)))\n", "      (= (a2 i64) (l.add acc yq))\n", "      (jump (c0)))\n", xaAirOptLicmStChain(0, 33, ""), "    (block c33 ()\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a2)))\n", "    (block done ()\n", "      (ret acc)))\n", xaAirOptLicmStFdupSrc())
+}
+
+// Blocks `c<k>` .. `c<n-1>` of a straight chain, each jumping to the next (so `c<n>` closes it).
+func xaAirOptLicmStChain(k int64, n int64, acc any) any {
+	if (k >= n) {
+		return acc
+	} else {
+		return xaAirOptLicmStChain(
+			alWrap((k + 1)),
+			n,
+			alCat(acc, "    (block c", alStr(k), " ()\n      (jump (c", alStr(alWrap((k + 1))), ")))\n"),
+		)
+	}
+}
+
+// Nine `f64` values carried around a loop that reads a constant twice: once by itself, once through an invariant
+// addition; the merged constant is read by a moved instruction, so it is not an optional move.
+func xaAirOptLicmStFdupSrc() any {
+	return alCat("  (func licm_fdup ((x f64) (n i64)) -> (f64)\n", "    (attrs (effects div))\n", "    (block entry ((x f64) (n i64))\n", "      (jump (hdr (i 0) x x x x x x x x x)))\n", "    (block hdr ((i i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64) (p8 f64))\n", "      (attrs loop-header)\n", "      (= (cc b1) (l.lt i n))\n", "      (br cc body done))\n", "    (block body ()\n", "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n", "      (= (q0 f64) (l.fmul p0 k1))\n", "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n", "      (= (fa f64) (l.fadd x k2))\n", "      (= (q1 f64) (l.fadd p1 fa))\n", "      (= (q2 f64) (l.fadd p2 p1))\n", "      (= (q3 f64) (l.fadd p3 p2))\n", "      (= (q4 f64) (l.fadd p4 p3))\n", "      (= (q5 f64) (l.fadd p5 p4))\n", "      (= (q6 f64) (l.fadd p6 p5))\n", "      (= (q7 f64) (l.fadd p7 p6))\n", "      (= (q8 f64) (l.fadd p8 p7))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 q0 q1 q2 q3 q4 q5 q6 q7 q8)))\n", "    (block done ()\n", "      (ret p8)))\n")
+}
+
+// Round-4 checks over the transformed module `m`.
+func xaAirOptLicmStR4Checks(m any) any {
+	return []any{
+		xaAirOptLicmStCheck(
+			xaAirOptLicmStAtP(m, "licm_press_lenof", "lp", "body"),
+			"licm-press-lenof-victim",
+		),
+		xaAirOptLicmStCheck(
+			xaAirOptLicmStAtP(m, "licm_press_lenof", "y", "body"),
+			"licm-press-lenof-fact",
+		),
+		xaAirOptLicmStCheck(
+			xaAirOptLicmStAtP(m, "licm_big_lenof", "lq", "body"),
+			"licm-big-lenof-stays",
+		),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_big_lenof", "yq", "body"), "licm-big-lenof-fact"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_fdup", "fa", "entry"), "licm-fdup-merged-need"),
+	}
+}
+
+// AIR-L GVN fixtures for arithmetic: a duplicate untag in one block, a dominating add reused by a later block, a
+// duplicate kept across a call (raw bits die at a barrier), a pre-loop untag recomputed inside a loop and an untag a
+// `cold` block recomputes rather than stretching the hot one across the hot path.
+func xaAirOptLicmStGvnSrc() any {
+	return alCat("(air-module licm_gvn_st (attrs privileged)\n", "  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n", "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n", "  (func g_dup ((x i64) (f b1)) -> (i64)\n", "    (block entry ((x i64) (f b1))\n", "      (= (s1 i64) (l.sar x (i 3)))\n", "      (= (s2 i64) (l.sar x (i 3)))\n", "      (= (a1 i64) (l.add x (i 8)))\n", "      (= (m i64) (l.mul s1 s2))\n", "      (br f yes no))\n", "    (block yes ()\n", "      (= (a2 i64) (l.add x (i 8)))\n", "      (= (r1 i64) (l.add a2 m))\n", "      (ret r1))\n", "    (block no ()\n", "      (= (r2 i64) (l.add a1 m))\n", "      (ret r2)))\n", "  (func g_call ((x i64) (v val)) -> (i64)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ((x i64) (v val))\n", "      (= (s1 i64) (l.shl x (i 3)))\n", "      (= (r val) (call helper v))\n", "      (= (s2 i64) (l.shl x (i 3)))\n", "      (= (tt i64) (l.add s1 s2))\n", "      (ret tt)))\n", "  (func g_loop ((x i64) (n i64)) -> (i64)\n", "    (attrs (effects div))\n", "    (block entry ((x i64) (n i64))\n", "      (= (s0 i64) (l.sar x (i 2)))\n", "      (jump (hdr (i 0) s0)))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (s3 i64) (l.sar x (i 2)))\n", "      (= (a2 i64) (l.xor acc s3))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a2)))\n", "    (block done ()\n", "      (ret acc)))\n", "  (func g_cold ((x i64) (f b1)) -> (i64)\n", "    (block entry ((x i64) (f b1))\n", "      (= (s1 i64) (l.sar x (i 3)))\n", "      (= (n1 i64) (l.neg x))\n", "      (= (f1 f64) (l.cvt.f64.i64 x))\n", "      (br f hot slow))\n", "    (block hot ()\n", "      (= (h1 i64) (l.cvt.i64.f64 f1))\n", "      (= (h2 i64) (l.add s1 n1))\n", "      (= (h3 i64) (l.add h2 h1))\n", "      (ret h3))\n", "    (block slow () (attrs cold)\n", "      (= (s2 i64) (l.sar x (i 3)))\n", "      (= (n2 i64) (l.neg x))\n", "      (= (f2 f64) (l.cvt.f64.i64 x))\n", "      (= (k2 i64) (l.cvt.i64.f64 f2))\n", "      (= (r1 i64) (l.add s2 n2))\n", "      (= (r i64) (l.add r1 k2))\n", "      (ret r))))\n")
+}
+
+// Runs the GVN fixtures through the AIR-L pipeline: returns failing check names (nil on success).
+func xaAirOptLicmGvnSelftest() any {
+	pr := xaAirParseStr(xaAirOptLicmStGvnSrc())
+	lr := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptLMod(alTail(pr)) }()
+	m := func() any { if alTruthy(xaAirErrP(lr)) { return nil }; return alTail(lr) }()
+	v := func() any { if (m == nil) { return nil }; return alHead(xaAirVerifyModOpts(m, true)) }()
+	fd := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "g_dup") }()
+	fc := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "g_call") }()
+	fl := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "g_loop") }()
+	fk := func() any { if (m == nil) { return nil }; return xaAirOptLicmStFindFn(m, "g_cold") }()
+	if (m == nil) {
+		return []any{"gvn-arith-parse"}
+	} else {
+		return xaAirOptLicmStFails(
+			[]any{
+				xaAirOptLicmStCheck((!(v == nil)), "gvn-arith-verify"),
+				xaAirOptLicmStCheck(
+					((!(fd == nil)) && (xaAirOptStCountOp(fd, "l.sar") == 1)),
+					"gvn-arith-same-blk",
+				),
+				xaAirOptLicmStCheck(
+					((!(fd == nil)) && (xaAirOptLicmStDefBlk(fd, "a2") == nil)),
+					"gvn-arith-dom",
+				),
+				xaAirOptLicmStCheck(
+					((!(fc == nil)) && (xaAirOptStCountOp(fc, "l.shl") == 2)),
+					"gvn-arith-barrier",
+				),
+				xaAirOptLicmStCheck(
+					((!(fl == nil)) && (xaAirOptStCountOp(fl, "l.sar") == 2)),
+					"gvn-arith-loop-hdr",
+				),
+				xaAirOptLicmStCheck(((!(fk == nil)) && (xaAirOptStCountOp(fk, "l.sar") == 2)), "gvn-arith-cold"),
+				xaAirOptLicmStCheck(
+					((!(fk == nil)) &&
+						(xaAirOptStCountOp(fk, "l.neg") == 2) &&
+						(xaAirOptStCountOp(fk, "l.cvt.f64.i64") == 2)),
+					"gvn-arith-cold-1arg",
+				),
+			},
+			nil,
+		)
+	}
+}
+
 // Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 func xaAirOptLicmStMod() any {
-	src := alCat("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n", alCat(xaAirOptLicmStPosSrc(), alCat(xaAirOptLicmStNegSrc(), alCat(xaAirOptLicmStR2Src(), ")\n"))))
+	src := alCat("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n", alCat(xaAirOptLicmStPosSrc(), alCat(xaAirOptLicmStNegSrc(), alCat(xaAirOptLicmStR2Src(), alCat(xaAirOptLicmStR3Src(), alCat(xaAirOptLicmStR4Src(), ")\n"))))))
 	pr := xaAirParseStr(src)
 	if alTruthy(xaAirErrP(pr)) {
 		return nil
@@ -1630,7 +2704,16 @@ func xaAirOptLicmSelftest() any {
 			xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
 			xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_nopre", "kk", "hdr"), "licm-no-preheader"),
 		}
-		return xaAirOptLicmStFails(append(checks, xaAirOptLicmStR2Checks(m)), nil)
+		return append(
+			xaAirOptLicmStFails(
+				append(
+					checks,
+					append(xaAirOptLicmStR2Checks(m), append(xaAirOptLicmStR3Checks(m), xaAirOptLicmStR4Checks(m))),
+				),
+				nil,
+			),
+			xaAirOptLicmGvnSelftest(),
+		)
 	}
 }
 
