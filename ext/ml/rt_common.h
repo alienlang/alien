@@ -700,6 +700,11 @@ typedef struct {
     void (*sampling_teardown)(void *st);
     CUmodule w4t_mod;
     CUfunction fn_w4t_pack, fn_w4t_gemv[3]; /* f16 fast, bf16 fast, general */
+    /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
+    CUmodule l3_mod, sv_mod;
+    CUfunction l3_fn[16], sv_fn[13];
+    bool sv_force_l3;
+    void (*serve_prior_teardown)(void *st);
 } CudaApi;
 
 typedef struct {
@@ -712,6 +717,7 @@ typedef struct {
 typedef struct {
     bool in_use;
     bool failed_capture;
+    CUstream sampling_stream; /* Captured sampling nodes use stream-local scratch. */
     int id; /* monotonic session-local graph id = serial * RT_MAX_CGRAPHS + slot */
     CUgraphExec exec;
     /* Scratch VRAM buffers owned by this graph while live, returned to cu_pool on CGRAPH_FREE */
@@ -996,6 +1002,7 @@ typedef struct {
     /* CUDA buffers of freed slots that DLPack exports still reference, released through the normal
      * device free path once their last export is gone (alien_ml_rt.c). */
     struct RtDlPin *dl_zombies;
+    struct RtLlama3Model *llama3_model;
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {
