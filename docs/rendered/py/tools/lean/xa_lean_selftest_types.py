@@ -1635,9 +1635,9 @@ def xal_st_t9c_kernel_negs():
 # local
 # !caps: !fs
 def xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre):
-    negs = xal_st_t9c_extract_negs()
+    negs = xal_append_fast(xal_st_t9c_extract_negs(), xal_st_t9c_r55_negs())
     all_rej = xal_st_all_rejected_p(negs)
-    all_ext = xal_st_all_extracted_p(xal_st_t9c_extract_poss())
+    all_ext = xal_st_all_extracted_p(xal_append_fast(xal_st_t9c_extract_poss(), xal_st_t9c_r55_poss()))
     rej_cnt = xal_proper_list_len(negs)
     pres = xal_parse_lisp(xal_st_t9c_pos_src())
     if (all_rej is None):

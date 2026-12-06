@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1831,6 +1831,30 @@ func xanVcEvalApp(hd any, args any, alen any, expr any, env any, st any, genv an
 	}
 }
 
+// Map membership is an opaque boolean over already-validated map and key terms. It never reads a value slot.
+// local
+func xanVcMapMembership(brs any, acc []any) XanRespair {
+	if (brs == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		br := alHead(brs)
+		ids := alAt(br, 0)
+		ks := alAt(br, 1)
+		mk := alHead(ks)
+		kk := alHead(alTail(ks))
+		if (pairp(mk) &&
+			alEq(alHead(mk), alSym("map")) &&
+			pairp(alTail(mk)) &&
+			(alEq(kk, alSym("str")) || alEq(kk, alSym("sym")) || alEq(kk, alSym("int"))) &&
+			alEqual(kk, alHead(alTail(mk)))) {
+			ar := xanStApp(alAt(br, 2), "map-has", alSym("map-has"), ids, alSym("bool"))
+			return xanVcMapMembership(alTail(brs), alCons([]any{alHead(ar), alSym("bool"), alTail(ar)}, acc))
+		} else {
+			return alCons(nil, "map-has requires a typed map and a validated scalar key")
+		}
+	}
+}
+
 // Evaluate bindings, values, lambdas, constructors, vector/stdlib ops and user calls, rejecting unmodeled ops.
 func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv any, expK any) any {
 	if (alEq(hd, alSym("let")) || alEq(hd, alSym("par-let")) || alEq(hd, alSym("let*"))) {
@@ -1934,6 +1958,8 @@ func xanVcEvalAppB(hd any, args any, alen any, expr any, env any, st any, genv a
 		alEq(hd, alSym("len")) ||
 		alEq(hd, alSym("length"))) {
 		return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, nil))
+	} else if ((alEq(hd, alSym("has")) || alEq(hd, alSym("map-has"))) && (alen == 2)) {
+		return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcMapMembership(ar, nil))
 	} else if (alEq(hd, alSym("map-get-or")) ||
 		alEq(hd, alSym("get-or")) ||
 		alEq(hd, alSym("vec-get-or")) ||
