@@ -596,7 +596,7 @@ def xa_acr_reactor_unix_read_routines():
                             [sym(">="), sym("tmo_ms"), 0],
                             [
                                 sym("let"),
-                                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                                 [
                                     sym("if"),
                                     [sym("<"), sym("now"), 0],
@@ -663,7 +663,7 @@ def xa_acr_reactor_unix_read_routines():
                                         [sym(">="), sym("deadline"), 0],
                                         [
                                             sym("let"),
-                                            [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                            [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                                             [
                                                 sym("if"),
                                                 [sym("<="), sym("left"), 0],
@@ -699,7 +699,7 @@ def xa_acr_reactor_unix_read_routines():
                                                     [sym(">="), sym("deadline"), 0],
                                                     [
                                                         sym("let"),
-                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                                                         [
                                                             sym("if"),
                                                             [sym("<="), sym("left"), 0],
@@ -804,7 +804,7 @@ def xa_acr_reactor_unix_read_routines():
                                                                     [
                                                                         sym("and"),
                                                                         [sym(">="), sym("deadline"), 0],
-                                                                        [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]], 0]
+                                                                        [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]], 0]
                                                                     ],
                                                                     [sym("progn"), [sym("set!"), sym("c_err"), 1], [sym("break")]]
                                                                 ],
@@ -822,7 +822,7 @@ def xa_acr_reactor_unix_read_routines():
                                                                     [sym(">="), sym("deadline"), 0],
                                                                     [
                                                                         sym("let"),
-                                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                                                        [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                                                                         [
                                                                             sym("if"),
                                                                             [sym("<="), sym("left"), 0],
@@ -1010,7 +1010,7 @@ def xa_acr_reactor_unix_write_routines():
                             [sym(">="), sym("tmo_ms"), 0],
                             [
                                 sym("let"),
-                                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                                 [
                                     sym("if"),
                                     [sym("<"), sym("now"), 0],
@@ -1048,7 +1048,7 @@ def xa_acr_reactor_unix_write_routines():
                                     [sym(">="), sym("deadline"), 0],
                                     [
                                         sym("if"),
-                                        [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]], 0],
+                                        [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]], 0],
                                         [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]
                                     ]
                                 ],
@@ -1078,7 +1078,7 @@ def xa_acr_reactor_unix_write_routines():
                                                 [sym(">="), sym("deadline"), 0],
                                                 [
                                                     sym("let"),
-                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                                                     [
                                                         sym("if"),
                                                         [sym("<="), sym("left"), 0],
@@ -1316,11 +1316,11 @@ def xa_acr_reactor_tcp_table_routines():
                                         ],
                                         [sym("if"), [sym("=="), sym("gen"), 0], [sym("set!"), sym("gen"), 1]],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, sym("gen")],
+                                        [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16, 0],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24, sym("kind")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 56, 0],
-                                        [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8, [sym("+"), sym("fd"), 1]],
                                         [sym("set!"), sym("h"), [sym("or"), sym("i"), [sym("shl"), sym("gen"), 12]]]
                                     ]
@@ -1720,7 +1720,7 @@ def xa_acr_reactor_tcp_ref_routines():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                 [sym("if"), [sym("<"), sym("now"), 0], [sym("ret"), -1, -1]],
                 [
                     sym("let"),
@@ -1894,7 +1894,7 @@ def xa_acr_reactor_tcp_listen_routines():
                             [sym(">"), sym("tmo_ms"), 0],
                             [
                                 sym("let"),
-                                [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                                 [sym("if"), [sym("<="), sym("left"), 0], [sym("ret"), 0]],
                                 [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]],
                                 [sym("if"), [sym("<"), sym("wms"), 1], [sym("set!"), sym("wms"), 1]]
@@ -2518,7 +2518,7 @@ def xa_acr_reactor_tcp_accept_routines():
                                     [sym(">"), sym("tmo_ms"), 0],
                                     [
                                         sym("let"),
-                                        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                                         [
                                             sym("if"),
                                             [sym("<"), sym("now"), 0],
@@ -2755,7 +2755,7 @@ def xa_acr_reactor_tcp_write_routines():
             [sym("if"), [sym("<"), sym("deadline"), 0], [sym("ret"), 1]],
             [
                 sym("let"),
-                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                 [
                     sym("ret"),
                     [sym("if"), [sym("or"), [sym("<"), sym("now"), 0], [sym(">="), sym("now"), sym("deadline")]], 0, 1]
@@ -2772,7 +2772,7 @@ def xa_acr_reactor_tcp_write_routines():
             [sym("if"), [sym("<="), sym("tmo_ms"), 0], [sym("ret"), -1]],
             [
                 sym("let"),
-                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                 [sym("if"), [sym("<"), sym("now"), 0], [sym("ret"), 0]],
                 [
                     sym("ret"),
@@ -4171,7 +4171,7 @@ def xa_acr_reactor_v6_udp_bind_routines():
                                     [sym(">"), sym("tmo_ms"), 0],
                                     [
                                         sym("let"),
-                                        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                                        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                                         [
                                             sym("if"),
                                             [sym("<"), sym("now"), 0],

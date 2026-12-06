@@ -624,7 +624,9 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                 }
             }
             16 => {
-                if ((rt_name == "rt_arena_exit_mv") || (rt_name == "rt_b_sys_time_ns")) {
+                if ((rt_name == "rt_arena_exit_mv") ||
+                    (rt_name == "rt_b_sys_time_ns") ||
+                    (rt_name == "rt_ffi_state_get")) {
                     0
                 } else if ((rt_name == "rt_b_f32_vec_len") ||
                     (rt_name == "rt_b_f32_vec_sum") ||
@@ -638,6 +640,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_b_sys_readdir") ||
                     (rt_name == "rt_b_unix_accept") ||
                     (rt_name == "rt_b_unix_listen") ||
+                    (rt_name == "rt_ffi_state_set") ||
                     (rt_name == "rt_unwind_return")) {
                     1
                 } else if ((rt_name == "rt_b_append_file") ||

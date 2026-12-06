@@ -74,7 +74,7 @@
           (if (== (load-acq i64 (i64->ptr lk) 0) 0)
             (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr lk) 0 0 1)
               (if ok (ret 0))))
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (or (< now 0) (>= now dl_ns)) (ret -1))
             (call-void "rt_acr_node_backoff" (+ now 50000))))
         (ret -1)))
@@ -84,7 +84,7 @@
     ;; removed from the reactor while parked).
     (routine "rt_acr_node_wait_dl" ((fd i64) (events i64) (dl_ns i64)) -> (i64)
       (attrs noguard)
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (or (< now 0) (>= now dl_ns)) (ret 0))
         (let ((wms i64 (sdiv (+ (- dl_ns now) 999999) 1000000)))
           (tailcall "rt_acr_reactor_wait_fd" fd events (if (< wms 1) 1 wms)))))
@@ -125,7 +125,7 @@
              (cmac_p i64 (+ cbuf 32))
              (smac_rx i64 (ptr->i64 (alloca 32)))
              (smac_exp i64 (ptr->i64 (alloca 32)))
-             (now1 i64 (call "rt_w1s_now_ns")))
+             (now1 i64 (call "rt_acr_now_ns")))
         (if (< now1 0) (ret 5))
         (let-mv ((g1 i64) (s1 i64)) (call "rt_acr_node_xfer" fd sbuf 40 0 (+ now1 5000000000))
           (if (!= s1 1)
@@ -139,12 +139,12 @@
         (if (!= (sys getrandom cbuf 32 0) 32) (ret 0))
         (if (== (call "rt_w2p_mac" (val->i64 (data "acr_d_node_lbl_c")) ns_p cbuf cmac_p) 0)
           (ret 0))
-        (let ((now2 i64 (call "rt_w1s_now_ns")))
+        (let ((now2 i64 (call "rt_acr_now_ns")))
           (if (< now2 0) (ret 5))
           (let-mv ((g2 i64) (s2 i64)) (call "rt_acr_node_xfer" fd cbuf 64 1 (+ now2 5000000000))
             (if (!= s2 1) (ret 5))))
         ;; A short server reply (the 8-byte capacity marker) means capacity; EOF/timeout before it, auth.
-        (let ((now3 i64 (call "rt_w1s_now_ns")))
+        (let ((now3 i64 (call "rt_acr_now_ns")))
           (if (< now3 0) (ret 5))
           (let-mv ((g3 i64) (s3 i64)) (call "rt_acr_node_xfer" fd smac_rx 32 0 (+ now3 5000000000))
             (if (!= s3 1) (ret (if (> g3 0) 2 0)))))
@@ -176,7 +176,7 @@
             (progn
               ;; EINPROGRESS, EALREADY and EINTR complete asynchronously; anything else failed outright.
               (if (and (!= rc -115) (!= rc -114) (!= rc -4)) (ret 6))
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (< now 0) (ret 6))
                 (if (== (call "rt_acr_connect_wait" fd 10000 (+ now 10000000000)) 0) (ret 6))))))
         (tailcall "rt_acr_node_client_hs" fd)))
@@ -248,7 +248,7 @@
             (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr lk) 0 0 1)
               (if ok (set! got 1))))
           (if (== got 0)
-            (let ((now i64 (call "rt_w1s_now_ns")))
+            (let ((now i64 (call "rt_acr_now_ns")))
               (if (< now 0) (ret 1))
               (if (== dl 0) (set! dl (+ now 999999999)))
               (if (>= now dl) (ret 1))
@@ -283,7 +283,7 @@
                   (if (== rc -11)
                     (progn
                       (if (== dl 0)
-                        (let ((now0 i64 (call "rt_w1s_now_ns")))
+                        (let ((now0 i64 (call "rt_acr_now_ns")))
                           (set! dl (if (< now0 0) 1 (+ now0 999999999)))))
                       (if (> (call "rt_acr_node_wait_dl" fd 4 dl) 0) (continue))))
                   (let ((pnid i64 (load i64 (i64->ptr peer) 0))
@@ -322,7 +322,7 @@
     ;; 2 = send failed after add (connection dropped & (dst_node, cgen) flushed), -1 = OOM.
     (routine "rt_acr_node_send_mon_req" ((raw_pid i64) (dst_node i64) (peer i64) (my_node i64) (my_lid i64) (ref i64)) -> (i64)
       (attrs noguard)
-      (let ((now0 i64 (call "rt_w1s_now_ns")))
+      (let ((now0 i64 (call "rt_acr_now_ns")))
         (if (< now0 0) (ret 0))
         (let ((dl i64 (+ now0 999999999))
               (lk i64 (+ peer 16)))
@@ -367,7 +367,7 @@
     ;; non-blocking recvfrom(MSG_DONTWAIT) + ppoll. Returns 1 on complete read, 0 on EOF/timeout/error.
     (routine "rt_acr_node_read_exact_dl" ((fd i64) (buf i64) (n i64) (timeout_ns i64)) -> (i64)
       (attrs noguard)
-      (let ((now0 i64 (call "rt_w1s_now_ns")))
+      (let ((now0 i64 (call "rt_acr_now_ns")))
         (if (< now0 0) (ret 0))
         (let ((dl i64 (+ now0 timeout_ns))
               (off i64 0)
@@ -380,7 +380,7 @@
                 (if (!= rc -4)
                   (progn
                     (if (or (== rc 0) (!= rc -11)) (ret 0))
-                    (let ((now i64 (call "rt_w1s_now_ns")))
+                    (let ((now i64 (call "rt_acr_now_ns")))
                       (if (or (< now 0) (>= now dl)) (ret 0))
                       (let ((rem i64 (- dl now)))
                         (store i64 (i64->ptr ts_i) 0 (udiv rem 1000000000))
@@ -408,7 +408,7 @@
               (if (!= rc -4)
                 (progn
                   (if (!= rc -11) (ret -1))
-                  (let ((now i64 (call "rt_w1s_now_ns")))
+                  (let ((now i64 (call "rt_acr_now_ns")))
                     (if (or (< now 0) (>= now dl_ns))
                       (ret (if (> off 0) -1 0)))
                     (let ((rem i64 (- dl_ns now)))
@@ -495,7 +495,7 @@
               (call-void "rt_acr_ctrl_free" job)
               ;; kind 1: MON_DOWN back over the exact accepted AcrConn where MON_REQ arrived (never fallback).
               (if (== kind 1)
-                (let ((now i64 (call "rt_w1s_now_ns")))
+                (let ((now i64 (call "rt_acr_now_ns")))
                   (if (and (!= a0 0) (>= now 0))
                     (let ((dl i64 (+ now 250000000)))
                       (store i32 (i64->ptr fbuf) 0 (trunc i32 2147483650))
@@ -514,7 +514,7 @@
               ;; kind 2: DEMON_REQ over outbound peer socket matching expected conn_gen.
               (if (== kind 2)
                 (let ((peer i64 (call "rt_w2p_peer_lookup" a0))
-                      (now i64 (call "rt_w1s_now_ns")))
+                      (now i64 (call "rt_acr_now_ns")))
                   (if (and (!= peer 0) (>= now 0)
                            (== (load-acq i64 (i64->ptr peer) 32) a5)
                            (>= (load-acq i64 (i64->ptr peer) 8) 0))
@@ -678,7 +678,7 @@
             (if (> rc 0)
               (progn
                 (if (== off 0)
-                  (let ((now0 i64 (call "rt_w1s_now_ns")))
+                  (let ((now0 i64 (call "rt_acr_now_ns")))
                     (if (< now0 0) (ret 0))
                     (set! dl (+ now0 5000000000))))
                 (set! off (+ off rc)))
@@ -689,7 +689,7 @@
                     (progn
                       (store i64 (i64->ptr ts_i) 0 5)
                       (store i64 (i64->ptr ts_i) 8 0))
-                    (let ((now i64 (call "rt_w1s_now_ns")))
+                    (let ((now i64 (call "rt_acr_now_ns")))
                       (if (or (< now 0) (>= now dl)) (ret 0))
                       (let ((rem i64 (- dl now)))
                         (store i64 (i64->ptr ts_i) 0 (udiv rem 1000000000))
@@ -738,7 +738,7 @@
                  (== (load-acq i64 (i64->ptr peer) 32) my_gen))
           (let ((locked i64 0))
             (while (== locked 0)
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (== (call "rt_acr_node_lock_peer" peer (if (< now 0) 1 (+ now 1000000000))) 0)
                   (set! locked 1)
                   (if (or (!= (load-acq i64 (i64->ptr peer) 8) my_fd)
@@ -1222,7 +1222,7 @@
               (ret (nil))))
           (store i64 (i64->ptr tc) 584 0)
           (store i64 (i64->ptr tc) 592 0)
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
               (progn
                 (call-void "rt_acr_conn_release" ctx)
@@ -1248,7 +1248,7 @@
               (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
             (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
               (progn
-                (let ((now2 i64 (call "rt_w1s_now_ns")))
+                (let ((now2 i64 (call "rt_acr_now_ns")))
                   (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
                     (progn
                       (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
@@ -1283,7 +1283,7 @@
               (ret (nil))))
           (store i64 (i64->ptr tc) 584 0)
           (store i64 (i64->ptr tc) 592 0)
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
               (progn
                 (call-void "rt_acr_conn_release" ctx)
@@ -1309,7 +1309,7 @@
               (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
             (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
               (progn
-                (let ((now2 i64 (call "rt_w1s_now_ns")))
+                (let ((now2 i64 (call "rt_acr_now_ns")))
                   (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
                     (progn
                       (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
@@ -1403,7 +1403,7 @@
                           (ret (nil))))
                       (store i64 (i64->ptr tc) 584 stk)
                       (store i64 (i64->ptr tc) 592 524288)
-                      (let ((now i64 (call "rt_w1s_now_ns")))
+                      (let ((now i64 (call "rt_acr_now_ns")))
                         (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
                           (progn
                             (call-void "rt_acr_conn_release" ctx)
@@ -1433,7 +1433,7 @@
                                          (sym-addr "rt_acr_peer_watch_loop") ctx (+ stk 524272) tc)))
                           (if (< tid 0)
                             (progn
-                              (let ((now2 i64 (call "rt_w1s_now_ns")))
+                              (let ((now2 i64 (call "rt_acr_now_ns")))
                                 (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
                                   (progn
                                     (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)

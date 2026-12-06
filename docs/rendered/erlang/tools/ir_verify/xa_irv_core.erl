@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 87 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 101 fns, 0 structs | 13 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
--export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/3, xav_rslots_merge/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_amir_collect_code_lbls/2, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_collect_labels_loop/2, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
--export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_inst_vec/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
+-export([xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rs_get/2, xav_rs_put/3, xav_rs_del/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/4, xav_rslots_eq_p/2, xav_rslots_merge/2, xav_rs_word_bad_p/5, xav_rs_word_drop_fx/3, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_amir_collect_code_lbls/2, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_rt_variadic_name_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_amir_nhr_hdr_meta/1, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_mv_user_call_p/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_collect_labels_loop/2, xav_is_term_inst_p/1, xav_index_fn_loop/9, xav_index_fn/1, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7]).
+-export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_jtbl_map/0, xai_fp_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_rslots_ov/0, xai_blk_vec/0, xai_inst_map/0, xai_inst_vec/0, xai_amir_st/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
 -type xai_str_list() :: list(string()).
@@ -37,13 +37,19 @@
 
 -type xai_int_pair_list() :: list(xai_int_pair()).
 
--type xai_rslots_map() :: #{integer() => any()}.
+-type xai_rslots_map() :: any().
+
+-type xai_rslots_ov() :: #{integer() => any()}.
+
+-type xai_blk_vec() :: list(xai_int_pair()).
 
 -type xai_inst_map() :: #{integer() => list()}.
 
 -type xai_inst_vec() :: list(any()).
 
--type xai_state_map() :: #{integer() => list()}.
+-type xai_amir_st() :: list(any()).
+
+-type xai_state_map() :: #{integer() => xai_amir_st()}.
 
 -type xai_cfg_map() :: #{string() => any()}.
 
@@ -55,7 +61,7 @@
 
 -type xai_rpo_frame() :: {integer(), xai_int_list()}.
 
--type xai_edge() :: {integer(), list()}.
+-type xai_edge() :: {integer(), xai_amir_st()}.
 
 -type xai_edge_list() :: list(xai_edge()).
 
@@ -64,6 +70,41 @@
 -type xai_neg_checker() :: fun((any()) -> {boolean(), string()}).
 
 -type xai_neg_case_list() :: list({string(), any()}).
+
+%% Inline operand extractors for short IR instruction lists (avoid out-of-line rt_b_nth calls on hot paths).
+% @macro
+xav_i1(X) ->
+    [car, [cdr, X]].
+
+%% Extract 3rd element (index 2) of a proper instruction list via inline car/cdr loads.
+% @macro
+xav_i2(X) ->
+    [car, [cdr, [cdr, X]]].
+
+%% Extract 4th element (index 3) of a proper instruction list via inline car/cdr loads.
+% @macro
+xav_i3(X) ->
+    [car, [cdr, [cdr, [cdr, X]]]].
+
+%% Extract 5th element (index 4) of a proper instruction list via inline car/cdr loads.
+% @macro
+xav_i4(X) ->
+    [car, [cdr, [cdr, [cdr, [cdr, X]]]]].
+
+%% Extract 6th element (index 5) of a proper instruction list via inline car/cdr loads.
+% @macro
+xav_i5(X) ->
+    [car, [cdr, [cdr, [cdr, [cdr, [cdr, X]]]]]].
+
+%% Inline single-bit register mask (1 << r) for hot MIR dataflow loops.
+% @macro
+xav_bitm(R) ->
+    [fxshl, 1, R].
+
+%% Inline bit-test predicate on an abstract-state flags word.
+% @macro
+xav_flag_pm(Flags, Bit) ->
+    ['not', ['fx=', [fxand, Flags, Bit], 0]].
 
 %% Hygienic multi-value error-chain binder.
 %% Each step is:
@@ -219,9 +260,58 @@ xav_list_len_loop(Xs, Acc) ->
     end.
 
 %% Return proper list length or -1 for dotted lists during strict instruction arity checks.
+%% Unrolls lengths 0..6 inline to avoid recursive calls on 1..6-element IR instructions.
 % -spec xav_list_len(any()) -> integer().
 xav_list_len(Xs) ->
-    xav_list_len_loop(Xs, 0).
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> 0;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> -1;
+            false -> T1 = al_cdr(Xs),
+            case (T1 =:= nil orelse T1 =:= []) of
+                true -> 1;
+                false -> case (not (is_list(T1) andalso T1 =/= [])) of
+                    true -> -1;
+                    false -> T2 = al_cdr(T1),
+                    case (T2 =:= nil orelse T2 =:= []) of
+                        true -> 2;
+                        false -> case (not (is_list(T2) andalso T2 =/= [])) of
+                            true -> -1;
+                            false -> T3 = al_cdr(T2),
+                            case (T3 =:= nil orelse T3 =:= []) of
+                                true -> 3;
+                                false -> case (not (is_list(T3) andalso T3 =/= [])) of
+                                    true -> -1;
+                                    false -> T4 = al_cdr(T3),
+                                    case (T4 =:= nil orelse T4 =:= []) of
+                                        true -> 4;
+                                        false -> case (not (is_list(T4) andalso T4 =/= [])) of
+                                            true -> -1;
+                                            false -> T5 = al_cdr(T4),
+                                            case (T5 =:= nil orelse T5 =:= []) of
+                                                true -> 5;
+                                                false -> case (not (is_list(T5) andalso T5 =/= [])) of
+                                                    true -> -1;
+                                                    false -> T6 = al_cdr(T5),
+                                                    case (T6 =:= nil orelse T6 =:= []) of
+                                                        true -> 6;
+                                                        false -> case (not (is_list(T6) andalso T6 =/= [])) of
+                                                            true -> -1;
+                                                            false -> xav_list_len_loop(T6, 6)
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
 
 %% Compute clamped non-negative elapsed milliseconds since a sys-time-ns timestamp.
 % !caps: !io
@@ -541,6 +631,255 @@ xav_map_union(A, B) ->
 xav_set_eq_p(A, B) ->
     (A =:= B).
 
+%% Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
+%% or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+% local
+% -spec xav_rs_enc(any()) -> integer().
+xav_rs_enc(V) ->
+    case (V =:= nil orelse V =:= []) of
+        true -> 0;
+        false -> case (V =:= fx) of
+            true -> 1;
+            false -> case (V =:= nfx) of
+                true -> 2;
+                false -> case (V =:= uninit) of
+                    true -> 3;
+                    false -> case (V =:= true) of
+                        true -> 4;
+                        false -> case (V =:= alloc) of
+                            true -> 5;
+                            false -> -1
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+% local
+% -spec xav_rs_dec(integer()) -> any().
+xav_rs_dec(C) ->
+    case C of
+        0 -> nil;
+        1 -> fx;
+        2 -> nfx;
+        3 -> uninit;
+        5 -> alloc;
+        _ -> true
+    end.
+
+%% Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+% local
+% -spec xav_rs_set_lane(integer(), integer(), integer()) -> integer().
+xav_rs_set_lane(W, Slot, C) ->
+    Sh = al_wrap((Slot * 3)),
+    ((W band (al_wrap((7 bsl (Sh band 63))) bxor -1)) bor al_wrap((C bsl (Sh band 63)))).
+
+%% Read slot tag at rbp-relative offset `off` from compact bit-packed `rs` (`i64` for slots 0..18, or `(w0 w1 . ov)`).
+% -spec xav_rs_get(xai_rslots_map(), integer()) -> any().
+xav_rs_get(Rs, Off) ->
+    case (Rs =:= 0) of
+        true -> nil;
+        false -> case (((Off band 7) =:= 0) andalso (Off =< -16)) of
+            true -> Slot = (al_wrap((-16 - Off)) bsr 3),
+            case (Slot < 19) of
+                true -> W0 = case is_number(Rs) of
+                    true -> Rs;
+                    false -> al_car(Rs)
+                end,
+                C = ((W0 bsr (al_wrap((Slot * 3)) band 63)) band 7),
+                case (not (C =:= 0)) of
+                    true -> xav_rs_dec(C);
+                    false -> case is_number(Rs) of
+                        true -> nil;
+                        false -> Ov = al_cdr(al_cdr(Rs)),
+                        case (al_len(Ov) =:= 0) of
+                            true -> nil;
+                            false -> maps:get(Off, Ov, nil)
+                        end
+                    end
+                end;
+                false -> case is_number(Rs) of
+                    true -> nil;
+                    false -> case (Slot < 38) of
+                        true -> C_1 = ((al_car(al_cdr(Rs)) bsr (al_wrap((al_wrap((Slot - 19)) * 3)) band 63)) band 7),
+                        case (not (C_1 =:= 0)) of
+                            true -> xav_rs_dec(C_1);
+                            false ->
+                                Ov_1 = al_cdr(al_cdr(Rs)),
+                                case (al_len(Ov_1) =:= 0) of
+                                    true -> nil;
+                                    false -> maps:get(Off, Ov_1, nil)
+                                end
+                        end;
+                        false -> Ov_2 = al_cdr(al_cdr(Rs)),
+                        case (al_len(Ov_2) =:= 0) of
+                            true -> nil;
+                            false -> maps:get(Off, Ov_2, nil)
+                        end
+                    end
+                end
+            end;
+            false -> case is_number(Rs) of
+                true -> nil;
+                false -> Ov_3 = al_cdr(al_cdr(Rs)),
+                case (al_len(Ov_3) =:= 0) of
+                    true -> nil;
+                    false -> maps:get(Off, Ov_3, nil)
+                end
+            end
+        end
+    end.
+
+%% Update slot tag at rbp-relative offset `off` in compact bit-packed `rs`, preserving eq when unchanged,
+%% keeping slots `0..18` (`-16..-160`) as an unboxed 57-bit fixnum, slots `19..37` (`-168..-312`) in `w1`,
+%% and routing deeper slots or unknown tags to the overflow HAMT map `ov`.
+% -spec xav_rs_put(xai_rslots_map(), integer(), any()) -> xai_rslots_map().
+xav_rs_put(Rs, Off, Val) ->
+    C = xav_rs_enc(Val),
+    case ((C >= 0) andalso ((Off band 7) =:= 0) andalso (Off =< -16) andalso (Off >= -160)) of
+        true -> Slot = (al_wrap((-16 - Off)) bsr 3),
+        W0 = case is_number(Rs) of
+            true -> Rs;
+            false -> al_car(Rs)
+        end,
+        Nw0 = xav_rs_set_lane(W0, Slot, C),
+        case is_number(Rs) of
+            true -> case (Nw0 =:= W0) of
+                true -> Rs;
+                false -> Nw0
+            end;
+            false -> W1 = al_car(al_cdr(Rs)),
+            Ov = al_cdr(al_cdr(Rs)),
+            Nov = case ((al_len(Ov) > 0) andalso maps:is_key(Off, Ov)) of
+                true -> maps:remove(Off, Ov);
+                false -> Ov
+            end,
+            case ((Nw0 =:= W0) andalso (Nov =:= Ov)) of
+                true -> Rs;
+                false -> case ((W1 =:= 0) andalso (al_len(Nov) =:= 0)) of
+                    true -> Nw0;
+                    false -> [Nw0 | al_cons(W1, Nov)]
+                end
+            end
+        end;
+        false -> case ((C >= 0) andalso ((Off band 7) =:= 0) andalso (Off =< -168) andalso (Off >= -312)) of
+            true -> Slot_1 = al_wrap(((al_wrap((-16 - Off)) bsr 3) - 19)),
+            W0_1 = case is_number(Rs) of
+                true -> Rs;
+                false -> al_car(Rs)
+            end,
+            W1_1 = case is_number(Rs) of
+                true -> 0;
+                false -> al_car(al_cdr(Rs))
+            end,
+            Ov_1 = case is_number(Rs) of
+                true -> #{};
+                false -> al_cdr(al_cdr(Rs))
+            end,
+            Nw1 = xav_rs_set_lane(W1_1, Slot_1, C),
+            Nov_1 = case ((al_len(Ov_1) > 0) andalso maps:is_key(Off, Ov_1)) of
+                true -> maps:remove(Off, Ov_1);
+                false -> Ov_1
+            end,
+            case ((Nw1 =:= W1_1) andalso (Nov_1 =:= Ov_1)) of
+                true -> Rs;
+                false -> case ((Nw1 =:= 0) andalso (al_len(Nov_1) =:= 0)) of
+                    true -> W0_1;
+                    false -> [W0_1 | al_cons(Nw1, Nov_1)]
+                end
+            end;
+            false -> W0a = case is_number(Rs) of
+                true -> Rs;
+                false -> al_car(Rs)
+            end,
+            W1a = case is_number(Rs) of
+                true -> 0;
+                false -> al_car(al_cdr(Rs))
+            end,
+            Ov_2 = case is_number(Rs) of
+                true -> #{};
+                false -> al_cdr(al_cdr(Rs))
+            end,
+            W0_2 = case (((Off band 7) =:= 0) andalso (Off =< -16) andalso (Off >= -160)) of
+                true -> xav_rs_set_lane(W0a, (al_wrap((-16 - Off)) bsr 3), 0);
+                false -> W0a
+            end,
+            W1_2 = case (((Off band 7) =:= 0) andalso (Off =< -168) andalso (Off >= -312)) of
+                true -> xav_rs_set_lane(W1a, al_wrap(((al_wrap((-16 - Off)) bsr 3) - 19)), 0);
+                false -> W1a
+            end,
+            Oldv = case (al_len(Ov_2) =:= 0) of
+                true -> nil;
+                false -> maps:get(Off, Ov_2, nil)
+            end,
+            case ((W0_2 =:= W0a) andalso (W1_2 =:= W1a) andalso (Oldv =:= Val)) of
+                true -> Rs;
+                false ->
+                    Nov_2 = case (Val =:= nil orelse Val =:= []) of
+                        true -> maps:remove(Off, Ov_2);
+                        false -> al_put(Ov_2, Off, Val)
+                    end,
+                    case ((W1_2 =:= 0) andalso (al_len(Nov_2) =:= 0)) of
+                        true -> W0_2;
+                        false -> [W0_2 | al_cons(W1_2, Nov_2)]
+                    end
+            end
+        end
+    end.
+
+%% Delete slot tag at rbp-relative offset `off` from compact bit-packed `rs`.
+% -spec xav_rs_del(xai_rslots_map(), integer()) -> xai_rslots_map().
+xav_rs_del(Rs, Off) ->
+    case (Rs =:= 0) of
+        true -> Rs;
+        false -> xav_rs_put(Rs, Off, nil)
+    end.
+
+%% Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
+% local
+% -spec xav_rs_merge_code(integer(), integer()) -> integer().
+xav_rs_merge_code(Ca, Cb) ->
+    case ((Ca =:= 4) orelse (Cb =:= 4)) of
+        true -> 4;
+        false -> case ((Ca =:= 5) andalso (Cb =:= 5)) of
+            true -> 5;
+            false -> case ((Ca =:= 5) orelse (Cb =:= 5)) of
+                true -> 4;
+                false -> case ((Ca =:= 3) orelse (Cb =:= 3)) of
+                    true -> 3;
+                    false -> case ((Ca =:= 2) orelse (Cb =:= 2)) of
+                        true -> 2;
+                        false -> case ((Ca =:= 1) andalso (Cb =:= 1)) of
+                            true -> 1;
+                            false -> 0
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Merge differing 3-bit lanes of two 57-bit fixnum slot words `wa`, `wb` (19 lanes, bounded by `sh < 57`).
+% local
+% -spec xav_rs_merge_word(integer(), integer(), integer(), integer()) -> integer().
+xav_rs_merge_word(Wa, Wb, Diff, Sh) ->
+    case ((Diff =:= 0) orelse (Sh >= 57)) of
+        true -> Wa;
+        false -> case ((Diff band 7) =:= 0) of
+            true -> xav_rs_merge_word(Wa, Wb, (Diff bsr 3), al_wrap((Sh + 3)));
+            false -> Ca = ((Wa bsr (Sh band 63)) band 7),
+            Cb = ((Wb bsr (Sh band 63)) band 7),
+            Cm = xav_rs_merge_code(Ca, Cb),
+            Wa1 = case (Cm =:= Ca) of
+                true -> Wa;
+                false -> ((Wa band (al_wrap((7 bsl (Sh band 63))) bxor -1)) bor al_wrap((Cm bsl (Sh band 63))))
+            end,
+            xav_rs_merge_word(Wa1, Wb, (Diff bsr 3), al_wrap((Sh + 3)))
+        end
+    end.
+
 %% Join stack-slot taints. An allocation pointer survives only when both paths agree.
 xav_rslots_merge_val(Va, Vb) ->
     case ((Va =:= true) orelse (Vb =:= true)) of
@@ -563,9 +902,8 @@ xav_rslots_merge_val(Va, Vb) ->
         end
     end.
 
-%% Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
-%% reader treats a present key with an unknown tag as raw.
-% -spec xav_rslots_merge_left(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
+%% Update only left-hand overflow slots whose taint changes in the join.
+% -spec xav_rslots_merge_left(xai_int_list(), xai_rslots_ov(), xai_rslots_ov()) -> xai_rslots_ov().
 xav_rslots_merge_left(Ks, A, B) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> A;
@@ -586,19 +924,20 @@ xav_rslots_merge_left(Ks, A, B) ->
             )
     end.
 
-%% Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
-% -spec xav_rslots_merge_right(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
-xav_rslots_merge_right(Ks, Acc, B) ->
+%% Add right-only overflow slots not in `orig-a`, demoting allocation pointers that lack left-hand proof.
+% -spec xav_rslots_merge_right(xai_int_list(), xai_rslots_ov(), xai_rslots_ov(), xai_rslots_ov()) -> xai_rslots_ov().
+xav_rslots_merge_right(Ks, OrigA, Acc, B) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
             K = al_car(Ks),
-            V = case maps:is_key(K, Acc) of
+            V = case maps:is_key(K, OrigA) of
                 true -> nil;
                 false -> xav_rslots_merge_val(nil, maps:get(K, B, nil))
             end,
             xav_rslots_merge_right(
                 al_cdr(Ks),
+                OrigA,
                 case (V =:= nil orelse V =:= []) of
                     true -> Acc;
                     false -> al_put(Acc, K, V)
@@ -607,14 +946,144 @@ xav_rslots_merge_right(Ks, Acc, B) ->
             )
     end.
 
-%% Reuse an equal slot map, or update a persistent input only at changed slots.
+%% Compare two overflow HAMT rslots maps by key/value eq without invoking generic equal.
+% local
+% -spec xav_rslots_ov_eq_loop(xai_int_list(), xai_rslots_ov(), xai_rslots_ov()) -> boolean().
+xav_rslots_ov_eq_loop(Ks, A, B) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            K = al_car(Ks),
+            (maps:is_key(K, B) andalso (maps:get(K, A, nil) =:= maps:get(K, B, nil)))
+        end) of
+            true -> xav_rslots_ov_eq_loop(al_cdr(Ks), A, B);
+            false -> nil
+        end
+    end.
+
+%% Fast pointer-first equality for overflow HAMT rslots maps.
+% local
+% -spec xav_rslots_ov_eq_p(xai_rslots_ov(), xai_rslots_ov()) -> boolean().
+xav_rslots_ov_eq_p(A, B) ->
+    case (A =:= B) of
+        true -> true;
+        false -> case (not (al_len(A) =:= al_len(B))) of
+            true -> nil;
+            false -> case (al_len(A) =:= 0) of
+                true -> true;
+                false -> xav_rslots_ov_eq_loop(maps:keys(A), A, B)
+            end
+        end
+    end.
+
+%% Merge two overflow HAMT rslots maps keeping `a` pointer-identical when unchanged.
+% local
+% -spec xav_rslots_ov_merge(xai_rslots_ov(), xai_rslots_ov()) -> xai_rslots_ov().
+xav_rslots_ov_merge(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> case (al_len(A) =:= 0) of
+            true -> xav_rslots_merge_right(maps:keys(B), A, A, B);
+            false -> case (al_len(B) =:= 0) of
+                true -> xav_rslots_merge_left(maps:keys(A), A, B);
+                false -> xav_rslots_merge_right(maps:keys(B), A, xav_rslots_merge_left(maps:keys(A), A, B), B)
+            end
+        end
+    end.
+
+%% Fast O(1) equality for compact bit-packed `rslots` (1 instruction for <= 19-slot frames).
+% -spec xav_rslots_eq_p(xai_rslots_map(), xai_rslots_map()) -> boolean().
+xav_rslots_eq_p(A, B) ->
+    case (A =:= B) of
+        true -> true;
+        false -> case (is_number(A) orelse is_number(B)) of
+            true -> nil;
+            false -> case (al_car(A) =:= al_car(B)) of
+                true ->
+                    case (al_car(al_cdr(A)) =:= al_car(al_cdr(B))) of
+                        true ->
+                            xav_rslots_ov_eq_p(al_cdr(al_cdr(A)), al_cdr(al_cdr(B)));
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames.
 % -spec xav_rslots_merge(xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_merge(A, B) ->
     case (A =:= B) of
         true -> A;
-        false -> case (al_len(A) < al_len(B)) of
-            true -> xav_rslots_merge(B, A);
-            false -> xav_rslots_merge_right(maps:keys(B), xav_rslots_merge_left(maps:keys(A), A, B), B)
+        false -> case (is_number(A) andalso is_number(B)) of
+            true -> xav_rs_merge_word(A, B, (A bxor B), 0);
+            false -> W0a = case is_number(A) of
+                true -> A;
+                false -> al_car(A)
+            end,
+            W1a = case is_number(A) of
+                true -> 0;
+                false -> al_car(al_cdr(A))
+            end,
+            Ova = case is_number(A) of
+                true -> #{};
+                false -> al_cdr(al_cdr(A))
+            end,
+            W0b = case is_number(B) of
+                true -> B;
+                false -> al_car(B)
+            end,
+            W1b = case is_number(B) of
+                true -> 0;
+                false -> al_car(al_cdr(B))
+            end,
+            Ovb = case is_number(B) of
+                true -> #{};
+                false -> al_cdr(al_cdr(B))
+            end,
+            Nw0 = case (W0a =:= W0b) of
+                true -> W0a;
+                false -> xav_rs_merge_word(W0a, W0b, (W0a bxor W0b), 0)
+            end,
+            Nw1 = case (W1a =:= W1b) of
+                true -> W1a;
+                false -> xav_rs_merge_word(W1a, W1b, (W1a bxor W1b), 0)
+            end,
+            Nov = xav_rslots_ov_merge(Ova, Ovb),
+            case ((Nw1 =:= 0) andalso (al_len(Nov) =:= 0)) of
+                true -> Nw0;
+                false -> case ((not is_number(A)) andalso (Nw0 =:= W0a) andalso (Nw1 =:= W1a) andalso (Nov =:= Ova)) of
+                    true -> A;
+                    false -> [Nw0 | al_cons(Nw1, Nov)]
+                end
+            end
+        end
+    end.
+
+%% True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+% -spec xav_rs_word_bad_p(integer(), integer(), integer(), integer(), integer()) -> boolean().
+xav_rs_word_bad_p(W, Slot, Rem, Lo, Hi) ->
+    case ((W =:= 0) orelse (Rem =< 0) orelse (Slot >= Hi)) of
+        true -> nil;
+        false -> C = (W band 7),
+        case ((C =:= 4) orelse (C =:= 5) orelse ((C =:= 3) andalso (Slot < Lo))) of
+            true -> true;
+            false -> xav_rs_word_bad_p((W bsr 3), al_wrap((Slot + 1)), al_wrap((Rem - 1)), Lo, Hi)
+        end
+    end.
+
+%% Clear every `'fx` (code 1) 3-bit lane in 57-bit word `w` to `0` (`nil`), bounded by `sh < 57`.
+% -spec xav_rs_word_drop_fx(integer(), integer(), integer()) -> integer().
+xav_rs_word_drop_fx(W, Cur, Sh) ->
+    case ((Cur =:= 0) orelse (Sh >= 57)) of
+        true -> W;
+        false -> case ((Cur band 7) =:= 1) of
+            true -> xav_rs_word_drop_fx(
+                (W band (al_wrap((7 bsl (Sh band 63))) bxor -1)),
+                (Cur bsr 3),
+                al_wrap((Sh + 3))
+            );
+            false -> xav_rs_word_drop_fx(W, (Cur bsr 3), al_wrap((Sh + 3)))
         end
     end.
 
@@ -730,47 +1199,67 @@ xav_valid_cc_p(Cc) ->
     end.
 
 %% Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
-%% NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!)
+%% NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!).
+%% Dispatches on byte 3 after confirming the "rt_" prefix for O(1) rejection of non-trap symbols.
 % -spec xav_trap_label_p(any()) -> boolean().
 xav_trap_label_p(Lbl) ->
-    case (not is_list(Lbl)) of
+    case (not (is_list(Lbl) andalso (al_len(Lbl) >= 6) andalso al_truthy(string_eq_at(Lbl, 0, "rt_")))) of
         true -> nil;
         false ->
-            case xav_str_starts_with_p(Lbl, "rt_err_") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case xav_str_starts_with_p(Lbl, "rt_sb_unwind") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            ((Lbl =:= "rt_fatal") orelse
-                                (Lbl =:= "rt_b_error") orelse
-                                (Lbl =:= "rt_b_error_sb") orelse
-                                (Lbl =:= "rt_prim_oob") orelse
-                                (Lbl =:= "rt_bytes_notstr") orelse
-                                (Lbl =:= "rt_io_err") orelse
-                                (Lbl =:= "rt_bad_ret") orelse
-                                (Lbl =:= "rt_unwind_return") orelse
-                                (Lbl =:= "rt_cap_err") orelse
-                                (Lbl =:= "rt_contract_err") orelse
-                                (Lbl =:= "rt_fx_ovf") orelse
-                                (Lbl =:= "rt_div_zero") orelse
-                                (Lbl =:= "rt_oom") orelse
-                                (Lbl =:= "rt_gc_oom") orelse
-                                (Lbl =:= "rt_oob_err") orelse
-                                (Lbl =:= "rt_type_err") orelse
-                                (Lbl =:= "rt_sandbox_fuel_err") orelse
-                                (Lbl =:= "rt_sandbox_mem_err") orelse
-                                (Lbl =:= "rt_sandbox_stack_err") orelse
-                                (Lbl =:= "rt_sb_stack_err") orelse
-                                (Lbl =:= "rt_sb_cap_err") orelse
-                                (Lbl =:= "rt_sb_bad_lim") orelse
-                                (Lbl =:= "rt_sb_bad_arity") orelse
-                                (Lbl =:= "rt_sb_fn_notstr") orelse
-                                (Lbl =:= "rt_sb_nested_err") orelse
-                                (Lbl =:= "rt_sb_nested_sb_err") orelse
-                                (Lbl =:= "rt_sb_nested_try_err") orelse
-                                (Lbl =:= "rt_sb_do_longjmp"))
-                    end
+            case al_at(Lbl, 3) of
+                98 -> ((Lbl =:= "rt_b_error") orelse
+                    (Lbl =:= "rt_b_error_sb") orelse
+                    (Lbl =:= "rt_bytes_notstr") orelse
+                    (Lbl =:= "rt_bad_ret"));
+                99 -> ((Lbl =:= "rt_cap_err") orelse (Lbl =:= "rt_contract_err"));
+                100 -> (Lbl =:= "rt_div_zero");
+                101 -> string_eq_at(Lbl, 0, "rt_err_");
+                102 -> ((Lbl =:= "rt_fatal") orelse (Lbl =:= "rt_fx_ovf"));
+                103 -> (Lbl =:= "rt_gc_oom");
+                105 -> (Lbl =:= "rt_io_err");
+                111 -> ((Lbl =:= "rt_oom") orelse (Lbl =:= "rt_oob_err"));
+                112 -> (Lbl =:= "rt_prim_oob");
+                115 -> case string_eq_at(Lbl, 0, "rt_sb_unwind") of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        ((Lbl =:= "rt_sandbox_fuel_err") orelse
+                            (Lbl =:= "rt_sandbox_mem_err") orelse
+                            (Lbl =:= "rt_sandbox_stack_err") orelse
+                            (Lbl =:= "rt_sb_stack_err") orelse
+                            (Lbl =:= "rt_sb_cap_err") orelse
+                            (Lbl =:= "rt_sb_bad_lim") orelse
+                            (Lbl =:= "rt_sb_bad_arity") orelse
+                            (Lbl =:= "rt_sb_fn_notstr") orelse
+                            (Lbl =:= "rt_sb_nested_err") orelse
+                            (Lbl =:= "rt_sb_nested_sb_err") orelse
+                            (Lbl =:= "rt_sb_nested_try_err") orelse
+                            (Lbl =:= "rt_sb_do_longjmp"))
+                end;
+                116 -> (Lbl =:= "rt_type_err");
+                117 -> (Lbl =:= "rt_unwind_return");
+                _ -> nil
+            end
+    end.
+
+%% O(1) byte-dispatched check for variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
+% -spec xav_rt_variadic_name_p(string()) -> boolean().
+xav_rt_variadic_name_p(Lbl) ->
+    case (not ((al_len(Lbl) >= 8) andalso al_truthy(string_eq_at(Lbl, 0, "rt_b_")))) of
+        true -> nil;
+        false ->
+            case al_at(Lbl, 5) of
+                97 -> ((Lbl =:= "rt_b_append") orelse (Lbl =:= "rt_b_apply") orelse (Lbl =:= "rt_b_add"));
+                101 -> (Lbl =:= "rt_b_error");
+                102 -> ((Lbl =:= "rt_b_funcall") orelse (Lbl =:= "rt_b_fx_sub_v"));
+                108 -> (Lbl =:= "rt_b_list");
+                109 -> ((Lbl =:= "rt_b_mul") orelse (Lbl =:= "rt_b_map_new"));
+                112 -> ((Lbl =:= "rt_b_print") orelse (Lbl =:= "rt_b_print_err"));
+                115 -> ((Lbl =:= "rt_b_string_append") orelse (Lbl =:= "rt_b_sub"));
+                118 -> (Lbl =:= "rt_b_vec");
+                120 -> ((Lbl =:= "rt_b_xa_jit_sandbox") orelse
+                    (Lbl =:= "rt_b_xa_jit_sandbox_stats") orelse
+                    (Lbl =:= "rt_b_xa_jit_sandbox_isolated"));
+                _ -> nil
             end
     end.
 
@@ -1392,62 +1881,62 @@ xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
                                 end
                         end;
                         AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 37; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 84; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 132; AlCase_1 =:= 133; AlCase_1 =:= 139 -> case ((Alen =:= 3) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
+                            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+                            al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid reg-reg operand in op " ++ al_str(Op))
                         end;
                         AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14; AlCase_2 =:= 38; AlCase_2 =:= 81; AlCase_2 =:= 95; AlCase_2 =:= 97; AlCase_2 =:= 106; AlCase_2 =:= 111; AlCase_2 =:= 114; AlCase_2 =:= 121; AlCase_2 =:= 126; AlCase_2 =:= 127; AlCase_2 =:= 134; AlCase_2 =:= 135 -> case ((Alen =:= 4) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso
-                            al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
+                            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+                            al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
+                            al_truthy(xav_i32_ok_p(xav_i3(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid reg-mem operand/disp in op " ++ al_str(Op))
                         end;
                         AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39; AlCase_3 =:= 72; AlCase_3 =:= 73; AlCase_3 =:= 74; AlCase_3 =:= 96; AlCase_3 =:= 98; AlCase_3 =:= 107; AlCase_3 =:= 115; AlCase_3 =:= 122; AlCase_3 =:= 128; AlCase_3 =:= 136 -> case ((Alen =:= 4) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-                            al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
+                            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+                            al_truthy(xav_i32_ok_p(xav_i2(Ins))) andalso
+                            al_truthy(xav_reg_ok_p(xav_i3(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mem-reg operand/disp in op " ++ al_str(Op))
                         end;
                         4 -> case ((Alen =:= 3) andalso
-                            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-                            al_truthy(xav_i64_ok_p(al_nth(2, Ins)))) of
+                            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+                            al_truthy(xav_i64_ok_p(xav_i2(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-ri operand/imm64")
                         end;
                         AlCase_4 when AlCase_4 =:= 5; AlCase_4 =:= 6 -> case (not ((Alen =:= 3) andalso
-                            al_truthy(xav_valid_cc_p(al_nth(1, Ins))) andalso
-                            al_truthy(xav_lbl_operand_ok_p(al_nth(2, Ins))))) of
+                            al_truthy(xav_valid_cc_p(xav_i1(Ins))) andalso
+                            al_truthy(xav_lbl_operand_ok_p(xav_i2(Ins))))) of
                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid jcc condition/label in op " ++ al_str(Op));
                             false ->
-                                Tgt = al_nth(2, Ins),
+                                Tgt = xav_i2(Ins),
                                 K = xav_lbl_key(Tgt),
                                 case (maps:is_key(K, LocalLbls) orelse al_truthy(xav_trap_label_p(Tgt))) of
                                     true -> nil;
                                     false -> (FnName ++ "@" ++ al_str(Idx) ++ ": jcc target neither local nor known trap: " ++ al_str(Tgt))
                                 end
                         end;
-                        AlCase_5 when AlCase_5 =:= 7; AlCase_5 =:= 8 -> case (not ((Alen =:= 2) andalso al_truthy(xav_lbl_operand_ok_p(al_nth(1, Ins))))) of
+                        AlCase_5 when AlCase_5 =:= 7; AlCase_5 =:= 8 -> case (not ((Alen =:= 2) andalso al_truthy(xav_lbl_operand_ok_p(xav_i1(Ins))))) of
                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid jmp label in op " ++ al_str(Op));
                             false ->
-                                Tgt_1 = al_nth(1, Ins),
+                                Tgt_1 = xav_i1(Ins),
                                 K_1 = xav_lbl_key(Tgt_1),
                                 case (maps:is_key(K_1, LocalLbls) orelse
                                     maps:is_key(K_1, FnEntries) orelse
-                                    (is_list(Tgt_1) andalso al_truthy(xav_str_starts_with_p(Tgt_1, "rt_")))) of
+                                    (is_list(Tgt_1) andalso al_truthy(string_eq_at(Tgt_1, 0, "rt_")))) of
                                     true -> nil;
                                     false -> (FnName ++ "@" ++ al_str(Idx) ++ ": jmp target neither local nor valid fn entry/rt_*: " ++ al_str(Tgt_1))
                                 end
                         end;
-                        9 -> case (not ((Alen =:= 2) andalso al_truthy(xav_lbl_operand_ok_p(al_nth(1, Ins))))) of
+                        9 -> case (not ((Alen =:= 2) andalso al_truthy(xav_lbl_operand_ok_p(xav_i1(Ins))))) of
                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid call label");
                             false ->
-                                Tgt_2 = al_nth(1, Ins),
+                                Tgt_2 = xav_i1(Ins),
                                 K_2 = xav_lbl_key(Tgt_2),
                                 case (maps:is_key(K_2, FnEntries) orelse
-                                    (is_list(Tgt_2) andalso al_truthy(xav_str_starts_with_p(Tgt_2, "rt_")))) of
+                                    (is_list(Tgt_2) andalso al_truthy(string_eq_at(Tgt_2, 0, "rt_")))) of
                                     true -> nil;
                                     false -> (FnName ++ "@" ++ al_str(Idx) ++ ": call target not a valid fn entry or rt_* helper: " ++ al_str(Tgt_2))
                                 end
@@ -1463,28 +1952,28 @@ xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
 xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
     case Op of
         AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 70 -> case ((Alen =:= 3) andalso
-            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_i32_ok_p(al_nth(2, Ins)))) of
+            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+            al_truthy(xav_i32_ok_p(xav_i2(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid alu/gs imm32 operand in op " ++ al_str(Op))
         end;
         AlCase_2 when AlCase_2 =:= 15; AlCase_2 =:= 16 -> case ((Alen =:= 3) andalso
-            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_lbl_operand_ok_p(al_nth(2, Ins)))) of
+            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+            al_truthy(xav_lbl_operand_ok_p(xav_i2(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid rip-load operand in op " ++ al_str(Op))
         end;
         17 -> case ((Alen =:= 3) andalso
-            al_truthy(xav_lbl_operand_ok_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
+            al_truthy(xav_lbl_operand_ok_p(xav_i1(Ins))) andalso
+            al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-ripr operand")
         end;
-        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins)))) of
+        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid unary reg operand in op " ++ al_str(Op))
         end;
-        20 -> case ((Alen =:= 2) andalso al_truthy(xav_i32_ok_p(al_nth(1, Ins)))) of
+        20 -> case ((Alen =:= 2) andalso al_truthy(xav_i32_ok_p(xav_i1(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid push-i imm32")
         end;
@@ -1493,18 +1982,18 @@ xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operands on 0-arg op " ++ al_str(Op))
         end;
         AlCase_5 when AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36 -> case ((Alen =:= 3) andalso
-            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-            is_number(al_nth(2, Ins)) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 63)) of
+            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+            is_number(xav_i2(Ins)) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 63)) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": shift immediate out of 0..63 in op " ++ al_str(Op))
         end;
         137 -> case ((Alen =:= 3) andalso
-            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-            is_number(al_nth(2, Ins)) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 31)) of
+            al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
+            is_number(xav_i2(Ins)) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 31)) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rotate immediate out of 0..31 in op 137")
         end;
@@ -1611,7 +2100,7 @@ xav_is_tg_sublabel_p(Lbl) ->
             case (After < N) of true -> xav_all_digits_p(Lbl, After, N); false -> nil end
     end.
 
-%% Collect local label definitions in an instruction stream into a map
+%% Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
 % -spec xav_collect_labels_loop(list(), xai_str_set()) -> xai_str_set().
 xav_collect_labels_loop(Insts, M) ->
     case (Insts =:= nil orelse Insts =:= []) of
@@ -1621,8 +2110,9 @@ xav_collect_labels_loop(Insts, M) ->
             case ((is_list(Ins) andalso Ins =/= []) andalso
                 is_number(al_car(Ins)) andalso
                 (al_car(Ins) =:= 0) andalso
-                al_pairp(al_cdr(Ins))) of
-                true -> xav_collect_labels_loop(al_cdr(Insts), al_put(M, xav_lbl_key(al_nth(1, Ins)), true));
+                (xav_list_len(Ins) =:= 2) andalso
+                al_truthy(xav_lbl_operand_ok_p(xav_i1(Ins)))) of
+                true -> xav_collect_labels_loop(al_cdr(Insts), al_put(M, xav_lbl_key(xav_i1(Ins)), true));
                 false -> xav_collect_labels_loop(al_cdr(Insts), M)
             end
     end.
@@ -1650,7 +2140,11 @@ xav_is_term_inst_p(Ins) ->
                                             case (Op =:= 60) of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    case (Op =:= 9) of true -> xav_trap_label_p(al_nth(1, Ins)); false -> nil end
+                                                    case (Op =:= 9) of
+                                                        true ->
+                                                            case al_pairp(al_cdr(Ins)) of true -> xav_trap_label_p(xav_i1(Ins)); false -> nil end;
+                                                        false -> nil
+                                                    end
                                             end
                                     end
                             end
@@ -1658,78 +2152,108 @@ xav_is_term_inst_p(Ins) ->
             end
     end.
 
-%% Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
-% -spec xav_index_fn_loop(list(), integer(), xai_str_int_map(), list(), xai_int_set()) -> list().
-xav_index_fn_loop(Insts, Idx, L2i, Llist, Bstarts) ->
-    case (Insts =:= nil orelse Insts =:= []) of
-        true -> [Idx, L2i, lists:reverse(Llist), Bstarts];
-        false ->
-            Ins = al_car(Insts),
-            Op = al_car(Ins),
-            Bs1 = case (Idx =:= 0) of
-                true -> al_put(Bstarts, 0, true);
-                false -> Bstarts
-            end,
-            IsLbl = (Op =:= 0),
-            L2i2 = case al_truthy(IsLbl) of
-                true -> al_put(L2i, xav_lbl_key(al_nth(1, Ins)), Idx);
-                false -> L2i
-            end,
-            Llist2 = case al_truthy(IsLbl) of
-                true -> al_cons(al_nth(1, Ins), Llist);
-                false -> Llist
-            end,
-            Bs2 = case al_truthy(IsLbl) of
-                true -> al_put(Bs1, Idx, true);
-                false -> Bs1
-            end,
-            Bs3 = case (al_truthy(xav_is_term_inst_p(Ins)) andalso (not al_null(al_cdr(Insts)))) of
-                true -> al_put(Bs2, al_wrap((Idx + 1)), true);
-                false -> Bs2
-            end,
-            xav_index_fn_loop(al_cdr(Insts), al_wrap((Idx + 1)), L2i2, Llist2, Bs3)
-    end.
-
-%% Build O(1) instruction vector, label map, label list, and block-start set for one function.
-% -spec xav_index_fn(list()) -> list().
-xav_index_fn(Insts) ->
-    Res = xav_index_fn_loop(Insts, 0, #{}, nil, #{}),
-    [al_nth(0, Res), al_apply(vec, Insts), al_nth(1, Res), al_nth(2, Res), al_nth(3, Res)].
-
-%% Build basic blocks from bstarts over 0..n-1
-%% Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
-% -spec xav_build_blocks_loop(integer(), integer(), xai_int_set(), integer(), integer(), xai_int_list_map(), xai_int_int_map()) -> list().
-xav_build_blocks_loop(Idx, N, Bstarts, CurStart, Nb, Bmap, I2b) ->
-    case (Idx >= N) of
-        true -> case (CurStart < N) of
-            true -> [al_wrap((Nb + 1)), al_put(Bmap, Nb, [CurStart, N]), al_put(I2b, CurStart, Nb)];
-            false -> [Nb, Bmap, I2b]
-        end;
-        false -> case ((Idx > CurStart) andalso maps:is_key(Idx, Bstarts)) of
-            true -> xav_build_blocks_loop(
-                al_wrap((Idx + 1)),
-                N,
-                Bstarts,
-                Idx,
-                al_wrap((Nb + 1)),
-                al_put(Bmap, Nb, [CurStart, Idx]),
-                al_put(I2b, CurStart, Nb)
-            );
-            false -> xav_build_blocks_loop(al_wrap((Idx + 1)), N, Bstarts, CurStart, Nb, Bmap, I2b)
+%% True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+% local
+% -spec xav_inst_needs_ubnd_p(list(), integer()) -> boolean().
+xav_inst_needs_ubnd_p(Ins, Op) ->
+    case (Op =:= 60) of
+        true -> true;
+        false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
+            al_pairp(al_cdr(Ins)) andalso
+            al_pairp(al_cdr(al_cdr(Ins)))) of
+            true -> Tgt = xav_i2(Ins),
+            case is_list(Tgt) of
+                true ->
+                    case (Tgt =:= "rt_call_clo") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xav_rt_variadic_name_p(Tgt)
+                    end;
+                false -> nil
+            end;
+            false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso al_pairp(al_cdr(Ins))) of
+                true -> Tgt_1 = xav_i1(Ins),
+                case is_list(Tgt_1) of
+                    true ->
+                        case (Tgt_1 =:= "rt_call_clo") of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                xav_rt_variadic_name_p(Tgt_1)
+                        end;
+                    false -> nil
+                end;
+                false -> nil
+            end
         end
     end.
 
-%% Map every label key in l2i to its block id
-% -spec xav_map_lbls_to_blks(xai_str_list(), xai_str_int_map(), xai_int_int_map(), xai_str_int_map()) -> xai_str_int_map().
-xav_map_lbls_to_blks(Ks, L2i, I2b, Out) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Out;
+%% Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and `need-ubnd`
+%% directly without intermediate `bstarts`, `l2i`, `i2b`, or `(map-keys l2i)` sorting.
+% -spec xav_index_fn_loop(list(), integer(), integer(), integer(), boolean(), list(), xai_str_int_map(), list(), boolean()) -> list().
+xav_index_fn_loop(Insts, Idx, CurStart, Nb, PrevTerm, Bacc, L2b, Llist, NeedUbnd) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true ->
+            HasTail = (CurStart < Idx),
+            Bacc2 = case al_truthy(HasTail) of
+                true -> al_cons(al_cons(CurStart, Idx), Bacc);
+                false -> Bacc
+            end,
+            Nb2 = case al_truthy(HasTail) of
+                true -> al_wrap((Nb + 1));
+                false -> Nb
+            end,
+            [Idx, al_apply(vec, lists:reverse(Bacc2)), Nb2, L2b, lists:reverse(Llist), NeedUbnd];
         false ->
-            K = al_car(Ks),
-            Idx = maps:get(K, L2i, nil),
-            Blk = maps:get(Idx, I2b, nil),
-            xav_map_lbls_to_blks(al_cdr(Ks), L2i, I2b, al_put(Out, K, Blk))
+            Ins = al_car(Insts),
+            Op = al_car(Ins),
+            IsLbl = ((Op =:= 0) andalso al_pairp(al_cdr(Ins))),
+            NewBlk = case (Idx > CurStart) of
+                true ->
+                    case IsLbl of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> PrevTerm end;
+                false -> nil
+            end,
+            Bacc1 = case al_truthy(NewBlk) of
+                true -> al_cons(al_cons(CurStart, Idx), Bacc);
+                false -> Bacc
+            end,
+            Nb1 = case al_truthy(NewBlk) of
+                true -> al_wrap((Nb + 1));
+                false -> Nb
+            end,
+            Cs1 = case al_truthy(NewBlk) of
+                true -> Idx;
+                false -> CurStart
+            end,
+            L2b1 = case al_truthy(IsLbl) of
+                true -> al_put(L2b, xav_lbl_key(xav_i1(Ins)), Nb1);
+                false -> L2b
+            end,
+            Llist1 = case al_truthy(IsLbl) of
+                true -> al_cons(xav_i1(Ins), Llist);
+                false -> Llist
+            end,
+            TermP = xav_is_term_inst_p(Ins),
+            Nu1 = case NeedUbnd of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xav_inst_needs_ubnd_p(Ins, Op)
+            end,
+            xav_index_fn_loop(al_cdr(Insts), al_wrap((Idx + 1)), Cs1, Nb1, TermP, Bacc1, L2b1, Llist1, Nu1)
     end.
+
+%% Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, and `need-ubnd` in one pass.
+% -spec xav_index_fn(list()) -> list().
+xav_index_fn(Insts) ->
+    Res = xav_index_fn_loop(Insts, 0, 0, 0, nil, nil, #{}, nil, nil),
+    [
+        al_nth(0, Res),
+        al_apply(vec, Insts),
+        al_nth(1, Res),
+        al_nth(2, Res),
+        al_nth(3, Res),
+        al_nth(4, Res),
+        al_nth(5, Res)
+    ].
 
 %% Check if jmp-r at last-idx is a case jump-table dispatch:
 %% Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
@@ -1742,12 +2266,12 @@ xav_jtbl_label_at(Imap, StartIdx, LastIdx, DstReg) ->
             I1 = al_at(Imap, al_wrap((LastIdx - 1))),
             I2 = al_at(Imap, al_wrap((LastIdx - 2))),
             case ((al_car(I1) =:= 44) andalso
-                (al_nth(1, I1) =:= DstReg) andalso
+                (xav_i1(I1) =:= DstReg) andalso
                 (al_car(I2) =:= 15) andalso
-                (al_nth(1, I2) =:= al_nth(2, I1)) andalso
-                is_list(al_nth(2, I2)) andalso
-                al_truthy(xav_str_contains_p(al_nth(2, I2), ".Lctbl_"))) of
-                true -> al_nth(2, I2);
+                (xav_i1(I2) =:= xav_i2(I1)) andalso
+                is_list(xav_i2(I2)) andalso
+                al_truthy(xav_str_contains_p(xav_i2(I2), ".Lctbl_"))) of
+                true -> xav_i2(I2);
                 false -> nil
             end
     end.
@@ -1779,11 +2303,11 @@ xav_jtbl_succs(Tlbl, Llist, L2b) ->
 
 %% Compute successors of block b: (values succs is-jtbl-p fall-err)
 %% Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-% -spec xav_block_succs(integer(), integer(), xai_int_list_map(), xai_inst_vec(), list(), xai_str_int_map(), string()) -> any().
+% -spec xav_block_succs(integer(), integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), string()) -> any().
 xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
-    Br = maps:get(B, Bmap, nil),
-    S = al_nth(0, Br),
-    E = al_nth(1, Br),
+    Br = al_at(Bmap, B),
+    S = al_car(Br),
+    E = al_cdr(Br),
     LastIdx = al_wrap((E - 1)),
     Ins = al_at(Imap, LastIdx),
     Op = al_car(Ins),
@@ -1793,7 +2317,7 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
         false -> nil
     end,
     case ((Op =:= 7) orelse (Op =:= 8)) of
-        true -> K = xav_lbl_key(al_nth(1, Ins)),
+        true -> K = xav_lbl_key(xav_i1(Ins)),
         case maps:is_key(K, L2b) of
             true -> {values, [maps:get(K, L2b, nil)], nil, nil};
             false -> {values, nil, nil, nil}
@@ -1802,7 +2326,7 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
             true -> case (not al_truthy(HasFall)) of
                 true -> {values, nil, nil, (FnName ++ "@" ++ al_str(LastIdx) ++ ": conditional branch falls off end of function without ret/jmp/trap")};
                 false ->
-                    K_1 = xav_lbl_key(al_nth(2, Ins)),
+                    K_1 = xav_lbl_key(xav_i2(Ins)),
                     case maps:is_key(K_1, L2b) of
                         true -> {values, al_cons(maps:get(K_1, L2b, nil), Fall), nil, nil};
                         false -> {values, Fall, nil, nil}
@@ -1811,7 +2335,7 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
             false -> case (Op =:= 21) of
                 true -> {values, nil, nil, nil};
                 false -> case (Op =:= 60) of
-                    true -> Tlbl = xav_jtbl_label_at(Imap, S, LastIdx, al_nth(1, Ins)),
+                    true -> Tlbl = xav_jtbl_label_at(Imap, S, LastIdx, xav_i1(Ins)),
                     case (Tlbl =:= nil orelse Tlbl =:= []) of
                         true -> {values, nil, nil, nil};
                         false ->
@@ -1821,7 +2345,7 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
                                 false -> {values, Js, true, nil}
                             end
                     end;
-                    false -> case ((Op =:= 9) andalso al_truthy(xav_trap_label_p(al_nth(1, Ins)))) of
+                    false -> case ((Op =:= 9) andalso al_truthy(xav_trap_label_p(xav_i1(Ins)))) of
                         true -> {values, nil, nil, nil};
                         false -> case (not al_truthy(HasFall)) of
                             true -> {values, nil, nil, (FnName ++ "@" ++ al_str(LastIdx) ++ ": control falls off end of function without ret/jmp/trap")};

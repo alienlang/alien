@@ -414,6 +414,8 @@ func xaBeA64RtDataGlobalsBaseCore() any {
 		[]any{alSym("u64"), 7},
 		[]any{alSym("lbl"), "rt_cli_call_args"},
 		[]any{alSym("u64"), 7},
+		[]any{alSym("lbl"), "rt_ffi_state_root"},
+		[]any{alSym("u64"), 7},
 		[]any{alSym("lbl"), "rt_static_roots_end"},
 		[]any{alSym("lbl"), "rt_cli_argc"},
 		[]any{alSym("u64"), 0},

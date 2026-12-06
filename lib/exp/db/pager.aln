@@ -22,6 +22,11 @@
 ;;; (header + live entries). A full leaf first shifts entries into a sibling under the same parent with room (logged
 ;;; as a trim, a bulk add and a separator rewrite) and only splits when neither sibling has room, so random inserts
 ;;; keep leaves ~87% full (~70% with split-only); an append past the rightmost leaf still splits without moving.
+;;; In-page searches start from an interpolation guess (from the page's end keys, or for a point lookup from the
+;;; parent's separator bounds) and gallop to an exact lower bound, so near-uniform keys touch one or two cache lines.
+;;; pager-bulk-load builds an empty tree bottom-up from sorted input: 95%-full leaves and internal pages, each page
+;;; WAL-logged as a compact image with a meta record, and a final operation rewriting the root with the height and
+;;; the row count (WAL record rowadd), so a crash before it leaves only unreachable pages and an empty tree.
 
 (module exp.db.pager
   (export
@@ -29,7 +34,7 @@
     pager-crash-close pager-ix-val pager-ix-found pager-ix-err pager-ix-scan-n pager-ix-scan-key pager-ix-scan-val
     pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
     pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
-    PG-ERR-LOCKED)
+    PG-ERR-LOCKED pager-bulk-load PG-BULK-UNSORTED PG-BULK-LENGTH PG-BULK-NOT-EMPTY PG-BULK-RANGE)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Layout constants (compile-time macros, so hot paths index the state with literals)
@@ -59,10 +64,11 @@
   ;; WAL record type code: leaf update, leaf delete, full 512-word page image (legacy), meta, internal insert, leaf
   ;; insert, row count +1 and row count -1 (no page change: they keep the row count exact when a page image stands in
   ;; for a logical insert or delete), compact page image (header + live entries), internal separator rewrite, leaf
-  ;; trim (drop cnt entries from one end) and leaf bulk add (cnt sorted entries prepended or appended).
+  ;; trim (drop cnt entries from one end), leaf bulk add (cnt sorted entries prepended or appended) and the row count
+  ;; add of a bulk load (no page change).
   (defmacro wx (name)
     (let ((e (assoc name '((put 1) (del 2) (image 3) (meta 4) (iins 5) (ins 6) (rowinc 7) (rowdec 8) (cimg 9)
-                           (isep 10) (ltrim 11) (bulk 12)))))
+                           (isep 10) (ltrim 11) (bulk 12) (rowadd 13)))))
       (if (null e) (error (cat "wx: unknown WAL record type " (str name))) (car (cdr e)))))
 
   ;; Append n little-endian words st[b .. b+n) to builder sb as one straight-line expression, so a loop can turn
@@ -611,7 +617,7 @@
   ;; (a read-only descent that never revisits the page after fetching the next one).
   (def- pin ((st !i64-vec) (f i64) (track i64)) -> !i64-vec
     (if (fx< track 0)
-      (if (fx= (rd st (fmx f 3)) 1) st (wr st (fmx f 3) 1))
+      (wr st (fmx f 3) 1)
       (let* ((pc (fx+ (rd st (fmx f 1)) 1))
              ((s1 !i64-vec) (wr (wr st (fmx f 1) pc) (fmx f 3) 1)))
         (if (fx= track 1)
@@ -686,20 +692,56 @@
              (nb (if (fx< (rd st (fx+ eb (fx* (fx+ base half) 2))) key) (fx+ base half) base)))
         (lb-loop st eb nb (fx- n half) key))))
 
-  ;; Upper bound over the n entries from index base at entry base eb (callers pass base 0): the first index whose
-  ;; key is > key, into r2 (same halving form as lb-loop).
-  (def- ub-loop ((st !i64-vec) (eb i64) (base i64) (n i64) (key i64)) -> !i64-vec
-    (if (fx<= n 1)
-      (wr st (hx r2) (if (and (fx= n 1) (fx<= (rd st (fx+ eb (fx* base 2))) key)) (fx+ base 1) base))
-      (let* ((half (fxshr n 1))
-             (nb (if (fx<= (rd st (fx+ eb (fx* (fx+ base half) 2))) key) (fx+ base half) base)))
-        (ub-loop st eb nb (fx- n half) key))))
+  ;; Lower bound search continued upward from slot g (key[g] < key, so the answer lies in (g, n]): doubling steps
+  ;; bracket the answer and lb-loop finishes inside the bracket.
+  (def- lb-up ((st !i64-vec) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> !i64-vec
+    (let ((hi (fx+ g step)))
+      (cond
+        ((fx>= hi n) (lb-loop st eb (fx+ g 1) (fx- (fx- n 1) g) key))
+        ((fx>= (rd st (fx+ eb (fx* hi 2))) key) (lb-loop st eb (fx+ g 1) step key))
+        (t (lb-up st eb n key hi (fx* step 2))))))
+
+  ;; Lower bound search continued downward from slot g (key[g] >= key, so the answer lies in [0, g]).
+  (def- lb-down ((st !i64-vec) (eb i64) (key i64) (g i64) (step i64)) -> !i64-vec
+    (let ((lo (fx- g step)))
+      (cond
+        ((fx< lo 0) (lb-loop st eb 0 g key))
+        ((fx< (rd st (fx+ eb (fx* lo 2))) key) (lb-loop st eb (fx+ lo 1) (fx- step 1) key))
+        (t (lb-down st eb key lo (fx* step 2))))))
+
+  ;; Lower bound over the n sorted entries at eb seeded by a guessed slot g in [0, n): probing g, then galloping away
+  ;; from it, so a good guess (near-uniform keys such as dense ids, counters or timestamps) resolves in one or two
+  ;; cache lines and any guess stays O(log n) probes. Same result as lb-loop.
+  (def- lb-near ((st !i64-vec) (eb i64) (n i64) (key i64) (g i64)) -> !i64-vec
+    (if (fx< (rd st (fx+ eb (fx* g 2))) key) (lb-up st eb n key g 1) (lb-down st eb key g 1)))
+
+  ;; Lower bound (first index whose key is >= key) over the n sorted entries at eb, into r2: the end keys settle keys
+  ;; outside the page's range, an interpolation guess (only when the key span is small enough that the product cannot
+  ;; leave the fixnum range) seeds lb-near, and short pages or huge spans use plain lb-loop. Same result as lb-loop.
+  (def- lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
+    (if (fx< n 8)
+      (lb-loop st eb 0 n key)
+      (let ((k0 (rd st eb))
+            (kl (rd st (fx+ eb (fx* (fx- n 1) 2)))))
+        (cond
+          ((fx<= key k0) (wr st (hx r2) 0))
+          ((fx> key kl) (wr st (hx r2) n))
+          ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624))
+           (lb-loop st eb 0 n key))
+          (t
+           (let ((g (fx/ (fx* (fx- key k0) (fx- n 1)) (fx- kl k0))))
+             (lb-near st eb n key (if (fx> g (fx- n 1)) (fx- n 1) g))))))))
+
+  ;; Upper bound (first index whose key is > key) over the n sorted entries at eb, into r2: the lower bound of key + 1
+  ;; for integer keys, or n for the largest fixnum key.
+  (def- ub-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
+    (if (fx>= key 1152921504606846975) (wr st (hx r2) n) (lb-find st eb n (fx+ key 1))))
 
   ;; Child page of internal page b covering key: the child of the last separator <= key, else the leftmost child.
   (def- child-for ((st !i64-vec) (b i64) (key i64)) -> !i64-vec
     (let* ((n (rd st (fx+ b (px n))))
            (eb (ebase st b))
-           ((s1 !i64-vec) (ub-loop st eb 0 n key))
+           ((s1 !i64-vec) (ub-find st eb n key))
            (i (rd s1 (hx r2)))
            (c (if (fx= i 0) (rd s1 (fx+ b (px left))) (rd s1 (fx+ eb (fx- (fx* i 2) 1))))))
       (wr s1 (hx r2) c)))
@@ -786,7 +828,7 @@
   (def- leaf-upsert-raw ((st !i64-vec) (b i64) (key i64) (v i64)) -> !i64-vec
     (let* ((n (rd st (fx+ b (px n))))
            (eb (ebase st b))
-           ((s1 !i64-vec) (lb-loop st eb 0 n key))
+           ((s1 !i64-vec) (lb-find st eb n key))
            (pos (rd s1 (hx r2))))
       (cond
         ((and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key)) (wr s1 (fx+ eb (fx+ 1 (fx* pos 2))) v))
@@ -797,7 +839,7 @@
   (def- leaf-delete-raw ((st !i64-vec) (b i64) (key i64)) -> !i64-vec
     (let* ((n (rd st (fx+ b (px n))))
            (eb (ebase st b))
-           ((s1 !i64-vec) (lb-loop st eb 0 n key))
+           ((s1 !i64-vec) (lb-find st eb n key))
            (pos (rd s1 (hx r2))))
       (if (and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key)) (entry-remove s1 b pos) s1)))
 
@@ -805,7 +847,7 @@
   (def- int-insert-raw ((st !i64-vec) (b i64) (key i64) (child i64)) -> !i64-vec
     (let* ((n (rd st (fx+ b (px n))))
            (eb (ebase st b))
-           ((s1 !i64-vec) (ub-loop st eb 0 n key)))
+           ((s1 !i64-vec) (ub-find st eb n key)))
       (if (fx>= n (MAXE)) (set-err s1 (PG-ERR-WAL)) (let ((pos (rd s1 (hx r2)))) (entry-insert s1 b pos key child)))))
 
   ;; Rewrite separator key oldk of the internal page at b to newk (a sibling redistribution moved the boundary); a
@@ -813,7 +855,7 @@
   (def- isep-raw ((st !i64-vec) (b i64) (oldk i64) (newk i64)) -> !i64-vec
     (let* ((n (rd st (fx+ b (px n))))
            (eb (ebase st b))
-           ((s1 !i64-vec) (lb-loop st eb 0 n oldk))
+           ((s1 !i64-vec) (lb-find st eb n oldk))
            (e (fx+ eb (fx* (rd s1 (hx r2)) 2))))
       (if (and (fx< (rd s1 (hx r2)) n) (fx= (rd s1 e) oldk)) (wr s1 e newk) (set-err s1 (PG-ERR-WAL)))))
 
@@ -878,7 +920,7 @@
         (t
          (let* ((b (fb s0 f))
                 (pe (fx+ (rx path) (fx* depth 2)))
-                ((s1 !i64-vec) (wr (wr s0 pe pid) (fx+ pe 1) f))
+                ((s1 !i64-vec) (if (and (fx= (rd s0 pe) pid) (fx= (rd s0 (fx+ pe 1)) f)) s0 (wr (wr s0 pe pid) (fx+ pe 1) f)))
                 (ty (ptype s1 b)))
            (cond
              ((fx= ty 2) s1)
@@ -1058,7 +1100,7 @@
                (pb (fb st pf))
                (peb (ebase st pb))
                (pn (rd st (fx+ pb (px n))))
-               ((s1 !i64-vec) (ub-loop st peb 0 pn key))
+               ((s1 !i64-vec) (ub-find st peb pn key))
                (i (rd s1 (hx r2))))
           (sib-try s1 f pf i pos key v 1)))))
 
@@ -1067,7 +1109,7 @@
     (let* ((b (fb st f))
            (n (rd st (fx+ b (px n))))
            (eb (ebase st b))
-           ((s1 !i64-vec) (lb-loop st eb 0 n key))
+           ((s1 !i64-vec) (lb-find st eb n key))
            (pos (rd s1 (hx r2))))
       (cond
         ((and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key))
@@ -1094,23 +1136,54 @@
                   (g (rd s2 (hx r2))))
              (op-end (if (fx< g 0) s2 (leaf-put s2 g key v)))))))))
 
+  ;; Search the leaf at b for key, whose separator bounds in the parent are lo <= key < hi: an interpolation guess
+  ;; within the bounds (when they hold the key and span little enough for the product to stay a fixnum) seeds
+  ;; lb-near, so a cold leaf is probed without first reading its end keys; otherwise lb-find. r1 = 1 and r0 = the
+  ;; value on a hit, else r1 = 0.
+  (def- leaf-get ((st !i64-vec) (b i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (eb (ebase st b))
+           (hint (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
+                      (fx<= (fx- hi lo) 1125899906842624)))
+           (g (if hint (fx/ (fx* (fx- key lo) n) (fx- hi lo)) 0))
+           ((s1 !i64-vec) (if hint (lb-near st eb n key (if (fx>= g n) (fx- n 1) g)) (lb-find st eb n key)))
+           (pos (rd s1 (hx r2)))
+           (hit (and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key)))
+           (v (if hit (rd s1 (fx+ eb (fx+ 1 (fx* pos 2)))) 0)))
+      (wr (wr s1 (hx r1) (if hit 1 0)) (hx r0) v)))
+
+  ;; Point-lookup descent from page pid (the read-only, pin-free walk of descend-ro, recording the same path hints)
+  ;; that narrows (lo, hi) to the separator bounds of each child taken and ends in leaf-get.
+  (def- descend-get ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s0 !i64-vec) (fetch-at st pid -1 depth))
+           (f (rd s0 (hx r2))))
+      (cond
+        ((fx< f 0) s0)
+        ((fx> depth 30) (wr (set-err s0 (PG-ERR-CORRUPT)) (hx r2) -1))
+        (t
+         (let* ((b (fb s0 f))
+                (pe (fx+ (rx path) (fx* depth 2)))
+                ((s1 !i64-vec) (if (and (fx= (rd s0 pe) pid) (fx= (rd s0 (fx+ pe 1)) f)) s0 (wr (wr s0 pe pid) (fx+ pe 1) f)))
+                (ty (ptype s1 b)))
+           (cond
+             ((fx= ty 2) (leaf-get s1 b key lo hi))
+             ((fx= ty 1)
+              (let* ((n (rd s1 (fx+ b (px n))))
+                     (eb (ebase s1 b))
+                     ((s2 !i64-vec) (ub-find s1 eb n key))
+                     (i (rd s2 (hx r2)))
+                     (c (if (fx= i 0) (rd s2 (fx+ b (px left))) (rd s2 (fx+ eb (fx- (fx* i 2) 1)))))
+                     (clo (if (fx= i 0) lo (rd s2 (fx+ eb (fx* (fx- i 1) 2)))))
+                     (chi (if (fx< i n) (rd s2 (fx+ eb (fx* i 2))) hi)))
+                (descend-get s2 c key (fx+ depth 1) clo chi)))
+             (t (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))))))))
+
   ;; Look key up; r1 = 1 and r0 = its value when present, else r1 = 0.
   (def pager-get ((st !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro)
     (if (errp st)
       st
-      (let* ((root (rd st (hx root)))
-             ((s1 !i64-vec) (descend-ro st root key 0))
-             (f (rd s1 (hx r2))))
-        (if (fx< f 0)
-          s1
-          (let* ((b (fb s1 f))
-                 (n (rd s1 (fx+ b (px n))))
-                 (eb (ebase s1 b))
-                 ((s2 !i64-vec) (lb-loop s1 eb 0 n key))
-                 (pos (rd s2 (hx r2)))
-                 (hit (and (fx< pos n) (fx= (rd s2 (fx+ eb (fx* pos 2))) key)))
-                 (v (if hit (rd s2 (fx+ eb (fx+ 1 (fx* pos 2)))) 0)))
-            (wr (wr s2 (hx r1) (if hit 1 0)) (hx r0) v))))))
+      (let ((root (rd st (hx root))))
+        (descend-get st root key 0 -1152921504606846976 1152921504606846975))))
 
   ;; Delete key if present (r1 = 1 when removed). Leaves are not merged: an emptied leaf stays linked and is skipped.
   ;; A delete allocates nothing, so the descent is pin-free like an in-place put.
@@ -1125,7 +1198,7 @@
           (let* ((b (fb s1 f))
                  (n (rd s1 (fx+ b (px n))))
                  (eb (ebase s1 b))
-                 ((s2 !i64-vec) (lb-loop s1 eb 0 n key))
+                 ((s2 !i64-vec) (lb-find s1 eb n key))
                  (pos (rd s2 (hx r2)))
                  (rows (fx- (rd s2 (hx rows)) 1)))
             (op-end (if (and (fx< pos n) (fx= (rd s2 (fx+ eb (fx* pos 2))) key))
@@ -1183,7 +1256,7 @@
           (let* ((b (fb s1 f))
                  (n (rd s1 (fx+ b (px n))))
                  (eb (ebase s1 b))
-                 ((s2 !i64-vec) (lb-loop s1 eb 0 n lo))
+                 ((s2 !i64-vec) (lb-find s1 eb n lo))
                  (i (rd s2 (hx r2))))
             (scan-leaf s2 f i hi limit 0 0))))))
 
@@ -1372,6 +1445,15 @@
       ((or (fx= ty (wx del)) (fx= ty (wx rowdec))) -1)
       (t 0)))
 
+  ;; Redo a bulk-load row count add at byte o of p (count in the first payload word); a count that is not a
+  ;; non-negative fixnum, or that would carry the row count past the fixnum range, is PG-ERR-WAL.
+  (def- replay-rowadd ((st !i64-vec) (p str) (o i64)) -> !i64-vec
+    (let ((a (bytes-i64-at p (fx+ o 24)))
+          (rows (rd st (hx rows))))
+      (if (and (fixp a) (>= a 0) (<= a (fx- 1152921504606846975 rows)))
+        (wr st (hx rows) (fx+ rows a))
+        (set-err st (PG-ERR-WAL)))))
+
   ;; Smallest word count a well-formed record of type ty occupies (header, LSN, pid, then its payload), so replay
   ;; never reads past a crafted record; an unknown type gets 3 and is rejected after the size check.
   (def- rec-min-words ((ty i64)) -> i64
@@ -1420,6 +1502,7 @@
                   ((s2 !i64-vec)
                    (cond
                      ((or (fx= ty (wx rowinc)) (fx= ty (wx rowdec))) s1)
+                     ((fx= ty (wx rowadd)) (replay-rowadd s1 p o))
                      ((fx= ty (wx meta)) (replay-meta s1 p o))
                      ((page-rec-p ty) (replay-page s1 ty lsn pid p (fx+ o 24) sz))
                      (t (set-err s1 (PG-ERR-WAL))))))
@@ -1476,17 +1559,38 @@
              (r (scan-chunk s pid 0 (fxshr (len s) 12) mx rows)))
         (scan-pages fd (fx+ pid k) np (car r) (cdr r)))))
 
+  ;; Rows reachable on disk from page pid: descend leftmost children to the first leaf, then sum the key counts along
+  ;; the right-sibling chain, so unreachable pages (left by a bulk load cut short) are never counted. -1 when a page
+  ;; on the way is unreadable or malformed, or after np steps (a crafted cycle).
+  (def- chain-rows ((fd i64) (pid i64) (np i64) (steps i64) (rows i64)) -> i64 (!fs-ro)
+    (if (or (fx>= steps np) (fx< pid 2) (fx>= pid np))
+      -1
+      (let ((s (fd-pread fd 4096 (fx* pid 4096))))
+        (if (not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))
+          -1
+          (let ((ty (bytes-u32-at s 4))
+                (next (if (fx= (bytes-u32-at s 4) 1) (bytes-i64-at s 40) (bytes-i64-at s 48))))
+            (cond
+              ((not (fixp next)) -1)
+              ((fx= ty 1) (chain-rows fd next np (fx+ steps 1) rows))
+              ((not (fx= ty 2)) -1)
+              ((fx= next 0) (fx+ rows (bytes-i64-at s 24)))
+              (t (chain-rows fd next np (fx+ steps 1) (fx+ rows (bytes-i64-at s 24))))))))))
+
   ;; After recovering from the older meta slot because the other one is unreadable (a torn or rotted meta write), the
   ;; checkpointed data file may hold pages newer than that meta: raise the LSN counter above every page LSN (so later
-  ;; records are never skipped as already applied), recount the rows from the leaf pages, keep the page count at
-  ;; least the file's, and checkpoint again.
+  ;; records are never skipped as already applied), recount the rows along the leaf chain reachable from the root
+  ;; (the leaf page total only when that chain is unreadable), keep the page count at least the file's, and
+  ;; checkpoint again.
   (def- fallback-fix ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
     (let* ((dbfd (rd st (hx dbfd)))
            (fp (fxshr (fd-size dbfd) 12))
            (np (if (fx> fp (rd st (hx npages))) fp (rd st (hx npages))))
            (r (scan-pages dbfd 2 np -1 0))
+           (cr (chain-rows dbfd (rd st (hx root)) np 0 0))
+           (rows (if (fx>= cr 0) cr (cdr r)))
            (lsn (if (fx> (car r) (rd st (hx lsn))) (car r) (rd st (hx lsn)))))
-      (pager-checkpoint (wr (wr (wr (wr (wr st (hx lsn) lsn) (hx flsn) lsn) (hx rows) (cdr r)) (hx npages) np) (hx mfall) 0))))
+      (pager-checkpoint (wr (wr (wr (wr (wr st (hx lsn) lsn) (hx flsn) lsn) (hx rows) rows) (hx npages) np) (hx mfall) 0))))
 
   ;; Recover an existing database: load the meta page, replay the WAL, then checkpoint the recovered state (and
   ;; repair the counters when the older meta slot had to be used).
@@ -1598,4 +1702,147 @@
 
   ;; Checkpoint and close; returns 0 or the PG-ERR-* code.
   (def pager-close ((st !i64-vec)) -> i64 (!fs !fs-ro)
-    (pager-crash-close (pager-checkpoint st))))
+    (pager-crash-close (pager-checkpoint st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 13. Sorted bottom-up bulk load
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entries per bulk-built page: 239 of 252 (95% fill), so later random inserts land without an immediate split.
+  (defmacro BULKE () 239)
+
+  ;; pager-bulk-load rejection (code in the val register, found 0, handle still usable): keys not strictly ascending.
+  (def PG-BULK-UNSORTED () -> i64 1)
+  ;; pager-bulk-load rejection: the key and value vectors differ in length.
+  (def PG-BULK-LENGTH () -> i64 2)
+  ;; pager-bulk-load rejection: the tree holds rows (an emptied tree of any height is rebuilt instead).
+  (def PG-BULK-NOT-EMPTY () -> i64 3)
+  ;; pager-bulk-load rejection: a key or value outside the 61-bit fixnum range.
+  (def PG-BULK-RANGE () -> i64 4)
+
+  ;; First rejection code for bulk entries i.. (prev is the previous key), or 0 when every key is a fixnum strictly
+  ;; above its predecessor and every value is a fixnum (compared generically, so a BigInt word is a clean rejection).
+  (def- bulk-check ((keys i64-vec) (vals i64-vec) (i i64) (n i64) prev) -> i64
+    (if (fx>= i n)
+      0
+      (let ((k (i64-vec-ref keys i))
+            (v (i64-vec-ref vals i)))
+        (cond
+          ((not (and (fixp k) (fixp v))) (PG-BULK-RANGE))
+          ((and (fx> i 0) (<= k prev)) (PG-BULK-UNSORTED))
+          (t (bulk-check keys vals (fx+ i 1) n k))))))
+
+  ;; Node counts per level of a bulk-built tree (n > 0 entries first, then leaves of up to BULKE entries, then internal
+  ;; levels of up to BULKE + 1 children), ending with the single root.
+  (def- bulk-levels ((m i64) (per i64) (acc (list i64))) -> (list i64)
+    (let ((up (fx/ (fx+ m (fx- per 1)) per)))
+      (if (fx= up 1) (reverse (cons 1 acc)) (bulk-levels up (fx+ (BULKE) 1) (cons up acc)))))
+
+  ;; Smallest key under node k of level lvl (level 0 is the entries themselves): node k of level l covers items
+  ;; [k * lv[l-1] / lv[l], (k+1) * lv[l-1] / lv[l]) of level l - 1, so its minimum is that of its first item.
+  (def- bulk-min ((keys i64-vec) (lv i64-vec) (lvl i64) (k i64)) -> i64
+    (if (fx= lvl 0)
+      (i64-vec-ref keys k)
+      (bulk-min keys lv (fx- lvl 1) (fx/ (fx* k (i64-vec-ref lv (fx- lvl 1))) (i64-vec-ref lv lvl)))))
+
+  ;; Store the bulk entries [i, hi) as leaf entries from word e.
+  (def- bulk-fill-leaf ((st !i64-vec) (e i64) (keys i64-vec) (vals i64-vec) (i i64) (hi i64)) -> !i64-vec
+    (if (fx>= i hi)
+      st
+      (let ((k (i64-vec-ref keys i))
+            (v (i64-vec-ref vals i)))
+        (bulk-fill-leaf (wr (wr st e k) (fx+ e 1) v) (fx+ e 2) keys vals (fx+ i 1) hi))))
+
+  ;; Store separators for children [i, hi) of level clvl (pids cbase + i, keyed by their minimum keys) from word e.
+  (def- bulk-fill-int ((st !i64-vec) (e i64) (keys i64-vec) (lv i64-vec) (clvl i64) (cbase i64) (i i64) (hi i64))
+      -> !i64-vec
+    (if (fx>= i hi)
+      st
+      (let ((k (bulk-min keys lv clvl i)))
+        (bulk-fill-int (wr (wr st e k) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi))))
+
+  ;; Fill the initialized page at b as node k of level lvl: a leaf (lvl 1) takes its entries and right sibling, an
+  ;; internal page its leftmost child and separators over level lvl - 1 (pids from cbase); entries are centered.
+  (def- bulk-node ((st !i64-vec) (b i64) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (k i64) (cbase i64)
+                   (right i64)) -> !i64-vec
+    (let* ((cnt (i64-vec-ref lv (fx- lvl 1)))
+           (m (i64-vec-ref lv lvl))
+           (lo (fx/ (fx* k cnt) m))
+           (hi (fx/ (fx* (fx+ k 1) cnt) m))
+           (ne (if (fx= lvl 1) (fx- hi lo) (fx- (fx- hi lo) 1)))
+           (ns (fxshr (fx- (MAXE) ne) 1))
+           (eb (fx+ b (fx+ 8 (fx* ns 2))))
+           ((s1 !i64-vec) (if (fx= lvl 1)
+                            (bulk-fill-leaf (wr st (fx+ b (px right)) right) eb keys vals lo hi)
+                            (bulk-fill-int (wr st (fx+ b (px left)) (fx+ cbase lo)) eb keys lv (fx- lvl 1) cbase
+                                           (fx+ lo 1) hi))))
+      (set-count s1 b ne ns)))
+
+  ;; One operation per non-root bulk page: allocate it, fill it as node k of level lvl, log its compact image plus a
+  ;; meta record (so a crash mid-load leaves only unreachable pages counted in the page total), then end the op.
+  (def- bulk-page ((st !i64-vec) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (k i64) (cbase i64) (right i64))
+      -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (new-page (op-begin st) (if (fx= lvl 1) 2 1))))
+      (if (errp s1)
+        (op-end s1)
+        (let* ((g (rd s1 (hx r2)))
+               (b (fb s1 g))
+               ((s2 !i64-vec) (bulk-node s1 b keys vals lv lvl k cbase right)))
+          (op-end (wal-meta (log-image s2 g)))))))
+
+  ;; Build nodes k .. m-1 of level lvl, whose pages are rbase + k (leaves link to their right neighbor).
+  (def- bulk-level ((st !i64-vec) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (k i64) (m i64) (cbase i64)
+                    (rbase i64)) -> !i64-vec (!fs !fs-ro)
+    (if (or (fx>= k m) (errp st))
+      st
+      (let ((right (if (and (fx= lvl 1) (fx< (fx+ k 1) m)) (fx+ rbase (fx+ k 1)) 0)))
+        (bulk-level (bulk-page st keys vals lv lvl k cbase right) keys vals lv lvl (fx+ k 1) m cbase rbase))))
+
+  ;; Build every level below the root (lvl .. h-1, each in consecutive fresh page ids), leaving the first page id of
+  ;; level h-1 (the root's children) in r3.
+  (def- bulk-build ((st !i64-vec) (keys i64-vec) (vals i64-vec) (lv i64-vec) (lvl i64) (h i64) (cbase i64))
+      -> !i64-vec (!fs !fs-ro)
+    (if (or (fx>= lvl h) (errp st))
+      (wr st (hx r3) cbase)
+      (let* ((base (rd st (hx npages)))
+             ((s1 !i64-vec) (bulk-level st keys vals lv lvl 0 (i64-vec-ref lv lvl) cbase base)))
+        (bulk-build s1 keys vals lv (fx+ lvl 1) h base))))
+
+  ;; Rewrite the empty root page in place as the top node (a leaf when h is 1) in one final operation: its image, the
+  ;; new height in a meta record and the row count add, so the loaded tree becomes reachable atomically.
+  (def- bulk-root ((st !i64-vec) (keys i64-vec) (vals i64-vec) (lv i64-vec) (h i64) (cbase i64) (n i64))
+      -> !i64-vec (!fs !fs-ro)
+    (let* ((root (rd st (hx root)))
+           ((s0 !i64-vec) (fetch (op-begin st) root 1))
+           (f (rd s0 (hx r2))))
+      (if (fx< f 0)
+        (op-end s0)
+        (let* ((b (fb s0 f))
+               ((s1 !i64-vec) (page-init s0 b root (if (fx= h 1) 2 1)))
+               ((s2 !i64-vec) (bulk-node s1 b keys vals lv h 0 cbase 0))
+               (rows (fx+ (rd s2 (hx rows)) n))
+               ((s3 !i64-vec) (wal-meta (wr (log-image s2 f) (hx height) h))))
+          (op-end (wr (wal-rec s3 (wx rowadd) 5 0 n 0) (hx rows) rows))))))
+
+  ;; Load n rows (keys strictly ascending, 61-bit keys and values) into a tree holding no rows, bottom-up: 95%-full
+  ;; leaves, then each internal level, every page WAL-logged as a compact image, then commit; the root page is rebuilt
+  ;; in place (pages of an emptied taller tree become unreachable). found = 1 and val = n on success; a rejection
+  ;; leaves the tree untouched with found = 0, a PG-BULK-* code in val and the error register clear.
+  (def pager-bulk-load ((st !i64-vec) (keys i64-vec) (vals i64-vec)) -> !i64-vec (!fs !fs-ro)
+    (let* ((n (i64-vec-len keys))
+           (code (cond
+                   ((not (fx= n (i64-vec-len vals))) (PG-BULK-LENGTH))
+                   ((not (fx= (rd st (hx rows)) 0)) (PG-BULK-NOT-EMPTY))
+                   (t (bulk-check keys vals 0 n 0)))))
+      (cond
+        ((errp st) st)
+        ((not (fx= code 0)) (wr (wr st (hx r1) 0) (hx r0) code))
+        ((fx= n 0) (wr (wr st (hx r1) 1) (hx r0) 0))
+        (t
+         (let* ((lv (i64-vec-from-list (bulk-levels n (BULKE) (list n))))
+                (h (fx- (i64-vec-len lv) 1))
+                ((s1 !i64-vec) (bulk-build st keys vals lv 1 h 0))
+                (cb (rd s1 (hx r3)))
+                ((s2 !i64-vec) (if (errp s1) s1 (bulk-root s1 keys vals lv h cb n)))
+                ((s3 !i64-vec) (pager-commit s2)))
+           (if (errp s3) s3 (wr (wr s3 (hx r1) 1) (hx r0) n))))))))

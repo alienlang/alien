@@ -818,7 +818,7 @@ func xaAcrReactorUnixReadRoutines() any {
 							[]any{alSym(">="), alSym("tmo_ms"), 0},
 							[]any{
 								alSym("let"),
-								[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+								[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 								[]any{
 									alSym("if"),
 									[]any{alSym("<"), alSym("now"), 0},
@@ -924,7 +924,7 @@ func xaAcrReactorUnixReadRoutines() any {
 												[]any{
 													alSym("left"),
 													alSym("i64"),
-													[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+													[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 												},
 											},
 											[]any{
@@ -970,7 +970,7 @@ func xaAcrReactorUnixReadRoutines() any {
 															[]any{
 																alSym("left"),
 																alSym("i64"),
-																[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+																[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 															},
 														},
 														[]any{
@@ -1100,7 +1100,7 @@ func xaAcrReactorUnixReadRoutines() any {
 																		[]any{alSym(">="), alSym("deadline"), 0},
 																		[]any{
 																			alSym("<="),
-																			[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+																			[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 																			0,
 																		},
 																	},
@@ -1124,7 +1124,7 @@ func xaAcrReactorUnixReadRoutines() any {
 																			[]any{
 																				alSym("left"),
 																				alSym("i64"),
-																				[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+																				[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 																			},
 																		},
 																		[]any{
@@ -1398,7 +1398,7 @@ func xaAcrReactorUnixWriteRoutines() any {
 							[]any{alSym(">="), alSym("tmo_ms"), 0},
 							[]any{
 								alSym("let"),
-								[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+								[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 								[]any{
 									alSym("if"),
 									[]any{alSym("<"), alSym("now"), 0},
@@ -1451,7 +1451,7 @@ func xaAcrReactorUnixWriteRoutines() any {
 										alSym("if"),
 										[]any{
 											alSym("<="),
-											[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+											[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 											0,
 										},
 										[]any{alSym("progn"), []any{alSym("set!"), alSym("ok"), 0}, []any{alSym("break")}},
@@ -1500,7 +1500,7 @@ func xaAcrReactorUnixWriteRoutines() any {
 														[]any{
 															alSym("left"),
 															alSym("i64"),
-															[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+															[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 														},
 													},
 													[]any{
@@ -1795,11 +1795,11 @@ func xaAcrReactorTcpTableRoutines() any {
 										},
 										[]any{alSym("if"), []any{alSym("=="), alSym("gen"), 0}, []any{alSym("set!"), alSym("gen"), 1}},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 0, alSym("gen")},
+										[]any{alSym("call-void"), "rt_acr_upb_spill_drop", alSym("ep")},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 16, 0},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 24, alSym("kind")},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48, 0},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 56, 0},
-										[]any{alSym("call-void"), "rt_acr_upb_spill_drop", alSym("ep")},
 										[]any{
 											alSym("store-rel"),
 											alSym("i64"),
@@ -2383,7 +2383,7 @@ func xaAcrReactorTcpRefRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 				[]any{alSym("if"), []any{alSym("<"), alSym("now"), 0}, []any{alSym("ret"), -1, -1}},
 				[]any{
 					alSym("let"),
@@ -2628,7 +2628,7 @@ func xaAcrReactorTcpListenRoutines() any {
 									[]any{
 										alSym("left"),
 										alSym("i64"),
-										[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_w1s_now_ns"}},
+										[]any{alSym("-"), alSym("deadline"), []any{alSym("call"), "rt_acr_now_ns"}},
 									},
 								},
 								[]any{alSym("if"), []any{alSym("<="), alSym("left"), 0}, []any{alSym("ret"), 0}},
@@ -3584,7 +3584,7 @@ func xaAcrReactorTcpAcceptRoutines() any {
 									[]any{alSym(">"), alSym("tmo_ms"), 0},
 									[]any{
 										alSym("let"),
-										[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+										[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 										[]any{
 											alSym("if"),
 											[]any{alSym("<"), alSym("now"), 0},
@@ -3969,7 +3969,7 @@ func xaAcrReactorTcpWriteRoutines() any {
 			[]any{alSym("if"), []any{alSym("<"), alSym("deadline"), 0}, []any{alSym("ret"), 1}},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 				[]any{
 					alSym("ret"),
 					[]any{
@@ -3995,7 +3995,7 @@ func xaAcrReactorTcpWriteRoutines() any {
 			[]any{alSym("if"), []any{alSym("<="), alSym("tmo_ms"), 0}, []any{alSym("ret"), -1}},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 				[]any{alSym("if"), []any{alSym("<"), alSym("now"), 0}, []any{alSym("ret"), 0}},
 				[]any{
 					alSym("ret"),
@@ -5860,7 +5860,7 @@ func xaAcrReactorV6UdpBindRoutines() any {
 									[]any{alSym(">"), alSym("tmo_ms"), 0},
 									[]any{
 										alSym("let"),
-										[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_w1s_now_ns"}}},
+										[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
 										[]any{
 											alSym("if"),
 											[]any{alSym("<"), alSym("now"), 0},

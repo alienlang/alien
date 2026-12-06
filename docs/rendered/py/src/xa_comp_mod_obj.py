@@ -687,7 +687,12 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         tc_r15_p,
         (xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None)
     )
-    tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
+    tramp_ir0 = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
+    tramp_ir = (
+        xa_append_fast(tramp_ir0, xa_rt_ffi_bmi2_x64_ir())
+        if ((not al_truthy(win64_p)) and al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))
+        else tramp_ir0
+    )
     exp_ir = xa_be_x64_emit_export_c_tramps_td(
         exps,
         lib_pfx,

@@ -1164,6 +1164,10 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
     } else if (name == "ffi-free-buf") {
         vec![2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
+    } else if (name == "ffi-state-get") {
+        vec![0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
+    } else if (name == "ffi-state-set") {
+        vec![1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
     } else if (name == "ffi-secret-alloc") {
         vec![1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     } else if (name == "ffi-zeroize!") {

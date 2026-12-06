@@ -1003,6 +1003,8 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-f64-dot-norm-ptr") orelse
                 (S =:= "ffi-alloc-buf") orelse
                 (S =:= "ffi-free-buf") orelse
+                (S =:= "ffi-state-get") orelse
+                (S =:= "ffi-state-set") orelse
                 (S =:= "ffi-secret-alloc") orelse
                 (S =:= "ffi-zeroize!") orelse
                 (S =:= "sys-fd-read-ptr") orelse

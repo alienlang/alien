@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -106,6 +106,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -5413,14 +5423,14 @@ func xaAirOptLSbposSolveRpo(rpo any, blocks any, preds any, blkidx any, info any
 	}
 }
 
-// Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
+// Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
 func xaAirOptLSbposFixpoint(iter any, maxIter any, rpo any, blocks any, preds any, blkidx any, info any, initBot any, inM any, outM any) any {
 	if (iter >= maxIter) {
 		return nil
 	} else {
 		r := xaAirOptLSbposSolveRpo(rpo, blocks, preds, blkidx, info, initBot, inM, outM, nil)
 		if (!(alTruthy(nth(2, r)))) {
-			return nth(0, r)
+			return alCons(nth(0, r), nth(1, r))
 		} else {
 			return xaAirOptLSbposFixpoint(
 				alWrap((iter + 1)),
@@ -5699,7 +5709,496 @@ func xaAirOptLSbposRwRpo(rpo any, blocks any, inM any, info any, foldedB1 any, b
 	}
 }
 
-// Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants.
+// Builds a block-name -> block-index map across `blocks[i..n)`.
+func xaAirOptLBuildBlkidx(blocks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirOptLBuildBlkidx(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			alPut(acc, xaAirBlkName(alVecRef(blocks, i)), i),
+		)
+	}
+}
+
+// Copies `blocks[0..nb)` into a list with `extra` appended.
+// local
+func xaAirOptLAppendBlks(blocks any, i any, nb any, extra any, acc any) any {
+	if (i >= nb) {
+		return xaAirListToVec(xaAppendFast(reverse(acc), extra))
+	} else {
+		return xaAirOptLAppendBlks(blocks, alWrap((i + 1)), nb, extra, alCons(alVecRef(blocks, i), acc))
+	}
+}
+
+// True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
+// local
+func xaAirOptLSbposOpsUse2P(ops any, v1 any, v2 any) any {
+	if (ops == nil) {
+		return nil
+	} else {
+		o := alHead(ops)
+		tg := xaAirVOpTag(o)
+		if (alEq(tg, alSym("var")) &&
+			alTruthy(func() any {
+				nm := xaAirVOpArg1(o)
+				return (alEqual(nm, v1) || alEqual(nm, v2))
+			}())) {
+			return true
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirOptLSbposOpsUse2P(xaAppendFast(xaAirVOpArg2(o), alTail(ops)), v1, v2)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirOptLSbposOpsUse2P(alCons(xaAirVOpArg2(o), alTail(ops)), v1, v2)
+		} else {
+			return xaAirOptLSbposOpsUse2P(alTail(ops), v1, v2)
+		}
+	}
+}
+
+// True when any instruction in `insts[i..n)` references SSA name `v1` or `v2`.
+// local
+func xaAirOptLSbposInstsUse2P(insts any, i any, n any, v1 any, v2 any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirOptLSbposOpsUse2P(xaAirInstArgs(alVecRef(insts, i)), v1, v2)) {
+		return true
+	} else {
+		return xaAirOptLSbposInstsUse2P(insts, alWrap((i + 1)), n, v1, v2)
+	}
+}
+
+// True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+// local
+func xaAirOptLSbposEntriesHitP(es any, pfx any, pn any, v1 any, v2 any) any {
+	if (es == nil) {
+		return nil
+	} else {
+		nm := alHead(alHead(es))
+		if (alEqual(nm, v1) ||
+			alEqual(nm, v2) ||
+			(stringp(nm) && (alLen(nm) >= pn) && alEqual(alSub(nm, 0, pn), pfx))) {
+			return true
+		} else {
+			return xaAirOptLSbposEntriesHitP(alTail(es), pfx, pn, v1, v2)
+		}
+	}
+}
+
+// True when any instruction in `insts[i..n)` defines a name hitting `pfx`/`v1`/`v2`.
+// local
+func xaAirOptLSbposInstsDefHitP(insts any, i any, n any, pfx any, pn any, v1 any, v2 any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirOptLSbposEntriesHitP(xaAirInstDsts(alVecRef(insts, i)), pfx, pn, v1, v2)) {
+		return true
+	} else {
+		return xaAirOptLSbposInstsDefHitP(insts, alWrap((i + 1)), n, pfx, pn, v1, v2)
+	}
+}
+
+// True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
+// local
+func xaAirOptLSbposSsaClashP(blocks any, i any, nb any, pfx any, pn any, v1 any, v2 any) any {
+	if (i >= nb) {
+		return nil
+	} else {
+		blk := alVecRef(blocks, i)
+		insts := xaAirBlkInsts(blk)
+		if (alTruthy(xaAirOptLSbposEntriesHitP(xaAirBlkParams(blk), pfx, pn, v1, v2)) ||
+			alTruthy(xaAirOptLSbposInstsDefHitP(insts, 0, alLen(insts), pfx, pn, v1, v2))) {
+			return true
+		} else {
+			return xaAirOptLSbposSsaClashP(blocks, alWrap((i + 1)), nb, pfx, pn, v1, v2)
+		}
+	}
+}
+
+// True when any block other than `skip-b` references `v1` or `v2`.
+// local
+func xaAirOptLSbposUsedOtherP(blocks any, i any, nb any, skipB any, v1 any, v2 any) any {
+	if (i >= nb) {
+		return nil
+	} else if (i == skipB) {
+		return xaAirOptLSbposUsedOtherP(blocks, alWrap((i + 1)), nb, skipB, v1, v2)
+	} else {
+		blk := alVecRef(blocks, i)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		if (alTruthy(xaAirOptLSbposInstsUse2P(insts, 0, alLen(insts), v1, v2)) ||
+			((!(term == nil)) && alTruthy(xaAirOptLSbposOpsUse2P(xaAirTermArgs(term), v1, v2)))) {
+			return true
+		} else {
+			return xaAirOptLSbposUsedOtherP(blocks, alWrap((i + 1)), nb, skipB, v1, v2)
+		}
+	}
+}
+
+// Scans `insts[i..n)` skipping pure ops (`xa-air-opt-l-sbpos-safe-op-p`) for a leading sandbox-gated `call.rt`.
+// local
+func xaAirOptLSbposLeadGatedCallP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		if ((alEqual(op, "call.rt") || alEqual(op, "tailcall.rt")) &&
+			pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+			return xaAirOptLSbposRtGatedP(alStr(xaAirVOpArg1(alHead(args))))
+		} else if alTruthy(xaAirOptLSbposSafeOpP(op)) {
+			return xaAirOptLSbposLeadGatedCallP(insts, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
+// local
+func xaAirOptLSbposIsSbtrapBlkP(blocks any, ltIdx any) any {
+	if (ltIdx == nil) {
+		return nil
+	} else {
+		blk := alVecRef(blocks, ltIdx)
+		insts := xaAirBlkInsts(blk)
+		n := alLen(insts)
+		term := xaAirBlkTerm(blk)
+		if ((n == 0) &&
+			(!(term == nil)) &&
+			alEqual(alStr(xaAirTermOp(term)), "trap") &&
+			pairp(xaAirTermArgs(term)) &&
+			alEq(xaAirVOpTag(alHead(xaAirTermArgs(term))), alSym("imm-sym")) &&
+			alEqual(alStr(xaAirVOpArg1(alHead(xaAirTermArgs(term)))), "cap")) {
+			return true
+		} else if (n >= 1) {
+			return xaAirOptLSbposLeadGatedCallP(insts, 0, n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
+// with computed exit state, else `nil`.
+// local
+func xaAirOptLSbposPredSbMix(ps any, dstB any, blocks any, outM any, blkidx any, info any, hasT any, hasNil any) any {
+	if (ps == nil) {
+		if (alTruthy(hasT) && alTruthy(hasNil)) {
+			return alCons(hasT, hasNil)
+		} else {
+			return nil
+		}
+	} else {
+		p := alHead(ps)
+		op := alGet(outM, p)
+		term := xaAirBlkTerm(alVecRef(blocks, p))
+		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+		if (op == nil) {
+			return nil
+		} else if (alEqual(top, "jump") &&
+			pairp(targs) &&
+			alEq(xaAirVOpTag(alHead(targs)), alSym("blk-ref")) &&
+			alEqual(alGet(blkidx, xaAirVOpArg1(alHead(targs))), dstB)) {
+			sb := nth(0, alHead(op))
+			return xaAirOptLSbposPredSbMix(
+				alTail(ps),
+				dstB,
+				blocks,
+				outM,
+				blkidx,
+				info,
+				alOr(hasT, func() any { return sb }),
+				alOr(hasNil, func() any { return (!alTruthy(sb)) }),
+			)
+		} else if (alEqual(top, "br") && pairp(targs) && pairp(alTail(targs)) && pairp(alTail(alTail(targs)))) {
+			cOp := nth(0, targs)
+			bt := func() any { if alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(nth(1, targs))) }; return nil }()
+			bf := func() any { if alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(nth(2, targs))) }; return nil }()
+			ht := alEqual(bt, dstB)
+			hf := alEqual(bf, dstB)
+			sbt := func() any { if alTruthy(ht) { return nth(0, xaAirOptLSbposBrArmState(op, cOp, true, bt, bf, info)) }; return nil }()
+			sbf := func() any { if alTruthy(hf) { return nth(0, xaAirOptLSbposBrArmState(op, cOp, nil, bt, bf, info)) }; return nil }()
+			if (!(alTruthy(ht) || alTruthy(hf))) {
+				return nil
+			} else {
+				return xaAirOptLSbposPredSbMix(
+					alTail(ps),
+					dstB,
+					blocks,
+					outM,
+					blkidx,
+					info,
+					alOr(
+						hasT,
+						func() any {
+							return alOr(
+								alAnd(ht, func() any { return sbt }),
+								func() any {
+									return alAnd(hf, func() any { return sbf })
+								},
+							)
+						},
+					),
+					alOr(
+						hasNil,
+						func() any {
+							return alOr(
+								alAnd(ht, func() any { return (!alTruthy(sbt)) }),
+								func() any {
+									return alAnd(hf, func() any { return (!alTruthy(sbf)) })
+								},
+							)
+						},
+					),
+				)
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
+// local
+func xaAirOptLSbposMkPreParams(bparams any, pfx any, k any, pacc any, aacc any) any {
+	if (bparams == nil) {
+		return alCons(reverse(pacc), reverse(aacc))
+	} else {
+		p := alHead(bparams)
+		qnm := alCat(pfx, alStr(k))
+		pt := xaAirVParamType(p)
+		pf := xaAirVParamFacts(p)
+		qp := func() any { if (pf == nil) { return []any{qnm, pt} }; return []any{qnm, pt, pf} }()
+		return xaAirOptLSbposMkPreParams(
+			alTail(bparams),
+			pfx,
+			alWrap((k + 1)),
+			alCons(qp, pacc),
+			alCons([]any{alSym("var"), qnm}, aacc),
+		)
+	}
+}
+
+// Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
+// local
+func xaAirOptLSbposRedirPreds(ps any, dstB any, preName any, blocks any, outM any, blkidx any, info any, blksM any) any {
+	if (ps == nil) {
+		return blksM
+	} else {
+		p := alHead(ps)
+		blk := func() any {
+			m := alGet(blksM, p)
+			if (m == nil) {
+				return alVecRef(blocks, p)
+			} else {
+				return m
+			}
+		}()
+		op := alGet(outM, p)
+		term := xaAirBlkTerm(blk)
+		top := alStr(xaAirTermOp(term))
+		targs := xaAirTermArgs(term)
+		nterm := func() any {
+			if alEqual(top, "jump") {
+				if (alTruthy(nth(0, alHead(op))) ||
+					(!(pairp(targs) &&
+						alEq(xaAirVOpTag(alHead(targs)), alSym("blk-ref")) &&
+						alEqual(alGet(blkidx, xaAirVOpArg1(alHead(targs))), dstB)))) {
+					return term
+				} else {
+					return xaAirMkTerm(
+						"jump",
+						[]any{[]any{alSym("blk-ref"), preName, xaAirVOpArg2(alHead(targs))}},
+						xaAirTermSrc(term),
+						xaAirTermAttrs(term),
+					)
+				}
+			} else if alEqual(top, "br") {
+				cOp := nth(0, targs)
+				btOp := nth(1, targs)
+				bfOp := nth(2, targs)
+				bt := alGet(blkidx, xaAirVOpArg1(btOp))
+				bf := alGet(blkidx, xaAirVOpArg1(bfOp))
+				rt := (alEqual(bt, dstB) &&
+					(!(alTruthy(nth(0, xaAirOptLSbposBrArmState(op, cOp, true, bt, bf, info))))))
+				rf := (alEqual(bf, dstB) &&
+					(!(alTruthy(nth(0, xaAirOptLSbposBrArmState(op, cOp, nil, bt, bf, info))))))
+				if (alTruthy(rt) || alTruthy(rf)) {
+					return xaAirMkTerm(
+						"br",
+						[]any{
+							cOp,
+							func() any { if alTruthy(rt) { return []any{alSym("blk-ref"), preName, xaAirVOpArg2(btOp)} }; return btOp }(),
+							func() any { if alTruthy(rf) { return []any{alSym("blk-ref"), preName, xaAirVOpArg2(bfOp)} }; return bfOp }(),
+						},
+						xaAirTermSrc(term),
+						xaAirTermAttrs(term),
+					)
+				} else {
+					return term
+				}
+			} else {
+				return term
+			}
+		}()
+		return xaAirOptLSbposRedirPreds(
+			alTail(ps),
+			dstB,
+			preName,
+			blocks,
+			outM,
+			blkidx,
+			info,
+			func() any {
+				if alEq(nterm, term) {
+					return blksM
+				} else {
+					return alPut(blksM, p, xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						xaAirBlkInsts(blk),
+						nterm,
+						xaAirBlkAttrs(blk),
+					))
+				}
+			}(),
+		)
+	}
+}
+
+// Finds the first loop-header sandbox-check block with mixed `sb == nil` (entry) and `sb == t` (back-edge)
+// predecessors and peels a pre-check block on entry edges so back-edges skip `tc.load sandbox` (W12C).
+// local
+func xaAirOptLSbposTrySplitLoop(rpo any, blocks any, preds any, inM any, outM any, blkidx any, info any, nb any) any {
+	if (rpo == nil) {
+		return nil
+	} else {
+		b := alHead(rpo)
+		st := alGet(inM, b)
+		ps := alGet(preds, b)
+		if ((b == 0) ||
+			(st == nil) ||
+			alTruthy(nth(0, st)) ||
+			alEq(ps, alSym("handler")) ||
+			(!pairp(ps)) ||
+			(!pairp(alTail(ps)))) {
+			return xaAirOptLSbposTrySplitLoop(alTail(rpo), blocks, preds, inM, outM, blkidx, info, nb)
+		} else {
+			blk := alVecRef(blocks, b)
+			bn := xaAirBlkName(blk)
+			insts := xaAirBlkInsts(blk)
+			term := xaAirBlkTerm(blk)
+			preName := alCat("__sbpre_", alStr(nb))
+			trpName := alCat("__sbtrp_", alStr(nb))
+			ppfx := alCat("__sbp_", alStr(nb), "_")
+			vSb2 := alCat("__sbv_", alStr(nb))
+			vEq2 := alCat("__sbe_", alStr(nb))
+			if ((!(alLen(insts) == 2)) ||
+				(term == nil) ||
+				(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
+				alHas(blkidx, preName) ||
+				alHas(blkidx, trpName) ||
+				alTruthy(xaAirOptLSbposSsaClashP(blocks, 0, nb, ppfx, alLen(ppfx), vSb2, vEq2))) {
+				return xaAirOptLSbposTrySplitLoop(alTail(rpo), blocks, preds, inM, outM, blkidx, info, nb)
+			} else {
+				i0 := alVecRef(insts, 0)
+				i1 := alVecRef(insts, 1)
+				d0s := xaAirInstDsts(i0)
+				d1s := xaAirInstDsts(i1)
+				vsb := func() any { if (pairp(d0s) && (alTail(d0s) == nil)) { return xaAirVDstName(alHead(d0s)) }; return nil }()
+				veq := func() any { if (pairp(d1s) && (alTail(d1s) == nil)) { return xaAirVDstName(alHead(d1s)) }; return nil }()
+				targs := xaAirTermArgs(term)
+				cOp := nth(0, targs)
+				btOp := nth(1, targs)
+				bfOp := nth(2, targs)
+				if ((!(vsb == nil)) &&
+					(!(veq == nil)) &&
+					alTruthy(xaAirOptLSbposTcSbP(alStr(xaAirInstOp(i0)), xaAirInstArgs(i0), xaAirInstAttrs(i0))) &&
+					alEqual(alStr(xaAirInstOp(i1)), "l.eq") &&
+					alEqual(xaAirOptLSbposVarImm(xaAirInstArgs(i1), 2), vsb) &&
+					alEq(xaAirVOpTag(cOp), alSym("var")) &&
+					alEqual(xaAirVOpArg1(cOp), veq) &&
+					alEq(xaAirVOpTag(btOp), alSym("blk-ref")) &&
+					alEq(xaAirVOpTag(bfOp), alSym("blk-ref")) &&
+					(!(alEqual(xaAirVOpArg1(btOp), bn))) &&
+					(!(alEqual(xaAirVOpArg1(bfOp), bn))) &&
+					(!(alEqual(xaAirVOpArg1(btOp), xaAirVOpArg1(bfOp)))) &&
+					alTruthy(xaAirOptLSbposIsSbtrapBlkP(blocks, alGet(blkidx, xaAirVOpArg1(btOp)))) &&
+					(!(alTruthy(xaAirOptLSbposOpsUse2P(xaAirVOpArg2(btOp), vsb, veq)))) &&
+					(!(alTruthy(xaAirOptLSbposOpsUse2P(xaAirVOpArg2(bfOp), vsb, veq)))) &&
+					(!(alTruthy(xaAirOptLSbposUsedOtherP(blocks, 0, nb, b, vsb, veq)))) &&
+					(!(xaAirOptLSbposPredSbMix(ps, b, blocks, outM, blkidx, info, nil, nil) == nil))) {
+					pp := xaAirOptLSbposMkPreParams(xaAirBlkParams(blk), ppfx, 0, nil, nil)
+					pi0 := xaAirMkInst(
+						[]any{[]any{vSb2, "i64"}},
+						"l.tc.load",
+						[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+						nil,
+						nil,
+						nil,
+					)
+					pi1 := xaAirMkInst(
+						[]any{[]any{vEq2, "b1"}},
+						"l.eq",
+						[]any{[]any{alSym("var"), vSb2}, []any{alSym("imm-i"), 2}},
+						nil,
+						nil,
+						nil,
+					)
+					pterm := xaAirMkTerm(
+						"br",
+						[]any{
+							[]any{alSym("var"), vEq2},
+							[]any{alSym("blk-ref"), trpName, nil},
+							[]any{alSym("blk-ref"), bn, alTail(pp)},
+						},
+						nil,
+						nil,
+					)
+					bPre := xaAirMkBlk(nb, preName, alHead(pp), xaAirListToVec([]any{pi0, pi1}), pterm, nil)
+					bTrp := xaAirMkBlk(
+						alWrap((nb + 1)),
+						trpName,
+						nil,
+						xaAirListToVec(nil),
+						xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "cap"}}, nil, nil),
+						[]any{"cold"},
+					)
+					bNew := xaAirMkBlk(
+						xaAirBlkId(blk),
+						bn,
+						xaAirBlkParams(blk),
+						xaAirListToVec(nil),
+						xaAirMkTerm("jump", []any{bfOp}, xaAirTermSrc(term), xaAirTermAttrs(term)),
+						xaAirBlkAttrs(blk),
+					)
+					bm0 := xaAirOptLSbposRedirPreds(
+						ps,
+						b,
+						preName,
+						blocks,
+						outM,
+						blkidx,
+						info,
+						alPut(map[any]any{}, b, bNew),
+					)
+					merged := xaAirOptHMergeBlks(blocks, 0, nb, bm0, nil)
+					return xaAirOptLAppendBlks(merged, 0, nb, []any{bPre, bTrp}, nil)
+				} else {
+					return xaAirOptLSbposTrySplitLoop(alTail(rpo), blocks, preds, inM, outM, blkidx, info, nb)
+				}
+			}
+		}
+	}
+}
+
+// Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
+// plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
 func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase any) any {
 	nb := alLen(blocks)
 	if ((nb <= 1) || alTruthy(hasHcase)) {
@@ -5727,7 +6226,7 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 			} else {
 				initFixV := xaAirOptLSbposInitFixVParams(xaAirBlkParams(alVecRef(blocks, 0)), map[any]any{})
 				initBot := xaAirOptLSbposBotInit(initFixV)
-				inM := xaAirOptLSbposFixpoint(
+				fxp := xaAirOptLSbposFixpoint(
 					0,
 					12,
 					rpo,
@@ -5739,14 +6238,21 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 					map[any]any{},
 					map[any]any{},
 				)
-				if (inM == nil) {
+				if (fxp == nil) {
 					return alCons(blocks, nil)
 				} else {
+					inM := alHead(fxp)
+					outM := alTail(fxp)
 					blksM := xaAirOptLSbposRwRpo(rpo, blocks, inM, info, map[any]any{}, map[any]any{})
-					if (alLen(blksM) == 0) {
-						return alCons(blocks, nil)
-					} else {
+					if (alLen(blksM) > 0) {
 						return alCons(xaAirOptHMergeBlks(blocks, 0, nb, blksM, nil), true)
+					} else {
+						sblks := xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb)
+						if (sblks == nil) {
+							return alCons(blocks, nil)
+						} else {
+							return alCons(sblks, true)
+						}
 					}
 				}
 			}

@@ -571,7 +571,7 @@ xa_acr_par_future_abi() ->
                 ]
             ],
             ['call-void', "rt_acr_ensure_sched"],
-            ['call-void', "rt_w2p_fut_drain_dead", ['tc-load', base]],
+            ['call-void', "rt_w2p_fut_gc_pressure"],
             [
                 'let*',
                 [[fp0, i64, [call, "rt_alloc", 24]], [fval, val, ['i64->val', ['or', fp0, 5]]]],

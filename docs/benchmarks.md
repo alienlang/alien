@@ -1,6 +1,6 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **7 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, **Alien-ML vs. PyTorch & Quantized Inference**, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
+Head-to-head benchmark charts and auto-updated tables comparing **7 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, **Alien-ML (CPU, NVIDIA A100-80GB, 4xA100 Multi-GPU & Quantized Inference)**, stack suites for **AlienDB**, **AlienWeb** (including TechEmpower-style HTTP+DB), **AlienDW**, and **Alien-Mobile**, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
 
 > **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [Alien-ML Guide](ML-GUIDE.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
@@ -11,6 +11,10 @@ Head-to-head benchmark charts and auto-updated tables comparing **7 languages** 
 3. [Runtime Comparison](#3-runtime-comparison)
 4. [Concurrency Comparison (`--acr`, 6 Languages)](#4-concurrency-comparison---acr-6-languages)
 5. [Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)](#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
+   - [5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard](#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard)
+   - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
+   - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
+   - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
 6. [Workload 5: Lean 4 Formal Verifiability](#6-workload-5-lean-4-formal-verifiability)
 7. [Token Efficiency, Code & Binary Footprint](#7-token-efficiency-code--binary-footprint)
    - [7.1 Agent Token Efficiency & Code Compactness](#71-agent-token-efficiency--code-compactness)
@@ -96,17 +100,18 @@ Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runt
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 | Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **70.97** (14.19 ms) | 161.48 (32.30 ms) | 371.94 (74.39 ms) | 140.31 (28.06 ms) | 6,507.27 (1,301.45 ms) | 7,000.52 (1,400.10 ms) |
-| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **121.66** (12.16 ms) | 185.32 (18.53 ms) | 535.96 (53.60 ms) | 262.42 (26.24 ms) | 13,251.37 (1,325.14 ms) | 13,747.94 (1,374.79 ms) |
-| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **76.22 ms / 76,800 KB** (1.54 KB/act, N=50k) | 95.82 ms / 136,808 KB (2.74 KB/act, N=50k) | 242.91 ms / 201,300 KB (4.03 KB/act, N=50k) | 95.41 ms / 180,304 KB (3.61 KB/act, N=50k) | 37.32 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit) | 48.46 ms / 6,180 KB (6.18 KB/act, N=1k OS-limit) |
-| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.46** (4.62 ms) | 0.95 (9.47 ms) | 3.37 (33.65 ms) | 0.53 (5.29 ms) | 19.99 (199.94 ms) | 20.74 (207.39 ms) |
-| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **633,015.4** (87.9 / 234.1 us, 4,792 KB) | 206,630.1 (230.9 / 1,122.3 us, 13,928 KB) | 235,729.8 (207.2 / 485.0 us, 72,860 KB) | 129,157.4 (307.8 / 1,872.1 us, 349,972 KB) | 592,893.0 (80.0 / 233.9 us, 2,248 KB) | 518,713.1 (64.7 / 251.2 us, 3,456 KB) |
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **62.01** (12.40 ms) | 152.25 (30.45 ms) | 212.70 (42.54 ms) | 198.94 (39.79 ms) | 8,555.40 (1,711.08 ms) | 9,410.16 (1,882.03 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **129.66** (12.96 ms) | 191.32 (19.13 ms) | 383.65 (38.36 ms) | 377.57 (37.76 ms) | 19,393.75 (1,939.37 ms) | 20,308.47 (2,030.85 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **88.64 ms / 78,352 KB** (1.57 KB/act, N=50k) | 105.84 ms / 140,916 KB (2.82 KB/act, N=50k) | 274.57 ms / 196,720 KB (3.93 KB/act, N=50k) | 120.84 ms / 181,248 KB (3.62 KB/act, N=50k) | 38.18 ms / 5,316 KB (5.32 KB/act, N=1k OS-limit) | 55.77 ms / 5,372 KB (5.37 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.47** (4.71 ms) | 0.97 (9.74 ms) | 3.45 (34.55 ms) | 0.67 (6.70 ms) | 24.43 (244.31 ms) | 34.27 (342.69 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | 399,065.9 (113.4 / 317.1 us, 3,616 KB) | 180,231.1 (263.5 / 1,403.6 us, 14,404 KB) | 191,859.0 (181.9 / 569.6 us, 69,512 KB) | 100,592.1 (383.2 / 2,299.6 us, 350,280 KB) | 425,332.4 (108.9 / 284.9 us, 2,232 KB) | **425,553.9** (87.3 / 263.5 us, 3,440 KB) |
+| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | 340,390.9 (123.2 / 413.8 us, 4,492 KB) | 177,047.9 (276.8 / 1,386.7 us, 14,364 KB) | 180,681.4 (254.3 / 975.2 us, 70,896 KB) | 98,555.3 (397.0 / 2,299.3 us, 347,128 KB) | 419,162.1 (111.5 / 298.6 us, 2,212 KB) | **525,643.5** (85.6 / 269.5 us, 3,496 KB) |
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `2c26103e`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `9a9203902`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **71.0 ns/hop** (**2.28x** faster than Go, **1.98x** faster than Node.js, **5.24x** faster than Erlang, **92x** faster than C pthreads, and **99x** faster than Rust `std`, at `1.54 MB` VmHWM), delivers **633.0k req/s** on HTTP/1.1 keep-alive (**4.90x** Node.js, **3.06x** Go `net/http`, and **2.69x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`121.7` vs `536.0 ns/hop`, **2.16x** faster than Node.js, **1.52x** faster than Go) and `churn` (`0.46` vs `3.37 us/actor`, **43.5x–45.1x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.74`, `3.61`, and `4.03 KB/actor` vs Alien's `1.54 KB/actor` guarded stacks).
+On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **62.0 ns/hop** (**2.46x** faster than Go, **3.21x** faster than Node.js, **3.43x** faster than Erlang, **138x** faster than C pthreads, and **152x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **399.1k req/s** on HTTP/1.1 keep-alive (**3.97x** Node.js, **2.21x** Go `net/http`, and **2.08x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`129.7` vs `383.6 ns/hop`, **2.91x** faster than Node.js, **1.48x** faster than Go) and `churn` (`0.47` vs `3.45 us/actor`, **52.0x–72.9x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.82`, `3.62`, and `3.93 KB/actor` vs Alien's `1.57 KB/actor` guarded stacks).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 ---
@@ -225,7 +230,7 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
 
-- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-157-0-spill-ptx-kernels)):
+- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-372-0-spill-ptx-kernels)):
 
 ![Alien-ML vs. PyTorch on NVIDIA A100-80GB](assets/bench-ml-a100.svg)
 
@@ -240,6 +245,9 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 - **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
 
 ![AlienDW vs. DuckDB, Polars, DataFusion & SQLite](assets/bench-dw.svg)
+
+- **Alien-Mobile Live iOS 26.2 & Android 15 Iteration Suite**: 60 FPS live captures comparing 1-line hot reload (`25.9 ms` iOS / `25.6 ms` Android vs `2.79 s` `swiftc` / `5.98 s` Android SDK), 10K scroll, and touch-to-frame latency in [`iteration_timings_ios.json`](../bench/mobile/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/mobile/iteration_timings_android.json), the [combined side-by-side capture GIF](assets/mobile-iteration-combined.gif), and [Alien-Mobile §10](EXP-MOBILE.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
+- **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**: `/json`, `/db`, `/queries?queries=20`, `/fortunes`, and `/updates?queries=20` across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite in [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
 
 ---
 

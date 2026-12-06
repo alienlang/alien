@@ -1,8 +1,10 @@
 # AlienPic Full-Stack Wasm Playground (Zero-Server Web IDE)
 
-**Live Demo:** [https://yariv.github.io/alien/playground/](https://yariv.github.io/alien/playground/) · **Architecture & Security Spec:** [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](../../../docs/ALIENPIC-PLAYGROUND-DESIGN.md)
+**Live Demo:** [https://yariv.github.io/alien/playground/](https://yariv.github.io/alien/playground/) · **Architecture & Security Specs:** [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](../../../docs/ALIEN-OS-PLAYGROUND-DESIGN.md) · [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](../../../docs/ALIENPIC-PLAYGROUND-DESIGN.md)
 
-A 100% client-side, static-hostable developer workbench running the **entire Alien stack** in WebAssembly with **zero backend server**, styled with the official **Alien Cosmic Dark** and **Crisp Light** brand themes:
+A 100% client-side, static-hostable developer workbench running the **entire Alien stack as a 10-domain application suite on top of AlienOS** in WebAssembly with **zero backend server**, styled with the official **Alien Cosmic Dark** and **Crisp Light** brand themes:
+
+0. **AlienOS Microkernel (`alien_os.wasm` from `examples/alien_os/os_wasm_live.aln` + `lib/exp/os*.aln`)**: Stateful capability-gated microkernel (`os_k_boot` / `os_k_exec` / `os_k_read` ABI; never caller-forged `os_step_json`) governing all 10 isolated domains (`kernel`, `init`, `vfs`, `workbench`, `shell`, `aliendb`, `aliendw`, `alienml`, `alienai`, `alienpic-ui`), 9 independent-epoch objects, canonical CAS VFS with immutable `/etc` & `/data/packs`, 2-phase transferable linear IPC (`ERR_MOVED` tombstones), one-shot scoped AI Confirm capabilities (`CAP_FLAG_ONESHOT`), serialized domain crash & supervisor respawn, sticky `framed_ro` latch across reboots, and a zero-`innerHTML` `alien-os>` Terminal + 5-tab Kernel Inspector (`Playground | Split | AlienOS` workspace switcher).
 
 1. **Web (`alien_mobile_vm_dev.wasm` + `alien_mobile_compiler.wasm` + `alienpic_backend.wasm`)**: Live-editable `alienpic.aln` compiled in-browser to AMBC v1 with state-preserving `am_wasm_hot_reload`, paired with live-editable `backend.aln` running pure AlienWeb (`exp.web.router`, `exp.web.html` SafeHtml SSR, `exp.web.auth` HS256 JWT + CSRF, `exp.web.upload` RFC 7578 multipart, `exp.web.sse`).
 2. **DB (AlienDB OLTP in `alienpic_backend.wasm`)**: Real `exp.db.store` MVCC tables + `exp.db.graph` AlienGraph + `exp.db.wal` ADBM/ADBC/ADBW WAL persisted in IndexedDB, with an interactive OLTP SQL console (`console.sql`).
@@ -32,7 +34,7 @@ python3 -m http.server --directory dist/alienpic-playground 8080
 # Open http://127.0.0.1:8080/
 ```
 
-## Verify End-to-End (13 Test Groups)
+## Verify End-to-End (15 Test Groups)
 
 ```sh
 node tests/web/alienpic_playground_e2e_test.mjs dist/alienpic-playground

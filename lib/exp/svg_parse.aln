@@ -302,13 +302,10 @@
     (let ((low (bytes-ascii-downcase raw)))
       (parse-xform-loop low 0 (len low) (m/mat-id) 64)))
 
-  ;; True iff byte b is an ASCII SVG path command letter.
+  ;; True iff byte b is an ASCII SVG path command letter (ASCII case differs only in bit 5).
   (def- path-cmd-byte? ((b i64)) -> bool
-    (or (fx= b 77) (fx= b 109) (fx= b 76) (fx= b 108)
-        (fx= b 72) (fx= b 104) (fx= b 86) (fx= b 118)
-        (fx= b 67) (fx= b 99) (fx= b 83) (fx= b 115)
-        (fx= b 81) (fx= b 113) (fx= b 84) (fx= b 116)
-        (fx= b 65) (fx= b 97) (fx= b 90) (fx= b 122)))
+    (case (fxand b 223)
+      (65 t) (67 t) (72 t) (76 t) (77 t) (81 t) (83 t) (84 t) (86 t) (90 t) (t nil)))
 
   ;; Reads one single-character SVG arc flag ('0' or '1') after optional wsp/comma without requiring trailing separator.
   (def- parse-arc-flag ((s str) (pos i64) (n i64)) -> (values bool bool i64)
@@ -321,10 +318,35 @@
             ((fx= b 49) (values t t (fx+ p 1)))
             (t (values nil nil pos)))))))
 
-  ;; Reads one finite float argument after optional wsp/comma.
+  ;; True for digits, the decimal point and exponent markers that can extend a short integer token.
+  (def- number-tail? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46) (fx= b 101) (fx= b 69)))
+
+  ;; Reads a finite path argument. Exact one- and two-digit integers need no general decimal scan.
   (def- read-arg ((s str) (pos i64) (n i64)) -> (values bool f64 i64)
     (let ((p (skip-ws-comma s pos n)))
-      (m/parse-f64-scan s p n)))
+      (if (fx>= p n)
+        (values nil 0.0 p)
+        (let* ((b (byte s p))
+               (neg (fx= b 45))
+               (d (if (or neg (fx= b 43)) (fx+ p 1) p)))
+          (if (fx>= d n)
+            (values nil 0.0 p)
+            (let* ((v (fx- (byte s d) 48))
+                   (q (fx+ d 1)))
+              (if (or (fx< v 0) (fx> v 9))
+                (m/parse-f64-scan s p n)
+                (let* ((next (if (fx< q n) (byte s q) -1))
+                       (two (and (fx>= next 48) (fx<= next 57)))
+                       (end (if two (fx+ q 1) q))
+                       (tail
+                         (cond
+                           ((and two (fx< end n)) (byte s end))
+                           (two -1)
+                           (t next))))
+                  (if (number-tail? tail) (m/parse-f64-scan s p n)
+                    (let ((mag (f64 (if two (fx+ (fx* v 10) (fx- next 48)) v))))
+                      (values t (if neg (f64- 0.0 mag) mag) end)))))))))))
 
   ;; Reads 2 finite float arguments.
   (def- read-2 ((s str) (pos i64) (n i64)) -> (values bool f64 f64 i64)

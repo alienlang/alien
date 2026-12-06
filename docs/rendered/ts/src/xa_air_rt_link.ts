@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -205,7 +205,10 @@ export function xaAirRtAddTrampLbls(m: unknown): unknown {
   const __th_14 = xaSbPut("rt_aead_hw_probe", ["rt_aead_hw_probe", null, 1n], __th_13);
   const __th_15 = xaSbPut("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", null, 1n], __th_14);
   const __th_16 = xaSbPut("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", null, 1n], __th_15);
-  return xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_16);
+  const __th_17 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_16);
+  const __th_18 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_17);
+  const __th_19 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_18);
+  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_19);
 }
 
 /** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
@@ -221,7 +224,16 @@ export function xaAirRtTargetX64SysvP(target: unknown): unknown {
   );
 }
 
-/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs. */
+/** True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves. */
+export function xaAirRtTargetX64SysvBmi2P(target: unknown): unknown {
+  const ch = xaAirRtTargetChain(target);
+  return (
+    al_bool((!(xaAirRtInListP("x86-64", ch) === null))) &&
+    al_bool((xaAirRtInListP("windows", ch) === null))
+  );
+}
+
+/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs. */
 export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
   if (al_truthy(xaAirRtTargetWindowsP(target))) {
     const dataList = [
@@ -247,15 +259,20 @@ export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
       xaAirRtW2sRoutines(),
       xaAirRtW2pRoutines(),
       xaAirRtPalRoutines(),
+      xaAirRtPalFfiBmi2Nonx64Stubs(),
       xaAirRtPalWinRoutines()
     ];
     const dlist = xaAirRtFlattenData(dataList, null);
     const routines = xaAirRtMergeRoutineGroups(routineLists, null);
     return xaAppendFast(dlist, routines);
-  } else if ((!al_truthy(xaAirRtTargetX64SysvP(target)))) {
-    return xaAppendFast(xaAirRtFullMergedForms(), xaAirRtW1dAeadNonx64Stubs());
   } else {
-    return xaAirRtFullMergedForms();
+    const f0 = xaAirRtFullMergedForms();
+    const f1 = (al_truthy(xaAirRtTargetX64SysvP(target)) ? f0 : xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()));
+    if (al_truthy(xaAirRtTargetX64SysvBmi2P(target))) {
+      return f1;
+    } else {
+      return xaAppendFast(f1, xaAirRtPalFfiBmi2Nonx64Stubs());
+    }
   }
 }
 
@@ -606,6 +623,8 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_f64_dot_norm_ptr", 3n, "rt_ffi_f64_dot_norm_ptr"],
     ["ffi_alloc_buf", 1n, "rt_ffi_alloc_buf"],
     ["ffi_free_buf", 2n, "rt_ffi_free_buf"],
+    ["ffi_state_get", 0n, "rt_ffi_state_get"],
+    ["ffi_state_set", 1n, "rt_ffi_state_set"],
     ["ffi_secret_alloc", 1n, "rt_ffi_secret_alloc"],
     ["ffi_zeroize", 2n, "rt_ffi_zeroize"],
     ["sys_fd_read_ptr", 3n],
@@ -2037,6 +2056,9 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_aead_aes128_ecb_hw",
     "rt_aead_aes128_gcm_hw",
     "rt_aead_chacha20_avx2",
+    "rt_ffi_bmi2_probe",
+    "rt_ffi_leb128_dec_bmi2",
+    "rt_ffi_leb128_enc_bmi2",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",
@@ -2064,6 +2086,7 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_val_empty_str",
     "rt_user_cli_list",
     "rt_cli_call_args",
+    "rt_ffi_state_root",
     "rt_static_roots_end",
     "rt_str_empty",
     "rt_jit_symtab",

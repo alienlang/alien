@@ -1,0 +1,354 @@
+;;; Deterministic finite-domain constraint search and public model API.
+(module exp.cp
+  (import exp.cp_core :as c)
+  (import exp.cp_global :as g)
+  (import exp.cp_prop :as p)
+  (import exp.cp_verify :as verify)
+  (export CpModel CpLimits make-cplimits cp-default-limits cp-model cp-model-error cp-last-var cp-var-count
+    cp-int-var cp-bool-var cp-add-neq cp-add-eq cp-add-le cp-add-lt cp-add-distance-neq
+    cp-add-linear-eq cp-add-linear-le cp-add-alldiff cp-add-element cp-add-table cp-add-cumulative cp-add-circuit
+    CpResult CpInvalid CpLimit CpInternal CpUnsat CpSat CpAll CpOptimal
+    cp-solve cp-solve-all cp-minimize cp-maximize cp-verify-solution)
+
+  ;; Opaque model value. Each builder returns an independently usable new version.
+  (type CpModel c/CpModel)
+  ;; Solve and model-building resource policy.
+  (type CpLimits c/CpLimits)
+
+  ;; A limit result may carry certified solutions but never claims completeness or optimality.
+  (data CpResult (CpInvalid (message str)) (CpLimit (reason sym) (partial (list i64-vec)))
+    (CpInternal) (CpUnsat) (CpSat (assignment i64-vec)) (CpAll (assignments (list i64-vec)))
+    (CpOptimal (value i64) (best i64-vec)))
+
+  ;; Zero budgets are allowed; search then reports the corresponding limit without guessing.
+  (def make-cplimits ((vars int) (span int) (constraints int) (nodes int) (props int) (solutions int)) -> CpLimits
+    (c/make-cplimits vars span constraints nodes props solutions))
+
+  ;; Returns the default finite resource ceilings.
+  (def cp-default-limits () -> CpLimits (c/cp-default-limits))
+
+  ;; Creates a checked empty model.
+  (def cp-model ((limits CpLimits)) -> CpModel (c/cp-model limits))
+
+  ;; Reads the builder's first error, or the empty string.
+  (def cp-model-error ((m CpModel)) -> str (c/cp-model-error m))
+
+  ;; Reports the ID of the latest appended variable, or -1.
+  (def cp-last-var ((m CpModel)) -> i64 (c/cp-last-var m))
+
+  ;; Counts the variables that a complete certificate must bind.
+  (def cp-var-count ((m CpModel)) -> i64 (c/cp-var-count m))
+
+  ;; Appends a checked inclusive integer domain.
+  (def cp-int-var ((m CpModel) (lo int) (hi int)) -> CpModel (c/cp-int-var m lo hi))
+
+  ;; Appends a variable with domain {0, 1}.
+  (def cp-bool-var ((m CpModel)) -> CpModel (c/cp-bool-var m))
+
+  ;; Adds a disequality predicate.
+  (def cp-add-neq ((m CpModel) (x int) (y int)) -> CpModel (c/cp-add-neq m x y))
+
+  ;; Adds an equality predicate.
+  (def cp-add-eq ((m CpModel) (x int) (y int)) -> CpModel (c/cp-add-eq m x y))
+
+  ;; Adds a non-strict order predicate.
+  (def cp-add-le ((m CpModel) (x int) (y int)) -> CpModel (c/cp-add-le m x y))
+
+  ;; Adds a strict order predicate.
+  (def cp-add-lt ((m CpModel) (x int) (y int)) -> CpModel (c/cp-add-lt m x y))
+
+  ;; Forbids the difference k in either direction.
+  (def cp-add-distance-neq ((m CpModel) (x int) (y int) (k int)) -> CpModel (c/cp-add-distance-neq m x y k))
+
+  ;; Adds an exact weighted sum equality.
+  (def cp-add-linear-eq ((m CpModel) (vs i64-vec) (coeffs i64-vec) (rhs int)) -> CpModel
+    (c/cp-add-linear-eq m vs coeffs rhs))
+
+  ;; Adds an exact weighted sum upper bound.
+  (def cp-add-linear-le ((m CpModel) (vs i64-vec) (coeffs i64-vec) (rhs int)) -> CpModel
+    (c/cp-add-linear-le m vs coeffs rhs))
+
+  ;; Adds a domain-consistent distinctness constraint.
+  (def cp-add-alldiff ((m CpModel) (vs i64-vec)) -> CpModel (c/cp-add-alldiff m vs))
+
+  ;; Adds an indexed constant array lookup.
+  (def cp-add-element ((m CpModel) (idx int) (value int) (items i64-vec)) -> CpModel (c/cp-add-element m idx value items))
+
+  ;; Adds allowed tuples in row-major order.
+  (def cp-add-table ((m CpModel) (vs i64-vec) (rows i64-vec)) -> CpModel (c/cp-add-table m vs rows))
+
+  ;; Adds one cumulative resource with constant durations and demands.
+  (def cp-add-cumulative ((m CpModel) (vs i64-vec) (durations i64-vec) (demands i64-vec) (cap int)) -> CpModel
+    (c/cp-add-cumulative m vs durations demands cap))
+
+  ;; Adds one Hamiltonian cycle over a zero-based successor array.
+  (def cp-add-circuit ((m CpModel) (vs i64-vec)) -> CpModel (c/cp-add-circuit m vs))
+
+  ;; Independently checks the complete witness against the original model.
+  (def cp-verify-solution ((m CpModel) (xs i64-vec)) -> bool (verify/cp-verify-solution m xs))
+
+  ;; Search metadata and constraints are immutable. Domains, queue and frames share the affine arena.
+  (struct Search (model CpModel) (adj i64-vec) (binary i64-vec) (n i64) (k i64) (mode sym) (obj i64)
+    (nodes i64) (props i64) (solutions i64))
+
+  ;; A fast dispatch code for small primitive arcs; -1 preserves the general descriptor path.
+  (def- binary-kind ((tag sym)) -> i64
+    (cond ((eq tag 'neq) 0) ((eq tag 'eq) 1) ((eq tag 'le) 2) ((eq tag 'lt) 3) (t -1)))
+
+  ;; Caches binary scopes and parameters in two words, without changing queue or choice order.
+  (def- binary-arcs ((m CpModel) (out !i64-vec) (i i64) (k i64)) -> i64-vec
+    (if (fx= i k) out
+      (let* ((ct (c/cp-constraint m i)) (tag (binary-kind (c/cpconstraint-tag ct))))
+        (if (fx< tag 0) (binary-arcs m out (fx+ i 1) k)
+          (let* ((vs (c/cpconstraint-vars ct)) (p (fx* i 2))
+                 (code (fxor (fxshl tag 24) (fxor (fxshl (at vs 1) 12) (at vs 0)))))
+            (binary-arcs m (put (put out p code) (fx+ p 1) (c/cpconstraint-k ct)) (fx+ i 1) k))))))
+
+  ;; Packed binary arcs bypass persistent-vector lookup and global-constraint dispatch.
+  (def- apply-arc ((s Search) (w !i64-vec) (i i64)) -> !i64-vec
+    (let* ((arcs (search-binary s)) (at0 (fx* i 2)) (code (at arcs at0)))
+      (if (fx< code 0) (g/propagate w (c/cp-constraint (search-model s) i))
+        (let* ((id (fxshr code 24)) (x (fxand code 4095)) (y (fxand (fxshr code 12) 4095))
+               (tag (cond ((fx= id 0) 'neq) ((fx= id 1) 'eq) ((fx= id 2) 'le) (t 'lt))))
+          (p/binary w tag x y (at arcs (fx+ at0 1)))))))
+
+  ;; Counts incidence edges without overallocating for table or scheduling payloads.
+  (def- arc-count ((m CpModel) (k i64) (i i64) (sum i64)) -> i64
+    (if (fx= i k) sum
+      (arc-count m k (fx+ i 1) (fx+ sum (len (c/cpconstraint-vars (c/cp-constraint m i)))))))
+
+  ;; An adjacency record has a target constraint and the next record of that variable.
+  (def- link-scope ((a !i64-vec) (vs i64-vec) (j i64) (i i64) (p i64)) -> !i64-vec
+    (if (fx< j 0) a
+      (let* ((v (at vs j)) (old (at a v)) (p (fx- p 2)))
+        (link-scope (put (put (put a v p) p i) (fx+ p 1) old) vs (fx- j 1) i p))))
+
+  ;; Inserts adjacency in reverse to visit constraints in increasing model order.
+  (def- adjacency ((m CpModel) (a !i64-vec) (i i64) (p i64)) -> i64-vec
+    (if (fx< i 0) a
+      (let* ((vs (c/cpconstraint-vars (c/cp-constraint m i))) (n (len vs)))
+        (adjacency m (link-scope a vs (fx- n 1) i p) (fx- i 1) (fx- p (fx* n 2))))))
+
+  ;; Queue: [ids, pending flags, weights], then [weighted degrees, DFS frames].
+  (defmacro pending-slot (w k i) `(fx+ (c/cp-extra ,w) (fx+ ,k ,i)))
+  ;; Weight slots survive backtracking and restarts.
+  (defmacro weight-slot (w k i) `(fx+ (c/cp-extra ,w) (fx+ (fx* 2 ,k) ,i)))
+  ;; Degrees are computed from weights and currently unbound scopes.
+  (defmacro degree-slot (w k v) `(fx+ (c/cp-extra ,w) (fx+ (fx* 3 ,k) ,v)))
+  ;; Each pending DFS frame stores a trail mark, variable and attempted value.
+  (defmacro frame-slot (w k n d) `(fx+ (c/cp-extra ,w) (fx+ (fx+ (fx* 3 ,k) ,n) (fx* ,d 3))))
+
+  ;; Coalesces repeated wakes. Pending count never exceeds the constraint count.
+  (def- enqueue ((w !i64-vec) (k i64) (i i64)) -> !i64-vec
+    (let ((p (pending-slot w k i)))
+      (if (fx= (at w p) 1) w
+        (let* ((tail (at w 5)) (next (fx+ tail 1)) (count (fx+ (at w 6) 1))
+               (slot (fx+ (c/cp-extra w) tail)))
+          (put (put (put (put w slot i) p 1) 5 (if (fx= next k) 0 next)) 6 count)))))
+
+  ;; Consumes only the first pending record, clearing its membership bit.
+  (def- dequeue ((w !i64-vec) (k i64) (i i64)) -> !i64-vec
+    (let* ((head (fx+ (at w 4) 1)) (count (fx- (at w 6) 1)) (p (pending-slot w k i)))
+      (put (put (put w p 0) 4 (if (fx= head k) 0 head)) 6 count)))
+
+  ;; Clears abandoned work on a contradiction without touching the domains.
+  (def- clear-queue ((w !i64-vec) (k i64)) -> !i64-vec
+    (if (fx= (at w 6) 0) w
+      (let ((i (at w (fx+ (c/cp-extra w) (at w 4)))))
+        (clear-queue (dequeue w k i) k))))
+
+  ;; Schedules a full root propagation in declaration order.
+  (def- seed-queue ((w !i64-vec) (k i64) (i i64)) -> !i64-vec
+    (if (fx= i k) w (seed-queue (enqueue w k i) k (fx+ i 1))))
+
+  ;; Re-enqueues exactly those constraints that watch a changed variable.
+  (def- wake-var ((w !i64-vec) (a i64-vec) (k i64) (p i64)) -> !i64-vec
+    (if (fx< p 0) w (wake-var (enqueue w k (at a p)) a k (at a (fx+ p 1)))))
+
+  ;; Uses fresh undo entries as the change log, so propagators do not need separate event APIs.
+  (def- wake-trail ((w !i64-vec) (a i64-vec) (k i64) (p i64) (end i64)) -> !i64-vec
+    (if (fx= p end) w
+      (let ((h (at a (c/trail-var w p))))
+        (wake-trail (wake-var w a k h) a k (fx+ p 3) end))))
+
+  ;; Increments the failing original constraint's weight for dom/wdeg.
+  (def- blame ((w !i64-vec) (k i64) (i i64)) -> !i64-vec
+    (let* ((p (weight-slot w k i)) (weight (fx+ (at w p) 1)) (fails (fx+ (at w 9) 1)))
+      (put (put w p weight) 9 fails)))
+
+  ;; Runs the AC-3 worklist until fixpoint, contradiction or exhaustion of the pending wake budget.
+  (def- fixpoint ((s Search) (w !i64-vec)) -> !i64-vec
+    (cond
+      ((or (c/failed w) (fx= (at w 6) 0) (fx>= (at w 8) (search-props s))) w)
+      (t
+        (let* ((k (search-k s)) (i (at w (fx+ (c/cp-extra w) (at w 4)))) (mark (c/checkpoint w))
+               (props (fx+ (at w 8) 1))
+               ((w !i64-vec) (apply-arc s (put (dequeue w k i) 8 props) i)))
+          (if (c/failed w) (blame w k i)
+            (let ((end (c/checkpoint w))) (fixpoint s (wake-trail w (search-adj s) k mark end))))))))
+
+  ;; Fills zero weighted degrees before considering each currently active scope.
+  (def- reset-degrees ((w !i64-vec) (p i64) (stop i64)) -> !i64-vec
+    (if (fx= p stop) w (reset-degrees (put w p 0) (fx+ p 1) stop)))
+
+  ;; Adds one active constraint's weight to every unfixed variable on its scope.
+  (def- add-degrees ((w !i64-vec) (vs i64-vec) (k i64) (weight i64) (j i64)) -> !i64-vec
+    (if (fx= j (len vs)) w
+      (let* ((v (at vs j)) (p (degree-slot w k v)) (score (fx+ (at w p) weight)))
+        (add-degrees (if (fx> (c/size-of w v) 1) (put w p score) w) vs k weight (fx+ j 1)))))
+
+  ;; Constraints with fewer than two unbound variables contribute no degree.
+  (def- active-scope ((w !i64-vec) (vs i64-vec) (k i64) (weight i64) (j i64) (first i64)) -> !i64-vec
+    (if (fx= j (len vs)) w
+      (let ((v (at vs j)))
+        (cond
+          ((fx<= (c/size-of w v) 1) (active-scope w vs k weight (fx+ j 1) first))
+          ((fx< first 0) (active-scope w vs k weight (fx+ j 1) v))
+          ((fx= first v) (active-scope w vs k weight (fx+ j 1) first))
+          (t (add-degrees w vs k weight 0))))))
+
+  ;; Adds a packed binary arc's degree at both endpoints, excluding self-relations.
+  (def- binary-degrees ((w !i64-vec) (k i64) (weight i64) (code i64)) -> !i64-vec
+    (let ((x (fxand code 4095)) (y (fxand (fxshr code 12) 4095)))
+      (if (and (not (fx= x y)) (fx> (c/size-of w x) 1) (fx> (c/size-of w y) 1))
+        (let* ((a (degree-slot w k x)) (b (degree-slot w k y))
+               (x0 (fx+ (at w a) weight)) (y0 (fx+ (at w b) weight)))
+          (put (put w a x0) b y0))
+        w)))
+
+  ;; Computes the exact current weighted degree, including conflict increments.
+  (def- degrees ((s Search) (w !i64-vec) (i i64)) -> !i64-vec
+    (let ((k (search-k s)))
+      (if (fx= i k) w
+        (let* ((weight (fx+ (at w (weight-slot w k i)) 1))
+               (code (at (search-binary s) (fx* i 2))))
+          (degrees s (if (fx< code 0)
+                       (active-scope w (c/cpconstraint-vars (c/cp-constraint (search-model s) i)) k weight 0 -1)
+                       (binary-degrees w k weight code)) (fx+ i 1))))))
+
+  ;; Purely compares ratios via cross multiplication; ties use MRV then original ID.
+  (def- choose ((s Search) (w !i64-vec) (i i64) (best i64) (bs i64) (bw i64)) -> !i64-vec
+    (if (fx= i (search-n s)) (put w 10 best)
+      (let* ((size (c/size-of w i)) (weight (at w (degree-slot w (search-k s) i)))
+             (weight (if (fx= weight 0) 1 weight)) (lhs (fx* size bw)) (rhs (fx* bs weight)))
+        (if (and (fx> size 1) (or (fx< best 0) (fx< lhs rhs) (and (fx= lhs rhs) (fx< size bs))))
+          (choose s w (fx+ i 1) i size weight) (choose s w (fx+ i 1) best bs bw)))))
+
+  ;; Counts open variables quickly, avoiding degree computation at a fully bound leaf.
+  (def- select-var ((s Search) (w !i64-vec) (i i64)) -> !i64-vec
+    (cond
+      ((fx= i (search-n s)) (put w 10 -1))
+      ((fx> (c/size-of w i) 1)
+        (let* ((p (degree-slot w (search-k s) 0)) (stop (fx+ p (search-n s))))
+          (choose s (degrees s (reset-degrees w p stop) 0) i -1 0 0)))
+      (t (select-var s w (fx+ i 1)))))
+
+  ;; Luby's universal sequence: 1, 1, 2, 1, 1, 2, 4, ... .
+  (def- luby ((i i64) (p i64)) -> i64
+    (cond
+      ((fx= i (fx- p 1)) (fx/ p 2))
+      ((fx>= i p) (luby i (fx* p 2)))
+      ((fx< i (fx/ p 2)) (luby i (fx/ p 2)))
+      (t (luby (fx+ (fx- i (fx/ p 2)) 1) 2))))
+
+  ;; Retrieves the finite predecessor/successor bound for an improving objective assignment.
+  (def- objective-cut ((s Search) (w !i64-vec) (best (list i64-vec))) -> !i64-vec
+    (if (or (null best) (fx< (search-obj s) 0)) w
+      (let* ((v (search-obj s)) (value (at (car best) v)) (mark (c/checkpoint w))
+             ((w !i64-vec) (if (eq (search-mode s) 'min)
+                           (c/restrict-range w v -72057594037927935 (fx- value 1))
+                           (c/restrict-range w v (fx+ value 1) 72057594037927935)))
+             (end (c/checkpoint w)))
+        (wake-trail w (search-adj s) (search-k s) mark end))))
+
+  ;; Reports completed search, distinguishing exhaustive enumeration from an optimum.
+  (def- complete ((s Search) (best (list i64-vec))) -> CpResult
+    (cond
+      ((null best) (CpUnsat))
+      ((eq (search-mode s) 'all) (CpAll (reverse best)))
+      (t (CpOptimal (at (car best) (search-obj s)) (car best)))))
+
+  ;; Pops the next alternative, or restarts first-solution search with learned weights.
+  (def- backtrack ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64)) -> CpResult
+    (if (fx= d 0) (complete s best)
+      (let* ((k (search-k s)) (epoch (at w 11)) ((w !i64-vec) (clear-queue w k)))
+        (if (and (eq (search-mode s) 'one) (fx>= (at w 9) (fx* 256 (luby epoch 2))))
+          (let* ((root (at w 12)) ((w !i64-vec) (put (put (c/restore w root) 9 0) 11 (fx+ epoch 1))))
+            (visit s (seed-queue w k 0) 0 best count))
+          (let* ((d (fx- d 1)) (p (frame-slot w k (search-n s) d)) (mark (at w p))
+                 (v (at w (fx+ p 1))) (x (at w (fx+ p 2))) (a (search-adj s)))
+            (visit s (wake-var (c/remove-value (c/restore w mark) v x) a k (at a v)) d best count))))))
+
+  ;; Pushes one unexplored alternative. Already fixed variables never occupy another frame.
+  (def- branch ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (v i64)) -> CpResult
+    (let* ((k (search-k s)) (mark (c/checkpoint w)) (p (frame-slot w k (search-n s) d)) (a (search-adj s))
+           (x (if (and (eq (search-mode s) 'max) (fx= v (search-obj s))) (c/max-of w v) (c/min-of w v)))
+           ((w !i64-vec) (put (put (put w p mark) (fx+ p 1) v) (fx+ p 2) x)))
+      (visit s (wake-var (c/restrict-range w v x x) a k (at a v)) (fx+ d 1) best count)))
+
+  ;; Checks every complete leaf independently before retaining or returning it.
+  (def- accept ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (xs i64-vec)) -> CpResult
+    (cond
+      ((not (cp-verify-solution (search-model s) xs)) (CpInternal))
+      ((eq (search-mode s) 'one) (CpSat xs))
+      ((eq (search-mode s) 'all) (backtrack s w d (cons xs best) (fx+ count 1)))
+      (t (backtrack s w d (list xs) (fx+ count 1)))))
+
+  ;; Copies only a complete certificate, never the domain workspace.
+  (def- snapshot ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64) (xs !i64-vec) (i i64)) -> CpResult
+    (if (fx= i (len xs)) (accept s w d best count xs)
+      (let ((x (c/min-of w i))) (snapshot s w d best count (put xs i x) (fx+ i 1)))))
+
+  ;; Checks the solution budget before allocating another certificate.
+  (def- leaf ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64)) -> CpResult
+    (cond
+      ((fx>= count (search-solutions s)) (CpLimit 'solutions (reverse best)))
+      ((and (eq (search-mode s) 'all) (fx> (fx* (fx+ count 1) (fx+ (search-n s) 1)) 1048576))
+        (CpLimit 'result-cells (reverse best)))
+      (t (snapshot s w d best count (i64-vec-make (search-n s) 0) 0))))
+
+  ;; Counts a node before applying its improving objective cut and queued propagation.
+  (def- visit ((s Search) (w !i64-vec) (d i64) (best (list i64-vec)) (count i64)) -> CpResult
+    (let ((nodes (at w 7)))
+      (if (fx>= nodes (search-nodes s)) (CpLimit 'nodes (reverse best))
+        (let (((w !i64-vec) (fixpoint s (objective-cut s (put w 7 (fx+ nodes 1)) best))))
+          (cond
+            ((c/failed w) (backtrack s w d best count))
+            ((fx> (at w 6) 0) (CpLimit 'propagations (reverse best)))
+            (t (let* (((w !i64-vec) (select-var s w 0)) (v (at w 10)))
+                 (if (fx< v 0) (leaf s w d best count) (branch s w d best count v)))))))))
+
+  ;; Workspace construction happens only after every caller-controlled bound is validated.
+  (def- start ((m CpModel) (mode sym) (obj i64)) -> CpResult
+    (let* ((l (c/cpmodel-limits m)) (nodes (c/cplimits-max-nodes l)) (props (c/cplimits-max-propagations l))
+           (solutions (c/cplimits-max-solutions l)) (n (cp-var-count m)) (k (c/cp-constraint-count m)))
+      (cond
+        ((fx> (len (cp-model-error m)) 0) (CpInvalid (cp-model-error m)))
+        ((= 0 nodes) (CpLimit 'nodes nil))
+        ((and (fx> k 0) (= 0 props)) (CpLimit 'propagations nil))
+        ((= 0 solutions) (CpLimit 'solutions nil))
+        ((and (fixnump nodes) (fixnump props) (fixnump solutions))
+          (let* ((end (fx+ n (fx* (arc-count m k 0 0) 2))) (a (adjacency m (i64-vec-make end -1) (fx- k 1) end))
+                 (arcs (binary-arcs m (i64-vec-make (fx* k 2) -1) 0 k))
+                 (s (make-search m a arcs n k mode obj nodes props solutions))
+                 ((w !i64-vec) (c/cp-workspace m (fx+ (fx* k 3) (fx* n 4))))
+                 (root (c/checkpoint w)))
+            (visit s (seed-queue (put (put w 11 1) 12 root) k 0) 0 nil 0)))
+        (t (CpInvalid "invalid search limits")))))
+
+  ;; Returns the first independently certified assignment, or an exact failure/limit value.
+  (def cp-solve ((m CpModel)) -> CpResult (start m 'one -1))
+
+  ;; Returns every assignment in deterministic order, or a certified partial list on limit.
+  (def cp-solve-all ((m CpModel)) -> CpResult (start m 'all -1))
+
+  ;; Rejects missing or out-of-range objective IDs before allocating search state.
+  (def- optimize ((m CpModel) (objective int) (mode sym)) -> CpResult
+    (if (and (fixnump objective) (fx>= objective 0) (fx< objective (cp-var-count m)))
+      (start m mode objective) (CpInvalid "invalid objective variable")))
+
+  ;; Minimizes the exact value of one variable via strict incumbent cuts.
+  (def cp-minimize ((m CpModel) (objective int)) -> CpResult (optimize m objective 'min))
+
+  ;; Maximizes the exact value of one variable via strict incumbent cuts.
+  (def cp-maximize ((m CpModel) (objective int)) -> CpResult (optimize m objective 'max)))
