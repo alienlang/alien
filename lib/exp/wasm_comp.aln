@@ -7,6 +7,7 @@
 (module exp.wasm_comp
   (import exp.wasm_num)
   (import exp.wasm_bin)
+  (import exp.wasm_opt)
   (export compile-module-raw)
 
   ;; Module-wide compile context.
@@ -1022,30 +1023,43 @@
       (let ((r (car hs)))
         (place-handlers (put out (at cur r) (nth k hs)) (put cur r (fx+ (at cur r) 1)) (list-drop hs 3) k))))
 
-  ;; Value of info field k for an imported function with params ps and results rs.
-  (def- import-entry ((ps (list i64)) (rs (list i64)) (k i64)) -> i64
-    (case k (0 -1) (1 (tl-slots ps 0)) (4 (tl-slots rs 0)) (else 0)))
+  ;; Writes the import entry sentinel and parameter slots into each import record. The other slots stay zero.
+  (def- import-frames ((v !i64-vec) (mv Mv) (f i64)) -> !i64-vec
+    (if (fx>= f (mv-nfimp mv)) v
+      (let* ((p (fxshl f 2)) (ti (at (mv-ftypes mv) f)) (nps (tl-slots (at (mv-tparams mv) ti) 0)))
+        (import-frames (put (put v p -1) (fx+ p 1) nps) mv (fx+ f 1)))))
 
-  ;; Writes info field k of the imported functions i..n-1 into v.
-  (def- import-fill ((v !i64-vec) (mv Mv) (i i64) (n i64) (k i64)) -> !i64-vec
-    (if (fx>= i n)
-      v
-      (let ((ti (at (mv-ftypes mv) i)))
-        (import-fill (put v i (import-entry (at (mv-tparams mv) ti) (at (mv-tresults mv) ti) k)) mv (fx+ i 1) n k))))
+  ;; Interleaves entry, parameters, locals and peak slots for spatial locality on both call paths.
+  (def- defined-frames ((v !i64-vec) (rs (list FInfo)) (f i64)) -> !i64-vec
+    (if (null rs) v
+      (let ((fi (car rs)) (p (fxshl f 2)))
+        (defined-frames (put (put (put (put v p (finfo-entry fi)) (fx+ p 1) (finfo-nps fi))
+                             (fx+ p 2) (finfo-nls fi)) (fx+ p 3) (finfo-need fi)) (cdr rs) (fx- f 1)))))
 
-  ;; Writes info field k of the defined functions (rinfos, newest first) into v from index i downwards.
+  ;; Prepares one contiguous record per function, in function index order.
+  (def- func-frames ((mv Mv) (rs (list FInfo))) -> i64-vec
+    (let ((n (len (mv-ftypes mv))))
+      (defined-frames (import-frames (i64-vec-make (fxshl n 2) 0) mv 0) rs (fx- n 1))))
+
+  ;; Writes the host result counts. Imports have no exception regions.
+  (def- import-results ((v !i64-vec) (mv Mv) (f i64)) -> !i64-vec
+    (if (fx>= f (mv-nfimp mv)) v
+      (let ((ti (at (mv-ftypes mv) f)))
+        (import-results (put v f (tl-slots (at (mv-tresults mv) ti) 0)) mv (fx+ f 1)))))
+
+  ;; Writes one result-count or exception-metadata column for the defined functions, newest first.
   (def- finfo-fill ((v !i64-vec) (rinfos (list FInfo)) (i i64) (k i64)) -> !i64-vec
-    (if (null rinfos)
-      v
+    (if (null rinfos) v
       (let ((fi (car rinfos)))
-        (finfo-fill (put v i (case k (0 (finfo-entry fi)) (1 (finfo-nps fi)) (2 (finfo-nls fi)) (3 (finfo-need fi))
-                               (4 (finfo-nrs fi)) (5 (finfo-rfirst fi)) (else (finfo-rcount fi))))
+        (finfo-fill (put v i (case k (4 (finfo-nrs fi)) (5 (finfo-rfirst fi)) (else (finfo-rcount fi))))
                     (cdr rinfos) (fx- i 1) k))))
 
-  ;; Full per-function vector of info field k (imports first with the import value), filled in place.
+  ;; Fills the cold per-function column in place, adding import results only for the count column.
   (def- func-vec ((mv Mv) (rinfos (list FInfo)) (k i64)) -> i64-vec
-    (let ((nf (len (mv-ftypes mv))))
-      (finfo-fill (import-fill (i64-vec-make nf 0) mv 0 (mv-nfimp mv) k) rinfos (fx- nf 1) k)))
+    (let* ((nf (len (mv-ftypes mv)))
+           ((v !i64-vec) (i64-vec-make nf 0))
+           ((start !i64-vec) (if (fx= k 4) (import-results v mv 0) v)))
+      (finfo-fill start rinfos (fx- nf 1) k)))
 
   ;; Canonical type id of every function.
   (def- func-canon ((canon i64-vec) (ftypes i64-vec) (n i64) (i i64) (acc (list i64))) -> (list i64)
@@ -1091,12 +1105,12 @@
       (handler-index htag hfirst hcount (fx+ r 1) nreg
         (index-handlers htag r (at hfirst r) (fx+ (at hfirst r) (at hcount r)) hm))))
 
-  ;; Validates and compiles all function bodies into 23 i64-vecs, ngslots, hid, and hmap (first value is "" on success).
+  ;; Validates and compiles all function bodies into 20 i64-vecs, ngslots, hid, hmap, and a floating-point arithmetic flag (first value is "" on success).
   (def compile-module-raw ((bytes str) (mvp bool) (max-locals i64) (max-br-table i64)
                            (tparams (vec (list i64))) (tresults (vec (list i64))) (canon i64-vec) (ftypes i64-vec)
                            (nfimp i64) (gvts (list i64)) (gmuts (list i64)) (tags i64-vec)
                            (nmems i64) (ntables i64) (ndatas i64) (datacount i64)
-                           (cstarts i64-vec) (cends i64-vec)) -> (values str (vec i64-vec) i64 i64 (map i64 i64))
+                           (cstarts i64-vec) (cends i64-vec)) -> (values str (vec i64-vec) i64 i64 (map i64 i64) bool)
     (let* ((nf (len ftypes))
            (tagsl (tag-slot-list tparams tags 0 nil))
            (hid (fx+ 1 (list-max tagsl 0)))
@@ -1107,10 +1121,10 @@
       (bind ((infos (list FInfo)) (ac Acc) (e str))
             (compile-funcs mv nfimp nf (make-acc (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) 0 nil nil 0) nil)
         (if (fx> (len e) 0)
-          (values e (vec) 0 0 (map))
+          (values e (vec) 0 0 (map) nil)
           (let* ((labtab (fill-labs (i64-vec-make (fx+ (acc-nlab ac) 1) -1) (acc-labs ac)))
                  ((code0 !i64-vec) (wb-vec (acc-code ac) 1))
-                 (code (patch-code code0 labtab (acc-fix ac)))
+                 ((code1 !i64-vec) (patch-code code0 labtab (acc-fix ac)))
                  (nreg (acc-nreg ac))
                  (regs (reverse (acc-regs ac)))
                  (hs (reverse (acc-hnds ac)))
@@ -1122,16 +1136,17 @@
                  (rstart (region-field (i64-vec-make (fx+ nreg 1) 0) regs 1))
                  (rend (region-field (i64-vec-make (fx+ nreg 1) 0) regs 2))
                  (htag (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 1)))
-            (bind ((bfirst (list i64)) (bcount (list i64)) (bnd (list i64)))
+            (bind ((code i64-vec) (needs-fp bool)) (fuse-code code1 0 (wb-n (acc-code ac)) nil)
+              (bind ((bfirst (list i64)) (bcount (list i64)) (bnd (list i64)))
                   (all-bounds rstart rend rfirst rcount 0 nf 0 nil nil nil)
               (values ""
-                (vec code (func-vec mv infos 0) (func-vec mv infos 1) (func-vec mv infos 2) (func-vec mv infos 3)
+                (vec code (func-frames mv infos)
                   (func-vec mv infos 4) (i64-vec-from-list (func-canon canon ftypes nf 0 nil)) rfirst rcount rstart rend
                   (region-field (i64-vec-make (fx+ nreg 1) 0) regs 3) (region-field (i64-vec-make (fx+ nreg 1) -1) regs 4)
                   (region-field (i64-vec-make (fx+ nreg 1) 0) regs 5) hfirst hcount htag
                   (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 2)
                   (mv-gslot mv) (mv-tagslots mv) (i64-vec-from-list bfirst) (i64-vec-from-list bcount)
                   (i64-vec-from-list (reverse bnd)))
-                (tl-slots gvts 0) hid (handler-index htag hfirst hcount 0 nreg (map)))))))))
+                (tl-slots gvts 0) hid (handler-index htag hfirst hcount 0 nreg (map)) needs-fp))))))))
 
 )
