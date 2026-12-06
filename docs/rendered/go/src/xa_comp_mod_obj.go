@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 120 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1043,8 +1043,9 @@ func xaObjA64JitSyms(usesJitP any, rtLblMap any, trampIr any, rtIrs any, rtData0
 	}
 }
 
-// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
+// Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
+// so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
+func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	appleP := xaTgtAppleP(tgtDesc)
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0)
@@ -1156,16 +1157,47 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			xaObjA64LabelSet(codeAll, xaObjPairKeySet(alTail(alTail(rtSplit)), map[any]any{})),
 		),
 	)
+	return []any{codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, alTail(alTail(rtSplit))}
+}
+
+// Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
+func xaObjA64BuildBundle(ir any, libP any, libPfx any, minos any, sdk any, exts any, tgtDesc any) any {
 	opts := []any{
 		alCons(alSym("lib-p"), libP),
 		alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
 		alCons(alSym("minos"), xaObjParseVer(minos)),
 		alCons(alSym("sdk"), xaObjParseVer(sdk)),
-		alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
+		alCons(alSym("bss-lbls"), nth(4, ir)),
 	}
-	bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, tgtDesc, opts)
+	bundle := xaBeA64EmitObjBundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), nil, tgtDesc, opts)
 	_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc))
-	if alTruthy(appleP) {
+	return bundle
+}
+
+// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
+	bundle := xaObjA64BuildBundle(
+		xaObjA64BuildIr(
+			cmod0,
+			lmod,
+			topFn,
+			fnLblMap,
+			dataMap,
+			libP,
+			libPfx,
+			exps,
+			exts,
+			tgtDesc,
+			nurseryBytes,
+		),
+		libP,
+		libPfx,
+		minos,
+		sdk,
+		exts,
+		tgtDesc,
+	)
+	if alTruthy(xaTgtAppleP(tgtDesc)) {
 		return xaObjMachoEmit(bundle)
 	} else {
 		return xaObjElfEmit(bundle)
@@ -1370,17 +1402,12 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 	)
 }
 
-// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+// Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
+// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 // !caps: (!io !fs !try !jit)
-func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
-	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
-	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
-	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
+func xaObjPrepLmod(forms any, td any, libP any, pfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any) any {
 	hasHdr := (stringp(hdrPath) && (alLen(hdrPath) > 0))
 	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
-	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
-	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
 	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
 	ffi := xaCmodFfi(cmod0)
@@ -1412,44 +1439,96 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 	cmod0p := xaAirPreinternDataLoop(modData, cmod0b)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	lmod := xaAirOptCompileHmodOpts(nil, hmod, nil)
+	return []any{cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts}
+}
+
+// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nurseryBytes any) any {
 	isa := xaTgtIsa(td)
-	objBytes := func() any {
-		if alEqual(isa, "x86-64") {
-			return xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes)
-		} else if alEqual(isa, "aarch64") {
-			return xaObjFinishA64(
-				cmod0p,
-				lmod,
-				topFn,
-				fnLblMap,
-				dataMap,
-				libP,
-				pfx,
-				minos,
-				sdk,
-				exps,
-				exts,
-				td,
-				nurseryBytes,
-			)
-		} else if alEqual(isa, "wasm32") {
-			return xaBeWasmCompileMod(
-				cmod0p,
-				lmod,
-				topFn,
-				fnLblMap,
-				dataMap,
-				libP,
-				pfx,
-				exps,
-				exts,
-				td,
-				nurseryBytes,
-			)
-		} else {
-			panic(alCat("xa-compile-air-obj: unsupported target ISA: ", alStr(isa)))
-		}
-	}()
+	if alEqual(isa, "x86-64") {
+		return xaObjFinishX64(
+			nth(0, prep),
+			nth(1, prep),
+			nth(2, prep),
+			nth(3, prep),
+			nth(4, prep),
+			libP,
+			pfx,
+			nth(5, prep),
+			nth(6, prep),
+			td,
+			nurseryBytes,
+		)
+	} else if alEqual(isa, "aarch64") {
+		return xaObjFinishA64(
+			nth(0, prep),
+			nth(1, prep),
+			nth(2, prep),
+			nth(3, prep),
+			nth(4, prep),
+			libP,
+			pfx,
+			minos,
+			sdk,
+			nth(5, prep),
+			nth(6, prep),
+			td,
+			nurseryBytes,
+		)
+	} else if alEqual(isa, "wasm32") {
+		return xaBeWasmCompileMod(
+			nth(0, prep),
+			nth(1, prep),
+			nth(2, prep),
+			nth(3, prep),
+			nth(4, prep),
+			libP,
+			pfx,
+			nth(5, prep),
+			nth(6, prep),
+			td,
+			nurseryBytes,
+		)
+	} else {
+		panic(alCat("xa-compile-air-obj: unsupported target ISA: ", alStr(isa)))
+	}
+}
+
+// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+// !caps: (!io !fs !try !jit)
+func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
+	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
+	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
+	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
+	hasHdr := (stringp(hdrPath) && (alLen(hdrPath) > 0))
+	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
+	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
+	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
+	objBytes := xaObjFinishIsa(
+		xaObjPrepLmod(
+			forms,
+			td,
+			libP,
+			pfx,
+			hdrPath,
+			modmapPath,
+			minos,
+			sdk,
+			capsStr,
+			shk,
+			o2,
+			contracts,
+			tcMode,
+			allowStash,
+		),
+		td,
+		libP,
+		pfx,
+		minos,
+		sdk,
+		nurseryBytes,
+	)
 	xaObjWriteFile(outObjPath, objBytes)
 	return outObjPath
 }
@@ -1634,7 +1713,6 @@ func xaCompileAirObjCli() any {
 			panic("xa-compile-air-obj-cli: missing --file or --aln-manifest")
 		}
 	}()
-	forms := xaObjReadFormsLoop(paths, nil)
 	td := xaTgtLookup(alGet(opts, "target"))
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
@@ -1649,7 +1727,7 @@ func xaCompileAirObjCli() any {
 	tcMode := alGet(opts, "tc")
 	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
 	xaCompileAirObjOptsStash(
-		forms,
+		xaObjReadFormsLoop(paths, nil),
 		td,
 		outObj,
 		libP,

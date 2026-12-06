@@ -3607,6 +3607,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			wd,
 			nil,
 		),
+		xrtCmdJob(
+			"exp-bpe-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"bpe"}),
+			envS,
+			wd,
+			nil,
+		),
 	}
 }
 

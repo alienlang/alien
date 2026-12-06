@@ -700,6 +700,29 @@ Pure, zero-dependency native binary format inspector and DWARF `.debug_line` sym
 - **Unified Facade (`exp.binfmt`)**: `binfmt-detect`, `binfmt-inspect` / `binfmt-inspect-opts` (auto-detecting ELF, Mach-O 64, Fat Mach-O, PE32/PE32+, and COFF `.obj`, degrading optional ELF/DWARF table failures into `binfmt-warnings` while transparently decompressing `SHF_COMPRESSED` zlib/zstd `.debug_line` sections), `binfmt-symbols`, O(log N) `binfmt-resolve-addr` (combining symbol + DWARF `(file, line, column)`), and strictly bounded zero-raise `binfmt-format-summary`.
 - **Tests**: `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln binfmt` runs zero-caps strict compiles of all 6 modules, `tests/exp_binfmt_test.aln`, crafted hostile-input, amplification/complexity bomb, and default-limit mutation fuzzing `tests/exp_binfmt_hostile_test.aln` (verified over 400,000 mutated inputs under default `BinfmtLimits` across `-O2` and `-O2 GC64K` with 0 raises, 0 hangs, and bounded live heap), and the live differential oracle `tests/exp_binfmt_oracle_test.aln` (bit-exact comparison of real Alien ELF/Mach-O/COFF binaries, `gcc -g` DWARF 4/5 binaries, `SHF_COMPRESSED` Go binaries, and system ELFs against GNU `readelf`, `nm`, `objdump`, and `addr2line`, across `-O1`, `-O2`, GC64K, and AArch64 `-O2` under `qemu-aarch64`).
 
+### Native tokenizers: [`exp.bpe`](bpe.aln), [`exp.bpe_pretok`](bpe_pretok.aln), [`exp.wordpiece`](wordpiece.aln)
+
+All three modules compile with `--caps none --strict-types`. Loaders take file contents, not paths, and return `result/Ok` or `result/Err`. `exp.bpe` exposes:
+
+| API | Behavior |
+| --- | --- |
+| `bpe-load-tiktoken raw pattern limits` | Padded Base64 and a decimal rank per line; empty LF and CRLF lines are skipped. All 256 byte symbols are required. Use `bpe-with-specials model pairs` to install a separate literal-to-ID dictionary. |
+| `bpe-load-hf-json raw limits` | ByteLevel BPE `vocab`, ordered `merges` (string pairs or two-element arrays), and literal `added_tokens`. With no whole-token override, the merge order wins over vocab IDs. |
+| `bpe-encode model text` | Ordinary text to a packed `i32-vec`. `bpe-encode-packed model text policy` returns little-endian u32 IDs directly. |
+| `bpe-encode-with-special model text policy` | `Ordinary` (also `OrdinarySpecial`) treats all literals as text. `AllowAll` matches the leftmost and then longest literal. `AllowSpecial` matches only listed names and rejects any unlisted literal anywhere in the input, including overlaps. `RejectSpecial` rejects all known literals. The automaton scans in linear time without scanning a bucket of common prefixes. |
+| `bpe-encode-batch model strings policy` | Ordered batch via `pmap-vec`. Rows are independent documents, not consecutive chunks of one document. |
+| `bpe-decode-bytes model ids` / `bpe-decode model ids replace?` | Exact bytes, or validated UTF-8 with optional U+FFFD replacement after all token bytes have been joined. |
+| `bpe-encode-binary model` / `bpe-decode-binary bytes limits` | Canonical `ALNBPE1` interchange: versioned little-endian vocab, specials and explicit merge order. Limits are supplied again when loading. |
+| `bpe-train corpus target-size pattern limits` | Incremental weighted pair counts. Starts with bytes 0–255, breaks frequency ties by `(left ID, right ID)`, and merges left to right. Target size is an upper bound if viable pairs are exhausted. Training caps the corpus at 2 MiB. |
+
+`exp.bpe_pretok` provides the published tiktoken `Gpt2`, `Cl100k` and `O200k` split profiles, plus `Raw` (one piece). It uses Unicode 16.0 properties, not a regex engine. Byte spans and the GPT-2 byte-to-Unicode bijection preserve the original bytes. Split-profile compatibility alone does not make a model compatible with SentencePiece or a particular Llama vocabulary.
+
+The HF loader requires explicit ByteLevel `pre_tokenizer` and `decoder` stages, without prefix-space insertion. It rejects unsupported stages or flags (including normalization, padding/truncation, dropout, byte fallback, token affixes and context-sensitive added tokens). Added tokens use the same explicit policy as other literals; the loader does not insert BOS or EOS tokens. `make-bpe-limits` controls file/input/piece sizes, vocabulary entry count, highest ID, token bytes, table/decoded bytes, special count and total batch bytes. The default limits cover the full GPT-2, cl100k and o200k tables. Oversized inputs and malformed loader records return `Err` instead of indexing unchecked sizes.
+
+Ordinary BPE uses a packed rank cache for short pieces, a direct lookup for whole tokens, and bounded per-call memoization of split pieces. A doubly linked index and priority heap merge longer pieces in `O(L log L)` heap operations with `O(L)` scratch for a piece of `L` bytes. WordPiece provides `wordpiece-new` (vocabulary, unknown token, max scalars per word, uncased flag), `wordpiece-encode-word` for existing words, and `wordpiece-encode` for BERT-style basic tokenization. It applies greedy longest match with `##` and falls back to one unknown ID for the entire word.
+
+Run `./tests/run_exp_pkg_test.aln bpe` for the pure suites in all GC/optimization modes and on AArch64. The optional live oracle uses `ALIEN_PYTHON_BIN` and its `tiktoken` installation. See the [benchmark instructions](../../bench/bpe/README.md) for C, Go, Node and Python comparisons.
+
 ## Scripting Extensions (`SCRIPTING.md`)
 
 Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alien-run`), test harnesses, benchmarks, and developer tooling without growing the embedded stdlib. See [`SCRIPTING.md`](SCRIPTING.md) for the full `build/alien-run` CLI reference, examples, and exact per-function capability tiers.
