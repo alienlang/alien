@@ -566,7 +566,11 @@ def xa_air_rt_bclo_table():
         ["fd_mmap_read_f64_vec", 3],
         ["uring_probe", 0],
         ["uring_batch_pwrite_sync", 4],
-        ["uring_batch_pread_u8", 3]
+        ["uring_batch_pread_u8", 3],
+        ["uring_open", 1],
+        ["uring_close", 1],
+        ["uring_ring_pwrite_sync", 5],
+        ["uring_ring_pread_u8", 4]
     ], m2)
     m4 = xa_air_rt_bclo_add_specs([
         ["bytes_u16_at", 2],
@@ -1805,7 +1809,8 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_proc_tab",
         "rt_has_avx2_fma",
         "rt_has_sha_ni",
-        "rt_mmap_tab"
+        "rt_mmap_tab",
+        "rt_uring_tab"
     ]
     all = xa_append_fast(
         xa_air_rt_jit_filter_keys(map_keys(lmap), None),

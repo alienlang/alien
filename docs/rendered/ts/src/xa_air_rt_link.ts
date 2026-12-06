@@ -601,7 +601,11 @@ export function xaAirRtBcloTable(): unknown {
     ["fd_mmap_read_f64_vec", 3n],
     ["uring_probe", 0n],
     ["uring_batch_pwrite_sync", 4n],
-    ["uring_batch_pread_u8", 3n]
+    ["uring_batch_pread_u8", 3n],
+    ["uring_open", 1n],
+    ["uring_close", 1n],
+    ["uring_ring_pwrite_sync", 5n],
+    ["uring_ring_pread_u8", 4n]
   ], m2);
   const m4 = xaAirRtBcloAddSpecs([
     ["bytes_u16_at", 2n],
@@ -1964,7 +1968,8 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_proc_tab",
     "rt_has_avx2_fma",
     "rt_has_sha_ni",
-    "rt_mmap_tab"
+    "rt_mmap_tab",
+    "rt_uring_tab"
   ];
   const all = xaAppendFast(
     xaAirRtJitFilterKeys(mapKeys(lmap), null),
