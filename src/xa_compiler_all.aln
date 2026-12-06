@@ -192234,7 +192234,7 @@ zE U2 ^ !zE0 #AA
 
 ;; Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
 ;; or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
-;; `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+;; `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 ;; A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 ;; narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 (def xa-typ-pred-refine-one (tp tgt)
@@ -192247,14 +192247,14 @@ zE U2 ^ !zE0 #AA
        "f64"))
     ((equal tgt "int")
      (cond
-       ((equal tp 1) 1)
+       ((or (equal tp 1) (equal tp "opt:i64")) 1)
        ((or (null tp) (equal tp 0)) "int")
        ((null (stringp tp)) "int")
        ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") "int")
        (t 'dead)))
     (t
      (cond
-       ((equal tp 1) 1)
+       ((or (equal tp 1) (equal tp "opt:i64")) 1)
        ((or (null tp) (equal tp 0)) 1)
        ((null (stringp tp)) 1)
        ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") 1)
@@ -192341,31 +192341,17 @@ zE U2 ^ !zE0 #AA
        (cdr ptypes)
        (xa-avl-put (str (car params)) (car ptypes) env)))))
 
-;; Refines dynamic locals without replacing type parameters or unresolved unification variables.
+;; Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+;; one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
 (def xa-gtyp-f64-refine (vars env subst)
   (if (null vars)
     (cons t env)
     (let* ((vn (car (car vars)))
-           (tgt (cdr (car vars)))
-           (tp (xa-gtyp-deref (xa-sb-get-val vn (car env)) subst)))
+           (k (if (equal (cdr (car vars)) "f64") (xa-gtyp-f64p-kind (xa-sb-get-val vn (car env)) subst) 'keep)))
       (cond
-        ;; `integerp` / `fixnump` facts are applied by the richer `xa-gtyp-narrow-pred-type` path.
-        ((not (equal tgt "f64")) (xa-gtyp-f64-refine (cdr vars) env subst))
-        ((and (pairp tp) (equal (car tp) "?"))
-         (let ((in (xa-gtyp-deref (nth 1 tp) subst)))
-           (cond
-             ((and (pairp in) (equal (car in) "tp"))
-              (xa-gtyp-f64-refine (cdr vars) env subst))
-             ((or (null in) (equal in "f64") (equal in "float") (and (pairp in) (equal (car in) "uv")))
-              (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
-             (t nil))))
-        ((pairp tp)
-         (if (or (equal (car tp) "g") (equal (car tp) "fn") (equal (car tp) "h") (equal (car tp) "values"))
-           nil
-           (xa-gtyp-f64-refine (cdr vars) env subst)))
-        ((or (null tp) (equal tp 0) (xa-str-in tp "f64" "float" "any" "__err__" "num"))
-         (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
-        (t nil)))))
+        ((eq k 'dead) nil)
+        ((eq k 'f64) (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
+        (t (xa-gtyp-f64-refine (cdr vars) env subst))))))
 
 ;; Tests whether a `match`-generated boxed or raw struct predicate is statically guaranteed true because `v` already holds non-nullable `struct:<name>`.
 (def xa-gtyp-struct-match-always-true-p (test env state subst)
@@ -197480,14 +197466,15 @@ zE U2 ^ !zE0 #AA
   (if (null ms)
     (reverse acc)
     (xa-gtyp-or-filter-may bn (cdr ms)
-      (if (xa-gtyp-pred-kind-may-p bn (xa-gtyp-member-kind (car ms))) (cons (xa-gtyp-or-refine-mem bn (car ms)) acc) acc))))
+      (if (xa-gtyp-pred-kind-may-p bn (xa-gtyp-member-kind (car ms))) (cons (xa-gtyp-or-refine-mem bn (car ms) t) acc) acc))))
 
-;; Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
+;; Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
+;; `num` member to the half a failed numeric predicate leaves.
 (def xa-gtyp-or-filter-keep (bn ms acc)
   (if (null ms)
     (reverse acc)
     (xa-gtyp-or-filter-keep bn (cdr ms)
-      (if (xa-gtyp-pred-kind-must-p bn (xa-gtyp-member-kind (car ms))) acc (cons (car ms) acc)))))
+      (if (xa-gtyp-pred-kind-must-p bn (xa-gtyp-member-kind (car ms))) acc (cons (xa-gtyp-or-refine-mem bn (car ms) nil) acc)))))
 
 ;; Narrows a closed-union local through a 1-arg builtin predicate, returning `(t . narrowed)` or `nil` when
 ;; the branch learns nothing; `isopt` re-adds `"nil"` on the false branch because no such predicate holds for `nil`.
@@ -197497,7 +197484,7 @@ zE U2 ^ !zE0 #AA
       (if (null sel) nil (cons t (xa-gtyp-mk-or sel))))
     (let ((sel (xa-gtyp-or-filter-keep bn ms nil)))
       (cond
-        ((equal (xa-list-len sel) (xa-list-len ms)) nil)
+        ((equal sel ms) nil)
         ((and (null sel) (null isopt)) nil)
         (t (cons t (xa-gtyp-mk-or (if isopt (cons "nil" sel) sel))))))))
 
@@ -207880,15 +207867,40 @@ zE U2 ^ !zE0 #AA
 
 ;; Generic-pass predicate narrowing that partitions a `num` (or `(? num)`) local like the union `(or int f64)` it
 ;; denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
-;; exact `int`, as `integerp` already does; every other type keeps `xa-gtyp-narrow-pred-type`.
-(def xa-gtyp-narrow-pred-num (bn cur truth)
-  (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
+;; exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
+;; their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
+(def xa-gtyp-narrow-pred-num (bn cur0 truth)
+  (let* ((cur (xa-gtyp-narrow-canon cur0 nil))
+         (isopt (and (pairp cur) (equal (car cur) "?")))
          (inner (if isopt (nth 1 cur) cur)))
     (cond
       ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth))
       ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil))
       ((equal bn "numberp") (cons t "int"))
       (t (xa-gtyp-narrow-pred-type bn cur truth)))))
+
+;; Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
+;; nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
+(def xa-gtyp-narrow-canon (cur opt)
+  (cond
+    ((and (pairp cur) (equal (car cur) "?") (pairp (cdr cur))) (xa-gtyp-narrow-canon (nth 1 cur) t))
+    ((or (equal cur 0) (equal cur "any")) nil)
+    (opt (xa-gtyp-mk-opt cur))
+    (t cur)))
+
+;; Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
+;; `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
+;; the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+(def xa-gtyp-f64p-kind (tp0 subst)
+  (let* ((tp (xa-gtyp-deref tp0 subst))
+         (isopt (and (pairp tp) (equal (car tp) "?")))
+         (in (if isopt (xa-gtyp-deref (nth 1 tp) subst) tp)))
+    (cond
+      ((and isopt (pairp in) (equal (car in) "?")) (xa-gtyp-f64p-kind in subst))
+      ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "num")) 'f64)
+      ((and (pairp in) (equal (car in) "uv")) (if isopt 'f64 'keep))
+      ((pairp in) (if (xa-str-in (car in) "g" "fn" "h" "values") 'dead 'keep))
+      (t 'dead))))
 
 ;;; xa_comp_o2_rewrite.aln -- -O2 SRA / generated-ctor inline / per-binding rewriter driver + $f64 dual-entry ABI + multi-value producer analyses (split from xa_comp_o2.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)
@@ -218875,13 +218887,15 @@ zE U2 ^ !zE0 #AA
     ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
     (t nil)))
 
-;; Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
-;; under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
-(def xa-gtyp-or-refine-mem (bn m)
+;; Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
+;; `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
+;; `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+(def xa-gtyp-or-refine-mem (bn m truth)
   (cond
-    ((and (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
-    ((and (equal bn "integerp") (equal m "num")) "int")
-    ((and (equal bn "f64p") (equal m "num")) "f64")
+    ((and truth (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
+    ((not (equal m "num")) m)
+    ((equal bn "f64p") (if truth "f64" "int"))
+    ((or (equal bn "integerp") (equal bn "numberp")) (if truth "int" "f64"))
     (t m)))
 
 ;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
