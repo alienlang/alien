@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 21 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8330,7 +8330,7 @@ function xavAirNegGroup37() {
   ];
 }
 
-/** Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order. */
+/** Negative suite group 38, suite entries 675-705 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order. */
 // local
 /** @returns {readonly unknown[]} */
 function xavAirNegGroup38() {
@@ -8947,6 +8947,81 @@ function xavAirNegGroup38() {
   ];
 }
 
+/** Group 39 of fault-injected AIR/MIR negative tests (R16 decoded-fixnum provenance). */
+// local
+/** @returns {readonly unknown[]} */
+function xavAirNegGroup39() {
+  return [
+    xavAmirNeg(
+      "air-mir-neg-r16-dec-nfx-src",
+      "xfn_r16d_691",
+      1n,
+      true,
+      [0n, "xfn_r16d_691"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [18n, 3n],
+      [12n, 4n, 64n],
+      [4n, 10n, 7n],
+      [36n, 10n, 3n],
+      [1n, 7n, 10n],
+      [37n, 7n, 6n],
+      [1n, 3n, 7n],
+      [9n, "rt_b_cons"],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r16-dec-overwritten",
+      "xfn_r16d_692",
+      1n,
+      true,
+      [0n, "xfn_r16d_692"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [18n, 3n],
+      [12n, 4n, 64n],
+      [1n, 10n, 6n],
+      [36n, 10n, 3n],
+      [1n, 7n, 10n],
+      [11n, 7n, 1n],
+      [37n, 7n, 6n],
+      [1n, 3n, 7n],
+      [9n, "rt_b_cons"],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-r16-dec-times-dec",
+      "xfn_r16d_693",
+      1n,
+      true,
+      [0n, "xfn_r16d_693"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [18n, 3n],
+      [12n, 4n, 64n],
+      [1n, 10n, 6n],
+      [36n, 10n, 3n],
+      [1n, 7n, 10n],
+      [37n, 7n, 10n],
+      [1n, 3n, 7n],
+      [9n, "rt_b_cons"],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    )
+  ];
+}
+
 /** Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases. */
 function xavAirNegativeTests() {
   return xavAmirCatSegs(
@@ -8988,7 +9063,8 @@ function xavAirNegativeTests() {
       xavAirNegGroup35(),
       xavAirNegGroup36(),
       xavAirNegGroup37(),
-      xavAirNegGroup38()
+      xavAirNegGroup38(),
+      xavAirNegGroup39()
     ],
     null
   );
