@@ -1,0 +1,88 @@
+;;; FastICA review regressions: offset rank, mixed scale, and full-width orthogonality.
+(import result :as r)
+(import exp.ica :as ic)
+(import exp.sig_ar :as ar)
+(import exp.stats_num :as num)
+(import exp.ml.math_pure :as math)
+
+;; Unwraps a result only when the fixture is expected to be full rank.
+(def- (ok a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Packs exact constants, offset-proportional samples, or independent mixed-scale channels.
+(def- fixture ((kind sym) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 100) out
+    (let* ((k (fx* i 2)) (u (math/sin (f64* 0.37 (f64 i))))
+           (x (case kind (constant (f64+ 100.0 u)) (collinear (f64+ 10000.0 u)) (t u)))
+           (y (case kind (constant 30.0) (collinear (f64+ 3000.0 (f64* 2.0 u)))
+                (t (f64* 1e-10 (math/cos (f64* 0.73 (f64 i))))))))
+      (fixture kind (fx+ i 1) (f64-vec-set (f64-vec-set out k x) (fx+ k 1) y)))))
+
+;; A constant or collinear channel must not become an artificial source via amplified DC drift.
+(def- reject-rank ((kind sym) (message str)) -> str
+  (let ((x (fixture kind 0 (f64-vec-make 200 0.0))) (l (ar/sig-default-limits)))
+    (if (and (r/err-p (ic/ica-whiten x 100 2 'pca l)) (r/err-p (ic/ica-whiten x 100 2 'zca l))
+             (r/err-p (ic/ica-fit x 100 2 'symmetric 'logcosh 25 1e-8 l))
+             (r/err-p (ic/ica-fit x 100 2 'deflation 'logcosh 25 1e-8 l)))
+      "ICA_RANK_OK" (error message))))
+
+;; Reproduces the original acceptance of a constant channel beside an offset tone.
+(def h1a () -> str (reject-rank 'constant "H1a: constant offset channel accepted"))
+
+;; Reproduces numerically spurious rank on two proportional tones with different offsets.
+(def h1b () -> str (reject-rank 'collinear "H1b: offset collinear channels accepted"))
+
+;; Builds four non-Gaussian marginals from high bits of one reproducible generator.
+(def- spread ((i i64) (n i64) (s i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (let* ((r (fxand 4294967295 (fx+ (fx* s 1664525) 1013904223)))
+           (u (f64- (f64/ (f64 (fxshr r 8)) 8388608.0) 1.0))
+           (v (case (fxand i 3) (0 u) (1 (f64* u (f64* u u)))
+                (2 (if (f64< u 0.0) -1.0 1.0)) (t (f64* u (num/abs u))))))
+      (spread (fx+ i 1) n r (f64-vec-set out i v)))))
+
+;; Computes an independent dot product between strided rows or columns.
+(def- dot ((x f64-vec) (i i64) (j i64) (step i64) (n i64) (sum f64)) -> f64
+  (if (fx= n 0) sum
+    (dot x (fx+ i step) (fx+ j step) step (fx- n 1)
+      (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref x j))))))
+
+;; Checks the whole rotation's Gram infinity norm, not an entrywise surrogate.
+(def- gram? ((w f64-vec) (c i64) (i i64) (j i64) (s f64)) -> bool
+  (cond
+    ((fx= i c) t)
+    ((fx= j c) (and (f64< s 1e-13) (gram? w c (fx+ i 1) 0 0.0)))
+    (t (let ((v (dot w (fx* i c) (fx* j c) 1 c 0.0)))
+         (gram? w c i (fx+ j 1) (f64+ s (num/abs (f64- v (if (fx= i j) 1.0 0.0)))))))))
+
+;; Exercises wide symmetric fits and checks that a malformed rotation remains untrusted.
+(def- wide-fit ((c i64) (contrast sym)) -> bool
+  (let* ((n (fx* 4 c)) (nc (fx* n c)) (x (spread 0 nc 61 (f64-vec-make nc 0.0))) (l (ar/sig-default-limits))
+         (f (ok (ic/ica-fit x n c 'symmetric contrast 3 0.0 l))) (d (ok (ic/ica-fit-data f))) (w (at d 1))
+         (bad (f64-vec-set w 0 (f64+ (f64-vec-ref w 0) 1e-6)))
+         (forged (vec '__struct_exp.ica/icafit (at d 0) bad (at d 2) (at d 3) (at d 4) (at d 5))))
+    (and (gram? w c 0 0 0.0) (r/err-p (ic/ica-fit-data forged)))))
+
+;; Reproduces false rejection at 32 channels and verifies the same guarantee at the 64-channel cap.
+(def h2 () -> str
+  (if (and (wide-fit 32 'logcosh) (wide-fit 64 'exp) (wide-fit 64 'cube)) "ICA_GRAM_OK"
+    (error "H2: invalid symmetric Gram matrix")))
+
+;; Independent sum for the zero-centered output invariant.
+(def- sum-col ((x f64-vec) (i i64) (s f64)) -> f64
+  (if (fx>= i (len x)) s (sum-col x (fx+ i 2) (f64+ s (f64-vec-ref x i)))))
+
+;; Keeps a true low-energy source when it is well above the recorded input's uncertainty.
+(def- mixed-scale? ((kind sym)) -> bool
+  (let* ((x (fixture 'mixed 0 (f64-vec-make 200 0.0))) (l (ar/sig-default-limits))
+         (d (ok (ic/ica-whitening-data (ok (ic/ica-whiten x 100 2 kind l))))) (z (at d 2)))
+    (and (f64< (num/abs (f64/ (sum-col z 0 0.0) 100.0)) 1e-10)
+         (f64< (num/abs (f64/ (sum-col z 1 0.0) 100.0)) 1e-10)
+         (f64< (num/abs (f64- (f64/ (dot z 0 0 2 100 0.0) 100.0) 1.0)) 1e-12)
+         (f64< (num/abs (f64- (f64/ (dot z 1 1 2 100 0.0) 100.0) 1.0)) 1e-12)
+         (f64< (num/abs (f64/ (dot z 0 1 2 100 0.0) 100.0)) 1e-12))))
+
+;; The package gate runs this oracle across both optimizer levels, GC64K and AArch64.
+(def main () -> str
+  (if (and (equal (h1a) "ICA_RANK_OK") (equal (h1b) "ICA_RANK_OK") (equal (h2) "ICA_GRAM_OK")
+           (mixed-scale? 'pca) (mixed-scale? 'zca)) "SIG_STATS_REVIEW_OK ALL_TESTS_PASSED"
+    (error "mixed-scale whitening lost a genuine source")))

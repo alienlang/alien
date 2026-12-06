@@ -2743,6 +2743,8 @@ xrt_fmt_check_bench_files() ->
         "bench/graph_analytics/run.aln",
         "bench/tensor_decomp/alien_arm.aln",
         "bench/tensor_decomp/run.aln",
+        "bench/sig_stats/alien_arm.aln",
+        "bench/sig_stats/run.aln",
         "bench/bzip2_xz/run.aln",
         "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
@@ -3000,6 +3002,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_git_oracle_test.aln",
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
+        "tests/exp_sig_stats_test.aln",
+        "tests/exp_sig_stats_edge_test.aln",
+        "tests/exp_sig_stats_review_test.aln",
         "tests/exp_trees_test.aln",
         "tests/exp_cheb_test.aln",
         "tests/exp_cheb_edge_test.aln",
@@ -3785,6 +3790,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-stats-trees-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-sig-stats-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sig_stats"]),
             EnvS,
             Wd,
             nil
