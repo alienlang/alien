@@ -27,6 +27,12 @@
 (def xa-sym-widen-ok-p (t1 t2)
   (and (xa-sym-lit-p t1) (equal t2 "sym")))
 
+;; One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
+;; covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
+;; (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+(def xa-sym-union-widen-ok-p (da db)
+  (and (equal db "sym") (not (null (xa-sym-members-gen da)))))
+
 ;; Container element, key and value types, and every type a fresh unification variable absorbs, infer the
 ;; widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so
 ;; `(list 'a 'b)` stays a `(list sym)` and `(map 'a 1 'b 2)` a `(map sym i64)` exactly as before Wave-T12.
