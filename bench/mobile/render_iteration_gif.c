@@ -224,17 +224,35 @@ static int json_get_double_in(const char *start, const char *end, const char *ke
     char pat[96];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
     size_t plen = strlen(pat);
-    for (const char *p = start; p + plen < end; ++p) {
-        if (memcmp(p, pat, plen) == 0) {
-            const char *q = p + plen;
-            while (q < end && isspace((unsigned char)*q)) q++;
-            if (q >= end || *q != ':') continue;
-            q++;
-            while (q < end && isspace((unsigned char)*q)) q++;
-            char *ep = NULL;
-            double v = strtod(q, &ep);
-            if (ep && ep > q && isfinite(v)) { *out = v; return 0; }
+    for (const char *p = start; p < end; ) {
+        if (*p != '"') { p++; continue; }
+        const char *str_start = p;
+        p++;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) p += 2;
+            else p++;
         }
+        if (p >= end) break;
+        p++; /* past closing quote */
+        size_t slen = (size_t)(p - str_start);
+        const char *q = p;
+        while (q < end && isspace((unsigned char)*q)) q++;
+        if (q >= end || *q != ':') continue; /* string value, not an object key */
+        if (slen != plen || memcmp(str_start, pat, plen) != 0) continue;
+        q++;
+        while (q < end && isspace((unsigned char)*q)) q++;
+        if (q >= end) return -1;
+        /* Strict JSON number: optional '-', then decimal digit (no hex 0x or leading '+'). */
+        const char *ns = q;
+        if (*ns == '-') ns++;
+        if (ns >= end || !isdigit((unsigned char)*ns)) return -1;
+        if (*ns == '0' && ns + 1 < end && (ns[1] == 'x' || ns[1] == 'X')) return -1;
+        char *ep = NULL;
+        double v = strtod(q, &ep);
+        if (!ep || ep <= q || ep > end || !isfinite(v)) return -1;
+        if (ep < end && *ep != ',' && *ep != '}' && *ep != ']' && !isspace((unsigned char)*ep)) return -1;
+        *out = v;
+        return 0;
     }
     return -1;
 }
@@ -2245,44 +2263,33 @@ static int hist_add_crop(ColorHist *h, const uint8_t *src_rgb, int src_w, int sr
 
 typedef struct {
     double ios_scroll_ms, ios_gest_ms, ios_alien_ms, ios_tot_s, ios_ambc_kb;
-    double and_scroll_ms, and_gest_ms, and_alien_ms, and_tot_s, and_ambc_kb;
+    double and_scroll_ms, and_gest_ms, and_alien_ms, and_tot_s;
 } CombineTimings;
 
-static int load_combine_timings(CombineTimings *ct, const char *ios_json, const char *and_json,
-                                double ios_gif_s, double and_gif_s) {
-    double def_ios_s = ios_gif_s - 7.00 - 2.40;
-    double def_and_s = and_gif_s - 7.00 - 2.40;
-    if (def_ios_s < 0.5 || def_ios_s > 60.0) def_ios_s = 2.50;
-    if (def_and_s < 0.5 || def_and_s > 60.0) def_and_s = 4.53;
+static int load_combine_timings(CombineTimings *ct, const char *ios_json, const char *and_json) {
+    memset(ct, 0, sizeof(*ct));
+    if (!ios_json || !*ios_json || !and_json || !*and_json) {
+        fprintf(stderr, "render_iteration_gif: 3pane mode requires both --timings-ios and --timings-android JSON files\n");
+        return -1;
+    }
 
-    ct->ios_scroll_ms = 0.28;
-    ct->ios_gest_ms   = 0.14;
-    ct->ios_alien_ms  = 29.7;
-    ct->ios_tot_s     = def_ios_s;
-    ct->ios_ambc_kb   = 5.0;
-
-    ct->and_scroll_ms = 0.53;
-    ct->and_gest_ms   = 0.35;
-    ct->and_alien_ms  = 14.9;
-    ct->and_tot_s     = def_and_s;
-    ct->and_ambc_kb   = 5.0;
-
-    if (ios_json && *ios_json) {
+    double ios_ambc_b = 0.0, and_ambc_b = 0.0;
+    {
         char *txt = read_text_file(ios_json);
         if (!txt) {
             fprintf(stderr, "render_iteration_gif: cannot read --timings-ios %s\n", ios_json);
             return -1;
         }
         const char *as = NULL, *ae = NULL, *ss = NULL, *se = NULL;
-        double edit_ms = 0, sp50 = 0, gp50 = 0, ambc_b = 0, tot_ms = 0;
+        double edit_ms = 0, sp50 = 0, gp50 = 0, tot_ms = 0;
         if (json_find_section(txt, "alien", &as, &ae) != 0 ||
             json_req_pos(as, ae, "edit_to_patch_ms", &edit_ms) != 0 ||
             json_req_pos(as, ae, "scroll_p50_us", &sp50) != 0 ||
             json_req_pos(as, ae, "gesture_p50_us", &gp50) != 0 ||
-            json_req_pos(as, ae, "ambc_bytes", &ambc_b) != 0 ||
+            json_req_pos(as, ae, "ambc_bytes", &ios_ambc_b) != 0 ||
             json_find_section(txt, "swiftui", &ss, &se) != 0 ||
             json_req_pos(ss, se, "total_ms", &tot_ms) != 0 ||
-            edit_ms < 0.01 || tot_ms > 60000.0) {
+            edit_ms < 0.01 || tot_ms < 1.0 || tot_ms > 60000.0) {
             fprintf(stderr, "render_iteration_gif: invalid --timings-ios JSON %s\n", ios_json);
             free(txt);
             return -1;
@@ -2290,27 +2297,26 @@ static int load_combine_timings(CombineTimings *ct, const char *ios_json, const 
         ct->ios_alien_ms  = edit_ms;
         ct->ios_scroll_ms = sp50 / 1000.0;
         ct->ios_gest_ms   = gp50 / 1000.0;
-        ct->ios_ambc_kb   = ambc_b / 1024.0;
         ct->ios_tot_s     = tot_ms / 1000.0;
         free(txt);
     }
 
-    if (and_json && *and_json) {
+    {
         char *txt = read_text_file(and_json);
         if (!txt) {
             fprintf(stderr, "render_iteration_gif: cannot read --timings-android %s\n", and_json);
             return -1;
         }
         const char *as = NULL, *ae = NULL, *ns = NULL, *ne = NULL;
-        double edit_ms = 0, sp50 = 0, gp50 = 0, ambc_b = 0, tot_ms = 0;
+        double edit_ms = 0, sp50 = 0, gp50 = 0, tot_ms = 0;
         if (json_find_section(txt, "alien", &as, &ae) != 0 ||
             json_req_pos(as, ae, "edit_to_patch_ms", &edit_ms) != 0 ||
             json_req_pos(as, ae, "scroll_p50_us", &sp50) != 0 ||
             json_req_pos(as, ae, "gesture_p50_us", &gp50) != 0 ||
-            json_req_pos(as, ae, "ambc_bytes", &ambc_b) != 0 ||
+            json_req_pos(as, ae, "ambc_bytes", &and_ambc_b) != 0 ||
             json_find_section(txt, "native", &ns, &ne) != 0 ||
             json_req_pos(ns, ne, "total_ms", &tot_ms) != 0 ||
-            edit_ms < 0.01 || tot_ms > 60000.0) {
+            edit_ms < 0.01 || tot_ms < 1.0 || tot_ms > 60000.0) {
             fprintf(stderr, "render_iteration_gif: invalid --timings-android JSON %s\n", and_json);
             free(txt);
             return -1;
@@ -2318,10 +2324,11 @@ static int load_combine_timings(CombineTimings *ct, const char *ios_json, const 
         ct->and_alien_ms  = edit_ms;
         ct->and_scroll_ms = sp50 / 1000.0;
         ct->and_gest_ms   = gp50 / 1000.0;
-        ct->and_ambc_kb   = ambc_b / 1024.0;
         ct->and_tot_s     = tot_ms / 1000.0;
         free(txt);
     }
+
+    ct->ios_ambc_kb = ((ios_ambc_b >= and_ambc_b) ? ios_ambc_b : and_ambc_b) / 1024.0;
     return 0;
 }
 
@@ -2616,8 +2623,7 @@ static int run_combine_3pane(const char *ios_path, const char *and_path, const c
     }
 
     CombineTimings ct;
-    if (load_combine_timings(&ct, ios_json, and_json,
-                             (double)top_total_cs / 100.0, (double)bot_total_cs / 100.0) != 0) {
+    if (load_combine_timings(&ct, ios_json, and_json) != 0) {
         hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
     }
 
@@ -2723,13 +2729,18 @@ static int run_combine_3pane(const char *ios_path, const char *and_path, const c
 int main(int argc, char **argv) {
     int combine_mode = 0;
     int layout_stack = 0;
+    int has_width = 0, has_gap = 0;
     const char *top_gif = NULL, *bot_gif = NULL;
     const char *timings_ios = NULL, *timings_and = NULL;
     int step = 2, target_w = 0, gap = 4, diff_tol = 0;
     const char *platform = NULL, *timings = NULL, *frames_dir = NULL, *out_path = NULL;
 
     for (int i = 1; i < argc; ) {
-        if (strcmp(argv[i], "--combine") == 0 && i + 2 < argc) {
+        if (strcmp(argv[i], "--combine") == 0) {
+            if (i + 2 >= argc) {
+                fprintf(stderr, "render_iteration_gif: --combine requires two GIF paths\n");
+                return 2;
+            }
             combine_mode = 1;
             top_gif = argv[i + 1];
             bot_gif = argv[i + 2];
@@ -2761,11 +2772,13 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "render_iteration_gif: invalid --width '%s' (expected 1..8192)\n", argv[i + 1]);
                     return 2;
                 }
+                has_width = 1;
             } else if (strcmp(argv[i], "--gap") == 0) {
                 if (parse_int_range(argv[i + 1], 0, 8192, &gap) != 0) {
                     fprintf(stderr, "render_iteration_gif: invalid --gap '%s' (expected 0..8192)\n", argv[i + 1]);
                     return 2;
                 }
+                has_gap = 1;
             } else if (strcmp(argv[i], "--diff-tol") == 0) {
                 if (parse_int_range(argv[i + 1], 0, 1000000, &diff_tol) != 0) {
                     fprintf(stderr, "render_iteration_gif: invalid --diff-tol '%s' (expected 0..1000000)\n", argv[i + 1]);
@@ -2785,8 +2798,16 @@ int main(int argc, char **argv) {
     if (combine_mode) {
         if (!top_gif || !bot_gif || !out_path) {
             fprintf(stderr,
-                    "Usage: %s --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] [--timings-ios <json>] [--timings-android <json>] [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
+                    "Usage: %s --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] --timings-ios <json> --timings-android <json> [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]\n",
                     argv[0]);
+            return 2;
+        }
+        if (!layout_stack && (has_width || has_gap)) {
+            fprintf(stderr, "render_iteration_gif: --width and --gap are only supported with --layout stack\n");
+            return 2;
+        }
+        if (!layout_stack && (!timings_ios || !*timings_ios || !timings_and || !*timings_and)) {
+            fprintf(stderr, "render_iteration_gif: --layout 3pane requires --timings-ios and --timings-android\n");
             return 2;
         }
         int rc = layout_stack
