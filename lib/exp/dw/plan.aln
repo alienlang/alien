@@ -10,12 +10,12 @@
 
 (module exp.dw.plan
   (export
-    DwBinOp BinAdd BinSub BinMul BinDivSafe BinDivChecked
+    DwBinOp BinAdd BinSub BinMul BinDivSafe BinDivChecked BinMod
     DwCmpOp CmpEq CmpNe CmpLt CmpLe CmpGt CmpGe
-    DwExpr ExprCol ExprLit ExprBin ExprNeg ExprCastF64 ExprCase
+    DwExpr ExprCol ExprLit ExprBin ExprNeg ExprCastF64 ExprCase ExprFunc
     DwPred PredTrue PredFalse PredCmp PredBetween PredIsNull PredIsNotNull
     PredPrefix PredLike PredIn PredAnd PredOr PredNot
-    DwAggOp AggCountStar AggCount AggSum AggAvg AggMin AggMax
+    DwAggOp AggCountStar AggCount AggCountDistinct AggSum AggAvg AggMin AggMax
     DwAggSpec make-dwaggspec dwaggspec-op dwaggspec-col dwaggspec-expr dwaggspec-alias
     DwJoinKind JoinInner JoinLeft JoinSemi JoinAnti JoinNullAwareAnti
     DwAsofOp AsofLe AsofLt AsofGe AsofGt
@@ -40,7 +40,8 @@
     (BinSub)
     (BinMul)
     (BinDivSafe)
-    (BinDivChecked))
+    (BinDivChecked)
+    (BinMod))
 
   ;; Scalar 3-valued comparison operators.
   (data DwCmpOp
@@ -58,7 +59,8 @@
     (ExprBin (op DwBinOp) (lhs DwExpr) (rhs DwExpr))
     (ExprNeg (inner DwExpr))
     (ExprCastF64 (inner DwExpr))
-    (ExprCase (cond-p DwPred) (then-e DwExpr) (else-e DwExpr)))
+    (ExprCase (cond-p DwPred) (then-e DwExpr) (else-e DwExpr))
+    (ExprFunc (name str) (args (pvec DwExpr))))
 
   ;; 3-valued SQL/relational predicate AST (true, false, unknown/NULL).
   (data DwPred
@@ -79,6 +81,7 @@
   (data DwAggOp
     (AggCountStar)
     (AggCount)
+    (AggCountDistinct)
     (AggSum)
     (AggAvg)
     (AggMin)
@@ -147,9 +150,11 @@
       ;; Integer and Dec64 arithmetic fail closed on overflow (and BinDivChecked on zero), so they can raise.
       ((ExprBin _ _ _) nil)
       ((ExprNeg _) nil)
-      ((ExprCastF64 x) (dw-expr-total-p x))
+      ;; String-to-f64 cast can fail closed on non-numeric input, so treat ExprCastF64 as non-total.
+      ((ExprCastF64 _) nil)
       ((ExprCase cp te ee)
-       (and (dw-pred-total-p cp) (dw-expr-total-p te) (dw-expr-total-p ee)))))
+       (and (dw-pred-total-p cp) (dw-expr-total-p te) (dw-expr-total-p ee)))
+      ((ExprFunc _ _) nil)))
 
   ;; True iff evaluating predicate p can never raise an arithmetic or runtime error.
   (def dw-pred-total-p ((p DwPred)) -> bool
@@ -217,6 +222,13 @@
       ((null (cdr ps)) (car ps))
       (t (PredAnd (car ps) (dw-pred-join-and (cdr ps))))))
 
+  ;; True iff all expressions in pvec [i..n) reference columns < limit.
+  (def- exprs-cols-lt-p ((es (pvec DwExpr)) (i i64) (n i64) (limit i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (expr-cols-lt-p (pvec-ref es i) limit)) nil)
+      (t (exprs-cols-lt-p es (fx+ i 1) n limit))))
+
   ;; True iff all column indices referenced in expr e satisfy (< idx limit).
   (def- expr-cols-lt-p ((e DwExpr) (limit i64)) -> bool
     (match e
@@ -225,7 +237,8 @@
       ((ExprBin _ l r) (and (expr-cols-lt-p l limit) (expr-cols-lt-p r limit)))
       ((ExprNeg x) (expr-cols-lt-p x limit))
       ((ExprCastF64 x) (expr-cols-lt-p x limit))
-      ((ExprCase cp te ee) (and (pred-cols-lt-p cp limit) (expr-cols-lt-p te limit) (expr-cols-lt-p ee limit)))))
+      ((ExprCase cp te ee) (and (pred-cols-lt-p cp limit) (expr-cols-lt-p te limit) (expr-cols-lt-p ee limit)))
+      ((ExprFunc _ args) (exprs-cols-lt-p args 0 (pvec-len args) limit))))
 
   ;; True iff all column indices referenced in predicate p satisfy (< idx limit).
   (def- pred-cols-lt-p ((p DwPred) (limit i64)) -> bool
@@ -324,6 +337,75 @@
   (def- col-count-sum ((a i64) (b i64)) -> i64
     (if (or (fx< a 0) (fx< b 0)) -1 (fx+ a b)))
 
+  ;; True iff every column index in expr e satisfies (>= idx min-col).
+  (def- expr-cols-ge-p ((e DwExpr) (min-col i64)) -> bool
+    (match e
+      ((ExprCol idx) (fx>= idx min-col))
+      ((ExprLit _) t)
+      ((ExprBin _ l r) (and (expr-cols-ge-p l min-col) (expr-cols-ge-p r min-col)))
+      ((ExprNeg x) (expr-cols-ge-p x min-col))
+      ((ExprCastF64 x) (expr-cols-ge-p x min-col))
+      ((ExprCase cp te ee) (and (pred-cols-ge-p cp min-col) (expr-cols-ge-p te min-col) (expr-cols-ge-p ee min-col)))
+      ((ExprFunc _ args) (exprs-cols-ge-p args 0 (pvec-len args) min-col))))
+
+  (def- exprs-cols-ge-p ((es (pvec DwExpr)) (i i64) (n i64) (min-col i64)) -> bool
+    (cond ((fx>= i n) t) ((not (expr-cols-ge-p (pvec-ref es i) min-col)) nil) (t (exprs-cols-ge-p es (fx+ i 1) n min-col))))
+
+  ;; True iff every column index in predicate p satisfies (>= idx min-col).
+  (def- pred-cols-ge-p ((p DwPred) (min-col i64)) -> bool
+    (match p
+      (PredTrue t)
+      (PredFalse t)
+      ((PredCmp _ l r) (and (expr-cols-ge-p l min-col) (expr-cols-ge-p r min-col)))
+      ((PredBetween e lo hi) (and (expr-cols-ge-p e min-col) (expr-cols-ge-p lo min-col) (expr-cols-ge-p hi min-col)))
+      ((PredIsNull e) (expr-cols-ge-p e min-col))
+      ((PredIsNotNull e) (expr-cols-ge-p e min-col))
+      ((PredPrefix col _) (fx>= col min-col))
+      ((PredLike col _ _) (fx>= col min-col))
+      ((PredIn e _ _) (expr-cols-ge-p e min-col))
+      ((PredAnd l r) (and (pred-cols-ge-p l min-col) (pred-cols-ge-p r min-col)))
+      ((PredOr l r) (and (pred-cols-ge-p l min-col) (pred-cols-ge-p r min-col)))
+      ((PredNot x) (pred-cols-ge-p x min-col))))
+
+  ;; Shift every ExprCol index in e by delta (used when pushing JoinInner right-side predicates into r).
+  (def- shift-expr-cols ((e DwExpr) (delta i64)) -> DwExpr
+    (match e
+      ((ExprCol idx) (ExprCol (fx+ idx delta)))
+      ((ExprLit _) e)
+      ((ExprBin op l r) (ExprBin op (shift-expr-cols l delta) (shift-expr-cols r delta)))
+      ((ExprNeg x) (ExprNeg (shift-expr-cols x delta)))
+      ((ExprCastF64 x) (ExprCastF64 (shift-expr-cols x delta)))
+      ((ExprCase cp te ee) (ExprCase (shift-pred-cols cp delta) (shift-expr-cols te delta) (shift-expr-cols ee delta)))
+      ((ExprFunc nm args) (ExprFunc nm (shift-exprs-cols args 0 (pvec-len args) delta (pvec-empty))))))
+
+  (def- shift-exprs-cols ((es (pvec DwExpr)) (i i64) (n i64) (delta i64) (acc (pvec DwExpr))) -> (pvec DwExpr)
+    (if (fx>= i n) acc (shift-exprs-cols es (fx+ i 1) n delta (pvec-push acc (shift-expr-cols (pvec-ref es i) delta)))))
+
+  (def- shift-pred-cols ((p DwPred) (delta i64)) -> DwPred
+    (match p
+      (PredTrue p)
+      (PredFalse p)
+      ((PredCmp op l r) (PredCmp op (shift-expr-cols l delta) (shift-expr-cols r delta)))
+      ((PredBetween e lo hi) (PredBetween (shift-expr-cols e delta) (shift-expr-cols lo delta) (shift-expr-cols hi delta)))
+      ((PredIsNull e) (PredIsNull (shift-expr-cols e delta)))
+      ((PredIsNotNull e) (PredIsNotNull (shift-expr-cols e delta)))
+      ((PredPrefix col pfx) (PredPrefix (fx+ col delta) pfx))
+      ((PredLike col pat esc) (PredLike (fx+ col delta) pat esc))
+      ((PredIn e vs neg) (PredIn (shift-expr-cols e delta) vs neg))
+      ((PredAnd l r) (PredAnd (shift-pred-cols l delta) (shift-pred-cols r delta)))
+      ((PredOr l r) (PredOr (shift-pred-cols l delta) (shift-pred-cols r delta)))
+      ((PredNot x) (PredNot (shift-pred-cols x delta)))))
+
+  ;; Partition conjuncts ps into (right-only-shifted . remaining) where right-only references cols >= left-n.
+  (def- split-right-preds ((ps (list DwPred)) (left-n i64)
+                           (racc (list DwPred)) (rem (list DwPred))) -> (pair (list DwPred) (list DwPred))
+    (if (null ps)
+      (cons (reverse racc) (reverse rem))
+      (let ((p (car ps)))
+        (if (and (dw-pred-total-p p) (pred-cols-ge-p p left-n))
+          (split-right-preds (cdr ps) left-n (cons (shift-pred-cols p (fx- 0 left-n)) racc) rem)
+          (split-right-preds (cdr ps) left-n racc (cons p rem))))))
+
   ;; Partition conjuncts ps into (left-only . remaining) where left-only references cols < left-n.
   (def- split-left-preds ((ps (list DwPred)) (left-n i64)
                           (lacc (list DwPred)) (racc (list DwPred))) -> (pair (list DwPred) (list DwPred))
@@ -333,6 +415,10 @@
         (if (and (dw-pred-total-p p) (pred-cols-lt-p p left-n))
           (split-left-preds (cdr ps) left-n (cons p lacc) racc)
           (split-left-preds (cdr ps) left-n lacc (cons p racc))))))
+
+  ;; True iff scan projection is empty (all columns) or identity [0, 1, ..., n-1].
+  (def- proj-identity-p ((proj (pvec i64)) (i i64) (n i64)) -> bool
+    (cond ((fx= n 0) t) ((fx>= i n) t) ((not (fx= (pvec-ref proj i) i)) nil) (t (proj-identity-p proj (fx+ i 1) n))))
 
   ;; Apply verified single-pass bottom-up relational rewrites preserving 3VL, bag & error semantics.
   (def dw-optimize-plan ((pl DwPlan)) -> DwPlan
@@ -367,9 +453,10 @@
             (PlanEmpty (let ((k (plan-col-count opt-in))) (if (fx< k 0) 0 k))))
            (t
             (match opt-in
-              ;; Merge adjacent total filters into Scan pushdown or single Filter.
+              ;; Merge adjacent total filters into Scan pushdown ONLY when proj is identity (so output col == base col)!
               ((PlanScan tn proj prev-p)
-               (if (and (dw-pred-total-p pred) (or (null prev-p) (dw-pred-total-p prev-p)))
+               (if (and (proj-identity-p proj 0 (pvec-len proj))
+                        (dw-pred-total-p pred) (or (null prev-p) (dw-pred-total-p prev-p)))
                  (let ((merged (if (null prev-p) pred (PredAnd prev-p pred))))
                    (PlanScan tn proj merged))
                  (PlanFilter opt-in pred)))
@@ -392,8 +479,13 @@
                    (PlanFilter opt-in pred)
                    (let* ((pr (split-left-preds (dw-pred-split-and pred) ln nil nil))
                           (lps (car pr))
-                          (rem (cdr pr))
+                          (rem0 (cdr pr))
+                          (is-inner (match kind2 (JoinInner t) (_ nil)))
+                          (rpr (if is-inner (split-right-preds rem0 ln nil nil) (cons nil rem0)))
+                          (rps (car rpr))
+                          (rem (cdr rpr))
                           (l2 (if (null lps) l (dw-optimize-plan (PlanFilter l (dw-pred-join-and lps)))))
-                          (j2 (PlanHashJoin kind2 l2 r lks rks resid (dw-plan-bloom-eligible-p kind2))))
+                          (r2 (if (null rps) r (dw-optimize-plan (PlanFilter r (dw-pred-join-and rps)))))
+                          (j2 (PlanHashJoin kind2 l2 r2 lks rks resid (dw-plan-bloom-eligible-p kind2))))
                      (if (null rem) j2 (PlanFilter j2 (dw-pred-join-and rem)))))))
               (_ (PlanFilter opt-in pred))))))))))

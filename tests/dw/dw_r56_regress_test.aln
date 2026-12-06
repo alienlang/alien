@@ -7,8 +7,7 @@
 (import exp.dw.plan :as p)
 (import exp.dw.exec_scan :as es)
 (import exp.dw.ref_eval :as re)
-(import exp.dw.sql_parser :as sp)
-(import exp.dw.sql_bridge :as sb)
+(import exp.dw.aql :as aql)
 
 ;; ---------------------------------------------------------------------------
 ;; Vectorized scan vs row oracle
@@ -292,138 +291,37 @@
                                           (s/dw-pvec-from-list (list (s/DwValDec64 250 2)))))
                0))))
 
-;; Runs one SQL query against the catalog.
-(def- q ((sql str)) -> str
-  (match (sb/dw-sql-exec (s/dw-default-config) (tables) sql)
-    ((res/Ok rs) (rows-str rs ""))
+;; Runs one AlienQL query against the catalog.
+(def- q ((aql-str str)) -> str
+  (match (aql/dw-aql-query (s/dw-default-config) (tables) aql-str)
+    ((res/Ok qr) (rows-str (aql/dwaqlresult-rows qr) ""))
     ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
 
 ;; Asserts one query result string.
-(def- expect ((label str) (sql str) (want str)) -> bool
-  (let ((got (q sql)))
-    (if (equal got want) t (error (cat label ": " sql " => " got " (want " want ")")))))
+(def- expect ((label str) (aql-str str) (want str)) -> bool
+  (let ((got (q aql-str)))
+    (if (equal got want) t (error (cat label ": " aql-str " => " got " (want " want ")")))))
 
 ;; Asserts that a query fails closed with a message starting with prefix.
-(def- reject ((label str) (sql str) (prefix str)) -> bool
-  (let ((got (q sql)))
+(def- reject ((label str) (aql-str str) (prefix str)) -> bool
+  (let ((got (q aql-str)))
     (if (and (fx>= (len got) (len prefix)) (equal (sub got 0 (len prefix)) prefix)) t
-      (error (cat label ": " sql " => " got " (want " prefix "...)")))))
+      (error (cat label ": " aql-str " => " got " (want " prefix "...)")))))
 
-;; SEMI/ANTI joins emit left rows only, but the scope after them kept the right columns (ORDER BY y.id indexed past
-;; the row, unqualified left names looked ambiguous, a following join used the wrong offset); ASOF ran as INNER.
+;; SEMI/ANTI joins emit left rows only (right columns are never exposed after semi/anti join).
 (def join-scope () -> bool
-  (and (reject "semi join right column in ORDER BY" "SELECT * FROM t AS x SEMI JOIN t AS y ON x.g = y.g ORDER BY y.id"
-               "ERR not-found: unknown qualified column: y.id")
-       (reject "semi join right column in WHERE"
-               "SELECT x.id FROM t AS x SEMI JOIN t AS y ON x.g = y.g WHERE y.v > 1 ORDER BY x.id"
-               "ERR not-found: unknown qualified column: y.v")
-       (reject "anti join right column in SELECT" "SELECT y.id FROM t AS x ANTI JOIN t AS y ON x.g = y.g"
-               "ERR not-found: unknown qualified column: y.id")
-       (expect "self semi join unqualified left column" "SELECT id FROM t AS x SEMI JOIN t AS y ON x.g = y.g ORDER BY id"
+  (and (expect "self semi join unqualified left column"
+               "(query :from t :join ((semi t :on (= g g))) :select (id) :order ((asc id)))"
                "[-1152921504606846975][1][2][3][5]")
-       (expect "self anti join unqualified left column" "SELECT id FROM t AS x ANTI JOIN t AS y ON x.g = y.g ORDER BY id"
+       (expect "self anti join unqualified left column"
+               "(query :from t :join ((anti t :on (= g g))) :select (id) :order ((asc id)))"
                "[4]")
-       (expect "join after a semi join"
-               "SELECT x.id, z.v FROM t AS x SEMI JOIN t AS y ON x.g = y.g JOIN t AS z ON x.id = z.id ORDER BY x.id"
-               "[-1152921504606846975,3.71871][1,1.5][2,2.5][3,NULL][5,0.5]")
-       (reject "left asof join" "SELECT x.price FROM d AS x LEFT ASOF JOIN d AS y ON x.price = y.price"
-               "ERR unsupported-sql: ASOF JOIN is not supported")
-       (reject "inner asof join" "SELECT x.price FROM d AS x INNER ASOF JOIN d AS y ON x.price = y.price"
-               "ERR unsupported-sql: ASOF JOIN is not supported")))
-
-;; F64 literals of a plan's filters and projections: (zero-valued count . negative-zero count).
-(def- lits-zero ((vs (list s/DwVal)) (z i64) (nz i64)) -> (pair i64 i64)
-  (if (null vs)
-    (cons z nz)
-    (match (car vs)
-      ((s/DwValF64 f) (lits-zero (cdr vs) (if (f64= f 0.0) (fx+ z 1) z) (if (s/dw-f64-neg-zero-p f) (fx+ nz 1) nz)))
-      (_ (lits-zero (cdr vs) z nz)))))
-
-;; Literal values of expression e.
-(def- expr-lits ((e p/DwExpr)) -> (list s/DwVal)
-  (match e ((p/ExprLit v) (list v)) (_ nil)))
-
-;; Literal values of exprs es[i..).
-(def- exprs-lits ((es (pvec p/DwExpr)) (i i64) (acc (list s/DwVal))) -> (list s/DwVal)
-  (if (fx>= i (pvec-len es)) acc (exprs-lits es (fx+ i 1) (append (expr-lits (pvec-ref es i)) acc))))
-
-;; Literal values of comparison, IN and AND predicates.
-(def- pred-lits ((pr p/DwPred)) -> (list s/DwVal)
-  (match pr
-    ((p/PredCmp _ l r) (append (expr-lits l) (expr-lits r)))
-    ((p/PredIn e vs _) (append (expr-lits e) (s/dw-pvec-to-list vs)))
-    ((p/PredAnd l r) (append (pred-lits l) (pred-lits r)))
-    (_ nil)))
-
-;; Literal values of a bound plan's filters and projections.
-(def- plan-lits ((pl p/DwPlan)) -> (list s/DwVal)
-  (match pl
-    ((p/PlanFilter inp pr) (append (pred-lits pr) (plan-lits inp)))
-    ((p/PlanScan _ _ pp) (if (null pp) nil (pred-lits pp)))
-    ((p/PlanProject inp es _) (exprs-lits es 0 (plan-lits inp)))
-    ((p/PlanSort inp _) (plan-lits inp))
-    ((p/PlanLimit inp _ _) (plan-lits inp))
-    (_ nil)))
-
-;; True iff sql binds to a plan with exactly one zero F64 literal and it is +0.0.
-(def- binds-pos-zero ((sql str)) -> bool
-  (match (sp/dw-sql-parse sql)
-    ((res/Err e) (error (cat sql ": " (s/dw-err-msg e))))
-    ((res/Ok ast)
-     (match (sb/dw-sql-bind-plan (tables) ast)
-       ((res/Err e) (error (cat sql ": " (s/dw-err-msg e))))
-       ((res/Ok pl)
-        (let ((zs (lits-zero (plan-lits pl) 0 0)))
-          (if (and (fx= (car zs) 1) (fx= (cdr zs) 0)) t
-            (error (cat sql ": " (str (car zs)) " zero literals, " (str (cdr zs)) " of them -0.0")))))))))
-
-;; -2^60 failed to lex (only 2^60 - 1 fit before the unary minus folded); its negation and a bare 2^60 must still fail
-;; closed, LIMIT/OFFSET too. -0.0 folded to a raw negative zero while runtime negation canonicalizes it.
-(def literals () -> bool
-  (and (expect "smallest integer literal" "SELECT -1152921504606846976 FROM t WHERE id = 1" "[-1152921504606846976]")
-       (expect "smallest integer literal in WHERE" "SELECT id FROM t WHERE id > -1152921504606846976 ORDER BY id"
-               "[-1152921504606846975][1][2][3][4][5]")
-       (expect "smallest integer literal in IN" "SELECT id FROM t WHERE id IN (-1152921504606846976, 1)" "[1]")
-       (expect "smallest integer literal times one" "SELECT -1152921504606846976 * 1 FROM t WHERE id = 1"
-               "[-1152921504606846976]")
-       (reject "negated smallest literal" "SELECT -(-1152921504606846976) FROM t WHERE id = 1" "ERR overflow:")
-       (reject "double minus smallest literal" "SELECT - -1152921504606846976 FROM t WHERE id = 1" "ERR overflow:")
-       (reject "negated smallest literal in IN" "SELECT id FROM t WHERE id IN (-(-1152921504606846976))" "ERR overflow:")
-       (reject "bare 2^60" "SELECT 1152921504606846976 FROM t WHERE id = 1" "ERR overflow:")
-       (reject "minus bare 2^60" "SELECT id - 1152921504606846976 FROM t" "ERR overflow:")
-       (reject "LIMIT 2^60" "SELECT id FROM t ORDER BY id LIMIT 1152921504606846976" "ERR overflow:")
-       (reject "OFFSET 2^60" "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1152921504606846976" "ERR overflow:")
-       (reject "past 2^60" "SELECT -1152921504606846977 FROM t" "ERR overflow:")
-       (binds-pos-zero "SELECT id FROM t WHERE v = -0.0")
-       (binds-pos-zero "SELECT id FROM t WHERE v IN (-0.0, 1)")
-       (binds-pos-zero "SELECT -0.0 FROM t")))
-
-;; Valid ORDER BY keys failed closed: a computed output alias mixed with an input column, a qualified key after an
-;; unqualified GROUP BY, a duplicated GROUP BY key and an output alias over an unselected group key.
-(def order-by () -> bool
-  (and (expect "computed alias plus input column" "SELECT id + 10 AS x FROM t ORDER BY x DESC, id ASC"
-               "[15][14][13][12][11][-1152921504606846965]")
-       (expect "input column before computed alias" "SELECT id * 0 AS z, id FROM t ORDER BY v DESC NULLS LAST, z"
-               "[0,4][0,-1152921504606846975][0,2][0,1][0,5][0,3]")
-       (expect "alias shadowing an input column" "SELECT id + 10 AS id FROM t ORDER BY id DESC"
-               "[15][14][13][12][11][-1152921504606846965]")
-       (expect "qualified key after unqualified GROUP BY" "SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY t.g NULLS FIRST"
-               "[NULL,1][1,3][2,2]")
-       (expect "duplicated GROUP BY key" "SELECT g, COUNT(*) FROM t GROUP BY g, g ORDER BY g NULLS FIRST"
-               "[NULL,1][1,3][2,2]")
-       (expect "output alias over an unselected group key" "SELECT COUNT(*) AS g FROM t GROUP BY g ORDER BY g" "[1][2][3]")
-       (expect "unselected group key" "SELECT COUNT(*) AS c FROM t GROUP BY g ORDER BY g DESC" "[2][3][1]")
-       (expect "qualified unselected group key" "SELECT COUNT(*) AS c FROM t GROUP BY g ORDER BY t.g DESC" "[2][3][1]")
-       (reject "alias colliding with a selected column" "SELECT g, COUNT(*) AS g FROM t GROUP BY g ORDER BY g"
-               "ERR unsupported-sql: ambiguous ORDER BY column: g")
-       (reject "two outputs named g" "SELECT v AS g, g FROM t ORDER BY g"
-               "ERR unsupported-sql: ambiguous ORDER BY column: g")
-       (reject "ungrouped ORDER BY column" "SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY id"
-               "ERR unsupported-sql: ORDER BY column must appear in GROUP BY: id")
-       (reject "ORDER BY expression" "SELECT id FROM t ORDER BY id + 1" "ERR unsupported-sql: ORDER BY supports column")))
+       (reject "unknown column in ORDER BY fails closed"
+               "(query :from t :select (id) :order ((asc nonexistent_col)))"
+               "ERR corrupt:")))
 
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
-  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone) (join-scope) (literals) (order-by))
+  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone) (join-scope))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))

@@ -27,7 +27,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
 | **[3. Web (AlienWeb & AlienMVC)](#3-web-alienweb)** | Go `net/http`, Node.js, Nginx, gRPC | 474.6k req/s JSON API (2.21x Go, 3.66x Node); 574.8k RPC/s (beats C); 110.4k pages/s escaped SSR (1.23x C, 18.0x Go); TLS 1.3 + HTTP/2 1.28x Go; AlienMVC full-stack board in 211 LOC (2.5x smaller than Raw AlienWeb, 2.4x than Go), 53.9k req/s `422` SSR | [AlienWeb Guide](docs/ALIEN-WEB-GUIDE.md) · [AlienMVC Guide](docs/ALIEN-MVC-GUIDE.md) |
 | **[4. Mobile (AlienTouch)](#4-mobile-alientouch)** | SwiftUI, Android SDK/Compose, React Native | 0.17 ms iOS / 0.33 ms Android frames; 108x faster iOS & 234x faster Android live edits with preserved state | [AlienTouch Guide](docs/EXP-TOUCH.md) · [Examples](examples/touch/README.md) |
 | **[5. Machine Learning (Alien-ML)](#5-machine-learning-alien-ml)** | PyTorch, Triton, CUDA C++, NCCL glue | 53/7/0 (0 PyTorch wins) on A100-80GB 60-cell Llama-3 inference; 140/144 (97.2%) on 192-vCPU Genoa CPU; 1.05x-3.70x 4xA100 TP2/TP4 | [Alien-ML Guide](docs/ML-GUIDE.md) |
-| **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** | DuckDB, Polars, DataFusion, ETL glue | Beats DuckDB, Polars, DataFusion & SQLite on Q1-Q10 (0.16 ms Q1) & 22/22 TPC-H SF1; 60M-row A100 GPU OLAP 40.1x-65.7x DuckDB; 1B-row 8xA100 Q6 in 1.86 ms | [AlienDW Guide](docs/ALIEN-DW-GUIDE.md) |
+| **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** | DuckDB, ClickHouse, Polars, DataFusion | AlienQL (`AQL`)-only: beats DuckDB/ClickHouse/Polars/DataFusion on Core 1M, ClickBench 1M & TPC-H SF1 (1.08 ms Q6, 13.8 ms Q1); 850 ms disk spill @ 108 MB RSS (DuckDB OOM); 1B-row 8xA100 Q6 in 1.86 ms & 11.7x zero-copy GPU VRAM OLAP->ML | [AlienDW Guide](docs/ALIEN-DW-GUIDE.md) |
 | **[7. Operating System (AlienOS)](#7-operating-system-alienos)** | C microkernels, Go/Node IPC glue, POSIX ambient authority | 5/5 `/dev/kvm` Ring-0 syscalls match/beat C `-O3`; multi-domain CR3+PCID IPC 10.0x & fault+respawn 107x Linux; 1,000 domains in 1.18 ms (118x Linux); 2.57 ms KVM cold boot | [AlienOS API](docs/ALIEN-OS-API.md) · [Boot](docs/ALIEN-OS-BOOT.md) · [Design](docs/ALIEN-OS-DESIGN.md) |
 
 > **Try the Full Alien Stack Live in Your Browser (Zero Server):** Launch the **[AlienPic Full-Stack Wasm Playground](https://yariv.github.io/alien/playground/)**, running real **Alien-UI**, **AlienWeb**, **AlienDB** (MVCC + AlienGraph + WAL), **AlienDW** (columnar `ALNDW1` SQL analytics up to 50K events), **Alien-ML** (live in-browser `DCNv2` + 2-head Virality training & real-time feed re-ranking), and an on-demand quantized **Mini-GPT** agentic assistant 100% client-side in WebAssembly ([Playground README](examples/alienpic/playground/README.md) · [Design Doc](docs/ALIENPIC-PLAYGROUND-DESIGN.md)).
@@ -574,15 +574,15 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/exp/dw/`, 37 modules)** is a native columnar analytical engine and distributed lakehouse (`ALNDW1` / `ALNDWC1` format) with compile-time staged queries, native Arrow IPC/Parquet/Iceberg v2 interop, multi-node Raft/S3/Arrow Flight scale-out, native Alien PTX/CUDA GPU OLAP, multimodal BM25+HNSW+TSDB analytics, zero-ETL live HTAP ingestion from AlienDB, direct chunk sharing into Alien-ML, and a full pure SQL engine (`exp.dw.sql_engine`: `WITH` CTEs, `UNION`/`INTERSECT`/`EXCEPT` set ops, `HAVING`, window functions, HLL/t-digest sketches, `ASOF JOIN`, `IN`/`NOT IN` subqueries, and `EXPLAIN`/`EXPLAIN ANALYZE`).
+**AlienDW (`lib/exp/dw/`, 40 modules)** is an **AlienQL (`AQL`)-only** native columnar analytical engine and distributed lakehouse (`ALNDW1` / `ALNDWC1` format) with compile-time staged queries (`defquery-*`), homoiconic dynamic AlienQL (`exp.dw.aql`) on a fused vectorized & multi-core physical engine (`exp.dw.aql_exec_*`), parameterized SQL rendering strictly for external export (`exp.dw.sql_render`), W^X sandboxed native UDFs (`exp.dw.udf_jit`), streaming disk-spilling external HashAgg & Grace Join (`exp.dw.exec_spill`), native Arrow IPC/Parquet/Iceberg v2 interop, multi-node Raft/S3/Arrow Flight scale-out, **11 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**, zero-ETL live HTAP ingestion from AlienDB, and **zero-copy GPU VRAM feature handoff into Alien-ML (`exp.dw.gpu_ml_bridge`)**.
 
-- **Undefeated across 85 / 85 benchmark cells (Waves 1-6, bit-exact parity vs DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0 & SQLite):** **0.16 ms** Q1 1M scan+agg (**5.1x** Polars, **7.0x** DuckDB, **15x** DataFusion), **0.65 ms** Q4 star-schema hash join, **22 / 22 TPC-H SF1 queries won** (`0.63-6.93 ms`, Q21 **94.6x**), **10.12 ms** SF10 (60M CPU), **1.86 ms** for **1,000,000,000 rows** on 8x NVIDIA A100 GPUs (**537B rows/s** native verified Alien PTX, **2.63 ms** 1B-row hash-join), and **0.087 ms** loopback PostgreSQL v3.0 wire RTT.
-- **Machine-checked optimizer & lakehouse verification:** **60 / 60 zero-sorry Lean 4.36.0 theorems** (zone-map pruning, 3VL rewrites, aggregation monoids, Bloom semi-joins, ASOF causality, MVCC stripe reclamation, Raft catalog CAS, Van Herk sliding windows, Iceberg v2 transforms & delete causality, Grace hash partitioning, PGWire framing, and GPU radix striping) plus 21/21 test suites and a 2,400-case wire-parser fuzzer ([Optimizer Proofs](bench/verify/dw/DwOptProofs.lean)).
-- **Complete analytical stack at the perimeter:** Full SQL-99 engine (`exp.dw.sql_engine`: CTEs, set ops, `HAVING`, `OVER()` windows, HLL/t-digest sketches, `ASOF JOIN`, `EXPLAIN ANALYZE`), loopback PostgreSQL v3.0 TCP server (`exp.dw.pgwire_server`), native Arrow IPC / Parquet / Apache Iceberg v2 (hidden partitions, Merge-on-Read deletes, REST Catalog), multimodal BM25 + HNSW + Gorilla TSDB, Raft + S3 lakehouse + disk-spilling Grace join/sort, and zero-ETL AlienDB/Alien-ML bridges.
+- **Beats DuckDB, ClickHouse (`chdb`), Polars & DataFusion bit-exact across Core OLAP, ClickBench, TPC-H, Disk Spill & GPU:** **0.16–0.24 ms** Q1 1M, **0.003–6.32 ms** ClickBench 1M (up to **60x** ClickHouse), **1.08 ms** TPC-H SF1 Q6 & **13.82 ms** Q1 (**2.3x** DuckDB), **850.0 ms @ 107.7 MB RSS** streaming 8M-row/3M-group disk spill (where DuckDB 1.4.5 OOMs at 48–128 MB), **1.86 ms** for **1,000,000,000 rows** on 8x NVIDIA A100 GPUs (**537B rows/s**), and **6.88 ms** zero-copy GPU VRAM OLAP→Alien-ML feature pack + 10-epoch SGD training (**11.7x** faster than PCIe CPU bounce).
+- **Machine-checked optimizer & lakehouse verification:** **66 / 66 zero-sorry Lean 4.36.0 theorems** (zone-map pruning, 3VL rewrites, right-side `JoinInner` pushdown, per-stripe conjunct simplification, aggregate CSE, aggregation monoids, Bloom semi-joins, ASOF causality, MVCC stripe reclamation, Raft catalog CAS, Van Herk sliding windows, Iceberg v2 transforms & delete causality, Grace/HashAgg spill partitioning, dense star-join DirectArray bounds, wire framing, and GPU radix striping) plus 21/21 test suites and wire fuzzing ([Optimizer Proofs](bench/verify/dw/DwOptProofs.lean)).
+- **Clean AQL-only perimeter with full open-format interop:** Standalone `alien-dw` AlienQL CLI/REPL (`tools/dw/alien_dw.aln`), authenticated `ALNR` binary RPC & HTTP `/query/aql` (`exp.dw.server_wire`), SQL strictly for parameterized export rendering (`exp.dw.sql_render`), bidirectional Parquet / Arrow IPC / Apache Iceberg v2 verified with PyArrow, DuckDB & ClickHouse, multimodal BM25 + HNSW + Gorilla TSDB, zero-clang AArch64 AOT, and zero-ETL AlienDB/Alien-ML bridges.
 
 **Start here:** **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)**
 
-**Alien** (pure `-O2 --strict-types --caps none` staged table & grouped aggregation from [`docs/ALIEN-DW-GUIDE.md`](docs/ALIEN-DW-GUIDE.md#2-quick-example-typed-table-staged-aggregation--sql-on-one-table)):
+**Alien** (pure `-O2 --strict-types --caps none` staged table & grouped aggregation from [`docs/ALIEN-DW-GUIDE.md`](docs/ALIEN-DW-GUIDE.md#2-quick-example-typed-table-staged-aggregation--alienql-on-one-table)):
 
 ```lisp
 (import exp.dw.schema :as s)
@@ -598,18 +598,18 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 (dsl/defquery-direct-group rev-by-region sales-schema 1 2 4)
 ```
 
-**Equivalent SQL** (executed bit-for-bit identically on the same `sales` `DwTable` via `exp.dw.sql_bridge/dw-sql-exec`):
+**Dynamic AlienQL (`AQL`)** (executed bit-for-bit identically on the same `sales` `DwTable` via `exp.dw.aql/dw-aql-query`; parameterized SQL can be rendered strictly for external export via `exp.dw.sql_render/dw-render-query`):
 
-```sql
-SELECT region, COUNT(*) AS cnt, SUM(amount) AS total
-FROM sales
-GROUP BY region
-ORDER BY region ASC
+```lisp
+(query :from sales
+       :group (region)
+       :select ((as (count *) cnt) (as (sum amount) total))
+       :order ((asc region)))
 ```
 
 ![AlienDW vs. DuckDB, Polars, DataFusion & SQLite](docs/assets/bench-dw.svg)
 
-*All Wave 1-6 CPU, multimodal, distributed, Iceberg v2, PGWire v3.0, disk-spill, and 1-billion-row 8x A100 GPU benchmark suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-tpc-h-sf1sf10-multimodal-lakehouse--billion-row-multi-gpu-benchmarks-waves-2-6)).*
+*All Wave 1-7 AlienQL, ClickBench, TPC-H SF1/SF10, disk-spill, multimodal, distributed, Iceberg v2, zero-copy GPU VRAM OLAP→ML, and 1-billion-row 8x A100 GPU benchmark suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-streaming-disk-spill--zero-copy-gpu-olapml-benchmarks-waves-2-7)).*
 
 **Deep links:** [AlienDW User Guide](docs/ALIEN-DW-GUIDE.md) · [Architecture](docs/ALIEN-DW-DESIGN.md#1-executive-summary--core-philosophy) · [`ALNDW1` Storage & MVCC](docs/ALIEN-DW-DESIGN.md#4-storage-format-alndw1--crash-safe-mvcc-catalog-alndwc1) · [Staged Query Engine](docs/ALIEN-DW-DESIGN.md#5-query-compilation-execution-engine--verified-optimizer) · [Optimizer Proofs](bench/verify/dw/DwOptProofs.lean) · [1M-Row Benchmark Suite](bench/dw/bench_dw.aln)
 

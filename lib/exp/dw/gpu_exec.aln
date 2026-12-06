@@ -14,8 +14,8 @@
 
 (module exp.dw.gpu_exec
   (export
-    DwGpuCtx dwgpuctx-grid-blocks dwgpuctx-dev-id
-    DwGpuCol dwgpucol-nrows dwgpucol-dtype
+    DwGpuCtx dwgpuctx-sess dwgpuctx-grid-blocks dwgpuctx-dev-id
+    DwGpuCol dwgpucol-handle dwgpucol-nrows dwgpucol-dtype
     DwGpuTopnOut dwgputopnout-total dwgputopnout-vals dwgputopnout-idxs
     DwGpuTopnHandles
     dw-gpu-build-daemon

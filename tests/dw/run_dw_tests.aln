@@ -27,10 +27,12 @@
 (import exp.dw.exec_stream)
 (import exp.dw.ref_eval)
 (import exp.dw.storage)
-(import exp.dw.sql_parser)
-(import exp.dw.sql_bridge)
-(import exp.dw.sql_engine)
-(import exp.dw.pgwire_codec)
+(import exp.dw.aql)
+(import exp.dw.aql_exec_vec)
+(import exp.dw.aql_exec_par)
+(import exp.dw.aql_session)
+(import exp.dw.sql_render)
+(import exp.dw.server_wire)
 (import exp.dw.iceberg_ext)
 (import exp.dw.exec_spill)
 (import exp.dw.codec_csv)
@@ -360,12 +362,13 @@
          (q1-p1 (exp.dw.exec_par/dw-par-q1 dt 0 3 5 4 100000 500000 3 10.0 1))
          (q1-p8 (exp.dw.exec_par/dw-par-q1 dt 0 3 5 4 100000 500000 3 10.0 8))
          (tmap (map-put (make-map) "events" dt))
-         (q1-sql (match (exp.dw.sql_bridge/dw-sql-exec cfg-gc64k tmap
-                          "SELECT COUNT(*) AS cnt, SUM(amt) AS s_amt, SUM(qty) AS s_qty FROM events WHERE ts BETWEEN 100000 AND 500000 AND reg = 3 AND amt > 10.0")
-                   ((result/Ok rs)
-                    (and (fx= (len rs) 1)
-                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 (vec-ref q1-st 0)))
-                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 2) (exp.dw.schema/DwValI64 (vec-ref q1-st 2)))))
+         (q1-aql (match (exp.dw.aql/dw-aql-query cfg-gc64k tmap
+                          "(query :from events :where (and (between ts 100000 500000) (= reg 3) (> amt 10.0)) :select ((as (count *) cnt) (as (sum amt) s_amt) (as (sum qty) s_qty)))")
+                   ((result/Ok qr)
+                    (let ((rs (exp.dw.aql/dwaqlresult-rows qr)))
+                      (and (fx= (len rs) 1)
+                           (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 (vec-ref q1-st 0)))
+                           (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 2) (exp.dw.schema/DwValI64 (vec-ref q1-st 2))))))
                    ((result/Err _) nil)))
          (q1-eq (and (fx= (vec-ref q1-st 0) (vec-ref q1-vc 0))
                      (f64= (vec-ref q1-st 1) (vec-ref q1-vc 1))
@@ -373,7 +376,7 @@
                      (fx= (vec-ref q1-p1 0) (vec-ref q1-p8 0))
                      (f64= (vec-ref q1-p1 1) (vec-ref q1-p8 1))
                      (f64= (vec-ref q1-st 1) (vec-ref q1-p8 1))
-                     q1-sql))
+                     q1-aql))
          ;; Q2: Staged DirectArray == Vectorized == Par T=8!
          (q2-st (match (q2-staged dt) ((result/Ok v) (vec-ref v 0)) ((result/Err _) (i64-vec-make 16 0))))
          (q2-p8 (car (exp.dw.exec_par/dw-par-q2 dt 2 5 16 8)))
@@ -1601,8 +1604,8 @@
            (_r10 (exp.dw.codec_iceberg/dw-iceberg-decode-manifest-json rnd))
            (_r11 (exp.dw.lakehouse/dw-s3-valid-amz-date-p rnd))
            (_r12 (exp.dw.lakehouse/dw-s3-valid-key-p rnd))
-           (_r13 (exp.dw.pgwire_codec/dw-pg-parse-startup rnd))
-           (_r14 (exp.dw.pgwire_codec/dw-pg-parse-fe-msg (fxmod s1 128) rnd))
+           (_r13 (exp.dw.aql/dw-aql-parse-sexp rnd))
+           (_r14 (exp.dw.sql_render/sql-quote-ident rnd))
            (_r15 (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req rnd))
            (_r16 (exp.dw.exec_spill/dw-spill-decode-kv (exp.dw.format/dw-crc32c-make-table) rnd)))
       (fuzz-parsers-lp sbbf sc g-st g-ar g-pq g-ice s2 (fx+ i 1) n-iters))))
@@ -1634,298 +1637,127 @@
     (check "w5e-wire-parser-fuzzer" ok)))
 
 ;; ---------------------------------------------------------------------------
-;; Suite 19: Wave 6A Full SQL Engine (CTEs, Set Ops, DISTINCT, HAVING, Windows, Sketches, ASOF, Subquery, EXPLAIN)
+;; Suite 19: Wave 7 AlienQL (AQL) Physical Engine Parity (vec == par == ref_eval) & Parameterized SQL Renderer
 ;; ---------------------------------------------------------------------------
-(def- w6a-mk-sales-row ((id i64) (reg i64) (amt f64)) -> (pvec exp.dw.schema/DwVal)
-  (exp.dw.schema/dw-pvec-from-list
-    (list (exp.dw.schema/DwValI64 id) (exp.dw.schema/DwValI64 reg) (exp.dw.schema/DwValF64 amt))))
+(def- w7-row-eq ((ra (pvec exp.dw.schema/DwVal)) (rb (pvec exp.dw.schema/DwVal)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (if (not (equal (exp.dw.schema/dw-val-to-str (pvec-ref ra i)) (exp.dw.schema/dw-val-to-str (pvec-ref rb i)))) nil
+      (w7-row-eq ra rb (fx+ i 1) n))))
 
-(def- w6a-mk-ts-row ((sym i64) (ts i64) (val f64)) -> (pvec exp.dw.schema/DwVal)
-  (exp.dw.schema/dw-pvec-from-list
-    (list (exp.dw.schema/DwValI64 sym) (exp.dw.schema/DwValI64 ts) (exp.dw.schema/DwValF64 val))))
+(def- w7-rows-lp ((a (list (pvec exp.dw.schema/DwVal))) (b (list (pvec exp.dw.schema/DwVal)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (w7-row-eq (car a) (car b) 0 (pvec-len (car a)))) nil)
+    (t (w7-rows-lp (cdr a) (cdr b)))))
 
-(def- test-w6a-sql-engine () -> i64 !io
-  (let* ((sbbf (exp.dw.schema/dw-sbbf-make-table))
-         (cfg (exp.dw.schema/dw-default-config))
-         (sc-sales (match (exp.dw.schema/dw-make-schema "sales"
-                            (exp.dw.schema/dw-pvec-from-list
-                              (list (exp.dw.schema/make-dwcoldef "id" (exp.dw.schema/DwI64) nil)
-                                    (exp.dw.schema/make-dwcoldef "reg" (exp.dw.schema/DwI64) nil)
-                                    (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)))
-                            (pvec-empty))
-                     ((result/Ok s) s) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (t-sales (exp.dw.column/dw-build-table-from-rows sbbf sc-sales
-                    (exp.dw.schema/dw-pvec-from-list
-                      (list (w6a-mk-sales-row 1 1 10.0) (w6a-mk-sales-row 2 1 20.0)
-                            (w6a-mk-sales-row 3 1 30.0) (w6a-mk-sales-row 4 2 50.0)
-                            (w6a-mk-sales-row 5 2 50.0) (w6a-mk-sales-row 6 3 5.0)))
-                    0))
-         (sc-ev (match (exp.dw.schema/dw-make-schema "events"
-                         (exp.dw.schema/dw-pvec-from-list
-                           (list (exp.dw.schema/make-dwcoldef "sym" (exp.dw.schema/DwI64) nil)
-                                 (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwI64) nil)
-                                 (exp.dw.schema/make-dwcoldef "qty" (exp.dw.schema/DwF64) nil)))
-                         (pvec-empty))
-                  ((result/Ok s) s) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (sc-qt (match (exp.dw.schema/dw-make-schema "quotes"
-                         (exp.dw.schema/dw-pvec-from-list
-                           (list (exp.dw.schema/make-dwcoldef "sym" (exp.dw.schema/DwI64) nil)
-                                 (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwI64) nil)
-                                 (exp.dw.schema/make-dwcoldef "px" (exp.dw.schema/DwF64) nil)))
-                         (pvec-empty))
-                  ((result/Ok s) s) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
-         (t-ev (exp.dw.column/dw-build-table-from-rows sbbf sc-ev
-                 (exp.dw.schema/dw-pvec-from-list
-                   (list (w6a-mk-ts-row 1 100 1.0) (w6a-mk-ts-row 1 250 2.0) (w6a-mk-ts-row 2 50 3.0)))
-                 0))
-         (t-qt (exp.dw.column/dw-build-table-from-rows sbbf sc-qt
-                 (exp.dw.schema/dw-pvec-from-list
-                   (list (w6a-mk-ts-row 1 90 10.5) (w6a-mk-ts-row 1 200 11.5) (w6a-mk-ts-row 1 300 99.0)))
-                 0))
-         (cat0 (map-put (map-put (map-put (make-map) "sales" t-sales) "events" t-ev) "quotes" t-qt))
-         ;; 1. Constant SELECT (no FROM) + version() + arithmetic
-         (const-ok (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT 1 + 2 * 3 AS x, version() AS v;")
-                     ((result/Ok qr)
-                      (and (fx= (len (exp.dw.sql_engine/dwsqlresult-rows qr)) 1)
-                           (exp.dw.schema/dw-val-eq (pvec-ref (car (exp.dw.sql_engine/dwsqlresult-rows qr)) 0)
-                                                    (exp.dw.schema/DwValI64 7))))
-                     ((result/Err _) nil)))
-         ;; 2. SELECT DISTINCT applied before LIMIT
-         (dist-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                           "SELECT DISTINCT reg FROM sales ORDER BY reg ASC LIMIT 2")
-                    ((result/Ok rs)
-                     (and (fx= (len rs) 2)
-                          (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 1))
-                          (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr rs)) 0) (exp.dw.schema/DwValI64 2))))
-                    ((result/Err _) nil)))
-         ;; 3. GROUP BY ... HAVING with alias AND hidden COUNT(*) aggregate
-         (hav-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                          "SELECT reg, SUM(amt) AS total FROM sales GROUP BY reg HAVING COUNT(*) >= 2 AND total >= 60.0 ORDER BY total DESC")
-                   ((result/Ok rs)
-                    (and (fx= (len rs) 2)
-                         (fx= (pvec-len (car rs)) 2)
-                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 2))
-                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 1) (exp.dw.schema/DwValF64 100.0))))
-                   ((result/Err _) nil)))
-         ;; 4. WITH CTEs (2 chained CTEs!)
-         (cte-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                          "WITH rtot AS (SELECT reg, SUM(amt) AS s FROM sales GROUP BY reg), big AS (SELECT reg, s FROM rtot WHERE s >= 60.0) SELECT reg, s FROM big ORDER BY reg ASC")
-                   ((result/Ok rs)
-                    (and (fx= (len rs) 2)
-                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 1))
-                         (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr rs)) 0) (exp.dw.schema/DwValI64 2))))
-                   ((result/Err _) nil)))
-         ;; 5. Set ops: UNION, UNION ALL, INTERSECT, EXCEPT + outer ORDER BY / LIMIT
-         (set-ok (and (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                               "SELECT reg FROM sales WHERE id <= 3 UNION SELECT reg FROM sales WHERE id >= 4 ORDER BY reg DESC LIMIT 2")
-                        ((result/Ok rs)
-                         (and (fx= (len rs) 2)
-                              (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 3))
-                              (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr rs)) 0) (exp.dw.schema/DwValI64 2))))
-                        ((result/Err _) nil))
-                      (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                               "SELECT reg FROM sales WHERE id <= 4 INTERSECT SELECT reg FROM sales WHERE id >= 4")
-                        ((result/Ok rs)
-                         (and (fx= (len rs) 1)
-                              (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 2))))
-                        ((result/Err _) nil))
-                      (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                               "SELECT reg FROM sales WHERE id <= 6 EXCEPT SELECT reg FROM sales WHERE id <= 3 ORDER BY reg ASC")
-                        ((result/Ok rs) (fx= (len rs) 2))
-                        ((result/Err _) nil))))
-         ;; 6. Window functions: ROW_NUMBER, SUM running, AVG ROWS BETWEEN 1 PRECEDING AND CURRENT ROW, LAG
-         (win-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                          "SELECT id, reg, ROW_NUMBER() OVER (PARTITION BY reg ORDER BY id ASC) AS rn, SUM(amt) OVER (PARTITION BY reg ORDER BY id ASC) AS rsum, AVG(amt) OVER (PARTITION BY reg ORDER BY id ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS mavg, LAG(amt, 1, -1.0) OVER (PARTITION BY reg ORDER BY id ASC) AS prev FROM sales ORDER BY id ASC")
-                   ((result/Ok rs)
-                    (let* ((r0 (car rs))
-                           (r2 (car (cdr (cdr rs)))))
-                      ;; id=1: rn=1, rsum=10, mavg=10, prev=-1; id=3: rn=3, rsum=60, mavg=25=(20+30)/2, prev=20
-                      (and (fx= (len rs) 6)
-                           (exp.dw.schema/dw-val-eq (pvec-ref r0 2) (exp.dw.schema/DwValI64 1))
-                           (exp.dw.schema/dw-val-eq (pvec-ref r0 5) (exp.dw.schema/DwValF64 -1.0))
-                           (exp.dw.schema/dw-val-eq (pvec-ref r2 2) (exp.dw.schema/DwValI64 3))
-                           (exp.dw.schema/dw-val-eq (pvec-ref r2 3) (exp.dw.schema/DwValF64 60.0))
-                           (exp.dw.schema/dw-val-eq (pvec-ref r2 4) (exp.dw.schema/DwValF64 25.0))
-                           (exp.dw.schema/dw-val-eq (pvec-ref r2 5) (exp.dw.schema/DwValF64 20.0)))))
-                   ((result/Err _) nil)))
-         ;; 7. Sketch functions: APPROX_COUNT_DISTINCT + APPROX_QUANTILE
-         (sk-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                         "SELECT APPROX_COUNT_DISTINCT(reg) AS ndv, APPROX_QUANTILE(amt, 0.5) AS p50 FROM sales")
-                  ((result/Ok rs)
-                   (and (fx= (len rs) 1)
-                        (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 3))))
-                  ((result/Err _) nil)))
-         ;; 8. End-to-end LEFT ASOF JOIN (causal backward, zero future leakage!)
-         (asof-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                           "SELECT e.sym, e.ts, q.px FROM events e LEFT ASOF JOIN quotes q ON e.sym = q.sym AND q.ts <= e.ts ORDER BY e.ts ASC")
-                    ((result/Ok rs)
-                     ;; ts=50(sym=2)->NULL; ts=100(sym=1)->10.5(at 90); ts=250(sym=1)->11.5(at 200, NOT 99.0 at 300!)
-                     (let ((r0 (car rs)) (r1 (car (cdr rs))) (r2 (car (cdr (cdr rs)))))
-                       (and (fx= (len rs) 3)
-                            (exp.dw.schema/dw-val-null-p (pvec-ref r0 2))
-                            (exp.dw.schema/dw-val-eq (pvec-ref r1 2) (exp.dw.schema/DwValF64 10.5))
-                            (exp.dw.schema/dw-val-eq (pvec-ref r2 2) (exp.dw.schema/DwValF64 11.5)))))
-                    ((result/Err _) nil)))
-         ;; 9. Bounded IN (SELECT ...) & NOT IN (SELECT ...) subquery
-         (subq-ok (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                           "SELECT id FROM sales WHERE reg IN (SELECT sym FROM quotes) ORDER BY id ASC")
-                    ((result/Ok rs) (fx= (len rs) 3))
-                    ((result/Err _) nil)))
-         ;; 10. EXPLAIN & EXPLAIN ANALYZE + CBO backend recommendation
-         (exp-ok (and (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "EXPLAIN ANALYZE SELECT * FROM sales")
-                        ((result/Ok qr) (fx>= (len (exp.dw.sql_engine/dwsqlresult-rows qr)) 2))
-                        ((result/Err _) nil))
-                      (equal (exp.dw.sql_engine/dw-sql-cbo-backend 2000000) "GPU-PTX-A100")
-                      (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "EXPLAIN SELECT * FROM missing_tbl")
-                        ((result/Err _) t) ((result/Ok _) nil))))
-         ;; 11. Fail-closed checks & Round 1 adversarial regressions (C1-C7, H1-H5, M1-M7)
-         (fail-ok (and (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT 1; SELECT 2")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT (1; SELECT 2)")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT 10 / 0")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; C1: float window ORDER BY fails closed
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT id, ROW_NUMBER() OVER (ORDER BY amt) FROM sales")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; C2: complex expr in window SELECT fails closed
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT id + 1, ROW_NUMBER() OVER (ORDER BY id) FROM sales")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; C3: SUM with ROWS frame or missing ORDER BY fails closed
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT id, SUM(amt) OVER (PARTITION BY reg ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT id, SUM(amt) OVER (PARTITION BY reg) FROM sales")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; C5/C7: qualified ASOF WHERE preserves unmatched left row; ASOF GROUP BY fails closed
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "SELECT e.sym, e.ts, q.px FROM events e LEFT ASOF JOIN quotes q ON e.sym = q.sym AND q.ts <= e.ts WHERE e.ts >= 50 ORDER BY e.ts ASC")
-                         ((result/Ok rs) (and (fx= (len rs) 3) (exp.dw.schema/dw-val-null-p (pvec-ref (car rs) 2))))
-                         ((result/Err _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0
-                                "SELECT e.sym FROM events e LEFT ASOF JOIN quotes q ON e.sym = q.sym AND q.ts <= e.ts GROUP BY e.sym")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; C6: sketch multi-col GROUP BY & HAVING fail closed
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT reg, APPROX_COUNT_DISTINCT(id) FROM sales GROUP BY reg, id")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; H1: left-associative 3-way EXCEPT and outer ORDER BY / LIMIT over 3-way UNION
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "SELECT reg FROM sales WHERE id <= 4 EXCEPT SELECT reg FROM sales WHERE id = 4 EXCEPT SELECT reg FROM sales WHERE id = 4")
-                         ((result/Ok rs)
-                          (and (fx= (len rs) 1)
-                               (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 1))))
-                         ((result/Err _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "SELECT reg FROM sales WHERE id = 1 UNION SELECT reg FROM sales WHERE id = 4 UNION SELECT reg FROM sales WHERE id = 6 ORDER BY reg DESC LIMIT 1")
-                         ((result/Ok rs)
-                          (and (fx= (len rs) 1)
-                               (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 3))))
-                         ((result/Err _) nil))
-                       ;; H3: empty IN / NOT IN subquery (exact SQL 3VL!)
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "SELECT id FROM sales WHERE id IN (SELECT sym FROM quotes WHERE 1 = 0)")
-                         ((result/Ok rs) (fx= (len rs) 0))
-                         ((result/Err _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "SELECT id FROM sales WHERE id NOT IN (SELECT sym FROM quotes WHERE 1 = 0)")
-                         ((result/Ok rs) (fx= (len rs) 6))
-                         ((result/Err _) nil))
-                       ;; H5: EXPLAIN validates CTE base tables & syntax
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "EXPLAIN WITH c AS (SELECT * FROM missing_tbl) SELECT * FROM c")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "EXPLAIN SELECT @@@ FROM sales")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; M1/M2: numeric equality 1 == 1.0 in UNION; incompatible int vs str UNION rejected
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0 "SELECT 1 AS v UNION SELECT 1.0 AS v")
-                         ((result/Ok rs) (fx= (len rs) 1))
-                         ((result/Err _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT 1 AS v UNION SELECT 'a' AS v")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; M5: trailing garbage after LIMIT and duplicate OFFSET 0 OFFSET 1 rejected
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT 1 AS v UNION SELECT 2 AS v LIMIT 1 junk")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query cfg cat0 "SELECT 1 AS v UNION SELECT 2 AS v OFFSET 0 OFFSET 1")
-                         ((result/Err _) t) ((result/Ok _) nil))
-                       ;; R2 M-A: empty-left UNION materialized as CTE with string right, & NULL-left UNION ALL string
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "WITH c AS (SELECT 'hi' AS s FROM sales WHERE id < 0 UNION ALL SELECT 'ok' AS s) SELECT s FROM c")
-                         ((result/Ok rs)
-                          (and (fx= (len rs) 1)
-                               (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValStr "ok"))))
-                         ((result/Err _) nil))
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "WITH c AS (SELECT NULL AS s UNION ALL SELECT 'str' AS s) SELECT s FROM c")
-                         ((result/Ok rs) (fx= (len rs) 2))
-                         ((result/Err _) nil))
-                       ;; R2 M-B: 2^60 f64 canonical key does not overflow/wrap in UNION DISTINCT
-                       (match (exp.dw.sql_engine/dw-sql-query-rows cfg cat0
-                                "SELECT 1152921504606846976.0 AS x UNION SELECT 1152921504606846976.0 AS x")
-                         ((result/Ok rs) (fx= (len rs) 1))
-                         ((result/Err _) nil)))))
-    (check "w6a-sql-engine" (and const-ok dist-ok hav-ok cte-ok set-ok win-ok sk-ok asof-ok subq-ok exp-ok fail-ok))))
+(def- w7-same-rows ((a (list (pvec exp.dw.schema/DwVal))) (b (list (pvec exp.dw.schema/DwVal)))) -> bool
+  (if (not (fx= (len a) (len b))) nil (w7-rows-lp a b)))
 
-;; ---------------------------------------------------------------------------
-;; Suite 20: Wave 6C Pure PostgreSQL v3.0 Wire Protocol Codec & Execution Bridge
-;; ---------------------------------------------------------------------------
-(def- test-w6c-pgwire-codec () -> i64 !io
+(def- w7-check-aql-parity ((cfg exp.dw.schema/DwExecConfig) (tabs (map str exp.dw.column/DwTable)) (aql-str str)) -> bool (!actors)
+  (match (exp.dw.aql/dw-aql-parse-plan tabs aql-str)
+    ((result/Err _) nil)
+    ((result/Ok bnd)
+     (let* ((pl (exp.dw.aql/dwaqlbound-plan bnd))
+            (ref-r (exp.dw.ref_eval/dw-ref-eval-plan cfg tabs pl))
+            (vec-r (exp.dw.aql_exec_vec/dw-vec-eval-plan cfg tabs pl))
+            (par-r (exp.dw.aql_exec_par/dw-par-eval-plan 4 cfg tabs pl)))
+       (match ref-r
+         ((result/Err _) nil)
+         ((result/Ok rr)
+          (match vec-r
+            ((result/Err _) nil)
+            ((result/Ok vr)
+             (match par-r
+               ((result/Err _) nil)
+               ((result/Ok pr) (and (w7-same-rows rr vr) (w7-same-rows rr pr))))))))))))
+
+(def- w7-sess-step ((sess exp.dw.aql_session/DwAqlSession) (form str)) -> exp.dw.aql_session/DwAqlSession (!io !fs !fs-ro !actors !try)
+  (match (exp.dw.aql_session/dw-aql-session-exec sess form)
+    ((result/Ok pr) (car pr))
+    ((result/Err _) sess)))
+
+(def- test-w7-aql-engine-and-sql-render () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((cfg (exp.dw.schema/dw-default-config))
-         ;; 1. Big-endian 16/32 round-trip incl. negative signed int32 (-1 NULL length!)
-         (be-ok (and (match (exp.dw.pgwire_codec/dw-pg-read-be16 (exp.dw.pgwire_codec/dw-pg-be16 5432) 0)
-                       ((result/Ok v) (fx= v 5432)) ((result/Err _) nil))
-                     (match (exp.dw.pgwire_codec/dw-pg-read-be32 (exp.dw.pgwire_codec/dw-pg-be32 -1) 0)
-                       ((result/Ok v) (fx= v -1)) ((result/Err _) nil))
-                     (match (exp.dw.pgwire_codec/dw-pg-read-be32 (exp.dw.pgwire_codec/dw-pg-be32 196608) 0)
-                       ((result/Ok v) (fx= v 196608)) ((result/Err _) nil))))
-         ;; 2. Startup packet parsing: SSLRequest, CancelRequest, StartupMessage v3.0, and corrupt rejections
-         (ssl-ok (match (exp.dw.pgwire_codec/dw-pg-parse-startup (exp.dw.pgwire_codec/dw-pg-be32 80877103))
-                   ((result/Ok st) (match st ((exp.dw.pgwire_codec/PgStartupSsl) t) (_ nil)))
-                   ((result/Err _) nil)))
-         (open-body (cat (exp.dw.pgwire_codec/dw-pg-be32 196608) "user" (sub (bytes-u32 0) 0 1)
-                         "aliendw" (sub (bytes-u32 0) 0 1) (sub (bytes-u32 0) 0 1)))
-         (open-ok (match (exp.dw.pgwire_codec/dw-pg-parse-startup open-body)
-                    ((result/Ok st)
-                     (match st
-                       ((exp.dw.pgwire_codec/PgStartupOpen kvs) (equal (map-get-or kvs "user" "") "aliendw"))
-                       (_ nil)))
+         (s0 (exp.dw.aql_session/dw-aql-session-new 4))
+         (s1 (w7-sess-step s0 "(create-table t1 ((id i64 not-null) (grp i32 not-null) (v f64 not-null) (tag str not-null)))"))
+         (s2 (w7-sess-step s1 "(insert t1 ((1 10 12.5 \"Alpha_One\") (2 20 25.0 \"Beta_Two\") (3 10 7.5 \"alpha_sub\") (4 30 55.0 \"Gamma_End\")))"))
+         (s3 (w7-sess-step s2 "(create-table dim ((grp i32 not-null) (label str not-null)))"))
+         (s4 (w7-sess-step s3 "(insert dim ((10 \"north\") (20 \"south\")))"))
+         (tabs (exp.dw.aql_session/dwaqlsession-tables s4))
+         ;; 1. Differential parity (aql_exec_vec == aql_exec_par(4) == ref_eval) across expressions, joins, agg & sort!
+         (p-case (w7-check-aql-parity cfg tabs "(query :from t1 :select (id (as (case (>= v 20.0) \"HI\" \"LO\") tier)) :order ((asc id)))"))
+         (p-dist (w7-check-aql-parity cfg tabs "(query :from t1 :select ((count *) (count-distinct grp) (sum v)))"))
+         (p-like (w7-check-aql-parity cfg tabs "(query :from t1 :where (and (ilike tag \"%alpha%\") (not-like tag \"%Gamma%\")) :select ((count *)))"))
+         (p-join (w7-check-aql-parity cfg tabs "(query :from t1 :join ((inner dim :on (= t1.grp dim.grp))) :where (= dim.label \"north\") :group (dim.label) :select ((count *) (sum t1.v)))"))
+         (p-left (w7-check-aql-parity cfg tabs "(query :from t1 :join ((left dim :on (= t1.grp dim.grp))) :select ((count *)))"))
+         (p-ordc (w7-check-aql-parity cfg tabs "(query :from t1 :group (grp) :select ((as (count *) c)) :order ((desc c) (asc grp)))"))
+         (par-ok (and p-case p-dist p-like p-join p-left p-ordc))
+         ;; 2. SQL ONLY for rendering (`exp.dw.sql_render`): Postgres/DuckDB/SQLite DDL + parameterized query + SQLi rejection!
+         (t1-tbl (map-get tabs "t1"))
+         (ddl-ok (and (not (null t1-tbl))
+                      (match (exp.dw.sql_render/dw-render-ddl (exp.dw.sql_render/DialectPostgres) (exp.dw.column/dwtable-schema t1-tbl))
+                        ((result/Ok s) (fx>= (string-find s "CREATE TABLE t1" 0) 0))
+                        ((result/Err _) nil))))
+         (q-bnd (exp.dw.aql/dw-aql-parse-plan tabs "(query :from t1 :where (>= v 20.0) :group (grp) :select ((count *) (sum v)) :order ((desc 1)) :limit 5)"))
+         (ren-ok (match q-bnd
+                   ((result/Err _) nil)
+                   ((result/Ok b)
+                    (and (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectPostgres) tabs (exp.dw.aql/dwaqlbound-plan b))
+                           ((result/Ok rs) (and (fx>= (string-find (exp.dw.sql_render/renderedsql-sql rs) "$1" 0) 0)
+                                                (fx= (len (exp.dw.sql_render/renderedsql-params rs)) 1)))
+                           ((result/Err _) nil))
+                         (match (exp.dw.sql_render/dw-render-query (exp.dw.sql_render/DialectSqlite) tabs (exp.dw.aql/dwaqlbound-plan b))
+                           ((result/Ok rs) (fx>= (string-find (exp.dw.sql_render/renderedsql-sql rs) "?1" 0) 0))
+                           ((result/Err _) nil))
+                         (result/err-p (exp.dw.sql_render/sql-quote-ident (cat "bad" (bytes-byte 0) "ident")))
+                         (match (exp.dw.sql_render/sql-quote-ident "select")
+                           ((result/Ok q) (equal q "\"select\""))
+                           ((result/Err _) nil))
+                         (match (exp.dw.sql_render/sql-quote-ident "MixedCase")
+                           ((result/Ok q) (equal q "\"MixedCase\""))
+                           ((result/Err _) nil))
+                         ;; Defensive hardening assertions: int overflow, trailing garbage, NOT NULL insert, bad join op!
+                         (result/err-p (exp.dw.aql/dw-aql-parse-sexp "1152921504606846976"))
+                         (result/err-p (exp.dw.aql/dw-aql-parse-sexp "(query :from t1))"))
+                         (result/err-p (exp.dw.aql/dw-aql-parse-plan tabs "(query :from t1 :join ((inner dim :on (< t1.grp dim.grp))) :select (t1.id))"))
+                         (result/err-p (exp.dw.aql/dw-aql-parse-plan tabs "(query :from t1 :select (id) :order ((asc 99)))"))
+                         (result/err-p (exp.dw.aql_session/dw-aql-session-exec s4 "(insert t1 ((null 10 1.0 \"bad\")))"))))))
+         ;; 3. DwAqlSession `(render-sql :duckdb ...)` & `(tables)`
+         (sess-ok (match (exp.dw.aql_session/dw-aql-session-exec s4 "(render-sql :duckdb (query :from t1 :where (= grp 10) :select ((count *))))")
+                    ((result/Ok pr) (fx= (len (exp.dw.aql/dwaqlresult-rows (cdr pr))) 1))
+                    ((result/Err _) nil))))
+    (check "w7-aql-engine-and-sql-render" (and par-ok ddl-ok ren-ok sess-ok))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 20: Wave 7 ALNR AQL Binary Wire, Spill HashAgg & GPU ML PTX Kernels k10/k11
+;; ---------------------------------------------------------------------------
+(def- test-w7-alnr-spill-gpu-ml () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((s0 (exp.dw.aql_session/dw-aql-session-new 2))
+         (s1 (w7-sess-step s0 "(create-table sales ((id i64 not-null) (amt f64 not-null)))"))
+         (s2 (w7-sess-step s1 "(insert sales ((1 10.0) (2 20.0) (3 30.0)))"))
+         (tabs (exp.dw.aql_session/dwaqlsession-tables s2))
+         ;; 1. ALNR pure binary RPC (`ALNR-OP-AQL-CSV` & `ALNR-OP-AQL-ARROW` & HTTP `/query/aql`)
+         (wcat (exp.dw.server_wire/make-dwwirecatalog tabs (exp.dw.server_wire/dw-server-default-cfg 0 "secret-token-123456")))
+         (fr (exp.dw.server_wire/dw-alnr-encode-frame (exp.dw.server_wire/ALNR-OP-AQL-CSV) "secret-token-123456" "(query :from sales :select ((count *) (sum amt)))"))
+         (alnr-ok (match (exp.dw.server_wire/dw-alnr-decode-reply (cdr (exp.dw.server_wire/dw-alnr-handle-frame wcat fr)))
+                    ((result/Ok pr) (and (fx= (car pr) 0) (fx>= (string-find (cdr pr) "3,60.0" 0) 0)))
                     ((result/Err _) nil)))
-         ;; 3. Frontend Simple Query ('Q'), Parse ('P'), Bind ('B'), Describe ('D'), Execute ('E'), Sync ('S'), Terminate ('X')
-         (nul (sub (bytes-u32 0) 0 1))
-         (q-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 81 (cat "SELECT 1" nul))
-                 ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgQuery s) (equal s "SELECT 1")) (_ nil)))
-                 ((result/Err _) nil)))
-         (p-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 80 (cat "s1" nul "SELECT 1" nul (exp.dw.pgwire_codec/dw-pg-be16 0)))
-                 ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgParse st sq np) (and (equal st "s1") (equal sq "SELECT 1") (fx= np 0))) (_ nil)))
-                 ((result/Err _) nil)))
-         (s-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 83 "")
-                 ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgSync) t) (_ nil)))
-                 ((result/Err _) nil)))
-         ;; 4. Pure query execution -> backend wire framing ('T', 'D', 'C', 'Z') & SQLSTATE 42P01 on error
-         (resp (exp.dw.pgwire_codec/dw-pg-exec-query-bytes cfg (make-map) "SELECT 42 AS ans;"))
-         (eresp (exp.dw.pgwire_codec/dw-pg-exec-query-bytes cfg (make-map) "SELECT * FROM missing_tbl;"))
-         (exec-ok (and (fx> (len resp) 20) (fx= (byte resp 0) 84)
-                       (fx> (len eresp) 10) (fx= (byte eresp 0) 69)))
-         ;; 5. Fail-closed malformed/truncated packets, binary format rejection, GSSENC, Flush, NUL sanitization
-         (gss-ok (match (exp.dw.pgwire_codec/dw-pg-parse-startup (exp.dw.pgwire_codec/dw-pg-be32 80877104))
-                   ((result/Ok st) (match st ((exp.dw.pgwire_codec/PgStartupGss) t) (_ nil)))
-                   ((result/Err _) nil)))
-         (fl-ok (match (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 72 "")
-                  ((result/Ok m) (match m ((exp.dw.pgwire_codec/PgMsgFlush) t) (_ nil)))
-                  ((result/Err _) nil)))
-         (bin-bind (cat "p" nul "s" nul (exp.dw.pgwire_codec/dw-pg-be16 0)
-                        (exp.dw.pgwire_codec/dw-pg-be16 0)
-                        (exp.dw.pgwire_codec/dw-pg-be16 1) (exp.dw.pgwire_codec/dw-pg-be16 1)))
-         (nul-err (exp.dw.pgwire_codec/dw-pg-enc-error "ERROR" "XX000" (cat "a" nul "b")))
-         (bad-ok (and gss-ok fl-ok
-                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-startup "ab"))
-                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 81 "unterminated"))
-                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 83 "extra"))
-                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 67 (cat "S" "a" nul "junk")))
-                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 66 bin-bind))
-                      (result/err-p (exp.dw.pgwire_codec/dw-pg-parse-fe-msg 99 ""))
-                      ;; Embedded NUL in error message was sanitized (exactly 1 NUL terminates M field before final NUL)
-                      (fx= (len nul-err) (len (exp.dw.pgwire_codec/dw-pg-enc-error "ERROR" "XX000" "a b"))))))
-    (check "w6c-pgwire-codec" (and be-ok ssl-ok open-ok q-ok p-ok s-ok exec-ok bad-ok))))
+         (hreq "POST /query/aql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\nContent-Length: 49\r\n\r\n(query :from sales :select ((count *) (sum amt)))")
+         (http-ok (fx>= (string-find (cdr (exp.dw.server_wire/dw-http-handle-request wcat hreq)) "3,60.0" 0) 0))
+         ;; 2. External Disk-Spilling HashAgg (0 leaked spill files!)
+         (spdir "/tmp/alien-dw-w7-test-spill")
+         (_mk (xa-try (lambda () (sys-mkdir spdir))))
+         (lpr (w6d-fill-join-lp 0 200 (i64-vec-make 200 0) (f64-vec-make 200 0.0)))
+         (hagg-ok (match (exp.dw.exec_spill/dw-spill-hash-agg-i64-f64 spdir 8 (car lpr) (cdr lpr))
+                    ((result/Ok pr) (and (fx= (car pr) 50) (f64= (cdr pr) 400.0) (null (sys-readdir spdir))))
+                    ((result/Err _) nil)))
+         ;; 3. Wave 7C GPU ML PTX kernels k10 (feature_pack_f32) & k11 (linear_sgd_grad_f32) static verification!
+         (k10 (exp.dw.gpu_kernels/dw-gpu-feature-pack-f32-kernel))
+         (k11 (exp.dw.gpu_kernels/dw-gpu-linear-sgd-grad-f32-kernel))
+         (gpu-ok (and (match k10 ((result/Ok k) (result/ok-p (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80))) (_ nil))
+                      (match k11 ((result/Ok k) (result/ok-p (exp.dw.gpu_kernels/dw-gpu-emit-ptx k 'sm_80))) (_ nil)))))
+    (check "w7-alnr-spill-gpu-ml" (and alnr-ok http-ok hagg-ok gpu-ok))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 21: Wave 6D Full Iceberg v2 (Transforms, Deletes, REST) & External Grace Spill Join/Sort
@@ -2046,7 +1878,7 @@
                       (result/err-p (exp.dw.exec_spill/dw-spill-merge-sort-i64 "/tmp/../etc" 32 raw-ks)))))
     (check "w6d-iceberg-ext-and-spill" (and mm3-ok tf-ok pr-ok del-ok utf8-ok rest-ok gj-ok ms-ok crc-ok))))
 
-;; Run all M1a..M3 + Wave 5A..5E + Wave 6A..6D verification suites and exit 0 iff every suite passes.
+;; Run all M1a..M3 + Wave 5A..5E + Wave 6 + Wave 7 (AQL-only + sql_render) verification suites.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -2066,9 +1898,9 @@
          (p16 (test-w5a-gpu-olap-ptx-verify))
          (p17 (test-w5d-iceberg-v2-gc))
          (p18 (test-w5e-wire-parser-fuzzer))
-         (p19 (test-w6a-sql-engine))
-         (p20 (test-w6c-pgwire-codec))
+         (p19 (test-w7-aql-engine-and-sql-render))
+         (p20 (test-w7-alnr-spill-gpu-ml))
          (p21 (test-w6d-iceberg-ext-and-spill))
          (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 p21))))))))))))))))))))))
-    (print "ALIEN-DW M1a-W6D TEST SUITE:" tot "/ 21 PASS")
+    (print "ALIEN-DW M1a-W7 TEST SUITE:" tot "/ 21 PASS")
     (if (fx= tot 21) 0 1)))

@@ -7,7 +7,6 @@
 ;;;      and Compile-Time UDF JIT (1M rows) against DuckDB 2.0.1 / Polars 2.2.0 / PyArrow 26.0!
 
 (import result)
-(import acr_pg)
 (import exp.dw.schema)
 (import exp.dw.column)
 (import exp.dw.query_dsl)
@@ -163,9 +162,9 @@
          (r-ping (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
                           (exp.dw.server_wire/ALNR-OP-PING) "secret-token-123456" "")
                    ((result/Ok pr) (and (fx= (car pr) 0) (equal (cdr pr) "PONG"))) ((result/Err _) nil)))
-         (r-sql-a (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
-                           (exp.dw.server_wire/ALNR-OP-SQL-ARROW) "secret-token-123456"
-                           "SELECT SUM(amt) FROM ev")
+         (r-aql-a (match (exp.dw.server_wire/dw-alnr-client-call "127.0.0.1" alnr-port
+                           (exp.dw.server_wire/ALNR-OP-AQL-ARROW) "secret-token-123456"
+                           "(query :from ev :select ((sum amt)))")
                     ((result/Ok pr)
                      (and (fx= (car pr) 0)
                           (result/ok-p (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf-t "res" (cdr pr)))))
@@ -181,14 +180,10 @@
          (r-health (match (exp.dw.server_wire/dw-http-client-call "127.0.0.1" http-port
                             "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\n\r\n")
                      ((result/Ok s) (fx>= (string-find s "AlienDW" 0) 0)) ((result/Err _) nil)))
-         (r-hsql (match (exp.dw.server_wire/dw-http-client-call "127.0.0.1" http-port
-                          "POST /query/sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\nAccept: application/vnd.apache.arrow.stream\r\nContent-Length: 23\r\n\r\nSELECT SUM(amt) FROM ev")
+         (r-haql (match (exp.dw.server_wire/dw-http-client-call "127.0.0.1" http-port
+                          "POST /query/aql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\nAccept: application/vnd.apache.arrow.stream\r\nContent-Length: 36\r\n\r\n(query :from ev :select ((sum amt)))")
                    ((result/Ok s) (fx>= (string-find s "application/vnd.apache.arrow.stream" 0) 0)) ((result/Err _) nil)))
-         (pg-wire (exp.dw.server_wire/dw-pg-encode-sql-result cat0 "SELECT SUM(amt) FROM ev"))
-         (pg-ok (match (acr_pg/pg-decode-msg pg-wire)
-                  ((result/Ok (acr_pg/PgRowDesc cols)) (fx= (length cols) 1))
-                  (_ nil)))
-         (_s_chk (print "WIRE_E2E_ALL_OK=" (and bad-cfg-rej r-unauth r-ping r-sql-a r-pq r-health r-hsql pg-ok)))
+         (_s_chk (print "WIRE_E2E_ALL_OK=" (and bad-cfg-rej r-unauth r-ping r-aql-a r-pq r-health r-haql)))
          ;; Export 62,500-row Arrow IPC File for PyArrow/DuckDB/Polars cross-interop!
          (arrow-small (match (exp.dw.codec_arrow/dw-table->arrow-ipc-file small-dt nil)
                         ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))

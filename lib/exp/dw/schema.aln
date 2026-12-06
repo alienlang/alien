@@ -51,7 +51,18 @@
     dw-make-f64-vec dw-make-f64-vec-mut dw-pvec-from-list dw-pvec-to-list)
 
   (import result :as res)
-  (import exp.crypto :as crypto)
+
+  ;; Lowercase ASCII hex digit for nibble 0..15.
+  (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  (def- hex-enc-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-enc-lp s (fx+ i 1) n s2))))
+
+  (def- dw-hex-encode ((s str)) -> str (hex-enc-lp s 0 (len s) (strbuf-new (fxshl (len s) 1))))
   (import exp.ml.num :as mlnum)
   (import exp.ml.bin_codec :as binc)
 
@@ -372,7 +383,7 @@
                                               (append (encode-cols-hash-loop cols 0 (pvec-len cols) nil)
                                                       (cons (bytes-u32 (pvec-len pks))
                                                             (encode-pks-hash-loop pks 0 (pvec-len pks) nil)))))))))
-           (digest (crypto/sha256 payload)))
+           (digest (sha256 payload)))
       (u60-from-le8 digest 0)))
 
   ;; Validate all column definitions (unique non-empty names, valid Dec64 scale 0..9, FixedF32 dim > 0).
@@ -948,7 +959,7 @@
       ((DwValBool b) (if b "true" "false"))
       ((DwValDec64 x sc) (cat (str x) "e-" (str sc)))
       ((DwValStr s) s)
-      ((DwValBytes s) (crypto/hex-encode s))))
+      ((DwValBytes s) (dw-hex-encode s))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Normative Persisted SBBF SHA-256 CTR Tabulation Table & Keyed Hashing
@@ -958,7 +969,7 @@
   (def- sbbf-fill-table ((tbl !i64-vec) (blk i64)) -> i64-vec
     (if (fx>= blk 512)
       tbl
-      (let* ((d (crypto/sha256 (cat "ALNDW1-SBBF-V1" (bytes-byte 0) (bytes-u32 blk))))
+      (let* ((d (sha256 (cat "ALNDW1-SBBF-V1" (bytes-byte 0) (bytes-u32 blk))))
              (base (fxshl blk 2))
              ((t1 !i64-vec) (i64-vec-set tbl base (dw-u56-from-le8 d 0)))
              ((t2 !i64-vec) (i64-vec-set t1 (fx+ base 1) (dw-u56-from-le8 d 8)))
@@ -978,7 +989,7 @@
 
   ;; Compute normative SHA-256 hex digest of the 2,048-word SBBF table.
   (def dw-sbbf-table-sha256-hex ((tbl i64-vec)) -> str
-    (crypto/sha256-hex (sbbf-tbl-bytes-loop tbl 0 2048 nil)))
+    (dw-hex-encode (sha256 (sbbf-tbl-bytes-loop tbl 0 2048 nil))))
 
   ;; Hash an 8-byte little-endian canonical key (DwI64, DwTsUs, DwDec64, DwF64) via 8x256 table.
   (def- sbbf-hash-8bytes ((tbl i64-vec) (b str)) -> i64
