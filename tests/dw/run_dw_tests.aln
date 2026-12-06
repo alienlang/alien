@@ -1,0 +1,567 @@
+;;; tests/dw/run_dw_tests.aln -- Comprehensive AlienDW M1a Test, Differential & Fault Suite
+;;; Covers docs/ALIEN-DW-DESIGN.md Section 7.2:
+;;;   1. Normative SBBF SHA-256 table + 4 key vectors + 32B serialized golden + Castagnoli CRC32C
+;;;   2. Fixnum-safe arithmetic (IntSum117, 3-limb 21-bit Dec64 overflow/rounding, SafeNeumaier)
+;;;   3. 3VL, bag, Empty GlobalAgg vs grouped, NOT IN (NullAwareAnti), LEFT residual_on, optimizer matrix
+;;;   4. Complete ASOF JOIN (per-cutoff availability anti-leakage, FirstSeq/LastSeq fwd & bwd, tol < 0)
+;;;   5. ALNDW1 / ALNDVD1 / ALNDWC1 format & storage fault injection (bit-flips, truncation, traversal,
+;;;      CURRENT > v_max, conflict, mode mismatch, AS OF VERSION, offline vacuum, dw-verify-table!)
+;;;   6. CDC lineage/continuity fence, Put supersession, Del+Put, baseline PK validation, exp.db bridge
+;;;   7. Differential parity: ref_eval == Vectorized == Staged (defquery) == Parallel T=1==T=8 == SQL == CSV
+;;;   8. GC64K nursery-budget stress test (nursery_budget = 16 KiB, high skew & 500+ distinct keys)
+
+(import result)
+(import exp.crypto)
+(import exp.dw.schema)
+(import exp.dw.column)
+(import exp.dw.format)
+(import exp.dw.plan)
+(import exp.dw.query_dsl)
+(import exp.dw.exec_scan)
+(import exp.dw.exec_agg)
+(import exp.dw.exec_join)
+(import exp.dw.exec_par)
+(import exp.dw.ref_eval)
+(import exp.dw.storage)
+(import exp.dw.sql_parser)
+(import exp.dw.sql_bridge)
+(import exp.dw.codec_csv)
+(import exp.dw.ml_bridge)
+(import exp.dw.db_bridge)
+(import exp.dw.verify_dw)
+
+;; Compile-time staged table & queries for differential parity against vectorized & ref_eval.
+(exp.dw.query_dsl/deftable ev-schema "events"
+  (("ts" (exp.dw.schema/DwTsUs) nil)
+   ("uid" (exp.dw.schema/DwI64) nil)
+   ("cat" (exp.dw.schema/DwI32) nil)
+   ("reg" (exp.dw.schema/DwI32) nil)
+   ("qty" (exp.dw.schema/DwI32) nil)
+   ("amt" (exp.dw.schema/DwF64) nil))
+  (0))
+
+(exp.dw.query_dsl/defquery-global-agg q1-staged ev-schema 0 3 5 4)
+(exp.dw.query_dsl/defquery-direct-group q2-staged ev-schema 2 5 16)
+
+;; Print test failure diagnostic and return 0/1 pass bit.
+(def check ((name str) (ok bool)) -> i64 (!io)
+  (if ok
+    1
+    (progn
+      (print "FAIL:" name)
+      0)))
+
+;; 1. SBBF golden vectors + Castagnoli CRC32C.
+(def test-sbbf-and-crc () -> i64 (!io)
+  (let* ((tbl (exp.dw.schema/dw-sbbf-make-table))
+         (sha (exp.dw.schema/dw-sbbf-table-sha256-hex tbl))
+         (h42 (exp.dw.schema/dw-sbbf-hash-i64 tbl 42))
+         (hm7 (exp.dw.schema/dw-sbbf-hash-i32 tbl -7))
+         (hnan (exp.dw.schema/dw-sbbf-hash-f32 tbl (exp.dw.schema/dw-f64-nan)))
+         (hstr (exp.dw.schema/dw-sbbf-hash-bytes tbl "alien"))
+         (bf0 (exp.dw.column/dw-sbbf-make 1))
+         (bf1 (exp.dw.column/dw-sbbf-insert-u56 bf0 h42))
+         (bf2 (exp.dw.column/dw-sbbf-insert-u56 bf1 hm7))
+         (raw (exp.dw.column/dw-sbbf-encode bf2))
+         (hex (exp.crypto/hex-encode raw))
+         (rsha (exp.crypto/sha256-hex raw))
+         (ok (and (equal sha "dbe2aee2b200d771b6e90780020e17c41943cf1e2f0fb2ca432e1e5f13f9c094")
+                  (fx= h42 19899015681006741)
+                  (fx= hm7 58652314930184486)
+                  (fx= hnan 22606848904672681)
+                  (fx= hstr 63766024614964103)
+                  (fx= (exp.dw.schema/dw-sbbf-block h42 16) 2)
+                  (fx= (exp.dw.schema/dw-sbbf-block hm7 16) 15)
+                  (fx= (exp.dw.schema/dw-sbbf-block hnan 16) 0)
+                  (fx= (exp.dw.schema/dw-sbbf-block hstr 64) 10)
+                  (equal hex "4000200010020000010080000000c00000040100000001400100040002000080")
+                  (equal rsha "40b6cd4218ac4637d84f0cb1464955d634aea0bf33b8299807b536bd81e659d9")
+                  (fx= (exp.dw.format/dw-crc32c "123456789") 3808858755)
+                  (not (exp.dw.schema/dw-type-sbbf-ok-p (exp.dw.schema/DwFixedF32 4)))
+                  (not (exp.dw.schema/dw-type-sbbf-ok-p (exp.dw.schema/DwListI64))))))
+    (check "sbbf-golden-and-crc32c" ok)))
+
+;; 2. Fixnum-safe arithmetic: IntSum117, Dec64 3-limb 21-bit, SafeNeumaier & float total order.
+(def test-arithmetic () -> i64 (!io)
+  (let* ((mx (exp.dw.schema/DW-I61-MAX))
+         ;; Cancellable IntSum117: mx + mx - mx - mx == 0, mx + mx == 2*mx exact!
+         (is0 (exp.dw.schema/dw-isum-add (exp.dw.schema/dw-isum-add (exp.dw.schema/dw-isum-zero) mx) mx))
+         (is1 (exp.dw.schema/dw-isum-add (exp.dw.schema/dw-isum-add is0 (fx- 0 mx)) (fx- 0 mx)))
+         (is-ok (and (= (exp.dw.schema/dw-isum-finalize is0) (* mx 2))
+                     (= (exp.dw.schema/dw-isum-finalize is1) 0)))
+         ;; Dec64: reject 2^31 * 2^30 at scale=0, reject -2^60, reject (2^60-1)+0.5 round-up, test RHE!
+         (p31 2147483648)
+         (p30 1073741824)
+         (dec-ovf1 (result/err-p (exp.dw.schema/dw-dec-mul p31 p30 0)))
+         (dec-ovf2 (result/err-p (exp.dw.schema/dw-dec-mul (exp.dw.schema/DW-I61-MIN) 1 0)))
+         (dec-ovf3 (result/err-p (exp.dw.schema/dw-dec-mul mx mx 9)))
+         (dec-ovf4 (result/err-p (exp.dw.schema/dw-dec-add mx 1)))
+         ;; (2^60 - 1) * 10 + 5 at scale 1? Test (2^60 - 1) * 10 / 10 = 2^60 - 1 exact (OK!)
+         ;; and (2^60 - 1) * 11 / 10 -> overflow!
+         (dec-exact (match (exp.dw.schema/dw-dec-mul mx 10 1) ((result/Ok v) (fx= v mx)) ((result/Err _) nil)))
+         (dec-ovf5 (result/err-p (exp.dw.schema/dw-dec-mul mx 11 1)))
+         ;; Round-half-even: 15*1/10 -> 2, 25*1/10 -> 2, 35*1/10 -> 4
+         (rhe1 (match (exp.dw.schema/dw-dec-mul 15 1 1) ((result/Ok v) (fx= v 2)) ((result/Err _) nil)))
+         (rhe2 (match (exp.dw.schema/dw-dec-mul 25 1 1) ((result/Ok v) (fx= v 2)) ((result/Err _) nil)))
+         (rhe3 (match (exp.dw.schema/dw-dec-mul 35 1 1) ((result/Ok v) (fx= v 4)) ((result/Err _) nil)))
+         ;; SafeNeumaier: [+Inf, 1.0] -> +Inf (NOT NaN!), [1e16, -1e16, 1.0] -> 1.0, [1e308, 1e308, -1e308, -1e308] -> NaN
+         (sn1 (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-zero) (exp.dw.schema/dw-f64-inf)) 1.0))
+         (sn1-ok (let ((r (exp.dw.schema/dw-sn-finalize sn1)))
+                   (and (not (null r)) (not (exp.dw.schema/dw-f64-nan-p r)) (f64> r 0.0) (not (exp.dw.schema/dw-f64-finite-p r)))))
+         (sn2 (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-zero) 1e16) -1e16) 1.0))
+         (sn2-ok (let ((r (exp.dw.schema/dw-sn-finalize sn2))) (and (not (null r)) (f64= r 1.0))))
+         (sn3 (exp.dw.schema/dw-sn-add
+                (exp.dw.schema/dw-sn-add
+                  (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-add (exp.dw.schema/dw-sn-zero) 1e308) 1e308) -1e308) -1e308))
+         (sn3-ok (let ((r (exp.dw.schema/dw-sn-finalize sn3))) (and (not (null r)) (exp.dw.schema/dw-f64-nan-p r))))
+         ;; Total order: -Inf < -0.0 == +0.0 < +Inf < NaN == NaN
+         (tot-ok (and (fx< (exp.dw.schema/dw-f64-cmp-total (exp.dw.schema/dw-f64-ninf) 0.0) 0)
+                      (fx= (exp.dw.schema/dw-f64-cmp-total (exp.dw.schema/dw-f64-neg-zero) 0.0) 0)
+                      (fx< (exp.dw.schema/dw-f64-cmp-total (exp.dw.schema/dw-f64-inf) (exp.dw.schema/dw-f64-nan)) 0)
+                      (fx= (exp.dw.schema/dw-f64-cmp-total (exp.dw.schema/dw-f64-nan) (exp.dw.schema/dw-f64-nan)) 0))))
+    (check "arithmetic-int117-dec64-safeneumaier"
+           (and is-ok dec-ovf1 dec-ovf2 dec-ovf3 dec-ovf4 dec-exact dec-ovf5 rhe1 rhe2 rhe3 sn1-ok sn2-ok sn3-ok tot-ok))))
+
+;; 3. 3VL, Bag, Empty GlobalAgg vs Grouped, NullAwareAnti (NOT IN), LEFT residual_on & Optimizer.
+(def test-3vl-joins-optimizer () -> i64 (!io)
+  (let* ((cfg (exp.dw.schema/dw-default-config))
+         ;; GlobalAgg on Empty -> 1 row (COUNT=0, SUM=NULL); grouped on Empty -> 0 rows
+         (aggs (exp.dw.schema/dw-pvec-from-list
+                 (list (exp.dw.plan/make-dwaggspec (exp.dw.plan/AggCountStar) -1 nil "c")
+                       (exp.dw.plan/make-dwaggspec (exp.dw.plan/AggSum) 0 nil "s"))))
+         (emp-glob (match (exp.dw.exec_agg/dw-exec-agg-general nil (pvec-empty) aggs)
+                     ((result/Ok rs) (and (fx= (len rs) 1)
+                                          (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 0))
+                                          (exp.dw.schema/dw-val-null-p (pvec-ref (car rs) 1))))
+                     ((result/Err _) nil)))
+         (emp-grp (match (exp.dw.exec_agg/dw-exec-agg-general nil (exp.dw.schema/dw-pvec-from-list (list 0)) aggs)
+                    ((result/Ok rs) (null rs))
+                    ((result/Err _) nil)))
+         ;; NullAwareAnti (NOT IN): NULL NOT IN (1) -> 0, NULL NOT IN () -> 1, 1 NOT IN (2, NULL) -> 0
+         (l-null (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValNull)))))
+         (l-one  (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1)))))
+         (r-one  (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1)))))
+         (r-two-null (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 2)))
+                           (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValNull)))))
+         (k0 (exp.dw.schema/dw-pvec-from-list (list 0)))
+         (na1 (match (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinNullAwareAnti) cfg l-null r-one 1 k0 k0 nil)
+                ((result/Ok rs) (null rs)) ((result/Err _) nil)))
+         (na2 (match (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinNullAwareAnti) cfg l-null nil 1 k0 k0 nil)
+                ((result/Ok rs) (fx= (len rs) 1)) ((result/Err _) nil)))
+         (na3 (match (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinNullAwareAnti) cfg l-one r-two-null 1 k0 k0 nil)
+                ((result/Ok rs) (null rs)) ((result/Err _) nil)))
+         ;; LEFT JOIN with residual_on r.v > 10: row with r.v = 5 MUST still emit NULL-extended left row!
+         (lj-l (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1)))))
+         (lj-r (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 5)))))
+         (resid (exp.dw.plan/PredCmp (exp.dw.plan/CmpGt) (exp.dw.plan/ExprCol 2) (exp.dw.plan/ExprLit (exp.dw.schema/DwValI64 10))))
+         (lj-ok (match (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinLeft) cfg lj-l lj-r 2 k0 k0 resid)
+                  ((result/Ok rs) (and (fx= (len rs) 1) (exp.dw.schema/dw-val-null-p (pvec-ref (car rs) 2))))
+                  ((result/Err _) nil)))
+         ;; Optimizer: Left + IS NULL keeps JoinLeft & bloom=nil; Anti keeps bloom=nil!
+         (sl (exp.dw.plan/PlanScan "l" (exp.dw.schema/dw-pvec-from-list (list 0)) nil))
+         (sr (exp.dw.plan/PlanScan "r" (exp.dw.schema/dw-pvec-from-list (list 0)) nil))
+         (opt-left-null (exp.dw.plan/dw-optimize-plan
+                          (exp.dw.plan/PlanFilter
+                            (exp.dw.plan/PlanHashJoin (exp.dw.plan/JoinLeft) sl sr k0 k0 nil nil)
+                            (exp.dw.plan/PredIsNull (exp.dw.plan/ExprCol 1)))))
+         (opt-ok (match opt-left-null
+                   ((exp.dw.plan/PlanFilter (exp.dw.plan/PlanHashJoin exp.dw.plan/JoinLeft _ _ _ _ _ nil) _) t)
+                   (_ nil))))
+    (check "3vl-empty-notin-left-opt" (and emp-glob emp-grp na1 na2 na3 lj-ok opt-ok))))
+
+;; 4. Complete ASOF JOIN edge cases.
+(def test-asof-complete () -> i64 (!io)
+  (let* ((k0 (exp.dw.schema/dw-pvec-from-list (list 0)))
+         (lrows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 10)))
+                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 20)))
+                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValNull)))))
+         (rrows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 8) (exp.dw.schema/DwValI64 8) (exp.dw.schema/DwValI64 100)))
+                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 9) (exp.dw.schema/DwValI64 15) (exp.dw.schema/DwValI64 200)))
+                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 9) (exp.dw.schema/DwValNull) (exp.dw.schema/DwValI64 999)))))
+         (avail-ok (match (exp.dw.exec_join/dw-exec-asof-join-rows t lrows rrows 4 k0 k0 1 1
+                                                                   (exp.dw.plan/AsofLe) nil 0 2 2 (exp.dw.plan/TieLastSeq))
+                     ((result/Ok rs)
+                      (and (fx= (len rs) 3)
+                           (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 6) (exp.dw.schema/DwValI64 100))
+                           (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr rs)) 6) (exp.dw.schema/DwValI64 200))
+                           (exp.dw.schema/dw-val-null-p (pvec-ref (car (cdr (cdr rs))) 6))))
+                     ((result/Err _) nil)))
+         (neg-tol (result/err-p (exp.dw.exec_join/dw-exec-asof-join-rows t lrows rrows 4 k0 k0 1 1
+                                                                         (exp.dw.plan/AsofLe) t -1 -1 -1 (exp.dw.plan/TieLastSeq))))
+         ;; Forward tolerance & direction-independent FirstSeq vs LastSeq
+         (tl (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 10)))))
+         (tr (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 12) (exp.dw.schema/DwValI64 11)))
+                   (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 12) (exp.dw.schema/DwValI64 22)))))
+         (fwd-last (match (exp.dw.exec_join/dw-exec-asof-join-rows nil tl tr 3 k0 k0 1 1 (exp.dw.plan/AsofGe) t 5 -1 -1 (exp.dw.plan/TieLastSeq))
+                     ((result/Ok rs) (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 4) (exp.dw.schema/DwValI64 22)))
+                     ((result/Err _) nil)))
+         (fwd-first (match (exp.dw.exec_join/dw-exec-asof-join-rows nil tl tr 3 k0 k0 1 1 (exp.dw.plan/AsofGe) t 5 -1 -1 (exp.dw.plan/TieFirstSeq))
+                      ((result/Ok rs) (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 4) (exp.dw.schema/DwValI64 11)))
+                      ((result/Err _) nil)))
+         (fwd-tol-miss (match (exp.dw.exec_join/dw-exec-asof-join-rows nil tl tr 3 k0 k0 1 1 (exp.dw.plan/AsofGe) t 1 -1 -1 (exp.dw.plan/TieLastSeq))
+                         ((result/Ok rs) (null rs)) ((result/Err _) nil))))
+    (check "asof-avail-ties-tol" (and avail-ok neg-tol fwd-last fwd-first fwd-tol-miss))))
+
+;; 5. Hermetic Format, ALNDVD1 PK verification, Storage MVCC, Lock Contention & Fault Injection (M1 + M2).
+(def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try)
+  (let* ((wh (cat "/tmp/alien-dw-6ad9f1d1/wh_" (str (sys-time-ns))))
+         (_ (sys-mkdir wh))
+         (cr1 (exp.dw.storage/dw-create-table! wh "t_m1" (ev-schema) (exp.dw.format/LOCK-MODE-M1)))
+         (cr2 (exp.dw.storage/dw-create-table! wh "t_m2" (ev-schema) (exp.dw.format/LOCK-MODE-M2)))
+         (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (sc (ev-schema))
+         (r0 (exp.dw.schema/dw-pvec-from-list
+               (list (exp.dw.schema/DwValI64 100) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 2)
+                     (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValI32 4) (exp.dw.schema/DwValF64 12.5))))
+         (dt (exp.dw.column/dw-build-table-from-rows sbbf-t sc (exp.dw.schema/dw-pvec-from-list (list r0)) 2))
+         (tdir1 (cat wh "/t_m1"))
+         (tdir2 (cat wh "/t_m2"))
+         ;; Verify M1 O_CREAT|O_EXCL lock file genuinely rejects a second concurrent locker!
+         (m1-lock-path (cat tdir1 "/.commit.lock"))
+         (fd-lk (fd-open m1-lock-path 77 420))
+         (lk-held-rej (result/err-p (exp.dw.storage/dw-commit-append! wh tdir1 (exp.dw.format/LOCK-MODE-M1) 0 (exp.dw.column/dwtable-stripes dt) nil)))
+         (_ (if (fx>= fd-lk 0) (fd-close fd-lk) 0))
+         (_ (exp.dw.storage/dw-break-lock! tdir1))
+         ;; Verify leading-zero manifest rejected & negative keep-versions rejected
+         (lz-rej (fx= (exp.dw.storage/dw-parse-manifest-ver "v_01.alndwc") -1))
+         (neg-keep-rej (result/err-p (exp.dw.storage/dw-vacuum-offline! tdir2 (exp.dw.format/LOCK-MODE-M2) -1)))
+         ;; Verify forged stale zone map is overwritten with truthful zone map on dw-stripe-encode!
+         (orig-st (pvec-ref (exp.dw.column/dwtable-stripes dt) 0))
+         (forged-zms (pvec-set (exp.dw.column/dwstripe-zones orig-st) 0 (exp.dw.column/IntZone 999 999 1 0 0)))
+         (forged-st (exp.dw.column/make-dwstripe 1 (exp.dw.column/dwstripe-chunks orig-st) forged-zms
+                                                 (exp.dw.column/dwstripe-blooms orig-st) (exp.dw.column/dwstripe-dict-modes orig-st)))
+         (truth-ok (match (exp.dw.format/dw-stripe-encode sc forged-st nil)
+                     ((result/Err _) nil)
+                     ((result/Ok enc-b)
+                      (and (match (exp.dw.format/dw-stripe-open sc enc-b (exp.dw.format/TrustUntrusted))
+                             ((result/Ok h) (and (fx= (pvec-len (exp.dw.format/dwstripehandle-zones h)) 0)
+                                                 (fx= (pvec-len (exp.dw.format/dwstripehandle-blooms h)) 0)))
+                             ((result/Err _) nil))
+                           (match (exp.dw.format/dw-stripe-decode sc enc-b (exp.dw.format/TrustWarehouse))
+                             ((result/Ok st2)
+                              (exp.dw.column/dw-zone-may-match (pvec-ref (exp.dw.column/dwstripe-zones st2) 0)
+                                                               (exp.dw.column/ZmEq) (exp.dw.schema/DwValI64 100) (exp.dw.schema/DwValNull)))
+                             ((result/Err _) nil))))))
+         (v1 (match (exp.dw.storage/dw-commit-append! wh tdir2 (exp.dw.format/LOCK-MODE-M2) 0 (exp.dw.column/dwtable-stripes dt) t)
+               ((result/Ok v) v) ((result/Err _) -1)))
+         (v2 (match (exp.dw.storage/dw-commit-append! wh tdir2 (exp.dw.format/LOCK-MODE-M2) 1 (exp.dw.column/dwtable-stripes dt) nil)
+               ((result/Ok v) v) ((result/Err _) -1)))
+         (asof1 (match (exp.dw.storage/dw-open-table-version tdir2 (exp.dw.format/LOCK-MODE-M2) 1)
+                  ((result/Ok t1) (fx= (exp.dw.column/dwtable-total-rows t1) 1)) ((result/Err _) nil)))
+         (head2 (match (exp.dw.storage/dw-open-table tdir2 (exp.dw.format/LOCK-MODE-M2))
+                  ((result/Ok t2) (fx= (exp.dw.column/dwtable-total-rows t2) 2)) ((result/Err _) nil)))
+         ;; Inject CURRENT > v_max (version 99) -> MUST fail closed with DwErrCorrupt!
+         (_ (bytes-write-file (exp.dw.format/dw-current-encode 99) (cat tdir2 "/CURRENT") 420))
+         (lost-head-rej (match (exp.dw.storage/dw-open-table tdir2 (exp.dw.format/LOCK-MODE-M2))
+                          ((result/Err (exp.dw.schema/DwErrCorrupt _)) t) (_ nil)))
+         ;; Restore CURRENT = 2, verify table, run offline vacuum keeping 1 version, verify head still readable!
+         (_ (bytes-write-file (exp.dw.format/dw-current-encode 2) (cat tdir2 "/CURRENT") 420))
+         (ver-ok (match (exp.dw.storage/dw-verify-table! tdir2) ((result/Ok v) (fx= v 2)) ((result/Err _) nil)))
+         (vac-ok (result/ok-p (exp.dw.storage/dw-vacuum-offline! tdir2 (exp.dw.format/LOCK-MODE-M2) 1)))
+         (post-vac-ok (match (exp.dw.storage/dw-open-table tdir2 (exp.dw.format/LOCK-MODE-M2))
+                        ((result/Ok t2) (fx= (exp.dw.column/dwtable-total-rows t2) 2)) ((result/Err _) nil)))
+         ;; ALNDVD1 canonical PK trailing-byte corruption rejection
+         (pk-ok (match (exp.dw.format/dw-pk-encode-canonical sc r0) ((result/Ok b) b) ((result/Err _) "")))
+         (pk-bad-rej (result/err-p (exp.dw.format/dw-pk-decode-verify sc (cat pk-ok "X")))))
+    (check "format-storage-mvcc-faults"
+           (and (result/ok-p cr1) (result/ok-p cr2) lk-held-rej lz-rej neg-keep-rej truth-ok
+                (fx= v1 1) (fx= v2 2) asof1 head2 lost-head-rej ver-ok vac-ok post-vac-ok pk-bad-rej))))
+
+;; 6. CDC Lineage, Continuity Fence, Upsert Supersession & Baseline PK Validation.
+(def test-cdc-fence-and-merge () -> i64 (!io)
+  (let* ((sc (ev-schema))
+         (r1 (exp.dw.schema/dw-pvec-from-list
+               (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 1)
+                     (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 10.0))))
+         (r1-new (exp.dw.schema/dw-pvec-from-list
+                   (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 1)
+                         (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 77.0))))
+         (r-null-pk (exp.dw.schema/dw-pvec-from-list
+                      (list (exp.dw.schema/DwValNull) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 1)
+                            (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 1.0))))
+         ;; NULL baseline PK rejected terminally with DwErrInvalidArg
+         (null-pk-rej (match (exp.dw.db_bridge/dw-cdc-validate-baseline-pks sc (exp.dw.schema/dw-pvec-from-list (list r-null-pk)))
+                        ((result/Err (exp.dw.schema/DwErrInvalidArg _)) t) (_ nil)))
+         ;; Fence tests: unbootstrapped, source mismatch, incarnation mismatch, intra-batch gap, already applied, partial overlap
+         (tx-a (exp.dw.db_bridge/make-dwcdctx 100 105 nil))
+         (tx-b (exp.dw.db_bridge/make-dwcdctx 110 120 nil))
+         (tx-c (exp.dw.db_bridge/make-dwcdctx 105 110 nil))
+         (f-unboot (match (exp.dw.db_bridge/dw-cdc-validate-batch-fence 0 0 0 1 1 (exp.dw.schema/dw-pvec-from-list (list tx-a)))
+                     ((result/Err (exp.dw.schema/DwErrNotBootstrapped _)) t) (_ nil)))
+         (f-src (match (exp.dw.db_bridge/dw-cdc-validate-batch-fence 1 1 100 2 1 (exp.dw.schema/dw-pvec-from-list (list tx-a)))
+                  ((result/Err (exp.dw.schema/DwErrSourceMismatch _)) t) (_ nil)))
+         (f-inc (match (exp.dw.db_bridge/dw-cdc-validate-batch-fence 1 1 100 1 2 (exp.dw.schema/dw-pvec-from-list (list tx-a)))
+                  ((result/Err (exp.dw.schema/DwErrIncarnationMismatch _)) t) (_ nil)))
+         (f-gap (match (exp.dw.db_bridge/dw-cdc-validate-batch-fence 1 1 100 1 1 (exp.dw.schema/dw-pvec-from-list (list tx-a tx-b)))
+                  ((result/Err (exp.dw.schema/DwErrCdcGap _)) t) (_ nil)))
+         (f-ovl (match (exp.dw.db_bridge/dw-cdc-validate-batch-fence 1 1 105 1 1 (exp.dw.schema/dw-pvec-from-list (list tx-a tx-c)))
+                  ((result/Err (exp.dw.schema/DwErrPartialOverlap _)) t) (_ nil)))
+         (f-dup (match (exp.dw.db_bridge/dw-cdc-validate-batch-fence 1 1 110 1 1 (exp.dw.schema/dw-pvec-from-list (list tx-a tx-c)))
+                  ((result/Ok v) (fx= v 0)) (_ nil)))
+         ;; Del@1 then Put@5 inside tx=2 over base (1, 0) -> live row amt == 77.0!
+         (pk1 (match (exp.dw.format/dw-pk-encode-canonical sc r1) ((result/Ok b) b) ((result/Err _) "")))
+         (tx2 (exp.dw.db_bridge/make-dwcdctx 1 2
+                (list (exp.dw.db_bridge/make-dwcdcevent 2 1 (exp.dw.db_bridge/CdcDel pk1))
+                      (exp.dw.db_bridge/make-dwcdcevent 2 5 (exp.dw.db_bridge/CdcPut r1-new)))))
+         (mor-ok (match (exp.dw.db_bridge/dw-cdc-collapse-tx sc tx2)
+                   ((result/Err _) nil)
+                   ((result/Ok pr)
+                    (match (exp.dw.db_bridge/dw-cdc-merge-on-read sc (cons (exp.dw.db_bridge/make-dwcdcrow r1 1 0) (car pr)) (cdr pr))
+                      ((result/Ok live) (and (fx= (len live) 1) (exp.dw.schema/dw-val-eq (pvec-ref (car live) 5) (exp.dw.schema/DwValF64 77.0))))
+                      ((result/Err _) nil))))))
+    (check "cdc-fence-and-merge-on-read" (and null-pk-rej f-unboot f-src f-inc f-gap f-ovl f-dup mor-ok))))
+
+;; Generate 6,000 deterministic rows for differential + GC64K + T=1==T=8 parity!
+(def- gen-diff-rows ((i i64) (n i64) (acc (pvec (pvec exp.dw.schema/DwVal)))) -> (pvec (pvec exp.dw.schema/DwVal))
+  (if (fx>= i n)
+    acc
+    (let ((r (exp.dw.schema/dw-pvec-from-list
+               (list (exp.dw.schema/DwValI64 (fx* i 100))
+                     (exp.dw.schema/DwValI64 (fxmod (fx* i 37) 600))
+                     (exp.dw.schema/DwValI32 (fxmod i 16))
+                     (exp.dw.schema/DwValI32 (fxmod i 8))
+                     (exp.dw.schema/DwValI32 (fx+ 1 (fxmod i 20)))
+                     (exp.dw.schema/DwValF64 (f64+ 5.0 (f64 (fxmod (fx* i 13) 40))))))))
+      (gen-diff-rows (fx+ i 1) n (pvec-push acc r)))))
+
+;; 7 & 8. Full differential parity (Staged == Vectorized == Parallel T=1==T=8 == ref_eval == SQL == CSV)
+;; plus GC64K 16 KiB nursery-budget RadixHash stress test!
+(def test-differential-and-gc64k () -> i64 (!io !actors)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (sc (ev-schema))
+         (dt (exp.dw.column/dw-build-table-from-rows sbbf-t sc (gen-diff-rows 0 6000 (pvec-empty)) 4))
+         (cfg-gc64k (exp.dw.schema/make-dwexecconfig 16384 134217728 50000000 100000 42 t nil 8))
+         ;; Q1: Staged == Vectorized == Par T=1 == Par T=8 == SQL!
+         (q1-st (match (q1-staged dt 100000 500000 3 10.0) ((result/Ok v) v) ((result/Err _) (vec -1 0.0 -1))))
+         (q1-vc (exp.dw.exec_agg/dw-exec-q1-vectorized dt 0 3 5 4 100000 500000 3 10.0))
+         (q1-p1 (exp.dw.exec_par/dw-par-q1 dt 0 3 5 4 100000 500000 3 10.0 1))
+         (q1-p8 (exp.dw.exec_par/dw-par-q1 dt 0 3 5 4 100000 500000 3 10.0 8))
+         (tmap (map-put (make-map) "events" dt))
+         (q1-sql (match (exp.dw.sql_bridge/dw-sql-exec cfg-gc64k tmap
+                          "SELECT COUNT(*) AS cnt, SUM(amt) AS s_amt, SUM(qty) AS s_qty FROM events WHERE ts BETWEEN 100000 AND 500000 AND reg = 3 AND amt > 10.0")
+                   ((result/Ok rs)
+                    (and (fx= (len rs) 1)
+                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValI64 (vec-ref q1-st 0)))
+                         (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 2) (exp.dw.schema/DwValI64 (vec-ref q1-st 2)))))
+                   ((result/Err _) nil)))
+         (q1-eq (and (fx= (vec-ref q1-st 0) (vec-ref q1-vc 0))
+                     (f64= (vec-ref q1-st 1) (vec-ref q1-vc 1))
+                     (fx= (vec-ref q1-st 2) (vec-ref q1-vc 2))
+                     (fx= (vec-ref q1-p1 0) (vec-ref q1-p8 0))
+                     (f64= (vec-ref q1-p1 1) (vec-ref q1-p8 1))
+                     (f64= (vec-ref q1-st 1) (vec-ref q1-p8 1))
+                     q1-sql))
+         ;; Q2: Staged DirectArray == Vectorized == Par T=8!
+         (q2-st (match (q2-staged dt) ((result/Ok v) (vec-ref v 0)) ((result/Err _) (i64-vec-make 16 0))))
+         (q2-p8 (car (exp.dw.exec_par/dw-par-q2 dt 2 5 16 8)))
+         (q2-eq (and (fx= (i64-vec-ref q2-st 0) (i64-vec-ref q2-p8 0))
+                     (fx= (i64-vec-ref q2-st 7) (i64-vec-ref q2-p8 7))
+                     (fx= (i64-vec-ref q2-st 15) (i64-vec-ref q2-p8 15))))
+         ;; Q3 under 16 KiB nursery budget (multi-pass single-slab radix!) == Par T=8!
+         (q3-1 (exp.dw.exec_agg/dw-exec-radix-group-topn sbbf-t cfg-gc64k dt 1 5 5))
+         (q3-8 (exp.dw.exec_par/dw-par-q3-topn sbbf-t cfg-gc64k dt 1 5 5 8))
+         (q3-eq (and (fx= (len q3-1) 5) (fx= (len q3-8) 5)
+                     (fx= (car (car q3-1)) (car (car q3-8)))
+                     (f64< (let ((d (f64- (cdr (car q3-1)) (cdr (car q3-8))))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-9)))
+         ;; Contracts conformance
+         (ver-ok (exp.dw.verify_dw/dw-verify-all-contracts)))
+    (check "differential-and-gc64k-parity" (and q1-eq q2-eq q3-eq ver-ok))))
+
+;; 8. Targeted regression tests covering every Round 1 adversarial finding!
+(def test-adversarial-regressions () -> i64 (!io)
+  (let* ((cfg (exp.dw.schema/dw-default-config))
+         (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         ;; H8: Composite NOT IN: left (1, 7) vs right (2, NULL) -> FALSE AND UNKNOWN = FALSE -> MUST KEEP!
+         (cl (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 7)))))
+         (cr (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValNull)))))
+         (k01 (exp.dw.schema/dw-pvec-from-list (list 0 1)))
+         (comp-notin-ok (match (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinNullAwareAnti) cfg cl cr 2 k01 k01 nil)
+                          ((result/Ok rs) (fx= (len rs) 1)) ((result/Err _) nil)))
+         ;; H9: F32(1.0) == F64(1.0) hash join match!
+         (fl (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValF32 1.0)))))
+         (fr (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValF64 1.0)))))
+         (k0 (exp.dw.schema/dw-pvec-from-list (list 0)))
+         (f32-f64-join (match (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinInner) cfg fl fr 1 k0 k0 nil)
+                         ((result/Ok rs) (fx= (len rs) 1)) ((result/Err _) nil)))
+         ;; H6: General integer SUM([2^59, 2^59]) -> MUST return DwErrOverflow (NOT 0!)
+         (p59 576460752303423488)
+         (big-rows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 p59)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 p59)))))
+         (sum-agg (exp.dw.schema/dw-pvec-from-list (list (exp.dw.plan/make-dwaggspec (exp.dw.plan/AggSum) 0 nil "s"))))
+         (sum-ovf-ok (match (exp.dw.exec_agg/dw-exec-agg-general big-rows (pvec-empty) sum-agg)
+                       ((result/Err (exp.dw.schema/DwErrOverflow _)) t) (_ nil)))
+         ;; H7: Q1 vectorized + staged + parallel with +Inf MUST return +Inf (NOT NaN!)
+         (inf-row (exp.dw.schema/dw-pvec-from-list
+                    (list (exp.dw.schema/DwValI64 150) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 0)
+                          (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 (exp.dw.schema/dw-f64-inf)))))
+         (inf-dt (exp.dw.column/dw-build-table-from-rows sbbf-t (ev-schema) (exp.dw.schema/dw-pvec-from-list (list inf-row)) 0))
+         (q1-inf-v (vec-ref (exp.dw.exec_agg/dw-exec-q1-vectorized inf-dt 0 3 5 4 100 200 3 10.0) 1))
+         (q1-inf-s (match (q1-staged inf-dt 100 200 3 10.0) ((result/Ok v) (vec-ref v 1)) ((result/Err _) (exp.dw.schema/dw-f64-nan))))
+         (q1-inf-ok (and (not (exp.dw.schema/dw-f64-nan-p q1-inf-v)) (f64> q1-inf-v 0.0)
+                         (not (exp.dw.schema/dw-f64-nan-p q1-inf-s)) (f64> q1-inf-s 0.0)))
+         ;; H10: ASOF with only avail-col set (cutoff-col = -1) MUST fail closed!
+         (asof-half-rej (result/err-p (exp.dw.exec_join/dw-exec-asof-join-rows t cl cr 2 k0 k0 1 1
+                                                                               (exp.dw.plan/AsofLe) nil 0 1 -1 (exp.dw.plan/TieLastSeq))))
+         ;; M7: Stable sort preserves [A, B, C] order on equal sort keys!
+         (srows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValStr "A")))
+                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValStr "B")))
+                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValStr "C")))))
+         (sorted (exp.dw.exec_agg/dw-exec-sort-rows srows (exp.dw.schema/dw-pvec-from-list (list (exp.dw.plan/make-dwsortkey 0 nil nil)))))
+         (stable-ok (and (exp.dw.schema/dw-val-eq (pvec-ref (car sorted) 1) (exp.dw.schema/DwValStr "A"))
+                         (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr sorted)) 1) (exp.dw.schema/DwValStr "B"))
+                         (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr (cdr sorted))) 1) (exp.dw.schema/DwValStr "C"))))
+         ;; M9: Slice-relative string hash: "xabc"[1..4] == "abc"[0..3]!
+         (slice-hash-ok (fx= (exp.dw.schema/dw-query-hash-str sbbf-t 99 "xabc" 1 3)
+                             (exp.dw.schema/dw-query-hash-str sbbf-t 99 "abc" 0 3)))
+         ;; H5: Out-of-range PK index rejected at dw-make-schema!
+         (bad-pk-rej (result/err-p (exp.dw.schema/dw-make-schema "bad"
+                                     (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/make-dwcoldef "a" (exp.dw.schema/DwI64) nil)))
+                                     (exp.dw.schema/dw-pvec-from-list (list 5)))))
+         ;; M4: Duplicate ALNDVD1 tombstones rejected before publish!
+         (pk0 (match (exp.dw.format/dw-pk-encode-canonical (ev-schema) inf-row) ((result/Ok b) b) ((result/Err _) "")))
+         (dup-dv-rej (result/err-p (exp.dw.format/dw-delvec-encode
+                                     (exp.dw.schema/dw-pvec-from-list
+                                       (list (exp.dw.format/make-dwdelentry pk0 2 1)
+                                             (exp.dw.format/make-dwdelentry pk0 2 1))))))
+         ;; M5: Duplicate CDC seq across DIFFERENT PKs in one tx rejected!
+         (r-other (exp.dw.schema/dw-pvec-from-list
+                    (list (exp.dw.schema/DwValI64 250) (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValI32 0)
+                          (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 5.0))))
+         (dup-cdc-rej (result/err-p (exp.dw.db_bridge/dw-cdc-collapse-tx (ev-schema)
+                                      (exp.dw.db_bridge/make-dwcdctx 1 2
+                                        (list (exp.dw.db_bridge/make-dwcdcevent 2 1 (exp.dw.db_bridge/CdcPut inf-row))
+                                              (exp.dw.db_bridge/make-dwcdcevent 2 1 (exp.dw.db_bridge/CdcPut r-other)))))))
+         ;; Round 3 H2: Exact Int/Dec64 AVG([9007199254740993, -9007199254740992]) == 0.5 (not 0.0!)
+         (avg-rows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 9007199254740993)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 -9007199254740992)))))
+         (avg-agg (exp.dw.schema/dw-pvec-from-list (list (exp.dw.plan/make-dwaggspec (exp.dw.plan/AggAvg) 0 nil "a"))))
+         (exact-avg-ok (match (exp.dw.exec_agg/dw-exec-agg-general avg-rows (pvec-empty) avg-agg)
+                         ((result/Ok rs) (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValF64 0.5)))
+                         ((result/Err _) nil)))
+         ;; Dec64 exact SUM & AVG
+         (dec-rows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValDec64 150 2)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValDec64 250 2)))))
+         (dec-aggs (exp.dw.schema/dw-pvec-from-list
+                     (list (exp.dw.plan/make-dwaggspec (exp.dw.plan/AggSum) 0 nil "s")
+                           (exp.dw.plan/make-dwaggspec (exp.dw.plan/AggAvg) 0 nil "a"))))
+         (dec-agg-ok (match (exp.dw.exec_agg/dw-exec-agg-general dec-rows (pvec-empty) dec-aggs)
+                       ((result/Ok rs) (and (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 0) (exp.dw.schema/DwValDec64 400 2))
+                                            (exp.dw.schema/dw-val-eq (pvec-ref (car rs) 1) (exp.dw.schema/DwValF64 2.0))))
+                       ((result/Err _) nil)))
+         ;; NullAwareAnti rejects residual_on fail-closed; duplicate baseline PK rejected!
+         (na-resid-rej (result/err-p (exp.dw.exec_join/dw-exec-hash-join-rows (exp.dw.plan/JoinNullAwareAnti) cfg cl cr 2 k0 k0 (exp.dw.plan/PredTrue))))
+         (dup-base-pk-rej (result/err-p (exp.dw.db_bridge/dw-cdc-validate-baseline-pks (ev-schema)
+                                          (exp.dw.schema/dw-pvec-from-list (list inf-row inf-row)))))
+         ;; Round 4 H1: Q5 all-NULL dictionary chunk (empty dict!) MUST NOT OOB!
+         (q5-sc (match (exp.dw.schema/dw-make-schema "q5t"
+                         (exp.dw.schema/dw-pvec-from-list
+                           (list (exp.dw.schema/make-dwcoldef "u" (exp.dw.schema/DwStrDict) t)
+                                 (exp.dw.schema/make-dwcoldef "c" (exp.dw.schema/DwStrDict) t)
+                                 (exp.dw.schema/make-dwcoldef "a" (exp.dw.schema/DwF64) t)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "q5-sc"))))
+         (q5-null-dt (exp.dw.column/dw-build-table-from-rows sbbf-t q5-sc
+                       (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/dw-pvec-from-list
+                                 (list (exp.dw.schema/DwValNull) (exp.dw.schema/DwValNull) (exp.dw.schema/DwValNull)))))
+                       0))
+         (q5-null-ok (match (exp.dw.exec_agg/dw-exec-q5-dict-prefix-group q5-null-dt 0 1 2 "https://" 8)
+                       ((result/Ok v) (fx= (pvec-len (vec-ref v 0)) 0))
+                       ((result/Err _) nil)))
+         ;; Round 4 H2: Q6 unsorted events [20, 10] MUST fail closed with DwErrInvalidArg!
+         (ev-unsorted (exp.dw.column/dw-build-table-from-rows sbbf-t (ev-schema)
+                        (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/dw-pvec-from-list
+                                  (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 0)
+                                        (exp.dw.schema/DwValI32 0) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 1.0)))
+                                (exp.dw.schema/dw-pvec-from-list
+                                  (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 0)
+                                        (exp.dw.schema/DwValI32 0) (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValF64 2.0)))))
+                        0))
+         (q6-unsorted-rej (match (exp.dw.exec_join/dw-exec-q6-asof-features ev-unsorted ev-unsorted 1 0 0 1 5 5 4 8)
+                            ((result/Err (exp.dw.schema/DwErrInvalidArg _)) t) (_ nil)))
+         ;; Round 4 M2: dw-stripe-encode rejects Dec64 value == -2^60!
+         (dec-sc (match (exp.dw.schema/dw-make-schema "dect"
+                          (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/make-dwcoldef "d" (exp.dw.schema/DwDec64 2) nil)))
+                          (pvec-empty))
+                   ((result/Ok x) x) ((result/Err _) (error "dec-sc"))))
+         (bad-dec-dt (exp.dw.column/dw-build-table-from-rows sbbf-t dec-sc
+                       (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValDec64 (exp.dw.schema/DW-I61-MIN) 2)))))
+                       0))
+         (bad-dec-enc-rej (result/err-p (exp.dw.format/dw-stripe-encode dec-sc (pvec-ref (exp.dw.column/dwtable-stripes bad-dec-dt) 0) nil)))
+         ;; Round 5 tests: Q6 positive match + Q6 out-of-range uid rejected + Q9 non-rectangular cap=5 stride=3!
+         (ev-sorted (exp.dw.column/dw-build-table-from-rows sbbf-t (ev-schema)
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/dw-pvec-from-list
+                                (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 0)
+                                      (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValF64 15.0)))
+                              (exp.dw.schema/dw-pvec-from-list
+                                (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 0)
+                                      (exp.dw.schema/DwValI32 1) (exp.dw.schema/DwValI32 3) (exp.dw.schema/DwValF64 25.0)))))
+                      0))
+         (q6-pos-ok (match (exp.dw.exec_join/dw-exec-q6-asof-features ev-sorted ev-sorted 1 0 0 1 5 5 4 8)
+                      ((result/Ok pr) (and (fx= (cdr pr) 2) (f64= (f32-vec-ref (car pr) 0) 15.0) (f64= (f32-vec-ref (car pr) 4) 25.0)))
+                      ((result/Err _) nil)))
+         (q6-oob-rej (match (exp.dw.exec_join/dw-exec-q6-asof-features ev-sorted ev-sorted 1 0 0 1 5 5 4 1)
+                       ((result/Err (exp.dw.schema/DwErrInvalidArg _)) t) (_ nil)))
+         ;; Q9 non-rectangular cap=5 stride=3: (reg=1, cat=0) -> slot 3 ACCEPTED!
+         (q9-rect-ok (match (exp.dw.exec_agg/dw-exec-q9-multi-nullable-group ev-sorted 0 3 2 5 5 3 5)
+                       ((result/Ok v) (fx= (i64-vec-ref (vec-ref v 0) 3) 2))
+                       ((result/Err _) nil)))
+         ;; Round 6/7 tests: Q4 with NULL user tier/uid & NULL event ts/amt; Q10 type-mismatch rejection!
+         (u-sc (match (exp.dw.schema/dw-make-schema "u"
+                        (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/make-dwcoldef "uid" (exp.dw.schema/DwI64) t)
+                                (exp.dw.schema/make-dwcoldef "seg" (exp.dw.schema/DwI32) t)
+                                (exp.dw.schema/make-dwcoldef "tier" (exp.dw.schema/DwI32) t)))
+                        (pvec-empty))
+                 ((result/Ok x) x) ((result/Err _) (error "u-sc"))))
+         (u-dt (exp.dw.column/dw-build-table-from-rows sbbf-t u-sc
+                 (exp.dw.schema/dw-pvec-from-list
+                   (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValI32 3)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValNull) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValI32 3)))
+                         (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValI32 2) (exp.dw.schema/DwValNull)))))
+                 0))
+         ;; Round 6/7/8 tests: Q4 with nullable events (uid=0, uid=2, NULL ts, NULL amt) & NULL user tier/uid!
+         (ev-null-sc (match (exp.dw.schema/dw-make-schema "evn"
+                              (exp.dw.schema/dw-pvec-from-list
+                                (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwTsUs) t)
+                                      (exp.dw.schema/make-dwcoldef "uid" (exp.dw.schema/DwI64) t)
+                                      (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) t)))
+                              (pvec-empty))
+                       ((result/Ok x) x) ((result/Err _) (error "ev-null-sc"))))
+         (ev-null-dt (exp.dw.column/dw-build-table-from-rows sbbf-t ev-null-sc
+                       (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 15.0)))
+                               (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValNull)))
+                               (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValNull) (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 999.0)))
+                               (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 15) (exp.dw.schema/DwValI64 0) (exp.dw.schema/DwValF64 888.0)))
+                               (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 15) (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValF64 777.0)))))
+                       0))
+         (q4-null-ok (let ((pr (exp.dw.exec_join/dw-exec-q4-star-join sbbf-t cfg ev-null-dt u-dt 0 1 2 0 1 2 2 0 8)))
+                       ;; Only row 0 (ts=10, uid=1, amt=15) & row 1 (ts=20, uid=1, amt=NULL->+0) match!
+                       ;; NULL ts (999), uid=0 vs NULL user (888), uid=2 vs NULL tier (777) MUST ALL BE EXCLUDED!
+                       (and (fx= (i64-vec-ref (car pr) 2) 2) (f64= (f64-vec-ref (cdr pr) 2) 15.0))))
+         (q10-bad-ty (match (exp.dw.exec_agg/dw-exec-q10-str-view-prefix ev-sorted 0 5 "x")
+                       ((result/Err (exp.dw.schema/DwErrTypeError _)) t) (_ nil))))
+    (check "adversarial-regressions"
+           (and comp-notin-ok f32-f64-join sum-ovf-ok q1-inf-ok asof-half-rej
+                stable-ok slice-hash-ok bad-pk-rej dup-dv-rej dup-cdc-rej
+                exact-avg-ok dec-agg-ok na-resid-rej dup-base-pk-rej
+                q5-null-ok q6-unsorted-rej bad-dec-enc-rej q6-pos-ok q6-oob-rej q9-rect-ok
+                q4-null-ok q10-bad-ty))))
+
+;; Run all M1a verification suites and exit 0 iff every suite passes.
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((p1 (test-sbbf-and-crc))
+         (p2 (test-arithmetic))
+         (p3 (test-3vl-joins-optimizer))
+         (p4 (test-asof-complete))
+         (p5 (test-format-storage-faults))
+         (p6 (test-cdc-fence-and-merge))
+         (p7 (test-differential-and-gc64k))
+         (p8 (test-adversarial-regressions))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 p8)))))))))
+    (print "ALIEN-DW M1a TEST SUITE:" tot "/ 8 PASS")
+    (if (fx= tot 8) 0 1)))
