@@ -243170,15 +243170,20 @@ zE U2 ^ !zE0 #AA
     ((xa-dw-prefix-p lbl "xfn:") (substring lbl 4 (string-length lbl)))
     (t nil)))
 
-;; Source owner of a user name for line lookup: a lambda's owner, a trait specialization's (`<fn>__xat_<type>`,
-;; `<fn>__xat__chk`) generic function, else the name itself.
+;; `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
+;; `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+(def xa-dw-strip-lam (name i best)
+  (let ((d (string-find name ".lambda" i)))
+    (if (fx< d 0)
+      (if (and (fx> best 0) (xa-dw-digits name (fx+ best 7))) (substring name 0 best) name)
+      (xa-dw-strip-lam name (fx+ d 1) d))))
+
+;; Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
+;; specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) its generic function; a `.lambda` inside a real name stays.
 (def xa-dw-line-key (name)
-  (let ((d (string-find name ".lambda" 0))
-        (x (string-find name "__xat_" 0)))
-    (cond
-      ((fx> d 0) (xa-dw-line-key (substring name 0 d)))
-      ((fx> x 0) (substring name 0 x))
-      (t name))))
+  (let* ((base (xa-dw-strip-lam name 0 -1))
+         (x (string-find base "__xat_" 0)))
+    (if (fx> x 0) (substring base 0 x) base)))
 
 ;; CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
 ;; the trampoline continuation labels entered inside an established rbp frame, else 0.
@@ -243240,7 +243245,7 @@ zE U2 ^ !zE0 #AA
 ;; `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
 ;; its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 ;; `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
-;; The exact name goes first, so a function really named `f.lambdas` is not lined as `f`.
+;; The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
 (def xa-dw-user-fl (uname ctx)
   (let* ((key (xa-dw-line-key uname))
          (ufl (xa-dw-get2 (at ctx 3) uname key))
@@ -243391,7 +243396,8 @@ zE U2 ^ !zE0 #AA
            (reverse acc)
            (xa-dw-rt-entries s (fx+ e 1) n (cons (cons (substring s q e) j) acc))))))))
 
-;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (first definition wins).
+;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
+;; replaces an earlier one, as `xa-dw-lines-map` adds them).
 (def xa-dw-scan-rt-source (s file m)
   (let* ((ents (xa-dw-rt-entries s 0 (string-length s) nil))
          (offs (xa-dw-ents-offs ents nil))
