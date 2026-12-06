@@ -5,7 +5,6 @@
     ("lib/acr_http.aln" 2944)
     ("lib/acr_quic.aln" 2830)
     ("lib/exp/ml/exec_rt.aln" 3221)
-    ("lib/exp/sql.aln" 4528)
     ("src/xa_acr_reactor.aln" 6764)
     ("src/xa_air_lower.aln" 15332)
     ("src/xa_comp_mac.aln" 12596)
