@@ -135,4 +135,4 @@
          (tot (+ f1 (+ f2 (+ f3 f4)))))
     (if (= tot 0)
       (progn (print "[PASS] test_mobile_mvc: all AlienMVC mobile seams verified (Changeset, permit, BeforeOutcome, routes, defmobile-view)") 0)
-      (progn (print-err (cat "[FAIL] test_mobile_mvc: " (str tot) " failure(s)")) 1))))
+      (error (cat "[FAIL] test_mobile_mvc: " (str tot) " failure(s)")))))
