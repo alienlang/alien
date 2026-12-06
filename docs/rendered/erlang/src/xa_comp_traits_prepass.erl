@@ -2435,6 +2435,8 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-alloc-buf") orelse
                     (Nm =:= "ffi-free-buf") orelse
                     (Nm =:= "ffi-read-u8") orelse
+                    (Nm =:= "ffi-state-get") orelse
+                    (Nm =:= "ffi-state-set") orelse
                     (Nm =:= "ffi-secret-alloc") orelse
                     (Nm =:= "ffi-zeroize!") orelse
                     (Nm =:= "ffi-write-u8") orelse

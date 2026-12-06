@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 29 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 30 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -4833,6 +4833,93 @@ def xa_air_rt_pal_ffi_fd_buffers():
         ]
     ]
 
+# GC-rooted single-instance FFI state cell (rt_ffi_state_root in rt_static_roots_start..end).
+# local
+def xa_air_rt_pal_ffi_state():
+    return [
+        [
+            sym("routine"),
+            "rt_ffi_state_get",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("tc-load"), sym("non-main")], 0],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_state_thread"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [
+                sym("ret"),
+                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_state_set",
+            [[sym("v"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("tc-load"), sym("non-main")], 0],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_state_thread"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [
+                sym("let"),
+                [[sym("depth"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+                [
+                    sym("if"),
+                    [sym(">"), sym("depth"), 0],
+                    [
+                        sym("let"),
+                        [
+                            [sym("arr"), sym("i64"), [sym("+"), [sym("tc-load"), sym("base")], 63424]],
+                            [sym("i"), sym("i64"), 0]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("i"), sym("depth")],
+                            [
+                                sym("let"),
+                                [[sym("ent"), sym("i64"), [sym("+"), sym("arr"), [sym("shl"), sym("i"), 5]]]],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), sym("ent")],
+                                    16,
+                                    [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16], 1]
+                                ]
+                            ],
+                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0, sym("v")],
+            [sym("ret"), sym("v")]
+        ]
+    ]
+
 # Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 # reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 # Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
@@ -4841,21 +4928,22 @@ def xa_air_rt_pal_ffi_fd_buffers():
 # and the scalar marshalers only compute, compare or convert integers and floats.
 def xa_air_rt_pal_ffi_routines():
     __th_1 = xa_air_rt_pal_ffi_fd_buffers()
-    __th_2 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), __th_1)
-    __th_3 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), __th_2)
-    __th_4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), __th_3)
-    __th_5 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), __th_4)
-    __th_6 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), __th_5)
-    __th_7 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), __th_6)
-    __th_8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), __th_7)
-    __th_9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), __th_8)
-    __th_10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), __th_9)
-    __th_11 = xa_append_fast(xa_air_rt_pal_ffi_i32_and_fx_scalars(), __th_10)
-    __th_12 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_11)
-    __th_13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_12)
-    __th_14 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_13)
-    __th_15 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_14)
-    return xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_15)
+    __th_2 = xa_append_fast(xa_air_rt_pal_ffi_state(), __th_1)
+    __th_3 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), __th_2)
+    __th_4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), __th_3)
+    __th_5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), __th_4)
+    __th_6 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), __th_5)
+    __th_7 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), __th_6)
+    __th_8 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), __th_7)
+    __th_9 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), __th_8)
+    __th_10 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), __th_9)
+    __th_11 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), __th_10)
+    __th_12 = xa_append_fast(xa_air_rt_pal_ffi_i32_and_fx_scalars(), __th_11)
+    __th_13 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), __th_12)
+    __th_14 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), __th_13)
+    __th_15 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), __th_14)
+    __th_16 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), __th_15)
+    return xa_append_fast(xa_air_rt_pal_ffi_scalars(), __th_16)
 
 # Scan the remaining JSON string with bounded word loads, then copy only after validation.
 # local
