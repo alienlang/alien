@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 14 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_bytes_routines/0]).
 
@@ -3178,6 +3178,145 @@ xa_air_rt_w1d_bytes_part_13() ->
         ]
     ].
 
+%% Checked overlapping byte-buffer append. Geometric copies always use disjoint initialized ranges.
+% local
+xa_air_rt_w1d_bytes_backref() ->
+    [
+        [
+            routine,
+            "rt_w1d_strbuf_backref_commit",
+            [[out, val], [dist, i64], [count, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [p, ptr, ['i64->ptr', ['val->i64', out]]],
+                    [dst, ptr, ['ptr+', p, ['+', n, 19]]],
+                    [src, ptr, ['ptr+', dst, ['-', 0, dist]]]
+                ],
+                [
+                    'if',
+                    ['==', dist, 1],
+                    [memset, dst, [load, i8, src, 0], count],
+                    [
+                        'let',
+                        [[made, i64, ['if', ['<', count, dist], count, dist]]],
+                        [
+                            'if',
+                            ['>=', made, 16],
+                            [memcpy, dst, src, made],
+                            [
+                                'if',
+                                ['>=', made, 8],
+                                [
+                                    progn,
+                                    [store, i64, dst, 0, [load, i64, src, 0]],
+                                    [store, i64, dst, ['-', made, 8], [load, i64, src, ['-', made, 8]]]
+                                ],
+                                [
+                                    'if',
+                                    ['>=', made, 4],
+                                    [
+                                        progn,
+                                        [store, i32, dst, 0, [load, i32, src, 0]],
+                                        [store, i32, dst, ['-', made, 4], [load, i32, src, ['-', made, 4]]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['>=', made, 2],
+                                        [
+                                            progn,
+                                            [store, i16, dst, 0, [load, i16, src, 0]],
+                                            [store, i8, dst, ['-', made, 1], [load, i8, src, ['-', made, 1]]]
+                                        ],
+                                        [store, i8, dst, 0, [load, i8, src, 0]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            while,
+                            ['<', made, count],
+                            [
+                                'let*',
+                                [[left, i64, ['-', count, made]], [take, i64, ['if', ['<', left, made], left, made]]],
+                                [memcpy, ['ptr+', dst, made], dst, take],
+                                ['set!', made, ['+', made, take]]
+                            ]
+                        ]
+                    ]
+                ],
+                [store, i64, p, 3, ['+', n, count]],
+                [ret, out]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_push_backref",
+            [[sb, val], [distance, val], [length, val], [unique, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[w, i64, ['val->i64', sb]], [d, i64, ['val->i64', distance]], [k, i64, ['val->i64', length]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_strbuf_err", sb]],
+                [
+                    'let',
+                    [[p, ptr, ['i64->ptr', w]]],
+                    ['if', ['!=', ['and', [load, i64, p, -5], 248], 208], [tailcall, "rt_w1d_strbuf_err", sb]],
+                    [
+                        'let',
+                        [[dist, i64, [sar, d, 3]], [count, i64, [sar, k, 3]], [n, i64, [load, i64, p, 3]]],
+                        [
+                            'if',
+                            ['or', ['!=', ['and', ['or', d, k], 7], 0], ['<=', dist, 0], ['u>', dist, n], ['<', count, 0]],
+                            [tailcall, "rt_prim_oob_val"]
+                        ],
+                        ['if', ['==', count, 0], [ret, sb]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', unique, 0],
+                                ['!=', ['tc-load', sandbox], 2],
+                                ['u<=', ['+', n, count], [load, i64, p, 11]],
+                                ['!=', [call, "rt_w1d_strbuf_writable", sb], 0]
+                            ],
+                            [tailcall, "rt_w1d_strbuf_backref_commit", sb, dist, count, n]
+                        ],
+                        [
+                            'let-mv',
+                            [[out, val], [used, i64]],
+                            [call, "rt_w1d_strbuf_reserve", sb, count, unique],
+                            [tailcall, "rt_w1d_strbuf_backref_commit", out, dist, count, used]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_backref",
+            [[sb, val], [distance, val], [length, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_backref", sb, distance, length, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_backref",
+            [[sb, val], [distance, val], [length, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_backref", sb, distance, length, 1]
+        ]
+    ].
+
 %% Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,
 %% word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 xa_air_rt_w1d_bytes_routines() ->
@@ -3195,7 +3334,8 @@ xa_air_rt_w1d_bytes_routines() ->
             xa_air_rt_w1d_bytes_part_10(),
             xa_air_rt_w1d_bytes_part_11(),
             xa_air_rt_w1d_bytes_part_12(),
-            xa_air_rt_w1d_bytes_part_13()
+            xa_air_rt_w1d_bytes_part_13(),
+            xa_air_rt_w1d_bytes_backref()
         ]
     ).
 

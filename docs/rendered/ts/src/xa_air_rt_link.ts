@@ -160,6 +160,7 @@ export function xaAirRtFullDataFormsPal(pal: unknown): unknown {
       xaAirRtW1dData(),
       xaAirRtW1sData(),
       xaAirRtW1fData(),
+      xaAirRtW1uData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       pal
@@ -177,6 +178,7 @@ export function xaAirRtFullMergedForms(): unknown {
     xaAirRtW1dRoutines(),
     xaAirRtW1sRoutines(),
     xaAirRtW1fRoutines(),
+    xaAirRtW1uRoutines(),
     xaAirRtW2sRoutines(),
     xaAirRtW2pRoutines(),
     xaAirRtPalRoutines()
@@ -210,6 +212,7 @@ export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
       xaAirRtW1dData(),
       xaAirRtW1sData(),
       xaAirRtW1fData(),
+      xaAirRtW1uData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       xaAirRtPalData(),
@@ -221,6 +224,7 @@ export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
       xaAirRtW1dRoutines(),
       xaAirRtW1sRoutines(),
       xaAirRtW1fRoutines(),
+      xaAirRtW1uRoutines(),
       xaAirRtW2sRoutines(),
       xaAirRtW2pRoutines(),
       xaAirRtPalRoutines(),
@@ -454,6 +458,7 @@ export function xaAirRtBcloTable(): unknown {
     ["strbuf_push_str", 2n],
     ["strbuf_push_i64", 2n],
     ["strbuf_push_slice", 4n],
+    ["strbuf_push_backref", 3n],
     ["bytes_i64_at", 2n],
     ["slice", 3n],
     ["slicep", 1n],
@@ -556,6 +561,8 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_skip_json_ws", 3n, "rt_ffi_skip_json_ws"],
     ["ffi_span_eq", 3n, "rt_ffi_span_eq"],
     ["ffi_copy_at", 5n, "rt_ffi_copy_at"],
+    ["ffi_scan_copy_json_str", 6n, "rt_ffi_scan_copy_json_str"],
+    ["ffi_parse_i64_to", 5n, "rt_ffi_parse_i64_to"],
     ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
     ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
     ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],
@@ -583,7 +590,17 @@ export function xaAirRtBcloTable(): unknown {
     ["fd_fdatasync", 1n],
     ["fd_ftruncate", 2n],
     ["fd_fsync_dir", 1n],
-    ["fd_flock", 2n]
+    ["fd_flock", 2n],
+    ["fd_mmap_ro", 3n],
+    ["fd_munmap", 1n],
+    ["fd_mmap_len", 1n],
+    ["fd_mmap_read_u8", 3n],
+    ["fd_mmap_read_i64", 2n],
+    ["fd_mmap_read_i64_vec", 3n],
+    ["fd_mmap_read_f64_vec", 3n],
+    ["uring_probe", 0n],
+    ["uring_batch_pwrite_sync", 4n],
+    ["uring_batch_pread_u8", 3n]
   ], m2);
   return m3;
 }
@@ -1931,7 +1948,8 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_rl_stdin_poison",
     "rt_proc_tab",
     "rt_has_avx2_fma",
-    "rt_has_sha_ni"
+    "rt_has_sha_ni",
+    "rt_mmap_tab"
   ];
   const all = xaAppendFast(
     xaAirRtJitFilterKeys(mapKeys(lmap), null),

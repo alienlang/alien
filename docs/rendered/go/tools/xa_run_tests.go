@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 89 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 89 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -1600,7 +1600,7 @@ func xrtFilterHave(names XrtStrList, have XrtStrSet, wantPresent bool, acc XrtSt
 // !caps: !fs-ro
 func xrtStage0MapCheck(repoRoot string) XrtCmdRes {
 	vmPath := sh.pathJoin(repoRoot, "tools/bootstrap/stage0_vm.c")
-	stPath := sh.pathJoin(repoRoot, "tools/xa_self_test.aln")
+	stPath := sh.pathJoin(repoRoot, "tools/self_test/xa_st_core.aln")
 	if (!alTruthy(sh.fileP(vmPath))) {
 		return []any{1, "", alCat("missing ", vmPath, "\n")}
 	} else if (!alTruthy(sh.fileP(stPath))) {
@@ -1726,6 +1726,7 @@ func xrtCompilerModules() any {
 		"src/xa_air_rt_w1_sys_gc_b.aln",
 		"src/xa_air_rt_w1_sys_io.aln",
 		"src/xa_air_rt_w1_fd.aln",
+		"src/xa_air_rt_w1_uring.aln",
 		"src/xa_air_rt_w2_sb.aln",
 		"src/xa_air_rt_w2_sb_iso.aln",
 		"src/xa_air_rt_w2_par.aln",
@@ -1750,6 +1751,16 @@ func xrtCompilerModules() any {
 		"src/xa_air_ra_alloc.aln",
 		"src/xa_air_ra_emit.aln",
 		"src/xa_be_x64.aln",
+		"src/xa_be_x64_isel_a.aln",
+		"src/xa_be_x64_isel_b.aln",
+		"src/xa_be_x64_term.aln",
+		"src/xa_be_x64_peep.aln",
+		"src/xa_be_x64_opts_a.aln",
+		"src/xa_be_x64_opts_b.aln",
+		"src/xa_be_x64_api.aln",
+		"src/xa_be_x64_selftest_a.aln",
+		"src/xa_be_x64_selftest_b.aln",
+		"src/xa_be_x64_leaf.aln",
 		"src/xa_be_a64.aln",
 		"src/xa_be_a64_asm_a.aln",
 		"src/xa_be_a64_asm_b.aln",
@@ -1774,6 +1785,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_o2_fbip.aln",
 		"src/xa_comp_o2_noalloc.aln",
 		"src/xa_comp_caps.aln",
+		"src/xa_comp_effclaim.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_comp_modscope.aln",
 		"src/xa_acr_driver.aln",
@@ -2796,6 +2808,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_regex_perf_time.aln",
 		"tests/exp_deflate_test.aln",
 		"tests/exp_deflate_bomb_time.aln",
+		"tests/exp_zstd_test.aln",
+		"tests/exp_lz4_test.aln",
+		"tests/exp_compression_scale_test.aln",
+		"tests/exp_compression_mutations_test.aln",
 		"tests/exp_crypto_test.aln",
 		"tests/exp_crypto_mem_test.aln",
 		"tests/exp_webauth_test.aln",
@@ -2852,6 +2868,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_mime_scale_test.aln",
 		"tests/exp_cron_test.aln",
 		"tests/exp_cron_scale_test.aln",
+		"tests/exp_unicode_test.aln",
+		"tests/exp_unicode_scale_test.aln",
+		"tests/exp_unicode_python_test.aln",
 	}
 	return append(
 		srcFs,
@@ -2866,6 +2885,31 @@ func xrtFmtCheckFiles(repoRoot any) any {
 			),
 		),
 	)
+}
+
+// Adds the experimental compression gates to the regular test wave.
+func xrtCompressionJobs(cfg any) any {
+	repo := alGet(cfg, "repo")
+	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
+	env := []any{alCons("PATH", alGet(cfg, "script-path"))}
+	return []any{
+		xrtCmdJob(
+			"exp-zstd-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"zstd"}),
+			env,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-lz4-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"lz4"}),
+			env,
+			wd,
+			nil,
+		),
+	}
 }
 
 // Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
@@ -3358,6 +3402,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			wd,
 			nil,
 		),
+		xrtCmdJob(
+			"exp-unicode-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"unicode"}),
+			envS,
+			wd,
+			nil,
+		),
 	}
 }
 
@@ -3583,7 +3635,7 @@ func xrtDoLinuxTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any 
 	if (testConfig == nil) {
 		return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
 	} else {
-		w1 := xrtWave1Jobs(cfg, irvLog)
+		w1 := append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg))
 		st1 := func() any { if (jobs > 1) { return xrtRunWave(st, jobs, w1) }; return xrtRunSerialList(st, w1) }()
 		st2 := func() any {
 			if (jobs >= 6) {

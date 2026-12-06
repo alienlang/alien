@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 MEDIUM-5 (Opus R16): a `tuple` argument is invariant, so `(TupBox i64)` may not widen either.
+(struct (TupBox A) (t (tuple A i64)))
+
+(def bad ((b (TupBox i64))) -> (TupBox (or i64 str)) b)
+
+(def main () -> i64 0)

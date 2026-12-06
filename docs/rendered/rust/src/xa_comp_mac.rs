@@ -1121,6 +1121,10 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
     } else if (name == "ffi-copy-at") {
         vec![5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
+    } else if (name == "ffi-scan-copy-json-str") {
+        vec![6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
+    } else if (name == "ffi-parse-i64-to") {
+        vec![5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
     } else if (name == "ffi-read-f64-vec") {
         vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     } else if (name == "ffi-read-f64-vec-into!") {
@@ -1223,6 +1227,20 @@ pub fn xa_builtin_info_fd(name: Val) -> Val {
         vec![1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
     } else if (name == "fd-flock") {
         vec![2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    } else if (name == "fd-mmap-ro") {
+        vec![3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"]
+    } else if (name == "fd-munmap") {
+        vec![1, "rt_b_fd_munmap", "rt_clo_fd_munmap"]
+    } else if (name == "fd-mmap-len") {
+        vec![1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"]
+    } else if (name == "fd-mmap-read-u8") {
+        vec![3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"]
+    } else if (name == "fd-mmap-read-i64") {
+        vec![2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"]
+    } else if (name == "fd-mmap-read-i64-vec") {
+        vec![3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
+    } else if (name == "fd-mmap-read-f64-vec") {
+        vec![3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
     } else {
         None
     }
@@ -1352,6 +1370,8 @@ pub fn xa_builtin_info_st(name: Val) -> Val {
         vec![2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
     } else if (name == "strbuf-push-slice!") {
         vec![4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    } else if (name == "strbuf-push-backref!") {
+        vec![3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"]
     } else if (name == "strbuf-push-i64!") {
         vec![2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
     } else if (name == "strbuf-to-str") {
@@ -1621,6 +1641,12 @@ pub fn xa_builtin_info_u(name: Val) -> Val {
         vec![3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"]
     } else if (name == "unix-close") {
         vec![1, "rt_b_unix_close", "rt_clo_unix_close"]
+    } else if (name == "uring-probe") {
+        vec![0, "rt_b_uring_probe", "rt_clo_uring_probe"]
+    } else if (name == "uring-batch-pwrite-sync") {
+        vec![4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
+    } else if (name == "uring-batch-pread-u8") {
+        vec![3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
     } else {
         xa_builtin_info_u8(name)
     }
@@ -3681,7 +3707,9 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         } else {
             0
         }
-    } else if ((argc == 5) && (hname == "ffi-copy-at")) {
+    } else if ((argc == 5) && al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to")))) {
+        1
+    } else if ((argc == 6) && (hname == "ffi-scan-copy-json-str")) {
         1
     } else {
         0

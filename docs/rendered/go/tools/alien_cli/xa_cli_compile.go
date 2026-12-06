@@ -752,7 +752,7 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
 	r2b := xacPushOptKv(r2a, "--emit-header", alGet(opts, "emit-header"))
 	r2c := xacPushOptKv(r2b, "--emit-modulemap", alGet(opts, "emit-modulemap"))
-	lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
+	lseF := func() any { if alTruthy(xacAnyA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
 	r2d := func() any { if (!(lseF == nil)) { return alCons(lseF, r2c) }; return r2c }()
 	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2d)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))

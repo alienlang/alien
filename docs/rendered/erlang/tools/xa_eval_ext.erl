@@ -28015,6 +28015,7 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         'strbuf-push-byte!' -> xae_b_strbuf_push_byte(ArgVals, Genv);
         'strbuf-push-str!' -> xae_b_strbuf_push_str(ArgVals, Genv);
         'strbuf-push-slice!' -> xae_b_strbuf_push_slice(ArgVals, Genv);
+        'strbuf-push-backref!' -> xae_b_strbuf_push_backref(ArgVals, Genv);
         'strbuf-push-i64!' -> xae_b_strbuf_push_i64(ArgVals, Genv);
         'strbuf-to-str' -> xae_b_strbuf_to_str(ArgVals, Genv);
         'strbuf-clear!' -> xae_b_strbuf_clear(ArgVals, Genv);
@@ -28120,7 +28121,7 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         0;
         'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
         (P == 0);
-        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-find-json-special'; AlCase_1 =:= 'ffi-skip-json-ws'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-span-eq'; AlCase_1 =:= 'ffi-copy-at'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
+        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-find-json-special'; AlCase_1 =:= 'ffi-skip-json-ws'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-span-eq'; AlCase_1 =:= 'ffi-copy-at'; AlCase_1 =:= 'ffi-scan-copy-json-str'; AlCase_1 =:= 'ffi-parse-i64-to'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         AlCase_2 when AlCase_2 =:= 'sys-fd-read-ptr'; AlCase_2 =:= 'sys-fd-read-exact-ptr'; AlCase_2 =:= 'sys-fd-write-ptr'; AlCase_2 =:= 'sys-fd-read-bytes'; AlCase_2 =:= 'sys-fd-write-bytes' -> xae_raise(("IO error: cannot execute raw-fd I/O builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
@@ -28321,7 +28322,7 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         'pmap-vec' -> xae_b_pmap_vec(ArgVals, Genv);
         pfold -> xae_b_pfold(ArgVals, Genv);
         force -> xae_b_force(ArgVals, Genv);
-        AlCase_1 when AlCase_1 =:= 'strbuf-new'; AlCase_1 =:= 'strbuf-len'; AlCase_1 =:= 'strbuf-push-byte!'; AlCase_1 =:= 'strbuf-push-str!'; AlCase_1 =:= 'strbuf-push-slice!'; AlCase_1 =:= 'strbuf-push-i64!'; AlCase_1 =:= 'strbuf-to-str'; AlCase_1 =:= 'strbuf-clear!' -> xae_dispatch_strbuf(Bname, ArgVals, Genv);
+        AlCase_1 when AlCase_1 =:= 'strbuf-new'; AlCase_1 =:= 'strbuf-len'; AlCase_1 =:= 'strbuf-push-byte!'; AlCase_1 =:= 'strbuf-push-str!'; AlCase_1 =:= 'strbuf-push-slice!'; AlCase_1 =:= 'strbuf-push-i64!'; AlCase_1 =:= 'strbuf-push-backref!'; AlCase_1 =:= 'strbuf-to-str'; AlCase_1 =:= 'strbuf-clear!' -> xae_dispatch_strbuf(Bname, ArgVals, Genv);
         AlCase_2 when AlCase_2 =:= 'read-file'; AlCase_2 =:= 'mmap-file'; AlCase_2 =:= 'write-file'; AlCase_2 =:= 'write-stdout'; AlCase_2 =:= 'append-file'; AlCase_2 =:= 'read-line'; AlCase_2 =:= 'bytes-write-file'; AlCase_2 =:= spawn; AlCase_2 =:= 'make-pid'; AlCase_2 =:= send; AlCase_2 =:= recv; AlCase_2 =:= 'recv-timeout'; AlCase_2 =:= monitor; AlCase_2 =:= 'node-listen'; AlCase_2 =:= 'node-connect'; AlCase_2 =:= 'sys-stat'; AlCase_2 =:= 'sys-lstat'; AlCase_2 =:= 'sys-readlink'; AlCase_2 =:= 'sys-getcwd'; AlCase_2 =:= 'sys-mkdir'; AlCase_2 =:= 'sys-rename'; AlCase_2 =:= 'sys-unlink'; AlCase_2 =:= 'sys-readdir'; AlCase_2 =:= 'sys-exec'; AlCase_2 =:= 'proc-spawn'; AlCase_2 =:= 'proc-write'; AlCase_2 =:= 'proc-read-line'; AlCase_2 =:= 'proc-wait'; AlCase_2 =:= f64; AlCase_2 =:= 'f64->int'; AlCase_2 =:= int; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= 'f64->str'; AlCase_2 =:= f64sqrt; AlCase_2 =:= 'f64-vec-from-list'; AlCase_2 =:= 'f64-vec-dot'; AlCase_2 =:= 'f64-vec-add'; AlCase_2 =:= 'f64-vec-mul'; AlCase_2 =:= 'f64-vec-scale'; AlCase_2 =:= 'f64-vec-axpy'; AlCase_2 =:= 'i64-vec-make'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-make'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-dot'; AlCase_2 =:= 'f32-vec-add'; AlCase_2 =:= 'f32-vec-scale'; AlCase_2 =:= 'i32-vec-make'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-make'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'bytes-byte'; AlCase_2 =:= 'bytes-u32'; AlCase_2 =:= 'bytes-u64'; AlCase_2 =:= 'bytes-concat'; AlCase_2 =:= 'bytes-patch-u32'; AlCase_2 =:= 'bytes-u32-at'; AlCase_2 =:= 'bytes-u64-at'; AlCase_2 =:= 'bytes-i64-at'; AlCase_2 =:= sha256; AlCase_2 =:= 'hmac-sha256' -> case (xae_genv_try_depth(Genv) > 0) of
             true -> xae_dispatch_leaf(Bname, ArgVals, Genv);
             false ->
@@ -28509,6 +28510,7 @@ xae_make_env_ex(IsChild) ->
             'strbuf-push-str!',
             'strbuf-push-slice!',
             'strbuf-push-i64!',
+            'strbuf-push-backref!',
             'strbuf-to-str',
             'strbuf-clear!',
             slice,
@@ -28623,6 +28625,8 @@ xae_make_env_ex(IsChild) ->
             'ffi-write-f64',
             'ffi-span-eq',
             'ffi-copy-at',
+            'ffi-scan-copy-json-str',
+            'ffi-parse-i64-to',
             'ffi-read-u8',
             'ffi-write-u8',
             'ffi-memcpy',
@@ -28728,6 +28732,8 @@ xae_make_pure_env() ->
             'ffi-write-f64',
             'ffi-span-eq',
             'ffi-copy-at',
+            'ffi-scan-copy-json-str',
+            'ffi-parse-i64-to',
             'ffi-read-u8',
             'ffi-write-u8',
             'ffi-memcpy',
@@ -35472,6 +35478,12 @@ al_toplevel() ->
     xae_def_b('xae-b-strbuf-push-i64', "strbuf-push-i64!", 'strbuf-push-i64!', [any, any]),
     xae_def_b('xae-b-strbuf-to-str', "strbuf-to-str", 'strbuf-to-str', [any]),
     xae_def_b('xae-b-strbuf-clear', "strbuf-clear!", 'strbuf-clear!', [any]),
+    xae_def_b(
+        'xae-b-strbuf-push-backref',
+        "strbuf-push-backref!",
+        'strbuf-push-backref!',
+        [any, any, any]
+    ),
     xae_def_b_cap('xae-b-write-file', "write-file", '!fs', 'write-file', [str, str]),
     xae_def_b_cap('xae-b-write-stdout', "write-stdout", '!io', 'write-stdout', [str]),
     xae_def_b_cap('xae-b-append-file', "append-file", '!fs', 'append-file', [str, str]),

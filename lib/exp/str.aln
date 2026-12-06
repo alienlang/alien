@@ -268,9 +268,10 @@
   (def- max-str-bytes () -> i64
     67108864)
 
-  ;; Raises the error bytes-concat raised for an oversized result before these builders wrote into one buffer.
+  ;; Raises the error bytes-concat raised for an oversized result before these builders wrote into one buffer: the
+  ;; runtime's exact text, trailing newline included, so xa-try callers see an identical message.
   (def- str-limit-error () -> str
-    (error "String length limit exceeded (limit 67108864 bytes)"))
+    (error "String length limit exceeded (limit 67108864 bytes)\n"))
 
   ;; Finds the next occurrence of old at or after pos, with a byte scan for a one-byte needle (old-byte >= 0).
   (def- find-old ((s str) (pos i64) (old str) (old-byte i64)) -> i64

@@ -15612,6 +15612,8 @@ xaeDefB(xaeBStrbufToStr, "strbuf-to-str", strbufToStr, any);
 
 xaeDefB(xaeBStrbufClear, "strbuf-clear!", strbufClearBang, any);
 
+xaeDefB(xaeBStrbufPushBackref, "strbuf-push-backref!", strbufPushBackrefBang, any, any, any);
+
 /** Delegate span validation and copy-on-write to the native shared append. */
 // local
 /** @param {readonly unknown[]} args @param {unknown} genv @returns {Strbuf} */
@@ -27645,6 +27647,10 @@ function xaeDispatchPure2(bname, argVals, genv) {
     {
       return xaeBStrbufPushSlice(argVals, genv);
     }
+    case sym("strbuf-push-backref!"):
+    {
+      return xaeBStrbufPushBackref(argVals, genv);
+    }
     case sym("strbuf-push-i64!"):
     {
       return xaeBStrbufPushI64(argVals, genv);
@@ -28076,6 +28082,8 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("ffi-memset"):
     case sym("ffi-span-eq"):
     case sym("ffi-copy-at"):
+    case sym("ffi-scan-copy-json-str"):
+    case sym("ffi-parse-i64-to"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -28682,6 +28690,7 @@ function xaeDispatchBuiltin(bname, argVals, genv) {
     case sym("strbuf-push-str!"):
     case sym("strbuf-push-slice!"):
     case sym("strbuf-push-i64!"):
+    case sym("strbuf-push-backref!"):
     case sym("strbuf-to-str"):
     case sym("strbuf-clear!"):
     {
@@ -28942,6 +28951,7 @@ function xaeMakeEnvEx(isChild) {
     sym("strbuf-push-str!"),
     sym("strbuf-push-slice!"),
     sym("strbuf-push-i64!"),
+    sym("strbuf-push-backref!"),
     sym("strbuf-to-str"),
     sym("strbuf-clear!"),
     sym("slice"),
@@ -29056,6 +29066,8 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
     sym("ffi-copy-at"),
+    sym("ffi-scan-copy-json-str"),
+    sym("ffi-parse-i64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -29161,6 +29173,8 @@ function xaeMakePureEnv() {
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
     sym("ffi-copy-at"),
+    sym("ffi-scan-copy-json-str"),
+    sym("ffi-parse-i64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),

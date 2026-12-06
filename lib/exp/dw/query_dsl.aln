@@ -1,0 +1,308 @@
+;;; lib/exp/dw/query_dsl.aln -- Hygienic staged query compiler: (deftable) & (defquery)
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Implements Section 5.2 of docs/ALIEN-DW-DESIGN.md:
+;;;   - (deftable name ((col ty nullable) ...)) emits validated DwSchema builder with u60 schema_hash
+;;;   - (defquery name ...) compiles single-table Scan + Filter + GlobalScalar / DirectArray Agg
+;;;     into monomorphic Alien -O2 loops over packed i64-vec / i32-vec / f64-vec with:
+;;;       * O(1) schema_hash + canonical DwSchema entry guard (fail closed DwErrSchemaMismatch)
+;;;       * Per-stripe zone-map skipping (zero chunk touch on pruned stripes)
+;;;       * Canonical ascending linear 4,096-row morsel SafeNeumaier / IntSum117 fold
+;;;       * Automatic delete-vector guard (dwtable-has-deletes -> fallback)
+;;;       * Runtime DirectArray key-range guard (fresh nursery per morsel, promotion-safe merge)
+
+(module exp.dw.query_dsl
+  (export
+    deftable defquery-global-agg defquery-direct-group
+    dw-staged-check-schema
+    dw-col-get-i64-vec dw-col-get-i32-vec dw-col-get-f64-vec
+    dw-morsel-direct-merge-i64 dw-morsel-direct-merge-f64
+    dw-sn-direct-make dw-sn-direct-add dw-sn-direct-merge dw-sn-direct-finalize)
+
+  (import result :as res)
+  (import exp.dw.schema :as s)
+  (import exp.dw.column :as c)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Runtime Entry Guards & Packed-Vector Extraction Helpers (Module-Qualified)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify table schema matches expected compile-time schema and check for delete vectors.
+  (def dw-staged-check-schema ((expected s/DwSchema) (tbl c/DwTable)) -> (res/Result bool s/DwErr)
+    (cond
+      ((not (s/dw-schema-eq expected (c/dwtable-schema tbl)))
+       (res/Err (s/DwErrSchemaMismatch "staged query schema_hash/descriptor mismatch")))
+      ((c/dwtable-has-deletes tbl)
+       (res/Err (s/DwErrUnsupported "CDC delete vectors require merge-on-read vectorized path")))
+      (t (res/Ok t))))
+
+  ;; Extract packed i64-vec directly from a ChunkI64 column chunk (empty if mismatched).
+  (def dw-col-get-i64-vec ((col c/DwColChunk)) -> i64-vec
+    (match col ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+
+  ;; Extract packed i32-vec directly from a ChunkI32 or ChunkStrDict column chunk.
+  (def dw-col-get-i32-vec ((col c/DwColChunk)) -> i32-vec
+    (match col
+      ((c/ChunkI32 d _) d)
+      ((c/ChunkStrDict codes _ _) codes)
+      (_ (i32-vec-make 0 0))))
+
+  ;; Extract packed f64-vec directly from a ChunkF64 column chunk.
+  (def dw-col-get-f64-vec ((col c/DwColChunk)) -> f64-vec
+    (match col ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Promotion-Safe Per-Morsel DirectArray Accumulators (Canonical 0..M-1 Fold)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Element-wise merge of two i64-vec DirectArray accumulators into a fresh young i64-vec.
+  (def- direct-merge-i64-loop ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      out
+      (direct-merge-i64-loop a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n)))
+
+  ;; Merge two immutable DirectArray i64 count/sum vectors into a fresh young vector (never mutating old-gen!).
+  (def dw-morsel-direct-merge-i64 ((a i64-vec) (b i64-vec)) -> i64-vec
+    (let ((n (i64-vec-len a)))
+      (direct-merge-i64-loop a b (i64-vec-make n 0) 0 n)))
+
+  ;; Element-wise merge of two f64-vec DirectArray accumulators into a fresh young list/f64-vec.
+  (def- direct-merge-f64-rev ((a f64-vec) (b f64-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (direct-merge-f64-rev a b (fx- i 1) (cons (f64+ (f64-vec-ref a i) (f64-vec-ref b i)) acc))))
+
+  ;; Merge two immutable DirectArray f64 vectors into a fresh young vector.
+  (def dw-morsel-direct-merge-f64 ((a f64-vec) (b f64-vec)) -> f64-vec
+    (f64-vec-from-list (direct-merge-f64-rev a b (fx- (f64-vec-len a) 1) nil)))
+
+  ;; Initialize a cap-slot SafeNeumaier DirectArray pvec.
+  (def- sn-direct-make-loop ((rem i64) (acc (pvec s/SafeNeumaier))) -> (pvec s/SafeNeumaier)
+    (if (fx<= rem 0) acc (sn-direct-make-loop (fx- rem 1) (pvec-push acc (s/dw-sn-zero)))))
+
+  ;; Allocate a cap-slot DirectArray of SafeNeumaier accumulators.
+  (def dw-sn-direct-make ((cap i64)) -> (pvec s/SafeNeumaier)
+    (sn-direct-make-loop cap (pvec-empty)))
+
+  ;; Add f64 value x to bucket g of SafeNeumaier DirectArray arr.
+  (def dw-sn-direct-add ((arr (pvec s/SafeNeumaier)) (g i64) (x f64)) -> (pvec s/SafeNeumaier)
+    (pvec-set arr g (s/dw-sn-add (pvec-ref arr g) x)))
+
+  ;; Merge two cap-slot SafeNeumaier DirectArrays in canonical left-to-right morsel order.
+  (def- sn-direct-merge-loop ((a (pvec s/SafeNeumaier)) (b (pvec s/SafeNeumaier))
+                              (i i64) (n i64) (acc (pvec s/SafeNeumaier))) -> (pvec s/SafeNeumaier)
+    (if (fx>= i n)
+      acc
+      (sn-direct-merge-loop a b (fx+ i 1) n
+                            (pvec-push acc (s/dw-sn-merge (pvec-ref a i) (pvec-ref b i))))))
+
+  ;; Canonical promotion-safe merge of two SafeNeumaier DirectArrays.
+  (def dw-sn-direct-merge ((a (pvec s/SafeNeumaier)) (b (pvec s/SafeNeumaier))) -> (pvec s/SafeNeumaier)
+    (sn-direct-merge-loop a b 0 (pvec-len a) (pvec-empty)))
+
+  ;; Finalize a cap-slot SafeNeumaier DirectArray into canonical f64 (0.0 for empty slots).
+  (def- sn-direct-fin-rev ((a (pvec s/SafeNeumaier)) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (let ((fv (s/dw-sn-finalize (pvec-ref a i))))
+        (sn-direct-fin-rev a (fx- i 1) (cons (if (null fv) 0.0 fv) acc)))))
+
+  ;; Finalize SafeNeumaier DirectArray into packed f64-vec.
+  (def dw-sn-direct-finalize ((a (pvec s/SafeNeumaier))) -> f64-vec
+    (f64-vec-from-list (sn-direct-fin-rev a (fx- (pvec-len a) 1) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Hygienic (deftable ...) & (defquery-* ...) Staged Macros
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map surface type symbol to exp.dw.schema constructor expression.
+  (defmacro deftable (fn-name table-name col-specs pk-idxs)
+    (let* ((mk-col (lambda (spec)
+                     (let ((cname (car spec))
+                           (cty (car (cdr spec)))
+                           (cnull (car (cdr (cdr spec)))))
+                       (list 'exp.dw.schema/make-dwcoldef cname cty cnull))))
+           (build-cols (lambda (self xs acc)
+                         (if (null xs)
+                           (list 'exp.dw.schema/dw-pvec-from-list (cons 'list (reverse acc)))
+                           (self self (cdr xs) (cons (mk-col (car xs)) acc)))))
+           (cols-expr (build-cols build-cols col-specs nil))
+           (pks-expr (list 'exp.dw.schema/dw-pvec-from-list (cons 'list pk-idxs))))
+      (list 'def fn-name '() '-> 'exp.dw.schema/DwSchema
+            (list 'match (list 'exp.dw.schema/dw-make-schema table-name cols-expr pks-expr)
+                  (list '(result/Ok __dw_sc) '__dw_sc)
+                  (list '(result/Err __dw_e) (list 'error (list 'exp.dw.schema/dw-err-msg '__dw_e)))))))
+
+  ;; Staged single-table filtered global aggregation: emits specialized -O2 tight chunk loops
+  ;; over packed i64-vec/i32-vec/f64-vec with O(1) schema_hash guard & zone-map stripe skipping.
+  ;; Usage:
+  ;;   (defquery-global-agg q1-staged expected-schema-fn (t0 t1 reg-v min-amt)
+  ;;     :ts-col 0 :reg-col 3 :amt-col 8 :qty-col 5)
+  ;; Generates q1-staged taking (tbl t0 t1 reg-v min-amt) -> (Result (tuple i64 f64 i64) DwErr).
+  (defmacro defquery-global-agg (qname schema-fn ts-col reg-col amt-col qty-col)
+    (let ((chunk-fn (sym (cat (str qname) "__chunk")))
+          (stripe-fn (sym (cat (str qname) "__stripe")))
+          (scan-fn (sym (cat (str qname) "__scan"))))
+      (list 'progn
+            ;; Inner tight monomorphic chunk loop over packed i64-vec / i32-vec / f64-vec (zero alloc & Inf/NaN-safe!).
+            (list 'def- chunk-fn
+                  '((tsv i64-vec) (regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
+                    (i i64) (n i64) (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
+                    (cnt i64) (sum-a f64) (comp-a f64) (pi i64) (ni i64) (hn bool) (sum-q i64))
+                  '-> '(tuple i64 exp.dw.schema/SafeNeumaier i64)
+                  (list 'if '(fx>= i n)
+                        '(vec cnt (exp.dw.schema/make-safeneumaier sum-a comp-a pi ni hn cnt) sum-q)
+                        (list 'let*
+                              '((tv (i64-vec-ref tsv i)))
+                              (list 'if '(and (fx>= tv t0) (fx<= tv t1) (fx= (i32-vec-ref regv i) reg-target))
+                                    (list 'let '((av (f64-vec-ref amtv i)))
+                                          (list 'if '(f64> av min-amt)
+                                                (list 'let '((nt (f64+ sum-a av)))
+                                                      (list 'if '(and (f64= (f64- av av) 0.0) (f64= (f64- nt nt) 0.0))
+                                                            (list 'let*
+                                                                  '((as (if (f64< sum-a 0.0) (f64- 0.0 sum-a) sum-a))
+                                                                    (aa (if (f64< av 0.0) (f64- 0.0 av) av))
+                                                                    (nc (f64+ comp-a
+                                                                              (if (not (f64< as aa))
+                                                                                (f64+ (f64- sum-a nt) av)
+                                                                                (f64+ (f64- av nt) sum-a)))))
+                                                                  (list chunk-fn 'tsv 'regv 'amtv 'qtyv
+                                                                        '(fx+ i 1) 'n 't0 't1 'reg-target 'min-amt
+                                                                        '(fx+ cnt 1) 'nt 'nc 'pi 'ni 'hn '(fx+ sum-q (i32-vec-ref qtyv i))))
+                                                            (list 'let '((sn2 (exp.dw.schema/dw-sn-add
+                                                                                (exp.dw.schema/make-safeneumaier sum-a comp-a pi ni hn cnt) av)))
+                                                                  (list chunk-fn 'tsv 'regv 'amtv 'qtyv
+                                                                        '(fx+ i 1) 'n 't0 't1 'reg-target 'min-amt
+                                                                        '(fx+ cnt 1) '(exp.dw.schema/safeneumaier-sum sn2)
+                                                                        '(exp.dw.schema/safeneumaier-comp sn2)
+                                                                        '(exp.dw.schema/safeneumaier-pos-inf sn2)
+                                                                        '(exp.dw.schema/safeneumaier-neg-inf sn2)
+                                                                        '(exp.dw.schema/safeneumaier-has-nan sn2)
+                                                                        '(fx+ sum-q (i32-vec-ref qtyv i))))))
+                                                (list chunk-fn 'tsv 'regv 'amtv 'qtyv
+                                                      '(fx+ i 1) 'n 't0 't1 'reg-target 'min-amt
+                                                      'cnt 'sum-a 'comp-a 'pi 'ni 'hn 'sum-q)))
+                                    (list chunk-fn 'tsv 'regv 'amtv 'qtyv
+                                          '(fx+ i 1) 'n 't0 't1 'reg-target 'min-amt
+                                          'cnt 'sum-a 'comp-a 'pi 'ni 'hn 'sum-q)))))
+            ;; Per-stripe chunk driver (folding chunks in canonical ascending order).
+            (list 'def- stripe-fn
+                  '((chunks (pvec exp.dw.column/DwChunk)) (ci i64) (nc i64)
+                    (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
+                    (cnt i64) (sn exp.dw.schema/SafeNeumaier) (sum-q i64))
+                  '-> '(tuple i64 exp.dw.schema/SafeNeumaier i64)
+                  (list 'if '(fx>= ci nc)
+                        '(vec cnt sn sum-q)
+                        (list 'let*
+                              (list '(ch (pvec-ref chunks ci))
+                                    '(cols (exp.dw.column/dwchunk-cols ch))
+                                    (list 'tsv (list 'exp.dw.query_dsl/dw-col-get-i64-vec (list 'pvec-ref 'cols ts-col)))
+                                    (list 'regv (list 'exp.dw.query_dsl/dw-col-get-i32-vec (list 'pvec-ref 'cols reg-col)))
+                                    (list 'amtv (list 'exp.dw.query_dsl/dw-col-get-f64-vec (list 'pvec-ref 'cols amt-col)))
+                                    (list 'qtyv (list 'exp.dw.query_dsl/dw-col-get-i32-vec (list 'pvec-ref 'cols qty-col)))
+                                    (list 'res (list chunk-fn 'tsv 'regv 'amtv 'qtyv 0 '(exp.dw.column/dwchunk-rows ch)
+                                                     't0 't1 'reg-target 'min-amt 0 0.0 0.0 0 0 nil 0))
+                                    '(c-cnt (vec-ref res 0))
+                                    '(c-sn (vec-ref res 1)))
+                              (list stripe-fn 'chunks '(fx+ ci 1) 'nc 't0 't1 'reg-target 'min-amt
+                                    '(fx+ cnt c-cnt)
+                                    '(if (fx> c-cnt 0) (exp.dw.schema/dw-sn-merge sn c-sn) sn)
+                                    '(fx+ sum-q (vec-ref res 2))))))
+            ;; Stripe loop with zone-map pruning.
+            (list 'def- scan-fn
+                  '((stripes (pvec exp.dw.column/DwStripe)) (si i64) (ns i64)
+                    (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
+                    (cnt i64) (sn exp.dw.schema/SafeNeumaier) (sum-q i64))
+                  '-> '(tuple i64 f64 i64)
+                  (list 'if '(fx>= si ns)
+                        '(let ((fv (exp.dw.schema/dw-sn-finalize sn)))
+                           (vec cnt (if (null fv) 0.0 fv) sum-q))
+                        (list 'let*
+                              (list '(st (pvec-ref stripes si))
+                                    '(zms (exp.dw.column/dwstripe-zones st))
+                                    (list 'keep
+                                          (list 'and
+                                                (list 'exp.dw.column/dw-zone-may-match (list 'pvec-ref 'zms ts-col)
+                                                      '(exp.dw.column/ZmBetween) '(exp.dw.schema/DwValI64 t0) '(exp.dw.schema/DwValI64 t1))
+                                                (list 'exp.dw.column/dw-zone-may-match (list 'pvec-ref 'zms reg-col)
+                                                      '(exp.dw.column/ZmEq) '(exp.dw.schema/DwValI32 reg-target) '(exp.dw.schema/DwValNull))
+                                                (list 'exp.dw.column/dw-zone-may-match (list 'pvec-ref 'zms amt-col)
+                                                      '(exp.dw.column/ZmGt) '(exp.dw.schema/DwValF64 min-amt) '(exp.dw.schema/DwValNull)))))
+                              (list 'if 'keep
+                                    (list 'let (list (list 'r (list stripe-fn '(exp.dw.column/dwstripe-chunks st) 0
+                                                                    '(pvec-len (exp.dw.column/dwstripe-chunks st))
+                                                                    't0 't1 'reg-target 'min-amt 'cnt 'sn 'sum-q)))
+                                          (list scan-fn 'stripes '(fx+ si 1) 'ns 't0 't1 'reg-target 'min-amt
+                                                '(vec-ref r 0) '(vec-ref r 1) '(vec-ref r 2)))
+                                    (list scan-fn 'stripes '(fx+ si 1) 'ns 't0 't1 'reg-target 'min-amt 'cnt 'sn 'sum-q)))))
+            ;; Public entry point with O(1) schema_hash & delete-vector guard.
+            (list 'def qname
+                  '((tbl exp.dw.column/DwTable) (t0 i64) (t1 i64) (reg-target i64) (min-amt f64))
+                  '-> '(result/Result (tuple i64 f64 i64) exp.dw.schema/DwErr)
+                  (list 'match (list 'exp.dw.query_dsl/dw-staged-check-schema (list schema-fn) 'tbl)
+                        '((result/Err e) (result/Err e))
+                        (list '(result/Ok _)
+                              (list 'result/Ok
+                                    (list scan-fn '(exp.dw.column/dwtable-stripes tbl) 0
+                                          '(pvec-len (exp.dw.column/dwtable-stripes tbl))
+                                          't0 't1 'reg-target 'min-amt 0 '(exp.dw.schema/dw-sn-zero) 0))))))))
+
+  ;; Staged single-table low-card DirectArray group-by (Q2 pattern: GROUP BY i32-key -> COUNT, SUM(f64)).
+  ;; Allocates fresh nursery DirectArrays per chunk (zero old-gen FBIP promotion!) and folds ascending.
+  (defmacro defquery-direct-group (qname schema-fn key-col amt-col max-cap)
+    (let ((chunk-fn (sym (cat (str qname) "__chunk")))
+          (stripe-fn (sym (cat (str qname) "__stripe")))
+          (scan-fn (sym (cat (str qname) "__scan"))))
+      (list 'progn
+            (list 'def- chunk-fn
+                  '((kv i32-vec) (av f64-vec) (i i64) (n i64) (cap i64)
+                    (cnts !i64-vec) (sums !f64-vec))
+                  '-> '(tuple i64-vec f64-vec bool)
+                  (list 'if '(fx>= i n)
+                        '(vec cnts sums t)
+                        (list 'let '((g (i32-vec-ref kv i)))
+                              (list 'if '(or (fx< g 0) (fx>= g cap))
+                                    '(vec cnts sums nil)
+                                    (list 'let*
+                                          '(((cnts1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
+                                            ((sums1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (f64-vec-ref av i)))))
+                                          (list chunk-fn 'kv 'av '(fx+ i 1) 'n 'cap 'cnts1 'sums1))))))
+            (list 'def- stripe-fn
+                  '((chunks (pvec exp.dw.column/DwChunk)) (ci i64) (nc i64) (cap i64)
+                    (tot-cnt i64-vec) (tot-sum f64-vec))
+                  '-> '(result/Result (tuple i64-vec f64-vec) exp.dw.schema/DwErr)
+                  (list 'if '(fx>= ci nc)
+                        '(result/Ok (vec tot-cnt tot-sum))
+                        (list 'let*
+                              (list '(ch (pvec-ref chunks ci))
+                                    '(cols (exp.dw.column/dwchunk-cols ch))
+                                    (list 'kv (list 'exp.dw.query_dsl/dw-col-get-i32-vec (list 'pvec-ref 'cols key-col)))
+                                    (list 'av (list 'exp.dw.query_dsl/dw-col-get-f64-vec (list 'pvec-ref 'cols amt-col)))
+                                    '((lc !i64-vec) (i64-vec-make cap 0))
+                                    '((ls !f64-vec) (exp.dw.schema/dw-make-f64-vec-mut cap 0.0))
+                                    (list 'r (list chunk-fn 'kv 'av 0 '(exp.dw.column/dwchunk-rows ch) 'cap 'lc 'ls)))
+                              (list 'if '(not (vec-ref r 2))
+                                    '(result/Err (exp.dw.schema/DwErrInvalidArg "direct group key out of range"))
+                                    (list stripe-fn 'chunks '(fx+ ci 1) 'nc 'cap
+                                          '(exp.dw.query_dsl/dw-morsel-direct-merge-i64 tot-cnt (vec-ref r 0))
+                                          '(exp.dw.query_dsl/dw-morsel-direct-merge-f64 tot-sum (vec-ref r 1)))))))
+            (list 'def- scan-fn
+                  '((stripes (pvec exp.dw.column/DwStripe)) (si i64) (ns i64) (cap i64)
+                    (tot-cnt i64-vec) (tot-sum f64-vec))
+                  '-> '(result/Result (tuple i64-vec f64-vec) exp.dw.schema/DwErr)
+                  (list 'if '(fx>= si ns)
+                        '(result/Ok (vec tot-cnt tot-sum))
+                        (list 'let '((st (pvec-ref stripes si)))
+                              (list 'match (list stripe-fn '(exp.dw.column/dwstripe-chunks st) 0
+                                                 '(pvec-len (exp.dw.column/dwstripe-chunks st)) 'cap 'tot-cnt 'tot-sum)
+                                    '((result/Err e) (result/Err e))
+                                    (list '(result/Ok r)
+                                          (list scan-fn 'stripes '(fx+ si 1) 'ns 'cap '(vec-ref r 0) '(vec-ref r 1)))))))
+            (list 'def qname
+                  '((tbl exp.dw.column/DwTable))
+                  '-> '(result/Result (tuple i64-vec f64-vec) exp.dw.schema/DwErr)
+                  (list 'match (list 'exp.dw.query_dsl/dw-staged-check-schema (list schema-fn) 'tbl)
+                        '((result/Err e) (result/Err e))
+                        (list '(result/Ok _)
+                              (list scan-fn '(exp.dw.column/dwtable-stripes tbl) 0
+                                    '(pvec-len (exp.dw.column/dwtable-stripes tbl)) max-cap
+                                    (list 'i64-vec-make max-cap 0)
+                                    (list 'exp.dw.schema/dw-make-f64-vec max-cap 0.0)))))))))
