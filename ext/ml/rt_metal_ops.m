@@ -116,6 +116,7 @@ struct RtMetalCtx {
     bool unified_memory;
     bool sg_available;
     bool sg_enabled;
+    uint32_t sdpa_split;     /* 0 = rt_metal_sdpa_auto_split, else forced 1 / 2 / 4 */
     uint64_t active_handles;
     uint64_t live_bytes;
     uint64_t pool_cached_bytes;
@@ -172,6 +173,7 @@ typedef struct {
     float scale;
     uint32_t causal;
     uint32_t Sk_cap;
+    uint32_t split;
 } RtMetalSdpaParams;
 
 typedef struct {
@@ -193,7 +195,7 @@ typedef struct {
 } RtMetalCopyParams;
 
 _Static_assert(sizeof(RtMetalCopyParams) == 64, "RtMetalCopyParams must match MSL CopyParams");
-_Static_assert(sizeof(RtMetalSdpaParams) == 36, "RtMetalSdpaParams must match MSL SdpaParams");
+_Static_assert(sizeof(RtMetalSdpaParams) == 40, "RtMetalSdpaParams must match MSL SdpaParams");
 
 static void rt_metal_set_err(RtMetalCtx *ctx, const char *msg) {
     if (!ctx) return;
@@ -791,8 +793,9 @@ RtMetalStatus rt_metal_q8_0_gemv(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, ui
         [enc setBuffer:RT_MTL_BORROW_BUF(ss->buf_cf) offset:0 atIndex:2];
         [enc setBuffer:RT_MTL_BORROW_BUF(sy->buf_cf) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
+        /* 4 simdgroups x 2 rows (ALIEN_QV_ROWS) = 8 output rows per 128-thread TG. */
         MTLSize tg = MTLSizeMake(128, 1, 1);
-        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 8u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -842,8 +845,9 @@ RtMetalStatus rt_metal_q4_g32_gemv(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, 
         [enc setBuffer:RT_MTL_BORROW_BUF(ss->buf_cf) offset:0 atIndex:2];
         [enc setBuffer:RT_MTL_BORROW_BUF(sy->buf_cf) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
+        /* 4 simdgroups x 2 rows (ALIEN_QV_ROWS) = 8 output rows per 128-thread TG. */
         MTLSize tg = MTLSizeMake(128, 1, 1);
-        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 8u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -1011,6 +1015,9 @@ RtMetalStatus rt_metal_sdpa_strided_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t 
     if (bh > (uint64_t)RT_METAL_MAX_DIM || !rt_metal_dims_ok(Sq, Sk, D)) {
         return RT_METAL_ERR_OVERFLOW;
     }
+    /* Query rows per (batch, kv head): (H / H_kv) * Sq, indexed by a 32-bit row counter. */
+    uint64_t nrows = (uint64_t)(H / H_kv) * (uint64_t)Sq;
+    if (nrows > (uint64_t)RT_METAL_MAX_DIM) return RT_METAL_ERR_OVERFLOW;
     if (sq->logical_bytes < q_bytes || so->logical_bytes < q_bytes ||
         sk->logical_bytes < kv_bytes || sv->logical_bytes < kv_bytes) {
         return RT_METAL_ERR_INVALID_ARG;
@@ -1027,15 +1034,18 @@ RtMetalStatus rt_metal_sdpa_strided_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t 
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!cmd || !enc) return RT_METAL_ERR_EXEC;
 
-        RtMetalSdpaParams p = { B, H, H_kv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk_cap };
+        uint32_t split = ctx->sdpa_split ? ctx->sdpa_split : rt_metal_sdpa_auto_split(nrows, bh_kv);
+        uint32_t rows_per_tg = 4u / split;
+        RtMetalSdpaParams p = { B, H, H_kv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk_cap, split };
         [enc setComputePipelineState:pso];
         [enc setBuffer:RT_MTL_BORROW_BUF(sq->buf_cf) offset:0 atIndex:0];
         [enc setBuffer:RT_MTL_BORROW_BUF(sk->buf_cf) offset:0 atIndex:1];
         [enc setBuffer:RT_MTL_BORROW_BUF(sv->buf_cf) offset:0 atIndex:2];
         [enc setBuffer:RT_MTL_BORROW_BUF(so->buf_cf) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
-        MTLSize tg = MTLSizeMake(32, 1, 1);
-        MTLSize grid = MTLSizeMake(Sq, (NSUInteger)bh, 1);
+        /* 4 simdgroups per TG: 4 / split query rows of one (batch, kv head), split simdgroups each. */
+        MTLSize tg = MTLSizeMake(128, 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((nrows - 1u) / rows_per_tg + 1u), (NSUInteger)bh_kv, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -1211,6 +1221,13 @@ RtMetalStatus rt_metal_set_simdgroup(RtMetalCtx *ctx, bool enable) {
 
 bool rt_metal_simdgroup_active(const RtMetalCtx *ctx) {
     return ctx ? ctx->sg_enabled : false;
+}
+
+RtMetalStatus rt_metal_set_sdpa_split(RtMetalCtx *ctx, uint32_t split) {
+    if (!ctx) return RT_METAL_ERR_INVALID_ARG;
+    if (split != 0u && split != 1u && split != 2u && split != 4u) return RT_METAL_ERR_INVALID_ARG;
+    ctx->sdpa_split = split;
+    return RT_METAL_OK;
 }
 
 void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_logical_bytes) {
@@ -1393,6 +1410,11 @@ RtMetalStatus rt_metal_set_simdgroup(RtMetalCtx *ctx, bool enable) {
 }
 
 bool rt_metal_simdgroup_active(const RtMetalCtx *ctx) { (void)ctx; return false; }
+
+RtMetalStatus rt_metal_set_sdpa_split(RtMetalCtx *ctx, uint32_t split) {
+    (void)ctx; (void)split;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
 
 void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_logical_bytes) {
     (void)ctx; (void)handle;
