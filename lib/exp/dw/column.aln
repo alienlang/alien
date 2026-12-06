@@ -863,9 +863,10 @@
   (def dw-table-from-stripes ((sc s/DwSchema) (stripes (pvec DwStripe))) -> DwTable
     (make-dwtable sc stripes (sum-stripe-rows stripes 0 (pvec-len stripes) 0) nil))
 
-  ;; Build one column chunk of type ty from row-major rows[start..end) at column col-idx.
+  ;; Build one column chunk of type ty from row-major rows[start..end) at column col-idx, reusing stripe-level dict when present.
   (def- build-col-from-rows ((ty s/DwType) (nullable bool) (rows (pvec (pvec s/DwVal)))
-                             (col-idx i64) (start i64) (n i64)) -> DwColChunk
+                             (col-idx i64) (start i64) (n i64)
+                             (sdict (? (pair (pvec str) (map str i64))))) -> DwColChunk
     (let* ((has-null (rows-col-has-null rows col-idx start 0 n))
            (bm (if (and nullable has-null) (rows-col-bitmap rows col-idx start 0 n (i64-vec-make (dw-valid-words n) 0)) nil)))
       (match ty
@@ -877,12 +878,54 @@
         (s/DwF64 (ChunkF64 (f64-vec-from-list (rows-col-f64-list rows col-idx start (fx- n 1) nil)) bm))
         (s/DwF32 (ChunkF32 (rows-col-f32 rows col-idx start 0 n (f32-vec-make n 0.0)) bm))
         (s/DwBool (ChunkBool (rows-col-bool rows col-idx start 0 n (u8-vec-make n 0)) bm))
-        (s/DwStrDict (dw-col-make-str-dict (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm))
+        (s/DwStrDict
+         (if (null sdict)
+           (dw-col-make-str-dict (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm)
+           (encode-str-dict-with rows col-idx start 0 n bm (car sdict) (cdr sdict) (i32-vec-make n 0))))
         (s/DwStrView (dw-col-make-str-view (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm))
         (s/DwBytes
          (let ((sv (dw-col-make-str-view (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm)))
            (match sv ((ChunkStrView offs bs _ _) (ChunkBytes offs bs bm)) (_ sv))))
         (_ (ChunkI64 (i64-vec-make n 0) bm)))))
+
+  ;; Encode chunk rows[start..start+n) against a prebuilt stripe-level bijective dictionary.
+  (def- encode-str-dict-with ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64)
+                              (valid (? i64-vec)) (dict (pvec str)) (seen (map str i64)) (codes !i32-vec)) -> DwColChunk
+    (cond
+      ((fx>= i n) (ChunkStrDict codes dict valid))
+      ((not (dw-valid-get valid i))
+       (encode-str-dict-with rows c start (fx+ i 1) n valid dict seen (i32-vec-set codes i 0)))
+      (t
+       (let* ((st (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
+                    ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ "")))
+              (cid (map-get-or seen st 0)))
+         (encode-str-dict-with rows c start (fx+ i 1) n valid dict seen (i32-vec-set codes i cid))))))
+
+  ;; Collect one stripe-level bijective string dictionary across rows[i..end) for a DwStrDict column.
+  (def- build-stripe-dict-col ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (i i64) (end i64)
+                               (dict (pvec str)) (seen (map str i64))) -> (pair (pvec str) (map str i64))
+    (if (fx>= i end)
+      (cons dict seen)
+      (let ((v (pvec-ref (pvec-ref rows i) c)))
+        (if (and nullable (s/dw-val-null-p v))
+          (build-stripe-dict-col rows c nullable (fx+ i 1) end dict seen)
+          (let ((st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ ""))))
+            (if (map-has seen st)
+              (build-stripe-dict-col rows c nullable (fx+ i 1) end dict seen)
+              (let ((cid (pvec-len dict)))
+                (build-stripe-dict-col rows c nullable (fx+ i 1) end (pvec-push dict st) (map-put seen st cid)))))))))
+
+  ;; Precompute optional stripe-level dictionaries for every column [c..ncols) so all chunks in a stripe share one dict.
+  (def- build-stripe-dicts ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (start i64) (end i64)
+                            (c i64) (ncols i64) (acc (pvec (? (pair (pvec str) (map str i64))))))
+                           -> (pvec (? (pair (pvec str) (map str i64))))
+    (if (fx>= c ncols)
+      acc
+      (let* ((cd (pvec-ref (s/dwschema-cols sc) c))
+             (sd (match (s/dwcoldef-type cd)
+                   (s/DwStrDict (build-stripe-dict-col rows c (s/dwcoldef-nullable cd) start end (pvec-empty) (make-map)))
+                   (_ nil))))
+        (build-stripe-dicts sc rows start end (fx+ c 1) ncols (pvec-push acc sd)))))
 
   ;; Check whether any row in [start..start+n) has DwValNull at col-idx.
   (def- rows-col-has-null ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64)) -> bool
@@ -947,23 +990,23 @@
         (rows-col-strs rows c start (fx+ i 1) n (pvec-push acc v)))))
 
   ;; Build all columns [c..ncols) for a single chunk covering rows[start..start+n).
-  (def- build-chunk-cols ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (start i64) (n i64)
-                          (c i64) (ncols i64) (acc (pvec DwColChunk))) -> DwChunk
+  (def- build-chunk-cols ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (pvec (? (pair (pvec str) (map str i64)))))
+                          (start i64) (n i64) (c i64) (ncols i64) (acc (pvec DwColChunk))) -> DwChunk
     (if (fx>= c ncols)
       (make-dwchunk n acc)
       (let* ((cd (pvec-ref (s/dwschema-cols sc) c))
-             (col (build-col-from-rows (s/dwcoldef-type cd) (s/dwcoldef-nullable cd) rows c start n)))
-        (build-chunk-cols sc rows start n (fx+ c 1) ncols (pvec-push acc col)))))
+             (col (build-col-from-rows (s/dwcoldef-type cd) (s/dwcoldef-nullable cd) rows c start n (pvec-ref sdicts c))))
+        (build-chunk-cols sc rows sdicts start n (fx+ c 1) ncols (pvec-push acc col)))))
 
-  ;; Slice rows[pos..end) into 2,048-row chunks for one stripe.
-  (def- build-stripe-chunks ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (pos i64) (end i64)
-                             (acc (pvec DwChunk))) -> (pvec DwChunk)
+  ;; Slice rows[pos..end) into 2,048-row chunks for one stripe sharing stripe-level dictionaries.
+  (def- build-stripe-chunks ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (pvec (? (pair (pvec str) (map str i64)))))
+                             (pos i64) (end i64) (acc (pvec DwChunk))) -> (pvec DwChunk)
     (if (fx>= pos end)
       acc
       (let* ((rem (fx- end pos))
              (n (if (fx> rem 2048) 2048 rem))
-             (ch (build-chunk-cols sc rows pos n 0 (s/dw-schema-col-count sc) (pvec-empty))))
-        (build-stripe-chunks sc rows (fx+ pos n) end (pvec-push acc ch)))))
+             (ch (build-chunk-cols sc rows sdicts pos n 0 (s/dw-schema-col-count sc) (pvec-empty))))
+        (build-stripe-chunks sc rows sdicts (fx+ pos n) end (pvec-push acc ch)))))
 
   ;; Partition rows[pos..total) into 65,536-row stripes.
   (def- build-stripes-loop ((tbl i64-vec) (sc s/DwSchema) (rows (pvec (pvec s/DwVal)))
@@ -972,7 +1015,8 @@
       acc
       (let* ((rem (fx- total pos))
              (sn (if (fx> rem 65536) 65536 rem))
-             (chs (build-stripe-chunks sc rows pos (fx+ pos sn) (pvec-empty)))
+             (sdicts (build-stripe-dicts sc rows pos (fx+ pos sn) 0 (s/dw-schema-col-count sc) (pvec-empty)))
+             (chs (build-stripe-chunks sc rows sdicts pos (fx+ pos sn) (pvec-empty)))
              (st (dw-stripe-from-chunks tbl sc chs n-bloom-blocks)))
         (build-stripes-loop tbl sc rows (fx+ pos sn) total n-bloom-blocks (pvec-push acc st)))))
 
