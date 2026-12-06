@@ -9,7 +9,6 @@
     ("lib/exp/sql.aln" 4528)
     ("src/xa_acr_reactor.aln" 6764)
     ("src/xa_air_lower.aln" 15332)
-    ("src/xa_comp_caps.aln" 4744)
     ("src/xa_comp_mac.aln" 12596)
     ("src/xa_comp_mod.aln" 16116)
     ("src/xa_comp_traits.aln" 6687)

@@ -1650,6 +1650,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_o2_fbip.aln",
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
+        "src/xa_comp_caps_check.aln",
         "src/xa_comp_effclaim.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
