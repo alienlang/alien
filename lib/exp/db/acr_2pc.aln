@@ -165,25 +165,49 @@
               nil
               (dec-entry-body body (fx+ crc-off 4))))))))
 
-  ;; Replay all valid log entry frames from s starting at off.
-  (def- replay-log-frames ((s str) (off i64) (acc (list TwoPcLogEntry))) -> (list TwoPcLogEntry)
-    (if (fx>= off (len s))
-      (reverse acc)
-      (let ((pr (dec-log-entry s off)))
-        (if (null pr)
-          (reverse acc)
-          (replay-log-frames s (cdr pr) (cons (car pr) acc))))))
+  ;; Replay all valid log entry frames from s starting at off, returning (entries . end of the last valid frame).
+  (def- replay-log-frames ((s str) (off i64) (acc (list TwoPcLogEntry))) -> (pair (list TwoPcLogEntry) i64)
+    (let ((pr (if (fx>= off (len s)) nil (dec-log-entry s off))))
+      (if (null pr)
+        (cons (reverse acc) off)
+        (replay-log-frames s (cdr pr) (cons (car pr) acc)))))
 
-  ;; Open or create the coordinator log file and replay persisted entries.
+  ;; True when s[i, n) holds only zero bytes, as an interrupted extending append can leave behind.
+  (def- zero-tail-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte s i) 0) (zero-tail-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when the bytes after the last valid frame at off can only be an interrupted final append: zero fill,
+  ;; or a frame header or body running past EOF. A complete but unreadable frame may hold an acknowledged write.
+  (def- torn-tail-p ((s str) (off i64)) -> bool
+    (let ((n (len s)))
+      (or (zero-tail-p s off n)
+          (fx> (fx+ off 4) n)
+          (let ((blen (bytes-u32-at s off)))
+            (and (fx<= blen (max-frame-bytes)) (fx> (fx+ (fx+ off 8) blen) n))))))
+
+  ;; Makes a log fd safe to append to after replaying s up to valid-end. A torn final append is truncated and
+  ;; synced, so later appends stay replayable; an unreadable, changed or corrupt log closes fd and returns -1.
+  (def- seal-log-tail ((fd i64) (s str) (valid-end i64)) -> i64 (!fs !fs-ro)
+    (cond
+      ((fx< fd 0) fd)
+      ((not (fx= (fd-size fd) (len s))) (let ((_cl (fd-close fd))) -1))
+      ((fx= valid-end (len s)) fd)
+      ((and (torn-tail-p s valid-end) (fx= (fd-ftruncate fd valid-end) 0) (fx= (fd-fdatasync fd) 0)) fd)
+      (t (let ((_cl (fd-close fd))) -1))))
+
+  ;; Open or create the coordinator log file and replay persisted entries. A torn final append is truncated before
+  ;; any new append; an unreadable or corrupt log yields log-fd -1, so coord-log-entry fails closed.
   (def coord-open ((dir str)) -> CoordState (!fs !fs-ro !try)
     (let* ((_mk (xa-try (lambda () (sys-mkdir dir))))
            (path (cat dir "/2pc_coord.log"))
            (rd (xa-try (lambda () (read-file path))))
-           (entries (if (and (vecp rd) (eq (vec-ref rd 0) 'ok))
-                      (replay-log-frames (vec-ref rd 1) 0 nil)
-                      nil))
-           (fd (fd-open path 37 420)))
-      (make-coordstate dir fd entries)))
+           (bytes (if (and (vecp rd) (eq (vec-ref rd 0) 'ok)) (vec-ref rd 1) ""))
+           (rp (replay-log-frames bytes 0 nil))
+           (fd (seal-log-tail (fd-open path 37 420) bytes (cdr rp))))
+      (make-coordstate dir fd (car rp))))
 
   ;; Close the coordinator log fd.
   (def coord-close ((cs CoordState)) -> bool !fs
@@ -670,63 +694,73 @@
                (_snd (send rto (PartAck))))
           t))))
 
-  ;; Replay state for participant log reconstruction.
+  ;; Replay state for participant log reconstruction; r-end is the end offset of the last valid frame.
   (struct PartReplayState
     (r-prep (map i64 PartIntent))
     (r-comm (map i64 bool))
     (r-abrt (map i64 bool))
-    (r-locks (map i64 i64)))
+    (r-locks (map i64 i64))
+    (r-end i64))
 
-  ;; Replay participant log to reconstruct prepared/committed/aborted/locks.
+  ;; Replay participant log to reconstruct prepared/committed/aborted/locks and the end of the valid prefix.
   (def- replay-part-log-loop ((s str) (off i64) (rs PartReplayState)) -> PartReplayState
-    (if (fx>= off (len s))
-      rs
-      (let ((entry (dec-part-log-entry s off)))
-        (if (null entry)
-          rs
-          (let* ((tag (car entry))
-                 (txid (car (cdr entry)))
-                 (blen (car (cdr (cdr entry))))
-                 (next-off (car (cdr (cdr (cdr entry))))))
-            (cond
-              ((fx= tag 1)
-               (let* ((muts (dec-part-log-muts s (fx+ off 4) blen))
-                      (intent (make-partintent txid muts))
-                      (locks2 (acquire-locks (partreplaystate-r-locks rs) muts txid)))
-                 (replay-part-log-loop s next-off
-                   (make-partreplaystate (put (partreplaystate-r-prep rs) txid intent)
-                     (partreplaystate-r-comm rs) (partreplaystate-r-abrt rs) locks2))))
-              ((fx= tag 2)
-               (let ((locks2 (if (has (partreplaystate-r-prep rs) txid)
-                               (release-locks (partreplaystate-r-locks rs)
-                                 (partintent-mutations (get (partreplaystate-r-prep rs) txid)) txid)
-                               (partreplaystate-r-locks rs))))
-                 (replay-part-log-loop s next-off
-                   (make-partreplaystate (del (partreplaystate-r-prep rs) txid)
-                     (put (partreplaystate-r-comm rs) txid t)
-                     (partreplaystate-r-abrt rs) locks2))))
-              ((fx= tag 3)
-               (let ((locks2 (if (has (partreplaystate-r-prep rs) txid)
-                               (release-locks (partreplaystate-r-locks rs)
-                                 (partintent-mutations (get (partreplaystate-r-prep rs) txid)) txid)
-                               (partreplaystate-r-locks rs))))
-                 (replay-part-log-loop s next-off
-                   (make-partreplaystate (del (partreplaystate-r-prep rs) txid)
-                     (partreplaystate-r-comm rs)
-                     (put (partreplaystate-r-abrt rs) txid t) locks2))))
-              (t (replay-part-log-loop s next-off rs))))))))
+    (let ((entry (if (fx>= off (len s)) nil (dec-part-log-entry s off))))
+      (if (null entry)
+        (make-partreplaystate (partreplaystate-r-prep rs) (partreplaystate-r-comm rs)
+                              (partreplaystate-r-abrt rs) (partreplaystate-r-locks rs) off)
+        (let* ((tag (car entry))
+               (txid (car (cdr entry)))
+               (blen (car (cdr (cdr entry))))
+               (next-off (car (cdr (cdr (cdr entry))))))
+          (cond
+            ((fx= tag 1)
+             (let* ((muts (dec-part-log-muts s (fx+ off 4) blen))
+                    (intent (make-partintent txid muts))
+                    (locks2 (acquire-locks (partreplaystate-r-locks rs) muts txid)))
+               (replay-part-log-loop s next-off
+                 (make-partreplaystate (put (partreplaystate-r-prep rs) txid intent)
+                   (partreplaystate-r-comm rs) (partreplaystate-r-abrt rs) locks2 next-off))))
+            ((fx= tag 2)
+             (let ((locks2 (if (has (partreplaystate-r-prep rs) txid)
+                             (release-locks (partreplaystate-r-locks rs)
+                               (partintent-mutations (get (partreplaystate-r-prep rs) txid)) txid)
+                             (partreplaystate-r-locks rs))))
+               (replay-part-log-loop s next-off
+                 (make-partreplaystate (del (partreplaystate-r-prep rs) txid)
+                   (put (partreplaystate-r-comm rs) txid t)
+                   (partreplaystate-r-abrt rs) locks2 next-off))))
+            ((fx= tag 3)
+             (let ((locks2 (if (has (partreplaystate-r-prep rs) txid)
+                             (release-locks (partreplaystate-r-locks rs)
+                               (partintent-mutations (get (partreplaystate-r-prep rs) txid)) txid)
+                             (partreplaystate-r-locks rs))))
+               (replay-part-log-loop s next-off
+                 (make-partreplaystate (del (partreplaystate-r-prep rs) txid)
+                   (partreplaystate-r-comm rs)
+                   (put (partreplaystate-r-abrt rs) txid t) locks2 next-off))))
+            (t (replay-part-log-loop s next-off rs)))))))
 
   ;; Check if MANIFEST file exists in dir.
   (def- manifest-exists ((dir str)) -> bool (!fs-ro !try)
     (let ((r (xa-try (lambda () (sys-stat (cat dir "/MANIFEST"))))))
       (and (vecp r) (eq (vec-ref r 0) 'ok) (not (null (vec-ref r 1))))))
 
-  ;; Open participant state: create or reopen DiskDb, replay participant log.
+  ;; Open participant state: replay the participant log and seal its tail before creating or reopening the
+  ;; DiskDb. Returns nil (fail closed) when the log cannot be opened, read back intact, or repaired.
   (def part-open ((dir str)) -> (? PartActorState) (!fs !fs-ro !try)
     (let* ((_mk (xa-try (lambda () (sys-mkdir dir))))
            (log-path (cat dir "/2pc_part.log"))
-           (log-fd (fd-open log-path 37 420))
-           (sc (dbt/make-tableschema 1 "accounts" 1 "id"
+           (rd (xa-try (lambda () (read-file log-path))))
+           (log-bytes (if (and (vecp rd) (eq (vec-ref rd 0) 'ok)) (vec-ref rd 1) ""))
+           (rs (replay-part-log-loop log-bytes 0 (make-partreplaystate (map) (map) (map) (map) 0)))
+           (log-fd (seal-log-tail (fd-open log-path 37 420) log-bytes (partreplaystate-r-end rs))))
+      (if (fx< log-fd 0)
+        nil
+        (part-open-db dir log-fd rs))))
+
+  ;; Create or reopen the participant DiskDb for a sealed log, closing log-fd and returning nil on failure.
+  (def- part-open-db ((dir str) (log-fd i64) (rs PartReplayState)) -> (? PartActorState) (!fs !fs-ro !try)
+    (let* ((sc (dbt/make-tableschema 1 "accounts" 1 "id"
                  (list (dbt/make-coldef "id" 'int nil "")
                        (dbt/make-coldef "balance" 'int nil ""))
                  nil 'sync))
@@ -753,14 +787,9 @@
                             nil))))))
            (if (null ddb2)
              nil
-             (let* ((rd (xa-try (lambda () (read-file log-path))))
-                    (log-bytes (if (and (vecp rd) (eq (vec-ref rd 0) 'ok))
-                                 (vec-ref rd 1) ""))
-                    (rs (replay-part-log-loop log-bytes 0
-                          (make-partreplaystate (map) (map) (map) (map)))))
-               (make-partactorstate dir log-fd -1 nil
-                 (partreplaystate-r-prep rs) (partreplaystate-r-comm rs)
-                 (partreplaystate-r-abrt rs) (partreplaystate-r-locks rs) ddb2))))))))
+             (make-partactorstate dir log-fd -1 nil
+               (partreplaystate-r-prep rs) (partreplaystate-r-comm rs)
+               (partreplaystate-r-abrt rs) (partreplaystate-r-locks rs) ddb2)))))))
 
   ;; Close participant state cleanly.
   (def part-close ((ps PartActorState)) -> bool (!io !fs !try)
