@@ -146868,6 +146868,16 @@ BF U2 ^ !BF0 xA8w
        (not (equal callee "rt_fatal_str"))
        (not (equal callee "rt_w1d_in_nursery"))
        (not (equal callee "rt_w1d_vec_writable"))
+       (not (equal callee "rt_w1d_strbuf_writable"))
+       (not (equal callee "rt_b_equal"))
+       (not (equal callee "rt_equal_bool"))
+       (not (equal callee "rt_b_map_get"))
+       (not (equal callee "rt_b_map_has"))
+       (not (equal callee "rt_b_map_get_raw"))
+       (not (equal callee "rt_b_map_has_raw"))
+       (not (equal callee "rt_b_map_get_sym_raw"))
+       (not (equal callee "rt_b_map_has_sym_raw"))
+       (not (equal callee "rt_map_get_str_range"))
        (not (equal callee "rt_b_fx_add"))
        (not (equal callee "rt_b_fx_sub"))
        (not (equal callee "rt_b_fx_mul"))
@@ -146899,6 +146909,7 @@ BF U2 ^ !BF0 xA8w
                        (not (or (equal op "l.alloc") (equal op "l.alloc.fill")
                                 (equal op "l.gc.poll") (equal op "l.sys")
                                 (equal op "l.store.wb") (equal op "l.fp.get")
+                                (equal op "l.arena.enter") (equal op "l.arena.exit")
                                 (equal op "l.hp.get") (equal op "l.hp.set")
                                 (equal op "l.hl.get") (equal op "l.hl.set")))) deps)
                  (t nil))))
@@ -148706,6 +148717,7 @@ BF U2 ^ !BF0 xA8w
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
+         (_nhr-harden-check (xa-be-x64-nhr-harden-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))
@@ -151838,6 +151850,33 @@ BF U2 ^ !BF0 xA8w
              (equal (xa-enc-inst-raw-opts r9 0 (map) nil nil t) (xa-enc-inst-raw r9 0 (map) nil)))
       t
       (error "x64 selftest: 64-bit rotate idiom (ror r64) regression"))))
+
+;; Helper: build a stub AIR-L instruction with op and optional symbolic callee arg.
+(def- xa-be-x64-st-nhr-ins (op callee)
+  (xa-air-mk-inst nil op (if (null callee) nil (list (list 'imm-sym callee))) nil nil nil))
+
+;; Helper: build a minimal one-block AIR-L function from an explicit instruction list.
+(def- xa-be-x64-st-nhr-fn (name insts)
+  (xa-air-mk-fn name nil nil nil nil
+    (list (xa-air-mk-blk nil nil nil insts (xa-air-mk-term 'ret nil nil nil) nil))
+    nil nil nil nil))
+
+;; Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers.
+(def xa-be-x64-nhr-harden-selftest ()
+  (let* ((fn-pure (xa-be-x64-st-nhr-fn "nhr_pure" nil))
+         (fn-okcall (xa-be-x64-st-nhr-fn "nhr_okcall" (list (xa-be-x64-st-nhr-ins 'call "nhr_pure"))))
+         (fn-sbuf (xa-be-x64-st-nhr-fn "nhr_sbuf" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_w1d_strbuf_writable"))))
+         (fn-eq (xa-be-x64-st-nhr-fn "nhr_eq" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_b_equal"))))
+         (fn-map (xa-be-x64-st-nhr-fn "nhr_map" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_b_map_get"))))
+         (fn-ar (xa-be-x64-st-nhr-fn "nhr_ar" (list (xa-be-x64-st-nhr-ins 'l.arena.enter nil))))
+         (fn-badcall (xa-be-x64-st-nhr-fn "nhr_badcall" (list (xa-be-x64-st-nhr-ins 'call "nhr_eq"))))
+         (m (xa-be-x64-compute-nhr-fns (list fn-pure fn-okcall fn-sbuf fn-eq fn-map fn-ar fn-badcall))))
+    (if (and m (has m "nhr_pure") (has m "nhr_okcall")
+             (not (has m "nhr_sbuf")) (not (has m "nhr_eq"))
+             (not (has m "nhr_map")) (not (has m "nhr_ar"))
+             (not (has m "nhr_badcall")))
+      t
+      (error "x64 selftest: no-heap-regs hardening regression"))))
 
 ;;; src/xa_be_x64_leaf.aln -- x86-64 AIR-L Backend Kit: TC-Free Leaf export-c Entry (section 9c: x86-64 Linux --lib Objects, direct register-only exports)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
