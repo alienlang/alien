@@ -64,6 +64,10 @@ build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file benc
 build/alien -O2 --lib-dir lib --file bench/db/bench_aliendb.aln --out-elf /tmp/bench_alndb && /tmp/bench_alndb --call main
 build/alien -O2 --lib-dir lib --file bench/db/bench_graph_alndb.aln --out-elf /tmp/bench_graph && /tmp/bench_graph --call main
 build/alien --acr -O2 --lib-dir lib --file bench/db/bench_aliendb_acr.aln --out-elf /tmp/bench_acr && ALIEN_ACR_WORKERS=8 /tmp/bench_acr --call main
+
+# 8. --strict-types embedded stack (store, sql_render, CHECK, fts, jsonb, vector, pager) as a zero-clang AArch64 ELF
+build/alien --target aarch64-linux -O2 --strict-types --lib-dir lib --file tests/db/w9_strict_aot_test.aln --bin /tmp/w9_aot
+qemu-aarch64 /tmp/w9_aot   # or run natively on an AArch64 Linux host; prints W9_STRICT_AOT_OK
 ```
 
 ---
