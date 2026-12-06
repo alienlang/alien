@@ -93,81 +93,213 @@ pub fn xa_air_pwf_imm_p(op: Val, k: Val) -> Val {
 /// plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
 /// thread context or an arena, or returns abnormally except by a noreturn trap.
 pub fn xa_air_pwf_safe_op_p(op: Val) -> Val {
-    xa_str_in(
-        op,
-        "h.const",
-        "h.refine",
-        "l.add",
-        "l.sub",
-        "l.mul",
-        "l.and",
-        "l.or",
-        "l.xor",
-        "l.shl",
-        "l.shr",
-        "l.sar",
-        "l.neg",
-        "l.not",
-        "l.add.ovf",
-        "l.sub.ovf",
-        "l.mul.ovf",
-        "l.add.c",
-        "l.sub.c",
-        "l.mulh",
-        "l.umulh",
-        "l.sdiv",
-        "l.srem",
-        "l.udiv",
-        "l.urem",
-        "l.eq",
-        "l.ne",
-        "l.lt",
-        "l.le",
-        "l.gt",
-        "l.ge",
-        "l.ult",
-        "l.ule",
-        "l.ugt",
-        "l.uge",
-        "l.select",
-        "l.copy",
-        "l.load",
-        "l.loadx",
-        "l.load.imm",
-        "l.tc.load",
-        "l.store",
-        "l.storex",
-        "l.fix.word",
-        "l.val.bits",
-        "l.tag",
-        "l.untag",
-        "l.i64.to.ptr",
-        "l.ptr.to.i64",
-        "l.ptr.add",
-        "l.trunc",
-        "l.zext",
-        "l.sext",
-        "l.fadd",
-        "l.fsub",
-        "l.fmul",
-        "l.fdiv",
-        "l.fsqrt",
-        "l.fma",
-        "l.fmsub",
-        "l.fcmp",
-        "l.cvt.i64.f64",
-        "l.cvt.f64.i64",
-        "l.cvt.f32.f64",
-        "l.cvt.f64.f32",
-        "l.bitcast",
-        "l.bits.f64",
-        "l.f64.bits",
-        "l.clz",
-        "l.ctz",
-        "l.popcnt",
-        "l.bswap",
-        "l.rotr32",
-        "l.nop"
+    (
+        (op == "h.const") ||
+        (
+            (op == "h.refine") ||
+            (
+                (op == "l.add") ||
+                (
+                    (op == "l.sub") ||
+                    (
+                        (op == "l.mul") ||
+                        (
+                            (op == "l.and") ||
+                            (
+                                (op == "l.or") ||
+                                (
+                                    (op == "l.xor") ||
+                                    (
+                                        (op == "l.shl") ||
+                                        (
+                                            (op == "l.shr") ||
+                                            (
+                                                (op == "l.sar") ||
+                                                (
+                                                    (op == "l.neg") ||
+                                                    (
+                                                        (op == "l.not") ||
+                                                        (
+                                                            (op == "l.add.ovf") ||
+                                                            (
+                                                                (op == "l.sub.ovf") ||
+                                                                (
+                                                                    (op == "l.mul.ovf") ||
+                                                                    (
+                                                                        (op == "l.add.c") ||
+                                                                        (
+                                                                            (op == "l.sub.c") ||
+                                                                            (
+                                                                                (op == "l.mulh") ||
+                                                                                (
+                                                                                    (op == "l.umulh") ||
+                                                                                    (
+                                                                                        (op == "l.sdiv") ||
+                                                                                        (
+                                                                                            (op == "l.srem") ||
+                                                                                            (
+                                                                                                (op == "l.udiv") ||
+                                                                                                (
+                                                                                                    (op == "l.urem") ||
+                                                                                                    (
+                                                                                                        (op == "l.eq") ||
+                                                                                                        (
+                                                                                                            (op == "l.ne") ||
+                                                                                                            (
+                                                                                                                (op == "l.lt") ||
+                                                                                                                (
+                                                                                                                    (op == "l.le") ||
+                                                                                                                    (
+                                                                                                                        (op == "l.gt") ||
+                                                                                                                        (
+                                                                                                                            (op == "l.ge") ||
+                                                                                                                            (
+                                                                                                                                (op == "l.ult") ||
+                                                                                                                                (
+                                                                                                                                    (op == "l.ule") ||
+                                                                                                                                    (
+                                                                                                                                        (op == "l.ugt") ||
+                                                                                                                                        (
+                                                                                                                                            (op == "l.uge") ||
+                                                                                                                                            (
+                                                                                                                                                (op == "l.select") ||
+                                                                                                                                                (
+                                                                                                                                                    (op == "l.copy") ||
+                                                                                                                                                    (
+                                                                                                                                                        (op == "l.load") ||
+                                                                                                                                                        (
+                                                                                                                                                            (op == "l.loadx") ||
+                                                                                                                                                            (
+                                                                                                                                                                (op == "l.load.imm") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (op == "l.tc.load") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        (op == "l.store") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            (op == "l.storex") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (op == "l.fix.word") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    (op == "l.val.bits") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                        (op == "l.tag") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                            (op == "l.untag") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                                (op == "l.i64.to.ptr") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (op == "l.ptr.to.i64") ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (op == "l.ptr.add") ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (op == "l.trunc") ||
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (op == "l.zext") ||
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (op == "l.sext") ||
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (op == "l.fadd") ||
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            (op == "l.fsub") ||
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                (op == "l.fmul") ||
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    (op == "l.fdiv") ||
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        (op == "l.fsqrt") ||
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            (op == "l.fma") ||
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (op == "l.fmsub") ||
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (op == "l.fcmp") ||
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        (op == "l.cvt.i64.f64") ||
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            (op == "l.cvt.f64.i64") ||
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                (op == "l.cvt.f32.f64") ||
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    (op == "l.cvt.f64.f32") ||
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        (op == "l.bitcast") ||
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            (op == "l.bits.f64") ||
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                (op == "l.f64.bits") ||
+                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                    (op == "l.clz") ||
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        (op == "l.ctz") ||
+                                                                                                                                                                                                                                                                                        ((op == "l.popcnt") || ((op == "l.bswap") || ((op == "l.rotr32") || (op == "l.nop"))))
+                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 }
 
@@ -449,9 +581,27 @@ pub fn xa_air_pwf_fail_kind(insts: Val, i: Val, n: Val, v: Val) -> Val {
 /// Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
 pub fn xa_air_pwf_skip_op_p(ins: Val) -> Val {
     let op = xa_air_pwf_op(ins);
-    al_or(
-        xa_str_in(op, "l.val.bits", "l.and", "l.eq", "l.ne", "l.load", "l.sub", "h.const"),
-        || ((op == "call.rt") && (xa_air_v_callee_name(xa_air_inst_args(ins)) == "rt_w1d_vec_writable"))
+    (
+        (op == "l.val.bits") ||
+        (
+            (op == "l.and") ||
+            (
+                (op == "l.eq") ||
+                (
+                    (op == "l.ne") ||
+                    (
+                        (op == "l.load") ||
+                        (
+                            (op == "l.sub") ||
+                            (
+                                (op == "h.const") ||
+                                ((op == "call.rt") && (xa_air_v_callee_name(xa_air_inst_args(ins)) == "rt_w1d_vec_writable"))
+                            )
+                        )
+                    )
+                )
+            )
+        )
     )
 }
 
