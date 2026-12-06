@@ -167,7 +167,7 @@
 
   ;; Unsigned 16-bit little-endian value at offset p (caller checks bounds).
   (def- le16 ((s str) (p i64)) -> i64
-    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+    (bytes-u16-at s p))
 
   ;; Little-endian 2-byte encoding of the low 16 bits of v.
   (def- le16-str ((v i64)) -> str
@@ -179,7 +179,7 @@
 
   ;; Unsigned 32-bit big-endian value at offset p (caller checks bounds).
   (def- be32 ((s str) (p i64)) -> i64
-    (fxor (fxor (fxshl (byte s p) 24) (fxshl (byte s (fx+ p 1)) 16)) (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
+    (bytes-u32be-at s p))
 
   ;; Big-endian 4-byte encoding of the low 32 bits of v.
   (def- be32-str ((v i64)) -> str
@@ -342,8 +342,9 @@
   ;; RFC 1951 decoder: one state machine of direct tail calls
   ;; ---------------------------------------------------------------------------
   ;; The bit reader is (pos, bb, bc): the next input byte to load, a little-endian bit buffer and its bit count.
-  ;; The checked reader refills four bytes at bc <= 28. The fast reader may use six at bc <= 12, so neither
-  ;; grows beyond a 60-bit fixnum. Missing input bits read as zero and the checked path rejects truncation.
+  ;; The checked reader refills four bytes at bc <= 28. The fast reader may use six at bc <= 12 (one masked
+  ;; bytes-u56-at load, so it needs seven input bytes), so neither grows beyond a 60-bit fixnum. Missing input
+  ;; bits read as zero and the checked path rejects truncation.
   ;; Output state is one live word page, a recent-page ring, and a list of retired pages.
 
   ;; Raw inflate outcome: decoded bytes and the input offset just past the final block, or an error.
@@ -493,14 +494,13 @@
   (def- inf-codes ((src str) (n i64) (pos i64) (bb i64) (bc i64) (pg !i64-vec) (cx Ctx) (done (list str))
                    (olen i64) (lim i64) (lt i64-vec) (dt i64-vec) (ft i64-vec) (fin bool)) -> InfRes
     (let ((po (fxand olen 4095)) (count (cond ((fx<= bc 12) 6) ((fx<= bc 28) 4) (t 0))))
-      (if (or (fx>= po 3838) (fx> (fx+ olen 258) lim) (fx> (fx+ pos count) n))
+      (if (or (fx>= po 3838) (fx> (fx+ olen 258) lim) (fx> (fx+ pos (if (fx= count 6) 7 count)) n))
         (inf-codes-slow src n pos bb bc pg cx done olen lim lt dt ft fin)
         (let* ((p (fx+ pos count)) (c (fx+ bc (fxshl count 3)))
                (b (cond
                     ((fx= count 0) bb)
                     ((fx= count 4) (fxor bb (fxshl (bytes-u32-at src pos) bc)))
-                    (t (fxor bb (fxshl (fxor (bytes-u32-at src pos)
-                                             (fxshl (fxshr (bytes-u32-at src (fx+ pos 2)) 16) 32)) bc)))))
+                    (t (fxor bb (fxshl (fxand (bytes-u56-at src pos) 281474976710655) bc)))))
                (e (i64-vec-ref ft (fxand b 511))))
           (cond
             ((fx> e 0)
@@ -1071,7 +1071,7 @@
     `(let* ((__b (fxor ,bb (fxshl ,bits ,bc))) (__c (fx+ ,bc ,width)))
        (if (fx>= __c 56)
          (emit-syms ,syms ,i ,n ,lc ,dc
-                    (strbuf-push-slice! ,sb (bytes-u64 (fxand __b 72057594037927935)) 0 7)
+                    (strbuf-push-u56! ,sb __b)
                     (fxshr ,bits (fx- 56 ,bc)) (fx- __c 56))
          (emit-syms ,syms ,i ,n ,lc ,dc ,sb __b __c))))
 
@@ -1079,7 +1079,7 @@
   (def- emit-syms ((syms i64-vec) (i i64) (n i64) (lc i64-vec) (dc i64-vec) (sb !strbuf) (bb i64) (bc i64)) -> BitW
     (if (fx> i n)
       (if (fx>= bc 32)
-        (make-bitw (list (strbuf-to-str (strbuf-push-str! sb (bytes-u32 (fxand bb 4294967295))))) (fxshr bb 32) (fx- bc 32))
+        (make-bitw (list (strbuf-to-str (strbuf-push-u32! sb bb))) (fxshr bb 32) (fx- bc 32))
         (make-bitw (list (strbuf-to-str sb)) bb bc))
       (let ((v (if (fx= i n) 256 (i64-vec-ref syms i))) (next (fx+ i 1)))
         (if (fx<= v 256)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 51 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -229,8 +229,9 @@ function xaireCallRt(rname, vals, st) {
         );
       }
       case "rt_w1d_in_nursery":
+      case "rt_w1d_strbuf_writable":
       {
-        return xaireReqArity(1n, "rt_w1d_in_nursery", vals, [true, [xaireMkI64(0n)]]);
+        return xaireReqArity(1n, rname, vals, [true, [xaireMkI64(0n)]]);
       }
       case "rt_b_f64_add":
       case "rt_b_f64_sub":
@@ -1391,6 +1392,13 @@ function xaireHostLoadShortcut(op, mty, base, off, dgen) {
       }
     } else if ((stringp(dv) && al_equal(mty, "i64") && (off >= 14n) && ((off - 14n) < al_len(dv)))) {
       return [true, xaireMkI64(xaireStrWord(dv, (off - 14n), 0n, 1n, 0n))];
+    } else if ((stringp(dv) && (al_equal(mty, "i16") || al_equal(mty, "i32") || al_equal(mty, "i64")))) {
+      const word = xaireHostStrLoad(dv, (off + 2n), xaireTypeBytes(mty), 0n, 0n);
+      if ((word === null)) {
+        return [null, null];
+      } else {
+        return [true, xaireMkIntTyped(word, mty)];
+      }
     } else if ((mapp(dv) && (off === 3n))) {
       return [true, xaireMkI64(xaireMapCount(dv))];
     } else if ((mapp(dv) && (off === 11n))) {
@@ -1423,7 +1431,50 @@ function xaireHostLoadShortcut(op, mty, base, off, dgen) {
   }
 }
 
-/** Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14). */
+/**
+ * Byte at object offset `o` of a host string's heap image (header word, length word, payload, NUL terminator), or nil
+ * outside the object.
+ */
+// local
+/** @param {string} s @param {bigint} o */
+function xaireHostStrByte(s, o) {
+  const n = al_len(s);
+  if (((o < 0n) || (o > (16n + n)))) {
+    return null;
+  } else if ((o < 8n)) {
+    return al_mod(al_div(((((n + 24n) - al_mod((n + 24n), 8n)) * 256n) + 16n), xairePow2((8n * o))), 256n);
+  } else if ((o < 16n)) {
+    return al_mod(al_div(n, xairePow2((8n * (o - 8n)))), 256n);
+  } else if ((o < (16n + n))) {
+    return al_at(s, (o - 16n));
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Little-endian `w`-byte word at object offset `o` of a host string's heap image (the unaligned word loads read the
+ * length word and payload), or nil when any byte lies outside the object.
+ */
+// local
+/** @param {string} s @param {bigint} o @param {bigint} w @param {bigint} k @param {unknown} acc */
+function xaireHostStrLoad(s, o, w, k, acc) {
+  if ((k >= w)) {
+    return acc;
+  } else {
+    const b = xaireHostStrByte(s, (o + k));
+    if ((b === null)) {
+      return null;
+    } else {
+      return xaireHostStrLoad(s, o, w, (k + 1n), (acc + (b * xairePow2((8n * k)))));
+    }
+  }
+}
+
+/**
+ * Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
+ * words anywhere in the string object).
+ */
 /** @param {unknown} base @param {unknown} idx @param {unknown} scale @param {unknown} disp @param {unknown} mty @param {XaaeGenSet} dgen */
 function xaireHostLoadxShortcut(base, idx, scale, disp, mty, dgen) {
   const [okd, dv] = xaireDeref(base, dgen);
@@ -1457,6 +1508,13 @@ function xaireHostLoadxShortcut(base, idx, scale, disp, mty, dgen) {
     (idx >= 0n) &&
     (idx <= al_len(dv)))) {
     return [true, xaireMkIntTyped(((idx < al_len(dv)) ? al_at(dv, idx) : 0n), "i8")];
+  } else if ((stringp(dv) && (al_equal(mty, "i16") || al_equal(mty, "i32") || al_equal(mty, "i64")))) {
+    const word = xaireHostStrLoad(dv, ((idx * scale) + (disp + 2n)), xaireTypeBytes(mty), 0n, 0n);
+    if ((word === null)) {
+      return [sym("err"), [sym("trap"), "bounds", ("l.loadx " + al_str(mty) + " outside the string object")]];
+    } else {
+      return [true, xaireMkIntTyped(word, mty)];
+    }
   } else {
     return [null, null];
   }

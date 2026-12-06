@@ -71,9 +71,10 @@
            (if (numberp iv)
              (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk))))
              (xaire-trap "type" "rt_i64_to_val expects i64")))))
-      ;; Virtual AIR-L heap values never live in a native nursery, so in-place fast paths take the checked call.rt.
-      ("rt_w1d_in_nursery"
-       (xaire-req-arity 1 "rt_w1d_in_nursery" vals
+      ;; Virtual AIR-L heap values never live in a native nursery or writable old space, so in-place fast paths take
+      ;; the checked call.rt.
+      (("rt_w1d_in_nursery" "rt_w1d_strbuf_writable")
+       (xaire-req-arity 1 rname vals
          (values t (list (xaire-mk-i64 0)))))
       (("rt_b_f64_add" "rt_b_f64_sub" "rt_b_f64_mul" "rt_b_f64_div")
        (xaire-req-arity 2 rname vals
@@ -604,6 +605,9 @@
              (t (values nil nil)))))
         ((and (stringp dv) (equal mty "i64") (>= off 14) (< (- off 14) (len dv)))
          (values t (xaire-mk-i64 (xaire-str-word dv (- off 14) 0 1 0))))
+        ((and (stringp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64")))
+         (let ((word (xaire-host-str-load dv (+ off 2) (xaire-type-bytes mty) 0 0)))
+           (if (null word) (values nil nil) (values t (xaire-mk-int-typed word mty)))))
         ((and (mapp dv) (= off 3))
          (values t (xaire-mk-i64 (xaire-map-count dv))))
         ((and (mapp dv) (= off 11))
@@ -630,7 +634,27 @@
                (values t (xaire-mk-i64 (+ (* totb 256) st5)))))))
         (t (values nil nil))))))
 
-;; Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
+;; Byte at object offset `o` of a host string's heap image (header word, length word, payload, NUL terminator), or nil
+;; outside the object.
+(def- xaire-host-str-byte ((s str) (o i64))
+  (let ((n (len s)))
+    (cond
+      ((or (< o 0) (> o (+ 16 n))) nil)
+      ((< o 8) (mod (/ (+ (* (- (+ n 24) (mod (+ n 24) 8)) 256) 16) (xaire-pow2 (* 8 o))) 256))
+      ((< o 16) (mod (/ n (xaire-pow2 (* 8 (- o 8)))) 256))
+      ((< o (+ 16 n)) (char-code-at s (- o 16)))
+      (t 0))))
+
+;; Little-endian `w`-byte word at object offset `o` of a host string's heap image (the unaligned word loads read the
+;; length word and payload), or nil when any byte lies outside the object.
+(def- xaire-host-str-load ((s str) (o i64) (w i64) (k i64) (acc any))
+  (if (>= k w)
+    acc
+    (let ((b (xaire-host-str-byte s (+ o k))))
+      (if (null b) nil (xaire-host-str-load s o w (+ k 1) (+ acc (* b (xaire-pow2 (* 8 k)))))))))
+
+;; Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
+;; words anywhere in the string object).
 (def xaire-host-loadx-shortcut ((base any) (idx any) (scale any) (disp any) (mty any) (dgen xaae-gen-set))
   (bind (okd dv) (xaire-deref base dgen)
     (cond
@@ -643,6 +667,11 @@
        (values t (xaire-mk-f64 (f64-vec-ref dv idx))))
       ((and (stringp dv) (equal mty "i8") (= scale 1) (= disp 14) (>= idx 0) (<= idx (len dv)))
        (values t (xaire-mk-int-typed (if (< idx (len dv)) (char-code-at dv idx) 0) "i8")))
+      ((and (stringp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64")))
+       (let ((word (xaire-host-str-load dv (+ (* idx scale) (+ disp 2)) (xaire-type-bytes mty) 0 0)))
+         (if (null word)
+           (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string object")))
+           (values t (xaire-mk-int-typed word mty)))))
       (t (values nil nil)))))
 
 ;; Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).

@@ -1055,7 +1055,7 @@ func xaBuiltinInfoB(name any) any {
 	} else if alEqual(name, "bytes-i64-at") {
 		return []any{2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1136,7 +1136,7 @@ func xaBuiltinInfoFx(name any) any {
 	} else if alEqual(name, "fxshr") {
 		return []any{2, "rt_b_fxshr", "rt_clo_fxshr"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1538,7 +1538,7 @@ func xaBuiltinInfoSt(name any) any {
 	} else if alEqual(name, "string-join") {
 		return []any{2, "rt_b_string_join", "rt_clo_string_join"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -3794,29 +3794,30 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 2) {
-		if alTruthy(xaStrIn(
-			hname,
-			"fx-",
-			"fx+",
-			"fx*",
-			"fx/",
-			"fxmod",
-			"fxand",
-			"fxor",
-			"fxxor",
-			"fxshl",
-			"fxshr",
-			"char-code-at",
-			"byte",
-			"bytes-skip-ws",
-			"bytes-scan-atom",
-			"slice-ref",
-			"i32-vec-ref",
-			"u8-vec-ref",
-			"ffi-ptr-add",
-			"ffi-read-i64",
-			"ffi-read-u8",
-		)) {
+		if (alTruthy(xaWordPure2P(hname)) ||
+			alTruthy(xaStrIn(
+				hname,
+				"fx-",
+				"fx+",
+				"fx*",
+				"fx/",
+				"fxmod",
+				"fxand",
+				"fxor",
+				"fxxor",
+				"fxshl",
+				"fxshr",
+				"char-code-at",
+				"byte",
+				"bytes-skip-ws",
+				"bytes-scan-atom",
+				"slice-ref",
+				"i32-vec-ref",
+				"u8-vec-ref",
+				"ffi-ptr-add",
+				"ffi-read-i64",
+				"ffi-read-u8",
+			))) {
 			return 1
 		} else {
 			return 0

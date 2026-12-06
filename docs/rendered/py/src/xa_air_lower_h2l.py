@@ -560,7 +560,7 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_bytes_skip_ws") or
             al_equal(rtn, "rt_b_bytes_scan_atom") or
             al_equal(rtn, "rt_b_bytes_find_byte") or
-            al_equal(rtn, "rt_b_bytes_u32_at") or
+            al_truthy(xa_word_rt_fix_p(rtn)) or
             al_equal(rtn, "rt_b_bytes_find_byte_in") or
             al_equal(rtn, "rt_b_bytes_find_json_special") or
             al_equal(rtn, "rt_b_bytes_skip_json_ws") or

@@ -1717,7 +1717,7 @@ pub fn xan_pure_builtin_p(op: Val) -> Val {
     }
 }
 
-/// Reserve the native byte primitives without treating them as proved or exempting their range checks.
+/// Reserve the native byte and word primitives without treating them as proved or exempting their range checks.
 pub fn xan_reserved_op_p(sym_2: Val) -> Val {
     al_or(
         xan_special_head_p(sym_2),
@@ -1725,7 +1725,22 @@ pub fn xan_reserved_op_p(sym_2: Val) -> Val {
             xan_pure_builtin_p(sym_2),
             || al_or(
                 xan_impure_op_p(sym_2),
-                || (al_eq(sym_2, sym("bytes-find-non-ascii")) || al_eq(sym_2, sym("u8-vec-copy-str")))
+                || if al_eq(sym_2, sym("bytes-find-non-ascii")) {
+                    true
+                } else {
+                    if al_eq(sym_2, sym("u8-vec-copy-str")) {
+                        true
+                    } else {
+                        {
+                            let __xar_case_k = sym_2;
+                            if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") {
+                                true
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
             )
         )
     )

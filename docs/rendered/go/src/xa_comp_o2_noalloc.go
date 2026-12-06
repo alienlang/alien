@@ -211,30 +211,35 @@ func xaO2NoallocBuiltin2P(hn any, args any, hasraw any) any {
 	if alEqual(hn, "vec-ref") {
 		return alEqual(nth(1, args), 0)
 	} else {
-		return xaStrIn(
-			hn,
-			"eq",
-			"fx+",
-			"fx-",
-			"fx*",
-			"fx/",
-			"fxmod",
-			"fx<",
-			"fx>",
-			"fx<=",
-			"fx>=",
-			"fx=",
-			"fxand",
-			"fxor",
-			"fxxor",
-			"fxshl",
-			"fxshr",
-			"char-code-at",
-			"byte",
-			"bytes-skip-ws",
-			"bytes-scan-atom",
-			"i32-vec-ref",
-			"u8-vec-ref",
+		return alOr(
+			xaWordPure2P(hn),
+			func() any {
+				return xaStrIn(
+					hn,
+					"eq",
+					"fx+",
+					"fx-",
+					"fx*",
+					"fx/",
+					"fxmod",
+					"fx<",
+					"fx>",
+					"fx<=",
+					"fx>=",
+					"fx=",
+					"fxand",
+					"fxor",
+					"fxxor",
+					"fxshl",
+					"fxshr",
+					"char-code-at",
+					"byte",
+					"bytes-skip-ws",
+					"bytes-scan-atom",
+					"i32-vec-ref",
+					"u8-vec-ref",
+				)
+			},
 		)
 	}
 }

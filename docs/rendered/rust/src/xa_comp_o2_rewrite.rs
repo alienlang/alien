@@ -2063,49 +2063,52 @@ pub fn xa_o2_f64abi_gpr_bi_p(hn: Val, args: Val, argc: Val, kenv: Val, tenv: Val
         )
     } else if (argc == 2) {
         al_or(
-            xa_str_in(
-                hn,
-                "fx+",
-                "fx-",
-                "fx*",
-                "fx/",
-                "fxmod",
-                "fxand",
-                "fxor",
-                "fxxor",
-                "fxshl",
-                "fxshr",
-                "fx<",
-                "fx>",
-                "fx<=",
-                "fx>=",
-                "fx=",
-                "eq",
-                "u8-vec-ref",
-                "i32-vec-ref",
-                "char-code-at",
-                "byte"
-            ),
+            xa_word_pure2_p(hn),
             || al_or(
-                if (hn == "vec-ref") {
-                    {
-                        let at = xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_);
-                        xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
+                xa_str_in(
+                    hn,
+                    "fx+",
+                    "fx-",
+                    "fx*",
+                    "fx/",
+                    "fxmod",
+                    "fxand",
+                    "fxor",
+                    "fxxor",
+                    "fxshl",
+                    "fxshr",
+                    "fx<",
+                    "fx>",
+                    "fx<=",
+                    "fx>=",
+                    "fx=",
+                    "eq",
+                    "u8-vec-ref",
+                    "i32-vec-ref",
+                    "char-code-at",
+                    "byte"
+                ),
+                || al_or(
+                    if (hn == "vec-ref") {
+                        {
+                            let at = xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_);
+                            xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
+                        }
+                    } else {
+                        None
+                    },
+                    || if (hn == "at") {
+                        {
+                            let at = xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_);
+                            al_or(
+                                xa_str_in(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
+                                || xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
+                            )
+                        }
+                    } else {
+                        None
                     }
-                } else {
-                    None
-                },
-                || if (hn == "at") {
-                    {
-                        let at = xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_);
-                        al_or(
-                            xa_str_in(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
-                            || xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
-                        )
-                    }
-                } else {
-                    None
-                }
+                )
             )
         )
     } else {

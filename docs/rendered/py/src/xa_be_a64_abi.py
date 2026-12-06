@@ -122,95 +122,64 @@ def xa_be_a64_rt_variadic_p(rt_name: str) -> bool:
 
 # Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
-    __xar_case_k = al_len(rt_name)
-    if al_equal(__xar_case_k, 6):
-        return al_equal(rt_name, "rt_cmp")
-    elif al_equal(__xar_case_k, 7):
-        return (
-            al_equal(rt_name, "rt_b_eq") or
-            (
-                al_equal(rt_name, "rt_b_lt") or
-                (al_equal(rt_name, "rt_b_gt") or (al_equal(rt_name, "rt_b_le") or al_equal(rt_name, "rt_b_ge")))
-            )
-        )
-    elif al_equal(__xar_case_k, 8):
-        return (
-            al_equal(rt_name, "rt_b_not") or
-            (
-                al_equal(rt_name, "rt_cmp_i") or
-                (al_equal(rt_name, "rt_b_len") or al_equal(rt_name, "rt_b_nth"))
-            )
-        )
-    elif al_equal(__xar_case_k, 9):
-        return (
-            al_equal(rt_name, "rt_b_fxor") or
-            (
-                al_equal(rt_name, "rt_b_null") or
+    if al_truthy(xa_word_rt_nogc_p(rt_name)):
+        return True
+    else:
+        __xar_case_k = al_len(rt_name)
+        if al_equal(__xar_case_k, 6):
+            return al_equal(rt_name, "rt_cmp")
+        elif al_equal(__xar_case_k, 7):
+            return (
+                al_equal(rt_name, "rt_b_eq") or
                 (
-                    al_equal(rt_name, "rt_b_vecp") or
-                    (
-                        al_equal(rt_name, "rt_b_mapp") or
-                        (al_equal(rt_name, "rt_b_pidp") or al_equal(rt_name, "rt_b_f64p"))
-                    )
+                    al_equal(rt_name, "rt_b_lt") or
+                    (al_equal(rt_name, "rt_b_gt") or (al_equal(rt_name, "rt_b_le") or al_equal(rt_name, "rt_b_ge")))
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 10):
-        return (
-            al_equal(rt_name, "rt_b_fx_lt") or
-            (
-                al_equal(rt_name, "rt_b_fx_gt") or
+        elif al_equal(__xar_case_k, 8):
+            return (
+                al_equal(rt_name, "rt_b_not") or
                 (
-                    al_equal(rt_name, "rt_b_fx_le") or
+                    al_equal(rt_name, "rt_cmp_i") or
+                    (al_equal(rt_name, "rt_b_len") or al_equal(rt_name, "rt_b_nth"))
+                )
+            )
+        elif al_equal(__xar_case_k, 9):
+            return (
+                al_equal(rt_name, "rt_b_fxor") or
+                (
+                    al_equal(rt_name, "rt_b_null") or
                     (
-                        al_equal(rt_name, "rt_b_fx_ge") or
+                        al_equal(rt_name, "rt_b_vecp") or
                         (
-                            al_equal(rt_name, "rt_b_fx_eq") or
-                            (
-                                al_equal(rt_name, "rt_b_fxand") or
-                                (
-                                    al_equal(rt_name, "rt_b_fxxor") or
-                                    (
-                                        al_equal(rt_name, "rt_b_fxshl") or
-                                        (
-                                            al_equal(rt_name, "rt_b_fxshr") or
-                                            (
-                                                al_equal(rt_name, "rt_b_pairp") or
-                                                (al_equal(rt_name, "rt_b_equal") or al_equal(rt_name, "rt_el_core"))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                            al_equal(rt_name, "rt_b_mapp") or
+                            (al_equal(rt_name, "rt_b_pidp") or al_equal(rt_name, "rt_b_f64p"))
                         )
                     )
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 11):
-        return (
-            al_equal(rt_name, "rt_b_fx_add") or
-            (
-                al_equal(rt_name, "rt_b_fx_sub") or
+        elif al_equal(__xar_case_k, 10):
+            return (
+                al_equal(rt_name, "rt_b_fx_lt") or
                 (
-                    al_equal(rt_name, "rt_b_fx_mul") or
+                    al_equal(rt_name, "rt_b_fx_gt") or
                     (
-                        al_equal(rt_name, "rt_b_fx_div") or
+                        al_equal(rt_name, "rt_b_fx_le") or
                         (
-                            al_equal(rt_name, "rt_b_fx_mod") or
+                            al_equal(rt_name, "rt_b_fx_ge") or
                             (
-                                al_equal(rt_name, "rt_b_slicep") or
+                                al_equal(rt_name, "rt_b_fx_eq") or
                                 (
-                                    al_equal(rt_name, "rt_b_length") or
+                                    al_equal(rt_name, "rt_b_fxand") or
                                     (
-                                        al_equal(rt_name, "rt_b_f64_lt") or
+                                        al_equal(rt_name, "rt_b_fxxor") or
                                         (
-                                            al_equal(rt_name, "rt_b_f64_gt") or
+                                            al_equal(rt_name, "rt_b_fxshl") or
                                             (
-                                                al_equal(rt_name, "rt_b_f64_eq") or
+                                                al_equal(rt_name, "rt_b_fxshr") or
                                                 (
-                                                    al_equal(rt_name, "rt_rem_slot") or
-                                                    (al_equal(rt_name, "rt_b_num_eq") or al_equal(rt_name, "rt_f64_both"))
+                                                    al_equal(rt_name, "rt_b_pairp") or
+                                                    (al_equal(rt_name, "rt_b_equal") or al_equal(rt_name, "rt_el_core"))
                                                 )
                                             )
                                         )
@@ -221,27 +190,33 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                     )
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 12):
-        return (
-            al_equal(rt_name, "rt_b_symbolp") or
-            (
-                al_equal(rt_name, "rt_b_stringp") or
+        elif al_equal(__xar_case_k, 11):
+            return (
+                al_equal(rt_name, "rt_b_fx_add") or
                 (
-                    al_equal(rt_name, "rt_b_numberp") or
+                    al_equal(rt_name, "rt_b_fx_sub") or
                     (
-                        al_equal(rt_name, "rt_b_futurep") or
+                        al_equal(rt_name, "rt_b_fx_mul") or
                         (
-                            al_equal(rt_name, "rt_b_u8_vecp") or
+                            al_equal(rt_name, "rt_b_fx_div") or
                             (
-                                al_equal(rt_name, "rt_b_vec_len") or
+                                al_equal(rt_name, "rt_b_fx_mod") or
                                 (
-                                    al_equal(rt_name, "rt_b_map_len") or
+                                    al_equal(rt_name, "rt_b_slicep") or
                                     (
-                                        al_equal(rt_name, "rt_slice_chk") or
+                                        al_equal(rt_name, "rt_b_length") or
                                         (
-                                            al_equal(rt_name, "rt_b_map_has") or
-                                            (al_equal(rt_name, "rt_b_map_get") or al_equal(rt_name, "rt_f64_unbox"))
+                                            al_equal(rt_name, "rt_b_f64_lt") or
+                                            (
+                                                al_equal(rt_name, "rt_b_f64_gt") or
+                                                (
+                                                    al_equal(rt_name, "rt_b_f64_eq") or
+                                                    (
+                                                        al_equal(rt_name, "rt_rem_slot") or
+                                                        (al_equal(rt_name, "rt_b_num_eq") or al_equal(rt_name, "rt_f64_both"))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -250,25 +225,28 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                     )
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 13):
-        return (
-            al_equal(rt_name, "rt_b_fx_sub_v") or
-            (
-                al_equal(rt_name, "rt_b_f64_vecp") or
+        elif al_equal(__xar_case_k, 12):
+            return (
+                al_equal(rt_name, "rt_b_symbolp") or
                 (
-                    al_equal(rt_name, "rt_b_i64_vecp") or
+                    al_equal(rt_name, "rt_b_stringp") or
                     (
-                        al_equal(rt_name, "rt_b_f32_vecp") or
+                        al_equal(rt_name, "rt_b_numberp") or
                         (
-                            al_equal(rt_name, "rt_b_i32_vecp") or
+                            al_equal(rt_name, "rt_b_futurep") or
                             (
-                                al_equal(rt_name, "rt_equal_bool") or
+                                al_equal(rt_name, "rt_b_u8_vecp") or
                                 (
-                                    al_equal(rt_name, "rt_b_slice_eq") or
+                                    al_equal(rt_name, "rt_b_vec_len") or
                                     (
-                                        al_equal(rt_name, "rt_val_to_i64") or
-                                        (al_equal(rt_name, "rt_ryu_ent_mv") or al_equal(rt_name, "rt_ryu_format"))
+                                        al_equal(rt_name, "rt_b_map_len") or
+                                        (
+                                            al_equal(rt_name, "rt_slice_chk") or
+                                            (
+                                                al_equal(rt_name, "rt_b_map_has") or
+                                                (al_equal(rt_name, "rt_b_map_get") or al_equal(rt_name, "rt_f64_unbox"))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -276,53 +254,25 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                     )
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 14):
-        return (
-            al_equal(rt_name, "rt_b_functionp") or
-            (
-                al_equal(rt_name, "rt_b_slice_len") or
+        elif al_equal(__xar_case_k, 13):
+            return (
+                al_equal(rt_name, "rt_b_fx_sub_v") or
                 (
-                    al_equal(rt_name, "rt_b_char_code") or
+                    al_equal(rt_name, "rt_b_f64_vecp") or
                     (
-                        al_equal(rt_name, "rt_b_slice_ref") or
-                        (al_equal(rt_name, "rt_arena_enter") or al_equal(rt_name, "rt_big_cmp_abs"))
-                    )
-                )
-            )
-        )
-    elif al_equal(__xar_case_k, 15):
-        return (
-            al_equal(rt_name, "rt_b_u8_vec_len") or
-            (
-                al_equal(rt_name, "rt_b_u8_vec_ref") or
-                (
-                    al_equal(rt_name, "rt_b_u8_vec_sum") or
-                    (
-                        al_equal(rt_name, "rt_str_range_eq") or
-                        (al_equal(rt_name, "rt_b_bytes_byte") or al_equal(rt_name, "rt_b_unix_close"))
-                    )
-                )
-            )
-        )
-    elif al_equal(__xar_case_k, 16):
-        return (
-            al_equal(rt_name, "rt_b_f64_vec_len") or
-            (
-                al_equal(rt_name, "rt_b_i64_vec_len") or
-                (
-                    al_equal(rt_name, "rt_b_f32_vec_len") or
-                    (
-                        al_equal(rt_name, "rt_b_i32_vec_len") or
+                        al_equal(rt_name, "rt_b_i64_vecp") or
                         (
-                            al_equal(rt_name, "rt_b_string_find") or
+                            al_equal(rt_name, "rt_b_f32_vecp") or
                             (
-                                al_equal(rt_name, "rt_b_i32_vec_ref") or
+                                al_equal(rt_name, "rt_b_i32_vecp") or
                                 (
-                                    al_equal(rt_name, "rt_b_u8_vec_find") or
+                                    al_equal(rt_name, "rt_equal_bool") or
                                     (
-                                        al_equal(rt_name, "rt_b_map_get_raw") or
-                                        (al_equal(rt_name, "rt_b_map_has_raw") or al_equal(rt_name, "rt_arena_exit_mv"))
+                                        al_equal(rt_name, "rt_b_slice_eq") or
+                                        (
+                                            al_equal(rt_name, "rt_val_to_i64") or
+                                            (al_equal(rt_name, "rt_ryu_ent_mv") or al_equal(rt_name, "rt_ryu_format"))
+                                        )
                                     )
                                 )
                             )
@@ -330,327 +280,383 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                     )
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 17):
-        return (
-            al_equal(rt_name, "rt_b_char_code_at") or
-            (
-                al_equal(rt_name, "rt_b_string_eq_at") or
+        elif al_equal(__xar_case_k, 14):
+            return (
+                al_equal(rt_name, "rt_b_functionp") or
                 (
-                    al_equal(rt_name, "rt_b_bytes_u32_at") or
-                    (al_equal(rt_name, "rt_val_to_raw_i64") or al_equal(rt_name, "rt_w1d_in_nursery"))
-                )
-            )
-        )
-    elif al_equal(__xar_case_k, 18):
-        return (
-            al_equal(rt_name, "rt_b_string_length") or
-            (
-                al_equal(rt_name, "rt_b_bytes_skip_ws") or
-                (al_equal(rt_name, "rt_arena_unwind_to") or al_equal(rt_name, "rt_b_recv_deadline"))
-            )
-        )
-    elif al_equal(__xar_case_k, 19):
-        return (al_equal(rt_name, "rt_b_recv_stash_put") or al_equal(rt_name, "rt_b_shm_ring_close"))
-    elif al_equal(__xar_case_k, 20):
-        return (
-            al_equal(rt_name, "rt_map_get_str_range") or
-            (
-                al_equal(rt_name, "rt_b_map_get_sym_raw") or
-                (
-                    al_equal(rt_name, "rt_b_map_has_sym_raw") or
+                    al_equal(rt_name, "rt_b_slice_len") or
                     (
-                        al_equal(rt_name, "rt_b_bytes_find_byte") or
-                        (al_equal(rt_name, "rt_b_recv_stash_take") or al_equal(rt_name, "rt_b_shm_ring_attach"))
+                        al_equal(rt_name, "rt_b_char_code") or
+                        (
+                            al_equal(rt_name, "rt_b_slice_ref") or
+                            (al_equal(rt_name, "rt_arena_enter") or al_equal(rt_name, "rt_big_cmp_abs"))
+                        )
                     )
                 )
             )
-        )
-    elif al_equal(__xar_case_k, 22):
-        return al_equal(rt_name, "rt_sha256_blocks_shani")
-    elif al_equal(__xar_case_k, 24):
-        return al_equal(rt_name, "rt_arena_unwind_to_depth")
-    elif al_equal(__xar_case_k, 25):
-        return al_equal(rt_name, "rt_b_bytes_find_non_ascii")
-    else:
-        return None
+        elif al_equal(__xar_case_k, 15):
+            return (
+                al_equal(rt_name, "rt_b_u8_vec_len") or
+                (
+                    al_equal(rt_name, "rt_b_u8_vec_ref") or
+                    (
+                        al_equal(rt_name, "rt_b_u8_vec_sum") or
+                        (
+                            al_equal(rt_name, "rt_str_range_eq") or
+                            (al_equal(rt_name, "rt_b_bytes_byte") or al_equal(rt_name, "rt_b_unix_close"))
+                        )
+                    )
+                )
+            )
+        elif al_equal(__xar_case_k, 16):
+            return (
+                al_equal(rt_name, "rt_b_f64_vec_len") or
+                (
+                    al_equal(rt_name, "rt_b_i64_vec_len") or
+                    (
+                        al_equal(rt_name, "rt_b_f32_vec_len") or
+                        (
+                            al_equal(rt_name, "rt_b_i32_vec_len") or
+                            (
+                                al_equal(rt_name, "rt_b_string_find") or
+                                (
+                                    al_equal(rt_name, "rt_b_i32_vec_ref") or
+                                    (
+                                        al_equal(rt_name, "rt_b_u8_vec_find") or
+                                        (
+                                            al_equal(rt_name, "rt_b_map_get_raw") or
+                                            (al_equal(rt_name, "rt_b_map_has_raw") or al_equal(rt_name, "rt_arena_exit_mv"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        elif al_equal(__xar_case_k, 17):
+            return (
+                al_equal(rt_name, "rt_b_char_code_at") or
+                (
+                    al_equal(rt_name, "rt_b_string_eq_at") or
+                    (
+                        al_equal(rt_name, "rt_b_bytes_u32_at") or
+                        (al_equal(rt_name, "rt_val_to_raw_i64") or al_equal(rt_name, "rt_w1d_in_nursery"))
+                    )
+                )
+            )
+        elif al_equal(__xar_case_k, 18):
+            return (
+                al_equal(rt_name, "rt_b_string_length") or
+                (
+                    al_equal(rt_name, "rt_b_bytes_skip_ws") or
+                    (al_equal(rt_name, "rt_arena_unwind_to") or al_equal(rt_name, "rt_b_recv_deadline"))
+                )
+            )
+        elif al_equal(__xar_case_k, 19):
+            return (al_equal(rt_name, "rt_b_recv_stash_put") or al_equal(rt_name, "rt_b_shm_ring_close"))
+        elif al_equal(__xar_case_k, 20):
+            return (
+                al_equal(rt_name, "rt_map_get_str_range") or
+                (
+                    al_equal(rt_name, "rt_b_map_get_sym_raw") or
+                    (
+                        al_equal(rt_name, "rt_b_map_has_sym_raw") or
+                        (
+                            al_equal(rt_name, "rt_b_bytes_find_byte") or
+                            (al_equal(rt_name, "rt_b_recv_stash_take") or al_equal(rt_name, "rt_b_shm_ring_attach"))
+                        )
+                    )
+                )
+            )
+        elif al_equal(__xar_case_k, 22):
+            return al_equal(rt_name, "rt_sha256_blocks_shani")
+        elif al_equal(__xar_case_k, 24):
+            return al_equal(rt_name, "rt_arena_unwind_to_depth")
+        elif al_equal(__xar_case_k, 25):
+            return al_equal(rt_name, "rt_b_bytes_find_non_ascii")
+        else:
+            return None
 
 # Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 def xa_be_a64_rt_fixed_arity_1(rt_name):
-    __xar_case_k = al_len(rt_name)
-    if al_equal(__xar_case_k, 6):
-        if al_equal(rt_name, "rt_neg"):
-            return 1
-        elif al_equal(rt_name, "rt_cmp"):
-            return 2
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 7):
-        if (al_equal(rt_name, "rt_add2") or
-            al_equal(rt_name, "rt_b_at") or
-            al_equal(rt_name, "rt_b_eq") or
-            al_equal(rt_name, "rt_b_ge") or
-            al_equal(rt_name, "rt_b_gt") or
-            al_equal(rt_name, "rt_b_le") or
-            al_equal(rt_name, "rt_b_lt") or
-            al_equal(rt_name, "rt_div2") or
-            al_equal(rt_name, "rt_mod2") or
-            al_equal(rt_name, "rt_mul2") or
-            al_equal(rt_name, "rt_sub2")):
-            return 2
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 8):
-        if (al_equal(rt_name, "rt_alloc") or
-            al_equal(rt_name, "rt_b_car") or
-            al_equal(rt_name, "rt_b_cdr") or
-            al_equal(rt_name, "rt_b_f64") or
-            al_equal(rt_name, "rt_b_int") or
-            al_equal(rt_name, "rt_b_len") or
-            al_equal(rt_name, "rt_b_not") or
-            al_equal(rt_name, "rt_b_str") or
-            al_equal(rt_name, "rt_b_sym")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_elt") or
-            al_equal(rt_name, "rt_b_nth") or
-            al_equal(rt_name, "rt_cmp_i")):
-            return 2
-        elif al_equal(rt_name, "rt_b_put"):
-            return 3
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 9):
-        if (al_equal(rt_name, "rt_b_recv") or al_equal(rt_name, "rt_b_self")):
-            return 0
-        elif (al_equal(rt_name, "rt_b_caar") or
-            al_equal(rt_name, "rt_b_cadr") or
-            al_equal(rt_name, "rt_b_cdar") or
-            al_equal(rt_name, "rt_b_cddr") or
-            al_equal(rt_name, "rt_b_f64p") or
-            al_equal(rt_name, "rt_b_mapp") or
-            al_equal(rt_name, "rt_b_null") or
-            al_equal(rt_name, "rt_b_pidp") or
-            al_equal(rt_name, "rt_b_vecp")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_cons") or
-            al_equal(rt_name, "rt_b_fxor") or
-            al_equal(rt_name, "rt_b_pmap") or
-            al_equal(rt_name, "rt_b_send")):
-            return 2
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 10):
-        if (al_equal(rt_name, "rt_b_force") or
-            al_equal(rt_name, "rt_b_pairp") or
-            al_equal(rt_name, "rt_f64_box")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_assoc") or
-            al_equal(rt_name, "rt_b_equal") or
-            al_equal(rt_name, "rt_b_fx_eq") or
-            al_equal(rt_name, "rt_b_fx_ge") or
-            al_equal(rt_name, "rt_b_fx_gt") or
-            al_equal(rt_name, "rt_b_fx_le") or
-            al_equal(rt_name, "rt_b_fx_lt") or
-            al_equal(rt_name, "rt_b_fxand") or
-            al_equal(rt_name, "rt_b_fxshl") or
-            al_equal(rt_name, "rt_b_fxshr") or
-            al_equal(rt_name, "rt_b_fxxor") or
-            al_equal(rt_name, "rt_b_spawn")):
-            return 2
-        elif al_equal(rt_name, "rt_b_slice"):
-            return 3
-        elif al_equal(rt_name, "rt_b_pfold"):
-            return 4
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 11):
-        if (al_equal(rt_name, "rt_b_future") or
-            al_equal(rt_name, "rt_b_length") or
-            al_equal(rt_name, "rt_b_sha256") or
-            al_equal(rt_name, "rt_b_slicep") or
-            al_equal(rt_name, "rt_b_xa_try")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_f64_eq") or
-            al_equal(rt_name, "rt_b_f64_gt") or
-            al_equal(rt_name, "rt_b_f64_lt") or
-            al_equal(rt_name, "rt_b_fx_add") or
-            al_equal(rt_name, "rt_b_fx_div") or
-            al_equal(rt_name, "rt_b_fx_mod") or
-            al_equal(rt_name, "rt_b_fx_mul") or
-            al_equal(rt_name, "rt_b_fx_sub") or
-            al_equal(rt_name, "rt_b_member") or
-            al_equal(rt_name, "rt_b_num_eq") or
-            al_equal(rt_name, "rt_rem_slot")):
-            return 2
-        elif al_equal(rt_name, "rt_call_clo"):
-            return 3
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 12):
-        if (al_equal(rt_name, "rt_b_futurep") or
-            al_equal(rt_name, "rt_b_map_len") or
-            al_equal(rt_name, "rt_b_monitor") or
-            al_equal(rt_name, "rt_b_numberp") or
-            al_equal(rt_name, "rt_b_par_run") or
-            al_equal(rt_name, "rt_b_reverse") or
-            al_equal(rt_name, "rt_b_stringp") or
-            al_equal(rt_name, "rt_b_symbolp") or
-            al_equal(rt_name, "rt_b_u8_vecp") or
-            al_equal(rt_name, "rt_b_vec_len") or
-            al_equal(rt_name, "rt_f64_unbox")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_f64_add") or
-            al_equal(rt_name, "rt_b_f64_div") or
-            al_equal(rt_name, "rt_b_f64_mul") or
-            al_equal(rt_name, "rt_b_f64_sub") or
-            al_equal(rt_name, "rt_b_map_del") or
-            al_equal(rt_name, "rt_b_map_get") or
-            al_equal(rt_name, "rt_b_map_has") or
-            al_equal(rt_name, "rt_b_vec_ref") or
-            al_equal(rt_name, "rt_vref_f64s") or
-            al_equal(rt_name, "rt_vref_i64s") or
-            al_equal(rt_name, "rt_add2_fold") or
-            al_equal(rt_name, "rt_sub2_fold") or
-            al_equal(rt_name, "rt_mul2_fold")):
-            return 2
-        elif (al_equal(rt_name, "rt_b_map_put") or
-            al_equal(rt_name, "rt_b_vec_set") or
-            al_equal(rt_name, "rt_slice_chk")):
-            return 3
-        elif al_equal(rt_name, "rt_alloc_clo"):
-            return 4
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 13):
-        if (al_equal(rt_name, "rt_b_cli_args") or
-            al_equal(rt_name, "rt_b_make_map") or
-            al_equal(rt_name, "rt_b_sys_argv")):
-            return 0
-        elif (al_equal(rt_name, "rt_arena_exit") or
-            al_equal(rt_name, "rt_b_f32_vecp") or
-            al_equal(rt_name, "rt_b_f64_sqrt") or
-            al_equal(rt_name, "rt_b_f64_vecp") or
-            al_equal(rt_name, "rt_b_i32_vecp") or
-            al_equal(rt_name, "rt_b_i64_vecp") or
-            al_equal(rt_name, "rt_b_map_keys") or
-            al_equal(rt_name, "rt_b_sys_stat") or
-            al_equal(rt_name, "rt_i64_to_val") or
-            al_equal(rt_name, "rt_sb_longjmp") or
-            al_equal(rt_name, "rt_u64_to_val") or
-            al_equal(rt_name, "rt_val_to_i64")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_make_pid") or
-            al_equal(rt_name, "rt_b_pmap_vec") or
-            al_equal(rt_name, "rt_b_slice_eq") or
-            al_equal(rt_name, "rt_b_sys_exec") or
-            al_equal(rt_name, "rt_equal_bool")):
-            return 2
-        elif al_equal(rt_name, "rt_ryu_format"):
-            return 3
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 14):
-        if (al_equal(rt_name, "rt_arena_enter") or al_equal(rt_name, "rt_b_read_line")):
-            return 0
-        elif (al_equal(rt_name, "rt_b_bytes_u32") or
-            al_equal(rt_name, "rt_b_bytes_u64") or
-            al_equal(rt_name, "rt_b_char_code") or
-            al_equal(rt_name, "rt_b_functionp") or
-            al_equal(rt_name, "rt_b_mmap_file") or
-            al_equal(rt_name, "rt_b_proc_wait") or
-            al_equal(rt_name, "rt_b_read_file") or
-            al_equal(rt_name, "rt_b_slice_len") or
-            al_equal(rt_name, "rt_b_sys_lstat") or
-            al_equal(rt_name, "rt_b_sys_mkdir")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_map_merge") or
-            al_equal(rt_name, "rt_b_slice_ref") or
-            al_equal(rt_name, "rt_cstr_to_num") or
-            al_equal(rt_name, "rt_str_append2")):
-            return 2
-        elif al_equal(rt_name, "rt_b_substring"):
-            return 3
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 15):
-        if al_equal(rt_name, "rt_b_sys_getcwd"):
-            return 0
-        elif (al_equal(rt_name, "rt_b_bytes_byte") or
-            al_equal(rt_name, "rt_b_f64_to_int") or
-            al_equal(rt_name, "rt_b_f64_to_str") or
-            al_equal(rt_name, "rt_b_parse_lisp") or
-            al_equal(rt_name, "rt_b_proc_spawn") or
-            al_equal(rt_name, "rt_b_sys_unlink") or
-            al_equal(rt_name, "rt_b_u8_vec_len") or
-            al_equal(rt_name, "rt_b_u8_vec_sum") or
-            al_equal(rt_name, "rt_b_unix_close") or
-            al_equal(rt_name, "rt_f64_box_slow") or
-            al_equal(rt_name, "rt_fbip_reverse")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_proc_write") or
-            al_equal(rt_name, "rt_b_string_ref") or
-            al_equal(rt_name, "rt_b_sys_rename") or
-            al_equal(rt_name, "rt_b_u8_vec_ref") or
-            al_equal(rt_name, "rt_b_unix_write") or
-            al_equal(rt_name, "rt_b_write_file") or
-            al_equal(rt_name, "rt_call_clo_vec")):
-            return 2
-        elif (al_equal(rt_name, "rt_b_u8_vec_set") or
-            al_equal(rt_name, "rt_fbip_map_put") or
-            al_equal(rt_name, "rt_fbip_vec_set")):
-            return 3
-        elif (al_equal(rt_name, "rt_clone_thread") or al_equal(rt_name, "rt_str_range_eq")):
-            return 4
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 16):
-        if (al_equal(rt_name, "rt_arena_exit_mv") or al_equal(rt_name, "rt_b_sys_time_ns")):
-            return 0
-        elif (al_equal(rt_name, "rt_b_f32_vec_len") or
-            al_equal(rt_name, "rt_b_f32_vec_sum") or
-            al_equal(rt_name, "rt_b_f64_vec_len") or
-            al_equal(rt_name, "rt_b_f64_vec_sum") or
-            al_equal(rt_name, "rt_b_format_sexp") or
-            al_equal(rt_name, "rt_b_i32_vec_len") or
-            al_equal(rt_name, "rt_b_i32_vec_sum") or
-            al_equal(rt_name, "rt_b_i64_vec_len") or
-            al_equal(rt_name, "rt_b_i64_vec_sum") or
-            al_equal(rt_name, "rt_b_sys_readdir") or
-            al_equal(rt_name, "rt_b_unix_accept") or
-            al_equal(rt_name, "rt_b_unix_listen") or
-            al_equal(rt_name, "rt_unwind_return")):
-            return 1
-        elif (al_equal(rt_name, "rt_b_append_file") or
-            al_equal(rt_name, "rt_b_f32_vec_add") or
-            al_equal(rt_name, "rt_b_f32_vec_dot") or
-            al_equal(rt_name, "rt_b_f32_vec_ref") or
-            al_equal(rt_name, "rt_b_f64_vec_add") or
-            al_equal(rt_name, "rt_b_f64_vec_dot") or
-            al_equal(rt_name, "rt_b_f64_vec_mul") or
-            al_equal(rt_name, "rt_b_f64_vec_ref") or
-            al_equal(rt_name, "rt_b_hmac_sha256") or
-            al_equal(rt_name, "rt_b_i32_vec_add") or
-            al_equal(rt_name, "rt_b_i32_vec_dot") or
-            al_equal(rt_name, "rt_b_i32_vec_ref") or
-            al_equal(rt_name, "rt_b_i64_vec_ref") or
-            al_equal(rt_name, "rt_b_map_get_raw") or
-            al_equal(rt_name, "rt_b_map_has_raw") or
-            al_equal(rt_name, "rt_b_node_listen") or
-            al_equal(rt_name, "rt_b_string_join") or
-            al_equal(rt_name, "rt_b_u8_vec_make")):
-            return 2
-        elif (al_equal(rt_name, "rt_b_f32_vec_set") or
-            al_equal(rt_name, "rt_b_f64_vec_set") or
-            al_equal(rt_name, "rt_b_i32_vec_set") or
-            al_equal(rt_name, "rt_b_i64_vec_set") or
-            al_equal(rt_name, "rt_b_string_find") or
-            al_equal(rt_name, "rt_b_u8_vec_find") or
-            al_equal(rt_name, "rt_b_xa_jit_call")):
-            return 3
-        else:
-            return -1
+    if al_truthy(xa_word_rt_arity2_p(rt_name)):
+        return 2
     else:
-        return xa_be_a64_rt_fixed_arity_1_g2(rt_name)
+        __xar_case_k = al_len(rt_name)
+        if al_equal(__xar_case_k, 6):
+            if al_equal(rt_name, "rt_neg"):
+                return 1
+            elif al_equal(rt_name, "rt_cmp"):
+                return 2
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 7):
+            if (al_equal(rt_name, "rt_add2") or
+                al_equal(rt_name, "rt_b_at") or
+                al_equal(rt_name, "rt_b_eq") or
+                al_equal(rt_name, "rt_b_ge") or
+                al_equal(rt_name, "rt_b_gt") or
+                al_equal(rt_name, "rt_b_le") or
+                al_equal(rt_name, "rt_b_lt") or
+                al_equal(rt_name, "rt_div2") or
+                al_equal(rt_name, "rt_mod2") or
+                al_equal(rt_name, "rt_mul2") or
+                al_equal(rt_name, "rt_sub2")):
+                return 2
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 8):
+            if (al_equal(rt_name, "rt_alloc") or
+                al_equal(rt_name, "rt_b_car") or
+                al_equal(rt_name, "rt_b_cdr") or
+                al_equal(rt_name, "rt_b_f64") or
+                al_equal(rt_name, "rt_b_int") or
+                al_equal(rt_name, "rt_b_len") or
+                al_equal(rt_name, "rt_b_not") or
+                al_equal(rt_name, "rt_b_str") or
+                al_equal(rt_name, "rt_b_sym")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_elt") or
+                al_equal(rt_name, "rt_b_nth") or
+                al_equal(rt_name, "rt_cmp_i")):
+                return 2
+            elif al_equal(rt_name, "rt_b_put"):
+                return 3
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 9):
+            if (al_equal(rt_name, "rt_b_recv") or al_equal(rt_name, "rt_b_self")):
+                return 0
+            elif (al_equal(rt_name, "rt_b_caar") or
+                al_equal(rt_name, "rt_b_cadr") or
+                al_equal(rt_name, "rt_b_cdar") or
+                al_equal(rt_name, "rt_b_cddr") or
+                al_equal(rt_name, "rt_b_f64p") or
+                al_equal(rt_name, "rt_b_mapp") or
+                al_equal(rt_name, "rt_b_null") or
+                al_equal(rt_name, "rt_b_pidp") or
+                al_equal(rt_name, "rt_b_vecp")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_cons") or
+                al_equal(rt_name, "rt_b_fxor") or
+                al_equal(rt_name, "rt_b_pmap") or
+                al_equal(rt_name, "rt_b_send")):
+                return 2
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 10):
+            if (al_equal(rt_name, "rt_b_force") or
+                al_equal(rt_name, "rt_b_pairp") or
+                al_equal(rt_name, "rt_f64_box")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_assoc") or
+                al_equal(rt_name, "rt_b_equal") or
+                al_equal(rt_name, "rt_b_fx_eq") or
+                al_equal(rt_name, "rt_b_fx_ge") or
+                al_equal(rt_name, "rt_b_fx_gt") or
+                al_equal(rt_name, "rt_b_fx_le") or
+                al_equal(rt_name, "rt_b_fx_lt") or
+                al_equal(rt_name, "rt_b_fxand") or
+                al_equal(rt_name, "rt_b_fxshl") or
+                al_equal(rt_name, "rt_b_fxshr") or
+                al_equal(rt_name, "rt_b_fxxor") or
+                al_equal(rt_name, "rt_b_spawn")):
+                return 2
+            elif al_equal(rt_name, "rt_b_slice"):
+                return 3
+            elif al_equal(rt_name, "rt_b_pfold"):
+                return 4
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 11):
+            if (al_equal(rt_name, "rt_b_future") or
+                al_equal(rt_name, "rt_b_length") or
+                al_equal(rt_name, "rt_b_sha256") or
+                al_equal(rt_name, "rt_b_slicep") or
+                al_equal(rt_name, "rt_b_xa_try")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_f64_eq") or
+                al_equal(rt_name, "rt_b_f64_gt") or
+                al_equal(rt_name, "rt_b_f64_lt") or
+                al_equal(rt_name, "rt_b_fx_add") or
+                al_equal(rt_name, "rt_b_fx_div") or
+                al_equal(rt_name, "rt_b_fx_mod") or
+                al_equal(rt_name, "rt_b_fx_mul") or
+                al_equal(rt_name, "rt_b_fx_sub") or
+                al_equal(rt_name, "rt_b_member") or
+                al_equal(rt_name, "rt_b_num_eq") or
+                al_equal(rt_name, "rt_rem_slot")):
+                return 2
+            elif al_equal(rt_name, "rt_call_clo"):
+                return 3
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 12):
+            if (al_equal(rt_name, "rt_b_futurep") or
+                al_equal(rt_name, "rt_b_map_len") or
+                al_equal(rt_name, "rt_b_monitor") or
+                al_equal(rt_name, "rt_b_numberp") or
+                al_equal(rt_name, "rt_b_par_run") or
+                al_equal(rt_name, "rt_b_reverse") or
+                al_equal(rt_name, "rt_b_stringp") or
+                al_equal(rt_name, "rt_b_symbolp") or
+                al_equal(rt_name, "rt_b_u8_vecp") or
+                al_equal(rt_name, "rt_b_vec_len") or
+                al_equal(rt_name, "rt_f64_unbox")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_f64_add") or
+                al_equal(rt_name, "rt_b_f64_div") or
+                al_equal(rt_name, "rt_b_f64_mul") or
+                al_equal(rt_name, "rt_b_f64_sub") or
+                al_equal(rt_name, "rt_b_map_del") or
+                al_equal(rt_name, "rt_b_map_get") or
+                al_equal(rt_name, "rt_b_map_has") or
+                al_equal(rt_name, "rt_b_vec_ref") or
+                al_equal(rt_name, "rt_vref_f64s") or
+                al_equal(rt_name, "rt_vref_i64s") or
+                al_equal(rt_name, "rt_add2_fold") or
+                al_equal(rt_name, "rt_sub2_fold") or
+                al_equal(rt_name, "rt_mul2_fold")):
+                return 2
+            elif (al_equal(rt_name, "rt_b_map_put") or
+                al_equal(rt_name, "rt_b_vec_set") or
+                al_equal(rt_name, "rt_slice_chk")):
+                return 3
+            elif al_equal(rt_name, "rt_alloc_clo"):
+                return 4
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 13):
+            if (al_equal(rt_name, "rt_b_cli_args") or
+                al_equal(rt_name, "rt_b_make_map") or
+                al_equal(rt_name, "rt_b_sys_argv")):
+                return 0
+            elif (al_equal(rt_name, "rt_arena_exit") or
+                al_equal(rt_name, "rt_b_f32_vecp") or
+                al_equal(rt_name, "rt_b_f64_sqrt") or
+                al_equal(rt_name, "rt_b_f64_vecp") or
+                al_equal(rt_name, "rt_b_i32_vecp") or
+                al_equal(rt_name, "rt_b_i64_vecp") or
+                al_equal(rt_name, "rt_b_map_keys") or
+                al_equal(rt_name, "rt_b_sys_stat") or
+                al_equal(rt_name, "rt_i64_to_val") or
+                al_equal(rt_name, "rt_sb_longjmp") or
+                al_equal(rt_name, "rt_u64_to_val") or
+                al_equal(rt_name, "rt_val_to_i64")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_make_pid") or
+                al_equal(rt_name, "rt_b_pmap_vec") or
+                al_equal(rt_name, "rt_b_slice_eq") or
+                al_equal(rt_name, "rt_b_sys_exec") or
+                al_equal(rt_name, "rt_equal_bool")):
+                return 2
+            elif al_equal(rt_name, "rt_ryu_format"):
+                return 3
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 14):
+            if (al_equal(rt_name, "rt_arena_enter") or al_equal(rt_name, "rt_b_read_line")):
+                return 0
+            elif (al_equal(rt_name, "rt_b_bytes_u32") or
+                al_equal(rt_name, "rt_b_bytes_u64") or
+                al_equal(rt_name, "rt_b_char_code") or
+                al_equal(rt_name, "rt_b_functionp") or
+                al_equal(rt_name, "rt_b_mmap_file") or
+                al_equal(rt_name, "rt_b_proc_wait") or
+                al_equal(rt_name, "rt_b_read_file") or
+                al_equal(rt_name, "rt_b_slice_len") or
+                al_equal(rt_name, "rt_b_sys_lstat") or
+                al_equal(rt_name, "rt_b_sys_mkdir")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_map_merge") or
+                al_equal(rt_name, "rt_b_slice_ref") or
+                al_equal(rt_name, "rt_cstr_to_num") or
+                al_equal(rt_name, "rt_str_append2")):
+                return 2
+            elif al_equal(rt_name, "rt_b_substring"):
+                return 3
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 15):
+            if al_equal(rt_name, "rt_b_sys_getcwd"):
+                return 0
+            elif (al_equal(rt_name, "rt_b_bytes_byte") or
+                al_equal(rt_name, "rt_b_f64_to_int") or
+                al_equal(rt_name, "rt_b_f64_to_str") or
+                al_equal(rt_name, "rt_b_parse_lisp") or
+                al_equal(rt_name, "rt_b_proc_spawn") or
+                al_equal(rt_name, "rt_b_sys_unlink") or
+                al_equal(rt_name, "rt_b_u8_vec_len") or
+                al_equal(rt_name, "rt_b_u8_vec_sum") or
+                al_equal(rt_name, "rt_b_unix_close") or
+                al_equal(rt_name, "rt_f64_box_slow") or
+                al_equal(rt_name, "rt_fbip_reverse")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_proc_write") or
+                al_equal(rt_name, "rt_b_string_ref") or
+                al_equal(rt_name, "rt_b_sys_rename") or
+                al_equal(rt_name, "rt_b_u8_vec_ref") or
+                al_equal(rt_name, "rt_b_unix_write") or
+                al_equal(rt_name, "rt_b_write_file") or
+                al_equal(rt_name, "rt_call_clo_vec")):
+                return 2
+            elif (al_equal(rt_name, "rt_b_u8_vec_set") or
+                al_equal(rt_name, "rt_fbip_map_put") or
+                al_equal(rt_name, "rt_fbip_vec_set")):
+                return 3
+            elif (al_equal(rt_name, "rt_clone_thread") or al_equal(rt_name, "rt_str_range_eq")):
+                return 4
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 16):
+            if (al_equal(rt_name, "rt_arena_exit_mv") or al_equal(rt_name, "rt_b_sys_time_ns")):
+                return 0
+            elif (al_equal(rt_name, "rt_b_f32_vec_len") or
+                al_equal(rt_name, "rt_b_f32_vec_sum") or
+                al_equal(rt_name, "rt_b_f64_vec_len") or
+                al_equal(rt_name, "rt_b_f64_vec_sum") or
+                al_equal(rt_name, "rt_b_format_sexp") or
+                al_equal(rt_name, "rt_b_i32_vec_len") or
+                al_equal(rt_name, "rt_b_i32_vec_sum") or
+                al_equal(rt_name, "rt_b_i64_vec_len") or
+                al_equal(rt_name, "rt_b_i64_vec_sum") or
+                al_equal(rt_name, "rt_b_sys_readdir") or
+                al_equal(rt_name, "rt_b_unix_accept") or
+                al_equal(rt_name, "rt_b_unix_listen") or
+                al_equal(rt_name, "rt_unwind_return")):
+                return 1
+            elif (al_equal(rt_name, "rt_b_append_file") or
+                al_equal(rt_name, "rt_b_f32_vec_add") or
+                al_equal(rt_name, "rt_b_f32_vec_dot") or
+                al_equal(rt_name, "rt_b_f32_vec_ref") or
+                al_equal(rt_name, "rt_b_f64_vec_add") or
+                al_equal(rt_name, "rt_b_f64_vec_dot") or
+                al_equal(rt_name, "rt_b_f64_vec_mul") or
+                al_equal(rt_name, "rt_b_f64_vec_ref") or
+                al_equal(rt_name, "rt_b_hmac_sha256") or
+                al_equal(rt_name, "rt_b_i32_vec_add") or
+                al_equal(rt_name, "rt_b_i32_vec_dot") or
+                al_equal(rt_name, "rt_b_i32_vec_ref") or
+                al_equal(rt_name, "rt_b_i64_vec_ref") or
+                al_equal(rt_name, "rt_b_map_get_raw") or
+                al_equal(rt_name, "rt_b_map_has_raw") or
+                al_equal(rt_name, "rt_b_node_listen") or
+                al_equal(rt_name, "rt_b_string_join") or
+                al_equal(rt_name, "rt_b_u8_vec_make")):
+                return 2
+            elif (al_equal(rt_name, "rt_b_f32_vec_set") or
+                al_equal(rt_name, "rt_b_f64_vec_set") or
+                al_equal(rt_name, "rt_b_i32_vec_set") or
+                al_equal(rt_name, "rt_b_i64_vec_set") or
+                al_equal(rt_name, "rt_b_string_find") or
+                al_equal(rt_name, "rt_b_u8_vec_find") or
+                al_equal(rt_name, "rt_b_xa_jit_call")):
+                return 3
+            else:
+                return -1
+        else:
+            return xa_be_a64_rt_fixed_arity_1_g2(rt_name)
 
 # Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 # respect the function size cap; it also holds the original fallback.

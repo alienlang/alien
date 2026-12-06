@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -145,8 +145,8 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     }
                 )
             }
-            "rt_w1d_in_nursery" => {
-                xaire_req_arity(1, "rt_w1d_in_nursery", vals, (true, vec![xaire_mk_i64(0)]))
+            "rt_w1d_in_nursery" | "rt_w1d_strbuf_writable" => {
+                xaire_req_arity(1, rname, vals, (true, vec![xaire_mk_i64(0)]))
             }
             "rt_b_f64_add" | "rt_b_f64_sub" | "rt_b_f64_mul" | "rt_b_f64_div" => {
                 xaire_req_arity(
@@ -1197,6 +1197,13 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
             }
         } else if (stringp(dv) && (mty == "i64") && (off >= 14) && ((off - 14) < dv.len())) {
             (true, xaire_mk_i64(xaire_str_word(dv, (off - 14), 0, 1, 0)))
+        } else if (stringp(dv) && ((mty == "i16") || (mty == "i32") || (mty == "i64"))) {
+            let word = xaire_host_str_load(dv, (off + 2), xaire_type_bytes(mty), 0, 0);
+            if word.is_none() {
+                (None, None)
+            } else {
+                (true, xaire_mk_int_typed(word, mty))
+            }
         } else if (mapp(dv) && (off == 3)) {
             (true, xaire_mk_i64(xaire_map_count(dv)))
         } else if (mapp(dv) && (off == 11)) {
@@ -1229,7 +1236,42 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
     }
 }
 
-/// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
+/// Byte at object offset `o` of a host string's heap image (header word, length word, payload, NUL terminator), or nil
+/// outside the object.
+// local
+fn xaire_host_str_byte(s: String, o: i64) -> Val {
+    let n = s.len();
+    if ((o < 0) || (o > (16 + n))) {
+        None
+    } else if (o < 8) {
+        al_mod(al_div(((((n + 24) - al_mod((n + 24), 8)) * 256) + 16), xaire_pow2((8 * o))), 256)
+    } else if (o < 16) {
+        al_mod(al_div(n, xaire_pow2((8 * (o - 8)))), 256)
+    } else if (o < (16 + n)) {
+        al_at(s, (o - 16))
+    } else {
+        0
+    }
+}
+
+/// Little-endian `w`-byte word at object offset `o` of a host string's heap image (the unaligned word loads read the
+/// length word and payload), or nil when any byte lies outside the object.
+// local
+fn xaire_host_str_load(s: String, o: i64, w: i64, k: i64, acc: Val) -> Val {
+    if (k >= w) {
+        acc
+    } else {
+        let b = xaire_host_str_byte(s, (o + k));
+        if b.is_none() {
+            None
+        } else {
+            xaire_host_str_load(s, o, w, (k + 1), (acc + (b * xaire_pow2((8 * k)))))
+        }
+    }
+}
+
+/// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
+/// words anywhere in the string object).
 pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty: Val, dgen: XaaeGenSet) -> Val {
     let (okd, dv) = xaire_deref(base, dgen);
     if okd.is_none() {
@@ -1257,6 +1299,13 @@ pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty
         (idx >= 0) &&
         (idx <= dv.len())) {
         (true, xaire_mk_int_typed((if (idx < dv.len()) { al_at(dv, idx) } else { 0 }), "i8"))
+    } else if (stringp(dv) && ((mty == "i16") || (mty == "i32") || (mty == "i64"))) {
+        let word = xaire_host_str_load(dv, ((idx * scale) + (disp + 2)), xaire_type_bytes(mty), 0, 0);
+        if word.is_none() {
+            (sym("err"), vec![sym("trap"), "bounds", concat("l.loadx ", mty.to_string(), " outside the string object")])
+        } else {
+            (true, xaire_mk_int_typed(word, mty))
+        }
     } else {
         (None, None)
     }

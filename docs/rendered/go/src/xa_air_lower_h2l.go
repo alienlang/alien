@@ -767,7 +767,7 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_bytes_skip_ws") ||
 			alEqual(rtn, "rt_b_bytes_scan_atom") ||
 			alEqual(rtn, "rt_b_bytes_find_byte") ||
-			alEqual(rtn, "rt_b_bytes_u32_at") ||
+			alTruthy(xaWordRtFixP(rtn)) ||
 			alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 			alEqual(rtn, "rt_b_bytes_find_json_special") ||
 			alEqual(rtn, "rt_b_bytes_skip_json_ws") ||

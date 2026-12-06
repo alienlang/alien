@@ -1290,13 +1290,44 @@ function xalBuiltinArityProblem(hd, args) {
   }
 }
 
-/** Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes). */
+/**
+ * Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
+ * bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+ */
 // local
 /** @param {string} op @returns {boolean} */
 function xalUnmodeledBytesP(op) {
   return (
-    al_eq(op, sym("bytes-find-non-ascii")) ||
-    (al_eq(op, sym("u8-vec-copy-str")) || al_eq(op, sym("strbuf-push-backref!")))
+    al_eq(op, sym("bytes-find-non-ascii"))
+      ? true
+      : (
+        al_eq(op, sym("u8-vec-copy-str"))
+          ? true
+          : (
+            al_eq(op, sym("strbuf-push-backref!"))
+              ? true
+              : (() => {
+                switch (op) {
+                  case sym("bytes-u16-at"):
+                  case sym("bytes-u56-at"):
+                  case sym("bytes-u16be-at"):
+                  case sym("bytes-u32be-at"):
+                  case sym("fxmulhi"):
+                  case sym("strbuf-push-u16!"):
+                  case sym("strbuf-push-u32!"):
+                  case sym("strbuf-push-u56!"):
+                  case sym("strbuf-push-u64!"):
+                  {
+                    return true;
+                  }
+                  default:
+                  {
+                    return null;
+                  }
+                }
+              })()
+          )
+      )
   );
 }
 
@@ -2473,7 +2504,7 @@ function xalCheckPureRegularCall(hd, expr, bnd, rem, ctx, allowed, effects, vmap
       ("purity violation in " + ctx + ": pure code cannot call effectful function " + al_str(hd) + " (" + effects.get(hd) + ")")
     );
   } else if ((al_truthy(xalUnmodeledBytesP(hd)) && (!bnd.has(hd)))) {
-    return cons(null, ("No Lean model for native byte primitive " + al_str(hd) + " in " + ctx));
+    return cons(null, ("No Lean model for native primitive " + al_str(hd) + " in " + ctx));
   } else if ((al_eq(hd, sym("ffi-callback")) && (!bnd.has(hd)))) {
     return cons(
       null,

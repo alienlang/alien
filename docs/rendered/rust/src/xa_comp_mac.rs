@@ -914,7 +914,7 @@ pub fn xa_builtin_info_b(name: Val) -> Val {
     } else if (name == "bytes-i64-at") {
         vec![2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -995,7 +995,7 @@ pub fn xa_builtin_info_fx(name: Val) -> Val {
     } else if (name == "fxshr") {
         vec![2, "rt_b_fxshr", "rt_clo_fxshr"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -1405,7 +1405,7 @@ pub fn xa_builtin_info_st(name: Val) -> Val {
     } else if (name == "string-join") {
         vec![2, "rt_b_string_join", "rt_clo_string_join"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -3491,7 +3491,8 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
+        if (al_truthy(&(xa_word_pure2_p(hname))) ||
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
             1
         } else {
             0
