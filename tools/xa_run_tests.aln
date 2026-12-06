@@ -975,7 +975,7 @@
 ;; Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs tools/bootstrap/stage0_vm.c builtins.
 (def xrt-stage0-map-check ((repo-root str)) -> xrt-cmd-res !fs-ro
   (let ((vm-path (sh/path-join repo-root "tools/bootstrap/stage0_vm.c"))
-        (st-path (sh/path-join repo-root "tools/xa_self_test.aln")))
+        (st-path (sh/path-join repo-root "tools/self_test/xa_st_core.aln")))
     (cond
       ((not (sh/file-p vm-path)) (vec 1 "" (cat "missing " vm-path "\n")))
       ((not (sh/file-p st-path)) (vec 1 "" (cat "missing " st-path "\n")))
