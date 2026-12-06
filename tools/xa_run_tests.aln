@@ -1770,7 +1770,8 @@
                          "bench/quant/alien_arm.aln" "bench/quant/run.aln"
                          "bench/html5/alien_arm.aln" "bench/html5/run.aln"
                          "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
-                         "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"))
+                         "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
+        "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1829,6 +1830,7 @@
                         "tests/exp_pdf_test.aln" "tests/exp_pdf_hostile_test.aln" "tests/exp_pdf_oracle_test.aln" "tests/exp_pdf_scale_test.aln"
                         "tests/exp_fft_test.aln" "tests/exp_linalg_test.aln" "tests/exp_linalg_fft_oracle_test.aln"
                         "tests/exp_autodiff_test.aln" "tests/exp_autodiff_edge_test.aln" "tests/exp_autodiff_review_test.aln"
+        "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln"
                         "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
                         "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln"
@@ -2073,6 +2075,7 @@
     (xrt-cmd-job "exp-fft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fft")) env-s wd nil)
     (xrt-cmd-job "exp-linalg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "linalg")) env-s wd nil)
     (xrt-cmd-job "exp-autodiff-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "autodiff")) env-s wd nil)
+    (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
     (xrt-cmd-job "exp-binfmt-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "binfmt")) env-s wd nil)
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)

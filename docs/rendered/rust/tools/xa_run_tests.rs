@@ -2693,7 +2693,9 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/jsonschema/fixtures.aln",
         "bench/datalog/fixtures.aln",
         "bench/datalog/datalog_alien.aln",
-        "bench/datalog/run.aln"
+        "bench/datalog/run.aln",
+        "bench/geom3d/alien_arm.aln",
+        "bench/geom3d/run.aln"
     ]
 }
 
@@ -2855,6 +2857,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_autodiff_test.aln",
         "tests/exp_autodiff_edge_test.aln",
         "tests/exp_autodiff_review_test.aln",
+        "tests/exp_geom3d_test.aln",
+        "tests/exp_geom3d_edge_test.aln",
+        "tests/exp_geom3d_review_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
         "tests/exp_binfmt_oracle_test.aln",
@@ -3101,6 +3106,7 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-fft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["fft"]), env_s, wd, None),
         xrt_cmd_job("exp-linalg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["linalg"]), env_s, wd, None),
         xrt_cmd_job("exp-autodiff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["autodiff"]), env_s, wd, None),
+        xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geom3d"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["binfmt"]), env_s, wd, None),
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["audio"]), env_s, wd, None),

@@ -2795,7 +2795,9 @@ xrt_fmt_check_bench_files() ->
         "bench/jsonschema/fixtures.aln",
         "bench/datalog/fixtures.aln",
         "bench/datalog/datalog_alien.aln",
-        "bench/datalog/run.aln"
+        "bench/datalog/run.aln",
+        "bench/geom3d/alien_arm.aln",
+        "bench/geom3d/run.aln"
     ].
 
 %% Static test source paths checked by alien-fmt --check.
@@ -2956,6 +2958,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_autodiff_test.aln",
         "tests/exp_autodiff_edge_test.aln",
         "tests/exp_autodiff_review_test.aln",
+        "tests/exp_geom3d_test.aln",
+        "tests/exp_geom3d_edge_test.aln",
+        "tests/exp_geom3d_review_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
         "tests/exp_binfmt_oracle_test.aln",
@@ -3714,6 +3719,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-autodiff-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["autodiff"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-geom3d-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["geom3d"]),
             EnvS,
             Wd,
             nil
