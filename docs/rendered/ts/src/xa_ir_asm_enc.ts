@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 241 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4179,6 +4179,28 @@ export function xaChunksToHexLoop(xs: readonly unknown[], acc: XaIrStrList): str
   } else {
     return xaChunksToHexLoop(tail(xs), cons(xaChunkToHex(head(xs)), acc));
   }
+}
+
+/**
+ * Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
+ * within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+ */
+export function xaChunksToHexSafeLoop(xs: readonly unknown[], tot: bigint, acc: XaIrStrList): unknown {
+  if ((xs === null)) {
+    if ((tot <= 67108864n)) {
+      return xaJoinRev(acc);
+    } else {
+      return reverse(acc);
+    }
+  } else {
+    const h = xaChunkToHex(head(xs));
+    return xaChunksToHexSafeLoop(tail(xs), (tot + al_len(h)), cons(h, acc));
+  }
+}
+
+/** Convert packed ELF chunks to one hex string (<= 32 MiB ELF) or a list of hex chunk strings (> 32 MiB ELF). */
+export function xaChunksToHexSafe(xs: readonly unknown[]): unknown {
+  return xaChunksToHexSafeLoop(xs, 0n, null);
 }
 
 /** Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc. */

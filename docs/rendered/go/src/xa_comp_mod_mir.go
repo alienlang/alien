@@ -1453,11 +1453,11 @@ func xaCompileAirA64ToElfO2(forms any) any {
 	return xaCompileAirA64ToElfFull(forms, "all", true, true, true)
 }
 
-// Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
+// Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex (string or chunk list).
 // !caps: (!jit !io !try)
 func xaCompileAirA64ToElf(forms any) any {
 	packed := xaCompileAirA64ToElfPacked(forms)
-	return xaChunksToHexLoop(alTail(packed), nil)
+	return xaChunksToHexSafe(alTail(packed))
 }
 
 // Emit an 8-byte-aligned tagged static heap string object (header tag 16) for M4b runtime diagnostic messages.

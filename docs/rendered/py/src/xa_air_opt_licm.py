@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -94,6 +94,8 @@ def xa_air_opt_licm_pure_ops():
         "l.bswap",
         "l.rotr32",
         "l.ptr.add",
+        "l.ptr.from.i64",
+        "l.ptr.to.i64",
         "l.sym.addr",
         "h.const"
     ]
@@ -985,6 +987,64 @@ def xa_air_opt_licm_pre_jump_p(pre, blocks):
             al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "jump")
         )
 
+# True when any instruction in list `xs` references SSA var `vn`.
+# local
+def xa_air_opt_licm_list_uses_p(xs, vn):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_air_opt_licm_args_use_p(xa_air_inst_args(head(xs)), vn)):
+        return True
+    else:
+        return xa_air_opt_licm_list_uses_p(tail(xs), vn)
+
+# True when operand list `args` mentions SSA var `vn`.
+# local
+def xa_air_opt_licm_args_use_p(args, vn):
+    if (args is None):
+        return None
+    elif (al_truthy(xa_air_opt_licm_var_p(head(args))) and al_equal(nth(1, head(args)), vn)):
+        return True
+    else:
+        return xa_air_opt_licm_args_use_p(tail(args), vn)
+
+# Appends `kept` to preheader vector `pv`, placing it before a final `b1` compare that feeds `blk`'s `br` so
+# backend `cmp + br` fusion is never split by hoisted instructions.
+# local
+def xa_air_opt_licm_append_pre(pv, blk, kept):
+    n = al_len(pv)
+    tm = xa_air_blk_term(blk)
+    br_var = (
+        nth(1, head(xa_air_term_args(tm)))
+        if ((n > 0) and
+            (not (tm is None)) and
+            al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br") and
+            pairp(xa_air_term_args(tm)) and
+            al_truthy(xa_air_opt_licm_var_p(head(xa_air_term_args(tm)))))
+        else None
+    )
+    last = (None if (br_var is None) else al_vec_ref(pv, al_wrap((n - 1))))
+    ldsts = (None if (last is None) else xa_air_inst_dsts(last))
+    keep_last = (
+        al_bool((not (br_var is None))) and
+        (
+            pairp(ldsts) and
+            (
+                al_bool((tail(ldsts) is None)) and
+                (
+                    al_equal(nth(0, head(ldsts)), br_var) and
+                    (
+                        al_equal(str(nth(1, head(ldsts))), "b1") and
+                        al_bool((not al_truthy(xa_air_opt_licm_list_uses_p(kept, br_var))))
+                    )
+                )
+            )
+        )
+    )
+    if al_truthy(keep_last):
+        return xa_air_opt_licm_vec_append(pv, 0, al_wrap((n - 1)), xa_append_fast(kept, [last]), None)
+    else:
+        return xa_air_opt_licm_vec_append(pv, 0, n, kept, None)
+
 # Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
 def xa_air_opt_licm_one(h, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs):
     bm = gs[0]
@@ -1045,7 +1105,7 @@ def xa_air_opt_licm_commit(pre, bids, dd, opt, bm, cx, gs):
         else:
             pv = bm1.get(pre)
             return [
-                map_put(bm1, pre, xa_air_opt_licm_vec_append(pv, 0, al_len(pv), us, None)),
+                map_put(bm1, pre, xa_air_opt_licm_append_pre(pv, al_vec_ref(cx[4], pre), us)),
                 xa_air_opt_licm_move_names(names, pre, gs[1]),
                 gs[2],
                 cnt,

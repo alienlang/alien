@@ -4434,11 +4434,11 @@ func xaCompileAirM4bElfEval(forms any) any {
 	)
 }
 
-// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
+// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
 // !caps: (!jit !io !try)
 func xaCompileAirM4bElf(forms any) any {
 	packed := xaCompileAirM4bElfPacked(forms)
-	return xaChunksToHexLoop(alTail(packed), nil)
+	return xaChunksToHexSafe(alTail(packed))
 }
 
 // Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need

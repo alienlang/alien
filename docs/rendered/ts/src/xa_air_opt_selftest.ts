@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1010,7 +1010,7 @@ function xaAirOptStLSelectBoxSrc(): unknown {
 /** Supply AIR-L cases for arithmetic rewrites, guarded reuse, and load barriers. */
 // local
 function xaAirOptStLArithGvnSrc(): unknown {
-  return ("  (func l_sar_shl_61 ((b8 i8) (u i64)) -> (i64 i64)\n" + "    (block entry ((b8 i8) (u i64))\n" + "      (= (z i64) (l.zext (type i64) b8))\n" + "      (= (s1 i64) (l.shl z (i 3)))\n" + "      (= (r1 i64) (l.sar s1 (i 3)))\n" + "      (= (s2 i64) (l.shl u (i 3)))\n" + "      (= (r2 i64) (l.sar s2 (i 3)))\n" + "      (ret r1 r2)))\n" + "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n" + "    (block entry ((x i64) (n i64) (w i32))\n" + "      (= (m i64) (l.and (i 63) n))\n" + "      (jump (shift)))\n" + "    (block shift ()\n" + "      (= (a i64) (l.shr x m))\n" + "      (= (b i32) (l.sar w m))\n" + "      (ret a b m)))\n" + "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n" + "    (attrs (effects trap))\n" + "    (block entry ((x i64) (fv val fix))\n" + "      (= (q2 i64) (l.sdiv x (i 2)))\n" + "      (= (r4 i64) (l.srem x (i 4)))\n" + "      (= (q3 i64) (l.sdiv x (i 3)))\n" + "      (= (r7 i64) (l.srem x (i 7)))\n" + "      (= (q1b i64) (l.sdiv x (i 1000000007)))\n" + "      (= (wb i64) (l.val.bits fv))\n" + "      (= (tg0 i64) (l.and wb (i 7)))\n" + "      (ret q2 r4 q3 r7 q1b tg0)))\n" + "  (func l_add_sub_reassoc ((x i64)) -> (i64 i64 i64 i64)\n" + "    (block entry ((x i64))\n" + "      (= (a1 i64) (l.add x (i 8)))\n" + "      (= (a2 i64) (l.add a1 (i 16)))\n" + "      (= (b1 i64) (l.add x (i 10)))\n" + "      (= (b2 i64) (l.sub b1 (i 10)))\n" + "      (= (c1 i64) (l.add x (i 5)))\n" + "      (= (c2 i64) (l.sub c1 (i 12)))\n" + "      (= (d1 i64) (l.add x (i 2000000000)))\n" + "      (= (d2 i64) (l.add d1 (i 2000000000)))\n" + "      (ret a2 b2 c2 d2)))\n" + "  (func l_gvn_guard ((x i64) (n i64)) -> (i64)\n" + "    (block entry ((x i64) (n i64))\n" + "      (= (a b1) (l.ult x n))\n" + "      (br a yes no))\n" + "    (block yes ()\n" + "      (= (yt b1) (l.ult x n))\n" + "      (br yt (out (i 1)) wrong))\n" + "    (block no ()\n" + "      (= (nt b1) (l.ult x n))\n" + "      (br nt wrong (out (i 2))))\n" + "    (block wrong () (ret (i 3)))\n" + "    (block out ((v i64)) (ret v)))\n" + "  (func l_gvn_valload ((v val)) -> (i64 i64)\n" + "    (block entry ((v val))\n" + "      (= (a i64) (l.load (type i64) v (i -5)))\n" + "      (= (b i64) (l.load (type i64) v (i -5)))\n" + "      (ret a b)))\n" + "  (func l_jt_noparam ((x i64) (z i64)) -> (i64)\n" + "    (block entry ((x i64) (z i64))\n" + "      (= (c b1) (l.eq x (i 7)))\n" + "      (br c pa j))\n" + "    (block pa ()\n" + "      (= (y i64) (l.add z (i 1)))\n" + "      (= (e b1) (l.eq y (i 9)))\n" + "      (br e out j))\n" + "    (block out () (ret y))\n" + "    (block j ()\n" + "      (= (d b1) (l.eq x (i 7)))\n" + "      (br d yes no))\n" + "    (block yes () (ret (i 1)))\n" + "    (block no () (ret (i 2))))\n" + "  (func l_gvn_store ((p ptr)) -> (i64 i64)\n" + "    (block entry ((p ptr))\n" + "      (= (a i64) (l.load (type i64) p (i 0)))\n" + "      (l.store (type i64) p (i 0) (i 42))\n" + "      (= (b i64) (l.load (type i64) p (i 0)))\n" + "      (ret a b)))\n" + "  (func l_gvn_safepoint ((v val) (flag b1)) -> (i64 i64)\n" + "    (block entry ((v val) (flag b1))\n" + "      (= (a i64) (l.val.bits v))\n" + "      (br flag call_arm join))\n" + "    (block call_arm ()\n" + "      (= (w val) (call.rt (sym rt_b_cons) v v))\n" + "      (jump join))\n" + "    (block join ()\n" + "      (= (b i64) (l.val.bits v))\n" + "      (ret a b)))\n" + "  (func l_gvn_immutable ((v val (immutable))) -> (i64 i64)\n" + "    (block entry ((v val (immutable)))\n" + "      (= (a i64) (l.load.imm (type i64) v (i 0)))\n" + "      (= (b i64) (l.load.imm (type i64) v (i 0)))\n" + "      (ret a b)))\n");
+  return ("  (func l_sar_shl_61 ((b8 i8) (u i64)) -> (i64 i64)\n" + "    (block entry ((b8 i8) (u i64))\n" + "      (= (z i64) (l.zext (type i64) b8))\n" + "      (= (s1 i64) (l.shl z (i 3)))\n" + "      (= (r1 i64) (l.sar s1 (i 3)))\n" + "      (= (s2 i64) (l.shl u (i 3)))\n" + "      (= (r2 i64) (l.sar s2 (i 3)))\n" + "      (ret r1 r2)))\n" + "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n" + "    (block entry ((x i64) (n i64) (w i32))\n" + "      (= (m i64) (l.and (i 63) n))\n" + "      (jump (shift)))\n" + "    (block shift ()\n" + "      (= (a i64) (l.shr x m))\n" + "      (= (b i32) (l.sar w m))\n" + "      (ret a b m)))\n" + "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n" + "    (attrs (effects trap))\n" + "    (block entry ((x i64) (fv val fix))\n" + "      (= (q2 i64) (l.sdiv x (i 2)))\n" + "      (= (r4 i64) (l.srem x (i 4)))\n" + "      (= (q3 i64) (l.sdiv x (i 3)))\n" + "      (= (r7 i64) (l.srem x (i 7)))\n" + "      (= (q1b i64) (l.sdiv x (i 1000000007)))\n" + "      (= (wb i64) (l.val.bits fv))\n" + "      (= (tg0 i64) (l.and wb (i 7)))\n" + "      (ret q2 r4 q3 r7 q1b tg0)))\n" + "  (func l_add_sub_reassoc ((x i64)) -> (i64 i64 i64 i64)\n" + "    (block entry ((x i64))\n" + "      (= (a1 i64) (l.add x (i 8)))\n" + "      (= (a2 i64) (l.add a1 (i 16)))\n" + "      (= (b1 i64) (l.add x (i 10)))\n" + "      (= (b2 i64) (l.sub b1 (i 10)))\n" + "      (= (c1 i64) (l.add x (i 5)))\n" + "      (= (c2 i64) (l.sub c1 (i 12)))\n" + "      (= (d1 i64) (l.add x (i 2000000000)))\n" + "      (= (d2 i64) (l.add d1 (i 2000000000)))\n" + "      (ret a2 b2 c2 d2)))\n" + "  (func l_gvn_guard ((x i64) (n i64)) -> (i64)\n" + "    (block entry ((x i64) (n i64))\n" + "      (= (a b1) (l.ult x n))\n" + "      (br a yes no))\n" + "    (block yes ()\n" + "      (= (yt b1) (l.ult x n))\n" + "      (br yt (out (i 1)) wrong))\n" + "    (block no ()\n" + "      (= (nt b1) (l.ult x n))\n" + "      (br nt wrong (out (i 2))))\n" + "    (block wrong () (ret (i 3)))\n" + "    (block out ((v i64)) (ret v)))\n" + "  (func l_gvn_valload ((v val)) -> (i64 i64)\n" + "    (block entry ((v val))\n" + "      (= (a i64) (l.load (type i64) v (i -5)))\n" + "      (= (b i64) (l.load (type i64) v (i -5)))\n" + "      (ret a b)))\n" + "  (func l_jt_noparam ((x i64) (z i64)) -> (i64)\n" + "    (block entry ((x i64) (z i64))\n" + "      (= (c b1) (l.eq x (i 7)))\n" + "      (br c pa j))\n" + "    (block pa ()\n" + "      (= (y i64) (l.add x (i 1)))\n" + "      (= (e b1) (l.eq z (i 9)))\n" + "      (br e out j))\n" + "    (block out () (ret y))\n" + "    (block j ()\n" + "      (= (d b1) (l.eq x (i 7)))\n" + "      (br d yes no))\n" + "    (block yes () (ret (i 1)))\n" + "    (block no () (ret (i 2))))\n" + "  (func l_gvn_store ((p ptr)) -> (i64 i64)\n" + "    (block entry ((p ptr))\n" + "      (= (a i64) (l.load (type i64) p (i 0)))\n" + "      (l.store (type i64) p (i 0) (i 42))\n" + "      (= (b i64) (l.load (type i64) p (i 0)))\n" + "      (ret a b)))\n" + "  (func l_gvn_safepoint ((v val) (flag b1)) -> (i64 i64)\n" + "    (block entry ((v val) (flag b1))\n" + "      (= (a i64) (l.val.bits v))\n" + "      (br flag call_arm join))\n" + "    (block call_arm ()\n" + "      (= (w val) (call.rt (sym rt_b_cons) v v))\n" + "      (jump join))\n" + "    (block join ()\n" + "      (= (b i64) (l.val.bits v))\n" + "      (ret a b)))\n" + "  (func l_gvn_immutable ((v val (immutable))) -> (i64 i64)\n" + "    (block entry ((v val (immutable)))\n" + "      (= (a i64) (l.load.imm (type i64) v (i 0)))\n" + "      (= (b i64) (l.load.imm (type i64) v (i 0)))\n" + "      (ret a b)))\n");
 }
 
 /** Supply AIR-L cases for CFG cleanup and metadata preservation across block rewrites. */
@@ -1938,7 +1938,7 @@ export function xaAirOptSelftest(): unknown {
     )
   );
   const fails = append(
-    xaAirOptStCollectFails(append(checks, xaAirOptStLoopRp8c3Checks()), null),
+    xaAirOptStCollectFails(append(checks, append(xaAirOptStLoopRp8c3Checks(), xaAirOptStW6cChecks())), null),
     append(
       xaAirOptLicmSelftest(),
       append(xaAirOptKbSelftest(), append(xaAirOptLoopSelftest(), xaAirSroaSelftest()))
@@ -2192,6 +2192,73 @@ export function xaAirOptStLoopRp8c3Checks(): unknown {
         ? ((!(xaAirOptStBlkNamedLike(fl, "_lf") === null)) ? xaAirOptStParamLenofOkP(fl) : null)
         : null
     ), "loop-lenof-versioned-no-dangling")
+  ];
+}
+
+/** Returns the target block name of arm `arm-i` (1=true, 2=false) of a `br` terminator in `bname`, or nil. */
+// local
+function xaAirOptStBrArmTarget(fn: unknown, bname: unknown, armI: bigint): unknown {
+  const b = (xaAirFnBlkidx(fn).get(bname) ?? null);
+  if ((b === null)) {
+    return null;
+  } else {
+    const term = xaAirBlkTerm(al_vec_ref(xaAirFnBlocks(fn), b));
+    if (((!(term === null)) &&
+      al_equal(al_str(xaAirTermOp(term)), "br") &&
+      al_eq(xaAirVOpTag(nth(armI, xaAirTermArgs(term))), sym("blk-ref")))) {
+      return xaAirVOpArg1(nth(armI, xaAirTermArgs(term)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Regression tests for W6-C soundness fixes: signed-negative unsigned-cmp edge bounds and AIR-L jump-threading
+ * purity (`l.load.vol`, `l.store`, `l.sdiv`) and join-parameter dominance checks.
+ */
+// local
+function xaAirOptStW6cChecks(): unknown {
+  const src = ("(air-module w6c_sound (attrs privileged)\n" + "  (func l_dp_ult_neg_no ((a i64) (b i64)) -> (i64)\n" + "    (block entry ((a i64) (b i64))\n" + "      (= (c1 b1) (l.ge b (i -5)))\n" + "      (br c1 chk_hi bad))\n" + "    (block chk_hi () (= (c2 b1) (l.le b (i 10))) (br c2 chk_u bad))\n" + "    (block chk_u () (= (cu b1) (l.ult a b)) (br cu inner bad))\n" + "    (block inner () (= (ca b1) (l.lt a (i 10))) (br ca ok bad))\n" + "    (block ok () (ret (i 1))) (block bad () (ret (i 0))))\n" + "  (func l_jt_vol_no ((p ptr) (x i64) (f2 b1)) -> (i64)\n" + "    (attrs (effects read sync))\n" + "    (block entry ((p ptr) (x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n" + "    (block pa () (br f2 out1 (j (i 0))))\n" + "    (block pb () (br f2 out2 (j (i -1))))\n" + "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n" + "    (block j ((r i64)) (= (v i64) (l.load.vol (type i64) p (i 0))) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n" + "    (block neg () (ret (i -1))) (block pos () (ret (i 1))))\n" + "  (func l_jt_store_no ((p ptr) (x i64) (f2 b1)) -> (i64)\n" + "    (attrs (effects write))\n" + "    (block entry ((p ptr) (x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n" + "    (block pa () (br f2 out1 (j (i 0))))\n" + "    (block pb () (br f2 out2 (j (i -1))))\n" + "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n" + "    (block j ((r i64)) (l.store (type i64) p (i 0) (i 9)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n" + "    (block neg () (ret (i -1))) (block pos () (ret (i 1))))\n" + "  (func l_jt_trap_no ((x i64) (f2 b1)) -> (i64)\n" + "    (attrs (effects trap))\n" + "    (block entry ((x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n" + "    (block pa () (br f2 out1 (j (i 0))))\n" + "    (block pb () (br f2 out2 (j (i -1))))\n" + "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n" + "    (block j ((r i64)) (= (q i64) (l.sdiv x r)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n" + "    (block neg () (ret (i -1))) (block pos () (ret (i 1))))\n" + "  (func l_jt_param_use_no ((x i64) (f2 b1)) -> (i64)\n" + "    (block entry ((x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n" + "    (block pa () (br f2 out1 (j (i 0))))\n" + "    (block pb () (br f2 out2 (j x)))\n" + "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n" + "    (block j ((r i64)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n" + "    (block neg () (ret (i -1))) (block pos () (ret r)))\n" + "  (func l_jt_param_ok ((p ptr) (x i64) (f2 b1)) -> (i64)\n" + "    (attrs (effects write))\n" + "    (block entry ((p ptr) (x i64) (f2 b1)) (= (f1 b1) (l.ge x (i 10))) (br f1 pa pb))\n" + "    (block pa () (br f2 out1 (j (i 0))))\n" + "    (block pb () (br f2 out2 (j x)))\n" + "    (block out1 () (ret (i 10))) (block out2 () (ret (i 20)))\n" + "    (block j ((r i64)) (= (c b1) (l.ge r (i 0))) (br c pos neg))\n" + "    (block neg () (ret (i -1))) (block pos () (l.store (type i64) p (i 0) (i 7)) (ret (i 7)))))\n");
+  const pr = xaAirParseStr(src);
+  const m0 = (al_truthy(xaAirErrP(pr)) ? null : tail(pr));
+  const r = ((m0 === null) ? null : xaAirOptLMod(m0));
+  const m = (((r === null) || al_truthy(xaAirErrP(r))) ? null : tail(r));
+  const fnUlt = ((m === null) ? null : xaAirOptStFindFn(m, "l_dp_ult_neg_no"));
+  const fnVol = ((m === null) ? null : xaAirOptStFindFn(m, "l_jt_vol_no"));
+  const fnSt = ((m === null) ? null : xaAirOptStFindFn(m, "l_jt_store_no"));
+  const fnTr = ((m === null) ? null : xaAirOptStFindFn(m, "l_jt_trap_no"));
+  const fnPu = ((m === null) ? null : xaAirOptStFindFn(m, "l_jt_param_use_no"));
+  const fnOk = ((m === null) ? null : xaAirOptStFindFn(m, "l_jt_param_ok"));
+  return [
+    xaAirOptStCheck((al_truthy(m) ? head(xaAirVerifyModOpts(m, true)) : null), "w6c-sound-verify"),
+    xaAirOptStCheck((al_truthy(fnUlt) ? al_bool((xaAirOptStCountOp(fnUlt, "l.lt") === 1n)) : null), "w6c-dp-ult-neg-no-fold"),
+    xaAirOptStCheck((
+      al_truthy(fnVol)
+        ? (
+          al_bool((xaAirOptStCountOp(fnVol, "l.load.vol") === 1n)) &&
+          al_equal(xaAirOptStBrArmTarget(fnVol, "pa", 2n), "j")
+        )
+        : null
+    ), "w6c-jt-vol-no-bypass"),
+    xaAirOptStCheck((
+      al_truthy(fnSt)
+        ? (
+          al_bool((xaAirOptStCountOp(fnSt, "l.store") === 1n)) &&
+          al_equal(xaAirOptStBrArmTarget(fnSt, "pa", 2n), "j")
+        )
+        : null
+    ), "w6c-jt-store-no-bypass"),
+    xaAirOptStCheck((
+      al_truthy(fnTr)
+        ? (
+          al_bool((xaAirOptStCountOp(fnTr, "l.sdiv") === 1n)) &&
+          al_equal(xaAirOptStBrArmTarget(fnTr, "pa", 2n), "j")
+        )
+        : null
+    ), "w6c-jt-trap-no-bypass"),
+    xaAirOptStCheck((al_truthy(fnPu) ? al_equal(xaAirOptStBrArmTarget(fnPu, "pa", 2n), "j") : null), "w6c-jt-param-use-no-bypass"),
+    xaAirOptStCheck((al_truthy(fnOk) ? al_equal(xaAirOptStBrArmTarget(fnOk, "pa", 2n), "pos") : null), "w6c-jt-param-ok-threaded")
   ];
 }
 
