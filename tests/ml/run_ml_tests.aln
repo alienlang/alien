@@ -1376,7 +1376,10 @@
           "[PASS] m13_ffi_inproc_rt_test")
         (run-marker-check repo-dir "m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)"
           (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln") nil
-          "[PASS] m13_bug_swarm_opus_rev2_r67_test"))
+          "[PASS] m13_bug_swarm_opus_rev2_r67_test")
+        (run-marker-check repo-dir "m13_metal_rt_r53_regress_test (metal_rt load validation and failure cleanup)"
+          (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_metal_rt_r53_regress_test.aln") nil
+          "M13_METAL_RT_R53_REGRESS_PASSED"))
       tally)))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites as (label marker).
