@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 122 fns, 17 structs | 52 effectful]
-// effects: spawn=1
+// [Alien pure view (go) | 113 fns, 15 structs | 60 effectful]
+// effects: spawn=2
 package acr_observer
 
 // Alien semantics helpers used below
@@ -58,7 +58,6 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -165,6 +164,8 @@ func alUnquoteSplice(x any) any { return x }
 // import acr_ws as ws
 
 // import acr_supervisor as sup
+
+// import acr_observer_http (queryparamres, qpmissing, qpfound, qpduplicate, parse-nonneg-i64, parse-pos-i64, const-time-eq-p, origin-loopback-syntax-p, allowed-origin-p, host-header-ok-p, parse-unique-query-param, json-str, html-escape-str, json-escape-str, bytes-to-hex)
 
 // Configuration options for an ACR observer instance.
 // allow-kill defaults to nil (fail-closed) so POST /api/kill is disabled unless explicitly opted in.
@@ -278,10 +279,10 @@ func makeObsinternals(deadQueueLen int64, supDeadCount int64, supDeadQueueLen in
 // Opaque HTTP server handle map returned by lib/acr_http.aln.
 type HttpSrvHandle = map[AlSym]any /* int64 | ObsTargetPid */
 
-// Running observer instance handle returned by observer-start / observer-start-opts.
+// Running observer instance handle returned by observer-start / observer-start-opts. router is the
+// stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
 type Observer struct {
-	Engine AlPid[ObsCmd]
-	EngineSup AlPid[sup.Supctl]
+	Router AlPid[ObsCmd]
 	HttpPort int64
 	WsPort int64
 	HttpSrv HttpSrvHandle
@@ -290,8 +291,8 @@ type Observer struct {
 	KillToken string
 }
 
-func makeObserver(engine AlPid[ObsCmd], engineSup AlPid[sup.Supctl], httpPort int64, wsPort int64, httpSrv HttpSrvHandle, wsSrv *ws.Wsserver, opts ObsOpts, killToken string) Observer {
-	return Observer{Engine: engine, EngineSup: engineSup, HttpPort: httpPort, WsPort: wsPort, HttpSrv: httpSrv, WsSrv: wsSrv, Opts: opts, KillToken: killToken}
+func makeObserver(router AlPid[ObsCmd], httpPort int64, wsPort int64, httpSrv HttpSrvHandle, wsSrv *ws.Wsserver, opts ObsOpts, killToken string) Observer {
+	return Observer{Router: router, HttpPort: httpPort, WsPort: wsPort, HttpSrv: httpSrv, WsSrv: wsSrv, Opts: opts, KillToken: killToken}
 }
 
 // Fixed-capacity ring buffer storing at most cap latest events keyed by (seq - 1) mod cap.
@@ -333,25 +334,6 @@ func makeSupdeadqueue(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64, h
 	return SupDeadQueue{Sups: sups, Sp2id: sp2id, Head: head, Tail: tail, Count: count, QLen: qLen}
 }
 
-// Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate).
-type QueryParamRes interface {
-	isQueryParamRes()
-}
-
-type QpMissing struct{}
-
-func (QpMissing) isQueryParamRes() {}
-
-type QpFound struct {
-	Val string
-}
-
-func (QpFound) isQueryParamRes() {}
-
-type QpDuplicate struct{}
-
-func (QpDuplicate) isQueryParamRes() {}
-
 // Internal mutable-by-recursion state owned exclusively by the observer engine actor.
 type ObsState struct {
 	StartNs int64
@@ -385,17 +367,6 @@ func makeObsstate(startNs int64, opts ObsOpts, httpPort int64, myNode int64, nex
 	return ObsState{StartNs: startNs, Opts: opts, HttpPort: httpPort, MyNode: myNode, NextId: nextId, NextSupId: nextSupId, Procs: procs, PidToId: pidToId, Monitored: monitored, DeadHead: deadHead, DeadTail: deadTail, DeadCount: deadCount, DeadQLen: deadQLen, MaxDead: maxDead, Sups: sups, SupPidToId: supPidToId, SupDeadHead: supDeadHead, SupDeadTail: supDeadTail, SupDeadCount: supDeadCount, SupDeadQLen: supDeadQLen, MaxDeadSups: maxDeadSups, Ring: ring, TotalMessages: totalMessages, Crashes: crashes, WsSubs: wsSubs}
 }
 
-// Startup handshake message delivered from the supervised engine actor to observer-start-opts.
-type ObsReadyMsg interface {
-	isObsReadyMsg()
-}
-
-type ObsEngineReady struct {
-	Engine AlPid[ObsCmd]
-}
-
-func (ObsEngineReady) isObsReadyMsg() {}
-
 // Messages sent from the observer engine to a per-client WebSocket pusher actor.
 type WsSubCmd interface {
 	isWsSubCmd()
@@ -411,7 +382,8 @@ type WsSubStop struct{}
 
 func (WsSubStop) isWsSubCmd() {}
 
-// Messages accepted by the observer engine actor (each RPC carries a unique correlation ref).
+// Messages accepted by the observer engine actor through its router (each RPC carries a unique
+// correlation ref). ObsEngineUp, ObsGetEngine and ObsRouterStop are answered by the router itself.
 type ObsCmd interface {
 	isObsCmd()
 }
@@ -617,6 +589,32 @@ type ObsShutdown struct {
 
 func (ObsShutdown) isObsCmd() {}
 
+type ObsEngineUp struct {
+	Engine AlPid[ObsCmd]
+}
+
+func (ObsEngineUp) isObsCmd() {}
+
+type ObsPushHttpPort struct {
+	Port int64
+}
+
+func (ObsPushHttpPort) isObsCmd() {}
+
+type ObsGetEngine struct {
+	ReplyTo AlPid[ObsReply]
+	Ref int64
+}
+
+func (ObsGetEngine) isObsCmd() {}
+
+type ObsRouterStop struct {
+	ReplyTo AlPid[ObsReply]
+	Ref int64
+}
+
+func (ObsRouterStop) isObsCmd() {}
+
 // Correlated replies sent back from the observer engine actor to callers.
 type ObsReply interface {
 	isObsReply()
@@ -693,88 +691,21 @@ type ObsKillReply struct {
 
 func (ObsKillReply) isObsReply() {}
 
-// Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character.
-// local
-func hexDigit(n int64) string {
-	return bytesByte(func() any { if (n < 10) { return alWrap((48 + n)) }; return alWrap((87 + n)) }())
+type ObsEngineReply struct {
+	Ref int64
+	Engine AlPid[ObsCmd]
 }
 
-// Escape a single byte according to RFC 8259 JSON string rules.
-// local
-func jsonEscapeByte(b int64) string {
-	if (b == 34) {
-		return "\\\""
-	} else if (b == 92) {
-		return "\\\\"
-	} else if (b == 8) {
-		return "\\b"
-	} else if (b == 12) {
-		return "\\f"
-	} else if (b == 10) {
-		return "\\n"
-	} else if (b == 13) {
-		return "\\r"
-	} else if (b == 9) {
-		return "\\t"
-	} else if (b < 32) {
-		return alCat("\\u00", hexDigit(alShr(b, 4)), hexDigit((b & 15)))
-	} else {
-		return bytesByte(b)
-	}
-}
-
-// Tail-recursively escape bytes of s for RFC 8259 JSON string output.
-// local
-func jsonEscapeLoop(s string, i int64, n int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		return jsonEscapeLoop(s, alWrap((i + 1)), n, alCons(jsonEscapeByte(alAt(s, i)), acc))
-	}
-}
+func (ObsEngineReply) isObsReply() {}
 
 // Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
 func obsJsonEscape(s string) string {
-	return jsonEscapeLoop(s, 0, alLen(s), nil)
-}
-
-// Wrap string s in double quotes with full RFC 8259 JSON escaping.
-// local
-func jsonStr(s string) string {
-	return alCat("\"", obsJsonEscape(s), "\"")
-}
-
-// Escape a single byte for safe HTML text and attribute rendering (XSS prevention).
-// local
-func htmlEscapeByte(b int64) string {
-	if (b == 38) {
-		return "&amp;"
-	} else if (b == 60) {
-		return "&lt;"
-	} else if (b == 62) {
-		return "&gt;"
-	} else if (b == 34) {
-		return "&quot;"
-	} else if (b == 39) {
-		return "&#39;"
-	} else {
-		return bytesByte(b)
-	}
-}
-
-// Tail-recursively escape bytes of s for HTML XSS safety.
-// local
-func htmlEscapeLoop(s string, i int64, n int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		return htmlEscapeLoop(s, alWrap((i + 1)), n, alCons(htmlEscapeByte(alAt(s, i)), acc))
-	}
+	return jsonEscapeStr(s)
 }
 
 // Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
 func obsHtmlEscape(s string) string {
-	return htmlEscapeLoop(s, 0, alLen(s), nil)
+	return htmlEscapeStr(s)
 }
 
 // Join a list of strings with separator sep using O(n) tail recursion.
@@ -826,163 +757,12 @@ func elapsedMs(startNs int64) int64 {
 	}
 }
 
-// Encode raw binary bytes as a lowercase hexadecimal string.
-// local
-func bytesToHexLoop(b string, i int64, n int64, acc []string) string {
-	if (i >= n) {
-		return bytesConcat(reverse(acc))
-	} else {
-		v := alAt(b, i)
-		return bytesToHexLoop(
-			b,
-			alWrap((i + 1)),
-			n,
-			alCons(hexDigit((v & 15)), alCons(hexDigit(alShr(v, 4)), acc)),
-		)
-	}
-}
-
 // Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy).
 // local
 // !caps: !fs-ro
 func generateKillToken() string {
 	raw := ws.acrWsRandBytes(16)
-	return bytesToHexLoop(raw, 0, alLen(raw), nil)
-}
-
-// Constant-time byte comparison loop accumulating XOR differences across all bytes.
-// local
-func constTimeEqLoop(a string, b string, i int64, n int64, diff int64) bool {
-	if (i >= n) {
-		return (diff == 0)
-	} else {
-		return constTimeEqLoop(a, b, alWrap((i + 1)), n, (diff | (alAt(a, i) ^ alAt(b, i))))
-	}
-}
-
-// Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs.
-// local
-func constTimeEqP(a string, b string) bool {
-	na := alLen(a)
-	nb := alLen(b)
-	if ((na <= 0) || (!(na == nb))) {
-		return nil
-	} else {
-		return constTimeEqLoop(a, b, 0, na, 0)
-	}
-}
-
-// Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
-// Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).
-// local
-func parseNonnegI64Loop(s string, i int64, n int64, acc int64) int64 {
-	if (i >= n) {
-		return acc
-	} else {
-		c := alAt(s, i)
-		if ((c < 48) || (c > 57)) {
-			return -1
-		} else {
-			d := alWrap((c - 48))
-			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
-				return -1
-			} else {
-				return parseNonnegI64Loop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
-			}
-		}
-	}
-}
-
-// Parse s as a non-negative 61-bit fixnum, returning -1 on empty, non-decimal, or overflow.
-// local
-func parseNonnegI64(s string) int64 {
-	if (alLen(s) <= 0) {
-		return -1
-	} else {
-		return parseNonnegI64Loop(s, 0, alLen(s), 0)
-	}
-}
-
-// Parse s as a strictly positive 61-bit fixnum (1 .. 2^60 - 1), returning -1 on invalid/overflow.
-// local
-func parsePosI64(s string) int64 {
-	v := parseNonnegI64(s)
-	if (v <= 0) {
-		return -1
-	} else {
-		return v
-	}
-}
-
-// Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535.
-// local
-func originLoopbackSyntaxP(origin string) bool {
-	n := alLen(origin)
-	if (n == 0) {
-		return true
-	} else {
-		portStr := func() any {
-			if ((n > 17) && alEqual(alSub(origin, 0, 17), "http://127.0.0.1:")) {
-				return alSub(origin, 17, n)
-			} else if ((n > 17) && alEqual(alSub(origin, 0, 17), "http://localhost:")) {
-				return alSub(origin, 17, n)
-			} else if ((n > 13) && alEqual(alSub(origin, 0, 13), "http://[::1]:")) {
-				return alSub(origin, 13, n)
-			} else if (alEqual(origin, "http://127.0.0.1") ||
-				alEqual(origin, "http://localhost") ||
-				alEqual(origin, "http://[::1]")) {
-				return "80"
-			} else {
-				return ""
-			}
-		}()
-		p := parsePosI64(portStr)
-		return ((p >= 1) && (p <= 65535))
-	}
-}
-
-// Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin.
-// local
-func allowedOriginP(origin string, httpPort int64) bool {
-	if (alLen(origin) == 0) {
-		return true
-	} else if ((httpPort <= 0) || (httpPort > 65535)) {
-		return nil
-	} else {
-		pstr := alStr(httpPort)
-		return (alEqual(origin, alCat("http://127.0.0.1:", pstr)) ||
-			alEqual(origin, alCat("http://localhost:", pstr)) ||
-			alEqual(origin, alCat("http://[::1]:", pstr)) ||
-			((httpPort == 80) &&
-				(alEqual(origin, "http://127.0.0.1") ||
-					alEqual(origin, "http://localhost") ||
-					alEqual(origin, "http://[::1]"))))
-	}
-}
-
-// Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
-// DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
-// local
-func loopbackHostP(host0 string) bool {
-	host := stringDowncase(host0)
-	n := alLen(host)
-	c := func() any {
-		if alTruthy(stringEqAt(host, 0, "127.0.0.1")) {
-			return 9
-		} else if alTruthy(stringEqAt(host, 0, "localhost")) {
-			return 9
-		} else if alTruthy(stringEqAt(host, 0, "[::1]")) {
-			return 5
-		} else {
-			return -1
-		}
-	}()
-	return ((n == 0) ||
-		((c >= 0) &&
-			((n == c) ||
-				((alAt(host, c) == 58) &&
-					(parsePosI64(alSub(host, alWrap((c + 1)), n)) <= 65535) &&
-					(parsePosI64(alSub(host, alWrap((c + 1)), n)) > 0)))))
+	return bytesToHex(raw)
 }
 
 // Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
@@ -1006,51 +786,6 @@ func parsePidParts(p ObsTargetPid) struct{ Head int64; Tail int64 } {
 			}
 		}
 	}
-}
-
-// Scan an entire HTTP query string for key, detecting missing, unique, or duplicate occurrences.
-// local
-func findUniqueQueryParamLoop(q string, pos int64, qlen int64, key string, klen int64, prefix string, plen int64, found bool, val string) QueryParamRes {
-	if (pos >= qlen) {
-		if alTruthy(found) {
-			return QpFound{Val: val}
-		} else {
-			return QpMissing{}
-		}
-	} else {
-		amp := stringFind(q, "&", pos)
-		segEnd := func() any { if (amp >= 0) { return amp }; return qlen }()
-		segLen := alWrap((segEnd - pos))
-		nextPos := func() any { if (amp >= 0) { return alWrap((amp + 1)) }; return qlen }()
-		isKv := ((segLen >= plen) && alEqual(alSub(q, pos, alWrap((pos + plen))), prefix))
-		isBare := ((segLen == klen) && alEqual(alSub(q, pos, segEnd), key))
-		if (alTruthy(isKv) || alTruthy(isBare)) {
-			if alTruthy(found) {
-				return QpDuplicate{}
-			} else {
-				return findUniqueQueryParamLoop(
-					q,
-					nextPos,
-					qlen,
-					key,
-					klen,
-					prefix,
-					plen,
-					true,
-					func() any { if alTruthy(isKv) { return alSub(q, alWrap((pos + plen)), segEnd) }; return "" }(),
-				)
-			}
-		} else {
-			return findUniqueQueryParamLoop(q, nextPos, qlen, key, klen, prefix, plen, found, val)
-		}
-	}
-}
-
-// Extract a unique query parameter value for key, returning QpDuplicate if repeated.
-// local
-func parseUniqueQueryParam(q string, key string) QueryParamRes {
-	prefix := alCat(key, "=")
-	return findUniqueQueryParamLoop(q, 0, alLen(q), key, alLen(key), prefix, alLen(prefix), nil, "")
 }
 
 // Create an empty bounded EventRing with capacity clamped to at least 1.
@@ -2655,6 +2390,30 @@ func obsEngineLoop(st ObsState) AlSym {
 		mon1 := func() any { if alTruthy(targetStillTrackedP(st1, tpid)) { return obsstateMonitored(st1) }; return unwatchTarget(obsstateMonitored(st1), tpid) }()
 		return obsEngineLoop(obsstateWithMonitored(st1, mon1))
 	}
+	if __xar_v, ok := __xar_msg.(ObsPushHttpPort); ok {
+		port := __xar_v.Port
+		_ = port
+		return obsEngineLoop(obsstateWithHttpPort(st, port))
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetEngine); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		ref := __xar_v.Ref
+		_ = ref
+		trySendReply(replyTo, ObsEngineReply{Ref: ref, Engine: self()})
+		return obsEngineLoop(st)
+	}
+	if __xar_v, ok := __xar_msg.(ObsRouterStop); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		ref := __xar_v.Ref
+		_ = ref
+		trySendReply(replyTo, ObsAck{Ref: ref, Ok: nil})
+		return obsEngineLoop(st)
+	}
+	if _, ok := __xar_msg.(ObsEngineUp); ok {
+		return obsEngineLoop(st)
+	}
 	if __xar_v, ok := __xar_msg.(ObsShutdown); ok {
 		replyTo := __xar_v.ReplyTo
 		_ = replyTo
@@ -2668,14 +2427,15 @@ func obsEngineLoop(st ObsState) AlSym {
 	panic("non-exhaustive")
 }
 
-// Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
+// Supervised entry point for the observer engine actor; traps its supervisor's exit signals and announces
+// itself to the router on every (re)start, so only the router ever sees restart handshakes.
 // local
 // !caps: (!io !actors !try)
-func obsEngineEntry(starter AlPid[ObsReadyMsg], startNs int64, opts ObsOpts) AlSym {
+func obsEngineEntry(router AlPid[ObsCmd], startNs int64, opts ObsOpts) AlSym {
 	_trap := sup.trapExit(true)
 	parts := parsePidParts(asTargetPid(self()))
 	myNode := func() any { if (alHead(parts) >= 0) { return alHead(parts) }; return 0 }()
-	send(starter, ObsEngineReady{Engine: self()})
+	send(router, ObsEngineUp{Engine: self()})
 	return obsEngineLoop(
 		makeObsstate(
 			startNs,
@@ -2705,6 +2465,192 @@ func obsEngineEntry(starter AlPid[ObsReadyMsg], startNs int64, opts ObsOpts) AlS
 			map[any]any{},
 		),
 	)
+}
+
+// Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
+// engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
+// local
+// !caps: !actors
+func routerForward[M any](engine AlPid[ObsCmd], msg M) bool {
+	erased := func() any { if (0 == 1) { return alSym("msg") }; return msg }()
+	if pairp(erased) {
+		return nil
+	} else {
+		send(engine, erased)
+		return true
+	}
+}
+
+// Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
+// local
+// !caps: (!io !actors !try)
+func routerStop(engSup AlPid[sup.Supctl], replyTo AlPid[ObsReply], ref int64) AlSym {
+	send(engSup, alCons(alSym("stop"), alCons(self(), nil)))
+	ok := func() any {
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("sup-stopped")) &&
+				(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, engSup) {
+					return true
+				}
+			}
+			return nil
+		}
+	}()
+	trySendReply(replyTo, ObsAck{Ref: ref, Ok: ok})
+	return alSym("stopped")
+}
+
+// Adopt a newly (re)started engine: monitor it, replay the bound HTTP port, and resume forwarding.
+// local
+// !caps: (!io !actors !try)
+func routerAdopt(engSup AlPid[sup.Supctl], port int64, engine AlPid[ObsCmd]) AlSym {
+	monitor(engine)
+	if (port > 0) {
+		trySendEngine(engine, ObsPushHttpPort{Port: port})
+	}
+	return routerLoop(engSup, port, engine)
+}
+
+// No live engine (startup or restart in progress): answer stop, adopt the next engine, and drop notices,
+// leaving every client command queued so it reaches the restarted engine instead of a dead pid.
+// local
+// !caps: (!io !actors !try)
+func routerWait(engSup AlPid[sup.Supctl], port int64) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(ObsEngineUp); ok {
+		p := __xar_v.Engine
+		_ = p
+		return routerAdopt(engSup, port, p)
+	}
+	if __xar_v, ok := __xar_msg.(ObsRouterStop); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		ref := __xar_v.Ref
+		_ = ref
+		return routerStop(engSup, replyTo, ref)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("sup-max-restarts")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_msg)))) &&
+					(alTail(alTail(alTail(alTail(__xar_msg)))) == nil))))) {
+		return alSym("engine-gone")
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return routerWait(engSup, port)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("sup-ready")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return routerWait(engSup, port)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("child-done")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return routerWait(engSup, port)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("child-restarted")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_msg)))) &&
+					(alIsPair(alTail(alTail(alTail(alTail(__xar_msg))))) &&
+						(alTail(alTail(alTail(alTail(alTail(__xar_msg))))) == nil)))))) {
+		return routerWait(engSup, port)
+	}
+	panic("non-exhaustive")
+}
+
+// Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
+// engine dies, and forward every other command (replies flow straight from the engine to the caller).
+// local
+// !caps: (!io !actors !try)
+func routerLoop(engSup AlPid[sup.Supctl], port int64, engine AlPid[ObsCmd]) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(ObsEngineUp); ok {
+		p := __xar_v.Engine
+		_ = p
+		return routerAdopt(engSup, port, p)
+	}
+	if __xar_v, ok := __xar_msg.(ObsRouterStop); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		ref := __xar_v.Ref
+		_ = ref
+		return routerStop(engSup, replyTo, ref)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetEngine); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		ref := __xar_v.Ref
+		_ = ref
+		trySendReply(replyTo, ObsEngineReply{Ref: ref, Engine: engine})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsSetHttpPort); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		ref := __xar_v.Ref
+		_ = ref
+		p := __xar_v.Port
+		_ = p
+		trySendEngine(engine, ObsSetHttpPort{ReplyTo: replyTo, Ref: ref, Port: p})
+		return routerLoop(engSup, p, engine)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		if alEqual(p, engine) {
+			return routerWait(engSup, port)
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("sup-max-restarts")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_msg)))) &&
+					(alTail(alTail(alTail(alTail(__xar_msg)))) == nil))))) {
+		return alSym("engine-gone")
+	}
+	msg := __xar_msg
+	_ = msg
+	routerForward(engine, msg)
+	return routerLoop(engSup, port, engine)
+}
+
+// Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
+// announcement reach only the router and never the mailbox of the actor that started the observer.
+// local
+// !caps: (!io !actors !try)
+func obsRouterEntry(startNs int64, opts ObsOpts) AlSym {
+	me := self()
+	specs := []any{
+		sup.acrChildSpec(
+			alSym("obs-engine"),
+			func() AlSym {
+				return obsEngineEntry(me, startNs, opts)
+			},
+		),
+	}
+	engSup := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 5, 60)
+	return routerWait(engSup, 0)
 }
 
 // Generate a fresh positive 61-bit fixnum correlation reference for an engine RPC.
@@ -2814,6 +2760,15 @@ func awaitObsReplyOpt(ref int64, timeoutMs int64) *ObsReply {
 			_ = j
 			if (r == ref) {
 				return ObsKillReply{Ref: r, Status: st, Json: j}
+			}
+		}
+		if __xar_v, ok := __xar_m.(ObsEngineReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			e := __xar_v.Engine
+			_ = e
+			if (r == ref) {
+				return ObsEngineReply{Ref: r, Engine: e}
 			}
 		}
 		panic("non-exhaustive")
@@ -3035,6 +2990,17 @@ func reqHeader[V any](req0 map[AlSym]V, hname string) string {
 	}
 }
 
+// Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
+// local
+func reqHasHeader[V any](req0 map[AlSym]V, hname string) bool {
+	req := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
+	return (alHas(req, alSym(":headers")) &&
+		alTruthy(func() any {
+			hdrs := alGet(req, alSym(":headers"))
+			return (mapp(hdrs) && alHas(hdrs, hname))
+		}()))
+}
+
 // Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
 // local
 // !caps: (!actors !try)
@@ -3059,15 +3025,13 @@ func handleHttpKill[W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string,
 		return httpJsonResp(403, "{\"ok\":false,\"error\":\"invalid_token\"}")
 	} else {
 		__xar_m := parseUniqueQueryParam(query, "pid")
-		if _, ok := __xar_m.(QpMissing); ok {
+		if false {
 			return httpJsonResp(400, "{\"ok\":false,\"error\":\"missing_pid\"}")
 		}
-		if _, ok := __xar_m.(QpDuplicate); ok {
+		if false {
 			return httpJsonResp(400, "{\"ok\":false,\"error\":\"duplicate_pid\"}")
 		}
-		if __xar_v, ok := __xar_m.(QpFound); ok {
-			rawId := __xar_v.Val
-			_ = rawId
+		if false {
 			id := parsePosI64(rawId)
 			if (id <= 0) {
 				return httpJsonResp(400, "{\"ok\":false,\"error\":\"invalid_pid\"}")
@@ -3081,10 +3045,10 @@ func handleHttpKill[W any](engine AlPid[ObsCmd], opts ObsOpts, killToken string,
 						return httpJsonResp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
 					} else {
 						__xar_m_2 := rep
-						if __xar_v_2, ok := __xar_m_2.(ObsKillReply); ok {
-							st := __xar_v_2.Status
+						if __xar_v, ok := __xar_m_2.(ObsKillReply); ok {
+							st := __xar_v.Status
 							_ = st
-							body := __xar_v_2.Json
+							body := __xar_v.Json
 							_ = body
 							return httpJsonResp(st, body)
 						}
@@ -3105,7 +3069,7 @@ func obsHttpDispatch[V any, W any](engine AlPid[ObsCmd], opts ObsOpts, killToken
 	method := reqStr(req, alSym(":method"))
 	path := reqStr(req, alSym(":path"))
 	query := reqStr(req, alSym(":query"))
-	if (!(alTruthy(loopbackHostP(reqHeader(req, "host"))))) {
+	if (!(alTruthy(hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host"))))) {
 		return httpJsonResp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
 	} else if (alEqual(method, "GET") && alEqual(path, "/")) {
 		return httpHtmlResp(200, htmlBody)
@@ -3255,19 +3219,23 @@ func queryEngineHttpPort(engine AlPid[ObsCmd]) int64 {
 	}
 }
 
-// Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+// Serve one WebSocket connection, validating path, loopback Host & Origin before attaching and streaming,
+// so a non-browser client omitting Origin still cannot stream through a rebinding (non-loopback) Host.
 // A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
 // local
 // !caps: (!io !fs-ro !actors !try)
 func obsWsDispatch(engine AlPid[ObsCmd], conn ws.Wsconn) AlSym {
 	path := ws.wsconnPath(conn)
-	origin := alMapGetOr(ws.wsconnHeaders(conn), "origin", "")
+	hdrs := ws.wsconnHeaders(conn)
+	origin := alMapGetOr(hdrs, "origin", "")
 	httpPort := queryEngineHttpPort(engine)
 	if (httpPort < 0) {
 		ws.acrWsClose(conn, 1011, "engine unavailable")
 		return alSym("unavailable")
-	} else if ((!(alEqual(path, "/ws"))) || (!(alTruthy(allowedOriginP(origin, httpPort))))) {
-		ws.acrWsClose(conn, 1008, "forbidden origin or path")
+	} else if ((!(alEqual(path, "/ws"))) ||
+		(!(alTruthy(hostHeaderOkP(alHas(hdrs, "host"), alMapGetOr(hdrs, "host", ""))))) ||
+		(!(alTruthy(allowedOriginP(origin, httpPort))))) {
+		ws.acrWsClose(conn, 1008, "forbidden host, origin or path")
 		return alSym("forbidden")
 	} else {
 		pusher := spawn(
@@ -3325,12 +3293,52 @@ func observerKillToken(o Observer) string {
 	panic("non-exhaustive")
 }
 
-// Return the typed actor handle of the observer engine.
+// Return the typed handle of the live (possibly restarted) engine as reported by the router, or the
+// stable router handle itself when no engine answers within 2 s (both reach the current engine).
+// !caps: (!io !actors)
 func observerPid(o Observer) AlPid[ObsCmd] {
-	return observerEngine(o)
+	router := observerRouter(o)
+	ref := nextRpcRef()
+	send(router, ObsGetEngine{ReplyTo: self(), Ref: ref})
+	rep := awaitObsReplyOpt(ref, 2000)
+	if (rep == nil) {
+		return router
+	} else {
+		__xar_m := rep
+		if __xar_v, ok := __xar_m.(ObsEngineReply); ok {
+			e := __xar_v.Engine
+			_ = e
+			return e
+		}
+		return router
+	}
+}
+
+// Stop the router (which stops the engine supervisor and any live engine), returning t once it confirms.
+// local
+// !caps: (!io !actors !try)
+func stopRouter(router AlPid[ObsCmd]) bool {
+	ref := nextRpcRef()
+	if (!(alTruthy(trySendEngine(router, ObsRouterStop{ReplyTo: self(), Ref: ref})))) {
+		return nil
+	} else {
+		rep := awaitObsReplyOpt(ref, 6000)
+		if (rep == nil) {
+			return nil
+		} else {
+			__xar_m := rep
+			if __xar_v, ok := __xar_m.(ObsAck); ok {
+				ok := __xar_v.Ok
+				_ = ok
+				return ok
+			}
+			return nil
+		}
+	}
 }
 
 // Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
+// The HTTP/WS handlers and the handle hold the stable router, so they keep working across engine restarts.
 // !caps: (!io !fs-ro !actors !try)
 func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Observer {
 	if ((port < 0) || (port > 65535)) {
@@ -3341,58 +3349,25 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 		activeToken := func() any { if alTruthy(obsoptsAllowKill(opts)) { return killToken }; return "" }()
 		startNs := sysTimeNs()
 		me := self()
-		specs := []any{
-			sup.acrChildSpec(
-				alSym("obs-engine"),
-				func() AlSym {
-					return obsEngineEntry(me, startNs, opts)
-				},
-			),
-		}
-		engSup := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 5, 60)
-		eng := func() any {
-			__xar_msg := alRecvTimeout(5000) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(ObsEngineReady); ok {
-					p := __xar_v.Engine
-					_ = p
-					return p
-				}
-				return nil
-			}
-		}()
+		var router AlPid[ObsCmd] = spawn(
+			func() any {
+				return obsRouterEntry(startNs, opts)
+			},
+			nil,
+		)
+		eref := nextRpcRef()
+		_ask := trySendEngine(router, ObsGetEngine{ReplyTo: me, Ref: eref})
+		eng := awaitObsReplyOpt(eref, 5000)
 		if (eng == nil) {
-			send(engSup, alCons(alSym("stop"), alCons(me, nil)))
+			stopRouter(router)
 			return nil
 		} else {
-			_supReady := func() any {
-				__xar_msg := alRecvTimeout(2000) // recv-match
-				if __xar_msg == nil {
-					return alSym("ok")
-				} else {
-					__xar_m := alAt(__xar_msg, 1)
-					if (alIsPair(__xar_m) &&
-						(alHead(__xar_m) == alSym("sup-ready")) &&
-						(alIsPair(alTail(__xar_m)) &&
-							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-						p := alHead(alTail(__xar_m))
-						_ = p
-						if alEqual(p, engSup) {
-							return alSym("ok")
-						}
-					}
-					return nil
-				}
-			}()
 			wsSrv := func() any {
 				if alTruthy(obsoptsWsEnabled(opts)) {
 					return ws.acrWsServeOpts(
 						0,
 						func(conn ws.Wsconn) AlSym {
-							return obsWsDispatch(eng, conn)
+							return obsWsDispatch(router, conn)
 						},
 						ws.acrWsDefaultOpts(),
 					)
@@ -3405,7 +3380,7 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 			httpSrv := http.acrHttpStart(
 				port,
 				func(req any) any {
-					return obsHttpDispatch(eng, opts, activeToken, htmlBody, req)
+					return obsHttpDispatch(router, opts, activeToken, htmlBody, req)
 				},
 				map[any]any{alSym(":read-timeout-ms"): obsoptsReadTimeoutMs(opts)},
 			)
@@ -3416,32 +3391,16 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 				} else {
 					ws.acrWsStop(wsSrv)
 				}
-				trySendEngine(eng, ObsShutdown{ReplyTo: me, Ref: sref})
+				trySendEngine(router, ObsShutdown{ReplyTo: me, Ref: sref})
 				awaitObsReplyOpt(sref, 1500)
-				send(engSup, alCons(alSym("stop"), alCons(me, nil)))
-				{
-					__xar_msg := alRecvTimeout(5000) // recv-match
-					if __xar_msg == nil {
-						alSym("timeout")
-					} else {
-						__xar_m := alAt(__xar_msg, 1)
-						if ((alIsPair(__xar_m) &&
-								(alHead(__xar_m) == alSym("sup-stopped")) &&
-								(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) &&
-							func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, engSup) }()) {
-							p := alHead(alTail(__xar_m))
-							_ = p
-							alSym("ok")
-						}
-					}
-				}
+				stopRouter(router)
 				return nil
 			} else {
 				boundPort := http.acrHttpPort(httpSrv)
 				pref := nextRpcRef()
-				send(eng, ObsSetHttpPort{ReplyTo: me, Ref: pref, Port: boundPort})
+				send(router, ObsSetHttpPort{ReplyTo: me, Ref: pref, Port: boundPort})
 				awaitObsReplyOpt(pref, 2000)
-				return makeObserver(eng, engSup, boundPort, wport, httpSrv, wsSrv, opts, activeToken)
+				return makeObserver(router, boundPort, wport, httpSrv, wsSrv, opts, activeToken)
 			}
 		}
 	}
@@ -3464,12 +3423,12 @@ func observerStart(port int64) *Observer {
 	return observerStartOpts(port, observerDefaultOpts())
 }
 
-// Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor.
+// Cleanly stop the observer HTTP server, WebSocket server, engine actor, engine supervisor, and router.
 // !caps: (!io !actors !try)
 func observerStop(o Observer) bool {
 	me := self()
 	wsSrv := observerWsSrv(o)
-	engSup := observerEngineSup(o)
+	router := observerRouter(o)
 	hs := func() any { if (0 == 1) { return alSym("hs") }; return observerHttpSrv(o) }()
 	sref := nextRpcRef()
 	http.acrHttpStop(hs)
@@ -3478,25 +3437,9 @@ func observerStop(o Observer) bool {
 	} else {
 		ws.acrWsStop(wsSrv)
 	}
-	trySendEngine(observerEngine(o), ObsShutdown{ReplyTo: me, Ref: sref})
+	trySendEngine(router, ObsShutdown{ReplyTo: me, Ref: sref})
 	awaitObsReplyOpt(sref, 1500)
-	send(engSup, alCons(alSym("stop"), alCons(me, nil)))
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return nil
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("sup-stopped")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			p := alHead(alTail(__xar_m))
-			_ = p
-			if alEqual(p, engSup) {
-				return true
-			}
-		}
-		panic("non-exhaustive")
-	}
+	return stopRouter(router)
 }
 
 // Send a typed observer request and extract its reply payload, with a per-call fallback.
@@ -3523,44 +3466,44 @@ func obsCall(engine any, command any, args any, reply any, fallback any) any {
 // Returns the assigned stable integer process ID.
 // !caps: (!io !actors)
 func observerRegister[M any](o Observer, target AlPid[M], name string, role string, tags []string) int64 {
-	return obsCall(observerEngine(o), obsreg, asTargetPid(target)(name, role, tags), obsidreply, 0)
+	return obsCall(observerRouter(o), obsreg, asTargetPid(target)(name, role, tags), obsidreply, 0)
 }
 
 // Remove actor target from the observer registry and log an unregister event.
 // !caps: (!io !actors)
 func observerUnregister[M any](o Observer, target AlPid[M]) bool {
-	return obsCall(observerEngine(o), obsunreg, asTargetPid(target)(), obsack, nil)
+	return obsCall(observerRouter(o), obsunreg, asTargetPid(target)(), obsack, nil)
 }
 
 // Record message count delta and optional latency sample (microseconds) for target actor.
 // !caps: (!io !actors)
 func observerRecordMetric[M any](o Observer, target AlPid[M], msgDelta int64, latencyUs int64) bool {
-	return obsCall(observerEngine(o), obsmetric, asTargetPid(target)(msgDelta, latencyUs), obsack, nil)
+	return obsCall(observerRouter(o), obsmetric, asTargetPid(target)(msgDelta, latencyUs), obsack, nil)
 }
 
 // Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
 // !caps: (!io !actors)
 func observerRecordEvent(o Observer, kind string, pidId int64, name string, detail string, latencyUs int64) int64 {
-	return obsCall(observerEngine(o), obsrecordevent, kind(pidId, name, detail, latencyUs), obsidreply, 0)
+	return obsCall(observerRouter(o), obsrecordevent, kind(pidId, name, detail, latencyUs), obsidreply, 0)
 }
 
 // Return all currently tracked process records ordered by registration ID.
 // !caps: (!io !actors)
 func observerProcesses(o Observer) []ObsProcess {
-	return obsCall(observerEngine(o), obsgetprocesses, nil, obsprocessesreply, nil)
+	return obsCall(observerRouter(o), obsgetprocesses, nil, obsprocessesreply, nil)
 }
 
 // Return the tracked ObsProcess record for target actor, or nil if not registered.
 // !caps: (!io !actors)
 func observerProcessInfo[M any](o Observer, target AlPid[M]) *ObsProcess {
-	return obsCall(observerEngine(o), obsgetprocessinfo, asTargetPid(target)(), obsprocinforeply, nil)
+	return obsCall(observerRouter(o), obsgetprocessinfo, asTargetPid(target)(), obsprocinforeply, nil)
 }
 
 // Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
 // !caps: (!io !actors)
 func observerSummary(o Observer) ObsSummary {
 	return obsCall(
-		observerEngine(o),
+		observerRouter(o),
 		obsgetsummary,
 		nil,
 		obssummaryreply,
@@ -3572,7 +3515,7 @@ func observerSummary(o Observer) ObsSummary {
 // !caps: (!io !actors)
 func observerInternals(o Observer) ObsInternals {
 	return obsCall(
-		observerEngine(o),
+		observerRouter(o),
 		obsgetinternals,
 		nil,
 		obsinternalsreply,
@@ -3585,7 +3528,7 @@ func observerInternals(o Observer) ObsInternals {
 // !caps: (!io !actors)
 func observerRegisterSupervisor[M any](o Observer, supPid AlPid[M], name string, strategy string, parentId int64, children []int64, restarts int64, health string) int64 {
 	return obsCall(
-		observerEngine(o),
+		observerRouter(o),
 		obsregsup,
 		asTargetPid(supPid)(name, strategy, parentId, children, restarts, health),
 		obsidreply,
@@ -3596,24 +3539,24 @@ func observerRegisterSupervisor[M any](o Observer, supPid AlPid[M], name string,
 // Remove supervisor node sup-pid from the observer topology registry.
 // !caps: (!io !actors)
 func observerUnregisterSupervisor[M any](o Observer, supPid AlPid[M]) bool {
-	return obsCall(observerEngine(o), obsunregsup, asTargetPid(supPid)(), obsack, nil)
+	return obsCall(observerRouter(o), obsunregsup, asTargetPid(supPid)(), obsack, nil)
 }
 
 // Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
 // !caps: (!io !actors)
 func observerRecordRestart(o Observer, supId int64, detail string) bool {
-	return obsCall(observerEngine(o), obsrecordrestart, supId(detail), obsack, nil)
+	return obsCall(observerRouter(o), obsrecordrestart, supId(detail), obsack, nil)
 }
 
 // Return all registered supervisor nodes ordered by supervisor ID.
 // !caps: (!io !actors)
 func observerTree(o Observer) []ObsSupNode {
-	return obsCall(observerEngine(o), obsgettree, nil, obstreereply, nil)
+	return obsCall(observerRouter(o), obsgettree, nil, obstreereply, nil)
 }
 
 // Return the latest retained events from the bounded ring buffer in chronological order.
 // !caps: (!io !actors)
 func observerEvents(o Observer) []ObsEvent {
-	return obsCall(observerEngine(o), obsgetevents, nil, obseventsreply, nil)
+	return obsCall(observerRouter(o), obsgetevents, nil, obseventsreply, nil)
 }
 

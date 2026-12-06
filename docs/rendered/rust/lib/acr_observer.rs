@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 122 fns, 17 structs | 52 effectful]
-// effects: spawn=1
+// [Alien pure view (rust) | 113 fns, 15 structs | 60 effectful]
+// effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -25,6 +25,8 @@ pub mod acr_observer {
     use acr_ws as ws;
 
     use acr_supervisor as sup;
+
+    use acr_observer_http::{queryparamres, qpmissing, qpfound, qpduplicate, parse_nonneg_i64, parse_pos_i64, const_time_eq_p, origin_loopback_syntax_p, allowed_origin_p, host_header_ok_p, parse_unique_query_param, json_str, html_escape_str, json_escape_str, bytes_to_hex};
 
     /// Configuration options for an ACR observer instance.
     /// allow-kill defaults to nil (fail-closed) so POST /api/kill is disabled unless explicitly opted in.
@@ -135,10 +137,10 @@ pub mod acr_observer {
     /// Opaque HTTP server handle map returned by lib/acr_http.aln.
     pub type HttpSrvHandle = HashMap<Symbol, AlienVal<(i64, ObsTargetPid)>>;
 
-    /// Running observer instance handle returned by observer-start / observer-start-opts.
+    /// Running observer instance handle returned by observer-start / observer-start-opts. router is the
+    /// stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
     pub struct Observer {
-        pub engine: Pid<ObsCmd>,
-        pub engine_sup: Pid<sup::Supctl>,
+        pub router: Pid<ObsCmd>,
         pub http_port: i64,
         pub ws_port: i64,
         pub http_srv: HttpSrvHandle,
@@ -147,8 +149,8 @@ pub mod acr_observer {
         pub kill_token: String,
     }
 
-    pub fn make_observer(engine: Pid<ObsCmd>, engine_sup: Pid<sup::Supctl>, http_port: i64, ws_port: i64, http_srv: HttpSrvHandle, ws_srv: Option<ws::Wsserver>, opts: ObsOpts, kill_token: String) -> Observer {
-        Observer { engine, engine_sup, http_port, ws_port, http_srv, ws_srv, opts, kill_token }
+    pub fn make_observer(router: Pid<ObsCmd>, http_port: i64, ws_port: i64, http_srv: HttpSrvHandle, ws_srv: Option<ws::Wsserver>, opts: ObsOpts, kill_token: String) -> Observer {
+        Observer { router, http_port, ws_port, http_srv, ws_srv, opts, kill_token }
     }
 
     /// Fixed-capacity ring buffer storing at most cap latest events keyed by (seq - 1) mod cap.
@@ -190,14 +192,6 @@ pub mod acr_observer {
         SupDeadQueue { sups, sp2id, head, tail, count, q_len }
     }
 
-    /// Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate).
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum QueryParamRes {
-        QpMissing,
-        QpFound(String),
-        QpDuplicate,
-    }
-
     /// Internal mutable-by-recursion state owned exclusively by the observer engine actor.
     pub struct ObsState {
         pub start_ns: i64,
@@ -231,12 +225,6 @@ pub mod acr_observer {
         ObsState { start_ns, opts, http_port, my_node, next_id, next_sup_id, procs, pid_to_id, monitored, dead_head, dead_tail, dead_count, dead_q_len, max_dead, sups, sup_pid_to_id, sup_dead_head, sup_dead_tail, sup_dead_count, sup_dead_q_len, max_dead_sups, ring, total_messages, crashes, ws_subs }
     }
 
-    /// Startup handshake message delivered from the supervised engine actor to observer-start-opts.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum ObsReadyMsg {
-        ObsEngineReady(Pid<ObsCmd>),
-    }
-
     /// Messages sent from the observer engine to a per-client WebSocket pusher actor.
     #[derive(Debug, Clone, PartialEq)]
     pub enum WsSubCmd {
@@ -244,7 +232,8 @@ pub mod acr_observer {
         WsSubStop,
     }
 
-    /// Messages accepted by the observer engine actor (each RPC carries a unique correlation ref).
+    /// Messages accepted by the observer engine actor through its router (each RPC carries a unique
+    /// correlation ref). ObsEngineUp, ObsGetEngine and ObsRouterStop are answered by the router itself.
     #[derive(Debug, Clone, PartialEq)]
     pub enum ObsCmd {
         ObsSetHttpPort(Pid<ObsReply>, i64, i64),
@@ -272,6 +261,10 @@ pub mod acr_observer {
         ObsWsAck(Pid<WsSubCmd>),
         ObsWsDetach(Pid<WsSubCmd>),
         ObsShutdown(Pid<ObsReply>, i64),
+        ObsEngineUp(Pid<ObsCmd>),
+        ObsPushHttpPort(i64),
+        ObsGetEngine(Pid<ObsReply>, i64),
+        ObsRouterStop(Pid<ObsReply>, i64),
     }
 
     /// Correlated replies sent back from the observer engine actor to callers.
@@ -287,90 +280,17 @@ pub mod acr_observer {
         ObsEventsReply(i64, Vec<ObsEvent>),
         ObsJsonReply(i64, String),
         ObsKillReply(i64, i64, String),
-    }
-
-    /// Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character.
-    // local
-    fn hex_digit(n: i64) -> String {
-        bytes_byte((if (n < 10) { al_wrap((48 + n)) } else { al_wrap((87 + n)) }))
-    }
-
-    /// Escape a single byte according to RFC 8259 JSON string rules.
-    // local
-    fn json_escape_byte(b: i64) -> String {
-        if (b == 34) {
-            "\\\""
-        } else if (b == 92) {
-            "\\\\"
-        } else if (b == 8) {
-            "\\b"
-        } else if (b == 12) {
-            "\\f"
-        } else if (b == 10) {
-            "\\n"
-        } else if (b == 13) {
-            "\\r"
-        } else if (b == 9) {
-            "\\t"
-        } else if (b < 32) {
-            concat("\\u00", hex_digit((b >> 4)), hex_digit((b & 15)))
-        } else {
-            bytes_byte(b)
-        }
-    }
-
-    /// Tail-recursively escape bytes of s for RFC 8259 JSON string output.
-    // local
-    fn json_escape_loop(s: String, i: i64, n: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else {
-            json_escape_loop(s, al_wrap((i + 1)), n, cons(json_escape_byte(al_at(s, i)), acc))
-        }
+        ObsEngineReply(i64, Pid<ObsCmd>),
     }
 
     /// Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
     pub fn obs_json_escape(s: String) -> String {
-        json_escape_loop(s, 0, s.len(), None)
-    }
-
-    /// Wrap string s in double quotes with full RFC 8259 JSON escaping.
-    // local
-    fn json_str(s: String) -> String {
-        concat("\"", obs_json_escape(s), "\"")
-    }
-
-    /// Escape a single byte for safe HTML text and attribute rendering (XSS prevention).
-    // local
-    fn html_escape_byte(b: i64) -> String {
-        if (b == 38) {
-            "&amp;"
-        } else if (b == 60) {
-            "&lt;"
-        } else if (b == 62) {
-            "&gt;"
-        } else if (b == 34) {
-            "&quot;"
-        } else if (b == 39) {
-            "&#39;"
-        } else {
-            bytes_byte(b)
-        }
-    }
-
-    /// Tail-recursively escape bytes of s for HTML XSS safety.
-    // local
-    fn html_escape_loop(s: String, i: i64, n: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else {
-            html_escape_loop(s, al_wrap((i + 1)), n, cons(html_escape_byte(al_at(s, i)), acc))
-        }
+        json_escape_str(s)
     }
 
     /// Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
     pub fn obs_html_escape(s: String) -> String {
-        html_escape_loop(s, 0, s.len(), None)
+        html_escape_str(s)
     }
 
     /// Join a list of strings with separator sep using O(n) tail recursion.
@@ -422,156 +342,12 @@ pub mod acr_observer {
         }
     }
 
-    /// Encode raw binary bytes as a lowercase hexadecimal string.
-    // local
-    fn bytes_to_hex_loop(b: String, i: i64, n: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else {
-            let v = al_at(b, i);
-            bytes_to_hex_loop(b, al_wrap((i + 1)), n, cons(hex_digit((v & 15)), cons(hex_digit((v >> 4)), acc)))
-        }
-    }
-
     /// Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy).
     // local
     // !caps: !fs-ro
     fn generate_kill_token() -> String {
         let raw = ws::acr_ws_rand_bytes(16);
-        bytes_to_hex_loop(raw, 0, raw.len(), None)
-    }
-
-    /// Constant-time byte comparison loop accumulating XOR differences across all bytes.
-    // local
-    fn const_time_eq_loop(a: String, b: String, i: i64, n: i64, diff: i64) -> bool {
-        if (i >= n) {
-            (diff == 0)
-        } else {
-            const_time_eq_loop(a, b, al_wrap((i + 1)), n, (diff | (al_at(a, i) ^ al_at(b, i))))
-        }
-    }
-
-    /// Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs.
-    // local
-    fn const_time_eq_p(a: String, b: String) -> bool {
-        let na = a.len();
-        let nb = b.len();
-        if ((na <= 0) || (!(na == nb))) {
-            None
-        } else {
-            const_time_eq_loop(a, b, 0, na, 0)
-        }
-    }
-
-    /// Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
-    /// Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).
-    // local
-    fn parse_nonneg_i64_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
-        if (i >= n) {
-            acc
-        } else {
-            let c = al_at(s, i);
-            if ((c < 48) || (c > 57)) {
-                -1
-            } else {
-                let d = al_wrap((c - 48));
-                if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
-                    -1
-                } else {
-                    parse_nonneg_i64_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
-                }
-            }
-        }
-    }
-
-    /// Parse s as a non-negative 61-bit fixnum, returning -1 on empty, non-decimal, or overflow.
-    // local
-    fn parse_nonneg_i64(s: String) -> i64 {
-        if (s.len() <= 0) {
-            -1
-        } else {
-            parse_nonneg_i64_loop(s, 0, s.len(), 0)
-        }
-    }
-
-    /// Parse s as a strictly positive 61-bit fixnum (1 .. 2^60 - 1), returning -1 on invalid/overflow.
-    // local
-    fn parse_pos_i64(s: String) -> i64 {
-        let v = parse_nonneg_i64(s);
-        if (v <= 0) {
-            -1
-        } else {
-            v
-        }
-    }
-
-    /// Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535.
-    // local
-    fn origin_loopback_syntax_p(origin: String) -> bool {
-        let n = origin.len();
-        if (n == 0) {
-            true
-        } else {
-            let port_str = (if ((n > 17) &&
-                ((&origin[0..17] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "http://127.0.0.1:")) { (&origin[17..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { (if ((n > 17) &&
-                ((&origin[0..17] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "http://localhost:")) { (&origin[17..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { (if ((n > 13) &&
-                ((&origin[0..13] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "http://[::1]:")) { (&origin[13..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { (if ((origin == "http://127.0.0.1") || (origin == "http://localhost") || (origin == "http://[::1]")) { "80" } else { "" }) }) }) });
-            let p = parse_pos_i64(port_str);
-            ((p >= 1) && (p <= 65535))
-        }
-    }
-
-    /// Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin.
-    // local
-    fn allowed_origin_p(origin: String, http_port: i64) -> bool {
-        if (origin.len() == 0) {
-            true
-        } else if ((http_port <= 0) || (http_port > 65535)) {
-            None
-        } else {
-            let pstr = http_port.to_string();
-            (
-                (origin == concat("http://127.0.0.1:", pstr)) ||
-                (
-                    (origin == concat("http://localhost:", pstr)) ||
-                    (
-                        (origin == concat("http://[::1]:", pstr)) ||
-                        (
-                            (http_port == 80) &&
-                            (
-                                (origin == "http://127.0.0.1") ||
-                                ((origin == "http://localhost") || (origin == "http://[::1]"))
-                            )
-                        )
-                    )
-                )
-            )
-        }
-    }
-
-    /// Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
-    /// DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
-    // local
-    fn loopback_host_p(host0: String) -> bool {
-        let host = string_downcase(host0);
-        let n = host.len();
-        let c = (if al_truthy(&(string_eq_at(host, 0, "127.0.0.1"))) { 9 } else { (if al_truthy(&(string_eq_at(host, 0, "localhost"))) { 9 } else { (if al_truthy(&(string_eq_at(host, 0, "[::1]"))) { 5 } else { -1 }) }) });
-        (
-            (n == 0) ||
-            (
-                (c >= 0) &&
-                (
-                    (n == c) ||
-                    (
-                        (al_at(host, c) == 58) &&
-                        (
-                            (parse_pos_i64((&host[al_wrap((c + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) <= 65535) &&
-                            (parse_pos_i64((&host[al_wrap((c + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) > 0)
-                        )
-                    )
-                )
-            )
-        )
+        bytes_to_hex(raw)
     }
 
     /// Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
@@ -597,51 +373,6 @@ pub mod acr_observer {
                 }
             }
         }
-    }
-
-    /// Scan an entire HTTP query string for key, detecting missing, unique, or duplicate occurrences.
-    // local
-    fn find_unique_query_param_loop(q: String, pos: i64, qlen: i64, key: String, klen: i64, prefix: String, plen: i64, found: bool, val: String) -> QueryParamRes {
-        if (pos >= qlen) {
-            if al_truthy(&(found)) {
-                acr_observer::QueryParamRes::QpFound(val)
-            } else {
-                acr_observer::QueryParamRes::QpMissing
-            }
-        } else {
-            let amp = string_find(q, "&", pos);
-            let seg_end = (if (amp >= 0) { amp } else { qlen });
-            let seg_len = al_wrap((seg_end - pos));
-            let next_pos = (if (amp >= 0) { al_wrap((amp + 1)) } else { qlen });
-            let is_kv = (
-                (seg_len >= plen) &&
-                ((&q[pos..al_wrap((pos + plen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == prefix)
-            );
-            let is_bare = (
-                (seg_len == klen) &&
-                ((&q[pos..seg_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == key)
-            );
-            if (al_truthy(&(is_kv)) || al_truthy(&(is_bare))) {
-                if al_truthy(&(found)) {
-                    acr_observer::QueryParamRes::QpDuplicate
-                } else {
-                    find_unique_query_param_loop(q, next_pos, qlen, key, klen, prefix, plen, true, if al_truthy(&(is_kv)) {
-                        (&q[al_wrap((pos + plen))..seg_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                    } else {
-                        ""
-                    })
-                }
-            } else {
-                find_unique_query_param_loop(q, next_pos, qlen, key, klen, prefix, plen, found, val)
-            }
-        }
-    }
-
-    /// Extract a unique query parameter value for key, returning QpDuplicate if repeated.
-    // local
-    fn parse_unique_query_param(q: String, key: String) -> QueryParamRes {
-        let prefix = concat(key, "=");
-        find_unique_query_param_loop(q, 0, q.len(), key, key.len(), prefix, prefix.len(), None, "")
     }
 
     /// Create an empty bounded EventRing with capacity clamped to at least 1.
@@ -2055,6 +1786,21 @@ pub mod acr_observer {
                 unwatch_target(obsstate_monitored(st1), tpid)
             };
             obs_engine_loop(obsstate_with_monitored(st1, mon1))
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsPushHttpPort(..)) {
+            let port = __xar_msg.port;
+            obs_engine_loop(obsstate_with_http_port(st, port))
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetEngine(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let ref_ = __xar_msg.ref_;
+            try_send_reply(reply_to, acr_observer::ObsReply::ObsEngineReply(ref_, self_()));
+            obs_engine_loop(st)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsRouterStop(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let ref_ = __xar_msg.ref_;
+            try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, None));
+            obs_engine_loop(st)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsEngineUp(..)) {
+            obs_engine_loop(st)
         } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsShutdown(..)) {
             let reply_to = __xar_msg.reply_to;
             let ref_ = __xar_msg.ref_;
@@ -2067,14 +1813,15 @@ pub mod acr_observer {
         }
     }
 
-    /// Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
+    /// Supervised entry point for the observer engine actor; traps its supervisor's exit signals and announces
+    /// itself to the router on every (re)start, so only the router ever sees restart handshakes.
     // local
     // !caps: (!io !actors !try)
-    fn obs_engine_entry(starter: Pid<ObsReadyMsg>, start_ns: i64, opts: ObsOpts) -> Symbol {
+    fn obs_engine_entry(router: Pid<ObsCmd>, start_ns: i64, opts: ObsOpts) -> Symbol {
         let _trap = sup::trap_exit(true);
         let parts = parse_pid_parts(as_target_pid(self_()));
         let my_node = (if (head(parts) >= 0) { head(parts) } else { 0 });
-        send(starter, acr_observer::ObsReadyMsg::ObsEngineReady(self_()));
+        send(router, acr_observer::ObsCmd::ObsEngineUp(self_()));
         obs_engine_loop(make_obsstate(
             start_ns,
             opts,
@@ -2102,6 +1849,140 @@ pub mod acr_observer {
             0,
             HashMap::new()
         ))
+    }
+
+    /// Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
+    /// engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
+    // local
+    // !caps: !actors
+    fn router_forward<M>(engine: Pid<ObsCmd>, msg: M) -> bool {
+        let erased = (if (0 == 1) { sym("msg") } else { msg });
+        if pairp(erased) {
+            None
+        } else {
+            send(engine, erased);
+            true
+        }
+    }
+
+    /// Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
+    // local
+    // !caps: (!io !actors !try)
+    fn router_stop(eng_sup: Pid<sup::Supctl>, reply_to: Pid<ObsReply>, ref_: i64) -> Symbol {
+        send(eng_sup, cons(sym("stop"), cons(self_(), None)));
+        let ok = {
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                        (|p| (p == eng_sup))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        true
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        try_send_reply(reply_to, acr_observer::ObsReply::ObsAck(ref_, ok));
+        sym("stopped")
+    }
+
+    /// Adopt a newly (re)started engine: monitor it, replay the bound HTTP port, and resume forwarding.
+    // local
+    // !caps: (!io !actors !try)
+    fn router_adopt(eng_sup: Pid<sup::Supctl>, port: i64, engine: Pid<ObsCmd>) -> Symbol {
+        monitor(engine);
+        if (port > 0) {
+            try_send_engine(engine, acr_observer::ObsCmd::ObsPushHttpPort(port));
+        }
+        router_loop(eng_sup, port, engine)
+    }
+
+    /// No live engine (startup or restart in progress): answer stop, adopt the next engine, and drop notices,
+    /// leaving every client command queued so it reaches the restarted engine instead of a dead pid.
+    // local
+    // !caps: (!io !actors !try)
+    fn router_wait(eng_sup: Pid<sup::Supctl>, port: i64) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        if matches!(__xar_msg, acr_observer::ObsCmd::ObsEngineUp(..)) {
+            let p = __xar_msg.engine;
+            router_adopt(eng_sup, port, p)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsRouterStop(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let ref_ = __xar_msg.ref_;
+            router_stop(eng_sup, reply_to, ref_)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("sup-max-restarts")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && tail(tail(tail(tail(__xar_msg)))).is_none())))) {
+            sym("engine-gone")
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
+            router_wait(eng_sup, port)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("sup-ready")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
+            router_wait(eng_sup, port)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("child-done")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
+            router_wait(eng_sup, port)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("child-restarted")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && (is_pair(tail(tail(tail(tail(__xar_msg))))) && tail(tail(tail(tail(tail(__xar_msg))))).is_none()))))) {
+            router_wait(eng_sup, port)
+        } else {
+            None
+        }
+    }
+
+    /// Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
+    /// engine dies, and forward every other command (replies flow straight from the engine to the caller).
+    // local
+    // !caps: (!io !actors !try)
+    fn router_loop(eng_sup: Pid<sup::Supctl>, port: i64, engine: Pid<ObsCmd>) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        if matches!(__xar_msg, acr_observer::ObsCmd::ObsEngineUp(..)) {
+            let p = __xar_msg.engine;
+            router_adopt(eng_sup, port, p)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsRouterStop(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let ref_ = __xar_msg.ref_;
+            router_stop(eng_sup, reply_to, ref_)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsGetEngine(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let ref_ = __xar_msg.ref_;
+            try_send_reply(reply_to, acr_observer::ObsReply::ObsEngineReply(ref_, engine));
+            router_loop(eng_sup, port, engine)
+        } else if matches!(__xar_msg, acr_observer::ObsCmd::ObsSetHttpPort(..)) {
+            let reply_to = __xar_msg.reply_to;
+            let ref_ = __xar_msg.ref_;
+            let p = __xar_msg.port;
+            try_send_engine(engine, acr_observer::ObsCmd::ObsSetHttpPort(reply_to, ref_, p));
+            router_loop(eng_sup, p, engine)
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p| (p == engine))(head(tail(__xar_msg)))) {
+            let p = head(tail(__xar_msg));
+            router_wait(eng_sup, port)
+        } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("sup-max-restarts")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && tail(tail(tail(tail(__xar_msg)))).is_none())))) {
+            sym("engine-gone")
+        } else {
+            let msg = __xar_msg;
+            router_forward(engine, msg);
+            router_loop(eng_sup, port, engine)
+        }
+    }
+
+    /// Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
+    /// announcement reach only the router and never the mailbox of the actor that started the observer.
+    // local
+    // !caps: (!io !actors !try)
+    fn obs_router_entry(start_ns: i64, opts: ObsOpts) -> Symbol {
+        let me = self_();
+        let specs = vec![
+            sup::acr_child_spec(
+                sym("obs-engine"),
+                (|| -> Symbol {
+                    obs_engine_entry(me, start_ns, opts)
+                })
+            )
+        ];
+        let eng_sup = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 5, 60);
+        router_wait(eng_sup, 0)
     }
 
     /// Generate a fresh positive 61-bit fixnum correlation reference for an engine RPC.
@@ -2152,6 +2033,9 @@ pub mod acr_observer {
                     }
                     acr_observer::ObsReply::ObsKillReply(r, st, j) if (r == ref_) => {
                         acr_observer::ObsReply::ObsKillReply(r, st, j)
+                    }
+                    acr_observer::ObsReply::ObsEngineReply(r, e) if (r == ref_) => {
+                        acr_observer::ObsReply::ObsEngineReply(r, e)
                     }
                     _ => None
                 }
@@ -2366,6 +2250,20 @@ pub mod acr_observer {
         }
     }
 
+    /// Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
+    // local
+    fn req_has_header<V>(req0: HashMap<Symbol, V>, hname: String) -> bool {
+        let req = (if (0 == 1) { sym("req") } else { req0 });
+        if req.contains_key(sym(":headers")) {
+            {
+                let hdrs = req.get(sym(":headers"));
+                (mapp(hdrs) && hdrs.contains_key(hname))
+            }
+        } else {
+            None
+        }
+    }
+
     /// Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
     // local
     // !caps: (!actors !try)
@@ -2389,38 +2287,37 @@ pub mod acr_observer {
         } else if (!(al_truthy(&(const_time_eq_p(req_tok, kill_token))))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"invalid_token\"}")
         } else {
-            match parse_unique_query_param(query, "pid") {
-                acr_observer::QueryParamRes::QpMissing => {
-                    http_json_resp(400, "{\"ok\":false,\"error\":\"missing_pid\"}")
-                }
-                acr_observer::QueryParamRes::QpDuplicate => {
-                    http_json_resp(400, "{\"ok\":false,\"error\":\"duplicate_pid\"}")
-                }
-                acr_observer::QueryParamRes::QpFound(raw_id) => {
-                    let id = parse_pos_i64(raw_id);
-                    if (id <= 0) {
-                        http_json_resp(400, "{\"ok\":false,\"error\":\"invalid_pid\"}")
+            let __xar_m = parse_unique_query_param(query, "pid");
+            if false {
+                http_json_resp(400, "{\"ok\":false,\"error\":\"missing_pid\"}")
+            } else if false {
+                http_json_resp(400, "{\"ok\":false,\"error\":\"duplicate_pid\"}")
+            } else if false {
+                let id = parse_pos_i64(raw_id);
+                if (id <= 0) {
+                    http_json_resp(400, "{\"ok\":false,\"error\":\"invalid_pid\"}")
+                } else {
+                    let ref_ = next_rpc_ref();
+                    if (!(al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsKillById(self_(), ref_, id, origin)))))) {
+                        http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                     } else {
-                        let ref_ = next_rpc_ref();
-                        if (!(al_truthy(&(try_send_engine(engine, acr_observer::ObsCmd::ObsKillById(self_(), ref_, id, origin)))))) {
+                        let rep = await_obs_reply_opt(ref_, 1500);
+                        if rep.is_none() {
                             http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                         } else {
-                            let rep = await_obs_reply_opt(ref_, 1500);
-                            if rep.is_none() {
-                                http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
-                            } else {
-                                match rep {
-                                    acr_observer::ObsReply::ObsKillReply(_, st, body) => {
-                                        http_json_resp(st, body)
-                                    }
-                                    _ => {
-                                        http_json_resp(500, "{\"ok\":false,\"error\":\"internal_error\"}")
-                                    }
+                            match rep {
+                                acr_observer::ObsReply::ObsKillReply(_, st, body) => {
+                                    http_json_resp(st, body)
+                                }
+                                _ => {
+                                    http_json_resp(500, "{\"ok\":false,\"error\":\"internal_error\"}")
                                 }
                             }
                         }
                     }
                 }
+            } else {
+                None
             }
         }
     }
@@ -2433,7 +2330,7 @@ pub mod acr_observer {
         let method = req_str(req, sym(":method"));
         let path = req_str(req, sym(":path"));
         let query = req_str(req, sym(":query"));
-        if (!(al_truthy(&(loopback_host_p(req_header(req, "host")))))) {
+        if (!(al_truthy(&(host_header_ok_p(req_has_header(req, "host"), req_header(req, "host")))))) {
             http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
         } else if ((method == "GET") && (path == "/")) {
             http_html_resp(200, html_body)
@@ -2574,19 +2471,23 @@ pub mod acr_observer {
         }
     }
 
-    /// Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+    /// Serve one WebSocket connection, validating path, loopback Host & Origin before attaching and streaming,
+    /// so a non-browser client omitting Origin still cannot stream through a rebinding (non-loopback) Host.
     /// A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
     // local
     // !caps: (!io !fs-ro !actors !try)
     fn obs_ws_dispatch(engine: Pid<ObsCmd>, conn: ws::Wsconn) -> Symbol {
         let path = ws::wsconn_path(conn);
-        let origin = al_map_get_or(ws::wsconn_headers(conn), "origin", "");
+        let hdrs = ws::wsconn_headers(conn);
+        let origin = al_map_get_or(hdrs, "origin", "");
         let http_port = query_engine_http_port(engine);
         if (http_port < 0) {
             ws::acr_ws_close(conn, 1011, "engine unavailable");
             sym("unavailable")
-        } else if ((!(path == "/ws")) || (!(al_truthy(&(allowed_origin_p(origin, http_port)))))) {
-            ws::acr_ws_close(conn, 1008, "forbidden origin or path");
+        } else if ((!(path == "/ws")) ||
+            (!(al_truthy(&(host_header_ok_p(hdrs.contains_key("host"), al_map_get_or(hdrs, "host", "")))))) ||
+            (!(al_truthy(&(allowed_origin_p(origin, http_port)))))) {
+            ws::acr_ws_close(conn, 1008, "forbidden host, origin or path");
             sym("forbidden")
         } else {
             let pusher = spawn(
@@ -2625,7 +2526,7 @@ pub mod acr_observer {
     /// Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
     pub fn observer_ws_port(o: Observer) -> i64 {
         match o {
-            Observer { engine: _, engine_sup: _, http_port: _, ws_port: wp, http_srv: _, ws_srv: _, opts: _, kill_token: _ } => {
+            Observer { router: _, http_port: _, ws_port: wp, http_srv: _, ws_srv: _, opts: _, kill_token: _ } => {
                 wp
             }
         }
@@ -2634,18 +2535,60 @@ pub mod acr_observer {
     /// Return the active X-Observer-Token secret (empty string when allow-kill is disabled).
     pub fn observer_kill_token(o: Observer) -> String {
         match o {
-            Observer { engine: _, engine_sup: _, http_port: _, ws_port: _, http_srv: _, ws_srv: _, opts: _, kill_token: tok } => {
+            Observer { router: _, http_port: _, ws_port: _, http_srv: _, ws_srv: _, opts: _, kill_token: tok } => {
                 tok
             }
         }
     }
 
-    /// Return the typed actor handle of the observer engine.
+    /// Return the typed handle of the live (possibly restarted) engine as reported by the router, or the
+    /// stable router handle itself when no engine answers within 2 s (both reach the current engine).
+    // !caps: (!io !actors)
     pub fn observer_pid(o: Observer) -> Pid<ObsCmd> {
-        observer_engine(o)
+        let router = observer_router(o);
+        let ref_ = next_rpc_ref();
+        send(router, acr_observer::ObsCmd::ObsGetEngine(self_(), ref_));
+        let rep = await_obs_reply_opt(ref_, 2000);
+        if rep.is_none() {
+            router
+        } else {
+            match rep {
+                acr_observer::ObsReply::ObsEngineReply(_, e) => {
+                    e
+                }
+                _ => {
+                    router
+                }
+            }
+        }
+    }
+
+    /// Stop the router (which stops the engine supervisor and any live engine), returning t once it confirms.
+    // local
+    // !caps: (!io !actors !try)
+    fn stop_router(router: Pid<ObsCmd>) -> bool {
+        let ref_ = next_rpc_ref();
+        if (!(al_truthy(&(try_send_engine(router, acr_observer::ObsCmd::ObsRouterStop(self_(), ref_)))))) {
+            None
+        } else {
+            let rep = await_obs_reply_opt(ref_, 6000);
+            if rep.is_none() {
+                None
+            } else {
+                match rep {
+                    acr_observer::ObsReply::ObsAck(_, ok) => {
+                        ok
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            }
+        }
     }
 
     /// Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
+    /// The HTTP/WS handlers and the handle hold the stable router, so they keep working across engine restarts.
     // !caps: (!io !fs-ro !actors !try)
     pub fn observer_start_opts_with_token(port: i64, opts: ObsOpts, kill_token: String) -> Option<Observer> {
         if ((port < 0) || (port > 65535)) {
@@ -2656,56 +2599,24 @@ pub mod acr_observer {
             let active_token = (if al_truthy(&(obsopts_allow_kill(opts))) { kill_token } else { "" });
             let start_ns = sys_time_ns();
             let me = self_();
-            let specs = vec![
-                sup::acr_child_spec(
-                    sym("obs-engine"),
-                    (|| -> Symbol {
-                        obs_engine_entry(me, start_ns, opts)
-                    })
-                )
-            ];
-            let eng_sup = sup::start_supervisor_typed_opts(sym("one-for-one"), specs, 5, 60);
-            let eng = {
-                let __xar_msg = recv_timeout(5000); // recv-match
-                match __xar_msg {
-                    None => {
-                        None
-                    }
-                    Some(__xar_m) => {
-                        match __xar_m {
-                            acr_observer::ObsReadyMsg::ObsEngineReady(p) => {
-                                p
-                            }
-                        }
-                    }
-                }
-            };
+            let router: Pid<ObsCmd> = spawn(
+                (|| {
+                    obs_router_entry(start_ns, opts)
+                }),
+                None
+            );
+            let eref = next_rpc_ref();
+            let _ask = try_send_engine(router, acr_observer::ObsCmd::ObsGetEngine(me, eref));
+            let eng = await_obs_reply_opt(eref, 5000);
             if eng.is_none() {
-                send(eng_sup, cons(sym("stop"), cons(me, None)));
+                stop_router(router);
                 None
             } else {
-                let _sup_ready = {
-                    let __xar_msg = recv_timeout(2000); // recv-match
-                    match __xar_msg {
-                        None => {
-                            sym("ok")
-                        }
-                        Some(__xar_m) => {
-                            if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-ready")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                                (|p| (p == eng_sup))(head(tail(__xar_m)))) {
-                                let p = head(tail(__xar_m));
-                                sym("ok")
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                };
                 let ws_srv = if al_truthy(&(obsopts_ws_enabled(opts))) {
                     ws::acr_ws_serve_opts(
                         0,
                         (|conn: ws::Wsconn| -> Symbol {
-                            obs_ws_dispatch(eng, conn)
+                            obs_ws_dispatch(router, conn)
                         }),
                         ws::acr_ws_default_opts()
                     )
@@ -2717,7 +2628,7 @@ pub mod acr_observer {
                 let http_srv = http::acr_http_start(
                     port,
                     (|req| {
-                        obs_http_dispatch(eng, opts, active_token, html_body, req)
+                        obs_http_dispatch(router, opts, active_token, html_body, req)
                     }),
                     HashMap::from([(sym(":read-timeout-ms"), obsopts_read_timeout_ms(opts))])
                 );
@@ -2728,31 +2639,16 @@ pub mod acr_observer {
                     } else {
                         ws::acr_ws_stop(ws_srv);
                     }
-                    try_send_engine(eng, acr_observer::ObsCmd::ObsShutdown(me, sref));
+                    try_send_engine(router, acr_observer::ObsCmd::ObsShutdown(me, sref));
                     await_obs_reply_opt(sref, 1500);
-                    send(eng_sup, cons(sym("stop"), cons(me, None)));
-                    {
-                        let __xar_msg = recv_timeout(5000); // recv-match
-                        match __xar_msg {
-                            None => {
-                                sym("timeout");
-                            }
-                            Some(__xar_m) => {
-                                if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                                    (|p| (p == eng_sup))(head(tail(__xar_m)))) {
-                                    let p = head(tail(__xar_m));
-                                    sym("ok");
-                                }
-                            }
-                        }
-                    }
+                    stop_router(router);
                     None
                 } else {
                     let bound_port = http::acr_http_port(http_srv);
                     let pref = next_rpc_ref();
-                    send(eng, acr_observer::ObsCmd::ObsSetHttpPort(me, pref, bound_port));
+                    send(router, acr_observer::ObsCmd::ObsSetHttpPort(me, pref, bound_port));
                     await_obs_reply_opt(pref, 2000);
-                    make_observer(eng, eng_sup, bound_port, wport, http_srv, ws_srv, opts, active_token)
+                    make_observer(router, bound_port, wport, http_srv, ws_srv, opts, active_token)
                 }
             }
         }
@@ -2775,12 +2671,12 @@ pub mod acr_observer {
         observer_start_opts(port, observer_default_opts())
     }
 
-    /// Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor.
+    /// Cleanly stop the observer HTTP server, WebSocket server, engine actor, engine supervisor, and router.
     // !caps: (!io !actors !try)
     pub fn observer_stop(o: Observer) -> bool {
         let me = self_();
         let ws_srv = observer_ws_srv(o);
-        let eng_sup = observer_engine_sup(o);
+        let router = observer_router(o);
         let hs = (if (0 == 1) { sym("hs") } else { observer_http_srv(o) });
         let sref = next_rpc_ref();
         http::acr_http_stop(hs);
@@ -2789,24 +2685,9 @@ pub mod acr_observer {
         } else {
             ws::acr_ws_stop(ws_srv);
         }
-        try_send_engine(observer_engine(o), acr_observer::ObsCmd::ObsShutdown(me, sref));
+        try_send_engine(router, acr_observer::ObsCmd::ObsShutdown(me, sref));
         await_obs_reply_opt(sref, 1500);
-        send(eng_sup, cons(sym("stop"), cons(me, None)));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
-                    (|p| (p == eng_sup))(head(tail(__xar_m)))) {
-                    let p = head(tail(__xar_m));
-                    true
-                } else {
-                    None
-                }
-            }
-        }
+        stop_router(router)
     }
 
     /// Send a typed observer request and extract its reply payload, with a per-call fallback.
@@ -2829,80 +2710,80 @@ pub mod acr_observer {
     /// Returns the assigned stable integer process ID.
     // !caps: (!io !actors)
     pub fn observer_register<M>(o: Observer, target: Pid<M>, name: String, role: String, tags: Vec<String>) -> i64 {
-        obs_call(observer_engine(o), obsreg, as_target_pid(target)(name, role, tags), obsidreply, 0)
+        obs_call(observer_router(o), obsreg, as_target_pid(target)(name, role, tags), obsidreply, 0)
     }
 
     /// Remove actor target from the observer registry and log an unregister event.
     // !caps: (!io !actors)
     pub fn observer_unregister<M>(o: Observer, target: Pid<M>) -> bool {
-        obs_call(observer_engine(o), obsunreg, as_target_pid(target)(), obsack, None)
+        obs_call(observer_router(o), obsunreg, as_target_pid(target)(), obsack, None)
     }
 
     /// Record message count delta and optional latency sample (microseconds) for target actor.
     // !caps: (!io !actors)
     pub fn observer_record_metric<M>(o: Observer, target: Pid<M>, msg_delta: i64, latency_us: i64) -> bool {
-        obs_call(observer_engine(o), obsmetric, as_target_pid(target)(msg_delta, latency_us), obsack, None)
+        obs_call(observer_router(o), obsmetric, as_target_pid(target)(msg_delta, latency_us), obsack, None)
     }
 
     /// Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
     // !caps: (!io !actors)
     pub fn observer_record_event(o: Observer, kind: String, pid_id: i64, name: String, detail: String, latency_us: i64) -> i64 {
-        obs_call(observer_engine(o), obsrecordevent, kind(pid_id, name, detail, latency_us), obsidreply, 0)
+        obs_call(observer_router(o), obsrecordevent, kind(pid_id, name, detail, latency_us), obsidreply, 0)
     }
 
     /// Return all currently tracked process records ordered by registration ID.
     // !caps: (!io !actors)
     pub fn observer_processes(o: Observer) -> Vec<ObsProcess> {
-        obs_call(observer_engine(o), obsgetprocesses, None, obsprocessesreply, None)
+        obs_call(observer_router(o), obsgetprocesses, None, obsprocessesreply, None)
     }
 
     /// Return the tracked ObsProcess record for target actor, or nil if not registered.
     // !caps: (!io !actors)
     pub fn observer_process_info<M>(o: Observer, target: Pid<M>) -> Option<ObsProcess> {
-        obs_call(observer_engine(o), obsgetprocessinfo, as_target_pid(target)(), obsprocinforeply, None)
+        obs_call(observer_router(o), obsgetprocessinfo, as_target_pid(target)(), obsprocinforeply, None)
     }
 
     /// Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
     // !caps: (!io !actors)
     pub fn observer_summary(o: Observer) -> ObsSummary {
-        obs_call(observer_engine(o), obsgetsummary, None, obssummaryreply, make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        obs_call(observer_router(o), obsgetsummary, None, obssummaryreply, make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     }
 
     /// Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
     // !caps: (!io !actors)
     pub fn observer_internals(o: Observer) -> ObsInternals {
-        obs_call(observer_engine(o), obsgetinternals, None, obsinternalsreply, make_obsinternals(0, 0, 0, 0))
+        obs_call(observer_router(o), obsgetinternals, None, obsinternalsreply, make_obsinternals(0, 0, 0, 0))
     }
 
     /// Register or update a supervisor node in the topology tree and monitor its pid.
     /// Returns the assigned supervisor ID.
     // !caps: (!io !actors)
     pub fn observer_register_supervisor<M>(o: Observer, sup_pid: Pid<M>, name: String, strategy: String, parent_id: i64, children: Vec<i64>, restarts: i64, health: String) -> i64 {
-        obs_call(observer_engine(o), obsregsup, as_target_pid(sup_pid)(name, strategy, parent_id, children, restarts, health), obsidreply, 0)
+        obs_call(observer_router(o), obsregsup, as_target_pid(sup_pid)(name, strategy, parent_id, children, restarts, health), obsidreply, 0)
     }
 
     /// Remove supervisor node sup-pid from the observer topology registry.
     // !caps: (!io !actors)
     pub fn observer_unregister_supervisor<M>(o: Observer, sup_pid: Pid<M>) -> bool {
-        obs_call(observer_engine(o), obsunregsup, as_target_pid(sup_pid)(), obsack, None)
+        obs_call(observer_router(o), obsunregsup, as_target_pid(sup_pid)(), obsack, None)
     }
 
     /// Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
     // !caps: (!io !actors)
     pub fn observer_record_restart(o: Observer, sup_id: i64, detail: String) -> bool {
-        obs_call(observer_engine(o), obsrecordrestart, sup_id(detail), obsack, None)
+        obs_call(observer_router(o), obsrecordrestart, sup_id(detail), obsack, None)
     }
 
     /// Return all registered supervisor nodes ordered by supervisor ID.
     // !caps: (!io !actors)
     pub fn observer_tree(o: Observer) -> Vec<ObsSupNode> {
-        obs_call(observer_engine(o), obsgettree, None, obstreereply, None)
+        obs_call(observer_router(o), obsgettree, None, obstreereply, None)
     }
 
     /// Return the latest retained events from the bounded ring buffer in chronological order.
     // !caps: (!io !actors)
     pub fn observer_events(o: Observer) -> Vec<ObsEvent> {
-        obs_call(observer_engine(o), obsgetevents, None, obseventsreply, None)
+        obs_call(observer_router(o), obsgetevents, None, obseventsreply, None)
     }
 
 }
