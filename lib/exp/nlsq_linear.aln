@@ -1,0 +1,78 @@
+;;; Deterministic packed normal equations and Cholesky for exp.nlsq.
+(module exp.nlsq_linear
+  (export normal-gradient normal-hessian normal-max-elems cholesky-step predicted-decrease norm-inf)
+  (import result :as res)
+  (import exp.autodiff_rules :as ad)
+  (import exp.linalg :as la)
+
+  ;; Exposes the existing checked Cholesky kernel's capacity to the solver preflight.
+  (def normal-max-elems () -> i64 (la/mat-max-elems))
+
+  ;; Keeps strict IEEE accumulation order on both native backends.
+  (def- column-dot ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (sa i64) (sb i64) (m i64) (acc f64)) -> f64
+    (if (fx= m 0) acc
+      (column-dot a b (fx+ ia sa) (fx+ ib sb) sa sb (fx- m 1) (f64+ acc (f64* (at a ia) (at b ib))))))
+
+  ;; Writes J^T*r once per accepted iterate.
+  (def- gradient ((jac f64-vec) (r f64-vec) (i i64) (n i64) (m i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (gradient jac r (fx+ i 1) n m (put out i (column-dot jac r i 0 n 1 m 0.0)))))
+
+  ;; Forms the normal-equation right hand side before box activity is applied.
+  (def normal-gradient ((jac f64-vec) (r f64-vec) (n i64) (m i64)) -> f64-vec
+    (gradient jac r 0 n m (f64-vec-make n 0.0)))
+
+  ;; Forms one triangle and mirrors it with exactly the same computed value.
+  (def- gram ((jac f64-vec) (i i64) (j i64) (n i64) (m i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= j n) (gram jac (fx+ i 1) (fx+ i 1) n m out))
+      (t (let* ((d (column-dot jac jac i j n n m 0.0))
+                ((v !f64-vec) (put out (fx+ (fx* i n) j) d)))
+           (gram jac i (fx+ j 1) n m (if (fx= i j) v (put v (fx+ (fx* j n) i) d)))))))
+
+  ;; Builds J^T*J after the caller has checked the dense workspace limits.
+  (def normal-hessian ((j f64-vec) (n i64) (m i64)) -> f64-vec
+    (gram j 0 0 n m (f64-vec-make (fx* n n) 0.0)))
+
+  ;; Eliminates locked coordinates symmetrically and adds Nielsen's diagonal damping.
+  (def- damped ((a f64-vec) (active i32-vec) (mu f64) (i i64) (k i64) (n i64)
+                (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= k n) (damped a active mu (fx+ i 1) 0 n out))
+      (t (let* ((ij (fx+ (fx* i n) k)) (diag (fx= i k))
+                (locked (or (not (fx= (at active i) 0)) (not (fx= (at active k) 0))))
+                (v (at a ij))
+                (s (cond (locked (if diag 1.0 0.0))
+                         (diag (f64+ v (f64* mu (if (f64> v 0.0) v 1.0)))) (t v))))
+           (damped a active mu i (fx+ k 1) n (put out ij s))))))
+
+  ;; Pins the right-hand side on locked coordinates.
+  (def- rhs ((g f64-vec) (active i32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (rhs g active (fx+ i 1) n (put out i (if (fx= (at active i) 0) (f64- 0.0 (at g i)) 0.0)))))
+
+  ;; Returns None for singular pivots, overflow, or a nonfinite trial direction.
+  (def cholesky-step ((a f64-vec) (g f64-vec) (active i32-vec) (mu f64)) -> (res/Option f64-vec)
+    (let* ((n (len g)) (a1 (damped a active mu 0 0 n (f64-vec-make (fx* n n) 0.0)))
+           (b (rhs g active 0 n (f64-vec-make n 0.0))))
+      (match (la/chol-solve (la/make-matrix n n a1) b)
+        ((res/Err _) (res/None))
+        ((res/Ok p) (if (ad/ad-finite-vec? p) (res/Some p) (res/None))))))
+
+  ;; Uses the original undamped least-squares model, not the system of the projected step.
+  (def- image-norm ((jac f64-vec) (p f64-vec) (i i64) (m i64) (n i64) (sum f64)) -> f64
+    (if (fx= i m) sum
+      (let ((v (column-dot jac p (fx* i n) 0 1 1 n 0.0)))
+        (image-norm jac p (fx+ i 1) m n (f64+ sum (f64* v v))))))
+
+  ;; Predicted decrease equals -g^T*p - 0.5*||J*p||^2 for the actual projected displacement.
+  (def predicted-decrease ((jac f64-vec) (p f64-vec) (g f64-vec) (m i64) (n i64)) -> f64
+    (f64- (f64- 0.0 (column-dot p g 0 0 1 1 n 0.0)) (f64* 0.5 (image-norm jac p 0 m n 0.0))))
+
+  ;; A max norm is sufficient for componentwise step and gradient termination.
+  (def norm-inf ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (let ((a (ad/abs-f64 (at v i))))
+        (norm-inf v (fx+ i 1) n (if (f64> a acc) a acc))))))
