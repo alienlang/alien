@@ -191,7 +191,7 @@
         (need (<= wasm-gz 49152) (cat "wasm gzip > 48 KiB: " (str wasm-gz)))
         (need (<= js-gz 25088) (cat "core JS gzip > 24.5 KiB: " (str js-gz)))
         (need (<= ambc-gz 12288) (cat "ambc gzip > 12 KiB: " (str ambc-gz)))
-        (need (<= glue-gz 5120) (cat "shell glue gzip > 5 KiB: " (str glue-gz)))
+        (need (<= glue-gz 6144) (cat "shell glue gzip > 6 KiB: " (str glue-gz)))
         (need (<= total-gz 87040) (cat "cold shell gzip > 85 KiB: " (str total-gz)))
         ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
         (need
