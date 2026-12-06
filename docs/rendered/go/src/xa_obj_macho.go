@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -477,10 +477,55 @@ func xaMachoSortRelocRuns(runs any) any {
 	}
 }
 
+// Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order.
+func xaMachoRelocsDescP(xs any, prevK any) any {
+	if (xs == nil) {
+		return true
+	} else if (alHead(alHead(xs)) > prevK) {
+		return nil
+	} else {
+		return xaMachoRelocsDescP(alTail(xs), alHead(alHead(xs)))
+	}
+}
+
+// Take all leading relocation entries whose r_address equals k, preserving their original relative order.
+func xaMachoTakeEqRelocs(xs any, k any, acc any) any {
+	if ((!(xs == nil)) && (alHead(alHead(xs)) == k)) {
+		return xaMachoTakeEqRelocs(alTail(xs), k, alCons(alHead(xs), acc))
+	} else {
+		return alCons(reverse(acc), xs)
+	}
+}
+
+// Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output).
+func xaMachoRelocRunsLoop(xs any, prevK any, curRun any, runs any) any {
+	if (xs == nil) {
+		return reverse(func() any { if (curRun == nil) { return runs }; return alCons(curRun, runs) }())
+	} else {
+		k := alHead(alHead(xs))
+		gr := xaMachoTakeEqRelocs(xs, k, nil)
+		grp := alHead(gr)
+		rest := alTail(gr)
+		if (curRun == nil) {
+			return xaMachoRelocRunsLoop(rest, k, grp, runs)
+		} else if (k > prevK) {
+			return xaMachoRelocRunsLoop(rest, k, xaAppendFast(grp, curRun), runs)
+		} else {
+			return xaMachoRelocRunsLoop(rest, k, grp, alCons(curRun, runs))
+		}
+	}
+}
+
 // Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
 // preserving ADDEND-before-target ordering at identical r_address.
 func xaMachoSortRelocsDesc(rels any) any {
-	return xaMachoSortRelocRuns(xaMachoWrapRuns(rels, nil))
+	if ((rels == nil) || (alTail(rels) == nil)) {
+		return rels
+	} else if alTruthy(xaMachoRelocsDescP(alTail(rels), alHead(alHead(rels)))) {
+		return rels
+	} else {
+		return xaMachoSortRelocRuns(xaMachoRelocRunsLoop(rels, 0, nil, nil))
+	}
 }
 
 // Merge two ascending integer lists, dropping duplicates.

@@ -3510,6 +3510,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             EnvS,
             Wd,
             nil
+        ),
+        xrt_cmd_job(
+            "exp-bpe-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bpe"]),
+            EnvS,
+            Wd,
+            nil
         )
     ].
 

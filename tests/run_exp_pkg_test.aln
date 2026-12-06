@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|binfmt] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -138,6 +138,8 @@
 ;;;   stats    exp.stats / exp.optim strict pure suites, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   trees    exp.trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;;   binfmt   exp.{binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
+;;;   bpe      exp.bpe, exp.bpe_pretok and exp.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
+;;;            and optional live tiktoken parity in every mode (Python selected through ALIEN_PYTHON_BIN).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2344,8 +2346,52 @@
          (t56 (if (or all-p (equal section "fft")) (run-fft repo-dir alien tmp-dir t55) t55))
          (t57 (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56))
          (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57))
-         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58)))
-    (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59)))
+         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58))
+         (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59)))
+    (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60)))
+
+;; Checks the same tiktoken rank tables and spans across every build and target.
+(def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((env (sh/getenv "ALIEN_PYTHON_BIN"))
+         (python
+           (cond
+             ((and (stringp env) (fx> (len env) 0)) env)
+             ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+             (t (sh/which "python3"))))
+         (fixture (sh/path-join tmp-dir "bpe-oracle.bin"))
+         (src "tests/exp_bpe_oracle_test.aln"))
+    (cond ((or (null python) (not (sh/exec-p python)))
+           (progn (print "[SKIP] BPE live oracle: Python interpreter not found") tally))
+          ((not (fx= (at (sh/exec-in-dir repo-dir nil (list python "-c" "import tiktoken, regex") "") 0) 0))
+           (progn (print "[SKIP] BPE live oracle: Python tiktoken and regex not installed") tally))
+          (t (let* ((gen (sh/exec-in-dir repo-dir nil (list python "bench/bpe/oracle.py" "fixtures" fixture) ""))
+                    (qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "bpe_oracle_a64")))
+               (if (not (fx= (at gen 0) 0))
+                 (progn (print (cat "[FAIL] BPE oracle fixture generation: " (at gen 2))) (cons (car tally) (fx+ 1 (cdr tally))))
+                 (let ((native (run-modes-call repo-dir alien "exp_bpe live oracle" src (list "--caps" "none" "--strict-types")
+                                 "main" (list "--file-arg" fixture) "BPE_ORACLE_OK" (all-modes) tally)))
+                   (print (s/rstrip-nl (at gen 1)))
+                   (if (null qemu)
+                     (progn (print "[SKIP] BPE live oracle AArch64: qemu-aarch64 not found") native)
+                     (let ((built (run-marker-check repo-dir "exp_bpe live oracle build AArch64"
+                                    (list alien "-O2" "--target" "aarch64-linux" "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" src "--bin" bin)
+                                    nil nil native)))
+                       (if (sh/file-p bin)
+                         (run-marker-check repo-dir "exp_bpe live oracle AArch64" (list qemu bin "--call" "main" "--file-arg" fixture) nil "BPE_ORACLE_OK" built)
+                         built))))))))))
+
+;; Runs the pure tokenizer suite, no-capability compile checks, and optional live reference.
+(def run-bpe ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.bpe compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/bpe.aln"
+        "--bin" (sh/path-join tmp-dir "bpe_core")) nil nil)
+    (run-modes repo-dir alien "exp_bpe --strict-types --caps none" "tests/exp_bpe_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_bpe" "tests/exp_bpe_test.aln")
+    (run-modes repo-dir alien "exp_bpe shared-prefix and WordPiece scale" "tests/exp_bpe_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "BPE_SCALE_OK" (list 'o2))
+    (run-bpe-oracle repo-dir alien tmp-dir)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -2353,7 +2399,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2425,7 +2471,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|binfmt] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
