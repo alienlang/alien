@@ -11,8 +11,8 @@
 (module exp.db.pager_wb
   (export
     pager-batch-order fixp layout-word layout-ok-p page-crc page-seal page-valid-p words-fix-p meta-page meta-seq
-    meta-fields-ok-p zero-p unformatted-p scan-chunk scan-pages chain-rows pread-or-nil ring-pwrite pwrite-each
-    ensure-dir bulk-levels bulk-min run-end)
+    meta-fields-ok-p zero-p unformatted-p scan-chunk scan-pages chain-rows pread-or-nil ring-pwrite ordered-frames pwrite-pages
+    ensure-dir bulk-levels bulk-min run-end batch-check bulk-check page-rec-p rec-row-delta rec-min-words)
 
   ;; Smallest key of keys[i..n) (lo so far).
   (def- key-min ((keys i64-vec) (i i64) (n i64) (lo i64)) -> i64
@@ -248,12 +248,22 @@
     (let ((r (xa-try (lambda () (uring-ring-pwrite-sync ring fd (apply vec bufs) (apply vec offs) 0)))))
       (if (eq (at r 0) 'ok) (at r 1) -1)))
 
-  ;; Write each page image with fd-pwrite, returning nil on the first short write.
-  (def pwrite-each ((fd i64) (bufs (list str)) (offs (list i64))) -> bool (!fs)
+  ;; Gather frame indices in ascending page-ID order from descending IDs.
+  (def- order-frames ((frames (map i64 i64)) (ids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids) acc (order-frames frames (cdr ids) (cons (get frames (car ids)) acc))))
+
+  ;; Compute checkpoint order without materializing dirty page images.
+  (def ordered-frames ((frames (map i64 i64))) -> (list i64)
+    (order-frames frames (reverse (map-keys frames)) nil))
+
+  ;; Write ascending page images, joining a contiguous run into one pwrite. The caller bounds the batch to 64 pages.
+  (def pwrite-pages ((fd i64) (bufs (list str)) (offs (list i64)) (run (list str)) (start i64) (n i64)) -> bool !fs
     (cond
+      ((and (fx> n 0) (or (null bufs) (not (fx= (car offs) (fx+ start n)))))
+       (let ((s (if (null (cdr run)) (car run) (bytes-concat (reverse run)))))
+         (and (fx= (fd-pwrite fd s start) n) (pwrite-pages fd bufs offs nil 0 0))))
       ((null bufs) t)
-      ((fx= (fd-pwrite fd (car bufs) (car offs)) 4096) (pwrite-each fd (cdr bufs) (cdr offs)))
-      (t nil)))
+      (t (pwrite-pages fd (cdr bufs) (cdr offs) (cons (car bufs) run) (if (fx= n 0) (car offs) start) (fx+ n 4096)))))
 
   ;; Create dir if missing (an existing directory is fine).
   (def ensure-dir ((dir str)) -> bool (!fs !try)
@@ -274,4 +284,46 @@
 
   ;; End of the run of sorted batch entries from i (below the limit index lim) whose keys stay below hi.
   (def run-end ((keys i64-vec) (ord i64-vec) (i i64) (lim i64) (hi i64)) -> i64
-    (if (or (fx>= i lim) (fx>= (i64-vec-ref keys (i64-vec-ref ord i)) hi)) i (run-end keys ord (fx+ i 1) lim hi))))
+    (if (or (fx>= i lim) (fx>= (i64-vec-ref keys (i64-vec-ref ord i)) hi)) i (run-end keys ord (fx+ i 1) lim hi)))
+
+  ;; First pager-put-batch rejection code for entries i.. (PG-BULK-RANGE, 4), or 0 when every key and value is a
+  ;; 61-bit fixnum.
+  (def batch-check ((keys i64-vec) (vals i64-vec) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) 0)
+      ((and (fixp (i64-vec-ref keys i)) (fixp (i64-vec-ref vals i))) (batch-check keys vals (fx+ i 1) n))
+      (t 4)))
+
+  ;; First pager-bulk-load rejection code for entries i.. (prev is the previous key): 4 (PG-BULK-RANGE) for a
+  ;; non-fixnum key or value, 1 (PG-BULK-UNSORTED) for a key not above its predecessor (compared generically, so a
+  ;; BigInt word is a clean rejection), else 0.
+  (def bulk-check ((keys i64-vec) (vals i64-vec) (i i64) (n i64) (prev int)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((k (i64-vec-ref keys i))
+            (v (i64-vec-ref vals i)))
+        (cond
+          ((not (and (fixp k) (fixp v))) 4)
+          ((and (fx> i 0) (<= k prev)) 1)
+          (t (bulk-check keys vals (fx+ i 1) n k))))))
+
+  ;; True for a WAL record type that edits one page (pid in word 2): leaf put 1, delete 2, image 3, internal insert
+  ;; 5, insert 6, compact image 9, separator rewrite 10, trim 11 and bulk add 12.
+  (def page-rec-p ((ty i64)) -> bool
+    (or (and (fx>= ty 1) (fx<= ty 6) (not (fx= ty 4))) (and (fx>= ty 9) (fx<= ty 12))))
+
+  ;; Row-count delta of a replayed record: insert 6 and row count +1 (7) add one, delete 2 and row count -1 (8)
+  ;; remove one, others 0.
+  (def rec-row-delta ((ty i64)) -> i64
+    (cond ((or (fx= ty 6) (fx= ty 7)) 1) ((or (fx= ty 2) (fx= ty 8)) -1) (t 0)))
+
+  ;; Smallest word count a well-formed record of type ty occupies (header, LSN, pid, then its payload), so replay
+  ;; never reads past a crafted record; an unknown type gets 3 and is rejected after the size check.
+  (def rec-min-words ((ty i64)) -> i64
+    (cond
+      ((fx= ty 3) 515)
+      ((fx= ty 9) 11)
+      ((fx= ty 4) 6)
+      ((fx= ty 2) 4)
+      ((or (fx= ty 1) (fx= ty 6) (fx= ty 5) (fx>= ty 10)) 5)
+      (t 3))))
