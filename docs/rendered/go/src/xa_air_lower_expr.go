@@ -728,6 +728,18 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 					st,
 				)
 			} else if (alEq(tag, alSym("prim-call-rt")) &&
+				alEqual(nth(0, data), "rt_b_apply") &&
+				(argc == 2) &&
+				alTruthy(xaAirLApplyVecP("apply", args, env, st))) {
+				return xaAirLEvalArgs(
+					alTail(args),
+					env,
+					alSym("prim-call-rt"),
+					[]any{"rt_b_list_to_vec", nil, inTail, wantMv},
+					kstk,
+					st,
+				)
+			} else if (alEq(tag, alSym("prim-call-rt")) &&
 				alEqual(hn, "apply") &&
 				alTruthy(inTail) &&
 				pairp(args) &&

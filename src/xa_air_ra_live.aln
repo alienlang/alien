@@ -2007,6 +2007,180 @@
               (xa-air-ra-rng-open-vids (vec-ref live-out b0) (fx- (cdr (get blk-spans b0)) 1) (map)) nil)))
     (cons (car r) (xa-air-ra-sort-car (cdr r)))))
 
+;; ---------------------------------------------------------------------------
+;; Dense in-place range builder (`rh` `!i64-vec` of length `2*nv`: `rh[v]` = open-run end or -1, `rh[nv+v]` = emax or -1;
+;; `rr` `!vec` of length `nv`: closed ascending ranges). Eliminates persistent HAMT churn, block-local `lm` maps,
+;; `lout` segment sorting, and post-pass range union when all vreg IDs fit `0..nv-1` (`nv <= 4000`).
+;; ---------------------------------------------------------------------------
+
+;; Opens runs in `rh` for every vreg of `vids` at `hi`, initializing `emax` (`rh[nv+v]`) if not yet higher.
+(def- xa-air-ra-rngd-open-vids (vids (hi i64) (nv i64) (rh !i64-vec)) -> !i64-vec
+  (if (null vids)
+    rh
+    (let ((v (car vids)))
+      (if (fx>= (i64-vec-ref rh v) 0)
+        (xa-air-ra-rngd-open-vids (cdr vids) hi nv rh)
+        (let (((rh1 !i64-vec) (i64-vec-set rh v hi))
+              (ek (fx+ nv v)))
+          (xa-air-ra-rngd-open-vids (cdr vids) hi nv
+            (if (fx< (i64-vec-ref rh1 ek) hi) (i64-vec-set rh1 ek hi) rh1)))))))
+
+;; Closes live-in vregs `a` at `bs` (entry boundary, skipping `params` already closed by `xa-air-ra-rngd-params`).
+(def- xa-air-ra-rngd-close-ins (a (bs i64) params (nv i64) nxt ctx (rh !i64-vec) (rr !vec))
+  (if (null a)
+    (xa-air-ra-rngd-blks nxt nv ctx rh rr)
+    (let ((v (car a)))
+      (if (and (not (null params)) (xa-air-ra-memq-int v params))
+        (xa-air-ra-rngd-close-ins (cdr a) bs params nv nxt ctx rh rr)
+        (let ((oh (i64-vec-ref rh v)))
+          (if (fx>= oh 0)
+            (xa-air-ra-rngd-close-ins (cdr a) bs params nv nxt ctx (i64-vec-set rh v -1)
+              (vec-set rr v (xa-air-ra-rng-add bs oh (vec-ref rr v))))
+            (let ((rs (vec-ref rr v)))
+              (if (and (pairp rs) (fx<= (car (car rs)) bs) (fx<= bs (cdr (car rs))))
+                (xa-air-ra-rngd-close-ins (cdr a) bs params nv nxt ctx rh rr)
+                (let ((ek (fx+ nv v)))
+                  (xa-air-ra-rngd-close-ins (cdr a) bs params nv nxt ctx
+                    (if (fx< (i64-vec-ref rh ek) bs) (i64-vec-set rh ek bs) rh)
+                    (vec-set rr v (xa-air-ra-rng-add bs bs rs))))))))))))
+
+;; Merges sorted live-in `a` and predecessor live-out `b` at block boundary `bs` (previous block ends at `hi = bs - 1`).
+(def- xa-air-ra-rngd-boundary (a b (bs i64) (hi i64) params (nv i64) nxt ctx (rh !i64-vec) (rr !vec))
+  (cond
+    ((null a) (xa-air-ra-rngd-blks nxt nv ctx (xa-air-ra-rngd-open-vids b hi nv rh) rr))
+    ((null b) (xa-air-ra-rngd-close-ins a bs params nv nxt ctx rh rr))
+    ((fx= (car a) (car b))
+     (let ((v (car a)))
+       (if (and (not (null params)) (xa-air-ra-memq-int v params) (fx< (i64-vec-ref rh v) 0))
+         (let (((rh1 !i64-vec) (i64-vec-set rh v hi))
+               (ek (fx+ nv v)))
+           (xa-air-ra-rngd-boundary (cdr a) (cdr b) bs hi params nv nxt ctx
+             (if (fx< (i64-vec-ref rh1 ek) hi) (i64-vec-set rh1 ek hi) rh1) rr))
+         (xa-air-ra-rngd-boundary (cdr a) (cdr b) bs hi params nv nxt ctx rh rr))))
+    ((fx< (car a) (car b))
+     (let ((v (car a)))
+       (if (and (not (null params)) (xa-air-ra-memq-int v params))
+         (xa-air-ra-rngd-boundary (cdr a) b bs hi params nv nxt ctx rh rr)
+         (let ((oh (i64-vec-ref rh v)))
+           (if (fx>= oh 0)
+             (xa-air-ra-rngd-boundary (cdr a) b bs hi params nv nxt ctx (i64-vec-set rh v -1)
+               (vec-set rr v (xa-air-ra-rng-add bs oh (vec-ref rr v))))
+             (let ((rs (vec-ref rr v)))
+               (if (and (pairp rs) (fx<= (car (car rs)) bs) (fx<= bs (cdr (car rs))))
+                 (xa-air-ra-rngd-boundary (cdr a) b bs hi params nv nxt ctx rh rr)
+                 (let ((ek (fx+ nv v)))
+                   (xa-air-ra-rngd-boundary (cdr a) b bs hi params nv nxt ctx
+                     (if (fx< (i64-vec-ref rh ek) bs) (i64-vec-set rh ek bs) rh)
+                     (vec-set rr v (xa-air-ra-rng-add bs bs rs)))))))))))
+    (t
+     (let ((v (car b)))
+       (if (fx>= (i64-vec-ref rh v) 0)
+         (xa-air-ra-rngd-boundary a (cdr b) bs hi params nv nxt ctx rh rr)
+         (let (((rh1 !i64-vec) (i64-vec-set rh v hi))
+               (ek (fx+ nv v)))
+           (xa-air-ra-rngd-boundary a (cdr b) bs hi params nv nxt ctx
+             (if (fx< (i64-vec-ref rh1 ek) hi) (i64-vec-set rh1 ek hi) rh1) rr)))))))
+
+;; Dispatches to entry close-ins or inter-block boundary after closing block parameters.
+(def- xa-air-ra-rngd-after-params ((nv i64) bctx ctx (rh !i64-vec) (rr !vec))
+  (let* ((bs (vec-ref bctx 0))
+         (params (vec-ref bctx 1))
+         (nxt (vec-ref bctx 2))
+         (ins (vec-ref (vec-ref ctx 1) (vec-ref bctx 3))))
+    (if (null nxt)
+      (xa-air-ra-rngd-close-ins ins bs params nv nxt ctx rh rr)
+      (xa-air-ra-rngd-boundary ins (vec-ref (vec-ref ctx 2) (car nxt)) bs (fx- bs 1) params nv nxt ctx rh rr))))
+
+;; Closes block parameters `ps` at `[bs, bs+1]` in `rh`/`rr` and continues to the block boundary.
+(def- xa-air-ra-rngd-params (ps (bs i64) (nv i64) bctx ctx (rh !i64-vec) (rr !vec))
+  (if (null ps)
+    (xa-air-ra-rngd-after-params nv bctx ctx rh rr)
+    (let* ((v (car ps))
+           (oh (i64-vec-ref rh v)))
+      (if (fx>= oh 0)
+        (xa-air-ra-rngd-params (cdr ps) bs nv bctx ctx (i64-vec-set rh v -1)
+          (vec-set rr v (xa-air-ra-rng-add bs oh (vec-ref rr v))))
+        (let ((rs (vec-ref rr v))
+              (hi0 (fx+ bs 1)))
+          (if (and (pairp rs) (fx<= (car (car rs)) bs) (fx<= hi0 (cdr (car rs))))
+            (xa-air-ra-rngd-params (cdr ps) bs nv bctx ctx rh rr)
+            (let ((ek (fx+ nv v)))
+              (xa-air-ra-rngd-params (cdr ps) bs nv bctx ctx
+                (if (fx< (i64-vec-ref rh ek) hi0) (i64-vec-set rh ek hi0) rh)
+                (vec-set rr v (xa-air-ra-rng-add bs hi0 rs))))))))))
+
+;; Walks one block's instructions backward, updating `rh` and `rr` directly in place (zero HAMT or local-map churn).
+(def- xa-air-ra-rngd-insts ((minsts vec) (i i64) defs uses (ipos i64) (nv i64) bctx ctx (rh !i64-vec) (rr !vec))
+  (cond
+    ((pairp defs)
+     (let* ((d (car defs))
+            (vid (vec-ref d 1))
+            (p (if (eq (vec-ref d 2) 'early) ipos (fx+ ipos 1)))
+            (oh (i64-vec-ref rh vid)))
+       (if (fx>= oh 0)
+         (xa-air-ra-rngd-insts minsts i (cdr defs) uses ipos nv bctx ctx (i64-vec-set rh vid -1)
+           (vec-set rr vid (xa-air-ra-rng-add p oh (vec-ref rr vid))))
+         (let ((rs (vec-ref rr vid)))
+           (if (and (pairp rs) (fx<= (car (car rs)) p) (fx<= p (cdr (car rs))))
+             (xa-air-ra-rngd-insts minsts i (cdr defs) uses ipos nv bctx ctx rh rr)
+             (let ((ek (fx+ nv vid)))
+               (xa-air-ra-rngd-insts minsts i (cdr defs) uses ipos nv bctx ctx
+                 (if (fx< (i64-vec-ref rh ek) p) (i64-vec-set rh ek p) rh)
+                 (vec-set rr vid (xa-air-ra-rng-add p p rs)))))))))
+    ((pairp uses)
+     (let ((vid (vec-ref (car uses) 1)))
+       (if (fx>= (i64-vec-ref rh vid) 0)
+         (xa-air-ra-rngd-insts minsts i nil (cdr uses) ipos nv bctx ctx rh rr)
+         (let (((rh1 !i64-vec) (i64-vec-set rh vid ipos))
+               (ek (fx+ nv vid)))
+           (xa-air-ra-rngd-insts minsts i nil (cdr uses) ipos nv bctx ctx
+             (if (fx< (i64-vec-ref rh1 ek) ipos) (i64-vec-set rh1 ek ipos) rh1) rr)))))
+    ((fx<= i 0)
+     (let ((params (vec-ref bctx 1)))
+       (if (null params)
+         (xa-air-ra-rngd-after-params nv bctx ctx rh rr)
+         (xa-air-ra-rngd-params params (vec-ref bctx 0) nv bctx ctx rh rr))))
+    (t
+     (let* ((j (fx- i 1))
+            (mi (vec-ref minsts j)))
+       (xa-air-ra-rngd-insts minsts j (vec-ref mi 2) (vec-ref mi 1) (fx- ipos 2) nv bctx ctx rh rr)))))
+
+;; Walks reversed block order `rord` threading in-place `rh` (`!i64-vec`) and `rr` (`!vec`); returns `(vec 'dense nv rh rr)`.
+(def- xa-air-ra-rngd-blks (rord (nv i64) ctx (rh !i64-vec) (rr !vec))
+  (if (null rord)
+    (vec 'dense nv rh rr)
+    (let* ((bid (car rord))
+           (nxt (cdr rord))
+           (bs (car (get (vec-ref ctx 3) bid)))
+           (blk (vec-ref (vec-ref ctx 0) bid))
+           (minsts (vec-ref blk 4))
+           (n (vec-len minsts))
+           (params (vec-ref blk 3))
+           (bctx (vec bs params nxt bid)))
+      (cond
+        ((fx> n 0) (xa-air-ra-rngd-insts minsts n nil nil (fx+ bs (fx* 2 (fx+ n 1))) nv bctx ctx rh rr))
+        ((null params) (xa-air-ra-rngd-after-params nv bctx ctx rh rr))
+        (t (xa-air-ra-rngd-params params bs nv bctx ctx rh rr))))))
+
+;; Dense live-range builder for functions with `nv <= 4000` dense vreg IDs: returns `((vec 'dense nv rh rr) . nil)`.
+(def xa-air-ra-rngd-build (rord blks live-in live-out blk-spans nv)
+  (let* ((b0 (car rord))
+         (ctx (vec blks live-in live-out blk-spans))
+         ((rh0 !i64-vec) (xa-air-ra-rngd-open-vids (vec-ref live-out b0) (fx- (cdr (get blk-spans b0)) 1) nv
+                           (i64-vec-make (fx* 2 nv) -1))))
+    (cons (xa-air-ra-rngd-blks rord nv ctx rh0 (apply vec (xa-air-ra-lx-nils nv nil))) nil)))
+
+;; Dense equivalent of `xa-air-ra-rng-join` reading directly from `(vec 'dense nv rh rr)` in O(1).
+(def xa-air-ra-rng-join-dense (dr vid)
+  (let* ((nv (vec-ref dr 1))
+         (rh (vec-ref dr 2))
+         (em (i64-vec-ref rh (fx+ nv vid))))
+    (if (fx< em 0)
+      nil
+      (let ((oh (i64-vec-ref rh vid))
+            (rs (vec-ref (vec-ref dr 3) vid)))
+        (cons (if (fx>= oh 0) (xa-air-ra-rng-add 0 oh rs) rs) em)))))
+
 ;; Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges.
 (def xa-air-ra-rng-union (a b acc)
   (if (and (null a) (null b))
@@ -2353,10 +2527,12 @@
     (let* ((vr (vec-ref vregs i))
            (vid (vec-ref vr 0))
            (rep (vec-ref vr 2))
-           (rent (if (null rng) nil (get rng vid)))
            (l-p (and zip-p (pairp le) (fx= (car (car le)) vid)))
            (locs (cond (l-p (xa-air-ra-lseg-take le vid nil)) (zip-p nil) (t (get le vid))))
-           (rj (if (null rng) nil (xa-air-ra-rng-join rent locs)))
+           (rj (cond
+                 ((null rng) nil)
+                 ((vecp rng) (xa-air-ra-rng-join-dense rng vid))
+                 (t (xa-air-ra-rng-join (get rng vid) locs))))
            (rr (if (null rj) nil (car rj)))
            (sph (if (null rng) (get spans vid) nil))
            (s (cond ((pairp rr) (car (car rr))) ((null sph) -1) (t (car sph))))
@@ -2421,6 +2597,7 @@
 ;; When `has-arena-p` is nil, skips the whole-function arena-CFG scan.
 (def xa-air-ra-build-intervals-tgt-opt (mfn order live-in live-out single-blk-p target has-arena-p)
   (let* ((vregs (vec-ref mfn 2))
+         (nv (vec-len vregs))
          (blks (vec-ref mfn 3))
          (acfg (cond
                  ((not has-arena-p) (cons (map) (map)))
@@ -2446,9 +2623,14 @@
          (ae-list (vec-ref wres 8))
          (fclob-list (vec-ref wres 9))
          (blk-spans (vec-ref wres 10))
-         ;; Multi-block spans are the hulls of the exact live ranges (xa-air-ra-rng-build), single-block ones come from the
-         ;; reverse walk.
-         (rngs (if single-blk-p nil (xa-air-ra-rng-build (reverse order) blks live-in live-out blk-spans)))
+         ;; Multi-block spans are the hulls of the exact live ranges (dense `!i64-vec`/`!vec` builder for the allocator
+         ;; when vreg IDs fit `0..nv-1` and `nv <= 4000`; the post-RA checker `target = nil` keeps the reference map
+         ;; builder as an independent oracle), single-block ones come from the reverse walk.
+         (rngs (cond
+                 (single-blk-p nil)
+                 ((and (not (null target)) (fx> nv 0) (fx<= nv 4000) (xa-air-ra-liv-vregs-lim-ok-p vregs 0 nv nv))
+                  (xa-air-ra-rngd-build (reverse order) blks live-in live-out blk-spans nv))
+                 (t (xa-air-ra-rng-build (reverse order) blks live-in live-out blk-spans))))
          (rng (if single-blk-p nil (car rngs)))
          (segs (if single-blk-p nil (cdr rngs)))
          (spans1 (if single-blk-p
@@ -2462,8 +2644,7 @@
          (fixed-ev (xa-air-ra-sort-car (reverse (vec-ref wres 1))))
          (tied-ev (xa-air-ra-sort-car (reverse (vec-ref wres 2))))
          (tied2-ev (xa-air-ra-sort-car (reverse (vec-ref wres 17))))
-         (croots (xa-air-ra-cc-roots (vec-ref wres 11) (vec-ref wres 15) (vec-ref wres 14) (vec-len vregs)))
-         (nv (vec-len vregs))
+         (croots (xa-air-ra-cc-roots (vec-ref wres 11) (vec-ref wres 15) (vec-ref wres 14) nv))
          (has-arena (fx> (map-len arena-m) 0))
          (has-ms (fx> (map-len must-spill-m) 0))
          (ivs0 (xa-air-ra-iv-build-list-loop
