@@ -303,15 +303,20 @@
   (def- i64-params ((xs (list sym))) -> (list any)
     (if (null xs) nil (cons (list (car xs) 'i64) (i64-params (cdr xs)))))
 
-  ;; Generates lpc<n>: an order-n LPC restore whose coefficients and last n samples live in parameters, so each
-  ;; sample costs one load (its residual) and one store.
+  ;; Generates lpc<n>, retaining the last n samples in parameters. Two steps share the same loop branch
+  ;; and rotate the history once per pair; the final singleton uses the same prediction and affine store.
   (defmacro def-lpc (n)
-    (let* ((name (sym (cat "lpc" (str n)))) (cs (syms "c" 0 n)) (ss (syms "s" 1 (fx+ n 1))))
-      (list 'def- name (append (list '(out !i64-vec) '(i i64) '(stop i64) '(st i64) '(sh i64)) (append (i64-params cs) (i64-params ss)))
-            '-> '!i64-vec
-            (list 'if '(fx>= i stop) 'out
-                  (list 'let (list (list 'v (list 'fx+ '(i64-vec-ref out i) (list 'fxshr (sum-tree (products cs ss)) 'sh))))
-                        (append (list name '(i64-vec-set out i v) '(fx+ i st) 'stop 'st 'sh) (append cs (cons 'v (take ss (fx- n 1))))))))))
+    (let* ((name (sym (cat "lpc" (str n)))) (cs (syms "c" 0 n)) (ss (syms "s" 1 (fx+ n 1)))
+           (ss1 (cons 'v (take ss (fx- n 1)))) (ss2 (cons 'v2 (take ss1 (fx- n 1))))
+           (dot (sum-tree (products cs ss))) (dot2 (sum-tree (products cs ss1))))
+      `(def- ,name ,(append (list '(out !i64-vec) '(i i64) '(stop i64) '(st i64) '(sh i64)) (append (i64-params cs) (i64-params ss)))
+         -> !i64-vec
+         (if (fx>= i stop) out
+           (let* ((v (fx+ (i64-vec-ref out i) (fxshr ,dot sh)))
+                  (j (fx+ i st)) ((out1 !i64-vec) (i64-vec-set out i v)))
+             (if (fx>= j stop) out1
+               (let ((v2 (fx+ (i64-vec-ref out1 j) (fxshr ,dot2 sh))))
+                 (,name (i64-vec-set out1 j v2) (fx+ j st) stop st sh ,@cs ,@ss2))))))))
 
   (def-lpc 1) (def-lpc 2) (def-lpc 3) (def-lpc 4) (def-lpc 5) (def-lpc 6)
   (def-lpc 7) (def-lpc 8) (def-lpc 9) (def-lpc 10) (def-lpc 11) (def-lpc 12)

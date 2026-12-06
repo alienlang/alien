@@ -119,11 +119,10 @@
       (make-chunk (i64-vec-ref ts 0) (i64-vec-ref ts (fx- n 1)) n (vext vs 0 n nil) (vext vs 0 n t) (vsum vs 0 n 0.0) data)))
 
 
-  ;; The f64 values of raw value bits.
-  (def- bits-vals ((tab str) (bits str) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Loads packed IEEE-754 values directly into affine lanes, preserving signed zero and NaN payloads.
+  (def- bits-vals ((bits str) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
-      (let ((o (fxshl i 3)))
-        (bits-vals tab bits (fx+ i 1) n (f64-vec-set out i (g/f64-join tab (bytes-u32-at bits (fx+ o 4)) (bytes-u32-at bits o)))))))
+      (bits-vals bits (fx+ i 1) n (f64-vec-set out i (bytes-f64-at bits (fxshl i 3))))))
 
   ;; Encodes one chunk from timestamps and raw value bits (with its decoded values for the metadata).
   (def- make-chunk-bits ((ts i64-vec) (bits str) (vs f64-vec) (lim g/TsdbLimits)) -> (r/Result Chunk str)
@@ -151,11 +150,11 @@
                (fx+ (tsdb-total db) dt) (fx+ (tsdb-nchunks db) dc)))
 
   ;; The head (newest first) as timestamps, raw bits and values in time order.
-  (def- head-parts ((tab str) (ps (list Pending)) (n i64)) -> (values i64-vec str f64-vec)
+  (def- head-parts ((ps (list Pending)) (n i64)) -> (values i64-vec str f64-vec)
     (let* ((xs (reverse ps))
            (ts (i64-vec-from-list (pending-ts-list xs nil)))
            (bits (pending-bits xs (strbuf-new (fx* n 8)))))
-      (values ts bits (bits-vals tab bits 0 n (f64-vec-make n 0.0)))))
+      (values ts bits (bits-vals bits 0 n (f64-vec-make n 0.0)))))
 
   ;; The timestamps of ps in order.
   (def- pending-ts-list ((ps (list Pending)) (acc (list int))) -> (list int)
@@ -169,7 +168,7 @@
   ;; Seals the head of s into one chunk: (values series chunks-added), or Err when encoding fails.
   (def- seal ((s Series) (lim g/TsdbLimits)) -> (r/Result Series str)
     (if (fx= (series-head-n s) 0) (r/Ok s)
-      (bind ((ts i64-vec) (bits str) (vs f64-vec)) (head-parts (g/pow-table) (series-head s) (series-head-n s))
+      (bind ((ts i64-vec) (bits str) (vs f64-vec)) (head-parts (series-head s) (series-head-n s))
         (match (make-chunk-bits ts bits vs lim)
           ((r/Err e) (r/Err e))
           ((r/Ok c) (r/Ok (make-series (series-id s) (series-labels s) (pvec-push (series-chunks s) c) nil 0 0
@@ -336,7 +335,7 @@
       (if (not (fx= (len bits) (fx* n 8))) (r/Err "tsdb: value bytes do not match the timestamps")
         (match (ingest-series-id db ps)
           ((r/Err e) (r/Err e))
-          ((r/Ok pr) (ingest-into (cdr pr) (car pr) ts bits (bits-vals (g/pow-table) bits 0 n (f64-vec-make n 0.0))))))))
+          ((r/Ok pr) (ingest-into (cdr pr) (car pr) ts bits (bits-vals bits 0 n (f64-vec-make n 0.0))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Selection and range reads
@@ -386,7 +385,7 @@
 
   ;; The head samples of s within [lo, hi], as a part.
   (def- head-range ((s Series) (lo int) (hi int)) -> Part
-    (bind ((ts i64-vec) (bits str) (vs f64-vec)) (head-parts (g/pow-table) (series-head s) (series-head-n s))
+    (bind ((ts i64-vec) (bits str) (vs f64-vec)) (head-parts (series-head s) (series-head-n s))
       (part-of (g/make-samples ts vs) lo hi nil)))
 
   ;; The head samples of s within [lo, hi].
