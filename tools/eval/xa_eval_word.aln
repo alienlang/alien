@@ -1,0 +1,46 @@
+;;; tools/eval/xa_eval_word.aln -- alien-eval handlers for the word-access and multiply-high builtins.
+;;; The string word loads check the string and offset before calling the native builtin, so they raise the
+;;; compiled-code errors ("Expected string", "Index out of bounds"); `fxmulhi` checks fixnum operands like `fxxor`;
+;;; the strbuf integer appends run the native shared-copy builtins through xae-dispatch-strbuf, keeping their errors.
+;;; Concatenated after tools/xa_eval_ext.aln (EVAL_MODULES), whose handler macros it uses.
+
+;; Little-endian 16-bit, little-endian 56-bit and big-endian 16/32-bit string loads with exact bounds checks.
+(xae-def-b-bytes-at xae-b-bytes-u16-at "bytes-u16-at" 2 bytes-u16-at)
+;; Seven-byte little-endian load; the native builtin never reads past the string.
+(xae-def-b-bytes-at xae-b-bytes-u56-at "bytes-u56-at" 7 bytes-u56-at)
+;; Big-endian 16-bit load.
+(xae-def-b-bytes-at xae-b-bytes-u16be-at "bytes-u16be-at" 2 bytes-u16be-at)
+;; Big-endian 32-bit load.
+(xae-def-b-bytes-at xae-b-bytes-u32be-at "bytes-u32be-at" 4 bytes-u32be-at)
+
+;; High half of the exact fixnum product, floor(a * b / 2^60); a non-fixnum operand is "Expected integer".
+(xae-def-b xae-b-fxmulhi "fxmulhi" fxmulhi idx idx)
+
+;; Append the low 2, 4, 7 or 8 bytes of an exact integer; the native shared append copies the builder.
+(xae-def-b xae-b-strbuf-push-u16 "strbuf-push-u16!" strbuf-push-u16! any any)
+;; Four-byte little-endian append.
+(xae-def-b xae-b-strbuf-push-u32 "strbuf-push-u32!" strbuf-push-u32! any any)
+;; Seven-byte little-endian append.
+(xae-def-b xae-b-strbuf-push-u56 "strbuf-push-u56!" strbuf-push-u56! any any)
+;; Eight-byte little-endian append (a BigInt contributes its low 64 bits).
+(xae-def-b xae-b-strbuf-push-u64 "strbuf-push-u64!" strbuf-push-u64! any any)
+
+;; Registers the word builtins in the global binding map built by xae-make-env-ex.
+(def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
+  (xae-reg-builtins m
+    '(bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
+      strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!)))
+
+;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
+(def xae-dispatch-word (bname arg-vals genv)
+  (case bname
+    (bytes-u16-at (xae-b-bytes-u16-at arg-vals genv))
+    (bytes-u56-at (xae-b-bytes-u56-at arg-vals genv))
+    (bytes-u16be-at (xae-b-bytes-u16be-at arg-vals genv))
+    (bytes-u32be-at (xae-b-bytes-u32be-at arg-vals genv))
+    (fxmulhi (xae-b-fxmulhi arg-vals genv))
+    (strbuf-push-u16! (xae-b-strbuf-push-u16 arg-vals genv))
+    (strbuf-push-u32! (xae-b-strbuf-push-u32 arg-vals genv))
+    (strbuf-push-u56! (xae-b-strbuf-push-u56 arg-vals genv))
+    (strbuf-push-u64! (xae-b-strbuf-push-u64 arg-vals genv))
+    (else (xae-raise (cat "Unknown builtin: " (str bname))))))

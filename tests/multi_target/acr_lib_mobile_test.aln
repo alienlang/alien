@@ -9,7 +9,8 @@
 ;;;   show 0 library-mapped anonymous bytes left after each shutdown; busy_lib.aln proves shutdown fails closed (-1)
 ;;;   while a green actor is alive, with the library still usable, and returns 0 once it exits; fail_*_lib.aln prove
 ;;;   that init code which spawns an actor and then fails rolls every ACR thread back (init -1, shutdown 0 after the
-;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses;
+;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses; rbuf_lib.aln proves 8 host
+;;;   threads reading TCP at once never receive another connection's bytes;
 ;;; - Android: zero TPIDR_EL0 writes / x18 / %gs / raw clone / statx / io_uring / epoll_pwait2 in the objects, an NDK
 ;;;   clang Bionic .so link, and a static Bionic init -> workload -> shutdown == 0 run (native x86-64, qemu-aarch64);
 ;;; - Apple: Mach-O objects with LC_BUILD_VERSION (macOS 1, iOS 2, iOS Simulator 7), the m4_ lifecycle and user exports,
@@ -313,7 +314,7 @@
               (s1 (m4t-check st n1 (and lk (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "M4:PASS")
                                         (fx= (m4t-count (nth 1 r) " ok\n" 0 0) 3))))
               (s2a (if (fx= (len cxx) 0) (m4t-skip s1 n3 "c++") (m4t-check s1 n3 (and lk (m4t-cxx-header-ok cxx dir)))))
-              (s2 (m4t-linux-init-fail (m4t-linux-busy s2a dir cc) dir cc)))
+              (s2 (m4t-linux-rbuf (m4t-linux-init-fail (m4t-linux-busy s2a dir cc) dir cc) dir cc)))
          (if (fx= (len strace) 0)
            (m4t-skip s2 n2 "strace")
            (let* ((log (cat dir "/m4.strace"))
@@ -338,6 +339,19 @@
     (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
     (m4t-check st "x86-64-linux: shutdown fails closed (-1, EBUSY) while a green actor is alive, the library stays usable, then returns 0"
       (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "BUSY:PASS")))))
+
+;; x86-64-linux: 8 host threads (no ACR worker) pump 300 TCP echoes each through one library at once, and every reply
+;; holds only that thread's bytes (host threads must not share a receive buffer).
+(def m4t-linux-rbuf ((st (list i64)) (dir str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let* ((obj (cat dir "/rbuf.o"))
+         (bin (cat dir "/rbuf_host"))
+         (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--lib-dir" "lib" "--target" "x86-64-linux" "--file"
+                               (m4t-fx "rbuf_lib.aln") "--out-obj" obj))
+                 (m4t-ok (list cc "-std=c99" "-O2" "-D_DEFAULT_SOURCE" (m4t-fx "rbuf_host.c") obj "-o" bin "-pthread"))))
+         (r (if b (m4t-run (list "timeout" "300" bin "8" "300")) (list 1 "" ""))))
+    (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+    (m4t-check st "x86-64-linux: 8 host threads reading TCP at once each get only their own connection's bytes"
+      (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "RB:PASS")))))
 
 ;; Build fail_<mode>_lib.aln into dir/libfail_<mode>.so and run fail_host on it; returns its (status stdout stderr).
 (def m4t-fail-run ((dir str) (cc str) (mode str)) -> (list any) (!io !fs !exec)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 92 fns, 0 structs | 16 effectful]
+// [Alien pure view (ts) | 93 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1411,5 +1411,16 @@ export function xaEsqLoop(stk: unknown, seen: unknown): unknown {
       return xaEsqLoop(cons(head(x), cons(tail(x), rest)), seen);
     }
   }
+}
+
+/** Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set. */
+export function xaModChkPrivUniq(args: unknown, rem: unknown, privmap: unknown, ownmod: unknown, chkTypesP: unknown): unknown {
+  const _tok = (
+    (al_truthy(chkTypesP) && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))
+      ? xaModChkPrivQuote([nth(2n, args)], privmap, ownmod)
+      : true
+  );
+  const next = ((pairp(args) && pairp(tail(args))) ? cons(nth(1n, args), rem) : rem);
+  return xaModChkPrivLoopEx(next, privmap, ownmod, chkTypesP);
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -130,6 +130,11 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alDel(m map[any]any, k any) map[any]any {
+	out := make(map[any]any, len(m))
+	for mk, mv := range m { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 func xaAirRtVariadicRtP(nm any) any {
@@ -664,10 +669,28 @@ func xaAirRtBcloTable() any {
 			[]any{"uring_probe", 0},
 			[]any{"uring_batch_pwrite_sync", 4},
 			[]any{"uring_batch_pread_u8", 3},
+			[]any{"uring_open", 1},
+			[]any{"uring_close", 1},
+			[]any{"uring_ring_pwrite_sync", 5},
+			[]any{"uring_ring_pread_u8", 4},
 		},
 		m2,
 	)
-	return m3
+	m4 := xaAirRtBcloAddSpecs(
+		[]any{
+			[]any{"bytes_u16_at", 2},
+			[]any{"bytes_u56_at", 2},
+			[]any{"bytes_u16be_at", 2},
+			[]any{"bytes_u32be_at", 2},
+			[]any{"fxmulhi", 2},
+			[]any{"strbuf_push_u16", 2},
+			[]any{"strbuf_push_u32", 2},
+			[]any{"strbuf_push_u56", 2},
+			[]any{"strbuf_push_u64", 2},
+		},
+		m3,
+	)
+	return m4
 }
 
 // Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
@@ -1473,9 +1496,34 @@ func xaAirRtShakeCoreRoots() any {
 	}
 }
 
-// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-// data on static targets), keeping complete signatures and function label map for lowering and lookup.
-func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimData any, index any) any {
+// A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
+// to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
+func xaAirRtStandaloneJitAlts() any {
+	return []any{
+		alCons("rt_b_xa_jit_call", "rt_aot_jit_call"),
+		alCons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
+		alCons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind"),
+	}
+}
+
+// Override old entry names for the runtime dependency walk. When using template records,
+// hide the old canonical record so the existing alias lookup takes precedence.
+func xaAirRtStandaloneJitAliases(alts any, recs any, aliases any) any {
+	if (alts == nil) {
+		return alCons(recs, aliases)
+	} else {
+		edge := alHead(alts)
+		return xaAirRtStandaloneJitAliases(
+			alTail(alts),
+			func() any { if (recs == nil) { return nil }; return alDel(recs, alHead(edge)) }(),
+			xaSbPut(alHead(edge), alTail(edge), aliases),
+		)
+	}
+}
+
+// Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
+// selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, linkMode any, index any) any {
 	forms := xaAirRtFullMergedFormsFor(target)
 	maps := xaAirRtRawBuildMapsAndLbls(
 		forms,
@@ -1492,7 +1540,21 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimDat
 	lblMap := xaAirRtAddTrampLbls(nth(4, maps))
 	wl0 := xaRevPrepend(errRoots, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(extraRoots, uRefs)))
 	bcloTbl := xaAirRtBcloTable()
-	visited := func() any { if alTruthy(trimData) { return xaAirRtRawWorklistIndexed(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl) }()
+	visited := func() any {
+		if alTruthy(linkMode) {
+			return xaAirRtRawWorklistIndexed(
+				wl0,
+				map[any]any{},
+				func() any { if alEq(linkMode, alSym("compact")) { return alTail(xaAirRtStandaloneJitAliases(xaAirRtStandaloneJitAlts(), nil, aliasM)) }; return aliasM }(),
+				bodyM,
+				target,
+				bcloTbl,
+				index,
+			)
+		} else {
+			return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
+		}
+	}()
 	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
 	keptForms := func() any {
 		if alTruthy(xaAirRtStaticTargetP(target)) {
@@ -1508,7 +1570,7 @@ func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimDat
 	}()
 	dr := xaAirRtSplitModItems(keptForms, nil, nil)
 	return []any{
-		func() any { if alTruthy(trimData) { return xaAirRtRawLiveData(alHead(dr), visited, nil) }; return alHead(dr) }(),
+		func() any { if alTruthy(linkMode) { return xaAirRtRawLiveData(alHead(dr), visited, nil) }; return alHead(dr) }(),
 		alTail(dr),
 		sigs,
 		lblMap,
@@ -2081,6 +2143,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_has_avx2_fma",
 		"rt_has_sha_ni",
 		"rt_mmap_tab",
+		"rt_uring_tab",
 	}
 	all := xaAppendFast(
 		xaAirRtJitFilterKeys(mapKeys(lmap), nil),

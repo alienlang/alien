@@ -2330,9 +2330,13 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "unix-write-bounded") ||
 				alEqual(nm, "unix-close")) {
 				return "net"
-			} else if (alEqual(nm, "uring-probe") || alEqual(nm, "uring-batch-pread-u8")) {
+			} else if (alEqual(nm, "uring-probe") ||
+				alEqual(nm, "uring-batch-pread-u8") ||
+				alEqual(nm, "uring-open") ||
+				alEqual(nm, "uring-close") ||
+				alEqual(nm, "uring-ring-pread-u8")) {
 				return "fs-ro"
-			} else if alEqual(nm, "uring-batch-pwrite-sync") {
+			} else if (alEqual(nm, "uring-batch-pwrite-sync") || alEqual(nm, "uring-ring-pwrite-sync")) {
 				return "fs-rw"
 			} else {
 				return nil
@@ -3024,40 +3028,45 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 			if ((!(xaSbHasP(hn, pfix) == nil)) || alTruthy(xaSbHasP(hn, funs))) {
 				return nil
 			} else {
-				return xaStrIn(
-					hn,
-					"fx+",
-					"fx-",
-					"fx*",
-					"fx/",
-					"fxmod",
-					"fxand",
-					"fxor",
-					"fxxor",
-					"fxshl",
-					"fxshr",
-					"string-length",
-					"char-code",
-					"char-code-at",
-					"byte",
-					"length",
-					"len",
-					"vec-len",
-					"map-len",
-					"string-find",
-					"bytes-skip-ws",
-					"bytes-scan-atom",
-					"bytes-find-byte",
-					"slice-len",
-					"slice-ref",
-					"f64-vec-len",
-					"i64-vec-len",
-					"f32-vec-len",
-					"i32-vec-len",
-					"i32-vec-ref",
-					"u8-vec-len",
-					"u8-vec-ref",
-					"u8-vec-sum",
+				return alOr(
+					xaWordPure2P(hn),
+					func() any {
+						return xaStrIn(
+							hn,
+							"fx+",
+							"fx-",
+							"fx*",
+							"fx/",
+							"fxmod",
+							"fxand",
+							"fxor",
+							"fxxor",
+							"fxshl",
+							"fxshr",
+							"string-length",
+							"char-code",
+							"char-code-at",
+							"byte",
+							"length",
+							"len",
+							"vec-len",
+							"map-len",
+							"string-find",
+							"bytes-skip-ws",
+							"bytes-scan-atom",
+							"bytes-find-byte",
+							"slice-len",
+							"slice-ref",
+							"f64-vec-len",
+							"i64-vec-len",
+							"f32-vec-len",
+							"i32-vec-len",
+							"i32-vec-ref",
+							"u8-vec-len",
+							"u8-vec-ref",
+							"u8-vec-sum",
+						)
+					},
 				)
 			}
 		}

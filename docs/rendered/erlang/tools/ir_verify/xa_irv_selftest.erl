@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 20 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 20 effectful]
 % effects: spawn=1
 -module(alien_mod).
--export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_tailfall/5, xav_collect_air_regs/5, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
+-export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_tailfall/5, xav_collect_air_regs/5, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
 
 %% Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
 % -spec xav_air_trailing_form_case() -> list().
@@ -1488,7 +1488,7 @@ xav_air_neg_expected_group_05() ->
         al_cons("air-mir-neg-o2r35-h1-callr-sa-main-tc", "xfn_o2r35_608@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_tc")
     ].
 
-%% Expected rejection reasons 06, entries 623-686 of xav-air-neg-expected, in original suite order.
+%% Expected rejection reasons 06, entries 623-688 of xav-air-neg-expected, in original suite order.
 % local
 % -spec xav_air_neg_expected_group_06() -> xai_str_pair_list().
 xav_air_neg_expected_group_06() ->
@@ -1556,7 +1556,9 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-o2r37-l2-quad-sa-main-tc", "xfn_o2r37_669@6: quad-label data word names a non-entry code label or forbidden runtime label: rt_sa_main_tc"),
         al_cons("air-mir-neg-o2r37-l2-quad-value-slot", "xfn_o2r37_670@6: quad-label data word names a non-entry code label or forbidden runtime label: xsym_0"),
         al_cons("air-mir-neg-o2r37-l2-quad-acr-global", "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global"),
-        al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")
+        al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
+        al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     ].
 
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
@@ -1685,6 +1687,12 @@ xav_air_funcall_mv_path() ->
 % -spec xav_air_mulfx_path() -> string().
 xav_air_mulfx_path() ->
     "tests/regress/sol4_r28_mul_const_trusted_ok.aln".
+
+%% Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
+%% across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
+% -spec xav_air_wordfx_path() -> string().
+xav_air_wordfx_path() ->
+    "tests/regress/r16_word_live_gc.aln".
 
 %% Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 % -spec xav_air_self_test_targets() -> xai_str_pair_list().
@@ -2140,7 +2148,8 @@ end)};
         end
     end.
 
-%% Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
+%% Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_tailfall) into the running
+%% AIR totals.
 % !caps: !io
 % -spec xav_collect_air_regs(any(), integer(), integer(), integer(), any()) -> any().
 xav_collect_air_regs(Rmap, Af, Mf, Mi, Verbose) ->
@@ -2155,7 +2164,12 @@ xav_collect_air_regs(Rmap, Af, Mf, Mi, Verbose) ->
                     {values, Ok3, Af3, Mf3, Mi3, Err3} = xav_collect_air_reg(Rmap, "reg_mulfx", Af2, Mf2, Mi2, Verbose),
                     case (Ok3 =:= nil orelse Ok3 =:= []) of
                         true -> {values, nil, Af3, Mf3, Mi3, Err3};
-                        false -> xav_collect_air_reg_tailfall(Rmap, Af3, Mf3, Mi3, Verbose)
+                        false ->
+                            {values, Ok4, Af4, Mf4, Mi4, Err4} = xav_collect_air_reg(Rmap, "reg_wordfx", Af3, Mf3, Mi3, Verbose),
+                            case (Ok4 =:= nil orelse Ok4 =:= []) of
+                                true -> {values, nil, Af4, Mf4, Mi4, Err4};
+                                false -> xav_collect_air_reg_tailfall(Rmap, Af4, Mf4, Mi4, Verbose)
+                            end
                     end
             end
     end.
@@ -2592,9 +2606,9 @@ xav_run_sh_units_rt_loop(Cases, Comp, RtTbls, Cnt, Verbose, LogsRev) ->
             end
     end.
 
-%% Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
-%% AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
-%% cross-check in parallel LPT order.
+%% Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tailfall
+%% regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
+%% encoder cross-check in parallel LPT order.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_self_test(string(), string(), any(), integer()) -> any().
 xav_run_self_test(Comp, Td, Verbose, Jobs) ->
@@ -2644,6 +2658,9 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         al_vec([air, "air:reg_mulfx:air", xav_air_mulfx_path(), "reg_mulfx_air", nil]),
         al_vec([air, "air:reg_mulfx:m4b", xav_air_mulfx_path(), "reg_mulfx_m4b", true]),
         al_vec(['air-o2', "air:reg_mulfx:o2", xav_air_mulfx_path(), "reg_mulfx_air_o2"]),
+        al_vec([air, "air:reg_wordfx:air", xav_air_wordfx_path(), "reg_wordfx_air", nil]),
+        al_vec([air, "air:reg_wordfx:m4b", xav_air_wordfx_path(), "reg_wordfx_m4b", true]),
+        al_vec(['air-o2', "air:reg_wordfx:o2", xav_air_wordfx_path(), "reg_wordfx_air_o2"]),
         al_vec([air, "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", nil]),
         al_vec([air, "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true]),
         al_vec(['air-o2', "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"]),

@@ -490,7 +490,7 @@
   (if (xac-is-trait-form-p f) (xac-trait-defs-loop (cddr f) nil) nil))
 
 ;; Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
-(def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> i64
+(def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap) (ra xac-StrSet)) -> i64
   (if (null forms)
     acc
     (let* ((f (car forms))
@@ -500,21 +500,21 @@
          (let* ((mname (string-downcase (str (cadr f))))
                 (mt (get mtyps mname))
                 (mod-t (if (null mt) base-tmap (xac-bind-imported-tkeys (map-keys mt) mname nil t base-tmap)))
-                (sub-cnt (xac-count-contracts-loop (cddr f) 0 mname mod-t mod-t mexps mtyps)))
-           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+                (sub-cnt (xac-count-contracts-loop (cddr f) 0 mname mod-t mod-t mexps mtyps ra)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps ra)))
         ((and (pairp f) (eq (car f) 'import))
          (let ((nt (xac-apply-imp-types f cur-mod tmap mexps mtyps)))
-           (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps)))
+           (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps ra)))
         ((xac-is-impl-form-p f)
-         (let ((sub-cnt (xac-count-contracts-loop (xac-impl-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
-           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+         (let ((sub-cnt (xac-count-contracts-loop (xac-impl-clauses f) 0 cur-mod base-tmap tmap mexps mtyps ra)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps ra)))
         ((xac-is-trait-form-p f)
-         (let ((sub-cnt (xac-count-contracts-loop (xac-trait-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
-           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+         (let ((sub-cnt (xac-count-contracts-loop (xac-trait-clauses f) 0 cur-mod base-tmap tmap mexps mtyps ra)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps ra)))
         (t
          (xac-count-contracts-loop rem
-           (if (xac-defun-has-ensures-with f tmap) (+ acc 1) acc)
-           cur-mod base-tmap tmap mexps mtyps))))))
+           (if (or (xac-defun-has-ensures-with f tmap) (xac-def-alias-refined-p f ra nil)) (+ acc 1) acc)
+           cur-mod base-tmap tmap mexps mtyps ra))))))
 
 ;; Collect all declared struct/data/type-alias arities and per-module type sets across a parsed program.
 (def xac-collect-mod-tdecls-state ((forms (list any)) (cur-mod any) (tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> (pair xac-StrIntMap xac-ModTypeMap)
@@ -552,7 +552,7 @@
     (let* ((st (xac-collect-mod-tdecls-state forms nil (map) (map)))
            (base-t (car st))
            (mtyps (cdr st)))
-      (cons t (xac-count-contracts-loop forms 0 nil base-t base-t (map) mtyps)))))
+      (cons t (xac-count-contracts-loop forms 0 nil base-t base-t (map) mtyps (xac-refined-alias-names forms))))))
 
 ;; Check whether any parameter binding in a function signature carries a refinement predicate.
 (def xac-params-have-refinement-p ((params any)) -> bool
@@ -639,9 +639,14 @@
 
 ;; ---- V-10: prune unreferenced, contract-free helper defs inside module forms before extraction ----
 ;; Extractors fail closed on whole files, so an imported library's unmodellable helpers (higher-order
-;; combinators, `error` paths) would reject every importer. Pruning only removes module defs that carry
-;; no contract and are unreachable (by base name, conservatively) from the rest of the program; the pure
-;; --caps none compile and the contract count still run on the unpruned snapshot.
+;; combinators, `error` paths) would reject every importer. Pruning only removes module defs that carry no
+;; syntactic contract and are unreachable (by base name, conservatively) from the rest of the program.
+;; Inside modules declared by the entry file (everything except modules bundled from imported library
+;; files) a def is also kept as a root when it may carry a derived Wave-T12 obligation: a signature type
+;; that is not built purely from builtin types (refined aliases, structs, ADTs, singleton symbol unions,
+;; length-indexed `(i64-vec N)` / `(vec T N)`), or a mention of a declared type, of a struct/ADT
+;; constructor or accessor, or of any def that carries a contract or such an obligation (transitively).
+;; The pure --caps none compile and the contract count run on the unpruned snapshot.
 
 ;; Lowercased base name of a symbol after its last '/' module qualifier.
 (def xac-sym-base-name ((s any)) -> str
@@ -697,26 +702,355 @@
 (def xac-prune-candidate-p ((f any)) -> bool
   (and (not (null (xac-prune-def-name f))) (not (xac-prune-maybe-contract-p f))))
 
-;; Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
-;; (module ...) forms; roots are every other form (module export lists excluded).
-(def xac-prune-split-loop ((forms (list any)) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
+;; ---- Derived Wave-T12 obligations: which entry-module defs may never be pruned ----
+
+;; Gather every def form of a program: top level, module bodies, and impl and trait method clauses.
+(def xac-prune-all-defs ((forms any) (acc (list any))) -> (list any)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (cond
+        ((not (null (xac-prune-def-name f))) (xac-prune-all-defs rem (cons f acc)))
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+         (xac-prune-all-defs rem (xac-prune-all-defs (cddr f) acc)))
+        ((xac-is-impl-form-p f) (xac-prune-all-defs rem (xac-prune-all-defs (xac-impl-clauses f) acc)))
+        ((xac-is-trait-form-p f) (xac-prune-all-defs rem (xac-prune-all-defs (xac-trait-clauses f) acc)))
+        (t (xac-prune-all-defs rem acc))))))
+
+;; Is `f` a type declaration (struct, defstruct, data, type, enum or newtype) with a header?
+(def xac-prune-tdecl-p ((f any)) -> bool
+  (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+       (let ((h (string-downcase (str (car f)))))
+         (or (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "type")
+             (equal h "enum") (equal h "newtype")))))
+
+;; Add a declared name to `acc` both as written and with trailing '?'/'!' stripped, the two spellings
+;; xac-prune-any-tname-p compares mentioned symbols against.
+(def xac-prune-put-name ((acc xac-StrSet) (nm str)) -> xac-StrSet
+  (put (put acc nm t) (xac-prune-strip-suffix nm (len nm)) t))
+
+;; Add the variant names of an ADT or enum body (bare symbols and clause heads) to `acc`.
+(def xac-prune-variant-names ((vs any) (acc xac-StrSet)) -> xac-StrSet
+  (cond
+    ((not (pairp vs)) acc)
+    ((symbolp (car vs)) (xac-prune-variant-names (cdr vs) (xac-prune-put-name acc (xac-sym-base-name (car vs)))))
+    ((and (pairp (car vs)) (symbolp (car (car vs))))
+     (xac-prune-variant-names (cdr vs) (xac-prune-put-name acc (xac-sym-base-name (car (car vs))))))
+    (t (xac-prune-variant-names (cdr vs) acc))))
+
+;; Record one type declaration: an unparameterized `(type NAME body)` alias seen once goes to the alias map;
+;; every other declared name (structs, ADTs, enums, newtypes, their variants, parameterized or repeated
+;; aliases) goes to `others`. Returns (aliases . others).
+(def xac-prune-tdecl-add ((f any) (al (map str any)) (others xac-StrSet)) -> (pair (map str any) xac-StrSet)
+  (let* ((h (string-downcase (str (car f))))
+         (raw (xac-type-hdr-name (cadr f)))
+         (nm (if (null raw) nil (xac-sym-base-name raw)))
+         (o1 (if (or (equal h "data") (equal h "enum")) (xac-prune-variant-names (cddr f) others) others)))
+    (cond
+      ((null nm) (cons al o1))
+      ((and (equal h "type") (symbolp (cadr f)) (fx= (xac-proper-list-len-loop f 0) 3) (not (has al nm)))
+       (cons (put al nm (nth 2 f)) o1))
+      (t (cons al (xac-prune-put-name o1 nm))))))
+
+;; Collect the type declarations of a program at any nesting as (aliases . others) (xac-prune-tdecl-add).
+(def xac-prune-tdecls ((forms any) (acc (pair (map str any) xac-StrSet))) -> (pair (map str any) xac-StrSet)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
+         (xac-prune-tdecls rem (xac-prune-tdecls (cddr f) acc)))
+        ((xac-prune-tdecl-p f) (xac-prune-tdecls rem (xac-prune-tdecl-add f (car acc) (cdr acc))))
+        (t (xac-prune-tdecls rem acc))))))
+
+;; Arity a compound plain type head takes: 1 for list/pvec/?/future/vec (a second `vec` argument is a
+;; length index), 2 for pair/map, -1 (one or more) for tuple, -2 (two or more) for or, and 0 for every other
+;; head (scalars, typed vectors, fn, values, user types), which is never plain.
+(def xac-prune-head-arity ((h any)) -> i64
+  (if (not (symbolp h))
+    0
+    (let ((s (xac-unbang-str h)))
+      (cond
+        ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future") (equal s "vec") (equal s "vector")) 1)
+        ((or (equal s "pair") (equal s "map")) 2)
+        ((equal s "tuple") -1)
+        ((equal s "or") -2)
+        (t 0)))))
+
+;; Is a type expression built purely from builtin type names, well-formed unions, lists, pairs, maps, tuples
+;; and options of them, and the plain aliases `pa` (no refinement, struct, ADT, singleton symbol, literal,
+;; function type or length index)?
+(def xac-prune-plain-type-p ((ty any) (pa xac-StrSet)) -> bool
+  (cond
+    ((symbolp ty) (or (xac-known-prim-type-p ty) (has pa (xac-sym-base-name ty))))
+    ((pairp ty)
+     (let ((ar (xac-prune-head-arity (car ty)))
+           (n (xac-proper-list-len-loop (cdr ty) 0)))
+       (and (not (fx= ar 0))
+            (if (fx> ar 0) (fx= n ar) (fx>= n (fx- 0 ar)))
+            (xac-prune-plain-types-p (cdr ty) pa))))
+    (t nil)))
+
+;; Is every element of a proper list a plain type (xac-prune-plain-type-p)?
+(def xac-prune-plain-types-p ((ts any) (pa xac-StrSet)) -> bool
+  (cond
+    ((null ts) t)
+    ((pairp ts) (and (xac-prune-plain-type-p (car ts) pa) (xac-prune-plain-types-p (cdr ts) pa)))
+    (t nil)))
+
+;; One pass of the plain-alias fixpoint: add each alias outside `others` whose body is plain under `pa`.
+;; Returns (changed . pa).
+(def xac-prune-pa-pass ((names (list str)) (al (map str any)) (others xac-StrSet) (pa xac-StrSet) (changed bool)) -> (pair bool xac-StrSet)
+  (cond
+    ((null names) (cons changed pa))
+    ((and (not (has pa (car names))) (not (has others (car names)))
+          (xac-prune-plain-type-p (get al (car names)) pa))
+     (xac-prune-pa-pass (cdr names) al others (put pa (car names) t) t))
+    (t (xac-prune-pa-pass (cdr names) al others pa changed))))
+
+;; Iterate xac-prune-pa-pass to its fixpoint: the aliases that only rename plain types.
+(def xac-prune-pa-fix ((al (map str any)) (others xac-StrSet) (pa xac-StrSet)) -> xac-StrSet
+  (let ((r (xac-prune-pa-pass (map-keys al) al others pa nil)))
+    (if (car r) (xac-prune-pa-fix al others (cdr r)) (cdr r))))
+
+;; Declared type names that may carry an obligation: every name in `others` plus each alias not in `pa`.
+(def xac-prune-obl-tnames ((names (list str)) (pa xac-StrSet) (acc xac-StrSet)) -> xac-StrSet
+  (cond
+    ((null names) acc)
+    ((has pa (car names)) (xac-prune-obl-tnames (cdr names) pa acc))
+    (t (xac-prune-obl-tnames (cdr names) pa (xac-prune-put-name acc (car names))))))
+
+;; Is every parameter of a def either bare or a two-element `(name type)` with a plain type?
+(def xac-prune-params-plain-p ((ps any) (pa xac-StrSet)) -> bool
+  (cond
+    ((null ps) t)
+    ((not (pairp ps)) nil)
+    ((symbolp (car ps)) (xac-prune-params-plain-p (cdr ps) pa))
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (null (cddr (car ps))))
+     (and (xac-prune-plain-type-p (cadr (car ps)) pa) (xac-prune-params-plain-p (cdr ps) pa)))
+    (t nil)))
+
+;; Are the parameter annotations and the declared return type (if any) of def `f` all plain?
+(def xac-prune-sig-plain-p ((f any) (pa xac-StrSet)) -> bool
+  (let ((after (cdr (cddr f))))
+    (and (xac-prune-params-plain-p (nth 2 f) pa)
+         (or (not (and (pairp after) (xac-arrow-sym-p (car after)) (pairp (cdr after))))
+             (xac-prune-plain-type-p (cadr after) pa)))))
+
+;; Drop trailing '?' and '!' bytes from the first `n` bytes of `s`.
+(def xac-prune-strip-suffix ((s str) (n i64)) -> str
+  (if (and (fx> n 0) (or (fx= (at s (fx- n 1)) 63) (fx= (at s (fx- n 1)) 33)))
+    (xac-prune-strip-suffix s (fx- n 1))
+    (sub s 0 n)))
+
+;; Is some run of '-'-separated components of `s` starting at byte `i` (ending at or after `j`) in `tn`?
+(def xac-prune-tname-ends ((s str) (i i64) (j i64) (n i64) (tn xac-StrSet)) -> bool
+  (let ((d (string-find s "-" j)))
+    (if (fx< d 0)
+      (has tn (sub s i n))
+      (or (has tn (sub s i d)) (xac-prune-tname-ends s i (fx+ d 1) n tn)))))
+
+;; Try every component start of `s` at or after byte `i` for xac-prune-tname-ends.
+(def xac-prune-tname-starts ((s str) (i i64) (n i64) (tn xac-StrSet)) -> bool
+  (cond
+    ((fx> i n) nil)
+    ((xac-prune-tname-ends s i i n tn) t)
+    (t (let ((d (string-find s "-" i)))
+         (if (fx< d 0) nil (xac-prune-tname-starts s (fx+ d 1) n tn))))))
+
+;; Does any mentioned symbol name a declared type or contain one as a run of '-'-separated components (after
+;; trailing '?'/'!'), the way struct/ADT constructors, accessors and predicates (make-s, s-a, s?) do?
+(def xac-prune-any-tname-p ((syms (list str)) (tn xac-StrSet)) -> bool
+  (cond
+    ((null syms) nil)
+    ((xac-prune-tname-starts (car syms) 0 (len (car syms)) tn) t)
+    ((let ((core (xac-prune-strip-suffix (car syms) (len (car syms)))))
+       (xac-prune-tname-starts core 0 (len core) tn))
+     t)
+    (t (xac-prune-any-tname-p (cdr syms) tn))))
+
+;; Is any string of `xs` in the set `s`?
+(def xac-prune-any-in-p ((xs (list str)) (s xac-StrSet)) -> bool
+  (cond
+    ((null xs) nil)
+    ((has s (car xs)) t)
+    (t (xac-prune-any-in-p (cdr xs) s))))
+
+;; Is a `let`-family binding list free of non-plain `((name type) value)` annotations?
+(def xac-prune-binds-plain-p ((bs any) (pa xac-StrSet)) -> bool
+  (cond
+    ((not (pairp bs)) t)
+    ((and (pairp (car bs)) (pairp (car (car bs))))
+     (and (xac-prune-params-plain-p (list (car (car bs))) pa) (xac-prune-binds-plain-p (cdr bs) pa)))
+    (t (xac-prune-binds-plain-p (cdr bs) pa))))
+
+;; Does a lambda/fn form carry a non-plain parameter or `-> type` annotation?
+(def xac-prune-lambda-obl-p ((e any) (pa xac-StrSet)) -> bool
+  (or (not (pairp (cdr e)))
+      (not (xac-prune-params-plain-p (cadr e) pa))
+      (and (pairp (cddr e)) (xac-arrow-sym-p (car (cddr e)))
+           (or (not (pairp (cdr (cddr e)))) (not (xac-prune-plain-type-p (cadr (cddr e)) pa))))))
+
+;; Does a def/def-/defun/defun-local form carry an own obligation: a possible contract, a generic header (type
+;; or length parameters), or a non-plain signature?
+(def xac-prune-def-obl-p ((e any) (pa xac-StrSet)) -> bool
+  (or (xac-prune-maybe-contract-p e) (pairp (cadr e)) (not (xac-prune-sig-plain-p e pa))))
+
+;; Does one subform of a def carry a Wave-T12 annotation: a non-plain lambda/let/bind/nested-def annotation,
+;; a typed-vector head `(i64-vec ...)`, a `(vec T N)` whose element is a type name, or an `or` with a quoted
+;; singleton symbol? Over-approximates on ordinary code (only keeps more defs).
+(def xac-prune-node-obl-p ((e any) (pa xac-StrSet) (tn xac-StrSet)) -> bool
+  (let ((h (if (symbolp (car e)) (xac-unbang-str (car e)) "")))
+    (cond
+      ((not (null (xac-prune-def-name e))) (xac-prune-def-obl-p e pa))
+      ((or (equal h "lambda") (equal h "fn")) (xac-prune-lambda-obl-p e pa))
+      ((or (equal h "let") (equal h "let*") (equal h "letrec") (equal h "letrec*"))
+       (and (pairp (cdr e)) (not (xac-prune-binds-plain-p (cadr e) pa))))
+      ((equal h "bind") (and (pairp (cdr e)) (not (xac-prune-params-plain-p (cadr e) pa))))
+      ((or (equal h "i64-vec") (equal h "f64-vec") (equal h "f32-vec") (equal h "i32-vec") (equal h "u8-vec")) t)
+      ((or (equal h "vec") (equal h "vector"))
+       (and (pairp (cdr e)) (pairp (cddr e)) (symbolp (cadr e))
+            (or (xac-known-prim-type-p (cadr e)) (has pa (xac-sym-base-name (cadr e))) (has tn (xac-sym-base-name (cadr e))))))
+      ((equal h "or") (xac-prune-has-quoted-sym-p (cdr e)))
+      (t nil))))
+
+;; Does a list contain a quoted symbol element `'s`?
+(def xac-prune-has-quoted-sym-p ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'quote) (pairp (cdr (car xs))) (symbolp (cadr (car xs)))) t)
+    (t (xac-prune-has-quoted-sym-p (cdr xs)))))
+
+;; Walk every subform (lists, improper tails and vector literals) on an explicit stack, reporting whether any
+;; carries a Wave-T12 annotation (xac-prune-node-obl-p).
+(def xac-prune-walk-obl-p ((stk (list any)) (pa xac-StrSet) (tn xac-StrSet)) -> bool
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp e)
+         (if (xac-prune-node-obl-p e pa tn) t (xac-prune-walk-obl-p (cons (car e) (cons (cdr e) rem)) pa tn)))
+        ((vecp e) (xac-prune-walk-obl-p (xac-push-vec-elems e (fx- (len e) 1) rem) pa tn))
+        (t (xac-prune-walk-obl-p rem pa tn))))))
+
+;; Per-def facts for the obligation fixpoint: (vec base-name mentioned-symbols self-obligated), where a def is
+;; self-obligated when it or any subform carries an own obligation or annotation (xac-prune-walk-obl-p) or it
+;; mentions an obligation-bearing declared type name `tn`.
+(def xac-prune-def-infos ((defs (list any)) (pa xac-StrSet) (tn xac-StrSet) (acc (list any))) -> (list any)
+  (if (null defs)
+    acc
+    (let* ((f (car defs))
+           (syms (map-keys (xac-prune-scan-syms (list f) (map))))
+           (self (or (xac-prune-walk-obl-p (list f) pa tn) (xac-prune-any-tname-p syms tn))))
+      (xac-prune-def-infos (cdr defs) pa tn (cons (vec (xac-prune-def-name f) syms self) acc)))))
+
+;; One propagation pass: add each def that is self-obligated or mentions an obligated name. Returns (changed . set).
+(def xac-prune-obl-pass ((infos (list any)) (obl xac-StrSet) (changed bool)) -> (pair bool xac-StrSet)
+  (if (null infos)
+    (cons changed obl)
+    (let* ((inf (car infos))
+           (nm (at inf 0)))
+      (if (and (not (has obl nm)) (or (at inf 2) (xac-prune-any-in-p (at inf 1) obl)))
+        (xac-prune-obl-pass (cdr infos) (put obl nm t) t)
+        (xac-prune-obl-pass (cdr infos) obl changed)))))
+
+;; Iterate xac-prune-obl-pass to its fixpoint.
+(def xac-prune-obl-fix ((infos (list any)) (obl xac-StrSet)) -> xac-StrSet
+  (let ((r (xac-prune-obl-pass infos obl nil)))
+    (if (car r) (xac-prune-obl-fix infos (cdr r)) (cdr r))))
+
+;; Base names of every def that carries, or reaches by mention, a contract or a derived Wave-T12 obligation.
+(def xac-prune-obligated-names ((forms (list any))) -> xac-StrSet
+  (let* ((td (xac-prune-tdecls forms (cons (map) (map))))
+         (pa (xac-prune-pa-fix (car td) (cdr td) (map)))
+         (tn (xac-prune-obl-tnames (map-keys (car td)) pa (cdr td))))
+    (xac-prune-obl-fix (xac-prune-def-infos (xac-prune-all-defs forms nil) pa tn nil) (map))))
+
+;; ---- Refined-alias awareness for the anti-skip contract counters ----
+
+;; Is an alias body a refinement `(base binder pred)` over a scalar base or a refined alias in `ra` (with a
+;; comparison/logical predicate head), or a plain rename of a refined alias?
+(def xac-refined-alias-body-p ((b any) (ra xac-StrSet)) -> bool
+  (cond
+    ((symbolp b) (has ra (xac-sym-base-name b)))
+    ((and (pairp b) (fx= (xac-proper-list-len-loop b 0) 3) (symbolp (car b)) (symbolp (cadr b)))
+     (let ((h (xac-unbang-str (car b))))
+       (and (or (equal h "i64") (equal h "int") (equal h "integer") (equal h "fixnum") (equal h "num")
+                (equal h "number") (equal h "f64") (equal h "float") (has ra (xac-sym-base-name (car b))))
+            (xac-ret-pred-head-p (nth 2 b)))))
+    (t nil)))
+
+;; One pass of the refined-alias fixpoint over the unique aliases outside `others`. Returns (changed . ra).
+(def xac-ra-pass ((names (list str)) (al (map str any)) (others xac-StrSet) (ra xac-StrSet) (changed bool)) -> (pair bool xac-StrSet)
+  (cond
+    ((null names) (cons changed ra))
+    ((and (not (has ra (car names))) (not (has others (car names)))
+          (xac-refined-alias-body-p (get al (car names)) ra))
+     (xac-ra-pass (cdr names) al others (put ra (car names) t) t))
+    (t (xac-ra-pass (cdr names) al others ra changed))))
+
+;; Iterate xac-ra-pass to its fixpoint.
+(def xac-ra-fix ((al (map str any)) (others xac-StrSet) (ra xac-StrSet)) -> xac-StrSet
+  (let ((r (xac-ra-pass (map-keys al) al others ra nil)))
+    (if (car r) (xac-ra-fix al others (cdr r)) (cdr r))))
+
+;; Base names of the uniquely declared refined type aliases of a program (`(type Port (i64 p (>= p 1)))`,
+;; chains of them, and renames of them), whose uses synthesize contracts the verifiers report as specs.
+(def xac-refined-alias-names ((forms any)) -> xac-StrSet
+  (let ((td (xac-prune-tdecls forms (cons (map) (map)))))
+    (xac-ra-fix (car td) (cdr td) (map))))
+
+;; Does some `(name type)` parameter of a def use a refined alias in `ra` as its type?
+(def xac-params-alias-p ((ps any) (ra xac-StrSet)) -> bool
+  (cond
+    ((not (pairp ps)) nil)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (symbolp (cadr (car ps))) (has ra (xac-sym-base-name (cadr (car ps)))))
+     t)
+    (t (xac-params-alias-p (cdr ps) ra))))
+
+;; Does def `f` declare a refined alias (`ra`) as its return type or, when `params` is set, as a parameter
+;; type? The counters add such defs so a verifier that silently drops their synthesized contract is caught.
+(def xac-def-alias-refined-p ((f any) (ra xac-StrSet) (params bool)) -> bool
+  (and (not (null (xac-prune-def-name f)))
+       (let ((after (cdr (cddr f))))
+         (or (and (pairp after) (xac-arrow-sym-p (car after)) (pairp (cdr after)) (symbolp (cadr after))
+                  (has ra (xac-sym-base-name (cadr after))))
+             (and params (xac-params-alias-p (nth 2 f) ra))))))
+
+;; Is a top-level form a `(module NAME ...)` bundled from an imported library (a member of `libs`)?
+(def xac-prune-lib-mod-p ((f any) (libs xac-StrSet)) -> bool
+  (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (has libs (str (cadr f)))))
+
+;; Is `f` prunable in its module: a contract-free def that, outside library modules, also carries no derived
+;; obligation (its base name is not in the obligated-name set `obl`)?
+;; Under both rules a def using a refined alias in its signature stays, like an inline refinement, so the
+;; anti-skip counters (which count such defs) never exceed what the verifiers see.
+(def xac-prune-cand-in-p ((f any) (lib bool) (obl xac-StrSet) (ra xac-StrSet)) -> bool
+  (and (xac-prune-candidate-p f) (not (xac-def-alias-refined-p f ra t)) (or lib (not (has obl (xac-prune-def-name f))))))
+
+;; Split top-level forms into (candidates . roots): candidates are the prunable defs directly inside
+;; (module ...) forms (xac-prune-cand-in-p); roots are every other form (module export lists excluded).
+(def xac-prune-split-loop ((forms (list any)) (libs xac-StrSet) (obl xac-StrSet) (ra xac-StrSet) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
   (if (null forms)
     (cons cands roots)
     (let ((f (car forms)))
       (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
-        (let ((sub (xac-prune-split-body (cddr f) cands roots)))
-          (xac-prune-split-loop (cdr forms) (car sub) (cdr sub)))
-        (xac-prune-split-loop (cdr forms) cands (cons f roots))))))
+        (let ((sub (xac-prune-split-body (cddr f) (xac-prune-lib-mod-p f libs) obl ra cands roots)))
+          (xac-prune-split-loop (cdr forms) libs obl ra (car sub) (cdr sub)))
+        (xac-prune-split-loop (cdr forms) libs obl ra cands (cons f roots))))))
 
 ;; Classify the forms of one module body for xac-prune-split-loop.
-(def xac-prune-split-body ((body any) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
+(def xac-prune-split-body ((body any) (lib bool) (obl xac-StrSet) (ra xac-StrSet) (cands (list any)) (roots (list any))) -> (pair (list any) (list any))
   (cond
     ((not (pairp body)) (cons cands roots))
-    ((xac-prune-candidate-p (car body))
-     (xac-prune-split-body (cdr body) (cons (car body) cands) roots))
+    ((xac-prune-cand-in-p (car body) lib obl ra)
+     (xac-prune-split-body (cdr body) lib obl ra (cons (car body) cands) roots))
     ((and (pairp (car body)) (eq (car (car body)) 'export))
-     (xac-prune-split-body (cdr body) cands roots))
-    (t (xac-prune-split-body (cdr body) cands (cons (car body) roots)))))
+     (xac-prune-split-body (cdr body) lib obl ra cands roots))
+    (t (xac-prune-split-body (cdr body) lib obl ra cands (cons (car body) roots)))))
 
 ;; One pass of the reachability fixpoint over indexed candidates: keep (and scan) every candidate whose base
 ;; name is referenced. Returns (changed kept-ids names).
@@ -752,24 +1086,24 @@
     (t (xac-prune-export-syms (cdr xs) dropped (cons (car xs) acc)))))
 
 ;; Rewrite one module body, dropping pruned candidate defs and their export entries.
-(def xac-prune-body ((body any) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
+(def xac-prune-body ((body any) (lib bool) (obl xac-StrSet) (ra xac-StrSet) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
   (cond
     ((not (pairp body)) (reverse acc))
-    ((and (xac-prune-candidate-p (car body)) (not (has kept (xac-prune-def-name (car body)))))
-     (xac-prune-body (cdr body) kept dropped acc))
+    ((and (xac-prune-cand-in-p (car body) lib obl ra) (not (has kept (xac-prune-def-name (car body)))))
+     (xac-prune-body (cdr body) lib obl ra kept dropped acc))
     ((and (pairp (car body)) (eq (car (car body)) 'export))
-     (xac-prune-body (cdr body) kept dropped
+     (xac-prune-body (cdr body) lib obl ra kept dropped
        (cons (cons 'export (xac-prune-export-syms (cdr (car body)) dropped nil)) acc)))
-    (t (xac-prune-body (cdr body) kept dropped (cons (car body) acc)))))
+    (t (xac-prune-body (cdr body) lib obl ra kept dropped (cons (car body) acc)))))
 
 ;; Rewrite top-level forms with every module body pruned.
-(def xac-prune-forms-loop ((forms (list any)) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
+(def xac-prune-forms-loop ((forms (list any)) (libs xac-StrSet) (obl xac-StrSet) (ra xac-StrSet) (kept xac-StrSet) (dropped xac-StrSet) (acc (list any))) -> (list any)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
-      (xac-prune-forms-loop (cdr forms) kept dropped
+      (xac-prune-forms-loop (cdr forms) libs obl ra kept dropped
         (cons (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)))
-                (cons 'module (cons (cadr f) (xac-prune-body (cddr f) kept dropped nil)))
+                (cons 'module (cons (cadr f) (xac-prune-body (cddr f) (xac-prune-lib-mod-p f libs) obl ra kept dropped nil)))
                 f)
               acc)))))
 
@@ -780,23 +1114,82 @@
     ((has kept (car names)) (xac-prune-dropped (cdr names) kept acc))
     (t (xac-prune-dropped (cdr names) kept (put acc (car names) t)))))
 
-;; Prune a parsed program: returns (cons pruned-forms dropped-count).
-(def xac-prune-verify-forms ((forms (list any))) -> (pair (list any) i64)
-  (let* ((sp (xac-prune-split-loop forms nil nil))
+;; Prune a parsed program whose library modules are `libs`: returns (cons pruned-forms dropped-count).
+(def xac-prune-verify-forms ((forms (list any)) (libs xac-StrSet)) -> (pair (list any) i64)
+  (let* ((obl (xac-prune-obligated-names forms))
+         (ra (xac-refined-alias-names forms))
+         (sp (xac-prune-split-loop forms libs obl ra nil nil))
          (cands (car sp))
          (names0 (xac-prune-scan-syms (cdr sp) (map)))
          (kept (xac-prune-fix cands (map) names0))
          (dropped (xac-prune-dropped (map-keys (xac-prune-cand-names cands (map))) kept (map))))
     (if (null (map-keys dropped))
       (cons forms 0)
-      (cons (xac-prune-forms-loop forms kept dropped nil) (len (map-keys dropped))))))
+      (cons (xac-prune-forms-loop forms libs obl ra kept dropped nil) (len (map-keys dropped))))))
 
-;; Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
-;; failing closed unless the pruned program round-trips through the reader.
-(def xac-prune-verify-file ((src str) (dir str) (tag str)) -> (xac-Result any) !fs
+;; Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry.
+(def xac-prune-lib-filter ((mods (list str)) (entry-mods xac-StrSet) (imported xac-StrSet) (acc xac-StrSet)) -> xac-StrSet
+  (cond
+    ((null mods) acc)
+    ((and (has imported (car mods)) (not (has entry-mods (car mods))))
+     (xac-prune-lib-filter (cdr mods) entry-mods imported (put acc (car mods) t)))
+    (t (xac-prune-lib-filter (cdr mods) entry-mods imported acc))))
+
+;; Set of the strings in a list.
+(def xac-prune-str-set ((xs (list str)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null xs) acc (xac-prune-str-set (cdr xs) (put acc (car xs) t))))
+
+;; The exact text the bundler appends for an entry file `raw`: a shebang line blanked to a newline and a
+;; final newline added when missing (mirrors xac-concat-pair-contents-loop).
+(def xac-prune-entry-part ((raw str)) -> str
+  (let* ((n (len raw))
+         (sb (xac-skip-shebang raw n))
+         (txt (if (fx> sb 0) (cat "\n" (sub raw sb n)) raw))
+         (tn (len txt)))
+    (if (and (fx> tn 0) (fx= (at txt (fx- tn 1)) 10)) txt (cat txt "\n"))))
+
+;; Library module names from the bundle text and the entry part it ends with: declared in the bundle,
+;; imported by some bundled form, and not declared by the entry part. Empty when either side fails to parse.
+(def xac-prune-lib-mods-text ((btxt str) (part str)) -> xac-StrSet
+  (let* ((er (xac-parse-lisp part))
+         (br (xac-parse-lisp btxt))
+         (es (if (car er) (xac-scan-ast-mods-imports (cdr er)) (cons nil nil)))
+         (bs (if (car br) (xac-scan-ast-mods-imports (cdr br)) (cons nil nil))))
+    (if (and (car es) (car bs))
+      (xac-prune-lib-filter (map-keys (at (cdr bs) 0)) (at (cdr es) 0) (xac-prune-str-set (at (cdr bs) 1) (map)) (map))
+      (map))))
+
+;; Names of the modules a bundled verification input took from imported library files. `bundle` is the
+;; private staged bundle and `entry-raw` the entry source the bundler held in memory when it wrote that
+;; bundle (slot 3 of its record), so no re-read of the entry file is involved. A bundle that does not end
+;; with the entry part, an unreadable bundle, or a parse failure yields the empty set (no module is treated
+;; as a library; every module gets the obligation-aware rule).
+(def xac-prune-lib-mods ((bundle str) (entry-raw any)) -> xac-StrSet (!fs-ro !try)
+  (let ((rb (xa-try (lambda () (read-file bundle)))))
+    (if (and (eq (at rb 0) 'ok) (stringp (at rb 1)) (stringp entry-raw))
+      (let* ((btxt (at rb 1))
+             (part (xac-prune-entry-part entry-raw))
+             (lb (len btxt))
+             (lp (len part)))
+        (if (and (fx>= lb lp) (equal (sub btxt (fx- lb lp) lb) part))
+          (xac-prune-lib-mods-text btxt part)
+          (map)))
+      (map))))
+
+;; Library module names for a verify run: empty for a self-contained entry (no bundle record), otherwise
+;; xac-prune-lib-mods over the staged bundle and the bundler's in-memory entry text.
+(def xac-verify-lib-mods ((bundle str) (bpair any)) -> xac-StrSet (!fs-ro !try)
+  (if (and (pairp bpair) (vecp (car bpair)) (fx>= (len (car bpair)) 4))
+    (xac-prune-lib-mods bundle (at (car bpair) 3))
+    (map)))
+
+;; Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned), with
+;; `libs` the library module names (xac-prune-lib-mods), failing closed unless the pruned program
+;; round-trips through the reader.
+(def xac-prune-verify-file ((src str) (libs xac-StrSet) (dir str) (tag str)) -> (xac-Result any) !fs
   (xac-let-ok-with (e (cons nil (cat "parse error in " src ": " e)))
     ((forms (xac-parse-lisp (read-file src))))
-    (let ((pr (xac-prune-verify-forms forms)))
+    (let ((pr (xac-prune-verify-forms forms libs)))
       (if (fx= (cdr pr) 0)
         (cons t src)
         (let ((text (format-program (car pr)))
@@ -827,7 +1220,7 @@
                 (cons nil "runtime source projection changed an executable form")))))))))
 
 ;; Count functions with any contract/refinement and top-level law declarations across a parsed program.
-(def xac-count-native-loop ((forms (list any)) (s-acc i64) (l-acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> (pair i64 i64)
+(def xac-count-native-loop ((forms (list any)) (s-acc i64) (l-acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap) (ra xac-StrSet)) -> (pair i64 i64)
   (if (null forms)
     (cons s-acc l-acc)
     (let ((f (car forms))
@@ -838,23 +1231,23 @@
                 (mt (get mtyps mname))
                 (mod-t0 (if (null mt) base-tmap (xac-bind-imported-tkeys (map-keys mt) mname nil t base-tmap)))
                 (mod-t (xac-resolve-imp-tmap-loop (cddr f) mname mod-t0 mexps mtyps))
-                (sub (xac-count-native-loop (cddr f) 0 0 mname mod-t mod-t mexps mtyps)))
-           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+                (sub (xac-count-native-loop (cddr f) 0 0 mname mod-t mod-t mexps mtyps ra)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps ra)))
         ((and (pairp f) (eq (car f) 'import))
          (let ((nt (xac-apply-imp-types f cur-mod tmap mexps mtyps)))
-           (xac-count-native-loop rem s-acc l-acc cur-mod base-tmap nt mexps mtyps)))
+           (xac-count-native-loop rem s-acc l-acc cur-mod base-tmap nt mexps mtyps ra)))
         ((xac-is-law-form-p f)
-         (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps))
+         (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps ra))
         ((xac-is-impl-form-p f)
-         (let ((sub (xac-count-native-loop (xac-impl-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
-           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+         (let ((sub (xac-count-native-loop (xac-impl-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps ra)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps ra)))
         ((xac-is-trait-form-p f)
-         (let ((sub (xac-count-native-loop (xac-trait-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
-           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+         (let ((sub (xac-count-native-loop (xac-trait-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps ra)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps ra)))
         (t
          (xac-count-native-loop rem
-           (if (xac-defun-has-any-contract-with f tmap) (+ s-acc 1) s-acc)
-           l-acc cur-mod base-tmap tmap mexps mtyps))))))
+           (if (or (xac-defun-has-any-contract-with f tmap) (xac-def-alias-refined-p f ra t)) (+ s-acc 1) s-acc)
+           l-acc cur-mod base-tmap tmap mexps mtyps ra))))))
 
 ;; Parse a source file and count declared specs and laws for --verify-native completeness checks.
 (def xac-count-native-specs-and-laws-file ((path str)) -> (xac-Result any) !fs-ro
@@ -864,7 +1257,7 @@
            (base-t (car st))
            (mtyps (cdr st))
            (top-t (xac-resolve-imp-tmap-loop forms nil base-t (map) mtyps)))
-      (cons t (xac-count-native-loop forms 0 0 nil base-t top-t (map) mtyps)))))
+      (cons t (xac-count-native-loop forms 0 0 nil base-t top-t (map) mtyps (xac-refined-alias-names forms))))))
 
 ;; Advance past consecutive ASCII decimal digits starting at index i.
 (def xac-scan-digits-end ((s str) (i i64) (n i64)) -> i64
@@ -1388,11 +1781,11 @@
         0))))
 
 ;; Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
-(def xac-verify-lean-kernel ((opts xac-Opts) (file-p str) (lean-bin str) (lean-exe str) (work-src str) (contracts-cnt i64) (laws-cnt i64) (opt-thms i64) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
+(def xac-verify-lean-kernel ((opts xac-Opts) (file-p str) (lean-bin str) (lean-exe str) (work-src str) (libs xac-StrSet) (contracts-cnt i64) (laws-cnt i64) (opt-thms i64) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
     ((lean-dir (xac-mktemp-dir "xa_ver_lean")))
     (let* ((tmp-lean (xac-path-join lean-dir "verify.lean"))
-           (pr (xac-prune-verify-file work-src lean-dir "lean_input"))
+           (pr (xac-prune-verify-file work-src libs lean-dir "lean_input"))
            (ex-gen (if (car pr)
                      (sys-exec (list lean-bin "--file" (cdr pr) "--out" tmp-lean "--stats") "")
                      (list 1 "" (cdr pr))))
@@ -1472,7 +1865,7 @@
                           0))))))))))))))
 
 ;; Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot.
-(def xac-verify-file ((opts xac-Opts) (compiler str) (lean-bin str) (lean-exe str) (source str) (label str) (dir str) (contracts-cnt i64) (opt-thms i64) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
+(def xac-verify-file ((opts xac-Opts) (compiler str) (lean-bin str) (lean-exe str) (source str) (libs xac-StrSet) (label str) (dir str) (contracts-cnt i64) (opt-thms i64) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
     ((runtime-source (xac-verify-runtime-source source dir)))
     (let* ((tmp-bin (xac-path-join dir "verify_bin"))
@@ -1484,17 +1877,17 @@
         (xac-err-opts opts "verify"
           (xac-pick-err-msg (cadr ex) (nth 2 ex) "pure compilation failed")
           (if (fx= rc 0) 1 (xac-norm-rc rc)) t0)
-        (xac-verify-lean-kernel opts label lean-bin lean-exe source contracts-cnt
+        (xac-verify-lean-kernel opts label lean-bin lean-exe source libs contracts-cnt
                                 (cdr runtime-source) opt-thms t0 emit-ok)))))
 
 ;; Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
-(def xac-verify-snapshot ((opts xac-Opts) (self-dir str) (compiler str) (lean-bin str) (lean-exe str) (src-file str) (orig-label str) (dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+(def xac-verify-snapshot ((opts xac-Opts) (self-dir str) (compiler str) (lean-bin str) (lean-exe str) (src-file str) (libs xac-StrSet) (orig-label str) (dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let* ((source (xac-path-join dir "source.aln"))
          (_ (write-file source (read-file src-file))))
     (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
       ((contracts-cnt (xac-count-contracts-file source)))
       (if (null (get opts "opt"))
-        (xac-verify-file opts compiler lean-bin lean-exe source orig-label dir contracts-cnt 0 t0 t)
+        (xac-verify-file opts compiler lean-bin lean-exe source libs orig-label dir contracts-cnt 0 t0 t)
         (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
           ((opt-info (xac-run-opt-for-verify opts self-dir source)))
           (let ((opt-pair (at opt-info 0))
@@ -1502,10 +1895,10 @@
             (xac-let-ok-with (e (progn (xac-cleanup-opt-pair opt-pair)
                                        (xac-err-opts opts "verify" e 1 t0)))
               ((opt-thms (xac-verify-opt-cert lean-exe (car opt-pair) self-dir opt-rw)))
-              (let ((rc (xac-verify-file opts compiler lean-bin lean-exe (cdr opt-pair) orig-label dir contracts-cnt opt-thms t0 nil)))
+              (let ((rc (xac-verify-file opts compiler lean-bin lean-exe (cdr opt-pair) libs orig-label dir contracts-cnt opt-thms t0 nil)))
                 (xac-cleanup-opt-pair opt-pair)
                 (if (fx= rc 0)
-                  (xac-verify-file opts compiler lean-bin lean-exe source orig-label dir contracts-cnt opt-thms t0 t)
+                  (xac-verify-file opts compiler lean-bin lean-exe source libs orig-label dir contracts-cnt opt-thms t0 t)
                   rc)))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1604,7 +1997,7 @@
         0))))
 
 ;; Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts.
-(def xac-verify-native-file ((opts xac-Opts) (compiler str) (verify-bin str) (source str) (label str) (dir str) (contracts-cnt i64) (laws-cnt i64) (opt-rw i64) (opt-certs i64) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
+(def xac-verify-native-file ((opts xac-Opts) (compiler str) (verify-bin str) (source str) (libs xac-StrSet) (label str) (dir str) (contracts-cnt i64) (laws-cnt i64) (opt-rw i64) (opt-certs i64) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
     ((runtime-source (xac-verify-runtime-source source dir)))
     (let* ((tmp-bin (xac-path-join dir "verify_native_bin"))
@@ -1616,7 +2009,7 @@
         (xac-err-opts opts "verify-native"
           (xac-pick-err-msg (cadr ex) (nth 2 ex) "pure compilation failed")
           (if (fx= rc 0) 1 (xac-norm-rc rc)) t0)
-        (let* ((pr (xac-prune-verify-file source dir "native_input"))
+        (let* ((pr (xac-prune-verify-file source libs dir "native_input"))
                (ex-v (if (car pr)
                        (sys-exec (list verify-bin "--file" (cdr pr) "--stats") "")
                        (list 1 "" (cdr pr))))
@@ -1648,7 +2041,7 @@
                 (t 0)))))))))
 
 ;; Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
-(def xac-verify-native-snapshot ((opts xac-Opts) (self-dir str) (compiler str) (verify-bin str) (src-file str) (orig-label str) (dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+(def xac-verify-native-snapshot ((opts xac-Opts) (self-dir str) (compiler str) (verify-bin str) (src-file str) (libs xac-StrSet) (orig-label str) (dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let* ((source (xac-path-join dir "source.aln"))
          (_ (write-file source (read-file src-file))))
     (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
@@ -1656,16 +2049,16 @@
       (let ((contracts-cnt (car counts))
             (laws-cnt (cdr counts)))
         (if (null (get opts "opt"))
-          (xac-verify-native-file opts compiler verify-bin source orig-label dir contracts-cnt laws-cnt 0 0 t0 t)
+          (xac-verify-native-file opts compiler verify-bin source libs orig-label dir contracts-cnt laws-cnt 0 0 t0 t)
           (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
             ((opt-info (xac-run-opt-for-verify-native opts self-dir verify-bin source)))
             (let* ((opt-pair (at opt-info 0))
                    (opt-rw (at opt-info 1))
                    (opt-certs (at opt-info 2))
-                   (rc (xac-verify-native-file opts compiler verify-bin (cdr opt-pair) orig-label dir contracts-cnt laws-cnt opt-rw opt-certs t0 nil)))
+                   (rc (xac-verify-native-file opts compiler verify-bin (cdr opt-pair) libs orig-label dir contracts-cnt laws-cnt opt-rw opt-certs t0 nil)))
               (xac-cleanup-opt-pair opt-pair)
               (if (fx= rc 0)
-                (xac-verify-native-file opts compiler verify-bin source orig-label dir contracts-cnt laws-cnt opt-rw opt-certs t0 t)
+                (xac-verify-native-file opts compiler verify-bin source libs orig-label dir contracts-cnt laws-cnt opt-rw opt-certs t0 t)
                 rc))))))))
 
 ;; Whitelist option keys permitted alongside --verify-native.
@@ -1723,7 +2116,9 @@
              ((compiler (xac-resolve-compiler opts self-dir))
               (verify-bin (xac-resolve-verify-bin opts self-dir))
               (td (xac-mktemp-dir "xa_verify_nat")))
-             (let ((rc (xac-verify-native-snapshot opts self-dir compiler verify-bin work-src (xac-orig-label opts "file") td t0)))
+             (let ((rc (xac-verify-native-snapshot opts self-dir compiler verify-bin work-src
+                                                   (xac-verify-lib-mods work-src0 bpair)
+                                                   (xac-orig-label opts "file") td t0)))
                (xac-rm-temp-dir td)
                (xac-cleanup-mac mpair)
                (xac-cleanup-bundle bpair)
@@ -1772,7 +2167,9 @@
                                             (xac-cleanup-bundle bpair)
                                             (xac-err-opts opts "verify" e 1 t0)))
                    ((td (xac-mktemp-dir "xa_verify")))
-                   (let ((rc (xac-verify-snapshot opts self-dir compiler lean-bin lean-exe work-src (xac-orig-label opts "file") td t0)))
+                   (let ((rc (xac-verify-snapshot opts self-dir compiler lean-bin lean-exe work-src
+                                                  (xac-verify-lib-mods work-src0 bpair)
+                                                  (xac-orig-label opts "file") td t0)))
                      (xac-rm-temp-dir td)
                      (xac-cleanup-mac mpair)
                      (xac-cleanup-bundle bpair)

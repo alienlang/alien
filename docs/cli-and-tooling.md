@@ -50,7 +50,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make compiler` | Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
 | `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. |
 | `make tools` | Builds all 14 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`. |
-| `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 121 modules in `COMPILER_MODULES` (`~14 ms`). Run after editing any compiler module. |
+| `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 137 modules in `COMPILER_MODULES` (`~14 ms`). Run after editing any compiler module. |
 | `make test` | Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-exp` ([`lib/exp/`](../lib/exp/)), `alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`, and the AIR, runtime, and backend self-tests via `build/alien-runner`. Auto-generates a random `ALIEN_NODE_COOKIE` for TCP actor phases. |
 | `make test-exp` | Runs the [`lib/exp/`](../lib/exp/) package, scripting, and cross-library fast-path suites ([`./tests/run_exp_pkg_test.aln`](../tests/run_exp_pkg_test.aln) `all`) at `-O1`, `-O2`, and with a 64 KiB heap, plus Lean 4 source extraction of [`exp.path`](api-reference.md#exppath-libexppathaln). The opt-in ML suites have their own [test runner](../tests/ml/run_ml_tests.aln). |
 | `make test-acr` | Runs the [119-check strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), including green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, distributed nodes, TLS 1.3/HTTPS, stock parity, fail-closed CLI rejections, and scale. |
@@ -377,7 +377,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L10052)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L10060)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -393,6 +393,8 @@ Standalone ELF64 executables produced by Alien (for programs that do not define 
 | `--` | *(delimiter)* | Stop runtime flag parsing; all remaining arguments are forwarded as user arguments ([`sys-argv`](api-reference.md#os-filesystem--process-syscalls)). |
 
 **Flag error behavior:** A flag missing its required value, a malformed or out-of-range numeric argument, or an unknown option prints a single-line `error: ...` message to `stderr` and exits with status **`2`**.
+
+**Standalone ELF size budget:** The CLI regression suite caps a stock `main` that prints `hello, world` at 200,000 bytes on x86-64 `-O1`, 208,000 bytes on x86-64 `-O2`, and 171,000 bytes at either tier on AArch64. This includes the generic dispatcher, `--call`, and runtime telemetry. An exported `xa-cli-main` owns its command line and does not need the generic dispatcher. When a standalone program mentions `xa-jit-call` but has no embedded compiler, the linker retains the usual argument checks and missing-compiler diagnostic, not the implementation for running compiled JIT units. x86-64 `-O2` retains the existing runtime layout to avoid a measured instruction-cache regression from removing those routines. The opt-in ACR linker also retains its existing layout.
 
 ### `read-file` Input Limits
 
@@ -568,7 +570,7 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) prese
 - **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L512), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L521))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L437))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
-- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L416))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-15), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
+- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L416))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Closed unions, typed actors, and typed `&rest`**: `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` in Python, parenthesized JSDoc alternatives, a TypeScript union, Rust `AlienVal<(T1, T2)>`, an Erlang `-type`, and `any`/`AlVal` plus a `/* T1 | T2 */` alternatives comment in Go and C++20 (nested unions flatten, because block comments do not nest). `(pid M)` keeps its message type as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` and erases to `pid()` in Erlang. A typed `&rest (xs (list T))` becomes the target's own variadic (`*xs: T`, `...xs`, `xs ...T`) and collapses into one tail argument where the target has none (`Vec<T>` in Rust, `const std::vector<T>&` in C++20, a single list in Erlang), with call sites packing the trailing arguments to match.
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
 - **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.

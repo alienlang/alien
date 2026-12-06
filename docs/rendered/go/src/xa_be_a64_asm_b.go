@@ -4079,6 +4079,8 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 					case 117:
 						__xar_case_k_3 := n
 						switch __xar_case_k_3 {
+						case 12:
+							return alEqual(lbl, "rt_uring_tab")
 						case 13:
 							return alEqual(lbl, "rt_ux_fd_lock")
 						case 14:

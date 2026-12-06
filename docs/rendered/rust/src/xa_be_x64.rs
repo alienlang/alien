@@ -405,6 +405,8 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
         None
     } else if (rt_name == "rt_w1d_in_nursery") {
         true
+    } else if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
+        true
     } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
         match al_at(rt_name, 5) {
             98 => {
@@ -3697,24 +3699,16 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         } else {
             None
         };
-        let call_p = if al_truthy(&(in_nurs_p)) {
-            None
-        } else {
-            if (c0 == 99) {
+        let call_p = (if al_truthy(&(in_nurs_p)) { None } else { (if (c0 == 99) { (
+            (opstr == "call") ||
+            (
+                (opstr == "call.u") ||
                 (
-                    (opstr == "call") ||
-                    (
-                        (opstr == "call.u") ||
-                        (
-                            (opstr == "call.clo") ||
-                            ((opstr == "call.rt") || ((opstr == "call.ext") || (opstr == "call.ext.raw")))
-                        )
-                    )
+                    (opstr == "call.clo") ||
+                    ((opstr == "call.rt") || ((opstr == "call.ext") || (opstr == "call.ext.raw")))
                 )
-            } else {
-                (opstr == "h.mv.call")
-            }
-        };
+            )
+        ) } else { (opstr == "h.mv.call") }) });
         let clo_call_p = ((opstr == "call.clo") || (opstr == "h.mv.call"));
         let rt_gc_p = (if rt_callee.is_none() { true } else { (!al_truthy(&(xa_be_x64_rt_nogc_p(rt_callee)))) });
         let nogc_call_p = if al_truthy(&(ext_raw_p)) {

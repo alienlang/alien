@@ -240,6 +240,7 @@
   (cond
     ((fx< (len rt-name) 6) nil)
     ((equal rt-name "rt_w1d_in_nursery") t)
+    ((xa-word-rt-nogc-p rt-name) t)
     ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
      (case (char-code-at rt-name 5)
        (98 (or (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_bytes_u32_at")
@@ -2103,12 +2104,13 @@
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
               (in-nurs-p (and rt-call-p (equal rt-callee "rt_w1d_in_nursery")
                               (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
-              (call-p (if in-nurs-p
-                        nil
-                        (if (fx= c0 99)
-                          (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
-                              (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-                          (equal opstr "h.mv.call"))))
+              (call-p
+                (cond
+                  (in-nurs-p nil)
+                  ((fx= c0 99)
+                   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
+                       (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw")))
+                  (t (equal opstr "h.mv.call"))))
               (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
               (rt-gc-p (if (null rt-callee) t (not (xa-be-x64-rt-nogc-p rt-callee))))
               (nogc-call-p
