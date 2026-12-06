@@ -180,7 +180,12 @@ func xaAirH2lF64SiteP(op any, args any) any {
 												return alOr(
 													alEqual(callee, "rt_b_f32_vec_ref"),
 													func() any {
-														return alOr(stringEqAt(callee, 0, "rt_b_f64"), func() any { return xaWordRtF64P(callee) })
+														return alOr(
+															stringEqAt(callee, 0, "rt_b_f64"),
+															func() any {
+																return alOr(alEqual(callee, "rt_b_bits_to_f64"), func() any { return xaWordRtF64P(callee) })
+															},
+														)
 													},
 												)
 											},
@@ -709,8 +714,9 @@ func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 	}
 }
 
-// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, `'f64-set`,
-// `'f64-push` (an inline float append) or `'bin`) that can read `f64-unbox-map` directly.
+// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
+// `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
+// `f64-unbox-map` directly.
 func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any) any {
 	if (alEqual(op, "h.f64.unbox") &&
 		(xaListLen(args) == 1) &&
@@ -748,6 +754,8 @@ func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any)
 			return alSym("f64-set")
 		} else if alTruthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0, alHead(dsts)))) {
 			return alSym("f64-push")
+		} else if alTruthy(xaAirH2lWordF2bP(cname, args, valtbl, nth(0, alHead(dsts)))) {
+			return alSym("sqrt")
 		} else if (((!(xaAirH2lF64BinLop(cname) == nil)) || (!(xaAirH2lF64CmpPred(cname) == nil))) &&
 			(xaListLen(args) == 3) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
@@ -818,6 +826,8 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 			} else if alTruthy(xaAirH2lF64vRedP(cname, args, nth(0, alHead(dsts)), valtbl)) {
 				return true
 			} else if alTruthy(xaAirH2lWordF64P(cname, args, valtbl)) {
+				return true
+			} else if alTruthy(xaAirH2lWordB2fP(cname, args, valtbl)) {
 				return true
 			} else {
 				return nil

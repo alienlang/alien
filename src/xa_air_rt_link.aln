@@ -335,7 +335,7 @@
                  ("bytes_aes128_ecb_block" 2)
                  ("bytes_aes128_gcm_seal" 4) ("bytes_aes128_gcm_open" 4)
                  ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
-                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2))
+                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1))
                m3)))
     m4))
 
