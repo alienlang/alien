@@ -6469,10 +6469,39 @@
     ((null (cdr runs)) (car runs))
     (t (xa-macho-sort-reloc-runs (xa-macho-merge-reloc-runs runs nil)))))
 
+;; Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order.
+(def xa-macho-relocs-desc-p (xs prev-k)
+  (cond
+    ((null xs) t)
+    ((fx> (car (car xs)) prev-k) nil)
+    (t (xa-macho-relocs-desc-p (cdr xs) (car (car xs))))))
+
+;; Take all leading relocation entries whose r_address equals k, preserving their original relative order.
+(def xa-macho-take-eq-relocs (xs k acc)
+  (if (and (not (null xs)) (fx= (car (car xs)) k))
+    (xa-macho-take-eq-relocs (cdr xs) k (cons (car xs) acc))
+    (cons (reverse acc) xs)))
+
+;; Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output).
+(def xa-macho-reloc-runs-loop (xs prev-k cur-run runs)
+  (if (null xs)
+    (reverse (if (null cur-run) runs (cons cur-run runs)))
+    (let* ((k (car (car xs)))
+           (gr (xa-macho-take-eq-relocs xs k nil))
+           (grp (car gr))
+           (rest (cdr gr)))
+      (cond
+        ((null cur-run) (xa-macho-reloc-runs-loop rest k grp runs))
+        ((fx> k prev-k) (xa-macho-reloc-runs-loop rest k (xa-append-fast grp cur-run) runs))
+        (t (xa-macho-reloc-runs-loop rest k grp (cons cur-run runs)))))))
+
 ;; Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
 ;; preserving ADDEND-before-target ordering at identical r_address.
 (def xa-macho-sort-relocs-desc (rels)
-  (xa-macho-sort-reloc-runs (xa-macho-wrap-runs rels nil)))
+  (cond
+    ((or (null rels) (null (cdr rels))) rels)
+    ((xa-macho-relocs-desc-p (cdr rels) (car (car rels))) rels)
+    (t (xa-macho-sort-reloc-runs (xa-macho-reloc-runs-loop rels 0 nil nil)))))
 
 ;; Merge two ascending integer lists, dropping duplicates.
 (def xa-macho-merge-ints-asc (a b acc)
@@ -242294,8 +242323,9 @@ zE U2 ^ !zE0 #AA
       (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-lbl-map) def-lbls nil))
     nil))
 
-;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
+;; Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
+;; so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
+(def xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
@@ -242366,15 +242396,26 @@ zE U2 ^ !zE0 #AA
          (watch (xa-obj-str-set-loop gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
          (_xcol (xa-obj-check-extern-collisions exts
-                  (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-obj-pair-key-set (cddr rt-split) (map))))))
-         (opts (list (cons 'lib-p lib-p)
+                  (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-obj-pair-key-set (cddr rt-split) (map)))))))
+    (list code-all data-all (cadr rt-split) gdefs (cddr rt-split))))
+
+;; Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
+(def xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
+  (let* ((opts (list (cons 'lib-p lib-p)
                      (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                      (cons 'minos (xa-obj-parse-ver minos))
                      (cons 'sdk (xa-obj-parse-ver sdk))
-                     (cons 'bss-lbls (cddr rt-split))))
-         (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil tgt-desc opts))
+                     (cons 'bss-lbls (nth 4 ir))))
+         (bundle (xa-be-a64-emit-obj-bundle (nth 0 ir) (nth 1 ir) (nth 2 ir) (nth 3 ir) nil tgt-desc opts))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td exts tgt-desc))))
-    (if apple-p
+    bundle))
+
+;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
+  (let ((bundle (xa-obj-a64-build-bundle
+                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
+                  lib-p lib-pfx minos sdk exts tgt-desc)))
+    (if (xa-tgt-apple-p tgt-desc)
       (xa-obj-macho-emit bundle)
       (xa-obj-elf-emit bundle))))
 
@@ -242496,20 +242537,11 @@ zE U2 ^ !zE0 #AA
   (xa-compile-air-obj-opts-stash forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2
     contracts tc-mode nursery-bytes nil))
 
-;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-(def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !try !jit)
-  (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
-         (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
-         (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
-                  (error (cat "Target error: " (cat (xa-tgt-name td) " requires --lib (iOS targets are library-only)")))
-                  t))
-         (has-hdr (and (stringp hdr-path) (fx> (len hdr-path) 0)))
+;; Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
+;; `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
+(def xa-obj-prep-lmod (forms td lib-p pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !fs !try !jit)
+  (let* ((has-hdr (and (stringp hdr-path) (fx> (len hdr-path) 0)))
          (has-mm (and (stringp modmap-path) (fx> (len modmap-path) 0)))
-         (_mchk (if (and has-mm (not has-hdr))
-                  (error "Target error: --emit-modulemap requires --emit-header <path>")
-                  t))
-         (pfx (if (stringp lib-pfx) lib-pfx ""))
          (mt-opts (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td t lib-p pfx minos sdk) (xa-be-a64-cli-lse-p)))
          (cmod0 (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash))
          (ffi (xa-cmod-ffi cmod0))
@@ -242532,16 +242564,41 @@ zE U2 ^ !zE0 #AA
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
          (cmod0p (xa-air-preintern-data-loop mod-data cmod0b))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod (xa-air-opt-compile-hmod-opts nil hmod nil))
-         (isa (xa-tgt-isa td))
-         (obj-bytes (cond
-                      ((equal isa "x86-64")
-                       (xa-obj-finish-x64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td nursery-bytes))
-                      ((equal isa "aarch64")
-                       (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td nursery-bytes))
-                      ((equal isa "wasm32")
-                       (xa-be-wasm-compile-mod cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td nursery-bytes))
-                      (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
+         (lmod (xa-air-opt-compile-hmod-opts nil hmod nil)))
+    (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
+
+;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes)
+  (let ((isa (xa-tgt-isa td)))
+    (cond
+      ((equal isa "x86-64")
+       (xa-obj-finish-x64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes))
+      ((equal isa "aarch64")
+       (xa-obj-finish-a64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+         lib-p pfx minos sdk (nth 5 prep) (nth 6 prep) td nursery-bytes))
+      ((equal isa "wasm32")
+       (xa-be-wasm-compile-mod (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes))
+      (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
+
+;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
+;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
+(def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !try !jit)
+  (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
+         (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
+         (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
+                  (error (cat "Target error: " (cat (xa-tgt-name td) " requires --lib (iOS targets are library-only)")))
+                  t))
+         (has-hdr (and (stringp hdr-path) (fx> (len hdr-path) 0)))
+         (has-mm (and (stringp modmap-path) (fx> (len modmap-path) 0)))
+         (_mchk (if (and has-mm (not has-hdr))
+                  (error "Target error: --emit-modulemap requires --emit-header <path>")
+                  t))
+         (pfx (if (stringp lib-pfx) lib-pfx ""))
+         (obj-bytes (xa-obj-finish-isa
+                      (xa-obj-prep-lmod forms td lib-p pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode allow-stash)
+                      td lib-p pfx minos sdk nursery-bytes)))
     (xa-obj-write-file out-obj-path obj-bytes)
     out-obj-path))
 
@@ -242646,7 +242703,6 @@ zE U2 ^ !zE0 #AA
                   ((and (stringp fpath) (fx> (len fpath) 0))
                    (list fpath))
                   (t (error "xa-compile-air-obj-cli: missing --file or --aln-manifest"))))
-         (forms (xa-obj-read-forms-loop paths nil))
          (td (xa-tgt-lookup (get opts "target")))
          (lib-p (not (null (get opts "lib"))))
          (lib-pfx (get opts "lib-prefix"))
@@ -242660,8 +242716,8 @@ zE U2 ^ !zE0 #AA
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
          (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") td)))
-    (xa-compile-air-obj-opts-stash forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode
-      nursery-bytes (not (null (get opts "eval-host"))))
+    (xa-compile-air-obj-opts-stash (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
+      caps shk o2 contracts tc-mode nursery-bytes (not (null (get opts "eval-host"))))
     (xa-dwarf-obj-cli-post opts out-obj)))
 
 ;;; ============================================================================
