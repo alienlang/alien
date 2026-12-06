@@ -108,6 +108,43 @@
       (chk (match (pqc/mldsa-spki-decode (cat spki (bytes-byte 0))) ((r/Err _) t) ((r/Ok _) nil)) (cat tag "SPKI trailing rejected"))
       (chk (err? (pqc/mldsa-spki-encode lvl (sub pk 1 (len pk)))) (cat tag "short public key rejected")))))
 
+;; Build a RFC 5958 version-1 OneAsymmetricKey from an inner privateKey CHOICE and raw tail fields.
+(def- v1-key ((lvl i64) (inner str) (tail str)) -> str
+  (der 48 (cat (der 2 (bytes-byte 1)) (pqc/mldsa-alg-id-der lvl) (der 4 inner) tail)))
+
+;; DER [1] publicKey BIT STRING (zero unused bits) wrapping a raw ML-DSA public key.
+(def- v1-pub ((pk str)) -> str
+  (der 129 (cat (bytes-byte 0) pk)))
+
+;; True when decoding der fails.
+(def- p8-rejects? ((d str)) -> bool
+  (match (pqc/mldsa-pkcs8-decode d) ((r/Err _) t) ((r/Ok _) nil)))
+
+;; RFC 5958 v1 tail: [1] publicKey bound to an expanded-only key, single [0] attributes, ordering.
+(def- test-pkcs8-v1 ((lvl i64) (fails (list str))) -> (list str)
+  (let* ((k (mkey lvl (fixture (fx+ lvl 1) 32)))
+         (other (mkey lvl (fixture (fx+ lvl 2) 32)))
+         (pk (pqc/mldsaprivkey-pk k))
+         (exp-inner (der 4 (pqc/mldsaprivkey-sk k)))
+         (seed-inner (der 128 (pqc/mldsaprivkey-seed k)))
+         (attrs (der 160 ""))
+         (rho-forged (cat (sub pk 0 32) (sub (pqc/mldsaprivkey-pk other) 32 (len pk))))
+         (tag (cat "ML-DSA-" (str lvl) " PKCS#8 v1: ")))
+    (->> fails
+      (chk (match (pqc/mldsa-pkcs8-decode (v1-key lvl exp-inner (v1-pub pk)))
+             ((r/Ok d) (equal (pqc/mldsaprivkey-pk d) pk))
+             ((r/Err _) nil)) (cat tag "expanded-only with matching publicKey accepted"))
+      (chk (p8-rejects? (v1-key lvl exp-inner (v1-pub (pqc/mldsaprivkey-pk other)))) (cat tag "expanded-only forged publicKey rejected"))
+      (chk (p8-rejects? (v1-key lvl exp-inner (v1-pub rho-forged))) (cat tag "expanded-only same-rho forged publicKey rejected"))
+      (chk (p8-rejects? (v1-key lvl seed-inner (v1-pub (pqc/mldsaprivkey-pk other)))) (cat tag "seed forged publicKey rejected"))
+      (chk (not (p8-rejects? (v1-key lvl exp-inner (cat attrs (v1-pub pk))))) (cat tag "single [0] attributes accepted"))
+      (chk (p8-rejects? (v1-key lvl exp-inner (cat attrs attrs))) (cat tag "duplicate [0] attributes rejected"))
+      (chk (p8-rejects? (v1-key lvl exp-inner (cat attrs attrs (v1-pub pk)))) (cat tag "duplicate [0] before publicKey rejected"))
+      (chk (p8-rejects? (v1-key lvl exp-inner (cat (v1-pub pk) attrs))) (cat tag "[0] after [1] rejected"))
+      (chk (p8-rejects? (der 48 (cat (der 2 (bytes-byte 0)) (pqc/mldsa-alg-id-der lvl) (der 4 exp-inner) (v1-pub pk))))
+           (cat tag "v0 with publicKey rejected"))
+      (chk (equal (pqc/mldsa-alg-id-der 50) "") (cat tag "invalid level AlgId is empty")))))
+
 ;; PKCS#8 seed / expanded / both encodings, round trips and seed-expanded mismatch rejection.
 (def- test-pkcs8 ((lvl i64) (fails (list str))) -> (list str)
   (let* ((k (mkey lvl (fixture (fx+ lvl 1) 32)))
@@ -364,7 +401,7 @@
   (let* ((f1 (test-algid-spki 87 "0609608648016503040313" 2614
                (test-algid-spki 65 "0609608648016503040312" 1974
                  (test-algid-spki 44 "0609608648016503040311" 1334 nil))))
-         (f2 (test-pkcs8 87 (test-pkcs8 65 (test-pkcs8 44 f1))))
+         (f2 (test-pkcs8-v1 87 (test-pkcs8-v1 65 (test-pkcs8-v1 44 (test-pkcs8 87 (test-pkcs8 65 (test-pkcs8 44 f1)))))))
          (f3 (test-mixed-chain (test-cert-chain 87 (test-cert-chain 65 (test-cert-chain 44 f2)))))
          (ed (ssh-ed-key (fixture 31 32)))
          (ec (ssh-p256-key (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))))
