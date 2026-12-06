@@ -2928,6 +2928,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/datalog/run.aln",
 		"bench/geom3d/alien_arm.aln",
 		"bench/geom3d/run.aln",
+		"bench/cheb/alien_arm.aln",
+		"bench/cheb/run.aln",
 	}
 }
 
@@ -3070,6 +3072,9 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_stats_test.aln",
 		"tests/exp_stats_numeric_review_test.aln",
 		"tests/exp_trees_test.aln",
+		"tests/exp_cheb_test.aln",
+		"tests/exp_cheb_edge_test.aln",
+		"tests/exp_cheb_review_test.aln",
 		"tests/exp_combopt_test.aln",
 		"tests/exp_combopt_edge_test.aln",
 		"tests/exp_combopt_milp_review_test.aln",
@@ -3807,6 +3812,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-flatbuffers-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"flatbuffers"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-cheb-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cheb"}),
 			envS,
 			wd,
 			nil,
