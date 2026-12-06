@@ -200,10 +200,21 @@
     (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
       (if (null cid) nil (w7-views-loop (st/db-snap-all-rows snap cid) nil))))
 
-  ;; Extract the column-list prefix before TAB in a matview catalog spec ("cols_csv TAB query_sql").
+  ;; True when s[i..n) consists solely of ASCII decimal digits.
+  (def- mv-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (mv-digits-p s (fx+ i 1) n)))))
+
+  ;; Extract the length-prefixed column-list from a matview catalog spec ("<len>:<qcols>:<query_sql>").
   (def- matview-cols-sql ((spc str)) -> str
-    (let ((tpos (bytes-find-byte spc 0 9)))
-      (if (fx< tpos 0) "*" (sub spc 0 tpos))))
+    (let ((c1 (bytes-find-byte spc 0 58)))
+      (if (fx<= c1 0) "*"
+        (let ((ls (sub spc 0 c1)))
+          (if (not (mv-digits-p ls 0 (len ls))) "*"
+            (let ((v (int ls)))
+              (if (and (fixnump v) (fx>= v 0) (fx<= (fx+ (fx+ c1 1) v) (len spc)))
+                (sub spc (fx+ c1 1) (fx+ (fx+ c1 1) v))
+                "*")))))))
 
   ;; Fold "view" and "matview" rows in __aliendb_w7_catalog into (name . select-sql) pairs.
   (def- w7-views-loop ((rows (list dbt/DbRow)) (acc (list (pair str str)))) -> (list (pair str str))
