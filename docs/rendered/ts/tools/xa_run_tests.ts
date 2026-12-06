@@ -1525,7 +1525,7 @@ export function xrtFilterHave(names: XrtStrList, have: XrtStrSet, wantPresent: b
 /** @caps !fs-ro */
 export function xrtStage0MapCheck(repoRoot: string): XrtCmdRes {
   const vmPath = sh.pathJoin(repoRoot, "tools/bootstrap/stage0_vm.c");
-  const stPath = sh.pathJoin(repoRoot, "tools/xa_self_test.aln");
+  const stPath = sh.pathJoin(repoRoot, "tools/self_test/xa_st_core.aln");
   if ((!al_truthy(sh.fileP(vmPath)))) {
     return [1n, "", ("missing " + vmPath + "\n")];
   } else if ((!al_truthy(sh.fileP(stPath)))) {
@@ -1681,6 +1681,16 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_ra_alloc.aln",
     "src/xa_air_ra_emit.aln",
     "src/xa_be_x64.aln",
+    "src/xa_be_x64_isel_a.aln",
+    "src/xa_be_x64_isel_b.aln",
+    "src/xa_be_x64_term.aln",
+    "src/xa_be_x64_peep.aln",
+    "src/xa_be_x64_opts_a.aln",
+    "src/xa_be_x64_opts_b.aln",
+    "src/xa_be_x64_api.aln",
+    "src/xa_be_x64_selftest_a.aln",
+    "src/xa_be_x64_selftest_b.aln",
+    "src/xa_be_x64_leaf.aln",
     "src/xa_be_a64.aln",
     "src/xa_be_a64_asm_a.aln",
     "src/xa_be_a64_asm_b.aln",

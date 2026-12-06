@@ -1490,7 +1490,7 @@ xrt_filter_have(Names, Have, WantPresent, Acc) ->
 % -spec xrt_stage0_map_check(string()) -> xrt_cmd_res().
 xrt_stage0_map_check(RepoRoot) ->
     VmPath = exp_sh:path_join(RepoRoot, "tools/bootstrap/stage0_vm.c"),
-    StPath = exp_sh:path_join(RepoRoot, "tools/xa_self_test.aln"),
+    StPath = exp_sh:path_join(RepoRoot, "tools/self_test/xa_st_core.aln"),
     case (not al_truthy(exp_sh:file_p(VmPath))) of
         true -> al_vec([1, "", ("missing " ++ VmPath ++ "\n")]);
         false -> case (not al_truthy(exp_sh:file_p(StPath))) of
@@ -1643,6 +1643,16 @@ xrt_compiler_modules() ->
         "src/xa_air_ra_alloc.aln",
         "src/xa_air_ra_emit.aln",
         "src/xa_be_x64.aln",
+        "src/xa_be_x64_isel_a.aln",
+        "src/xa_be_x64_isel_b.aln",
+        "src/xa_be_x64_term.aln",
+        "src/xa_be_x64_peep.aln",
+        "src/xa_be_x64_opts_a.aln",
+        "src/xa_be_x64_opts_b.aln",
+        "src/xa_be_x64_api.aln",
+        "src/xa_be_x64_selftest_a.aln",
+        "src/xa_be_x64_selftest_b.aln",
+        "src/xa_be_x64_leaf.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_a64_asm_a.aln",
         "src/xa_be_a64_asm_b.aln",
