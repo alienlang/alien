@@ -540,7 +540,7 @@
   (def- utf8-ok? ((s str)) -> bool (scan/valid-utf8-p s))
 
   ;; ---------------------------------------------------------------------------
-  ;; IEEE-754 binary16/binary32/binary64 conversion (exact, no bit-cast primitive needed)
+  ;; IEEE-754 binary16/binary32/binary64 conversion
   ;; ---------------------------------------------------------------------------
 
   ;; Positive infinity.
@@ -585,36 +585,11 @@
                 ((fx= e 255) (if (fx= m 0) (pos-inf) (nan-val)))
                 (t (f64* (f64 (fx+ m 8388608)) (pow2 (fx- e 150))))))))
 
-  ;; Exact value of binary64 bits hi:lo; every NaN payload decodes to NaN.
-  (def- double-val ((hi i64) (lo i64)) -> f64
-    (let ((e (fxand (fxshr hi 20) 2047))
-          (m (fxor (fxshl (fxand hi 1048575) 32) lo)))
-      (signed (fx= (fxand hi 2147483648) 2147483648)
-              (cond
-                ((fx= e 0) (f64* (f64 m) (pow2 -1074)))
-                ((fx= e 2047) (if (fx= m 0) (pos-inf) (nan-val)))
-                (t (f64* (f64 (fx+ m 4503599627370496)) (pow2 (fx- e 1075))))))))
-
-  ;; Divides by successive powers of two, avoiding large steps for ordinary exponents.
-  (def- red-down ((a f64) (s i64) (ps f64) (limit i64)) -> (values f64 i64)
-    (bind ((m f64) (e i64)) (if (fx< s limit) (red-down a (fx+ s s) (f64* ps ps) limit) (values a 0))
-      (if (f64< m ps) (values m e) (values (f64/ m ps) (fx+ e s)))))
-
-  ;; Multiplies by exact powers of two while the normalized result stays below 2.
-  (def- red-up ((a f64) (s i64) (ps f64) (limit i64)) -> (values f64 i64)
-    (bind ((m f64) (e i64)) (if (fx< s limit) (red-up a (fx+ s s) (f64* ps ps) limit) (values a 0))
-      (let ((b (f64* m ps)))
-        (if (f64< b 2.0) (values b (fx- e s)) (values m e)))))
-
-  ;; Exact frexp for finite a > 0. Exponents in -15..15 need at most the 8, 4, 2, 1 steps.
-  (def- frexp2 ((a f64)) -> (values f64 i64)
-    (cond
-      ((not (f64< a 1.0)) (red-down a 1 2.0 (if (f64< a 65536.0) 8 512)))
-      ((not (f64< a 0.000030517578125)) (red-up a 1 2.0 8))
-      ((f64< a 1.0e-300)
-       (bind ((m f64) (e i64)) (red-up (f64* a 18446744073709551616.0) 1 2.0 512)
-         (values m (fx- e 64))))
-      (t (red-up a 1 2.0 512))))
+  ;; Loads an already-bounded binary64 in one operation. CBOR keeps NaN payloads separately for key equivalence.
+  (def- double-val ((s str) (i i64) (hi i64) (lo i64)) -> f64
+    (if (and (fx= (fxand hi 2146435072) 2146435072) (fx> (fxor (fxand hi 1048575) lo) 0))
+      (signed (fx>= hi 2147483648) (nan-val))
+      (bytes-f64be-at s i)))
 
   ;; True when the low k bits of m are zero.
   (def- low-zero? ((m i64) (k i64)) -> bool
@@ -639,18 +614,18 @@
        (let ((k (fxshr m (fx- -1022 e))))
          (values 27 (fxor (fxshl sg 31) (fxshr k 32)) (fxand k (m32)))))))
 
-  ;; Shortest lossless encoding of x as (values ai hi lo) (see canon-bits); +-0.0 and +-Infinity are binary16
-  ;; and every NaN becomes the canonical quiet NaN 0xf97e00.
+  ;; Shortest lossless encoding of x as (values ai hi lo), with signed zero and canonical quiet NaN.
   (def- float-canon ((x f64)) -> (values i64 i64 i64)
-    (cond
-      ((not (f64= x x)) (values 25 0 32256))
-      ((f64= x 0.0) (values 25 0 (if (f64< (f64/ 1.0 x) 0.0) 32768 0)))
-      ((f64> x 1.7976931348623157e308) (values 25 0 31744))
-      ((f64< x -1.7976931348623157e308) (values 25 0 64512))
-      (t
-       (let ((neg (f64< x 0.0)))
-         (bind ((m f64) (e i64)) (frexp2 (if neg (f64* x -1.0) x))
-           (canon-bits (if neg 1 0) e (f64->int (f64* m 4503599627370496.0))))))))
+    (let* ((bits (bytes-u64 (f64->bits x)))
+           (hi (bytes-u32-at bits 4)) (lo (bytes-u32-at bits 0))
+           (sg (fxshr hi 31)) (e (fxand (fxshr hi 20) 2047))
+           (m (fxor (fxshl (fxand hi 1048575) 32) lo)))
+      (cond
+        ((fx= e 2047)
+         (values 25 0 (if (fx= m 0) (fxor (fxshl sg 15) 31744) 32256)))
+        ((fx= e 0)
+         (if (fx= m 0) (values 25 0 (fxshl sg 15)) (values 27 hi lo)))
+        (t (canon-bits sg (fx- e 1023) (fx+ m 4503599627370496))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical order (bytewise order of deterministic encodings, computed structurally)
@@ -1005,11 +980,11 @@
 
   ;; Writes a bounded unsigned halfword in network byte order.
   (def- put16 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+    (strbuf-push-u16! sb (fxor (fxshl (fxand v 255) 8) (fxand (fxshr v 8) 255))))
 
   ;; Writes the low 32 bits without materializing a header fragment.
   (def- put32 ((sb !strbuf) (v i64)) -> !strbuf
-    (put16 (put16 sb (fxshr v 16)) v))
+    (strbuf-push-u32! sb (swap32 v)))
 
   ;; Emits a shortest-form head directly into the bounded output buffer.
   (def- wire-head ((mt i64) (hi i64) (lo i64) (sb !strbuf)) -> !strbuf
@@ -1148,12 +1123,10 @@
   (struct Dctx (s str) (n i64) (det bool) (dups bool) (indef bool) (max-depth i64) (max-items i64))
 
   ;; Big-endian unsigned 16-bit value at offset i.
-  (def- be16 ((s str) (i i64)) -> i64
-    (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+  (def- be16 ((s str) (i i64)) -> i64 (bytes-u16be-at s i))
 
   ;; Big-endian unsigned 32-bit value at offset i.
-  (def- be32 ((s str) (i i64)) -> i64
-    (swap32 (bytes-u32-at s i)))
+  (def- be32 ((s str) (i i64)) -> i64 (bytes-u32be-at s i))
 
   ;; Fails unless k bytes remain after offset i.
   (def- need ((cx Dctx) (i i64) (k i64)) -> bool
@@ -1224,7 +1197,7 @@
          (let* ((_ok (need cx i 9))
                 (hi (be32 s (fx+ i 1)))
                 (lo (be32 s (fx+ i 5))))
-           (decode-float cx (double-val hi lo) 27 hi lo (fx+ i 9) k))))))
+           (decode-float cx (double-val s (fx+ i 1) hi lo) 27 hi lo (fx+ i 9) k))))))
 
   ;; Left-aligns a NaN significand to the binary64 mantissa width for Section 5.6.1 equivalence.
   (def- nan-fraction ((x f64) (ai i64) (hi i64) (lo i64)) -> i64

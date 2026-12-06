@@ -84,17 +84,21 @@
     (if (mapp slots) (map-keys slots) (small-keys slots nil)))
 
   ;; Inserts a small-table entry in order without allocating a duplicate key/value pair.
-  (def- (insert-slot a) ((item (pair i64 a)) (xs (list (pair i64 a)))) -> (list (pair i64 a))
-    (if (or (null xs) (fx< (car item) (car (car xs)))) (cons item xs)
-      (cons (car xs) (insert-slot item (cdr xs)))))
+  (def- (insert-slot a) ((item (pair i64 a)) (num i64) (xs (list (pair i64 a)))) -> (list (pair i64 a))
+    (if (or (null xs) (fx< num (car (car xs)))) (cons item xs)
+      (cons (car xs) (insert-slot item num (cdr xs)))))
 
-  ;; Resolves sorted small entries without looking them up again during sizing and emission.
-  (def- (small-steps a) ((xs (list (pair i64 a))) (out (list (pair i64 a)))) -> (list (pair i64 a))
-    (if (null xs) out (small-steps (cdr xs) (insert-slot (car xs) out))))
+  ;; Reverses descending runs in one pass, retaining the minimum without traversing the new spine.
+  (def- (small-steps a) ((xs (list (pair i64 a))) (out (list (pair i64 a))) (min-num i64)) -> (list (pair i64 a))
+    (if (null xs) out
+      (let* ((e (car xs)) (n (car e)))
+        (if (fx< n min-num)
+          (small-steps (cdr xs) (cons e out) n)
+          (small-steps (cdr xs) (insert-slot e n out) min-num)))))
 
   ;; Large messages still use bounded existing HAMT key traversal, with no extra pair list.
   (def (slot-steps a) ((slots (SlotTable a))) -> (list (or i64 (pair i64 a)))
-    (if (mapp slots) (map-keys slots) (small-steps slots nil)))
+    (if (mapp slots) (map-keys slots) (small-steps slots nil 1152921504606846975)))
 
   ;; Index only a dense low prefix. Sparse declarations and high numbers retain map lookup.
   (def- dense-limit ((nums (list i64)) (seen i64) (last i64)) -> i64
@@ -117,23 +121,17 @@
 
   ;; IEEE-754 binary64 limbs, canonicalizing all NaNs and keeping signed zero.
   (def f64-limbs ((x f64)) -> (values i64 i64)
-    (cond
-      ((not (f64= x x)) (values 2146959360 0))
-      ((f64= x 0.0) (values (if (f64< (f64/ 1.0 x) 0.0) 2147483648 0) 0))
-      (t (let* ((neg (f64< x 0.0)) (a (if neg (f64* x -1.0) x)) (sb (if neg 2147483648 0)))
-           (if (f64= a (f-inf)) (values (fxor sb 2146435072) 0)
-             (bind ((e i64) (m i64)) (f64-decompose a)
-               (values (fxor sb (fxor (fxshl e 20) (fxshr m 32))) (fxand m 4294967295))))))))
+    (if (not (f64= x x)) (values 2146959360 0)
+      (let ((bits (bytes-u64 (f64->bits x))))
+        (values (bytes-u32-at bits 4) (bytes-u32-at bits 0)))))
 
-  ;; Restores a binary64 value without sending its unsigned bit pattern through a BigInt.
+  ;; Restores binary64 directly, with the same signed quiet NaN as the scalar conversion.
   (def limbs-f64 ((hi i64) (lo i64)) -> f64
-    (let* ((e (fxand (fxshr hi 20) 2047)) (m (fxor (fxshl (fxand hi 1048575) 32) lo))
-           (mag (cond
-                  ((fx= e 2047) (if (fx= m 0) (f-inf) (f64- (f-inf) (f-inf))))
-                  ((fx= e 0) (scale-down (f64 m) 1074))
-                  ((fx>= e 1075) (scale-up (f64 (fxor m 4503599627370496)) (fx- e 1075)))
-                  (t (scale-down (f64 (fxor m 4503599627370496)) (fx- 1075 e))))))
-      (if (fx>= hi 2147483648) (f64* mag -1.0) mag)))
+    (let* ((e (fxand (fxshr hi 20) 2047)) (m (fxor (fxand hi 1048575) lo)))
+      (if (and (fx= e 2047) (fx> m 0))
+        (let ((nan (f64- (f-inf) (f-inf))))
+          (if (fx>= hi 2147483648) (f64* nan -1.0) nan))
+        (bits->f64 (+ (* (fxand hi 4294967295) 4294967296) (fxand lo 4294967295))))))
 
   ;; Formats an already split binary64 as shortest round-trip text, including non-finite values.
   (def double-text-limbs ((hi i64) (lo i64)) -> str
