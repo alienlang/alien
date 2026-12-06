@@ -190,11 +190,14 @@
         (covariance xs ys (fx+ i 1) size ax ay (f64+ vx (f64* dx (f64- x ax)))
           (f64+ vy (f64* dy (f64- y ay))) (f64+ xy (f64* dx (f64- y ay)))))))
 
-  ;; Returns Pearson's r; rejects zero variance and incompatible samples.
+  ;; Returns Pearson's r; rejects zero variance and incompatible samples. Each sample is first rescaled by an
+  ;; exact power of two, so r stays defined for finite data whose squared deviations would leave the f64 range.
   (def pearson ((xs f64-vec) (ys f64-vec)) -> (res/Result f64 str)
     (let ((size (f64-vec-len xs)))
       (if (and (fx>= size 2) (fx= size (f64-vec-len ys)))
-        (n/finite-result (covariance xs ys 1 size (f64-vec-ref xs 0) (f64-vec-ref ys 0) 0.0 0.0 0.0))
+        (let* ((sx (n/unit-scale (n/max-abs xs))) (sy (n/unit-scale (n/max-abs ys)))
+               (x (if (f64= sx 1.0) xs (f64-vec-scale xs sx))) (y (if (f64= sy 1.0) ys (f64-vec-scale ys sy))))
+          (n/finite-result (covariance x y 1 size (f64-vec-ref x 0) (f64-vec-ref y 0) 0.0 0.0 0.0)))
         (res/Err "pearson: need equally sized samples of length at least two"))))
 
   (type Ranked (pair f64 i64))
