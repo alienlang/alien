@@ -93,6 +93,9 @@ IR_VERIFY_MODULES := $(addprefix tools/ir_verify/xa_irv_,core.aln dataflow.aln e
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
 CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
+# self-test source shards, in concatenation order: core/helpers, phase 0 scaffolding, phases 1-8,
+# phases 9-13, phases 14-15, phases 16-17, phases 18+, then the tools/xa_self_test.aln CLI driver.
+SELF_TEST_MODULES := $(addprefix tools/self_test/xa_st_,core.aln phase0.aln phases1_8.aln phases9_13.aln phases14_15.aln phases16_17.aln phases18plus.aln) tools/xa_self_test.aln
 
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
@@ -511,7 +514,19 @@ build/xa_opt_all.aln: $(OPT_MODULES) Makefile | build
 build/alien-opt: build/xa_opt_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
+build/xa_self_test_all.aln: $(SELF_TEST_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_self_test_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(SELF_TEST_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-test: build/xa_self_test_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/xa_lean_all.aln: $(LEAN_MODULES) Makefile | build
