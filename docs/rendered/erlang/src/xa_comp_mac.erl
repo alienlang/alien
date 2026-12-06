@@ -1427,11 +1427,14 @@ xa_builtin_info_m(Name) ->
                                                         true -> [1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"];
                                                         false -> case (Name =:= "map-merge") of
                                                             true -> [2, "rt_b_map_merge", "rt_clo_map_merge"];
-                                                            false -> case (Name =:= "monitor") of
-                                                                true -> [1, "rt_b_monitor", "rt_clo_monitor"];
-                                                                false -> case (Name =:= "mmap-file") of
-                                                                    true -> [1, "rt_b_mmap_file", "rt_clo_mmap_file"];
-                                                                    false -> nil
+                                                            false -> case (Name =:= "map-fold") of
+                                                                true -> [3, "rt_b_map_fold", "rt_clo_map_fold"];
+                                                                false -> case (Name =:= "monitor") of
+                                                                    true -> [1, "rt_b_monitor", "rt_clo_monitor"];
+                                                                    false -> case (Name =:= "mmap-file") of
+                                                                        true -> [1, "rt_b_mmap_file", "rt_clo_mmap_file"];
+                                                                        false -> nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1824,7 +1827,10 @@ xa_builtin_info_i(Name) ->
                                                 true -> [2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"];
                                                 false -> case (Name =:= "i64-vec-hash-sum") of
                                                     true -> [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"];
-                                                    false -> xa_builtin_info_i32(Name)
+                                                    false -> case (Name =:= "i64-vec-ntt") of
+                                                        true -> [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
+                                                        false -> xa_builtin_info_i32(Name)
+                                                    end
                                                 end
                                             end
                                         end
@@ -4267,7 +4273,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                             ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
                                             ((Argc =:= 3) andalso
                                                 al_truthy(xa_str_in(Hname, ["i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"]))) orelse
-                                            ((Argc =:= 4) andalso (Hname =:= "i32-vec-hist"))) of
+                                            ((Argc =:= 4) andalso al_truthy(xa_str_in(Hname, ["i32-vec-hist", "i64-vec-ntt"])))) of
                                             true -> "i64-vec";
                                             false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
                                                 ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add"]))) orelse

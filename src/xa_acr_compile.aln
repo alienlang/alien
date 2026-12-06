@@ -354,7 +354,8 @@
   (if (and (equal caps-str "all") (null contracts) (null dbg))
     (xa-acr-front forms o2-p preempt-p jit-msg)
     (let* ((cmod00 (xa-air-prep-cmod-opts forms caps-str t nil t o2-p contracts nil t))
-           (cmod0 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
+           (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
+           (cmod0 (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
            (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
            (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
            (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)))
@@ -410,7 +411,7 @@
          (rt-fn-lbl-map (nth 3 raw))
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))
          (tramp (xa-acr-c-gc-run-gate-x64 (xa-air-m4b-trampoline-ir-opts cli-main-p) nil nil))
-         (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new 176 nil)))
+         (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
          (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
          (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) bclo-tbl
@@ -1145,7 +1146,7 @@
          (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
                   (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (s1 (xa-air-m4b-stage1-user-mt forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil)))
+         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil) preempt-p))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 235 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 237 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_align32_pad/1, xa_align32_op_pad/2, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_fence_raw/2, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_ror64_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_tzcnt_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_has_align32_p/1, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
+-export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_align32_pad/1, xa_align32_op_pad/2, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_fence_raw/2, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_ror64_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_tzcnt_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_code_off/0, xa_elf_air_jit_code_off/0, xa_elf_hdr_pad/2, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_has_align32_p/1, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
 
 %% Verifies a signed 32-bit relocation fits in `i32`, formatting the label name only on overflow to keep the hot path allocation-free.
 % local
@@ -178,7 +178,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> al_wrap((4 + Tl_3));
             false -> al_wrap((3 + Tl_3))
         end;
-        AlCase_23 when AlCase_23 =:= 152; AlCase_23 =:= 153; AlCase_23 =:= 154; AlCase_23 =:= 158; AlCase_23 =:= 159; AlCase_23 =:= 160; AlCase_23 =:= 179; AlCase_23 =:= 181 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_23 when AlCase_23 =:= 152; AlCase_23 =:= 153; AlCase_23 =:= 154; AlCase_23 =:= 158; AlCase_23 =:= 159; AlCase_23 =:= 160; AlCase_23 =:= 179; AlCase_23 =:= 181; AlCase_23 =:= 184; AlCase_23 =:= 185; AlCase_23 =:= 192; AlCase_23 =:= 193; AlCase_23 =:= 194; AlCase_23 =:= 195 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
         end;
@@ -617,8 +617,12 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
         178 -> xa_enc_gsbase_raw(3, al_nth(1, Ins), Acc);
         180 -> xa_enc_movdqu_xrip_raw(al_nth(1, Ins), al_nth(2, Ins), Vaddr, Lbls, Acc);
         181 -> xa_enc_xx_raw(102, 100, al_nth(1, Ins), al_nth(2, Ins), Acc);
-        184 -> error("xa-enc-inst-raw: op 184 is reserved/unsupported");
-        185 -> error("xa-enc-inst-raw: op 185 is reserved/unsupported");
+        184 -> xa_enc_xx_raw(242, 93, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        185 -> xa_enc_xx_raw(242, 95, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        192 -> xa_enc_xx_raw(102, 212, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        193 -> xa_enc_xx_raw(102, 251, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        194 -> xa_enc_xx_raw(102, 92, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        195 -> xa_enc_xx_raw(102, 219, al_nth(1, Ins), al_nth(2, Ins), Acc);
         186 -> xa_enc_fence_raw(al_nth(1, Ins), Acc);
         187 -> xa_enc_idxop_disp_raw(
             1,
@@ -1571,9 +1575,22 @@ xa_push_elf_ehdr_phnum_raw(Entry, Phnum, Acc) ->
 xa_push_elf_ehdr_raw(Entry, Acc) ->
     xa_push_elf_ehdr_phnum_raw(Entry, 2, Acc).
 
-%% First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+%% First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0).
+xa_elf_code_off() ->
+    192.
+
+%% First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
+%% padded to a 32-byte boundary (288B = 0x120).
 xa_elf_air_jit_code_off() ->
-    272.
+    288.
+
+%% Validate that `code-off` is 32-byte aligned and >= `hdr-bytes`, returning the zero-pad byte count.
+xa_elf_hdr_pad(CodeOff, HdrBytes) ->
+    Pad = (CodeOff - HdrBytes),
+    case ((not ((CodeOff band 31) =:= 0)) orelse (Pad < 0)) of
+        true -> error(("ELF code-off not 32-byte aligned or < headers: " ++ al_str(CodeOff)));
+        false -> Pad
+    end.
 
 %% Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
 %% (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
@@ -1833,7 +1850,7 @@ xa_relax_code_chunk(Insts, Startpos, Vbase, Seedtbl) ->
 %% Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000.
 xa_emit_elf_core(Codeinsts, Datainsts, Bsssize) ->
     Vbase = 4194304,
-    Codeoff = 176,
+    Codeoff = xa_elf_code_off(),
     Rel = xa_relax_code_chunk(Codeinsts, Codeoff, Vbase, nil),
     Codeend = al_car(Rel),
     Tbl1 = al_nth(1, Rel),
@@ -1852,7 +1869,8 @@ xa_emit_elf_core(Codeinsts, Datainsts, Bsssize) ->
     R0 = xa_push_elf_ehdr_raw(Entry, nil),
     R1 = xa_push_elf_phdr_raw(5, 0, Vbase, Codeend, Codeend, R0),
     R2 = xa_push_elf_phdr_raw(6, Dataoff, Datavaddr, Datasz, Dmemsz, R1),
-    R3 = xa_pass2_raw_loop(Rcode, Codeoff, Vbase, Tbl3, R2),
+    R2p = xa_push_zeros_raw(xa_elf_hdr_pad(Codeoff, 176), R2),
+    R3 = xa_pass2_raw_loop(Rcode, Codeoff, Vbase, Tbl3, R2p),
     Padlen = (Dataoff - Codeend),
     R4 = xa_push_zeros_raw(Padlen, R3),
     R5 = xa_pass2_raw_loop(Dnorm, 0, Datavaddr, Tbl3, R4),
@@ -3485,10 +3503,22 @@ xa_stream_finish_elf_parts(Sst, Rtdata, Udata, Bsssize, NoteDesc) ->
     ),
     H1 = xa_push_elf_phdr_raw(5, 0, Vbase, Codeend, Codeend, H0),
     H2 = xa_push_elf_phdr_raw(6, Dataoff, Datavaddr, Datasz, Dmemsz, H1),
-    H3 = case al_truthy(NoteP) of
-        true -> xa_push_air_jit_note_raw(Vbase, NoteDesc, H2);
-        false -> H2
-    end,
+    H3 = xa_push_zeros_raw(
+        xa_elf_hdr_pad(
+            case al_truthy(NoteP) of
+                true -> xa_elf_air_jit_code_off();
+                false -> xa_elf_code_off()
+            end,
+            case al_truthy(NoteP) of
+                true -> 272;
+                false -> 176
+            end
+        ),
+        case al_truthy(NoteP) of
+            true -> xa_push_air_jit_note_raw(Vbase, NoteDesc, H2);
+            false -> H2
+        end
+    ),
     Chunks = xa_rev_prepend(H3, Bodychunks),
     Totbytes = (Dataoff + Datasz),
     al_vec([al_cons(Totbytes, Chunks), Tbl3, Codeend, Dataoff, Datasz, Dmemsz, NoteP]).

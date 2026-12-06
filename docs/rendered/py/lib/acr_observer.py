@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 113 fns, 15 structs | 60 effectful]
+# [Alien pure view (python) | 112 fns, 15 structs | 60 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -146,9 +146,6 @@ class AcrObserver__ObsInternals:
     sup_dead_queue_len: int
     monitored_count: int
 
-# Opaque HTTP server handle map returned by lib/acr_http.aln.
-type AcrObserver__HttpSrvHandle = dict[str, int | AcrObserver__ObsTargetPid]
-
 # Running observer instance handle returned by observer-start / observer-start-opts. router is the
 # stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
 @dataclass(frozen=True)
@@ -156,7 +153,7 @@ class AcrObserver__Observer:
     router: Pid[AcrObserver__ObsCmd]
     http_port: int
     ws_port: int
-    http_srv: AcrObserver__HttpSrvHandle
+    http_srv: http.Httpserverhandle
     ws_srv: ws.Wsserver | None
     opts: AcrObserver__ObsOpts
     kill_token: str
@@ -2087,30 +2084,30 @@ def acr_observer__render_dashboard_html(opts: AcrObserver__ObsOpts, ws_port: int
         ]
     )
 
-# Build an HTTP response map with standard security headers and JSON content-type.
+# Build an HTTP response record with standard security headers and JSON content-type.
 # local
-def acr_observer__http_json_resp[W](status: int, body: str) -> dict[str, W]:
+def acr_observer__http_json_resp(status: int, body: str) -> http.Httpresp:
     return http.acr_http_response(
         status,
         {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"},
         body
     )
 
-# Build an HTML HTTP response map with XSS-safe headers.
+# Build an HTML HTTP response record with XSS-safe headers.
 # local
-def acr_observer__http_html_resp[W](status: int, body: str) -> dict[str, W]:
+def acr_observer__http_html_resp(status: int, body: str) -> http.Httpresp:
     return http.acr_http_response(
         status,
         {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"},
         body
     )
 
-# Extract string field k from an HTTP request map with "" fallback.
+# Extract lowercase HTTP header hname from request record req, returning "" if absent.
 # local
-def acr_observer__req_str[V](req0: dict[str, V], k: str) -> str:
-    req = (sym("req") if al_num_eq(0, 1) else req0)
-    if (k in req):
-        val = req.get(k)
+def acr_observer__req_header(req: http.Httpreq, hname: str) -> str:
+    hdrs = req.get(sym(":headers"))
+    if (hname in hdrs):
+        val = hdrs.get(hname)
         if stringp(val):
             return val
         else:
@@ -2118,37 +2115,15 @@ def acr_observer__req_str[V](req0: dict[str, V], k: str) -> str:
     else:
         return ""
 
-# Extract lowercase HTTP header hname from request map req0, returning "" if absent.
+# Report whether request record req carries header hname at all, so an empty value is told apart from absence.
 # local
-def acr_observer__req_header[V](req0: dict[str, V], hname: str) -> str:
-    req = (sym("req") if al_num_eq(0, 1) else req0)
-    if (sym(":headers") in req):
-        hdrs = req.get(sym(":headers"))
-        if (mapp(hdrs) and (hname in hdrs)):
-            val = hdrs.get(hname)
-            if stringp(val):
-                return val
-            else:
-                return ""
-        else:
-            return ""
-    else:
-        return ""
-
-# Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
-# local
-def acr_observer__req_has_header[V](req0: dict[str, V], hname: str) -> bool:
-    req = (sym("req") if al_num_eq(0, 1) else req0)
-    return (
-        (lambda hdrs: (mapp(hdrs) and al_bool((hname in hdrs))))(req.get(sym(":headers")))
-        if (sym(":headers") in req)
-        else None
-    )
+def acr_observer__req_has_header(req: http.Httpreq, hname: str) -> bool:
+    return al_bool((hname in req.get(sym(":headers"))))
 
 # Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
 # local
 # !caps: (!actors !try)
-def acr_observer__http_json_rpc_resp[W](engine: Pid[AcrObserver__ObsCmd], ref: int, cmd: AcrObserver__ObsCmd) -> dict[str, W]:
+def acr_observer__http_json_rpc_resp(engine: Pid[AcrObserver__ObsCmd], ref: int, cmd: AcrObserver__ObsCmd) -> http.Httpresp:
     body = acr_observer__rpc_json_opt(engine, ref, cmd, 1500)
     if (body is None):
         return acr_observer__http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
@@ -2158,7 +2133,7 @@ def acr_observer__http_json_rpc_resp[W](engine: Pid[AcrObserver__ObsCmd], ref: i
 # Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_http_kill[W](engine: Pid[AcrObserver__ObsCmd], opts: AcrObserver__ObsOpts, kill_token: str, query: str, origin: str, req_tok: str) -> dict[str, W]:
+def acr_observer__handle_http_kill(engine: Pid[AcrObserver__ObsCmd], opts: AcrObserver__ObsOpts, kill_token: str, query: str, origin: str, req_tok: str) -> http.Httpresp:
     if (not al_truthy(acr_observer__obsopts_allow_kill(opts))):
         return acr_observer__http_json_resp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}")
     elif (not al_truthy(origin_loopback_syntax_p(origin))):
@@ -2196,10 +2171,10 @@ def acr_observer__handle_http_kill[W](engine: Pid[AcrObserver__ObsCmd], opts: Ac
 # A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__obs_http_dispatch[V, W](engine: Pid[AcrObserver__ObsCmd], opts: AcrObserver__ObsOpts, kill_token: str, html_body: str, req: dict[str, V]) -> dict[str, W]:
-    method = acr_observer__req_str(req, sym(":method"))
-    path = acr_observer__req_str(req, sym(":path"))
-    query = acr_observer__req_str(req, sym(":query"))
+def acr_observer__obs_http_dispatch(engine: Pid[AcrObserver__ObsCmd], opts: AcrObserver__ObsOpts, kill_token: str, html_body: str, req: http.Httpreq) -> http.Httpresp:
+    method = req.get(sym(":method"))
+    path = req.get(sym(":path"))
+    query = req.get(sym(":query"))
     if (not al_truthy(host_header_ok_p(acr_observer__req_has_header(req, "host"), acr_observer__req_header(req, "host")))):
         return acr_observer__http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
     elif (al_equal(method, "GET") and al_equal(path, "/")):
@@ -2438,7 +2413,7 @@ def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__O
             http_srv = http.acr_http_start(
                 port,
                 (lambda req: acr_observer__obs_http_dispatch(router, opts, active_token, html_body, req)),
-                {sym(":read-timeout-ms"): acr_observer__obsopts_read_timeout_ms(opts)}
+                (lambda hopts: hopts)({sym(":read-timeout-ms"): acr_observer__obsopts_read_timeout_ms(opts)})
             )
             if (http_srv is None):
                 sref = acr_observer__next_rpc_ref()
@@ -2481,9 +2456,8 @@ def acr_observer__observer_stop(o: AcrObserver__Observer) -> bool:
     me = self()
     ws_srv = acr_observer__observer_ws_srv(o)
     router = acr_observer__observer_router(o)
-    hs = (sym("hs") if al_num_eq(0, 1) else acr_observer__observer_http_srv(o))
     sref = acr_observer__next_rpc_ref()
-    http.acr_http_stop(hs)
+    http.acr_http_stop(acr_observer__observer_http_srv(o))
     if (ws_srv is None):
         None
     else:

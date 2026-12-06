@@ -335,7 +335,7 @@ def xav_gen_r5_ops(ccs: XaiStrList, a0: list[Any]) -> list[Any]:
     __th_18 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids, [23, 24, 25, 26, 27]], __th_17)
     __th_19 = xav_gen_cross(120, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_18)
     __th_20 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_19)
-    __th_21 = xav_gen_rr_ops([152, 153, 154, 156, 158, 159, 160, 179, 181], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_20)
+    __th_21 = xav_gen_rr_ops([152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_20)
     __th_22 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_21)
     __th_23 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_22)
     __th_24 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_23)
@@ -839,39 +839,48 @@ def xav_disasm_elf(objdump: str, elf_path: str):
                     (
                         lambda rlen:
                             (
-                                (None, None, "ELF binary smaller than 176 bytes")
-                                if (rlen < 176)
+                                (None, None, "ELF binary smaller than 192 bytes")
+                                if (rlen < 192)
                                 else (
-                                    lambda code_end:
+                                    lambda entry:
                                         (
-                                            (None, None, ("invalid ELF PT_LOAD[0] filesz=" + str(code_end)))
-                                            if ((code_end < 176) or (code_end > rlen))
-                                            else xav_bind_ok(
-                                                xav_fail3,
-                                                (ok2(out2)(
-                                                    xav_run_cmd(
-                                                        [
-                                                            objdump,
-                                                            "-D",
-                                                            "-b",
-                                                            "binary",
-                                                            "-m",
-                                                            "i386:x86-64",
-                                                            "-M",
-                                                            "intel",
-                                                            "--no-show-raw-insn",
-                                                            "--start-address=176",
-                                                            ("--stop-address=" + str(code_end)),
-                                                            elf_path
-                                                        ],
-                                                        "objdump binary ELF"
-                                                    ),
-                                                    out2
-                                                ))(),
-                                                xav_parse_objdump(xav_split_lines(out2))
-                                            )
-                                        )
-                                )(bytes_u64_at(raw, 96))
+                                            lambda code_off:
+                                                (
+                                                    lambda code_end:
+                                                        (
+                                                            (None, None, ("invalid ELF entry/PT_LOAD[0] code-off=" + str(code_off) + " filesz=" + str(code_end)))
+                                                            if ((code_off < 176) or
+                                                                (not al_num_eq((code_off & 31), 0)) or
+                                                                (code_end < code_off) or
+                                                                (code_end > rlen))
+                                                            else xav_bind_ok(
+                                                                xav_fail3,
+                                                                (ok2(out2)(
+                                                                    xav_run_cmd(
+                                                                        [
+                                                                            objdump,
+                                                                            "-D",
+                                                                            "-b",
+                                                                            "binary",
+                                                                            "-m",
+                                                                            "i386:x86-64",
+                                                                            "-M",
+                                                                            "intel",
+                                                                            "--no-show-raw-insn",
+                                                                            ("--start-address=" + str(code_off)),
+                                                                            ("--stop-address=" + str(code_end)),
+                                                                            elf_path
+                                                                        ],
+                                                                        "objdump binary ELF"
+                                                                    ),
+                                                                    out2
+                                                                ))(),
+                                                                xav_parse_objdump(xav_split_lines(out2))
+                                                            )
+                                                        )
+                                                )(bytes_u64_at(raw, 96))
+                                        )((entry - 4194304))
+                                )(bytes_u64_at(raw, 24))
                             )
                     )(al_len(raw))
             )(read_file(elf_path))
@@ -926,12 +935,14 @@ def xav_check_compact_encoding(comp: str, td: str) -> tuple[bool, str]:
         return (None, msg)
     else:
         raw = read_file(path)
-        if ((al_len(raw) >= 738) and
-            al_num_eq(bytes_u64_at(raw, 96), 738) and
-            al_truthy(xav_enc_hex_at_p(raw, 176, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0)) and
-            al_truthy(xav_enc_hex_at_p(raw, 342, "0f8480000000", 0)) and
-            al_truthy(xav_enc_hex_at_p(raw, 602, "eb80", 0)) and
-            al_truthy(xav_enc_hex_at_p(raw, 731, "0f857bffffffc3", 0))):
+        if ((al_len(raw) >= 754) and
+            al_num_eq(bytes_u64_at(raw, 24), 4194496) and
+            al_num_eq(bytes_u64_at(raw, 96), 754) and
+            al_truthy(xav_enc_hex_at_p(raw, 176, "00000000000000000000000000000000", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 192, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 358, "0f8480000000", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 618, "eb80", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 747, "0f857bffffffc3", 0))):
             return (True, "compact_bytes=OK")
         else:
             return (None, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")

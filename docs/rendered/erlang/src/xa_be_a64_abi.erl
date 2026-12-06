@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/4, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/11, xa_be_a64_mir_build_defs/10, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan/3, xa_be_a64_build_mir/2]).
+-export([xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/4, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/11, xa_be_a64_mir_build_defs/10, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan/3, xa_be_a64_build_mir_with_scan_nhr/4, xa_be_a64_build_mir/2]).
 
 %% Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
 % -spec xa_be_a64_c_clobbers() -> xa_be_a64_str_list().
@@ -70,7 +70,7 @@ xa_be_a64_rt_variadic_p(RtName) ->
 %% Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 % -spec xa_be_a64_rt_nogc_p(string()) -> boolean().
 xa_be_a64_rt_nogc_p(RtName) ->
-    case al_truthy(xa_word_rt_nogc_p(RtName)) of
+    case (al_truthy(xa_word_rt_nogc_p(RtName)) orelse al_truthy(xa_air_ffi_nogc_p(RtName))) of
         true -> true;
         false ->
             case al_len(RtName) of
@@ -192,294 +192,297 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
             true -> 1;
             false -> case al_truthy(xa_word_rt_arity4_p(RtName)) of
                 true -> 4;
-                false -> case al_len(RtName) of
-                    6 -> case (RtName =:= "rt_neg") of
-                        true -> 1;
-                        false -> case (RtName =:= "rt_cmp") of
+                false -> case al_truthy(xa_word_rt_arity3_p(RtName)) of
+                    true -> 3;
+                    false -> case al_len(RtName) of
+                        6 -> case (RtName =:= "rt_neg") of
+                            true -> 1;
+                            false -> case (RtName =:= "rt_cmp") of
+                                true -> 2;
+                                false -> -1
+                            end
+                        end;
+                        7 -> case ((RtName =:= "rt_add2") orelse
+                            (RtName =:= "rt_b_at") orelse
+                            (RtName =:= "rt_b_eq") orelse
+                            (RtName =:= "rt_b_ge") orelse
+                            (RtName =:= "rt_b_gt") orelse
+                            (RtName =:= "rt_b_le") orelse
+                            (RtName =:= "rt_b_lt") orelse
+                            (RtName =:= "rt_div2") orelse
+                            (RtName =:= "rt_mod2") orelse
+                            (RtName =:= "rt_mul2") orelse
+                            (RtName =:= "rt_sub2")) of
                             true -> 2;
                             false -> -1
-                        end
-                    end;
-                    7 -> case ((RtName =:= "rt_add2") orelse
-                        (RtName =:= "rt_b_at") orelse
-                        (RtName =:= "rt_b_eq") orelse
-                        (RtName =:= "rt_b_ge") orelse
-                        (RtName =:= "rt_b_gt") orelse
-                        (RtName =:= "rt_b_le") orelse
-                        (RtName =:= "rt_b_lt") orelse
-                        (RtName =:= "rt_div2") orelse
-                        (RtName =:= "rt_mod2") orelse
-                        (RtName =:= "rt_mul2") orelse
-                        (RtName =:= "rt_sub2")) of
-                        true -> 2;
-                        false -> -1
-                    end;
-                    8 -> case ((RtName =:= "rt_alloc") orelse
-                        (RtName =:= "rt_b_car") orelse
-                        (RtName =:= "rt_b_cdr") orelse
-                        (RtName =:= "rt_b_f64") orelse
-                        (RtName =:= "rt_b_int") orelse
-                        (RtName =:= "rt_b_len") orelse
-                        (RtName =:= "rt_b_not") orelse
-                        (RtName =:= "rt_b_str") orelse
-                        (RtName =:= "rt_b_sym")) of
-                        true -> 1;
-                        false -> case ((RtName =:= "rt_b_elt") orelse (RtName =:= "rt_b_nth") orelse (RtName =:= "rt_cmp_i")) of
-                            true -> 2;
-                            false -> case (RtName =:= "rt_b_put") of
-                                true -> 3;
-                                false -> -1
-                            end
-                        end
-                    end;
-                    9 -> case ((RtName =:= "rt_b_recv") orelse (RtName =:= "rt_b_self")) of
-                        true -> 0;
-                        false -> case ((RtName =:= "rt_b_caar") orelse
-                            (RtName =:= "rt_b_cadr") orelse
-                            (RtName =:= "rt_b_cdar") orelse
-                            (RtName =:= "rt_b_cddr") orelse
-                            (RtName =:= "rt_b_f64p") orelse
-                            (RtName =:= "rt_b_mapp") orelse
-                            (RtName =:= "rt_b_null") orelse
-                            (RtName =:= "rt_b_pidp") orelse
-                            (RtName =:= "rt_b_vecp")) of
+                        end;
+                        8 -> case ((RtName =:= "rt_alloc") orelse
+                            (RtName =:= "rt_b_car") orelse
+                            (RtName =:= "rt_b_cdr") orelse
+                            (RtName =:= "rt_b_f64") orelse
+                            (RtName =:= "rt_b_int") orelse
+                            (RtName =:= "rt_b_len") orelse
+                            (RtName =:= "rt_b_not") orelse
+                            (RtName =:= "rt_b_str") orelse
+                            (RtName =:= "rt_b_sym")) of
                             true -> 1;
-                            false -> case ((RtName =:= "rt_b_cons") orelse
-                                (RtName =:= "rt_b_fxor") orelse
-                                (RtName =:= "rt_b_pmap") orelse
-                                (RtName =:= "rt_b_send")) of
+                            false -> case ((RtName =:= "rt_b_elt") orelse (RtName =:= "rt_b_nth") orelse (RtName =:= "rt_cmp_i")) of
                                 true -> 2;
-                                false -> -1
-                            end
-                        end
-                    end;
-                    10 -> case ((RtName =:= "rt_b_force") orelse (RtName =:= "rt_b_pairp") orelse (RtName =:= "rt_f64_box")) of
-                        true -> 1;
-                        false -> case ((RtName =:= "rt_b_assoc") orelse
-                            (RtName =:= "rt_b_equal") orelse
-                            (RtName =:= "rt_b_fx_eq") orelse
-                            (RtName =:= "rt_b_fx_ge") orelse
-                            (RtName =:= "rt_b_fx_gt") orelse
-                            (RtName =:= "rt_b_fx_le") orelse
-                            (RtName =:= "rt_b_fx_lt") orelse
-                            (RtName =:= "rt_b_fxand") orelse
-                            (RtName =:= "rt_b_fxshl") orelse
-                            (RtName =:= "rt_b_fxshr") orelse
-                            (RtName =:= "rt_b_fxxor") orelse
-                            (RtName =:= "rt_b_spawn")) of
-                            true -> 2;
-                            false -> case (RtName =:= "rt_b_slice") of
-                                true -> 3;
-                                false -> case (RtName =:= "rt_b_pfold") of
-                                    true -> 4;
-                                    false -> -1
-                                end
-                            end
-                        end
-                    end;
-                    11 -> case ((RtName =:= "rt_b_future") orelse
-                        (RtName =:= "rt_b_length") orelse
-                        (RtName =:= "rt_b_sha256") orelse
-                        (RtName =:= "rt_b_slicep") orelse
-                        (RtName =:= "rt_b_xa_try")) of
-                        true -> 1;
-                        false -> case ((RtName =:= "rt_b_f64_eq") orelse
-                            (RtName =:= "rt_b_f64_gt") orelse
-                            (RtName =:= "rt_b_f64_lt") orelse
-                            (RtName =:= "rt_b_fx_add") orelse
-                            (RtName =:= "rt_b_fx_div") orelse
-                            (RtName =:= "rt_b_fx_mod") orelse
-                            (RtName =:= "rt_b_fx_mul") orelse
-                            (RtName =:= "rt_b_fx_sub") orelse
-                            (RtName =:= "rt_b_member") orelse
-                            (RtName =:= "rt_b_num_eq") orelse
-                            (RtName =:= "rt_rem_slot")) of
-                            true -> 2;
-                            false -> case (RtName =:= "rt_call_clo") of
-                                true -> 3;
-                                false -> -1
-                            end
-                        end
-                    end;
-                    12 -> case ((RtName =:= "rt_b_futurep") orelse
-                        (RtName =:= "rt_b_map_len") orelse
-                        (RtName =:= "rt_b_monitor") orelse
-                        (RtName =:= "rt_b_numberp") orelse
-                        (RtName =:= "rt_b_par_run") orelse
-                        (RtName =:= "rt_b_reverse") orelse
-                        (RtName =:= "rt_b_stringp") orelse
-                        (RtName =:= "rt_b_symbolp") orelse
-                        (RtName =:= "rt_b_u8_vecp") orelse
-                        (RtName =:= "rt_b_vec_len") orelse
-                        (RtName =:= "rt_f64_unbox")) of
-                        true -> 1;
-                        false -> case ((RtName =:= "rt_b_f64_add") orelse
-                            (RtName =:= "rt_b_f64_div") orelse
-                            (RtName =:= "rt_b_f64_mul") orelse
-                            (RtName =:= "rt_b_f64_sub") orelse
-                            (RtName =:= "rt_b_map_del") orelse
-                            (RtName =:= "rt_b_map_get") orelse
-                            (RtName =:= "rt_b_map_has") orelse
-                            (RtName =:= "rt_b_vec_ref") orelse
-                            (RtName =:= "rt_vref_f64s") orelse
-                            (RtName =:= "rt_vref_i64s") orelse
-                            (RtName =:= "rt_add2_fold") orelse
-                            (RtName =:= "rt_sub2_fold") orelse
-                            (RtName =:= "rt_mul2_fold")) of
-                            true -> 2;
-                            false -> case ((RtName =:= "rt_b_map_put") orelse
-                                (RtName =:= "rt_b_vec_set") orelse
-                                (RtName =:= "rt_slice_chk") orelse
-                                (RtName =:= "rt_crc32c_hw")) of
-                                true -> 3;
-                                false -> case (RtName =:= "rt_alloc_clo") of
-                                    true -> 4;
-                                    false -> -1
-                                end
-                            end
-                        end
-                    end;
-                    13 -> case ((RtName =:= "rt_b_cli_args") orelse
-                        (RtName =:= "rt_b_make_map") orelse
-                        (RtName =:= "rt_b_sys_argv")) of
-                        true -> 0;
-                        false -> case ((RtName =:= "rt_arena_exit") orelse
-                            (RtName =:= "rt_b_f32_vecp") orelse
-                            (RtName =:= "rt_b_f64_sqrt") orelse
-                            (RtName =:= "rt_b_f64_vecp") orelse
-                            (RtName =:= "rt_b_i32_vecp") orelse
-                            (RtName =:= "rt_b_i64_vecp") orelse
-                            (RtName =:= "rt_b_map_keys") orelse
-                            (RtName =:= "rt_b_sys_stat") orelse
-                            (RtName =:= "rt_i64_to_val") orelse
-                            (RtName =:= "rt_sb_longjmp") orelse
-                            (RtName =:= "rt_u64_to_val") orelse
-                            (RtName =:= "rt_val_to_i64")) of
-                            true -> 1;
-                            false -> case ((RtName =:= "rt_b_make_pid") orelse
-                                (RtName =:= "rt_b_pmap_vec") orelse
-                                (RtName =:= "rt_b_slice_eq") orelse
-                                (RtName =:= "rt_b_sys_exec") orelse
-                                (RtName =:= "rt_equal_bool")) of
-                                true -> 2;
-                                false -> case (RtName =:= "rt_ryu_format") of
+                                false -> case (RtName =:= "rt_b_put") of
                                     true -> 3;
                                     false -> -1
                                 end
                             end
-                        end
-                    end;
-                    14 -> case ((RtName =:= "rt_arena_enter") orelse (RtName =:= "rt_b_read_line")) of
-                        true -> 0;
-                        false -> case ((RtName =:= "rt_b_bytes_u32") orelse
-                            (RtName =:= "rt_b_bytes_u64") orelse
-                            (RtName =:= "rt_b_char_code") orelse
-                            (RtName =:= "rt_b_functionp") orelse
-                            (RtName =:= "rt_b_mmap_file") orelse
-                            (RtName =:= "rt_b_proc_wait") orelse
-                            (RtName =:= "rt_b_read_file") orelse
-                            (RtName =:= "rt_b_slice_len") orelse
-                            (RtName =:= "rt_b_sys_lstat") orelse
-                            (RtName =:= "rt_b_sys_mkdir")) of
-                            true -> 1;
-                            false -> case ((RtName =:= "rt_b_map_merge") orelse
-                                (RtName =:= "rt_b_slice_ref") orelse
-                                (RtName =:= "rt_cstr_to_num") orelse
-                                (RtName =:= "rt_str_append2")) of
-                                true -> 2;
-                                false -> case (RtName =:= "rt_b_substring") of
-                                    true -> 3;
+                        end;
+                        9 -> case ((RtName =:= "rt_b_recv") orelse (RtName =:= "rt_b_self")) of
+                            true -> 0;
+                            false -> case ((RtName =:= "rt_b_caar") orelse
+                                (RtName =:= "rt_b_cadr") orelse
+                                (RtName =:= "rt_b_cdar") orelse
+                                (RtName =:= "rt_b_cddr") orelse
+                                (RtName =:= "rt_b_f64p") orelse
+                                (RtName =:= "rt_b_mapp") orelse
+                                (RtName =:= "rt_b_null") orelse
+                                (RtName =:= "rt_b_pidp") orelse
+                                (RtName =:= "rt_b_vecp")) of
+                                true -> 1;
+                                false -> case ((RtName =:= "rt_b_cons") orelse
+                                    (RtName =:= "rt_b_fxor") orelse
+                                    (RtName =:= "rt_b_pmap") orelse
+                                    (RtName =:= "rt_b_send")) of
+                                    true -> 2;
                                     false -> -1
                                 end
                             end
-                        end
-                    end;
-                    15 -> case (RtName =:= "rt_b_sys_getcwd") of
-                        true -> 0;
-                        false -> case ((RtName =:= "rt_b_bytes_byte") orelse
-                            (RtName =:= "rt_b_f64_to_int") orelse
-                            (RtName =:= "rt_b_f64_to_str") orelse
-                            (RtName =:= "rt_b_parse_lisp") orelse
-                            (RtName =:= "rt_b_proc_spawn") orelse
-                            (RtName =:= "rt_b_sys_unlink") orelse
-                            (RtName =:= "rt_b_u8_vec_len") orelse
-                            (RtName =:= "rt_b_u8_vec_sum") orelse
-                            (RtName =:= "rt_b_unix_close") orelse
-                            (RtName =:= "rt_f64_box_slow") orelse
-                            (RtName =:= "rt_fbip_reverse")) of
+                        end;
+                        10 -> case ((RtName =:= "rt_b_force") orelse (RtName =:= "rt_b_pairp") orelse (RtName =:= "rt_f64_box")) of
                             true -> 1;
-                            false -> case ((RtName =:= "rt_b_proc_write") orelse
-                                (RtName =:= "rt_b_string_ref") orelse
-                                (RtName =:= "rt_b_sys_rename") orelse
-                                (RtName =:= "rt_b_u8_vec_ref") orelse
-                                (RtName =:= "rt_b_unix_write") orelse
-                                (RtName =:= "rt_b_write_file") orelse
-                                (RtName =:= "rt_call_clo_vec")) of
+                            false -> case ((RtName =:= "rt_b_assoc") orelse
+                                (RtName =:= "rt_b_equal") orelse
+                                (RtName =:= "rt_b_fx_eq") orelse
+                                (RtName =:= "rt_b_fx_ge") orelse
+                                (RtName =:= "rt_b_fx_gt") orelse
+                                (RtName =:= "rt_b_fx_le") orelse
+                                (RtName =:= "rt_b_fx_lt") orelse
+                                (RtName =:= "rt_b_fxand") orelse
+                                (RtName =:= "rt_b_fxshl") orelse
+                                (RtName =:= "rt_b_fxshr") orelse
+                                (RtName =:= "rt_b_fxxor") orelse
+                                (RtName =:= "rt_b_spawn")) of
                                 true -> 2;
-                                false -> case ((RtName =:= "rt_b_u8_vec_set") orelse
-                                    (RtName =:= "rt_fbip_map_put") orelse
-                                    (RtName =:= "rt_fbip_vec_set")) of
+                                false -> case (RtName =:= "rt_b_slice") of
                                     true -> 3;
-                                    false -> case ((RtName =:= "rt_clone_thread") orelse (RtName =:= "rt_str_range_eq")) of
+                                    false -> case (RtName =:= "rt_b_pfold") of
                                         true -> 4;
                                         false -> -1
                                     end
                                 end
                             end
-                        end
-                    end;
-                    16 -> case ((RtName =:= "rt_arena_exit_mv") orelse
-                        (RtName =:= "rt_b_sys_time_ns") orelse
-                        (RtName =:= "rt_ffi_state_get")) of
-                        true -> 0;
-                        false -> case ((RtName =:= "rt_b_f32_vec_len") orelse
-                            (RtName =:= "rt_b_f32_vec_sum") orelse
-                            (RtName =:= "rt_b_f64_vec_len") orelse
-                            (RtName =:= "rt_b_f64_vec_sum") orelse
-                            (RtName =:= "rt_b_format_sexp") orelse
-                            (RtName =:= "rt_b_i32_vec_len") orelse
-                            (RtName =:= "rt_b_i32_vec_sum") orelse
-                            (RtName =:= "rt_b_i64_vec_len") orelse
-                            (RtName =:= "rt_b_i64_vec_sum") orelse
-                            (RtName =:= "rt_b_sys_readdir") orelse
-                            (RtName =:= "rt_b_unix_accept") orelse
-                            (RtName =:= "rt_b_unix_listen") orelse
-                            (RtName =:= "rt_ffi_state_set") orelse
-                            (RtName =:= "rt_unwind_return")) of
+                        end;
+                        11 -> case ((RtName =:= "rt_b_future") orelse
+                            (RtName =:= "rt_b_length") orelse
+                            (RtName =:= "rt_b_sha256") orelse
+                            (RtName =:= "rt_b_slicep") orelse
+                            (RtName =:= "rt_b_xa_try")) of
                             true -> 1;
-                            false -> case ((RtName =:= "rt_b_append_file") orelse
-                                (RtName =:= "rt_b_f32_vec_add") orelse
-                                (RtName =:= "rt_b_f32_vec_dot") orelse
-                                (RtName =:= "rt_b_f32_vec_ref") orelse
-                                (RtName =:= "rt_b_f64_vec_add") orelse
-                                (RtName =:= "rt_b_f64_vec_dot") orelse
-                                (RtName =:= "rt_b_f64_vec_mul") orelse
-                                (RtName =:= "rt_b_f64_vec_ref") orelse
-                                (RtName =:= "rt_b_hmac_sha256") orelse
-                                (RtName =:= "rt_b_i32_vec_add") orelse
-                                (RtName =:= "rt_b_i32_vec_dot") orelse
-                                (RtName =:= "rt_b_i32_vec_ref") orelse
-                                (RtName =:= "rt_b_i64_vec_ref") orelse
-                                (RtName =:= "rt_b_map_get_raw") orelse
-                                (RtName =:= "rt_b_map_has_raw") orelse
-                                (RtName =:= "rt_b_node_listen") orelse
-                                (RtName =:= "rt_b_string_join") orelse
-                                (RtName =:= "rt_b_u8_vec_make")) of
+                            false -> case ((RtName =:= "rt_b_f64_eq") orelse
+                                (RtName =:= "rt_b_f64_gt") orelse
+                                (RtName =:= "rt_b_f64_lt") orelse
+                                (RtName =:= "rt_b_fx_add") orelse
+                                (RtName =:= "rt_b_fx_div") orelse
+                                (RtName =:= "rt_b_fx_mod") orelse
+                                (RtName =:= "rt_b_fx_mul") orelse
+                                (RtName =:= "rt_b_fx_sub") orelse
+                                (RtName =:= "rt_b_member") orelse
+                                (RtName =:= "rt_b_num_eq") orelse
+                                (RtName =:= "rt_rem_slot")) of
                                 true -> 2;
-                                false -> case ((RtName =:= "rt_b_f32_vec_set") orelse
-                                    (RtName =:= "rt_b_f64_vec_set") orelse
-                                    (RtName =:= "rt_b_i32_vec_set") orelse
-                                    (RtName =:= "rt_b_i64_vec_set") orelse
-                                    (RtName =:= "rt_b_string_find") orelse
-                                    (RtName =:= "rt_b_u8_vec_find") orelse
-                                    (RtName =:= "rt_b_xa_jit_call")) of
+                                false -> case (RtName =:= "rt_call_clo") of
                                     true -> 3;
                                     false -> -1
                                 end
                             end
-                        end
-                    end;
-                    _ -> xa_be_a64_rt_fixed_arity_1_g2(RtName)
+                        end;
+                        12 -> case ((RtName =:= "rt_b_futurep") orelse
+                            (RtName =:= "rt_b_map_len") orelse
+                            (RtName =:= "rt_b_monitor") orelse
+                            (RtName =:= "rt_b_numberp") orelse
+                            (RtName =:= "rt_b_par_run") orelse
+                            (RtName =:= "rt_b_reverse") orelse
+                            (RtName =:= "rt_b_stringp") orelse
+                            (RtName =:= "rt_b_symbolp") orelse
+                            (RtName =:= "rt_b_u8_vecp") orelse
+                            (RtName =:= "rt_b_vec_len") orelse
+                            (RtName =:= "rt_f64_unbox")) of
+                            true -> 1;
+                            false -> case ((RtName =:= "rt_b_f64_add") orelse
+                                (RtName =:= "rt_b_f64_div") orelse
+                                (RtName =:= "rt_b_f64_mul") orelse
+                                (RtName =:= "rt_b_f64_sub") orelse
+                                (RtName =:= "rt_b_map_del") orelse
+                                (RtName =:= "rt_b_map_get") orelse
+                                (RtName =:= "rt_b_map_has") orelse
+                                (RtName =:= "rt_b_vec_ref") orelse
+                                (RtName =:= "rt_vref_f64s") orelse
+                                (RtName =:= "rt_vref_i64s") orelse
+                                (RtName =:= "rt_add2_fold") orelse
+                                (RtName =:= "rt_sub2_fold") orelse
+                                (RtName =:= "rt_mul2_fold")) of
+                                true -> 2;
+                                false -> case ((RtName =:= "rt_b_map_put") orelse
+                                    (RtName =:= "rt_b_vec_set") orelse
+                                    (RtName =:= "rt_slice_chk") orelse
+                                    (RtName =:= "rt_crc32c_hw")) of
+                                    true -> 3;
+                                    false -> case (RtName =:= "rt_alloc_clo") of
+                                        true -> 4;
+                                        false -> -1
+                                    end
+                                end
+                            end
+                        end;
+                        13 -> case ((RtName =:= "rt_b_cli_args") orelse
+                            (RtName =:= "rt_b_make_map") orelse
+                            (RtName =:= "rt_b_sys_argv")) of
+                            true -> 0;
+                            false -> case ((RtName =:= "rt_arena_exit") orelse
+                                (RtName =:= "rt_b_f32_vecp") orelse
+                                (RtName =:= "rt_b_f64_sqrt") orelse
+                                (RtName =:= "rt_b_f64_vecp") orelse
+                                (RtName =:= "rt_b_i32_vecp") orelse
+                                (RtName =:= "rt_b_i64_vecp") orelse
+                                (RtName =:= "rt_b_map_keys") orelse
+                                (RtName =:= "rt_b_sys_stat") orelse
+                                (RtName =:= "rt_i64_to_val") orelse
+                                (RtName =:= "rt_sb_longjmp") orelse
+                                (RtName =:= "rt_u64_to_val") orelse
+                                (RtName =:= "rt_val_to_i64")) of
+                                true -> 1;
+                                false -> case ((RtName =:= "rt_b_make_pid") orelse
+                                    (RtName =:= "rt_b_pmap_vec") orelse
+                                    (RtName =:= "rt_b_slice_eq") orelse
+                                    (RtName =:= "rt_b_sys_exec") orelse
+                                    (RtName =:= "rt_equal_bool")) of
+                                    true -> 2;
+                                    false -> case ((RtName =:= "rt_b_map_fold") orelse (RtName =:= "rt_ryu_format")) of
+                                        true -> 3;
+                                        false -> -1
+                                    end
+                                end
+                            end
+                        end;
+                        14 -> case ((RtName =:= "rt_arena_enter") orelse (RtName =:= "rt_b_read_line")) of
+                            true -> 0;
+                            false -> case ((RtName =:= "rt_b_bytes_u32") orelse
+                                (RtName =:= "rt_b_bytes_u64") orelse
+                                (RtName =:= "rt_b_char_code") orelse
+                                (RtName =:= "rt_b_functionp") orelse
+                                (RtName =:= "rt_b_mmap_file") orelse
+                                (RtName =:= "rt_b_proc_wait") orelse
+                                (RtName =:= "rt_b_read_file") orelse
+                                (RtName =:= "rt_b_slice_len") orelse
+                                (RtName =:= "rt_b_sys_lstat") orelse
+                                (RtName =:= "rt_b_sys_mkdir")) of
+                                true -> 1;
+                                false -> case ((RtName =:= "rt_b_map_merge") orelse
+                                    (RtName =:= "rt_b_slice_ref") orelse
+                                    (RtName =:= "rt_cstr_to_num") orelse
+                                    (RtName =:= "rt_str_append2")) of
+                                    true -> 2;
+                                    false -> case (RtName =:= "rt_b_substring") of
+                                        true -> 3;
+                                        false -> -1
+                                    end
+                                end
+                            end
+                        end;
+                        15 -> case (RtName =:= "rt_b_sys_getcwd") of
+                            true -> 0;
+                            false -> case ((RtName =:= "rt_b_bytes_byte") orelse
+                                (RtName =:= "rt_b_f64_to_int") orelse
+                                (RtName =:= "rt_b_f64_to_str") orelse
+                                (RtName =:= "rt_b_parse_lisp") orelse
+                                (RtName =:= "rt_b_proc_spawn") orelse
+                                (RtName =:= "rt_b_sys_unlink") orelse
+                                (RtName =:= "rt_b_u8_vec_len") orelse
+                                (RtName =:= "rt_b_u8_vec_sum") orelse
+                                (RtName =:= "rt_b_unix_close") orelse
+                                (RtName =:= "rt_f64_box_slow") orelse
+                                (RtName =:= "rt_fbip_reverse")) of
+                                true -> 1;
+                                false -> case ((RtName =:= "rt_b_proc_write") orelse
+                                    (RtName =:= "rt_b_string_ref") orelse
+                                    (RtName =:= "rt_b_sys_rename") orelse
+                                    (RtName =:= "rt_b_u8_vec_ref") orelse
+                                    (RtName =:= "rt_b_unix_write") orelse
+                                    (RtName =:= "rt_b_write_file") orelse
+                                    (RtName =:= "rt_call_clo_vec")) of
+                                    true -> 2;
+                                    false -> case ((RtName =:= "rt_b_u8_vec_set") orelse
+                                        (RtName =:= "rt_fbip_map_put") orelse
+                                        (RtName =:= "rt_fbip_vec_set")) of
+                                        true -> 3;
+                                        false -> case ((RtName =:= "rt_clone_thread") orelse (RtName =:= "rt_str_range_eq")) of
+                                            true -> 4;
+                                            false -> -1
+                                        end
+                                    end
+                                end
+                            end
+                        end;
+                        16 -> case ((RtName =:= "rt_arena_exit_mv") orelse
+                            (RtName =:= "rt_b_sys_time_ns") orelse
+                            (RtName =:= "rt_ffi_state_get")) of
+                            true -> 0;
+                            false -> case ((RtName =:= "rt_b_f32_vec_len") orelse
+                                (RtName =:= "rt_b_f32_vec_sum") orelse
+                                (RtName =:= "rt_b_f64_vec_len") orelse
+                                (RtName =:= "rt_b_f64_vec_sum") orelse
+                                (RtName =:= "rt_b_format_sexp") orelse
+                                (RtName =:= "rt_b_i32_vec_len") orelse
+                                (RtName =:= "rt_b_i32_vec_sum") orelse
+                                (RtName =:= "rt_b_i64_vec_len") orelse
+                                (RtName =:= "rt_b_i64_vec_sum") orelse
+                                (RtName =:= "rt_b_sys_readdir") orelse
+                                (RtName =:= "rt_b_unix_accept") orelse
+                                (RtName =:= "rt_b_unix_listen") orelse
+                                (RtName =:= "rt_ffi_state_set") orelse
+                                (RtName =:= "rt_unwind_return")) of
+                                true -> 1;
+                                false -> case ((RtName =:= "rt_b_append_file") orelse
+                                    (RtName =:= "rt_b_f32_vec_add") orelse
+                                    (RtName =:= "rt_b_f32_vec_dot") orelse
+                                    (RtName =:= "rt_b_f32_vec_ref") orelse
+                                    (RtName =:= "rt_b_f64_vec_add") orelse
+                                    (RtName =:= "rt_b_f64_vec_dot") orelse
+                                    (RtName =:= "rt_b_f64_vec_mul") orelse
+                                    (RtName =:= "rt_b_f64_vec_ref") orelse
+                                    (RtName =:= "rt_b_hmac_sha256") orelse
+                                    (RtName =:= "rt_b_i32_vec_add") orelse
+                                    (RtName =:= "rt_b_i32_vec_dot") orelse
+                                    (RtName =:= "rt_b_i32_vec_ref") orelse
+                                    (RtName =:= "rt_b_i64_vec_ref") orelse
+                                    (RtName =:= "rt_b_map_get_raw") orelse
+                                    (RtName =:= "rt_b_map_has_raw") orelse
+                                    (RtName =:= "rt_b_node_listen") orelse
+                                    (RtName =:= "rt_b_string_join") orelse
+                                    (RtName =:= "rt_b_u8_vec_make")) of
+                                    true -> 2;
+                                    false -> case ((RtName =:= "rt_b_f32_vec_set") orelse
+                                        (RtName =:= "rt_b_f64_vec_set") orelse
+                                        (RtName =:= "rt_b_i32_vec_set") orelse
+                                        (RtName =:= "rt_b_i64_vec_set") orelse
+                                        (RtName =:= "rt_b_string_find") orelse
+                                        (RtName =:= "rt_b_u8_vec_find") orelse
+                                        (RtName =:= "rt_b_xa_jit_call")) of
+                                        true -> 3;
+                                        false -> -1
+                                    end
+                                end
+                            end
+                        end;
+                        _ -> xa_be_a64_rt_fixed_arity_1_g2(RtName)
+                    end
                 end
             end
         end
@@ -2341,15 +2344,13 @@ xa_be_a64_load_op_gpr(Op, Reg, LocMap, Vmap, Fr, BoxIntP, DataMap, St) ->
         false -> xa_be_a64_load_const_reg(Op, Reg, BoxIntP, DataMap, St)
     end.
 
-%% Load a vreg or constant AIR operand into FPR `freg`, using `tmp-gpr` to stage constant bit patterns.
+%% Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
+%% other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
 xa_be_a64_load_op_fpr_with_tmp(Op, Freg, TmpGpr, LocMap, Vmap, Fr, DataMap, St) ->
     Tag = xa_air_v_op_tag(Op),
     case (Tag =:= var) of
         true -> xa_be_a64_load_fpr(xa_be_a64_vreg_loc(xa_air_v_op_arg1(Op), LocMap, Vmap, Fr), Freg, Fr, St);
-        false ->
-            _Th1 = St,
-            _Th2 = xa_be_a64_load_const_reg(Op, TmpGpr, nil, DataMap, _Th1),
-            xa_be_a64_emit(['fmov-dx', Freg, TmpGpr], _Th2)
+        false -> xa_be_a64_load_const_fpr(Op, Freg, TmpGpr, DataMap, St)
     end.
 
 %% Load a vreg or constant AIR operand into FPR `freg` using default scratch `x16`.
@@ -3505,7 +3506,8 @@ xa_be_a64_mir_scan_inst(Ins, Op, C0, Valtbl, FnLblMap, Sc) ->
         end
     end.
 
-%% Compact 7-arg fused MIR + frame/callee-mask instruction loop (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map)`).
+%% Compact 7-arg fused MIR + frame/callee-mask instruction loop
+%% (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
 % local
 xa_be_a64_mir_insts_rev_scan(Insts, I, N, Menv, Acc, Fmask, CsSc) ->
     case (I >= N) of
@@ -3518,7 +3520,13 @@ xa_be_a64_mir_insts_rev_scan(Insts, I, N, Menv, Acc, Fmask, CsSc) ->
                 false -> 0
             end,
             Vmap = al_at(Menv, 3),
-            Mi = xa_be_a64_mir_inst_op(Ins, Op, C0, Vmap, al_at(Menv, 4), al_at(Menv, 6), al_at(Menv, 7)),
+            Mi = xa_be_a64_nhr_demote_call(
+                xa_be_a64_mir_inst_op(Ins, Op, C0, Vmap, al_at(Menv, 4), al_at(Menv, 6), al_at(Menv, 7)),
+                Ins,
+                Op,
+                C0,
+                al_at(Menv, 10)
+            ),
             Cs0 = al_car(CsSc),
             Sc0 = al_cdr(CsSc),
             Cs1 = case ((C0 =:= 108) andalso
@@ -3778,6 +3786,10 @@ end))),
 
 %% Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass.
 xa_be_a64_build_mir_with_scan(AirFn, Target, FnLblMap) ->
+    xa_be_a64_build_mir_with_scan_nhr(AirFn, Target, FnLblMap, nil).
+
+%% `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
+xa_be_a64_build_mir_with_scan_nhr(AirFn, Target, FnLblMap, NhrM) ->
     Blocks = xa_air_fn_blocks(AirFn),
     Nblks = xa_air_v_nblks(Blocks),
     Valtbl = xa_air_fn_valtbl(AirFn),
@@ -3805,7 +3817,19 @@ xa_be_a64_build_mir_with_scan(AirFn, Target, FnLblMap) ->
         true -> VrepM;
         false -> nil
     end,
-    Menv = al_vec([Blocks, Bmap, Bpvids, Vmap, MirVrepM, AbnEdgesM, Target, AllCallerClobs, Valtbl, FnLblMap]),
+    Menv = al_vec([
+        Blocks,
+        Bmap,
+        Bpvids,
+        Vmap,
+        MirVrepM,
+        AbnEdgesM,
+        Target,
+        AllCallerClobs,
+        Valtbl,
+        FnLblMap,
+        NhrM
+    ]),
     Bres = xa_be_a64_mir_blocks_loop_scan(0, Nblks, Menv, nil, 0, nil, [0, nil, nil, #{}]),
     [
         xa_air_ra_mk_mfn(

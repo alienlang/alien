@@ -789,7 +789,8 @@ func xaAcrFrontOpts(forms any, o2P any, preemptP any, jitMsg any, capsStr any, c
 		return xaAcrFront(forms, o2P, preemptP, jitMsg)
 	} else {
 		cmod00 := xaAirPrepCmodOpts(forms, capsStr, true, nil, true, o2P, contracts, nil, true)
-		cmod0 := func() any { if (dbg == nil) { return cmod00 }; return xaCmodUpd(cmod00, _dbg, dbg) }()
+		cmod01 := func() any { if (dbg == nil) { return cmod00 }; return xaCmodUpd(cmod00, _dbg, dbg) }()
+		cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod01) }; return cmod01 }()
 		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 		nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 		parP := ((xaCmodSandboxP(cmod0) == nil) && (xaCmodCaps(cmod0) == nil) && (nF0 >= 160))
@@ -883,7 +884,7 @@ func xaAcrCStage2Rt(uRefs any, cmod0b any, bcloRefs0 any) any {
 	rtFnLblMap := nth(3, raw)
 	cliMainP := xaAirM4bMainExportP(cmod0b)
 	tramp := xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), nil, nil)
-	sst1a := xaStreamAddIr(tramp, 4194304, xaStreamNew(176, nil))
+	sst1a := xaStreamAddIr(tramp, 4194304, xaStreamNew(xaElfCodeOff(), nil))
 	stubs := xaAirM4bNonjitStubsIr(nth(4, raw))
 	sst1 := func() any { if (stubs == nil) { return sst1a }; return xaStreamAddIr(stubs, 4194304, sst1a) }()
 	rpr := xaAirParLowerCompileRt(
@@ -3404,7 +3405,15 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 	td1 := xaAcrLibTd(td0, libP)
 	_achk := func() any { if (alTruthy(xaTgtX64P(td1)) && alTruthy(xaTgtAndroidP(td1))) { return true }; return func() any { panic(alCat("acr-compile-x64-obj: not an x86-64 Android target: ", alStr(td))) }() }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	s1 := xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP, pfx, nil, nil))
+	s1 := xaAirM4bStage1UserMtOpts(
+		forms,
+		"all",
+		true,
+		true,
+		o2P,
+		xaMtOptsMk(td1, true, libP, pfx, nil, nil),
+		preemptP,
+	)
 	topFn := nth(0, s1)
 	fnLblMap0 := nth(1, s1)
 	cmod0b := nth(2, s1)

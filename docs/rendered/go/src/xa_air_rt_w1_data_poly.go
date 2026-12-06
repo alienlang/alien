@@ -1490,7 +1490,18 @@ func xaAirRtW1dPolyPart03() any {
 								alSym("if"),
 								[]any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("op"), 8}, 0},
 								[]any{alSym("ret"), 1},
-								[]any{alSym("tailcall"), "rt_w1d_has_nan_eq", alSym("w")},
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{
+											alSym("r"),
+											alSym("i64"),
+											[]any{alSym("call"), "rt_w1d_hnode_no_nan", []any{alSym("load"), alSym("val"), alSym("op"), 16}},
+										},
+									},
+									[]any{alSym("if"), []any{alSym("!="), alSym("r"), 2}, []any{alSym("ret"), alSym("r")}},
+									[]any{alSym("tailcall"), "rt_w1d_has_nan_eq", alSym("w")},
+								},
 							},
 						},
 						[]any{
@@ -3070,18 +3081,18 @@ func xaAirRtW1dEqRecPiece2() any {
 					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 					[]any{
 						alSym("tailcall"),
-						"rt_w1d_hnode_subset_sb",
+						"rt_w1d_hnode_eq_sb",
 						[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("pa_i")}, 16},
-						alSym("cb"),
+						[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("pb_i")}, 16},
 						alSym("nrem"),
 						alSym("slim"),
 					},
 				},
 				[]any{
 					alSym("tailcall"),
-					"rt_w1d_hnode_subset",
+					"rt_w1d_hnode_eq",
 					[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("pa_i")}, 16},
-					alSym("cb"),
+					[]any{alSym("load"), alSym("val"), []any{alSym("i64->ptr"), alSym("pb_i")}, 16},
 					alSym("nrem"),
 					alSym("slim"),
 				},

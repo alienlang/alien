@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 20 effectful]
+// [Alien pure view (js) | 218 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3013,6 +3013,53 @@ function xaeBMapMerge(args, genv) {
     return xaeMapMergeEntries(xaeNanMapEntries(b), acc1, plain);
   } else {
     return acc1;
+  }
+}
+
+/** Folds host-map entries `(fn acc k v)` over keys ks, threading updated global env. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeMapFoldKeys(fn, m, ks, acc, genv) {
+  if ((ks === null)) {
+    return [acc, genv];
+  } else {
+    const k = head(ks);
+    const [nacc, ng] = xaeApplyNt(fn, [acc, k, (m.get(k) ?? null)], genv);
+    return xaeMapFoldKeys(fn, m, tail(ks), xaeSingle(nacc), ng);
+  }
+}
+
+/** Folds a list of NaN-key `(k . v)` entries `(fn acc k v)`, threading updated global env. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeMapFoldEntries(fn, entries, acc, genv) {
+  if ((entries === null)) {
+    return [acc, genv];
+  } else {
+    const e = head(entries);
+    const [nacc, ng] = xaeApplyNt(fn, [acc, head(e), tail(e)], genv);
+    return xaeMapFoldEntries(fn, tail(entries), xaeSingle(nacc), ng);
+  }
+}
+
+/** Builtin handler for unordered `(map-fold fn init m)` validating callable fn and map m, including NaN-key entries. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeBMapFold(args, genv) {
+  xaeArity3(args, "map-fold");
+  const fn = head(args);
+  const init = head(tail(args));
+  const m = nth(2n, args);
+  if (((!al_truthy(functionp(fn))) || al_truthy(xaeFuturep(fn)))) {
+    return xaeRaise("Not callable");
+  } else {
+    const mv = xaeExpectMap(m, "map-fold");
+    const mbase = (al_truthy(xaeNanMapP(mv)) ? xaeNanMapBase(mv) : mv);
+    const [acc1, g1] = xaeMapFoldKeys(fn, mbase, mapKeys(mbase), init, genv);
+    if (al_truthy(xaeNanMapP(mv))) {
+      return xaeMapFoldEntries(fn, xaeNanMapEntries(mv), acc1, g1);
+    } else {
+      return [acc1, g1];
+    }
   }
 }
 

@@ -1,10 +1,15 @@
-# [Alien pure view (python) | 50 fns, 1 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 1 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -31,19 +36,76 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_crypto
 
-# export: cipher-aes-128-gcm, cipher-chacha20-poly1305, aes128-ecb-block, aes128-hp-mask, quic-hp-mask, quic-aead-encrypt, quic-aead-decrypt, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+# export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
 
 import acr_tls as tls
 
 import acr_quic_wire as w
 
+import result as res
+
+import exp.crypto_mlkem as kem
+
+import exp.crypto_aes_ct as aesct
+
 # RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
 def acr_quic_crypto__cipher_aes_128_gcm() -> int:
     return 4865
 
+# RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it).
+def acr_quic_crypto__cipher_aes_256_gcm() -> int:
+    return 4866
+
 # RFC 8446 TLS_CHACHA20_POLY1305_SHA256 (0x1303).
 def acr_quic_crypto__cipher_chacha20_poly1305() -> int:
     return 4867
+
+# TLS 1.3 NamedGroup x25519 (0x001d).
+def acr_quic_crypto__group_x25519() -> int:
+    return 29
+
+# TLS 1.3 NamedGroup X25519MLKEM768 (0x11EC): ML-KEM-768 share first, then X25519.
+def acr_quic_crypto__group_x25519_mlkem768() -> int:
+    return 4588
+
+# Preference bit OR-ed into cipher-pref: the client offers X25519MLKEM768 and X25519 key shares.
+def acr_quic_crypto__kex_pq_flag() -> int:
+    return 65536
+
+# Preference bit: the client offers only X25519MLKEM768 and the server accepts only X25519MLKEM768.
+def acr_quic_crypto__kex_pq_only_flag() -> int:
+    return 262144
+
+# Preference bit: X25519 only (the client offers X25519 alone, the server ignores hybrid shares).
+def acr_quic_crypto__kex_classic_flag() -> int:
+    return 131072
+
+# Cipher suite part of a combined cipher/key-exchange preference (0 = any).
+# local
+def acr_quic_crypto__pref_cipher(pref: int) -> int:
+    return (pref & 65535)
+
+# True when the preference is restricted to X25519.
+# local
+def acr_quic_crypto__pref_classic(pref: int) -> bool:
+    return al_bool(al_num_eq((pref & 131072), 131072))
+
+# True when the preference is restricted to X25519MLKEM768 (and not overridden by the classic bit).
+# local
+def acr_quic_crypto__pref_pq_only(pref: int) -> bool:
+    return (
+        al_bool((not al_truthy(acr_quic_crypto__pref_classic(pref)))) and
+        al_bool(al_num_eq((pref & 262144), 262144))
+    )
+
+# True when a client with this preference offers an X25519MLKEM768 key share.
+# local
+def acr_quic_crypto__pref_offer_pq(pref: int) -> bool:
+    return (
+        al_or(acr_quic_crypto__pref_pq_only(pref), lambda: al_bool(al_num_eq((pref & 65536), 65536)))
+        if (not al_truthy(acr_quic_crypto__pref_classic(pref)))
+        else None
+    )
 
 # Encode low 16 bits of v big-endian.
 # local
@@ -75,211 +137,237 @@ def acr_quic_crypto__vec24(s: str) -> str:
 def acr_quic_crypto__tls_ext(etype: int, body: str) -> str:
     return (acr_quic_crypto__u16be(etype) + acr_quic_crypto__vec16(body))
 
-# Build a 16-byte string from 16 byte values using two 64-bit little-endian words (2 chunks, not 16).
-# local
-def acr_quic_crypto__b16(a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int, a10: int, a11: int, a12: int, a13: int, a14: int, a15: int) -> str:
-    lo = (a0 | (al_wrap((a1 << 8)) | (al_wrap((a2 << 16)) | (al_wrap((a3 << 24)) | (al_wrap((a4 << 32)) | (al_wrap((a5 << 40)) | al_wrap((a6 << 48))))))))
-    hi = (a8 | (al_wrap((a9 << 8)) | (al_wrap((a10 << 16)) | (al_wrap((a11 << 24)) | (al_wrap((a12 << 32)) | (al_wrap((a13 << 40)) | al_wrap((a14 << 48))))))))
-    return (al_sub(bytes_u64(lo), 0, 7) + bytes_byte(a7) + al_sub(bytes_u64(hi), 0, 7) + bytes_byte(a15))
-
-# FIPS 197 AES forward S-box as a 256-byte string.
-# local
-def acr_quic_crypto__aes_sbox() -> str:
-    return bytes_concat(
-        [
-            acr_quic_crypto__b16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-            acr_quic_crypto__b16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-            acr_quic_crypto__b16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-            acr_quic_crypto__b16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-            acr_quic_crypto__b16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-            acr_quic_crypto__b16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-            acr_quic_crypto__b16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-            acr_quic_crypto__b16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-            acr_quic_crypto__b16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-            acr_quic_crypto__b16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-            acr_quic_crypto__b16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-            acr_quic_crypto__b16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-            acr_quic_crypto__b16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-            acr_quic_crypto__b16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-            acr_quic_crypto__b16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-            acr_quic_crypto__b16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22)
-        ]
-    )
-
-# AES round constant for rounds 1..10.
-# local
-def acr_quic_crypto__aes_rcon(r: int) -> int:
-    if al_num_eq(r, 1):
-        return 1
-    elif al_num_eq(r, 2):
-        return 2
-    elif al_num_eq(r, 3):
-        return 4
-    elif al_num_eq(r, 4):
-        return 8
-    elif al_num_eq(r, 5):
-        return 16
-    elif al_num_eq(r, 6):
-        return 32
-    elif al_num_eq(r, 7):
-        return 64
-    elif al_num_eq(r, 8):
-        return 128
-    elif al_num_eq(r, 9):
-        return 27
-    else:
-        return 54
-
-# Multiply byte b by 2 in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b), branch-free.
-# local
-def acr_quic_crypto__xtime(b: int) -> int:
-    return ((al_wrap((b << 1)) & 255) ^ (27 & al_wrap((0 - (b >> 7)))))
-
-# Apply SubWord(RotWord(w)) XOR (rcon << 24) for one AES-128 key schedule step.
-# local
-def acr_quic_crypto__aes_key_core(sb: str, w: int, r: int) -> int:
-    b0 = al_at(sb, ((w >> 16) & 255))
-    b1 = al_at(sb, ((w >> 8) & 255))
-    b2 = al_at(sb, (w & 255))
-    b3 = al_at(sb, ((w >> 24) & 255))
-    return (al_wrap(((b0 ^ acr_quic_crypto__aes_rcon(r)) << 24)) | (al_wrap((b1 << 16)) | (al_wrap((b2 << 8)) | b3)))
-
-# SubBytes + ShiftRows + MixColumns for one 32-bit state column (rounds 1..9).
-# local
-def acr_quic_crypto__aes_mix_col(sb: str, x0: int, x1: int, x2: int, x3: int) -> int:
-    a0 = al_at(sb, ((x0 >> 24) & 255))
-    a1 = al_at(sb, ((x1 >> 16) & 255))
-    a2 = al_at(sb, ((x2 >> 8) & 255))
-    a3 = al_at(sb, (x3 & 255))
-    t0 = ((a0 ^ a1) ^ (a2 ^ a3))
-    b0 = (a0 ^ (t0 ^ acr_quic_crypto__xtime((a0 ^ a1))))
-    b1 = (a1 ^ (t0 ^ acr_quic_crypto__xtime((a1 ^ a2))))
-    b2 = (a2 ^ (t0 ^ acr_quic_crypto__xtime((a2 ^ a3))))
-    b3 = (a3 ^ (t0 ^ acr_quic_crypto__xtime((a3 ^ a0))))
-    return (al_wrap((b0 << 24)) | (al_wrap((b1 << 16)) | (al_wrap((b2 << 8)) | b3)))
-
-# SubBytes + ShiftRows without MixColumns for one 32-bit column (final round 10).
-# local
-def acr_quic_crypto__aes_fin_col(sb: str, x0: int, x1: int, x2: int, x3: int) -> int:
-    a0 = al_at(sb, ((x0 >> 24) & 255))
-    a1 = al_at(sb, ((x1 >> 16) & 255))
-    a2 = al_at(sb, ((x2 >> 8) & 255))
-    a3 = al_at(sb, (x3 & 255))
-    return (al_wrap((a0 << 24)) | (al_wrap((a1 << 16)) | (al_wrap((a2 << 8)) | a3)))
-
-# Tail-recursive 10-round AES-128 block encryption in register-sized 32-bit column words.
-# local
-def acr_quic_crypto__aes_rounds(sb: str, r: int, c0: int, c1: int, c2: int, c3: int, k0: int, k1: int, k2: int, k3: int) -> str:
-    nk0 = (k0 ^ acr_quic_crypto__aes_key_core(sb, k3, r))
-    nk1 = (k1 ^ nk0)
-    nk2 = (k2 ^ nk1)
-    nk3 = (k3 ^ nk2)
-    if al_num_eq(r, 10):
-        return (w.be32((acr_quic_crypto__aes_fin_col(sb, c0, c1, c2, c3) ^ nk0)) + w.be32((acr_quic_crypto__aes_fin_col(sb, c1, c2, c3, c0) ^ nk1)) + w.be32((acr_quic_crypto__aes_fin_col(sb, c2, c3, c0, c1) ^ nk2)) + w.be32((acr_quic_crypto__aes_fin_col(sb, c3, c0, c1, c2) ^ nk3)))
-    else:
-        return acr_quic_crypto__aes_rounds(sb, al_wrap((r + 1)), (acr_quic_crypto__aes_mix_col(sb, c0, c1, c2, c3) ^ nk0), (acr_quic_crypto__aes_mix_col(sb, c1, c2, c3, c0) ^ nk1), (acr_quic_crypto__aes_mix_col(sb, c2, c3, c0, c1) ^ nk2), (acr_quic_crypto__aes_mix_col(sb, c3, c0, c1, c2) ^ nk3), nk0, nk1, nk2, nk3)
-
-# Encrypt one 16-byte block under a 16-byte key using FIPS 197 AES-128-ECB.
+# AES-128 single block on the bytes-aes128-ecb-block builtin (AES-NI / AArch64 AESE, constant-time portable
+# fallback under ALIEN_NO_HW_AEAD=1); other key or block lengths are fatal.
 def acr_quic_crypto__aes128_ecb_block(key: str, block: str) -> str:
     if ((not al_num_eq(al_len(key), 16)) or (not al_num_eq(al_len(block), 16))):
         raise RuntimeError("acr_quic_crypto: AES-128-ECB requires 16-byte key and block")
     else:
-        sb = acr_quic_crypto__aes_sbox()
-        k0 = w.rd32(key, 0)
-        k1 = w.rd32(key, 4)
-        k2 = w.rd32(key, 8)
-        k3 = w.rd32(key, 12)
-        return acr_quic_crypto__aes_rounds(sb, 1, (w.rd32(block, 0) ^ k0), (w.rd32(block, 4) ^ k1), (w.rd32(block, 8) ^ k2), (w.rd32(block, 12) ^ k3), k0, k1, k2, k3)
+        return bytes_aes128_ecb_block(key, block)
+
+# AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+# branches); other key or block lengths are fatal.
+def acr_quic_crypto__aes256_ecb_block(key: str, block: str) -> str:
+    if ((not al_num_eq(al_len(key), 32)) or (not al_num_eq(al_len(block), 16))):
+        raise RuntimeError("acr_quic_crypto: AES-256-ECB requires 32-byte key and 16-byte block")
+    else:
+        return aesct.aes256_ct_block(key, block)
 
 # RFC 9001 Section 5.4.3 AES-128-ECB header protection mask (5 bytes).
 def acr_quic_crypto__aes128_hp_mask(hp: str, sample: str) -> str:
     return al_sub((acr_quic_crypto__aes128_ecb_block(hp, sample)), 0, 5)
 
+# RFC 9001 Section 5.4.3 AES-256-ECB header protection mask (5 bytes).
+def acr_quic_crypto__aes256_hp_mask(hp: str, sample: str) -> str:
+    return al_sub((acr_quic_crypto__aes256_ecb_block(hp, sample)), 0, 5)
+
+# Legacy key-length cipher inference used by callers without an explicit suite: 16 B is AES-128-GCM,
+# anything else ChaCha20-Poly1305 (whose helpers reject non-32-byte keys).
+# local
+def acr_quic_crypto__cipher_for_key(key: str) -> int:
+    if al_num_eq(al_len(key), 16):
+        return acr_quic_crypto__cipher_aes_128_gcm()
+    else:
+        return acr_quic_crypto__cipher_chacha20_poly1305()
+
+# Packet protection key length of a suite: 16 bytes for AES-128-GCM, 32 for AES-256-GCM and ChaCha20.
+def acr_quic_crypto__quic_key_len(cipher: int) -> int:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()):
+        return 16
+    else:
+        return 32
+
+# Header protection mask for an explicit suite: AES-128-ECB, AES-256-ECB or the RFC 9001 Section 5.4.4
+# ChaCha20 block; an unknown suite is fatal.
+def acr_quic_crypto__quic_hp_mask_for(cipher: int, hp: str, sample: str) -> str:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()):
+        return acr_quic_crypto__aes128_hp_mask(hp, sample)
+    elif al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()):
+        return acr_quic_crypto__aes256_hp_mask(hp, sample)
+    elif al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()):
+        return w.hp_mask(hp, sample)
+    else:
+        raise RuntimeError("acr_quic_crypto: unsupported header protection suite")
+
+# AEAD seal for an explicit suite on the hardware builtins, returning ciphertext || 16-byte tag; bad key or
+# nonce lengths and unknown suites are fatal.
+def acr_quic_crypto__quic_aead_seal(cipher: int, key: str, nonce: str, aad: str, pt: str) -> str:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()):
+        return tls.aes128_gcm_encrypt(key, nonce, aad, pt)
+    elif al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()):
+        return tls.aead_encrypt(key, nonce, aad, pt)
+    elif (al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) and
+        al_num_eq(al_len(key), 32) and
+        al_num_eq(al_len(nonce), 12)):
+        return bytes_aes256_gcm_seal(key, nonce, aad, pt)
+    else:
+        raise RuntimeError("acr_quic_crypto: unsupported AEAD suite or bad key/nonce length")
+
+# AEAD open for an explicit suite: the plaintext, or nil on authentication failure, malformed input or an
+# unknown suite (the full tag is checked before any plaintext is released).
+def acr_quic_crypto__quic_aead_open(cipher: int, key: str, nonce: str, aad: str, ct: str) -> str | None:
+    if al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm()):
+        return tls.aes128_gcm_decrypt(key, nonce, aad, ct)
+    elif al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()):
+        return tls.aead_decrypt(key, nonce, aad, ct)
+    elif (al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm()) and
+        al_num_eq(al_len(key), 32) and
+        al_num_eq(al_len(nonce), 12) and
+        (al_len(ct) >= 16)):
+        return bytes_aes256_gcm_open(key, nonce, aad, ct)
+    else:
+        return None
+
 # Dispatch header protection mask by key length: 16 B -> AES-128-ECB, 32 B -> ChaCha20.
 def acr_quic_crypto__quic_hp_mask(hp: str, sample: str) -> str:
-    if al_num_eq(al_len(hp), 16):
-        return acr_quic_crypto__aes128_hp_mask(hp, sample)
-    else:
-        return w.hp_mask(hp, sample)
+    return acr_quic_crypto__quic_hp_mask_for(acr_quic_crypto__cipher_for_key(hp), hp, sample)
 
 # Dispatch AEAD encryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
 def acr_quic_crypto__quic_aead_encrypt(key: str, nonce: str, aad: str, pt: str) -> str:
-    if al_num_eq(al_len(key), 16):
-        return tls.aes128_gcm_encrypt(key, nonce, aad, pt)
-    else:
-        return tls.aead_encrypt(key, nonce, aad, pt)
+    return acr_quic_crypto__quic_aead_seal(acr_quic_crypto__cipher_for_key(key), key, nonce, aad, pt)
 
 # Dispatch AEAD decryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
 def acr_quic_crypto__quic_aead_decrypt(key: str, nonce: str, aad: str, ct: str) -> str | None:
-    if al_num_eq(al_len(key), 16):
-        return tls.aes128_gcm_decrypt(key, nonce, aad, ct)
-    else:
-        return tls.aead_decrypt(key, nonce, aad, ct)
+    return acr_quic_crypto__quic_aead_open(acr_quic_crypto__cipher_for_key(key), key, nonce, aad, ct)
 
-# Encrypt payload under hdr and apply RFC 9001 header protection.
+# RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
+# HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
+# TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
+def acr_quic_crypto__quic_packet_keys(cipher: int, secret: str) -> list[str]:
+    n = acr_quic_crypto__quic_key_len(cipher)
+    return [
+        tls.hkdf_expand_label(secret, "quic key", "", n),
+        tls.hkdf_expand_label(secret, "quic iv", "", 12),
+        tls.hkdf_expand_label(secret, "quic hp", "", n)
+    ]
+
+# RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
+def acr_quic_crypto__quic_ku_secret(secret: str) -> str:
+    return tls.hkdf_expand_label(secret, "quic ku", "", 32)
+
+# Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
 # local
-def acr_quic_crypto__protect_raw(hdr: str, pnoff: int, pnlen: int, pn: int, payload: str, key: str, iv: str, hp: str, long: bool) -> str:
-    ct = acr_quic_crypto__quic_aead_encrypt(key, w.pn_nonce(iv, pn), hdr, payload)
+def acr_quic_crypto__protect_raw(cipher: int, hdr: str, pnoff: int, pnlen: int, pn: int, payload: str, key: str, iv: str, hp: str, long: bool) -> str:
+    ct = acr_quic_crypto__quic_aead_seal(cipher, key, w.pn_nonce(iv, pn), hdr, payload)
     soff = al_wrap((4 - pnlen))
-    mask = acr_quic_crypto__quic_hp_mask(hp, al_sub(ct, soff, al_wrap((soff + 16))))
+    mask = acr_quic_crypto__quic_hp_mask_for(cipher, hp, al_sub(ct, soff, al_wrap((soff + 16))))
     b0 = (al_at(hdr, 0) ^ (al_at(mask, 0) & (15 if al_truthy(long) else 31)))
     pnm = w.xor_bytes(al_sub(hdr, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1, al_wrap((1 + pnlen))))
     return (w.b1(b0) + al_sub(hdr, 1, pnoff) + pnm + ct)
 
-# Build a protected 1-RTT short header packet.
-def acr_quic_crypto__protect_short_raw(dcid: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
+# Build a protected 1-RTT short header packet for an explicit suite; phase is the RFC 9001 Section 6
+# Key Phase bit (0 or 1).
+def acr_quic_crypto__protect_short_cipher(cipher: int, phase: int, dcid: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
     pnlen = w.pn_encode_len(pn, largest_acked)
-    hdr = (w.b1((64 | al_wrap((pnlen - 1)))) + dcid + w.pn_bytes(pn, pnlen))
-    return acr_quic_crypto__protect_raw(hdr, al_wrap((1 + al_len(dcid))), pnlen, pn, w.pad_min(payload, al_wrap((4 - pnlen))), key, iv, hp, None)
+    hdr = (w.b1((64 | (al_wrap(((phase & 1) << 2)) | al_wrap((pnlen - 1))))) + dcid + w.pn_bytes(pn, pnlen))
+    return acr_quic_crypto__protect_raw(cipher, hdr, al_wrap((1 + al_len(dcid))), pnlen, pn, w.pad_min(payload, al_wrap((4 - pnlen))), key, iv, hp, None)
 
-# Build a protected long header packet (ptype 0 Initial, 2 Handshake).
-def acr_quic_crypto__protect_long_raw(ptype: int, dcid: str, scid: str, token: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
+# Build a protected 1-RTT short header packet (Key Phase 0, suite inferred from the key length).
+def acr_quic_crypto__protect_short_raw(dcid: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
+    return acr_quic_crypto__protect_short_cipher(acr_quic_crypto__cipher_for_key(key), 0, dcid, pn, largest_acked, payload, key, iv, hp)
+
+# Build a protected long header packet (ptype 0 Initial, 2 Handshake) for an explicit suite.
+def acr_quic_crypto__protect_long_cipher(cipher: int, ptype: int, dcid: str, scid: str, token: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
     pnlen = w.pn_encode_len(pn, largest_acked)
     pl = w.pad_min(payload, al_wrap((4 - pnlen)))
     h0 = (w.b1((192 | (al_wrap((ptype << 4)) | al_wrap((pnlen - 1))))) + w.be32(1) + w.b1(al_len(dcid)) + dcid + w.b1(al_len(scid)) + scid + ((w.vlq(al_len(token)) + token) if al_num_eq(ptype, 0) else ""))
     lenv = w.vlq(al_wrap((pnlen + al_wrap((al_len(pl) + 16)))))
     hdr = (h0 + lenv + w.pn_bytes(pn, pnlen))
-    return acr_quic_crypto__protect_raw(hdr, al_wrap((al_len(h0) + al_len(lenv))), pnlen, pn, pl, key, iv, hp, True)
+    return acr_quic_crypto__protect_raw(cipher, hdr, al_wrap((al_len(h0) + al_len(lenv))), pnlen, pn, pl, key, iv, hp, True)
 
-# Remove header protection and authenticate pkt without rejecting reserved header bits (for
-# RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
-def acr_quic_crypto__unprotect_raw_any(pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int) -> tuple[int, tuple[str, int]] | None:
-    if (((not al_num_eq(al_len(key), 16)) and (not al_num_eq(al_len(key), 32))) or
-        (al_wrap((pnoff + 20)) > end) or
-        (end > al_len(pkt))):
+# Build a protected long header packet (suite inferred from the key length).
+def acr_quic_crypto__protect_long_raw(ptype: int, dcid: str, scid: str, token: str, pn: int, largest_acked: int, payload: str, key: str, iv: str, hp: str) -> str:
+    return acr_quic_crypto__protect_long_cipher(acr_quic_crypto__cipher_for_key(key), ptype, dcid, scid, token, pn, largest_acked, payload, key, iv, hp)
+
+# True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+# matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+# local
+def acr_quic_crypto__unprotect_args_ok(cipher: int, pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str) -> bool:
+    klen = acr_quic_crypto__quic_key_len(cipher)
+    return (
+        (
+            al_bool(al_num_eq(cipher, acr_quic_crypto__cipher_aes_128_gcm())) or
+            (
+                al_bool(al_num_eq(cipher, acr_quic_crypto__cipher_aes_256_gcm())) or
+                al_bool(al_num_eq(cipher, acr_quic_crypto__cipher_chacha20_poly1305()))
+            )
+        ) and
+        (
+            al_bool(al_num_eq(al_len(key), klen)) and
+            (
+                al_bool(al_num_eq(al_len(hp), klen)) and
+                (
+                    al_bool(al_num_eq(al_len(iv), 12)) and
+                    (
+                        al_bool((pnoff >= 1)) and
+                        (
+                            al_bool((al_wrap((pnoff + 20)) <= end)) and
+                            (
+                                al_bool((end <= al_len(pkt))) and
+                                al_eq(long, al_bool((not al_num_eq((al_at(pkt, 0) & 128), 0))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
+# nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
+# local
+def acr_quic_crypto__unprotect_core(cipher: int, pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int, kp_ok: bool) -> tuple[int, tuple[str, int]] | None:
+    if (not al_truthy(acr_quic_crypto__unprotect_args_ok(cipher, pkt, pnoff, end, long, key, iv, hp))):
         return None
     else:
-        mask = acr_quic_crypto__quic_hp_mask(hp, al_sub(pkt, al_wrap((pnoff + 4)), al_wrap((pnoff + 20))))
+        mask = acr_quic_crypto__quic_hp_mask_for(cipher, hp, al_sub(pkt, al_wrap((pnoff + 4)), al_wrap((pnoff + 20))))
         b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & (15 if al_truthy(long) else 31)))
         pnlen = al_wrap(((b0 & 3) + 1))
         pnraw = w.xor_bytes(al_sub(pkt, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1, al_wrap((1 + pnlen))))
         pn = w.pn_decode(largest, w.be_int(pnraw, 0, al_len(pnraw), 0), al_wrap((8 * pnlen)))
-        if ((not al_truthy(long)) and al_num_eq((b0 & 4), 4)):
+        if ((not al_truthy(long)) and (not al_truthy(kp_ok)) and al_num_eq((b0 & 4), 4)):
             return None
         else:
             hdr = (w.b1(b0) + al_sub(pkt, 1, pnoff) + pnraw)
-            pt = acr_quic_crypto__quic_aead_decrypt(key, w.pn_nonce(iv, pn), hdr, al_sub(pkt, al_wrap((pnoff + pnlen)), end))
+            pt = acr_quic_crypto__quic_aead_open(cipher, key, w.pn_nonce(iv, pn), hdr, al_sub(pkt, al_wrap((pnoff + pnlen)), end))
             if (pt is None):
                 return None
             else:
                 return cons(pn, cons(pt, b0))
 
+# True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
+# strict additionally rejects a short header Key Phase of 1.
+# local
+def acr_quic_crypto__reserved_ok(b0: int, long: bool, strict: bool) -> bool:
+    if al_truthy(long):
+        return al_bool(al_num_eq((b0 & 12), 0))
+    else:
+        return al_bool(al_num_eq((b0 & (28 if al_truthy(strict) else 24)), 0))
+
+# Remove header protection and authenticate pkt without rejecting reserved header bits (for
+# RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
+def acr_quic_crypto__unprotect_raw_any(pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int) -> tuple[int, tuple[str, int]] | None:
+    if ((not al_num_eq(al_len(key), 16)) and (not al_num_eq(al_len(key), 32))):
+        return None
+    else:
+        return acr_quic_crypto__unprotect_core(acr_quic_crypto__cipher_for_key(key), pkt, pnoff, end, long, key, iv, hp, largest, None)
+
 # Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 def acr_quic_crypto__unprotect_raw(pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int) -> tuple[int, tuple[str, int]] | None:
     r = acr_quic_crypto__unprotect_raw_any(pkt, pnoff, end, long, key, iv, hp, largest)
-    if (r is None):
+    if ((r is None) or (not al_truthy(acr_quic_crypto__reserved_ok(tail(tail(r)), long, True)))):
         return None
     else:
-        b0 = tail(tail(r))
-        if (not al_num_eq((b0 & 128), 0)):
-            if (not al_num_eq((b0 & 12), 0)):
-                return None
-            else:
-                return r
-        elif (not al_num_eq((b0 & 28), 0)):
-            return None
-        else:
-            return r
+        return r
+
+# Explicit-suite unprotect that accepts either Key Phase (bit 0x04 of the returned first byte, RFC 9001
+# Section 6) and rejects non-zero reserved bits; nil on any failure.
+def acr_quic_crypto__unprotect_cipher(cipher: int, pkt: str, pnoff: int, end: int, long: bool, key: str, iv: str, hp: str, largest: int) -> tuple[int, tuple[str, int]] | None:
+    r = acr_quic_crypto__unprotect_core(cipher, pkt, pnoff, end, long, key, iv, hp, largest, True)
+    if ((r is None) or (not al_truthy(acr_quic_crypto__reserved_ok(tail(tail(r)), long, None)))):
+        return None
+    else:
+        return r
 
 # Encode a DER length field (short form < 128, 1-byte or 2-byte long form).
 # local
@@ -321,6 +409,7 @@ def acr_quic_crypto__quic_ed25519_cert(seed: str, pub: str) -> str:
     return acr_quic_crypto__der_seq((tbs + sig_alg + acr_quic_crypto__der_bits(sig)))
 
 # Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
+# peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
 @dataclass(frozen=True)
 class AcrQuicCrypto__TlsChParsed:
     session_id: str
@@ -330,18 +419,24 @@ class AcrQuicCrypto__TlsChParsed:
     tp: str
     err: int
 
-# Build a standard RFC 8446 TLS 1.3 ClientHello carrying ALPN and quic_transport_parameters (0x0039).
-# cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
-def acr_quic_crypto__tls_build_ch(random: str, pub: str, alpn: str, tp: str, cipher_pref: int) -> str:
-    suites = (acr_quic_crypto__u16be(acr_quic_crypto__cipher_aes_128_gcm()) if al_num_eq(cipher_pref, acr_quic_crypto__cipher_aes_128_gcm()) else (acr_quic_crypto__u16be(acr_quic_crypto__cipher_chacha20_poly1305()) if al_num_eq(cipher_pref, acr_quic_crypto__cipher_chacha20_poly1305()) else (acr_quic_crypto__u16be(acr_quic_crypto__cipher_aes_128_gcm()) + acr_quic_crypto__u16be(acr_quic_crypto__cipher_chacha20_poly1305()))))
+# Assemble a TLS 1.3 ClientHello from key_share entries ks and the supported_groups list groups.
+# local
+def acr_quic_crypto__build_ch(random: str, ks: str, groups: str, alpn: str, tp: str, cipher_pref: int) -> str:
+    cp = acr_quic_crypto__pref_cipher(cipher_pref)
+    suites = (acr_quic_crypto__u16be(acr_quic_crypto__cipher_aes_128_gcm()) if al_num_eq(cp, acr_quic_crypto__cipher_aes_128_gcm()) else (acr_quic_crypto__u16be(acr_quic_crypto__cipher_chacha20_poly1305()) if al_num_eq(cp, acr_quic_crypto__cipher_chacha20_poly1305()) else (acr_quic_crypto__u16be(acr_quic_crypto__cipher_aes_128_gcm()) + acr_quic_crypto__u16be(acr_quic_crypto__cipher_chacha20_poly1305()))))
     e_ver = acr_quic_crypto__tls_ext(43, (bytes_byte(2) + acr_quic_crypto__u16be(772)))
-    e_grp = acr_quic_crypto__tls_ext(10, acr_quic_crypto__vec16(acr_quic_crypto__u16be(29)))
+    e_grp = acr_quic_crypto__tls_ext(10, acr_quic_crypto__vec16(groups))
     e_sig = acr_quic_crypto__tls_ext(13, acr_quic_crypto__vec16(acr_quic_crypto__u16be(2055)))
-    e_ks = acr_quic_crypto__tls_ext(51, acr_quic_crypto__vec16((acr_quic_crypto__u16be(29) + acr_quic_crypto__vec16(pub))))
+    e_ks = acr_quic_crypto__tls_ext(51, acr_quic_crypto__vec16(ks))
     e_alpn = acr_quic_crypto__tls_ext(16, acr_quic_crypto__vec16(w.alpn_bytes(alpn)))
     e_tp = acr_quic_crypto__tls_ext(57, tp)
     body = (acr_quic_crypto__u16be(771) + random + bytes_byte(0) + acr_quic_crypto__vec16(suites) + bytes_byte(1) + bytes_byte(0) + acr_quic_crypto__vec16((e_ver + e_grp + e_sig + e_ks + e_alpn + e_tp)))
     return w.hs_wrap(1, body)
+
+# Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
+# cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+def acr_quic_crypto__tls_build_ch(random: str, pub: str, alpn: str, tp: str, cipher_pref: int) -> str:
+    return acr_quic_crypto__build_ch(random, (acr_quic_crypto__u16be(29) + acr_quic_crypto__vec16(pub)), acr_quic_crypto__u16be(29), alpn, tp, cipher_pref)
 
 # Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
 # local
@@ -385,21 +480,114 @@ def acr_quic_crypto__has_u16(s: str, p: int, end: int, want: int) -> bool:
     else:
         return acr_quic_crypto__has_u16(s, al_wrap((p + 2)), end, want)
 
-# Scan client key_share entries for X25519 (group 0x001d, 32-byte key), returning the key or "".
+# Scan client key_share entries for the X25519 (32 B) and X25519MLKEM768 (1216 B) shares as (x25519 hybrid ok);
+# ok is "0" for truncation, a wrongly sized share of either group or a repeated group (RFC 8446 Section 4.2.8).
 # local
-def acr_quic_crypto__find_x25519_share(s: str, p: int, end: int) -> str:
-    if (al_wrap((p + 4)) > end):
-        return ""
+def acr_quic_crypto__find_shares(s: str, p: int, end: int, x: str, h: str) -> list[str]:
+    if al_num_eq(p, end):
+        return [x, h, "1"]
+    elif (al_wrap((p + 4)) > end):
+        return ["", "", "0"]
     else:
         grp = acr_quic_crypto__rd16(s, p)
         kl = acr_quic_crypto__rd16(s, al_wrap((p + 2)))
         nxt = al_wrap((al_wrap((p + 4)) + kl))
         if (nxt > end):
-            return ""
-        elif (al_num_eq(grp, 29) and al_num_eq(kl, 32)):
-            return al_sub(s, al_wrap((p + 4)), nxt)
+            return ["", "", "0"]
+        elif al_num_eq(grp, 29):
+            if ((not al_num_eq(kl, 32)) or (al_len(x) > 0)):
+                return ["", "", "0"]
+            else:
+                return acr_quic_crypto__find_shares(s, nxt, end, al_sub(s, al_wrap((p + 4)), nxt), h)
+        elif al_num_eq(grp, 4588):
+            if ((not al_num_eq(kl, 1216)) or (al_len(h) > 0)):
+                return ["", "", "0"]
+            else:
+                return acr_quic_crypto__find_shares(s, nxt, end, x, al_sub(s, al_wrap((p + 4)), nxt))
         else:
-            return acr_quic_crypto__find_x25519_share(s, nxt, end)
+            return acr_quic_crypto__find_shares(s, nxt, end, x, h)
+
+# Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share).
+# local
+def acr_quic_crypto__ch_err(m: str) -> list[str]:
+    return [m, "", "", "", "0", "", "0"]
+
+# Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
+# QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
+# Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+# local
+def acr_quic_crypto__scan_ch_exts(s: str, p: int, end: int, want_alpn: str, seen: dict[int, bool], cnt: int, v13: bool, pub: str, alpn: str, tp: str, got_tp: bool, hyb: str, ghyb: bool) -> list[str]:
+    if (p >= end):
+        return [
+            ("1" if al_truthy(v13) else "0"),
+            pub,
+            alpn,
+            tp,
+            ("1" if al_truthy(got_tp) else "0"),
+            hyb,
+            ("1" if al_truthy(ghyb) else "0")
+        ]
+    elif ((al_wrap((p + 4)) > end) or (cnt >= 64)):
+        return acr_quic_crypto__ch_err("E")
+    else:
+        et = acr_quic_crypto__rd16(s, p)
+        el = acr_quic_crypto__rd16(s, al_wrap((p + 2)))
+        b0 = al_wrap((p + 4))
+        nxt = al_wrap((b0 + el))
+        sn = map_put(seen, et, True)
+        c1 = al_wrap((cnt + 1))
+        if (nxt > end):
+            return acr_quic_crypto__ch_err("E")
+        elif (et in seen):
+            return acr_quic_crypto__ch_err("I")
+        elif al_num_eq(et, 43):
+            ok = (
+                (
+                    acr_quic_crypto__has_u16(s, al_wrap((b0 + 1)), nxt, 772)
+                    if al_num_eq(al_wrap((1 + al_at(s, b0))), el)
+                    else None
+                )
+                if (el >= 3)
+                else None
+            )
+            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, (v13 if al_truthy(v13) else ok), pub, alpn, tp, got_tp, hyb, ghyb)
+        elif al_num_eq(et, 13):
+            if ((el < 4) or
+                (not al_num_eq((el & 1), 0)) or
+                (not al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))):
+                return acr_quic_crypto__ch_err("E")
+            elif (not al_truthy(acr_quic_crypto__has_u16(s, al_wrap((b0 + 2)), nxt, 2055))):
+                return acr_quic_crypto__ch_err("S")
+            else:
+                return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub, alpn, tp, got_tp, hyb, ghyb)
+        elif al_num_eq(et, 10):
+            if ((el < 4) or
+                (not al_num_eq((el & 1), 0)) or
+                (not al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))):
+                return acr_quic_crypto__ch_err("E")
+            else:
+                return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub, alpn, tp, got_tp, hyb, acr_quic_crypto__has_u16(s, al_wrap((b0 + 2)), nxt, 4588))
+        elif al_num_eq(et, 51):
+            k = (
+                acr_quic_crypto__find_shares(s, al_wrap((b0 + 2)), nxt, "", "")
+                if ((el >= 2) and al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))
+                else ["", "", "0"]
+            )
+            if (not al_equal(nth(2, k), "1")):
+                return acr_quic_crypto__ch_err("P")
+            else:
+                return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, nth(0, k), alpn, tp, got_tp, nth(1, k), ghyb)
+        elif al_num_eq(et, 16):
+            a = (
+                acr_quic_crypto__find_alpn(s, al_wrap((b0 + 2)), nxt, want_alpn)
+                if ((el >= 2) and al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))
+                else ""
+            )
+            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub, (a if (al_len(a) > 0) else alpn), tp, got_tp, hyb, ghyb)
+        elif al_num_eq(et, 57):
+            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub, alpn, al_sub(s, b0, nxt), True, hyb, ghyb)
+        else:
+            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, sn, c1, v13, pub, alpn, tp, got_tp, hyb, ghyb)
 
 # Scan ALPN protocol_name_list for want-alpn, returning want-alpn on match or "".
 # local
@@ -416,63 +604,49 @@ def acr_quic_crypto__find_alpn(s: str, p: int, end: int, want: str) -> str:
         else:
             return acr_quic_crypto__find_alpn(s, nxt, end, want)
 
-# Walk ClientHello extensions extracting supported_versions, X25519 key_share, ALPN, sig_algs and QUIC TP.
-# Rejects duplicate extension types (RFC 8446 Section 4.2), > 64 extensions (DoS cap), and missing Ed25519 sig_alg.
+# Choose the key share from a scanned ClientHello under the server preference: X25519MLKEM768 when offered
+# (and listed in supported_groups) unless the preference is classic-only, else X25519; "" when none fits.
 # local
-def acr_quic_crypto__scan_ch_exts(s: str, p: int, end: int, want_alpn: str, seen: dict[int, bool], cnt: int, v13: bool, pub: str, alpn: str, tp: str, got_tp: bool) -> list[str]:
-    if (p >= end):
-        return [("1" if al_truthy(v13) else "0"), pub, alpn, tp, ("1" if al_truthy(got_tp) else "0")]
-    elif ((al_wrap((p + 4)) > end) or (cnt >= 64)):
-        return ["E", "", "", "", "0"]
+def acr_quic_crypto__select_share(xpub: str, hyb: str, pref: int) -> str:
+    if (al_num_eq(al_len(hyb), 1216) and (not al_truthy(acr_quic_crypto__pref_classic(pref)))):
+        return hyb
+    elif al_truthy(acr_quic_crypto__pref_pq_only(pref)):
+        return ""
     else:
-        et = acr_quic_crypto__rd16(s, p)
-        el = acr_quic_crypto__rd16(s, al_wrap((p + 2)))
-        b0 = al_wrap((p + 4))
-        nxt = al_wrap((b0 + el))
-        if (nxt > end):
-            return ["E", "", "", "", "0"]
-        elif (et in seen):
-            return ["I", "", "", "", "0"]
-        elif al_num_eq(et, 43):
-            ok = (
-                (
-                    acr_quic_crypto__has_u16(s, al_wrap((b0 + 1)), nxt, 772)
-                    if al_num_eq(al_wrap((1 + al_at(s, b0))), el)
-                    else None
-                )
-                if (el >= 3)
-                else None
-            )
-            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, True), al_wrap((cnt + 1)), (v13 if al_truthy(v13) else ok), pub, alpn, tp, got_tp)
-        elif al_num_eq(et, 13):
-            if ((el < 4) or
-                (not al_num_eq((el & 1), 0)) or
-                (not al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))):
-                return ["E", "", "", "", "0"]
-            elif (not al_truthy(acr_quic_crypto__has_u16(s, al_wrap((b0 + 2)), nxt, 2055))):
-                return ["S", "", "", "", "0"]
-            else:
-                return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, True), al_wrap((cnt + 1)), v13, pub, alpn, tp, got_tp)
-        elif al_num_eq(et, 51):
-            k = (
-                acr_quic_crypto__find_x25519_share(s, al_wrap((b0 + 2)), nxt)
-                if ((el >= 2) and al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))
-                else ""
-            )
-            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, True), al_wrap((cnt + 1)), v13, (k if al_num_eq(al_len(k), 32) else pub), alpn, tp, got_tp)
-        elif al_num_eq(et, 16):
-            a = (
-                acr_quic_crypto__find_alpn(s, al_wrap((b0 + 2)), nxt, want_alpn)
-                if ((el >= 2) and al_num_eq(al_wrap((2 + acr_quic_crypto__rd16(s, b0))), el))
-                else ""
-            )
-            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, True), al_wrap((cnt + 1)), v13, pub, (a if (al_len(a) > 0) else alpn), tp, got_tp)
-        elif al_num_eq(et, 57):
-            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, True), al_wrap((cnt + 1)), v13, pub, alpn, al_sub(s, b0, nxt), True)
-        else:
-            return acr_quic_crypto__scan_ch_exts(s, nxt, end, want_alpn, map_put(seen, et, True), al_wrap((cnt + 1)), v13, pub, alpn, tp, got_tp)
+        return xpub
+
+# Map a ClientHello extension scan to the parsed result, checking versions, cipher, key share, ALPN and TP.
+# local
+def acr_quic_crypto__ch_from_scan(ex: list[str], sid: str, cipher: int, want_alpn: str, pref: int) -> AcrQuicCrypto__TlsChParsed:
+    v13 = nth(0, ex)
+    hyb = nth(5, ex)
+    share = acr_quic_crypto__select_share(nth(1, ex), hyb, pref)
+    alpn = nth(2, ex)
+    if al_equal(v13, "E"):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 306)
+    elif al_equal(v13, "I"):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 303)
+    elif al_equal(v13, "P"):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 303)
+    elif al_equal(v13, "S"):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 296)
+    elif (not al_equal(v13, "1")):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 326)
+    elif ((al_len(hyb) > 0) and (not al_equal(nth(6, ex), "1"))):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 303)
+    elif al_num_eq(cipher, 0):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 296)
+    elif al_num_eq(al_len(share), 0):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 296)
+    elif (not al_equal(alpn, want_alpn)):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 376)
+    elif (not al_equal(nth(4, ex), "1")):
+        return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 365)
+    else:
+        return acr_quic_crypto__make_tlschparsed(sid, cipher, share, alpn, nth(3, ex), 0)
 
 # Parse a standard RFC 8446 TLS 1.3 ClientHello body; err != 0 carries the RFC 9001 CRYPTO_ERROR code.
+# cipher-pref may carry the kex-* preference bits selecting which offered key share the server accepts.
 def acr_quic_crypto__tls_parse_ch(body: str, want_alpn: str, cipher_pref: int) -> AcrQuicCrypto__TlsChParsed:
     n = al_len(body)
     if ((n < 39) or (not al_num_eq(acr_quic_crypto__rd16(body, 0), 771))):
@@ -489,7 +663,7 @@ def acr_quic_crypto__tls_parse_ch(body: str, want_alpn: str, cipher_pref: int) -
             if ((csl < 2) or (not al_num_eq((csl & 1), 0)) or (al_wrap((p2 + 1)) > n)):
                 return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 306)
             else:
-                cipher = acr_quic_crypto__pick_cipher(body, al_wrap((p1 + 2)), p2, cipher_pref, None, None)
+                cipher = acr_quic_crypto__pick_cipher(body, al_wrap((p1 + 2)), p2, acr_quic_crypto__pref_cipher(cipher_pref), None, None)
                 cml = al_at(body, p2)
                 p3 = al_wrap((al_wrap((p2 + 1)) + cml))
                 if ((not al_num_eq(cml, 1)) or
@@ -502,43 +676,34 @@ def acr_quic_crypto__tls_parse_ch(body: str, want_alpn: str, cipher_pref: int) -
                     if (not al_num_eq(al_wrap((e0 + extl)), n)):
                         return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 306)
                     else:
-                        ex = acr_quic_crypto__scan_ch_exts(body, e0, n, want_alpn, {}, 0, None, "", "", "", None)
-                        v13 = nth(0, ex)
-                        pub = nth(1, ex)
-                        alpn = nth(2, ex)
-                        tp = nth(3, ex)
-                        got_tp = al_equal(nth(4, ex), "1")
-                        if al_equal(v13, "E"):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 306)
-                        elif al_equal(v13, "I"):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 303)
-                        elif al_equal(v13, "S"):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 296)
-                        elif (not al_equal(v13, "1")):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 326)
-                        elif al_num_eq(cipher, 0):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 296)
-                        elif (not al_num_eq(al_len(pub), 32)):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 296)
-                        elif (not al_equal(alpn, want_alpn)):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 376)
-                        elif (not al_truthy(got_tp)):
-                            return acr_quic_crypto__make_tlschparsed("", 0, "", "", "", 365)
-                        else:
-                            return acr_quic_crypto__make_tlschparsed(sid, cipher, pub, alpn, tp, 0)
+                        return acr_quic_crypto__ch_from_scan(acr_quic_crypto__scan_ch_exts(body, e0, n, want_alpn, {}, 0, None, "", "", "", None, "", None), sid, cipher, want_alpn, cipher_pref)
 
-# Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and X25519 key_share.
+# Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and the selected key share: a
+# 32-byte X25519 key or a 1120-byte X25519MLKEM768 share (ML-KEM-768 ciphertext || X25519 key).
 def acr_quic_crypto__tls_build_sh(random: str, session_id: str, cipher: int, pub: str) -> str:
     e_ver = acr_quic_crypto__tls_ext(43, acr_quic_crypto__u16be(772))
-    e_ks = acr_quic_crypto__tls_ext(51, (acr_quic_crypto__u16be(29) + acr_quic_crypto__vec16(pub)))
+    e_ks = acr_quic_crypto__tls_ext(51, (acr_quic_crypto__u16be((4588 if al_num_eq(al_len(pub), 1120) else 29)) + acr_quic_crypto__vec16(pub)))
     body = (acr_quic_crypto__u16be(771) + random + bytes_byte(al_len(session_id)) + session_id + acr_quic_crypto__u16be(cipher) + bytes_byte(0) + acr_quic_crypto__vec16((e_ver + e_ks)))
     return w.hs_wrap(2, body)
 
-# Walk ServerHello extensions extracting supported_versions (0x0304) and X25519 key_share; rejects duplicates and > 64 extensions.
+# True when a ServerHello key_share body of el bytes at b0 is a group the client offered with its exact size.
 # local
-def acr_quic_crypto__scan_sh_exts(s: str, p: int, end: int, seen: dict[int, bool], cnt: int, v13: bool, pub: str) -> str | None:
+def acr_quic_crypto__sh_share_ok(s: str, b0: int, el: int, pref: int) -> bool:
+    grp = acr_quic_crypto__rd16(s, b0)
+    kl = acr_quic_crypto__rd16(s, al_wrap((b0 + 2)))
+    if (al_num_eq(el, 36) and al_num_eq(grp, 29) and al_num_eq(kl, 32)):
+        return al_bool((not al_truthy(acr_quic_crypto__pref_pq_only(pref))))
+    elif (al_num_eq(el, 1124) and al_num_eq(grp, 4588) and al_num_eq(kl, 1120)):
+        return acr_quic_crypto__pref_offer_pq(pref)
+    else:
+        return None
+
+# Walk ServerHello extensions extracting supported_versions (0x0304) and the key share; rejects duplicates,
+# > 64 extensions and a group the client did not offer.
+# local
+def acr_quic_crypto__scan_sh_exts(s: str, p: int, end: int, seen: dict[int, bool], cnt: int, v13: bool, pub: str, pref: int) -> str | None:
     if (p >= end):
-        if (al_truthy(v13) and al_num_eq(al_len(pub), 32)):
+        if (al_truthy(v13) and (al_len(pub) > 0)):
             return pub
         else:
             return None
@@ -553,28 +718,28 @@ def acr_quic_crypto__scan_sh_exts(s: str, p: int, end: int, seen: dict[int, bool
             return None
         elif al_num_eq(et, 43):
             if (al_num_eq(el, 2) and al_num_eq(acr_quic_crypto__rd16(s, b0), 772)):
-                return acr_quic_crypto__scan_sh_exts(s, nxt, end, map_put(seen, et, True), al_wrap((cnt + 1)), True, pub)
+                return acr_quic_crypto__scan_sh_exts(s, nxt, end, map_put(seen, et, True), al_wrap((cnt + 1)), True, pub, pref)
             else:
                 return None
         elif al_num_eq(et, 51):
-            if (al_num_eq(el, 36) and
-                al_num_eq(acr_quic_crypto__rd16(s, b0), 29) and
-                al_num_eq(acr_quic_crypto__rd16(s, al_wrap((b0 + 2))), 32)):
-                return acr_quic_crypto__scan_sh_exts(s, nxt, end, map_put(seen, et, True), al_wrap((cnt + 1)), v13, al_sub(s, al_wrap((b0 + 4)), nxt))
+            if ((el >= 4) and al_truthy(acr_quic_crypto__sh_share_ok(s, b0, el, pref))):
+                return acr_quic_crypto__scan_sh_exts(s, nxt, end, map_put(seen, et, True), al_wrap((cnt + 1)), v13, al_sub(s, al_wrap((b0 + 4)), nxt), pref)
             else:
                 return None
         else:
-            return acr_quic_crypto__scan_sh_exts(s, nxt, end, map_put(seen, et, True), al_wrap((cnt + 1)), v13, pub)
+            return acr_quic_crypto__scan_sh_exts(s, nxt, end, map_put(seen, et, True), al_wrap((cnt + 1)), v13, pub, pref)
 
 # RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random (SHA-256("HelloRetryRequest")).
 # local
 def acr_quic_crypto__hrr_random() -> str:
     return w.hexc("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 
-# Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-x25519-pub), or nil.
+# Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-share), or nil; the share is a 32-byte
+# X25519 key or (only when cipher-pref offered it) a 1120-byte X25519MLKEM768 share.
 # Rejects HelloRetryRequest sentinel random and non-empty legacy_session_id_echo.
 def acr_quic_crypto__tls_parse_sh(body: str, cipher_pref: int) -> tuple[int, str] | None:
     n = al_len(body)
+    cp = acr_quic_crypto__pref_cipher(cipher_pref)
     if ((n < 40) or
         (not al_num_eq(acr_quic_crypto__rd16(body, 0), 771)) or
         al_equal(al_sub(body, 2, 34), acr_quic_crypto__hrr_random())):
@@ -594,12 +759,12 @@ def acr_quic_crypto__tls_parse_sh(body: str, cipher_pref: int) -> tuple[int, str
                     al_bool(al_num_eq(cs, acr_quic_crypto__cipher_aes_128_gcm())) or
                     al_bool(al_num_eq(cs, acr_quic_crypto__cipher_chacha20_poly1305()))
                 ) and
-                (al_bool(al_num_eq(cipher_pref, 0)) or al_bool(al_num_eq(cs, cipher_pref)))
+                (al_bool(al_num_eq(cp, 0)) or al_bool(al_num_eq(cs, cp)))
             )
             if ((not al_truthy(cs_ok)) or (not al_num_eq(comp, 0)) or (not al_num_eq(al_wrap((e0 + extl)), n))):
                 return None
             else:
-                pub = acr_quic_crypto__scan_sh_exts(body, e0, n, {}, 0, None, "")
+                pub = acr_quic_crypto__scan_sh_exts(body, e0, n, {}, 0, None, "", cipher_pref)
                 if (pub is None):
                     return None
                 else:
@@ -723,4 +888,114 @@ def acr_quic_crypto__tls_parse_cv(body: str) -> tuple[int, str] | None:
             return None
         else:
             return cons(alg, al_sub(body, 4, n))
+
+# Per-connection key material from the CSPRNG-derived X25519 private scalar under a distinct label, so
+# the hybrid's ML-KEM seed, encapsulation message and X25519 scalar are independent of the classic share.
+# local
+def acr_quic_crypto__kex_derive(priv: str, label: str, n: int) -> str:
+    return tls.hkdf_expand_label(priv, label, "", n)
+
+# True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
+# constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+# local
+def acr_quic_crypto__hybrid_ss_ok(ss: str) -> bool:
+    return (
+        al_bool(al_num_eq(al_len(ss), 64)) and
+        (
+            al_bool((not al_truthy(w.ct_eq(al_sub(ss, 32, 64), w.zeros(32))))) and
+            al_bool((not al_truthy(w.ct_eq(al_sub(ss, 0, 32), w.zeros(32)))))
+        )
+    )
+
+# Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
+def acr_quic_crypto__quic_hybrid_client_share(priv: str) -> str:
+    __xar_m = kem.x25519_mlkem768_client_share(
+    acr_quic_crypto__kex_derive(priv, "quic mlkem seed", 64),
+    acr_quic_crypto__kex_derive(priv, "quic hybrid x25519", 32)
+)
+    if False:
+        return s
+    elif False:
+        return ""
+    else:
+        return None
+
+# Server key agreement on the selected client share as (server-share . shared-secret): a 32-byte X25519 key
+# gives the classic share and secret, a 1216-byte hybrid share is validated (FIPS 203 Section 7.2 length and
+# modulus check, non-zero X25519 output) and encapsulated into a 1120-byte share and 64-byte secret.
+# Any failure returns ("" . "").
+def acr_quic_crypto__quic_srv_kex(priv: str, peer: str) -> tuple[str, str]:
+    if al_num_eq(al_len(peer), 32):
+        ss = tls.x25519_scalarmult(priv, peer)
+        if al_truthy(w.ct_eq(ss, w.zeros(32))):
+            return cons("", "")
+        else:
+            return cons(tls.x25519_base(priv), ss)
+    elif al_num_eq(al_len(peer), 1216):
+        __xar_m = kem.x25519_mlkem768_server_encaps(
+    peer,
+    acr_quic_crypto__kex_derive(priv, "quic mlkem m", 32),
+    acr_quic_crypto__kex_derive(priv, "quic hybrid x25519", 32)
+)
+        if False:
+            if al_truthy(acr_quic_crypto__hybrid_ss_ok(kem.kemenc_ss(enc))):
+                return cons(kem.kemenc_ct(enc), kem.kemenc_ss(enc))
+            else:
+                return cons("", "")
+        elif False:
+            return cons("", "")
+        else:
+            return None
+    else:
+        return cons("", "")
+
+# Client shared secret from the ServerHello share (32-byte X25519 or 1120-byte hybrid), or "" for a
+# degenerate X25519 output or a malformed share; a tampered ML-KEM ciphertext yields the FIPS 203 implicit
+# rejection secret, which then fails the server Finished check.
+def acr_quic_crypto__quic_cli_kex(priv: str, peer: str) -> str:
+    if al_num_eq(al_len(peer), 32):
+        ss = tls.x25519_scalarmult(priv, peer)
+        if al_truthy(w.ct_eq(ss, w.zeros(32))):
+            return ""
+        else:
+            return ss
+    elif al_num_eq(al_len(peer), 1120):
+        __xar_m = kem.x25519_mlkem768_client_decaps(
+    acr_quic_crypto__kex_derive(priv, "quic mlkem seed", 64),
+    acr_quic_crypto__kex_derive(priv, "quic hybrid x25519", 32),
+    peer
+)
+        if False:
+            if al_truthy(acr_quic_crypto__hybrid_ss_ok(ss)):
+                return ss
+            else:
+                return ""
+        elif False:
+            return ""
+        else:
+            return None
+    else:
+        return ""
+
+# Build the QUIC ClientHello for the X25519 scalar priv under cipher-pref: X25519 alone by default, the
+# X25519MLKEM768 share followed by X25519 with kex-pq-flag, or the hybrid share alone with kex-pq-only-flag.
+# The hybrid ClientHello exceeds one 1200-byte Initial and is carried in several CRYPTO frames.
+def acr_quic_crypto__quic_build_ch(random: str, priv: str, alpn: str, tp: str, cipher_pref: int) -> str:
+    xks = (acr_quic_crypto__u16be(29) + acr_quic_crypto__vec16(tls.x25519_base(priv)))
+    hyb = (
+        acr_quic_crypto__quic_hybrid_client_share(priv)
+        if al_truthy(acr_quic_crypto__pref_offer_pq(cipher_pref))
+        else ""
+    )
+    hks = (
+        (acr_quic_crypto__u16be(4588) + acr_quic_crypto__vec16(hyb))
+        if al_num_eq(al_len(hyb), 1216)
+        else ""
+    )
+    if al_num_eq(al_len(hks), 0):
+        return acr_quic_crypto__build_ch(random, xks, acr_quic_crypto__u16be(29), alpn, tp, cipher_pref)
+    elif al_truthy(acr_quic_crypto__pref_pq_only(cipher_pref)):
+        return acr_quic_crypto__build_ch(random, hks, acr_quic_crypto__u16be(4588), alpn, tp, cipher_pref)
+    else:
+        return acr_quic_crypto__build_ch(random, (hks + xks), (acr_quic_crypto__u16be(4588) + acr_quic_crypto__u16be(29)), alpn, tp, cipher_pref)
 

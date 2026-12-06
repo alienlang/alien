@@ -28,7 +28,9 @@
 #include "rt_qgemm_fp8.h"
 #include "rt_cuda_streams.h"
 #include "rt_hybrid_tbe.h"
+#include "rt_cuda_skinny_gemm.h"
 #include "rt_cuda_xform_ops.h"
+#include "rt_cuda_vit_fused.h"
 #include "rt_cuda_recsys_v2.h"
 #include "rt_cuda_optim.h"
 #include "rt_cuda_quant.h"
@@ -942,10 +944,16 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
         st->cu.kvq_lora_prior_teardown = st->cu.sampling_teardown;
         st->cu.sampling_teardown = rt_cuda_kvq_lora_teardown;
     }
+    rt_vit_gemm_free(st); /* host-only cuBLASLt descriptors, released while cuBLASLt is alive */
+    if (st->cu.loaded && st->cu.vit_mod) {
+        st->cu.vit_prior_teardown = st->cu.sampling_teardown;
+        st->cu.sampling_teardown = rt_cuda_vit_chain_teardown;
+    }
     if (st->cu.loaded && (rt_serving_daemon_paths() || st->cu.l3_mod || st->cu.sv_mod)) {
         st->cu.serve_prior_teardown = st->cu.sampling_teardown;
         st->cu.sampling_teardown = rt_serving_teardown;
     }
+    rt_sk_chain_teardown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
@@ -3487,6 +3495,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_err(fd, req_id, 0, "ERR_UNSUPPORTED", "SHM transport verbs are not available in-process");
         return true;
     }
+    rt_bulk_stage_guard(st, verb);
     if (st->poisoned && strcmp(verb, "SHUTDOWN") != 0) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
         return true;
@@ -5084,6 +5093,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (dr == 0) dr = rt_cublaslt_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
         if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
         if (dr == 0) dr = rt_cuda_flash_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_vit_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
         if (dr != 0) {
             if (dr > 0) {
                 send_ok(fd, req_id, ext_payload[0] ? ext_payload : NULL);

@@ -2741,7 +2741,7 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 		} else {
 			return acc
 		}
-	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 189, 139, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 152, 153, 154, 156, 158, 159, 160, 163, 168:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 189, 139, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 152, 153, 154, 156, 158, 159, 160, 163, 168, 184, 185:
 		return xaLeanPushRegreg(op, nth(1, ins), nth(2, ins), acc)
 	case 2, 14, 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143:
 		return xaLeanPushRegmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -3083,10 +3083,11 @@ func xaCheckEncSizesLoop(insts any, pos any, codeend any, tbl any, idx any) any 
 // Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 func xaCheckEncSizes(codeinsts any) any {
 	ninsts := xaNormInsts(codeinsts)
-	rel := xaRelaxCodeChunk(ninsts, 176, 4194304, nil)
+	codeoff := xaElfCodeOff()
+	rel := xaRelaxCodeChunk(ninsts, codeoff, 4194304, nil)
 	codeend := alHead(rel)
 	tbl1 := nth(1, rel)
 	rcode := nth(2, rel)
-	return xaCheckEncSizesLoop(rcode, 176, codeend, tbl1, 0)
+	return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0)
 }
 

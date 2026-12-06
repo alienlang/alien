@@ -1060,13 +1060,13 @@
     ((bcond-far cbz-far cbnz-far tbz-far tbnz-far)
      (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))
     ((ldr-d ldur-d ldr-s ldur-s ldr-q ldr-rd ldr-rs ldr-rq
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx
+      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-dx scvtf-dx
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcvt-ds fcvt-sd fmov-ss fmov-sx
-      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
+      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
       v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
-    ((v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+    ((v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor
       v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 2 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
@@ -1377,7 +1377,8 @@
   (cond
     ((xa-be-a64-peep-noreturn-trap-p lbl) trap-live)
     ((and (not (null call-use-m)) (has call-use-m lbl))
-     (fxor (fxand bl-use 536346624) (get call-use-m lbl)))
+     (let ((v (get call-use-m lbl)))
+       (fxor (fxand bl-use 536346624) (if (pairp v) (car v) v))))
     ((equal lbl "rt_tail_guard_chk") (fxor trap-live 2048))
     (t bl-use)))
 
@@ -1385,11 +1386,11 @@
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop brk
-        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
+      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop align8 align16 align32 brk
+        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
-        cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-        v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+        cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
+        v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor
         v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        0)
@@ -1459,7 +1460,11 @@
          (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr)
        (xa-be-a64-peep-gbit (nth 3 ins)))
-      (bl (fxor (xa-be-a64-peep-bl-use (cadr ins) bl-use trap-live call-use-m) 140736951484416))
+      (bl
+       (let* ((lbl (cadr ins))
+              (v (if (and (not (null call-use-m)) (has call-use-m lbl)) (get call-use-m lbl) nil))
+              (dmask (if (pairp v) (fxshl (cdr v) 29) 140736951484416)))
+         (fxor (xa-be-a64-peep-bl-use lbl bl-use trap-live call-use-m) dmask)))
       (blr (fxor (fxor bl-use (xa-be-a64-peep-gbit (cadr ins))) 140736951484416))
       (svc 536871231)
       (else 536870911))))

@@ -1695,6 +1695,33 @@ function xaBeA64LowerFusedBr(bid, lastIns, term, nextBid, airFn, ctx, st) {
       al_equal(xaAirVOpArg1(la1), 0n)) ? cons((al_equal(lop, "l.lt") ? "ne" : "eq"), la0) : (((al_equal(lop, "l.gt") || al_equal(lop, "l.le")) &&
       al_eq(xaAirVOpTag(la0), sym("imm-i")) &&
       al_equal(xaAirVOpArg1(la0), 0n)) ? cons((al_equal(lop, "l.gt") ? "ne" : "eq"), la1) : null)));
+    const uinfo = (((!(zarg === null)) || (!(sinfo === null))) ? null : (((al_equal(lop, "l.ugt") || al_equal(lop, "l.ule")) &&
+      al_eq(xaAirVOpTag(la1), sym("imm-i")) &&
+      al_equal(al_str(xaAirVOpType(la0, valtbl)), "i64")) ? (() => {
+      const k = xaAirVOpArg1(la1);
+      if (al_equal(k, 4294967295n)) {
+        return [(al_equal(lop, "l.ugt") ? "ne" : "eq"), la0, 32n];
+      } else if (al_equal(k, 65535n)) {
+        return [(al_equal(lop, "l.ugt") ? "ne" : "eq"), la0, 16n];
+      } else if (al_equal(k, 255n)) {
+        return [(al_equal(lop, "l.ugt") ? "ne" : "eq"), la0, 8n];
+      } else {
+        return null;
+      }
+    })() : (((al_equal(lop, "l.ult") || al_equal(lop, "l.uge")) &&
+      al_eq(xaAirVOpTag(la0), sym("imm-i")) &&
+      al_equal(al_str(xaAirVOpType(la1, valtbl)), "i64")) ? (() => {
+      const k = xaAirVOpArg1(la0);
+      if (al_equal(k, 4294967295n)) {
+        return [(al_equal(lop, "l.ult") ? "ne" : "eq"), la1, 32n];
+      } else if (al_equal(k, 65535n)) {
+        return [(al_equal(lop, "l.ult") ? "ne" : "eq"), la1, 16n];
+      } else if (al_equal(k, 255n)) {
+        return [(al_equal(lop, "l.ult") ? "ne" : "eq"), la1, 8n];
+      } else {
+        return null;
+      }
+    })() : null)));
     if ((!(zarg === null))) {
       const zcc = head(zarg);
       const zop = tail(zarg);
@@ -1716,6 +1743,21 @@ function xaBeA64LowerFusedBr(bid, lastIns, term, nextBid, airFn, ctx, st) {
       const sreg = ((sg >= 0n) ? sg : 16n);
       const st1 = ((sg >= 0n) ? st : xaBeA64LoadOpGpr(sarg, 16n, locMap, vmap, fr, null, dataMap, st));
       return xaBeA64EmitZBr(head(sinfo), cons(sreg, 63n), bid, tbref, fbref, nextBid, airFn, ctx, st1);
+    } else if ((!(uinfo === null))) {
+      const ucc = nth(0n, uinfo);
+      const uop = nth(1n, uinfo);
+      const ush = nth(2n, uinfo);
+      const ug = (
+        al_eq(xaAirVOpTag(uop), sym("var"))
+          ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(uop), locMap, vmap, fr))
+          : -1n
+      );
+      const ureg = ((ug >= 0n) ? ug : 16n);
+      const st1 = (() => {
+        const __th_1 = ((ug >= 0n) ? st : xaBeA64LoadOpGpr(uop, 16n, locMap, vmap, fr, null, dataMap, st));
+        return xaBeA64Emit([sym("ubfm"), 16n, ureg, ush, 63n], __th_1);
+      })();
+      return xaBeA64EmitZBr(ucc, 16n, bid, tbref, fbref, nextBid, airFn, ctx, st1);
     } else {
       const cres = xaBeA64EmitCmpFlagsCc(xaBeA64CmpOpCc(lop), null, la0, la1, locMap, vmap, fr, dataMap, st);
       return xaBeA64EmitCcBr(head(cres), bid, tbref, fbref, nextBid, airFn, ctx, tail(cres));
@@ -3682,6 +3724,7 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
       case sym("csinc"):
       case sym("csinv"):
       case sym("csneg"):
+      case sym("fcsel-d"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -3936,6 +3979,9 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
     }
     case sym("ret"):
     case sym("nop"):
+    case sym("align8"):
+    case sym("align16"):
+    case sym("align32"):
     case sym("dmb-oshld"):
     case sym("dmb-osh"):
     case sym("dmb-ishld"):
@@ -3958,16 +4004,20 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
       }
     }
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     {
       if ((al_truthy(xaBeA64ChkVArrP(op, nth(1n, ins))) &&
         al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -4080,6 +4130,17 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
         return cons(("invalid NEON movi operand at #" + al_str(idx)), errs);
       }
     }
+    case sym("fmov-di"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkFxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 255n))) {
+        return errs;
+      } else {
+        return cons(("invalid fmov immediate operand at #" + al_str(idx)), errs);
+      }
+    }
     default:
     {
       return cons(("unknown A64 mnemonic at #" + al_str(idx) + ": " + al_str(op)), errs);
@@ -4094,6 +4155,7 @@ function xaBeA64ChkOneInstG2(ins, idx, errs, op) {
 function xaBeA64ChkVArrP(op, arr) {
   switch (op) {
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
@@ -4128,6 +4190,8 @@ function xaBeA64ChkVArrP(op, arr) {
       );
     }
     case sym("v-orr"):
+    case sym("v-and"):
+    case sym("v-eor"):
     {
       return (al_eq(arr, sym("b8")) || al_eq(arr, sym("b16")));
     }

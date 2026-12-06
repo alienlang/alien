@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 199 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 220 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_wasm_tc_base/0, xa_be_wasm_shadow_lo/0, xa_be_wasm_shadow_hi/0, xa_be_wasm_outbuf/0, xa_be_wasm_outbuf_cap/0, xa_be_wasm_lasterr/0, xa_be_wasm_scratch/0, xa_be_wasm_data_base/0, xa_be_wasm_ffi_size/0, xa_be_wasm_max_pages/0, xa_be_wasm_g_hp/0, xa_be_wasm_g_hl/0, xa_be_wasm_g_fp/0, xa_be_wasm_g_ssp/0, xa_be_wasm_g_clo/0, xa_be_wasm_g_mvn/0, xa_be_wasm_g_mv/1, xa_be_wasm_g_memlim/0, xa_be_wasm_g_inited/0, xa_be_wasm_g_ffibrk/0, xa_be_wasm_g_ffiend/0, xa_be_wasm_g_gc_stress/0, xa_be_wasm_g_gc_stress_count/0, xa_be_wasm_g_act/0, xa_be_wasm_g_imp_rec/0, xa_be_wasm_g_lim/1, xa_be_wasm_shadow_soft/0, xa_be_wasm_tc_arena_depth/0, xa_be_wasm_tc_ffi_top/0, xa_be_wasm_tc_cstr_top/0, xa_be_wasm_host_rec_size/0, xa_be_wasm_msg_oob/0, xa_be_wasm_msg_stk/0, xa_be_wasm_clo_type/0, xa_be_wasm_void_type/0, xa_be_wasm_exit_tag/0, xa_be_wasm_nlx_tag/0, xa_be_wasm_align/2, xa_be_wasm_mput/3, xa_be_wasm_mg/2, xa_be_wasm_revcat/2, xa_be_wasm_acc_append/2, xa_be_wasm_vt/1, xa_be_wasm_tyname/1, xa_be_wasm_res_vts/1, xa_be_wasm_param_vts/2, xa_be_wasm_repeat/3, xa_be_wasm_addr64/3, xa_be_wasm_addr32/3, xa_be_wasm_resolve_body/3, xa_be_wasm_intrinsic_sigs/1, xa_be_wasm_rt_sys_routines/0, xa_be_wasm_rt_override_routines/0, xa_be_wasm_op_vars/2, xa_be_wasm_ops_vars/2, xa_be_wasm_op_brefs/2, xa_be_wasm_ops_brefs/2, xa_be_wasm_term_succs/1, xa_be_wasm_vty/2, xa_be_wasm_val_p/2, xa_be_wasm_rt_nogc_p/1, xa_be_wasm_safepoint_p/2, xa_be_wasm_gc_scan_fn/2, xa_be_wasm_gc_scan_blks/6, xa_be_wasm_gc_call/5, xa_be_wasm_gc_scan_insts/6, xa_be_wasm_gc_scan_term/4, xa_be_wasm_fn_name_set/2, xa_be_wasm_gc_summaries/4, xa_be_wasm_mg_list/2, xa_be_wasm_gc_add_callers/3, xa_be_wasm_gc_close/3, xa_be_wasm_gc_complement/3, xa_be_wasm_nogc_set/1, xa_be_wasm_post_uses/2, xa_be_wasm_filter_vals/3, xa_be_wasm_set_add_list/2, xa_be_wasm_set_del_list/2, xa_be_wasm_set_union/2, xa_be_wasm_dst_names/2, xa_be_wasm_param_names/2, xa_be_wasm_blk_genkill/2, xa_be_wasm_gen_add/3, xa_be_wasm_genkill_loop/6, xa_be_wasm_cfg_info/2, xa_be_wasm_bidx_loop/4, xa_be_wasm_blk_infos/6, xa_be_wasm_names_to_idx/3, xa_be_wasm_set_of/2, xa_be_wasm_live_out/3, xa_be_wasm_live_sweep/4, xa_be_wasm_live_fix/3, xa_be_wasm_across_blk/7, xa_be_wasm_across_all/8, xa_be_wasm_assign_slots/4, xa_be_wasm_assign_names/3, xa_be_wasm_rt_helper_routines/0, xa_be_wasm_override_names/0, xa_be_wasm_routine_names/2, xa_be_wasm_lower_own/1, xa_be_wasm_fidx/2, xa_be_wasm_stub_specs/0, xa_be_wasm_buf_append/8, xa_be_wasm_lasterr_append/4, xa_be_wasm_load_clo_index/4, xa_be_wasm_call_vector_body/1, xa_be_wasm_wasi_fd_io/4, xa_be_wasm_sync_memlim/1, xa_be_wasm_sync_lims/2, xa_be_wasm_stub_body/2, xa_be_wasm_fatal_stub_body/3, xa_be_wasm_unwind_arena_to/3, xa_be_wasm_unwind_ffi_to/3, xa_be_wasm_set_cstr_top/2, xa_be_wasm_restore_state_body/1, xa_be_wasm_restore_imp_rec/2, xa_be_wasm_host_return_body/1, xa_be_wasm_reset_state_body/1, xa_be_wasm_thunk_var/4, xa_be_wasm_thunk_body/2, xa_be_wasm_thunk_args/3, xa_be_wasm_thunk_ret/2, xa_be_wasm_rt_ffi_routines/0, xa_be_wasm_gen_fx/2, xa_be_wasm_gen_locals/0, xa_be_wasm_slot_get/3, xa_be_wasm_slot_put/4, xa_be_wasm_q_intern/2, xa_be_wasm_q_intern_list/2, xa_be_wasm_q_intern_all/2, xa_be_wasm_q_pairs/3, xa_be_wasm_q_vector/3, xa_be_wasm_q_atom/2, xa_be_wasm_q_work/4, xa_be_wasm_qbuild/5, xa_be_wasm_init_syms/3, xa_be_wasm_init_bigs/3, xa_be_wasm_init_quotes/4, xa_be_wasm_gen_init_program/2, xa_be_wasm_gen_rt_init/1, xa_be_wasm_enter/2, xa_be_wasm_leave/1, xa_be_wasm_save_state/2, xa_be_wasm_restore_state/3, xa_be_wasm_state_locals/0, xa_be_wasm_gen_main/2, xa_be_wasm_ffi_in/3, xa_be_wasm_ffi_out/3, xa_be_wasm_ffi_zero/2, xa_be_wasm_exp_params/5, xa_be_wasm_push_slots/4, xa_be_wasm_gen_export/2, xa_be_wasm_ffi_pvts/2, xa_be_wasm_helper_guard/5, xa_be_wasm_gen_helpers/2, xa_be_wasm_data_pass1/3, xa_be_wasm_data_pass2/5, xa_be_wasm_segments/2, xa_be_wasm_segments_loop/7, xa_be_wasm_drop_n/2, xa_be_wasm_own_data/0, xa_be_wasm_data_lbls/2, xa_be_wasm_reg_air/3, xa_be_wasm_ptypes/2, xa_be_wasm_reg_named/3, xa_be_wasm_drop_overridden/3, xa_be_wasm_lbl_map/3, xa_be_wasm_rt_lbl_map/3, xa_be_wasm_ext_imports/4, xa_be_wasm_type_idx/3, xa_be_wasm_finish_funcs/5, xa_be_wasm_keep_names/4, xa_be_wasm_remap_exports/3, xa_be_wasm_remap_idxs/3, xa_be_wasm_export_fidxs/2, xa_be_wasm_thunk_recs/3, xa_be_wasm_stub_recs/3, xa_be_wasm_exports_for/3, xa_be_wasm_rec_names/2, xa_be_wasm_entry_name/1, xa_be_wasm_gen_specs/2, xa_be_wasm_exp_specs/2, xa_be_wasm_gen_exports/3, xa_be_wasm_user_data/1, xa_be_wasm_rt_data/1, xa_be_wasm_wasi_imports/1, xa_be_wasm_compile_mod/11, xa_be_wasm_import_types/3, xa_be_wasm_import_names/2, xa_be_wasm_iota_from/3, xa_be_wasm_cfg_fixture/0, xa_be_wasm_opt_fixture_fn/4, xa_be_wasm_opt_fixture_bytes/0, xa_be_wasm_opt_selftest_cli/0, xa_be_wasm_globals/3]).
+-export([xa_be_wasm_tc_base/0, xa_be_wasm_shadow_lo/0, xa_be_wasm_shadow_hi/0, xa_be_wasm_outbuf/0, xa_be_wasm_outbuf_cap/0, xa_be_wasm_lasterr/0, xa_be_wasm_scratch/0, xa_be_wasm_data_base/0, xa_be_wasm_ffi_size/0, xa_be_wasm_max_pages/0, xa_be_wasm_g_hp/0, xa_be_wasm_g_hl/0, xa_be_wasm_g_fp/0, xa_be_wasm_g_ssp/0, xa_be_wasm_g_clo/0, xa_be_wasm_g_mvn/0, xa_be_wasm_g_mv/1, xa_be_wasm_g_memlim/0, xa_be_wasm_g_inited/0, xa_be_wasm_g_ffibrk/0, xa_be_wasm_g_ffiend/0, xa_be_wasm_g_gc_stress/0, xa_be_wasm_g_gc_stress_count/0, xa_be_wasm_g_act/0, xa_be_wasm_g_imp_rec/0, xa_be_wasm_g_lim/1, xa_be_wasm_shadow_soft/0, xa_be_wasm_tc_arena_depth/0, xa_be_wasm_tc_ffi_top/0, xa_be_wasm_tc_cstr_top/0, xa_be_wasm_host_rec_size/0, xa_be_wasm_msg_oob/0, xa_be_wasm_msg_stk/0, xa_be_wasm_clo_type/0, xa_be_wasm_void_type/0, xa_be_wasm_exit_tag/0, xa_be_wasm_nlx_tag/0, xa_be_wasm_align/2, xa_be_wasm_mput/3, xa_be_wasm_mg/2, xa_be_wasm_revcat/2, xa_be_wasm_acc_append/2, xa_be_wasm_vt/1, xa_be_wasm_tyname/1, xa_be_wasm_res_vts/1, xa_be_wasm_param_vts/2, xa_be_wasm_repeat/3, xa_be_wasm_addr64/3, xa_be_wasm_addr32/3, xa_be_wasm_resolve_body/3, xa_be_wasm_intrinsic_sigs/1, xa_be_wasm_rt_sys_routines/0, xa_be_wasm_rt_override_routines/0, xa_be_wasm_op_vars/2, xa_be_wasm_ops_vars/2, xa_be_wasm_op_brefs/2, xa_be_wasm_ops_brefs/2, xa_be_wasm_term_succs/1, xa_be_wasm_vty/2, xa_be_wasm_val_p/2, xa_be_wasm_rt_nogc_p/1, xa_be_wasm_safepoint_p/2, xa_be_wasm_gc_scan_fn/2, xa_be_wasm_gc_scan_blks/6, xa_be_wasm_gc_call/5, xa_be_wasm_gc_scan_insts/6, xa_be_wasm_gc_scan_term/4, xa_be_wasm_fn_name_set/2, xa_be_wasm_gc_summaries/4, xa_be_wasm_mg_list/2, xa_be_wasm_gc_add_callers/3, xa_be_wasm_gc_close/3, xa_be_wasm_gc_complement/3, xa_be_wasm_nogc_set/1, xa_be_wasm_post_uses/2, xa_be_wasm_filter_vals/3, xa_be_wasm_set_add_list/2, xa_be_wasm_set_del_list/2, xa_be_wasm_set_union/2, xa_be_wasm_dst_names/2, xa_be_wasm_param_names/2, xa_be_wasm_blk_genkill/2, xa_be_wasm_gen_add/3, xa_be_wasm_genkill_loop/6, xa_be_wasm_cfg_info/2, xa_be_wasm_bidx_loop/4, xa_be_wasm_blk_infos/6, xa_be_wasm_names_to_idx/3, xa_be_wasm_set_of/2, xa_be_wasm_live_out/3, xa_be_wasm_live_sweep/4, xa_be_wasm_live_fix/3, xa_be_wasm_across_blk/7, xa_be_wasm_across_all/8, xa_be_wasm_assign_slots/4, xa_be_wasm_assign_names/3, xa_be_wasm_kconst_word/1, xa_be_wasm_kconst_uses/4, xa_be_wasm_kconst_uses_insts/4, xa_be_wasm_kconst_count/2, xa_be_wasm_static_const_p/2, xa_be_wasm_kconst_map/4, xa_be_wasm_kconst_blks/7, xa_be_wasm_kconst_insts/7, xa_be_wasm_kconst_valtbl/2, xa_be_wasm_alloc_imm_p/1, xa_be_wasm_ssync_step/4, xa_be_wasm_ssync_insts/7, xa_be_wasm_ssync_inter/3, xa_be_wasm_ssync_meet/4, xa_be_wasm_ssync_in/4, xa_be_wasm_ssync_preds/4, xa_be_wasm_ssync_sweep/8, xa_be_wasm_ssync_fix/6, xa_be_wasm_ssync_record/8, xa_be_wasm_ssync_skip/5, xa_be_wasm_rt_helper_routines/0, xa_be_wasm_override_names/0, xa_be_wasm_routine_names/2, xa_be_wasm_lower_own/1, xa_be_wasm_fidx/2, xa_be_wasm_stub_specs/0, xa_be_wasm_buf_append/8, xa_be_wasm_lasterr_append/4, xa_be_wasm_load_clo_index/4, xa_be_wasm_call_vector_body/1, xa_be_wasm_wasi_fd_io/4, xa_be_wasm_sync_memlim/1, xa_be_wasm_sync_lims/2, xa_be_wasm_stub_body/2, xa_be_wasm_fatal_stub_body/3, xa_be_wasm_unwind_arena_to/3, xa_be_wasm_unwind_ffi_to/3, xa_be_wasm_set_cstr_top/2, xa_be_wasm_restore_state_body/1, xa_be_wasm_restore_imp_rec/2, xa_be_wasm_host_return_body/1, xa_be_wasm_reset_state_body/1, xa_be_wasm_thunk_var/4, xa_be_wasm_thunk_body/2, xa_be_wasm_thunk_args/3, xa_be_wasm_thunk_ret/2, xa_be_wasm_rt_ffi_routines/0, xa_be_wasm_gen_fx/2, xa_be_wasm_gen_locals/0, xa_be_wasm_slot_get/3, xa_be_wasm_slot_put/4, xa_be_wasm_q_intern/2, xa_be_wasm_q_intern_list/2, xa_be_wasm_q_intern_all/2, xa_be_wasm_q_pairs/3, xa_be_wasm_q_vector/3, xa_be_wasm_q_atom/2, xa_be_wasm_q_work/4, xa_be_wasm_qbuild/5, xa_be_wasm_init_syms/3, xa_be_wasm_init_bigs/3, xa_be_wasm_init_quotes/4, xa_be_wasm_gen_init_program/2, xa_be_wasm_gen_rt_init/1, xa_be_wasm_enter/2, xa_be_wasm_leave/1, xa_be_wasm_save_state/2, xa_be_wasm_restore_state/3, xa_be_wasm_state_locals/0, xa_be_wasm_gen_main/2, xa_be_wasm_ffi_in/3, xa_be_wasm_ffi_out/3, xa_be_wasm_ffi_zero/2, xa_be_wasm_exp_params/5, xa_be_wasm_push_slots/4, xa_be_wasm_gen_export/2, xa_be_wasm_ffi_pvts/2, xa_be_wasm_helper_guard/5, xa_be_wasm_gen_helpers/2, xa_be_wasm_data_pass1/3, xa_be_wasm_data_pass2/5, xa_be_wasm_segments/2, xa_be_wasm_segments_loop/7, xa_be_wasm_drop_n/2, xa_be_wasm_own_data/0, xa_be_wasm_data_lbls/2, xa_be_wasm_reg_air/3, xa_be_wasm_ptypes/2, xa_be_wasm_reg_named/3, xa_be_wasm_drop_overridden/3, xa_be_wasm_lbl_map/3, xa_be_wasm_rt_lbl_map/3, xa_be_wasm_ext_imports/4, xa_be_wasm_type_idx/3, xa_be_wasm_finish_funcs/5, xa_be_wasm_keep_names/4, xa_be_wasm_debug_name/1, xa_be_wasm_remap_exports/3, xa_be_wasm_remap_idxs/3, xa_be_wasm_export_fidxs/2, xa_be_wasm_thunk_recs/3, xa_be_wasm_stub_recs/3, xa_be_wasm_exports_for/3, xa_be_wasm_rec_names/2, xa_be_wasm_entry_name/1, xa_be_wasm_gen_specs/2, xa_be_wasm_exp_specs/2, xa_be_wasm_gen_exports/3, xa_be_wasm_user_data/1, xa_be_wasm_rt_data/1, xa_be_wasm_wasi_imports/1, xa_be_wasm_compile_mod/11, xa_be_wasm_import_types/3, xa_be_wasm_import_names/2, xa_be_wasm_iota_from/3, xa_be_wasm_cfg_fixture/0, xa_be_wasm_opt_fixture_fn/4, xa_be_wasm_opt_fixture_bytes/0, xa_be_wasm_opt_selftest_cli/0, xa_be_wasm_globals/3]).
 
 %% Thread-context base address (TC slots of docs/AIR.md Appendix B, 128 KiB).
 xa_be_wasm_tc_base() ->
@@ -591,6 +591,20 @@ xa_be_wasm_rt_override_routines() ->
             ]
         ],
         [routine, "rt_print_backtrace", nil, '->', [i64], [attrs, noguard], [ret, 0]],
+        [
+            routine,
+            "rt_fatal_str",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+            ['call-void', "rt_write_cstr", 2, msg],
+            ['call-void', "rt_fatal_nl", msg],
+            ['sys-void', exit_group, 1],
+            [ret]
+        ],
         [routine, "rt_pal_init_fsgsbase", nil, '->', nil, [attrs, noguard, 'no-tc'], [ret]],
         [routine, "rt_sigaction_ign_pipe", nil, '->', nil, [attrs, noguard], [ret]],
         [
@@ -1124,6 +1138,363 @@ xa_be_wasm_assign_names(Names, M, K) ->
             true -> xa_be_wasm_assign_names(al_cdr(Names), M, K);
             false -> xa_be_wasm_assign_names(al_cdr(Names), al_put(M, al_car(Names), K), al_wrap((K + 1)))
         end
+    end.
+
+%% Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.
+xa_be_wasm_kconst_word(Op) ->
+    Tag = xa_air_v_op_tag(Op),
+    A1 = xa_air_v_op_arg1(Op),
+    case (Tag =:= 'imm-nil') of
+        true -> 7;
+        false -> case ((Tag =:= 'imm-i') andalso
+            is_number(A1) andalso
+            (not is_float(A1)) andalso
+            al_truthy(xa_be_a64_fixnum_fits(A1))) of
+            true -> (A1 * 8);
+            false -> nil
+        end
+    end.
+
+%% Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1.
+xa_be_wasm_kconst_uses(Blks, Bi, Nb, M) ->
+    case (Bi >= Nb) of
+        true -> M;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Tm = xa_air_blk_term(B),
+            M1 = xa_be_wasm_kconst_count(
+                case (Tm =:= nil orelse Tm =:= []) of
+                    true -> nil;
+                    false -> xa_be_wasm_ops_vars(xa_air_term_args(Tm), nil)
+                end,
+                M
+            ),
+            xa_be_wasm_kconst_uses(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                xa_be_wasm_kconst_uses_insts(xa_air_blk_insts(B), 0, xa_air_v_ninsts(xa_air_blk_insts(B)), M1)
+            )
+    end.
+
+%% Count the variable operands of instructions i..n-1 onto m.
+xa_be_wasm_kconst_uses_insts(Insts, I, N, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            xa_be_wasm_kconst_uses_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                xa_be_wasm_kconst_count(xa_be_wasm_ops_vars(xa_air_inst_args(xa_air_v_inst_at(Insts, I)), nil), M)
+            )
+    end.
+
+%% Add one use for each name of the list.
+xa_be_wasm_kconst_count(Names, M) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> M;
+        false ->
+            xa_be_wasm_kconst_count(
+                al_cdr(Names),
+                al_put(M, al_car(Names), al_wrap((1 + begin
+                    C = maps:get(al_car(Names), M, nil),
+                    case (C =:= nil orelse C =:= []) of
+                        true -> 0;
+                        false -> C
+                    end
+                end)))
+            )
+    end.
+
+%% True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
+%% boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
+xa_be_wasm_static_const_p(Op, Dm) ->
+    Tag = xa_air_v_op_tag(Op),
+    A1 = xa_air_v_op_arg1(Op),
+    case (Tag =:= 'imm-str') of
+        true -> (is_list(A1) andalso (al_len(A1) > 0));
+        false -> case (Tag =:= 'imm-f') of
+            true -> true;
+            false -> case (Tag =:= 'imm-data') of
+                true -> E = case (Dm =:= nil orelse Dm =:= []) of
+                    true -> nil;
+                    false -> maps:get(A1, Dm, nil)
+                end,
+                ((not (E =:= nil orelse E =:= [])) andalso
+                    (al_nth(0, E) =:= "string") andalso
+                    is_list(al_nth(1, E)) andalso
+                    (al_len(al_nth(1, E)) > 0));
+                false -> nil
+            end
+        end
+    end.
+
+%% Scan of the h.const destinations: (remat . nonptr), remat mapping each rematerialized name to its tagged word and
+%% nonptr holding every h.const destination that is never a heap pointer (fixnums, nil, static pointer-free objects).
+xa_be_wasm_kconst_map(Blks, Nb, Lvt, Dm) ->
+    case (Nb =:= 0) of
+        true -> al_cons(#{}, #{});
+        false ->
+            xa_be_wasm_kconst_blks(
+                Blks,
+                0,
+                Nb,
+                Lvt,
+                Dm,
+                xa_be_wasm_kconst_uses(Blks, 0, Nb, #{}),
+                al_cons(#{}, #{})
+            )
+    end.
+
+%% Scan blocks bi..nb-1 for xa-be-wasm-kconst-map.
+xa_be_wasm_kconst_blks(Blks, Bi, Nb, Lvt, Dm, Uses, M) ->
+    case (Bi >= Nb) of
+        true -> M;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, Bi)),
+            xa_be_wasm_kconst_blks(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                Lvt,
+                Dm,
+                Uses,
+                xa_be_wasm_kconst_insts(Insts, 0, xa_air_v_ninsts(Insts), Lvt, Dm, Uses, M)
+            )
+    end.
+
+%% Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
+xa_be_wasm_kconst_insts(Insts, I, N, Lvt, Dm, Uses, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            Hc = ((al_str(xa_air_inst_op(Ins)) =:= "h.const") andalso
+                (is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds))),
+            Op = case al_truthy(Hc) of
+                true -> al_car(xa_air_inst_args(Ins));
+                false -> nil
+            end,
+            W = case al_truthy(Hc) of
+                true -> xa_be_wasm_kconst_word(Op);
+                false -> nil
+            end,
+            Nm = case al_truthy(Hc) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            K = case (Nm =:= nil orelse Nm =:= []) of
+                true -> 0;
+                false ->
+                    C = maps:get(Nm, Uses, nil),
+                    case (C =:= nil orelse C =:= []) of
+                        true -> 0;
+                        false -> C
+                    end
+            end,
+            Rm = case ((not (W =:= nil orelse W =:= [])) andalso
+                (maps:get(Nm, Lvt, nil) =:= 126) andalso
+                ((K =< 1) orelse ((W >= -64) andalso (W < 64)))) of
+                true -> al_put(al_car(M), Nm, W);
+                false -> al_car(M)
+            end,
+            Np = case (al_truthy(Hc) andalso
+                ((not (W =:= nil orelse W =:= [])) orelse al_truthy(xa_be_wasm_static_const_p(Op, Dm)))) of
+                true -> al_put(al_cdr(M), Nm, true);
+                false -> al_cdr(M)
+            end,
+            xa_be_wasm_kconst_insts(Insts, al_wrap((I + 1)), N, Lvt, Dm, Uses, al_cons(Rm, Np))
+    end.
+
+%% Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
+xa_be_wasm_kconst_valtbl(Names, Valtbl) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Valtbl;
+        false ->
+            xa_be_wasm_kconst_valtbl(
+                al_cdr(Names),
+                al_put(case (Valtbl =:= nil orelse Valtbl =:= []) of
+                    true -> #{};
+                    false -> Valtbl
+                end, al_car(Names), [al_car(Names), "i64", nil])
+            )
+    end.
+
+%% True when an l.alloc with size operand op-n takes the inline bump path, which spills only on its slow branch.
+xa_be_wasm_alloc_imm_p(OpN) ->
+    ((xa_air_v_op_tag(OpN) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(OpN) > 0) andalso
+        (xa_air_v_op_arg1(OpN) =< 536870912)).
+
+%% Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
+%% alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
+%% instruction's destinations are redefined.
+xa_be_wasm_ssync_step(Ins, K, S, Across) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Xs = maps:get(K, Across, nil),
+    S1 = case (Op =:= "h.arena.exit") of
+        true -> xa_be_wasm_set_add_list(Xs, #{});
+        false -> case ((Op =:= "l.alloc") andalso al_truthy(xa_be_wasm_alloc_imm_p(al_car(xa_air_inst_args(Ins))))) of
+            true -> S;
+            false -> xa_be_wasm_set_add_list(Xs, S)
+        end
+    end,
+    xa_be_wasm_set_del_list(xa_be_wasm_dst_names(xa_air_inst_dsts(Ins), nil), S1).
+
+%% Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
+%% each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
+xa_be_wasm_ssync_insts(Insts, I, N, Bi, S, Across, Skip) ->
+    case (I >= N) of
+        true -> al_cons(S, Skip);
+        false ->
+            K = al_wrap((al_wrap((Bi * 100000)) + I)),
+            Xs = maps:get(K, Across, nil),
+            Skip1 = case ((Skip =:= nil orelse Skip =:= []) orelse (Xs =:= nil orelse Xs =:= [])) of
+                true -> Skip;
+                false -> al_put(Skip, K, xa_be_wasm_ssync_inter(Xs, S, #{}))
+            end,
+            xa_be_wasm_ssync_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Bi,
+                xa_be_wasm_ssync_step(xa_air_v_inst_at(Insts, I), K, S, Across),
+                Across,
+                Skip1
+            )
+    end.
+
+%% Set of the names in list ks that set map b holds.
+xa_be_wasm_ssync_inter(Ks, B, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case al_null(maps:get(al_car(Ks), B, nil)) of
+            true -> xa_be_wasm_ssync_inter(al_cdr(Ks), B, Acc);
+            false -> xa_be_wasm_ssync_inter(al_cdr(Ks), B, al_put(Acc, al_car(Ks), true))
+        end
+    end.
+
+%% Meet of the computed exit sets (outs entries are (set)) of predecessors ps: (found-p . intersection).
+xa_be_wasm_ssync_meet(Ps, Outs, Found, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Found, Acc);
+        false -> case al_null(maps:get(al_car(Ps), Outs, nil)) of
+            true -> xa_be_wasm_ssync_meet(al_cdr(Ps), Outs, Found, Acc);
+            false -> case (not al_truthy(Found)) of
+                true -> xa_be_wasm_ssync_meet(al_cdr(Ps), Outs, true, al_car(maps:get(al_car(Ps), Outs, nil)));
+                false -> xa_be_wasm_ssync_meet(
+                    al_cdr(Ps),
+                    Outs,
+                    true,
+                    xa_be_wasm_ssync_inter(maps:keys(Acc), al_car(maps:get(al_car(Ps), Outs, nil)), #{})
+                )
+            end
+        end
+    end.
+
+%% Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
+%% entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
+xa_be_wasm_ssync_in(Bi, Preds, Outs, Bparams) ->
+    Ps = xa_be_wasm_mg_list(Preds, Bi),
+    case ((Bi =:= 0) orelse (Ps =:= nil orelse Ps =:= [])) of
+        true -> #{};
+        false ->
+            R = xa_be_wasm_ssync_meet(Ps, Outs, nil, nil),
+            case al_truthy(al_car(R)) of
+                true -> xa_be_wasm_set_del_list(maps:get(Bi, Bparams, nil), al_cdr(R));
+                false -> nil
+            end
+    end.
+
+%% Predecessor lists (block index -> list) from the per-block successor indices in infos.
+xa_be_wasm_ssync_preds(Infos, I, N, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            xa_be_wasm_ssync_preds(
+                Infos,
+                al_wrap((I + 1)),
+                N,
+                xa_be_wasm_gc_add_callers(al_nth(0, maps:get(I, Infos, nil)), I, M)
+            )
+    end.
+
+%% One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
+%% Sets only shrink once known, so an unchanged size means an unchanged set.
+xa_be_wasm_ssync_sweep(Blks, I, N, Preds, Bparams, Across, Outs, Changed) ->
+    case (I >= N) of
+        true -> al_cons(Changed, Outs);
+        false ->
+            S = xa_be_wasm_ssync_in(I, Preds, Outs, Bparams),
+            case (S =:= nil orelse S =:= []) of
+                true -> xa_be_wasm_ssync_sweep(Blks, al_wrap((I + 1)), N, Preds, Bparams, Across, Outs, Changed);
+                false ->
+                    Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+                    Out = al_car(xa_be_wasm_ssync_insts(Insts, 0, xa_air_v_ninsts(Insts), I, S, Across, nil)),
+                    Old = maps:get(I, Outs, nil),
+                    Same = ((not (Old =:= nil orelse Old =:= [])) andalso (al_len(al_car(Old)) =:= al_len(Out))),
+                    xa_be_wasm_ssync_sweep(
+                        Blks,
+                        al_wrap((I + 1)),
+                        N,
+                        Preds,
+                        Bparams,
+                        Across,
+                        case al_truthy(Same) of
+                            true -> Outs;
+                            false -> al_put(Outs, I, [Out])
+                        end,
+                        case Changed of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not al_truthy(Same))
+                        end
+                    )
+            end
+    end.
+
+%% Iterate sweeps to the greatest fixed point.
+xa_be_wasm_ssync_fix(Blks, N, Preds, Bparams, Across, Outs) ->
+    R = xa_be_wasm_ssync_sweep(Blks, 0, N, Preds, Bparams, Across, Outs, nil),
+    case al_truthy(al_car(R)) of
+        true -> xa_be_wasm_ssync_fix(Blks, N, Preds, Bparams, Across, al_cdr(R));
+        false -> al_cdr(R)
+    end.
+
+%% Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
+xa_be_wasm_ssync_record(Blks, I, N, Preds, Bparams, Across, Outs, Skip) ->
+    case (I >= N) of
+        true -> Skip;
+        false ->
+            S = xa_be_wasm_ssync_in(I, Preds, Outs, Bparams),
+            xa_be_wasm_ssync_record(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                Preds,
+                Bparams,
+                Across,
+                Outs,
+                case (S =:= nil orelse S =:= []) of
+                    true -> Skip;
+                    false ->
+                        Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+                        al_cdr(xa_be_wasm_ssync_insts(Insts, 0, xa_air_v_ninsts(Insts), I, S, Across, Skip))
+                end
+            )
+    end.
+
+%% Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
+xa_be_wasm_ssync_skip(Blks, Infos, N, Across, Bparams) ->
+    case (al_len(Across) =:= 0) of
+        true -> #{};
+        false ->
+            Preds = xa_be_wasm_ssync_preds(Infos, 0, N, #{}),
+            Outs = xa_be_wasm_ssync_fix(Blks, N, Preds, Bparams, Across, #{}),
+            xa_be_wasm_ssync_record(Blks, 0, N, Preds, Bparams, Across, Outs, #{})
     end.
 
 %% Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
@@ -2747,8 +3118,21 @@ xa_be_wasm_keep_names(Names, I, Remap, Acc) ->
         true -> lists:reverse(Acc);
         false -> case al_null(maps:get(I, Remap, nil)) of
             true -> xa_be_wasm_keep_names(al_cdr(Names), al_wrap((I + 1)), Remap, Acc);
-            false -> xa_be_wasm_keep_names(al_cdr(Names), al_wrap((I + 1)), Remap, al_cons(al_car(Names), Acc))
+            false -> xa_be_wasm_keep_names(
+                al_cdr(Names),
+                al_wrap((I + 1)),
+                Remap,
+                al_cons(xa_be_wasm_debug_name(al_car(Names)), Acc)
+            )
         end
+    end.
+
+%% Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
+%% closure-callable function) stay unnamed, since the next stack frame already names their callee.
+xa_be_wasm_debug_name(Nm) ->
+    case (is_list(Nm) andalso (al_len(Nm) > 8) andalso (al_sub(Nm, 0, 8) =:= "__thunk_")) of
+        true -> nil;
+        false -> Nm
     end.
 
 %% Renumber function export entries (name kind index) through remap.

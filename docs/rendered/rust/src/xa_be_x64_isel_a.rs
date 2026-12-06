@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -588,7 +588,22 @@ pub fn xa_be_x64_emit_alu_gpr(rr_op: Val, ri_op: Val, dst_xloc: Val, op_a0: Val,
     } else {
         None
     };
-    if ((rr_op == 24) &&
+    if ((rr_op == 26) &&
+        al_truthy(&(xa_be_x64_w64_p(dty))) &&
+        al_eq(xa_air_v_op_tag(op_b), sym("imm-i")) &&
+        (xa_air_v_op_arg1(op_b) == 4294967295)) {
+        let r_d = (if (dg >= 0) { dg } else { 11 });
+        if (ag >= 0) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![56, r_d, ag], __th_1);
+            xa_be_x64_store_gpr(dst_xloc, r_d, __th_2)
+        } else {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(op_a, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+            let __th_3 = xa_be_x64_emit(vec![56, r_d, r_d], __th_2);
+            xa_be_x64_store_gpr(dst_xloc, r_d, __th_3)
+        }
+    } else if ((rr_op == 24) &&
         al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) &&
         (xa_air_v_op_arg1(op_a) == 0) &&
         al_truthy(&(b_var_p))) {
@@ -723,25 +738,36 @@ pub fn xa_be_x64_emit_alu_ovf_core(rr_op: Val, cc: Val, d_res: Val, d_flag: Val,
     let r_res = (if (dg >= 0) { dg } else { t0 });
     let r_flg = (if (al_truthy(&(mat_flag_p)) && (fg >= 0)) { fg } else { t0 });
     let st0 = (if al_truthy(&(need_t0)) { xa_be_x64_emit(vec![3, 5, tmp0, t0], st) } else { st });
-    let st1 = if ((bg == r_res) && (!(a_xloc == b_xloc))) {
-        {
-            let __th_1 = st0;
-            let __th_2 = xa_be_x64_emit(vec![1, 11, bg], __th_1);
-            let __th_3 = xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, __th_2);
-            xa_be_x64_emit(vec![rr_op, r_res, 11], __th_3)
-        }
+    let b_imm = if ((rr_op == 37) &&
+            al_eq(xa_air_v_op_tag(op_b), sym("imm-i")) &&
+            al_truthy(&(xa_be_x64_i32_fits(xa_air_v_op_arg1(op_b))))) {
+        xa_air_v_op_arg1(op_b)
+    } else {
+        None
+    };
+    let st1 = (if (!b_imm.is_none()) { if (ag >= 0) {
+        xa_be_x64_emit(vec![77, r_res, ag, b_imm], st0)
     } else {
         {
-            let s1 = xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, st0);
-            if (bg >= 0) {
-                xa_be_x64_emit(vec![rr_op, r_res, bg], s1)
-            } else {
-                let __th_1 = s1;
-                let __th_2 = xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1);
-                xa_be_x64_emit(vec![rr_op, r_res, 11], __th_2)
-            }
+            let __th_1 = st0;
+            let __th_2 = xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, __th_1);
+            xa_be_x64_emit(vec![77, r_res, r_res, b_imm], __th_2)
         }
-    };
+    } } else { (if ((bg == r_res) && (!(a_xloc == b_xloc))) { {
+        let __th_1 = st0;
+        let __th_2 = xa_be_x64_emit(vec![1, 11, bg], __th_1);
+        let __th_3 = xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, __th_2);
+        xa_be_x64_emit(vec![rr_op, r_res, 11], __th_3)
+    } } else { {
+        let s1 = xa_be_x64_load_op_gpr(op_a, r_res, loc_map, vmap, fr, None, data_map, st0);
+        if (bg >= 0) {
+            xa_be_x64_emit(vec![rr_op, r_res, bg], s1)
+        } else {
+            let __th_1 = s1;
+            let __th_2 = xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1);
+            xa_be_x64_emit(vec![rr_op, r_res, 11], __th_2)
+        }
+    } }) });
     let st2 = (if (dg < 0) { xa_be_x64_store_gpr(d_res, r_res, st1) } else { st1 });
     let st4 = if (!al_truthy(&(mat_flag_p))) {
         st2
@@ -3943,5 +3969,26 @@ pub fn xa_be_x64_emit_call_ext(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr
             xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st4)
         }
     }
+}
+
+/// `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+/// xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+/// returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+/// commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+pub fn xa_be_x64_emit_fminmax(opstr: Val, d0_xloc: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_xmm_binop_ex(
+        (if (opstr == "l.fmin") { 184 } else { 185 }),
+        d0_xloc,
+        nth(0, args),
+        nth(1, args),
+        loc_map,
+        vmap,
+        fr,
+        data_map,
+        st,
+        "f64",
+        None,
+        None
+    )
 }
 

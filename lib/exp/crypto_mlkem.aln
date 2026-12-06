@@ -100,13 +100,13 @@
       dst
       (cbd-vec (ntt/sample-cbd-at dst o (prf seed nonce eta) eta) (fx+ o 256) seed (fx+ nonce 1) (fx- count 1) eta)))
 
-  ;; Forward NTT of the count polynomials at v[o..).
+  ;; Forward NTT of the count polynomials at v[o..) in one runtime call (exp.crypto_mlkem_ntt/ntt-at each).
   (def- ntt-vec ((v !i64-vec) (o i64) (count i64)) -> !i64-vec
-    (if (fx<= count 0) v (ntt-vec (ntt/ntt-at v o) (fx+ o 256) (fx- count 1))))
+    (if (fx<= count 0) v (i64-vec-ntt v 2 o count)))
 
-  ;; Inverse NTT of the count polynomials at v[o..).
+  ;; Inverse NTT of the count polynomials at v[o..) in one runtime call (exp.crypto_mlkem_ntt/invntt-at each).
   (def- invntt-vec ((v !i64-vec) (o i64) (count i64)) -> !i64-vec
-    (if (fx<= count 0) v (invntt-vec (ntt/invntt-at v o) (fx+ o 256) (fx- count 1))))
+    (if (fx<= count 0) v (i64-vec-ntt v 3 o count)))
 
   ;; SampleNTT every matrix entry idx = i k + j from rho || j || i (row-major, A[i][j] at offset 256 idx).
   (def- gen-matrix-loop ((a !i64-vec) (rho str) (k i64) (idx i64)) -> !i64-vec

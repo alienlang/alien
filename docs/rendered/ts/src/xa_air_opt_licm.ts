@@ -90,6 +90,8 @@ export function xaAirOptLicmPureOps(): unknown {
     "l.fdiv",
     "l.fsqrt",
     "l.fma",
+    "l.fmin",
+    "l.fmax",
     "l.cvt.i64.f64",
     "l.cvt.f64.i64",
     "l.cvt.f32.f64",

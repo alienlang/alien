@@ -10885,6 +10885,13 @@ fn xa_air_rt_w1d_f32_dots_pub() -> Val {
                     sym("totb")
                 ],
                 vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), sym("p")],
+                    0,
+                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0], -5]
+                ],
+                vec![
                     sym("call-void"),
                     "rt_w1d_f32_dots",
                     vec![sym("+"), vec![sym("val->i64"), sym("q")], 11],
@@ -11057,6 +11064,13 @@ fn xa_air_rt_w1d_f32_dots_pub() -> Val {
                     vec![sym("i64->ptr"), sym("p")],
                     vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 5]],
                     sym("totb")
+                ],
+                vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), sym("p")],
+                    0,
+                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0], -5]
                 ],
                 vec![
                     sym("call-void"),

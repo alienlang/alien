@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -3827,7 +3827,7 @@ fn xal_t9c_psigs(forms: Val, mts: HashMap<String, bool>, acc: HashMap<String, Va
         } else if ((hn == "struct") || (hn == "defstruct")) {
             let fs = xal_t9c_flat_fields(tail(tail(f)), None);
             let self_ = cons(nstr, nm);
-            xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_sfields(nstr, self_, fs, mts, map_put(acc, concat("make-", nstr), xal_t9c_psig_params(fs, mts, None))))
+            xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_sfields(nstr, self_, fs, mts, map_put(map_put(acc, concat("make-", nstr), xal_t9c_psig_params(fs, mts, None)), string_downcase(xal_struct_op_sym_make(nm).to_string()), xal_t9c_psig_params(fs, mts, None))))
         } else if (hn == "data") {
             xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_vars(cons(nstr, nm), tail(tail(f)), mts, acc))
         } else {
@@ -4050,13 +4050,21 @@ fn xal_t9c_all_i64_tys_p(tys: Vec<Val>) -> bool {
 
 /// Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
 /// `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
-/// a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
-/// may hold a caller type variable the compiler would reject there.
+/// a generic body (`'check` mode), operand-typed builtins (`fx*`, `<`/`>`/`<=`/`>=`, `cat`/`string-append`) and plain
+/// defs or struct/data ops with non-`any` parameters stay unknown if any required operand has unknown type, since that
+/// operand may hide a caller type variable (for example `(car (list x))`) that the compiler rejects there.
 // local
 fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
     let dr = al_map_get_or(al_at(ctx, 4), hn, None);
+    let chk = al_eq(al_at(ctx, 6), sym("check"));
     if (!dr.is_none()) {
-        dr
+        if (al_truthy(&(chk)) &&
+            (al_at(ctx, 8)).contains_key(hn) &&
+            (!(al_truthy(&(xal_t9c_psig_all_known_p((al_at(ctx, 8)).get(hn), atys)))))) {
+            None
+        } else {
+            dr
+        }
     } else if ((hn == "car") && (xal_proper_list_len(atys) == 1)) {
         xal_t9c_car_ty(head(atys))
     } else if ((hn == "cdr") && (xal_proper_list_len(atys) == 1)) {
@@ -4072,7 +4080,7 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         (hn == "fxshl") ||
         (hn == "fxshr") ||
         (hn == "fxmulhi")) {
-        if (al_eq(al_at(ctx, 6), sym("check")) && (!al_truthy(&(xal_t9c_all_known_p(atys))))) {
+        if (al_truthy(&(chk)) && (!al_truthy(&(xal_t9c_all_known_p(atys))))) {
             None
         } else {
             "i64"
@@ -4083,10 +4091,9 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         pairp(atys) &&
         al_truthy(&(xal_t9c_all_i64_tys_p(atys)))) {
         "i64"
-    } else if ((hn == "not") ||
-        (hn == "null") ||
-        (hn == "=") ||
-        (hn == "<") ||
+    } else if ((hn == "not") || (hn == "null") || (hn == "=") || (hn == "equal") || (hn == "eq")) {
+        "bool"
+    } else if ((hn == "<") ||
         (hn == ">") ||
         (hn == "<=") ||
         (hn == ">=") ||
@@ -4094,12 +4101,20 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         (hn == "fx<") ||
         (hn == "fx>") ||
         (hn == "fx<=") ||
-        (hn == "fx>=") ||
-        (hn == "equal") ||
-        (hn == "eq")) {
-        "bool"
-    } else if ((hn == "cat") || (hn == "str") || (hn == "string-append")) {
+        (hn == "fx>=")) {
+        if (al_truthy(&(chk)) && (!al_truthy(&(xal_t9c_all_known_p(atys))))) {
+            None
+        } else {
+            "bool"
+        }
+    } else if (hn == "str") {
         "str"
+    } else if ((hn == "cat") || (hn == "string-append")) {
+        if (al_truthy(&(chk)) && (!al_truthy(&(xal_t9c_all_known_p(atys))))) {
+            None
+        } else {
+            "str"
+        }
     } else if ((hn == "if") && (xal_proper_list_len(atys) == 3)) {
         xal_t9c_join_ty(nth(1, atys), nth(2, atys))
     } else if ((hn == "progn") && pairp(atys)) {
@@ -4252,6 +4267,151 @@ fn xal_t9c_cons_lit_ty(ety: Val, lty: Val) -> Val {
     }
 }
 
+/// Collects def parameters whose static type is a runtime-guarded non-callable scalar (`i64` or `str`; never `bool`,
+/// container elements, or local bindings), used solely to restrict `xal-t9c-fold-functionp-p` to sound cases.
+// local
+fn xal_t9c_guarded_params(ps: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, bool>, acc: HashMap<String, bool>) -> HashMap<String, bool> {
+    if (!pairp(ps)) {
+        acc
+    } else {
+        let p = head(ps);
+        if (pairp(p) &&
+            al_truthy(&(xal_proper_list_p(p))) &&
+            al_truthy(&({
+                let n = xal_proper_list_len(p);
+                ((n == 2) || (n == 3))
+            })) &&
+            symbolp(head(p)) &&
+            (!head(p).is_none())) {
+            let ty = xal_t9c_ty_of(nth(1, p), tvmap, mts);
+            xal_t9c_guarded_params(tail(ps), tvmap, mts, if ((ty == "i64") || (ty == "str")) {
+                map_put(acc, string_downcase(head(p).to_string()), true)
+            } else {
+                acc
+            })
+        } else {
+            xal_t9c_guarded_params(tail(ps), tvmap, mts, acc)
+        }
+    }
+}
+
+/// True when any top-level, module, or progn declaration introduces a macro or name matching `target`.
+// local
+fn xal_t9c_macro_or_progn_defines_p(forms: Val, target: String) -> bool {
+    if (!pairp(forms)) {
+        None
+    } else {
+        let f = head(forms);
+        let hn = xal_t9c_head(f);
+        let hdr = (if (pairp(f) && pairp(tail(f))) { head(tail(f)) } else { None });
+        let nm = (if (symbolp(hdr) && (!hdr.is_none()) && (!(al_eq(hdr, true)))) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) { head(hdr) } else { None }) });
+        if ((hn == "defmacro") && (!nm.is_none()) && (string_downcase(nm.to_string()) == target)) {
+            true
+        } else if (hn == "module") {
+            al_or(
+                xal_t9c_macro_or_progn_defines_p(tail(tail(f)), target),
+                || xal_t9c_macro_or_progn_defines_p(tail(forms), target)
+            )
+        } else if (hn == "progn") {
+            let pr = xal_t9c_decl_names(tail(f), HashMap::new());
+            if head(pr).is_none() {
+                true
+            } else {
+                if tail(pr).contains_key(target) {
+                    true
+                } else {
+                    al_or(
+                        xal_t9c_macro_or_progn_defines_p(tail(f), target),
+                        || xal_t9c_macro_or_progn_defines_p(tail(forms), target)
+                    )
+                }
+            }
+        } else {
+            xal_t9c_macro_or_progn_defines_p(tail(forms), target)
+        }
+    }
+}
+
+/// Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`.
+// local
+fn xal_t9c_with_guarded(ctx: Vec<Val>, gp: HashMap<String, bool>) -> Vec<Val> {
+    vec![
+        al_at(ctx, 0),
+        al_at(ctx, 1),
+        al_at(ctx, 2),
+        al_at(ctx, 3),
+        al_at(ctx, 4),
+        al_at(ctx, 5),
+        al_at(ctx, 6),
+        al_at(ctx, 7),
+        al_at(ctx, 8),
+        al_at(ctx, 9),
+        gp,
+        al_at(ctx, 11)
+    ]
+}
+
+/// Deletes every symbol name in `names` from guarded-parameter map `gp`.
+// local
+fn xal_t9c_del_guarded(names: Vec<Val>, gp: HashMap<String, bool>) -> HashMap<String, bool> {
+    if (names.is_none() || (gp.len() == 0)) {
+        gp
+    } else {
+        let nm = head(names);
+        xal_t9c_del_guarded(tail(names), if (symbolp(nm) && (!nm.is_none())) {
+            map_del(gp, string_downcase(nm.to_string()))
+        } else {
+            gp
+        })
+    }
+}
+
+/// Drops shadowed binder names from slot 10 of `ctx`, returning `ctx` unchanged in O(1) when no guarded params remain.
+// local
+fn xal_t9c_drop_guarded(names: Vec<Val>, ctx: Vec<Val>) -> Vec<Val> {
+    let gp = al_at(ctx, 10);
+    if (names.is_none() || (gp.len() == 0)) {
+        ctx
+    } else {
+        xal_t9c_with_guarded(ctx, xal_t9c_del_guarded(names, gp))
+    }
+}
+
+/// Folds functionp only when unshadowed globally and locally on a runtime-guarded scalar def parameter (`i64` or `str`).
+// local
+fn xal_t9c_fold_functionp_p(hn: String, args: Val, arg_types: Vec<Val>, env: HashMap<String, Val>, ctx: Vec<Val>) -> bool {
+    if al_eq(al_at(ctx, 6), sym("rw")) {
+        if al_truthy(&(al_at(ctx, 11))) {
+            (
+                (hn == "functionp") &&
+                (
+                    (!env.contains_key(hn)) &&
+                    (
+                        (!(al_at(ctx, 8)).contains_key(hn)) &&
+                        (
+                            pairp(args) &&
+                            (
+                                tail(args).is_none() &&
+                                (
+                                    symbolp(head(args)) &&
+                                    (
+                                        (!head(args).is_none()) &&
+                                        (al_at(ctx, 10)).contains_key(string_downcase(head(args).to_string()))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
 /// Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
 // local
@@ -4267,7 +4427,11 @@ fn xal_t9c_rw_plain(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec<Val>
                 }
             )
         ),
-        cons(true, vec![cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(hn, al_at(ar, 1), ctx)])
+        if al_truthy(&(xal_t9c_fold_functionp_p(hn, al_at(ar, 0), al_at(ar, 1), env, ctx))) {
+            cons(true, vec![None, "bool"])
+        } else {
+            cons(true, vec![cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(hn, al_at(ar, 1), ctx)])
+        }
     )
 }
 

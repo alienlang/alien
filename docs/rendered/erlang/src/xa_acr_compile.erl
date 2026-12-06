@@ -639,9 +639,13 @@ xa_acr_front_opts(Forms, O2P, PreemptP, JitMsg, CapsStr, Contracts, Dbg) ->
         true -> xa_acr_front(Forms, O2P, PreemptP, JitMsg);
         false ->
             Cmod00 = xa_air_prep_cmod_opts(Forms, CapsStr, true, nil, true, O2P, Contracts, nil, true),
-            Cmod0 = case (Dbg =:= nil orelse Dbg =:= []) of
+            Cmod01 = case (Dbg =:= nil orelse Dbg =:= []) of
                 true -> Cmod00;
                 false -> xa_cmod_upd(Cmod00, ':dbg', Dbg)
+            end,
+            Cmod0 = case al_truthy(PreemptP) of
+                true -> xa_cmod_with_acr_preempt(Cmod01);
+                false -> Cmod01
             end,
             TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
             NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
@@ -736,7 +740,7 @@ xa_acr_c_stage2_rt(URefs, Cmod0b, BcloRefs0) ->
     RtFnLblMap = al_nth(3, Raw),
     CliMainP = xa_air_m4b_main_export_p(Cmod0b),
     Tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(CliMainP), nil, nil),
-    Sst1a = xa_stream_add_ir(Tramp, 4194304, xa_stream_new(176, nil)),
+    Sst1a = xa_stream_add_ir(Tramp, 4194304, xa_stream_new(xa_elf_code_off(), nil)),
     Stubs = xa_air_m4b_nonjit_stubs_ir(al_nth(4, Raw)),
     Sst1 = case (Stubs =:= nil orelse Stubs =:= []) of
         true -> Sst1a;
@@ -1982,13 +1986,14 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true -> LibPfx;
         false -> ""
     end,
-    S1 = xa_air_m4b_stage1_user_mt(
+    S1 = xa_air_m4b_stage1_user_mt_opts(
         Forms,
         "all",
         true,
         true,
         O2P,
-        xa_mt_opts_mk(Td1, true, LibP, Pfx, nil, nil)
+        xa_mt_opts_mk(Td1, true, LibP, Pfx, nil, nil),
+        PreemptP
     ),
     TopFn = al_nth(0, S1),
     FnLblMap0 = al_nth(1, S1),

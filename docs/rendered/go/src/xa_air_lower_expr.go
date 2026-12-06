@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1080,10 +1080,23 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 		((argc == 3) && alEqual(bn, "f64-beam-sort")) ||
 		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
 		((argc == 10) && alEqual(bn, "f32-beam-step")) ||
-		((argc == 10) && alEqual(bn, "f32-beam-search"))) {
+		((argc == 10) && alEqual(bn, "f32-beam-search")) ||
+		((argc == 4) && alEqual(bn, "i64-vec-ntt"))) {
 		return 0
 	} else {
 		return -1
+	}
+}
+
+// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
+// `i64-vec-ntt`, else f64-vec.
+func xaAirLRoUpdBase(bn any) any {
+	if alEqual(bn, "f32-vec-rng-select") {
+		return "i32-vec"
+	} else if alEqual(bn, "i64-vec-ntt") {
+		return "i64-vec"
+	} else {
+		return "f64-vec"
 	}
 }
 
@@ -1254,7 +1267,7 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 			return "rt_fbip_f64_vec_axpy"
 		}
 	} else if (xaAirLRoUpdIdx(bn, xaListLen(args)) >= 0) {
-		if alEqual(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), func() any { if alEqual(bn, "f32-vec-rng-select") { return "i32-vec" }; return "f64-vec" }()) {
+		if alEqual(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), xaAirLRoUpdBase(bn)) {
 			return alCat("rt_fbip_", alSub(nth(1, xaBuiltinInfo(bn)), 5, alLen(nth(1, xaBuiltinInfo(bn)))))
 		} else {
 			return nil
@@ -3634,20 +3647,25 @@ func xaAirLLowerDef(defItem any, st any) any {
 	}
 }
 
-// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
-// the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+// (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
 func xaAirLDefFnAttrs(defItem any, retcnt any) any {
-	lo := ((xaListLen(defItem) > 14) && (!(nth(14, defItem) == nil)))
-	if (retcnt < 0) {
-		if alTruthy(lo) {
-			return []any{"var-results", "loop-opt"}
+	lo := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
+	a0 := func() any {
+		if alEq(lo, alSym("no-vec")) {
+			return []any{"loop-opt", "no-loop-vec"}
+		} else if alEq(lo, alSym("acr-preempt")) {
+			return []any{"loop-opt", "acr-preempt"}
+		} else if (!(lo == nil)) {
+			return []any{"loop-opt"}
 		} else {
-			return []any{"var-results"}
+			return nil
 		}
-	} else if alTruthy(lo) {
-		return []any{"loop-opt"}
+	}()
+	if (retcnt < 0) {
+		return alCons("var-results", a0)
 	} else {
-		return nil
+		return a0
 	}
 }
 

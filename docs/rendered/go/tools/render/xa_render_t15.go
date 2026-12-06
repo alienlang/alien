@@ -1433,7 +1433,11 @@ func xarT15WantSubst(ty any, vars any, bs any) any {
 	if symbolp(ty) {
 		k := xarT15BindKey(ty)
 		if alHas(vars, k) {
-			return alGet(bs, k)
+			if mapp(bs) {
+				return alGet(bs, k)
+			} else {
+				return nil
+			}
 		} else {
 			return ty
 		}
@@ -1465,11 +1469,13 @@ func xarT15WalkArgs(xs any, fs any, vars any, bs any, st any, whole any, want an
 		formal := func() any { if pairp(fs) { return alHead(fs) }; return nil }()
 		rawWant := func() any { if alTruthy(formal) { return xarT15WantSubst(formal, vars, bs) }; return xarT15CtorWant(xarT15Head(whole), alTail(whole), want, i) }()
 		e, ty := xarT15Expr(alHead(xs), rawWant, st)
+		bs1 := func() any { if alTruthy(formal) { return xarT15Match(formal, ty, vars, bs, st) }; return bs }()
+		bs2 := func() any { if mapp(bs1) { return bs1 }; return bs }()
 		return xarT15WalkArgs(
 			alTail(xs),
 			func() any { if pairp(fs) { return alTail(fs) }; return nil }(),
 			vars,
-			func() any { if alTruthy(formal) { return xarT15Match(formal, ty, vars, bs, st) }; return bs }(),
+			bs2,
 			st,
 			whole,
 			want,

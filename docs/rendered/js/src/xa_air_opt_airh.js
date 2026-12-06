@@ -454,7 +454,8 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_i64_vec_set") ||
     al_equal(rtn, "rt_b_bytes_to_i64_vec") ||
     al_equal(rtn, "rt_fbip_i64_vec_set") ||
-    al_equal(rtn, "rt_b_i32_vec_hist"))) {
+    al_equal(rtn, "rt_b_i32_vec_hist") ||
+    al_truthy(xaWordNttRtP(rtn)))) {
     return ["kind", "i64-vec"];
   } else if ((al_equal(rtn, "rt_b_i32_vec_make") ||
     al_equal(rtn, "rt_b_i32_vec_from_list") ||

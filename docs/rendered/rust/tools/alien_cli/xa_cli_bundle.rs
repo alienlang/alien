@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -6,7 +6,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -197,10 +197,13 @@ fn xac_macro_cache_enabled_p(opts: XacOpts) -> bool {
     (
         (!al_truthy(&(opts.get("no-macro-cache")))) &&
         (
-            (!(xac_getenv("ALIEN_NO_MACRO_CACHE") == "1")) &&
+            (!(xac_getenv("NO_CACHE") == "1")) &&
             (
-                (!(xac_getenv("ALIEN_NO_DERIVED_CACHE") == "1")) &&
-                (!(xac_getenv("ALIEN_SCRIPT_NO_CACHE") == "1"))
+                (!(xac_getenv("ALIEN_NO_MACRO_CACHE") == "1")) &&
+                (
+                    (!(xac_getenv("ALIEN_NO_DERIVED_CACHE") == "1")) &&
+                    (!(xac_getenv("ALIEN_SCRIPT_NO_CACHE") == "1"))
+                )
             )
         )
     )
@@ -218,14 +221,17 @@ fn xac_macro_cache_env(name: String) -> Val {
     }
 }
 
-/// Select an absolute cache path and whether its managed immediate parent may be created.
+/// Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
+/// Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
+/// Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
+/// `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
 // local
 // !caps: (!fs-ro !exec !try)
-fn xac_macro_cache_root() -> Val {
+fn xac_macro_cache_roots() -> Vec<Val> {
     let direct = xac_macro_cache_env("ALIEN_MACRO_CACHE");
     if al_truthy(&(direct)) {
         if al_truthy(&(xac_abs_path_p(direct))) {
-            cons(direct, None)
+            vec![cons(direct, None)]
         } else {
             None
         }
@@ -233,21 +239,31 @@ fn xac_macro_cache_root() -> Val {
         let derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE");
         if al_truthy(&(derived)) {
             if al_truthy(&(xac_abs_path_p(derived))) {
-                cons(xac_path_join(derived, "macros"), true)
+                vec![cons(xac_path_join(derived, "macros"), true)]
             } else {
                 None
             }
         } else {
             let xdg = xac_macro_cache_env("XDG_CACHE_HOME");
             if al_truthy(&(xac_abs_path_p(xdg))) {
-                cons(xac_path_join(xdg, "alien-macros"), None)
+                vec![cons(xac_path_join(xdg, "alien-macros"), None)]
             } else {
                 let home = xac_macro_cache_env("HOME");
-                if al_truthy(&(xac_abs_path_p(home))) {
-                    cons(xac_path_join(home, ".cache/alien-macros"), true)
+                let rt = xac_macro_cache_env("XDG_RUNTIME_DIR");
+                let c2 = if al_truthy(&(xac_abs_path_p(rt))) {
+                    vec![cons(xac_path_join(rt, "alien-macros"), None)]
                 } else {
                     None
-                }
+                };
+                let c1 = if al_truthy(&(xac_abs_path_p(home))) {
+                    cons(
+                        cons(xac_path_join(home, ".cache/alien-macros"), true),
+                        cons(cons(xac_path_join(home, ".alien-macros"), None), c2)
+                    )
+                } else {
+                    c2
+                };
+                c1
             }
         }
     }
@@ -361,24 +377,39 @@ fn xac_macro_ensure_dir(dir: String, segs: XacStrlist, make_parent: bool) -> Val
     }
 }
 
+/// Try each `(abs-path . make-parent)` candidate in order until one passes every safety check.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_macro_try_roots(roots: Vec<Val>) -> Val {
+    if roots.is_none() {
+        None
+    } else {
+        let root = head(roots);
+        let abs_2 = head(root);
+        let segs = xac_split_path_segs(abs_2);
+        let ready = if (al_truthy(&(segs)) &&
+                (!al_truthy(&(xac_has_bad_path_ctrl_p(abs_2)))) &&
+                (!al_truthy(&(xac_has_dot_seg_p(segs))))) {
+            xac_macro_ensure_dir(concat("/", string_join(segs, "/")), segs, tail(root))
+        } else {
+            None
+        };
+        if al_truthy(&(ready)) {
+            ready
+        } else {
+            xac_macro_try_roots(tail(roots))
+        }
+    }
+}
+
 /// Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_cache_dir(opts: XacOpts) -> Val {
-    if (!al_truthy(&(xac_macro_cache_enabled_p(opts)))) {
-        None
+    if (al_truthy(&(xac_macro_cache_enabled_p(opts))) && al_truthy(&(xac_macro_cache_dac_p()))) {
+        xac_macro_try_roots(xac_macro_cache_roots())
     } else {
-        let root = xac_macro_cache_root();
-        let abs_2 = (if al_truthy(&(root)) { head(root) } else { None });
-        let segs = (if al_truthy(&(abs_2)) { xac_split_path_segs(abs_2) } else { None });
-        if (al_truthy(&(segs)) &&
-            (!al_truthy(&(xac_has_bad_path_ctrl_p(abs_2)))) &&
-            (!al_truthy(&(xac_has_dot_seg_p(segs)))) &&
-            al_truthy(&(xac_macro_cache_dac_p()))) {
-            xac_macro_ensure_dir(concat("/", string_join(segs, "/")), segs, tail(root))
-        } else {
-            None
-        }
+        None
     }
 }
 
@@ -570,7 +601,8 @@ fn xac_macro_compiler_digest(dir: String, path: String, size: i64) -> Val {
     }
 }
 
-/// Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
+/// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+/// Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 // local
 // !caps: (!fs !exec !try)
 fn xac_macro_context(opts: XacOpts, compiler: String) -> Val {
@@ -582,8 +614,9 @@ fn xac_macro_context(opts: XacOpts, compiler: String) -> Val {
     } else {
         None
     };
+    let mode = (if al_truthy(&(opts.get("acr"))) { "acr" } else { "stock" });
     if (al_truthy(&(digest)) && (st == xac_try_stat(path))) {
-        cons(dir, format_sexp(vec![path, st, digest]))
+        cons(dir, format_sexp(vec![path, st, digest, mode]))
     } else {
         None
     }

@@ -1,7 +1,11 @@
-# [Alien pure view (python) | 145 fns, 19 structs | 84 effectful]
+# [Alien pure view (python) | 142 fns, 18 structs | 84 effectful]
 # effects: spawn=11
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated, Any
+def map_put(m, k, v): return {**m, k: v}
+def map_del(m, k): return {kk: vv for kk, vv in m.items() if kk != k}
+def cons(a, b): return (a, b)
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -43,7 +47,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h2
 
-# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
+# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
 import acr_net as net
 
@@ -179,26 +183,11 @@ class AcrH2__HpackErr:
 
 AcrH2__HpackDecodeRes = AcrH2__HpackOk | AcrH2__HpackErr
 
-# Tagged union of values stored in HTTP/2 request and response maps.
-@dataclass(frozen=True)
-class AcrH2__H2VInt:
-    v: int
+# HTTP/2 request record containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
+type AcrH2__H2ReqMap = Annotated[dict[_AlSym, Any], "record :authority str, :body str, :headers (map str str), :method str, :path str, :scheme str, :trailers (map str str)"]
 
-@dataclass(frozen=True)
-class AcrH2__H2VStr:
-    v: str
-
-@dataclass(frozen=True)
-class AcrH2__H2VHdrs:
-    v: dict[str, str]
-
-AcrH2__H2Val = AcrH2__H2VInt | AcrH2__H2VStr | AcrH2__H2VHdrs
-
-# HTTP/2 request map containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
-type AcrH2__H2ReqMap = dict[str, AcrH2__H2Val]
-
-# HTTP/2 response map containing :status, :headers, :body.
-type AcrH2__H2RespMap = dict[str, AcrH2__H2Val]
+# HTTP/2 response record containing :status, :headers, :body.
+type AcrH2__H2RespMap = Annotated[dict[_AlSym, Any], "record :body str, :headers (map str str), :status i64"]
 
 # Outcome of an HTTP/2 client request; trailers are kept apart from the initial response headers.
 @dataclass(frozen=True)
@@ -702,84 +691,62 @@ def acr_h2__transport_read_exact(tr: AcrH2__H2Transport, buf: str, need: int, ti
     else:
         return acr_h2__transport_read_more(tr, al_wrap((need - blen)), timeout_ms, (None if al_num_eq(blen, 0) else [buf]))
 
-# Build a typed HTTP/2 response map with :status, :headers, and :body.
+# Build a typed HTTP/2 response record with :status, :headers, and :body.
 def acr_h2__acr_h2_response(status: int, headers: dict[str, str], body: str) -> AcrH2__H2RespMap:
-    m0 = {sym(":status"): AcrH2__H2VInt(status)}
-    m1 = map_put(m0, sym(":headers"), AcrH2__H2VHdrs(headers))
-    m2 = map_put(m1, sym(":body"), AcrH2__H2VStr(body))
-    return m2
+    return {sym(":status"): status, sym(":headers"): headers, sym(":body"): body}
 
-# Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
-# macro
-def acr_h2__h2_map_field(m, k, tag, fallback):
-    return [sym("if"), [sym("has"), m, k], [sym("match"), [sym("get"), m, k], [[tag, sym("v")], sym("v")], [sym("_"), fallback]], fallback]
-
-# Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
-# local
-def acr_h2__h2_map_str(m: dict[str, AcrH2__H2Val], k: str, fallback: str) -> str:
-    return acr_h2__h2_map_field(m, k, acr_h2__h2vstr, fallback)
-
-# Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
-# local
-def acr_h2__h2_map_i64(m: dict[str, AcrH2__H2Val], k: str, fallback: int) -> int:
-    return acr_h2__h2_map_field(m, k, acr_h2__h2vint, fallback)
-
-# Extract a string-to-string header map from an H2Val map, returning empty map if missing.
-# local
-def acr_h2__h2_map_hdrs(m: dict[str, AcrH2__H2Val], k: str) -> dict[str, str]:
-    return acr_h2__h2_map_field(m, k, acr_h2__h2vhdrs, {})
-
-# Return the :method string from an HTTP/2 request map.
+# Return the :method string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_method(req: AcrH2__H2ReqMap) -> str:
-    return acr_h2__h2_map_str(req, sym(":method"), "")
+    return req.get(sym(":method"))
 
-# Return the :path string from an HTTP/2 request map.
+# Return the :path string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_path(req: AcrH2__H2ReqMap) -> str:
-    return acr_h2__h2_map_str(req, sym(":path"), "/")
+    return req.get(sym(":path"))
 
-# Return the :scheme string from an HTTP/2 request map.
+# Return the :scheme string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_scheme(req: AcrH2__H2ReqMap) -> str:
-    return acr_h2__h2_map_str(req, sym(":scheme"), "http")
+    return req.get(sym(":scheme"))
 
-# Return the :authority string from an HTTP/2 request map.
+# Return the :authority string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_authority(req: AcrH2__H2ReqMap) -> str:
-    return acr_h2__h2_map_str(req, sym(":authority"), "")
+    return req.get(sym(":authority"))
 
-# Return the :headers map from an HTTP/2 request map.
+# Return the :headers map from an HTTP/2 request record.
 def acr_h2__acr_h2_req_headers(req: AcrH2__H2ReqMap) -> dict[str, str]:
-    return acr_h2__h2_map_hdrs(req, sym(":headers"))
+    return req.get(sym(":headers"))
 
-# Return the :body string from an HTTP/2 request map.
+# Return the :body string from an HTTP/2 request record.
 def acr_h2__acr_h2_req_body(req: AcrH2__H2ReqMap) -> str:
-    return acr_h2__h2_map_str(req, sym(":body"), "")
+    return req.get(sym(":body"))
 
-# Return the :status code from an HTTP/2 response map.
+# Return the :status code from an HTTP/2 response record.
 def acr_h2__acr_h2_resp_status(resp: AcrH2__H2RespMap) -> int:
-    return acr_h2__h2_map_i64(resp, sym(":status"), 200)
+    return resp.get(sym(":status"))
 
-# Return the :headers map from an HTTP/2 response map.
+# Return the :headers map from an HTTP/2 response record.
 def acr_h2__acr_h2_resp_headers(resp: AcrH2__H2RespMap) -> dict[str, str]:
-    return acr_h2__h2_map_hdrs(resp, sym(":headers"))
+    return resp.get(sym(":headers"))
 
-# Return the :body string from an HTTP/2 response map.
+# Return the :body string from an HTTP/2 response record.
 def acr_h2__acr_h2_resp_body(resp: AcrH2__H2RespMap) -> str:
-    return acr_h2__h2_map_str(resp, sym(":body"), "")
+    return resp.get(sym(":body"))
 
 # Return the request trailer fields (kept apart from :headers so trailers never override them).
 def acr_h2__acr_h2_req_trailers(req: AcrH2__H2ReqMap) -> dict[str, str]:
-    return acr_h2__h2_map_hdrs(req, sym(":trailers"))
+    return req.get(sym(":trailers"))
 
-# Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body.
+# Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
 # local
 def acr_h2__make_req_map(method: str, path: str, scheme: str, authority: str, headers: dict[str, str], trailers: dict[str, str], body: str) -> AcrH2__H2ReqMap:
-    m0 = {sym(":method"): AcrH2__H2VStr(method)}
-    m1 = map_put(m0, sym(":path"), AcrH2__H2VStr(path))
-    m2 = map_put(m1, sym(":scheme"), AcrH2__H2VStr(scheme))
-    m3 = map_put(m2, sym(":authority"), AcrH2__H2VStr(authority))
-    m4 = map_put(m3, sym(":headers"), AcrH2__H2VHdrs(headers))
-    m5 = map_put(m4, sym(":trailers"), AcrH2__H2VHdrs(trailers))
-    m6 = map_put(m5, sym(":body"), AcrH2__H2VStr(body))
-    return m6
+    return {
+        sym(":method"): method,
+        sym(":path"): path,
+        sym(":scheme"): scheme,
+        sym(":authority"): authority,
+        sym(":headers"): headers,
+        sym(":trailers"): trailers,
+        sym(":body"): body
+    }
 
 # Return the default receive body bound (16 MiB) applied by servers and clients.
 def acr_h2__acr_h2_default_max_body() -> int:
@@ -1227,12 +1194,9 @@ def acr_h2__h2_srv_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int,
 # !caps: (!io !actors !e)
 def acr_h2__srv_worker_run(handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap], writer: Pid[H2writercmd], coord: Pid[H2srvcoordmsg], sid: int, req: AcrH2__H2ReqMap) -> bool:
     resp = handler(req)
-    body = acr_h2__acr_h2_resp_body(resp)
-    send(
-        writer,
-        h2wsendresp(sid, acr_h2__acr_h2_resp_status(resp), acr_h2__acr_h2_resp_headers(resp), body)
-    )
-    send(coord, h2srvworkerdone(sid, self(), srv_small_job_p(acr_h2__acr_h2_req_body(req), body)))
+    body = resp.get(sym(":body"))
+    send(writer, h2wsendresp(sid, resp.get(sym(":status")), resp.get(sym(":headers")), body))
+    send(coord, h2srvworkerdone(sid, self(), srv_small_job_p(req.get(sym(":body")), body)))
     return True
 
 # Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;

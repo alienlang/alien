@@ -1227,6 +1227,8 @@ def xa_builtin_info_m(name):
         return [1, "rt_b_map_from_pairs", "rt_clo_map_from_pairs"]
     elif al_equal(name, "map-merge"):
         return [2, "rt_b_map_merge", "rt_clo_map_merge"]
+    elif al_equal(name, "map-fold"):
+        return [3, "rt_b_map_fold", "rt_clo_map_fold"]
     elif al_equal(name, "monitor"):
         return [1, "rt_b_monitor", "rt_clo_monitor"]
     elif al_equal(name, "mmap-file"):
@@ -1527,6 +1529,8 @@ def xa_builtin_info_i(name):
         return [2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"]
     elif al_equal(name, "i64-vec-hash-sum"):
         return [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"]
+    elif al_equal(name, "i64-vec-ntt"):
+        return [4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"]
     else:
         return xa_builtin_info_i32(name)
 
@@ -3344,7 +3348,7 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and al_equal(hname, "ffi-read-i64-vec")) or
                 (al_equal(argc, 3) and
                     al_truthy(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) or
-                (al_equal(argc, 4) and al_equal(hname, "i32-vec-hist"))):
+                (al_equal(argc, 4) and al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt")))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
                 (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add"))) or

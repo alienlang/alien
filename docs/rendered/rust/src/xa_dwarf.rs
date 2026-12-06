@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1864,7 +1864,7 @@ pub fn xa_dw_elf_sections(lay: Val, dw: Val, fs: Val, frames: Val) -> Val {
     let st = xa_dw_symtab(syms, 1, 1, vec![xa_dw_zeros(24)], vec![xa_dw_u8(0)]);
     vec![
         xa_dw_sec("", 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
-        xa_dw_sec(".text", 1, 6, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1) - codeoff)), 0, 0, 16, 0, None),
+        xa_dw_sec(".text", 1, 6, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1) - codeoff)), 0, 0, 32, 0, None),
         xa_dw_sec(".data", 1, 3, dva, dataoff, datasz, 0, 0, 16, 0, None),
         xa_dw_sec(".bss", 8, 3, al_wrap((dva + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4) - datasz)), 0, 0, 16, 0, None),
         xa_dw_sec(".debug_abbrev", 1, 0, 0, 0, 0, 0, 0, 1, 0, xa_dw_abbrev()),
@@ -1891,7 +1891,7 @@ pub fn xa_dwarf_elf_from_capture(cap: Val, dbg: Val, a64: Val) -> Val {
     let rsrcs = nth(2, dbg);
     let img = xa_dw_flatten(tail(al_at(parts, 0)), None, 0, None);
     let tbl = al_at(parts, 1);
-    let codeoff = (if al_truthy(&(al_at(parts, 6))) { xa_elf_air_jit_code_off() } else { 176 });
+    let codeoff = (if al_truthy(&(al_at(parts, 6))) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() });
     let lo = al_wrap((4194304 + codeoff));
     let hi = al_wrap((4194304 + al_at(parts, 2)));
     let lmap = xa_dw_code_labels(map_keys(tbl), tbl, lo, hi, HashMap::new());
