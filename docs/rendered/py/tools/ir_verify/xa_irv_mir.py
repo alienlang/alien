@@ -1680,6 +1680,28 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
                 code_lbls,
                 fpm
             )
+    elif al_equal(__xar_case_k, 26):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        is_fx_and = al_or(xav_amir_fx_has_p(aux, d), lambda: xav_amir_fx_has_p(aux, s))
+        if al_truthy(is_fx_and):
+            return (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
+        else:
+            return xav_update_vkind(
+                ins,
+                prev_ins,
+                prev_vk,
+                prev_nfx,
+                rsp,
+                framed,
+                nslots,
+                vk,
+                rslots,
+                None,
+                nfx,
+                code_lbls,
+                fpm
+            )
     elif al_equal(__xar_case_k, 37):
         d = nth(1, ins)
         s = nth(2, ins)

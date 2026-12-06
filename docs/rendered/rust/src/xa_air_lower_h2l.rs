@@ -1341,10 +1341,16 @@ pub fn xa_air_h2l_emit_fx(op: Val, a_op: Val, b_op: Val, dst: Val, attrs: Val, a
     } else if (!cmpop.is_none()) {
         xa_air_h2l_emit_dst(dst, "b1", cmpop, vec![wa_op, wb_op], attrs, st1)
     } else if (op == "h.fx.mul") {
-        let rr = (if (!a_const.is_none()) { xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("imm-i"), tail(a_const)], wb_op], st1) } else { (if (!b_const.is_none()) { xa_air_h2l_emit_fresh("i64", "l.mul", vec![wa_op, vec![sym("imm-i"), tail(b_const)]], st1) } else { {
+        let rr = (if ((!a_const.is_none()) && al_truthy(&(xa_air_h2l_mul_untag_p(wb_op, tail(a_const), b_fix)))) { {
+            let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wb_op, vec![sym("imm-i"), 3]], st1);
+            xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("imm-i"), (tail(a_const) * 8)], vec![sym("var"), head(sr)]], tail(sr))
+        } } else { (if (!a_const.is_none()) { xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("imm-i"), tail(a_const)], wb_op], st1) } else { (if ((!b_const.is_none()) && al_truthy(&(xa_air_h2l_mul_untag_p(wa_op, tail(b_const), a_fix)))) { {
+            let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wa_op, vec![sym("imm-i"), 3]], st1);
+            xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("var"), head(sr)], vec![sym("imm-i"), (tail(b_const) * 8)]], tail(sr))
+        } } else { (if (!b_const.is_none()) { xa_air_h2l_emit_fresh("i64", "l.mul", vec![wa_op, vec![sym("imm-i"), tail(b_const)]], st1) } else { {
             let aur = xa_air_h2l_emit_fresh("i64", "l.sar", vec![wa_op, vec![sym("imm-i"), 3]], st1);
             xa_air_h2l_emit_fresh("i64", "l.mul", vec![vec![sym("var"), head(aur)], wb_op], tail(aur))
-        } }) });
+        } }) }) }) });
         xa_air_h2l_emit_dst(dst, "val", "l.fix.word", vec![vec![sym("var"), head(rr)]], t0_attrs, tail(rr))
     } else if (op == "h.fx.shl") {
         let sr = if (!b_const.is_none()) {

@@ -1873,15 +1873,41 @@ xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPu
                     Fpm
                 )
         end;
-        37 -> D_5 = al_nth(1, Ins),
+        26 -> D_5 = al_nth(1, Ins),
         S = al_nth(2, Ins),
-        IsFxProd = case xav_amir_fx_has_p(Aux, D_5) of
+        IsFxAnd = case xav_amir_fx_has_p(Aux, D_5) of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->
                 xav_amir_fx_has_p(Aux, S)
         end,
-        case al_truthy(IsFxProd) of
+        case al_truthy(IsFxAnd) of
             true -> {values, xav_vk_set(Vk, D_5, 1), Rslots, xav_nfx_clr(Nfx, D_5)};
+            false ->
+                xav_update_vkind(
+                    Ins,
+                    PrevIns,
+                    PrevVk,
+                    PrevNfx,
+                    Rsp,
+                    Framed,
+                    Nslots,
+                    Vk,
+                    Rslots,
+                    nil,
+                    Nfx,
+                    CodeLbls,
+                    Fpm
+                )
+        end;
+        37 -> D_6 = al_nth(1, Ins),
+        S_1 = al_nth(2, Ins),
+        IsFxProd = case xav_amir_fx_has_p(Aux, D_6) of
+            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+            _ ->
+                xav_amir_fx_has_p(Aux, S_1)
+        end,
+        case al_truthy(IsFxProd) of
+            true -> {values, xav_vk_set(Vk, D_6, 1), Rslots, xav_nfx_clr(Nfx, D_6)};
             false ->
                 xav_update_vkind(
                     Ins,
