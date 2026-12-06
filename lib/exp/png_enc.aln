@@ -8,45 +8,29 @@
   (import exp.deflate :as z)
   (import exp.image_ops :as ops)
 
-  ;; Absolute value of a fixnum.
-  (def- iabs ((x i64)) -> i64
-    (if (fx< x 0) (fx- 0 x) x))
-
   ;; Signed magnitude cost of a filtered byte b in 0..255 (libpng minimum-sum-of-abs heuristic).
   (def- byte-cost ((b i64)) -> i64
     (if (fx< b 128) b (fx- 256 b)))
 
-  ;; PNG spec Paeth predictor.
+  ;; Compare 3*c-a-b to the sorted neighbors. This preserves the PNG Paeth ties.
   (def- paeth ((a i64) (b i64) (c i64)) -> i64
-    (let* ((p (fx- (fx+ a b) c))
-           (pa (iabs (fx- p a)))
-           (pb (iabs (fx- p b)))
-           (pc (iabs (fx- p c))))
-      (cond
-        ((and (fx<= pa pb) (fx<= pa pc)) a)
-        ((fx<= pb pc) b)
-        (t c))))
+    (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+           (t3 (fx- (fx* c 3) (fx+ a b))))
+      (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
 
-  ;; Computes one filtered byte at column i for filter type ft (0..4).
-  (def- filt-byte ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
-                   (i i64) (bpp i64)) -> i64
-    (let ((x (u8-vec-ref cur (fx+ coff i))))
-      (cond
-        ((fx= ft 0) x)
-        ((fx= ft 1)
-         (let ((a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0)))
-           (fxand (fx- x a) 255)))
-        ((fx= ft 2)
-         (let ((b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0)))
-           (fxand (fx- x b) 255)))
-        ((fx= ft 3)
-         (let ((a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
-               (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0)))
-           (fxand (fx- x (fxshr (fx+ a b) 1)) 255)))
-        (t (let ((a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
-                 (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0))
-                 (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref prev (fx+ poff (fx- i bpp))) 0)))
-             (fxand (fx- x (paeth a b c)) 255))))))
+  ;; Computes a filtered byte in the caller, keeping the filter choice and predictor inputs in registers.
+  (defmacro filt-byte (ft cur coff prev poff has-prev i bpp)
+    `(let* ((i# ,i) (x# (u8-vec-ref ,cur (fx+ ,coff i#))))
+       (if (fx= ,ft 0) x#
+         (let* ((left?# (fx>= i# ,bpp))
+                (a# (if (and (not (fx= ,ft 2)) left?#) (u8-vec-ref ,cur (fx+ ,coff (fx- i# ,bpp))) 0))
+                (b# (if (and (not (fx= ,ft 1)) ,has-prev) (u8-vec-ref ,prev (fx+ ,poff i#)) 0)))
+           (fxand (fx- x# (case ,ft
+                            (1 a#)
+                            (2 b#)
+                            (3 (fxshr (fx+ a# b#) 1))
+                            (else (paeth a# b# (if (and ,has-prev left?#)
+                                                 (u8-vec-ref ,prev (fx+ ,poff (fx- i# ,bpp))) 0))))) 255)))))
 
   ;; Scores filter type ft across row bytes i..n, stopping early once acc >= best.
   (def- score-filter ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
@@ -67,13 +51,20 @@
           (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) ft c)
           (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) best-ft best-cost)))))
 
-  ;; Pushes filtered row bytes (0..n) for chosen filter type ft into affine strbuf sb.
+  ;; Writes four filtered bytes per store and preserves the exact scalar predictor for the tail.
   (def- push-filt-row ((sb !strbuf) (ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
                        (has-prev bool) (i i64) (n i64) (bpp i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (push-filt-row (strbuf-push-byte! sb (filt-byte ft cur coff prev poff has-prev i bpp))
-                     ft cur coff prev poff has-prev (fx+ i 1) n bpp)))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a (filt-byte ft cur coff prev poff has-prev i bpp))
+              (b (filt-byte ft cur coff prev poff has-prev (fx+ i 1) bpp))
+              (c (filt-byte ft cur coff prev poff has-prev (fx+ i 2) bpp))
+              (d (filt-byte ft cur coff prev poff has-prev (fx+ i 3) bpp))
+              (word (fxor (fxor a (fxshl b 8)) (fxor (fxshl c 16) (fxshl d 24)))))
+         (push-filt-row (strbuf-push-u32! sb word) ft cur coff prev poff has-prev (fx+ i 4) n bpp)))
+      ((fx< i n) (push-filt-row (strbuf-push-byte! sb (filt-byte ft cur coff prev poff has-prev i bpp))
+                               ft cur coff prev poff has-prev (fx+ i 1) n bpp))
+      (t sb)))
 
   ;; Filters all h scanlines into affine strbuf sb according to filter-mode (-1 = adaptive, 0..4 = fixed).
   (def- filter-all-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
