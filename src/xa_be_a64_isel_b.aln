@@ -2392,6 +2392,8 @@
                (->> st
                  (xa-be-a64-load-op-fpr-typed src-op "f32" tx loc-map vmap fr data-map)
                  (xa-be-a64-store-fpr d0-xloc tx fr))))
+            ((and (equal dty "f64") (xa-be-a64-f64-imm-to-fpr-p d0-xloc src-op))
+             (xa-be-a64-emit-f64-imm-to-fpr d0-xloc src-op st))
             ((equal dty "i32")
              (let ((s1 (xa-be-a64-move-op-to-xloc d0-xloc src-op loc-map vmap fr nil data-map st))
                    (dg (xa-be-a64-op-gpr-id d0-xloc)))

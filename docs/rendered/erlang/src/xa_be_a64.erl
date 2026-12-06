@@ -1070,6 +1070,7 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-smov-h' -> xa_be_a64_v_copy_word(1308634112, 16, A1, A2, A3);
         'v-smov-s' -> xa_be_a64_v_copy_word(1308634112, 32, A1, A2, A3);
         'v-movi0' -> xa_be_a64_u32((1862329344 bor xa_be_a64_chk_reg31(A1, "rd")));
+        'fmov-di' -> xa_be_a64_u32((509612032 bor (al_wrap((xa_be_a64_chk_u(A2, 255, "fmov imm8") bsl 13)) bor xa_be_a64_chk_reg31(A1, "rd"))));
         'ldr-rq' -> xa_be_a64_ldst_reg_word(1021339648, A1, A2, A3, A4);
         'str-rq' -> xa_be_a64_ldst_reg_word(1017145344, A1, A2, A3, A4);
         'casal-x' -> xa_be_a64_dproc2_word(3370187776, A2, A3, A1);

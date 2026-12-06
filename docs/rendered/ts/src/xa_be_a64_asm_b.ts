@@ -1794,6 +1794,7 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -2787,6 +2788,7 @@ export function xaBeA64PeepLiveUd(ins: unknown, blUse: unknown, trapLive: unknow
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-mul"):
     case sym("v-mla"):

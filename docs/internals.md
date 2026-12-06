@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **167 modular `.aln` files** (147 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **168 modular `.aln` files** (148 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -67,6 +67,7 @@ The compiler source is organized into **167 modular `.aln` files** (147 core mod
 | | [`src/xa_air_ra.aln`](../src/xa_air_ra.aln) | Shared MIR register allocator: liveness, hole-aware linear scan, parallel-copy resolver, frame layout and scrub plans, `O(N)` sandbox allocator, post-RA checker (`xa-air-ra-*`) |
 | **Target Backend Kits** | [`src/xa_be_x64.aln`](../src/xa_be_x64.aln) | x86-64 kit: MIR builder, instruction selection (AVX2/SSE2 SIMD), frames, streaming peephole, emitter, checker, W^X JIT |
 | | [`src/xa_be_a64.aln`](../src/xa_be_a64.aln) | AArch64 kit: ARMv8-A encoder, ELF64 writer, MIR builder, instruction selection (128-bit NEON SIMD), frames, emitter, checker, standalone program builder, W^X JIT |
+| | [`src/xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln) | AArch64 post-RA peepholes (`cset` sinking, dead/self moves, frame reload forwarding, `cbz`/`cbnz` fusion), no-heap-regs call facts (callers of NHR leaves drop counted GC frames), f64 constants (`movi`, `fmov #imm`, data-pool `adrp`+`ldr d`) ([AIR §11](AIR.md#11-backend-kits)) |
 | | [`src/xa_be_wasm.aln`](../src/xa_be_wasm.aln) | WebAssembly (`wasm32`) kit (`xa_be_wasm.aln`, `xa_be_wasm_isel.aln`): verified AIR-L -> Wasm32 lowering, shadow-stack copying GC, WASI/host FFI bridge |
 | **Frontend (37 `src/xa_comp_*.aln` modules)** | [`src/xa_comp_mac.aln`](../src/xa_comp_mac.aln) | Module/context structs, 391 builtins across `src/xa_comp_mac.aln` (363) + `src/xa_comp_word.aln` (28), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene |
 | | [`src/xa_comp_traits.aln`](../src/xa_comp_traits.aln) | Wave-T9C traits and constrained generics (`xa-tr-*` passes A and B, separate-compilation metadata), Wave-T14 cross-unit constrained generic templates (`xa-tgx-*`), cross-module `.xao` interface seeding, and the free-var/purity/caps/shake/fixparam prepasses |
@@ -103,7 +104,7 @@ The compiler source is organized into **167 modular `.aln` files** (147 core mod
 | | `src/xa_acr_compile.aln` | x86-64 ACR compile pipeline |
 | | `src/xa_acr_compile_a64.aln` | AArch64 ACR compile pipeline |
 
-The table above groups the main compiler modules by subsystem rather than listing all 167 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The table above groups the main compiler modules by subsystem rather than listing all 168 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 
@@ -393,6 +394,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](AIR.md#
 - **`!dyn` dynamic calls bypass parameter effect contracts**: a `!dyn` function may dynamically call a 0-capability function that trusts a `(Router !pure)` parameter on an `(Router !io)` it received as `any`. The effect is attributed to the `!dyn` caller, which could call the handler directly, and no value with a forged static type escapes it (see [Effect Erasure & the `!dyn` Trust Boundary](verification-and-security.md#effect-erasure--the-dyn-trust-boundary)).
 - **A local or user-defined `map` does not shadow the `(map k v ...)` constructor in compiled code**: the macro rewriter expands an even-argument `(map ...)` call into the HAMT constructor before name resolution, so `(let ((map f)) (map 1 2))` or a top-level `(def map ...)` builds a map in native code while `alien-eval` calls the binding. First-class uses (`(funcall map ...)`, `(apply map ...)`, passing `map`) agree on every backend.
 
+- **AArch64 no-heap-regs keeps `x26`/`x27` pinned**: on AArch64 the NHR analysis ([`src/xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln)) only turns direct calls to NHR functions into non-safepoints, so their callers drop counted GC frames. Unlike the x86-64 `r12`/`r13` unlock, `hp`/`hl` stay reserved because the AArch64 catch path restores neither register ([AIR §11](AIR.md#11-backend-kits)).
 - **Futures in actor messages**: local `send`/`spawn` accept futures (bare or nested); remote TCP messages reject them with `Unserializable message value`.
 - **Pointer identity & handle ordering**: `eq` on bignums, strings, floats, and other heap values is implementation-defined (use `equal`); [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) relative order among closures (`#<fn>`), futures (`#<future>`), or distinct `NaN` keys is unspecified (every other key kind, including `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`, has a strict total order; see [Language Guide](language-guide.md#canonical-map-keys-order)).
 

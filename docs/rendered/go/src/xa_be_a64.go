@@ -1538,6 +1538,8 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64VCopyWord(1308634112, 32, a1, a2, a3)
 	case alSym("v-movi0"):
 		return xaBeA64U32((1862329344 | xaBeA64ChkReg31(a1, "rd")))
+	case alSym("fmov-di"):
+		return xaBeA64U32((509612032 | (alWrap(alShl(xaBeA64ChkU(a2, 255, "fmov imm8"), 13)) | xaBeA64ChkReg31(a1, "rd"))))
 	case alSym("ldr-rq"):
 		return xaBeA64LdstRegWord(1021339648, a1, a2, a3, a4)
 	case alSym("str-rq"):

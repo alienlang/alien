@@ -893,6 +893,7 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-mul"):
     case sym("v-mla"):
@@ -1480,6 +1481,7 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-mul"):
     case sym("v-mla"):
@@ -1903,6 +1905,7 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
+    case sym("fmov-di"):
     case sym("v-add"):
     case sym("v-mul"):
     case sym("v-mla"):

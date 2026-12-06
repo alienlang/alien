@@ -2605,6 +2605,11 @@
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid NEON movi operand at #" (str idx)) errs)))
+    (fmov-di
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-fx-p (nth 2 ins))
+              (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
+       errs
+       (cons (cat "invalid fmov immediate operand at #" (str idx)) errs)))
     (else (cons (cat "unknown A64 mnemonic at #" (str idx) ": " (str op)) errs))))
 
 ;; Whether `arr` is a NEON arrangement symbol the vector mnemonic `op` accepts (the encodable forms of

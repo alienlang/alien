@@ -953,6 +953,9 @@
     (v-smov-s (xa-be-a64-v-copy-word 1308634112 32 a1 a2 a3))
     ;; (v-movi0 vd): MOVI Vd.2D, #0.
     (v-movi0 (xa-be-a64-u32 (fxor 1862329344 (xa-be-a64-chk-reg31 a1 "rd"))))
+    ;; (fmov-di dd imm8): FMOV Dd, #imm (scalar double, 8-bit VFP-expanded immediate).
+    (fmov-di (xa-be-a64-u32 (fxor 509612032 (fxor (fxshl (xa-be-a64-chk-u a2 255 "fmov imm8") 13)
+                                                  (xa-be-a64-chk-reg31 a1 "rd")))))
     ;; (ldr-rq qt xn xm s) / (str-rq qt xn xm s): 128-bit register-offset load/store, LSL #4 when s = 1.
     (ldr-rq (xa-be-a64-ldst-reg-word 1021339648 a1 a2 a3 a4))
     (str-rq (xa-be-a64-ldst-reg-word 1017145344 a1 a2 a3 a4))
