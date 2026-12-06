@@ -59,6 +59,7 @@
     (print "  --file <in.aln>      Input pure Alien source file to translate")
     (print "  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     (print "  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
+    (print "  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
     (print "  --lean <path>        Explicit lean4 binary path for --self-test")
     (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
     (print "  --stats              Print LEAN stats line")
@@ -110,6 +111,8 @@
          (xal-take-str a rest opts "out"))
         ((equal a "--module")
          (xal-take-str a rest opts "module"))
+        ((equal a "--roots")
+         (xal-take-str a rest opts "roots"))
         ((equal a "--lean")
          (xal-take-str a rest opts "lean"))
         ((equal a "--jobs")
@@ -131,6 +134,22 @@
     " lean_lines=" (str lcnt)
     " ms=" (str ms)))
 
+;; Splits a `--roots` value at commas, dropping empty segments.
+(def- xal-split-commas ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((fx= (at s i) 44) (xal-split-commas s (fx+ i 1) (fx+ i 1) (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (xal-split-commas s (fx+ i 1) start acc))))
+
+;; Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
+(def- xal-parse-lisp-for-roots ((src str)) -> xal-ResPair
+  (let ((r (try-parse-lisp src)))
+    (cond
+      ((not (eq (at r 0) 'ok)) (cons nil (cat "parse error: " (str (at r 1)))))
+      ((xal-has-f64-p (list (at r 1)))
+       (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"))
+      (t (cons t (at r 1))))))
+
 ;; Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 (def xal-run-extract-file ((opts (map str any))) -> i64 (!io !fs)
   (let ((in-path (get-or opts "file" nil)))
@@ -141,13 +160,19 @@
        (xal-err (cat "input file not found: " in-path)))
       (t
        (let* ((t0 (sys-time-ns))
-              (pres (xal-parse-lisp-guarded (read-file in-path))))
+              (roots-s (get-or opts "roots" nil))
+              (roots (if (null roots-s) nil (xal-split-commas roots-s 0 0 nil)))
+              (src (read-file in-path))
+              (pres (cond
+                      ((and (not (null roots-s)) (null roots)) (cons nil "--roots needs at least one name"))
+                      ((null roots) (xal-parse-lisp-guarded src))
+                      (t (xal-parse-lisp-for-roots src)))))
          (if (null (car pres))
            (xal-err (cat "parse error in " in-path ": " (cdr pres)))
            (let ((mod-name (get-or opts "module" "AlienExtracted"))
                  (out-path (get-or opts "out" nil))
                  (want-stats (get-or opts "stats" nil)))
-             (bind (ok res dcnt lcnt) (xal-translate-program (cdr pres) mod-name)
+             (bind (ok res dcnt lcnt) (xal-translate-program-roots (cdr pres) mod-name nil roots)
                (if (null ok)
                  (xal-err res)
                  (let* ((ms (xal-ms-since t0))

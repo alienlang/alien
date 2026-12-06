@@ -611,6 +611,7 @@
              ((equal s "f32-vec") "aIsF32Vec")
              ((equal s "i32-vec") "aIsI32Vec")
              ((equal s "u8-vec") "aIsU8Vec")
+             ((equal s "strbuf") "aIsStrbuf")
              ((and (not (null smap)) (has smap ty))
               (xal-struct-guard-pred ty (get smap ty)))
              ((and (not (null dmap)) (has dmap ty))
@@ -813,7 +814,7 @@
     (i32-vec-sum "aI32VecSum") (i32-vecp "aI32VecP")
     (u8-vec-from-list "aU8VecFromList") (u8-vec-len "aU8VecLen")
     (u8-vec-sum "aU8VecSum") (u8-vecp "aU8VecP")
-    (else nil)))
+    (else (xal-bytes-builtin-unary op))))
 
 ;; Maps 2-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
 (def xal-builtin-binary (op)
@@ -821,7 +822,7 @@
     (cons "aCons") (/ "aDiv") (mod "aMod")
     (fx/ "aFxDiv") (fxmod "aFxMod")
     (fxand "aFxAnd") (fxor "aFxOr") (fxxor "aFxXor")
-    (fxshl "aFxShl") (fxshr "aFxShr")
+    (fxshl "aFxShl") (fxshr "aFxShr") (fxmulhi "aFxMulHi")
     (< "aLt") (> "aGt") (<= "aLe") (>= "aGe") (= "aNumEq")
     (fx< "aFxLt") (fx> "aFxGt") (fx<= "aFxLe") (fx>= "aFxGe") (fx= "aFxEq")
     (eq "aEq") (equal "aEqual")
@@ -837,7 +838,7 @@
     (i32-vec-make "aI32VecMake") (i32-vec-ref "aI32VecRef")
     (i32-vec-add "aI32VecAdd") (i32-vec-dot "aI32VecDot")
     (u8-vec-make "aU8VecMake") (u8-vec-ref "aU8VecRef")
-    (else nil)))
+    (else (xal-bytes-builtin-binary op))))
 
 ;; Maps 3-argument typed-vector Alien builtins to their Lean `AVal` prelude function names.
 (def xal-builtin-ternary (op)
@@ -998,7 +999,7 @@
     ((or (eq hd 'string-append) (eq hd 'cat))
      (let ((es (xal-emit-expr-list args nf int-vars tenv bvars nil)))
        (cond
-         ((null es) "(AVal.str \"\")")
+         ((null es) "(AVal.str [])")
          ((null (cdr es)) (car es))
          (t (xal-fold-left "aStrAppend" (cdr es) (car es))))))
     ((or (eq hd 'substring) (eq hd 'sub))
@@ -1068,7 +1069,7 @@
     ((null expr) "AVal.nil")
     ((eq expr t) "aTrue")
     ((numberp expr) (cat "(AVal.int " (xal-lean-int expr) ")"))
-    ((stringp expr) (cat "(AVal.str " (xal-lean-str expr) ")"))
+    ((stringp expr) (cat "(AVal.str " (xal-lean-bytes expr) ")"))
     ((symbolp expr)
      (cond
        ((and (not (null int-vars)) (member expr int-vars))
@@ -1096,7 +1097,7 @@
     (fx+ "aFxAddInt") (fx- "aFxSubInt") (fx* "aFxMulInt")
     (fx/ "aFxDivInt") (fxmod "aFxModInt")
     (fxand "aFxAndInt") (fxor "aFxOrInt") (fxxor "aFxXorInt")
-    (fxshl "aFxShlInt") (fxshr "aFxShrInt")
+    (fxshl "aFxShlInt") (fxshr "aFxShrInt") (fxmulhi "aFxMulHiInt")
     (else nil)))
 
 ;; Identifies fixnum comparison operators whose unboxed `Int` operands must be wrapped with `aFxWrap`.
@@ -1429,7 +1430,7 @@
     ((eq k 'int) "Int")
     ((eq k 'float) "Float")
     ((or (eq k 'bool) (eq k 'tbool)) "Bool")
-    ((eq k 'str) "String")
+    ((eq k 'str) (if top-p "List UInt8" "(List UInt8)"))
     ((eq k 'aval) "AVal")
     ((or (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec))
      (if top-p "List Int" "(List Int)"))
@@ -1474,7 +1475,7 @@
          (cond
            ((or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")) "Int")
            ((equal s "bool") "Bool")
-           ((or (equal s "str") (equal s "string")) "String")
+           ((or (equal s "str") (equal s "string")) (if top-p "List UInt8" "(List UInt8)"))
            ((or (equal s "f64") (equal s "float")) "Float")
            ((or (equal s "i64-vec") (equal s "i32-vec") (equal s "u8-vec"))
             (if top-p "List Int" "(List Int)"))
