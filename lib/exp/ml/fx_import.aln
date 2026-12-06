@@ -10,7 +10,7 @@
 ;;; (axes), layer_norm (normalized_shape,eps), embedding_bag (mode,last), and reductions
 ;;; (axes,keepdim). Axes and slice bounds are normalized; empty reduction axes mean all.
 ;;; split and transpose are normalized to slice and permute by the exporter. The recipe
-;;; artifact carries checked PLAN_CREATE lines and register/descriptor order, not weights.
+;;; artifact carries checked PLAN_CREATE lines, register/descriptor order, and the weights' SHA-256.
 ;;; CPU-only daemon operations are recorded in the recipe and rejected on CUDA before open.
 
 (module exp.ml.fx_import
@@ -20,8 +20,8 @@
   (import exp.ml.bin_codec :as bc)
   (import exp.ml.num :as num)
   (import exp.ml.runtime :as rt)
-  (export FxPlan FxLive Blob Blobs make-blob blob-raw fx-compile fx-load fx-load-data fx-lines fx-artifact
-          fx-open fx-run fx-verify fx-benchmark fx-close)
+  (export FxPlan FxLive Blob Blobs make-blob blob-raw fx-compile fx-bundle-dir fx-load fx-load-data
+          fx-lines fx-artifact fx-open fx-run fx-verify fx-benchmark fx-close)
 
   ;; JSON is recursive, so values within decoded containers are gradual at the boundary.
   (type Obj (map str any))
@@ -37,7 +37,7 @@
   (struct Node (desc Desc) (op str) (args (list str)) (attrs Obj))
   ;; A checked recipe plus its immutable constants, independent of any daemon session.
   (struct FxPlan (inputs (list Desc)) (weights (list Desc)) (outputs (list Desc))
-                 (blobs Blobs) (regs (list i64)) (lines (list str)) (cpu-only bool))
+                 (blobs Blobs) (regs (list i64)) (lines (list str)) (cpu-only bool) (weights-sha256 str))
   ;; Owns a daemon plan and weight handles, but not the session. Close once and do not reuse after close.
   (struct FxLive (sess rt/RtSession) (plan FxPlan) (pid i64) (weights (list i64)))
   ;; A logical tensor backed by a daemon slot, possibly with permuted or zero strides.
@@ -717,7 +717,8 @@
            (vs (input-values (append ins ws) 0 (map))) (bs (tensors weights)) (_weights (matching ws bs))
            (p (lower-all ns idx us vs (map) (make-emission 0 nil 0 0 nil)))
            (q (outputs os (car p) (cdr p) (map) (map) nil)) (st (cdr q)))
-      (make-fxplan ins ws os bs (car q) (reverse (emission-rev st)) (emission-cpu-only st))))
+      (make-fxplan ins ws os bs (car q) (reverse (emission-rev st)) (emission-cpu-only st)
+                   (s/bytes-to-hex (sha256 weights)))))
 
   ;; Compiles in memory without file I/O or a daemon, returning (err . reason) for invalid data.
   (def fx-compile ((graph str) (weights str)) -> (pair sym any) !try
@@ -734,20 +735,28 @@
       (let ((d (car ds)))
         (desc-json (cdr ds) (cons (map "id" (desc-id d) "dtype" (desc-dtype d) "shape" (apply vec (desc-shape d))) acc)))))
 
-  ;; Produces a portable recipe; its ordered weight descriptors refer to the original weights.safetensors.
+  ;; Produces a portable recipe bound to the exact weights.safetensors bytes checked at compile time.
   (def fx-artifact ((p FxPlan)) -> str
     (cat (j/encode (map "version" 1 "format" "alien-plan-run" "cpu_only" (j/json-bool (fxplan-cpu-only p))
                         "inputs" (desc-json (fxplan-inputs p) nil) "weights" (desc-json (fxplan-weights p) nil)
+                        "weights_sha256" (fxplan-weights-sha256 p)
                         "outputs" (desc-json (fxplan-outputs p) nil) "output_registers" (apply vec (fxplan-regs p))
                         "op_lines" (apply vec (fxplan-lines p)))) "\n"))
 
-  ;; Opens only known basenames in a caller-owned bundle. lstat rejects static symlink escapes;
-  ;; like other path-based Alien I/O, this requires a directory not concurrently replaced by an adversary.
+  ;; Finds the end of the directory name without removing the slash of filesystem root.
+  (def- dir-end ((dir str) (end i64)) -> i64
+    (if (and (fx> end 1) (fx= (byte dir (fx- end 1)) 47)) (dir-end dir (fx- end 1)) end))
+
+  ;; Checks the final component before opening any member; trailing slashes must not obscure a symlink.
+  (def fx-bundle-dir ((dir str)) -> (? str) !fs-ro
+    (if (or (fx= (len dir) 0) (not (fx= (string-find dir (bytes-byte 0) 0) -1))) nil
+      (let* ((path (sub dir 0 (dir-end dir (len dir)))) (meta (sys-lstat path)))
+        (if (and (not (null meta)) (fx= (fxand (nth 2 meta) 61440) 16384)) path nil))))
+
+  ;; Opens only known regular-file members; the caller-owned directory must not be concurrently replaced.
   (def- bundle-read ((dir str) (file str) (limit i64)) -> str !fs-ro
-    (let* ((_ (need (and (fx> (len dir) 0) (fx= (string-find dir (bytes-byte 0) 0) -1)) "invalid bundle directory"))
-           (root (sys-lstat dir)) (_dir (need (and (not (null root)) (fx= (fxand (nth 2 root) 61440) 16384))
-                                             "bundle must be a directory"))
-           (path (sh/path-join dir file)) (meta (sys-lstat path))
+    (let* ((root (fx-bundle-dir dir)) (_dir (need (not (null root)) "bundle must be a directory"))
+           (path (sh/path-join root file)) (meta (sys-lstat path))
            (_file (need (and (not (null meta)) (fx= (fxand (nth 2 meta) 61440) 32768)
                              (<= (car meta) limit)) (cat "missing, non-regular, or oversized bundle file: " file)))
            (raw (read-file path)) (_size (need (fx<= (len raw) limit) "bundle file size limit exceeded"))) raw))
@@ -837,18 +846,31 @@
                        (f (free-all s hs (free-all s ins (cons 'ok t)))))
                   (if (eq (car f) 'err) f d)))))))))
 
-  ;; Accumulates absolute/relative norms and dot products in f64 to avoid f32 overflow.
-  (def- verify-f32 ((a str) (b str) (i i64) (err-max f64) (ref-max f64)
-                     (dot f64) (aa f64) (bb f64)) -> bool
+  ;; Accumulates centered moments directly to avoid cancellation on large common offsets.
+  (def- verify-correlation ((a str) (b str) (i i64) (mx f64) (my f64)
+                            (dot f64) (xx f64) (yy f64)) -> bool
     (if (fx= i (len a))
-      (and (num/f64-le err-max 1.0e-5) (num/f64-le err-max (f64* ref-max 1.0e-5))
-           (if (or (f64= aa 0.0) (f64= bb 0.0)) (and (f64= aa 0.0) (f64= bb 0.0))
-             (and (f64> dot 0.0) (num/f64-ge (f64* dot dot) (f64* 0.9999800001 (f64* aa bb))))))
+      (let ((n (f64 (fx/ i 4))))
+        (or (num/f64-le yy (f64* n 1.0e-12))
+            (and (f64> dot 0.0) (num/f64-ge (f64* dot dot) (f64* 0.9999800001 (f64* xx yy))))))
+      (let ((x (f64- (bc/bits-to-f32 (bytes-u32-at a i)) mx))
+            (y (f64- (bc/bits-to-f32 (bytes-u32-at b i)) my)))
+        (verify-correlation a b (fx+ i 4) mx my (f64+ dot (f64* x y))
+                            (f64+ xx (f64* x x)) (f64+ yy (f64* y y))))))
+
+  ;; Checks elementwise tolerance and relative L2, then correlation. A 1e-4 absolute floor allows
+  ;; rounding after cancellation in large GEMMs, even where the final reference element is small.
+  (def- verify-f32 ((a str) (b str) (i i64) (sx f64) (sy f64) (err2 f64) (ref2 f64)) -> bool
+    (if (fx= i (len a))
+      (or (f64= ref2 0.0) ; Zero reference: relative L2 and correlation are undefined.
+          (and (num/f64-le err2 (f64* ref2 1.0e-10))
+               (let ((n (f64 (fx/ i 4))))
+                 (verify-correlation a b 0 (f64/ sx n) (f64/ sy n) 0.0 0.0 0.0))))
       (let* ((x (bc/bits-to-f32 (bytes-u32-at a i))) (y (bc/bits-to-f32 (bytes-u32-at b i)))
-             (d (f64- x y)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-             (ay (if (f64< y 0.0) (f64- 0.0 y) y)))
-        (verify-f32 a b (fx+ i 4) (if (f64> ad err-max) ad err-max) (if (f64> ay ref-max) ay ref-max)
-                    (f64+ dot (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+             (d (f64- x y)))
+        (and (num/f64-le (num/f64-abs d) (f64+ 1.0e-4 (f64* 1.0e-5 (num/f64-abs y))))
+             (verify-f32 a b (fx+ i 4) (f64+ sx x) (f64+ sy y)
+                         (f64+ err2 (f64* d d)) (f64+ ref2 (f64* y y)))))))
 
   ;; Checks all outputs (including exact integer outputs) against the corresponding descriptor.
   (def- parity ((ds (list Desc)) (actual (list str)) (gold Blobs)) -> (pair sym any)
@@ -857,11 +879,11 @@
           (t (let* ((d (car ds)) (k (desc-id d)) (a (car actual)) (b (blob-raw (get gold k))))
                (if (and (fx= (len a) (len b))
                         (if (equal (desc-dtype d) "f32")
-                          (and (finite-bytes a 0) (verify-f32 a b 0 0.0 0.0 0.0 0.0 0.0)) (equal a b)))
+                          (and (finite-bytes a 0) (verify-f32 a b 0 0.0 0.0 0.0 0.0)) (equal a b)))
                  (parity (cdr ds) (cdr actual) gold)
                  (err (cat "golden parity failed for " k)))))))
 
-  ;; Requires max absolute and max norm-relative error <= 1e-5, plus cosine >= 0.99999 per FP32 output.
+  ;; Uses atol=1e-4, rtol=1e-5, relative L2 <= 1e-5 for nonzero references, and Pearson >= 0.99999 when std(ref) > 1e-6.
   (def fx-verify ((p FxPlan) (actual (list str)) (gold Blobs)) -> (pair sym any) !try
     (let* ((ds (fxplan-outputs p)) (ck (check-data ds gold)))
       (if (eq (car ck) 'err) ck (parity ds actual gold))))
