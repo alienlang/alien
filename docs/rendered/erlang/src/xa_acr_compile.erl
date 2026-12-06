@@ -1040,14 +1040,17 @@ xa_acr_lib_stop_routines() ->
                             ['<', i, n],
                             [
                                 'let*',
-                                [
-                                    [ep, i64, ['+', tab, [shl, i, 4]]],
-                                    [tc, i64, [load, i64, ['i64->ptr', ep], 8]],
-                                    [etc, i64, [load, i64, ['i64->ptr', ['+', tc, 124104]], 0]]
-                                ],
+                                [[ep, i64, ['+', tab, [shl, i, 4]]], [tc, i64, [load, i64, ['i64->ptr', ep], 8]]],
                                 ['call-ext-raw-void', "pthread_join", 0, [load, i64, ['i64->ptr', ep], 0], 0],
-                                ['call-void', "rt_lib_tc_free", tc],
-                                ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
+                                [
+                                    'let',
+                                    [[etc, i64, [load, i64, ['i64->ptr', ['+', tc, 124104]], 0]]],
+                                    ['call-void', "rt_acr_lib_drain_cap_list", [load, i64, ['i64->ptr', ['+', tc, 127520]], 0]],
+                                    [store, i64, ['i64->ptr', ['+', tc, 127520]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 127520]], 8, 0],
+                                    ['call-void', "rt_lib_tc_free", tc],
+                                    ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
+                                ]
                             ],
                             ['set!', i, ['+', i, 1]]
                         ],
@@ -1181,6 +1184,29 @@ xa_acr_lib_free_routines() ->
         ],
         [
             routine,
+            "rt_acr_lib_drain_cap_list",
+            [[hd, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[pgz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]]],
+                [
+                    while,
+                    ['!=', hd, 0],
+                    [
+                        'let',
+                        [[nx, i64, [load, i64, ['i64->ptr', hd], 0]]],
+                        ['call-void', "rt_pal_munmap_raw", hd, pgz],
+                        ['set!', hd, nx]
+                    ]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_lib_free_sched",
             nil,
             '->',
@@ -1261,6 +1287,11 @@ xa_acr_lib_free_routines() ->
                     ]
                 ],
                 [
+                    'call-void',
+                    "rt_acr_lib_drain_cap_list",
+                    [load, i64, ['i64->ptr', ['sym-addr', "acr_cap_free"]], 0]
+                ],
+                [
                     'let',
                     [[tab, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]]],
                     ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 4096]]
@@ -1315,6 +1346,8 @@ xa_acr_lib_gate_routines() ->
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_msg_cap"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_free"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_cnt"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_inited"]], 0, 0],
             [ret]
@@ -1535,6 +1568,7 @@ xa_acr_lib_expected_sigs() ->
         ["rt_acr_lib_free_shards", ["i64", "i64"], nil],
         ["rt_acr_lib_free_reactor", nil, nil],
         ["rt_acr_lib_zero_words", ["i64", "i64"], nil],
+        ["rt_acr_lib_drain_cap_list", ["i64"], nil],
         ["rt_acr_lib_free_sched", nil, nil],
         ["rt_acr_lib_reset_sched", nil, nil],
         ["rt_acr_lib_precheck", nil, ["i64"]],

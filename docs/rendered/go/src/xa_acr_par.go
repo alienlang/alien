@@ -444,7 +444,7 @@ func xaAcrParSpawnRoutines() any {
 										[]any{alSym("cap_bump"), alSym("i64")},
 										[]any{alSym("cap_e"), alSym("i64")},
 									},
-									[]any{alSym("call"), "rt_w2p_copy_capture", alSym("fn_keep"), alSym("tc")},
+									[]any{alSym("call"), "rt_acr_copy_capture", alSym("fn_keep"), alSym("tc")},
 									[]any{
 										alSym("if"),
 										[]any{alSym("<"), alSym("cap_b"), 0},
