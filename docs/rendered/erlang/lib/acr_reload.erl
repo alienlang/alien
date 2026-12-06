@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 129 fns, 23 structs | 79 effectful]
+% [Alien pure view (erlang) | 129 fns, 22 structs | 79 effectful]
 % effects: spawn=5
 -module(acr_reload).
 -export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, versionspec_version/1, versionspec_metadata/1, versionspec_xao_info/1, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
@@ -73,9 +73,6 @@
 
 %% Typed address for the dispatch-only module actor.
 -type modactorpid(_S, _Q, _R, _K, _X) :: pid().
-
-%% Startup handshake from a newly spawned module actor after trap-exit is armed.
-%% -type modactorready(S, Q, R, K, X) :: {modreadyack, modactorpid(S, Q, R, K, X)}.
 
 %% Synchronous request protocol for the versioned code registry GenServer.
 %% -type reloadregreq(S, Q, R, K, X) :: {regregister, regmodentry(S, Q, R, K, X), atom(), string()} | {reggetentry, atom()} | {regsetcurrent, atom(), integer()} | {regcommitfleet, pid(), atom(), integer()} | {regfleetcommitted, pid()} | {regforgetfleet, pid()} | {reggetcurrent} | {regrecordaudit, atom(), atom() | nil, atom(), atom(), string()} | {reggethistory} | {regshutdownmods}.
@@ -1419,23 +1416,12 @@ mod_actor_loop(Spec) ->
 %% Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
 %% servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 %% dispatcher (and with it every other server on the version) down; the exit notices are discarded.
-%% Waits for ModReadyAck so no server can link and kill the dispatcher before trap-exit is armed.
 % local
 % !caps: (!io !actors !try !e)
 % -spec spawn_mod_actor(versionspece(S, Q, R, K, X)) -> modactorpid(S, Q, R, K, X).
 spawn_mod_actor(Spec) ->
-    Caller = self(),
-    Mp = spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
-    begin
-        Me = self(),
-        (Caller ! {modreadyack, Me})
-    end,
-    mod_actor_loop(Spec) end, nil) end),
-    receive
-        {modreadyack, Who} when (Who =:= Mp) -> Mp
-    after 5000 ->
-        Mp
-    end.
+    spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
+    mod_actor_loop(Spec) end, nil) end).
 
 make_regstate(Entries, Current, HistoryRev, NextSeq, Committed) -> #regstate{entries = Entries, current = Current, history_rev = HistoryRev, next_seq = NextSeq, committed = Committed}.
 regstate_p(X) -> is_record(X, regstate).

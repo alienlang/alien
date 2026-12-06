@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,7 +12,6 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
-func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -466,28 +465,13 @@ func xaeT12RefineOf(texpr any, smap any, tpset any) any {
 	}
 }
 
-// Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, `result`,
-// or a nullable `(? T)` wrapper (enforced whenever the value is non-nil).
+// Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
 func xaeT12PredsFor(texpr any, smap any, tpset any, to_2 any) any {
-	if (pairp(texpr) &&
-		symbolp(alHead(texpr)) &&
-		(!(alHead(texpr) == nil)) &&
-		alEqual(stringDowncase(alStr(alHead(texpr))), "?") &&
-		pairp(alTail(texpr)) &&
-		(alTail(alTail(texpr)) == nil)) {
-		inner := xaeT12PredsFor(alHead(alTail(texpr)), smap, tpset, to_2)
-		if (inner == nil) {
-			return nil
-		} else {
-			return []any{[]any{alSym("if"), []any{alSym("null"), to_2}, true, xaeT12Conj(inner)}}
-		}
+	r := xaeT12RefineOf(texpr, smap, tpset)
+	if (r == nil) {
+		return nil
 	} else {
-		r := xaeT12RefineOf(texpr, smap, tpset)
-		if (r == nil) {
-			return nil
-		} else {
-			return xaeT12SubstPreds(alTail(r), alHead(r), to_2, nil)
-		}
+		return xaeT12SubstPreds(alTail(r), alHead(r), to_2, nil)
 	}
 }
 
@@ -502,91 +486,14 @@ func xaeT12Conj(ps any) any {
 	}
 }
 
-// Collects refinement predicates for every slot of a multi-value `(values T0 T1 ...)` return annotation.
-func xaeT12ValuesRetPreds(slots any, idx int64, smap any, tpset any, acc any) any {
-	if (!pairp(slots)) {
-		return reverse(acc)
-	} else {
-		rsym := func() any { if (idx == 0) { return alSym("result") }; return alSym(alCat("__xa_cr", alStr(idx))) }()
-		ps := xaeT12PredsFor(alHead(slots), smap, tpset, rsym)
-		return xaeT12ValuesRetPreds(alTail(slots), alWrap((idx + 1)), smap, tpset, xaeRevAppend(ps, acc))
-	}
-}
-
-// Splits a refinement return annotation (`-> Port`, `-> (? Port)`, `-> (values Port ...)`, or inline) into its
-// base type and the conjunction of its predicates over `result` / `__xa_cr<k>`; nil when unrefined.
+// Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
+// conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
 func xaeT12RetRefine(rawret any, smap any, tpset any) any {
-	if (pairp(rawret) &&
-		symbolp(alHead(rawret)) &&
-		(!(alHead(rawret) == nil)) &&
-		alEqual(stringDowncase(alStr(alHead(rawret))), "values") &&
-		pairp(alTail(rawret))) {
-		vps := xaeT12ValuesRetPreds(alTail(rawret), 0, smap, tpset, nil)
-		if (vps == nil) {
-			return nil
-		} else {
-			return alCons(rawret, xaeT12Conj(vps))
-		}
+	ps := xaeT12PredsFor(rawret, smap, tpset, alSym("result"))
+	if (ps == nil) {
+		return nil
 	} else {
-		ps := xaeT12PredsFor(rawret, smap, tpset, alSym("result"))
-		if (ps == nil) {
-			return nil
-		} else {
-			return alCons(func() any { if alTruthy(xaeT12RefineP(rawret, smap, tpset)) { return alHead(rawret) }; return rawret }(), xaeT12Conj(ps))
-		}
-	}
-}
-
-// Enforces a typed `let` / `let*` / `bind` binder's refinement predicate under `--check-contracts`.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeT12CheckTypedBinder(lhs any, lenv XaeLenv, genv any, who string) (any, any) {
-	if (alTruthy(xaeGenvCtr(genv)) &&
-		pairp(lhs) &&
-		symbolp(alHead(lhs)) &&
-		(!(alHead(lhs) == nil)) &&
-		pairp(alTail(lhs)) &&
-		(alTail(alTail(lhs)) == nil)) {
-		smap := xaeGenvStructs(genv)
-		tsent := xaeLenvFind(alSym("__xa_tscope"), lenv)
-		tpset := func() any { if (tsent == nil) { return map[any]any{} }; return alHead(alTail(tsent)) }()
-		ps := xaeT12PredsFor(alHead(alTail(lhs)), smap, tpset, alHead(lhs))
-		if (ps == nil) {
-			return true, genv
-		} else {
-			return xaeCheckContractList(ps, lenv, genv, who, who)
-		}
-	} else {
-		return true, genv
-	}
-}
-
-// Enforces every refined typed binder of a `bind` / `mv-let` binder list under `--check-contracts`.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeT12CheckBindList(rawVars any, lenv XaeLenv, genv any, who string) (any, any) {
-	if ((!alTruthy(xaeGenvCtr(genv))) || (!pairp(rawVars))) {
-		return true, genv
-	} else {
-		_ok, ng := xaeT12CheckTypedBinder(alHead(rawVars), lenv, genv, who)
-		return xaeT12CheckBindList(alTail(rawVars), lenv, ng, who)
-	}
-}
-
-// Binds single or multi-value return slots (`result`, `__xa_cr1`, ...) into `call-lenv` for `ensures` checking.
-func xaeT12BindEnsResults(res any, callLenv XaeLenv) XaeLenv {
-	if alTruthy(xaeMvp(res)) {
-		return xaeT12BindEnsSlots(alTail(res), 0, callLenv)
-	} else {
-		return alCons(alCons(alSym("result"), xaeSingle(res)), callLenv)
-	}
-}
-
-// Helper binding positional multi-value slots into `env` for `ensures` evaluation.
-func xaeT12BindEnsSlots(vals any, idx int64, env XaeLenv) XaeLenv {
-	if (!pairp(vals)) {
-		return env
-	} else {
-		rsym := func() any { if (idx == 0) { return alSym("result") }; return alSym(alCat("__xa_cr", alStr(idx))) }()
-		return xaeT12BindEnsSlots(alTail(vals), alWrap((idx + 1)), alCons(alCons(rsym, alHead(vals)), env))
+		return alCons(func() any { if alTruthy(xaeT12RefineP(rawret, smap, tpset)) { return alHead(rawret) }; return rawret }(), xaeT12Conj(ps))
 	}
 }
 
@@ -657,8 +564,7 @@ func xaeT12SingletonMembers(ms any, acc any) any {
 	}
 }
 
-// Static type of one annotation for the T12 audits: a declared closed singleton union (`syms`), a nullable
-// wrapper (`opt`), a container element (`cont`/`pair`), a declared struct/ADT (`nom`), or nil.
+// Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil.
 func xaeT12StaticTy(texpr any, smap any, tpset any, noms any) any {
 	et := xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})
 	if alTruthy(xaeT12QuoteTypeP(et)) {
@@ -668,47 +574,20 @@ func xaeT12StaticTy(texpr any, smap any, tpset any, noms any) any {
 		} else {
 			return alCons(alSym("syms"), []any{nm})
 		}
-	} else if (pairp(et) && symbolp(alHead(et)) && (!(alHead(et) == nil))) {
-		hd := stringDowncase(alStr(alHead(et)))
-		if alEqual(hd, "or") {
-			ms := xaeT12SingletonMembers(alTail(et), nil)
-			if (ms == nil) {
-				nm := xaeT12UnionNom(alTail(et), noms)
-				if (nm == nil) {
-					return nil
-				} else {
-					return alCons(alSym("nom"), nm)
-				}
-			} else {
-				return alCons(alSym("syms"), ms)
-			}
-		} else if (alEqual(hd, "?") && pairp(alTail(et)) && (alTail(alTail(et)) == nil)) {
-			in := xaeT12StaticTy(alHead(alTail(et)), smap, tpset, noms)
-			if (in == nil) {
+	} else if (pairp(et) &&
+		symbolp(alHead(et)) &&
+		(!(alHead(et) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(et))), "or")) {
+		ms := xaeT12SingletonMembers(alTail(et), nil)
+		if (ms == nil) {
+			nm := xaeT12UnionNom(alTail(et), noms)
+			if (nm == nil) {
 				return nil
 			} else {
-				return alCons(alSym("opt"), in)
-			}
-		} else if ((alEqual(hd, "list") || alEqual(hd, "vec") || alEqual(hd, "pvec")) && pairp(alTail(et))) {
-			el := xaeT12StaticTy(alHead(alTail(et)), smap, tpset, noms)
-			if (el == nil) {
-				return nil
-			} else {
-				return alCons(alSym("cont"), el)
-			}
-		} else if (alEqual(hd, "pair") &&
-			pairp(alTail(et)) &&
-			pairp(alTail(alTail(et))) &&
-			(alTail(alTail(alTail(et))) == nil)) {
-			a := xaeT12StaticTy(alHead(alTail(et)), smap, tpset, noms)
-			b := xaeT12StaticTy(nth(2, et), smap, tpset, noms)
-			if ((a == nil) && (b == nil)) {
-				return nil
-			} else {
-				return alCons(alSym("pair"), alCons(a, b))
+				return alCons(alSym("nom"), nm)
 			}
 		} else {
-			return nil
+			return alCons(alSym("syms"), ms)
 		}
 	} else if (symbolp(et) && (!(et == nil)) && alHas(noms, stringDowncase(alStr(et)))) {
 		return alCons(alSym("nom"), stringDowncase(alStr(et)))
@@ -800,15 +679,15 @@ func xaeT12KeyNames(keys any, acc any) any {
 }
 
 // Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-// absorbs the remaining members. Declared 2+ member unions (`inf` = nil) keep reachability under a catch-all,
-// while narrowed/inferred unions (`inf` = t) and lone singletons get the open scan.
-func xaeT12ChkCaseArms(mems any, cls any, inf bool) any {
+// absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+// (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
+func xaeT12ChkCaseArms(mems any, cls any) any {
 	keys, dflt := xaeT12CaseKeys(cls, nil, nil)
 	xaeT12ChkCaseKeys(
 		keys,
 		mems,
 		map[any]any{},
-		alAnd(dflt, func() any { return alOr(inf, func() any { return (!pairp(alTail(mems))) }) }),
+		alAnd(dflt, func() any { return (!pairp(alTail(mems))) }),
 	)
 	if alTruthy(dflt) {
 		return true
@@ -831,271 +710,11 @@ func xaeT12EnvTy(x any, env any) any {
 	}
 }
 
-// Drops one member name from a closed singleton member list.
-func xaeT12DropMem(nm string, mems any, acc any) any {
-	if (!pairp(mems)) {
-		return reverse(acc)
-	} else if alEqual(alHead(mems), nm) {
-		return xaeT12DropMem(nm, alTail(mems), acc)
-	} else {
-		return xaeT12DropMem(nm, alTail(mems), alCons(alHead(mems), acc))
-	}
-}
-
-// Extracts `(var-key . sym-name)` from an `(eq x 's)` / `(equal 's x)` test, else nil.
-func xaeT12EqPair(args any) any {
-	if (!(pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil))) {
-		return nil
-	} else {
-		a := alHead(args)
-		b := alHead(alTail(args))
-		an := func() any { if alTruthy(xaeT12QuoteTypeP(a)) { return xaeT12SingletonName(a) }; return nil }()
-		bn := func() any { if alTruthy(xaeT12QuoteTypeP(b)) { return xaeT12SingletonName(b) }; return nil }()
-		if ((an == nil) && (!(bn == nil)) && symbolp(a) && (!(a == nil))) {
-			return alCons(stringDowncase(alStr(a)), bn)
-		} else if ((bn == nil) && (!(an == nil)) && symbolp(b) && (!(b == nil))) {
-			return alCons(stringDowncase(alStr(b)), an)
-		} else {
-			return nil
-		}
-	}
-}
-
-// Narrows a closed singleton union (or optional wrapper around one) under an equality test and branch polarity.
-func xaeT12NarrowSymTy(ty any, nm string, pol bool) any {
-	if (!pairp(ty)) {
-		return ty
-	} else if alEq(alHead(ty), alSym("opt")) {
-		in := xaeT12NarrowSymTy(alTail(ty), nm, pol)
-		if alTruthy(pol) {
-			return in
-		} else if (in == nil) {
-			return nil
-		} else {
-			return alCons(alSym("opt"), in)
-		}
-	} else if (alEq(alHead(ty), alSym("syms")) || alEq(alHead(ty), alSym("syms-inf"))) {
-		ms := alTail(ty)
-		if alTruthy(pol) {
-			if alTruthy(xaeT12MemP(nm, ms)) {
-				return alCons(alSym("syms-inf"), []any{nm})
-			} else {
-				return ty
-			}
-		} else {
-			rest := xaeT12DropMem(nm, ms, nil)
-			if (rest == nil) {
-				return ty
-			} else {
-				return alCons(alSym("syms-inf"), rest)
-			}
-		}
-	} else {
-		return ty
-	}
-}
-
-// Applies flow-sensitive narrowing for unshadowed `if` / `cond` / `and` / `or` / `not` / `null` / `eq` / `equal` to `env`.
-func xaeT12NarrowEnv(condE any, pol bool, env any) any {
-	if (symbolp(condE) && (!(condE == nil))) {
-		k := stringDowncase(alStr(condE))
-		ty := alGet(env, k)
-		if (alTruthy(pol) && pairp(ty) && alEq(alHead(ty), alSym("opt"))) {
-			return alPut(env, k, alTail(ty))
-		} else {
-			return env
-		}
-	} else if (!(pairp(condE) && symbolp(alHead(condE)) && (!(alHead(condE) == nil)))) {
-		return env
-	} else {
-		hn := stringDowncase(alStr(alHead(condE)))
-		args := alTail(condE)
-		if alHas(env, hn) {
-			return env
-		} else if (alEqual(hn, "not") && pairp(args) && (alTail(alTail(condE)) == nil)) {
-			return xaeT12NarrowEnv(alHead(args), (!alTruthy(pol)), env)
-		} else if (alEqual(hn, "and") && alTruthy(pol)) {
-			return xaeT12NarrowList(args, true, env)
-		} else if (alEqual(hn, "or") && (!alTruthy(pol))) {
-			return xaeT12NarrowList(args, nil, env)
-		} else if (alEqual(hn, "null") &&
-			pairp(args) &&
-			(alTail(args) == nil) &&
-			symbolp(alHead(args)) &&
-			(!(alHead(args) == nil))) {
-			k := stringDowncase(alStr(alHead(args)))
-			ty := alGet(env, k)
-			if ((!alTruthy(pol)) && pairp(ty) && alEq(alHead(ty), alSym("opt"))) {
-				return alPut(env, k, alTail(ty))
-			} else {
-				return env
-			}
-		} else if (alEqual(hn, "eq") || alEqual(hn, "equal")) {
-			pr := xaeT12EqPair(args)
-			if (pr == nil) {
-				return env
-			} else {
-				ty := alGet(env, alHead(pr))
-				if (ty == nil) {
-					return env
-				} else {
-					return alPut(env, alHead(pr), xaeT12NarrowSymTy(ty, alTail(pr), pol))
-				}
-			}
-		} else {
-			return env
-		}
-	}
-}
-
-// Folds `xae-t12-narrow-env` across a conjunction or negated disjunction of tests.
-func xaeT12NarrowList(cs any, pol bool, env any) any {
-	if (!pairp(cs)) {
-		return env
-	} else {
-		return xaeT12NarrowList(alTail(cs), pol, xaeT12NarrowEnv(alHead(cs), pol, env))
-	}
-}
-
-// Finds the parameter index whose raw type equals generic type parameter `tp`, or -1.
-func xaeT12FindTparamIdx(ptys any, tp string, idx int64) int64 {
-	if (!pairp(ptys)) {
-		return -1
-	} else if (symbolp(alHead(ptys)) &&
-		(!(alHead(ptys) == nil)) &&
-		alEqual(stringDowncase(alStr(alHead(ptys))), tp)) {
-		return idx
-	} else {
-		return xaeT12FindTparamIdx(alTail(ptys), tp, alWrap((idx + 1)))
-	}
-}
-
-// Resolves the audited static type of a scrutinee expression: a local variable, unshadowed container read,
-// or unshadowed annotated/generic call.
-func xaeT12ExprTy(e any, env any, fsigs any, smap any, noms any) any {
-	if (symbolp(e) && (!(e == nil))) {
-		return alGet(env, stringDowncase(alStr(e)))
-	} else if (!(pairp(e) && symbolp(alHead(e)) && (!(alHead(e) == nil)))) {
-		return nil
-	} else {
-		hn := stringDowncase(alStr(alHead(e)))
-		args := alTail(e)
-		if alHas(env, hn) {
-			return nil
-		} else if (alEqual(hn, "car") && pairp(args) && (alTail(args) == nil)) {
-			ct := xaeT12ExprTy(alHead(args), env, fsigs, smap, noms)
-			if (pairp(ct) && alEq(alHead(ct), alSym("cont"))) {
-				return alTail(ct)
-			} else if (pairp(ct) && alEq(alHead(ct), alSym("pair"))) {
-				return alHead(alTail(ct))
-			} else {
-				return nil
-			}
-		} else if (alEqual(hn, "cdr") && pairp(args) && (alTail(args) == nil)) {
-			ct := xaeT12ExprTy(alHead(args), env, fsigs, smap, noms)
-			if (pairp(ct) && alEq(alHead(ct), alSym("pair"))) {
-				return alTail(alTail(ct))
-			} else {
-				return nil
-			}
-		} else if ((alEqual(hn, "vec-ref") || alEqual(hn, "pvec-ref") || alEqual(hn, "at")) && pairp(args)) {
-			ct := xaeT12ExprTy(alHead(args), env, fsigs, smap, noms)
-			if (pairp(ct) && alEq(alHead(ct), alSym("cont"))) {
-				return alTail(ct)
-			} else {
-				return nil
-			}
-		} else if (alEqual(hn, "nth") && pairp(args) && pairp(alTail(args))) {
-			ct := xaeT12ExprTy(alHead(alTail(args)), env, fsigs, smap, noms)
-			if (pairp(ct) && alEq(alHead(ct), alSym("cont"))) {
-				return alTail(ct)
-			} else {
-				return nil
-			}
-		} else if alHas(fsigs, hn) {
-			sig := alGet(fsigs, hn)
-			tpset := alAt(sig, 0)
-			ptys := alAt(sig, 1)
-			rty := alAt(sig, 2)
-			if (rty == nil) {
-				return nil
-			} else if (symbolp(rty) && alHas(tpset, stringDowncase(alStr(rty)))) {
-				ix := xaeT12FindTparamIdx(ptys, stringDowncase(alStr(rty)), 0)
-				if ((ix >= 0) && (ix < xaeProperListLenLoop(args, 0))) {
-					return xaeT12ExprTy(nth(ix, args), env, fsigs, smap, noms)
-				} else {
-					return nil
-				}
-			} else {
-				return xaeT12StaticTy(rty, smap, tpset, noms)
-			}
-		} else {
-			return nil
-		}
-	}
-}
-
-// Collects raw parameter/return types of top-level function definitions for call-return auditing.
-func xaeT12CollectFsigs(forms any, acc any) any {
-	if (!pairp(forms)) {
-		return acc
-	} else {
-		f := alHead(forms)
-		if (!(pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)))) {
-			return xaeT12CollectFsigs(alTail(forms), acc)
-		} else {
-			hn := stringDowncase(alStr(alHead(f)))
-			if ((alEqual(hn, "progn") || alEqual(hn, "module")) && alTruthy(xaeProperListP(f))) {
-				return xaeT12CollectFsigs(alTail(forms), xaeT12CollectFsigs(alTail(f), acc))
-			} else if (alEqual(hn, "__xa_mod_top") && (xaeProperListLenLoop(f, 0) >= 3)) {
-				return xaeT12CollectFsigs(alTail(forms), xaeT12CollectFsigs([]any{nth(2, f)}, acc))
-			} else if ((alEqual(hn, "def") ||
-					alEqual(hn, "def-") ||
-					alEqual(hn, "defun") ||
-					alEqual(hn, "defun-local")) &&
-				pairp(alTail(f)) &&
-				pairp(alTail(alTail(f)))) {
-				hinfo := xaeParseFnHdr(alHead(alTail(f)))
-				fnm := stringDowncase(alStr(alAt(hinfo, 0)))
-				tpset := alAt(hinfo, 2)
-				ptys := xaeT12RawParamTys(nth(2, f), nil)
-				rest := alTail(alTail(alTail(f)))
-				rty := func() any {
-					if (pairp(rest) &&
-						symbolp(alHead(rest)) &&
-						alEqual(stringDowncase(alStr(alHead(rest))), "->") &&
-						pairp(alTail(rest))) {
-						return alHead(alTail(rest))
-					} else {
-						return nil
-					}
-				}()
-				return xaeT12CollectFsigs(alTail(forms), alPut(acc, fnm, []any{tpset, ptys, rty}))
-			} else {
-				return xaeT12CollectFsigs(alTail(forms), acc)
-			}
-		}
-	}
-}
-
-// Extracts raw parameter type expressions (nil for untyped params) in positional order.
-func xaeT12RawParamTys(ps any, acc any) any {
-	if (!pairp(ps)) {
-		return reverse(acc)
-	} else {
-		p := alHead(ps)
-		return xaeT12RawParamTys(
-			alTail(ps),
-			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alHead(alTail(p)) }; return nil }(), acc),
-		)
-	}
-}
-
 // Walks a list of expressions for the T12 static audits.
-func xaeT12WalkList(xs any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkList(xs any, env any, noms any, smap any) any {
 	if pairp(xs) {
-		xaeT12Walk(alHead(xs), env, noms, smap, fsigs)
-		return xaeT12WalkList(alTail(xs), env, noms, smap, fsigs)
+		xaeT12Walk(alHead(xs), env, noms, smap)
+		return xaeT12WalkList(alTail(xs), env, noms, smap)
 	} else {
 		return true
 	}
@@ -1128,7 +747,7 @@ func xaeT12BindParams(ps any, env any, noms any, smap any, tpset any) any {
 }
 
 // Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters.
-func xaeT12WalkDef(args any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkDef(args any, env any, noms any, smap any) any {
 	if ((!pairp(args)) || (!pairp(alTail(args)))) {
 		return true
 	} else {
@@ -1139,13 +758,12 @@ func xaeT12WalkDef(args any, env any, noms any, smap any, fsigs any) any {
 			xaeT12BindParams(alHead(alTail(args)), env, noms, smap, tpset),
 			noms,
 			smap,
-			fsigs,
 		)
 	}
 }
 
 // Audits a `lambda` body under a scope extended with its own binders.
-func xaeT12WalkLambda(args any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkLambda(args any, env any, noms any, smap any) any {
 	if (!pairp(args)) {
 		return true
 	} else {
@@ -1154,56 +772,31 @@ func xaeT12WalkLambda(args any, env any, noms any, smap any, fsigs any) any {
 			xaeT12BindParams(alHead(args), env, noms, smap, map[any]any{}),
 			noms,
 			smap,
-			fsigs,
 		)
 	}
 }
 
-// Audits `let` / `let*` / `par-let`: sequential scope for `let*`, parallel scope for `let`/`par-let`.
-func xaeT12WalkLet(hn any, args any, env any, noms any, smap any, fsigs any) any {
+// Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one.
+func xaeT12WalkLet(args any, env any, noms any, smap any) any {
 	if (!pairp(args)) {
 		return true
-	} else if alEqual(hn, "let*") {
-		return xaeT12WalkLetstarBnds(alHead(args), alTail(args), env, noms, smap, fsigs)
 	} else {
-		xaeT12WalkBndInits(alHead(args), env, noms, smap, fsigs)
-		return xaeT12WalkList(alTail(args), xaeT12BindBnds(alHead(args), env, noms, smap), noms, smap, fsigs)
-	}
-}
-
-// Walks `let*` bindings sequentially so each binding's static type is visible to later initializers.
-func xaeT12WalkLetstarBnds(bnds any, body any, env any, noms any, smap any, fsigs any) any {
-	if (!pairp(bnds)) {
-		return xaeT12WalkList(body, env, noms, smap, fsigs)
-	} else {
-		b := alHead(bnds)
-		if pairp(b) {
-			xaeT12WalkList(alTail(b), env, noms, smap, fsigs)
-		} else {
-			_ = true
-		}
-		return xaeT12WalkLetstarBnds(
-			alTail(bnds),
-			body,
-			func() any { if pairp(b) { return xaeT12BindOne(alHead(b), env, noms, smap, map[any]any{}) }; return env }(),
-			noms,
-			smap,
-			fsigs,
-		)
+		xaeT12WalkBndInits(alHead(args), env, noms, smap)
+		return xaeT12WalkList(alTail(args), xaeT12BindBnds(alHead(args), env, noms, smap), noms, smap)
 	}
 }
 
 // Walks the initializer expressions of a binding list.
-func xaeT12WalkBndInits(bnds any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkBndInits(bnds any, env any, noms any, smap any) any {
 	if (!pairp(bnds)) {
 		return true
 	} else {
 		if pairp(alHead(bnds)) {
-			xaeT12WalkList(alTail(alHead(bnds)), env, noms, smap, fsigs)
+			xaeT12WalkList(alTail(alHead(bnds)), env, noms, smap)
 		} else {
 			_ = true
 		}
-		return xaeT12WalkBndInits(alTail(bnds), env, noms, smap, fsigs)
+		return xaeT12WalkBndInits(alTail(bnds), env, noms, smap)
 	}
 }
 
@@ -1222,24 +815,23 @@ func xaeT12BindBnds(bnds any, env any, noms any, smap any) any {
 }
 
 // Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one.
-func xaeT12WalkBind(args any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkBind(args any, env any, noms any, smap any) any {
 	if ((!pairp(args)) || (!pairp(alTail(args)))) {
 		return true
 	} else {
-		xaeT12Walk(alHead(alTail(args)), env, noms, smap, fsigs)
+		xaeT12Walk(alHead(alTail(args)), env, noms, smap)
 		return xaeT12WalkList(
 			alTail(alTail(args)),
 			xaeT12BindParams(alHead(args), env, noms, smap, map[any]any{}),
 			noms,
 			smap,
-			fsigs,
 		)
 	}
 }
 
 // Walks only the bodies of clause lists whose binders this audit does not model, with a cleared scope so a
 // pattern variable can never be mistaken for an outer binding.
-func xaeT12WalkClBodies(cls any, env any, noms any, smap any, fsigs any, clear_2 bool) any {
+func xaeT12WalkClBodies(cls any, env any, noms any, smap any, clear_2 bool) any {
 	if (!pairp(cls)) {
 		return true
 	} else {
@@ -1249,68 +841,28 @@ func xaeT12WalkClBodies(cls any, env any, noms any, smap any, fsigs any, clear_2
 				func() any { if alTruthy(clear_2) { return map[any]any{} }; return env }(),
 				noms,
 				smap,
-				fsigs,
 			)
 		} else {
 			_ = true
 		}
-		return xaeT12WalkClBodies(alTail(cls), env, noms, smap, fsigs, clear_2)
-	}
-}
-
-// Audits `if` with flow-sensitive narrowing on the true and false branches.
-func xaeT12WalkIf(args any, env any, noms any, smap any, fsigs any) any {
-	if (!pairp(args)) {
-		return true
-	} else {
-		c := alHead(args)
-		xaeT12Walk(c, env, noms, smap, fsigs)
-		if pairp(alTail(args)) {
-			xaeT12Walk(alHead(alTail(args)), xaeT12NarrowEnv(c, true, env), noms, smap, fsigs)
-		} else {
-			_ = true
-		}
-		if pairp(alTail(alTail(args))) {
-			return xaeT12Walk(nth(2, args), xaeT12NarrowEnv(c, nil, env), noms, smap, fsigs)
-		} else {
-			return true
-		}
-	}
-}
-
-// Audits `cond` clauses sequentially, propagating negated test narrowings to subsequent arms.
-func xaeT12WalkCond(cls any, env any, noms any, smap any, fsigs any) any {
-	if (!pairp(cls)) {
-		return true
-	} else {
-		cl := alHead(cls)
-		if (!pairp(cl)) {
-			return xaeT12WalkCond(alTail(cls), env, noms, smap, fsigs)
-		} else {
-			test := alHead(cl)
-			xaeT12Walk(test, env, noms, smap, fsigs)
-			xaeT12WalkList(alTail(cl), xaeT12NarrowEnv(test, true, env), noms, smap, fsigs)
-			return xaeT12WalkCond(alTail(cls), xaeT12NarrowEnv(test, nil, env), noms, smap, fsigs)
-		}
+		return xaeT12WalkClBodies(alTail(cls), env, noms, smap, clear_2)
 	}
 }
 
 // Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
 // every arm body.
-func xaeT12WalkCase(args any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkCase(args any, env any, noms any, smap any) any {
 	if (!pairp(args)) {
 		return true
 	} else {
-		ty := xaeT12ExprTy(alHead(args), env, fsigs, smap, noms)
-		xaeT12Walk(alHead(args), env, noms, smap, fsigs)
+		ty := xaeT12EnvTy(alHead(args), env)
+		xaeT12Walk(alHead(args), env, noms, smap)
 		if (pairp(ty) && alEq(alHead(ty), alSym("syms"))) {
-			xaeT12ChkCaseArms(alTail(ty), alTail(args), nil)
-		} else if (pairp(ty) && alEq(alHead(ty), alSym("syms-inf"))) {
-			xaeT12ChkCaseArms(alTail(ty), alTail(args), true)
+			xaeT12ChkCaseArms(alTail(ty), alTail(args))
 		} else {
 			_ = true
 		}
-		return xaeT12WalkClBodies(alTail(args), env, noms, smap, fsigs, nil)
+		return xaeT12WalkClBodies(alTail(args), env, noms, smap, nil)
 	}
 }
 
@@ -1318,33 +870,23 @@ func xaeT12WalkCase(args any, env any, noms any, smap any, fsigs any) any {
 // ADT (a closed union with such a member included): structs are vectors at run time, so the write would reach
 // a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
 // `alien-verify` and `alien-lean`.
-func xaeT12WalkStore(op any, args any, env any, noms any, smap any, fsigs any) any {
+func xaeT12WalkStore(op any, args any, env any, noms any, smap any) any {
 	ty := func() any { if pairp(args) { return xaeT12EnvTy(alHead(args), env) }; return nil }()
 	if (pairp(ty) && alEq(alHead(ty), alSym("nom"))) {
 		xaeRaise(alCat("Type error: ", alCat(op, alCat(" on a value of struct or ADT type ", alCat(alTail(ty), " is not allowed (it would bypass that type's declared field invariants)")))))
 	} else {
 		_ = true
 	}
-	return xaeT12WalkList(args, env, noms, smap, fsigs)
-}
-
-// Audits short-circuit `and` / `or` operands sequentially, propagating truthy or falsy narrowings forward.
-func xaeT12WalkSc(args any, pol bool, env any, noms any, smap any, fsigs any) any {
-	if (!pairp(args)) {
-		return true
-	} else {
-		xaeT12Walk(alHead(args), env, noms, smap, fsigs)
-		return xaeT12WalkSc(alTail(args), pol, xaeT12NarrowEnv(alHead(args), pol, env), noms, smap, fsigs)
-	}
+	return xaeT12WalkList(args, env, noms, smap)
 }
 
 // Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
 // closed singleton union or a declared struct/ADT.
-func xaeT12Walk(e any, env any, noms any, smap any, fsigs any) any {
+func xaeT12Walk(e any, env any, noms any, smap any) any {
 	if (!pairp(e)) {
 		return true
 	} else if (!(symbolp(alHead(e)) && (!(alHead(e) == nil)))) {
-		return xaeT12WalkList(e, env, noms, smap, fsigs)
+		return xaeT12WalkList(e, env, noms, smap)
 	} else {
 		hn := stringDowncase(alStr(alHead(e)))
 		args := alTail(e)
@@ -1354,36 +896,28 @@ func xaeT12Walk(e any, env any, noms any, smap any, fsigs any) any {
 			alEqual(hn, "def-") ||
 			alEqual(hn, "defun") ||
 			alEqual(hn, "defun-local")) {
-			return xaeT12WalkDef(args, env, noms, smap, fsigs)
+			return xaeT12WalkDef(args, env, noms, smap)
 		} else if alEqual(hn, "lambda") {
-			return xaeT12WalkLambda(args, env, noms, smap, fsigs)
+			return xaeT12WalkLambda(args, env, noms, smap)
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
-			return xaeT12WalkLet(hn, args, env, noms, smap, fsigs)
+			return xaeT12WalkLet(args, env, noms, smap)
 		} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
-			return xaeT12WalkBind(args, env, noms, smap, fsigs)
-		} else if alEqual(hn, "if") {
-			return xaeT12WalkIf(args, env, noms, smap, fsigs)
-		} else if alEqual(hn, "cond") {
-			return xaeT12WalkCond(args, env, noms, smap, fsigs)
-		} else if (alEqual(hn, "and") && (!(alHas(env, "and")))) {
-			return xaeT12WalkSc(args, true, env, noms, smap, fsigs)
-		} else if (alEqual(hn, "or") && (!(alHas(env, "or")))) {
-			return xaeT12WalkSc(args, nil, env, noms, smap, fsigs)
+			return xaeT12WalkBind(args, env, noms, smap)
 		} else if alEqual(hn, "case") {
-			return xaeT12WalkCase(args, env, noms, smap, fsigs)
+			return xaeT12WalkCase(args, env, noms, smap)
 		} else if alEqual(hn, "vec-set") {
-			return xaeT12WalkStore("vec-set", args, env, noms, smap, fsigs)
+			return xaeT12WalkStore("vec-set", args, env, noms, smap)
 		} else if alEqual(hn, "put") {
-			return xaeT12WalkStore("put", args, env, noms, smap, fsigs)
+			return xaeT12WalkStore("put", args, env, noms, smap)
 		} else if alEqual(hn, "match") {
 			if pairp(args) {
-				xaeT12Walk(alHead(args), env, noms, smap, fsigs)
+				xaeT12Walk(alHead(args), env, noms, smap)
 			} else {
 				_ = true
 			}
-			return xaeT12WalkClBodies(alTail(args), env, noms, smap, fsigs, true)
+			return xaeT12WalkClBodies(alTail(args), env, noms, smap, true)
 		} else if alEqual(hn, "recv-match") {
-			return xaeT12WalkClBodies(args, env, noms, smap, fsigs, true)
+			return xaeT12WalkClBodies(args, env, noms, smap, true)
 		} else if (alEqual(hn, "struct") ||
 			alEqual(hn, "defstruct") ||
 			alEqual(hn, "data") ||
@@ -1394,7 +928,7 @@ func xaeT12Walk(e any, env any, noms any, smap any, fsigs any) any {
 			alEqual(hn, "defmacro")) {
 			return true
 		} else {
-			return xaeT12WalkList(args, env, noms, smap, fsigs)
+			return xaeT12WalkList(args, env, noms, smap)
 		}
 	}
 }
@@ -1743,12 +1277,6 @@ func xaeT12ChkAliases(forms any, smap any, rtab any) any {
 // every annotation has already been validated.
 func xaeT12StaticProgram(forms any, smap any) any {
 	xaeT12ChkAliases(forms, smap, xaeT12CollectRefAliases(forms, smap, map[any]any{}))
-	return xaeT12WalkList(
-		forms,
-		map[any]any{},
-		xaeT12CollectNoms(forms, map[any]any{}, smap),
-		smap,
-		xaeT12CollectFsigs(forms, map[any]any{}),
-	)
+	return xaeT12WalkList(forms, map[any]any{}, xaeT12CollectNoms(forms, map[any]any{}, smap), smap)
 }
 

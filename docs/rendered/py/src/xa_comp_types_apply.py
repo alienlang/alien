@@ -223,7 +223,7 @@ def xa_gtyp_erase_uvset_eval(t0, uvset, kstk):
         return xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons([6], kstk))
     elif al_truthy(xa_gtyp_or_p(t0)):
         ms = nth(1, t0)
-        return xa_gtyp_erase_uvset_eval(head(ms), uvset, cons([9, None, tail(ms), xa_nth_safe(2, t0)], kstk))
+        return xa_gtyp_erase_uvset_eval(head(ms), uvset, cons([9, None, tail(ms)], kstk))
     elif al_equal(head(t0), "u"):
         return xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons([3, nth(2, t0)], kstk))
     elif al_equal(head(t0), "vn"):
@@ -270,11 +270,10 @@ def xa_gtyp_erase_uvset_cont(val, uvset, kstk):
         elif al_equal(kind, 9):
             ndone = cons(val, nth(1, fr))
             rest = nth(2, fr)
-            inf = nth(3, fr)
             if (rest is None):
-                return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), uvset, rem)
+                return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or(reverse(ndone)), uvset, rem)
             else:
-                return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([9, ndone, tail(rest), inf], rem))
+                return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([9, ndone, tail(rest)], rem))
         elif al_equal(kind, 10):
             return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
         else:
@@ -1120,9 +1119,12 @@ def xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc):
             dyn
         )
         return xa_gtyp_eval_vecset(hn_2, args_orig, arg_vals, state, dyn)
-    elif (al_equal(hn_2, "vec-make") and al_equal(argc, 2)):
+    elif (al_equal(hn_2, "vec-make") and
+        al_equal(argc, 2) and
+        al_truthy(xa_vecn_len_ok_p(head(args_orig)))):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
-        return xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn)
+        dyn1 = xa_gtyp_chk_bi_args(hn_2, argc, arg_vals, 0, state, dyn)
+        return cons(xa_gtyp_mk_vn_k("vec", None, head(args_orig), sym("inf")), dyn1)
     elif al_truthy(xa_gtyp_packed_bi_p(hn_2, argc)):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
         pres = xa_gtyp_eval_packed_vecn(hn_2, argc, args_orig, arg_vals, env, state, dyn)

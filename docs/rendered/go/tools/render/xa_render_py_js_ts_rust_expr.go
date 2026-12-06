@@ -1810,21 +1810,12 @@ func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env 
 		} else {
 			return alCat("al_vec_ref(", v0, ", ", i, ")")
 		}
-	} else if (alTruthy(xarPjtrMStrIn(
-			hn,
-			"vec-make",
-			"i64-vec-make",
-			"f64-vec-make",
-			"f32-vec-make",
-			"i32-vec-make",
-			"u8-vec-make",
-		)) &&
+	} else if (alTruthy(xarPjtrMStrIn(hn, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) &&
 		(n == 2)) {
 		cnt := xarRenderExpr(alHead(args), env, stbl, lang)
 		fill := xarRenderExpr(alHead(alTail(args)), env, stbl, lang)
 		jsCtor := xarPjtrMStrCase(
 			hn,
-			"f64-vec-make"("Float64Array"),
 			"f32-vec-make"("Float32Array"),
 			"i32-vec-make"("Int32Array"),
 			"u8-vec-make"("Uint8Array"),
@@ -1832,9 +1823,9 @@ func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env 
 		)
 		return xarLangCase(
 			lang,
-			alCat("([", func() any { if alEqual(hn, "f64-vec-make") { return alCat("float(", fill, ")") }; return fill }(), "] * ", xarWrapRecv(cnt), ")"),
-			func() any { if (jsCtor == nil) { return alCat("new Array(al_idx(", cnt, ")).fill(", fill, ")") }; return alCat("new ", jsCtor, "(al_idx(", cnt, ")).fill(", func() any { if alTruthy(xarPjtrMStrIn(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make")) { return alCat("Number(", fill, ")") }; return fill }(), ")") }(),
-			alCat("vec![", func() any { if alEqual(hn, "f64-vec-make") { return alCat("(", fill, ") as f64") }; return fill }(), "; (", cnt, ") as usize]"),
+			alCat("([", fill, "] * ", xarWrapRecv(cnt), ")"),
+			func() any { if (jsCtor == nil) { return alCat("new Array(al_idx(", cnt, ")).fill(", fill, ")") }; return alCat("new ", jsCtor, "(al_idx(", cnt, ")).fill(", func() any { if alTruthy(xarStrEq2(hn, "u8-vec-make", "i32-vec-make")) { return alCat("Number(", fill, ")") }; return fill }(), ")") }(),
+			alCat("vec![", fill, "; (", cnt, ") as usize]"),
 		)
 	} else if (alTruthy(xarPjtrMStrIn(
 			hn,

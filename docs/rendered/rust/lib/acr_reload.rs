@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 23 structs | 79 effectful]
+// [Alien pure view (rust) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1363,45 +1363,19 @@ pub mod acr_reload {
         }
     }
 
-    /// Startup handshake from a newly spawned module actor after trap-exit is armed.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum ModActorReady<S, Q, R, K, X> {
-        ModReadyAck(ModActorPid<S, Q, R, K, X>),
-    }
-
     /// Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
     /// servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
     /// dispatcher (and with it every other server on the version) down; the exit notices are discarded.
-    /// Waits for ModReadyAck so no server can link and kill the dispatcher before trap-exit is armed.
     // local
     // !caps: (!io !actors !try !e)
     fn spawn_mod_actor<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>) -> ModActorPid<S, Q, R, K, X> {
-        let caller: Pid<ModActorReady<S, Q, R, K, X>> = self_();
-        let mp = spawn(
+        spawn(
             (|| {
                 sup::trap_exit(true);
-                {
-                    let me: ModActorPid<S, Q, R, K, X> = self_();
-                    send(caller, acr_reload::ModActorReady::ModReadyAck(me));
-                }
                 mod_actor_loop(spec)
             }),
             None
-        );
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                mp
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_reload::ModActorReady::ModReadyAck(who) if (who == mp) => {
-                        mp
-                    }
-                    _ => None
-                }
-            }
-        }
+        )
     }
 
     /// Synchronous request protocol for the versioned code registry GenServer.

@@ -696,8 +696,7 @@
         (let* ((mvals (if (xae-mvp prod) (cdr prod) (list prod)))
                (nlenv (xae-bind-mv-vars vars mvals lenv))
                (ng2 (if (and (fx= (xae-genv-hot-redef ng1) 0) (xae-any-hot-bi-p vars)) (put ng1 16 1) ng1)))
-          (bind (_ok ng3) (xae-t12-check-bind-list (car args) nlenv ng2 (string-downcase (str hd)))
-            (xae-eval-seq-d body nlenv ng3 d)))))))
+          (xae-eval-seq-d body nlenv ng2 d))))))
 
 ;; Evaluate the key once, then dispatch to a matching clause in tail position.
 (def- xae-eval-case-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)

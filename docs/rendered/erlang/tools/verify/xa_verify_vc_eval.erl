@@ -840,10 +840,7 @@ xan_vc_narrow_nonnull_ests(CondE, Polarity, Ests) ->
                             true -> xan_vc_narrow_fixnum_in_ests(al_car(Args), Polarity, Ests, nil);
                             false -> xan_vc_narrow_var_pred_in_ests(al_car(Args), Hd, Polarity, Ests, nil)
                         end;
-                        false -> case (((Hd =:= eq) orelse (Hd =:= equal)) andalso (N =:= 2) andalso (not maps:is_key(Hd, Env0))) of
-                            true -> xan_t12_narrow_sym_eq_ests(al_car(Args), al_car(al_cdr(Args)), Polarity, Ests, nil);
-                            false -> Ests
-                        end
+                        false -> Ests
                     end
                 end
             end

@@ -1794,11 +1794,6 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("v-dup-s"):
     case sym("v-dup-d"):
     case sym("v-movi0"):
-    case sym("v-rev32"):
-    case sym("v-sha256h"):
-    case sym("v-sha256h2"):
-    case sym("v-sha256su0"):
-    case sym("v-sha256su1"):
     {
       const qsm1 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotReg(nth(1n, ins), qslotM, null));
       return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qsm1, extM, kt, cmpSig, mvclrP, edgeM, cons(ins, acc));
@@ -1807,12 +1802,10 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
-    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
-    case sym("v-fcmgt"):
     case sym("v-orr"):
     case sym("v-ushr"):
     case sym("v-usra"):
@@ -2783,18 +2776,11 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("v-mul"):
     case sym("v-mla"):
     case sym("v-cmeq"):
-    case sym("v-cmgt"):
     case sym("v-fadd"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
-    case sym("v-fcmgt"):
     case sym("v-orr"):
-    case sym("v-rev32"):
-    case sym("v-sha256h"):
-    case sym("v-sha256h2"):
-    case sym("v-sha256su0"):
-    case sym("v-sha256su1"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):

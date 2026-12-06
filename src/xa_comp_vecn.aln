@@ -514,19 +514,6 @@
                   (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
              (cons t0 dyn1))))))))
 
-;; Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
-;; (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
-;; (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
-(def xa-gtyp-eval-vec-make (args_orig arg_vals state dyn)
-  (let* ((dyn1 (xa-gtyp-chk-bi-args "vec-make" 2 arg_vals 0 state dyn))
-         (er (xa-gtyp-eval-vec-elems (cdr arg_vals) dyn1))
-         (vt (car er))
-         (et0 (if (and (pairp vt) (equal (car vt) "g")) (car (nth 2 vt)) nil))
-         (et (if (or (equal et0 "nil") (equal (car args_orig) 0)) nil et0)))
-    (if (xa-vecn-len-ok-p (car args_orig))
-      (cons (xa-gtyp-mk-vn-k "vec" et (car args_orig) 'inf) (cdr er))
-      (cons (list "g" "vec" (list et)) (cdr er)))))
-
 ;; Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
 ;; `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
 ;; length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as

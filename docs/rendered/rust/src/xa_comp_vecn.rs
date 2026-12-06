@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -714,22 +714,6 @@ pub fn xa_gtyp_eval_packed_vecn(hn: Val, argc: Val, args_orig: Val, arg_vals: Va
             let _b = xa_gtyp_chk_vecn_idx(hn, xa_gtyp_vecn_decl_idx(t0, args_orig), nth(3, t0), state);
             cons(t0, dyn1)
         }
-    }
-}
-
-/// Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
-/// (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
-/// (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
-pub fn xa_gtyp_eval_vec_make(args_orig: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val {
-    let dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, arg_vals, 0, state, dyn_);
-    let er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1);
-    let vt = head(er);
-    let et0 = (if (pairp(vt) && (head(vt) == "g")) { head(nth(2, vt)) } else { None });
-    let et = (if ((et0 == "nil") || (head(args_orig) == 0)) { None } else { et0 });
-    if al_truthy(&(xa_vecn_len_ok_p(head(args_orig)))) {
-        cons(xa_gtyp_mk_vn_k("vec", et, head(args_orig), sym("inf")), tail(er))
-    } else {
-        cons(vec!["g", "vec", vec![et]], tail(er))
     }
 }
 

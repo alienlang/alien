@@ -1095,8 +1095,7 @@ fn xae_eval_bind_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         } else {
             ng1
         };
-        let (_ok, ng3) = xae_t12_check_bind_list(head(args), nlenv, ng2, string_downcase(hd.to_string()));
-        xae_eval_seq_d(body, nlenv, ng3, d)
+        xae_eval_seq_d(body, nlenv, ng2, d)
     }
 }
 

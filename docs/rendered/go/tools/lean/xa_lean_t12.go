@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1014,59 +1014,6 @@ func xalT12LastAsElse(cls any, acc []any) any {
 		return xalRevAppend(acc, []any{alCons(alSym("else"), alTail(alHead(cls)))})
 	} else {
 		return xalT12LastAsElse(alTail(cls), alCons(alHead(cls), acc))
-	}
-}
-
-// Drops one member name from a sorted singleton-symbol member list, used by false-branch `(eq x 's)` narrowing.
-func xalT12DropMember(nm string, xs []string, acc []string) []string {
-	if (xs == nil) {
-		return reverse(acc)
-	} else if alEqual(alHead(xs), nm) {
-		return xalT12DropMember(nm, alTail(xs), acc)
-	} else {
-		return xalT12DropMember(nm, alTail(xs), alCons(alHead(xs), acc))
-	}
-}
-
-// Narrows a `(symset ...)` or `sym` variable in `vt` under an `(eq x 's)` / `(equal 's x)` test and polarity.
-func xalT12VtNarrowSymEq(a any, b any, truth bool, vt map[any]any) map[any]any {
-	an := xalT12SymlitName(a)
-	bn := xalT12SymlitName(b)
-	v := func() any {
-		if (symbolp(a) && (!(bn == nil))) {
-			return a
-		} else if (symbolp(b) && (!(an == nil))) {
-			return b
-		} else {
-			return nil
-		}
-	}()
-	nm := func() any { if (an == nil) { return bn }; return an }()
-	if ((v == nil) || (nm == nil) || (!(alHas(vt, v)))) {
-		return vt
-	} else {
-		k := alGet(vt, v)
-		if alTruthy(xalT12SymsetKindP(k)) {
-			ms := xalT12SymsetMembers(k)
-			if alTruthy(truth) {
-				if alTruthy(xalT12MemberP(nm, ms)) {
-					return alPut(vt, v, []any{alSym("symset"), nm})
-				} else {
-					return vt
-				}
-			} else {
-				rest := xalT12DropMember(nm, ms, nil)
-				if (rest == nil) {
-					return vt
-				} else {
-					return alPut(vt, v, alCons(alSym("symset"), rest))
-				}
-			}
-		} else if (alTruthy(truth) && alEq(k, alSym("sym"))) {
-			return alPut(vt, v, []any{alSym("symset"), nm})
-		} else {
-			return vt
-		}
 	}
 }
 

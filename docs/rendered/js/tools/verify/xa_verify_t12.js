@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 107 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -220,20 +220,9 @@ function xanT12SymsetKind(names) {
   }
 }
 
-/** True for a singleton-symbol-union semantic kind: declared `(symset "a" ...)` or inferred/narrowed `(symset-inf "a" ...)`. */
+/** True for the singleton-symbol-union semantic kind (symset "a" "b" ...). */
 function xanT12SymsetKP(k) {
-  return (
-    pairp(k) &&
-    (
-      (al_eq(head(k), sym("symset")) || al_eq(head(k), sym("symset-inf"))) &&
-      (pairp(tail(k)) && stringp(head(tail(k))))
-    )
-  );
-}
-
-/** True when a singleton-symbol-union kind comes from inference or flow narrowing rather than a declared annotation. */
-function xanT12SymsetInfP(k) {
-  return (pairp(k) && (al_eq(head(k), sym("symset-inf")) && (pairp(tail(k)) && stringp(head(tail(k))))));
+  return (pairp(k) && (al_eq(head(k), sym("symset")) && (pairp(tail(k)) && stringp(head(tail(k))))));
 }
 
 /**
@@ -249,12 +238,12 @@ function xanT12SymView(k) {
 }
 
 /**
- * Semantic kind of a quoted symbol literal VALUE: an inferred singleton set holding that symbol, so a literal
- * flows into a declared singleton or closed-union type while staying open under a catch-all `case`.
+ * Semantic kind of a quoted symbol literal VALUE: the singleton set holding exactly that symbol, so a literal
+ * flows into a declared singleton or closed-union type without widening to the open sym kind.
  */
 function xanT12SymLitKind(qv) {
   if (al_truthy(xanNameSymP(qv))) {
-    return cons(sym("symset-inf"), [stringDowncase(al_str(qv))]);
+    return cons(sym("symset"), [stringDowncase(al_str(qv))]);
   } else {
     return sym("sym");
   }
@@ -470,20 +459,17 @@ function xanT12CaseMissing(names, cov) {
 }
 
 /**
- * Enforce feature #4's case rules on a scrutinee of symbol kind: declared 2+ member unions keep the
- * unreachable-arm check even under a `t`/`else` catch-all, while inferred/narrowed unions (`symset-inf`) and
- * lone singletons stay open under a catch-all (still rejecting quoted keys and enforcing coverage without one).
+ * Enforce feature #4's case rules on a scrutinee of symbol kind: no unreachable or never-matching key, and full
+ * coverage of a closed union unless a t/else arm is present. A plain sym scrutinee keeps today's sound
+ * fallthrough model (an unmatched case yields nil, which no contract can then silently satisfy).
  */
 function xanT12CaseSymsetCheck(cls, sk) {
   const k = xanStripUtd(sk);
   if (al_truthy(xanT12SymsetKP(k))) {
-    const hasdef = xanT12CaseHasDefaultP(cls);
-    const isopen = (al_truthy(hasdef) ? al_or(xanT12SymsetInfP(k), () => al_bool((!pairp(tail(tail(k)))))) : null);
-    const chkNames = (al_truthy(isopen) ? null : tail(k));
     return xanLetOk(
-      (cv(xanT12CaseScanClauses(cls, chkNames, null)))(),
+      (cv(xanT12CaseScanClauses(cls, tail(k), null)))(),
       (() => {
-        const miss = (al_truthy(hasdef) ? null : xanT12CaseMissing(tail(k), cv));
+        const miss = (al_truthy(xanT12CaseHasDefaultP(cls)) ? null : xanT12CaseMissing(tail(k), cv));
         if ((miss === null)) {
           return cons(true, null);
         } else {
@@ -498,91 +484,6 @@ function xanT12CaseSymsetCheck(cls, sk) {
     return xanT12CaseScanClauses(cls, null, null);
   } else {
     return cons(true, null);
-  }
-}
-
-/** Drop one symbol name from a sorted symset member list, used by false-branch `(eq x 'nm)` narrowing. */
-function xanT12DropSymName(ms, nm, acc) {
-  if ((ms === null)) {
-    return reverse(acc);
-  } else if (al_equal(head(ms), nm)) {
-    return xanT12DropSymName(tail(ms), nm, acc);
-  } else {
-    return xanT12DropSymName(tail(ms), nm, cons(head(ms), acc));
-  }
-}
-
-/** Narrow one symbol-kinded variable binding under `(eq v 'nm)` / `(equal v 'nm)` and branch polarity. */
-function xanT12NarrowSymKind(k, nm, polarity) {
-  const utd = xanUtdP(k);
-  const bk = xanStripUtd(k);
-  const isopt = (pairp(bk) && al_eq(head(bk), sym("opt")));
-  const in_ = (al_truthy(isopt) ? tail(bk) : bk);
-  if (al_truthy(xanT12SymsetKP(in_))) {
-    const ms = tail(in_);
-    if (al_truthy(polarity)) {
-      if (al_truthy(member(nm, ms))) {
-        const nk = [sym("symset-inf"), nm];
-        if (al_truthy(utd)) {
-          return cons(sym("utd"), nk);
-        } else {
-          return nk;
-        }
-      } else {
-        return k;
-      }
-    } else {
-      const rest = xanT12DropSymName(ms, nm, null);
-      if ((rest === null)) {
-        return k;
-      } else {
-        const nk0 = cons(sym("symset-inf"), rest);
-        const nk1 = (al_truthy(isopt) ? cons(sym("opt"), nk0) : nk0);
-        if (al_truthy(utd)) {
-          return cons(sym("utd"), nk1);
-        } else {
-          return nk1;
-        }
-      }
-    }
-  } else if ((al_truthy(polarity) && al_eq(in_, sym("sym")))) {
-    const nk = [sym("symset-inf"), nm];
-    if (al_truthy(utd)) {
-      return cons(sym("utd"), nk);
-    } else {
-      return nk;
-    }
-  } else {
-    return k;
-  }
-}
-
-/** Narrow a local variable in `(env . state)` pairs through an `(eq v 's)` / `(equal 's v)` test. */
-function xanT12NarrowSymEqEsts(a, b, polarity, ests, acc) {
-  const v = ((symbolp(a) && al_truthy(xanT12SymlitP(b))) ? a : ((symbolp(b) && al_truthy(xanT12SymlitP(a))) ? b : null));
-  const nm = ((symbolp(a) && al_truthy(xanT12SymlitP(b))) ? xanT12SymlitName(b) : ((symbolp(b) && al_truthy(xanT12SymlitP(a))) ? xanT12SymlitName(a) : null));
-  if (((v === null) || (nm === null))) {
-    return ests;
-  } else {
-    return xanT12NarrowSymEqLoop(v, nm, polarity, ests, acc);
-  }
-}
-
-/** Worker rewriting `v`'s kind in each `(env . state)` pair. */
-function xanT12NarrowSymEqLoop(v, nm, polarity, ests, acc) {
-  if ((ests === null)) {
-    return reverse(acc);
-  } else {
-    const es = head(ests);
-    const env = head(es);
-    const st = tail(es);
-    if ((!env.has(v))) {
-      return xanT12NarrowSymEqLoop(v, nm, polarity, tail(ests), cons(es, acc));
-    } else {
-      const bk = env.get(v);
-      const nk = xanT12NarrowSymKind(tail(bk), nm, polarity);
-      return xanT12NarrowSymEqLoop(v, nm, polarity, tail(ests), cons(cons(mapPut(env, v, cons(head(bk), nk)), st), acc));
-    }
   }
 }
 
@@ -1215,7 +1116,7 @@ function xanT12RefineShapeP(ty, tmap) {
  * Validate and split one refined alias target into its base type, binder and predicate list, rejecting the
  * parameterized and zero-predicate forms the grammar lock excludes.
  */
-function xanT12SplitRefine(an, tps, ty, tmap, amap) {
+function xanT12SplitRefine(an, tps, ty, tmap) {
   const bad = xanT12PredFreeBad(tail(tail(ty)), head(tail(ty)));
   if ((!(tps === null))) {
     return cons(null, ("Refinement type alias '" + al_str(an) + "' cannot take type parameters"));
@@ -1226,7 +1127,7 @@ function xanT12SplitRefine(an, tps, ty, tmap, amap) {
       null,
       ("Refinement type alias '" + al_str(an) + "' declares more than " + al_str(xanT12MaxRefPreds()) + " predicates")
     );
-  } else if (al_truthy(xanT12BadBinderP(head(tail(ty)), tmap, amap, an))) {
+  } else if (al_truthy(xanT12BadBinderP(head(tail(ty)), tmap, an))) {
     return cons(
       null,
       ("Refinement binder '" + al_str(head(tail(ty))) + "' of type alias '" + al_str(an) + "' shadows a declared type or a builtin operation")
@@ -1282,7 +1183,7 @@ function xanT12CollectRefines(anames, tmap, amap, rawmap) {
       return xanT12CollectRefines(tail(anames), tmap, amap, rawmap);
     } else {
       return xanLetOk(
-        (sp(xanT12SplitRefine(an, tps, tgt, tmap, amap)))(),
+        (sp(xanT12SplitRefine(an, tps, tgt, tmap)))(),
         xanT12CollectRefines(tail(anames), tmap, mapPut(amap, an, [tps, al_at(sp, 2n)]), mapPut(rawmap, an, sp))
       );
     }
@@ -1496,43 +1397,13 @@ function xanT12MentionsRefineLoop(stk, normAmap) {
   }
 }
 
-/** The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one. */
-function xanT12OptTypeRefine(ty, normAmap) {
-  if ((pairp(ty) &&
-    al_truthy(xanProperListP(ty)) &&
-    (xanProperListLen(ty) === 2n) &&
-    symbolp(head(ty)) &&
-    al_equal(stringDowncase(al_str(head(ty))), "?"))) {
-    return xanT12TypeRefine(head(tail(ty)), normAmap);
-  } else {
-    return null;
-  }
-}
-
-/** Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`. */
-function xanT12OptWrapFacts(fs, subj) {
-  if ((fs === null)) {
-    return null;
-  } else if ((tail(fs) === null)) {
-    return [[sym("or"), [sym("null"), subj], head(fs)]];
-  } else {
-    return [[sym("or"), [sym("null"), subj], cons(sym("and"), fs)]];
-  }
-}
-
 /**
- * A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
- * of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
+ * A refined alias is admitted only where the caller discharges its predicate: the whole type of a parameter or
+ * of a def return type. Anywhere else (nested in a container, a let annotation, a field until field invariants
+ * model it) the predicate would be silently dropped, so it fails closed.
  */
 function xanT12CheckRefinePos(ty, normAmap, ctx, allowTop) {
-  const top = (
-    al_truthy(allowTop)
-      ? (
-        al_bool((!(xanT12TypeRefine(ty, normAmap) === null))) ||
-        al_bool((!(xanT12OptTypeRefine(ty, normAmap) === null)))
-      )
-      : null
-  );
+  const top = (al_truthy(allowTop) ? al_bool((!(xanT12TypeRefine(ty, normAmap) === null))) : null);
   if ((al_truthy(top) || (!(al_truthy(xanT12MentionsRefineLoop([ty], normAmap)))))) {
     return cons(true, ty);
   } else {
@@ -1544,8 +1415,8 @@ function xanT12CheckRefinePos(ty, normAmap, ctx, allowTop) {
 }
 
 /**
- * Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
- * reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
+ * Collect the implicit requires a function's refined parameter types contribute, reading the RAW parameter
+ * specs so the alias name, and therefore its predicate, is still visible before alias expansion.
  */
 function xanT12RefineParamFacts(ps, normAmap, ctx, acc) {
   if ((!pairp(ps))) {
@@ -1559,19 +1430,13 @@ function xanT12RefineParamFacts(ps, normAmap, ctx, acc) {
       (xanProperListLen(p) >= 2n) &&
       al_truthy(xanNameSymP(head(p))))) {
       const ref = xanT12TypeRefine(head(tail(p)), normAmap);
-      const oref = xanT12OptTypeRefine(head(tail(p)), normAmap);
-      if ((!(ref === null))) {
+      if ((ref === null)) {
+        return xanT12RefineParamFacts(tail(ps), normAmap, ctx, acc);
+      } else {
         return xanLetOk(
           (fs(xanT12RefineFacts(ref, head(p), ctx, null)))(),
           xanT12RefineParamFacts(tail(ps), normAmap, ctx, xanRevAppend(fs, acc))
         );
-      } else if ((!(oref === null))) {
-        return xanLetOk(
-          (fs(xanT12RefineFacts(oref, head(p), ctx, null)))(),
-          xanT12RefineParamFacts(tail(ps), normAmap, ctx, xanRevAppend(xanT12OptWrapFacts(fs, head(p)), acc))
-        );
-      } else {
-        return xanT12RefineParamFacts(tail(ps), normAmap, ctx, acc);
       }
     } else {
       return xanT12RefineParamFacts(tail(ps), normAmap, ctx, acc);
@@ -1580,21 +1445,15 @@ function xanT12RefineParamFacts(ps, normAmap, ctx, acc) {
 }
 
 /**
- * The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
- * to satisfy the predicate instead of being assumed to.
+ * The implicit ensures a refined def return type contributes, so the result is PROVEN to satisfy the predicate
+ * instead of being assumed to.
  */
 function xanT12RefineRetEns(ty, normAmap, ctx) {
   const ref = xanT12TypeRefine(ty, normAmap);
-  const oref = xanT12OptTypeRefine(ty, normAmap);
-  if ((!(ref === null))) {
-    return xanT12RefineFacts(ref, sym("result"), ctx, null);
-  } else if ((!(oref === null))) {
-    return xanLetOk(
-      (fs(xanT12RefineFacts(oref, sym("result"), ctx, null)))(),
-      cons(true, xanT12OptWrapFacts(fs, sym("result")))
-    );
-  } else {
+  if ((ref === null)) {
     return cons(true, null);
+  } else {
+    return xanT12RefineFacts(ref, sym("result"), ctx, null);
   }
 }
 
@@ -1618,7 +1477,7 @@ function xanT12StructValuedP(a, env, smap, dmap) {
  * Validate a refined field's base type and build its canonical internal form `(__xan_ref base binder pred ...)`.
  * The distinguished head keeps a refined field unambiguous everywhere a field type is inspected.
  */
-function xanT12MkRefinedField(base, binder, preds, tmap, amap, tpSet, ctx) {
+function xanT12MkRefinedField(base, binder, preds, tmap, tpSet, ctx) {
   if ((preds === null)) {
     return cons(null, ("Refined field in " + ctx + " declares no predicate"));
   } else if ((xanProperListLen(preds) > xanT12MaxRefPreds())) {
@@ -1626,7 +1485,7 @@ function xanT12MkRefinedField(base, binder, preds, tmap, amap, tpSet, ctx) {
       null,
       ("Refined field in " + ctx + " declares more than " + al_str(xanT12MaxRefPreds()) + " predicates")
     );
-  } else if (al_truthy(xanT12BadBinderP(binder, tmap, amap, null))) {
+  } else if (al_truthy(xanT12BadBinderP(binder, tmap, null))) {
     return cons(
       null,
       ("Refinement binder '" + al_str(binder) + "' in " + ctx + " shadows a declared type or a builtin operation")
@@ -1647,15 +1506,13 @@ function xanT12MkRefinedField(base, binder, preds, tmap, amap, tpSet, ctx) {
 
 /**
  * Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
- * accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
+ * accessor may ASSUME it. A refined alias and an inline `(Base binder pred ...)` field are both admitted here,
+ * and only here: every other position still fails closed.
  */
 function xanT12ResolveFieldType(fty, tmap, normAmap, tpSet, ctx) {
   const ref = xanT12TypeRefine(fty, normAmap);
-  const oref = xanT12OptTypeRefine(fty, normAmap);
   if ((!(ref === null))) {
-    return xanT12MkRefinedField(al_at(normAmap.get(fty), 1n), al_at(ref, 0n), al_at(ref, 1n), tmap, normAmap, tpSet, ctx);
-  } else if ((!(oref === null))) {
-    return xanT12MkRefinedField([sym("?"), al_at(normAmap.get(head(tail(fty))), 1n)], al_at(oref, 0n), xanT12OptWrapFacts(al_at(oref, 1n), al_at(oref, 0n)), tmap, normAmap, tpSet, ctx);
+    return xanT12MkRefinedField(al_at(normAmap.get(fty), 1n), al_at(ref, 0n), al_at(ref, 1n), tmap, tpSet, ctx);
   } else if (al_truthy(xanT12RefineShapeP(fty, tmap))) {
     if ((!(xanT12TypeRefine(head(fty), normAmap) === null))) {
       return cons(
@@ -1665,7 +1522,7 @@ function xanT12ResolveFieldType(fty, tmap, normAmap, tpSet, ctx) {
     } else {
       return xanLetOk(
         (base(xanResolveTypeExpr(head(fty), tmap, normAmap, tpSet, tpSet, ctx)))(),
-        xanT12MkRefinedField(base, head(tail(fty)), tail(tail(fty)), tmap, normAmap, tpSet, ctx)
+        xanT12MkRefinedField(base, head(tail(fty)), tail(tail(fty)), tmap, tpSet, ctx)
       );
     }
   } else {
@@ -1900,19 +1757,11 @@ function xanT12CheckAliasRefines(anames, amap, rawmap) {
 }
 
 /**
- * Reject a refinement binder that shadows a declared nominal struct/ADT name or a builtin operation: the
- * predicate would then read as if it constrained that declaration rather than the refined value. Type aliases
- * (`amap`) are scoped per declaration and do not block binders in other aliases.
+ * Reject a refinement binder that shadows a declared type, struct or ADT name, or a builtin operation: the
+ * predicate would then read as if it constrained that declaration rather than the refined value. The alias's
+ * OWN name is exempt, because module flattening qualifies a binder and its alias to the same symbol.
  */
-function xanT12BadBinderP(b, tmap, amap, own) {
-  return (
-    (!(al_eq(b, own)))
-      ? (
-        ((!(tmap === null)) && tmap.has(b) && ((amap === null) || (!amap.has(b))))
-          ? true
-          : xanReservedOpP(b)
-      )
-      : null
-  );
+function xanT12BadBinderP(b, tmap, own) {
+  return ((!(al_eq(b, own))) ? (((!(tmap === null)) && tmap.has(b)) ? true : xanReservedOpP(b)) : null);
 }
 

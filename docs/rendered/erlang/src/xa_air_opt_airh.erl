@@ -476,7 +476,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                                                     (Rtn =:= "rt_b_f64_vec_mul_add1") orelse
                                                     (Rtn =:= "rt_b_f64_vec_make")) of
                                                     true -> ["kind", "f64-vec"];
-                                                    false -> xa_word_rt_kind_fact(Rtn)
+                                                    false -> nil
                                                 end
                                             end
                                         end

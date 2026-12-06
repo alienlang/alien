@@ -585,19 +585,16 @@ typedef struct {
     /* Built-in PTX 7.0 fused RecSys + Optimizer kernels */
     CUmodule recsys_mod;
     CUfunction fn_tbe_fwd;
-    CUfunction fn_tbe_fwd_d64;
     CUfunction fn_tbe_ht_clear;
     CUfunction fn_tbe_dedup_insert;
     CUfunction fn_tbe_dedup_lookup;
     CUfunction fn_tbe_zero_grads;
-    CUfunction fn_tbe_zero_grads_d64;
     CUfunction fn_tbe_bwd_accum;
     /* ALIEN_ML_DETERMINISTIC TBE backward (fixed CSR-order row sums, S16). */
     CUfunction fn_tbe_dedup_insert_det;
     CUfunction fn_tbe_dedup_link_det;
     CUfunction fn_tbe_bwd_accum_det;
     CUfunction fn_tbe_adagrad_apply;
-    CUfunction fn_tbe_adagrad_d64;
     CUfunction fn_interact_fwd;
     CUfunction fn_interact_bwd;
     CUfunction fn_bias_relu_fwd;
@@ -879,10 +876,6 @@ typedef struct {
     bool is_cuda;
     bool is_metal;              /* --device metal session (rt_metal_dispatch.h) */
     struct RtMetalCtx *metal;
-#ifdef ALIEN_ML_WITH_VULKAN
-    struct RtVulkanCtx *vulkan; /* synchronous scratch backend; slots stay host-owned */
-    bool vulkan_auto;           /* generic operations retain their CPU fallback */
-#endif
     bool poisoned;
     /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */

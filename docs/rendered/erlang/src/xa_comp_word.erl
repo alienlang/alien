@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/6, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/6, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
 
 %% Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 %% entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -31,24 +31,21 @@ xa_word_builtin_info(Name) ->
                                                     true -> [2, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"];
                                                     false -> case (Name =:= "f64-vec-make") of
                                                         true -> [2, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"];
-                                                        false -> case (Name =:= "vec-make") of
-                                                            true -> [2, "rt_b_vec_make", "rt_clo_vec_make"];
-                                                            false -> case (Name =:= "bytes-ascii-upcase") of
-                                                                true -> [1, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"];
-                                                                false -> case (Name =:= "bytes-ascii-downcase") of
-                                                                    true -> [1, "rt_b_bytes_ascii_downcase", "rt_clo_bytes_ascii_downcase"];
-                                                                    false -> case (Name =:= "bytes-xxh32") of
-                                                                        true -> [4, "rt_b_bytes_xxh32", "rt_clo_bytes_xxh32"];
-                                                                        false -> case (Name =:= "bytes-xxh64") of
-                                                                            true -> [4, "rt_b_bytes_xxh64", "rt_clo_bytes_xxh64"];
-                                                                            false -> case (Name =:= "bytes-xxh64-low") of
-                                                                                true -> [4, "rt_b_bytes_xxh64_low", "rt_clo_bytes_xxh64_low"];
-                                                                                false -> case (Name =:= "strbuf-push-f64!") of
-                                                                                    true -> [2, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"];
-                                                                                    false -> case (Name =:= "strbuf-push-f32!") of
-                                                                                        true -> [2, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"];
-                                                                                        false -> nil
-                                                                                    end
+                                                        false -> case (Name =:= "bytes-ascii-upcase") of
+                                                            true -> [1, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"];
+                                                            false -> case (Name =:= "bytes-ascii-downcase") of
+                                                                true -> [1, "rt_b_bytes_ascii_downcase", "rt_clo_bytes_ascii_downcase"];
+                                                                false -> case (Name =:= "bytes-xxh32") of
+                                                                    true -> [4, "rt_b_bytes_xxh32", "rt_clo_bytes_xxh32"];
+                                                                    false -> case (Name =:= "bytes-xxh64") of
+                                                                        true -> [4, "rt_b_bytes_xxh64", "rt_clo_bytes_xxh64"];
+                                                                        false -> case (Name =:= "bytes-xxh64-low") of
+                                                                            true -> [4, "rt_b_bytes_xxh64_low", "rt_clo_bytes_xxh64_low"];
+                                                                            false -> case (Name =:= "strbuf-push-f64!") of
+                                                                                true -> [2, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"];
+                                                                                false -> case (Name =:= "strbuf-push-f32!") of
+                                                                                    true -> [2, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"];
+                                                                                    false -> nil
                                                                                 end
                                                                             end
                                                                         end
@@ -105,30 +102,27 @@ xa_word_xxh_p(Hn) ->
     xa_str_in(Hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low").
 
 %% Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-%% f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+%% f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
 xa_word_ret_type(Hn, Argc) ->
     case ((Argc =:= 2) andalso al_truthy(xa_word_f64load_p(Hn))) of
         true -> "f64";
         false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
             true -> "f64-vec";
-            false -> case ((Argc =:= 2) andalso (Hn =:= "vec-make")) of
-                true -> "vec";
-                false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
-                    true -> "str";
-                    false -> case ((Argc =:= 4) andalso al_truthy(xa_word_xxh_p(Hn))) of
-                        true -> case (Hn =:= "bytes-xxh64") of
-                            true -> "int";
-                            false -> 1
-                        end;
-                        false -> 0
-                    end
+            false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+                true -> "str";
+                false -> case ((Argc =:= 4) andalso al_truthy(xa_word_xxh_p(Hn))) of
+                    true -> case (Hn =:= "bytes-xxh64") of
+                        true -> "int";
+                        false -> 1
+                    end;
+                    false -> 0
                 end
             end
         end
     end.
 
 %% Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-%% offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
+%% offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
 %% two fixnum bounds and an exact integer seed.
 xa_word_arg_type(Hn, Argc, Idx) ->
     case ((Argc =:= 2) andalso al_truthy(xa_word_f64load_p(Hn))) of
@@ -136,7 +130,7 @@ xa_word_arg_type(Hn, Argc, Idx) ->
             true -> "str";
             false -> 1
         end;
-        false -> case ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f64-vec-make", "vec-make"))) of
+        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
             true -> case (Idx =:= 0) of
                 true -> 1;
                 false -> 0
@@ -168,25 +162,14 @@ xa_word_rt_kind(Rtn) ->
         true -> "f64";
         false -> case (Rtn =:= "rt_b_f64_vec_make") of
             true -> "f64-vec";
-            false -> case (Rtn =:= "rt_b_vec_make") of
-                true -> "vec";
-                false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")) of
-                    true -> "string";
-                    false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) of
-                        true -> "fix";
-                        false -> nil
-                    end
+            false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")) of
+                true -> "string";
+                false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) of
+                    true -> "fix";
+                    false -> nil
                 end
             end
         end
-    end.
-
-%% AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-%% fresh boxed vector), else nil.
-xa_word_rt_kind_fact(Rtn) ->
-    case (xa_word_rt_kind(Rtn) =:= "vec") of
-        true -> ["kind", "vec"];
-        false -> nil
     end.
 
 %% Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
@@ -219,8 +202,8 @@ xa_word_rt_nogc_p(Rtn) ->
             (Rtn =:= "rt_w1d_strbuf_writable")
     end.
 
-%% Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-%% all of fixed arity two (backend ABI descriptors).
+%% Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
+%% fixed arity two (backend ABI descriptors).
 xa_word_rt_arity2_p(Rtn) ->
     case xa_word_rt_fix_p(Rtn) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -234,7 +217,7 @@ xa_word_rt_arity2_p(Rtn) ->
                             case xa_word_rt_f64_p(Rtn) of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    ((Rtn =:= "rt_b_f64_vec_make") orelse (Rtn =:= "rt_b_vec_make"))
+                                    (Rtn =:= "rt_b_f64_vec_make")
                             end
                     end
             end

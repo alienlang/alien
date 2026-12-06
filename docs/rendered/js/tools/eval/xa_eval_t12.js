@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 101 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 83 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -494,30 +494,13 @@ function xaeT12RefineOf(texpr, smap, tpset) {
   }
 }
 
-/**
- * Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, `result`,
- * or a nullable `(? T)` wrapper (enforced whenever the value is non-nil).
- */
+/** Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`. */
 function xaeT12PredsFor(texpr, smap, tpset, to_2) {
-  if ((pairp(texpr) &&
-    symbolp(head(texpr)) &&
-    (!(head(texpr) === null)) &&
-    al_equal(stringDowncase(al_str(head(texpr))), "?") &&
-    pairp(tail(texpr)) &&
-    (tail(tail(texpr)) === null))) {
-    const inner = xaeT12PredsFor(head(tail(texpr)), smap, tpset, to_2);
-    if ((inner === null)) {
-      return null;
-    } else {
-      return [[sym("if"), [sym("null"), to_2], true, xaeT12Conj(inner)]];
-    }
+  const r = xaeT12RefineOf(texpr, smap, tpset);
+  if ((r === null)) {
+    return null;
   } else {
-    const r = xaeT12RefineOf(texpr, smap, tpset);
-    if ((r === null)) {
-      return null;
-    } else {
-      return xaeT12SubstPreds(tail(r), head(r), to_2, null);
-    }
+    return xaeT12SubstPreds(tail(r), head(r), to_2, null);
   }
 }
 
@@ -532,96 +515,16 @@ function xaeT12Conj(ps) {
   }
 }
 
-/** Collects refinement predicates for every slot of a multi-value `(values T0 T1 ...)` return annotation. */
-/** @param {bigint} idx */
-function xaeT12ValuesRetPreds(slots, idx, smap, tpset, acc) {
-  if ((!pairp(slots))) {
-    return reverse(acc);
-  } else {
-    const rsym = ((idx === 0n) ? sym("result") : stringToSymbol(("__xa_cr" + al_str(idx))));
-    const ps = xaeT12PredsFor(head(slots), smap, tpset, rsym);
-    return xaeT12ValuesRetPreds(tail(slots), al_wrap((idx + 1n)), smap, tpset, xaeRevAppend(ps, acc));
-  }
-}
-
 /**
- * Splits a refinement return annotation (`-> Port`, `-> (? Port)`, `-> (values Port ...)`, or inline) into its
- * base type and the conjunction of its predicates over `result` / `__xa_cr<k>`; nil when unrefined.
+ * Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
+ * conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
  */
 function xaeT12RetRefine(rawret, smap, tpset) {
-  if ((pairp(rawret) &&
-    symbolp(head(rawret)) &&
-    (!(head(rawret) === null)) &&
-    al_equal(stringDowncase(al_str(head(rawret))), "values") &&
-    pairp(tail(rawret)))) {
-    const vps = xaeT12ValuesRetPreds(tail(rawret), 0n, smap, tpset, null);
-    if ((vps === null)) {
-      return null;
-    } else {
-      return cons(rawret, xaeT12Conj(vps));
-    }
+  const ps = xaeT12PredsFor(rawret, smap, tpset, sym("result"));
+  if ((ps === null)) {
+    return null;
   } else {
-    const ps = xaeT12PredsFor(rawret, smap, tpset, sym("result"));
-    if ((ps === null)) {
-      return null;
-    } else {
-      return cons((al_truthy(xaeT12RefineP(rawret, smap, tpset)) ? head(rawret) : rawret), xaeT12Conj(ps));
-    }
-  }
-}
-
-/** Enforces a typed `let` / `let*` / `bind` binder's refinement predicate under `--check-contracts`. */
-/** @param {XaeLenv} lenv @param {string} who @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeT12CheckTypedBinder(lhs, lenv, genv, who) {
-  if ((al_truthy(xaeGenvCtr(genv)) &&
-    pairp(lhs) &&
-    symbolp(head(lhs)) &&
-    (!(head(lhs) === null)) &&
-    pairp(tail(lhs)) &&
-    (tail(tail(lhs)) === null))) {
-    const smap = xaeGenvStructs(genv);
-    const tsent = xaeLenvFind(sym("__xa_tscope"), lenv);
-    const tpset = ((tsent === null) ? new Map() : head(tail(tsent)));
-    const ps = xaeT12PredsFor(head(tail(lhs)), smap, tpset, head(lhs));
-    if ((ps === null)) {
-      return [true, genv];
-    } else {
-      return xaeCheckContractList(ps, lenv, genv, who, who);
-    }
-  } else {
-    return [true, genv];
-  }
-}
-
-/** Enforces every refined typed binder of a `bind` / `mv-let` binder list under `--check-contracts`. */
-/** @param {XaeLenv} lenv @param {string} who @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeT12CheckBindList(rawVars, lenv, genv, who) {
-  if (((!al_truthy(xaeGenvCtr(genv))) || (!pairp(rawVars)))) {
-    return [true, genv];
-  } else {
-    const [_ok, ng] = xaeT12CheckTypedBinder(head(rawVars), lenv, genv, who);
-    return xaeT12CheckBindList(tail(rawVars), lenv, ng, who);
-  }
-}
-
-/** Binds single or multi-value return slots (`result`, `__xa_cr1`, ...) into `call-lenv` for `ensures` checking. */
-/** @param {XaeLenv} callLenv @returns {XaeLenv} */
-function xaeT12BindEnsResults(res, callLenv) {
-  if (al_truthy(xaeMvp(res))) {
-    return xaeT12BindEnsSlots(tail(res), 0n, callLenv);
-  } else {
-    return cons(cons(sym("result"), xaeSingle(res)), callLenv);
-  }
-}
-
-/** Helper binding positional multi-value slots into `env` for `ensures` evaluation. */
-/** @param {bigint} idx @param {XaeLenv} env @returns {XaeLenv} */
-function xaeT12BindEnsSlots(vals, idx, env) {
-  if ((!pairp(vals))) {
-    return env;
-  } else {
-    const rsym = ((idx === 0n) ? sym("result") : stringToSymbol(("__xa_cr" + al_str(idx))));
-    return xaeT12BindEnsSlots(tail(vals), al_wrap((idx + 1n)), cons(cons(rsym, head(vals)), env));
+    return cons((al_truthy(xaeT12RefineP(rawret, smap, tpset)) ? head(rawret) : rawret), xaeT12Conj(ps));
   }
 }
 
@@ -706,10 +609,7 @@ function xaeT12SingletonMembers(ms, acc) {
   }
 }
 
-/**
- * Static type of one annotation for the T12 audits: a declared closed singleton union (`syms`), a nullable
- * wrapper (`opt`), a container element (`cont`/`pair`), a declared struct/ADT (`nom`), or nil.
- */
+/** Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil. */
 function xaeT12StaticTy(texpr, smap, tpset, noms) {
   const et = xaeExpandType(texpr, smap, tpset, new Map(), new Map());
   if (al_truthy(xaeT12QuoteTypeP(et))) {
@@ -719,47 +619,20 @@ function xaeT12StaticTy(texpr, smap, tpset, noms) {
     } else {
       return cons(sym("syms"), [nm]);
     }
-  } else if ((pairp(et) && symbolp(head(et)) && (!(head(et) === null)))) {
-    const hd = stringDowncase(al_str(head(et)));
-    if (al_equal(hd, "or")) {
-      const ms = xaeT12SingletonMembers(tail(et), null);
-      if ((ms === null)) {
-        const nm = xaeT12UnionNom(tail(et), noms);
-        if ((nm === null)) {
-          return null;
-        } else {
-          return cons(sym("nom"), nm);
-        }
-      } else {
-        return cons(sym("syms"), ms);
-      }
-    } else if ((al_equal(hd, "?") && pairp(tail(et)) && (tail(tail(et)) === null))) {
-      const in_ = xaeT12StaticTy(head(tail(et)), smap, tpset, noms);
-      if ((in_ === null)) {
+  } else if ((pairp(et) &&
+    symbolp(head(et)) &&
+    (!(head(et) === null)) &&
+    al_equal(stringDowncase(al_str(head(et))), "or"))) {
+    const ms = xaeT12SingletonMembers(tail(et), null);
+    if ((ms === null)) {
+      const nm = xaeT12UnionNom(tail(et), noms);
+      if ((nm === null)) {
         return null;
       } else {
-        return cons(sym("opt"), in_);
-      }
-    } else if (((al_equal(hd, "list") || al_equal(hd, "vec") || al_equal(hd, "pvec")) && pairp(tail(et)))) {
-      const el = xaeT12StaticTy(head(tail(et)), smap, tpset, noms);
-      if ((el === null)) {
-        return null;
-      } else {
-        return cons(sym("cont"), el);
-      }
-    } else if ((al_equal(hd, "pair") &&
-      pairp(tail(et)) &&
-      pairp(tail(tail(et))) &&
-      (tail(tail(tail(et))) === null))) {
-      const a = xaeT12StaticTy(head(tail(et)), smap, tpset, noms);
-      const b = xaeT12StaticTy(nth(2n, et), smap, tpset, noms);
-      if (((a === null) && (b === null))) {
-        return null;
-      } else {
-        return cons(sym("pair"), cons(a, b));
+        return cons(sym("nom"), nm);
       }
     } else {
-      return null;
+      return cons(sym("syms"), ms);
     }
   } else if ((symbolp(et) && (!(et === null)) && noms.has(stringDowncase(al_str(et))))) {
     return cons(sym("nom"), stringDowncase(al_str(et)));
@@ -856,13 +729,12 @@ function xaeT12KeyNames(keys, acc) {
 
 /**
  * Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
- * absorbs the remaining members. Declared 2+ member unions (`inf` = nil) keep reachability under a catch-all,
- * while narrowed/inferred unions (`inf` = t) and lone singletons get the open scan.
+ * absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+ * (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
  */
-/** @param {boolean} inf */
-function xaeT12ChkCaseArms(mems, cls, inf) {
+function xaeT12ChkCaseArms(mems, cls) {
   const [keys, dflt] = xaeT12CaseKeys(cls, null, null);
-  xaeT12ChkCaseKeys(keys, mems, new Map(), (al_truthy(dflt) ? (al_truthy(inf) ? inf : al_bool((!pairp(tail(mems))))) : null));
+  xaeT12ChkCaseKeys(keys, mems, new Map(), (al_truthy(dflt) ? al_bool((!pairp(tail(mems)))) : null));
   if (al_truthy(dflt)) {
     return true;
   } else {
@@ -884,273 +756,11 @@ function xaeT12EnvTy(x, env) {
   }
 }
 
-/** Drops one member name from a closed singleton member list. */
-/** @param {string} nm */
-function xaeT12DropMem(nm, mems, acc) {
-  if ((!pairp(mems))) {
-    return reverse(acc);
-  } else if (al_equal(head(mems), nm)) {
-    return xaeT12DropMem(nm, tail(mems), acc);
-  } else {
-    return xaeT12DropMem(nm, tail(mems), cons(head(mems), acc));
-  }
-}
-
-/** Extracts `(var-key . sym-name)` from an `(eq x 's)` / `(equal 's x)` test, else nil. */
-function xaeT12EqPair(args) {
-  if ((!(pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null)))) {
-    return null;
-  } else {
-    const a = head(args);
-    const b = head(tail(args));
-    const an = (al_truthy(xaeT12QuoteTypeP(a)) ? xaeT12SingletonName(a) : null);
-    const bn = (al_truthy(xaeT12QuoteTypeP(b)) ? xaeT12SingletonName(b) : null);
-    if (((an === null) && (!(bn === null)) && symbolp(a) && (!(a === null)))) {
-      return cons(stringDowncase(al_str(a)), bn);
-    } else if (((bn === null) && (!(an === null)) && symbolp(b) && (!(b === null)))) {
-      return cons(stringDowncase(al_str(b)), an);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Narrows a closed singleton union (or optional wrapper around one) under an equality test and branch polarity. */
-/** @param {string} nm @param {boolean} pol */
-function xaeT12NarrowSymTy(ty, nm, pol) {
-  if ((!pairp(ty))) {
-    return ty;
-  } else if (al_eq(head(ty), sym("opt"))) {
-    const in_ = xaeT12NarrowSymTy(tail(ty), nm, pol);
-    if (al_truthy(pol)) {
-      return in_;
-    } else if ((in_ === null)) {
-      return null;
-    } else {
-      return cons(sym("opt"), in_);
-    }
-  } else if ((al_eq(head(ty), sym("syms")) || al_eq(head(ty), sym("syms-inf")))) {
-    const ms = tail(ty);
-    if (al_truthy(pol)) {
-      if (al_truthy(xaeT12MemP(nm, ms))) {
-        return cons(sym("syms-inf"), [nm]);
-      } else {
-        return ty;
-      }
-    } else {
-      const rest = xaeT12DropMem(nm, ms, null);
-      if ((rest === null)) {
-        return ty;
-      } else {
-        return cons(sym("syms-inf"), rest);
-      }
-    }
-  } else {
-    return ty;
-  }
-}
-
-/** Applies flow-sensitive narrowing for unshadowed `if` / `cond` / `and` / `or` / `not` / `null` / `eq` / `equal` to `env`. */
-/** @param {boolean} pol */
-function xaeT12NarrowEnv(condE, pol, env) {
-  if ((symbolp(condE) && (!(condE === null)))) {
-    const k = stringDowncase(al_str(condE));
-    const ty = env.get(k);
-    if ((al_truthy(pol) && pairp(ty) && al_eq(head(ty), sym("opt")))) {
-      return mapPut(env, k, tail(ty));
-    } else {
-      return env;
-    }
-  } else if ((!(pairp(condE) && symbolp(head(condE)) && (!(head(condE) === null))))) {
-    return env;
-  } else {
-    const hn = stringDowncase(al_str(head(condE)));
-    const args = tail(condE);
-    if (env.has(hn)) {
-      return env;
-    } else if ((al_equal(hn, "not") && pairp(args) && (tail(tail(condE)) === null))) {
-      return xaeT12NarrowEnv(head(args), al_bool((!al_truthy(pol))), env);
-    } else if ((al_equal(hn, "and") && al_truthy(pol))) {
-      return xaeT12NarrowList(args, true, env);
-    } else if ((al_equal(hn, "or") && (!al_truthy(pol)))) {
-      return xaeT12NarrowList(args, null, env);
-    } else if ((al_equal(hn, "null") &&
-      pairp(args) &&
-      (tail(args) === null) &&
-      symbolp(head(args)) &&
-      (!(head(args) === null)))) {
-      const k = stringDowncase(al_str(head(args)));
-      const ty = env.get(k);
-      if (((!al_truthy(pol)) && pairp(ty) && al_eq(head(ty), sym("opt")))) {
-        return mapPut(env, k, tail(ty));
-      } else {
-        return env;
-      }
-    } else if ((al_equal(hn, "eq") || al_equal(hn, "equal"))) {
-      const pr = xaeT12EqPair(args);
-      if ((pr === null)) {
-        return env;
-      } else {
-        const ty = env.get(head(pr));
-        if ((ty === null)) {
-          return env;
-        } else {
-          return mapPut(env, head(pr), xaeT12NarrowSymTy(ty, tail(pr), pol));
-        }
-      }
-    } else {
-      return env;
-    }
-  }
-}
-
-/** Folds `xae-t12-narrow-env` across a conjunction or negated disjunction of tests. */
-/** @param {boolean} pol */
-function xaeT12NarrowList(cs, pol, env) {
-  if ((!pairp(cs))) {
-    return env;
-  } else {
-    return xaeT12NarrowList(tail(cs), pol, xaeT12NarrowEnv(head(cs), pol, env));
-  }
-}
-
-/** Finds the parameter index whose raw type equals generic type parameter `tp`, or -1. */
-/** @param {string} tp @param {bigint} idx @returns {bigint} */
-function xaeT12FindTparamIdx(ptys, tp, idx) {
-  if ((!pairp(ptys))) {
-    return -1n;
-  } else if ((symbolp(head(ptys)) &&
-    (!(head(ptys) === null)) &&
-    al_equal(stringDowncase(al_str(head(ptys))), tp))) {
-    return idx;
-  } else {
-    return xaeT12FindTparamIdx(tail(ptys), tp, al_wrap((idx + 1n)));
-  }
-}
-
-/**
- * Resolves the audited static type of a scrutinee expression: a local variable, unshadowed container read,
- * or unshadowed annotated/generic call.
- */
-function xaeT12ExprTy(e, env, fsigs, smap, noms) {
-  if ((symbolp(e) && (!(e === null)))) {
-    return env.get(stringDowncase(al_str(e)));
-  } else if ((!(pairp(e) && symbolp(head(e)) && (!(head(e) === null))))) {
-    return null;
-  } else {
-    const hn = stringDowncase(al_str(head(e)));
-    const args = tail(e);
-    if (env.has(hn)) {
-      return null;
-    } else if ((al_equal(hn, "car") && pairp(args) && (tail(args) === null))) {
-      const ct = xaeT12ExprTy(head(args), env, fsigs, smap, noms);
-      if ((pairp(ct) && al_eq(head(ct), sym("cont")))) {
-        return tail(ct);
-      } else if ((pairp(ct) && al_eq(head(ct), sym("pair")))) {
-        return head(tail(ct));
-      } else {
-        return null;
-      }
-    } else if ((al_equal(hn, "cdr") && pairp(args) && (tail(args) === null))) {
-      const ct = xaeT12ExprTy(head(args), env, fsigs, smap, noms);
-      if ((pairp(ct) && al_eq(head(ct), sym("pair")))) {
-        return tail(tail(ct));
-      } else {
-        return null;
-      }
-    } else if (((al_equal(hn, "vec-ref") || al_equal(hn, "pvec-ref") || al_equal(hn, "at")) && pairp(args))) {
-      const ct = xaeT12ExprTy(head(args), env, fsigs, smap, noms);
-      if ((pairp(ct) && al_eq(head(ct), sym("cont")))) {
-        return tail(ct);
-      } else {
-        return null;
-      }
-    } else if ((al_equal(hn, "nth") && pairp(args) && pairp(tail(args)))) {
-      const ct = xaeT12ExprTy(head(tail(args)), env, fsigs, smap, noms);
-      if ((pairp(ct) && al_eq(head(ct), sym("cont")))) {
-        return tail(ct);
-      } else {
-        return null;
-      }
-    } else if (fsigs.has(hn)) {
-      const sig = fsigs.get(hn);
-      const tpset = al_at(sig, 0n);
-      const ptys = al_at(sig, 1n);
-      const rty = al_at(sig, 2n);
-      if ((rty === null)) {
-        return null;
-      } else if ((symbolp(rty) && tpset.has(stringDowncase(al_str(rty))))) {
-        const ix = xaeT12FindTparamIdx(ptys, stringDowncase(al_str(rty)), 0n);
-        if (((ix >= 0n) && (ix < xaeProperListLenLoop(args, 0n)))) {
-          return xaeT12ExprTy(nth(ix, args), env, fsigs, smap, noms);
-        } else {
-          return null;
-        }
-      } else {
-        return xaeT12StaticTy(rty, smap, tpset, noms);
-      }
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Collects raw parameter/return types of top-level function definitions for call-return auditing. */
-function xaeT12CollectFsigs(forms, acc) {
-  if ((!pairp(forms))) {
-    return acc;
-  } else {
-    const f = head(forms);
-    if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null))))) {
-      return xaeT12CollectFsigs(tail(forms), acc);
-    } else {
-      const hn = stringDowncase(al_str(head(f)));
-      if (((al_equal(hn, "progn") || al_equal(hn, "module")) && al_truthy(xaeProperListP(f)))) {
-        return xaeT12CollectFsigs(tail(forms), xaeT12CollectFsigs(tail(f), acc));
-      } else if ((al_equal(hn, "__xa_mod_top") && (xaeProperListLenLoop(f, 0n) >= 3n))) {
-        return xaeT12CollectFsigs(tail(forms), xaeT12CollectFsigs([nth(2n, f)], acc));
-      } else if (((al_equal(hn, "def") ||
-          al_equal(hn, "def-") ||
-          al_equal(hn, "defun") ||
-          al_equal(hn, "defun-local")) &&
-        pairp(tail(f)) &&
-        pairp(tail(tail(f))))) {
-        const hinfo = xaeParseFnHdr(head(tail(f)));
-        const fnm = stringDowncase(al_str(al_at(hinfo, 0n)));
-        const tpset = al_at(hinfo, 2n);
-        const ptys = xaeT12RawParamTys(nth(2n, f), null);
-        const rest = tail(tail(tail(f)));
-        const rty = (
-          (pairp(rest) &&
-            symbolp(head(rest)) &&
-            al_equal(stringDowncase(al_str(head(rest))), "->") &&
-            pairp(tail(rest)))
-            ? head(tail(rest))
-            : null
-        );
-        return xaeT12CollectFsigs(tail(forms), mapPut(acc, fnm, [tpset, ptys, rty]));
-      } else {
-        return xaeT12CollectFsigs(tail(forms), acc);
-      }
-    }
-  }
-}
-
-/** Extracts raw parameter type expressions (nil for untyped params) in positional order. */
-function xaeT12RawParamTys(ps, acc) {
-  if ((!pairp(ps))) {
-    return reverse(acc);
-  } else {
-    const p = head(ps);
-    return xaeT12RawParamTys(tail(ps), cons(((pairp(p) && pairp(tail(p))) ? head(tail(p)) : null), acc));
-  }
-}
-
 /** Walks a list of expressions for the T12 static audits. */
-function xaeT12WalkList(xs, env, noms, smap, fsigs) {
+function xaeT12WalkList(xs, env, noms, smap) {
   if (pairp(xs)) {
-    xaeT12Walk(head(xs), env, noms, smap, fsigs);
-    return xaeT12WalkList(tail(xs), env, noms, smap, fsigs);
+    xaeT12Walk(head(xs), env, noms, smap);
+    return xaeT12WalkList(tail(xs), env, noms, smap);
   } else {
     return true;
   }
@@ -1177,63 +787,46 @@ function xaeT12BindParams(ps, env, noms, smap, tpset) {
 }
 
 /** Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters. */
-function xaeT12WalkDef(args, env, noms, smap, fsigs) {
+function xaeT12WalkDef(args, env, noms, smap) {
   if (((!pairp(args)) || (!pairp(tail(args))))) {
     return true;
   } else {
     const hinfo = xaeParseFnHdr(head(args));
     const tpset = al_at(hinfo, 2n);
-    return xaeT12WalkList(tail(tail(args)), xaeT12BindParams(head(tail(args)), env, noms, smap, tpset), noms, smap, fsigs);
+    return xaeT12WalkList(tail(tail(args)), xaeT12BindParams(head(tail(args)), env, noms, smap, tpset), noms, smap);
   }
 }
 
 /** Audits a `lambda` body under a scope extended with its own binders. */
-function xaeT12WalkLambda(args, env, noms, smap, fsigs) {
+function xaeT12WalkLambda(args, env, noms, smap) {
   if ((!pairp(args))) {
     return true;
   } else {
-    return xaeT12WalkList(tail(args), xaeT12BindParams(head(args), env, noms, smap, new Map()), noms, smap, fsigs);
+    return xaeT12WalkList(tail(args), xaeT12BindParams(head(args), env, noms, smap, new Map()), noms, smap);
   }
 }
 
-/** Audits `let` / `let*` / `par-let`: sequential scope for `let*`, parallel scope for `let`/`par-let`. */
-function xaeT12WalkLet(hn, args, env, noms, smap, fsigs) {
+/** Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one. */
+function xaeT12WalkLet(args, env, noms, smap) {
   if ((!pairp(args))) {
     return true;
-  } else if (al_equal(hn, "let*")) {
-    return xaeT12WalkLetstarBnds(head(args), tail(args), env, noms, smap, fsigs);
   } else {
-    xaeT12WalkBndInits(head(args), env, noms, smap, fsigs);
-    return xaeT12WalkList(tail(args), xaeT12BindBnds(head(args), env, noms, smap), noms, smap, fsigs);
-  }
-}
-
-/** Walks `let*` bindings sequentially so each binding's static type is visible to later initializers. */
-function xaeT12WalkLetstarBnds(bnds, body, env, noms, smap, fsigs) {
-  if ((!pairp(bnds))) {
-    return xaeT12WalkList(body, env, noms, smap, fsigs);
-  } else {
-    const b = head(bnds);
-    if (pairp(b)) {
-      xaeT12WalkList(tail(b), env, noms, smap, fsigs);
-    } else {
-      true;
-    }
-    return xaeT12WalkLetstarBnds(tail(bnds), body, (pairp(b) ? xaeT12BindOne(head(b), env, noms, smap, new Map()) : env), noms, smap, fsigs);
+    xaeT12WalkBndInits(head(args), env, noms, smap);
+    return xaeT12WalkList(tail(args), xaeT12BindBnds(head(args), env, noms, smap), noms, smap);
   }
 }
 
 /** Walks the initializer expressions of a binding list. */
-function xaeT12WalkBndInits(bnds, env, noms, smap, fsigs) {
+function xaeT12WalkBndInits(bnds, env, noms, smap) {
   if ((!pairp(bnds))) {
     return true;
   } else {
     if (pairp(head(bnds))) {
-      xaeT12WalkList(tail(head(bnds)), env, noms, smap, fsigs);
+      xaeT12WalkList(tail(head(bnds)), env, noms, smap);
     } else {
       true;
     }
-    return xaeT12WalkBndInits(tail(bnds), env, noms, smap, fsigs);
+    return xaeT12WalkBndInits(tail(bnds), env, noms, smap);
   }
 }
 
@@ -1247,12 +840,12 @@ function xaeT12BindBnds(bnds, env, noms, smap) {
 }
 
 /** Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one. */
-function xaeT12WalkBind(args, env, noms, smap, fsigs) {
+function xaeT12WalkBind(args, env, noms, smap) {
   if (((!pairp(args)) || (!pairp(tail(args))))) {
     return true;
   } else {
-    xaeT12Walk(head(tail(args)), env, noms, smap, fsigs);
-    return xaeT12WalkList(tail(tail(args)), xaeT12BindParams(head(args), env, noms, smap, new Map()), noms, smap, fsigs);
+    xaeT12Walk(head(tail(args)), env, noms, smap);
+    return xaeT12WalkList(tail(tail(args)), xaeT12BindParams(head(args), env, noms, smap, new Map()), noms, smap);
   }
 }
 
@@ -1261,53 +854,16 @@ function xaeT12WalkBind(args, env, noms, smap, fsigs) {
  * pattern variable can never be mistaken for an outer binding.
  */
 /** @param {boolean} clear */
-function xaeT12WalkClBodies(cls, env, noms, smap, fsigs, clear) {
+function xaeT12WalkClBodies(cls, env, noms, smap, clear) {
   if ((!pairp(cls))) {
     return true;
   } else {
     if (pairp(head(cls))) {
-      xaeT12WalkList(tail(head(cls)), (al_truthy(clear) ? new Map() : env), noms, smap, fsigs);
+      xaeT12WalkList(tail(head(cls)), (al_truthy(clear) ? new Map() : env), noms, smap);
     } else {
       true;
     }
-    return xaeT12WalkClBodies(tail(cls), env, noms, smap, fsigs, clear);
-  }
-}
-
-/** Audits `if` with flow-sensitive narrowing on the true and false branches. */
-function xaeT12WalkIf(args, env, noms, smap, fsigs) {
-  if ((!pairp(args))) {
-    return true;
-  } else {
-    const c = head(args);
-    xaeT12Walk(c, env, noms, smap, fsigs);
-    if (pairp(tail(args))) {
-      xaeT12Walk(head(tail(args)), xaeT12NarrowEnv(c, true, env), noms, smap, fsigs);
-    } else {
-      true;
-    }
-    if (pairp(tail(tail(args)))) {
-      return xaeT12Walk(nth(2n, args), xaeT12NarrowEnv(c, null, env), noms, smap, fsigs);
-    } else {
-      return true;
-    }
-  }
-}
-
-/** Audits `cond` clauses sequentially, propagating negated test narrowings to subsequent arms. */
-function xaeT12WalkCond(cls, env, noms, smap, fsigs) {
-  if ((!pairp(cls))) {
-    return true;
-  } else {
-    const cl = head(cls);
-    if ((!pairp(cl))) {
-      return xaeT12WalkCond(tail(cls), env, noms, smap, fsigs);
-    } else {
-      const test = head(cl);
-      xaeT12Walk(test, env, noms, smap, fsigs);
-      xaeT12WalkList(tail(cl), xaeT12NarrowEnv(test, true, env), noms, smap, fsigs);
-      return xaeT12WalkCond(tail(cls), xaeT12NarrowEnv(test, null, env), noms, smap, fsigs);
-    }
+    return xaeT12WalkClBodies(tail(cls), env, noms, smap, clear);
   }
 }
 
@@ -1315,20 +871,18 @@ function xaeT12WalkCond(cls, env, noms, smap, fsigs) {
  * Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
  * every arm body.
  */
-function xaeT12WalkCase(args, env, noms, smap, fsigs) {
+function xaeT12WalkCase(args, env, noms, smap) {
   if ((!pairp(args))) {
     return true;
   } else {
-    const ty = xaeT12ExprTy(head(args), env, fsigs, smap, noms);
-    xaeT12Walk(head(args), env, noms, smap, fsigs);
+    const ty = xaeT12EnvTy(head(args), env);
+    xaeT12Walk(head(args), env, noms, smap);
     if ((pairp(ty) && al_eq(head(ty), sym("syms")))) {
-      xaeT12ChkCaseArms(tail(ty), tail(args), null);
-    } else if ((pairp(ty) && al_eq(head(ty), sym("syms-inf")))) {
-      xaeT12ChkCaseArms(tail(ty), tail(args), true);
+      xaeT12ChkCaseArms(tail(ty), tail(args));
     } else {
       true;
     }
-    return xaeT12WalkClBodies(tail(args), env, noms, smap, fsigs, null);
+    return xaeT12WalkClBodies(tail(args), env, noms, smap, null);
   }
 }
 
@@ -1338,36 +892,25 @@ function xaeT12WalkCase(args, env, noms, smap, fsigs) {
  * a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
  * `alien-verify` and `alien-lean`.
  */
-function xaeT12WalkStore(op, args, env, noms, smap, fsigs) {
+function xaeT12WalkStore(op, args, env, noms, smap) {
   const ty = (pairp(args) ? xaeT12EnvTy(head(args), env) : null);
   if ((pairp(ty) && al_eq(head(ty), sym("nom")))) {
     xaeRaise(("Type error: " + (op + (" on a value of struct or ADT type " + (tail(ty) + " is not allowed (it would bypass that type's declared field invariants)")))));
   } else {
     true;
   }
-  return xaeT12WalkList(args, env, noms, smap, fsigs);
-}
-
-/** Audits short-circuit `and` / `or` operands sequentially, propagating truthy or falsy narrowings forward. */
-/** @param {boolean} pol */
-function xaeT12WalkSc(args, pol, env, noms, smap, fsigs) {
-  if ((!pairp(args))) {
-    return true;
-  } else {
-    xaeT12Walk(head(args), env, noms, smap, fsigs);
-    return xaeT12WalkSc(tail(args), pol, xaeT12NarrowEnv(head(args), pol, env), noms, smap, fsigs);
-  }
+  return xaeT12WalkList(args, env, noms, smap);
 }
 
 /**
  * Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
  * closed singleton union or a declared struct/ADT.
  */
-function xaeT12Walk(e, env, noms, smap, fsigs) {
+function xaeT12Walk(e, env, noms, smap) {
   if ((!pairp(e))) {
     return true;
   } else if ((!(symbolp(head(e)) && (!(head(e) === null))))) {
-    return xaeT12WalkList(e, env, noms, smap, fsigs);
+    return xaeT12WalkList(e, env, noms, smap);
   } else {
     const hn = stringDowncase(al_str(head(e)));
     const args = tail(e);
@@ -1377,36 +920,28 @@ function xaeT12Walk(e, env, noms, smap, fsigs) {
       al_equal(hn, "def-") ||
       al_equal(hn, "defun") ||
       al_equal(hn, "defun-local"))) {
-      return xaeT12WalkDef(args, env, noms, smap, fsigs);
+      return xaeT12WalkDef(args, env, noms, smap);
     } else if (al_equal(hn, "lambda")) {
-      return xaeT12WalkLambda(args, env, noms, smap, fsigs);
+      return xaeT12WalkLambda(args, env, noms, smap);
     } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
-      return xaeT12WalkLet(hn, args, env, noms, smap, fsigs);
+      return xaeT12WalkLet(args, env, noms, smap);
     } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
-      return xaeT12WalkBind(args, env, noms, smap, fsigs);
-    } else if (al_equal(hn, "if")) {
-      return xaeT12WalkIf(args, env, noms, smap, fsigs);
-    } else if (al_equal(hn, "cond")) {
-      return xaeT12WalkCond(args, env, noms, smap, fsigs);
-    } else if ((al_equal(hn, "and") && (!env.has("and")))) {
-      return xaeT12WalkSc(args, true, env, noms, smap, fsigs);
-    } else if ((al_equal(hn, "or") && (!env.has("or")))) {
-      return xaeT12WalkSc(args, null, env, noms, smap, fsigs);
+      return xaeT12WalkBind(args, env, noms, smap);
     } else if (al_equal(hn, "case")) {
-      return xaeT12WalkCase(args, env, noms, smap, fsigs);
+      return xaeT12WalkCase(args, env, noms, smap);
     } else if (al_equal(hn, "vec-set")) {
-      return xaeT12WalkStore("vec-set", args, env, noms, smap, fsigs);
+      return xaeT12WalkStore("vec-set", args, env, noms, smap);
     } else if (al_equal(hn, "put")) {
-      return xaeT12WalkStore("put", args, env, noms, smap, fsigs);
+      return xaeT12WalkStore("put", args, env, noms, smap);
     } else if (al_equal(hn, "match")) {
       if (pairp(args)) {
-        xaeT12Walk(head(args), env, noms, smap, fsigs);
+        xaeT12Walk(head(args), env, noms, smap);
       } else {
         true;
       }
-      return xaeT12WalkClBodies(tail(args), env, noms, smap, fsigs, true);
+      return xaeT12WalkClBodies(tail(args), env, noms, smap, true);
     } else if (al_equal(hn, "recv-match")) {
-      return xaeT12WalkClBodies(args, env, noms, smap, fsigs, true);
+      return xaeT12WalkClBodies(args, env, noms, smap, true);
     } else if ((al_equal(hn, "struct") ||
       al_equal(hn, "defstruct") ||
       al_equal(hn, "data") ||
@@ -1417,7 +952,7 @@ function xaeT12Walk(e, env, noms, smap, fsigs) {
       al_equal(hn, "defmacro"))) {
       return true;
     } else {
-      return xaeT12WalkList(args, env, noms, smap, fsigs);
+      return xaeT12WalkList(args, env, noms, smap);
     }
   }
 }
@@ -1794,6 +1329,6 @@ function xaeT12ChkAliases(forms, smap, rtab) {
  */
 function xaeT12StaticProgram(forms, smap) {
   xaeT12ChkAliases(forms, smap, xaeT12CollectRefAliases(forms, smap, new Map()));
-  return xaeT12WalkList(forms, new Map(), xaeT12CollectNoms(forms, new Map(), smap), smap, xaeT12CollectFsigs(forms, new Map()));
+  return xaeT12WalkList(forms, new Map(), xaeT12CollectNoms(forms, new Map(), smap), smap);
 }
 

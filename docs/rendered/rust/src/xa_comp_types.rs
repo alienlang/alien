@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -151,8 +151,8 @@ pub fn xa_typ_f64_test_vars(stk: Val, env: Val, funs: Val, mset: Val, acc: Val) 
             let args = tail(test);
             if ((al_truthy(&(truth)) && (hn == "and")) || (truth.is_none() && (hn == "or"))) {
                 xa_typ_f64_test_vars(xa_typ_f64_push_tests(args, truth, rem), env, funs, mset, acc)
-            } else if (!(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth)).is_none()) {
-                xa_typ_f64_test_vars(rem, env, funs, mset, cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth), acc))
+            } else if (al_truthy(&(truth)) && (!(xa_sym_mono_eq_fact(hn, args, env, funs, mset)).is_none())) {
+                xa_typ_f64_test_vars(rem, env, funs, mset, cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset), acc))
             } else if (pairp(args) && tail(args).is_none()) {
                 let name = xa_bi_name(hn);
                 let isnot = (name == "not");
@@ -187,8 +187,12 @@ pub fn xa_typ_f64_test_vars(stk: Val, env: Val, funs: Val, mset: Val, acc: Val) 
 /// A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 /// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 pub fn xa_typ_pred_refine_one(tp: Val, tgt: Val) -> Val {
-    if (al_truthy(&(xa_sym_lit_p(tgt))) || (pairp(tgt) && al_eq(head(tgt), sym("sym-not")))) {
-        xa_sym_mono_refine(tp, tgt)
+    if al_truthy(&(xa_sym_lit_p(tgt))) {
+        if (tp.is_none() || (tp == 0) || (tp == "sym") || (tp == "__err__")) {
+            tgt
+        } else {
+            tp
+        }
     } else if (tgt == "f64") {
         if ((tp == 1) ||
             (stringp(tp) &&
@@ -1739,7 +1743,7 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                         0
                     }
                 } else {
-                    xa_word_arg_type(hn, argc, idx)
+                    0
                 }
             }
             97 => {
@@ -2472,9 +2476,8 @@ pub fn xa_gtyp_or_add_list(ms: Val, acc: Val) -> Val {
     }
 }
 
-/// Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
-/// or their nullable `("?" ...)` wrapper.
-pub fn xa_gtyp_mk_or_fin_k(rs: Val, optp: Val, inf: Val) -> Val {
+/// Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+pub fn xa_gtyp_mk_or_fin(rs: Val, optp: Val) -> Val {
     if rs.is_none() {
         if al_truthy(&(optp)) {
             "nil"
@@ -2488,7 +2491,7 @@ pub fn xa_gtyp_mk_or_fin_k(rs: Val, optp: Val, inf: Val) -> Val {
             head(rs)
         }
     } else {
-        let u = (if al_truthy(&(inf)) { vec!["or", rs, sym("inf")] } else { vec!["or", rs] });
+        let u = vec!["or", rs];
         if al_truthy(&(optp)) {
             xa_gtyp_mk_opt(u)
         } else {
@@ -2497,20 +2500,15 @@ pub fn xa_gtyp_mk_or_fin_k(rs: Val, optp: Val, inf: Val) -> Val {
     }
 }
 
-/// Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
-pub fn xa_gtyp_mk_or_fin(rs: Val, optp: Val) -> Val {
-    xa_gtyp_mk_or_fin_k(rs, optp, None)
-}
-
 /// Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
 /// runs for union subtyping.
 pub fn xa_gtyp_or_lim() -> Val {
     32
 }
 
-/// Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
-/// `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
-pub fn xa_gtyp_mk_or_k(ms: Val, inf: Val) -> Val {
+/// Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+/// `"nil"` members hoisted into a surrounding `("?" ...)`.
+pub fn xa_gtyp_mk_or(ms: Val) -> Val {
     let acc = xa_gtyp_or_add_list(ms, cons(None, None));
     if al_eq(acc, sym("any")) {
         None
@@ -2519,15 +2517,9 @@ pub fn xa_gtyp_mk_or_k(ms: Val, inf: Val) -> Val {
         if (xa_list_len(rs) > xa_gtyp_or_lim()) {
             panic!("{}", "Type error: closed union exceeds the member type budget");
         } else {
-            xa_gtyp_mk_or_fin_k(rs, tail(acc), inf)
+            xa_gtyp_mk_or_fin(rs, tail(acc))
         }
     }
-}
-
-/// Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
-/// `"nil"` members hoisted into a surrounding `("?" ...)`.
-pub fn xa_gtyp_mk_or(ms: Val) -> Val {
-    xa_gtyp_mk_or_k(ms, None)
 }
 
 /// Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
@@ -3281,7 +3273,7 @@ pub fn xa_gtyp_resolve_ev(tp: Val, subst: Val, kstk: Val, n: Val) -> Val {
         xa_gtyp_resolve_ev(head(ts), subst, cons(vec![5, None, tail(ts), expl], kstk), (n + 1))
     } else if al_truthy(&(xa_gtyp_or_p(d))) {
         let ms = nth(1, d);
-        xa_gtyp_resolve_ev(head(ms), subst, cons(vec![9, None, tail(ms), xa_nth_safe(2, d)], kstk), (n + 1))
+        xa_gtyp_resolve_ev(head(ms), subst, cons(vec![9, None, tail(ms)], kstk), (n + 1))
     } else if (pairp(d) && (head(d) == "?")) {
         xa_gtyp_resolve_ev(nth(1, d), subst, cons(vec![6, xa_nth_safe(2, d)], kstk), (n + 1))
     } else if (pairp(d) && (head(d) == "fn")) {
@@ -3366,11 +3358,10 @@ pub fn xa_gtyp_resolve_cont(val: Val, subst: Val, kstk: Val, n: Val) -> Val {
         } else if (kind == 9) {
             let ndone = cons(val, nth(1, fr));
             let todo = nth(2, fr);
-            let inf = nth(3, fr);
             if todo.is_none() {
-                xa_gtyp_resolve_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), subst, rem, n)
+                xa_gtyp_resolve_cont(xa_gtyp_mk_or(reverse(ndone)), subst, rem, n)
             } else {
-                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![9, ndone, tail(todo), inf], rem), n)
+                xa_gtyp_resolve_ev(head(todo), subst, cons(vec![9, ndone, tail(todo)], rem), n)
             }
         } else if (kind == 10) {
             xa_gtyp_resolve_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n)

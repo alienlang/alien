@@ -295,23 +295,10 @@
         (cat (u16-be-bytes code) (if (fx<= (len r) 123) r (sub r 0 (utf8-cut-loop r 123)))))
       ""))
 
-  ;; Clamp a control frame payload to what a peer accepts: a close payload drops a lone status byte (RFC 6455 5.5.1
-  ;; forbids a 1-byte body) and keeps its 2-byte status while cutting the reason at a UTF-8 boundary within 125 bytes;
-  ;; other control payloads are cut at 125 bytes.
-  (def- control-payload ((op i64) (payload str)) -> str
-    (let ((n (len payload)))
-      (cond
-        ((and (fx= op (WS-OP-CLOSE)) (fx= n 1)) "")
-        ((fx<= n 125) payload)
-        ((fx= op (WS-OP-CLOSE))
-         (let ((r (sub payload 2 n))) (cat (sub payload 0 2) (sub r 0 (utf8-cut-loop r 123)))))
-        (t (sub payload 0 125)))))
-
-  ;; Encode an unmasked server-to-client RFC 6455 frame supporting 7-bit, 16-bit, and 64-bit lengths (control payloads
-  ;; clamped by control-payload, so the frame is never one this module's own decoder rejects for its length).
+  ;; Encode an unmasked server-to-client RFC 6455 frame supporting 7-bit, 16-bit, and 64-bit lengths (control payloads capped at 125 bytes).
   (def ws-encode-frame ((fin bool) (opcode i64) (payload str)) -> str
     (let* ((op (fxand opcode 15))
-           (eff-payload (if (fx>= op 8) (control-payload op payload) payload))
+           (eff-payload (if (and (fx>= op 8) (fx> (len payload) 125)) (sub payload 0 125) payload))
            (b0 (fxor (if fin 128 0) op))
            (plen (len eff-payload))
            (len-hdr (cond
