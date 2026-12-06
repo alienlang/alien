@@ -292,20 +292,24 @@
                         (res/Err "coordinator busy")))
                  (_ (fd-close lock))) out)))))
 
-  ;; Synchronize the directory before relying on a newly created coordinator log.
+  ;; Synchronize the directory before relying on a newly created coordinator log. The journal is only ever replaced
+  ;; by copy-on-write, so it is opened strictly: a trailing or unreadable byte is corruption and is never truncated.
   (def- (use-journal a !e) ((dir str) (body (fn (pc/CoordState Journal) (res/Result a str) !e)))
       -> (res/Result a str) (!fs !fs-ro !try !e)
     (let ((info (sys-lstat (journal-path dir))))
       (if (and (not (null info)) (not (fx= (fxand (nth 2 info) 61440) 32768)))
         (res/Err "coordinator journal is not a regular file")
-        (let* ((cs (pc/coord-open dir))
+        (let* ((cs (pc/coord-open-strict dir))
+               (fd (pc/coordstate-log-fd cs))
                (trial (xa-try (lambda () -> (res/Result a str)
-                        (if (not (and (fx>= (pc/coordstate-log-fd cs) 0) (fx= (fd-fdatasync (pc/coordstate-log-fd cs)) 0)
-                                      (fx= (fd-fsync-dir dir) 0) (fx= (fd-fsync-dir (sh/dirname dir)) 0)))
-                          (res/Err "cannot open durable coordinator log")
-                          (match (verify-journal cs)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok j) (funcall body cs j)))))))
+                        (cond
+                          ((fx< fd 0) (res/Err "corrupt, incomplete or unopenable coordinator log; refusing to append"))
+                          ((not (and (fx= (fd-fdatasync fd) 0) (fx= (fd-fsync-dir dir) 0)
+                                     (fx= (fd-fsync-dir (sh/dirname dir)) 0)))
+                           (res/Err "cannot open durable coordinator log"))
+                          (t (match (verify-journal cs)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok j) (funcall body cs j))))))))
                (_ (pc/coord-close cs)))
           (match (res/from-try trial) ((res/Ok value) value) ((res/Err e) (res/Err e)))))))
 
