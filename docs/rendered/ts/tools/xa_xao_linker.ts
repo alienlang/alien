@@ -16848,13 +16848,14 @@ export function xalStXifResolution(comp: string): unknown {
 /**
  * Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
  * `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
- * constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
- * implemented by two units, while the same trait implemented for two types stays legal.
+ * constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)` or
+ * one `(trait, constructor)` blanket impl provided by two units, while two types stay legal.
  */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalStXifT9cCrossUnit(comp: string): unknown {
   const traitU = "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n";
   const implI64 = "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n";
+  const bimplL = "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (- (len x) (len y))))\n";
   const implStr = "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n";
   return al_or(
     xalStXifBuild(comp, "cross-unit trait call and constrained generic", [
@@ -16868,12 +16869,18 @@ export function xalStXifT9cCrossUnit(comp: string): unknown {
       ], "7", null),
       () => al_or(
         xalStXifBuild(comp, "one trait implemented for two types across units", [traitU, implI64, implStr, "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n"], "(7 2)", null),
-        () => xalStXifBuild(comp, "duplicate cross-unit impl rejected", [
-          traitU,
-          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n",
-          "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n",
-          "(def main () -> i64 (cmp 1 2))\n"
-        ], "duplicate impl of trait", true)
+        () => al_or(
+          xalStXifBuild(comp, "duplicate cross-unit impl rejected", [
+            traitU,
+            "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n",
+            "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n",
+            "(def main () -> i64 (cmp 1 2))\n"
+          ], "duplicate impl of trait", true),
+          () => xalStXifBuild(comp, "duplicate cross-unit blanket impl rejected", [
+            (traitU + implI64 + bimplL + "(def h1 () -> i64 (cmp (list 1) (list 2)))\n"),
+            (bimplL + "(def main () -> i64 (+ (h1) (cmp (list 3) (list 4))))\n")
+          ], "duplicate impl of trait", true)
+        )
       )
     )
   );

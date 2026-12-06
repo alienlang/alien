@@ -20445,13 +20445,14 @@ xal_st_xif_resolution(Comp) ->
 
 %% Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
 %% `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
-%% constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)`
-%% implemented by two units, while the same trait implemented for two types stays legal.
+%% constrained generics against it and links and runs; whole-program impl coherence rejects one `(trait, type)` or
+%% one `(trait, constructor)` blanket impl provided by two units, while two types stay legal.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_st_xif_t9c_cross_unit(string()) -> any().
 xal_st_xif_t9c_cross_unit(Comp) ->
     TraitU = "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n",
     ImplI64 = "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n",
+    BimplL = "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (- (len x) (len y))))\n",
     ImplStr = "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n",
     case xal_st_xif_build(
         Comp,
@@ -20486,7 +20487,7 @@ xal_st_xif_t9c_cross_unit(Comp) ->
                     ) of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xal_st_xif_build(
+                            case xal_st_xif_build(
                                 Comp,
                                 "duplicate cross-unit impl rejected",
                                 [
@@ -20497,7 +20498,20 @@ xal_st_xif_t9c_cross_unit(Comp) ->
                                 ],
                                 "duplicate impl of trait",
                                 true
-                            )
+                            ) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xal_st_xif_build(
+                                        Comp,
+                                        "duplicate cross-unit blanket impl rejected",
+                                        [
+                                            (TraitU ++ ImplI64 ++ BimplL ++ "(def h1 () -> i64 (cmp (list 1) (list 2)))\n"),
+                                            (BimplL ++ "(def main () -> i64 (+ (h1) (cmp (list 3) (list 4))))\n")
+                                        ],
+                                        "duplicate impl of trait",
+                                        true
+                                    )
+                            end
                     end
             end
     end.
