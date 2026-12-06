@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 99 fns, 23 structs | 73 effectful]
+// [Alien pure view (ts) | 99 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1695,29 +1695,6 @@ export namespace acr_ws {
     return null;
   }
 
-  /**
-   * Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
-   * is applied, which lets the pump notice an update the writer may owe.
-   */
-  // local
-  function wssPeerSecret(conn: tls.Tlsconnection): string {
-    const __xar_m = conn;
-    if (false) {
-      if (al_truthy(client)) {
-        return sSecret;
-      } else {
-        return cSecret;
-      }
-    }
-    return null;
-  }
-
-  /** True when the TLS state records that this endpoint owes the peer a KeyUpdate. */
-  // local
-  function wssUpdateOwedP(conn: tls.Tlsconnection): boolean {
-    return tls.acrTlsUpdateOwed(conn);
-  }
-
   /** Write complete plaintext data through TLS, returning the updated connection or nil (socket closed). */
   // local
   /** @caps !io */
@@ -2275,16 +2252,19 @@ export namespace acr_ws {
     }
   }
 
-  /**
-   * TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
-   * read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
-   * forwarding the data that followed, so replies to that data go out under the updated keys.
-   */
+  /** Forward plaintext to the reader; signal authenticated KeyUpdate requests even without following data. */
   // local
   /** @caps (!io !actors) */
-  function wssPumpLoop(conn: tls.Tlsconnection, reader: Pid<WsReaderCmd>, writer: Pid<WsWriterCmd>, peerSecret: string, inflight: bigint): string {
+  function wssPumpLoop(conn: tls.Tlsconnection, reader: Pid<WsReaderCmd>, writer: Pid<WsWriterCmd>, inflight: bigint): string {
     const credit = wssPumpCredits(inflight);
-    const rd = tls.acrTlsRead(conn, -1n);
+    const rd = tls.acrTlsReadDuplex(
+      conn,
+      -1n,
+      (() => {
+        send(writer, WsWriteKeyUpdate());
+        return true;
+      })
+    );
     if ((rd === null)) {
       send(reader, WsReaderPumpEof());
       return sym("tls-error");
@@ -2294,15 +2274,31 @@ export namespace acr_ws {
     } else {
       const c1 = head(rd);
       const chunk = tail(rd);
-      const sec1 = wssPeerSecret(c1);
-      if ((al_truthy(wssUpdateOwedP(c1)) && (!(al_equal(sec1, peerSecret))))) {
-        send(writer, WsWriteKeyUpdate());
-      }
       if ((al_len(chunk) === 0n)) {
-        return wssPumpLoop(c1, reader, writer, sec1, credit);
+        return wssPumpLoop(c1, reader, writer, credit);
       } else {
         send(reader, WsReaderPumpData(chunk));
-        return wssPumpLoop(c1, reader, writer, sec1, al_wrap((credit + 1n)));
+        return wssPumpLoop(c1, reader, writer, al_wrap((credit + 1n)));
+      }
+    }
+  }
+
+  /** Prioritize already authenticated KeyUpdate requests over a queued application frame. */
+  // local
+  /** @caps (!io !actors) */
+  function wssWriteReady(c: tls.Tlsconnection | null): tls.Tlsconnection | null {
+    if ((c === null)) {
+      return null;
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return c;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsWriteKeyUpdate")) {
+          return wssWriteReady(tls.acrTlsKeyUpdate(c, null));
+        }
+        return null;
       }
     }
   }
@@ -2337,7 +2333,8 @@ export namespace acr_ws {
       } else {
         const mask4 = (al_truthy(isClient) ? acrWsRandBytes(4n) : "");
         const wire_2 = wire.encodeWsFrame(opcode, fin, isClient, mask4, payload);
-        const c1 = wssTlsWriteAll(conn, wire_2);
+        const ready = wssWriteReady(conn);
+        const c1 = ((ready === null) ? null : wssTlsWriteAll(ready, wire_2));
         const ok = al_bool((!(c1 === null)));
         send(replyTo, WsWriteAck(wself, ok, null));
         return wssWriterLoop((al_truthy(ok) ? c1 : conn), isClient, closeSent, al_bool((!al_truthy(ok))), owner);
@@ -2364,7 +2361,12 @@ export namespace acr_ws {
             const payload = wire.encodeClosePayload(code, reason);
             const mask4 = (al_truthy(isClient) ? acrWsRandBytes(4n) : "");
             const wire_2 = wire.encodeWsFrame(8n, true, isClient, mask4, payload);
-            return wssTlsWriteAll(conn, wire_2);
+            const ready = wssWriteReady(conn);
+            if ((ready === null)) {
+              return null;
+            } else {
+              return wssTlsWriteAll(ready, wire_2);
+            }
           })()
       );
       const ok = (
@@ -2496,22 +2498,19 @@ export namespace acr_ws {
     return null;
   }
 
-  /**
-   * Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
-   * linked pump with the receiving half (so killing the reader also stops the pump).
-   */
+  /** Give the writer only the sending capability and the linked pump only the receiving capability. */
   // local
   /** @caps (!io !fs-ro !actors) */
-  function wssMakeConn(conn: tls.Tlsconnection, isClient: boolean, opts: WsOpts, leftover: string, path: string, headers: ReadonlyMap<string, string>, owner: Pid<WsConnReply> | null): WsConn {
+  function wssStartOwned(tx: tls.Tlsconnection, rx: tls.Tlsconnection, isClient: boolean, opts: WsOpts, leftover: string, path: string, headers: ReadonlyMap<string, string>, owner: Pid<WsConnReply> | null): WsConn {
     const maxFb = wsoptsMaxFrameBytes(opts);
     const rdTmo = wsoptsReadTimeoutMs(opts);
-    const fd = wssTlsFd(conn);
+    const fd = wssTlsFd(tx);
     const writer: Pid<WsWriterCmd> = spawn(
       (() => {
         if ((!(owner === null))) {
           monitor(owner);
         }
-        return wssWriterLoop(conn, isClient, null, null, owner);
+        return wssWriterLoop(tx, isClient, null, null, owner);
       }),
       null
     );
@@ -2524,7 +2523,7 @@ export namespace acr_ws {
         const pump: Pid<WssPumpCmd> = spawn(
           (() => {
             sup.link(rself);
-            return wssPumpLoop(conn, rself, writer, wssPeerSecret(conn), 0n);
+            return wssPumpLoop(rx, rself, writer, 0n);
           }),
           null
         );
@@ -2533,6 +2532,18 @@ export namespace acr_ws {
       null
     );
     return makeWsconn(fd, isClient, maxFb, rdTmo, writer, reader, path, headers);
+  }
+
+  /** Consume the upgraded TLS state before starting either actor, never by copying the original handle. */
+  // local
+  /** @caps (!io !fs-ro !actors) */
+  function wssMakeConn(conn: tls.Tlsconnection, isClient: boolean, opts: WsOpts, leftover: string, path: string, headers: ReadonlyMap<string, string>, owner: Pid<WsConnReply> | null): WsConn | null {
+    const owned = tls.acrTlsHandoffDuplex(conn);
+    if ((owned === null)) {
+      return null;
+    } else {
+      return wssStartOwned(head(owned), tail(owned), isClient, opts, leftover, path, headers, owner);
+    }
   }
 
   /**

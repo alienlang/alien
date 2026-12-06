@@ -307,7 +307,8 @@
         ((null key) (res/Err "cookie: active key-id missing from keyring"))
         ((not (fx= (len nonce12) 12)) (res/Err "cookie: nonce must be 12 bytes"))
         ((not (valid-same-site-p ss)) (res/Err "cookie: invalid SameSite value"))
-        ((fx<= ma 0) (res/Err "cookie: max-age must be positive"))
+        ((or (fx<= ma 0) (fx> ma (fx- 576460752303423489 now-unix)))
+         (res/Err "cookie: max-age does not yield a representable future expiry"))
         ((fx> (len payload) 2000) (res/Err "cookie: payload exceeds 2000 B cap"))
         (t
          (let* ((exp-u (fx+ now-unix ma))
@@ -336,8 +337,8 @@
                  (b64 (sub val (fx+ dot 1) (len val)))
                  (key (get (cookiecfg-keys cfg) kid))
                  (cname (if (cookiecfg-tls cfg) (cat "__Host-" (cookiecfg-name cfg)) (cookiecfg-name cfg))))
-            (if (null key)
-              (res/Err "cookie: unknown key-id")
+            (if (or (not (valid-kid-p kid)) (null key))
+              (res/Err "cookie: invalid or unknown key-id")
               (match (crypto/base64url-nopad-decode b64)
                 ((res/Err e) (res/Err e))
                 ((res/Ok raw)
@@ -355,7 +356,7 @@
                             (let ((exp-u (wt/parse-nonneg-i64-strict (sub framed 0 bar))))
                               (cond
                                 ((null exp-u) (res/Err "cookie: malformed expiry"))
-                                ((fx> now-unix exp-u) (res/Err "cookie: expired"))
+                                ((fx>= now-unix exp-u) (res/Err "cookie: expired"))
                                 (t (res/Ok (sub framed (fx+ bar 1) (len framed))))))))))))))))))))
 
   ;; Scan Cookie header string for name=value pairs separated by ';'.

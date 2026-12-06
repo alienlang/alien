@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 60 effectful]
+% [Alien pure view (erlang) | 113 fns, 0 structs | 62 effectful]
 -module(acr_net).
--export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, udp_recv_batch/4, udp_send_batch/5, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
+-export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, udp_recv_batch/4, udp_send_batch/5, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_owner_cas/4, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
 -export_type([fdport/0, udpdatagram/0, parseposval/0, dnsanswersres/0, dnsparsedresp/0, xferspec/0]).
 
 %% Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
@@ -100,6 +100,13 @@ a___acr_rt_tcp_sendfile(Fd, Spec, TimeoutMs) ->
 % -spec a___acr_rt_tcp_close(integer()) -> boolean().
 a___acr_rt_tcp_close(Fd) ->
     acr_net_hook_if(nil, (Fd >= 0)).
+
+%% Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
+% local
+% !caps: !io
+% -spec a___acr_rt_tcp_owner_cas(integer(), integer(), integer(), integer()) -> boolean().
+a___acr_rt_tcp_owner_cas(Fd, Lane, Expect, New) ->
+    acr_net_hook_cond(((Fd < -1) andalso (Lane =:= 9) andalso (Expect =:= New)), true, nil).
 
 %% Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
 % local
@@ -363,6 +370,13 @@ acr_tcp_read(Fd, MaxBytes, TimeoutMs) ->
 % -spec acr_tcp_write(integer(), string(), integer()) -> R.
 acr_tcp_write(Fd, Data, TimeoutMs) ->
     acr_net_compat(a___acr_rt_tcp_write(Fd, Data, TimeoutMs)).
+
+%% Atomically claim, split or retire the socket epoch. Lane 0 is the original owner; lanes 1 (TX) and 2 (RX)
+%% are reserved for owners after a duplex handoff. Stale or invalid transitions return nil.
+% !caps: !io
+% -spec acr_tcp_owner_cas(integer(), integer(), integer(), integer()) -> boolean().
+acr_tcp_owner_cas(Fd, Lane, Expect, New) ->
+    a___acr_rt_tcp_owner_cas(Fd, Lane, Expect, New).
 
 %% Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 % !caps: !io
