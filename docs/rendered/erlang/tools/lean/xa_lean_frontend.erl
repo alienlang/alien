@@ -785,7 +785,9 @@ xal_builtin_arity_problem(Hd, Args) ->
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
-    ((Op =:= 'bytes-find-non-ascii') orelse (Op =:= 'u8-vec-copy-str')).
+    ((Op =:= 'bytes-find-non-ascii') orelse
+        (Op =:= 'u8-vec-copy-str') orelse
+        (Op =:= 'strbuf-push-backref!')).
 
 %% Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
 xal_pure_builtin_p(Op) ->

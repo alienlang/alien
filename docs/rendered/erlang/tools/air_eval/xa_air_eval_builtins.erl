@@ -404,6 +404,7 @@ xaire_builtin_rt_alias(Bname) ->
         "strbuf-push-str!" -> "rt_b_strbuf_push_str";
         "strbuf-push-slice!" -> "rt_b_strbuf_push_slice";
         "strbuf-push-i64!" -> "rt_b_strbuf_push_i64";
+        "strbuf-push-backref!" -> "rt_b_strbuf_push_backref";
         "strbuf-clear!" -> "rt_b_strbuf_clear";
         "vec-len" -> "rt_b_vec_len";
         "length" -> "rt_b_length";

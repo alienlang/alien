@@ -3048,8 +3048,9 @@ xaire_packed_rt_spec(Rname) ->
         AlCase_7 when AlCase_7 =:= "rt_b_strbuf_push_byte"; AlCase_7 =:= "rt_fbip_strbuf_push_byte" -> al_cons(2, 'strbuf-push-byte!');
         AlCase_8 when AlCase_8 =:= "rt_b_strbuf_push_str"; AlCase_8 =:= "rt_fbip_strbuf_push_str" -> al_cons(2, 'strbuf-push-str!');
         AlCase_9 when AlCase_9 =:= "rt_b_strbuf_push_slice"; AlCase_9 =:= "rt_fbip_strbuf_push_slice" -> al_cons(4, 'strbuf-push-slice!');
-        AlCase_10 when AlCase_10 =:= "rt_b_strbuf_push_i64"; AlCase_10 =:= "rt_fbip_strbuf_push_i64" -> al_cons(2, 'strbuf-push-i64!');
-        AlCase_11 when AlCase_11 =:= "rt_b_strbuf_clear"; AlCase_11 =:= "rt_fbip_strbuf_clear" -> al_cons(1, 'strbuf-clear!');
+        AlCase_10 when AlCase_10 =:= "rt_b_strbuf_push_backref"; AlCase_10 =:= "rt_fbip_strbuf_push_backref" -> al_cons(3, 'strbuf-push-backref!');
+        AlCase_11 when AlCase_11 =:= "rt_b_strbuf_push_i64"; AlCase_11 =:= "rt_fbip_strbuf_push_i64" -> al_cons(2, 'strbuf-push-i64!');
+        AlCase_12 when AlCase_12 =:= "rt_b_strbuf_clear"; AlCase_12 =:= "rt_fbip_strbuf_clear" -> al_cons(1, 'strbuf-clear!');
         _ -> nil
     end.
 

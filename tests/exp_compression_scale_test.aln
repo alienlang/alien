@@ -1,0 +1,68 @@
+;;; Decode throughput and pre-allocation rejection gates. Timing is best of five runs.
+(import exp.zstd :as z)
+(import exp.lz4 :as l)
+(import exp.compress_bytes :as b)
+(import result :as r)
+
+;; Converts a trusted lowercase hex fixture without importing another experimental package.
+(def- hex-nibble ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Materializes a fixture's bytes in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2) (strbuf-push-byte! out
+                          (fxor (fxshl (hex-nibble (byte s i)) 4) (hex-nibble (byte s (fx+ i 1))))))))
+
+;; Accepts the even-length constant hexadecimal strings used by the tests.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Builds an LZ4 block of one overlapping run followed by the required five final literals.
+(def- lz4-run ((n i64)) -> str
+  (let ((extra (fx- n 25)))
+    (cat (hex "1f5a0100") (b/repeat-byte 255 (fx/ extra 255)) (bytes-byte (fxmod extra 255)) (hex "507461696c21"))))
+
+;; Builds sixteen 128 KiB RLE blocks in an unknown-content-size Zstandard frame (8 MiB window).
+(def- zstd-run () -> str
+  (cat (hex "28b52ffd0068") (b/repeat-pattern (hex "0200105a") 60) (hex "0300105a")))
+
+;; Accepts only exact decoded bytes on every timing iteration.
+(def- best-scale ((decode (fn (str) (r/Result str str))) (wire str) (expected str) (left i64) (best i64)) -> i64 !io
+  (if (fx= left 0) best
+    (let* ((start (sys-time-ns)) (result (funcall decode wire)) (elapsed (fx- (sys-time-ns) start)))
+      (match result
+        ((r/Err _) -1)
+        ((r/Ok got) (if (equal got expected) (best-scale decode wire expected (fx- left 1) (b/min-size elapsed best)) -1))))))
+
+;; Checks the exact size diagnostic, not just that decoding failed.
+(def- best-bomb ((decode (fn (str) (r/Result str str))) (wire str) (message str) (left i64) (best i64)) -> i64 !io
+  (if (fx= left 0) best
+    (let* ((start (sys-time-ns)) (result (funcall decode wire)) (elapsed (fx- (sys-time-ns) start)))
+      (match result
+        ((r/Ok _) -1)
+        ((r/Err msg) (if (equal msg message) (best-bomb decode wire message (fx- left 1) (b/min-size elapsed best)) -1))))))
+
+;; Reports actual timings with ample slack for small-heap runs and shared hosts.
+(def- report ((codec str) (scale i64) (bomb i64) (declared i64)) -> str
+  (if (or (fx< scale 0) (fx< bomb 0) (fx< declared 0)) (cat "FAIL " codec ": incorrect scale output or limit error")
+    (let ((timings (cat " scale=" (str (fx/ scale 1000)) "us bomb=" (str (fx/ bomb 1000)) "us declared=" (str (fx/ declared 1000)) "us")))
+      (if (or (fx> scale 500000000) (fx> bomb 120000000) (fx> declared 5000000))
+        (cat "FAIL " codec ": timing budget exceeded" timings)
+        (cat "COMPRESSION_SCALE_OK " codec timings)))))
+
+;; A tiny multi-block stream must stop at a custom cap before any RLE regeneration.
+(def zstd-scale () -> str !io
+  (let* ((wire (zstd-run)) (msg "compression: output exceeds limit")
+         (scale (best-scale z/decompress wire (b/repeat-byte 90 2097152) 5 5000000000))
+         (bomb (best-bomb (lambda ((s str)) -> (r/Result str str) (z/decompress-limits s 1024 8388608)) wire msg 5 5000000000))
+         (declared (best-bomb z/decompress (hex "28b52ffde00100000400000000")
+                              (b/limit-message 67108864) 5 5000000000)))
+    (report "zstd" scale bomb declared)))
+
+;; A single extended length above 64 MiB must not trigger a write or a runtime string error.
+(def lz4-scale () -> str !io
+  (let* ((n 2097152) (size-msg (b/limit-message 67108864))
+         (scale (best-scale l/block-decompress (lz4-run n) (cat (b/repeat-byte 90 (fx- n 5)) "tail!") 5 5000000000))
+         (bomb (best-bomb l/block-decompress (lz4-run 67108865) size-msg 5 5000000000))
+         (declared (best-bomb l/frame-decompress (hex "04224d186840010000040000000080")
+                              size-msg 5 5000000000)))
+    (report "lz4" scale bomb declared)))
