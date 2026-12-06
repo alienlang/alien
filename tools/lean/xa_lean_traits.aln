@@ -88,28 +88,29 @@
 ;; Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
 ;; `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
 (def- xal-t9c-rw-binds ((bs any) (ienv (map str any)) (cur (map str any)) (seq bool)
-                        (ctx (vec any)) (acc (list any))) -> xal-ResPair
+                        (ictx (vec any)) (cctx (vec any)) (acc (list any))) -> xal-ResPair
   (cond
-    ((not (pairp bs)) (cons t (vec (reverse acc) cur)))
+    ((not (pairp bs)) (cons t (vec (reverse acc) cur cctx)))
     ((not (and (pairp (car bs)) (xal-proper-list-p (car bs)) (fx= (xal-proper-list-len (car bs)) 2)))
-     (xal-t9c-rw-binds (cdr bs) ienv cur seq ctx (cons (car bs) acc)))
+     (xal-t9c-rw-binds (cdr bs) ienv cur seq ictx cctx (cons (car bs) acc)))
     (t
      (let* ((b (car bs))
             (bv (car b)))
-       (xal-let-ok ((ir (xal-t9c-rw (nth 1 b) ienv ctx)))
+       (xal-let-ok ((ir (xal-t9c-rw (nth 1 b) ienv ictx)))
          (let* ((typed (and (pairp bv) (xal-proper-list-p bv) (fx= (xal-proper-list-len bv) 2)
                             (symbolp (car bv)) (not (null (car bv)))))
                 (nm (cond
                       (typed (car bv))
                       ((and (symbolp bv) (not (null bv))) bv)
                       (t nil))))
-           (xal-let-ok ((_sh (if (null nm) (cons t t) (xal-t9c-check-shadow (list nm) ctx)))
+           (xal-let-ok ((_sh (if (null nm) (cons t t) (xal-t9c-check-shadow (list nm) ictx)))
                         (ty (if typed
-                              (xal-t9c-bind-ty nm (nth 1 bv) (xal-t9c-ty-of (nth 1 bv) (at ctx 5) (at ctx 7))
-                                (at ir 1) ctx)
+                              (xal-t9c-bind-ty nm (nth 1 bv) (xal-t9c-ty-of (nth 1 bv) (at ictx 5) (at ictx 7))
+                                (at ir 1) ictx)
                               (cons t (at ir 1)))))
-             (let ((ncur (if (null nm) cur (put cur (string-downcase (str nm)) ty))))
-               (xal-t9c-rw-binds (cdr bs) (if seq ncur ienv) ncur seq ctx
+             (let ((ncur (if (null nm) cur (put cur (string-downcase (str nm)) ty)))
+                   (ncctx (if (null nm) cctx (xal-t9c-drop-guarded (list nm) cctx))))
+               (xal-t9c-rw-binds (cdr bs) (if seq ncur ienv) ncur seq (if seq ncctx ictx) ncctx
                  (cons (list bv (at ir 0)) acc))))))))))
 
 ;; Rewrites a body form list like `xal-t9c-rw-list`, also returning the inferred type of its last form (nil for an
@@ -127,8 +128,8 @@
 (def- xal-t9c-rw-let ((e any) (env (map str any)) (ctx (vec any)) (seq bool)) -> xal-ResPair
   (if (not (pairp (cdr e)))
     (xal-t9c-rw-plain e (xal-t9c-head e) env ctx)
-    (xal-let-ok ((br (xal-t9c-rw-binds (cadr e) env env seq ctx nil)))
-      (xal-let-ok ((body (xal-t9c-rw-body (cddr e) (at br 1) ctx nil nil)))
+    (xal-let-ok ((br (xal-t9c-rw-binds (cadr e) env env seq ctx ctx nil)))
+      (xal-let-ok ((body (xal-t9c-rw-body (cddr e) (at br 1) (at br 2) nil nil)))
         (cons t (vec (cons (car e) (cons (at br 0) (at body 0))) (at body 1)))))))
 
 ;; Rewrites a lambda body after checking parameter shadowing, clearing lambda params as unknown.
@@ -136,21 +137,25 @@
   (if (not (pairp (cdr e)))
     (cons t (vec e nil))
     (let* ((ps (cadr e))
+           (bnames (xal-t9c-binder-names ps nil))
            (nenv (xal-t9c-clear-pat (list ps) env))
+           (lctx (xal-t9c-drop-guarded bnames ctx))
            (rest (cddr e))
            (sp (xal-t9c-split-at rest (if (and (pairp rest) (eq (car rest) '->)) 2 0) nil)))
-      (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names ps nil) ctx))
-                   (body (xal-t9c-rw-list (cdr sp) nenv ctx nil)))
+      (xal-let-ok ((_sh (xal-t9c-check-shadow bnames ctx))
+                   (body (xal-t9c-rw-list (cdr sp) nenv lctx nil)))
         (cons t (vec (cons (car e) (cons ps (xal-append-fast (car sp) body))) nil))))))
 
 ;; Rewrites `bind` / `mv-let` after checking binder shadowing; its multiple-value binders shadow as unknown.
 (def- xal-t9c-rw-bind ((e any) (env (map str any)) (ctx (vec any))) -> xal-ResPair
   (if (not (and (pairp (cdr e)) (pairp (cddr e))))
     (xal-t9c-rw-plain e (xal-t9c-head e) env ctx)
-    (let ((nenv (xal-t9c-clear-pat (list (cadr e)) env)))
-      (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (cadr e) nil) ctx))
+    (let* ((bnames (xal-t9c-binder-names (cadr e) nil))
+           (nenv (xal-t9c-clear-pat (list (cadr e)) env))
+           (bctx (xal-t9c-drop-guarded bnames ctx)))
+      (xal-let-ok ((_sh (xal-t9c-check-shadow bnames ctx))
                    (pr (xal-t9c-rw (nth 2 e) env ctx))
-                   (body (xal-t9c-rw-list (cdr (cddr e)) nenv ctx nil)))
+                   (body (xal-t9c-rw-list (cdr (cddr e)) nenv bctx nil)))
         (cons t (vec (cons (car e) (cons (cadr e) (cons (at pr 0) body))) nil))))))
 
 ;; Rewrites each match arm under a pattern-shadowed environment, refusing patterns that shadow trait/generic names.
@@ -162,10 +167,12 @@
      (let ((sp (xal-split-match-clause (car cls))))
        (if (null (at sp 0))
          (xal-t9c-rw-clauses (cdr cls) env ctx (cons (car cls) acc))
-         (let ((nenv (xal-t9c-clear-pat (list (at sp 1)) env)))
-           (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-pat-names (list (at sp 1)) nil) ctx))
-                        (gr (if (at sp 2) (xal-t9c-rw (at sp 3) nenv ctx) (cons t (vec nil nil))))
-                        (br (xal-t9c-rw-list (at sp 4) nenv ctx nil)))
+         (let* ((pnames (xal-t9c-pat-names (list (at sp 1)) nil))
+                (nenv (xal-t9c-clear-pat (list (at sp 1)) env))
+                (cctx (xal-t9c-drop-guarded pnames ctx)))
+           (xal-let-ok ((_sh (xal-t9c-check-shadow pnames ctx))
+                        (gr (if (at sp 2) (xal-t9c-rw (at sp 3) nenv cctx) (cons t (vec nil nil))))
+                        (br (xal-t9c-rw-list (at sp 4) nenv cctx nil)))
              (xal-t9c-rw-clauses (cdr cls) env ctx
                (cons (if (at sp 2)
                        (cons (at sp 1) (cons (cadr (car cls)) (cons (at gr 0) br)))
@@ -1000,10 +1007,10 @@
     ((not (pairp xs)) (cons t (xal-rev-append acc xs)))
     (t
      (let* ((e (car xs))
-            (eenv (if (and (not (null ret-ty)) (equal (xal-t9c-head e) "ensures"))
-                    (put env "result" ret-ty)
-                    env)))
-       (xal-let-ok ((r (xal-t9c-rw e eenv ctx)))
+            (is-ens (equal (xal-t9c-head e) "ensures"))
+            (eenv (if (and (not (null ret-ty)) is-ens) (put env "result" ret-ty) env))
+            (ectx (if is-ens (xal-t9c-drop-guarded (list 'result) ctx) ctx)))
+       (xal-let-ok ((r (xal-t9c-rw e eenv ectx)))
          (xal-t9c-rw-def-body (cdr xs) env ctx ret-ty (cons (at r 0) acc)))))))
 
 ;; Resolves trait/generic calls inside inline-refined `(name ty pred)` parameter predicates.
@@ -1032,7 +1039,7 @@
   (if (not (and (pairp hdr) (xal-proper-list-p hdr) (pairp (cdr hdr))))
     ctx
     (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) (at ctx 6)
-         (xal-t9c-mask-mts (cdr hdr) (at ctx 7)) (at ctx 8) (at ctx 9))))
+         (xal-t9c-mask-mts (cdr hdr) (at ctx 7)) (at ctx 8) (at ctx 9) (at ctx 10))))
 
 ;; Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
 (def- xal-t9c-resolve-def ((f any) (ctx (vec any))) -> xal-ResPair
@@ -1050,14 +1057,17 @@
            (ret-ty (if hasr (xal-t9c-ty-of raw-rt (at dctx 5) (at dctx 7)) nil))
            (is-ref (and hasr (pairp raw-rt) (xal-proper-list-p raw-rt) (fx= (xal-proper-list-len raw-rt) 2)
                         (symbolp (car raw-rt)) (pairp (cadr raw-rt)) (not (null ret-ty))))
-           (env (xal-t9c-param-env (nth 2 f) (at dctx 5) (at dctx 7) (map))))
+           (env (xal-t9c-param-env (nth 2 f) (at dctx 5) (at dctx 7) (map)))
+           (gp (xal-t9c-guarded-params (nth 2 f) (at dctx 5) (at dctx 7) (map)))
+           (bctx (if (fx= (len gp) 0) dctx (xal-t9c-with-guarded dctx gp))))
       (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (nth 2 f) nil) dctx))
                    (ps2 (xal-t9c-rw-params (nth 2 f) env dctx nil))
                    (sp1b (if is-ref
-                           (xal-let-ok ((pr (xal-t9c-rw (cadr raw-rt) (put env "result" ret-ty) dctx)))
+                           (xal-let-ok ((pr (xal-t9c-rw (cadr raw-rt) (put env "result" ret-ty)
+                                              (xal-t9c-drop-guarded (list 'result) bctx))))
                              (cons t (list '-> (list (car raw-rt) (at pr 0)))))
                            (cons t (car sp1))))
-                   (body (xal-t9c-rw-def-body (cdr sp2) env dctx ret-ty nil)))
+                   (body (xal-t9c-rw-def-body (cdr sp2) env bctx ret-ty nil)))
         (cons t (cons (car f) (cons (cadr f) (cons ps2
                   (xal-append-fast sp1b (xal-append-fast (car sp2) body))))))))))
 
@@ -1091,7 +1101,8 @@
 ;; type variable is checked against that variable's declared trait bounds, and parameter shadowing is refused.
 (def- xal-t9c-check-generic ((g (vec any)) (ctx (vec any))) -> xal-ResPair
   (let* ((tvmap (xal-t9c-tvset (at g 2) (map)))
-         (cctx (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) tvmap 'check (at ctx 7) (at ctx 8) (at ctx 9)))
+         (cctx (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) tvmap 'check
+                    (at ctx 7) (at ctx 8) (at ctx 9) (map)))
          (env (xal-t9c-param-env (at g 4) tvmap (at ctx 7) (map)))
          (sig (at g 5))
          (ret-ty (if (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig)))
@@ -1206,7 +1217,7 @@
                     (let* ((out (xal-t9c-rebuild forms (at cr 1) ginst nil))
                            (ctx (vec owners traits (at cr 0) (at cr 2)
                                      (xal-t9c-defret-sops (map-keys sops) sops (xal-t9c-defret out mts (map)))
-                                     (map) 'rw mts (xal-t9c-psigs forms mts (map)) tsigs)))
+                                     (map) 'rw mts (xal-t9c-psigs forms mts (map)) tsigs (map))))
                       (xal-let-ok ((_c (xal-t9c-check-generics (at cr 3) ctx)))
                         (xal-t9c-resolve-forms out ctx nil))))))))))))))))))))
 
