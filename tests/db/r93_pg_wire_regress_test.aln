@@ -16,6 +16,9 @@
 ;;; (5) An int8 bind value between 2^60 and ~2.3e18 was wrapped by fx arithmetic (2000000000000000000 became
 ;;;     -305843009213693952), and a BEGIN run through Execute whose response write failed dropped the new
 ;;;     transaction from the connection state, leaking its SI lease (both also fixed by Wave 90).
+;;; (6) Round 97: a Bind supplying fewer values than its statement's parameters (BEGIN, Parse("SELECT $1", [int8]),
+;;;     Bind with 0 values, Sync) reached param-at with an empty list: (car nil) killed the connection actor with no
+;;;     ErrorResponse, before it could release the BEGIN's SI lease, which then stayed pinned forever.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -274,6 +277,73 @@
     (and (chk (cat "vanishing Extended Query clients connected (" (str opened) "/24)") (fx= opened 24))
          (chk (cat "no SI lease leaked after failed Execute writes (leases " (str left) ")") (fx= left 0)))))
 
+;; True when a backend response buffer holds an ErrorResponse ('E') frame.
+(def- has-error-p ((s str) (pos i64)) -> bool
+  (if (fx> (fx+ pos 5) (len s))
+    nil
+    (let ((n (fxor (fxshl (at s (fx+ pos 1)) 24)
+                   (fxor (fxshl (at s (fx+ pos 2)) 16) (fxor (fxshl (at s (fx+ pos 3)) 8) (at s (fx+ pos 4)))))))
+      (cond ((fx= (at s pos) 69) t) ((fx< n 4) nil) (t (has-error-p s (fx+ pos (fx+ n 1))))))))
+
+;; Transaction status byte of the ReadyForQuery that ends response s, or -1.
+(def- ready-status ((s str)) -> i64
+  (if (and (fx>= (len s) 6) (fx= (at s (fx- (len s) 6)) 90)) (at s (fx- (len s) 1)) -1))
+
+;; Writes frames to fd (when connected) and returns the response up to ReadyForQuery ("" without a connection).
+(def- roundtrip ((fd (? i64)) (frames str)) -> str !io
+  (if (null fd) "" (let ((_w (net/acr-tcp-write-opt fd frames 3000))) (read-ready fd "" 0))))
+
+;; Simple Query frame for sql.
+(def- q-frame ((sql str)) -> str
+  (frame 81 (cat sql (bytes-byte 0))))
+
+;; Parse (unnamed, one int8 parameter), Bind supplying nv text values "7", and Sync frames for sql.
+(def- bind-count-frames ((sql str) (nv i64)) -> str
+  (let ((z (bytes-byte 0)))
+    (bytes-concat (list (frame 80 (cat z sql z (be16 1) (be32 20)))
+                        (frame 66 (cat z z (be16 0) (be16 nv) (bind-vals nv "") (be16 0)))
+                        (frame 83 "")))))
+
+;; nv text Bind values "7", length-prefixed.
+(def- bind-vals ((nv i64) (acc str)) -> str
+  (if (fx<= nv 0) acc (bind-vals (fx- nv 1) (cat acc (be32 1) "7"))))
+
+;; Closes fd when connected.
+(def- close-fd ((fd (? i64))) -> bool !io
+  (if (null fd) nil (net/acr-tcp-close fd)))
+
+;; Section 7: a Bind whose value count differs from its statement's parameter count is an ErrorResponse; inside BEGIN
+;; it aborts the block, which keeps its lease until ROLLBACK or disconnect releases it, and the connection survives.
+(def- test-bind-count ((shard sh/DbShard) (port i64)) -> bool (!actors !io)
+  (let* ((fd (raw-connect port))
+         (b (roundtrip fd (q-frame "BEGIN")))
+         (pinned (sh/db-shard-si-lease-count shard 2000))
+         (r0 (roundtrip fd (bind-count-frames "SELECT $1" 0)))
+         (kept (sh/db-shard-si-lease-count shard 2000))
+         (r1 (roundtrip fd (q-frame "SELECT 1")))
+         (rb (roundtrip fd (q-frame "ROLLBACK")))
+         (after-rb (wait-leases-zero shard 100))
+         (r2 (roundtrip fd (bind-count-frames "SELECT $1" 2)))
+         (r3 (roundtrip fd (q-frame "SELECT 1")))
+         (_c (close-fd fd))
+         (fd2 (raw-connect port))
+         (_b2 (roundtrip fd2 (q-frame "BEGIN")))
+         (r4 (roundtrip fd2 (bind-count-frames "SELECT $1" 0)))
+         (_c2 (close-fd fd2))
+         (after-dc (wait-leases-zero shard 100)))
+    (and (chk "bind-count clients connected" (and (not (null fd)) (not (null fd2))))
+         (chk (cat "BEGIN pins one lease (" (str pinned) ")") (and (fx= (ready-status b) 84) (fx= pinned 1)))
+         (chk (cat "Bind with 0 of 1 values inside BEGIN is an ErrorResponse that aborts the block (status "
+                   (str (ready-status r0)) ")")
+              (and (has-error-p r0 0) (fx= (ready-status r0) 69)))
+         (chk (cat "the aborted block keeps its lease (" (str kept) ") and the connection answers")
+              (and (fx= kept 1) (has-error-p r1 0) (fx= (ready-status r1) 69)))
+         (chk (cat "ROLLBACK releases the lease (" (str after-rb) ")") (and (fx= (ready-status rb) 73) (fx= after-rb 0)))
+         (chk "Bind with 2 values for 1 parameter is an ErrorResponse; the connection stays usable"
+              (and (has-error-p r2 0) (fx= (ready-status r2) 73) (not (has-error-p r3 0)) (fx= (ready-status r3) 73)))
+         (chk (cat "disconnect after a short Bind inside BEGIN releases the lease (" (str after-dc) ")")
+              (and (has-error-p r4 0) (fx= after-dc 0))))))
+
 ;; Starts a memory shard with a counter table and a password PG server, runs every section, returns 0 on success.
 (def main () -> i64 (!actors !io !fs !fs-ro !try)
   (match (sh/db-shard-start 0 (cat "/tmp/alndb_r93_pg_" (str (sys-time-ns))) "0123456789abcdef" (stor/DurableMemory) 100000 0)
@@ -294,9 +364,10 @@
                            (t4 (test-bigint-isolation shard port))
                            (t5 (test-int-bind-range shard port))
                            (t6 (test-execute-write-failure shard port))
+                           (t7 (test-bind-count shard port))
                            (_s (pgsrv/pg-srv-stop srv)))
-                      (and t2 t3 t4 t5 t6)))))
+                      (and t2 t3 t4 t5 t6 t7)))))
             (_st (sh/db-shard-stop shard)))
        (if (and t1 t23)
-         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint/int-bind regressions ALL PASSED") 0)
+         (progn (print "[PASS] AlienDB r93 PG wire bind/lost-update/lease/bigint/int-bind/bind-count regressions ALL PASSED") 0)
          (progn (print "[FAIL] AlienDB r93 PG wire regressions had failures") 1))))))

@@ -532,9 +532,13 @@
                             (pgsrvconn-txn fc) nil)))
          ((res/Ok bs) (let ((_ (write-all h bs tmo))) (pgsrvexec-conn out)))))))
 
-  ;; Fetch a one-based bind value; Parse validation guarantees the index is present.
+  ;; Fetch a one-based bind value. Bind rejects a value count other than the statement's parameter count, so the
+  ;; index is present; an absent one reads as NULL (an unbound parameter, as in exp.sql) instead of trapping on nil.
   (def- param-at ((vals (list dbt/DbVal)) (idx i64)) -> dbt/DbVal
-    (if (fx= idx 1) (car vals) (param-at (cdr vals) (fx- idx 1))))
+    (cond
+      ((or (null vals) (fx< idx 1)) (dbt/DbNull))
+      ((fx= idx 1) (car vals))
+      (t (param-at (cdr vals) (fx- idx 1)))))
 
   ;; Select values in placeholder occurrence order for the positional SQL engine.
   (def- reorder-params ((vals (list dbt/DbVal)) (order (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
@@ -771,7 +775,15 @@
   (def- conn-exit ((shard sh/DbShard) (c PgSrvConn) (ret bool)) -> bool !actors
     (let ((_ (end-txn shard c))) ret))
 
-  ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect; every exit ends the block.
+  ;; process-frame under xa-try: a runtime error raised while handling one frame (a decoder or engine defect) comes
+  ;; back as Err, so the read loop ends the session through conn-exit, releasing the block's SI lease, instead of the
+  ;; error killing this connection actor with the lease pinned forever.
+  (def- process-frame-isolated ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (mtype i64) (end i64) (tmo i64))
+      -> (res/Result (? PgSrvConn) str) (!actors !io !try)
+    (res/from-try (xa-try (lambda () -> (? PgSrvConn) (process-frame h shard c frame mtype end tmo)))))
+
+  ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect; every exit, including an internal error
+  ;; while handling a frame (SQLSTATE XX000, then the session closes), ends the block.
   (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io !try)
     (let ((b1 (read-at-least h buf 5 tmo)))
       (if (null b1) (conn-exit shard c nil)
@@ -784,10 +796,15 @@
             (t
              (let ((b2 (read-at-least h b1 total tmo)))
                (if (null b2) (conn-exit shard c nil)
-                 (let* ((next (process-frame h shard c b2 mtype total tmo))
-                        (c2 (if (null next) c next))
-                        (rem (sub b2 total (len b2))))
-                   (conn-query-loop h shard c2 rem tmo))))))))))
+                 (match (process-frame-isolated h shard c b2 mtype total tmo)
+                   ((res/Err m)
+                    (let ((_ (send-pg-error-status h "XX000" (cat "internal error, session closed: " m)
+                                                   (pgsrvconn-tx-status c) nil tmo)))
+                      (conn-exit shard c nil)))
+                   ((res/Ok next)
+                    (let ((c2 (if (null next) c next))
+                          (rem (sub b2 total (len b2))))
+                      (conn-query-loop h shard c2 rem tmo))))))))))))
 
   ;; Send AuthOk + ParameterStatus + BackendKeyData + ReadyForQuery after startup succeeds.
   (def- send-startup-ready ((h i64) (tmo i64)) -> bool !io
