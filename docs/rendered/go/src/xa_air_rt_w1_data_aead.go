@@ -5772,6 +5772,22 @@ func xaAirRtW1dPqNttBuiltins() any {
 					alSym("totb"),
 				},
 				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), alSym("pc")},
+					0,
+					[]any{
+						alSym("and"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("v")}, 5}},
+							0,
+						},
+						-5,
+					},
+				},
+				[]any{
 					alSym("call-void"),
 					"rt_w1d_pq_ntt_run",
 					[]any{
