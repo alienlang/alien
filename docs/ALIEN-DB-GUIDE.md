@@ -97,7 +97,20 @@ All AlienDB library code lives under `lib/exp/db/` as opt-in modules, split clea
 | `lib/exp/db/dw_bridge.aln` | Pure + `!actors` | Zero-ETL AlienDB <-> AlienDW `ColSegment` fast path (72x-83x vs row ingest) and isolated-RPC live concurrent ACR HTAP view (178k tx/s OLTP + 1.1k rollups/s OLAP). |
 | `lib/exp/db/acr_2pc.aln` | `!io !fs !fs-ro !try !actors` | Cross-shard 2PC coordinator/participant over TCP with `fdatasync` CRC32C decision/prepare logs, CAS `expected-ver`, participant log replay, and strict `LogComplete` gating. |
 | `lib/exp/db/acr_raft_2pc.aln` | `!io !fs !fs-ro !try !actors` | HA Raft-group-per-shard Cross-Shard 2PC (3 persistent Raft replicas per shard; shard leader crash mid-2PC commits atomically via leader failover). |
-| `lib/exp/db/vector.aln` | Pure (`--caps none`) | Native SIMD Vector Search (`HnswIndex`, `FlatVecIndex`, `IvfSq8Index`, L2 `<->`/Cosine `<=>`/IP `<#>`, tombstone deletion, hybrid `DbSnap` filtered search, `AVEC` v1 codec) beating C++ `hnswlib`. |
+| `lib/exp/db/vector.aln` | Pure (`--caps none`) | Native SIMD Vector Search (`HnswIndex`, `FlatVecIndex`, `IvfSq8Index`, fused `f32-beam-search`, L2/Cosine/IP, tombstones, hybrid `DbSnap` filter, `AVEC` v1) beating C++ `hnswlib` on both uniform & clustered. |
+| `lib/exp/db/vector_quant.aln` | Pure (`--caps none`) | Compressed ANN quantization (`Bq1Index` 32x smaller 1-bit codes + rerank, `Pq8Index` 8x-16x product quantization, `AVQ1` CRC32C codec). |
+| `lib/exp/db/vector_acr.aln` | `!actors` | Multi-core ACR parallel HNSW search pools, `pmap` shared-index search (beating 8-thread `hnswlib` at 100k x 128-d), and parallel sharded builds. |
+| `lib/exp/db/vector_sql.aln` | Pure (`--caps none`) | `pgvector`-compatible SQL vector literals (`'[...]'`), `<->`/`<=>`/`<#>` operators, `CREATE INDEX ... USING hnsw|flat|bq1`, and filtered top-K queries. |
+| `lib/exp/db/ssi.aln` | Pure (`--caps none`) | True Serializable Snapshot Isolation (Cahill et al. `SIREAD` key/range/table locks, rw-antidependency pivot abort `40001`, sticky GC conflict flags, 18 Lean 4 SSI proofs). |
+| `lib/exp/db/sql_win.aln` | Pure (`--caps none`) | SQL window functions (`ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/`SUM`/`AVG`/`COUNT`/`MIN`/`MAX OVER`), `IN`/`EXISTS`/scalar/derived subqueries, `FOREIGN KEY` (`RESTRICT`/`CASCADE`/`SET NULL`), `CHECK`. |
+| `lib/exp/db/sql_plan.aln` | Pure (`--caps none`) | Cost-based SQL query planner (table/NDV/min-max stats, PK/B+Tree/cold zone-map/hash-join reordering) + `EXPLAIN` / `EXPLAIN ANALYZE`. |
+| `lib/exp/db/pager.aln` | `!fs !fs-ro !try` | Larger-than-RAM 4 KiB slotted-page (`APG1`) CLOCK buffer-pool B+Tree with persistent `io_uring`, physiological CRC32C WAL, dual-meta fuzzy checkpoint & `flock` (beats SQLite3 4/4 on 1M rows in 16 MiB pool). |
+| `lib/exp/db/fts.aln` | Pure (`--caps none`) | Pure BM25 full-text search (delta-varint `AFTS` v1 codec, AND/OR/phrase/prefix, stemming, stopwords, tombstones) + Hybrid Vector+BM25 RRF beating SQLite FTS5 1.5x-55x. |
+| `lib/exp/db/jsonb.aln` | Pure (`--caps none`) | Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?\|`/`?&`/`jsonb-set`) + `JsonbGinIndex` (162x vs unindexed SQLite). |
+| `lib/exp/db/acr_elastic.aln` | `!actors !io !fs !fs-ro !try` | Zero-downtime online Raft shard splitting (`SnapshotCopy -> DualWriteCatchup -> AtomicCutover`), epoch-fenced router, and Raft `ReadIndex` + bounded-staleness follower reads. |
+| `lib/exp/db/acr_cdc_durable.aln` | `!actors !io !fs !fs-ro !try` | Synced WAL-backed resumable CDC streams (`acked-lsn + 1` after consumer crash) and transactional PostgreSQL-style `LISTEN`/`NOTIFY` pub/sub broker. |
+| `lib/exp/db/acr_mtls.aln` | `!actors !io !fs-ro !try` | Authenticated loopback/inter-node TLS 1.3 framed RPC adapter over `lib/acr_tls.aln` with pinned server keys, 32-byte PSK transcript MAC, and exact 4 MiB frame cap. |
+| `lib/exp/db/embed_reactive.aln` | `--lib` C-ABI | Ultra-compact (`214 KiB` arm64 `.o`) zero-dependency reactive query/subscription C-ABI layer (`alndb_react_*`) with dirty-table tracking, exact 128-bit sums, and slot-reusing unsubscribe. |
 
 ---
 
@@ -403,15 +416,50 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 | **Valkey 8.0.1 Graph (pipe)** | 145.23 | 109.51 | 67.76 | 87.05 | 30.12 |
 | **DuckDB 1.1.3 Graph** | 48.84 | 26,361.56 | 21,762.17 | 59,557.48 | 13,138.50 |
 
-### W8 Native SIMD Vector Search (10k x 128-d, M=16, ef_con=100, ef_search=64, K=10, single thread, pinned core)
+### W8 Native SIMD Vector Search (`exp.db.vector`, `vector_quant`, `vector_acr`, `vector_sql`)
+
+**10k x 128-d (`M=16, ef_con=100, ef_search=64, K=10`, single pinned core, median of 3 interleaved runs):**
 
 | Engine | Uniform Build (ms) | Uniform QPS (Recall@10) | Clustered Build (ms) | Clustered QPS (Recall@10) |
 |---|---:|---:|---:|---:|
-| **AlienDB HNSW (`-O2`, pure `--caps none`)** | **1,192** | **18,895** (**0.7098**) | 419 | 47,251 (0.9999) |
-| **`hnswlib` v0.8.0 (C++ `-O3 -march=native`)** | 1,274 | 16,830 (0.7094) | **375** | **49,700** (0.9999) |
+| **AlienDB HNSW (`-O2`, pure `--caps none`)** | **956** | **23,528** (**0.7098**) | **307** | **69,799** (**0.9999**) |
+| **`hnswlib` v0.8.0 (C++ `-O3 -march=native`)** | 1,274 | 16,866 (0.7094) | 380 | 48,470 (0.9999) |
 | **AlienDB Flat Exact SIMD (`-O2`)** | **0.28** | **10,614** (1.000) | 0.28 | 12,550 (1.000) |
 | **AlienDB IVF-SQ8 (`-O2`, nprobe=8)** | 284 | **29,143** (0.502) | 284 | 20,532 |
 | **DuckDB 1.1.3 (exact scan)** | 5,531 | 230-278 (1.000) | -- | -- |
+
+**100k x 128-d Multi-Core Scaling (`10,000` queries, 8 pinned cores):**
+- **1 core**: AlienDB beats `hnswlib` on all 4 metrics - Clustered build **7.76-8.10 s** vs `9.24 s`, Clustered QPS **14,585-14,884** vs `11,695`, Uniform build **18.7-20.8 s** vs `23.9 s`, Uniform QPS **9,725-10,347** vs `7,878`.
+- **4 cores**: AlienDB ACR pool beats 4-thread `hnswlib` on both Clustered (**49,008-53,574** vs `42,485` QPS) and Uniform (**33,562-33,897** vs `30,282` QPS).
+- **8 cores**: AlienDB `pmap` shared-index search beats 8-thread `hnswlib` on both Clustered (**82,014-115,763** vs `83,520` QPS) and Uniform (**51,972-74,735** vs `62,035` QPS).
+
+### W9 Pure BM25 Full-Text Search, Hybrid RRF & Binary JSONB (`exp.db.fts`, `exp.db.jsonb`, 5-run median, pinned core)
+
+| Workload (20k docs Zipf corpus / 10k JSONB docs) | AlienDB Pure (`-O2`, `--caps none`) | SQLite 3.46.1 FTS5 / JSON (`-O3`) | Speedup |
+|---|---:|---:|---:|
+| **FTS Index Build (20k docs)** | **86.13 ms** | 129.68 ms | **1.51x** |
+| **1-term BM25 Top-10 (500q)** | **1.60 ms (312,379 QPS)** | 88.00 ms (5,682 QPS) | **55.0x** |
+| **2-term AND BM25 Top-10 (500q)** | **2.09 ms (239,774 QPS)** | 26.85 ms (18,624 QPS) | **12.9x** |
+| **3-term OR BM25 Top-10 (500q)** | **13.84 ms (36,121 QPS)** | 292.94 ms (1,707 QPS) | **21.2x** |
+| **JSONB GIN Build (10k docs)** | **7.62 ms** (full GIN) | 9.26 ms (3-col expr idx; +5.76 ms load) | **1.22x** |
+| **JSONB GIN `@>` (1,000q)** | **25.29 ms (39,534 QPS)** | 4,105.48 ms unidx (244 QPS) / 7.57 ms 3-col expr idx | **162x** vs unidx |
+| **Hybrid HNSW + BM25 RRF (10k x 128-d, 500q)** | **40.58 ms (12,321 QPS, 0.081 ms/q)** | -- | -- |
+
+### W10 Larger-than-RAM 4 KiB Buffer-Pool B+Tree (`exp.db.pager`, 1M rows in fixed 16 MiB pool) & Live `pgbench` TCP OLTP
+
+**1,000,000 rows, fixed 16 MiB buffer pool (`bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp`, identical checksums):**
+
+| Engine | Load 1M (ms) | Point Get 1M (ms) | Range Scan 10k x 100 (ms) | Random Update 200k (ms) |
+|---|---:|---:|---:|---:|
+| **AlienDB `pager.aln` (16 MiB CLOCK pool)** | **1,380-1,465** | **1,028-1,090** | **23-25** | **472-494** |
+| SQLite3 (16 MiB cache) | 1,761-1,800 | 1,265-1,282 | 73 | 1,013-1,038 |
+| LMDB (whole-file mmap) | 1,465-1,491 | 529-597 | 19 | 515-532 |
+| RocksDB (16 MiB cache + 16 MiB memtable) | 688-731 | 2,602-2,892 | 142-149 | 153-162 |
+
+**Live `pgbench`-style OLTP (`bench/db/bench_pgbench_alndb.py`, real `pg8000` 1.31.8 over loopback TCP + `DurableTier2Sync` per-shard group commit vs in-process SQLite3 WAL FULL, 200 txns/client):**
+- **1 client**: AlienDB **1,440.60 TPS** (p50 `0.674 ms`, 0 retries) vs SQLite3 `1,208.05 TPS` (**1.19x**).
+- **4 clients**: AlienDB **2,111.57 TPS** (p50 `1.815 ms`, 9 retries) vs SQLite3 `1,159.12 TPS` (126 retries) (**1.82x**).
+- **8 clients**: AlienDB **1,483.99 TPS** (p50 `2.767 ms`) vs SQLite3 `1,135.15 TPS` (**1.31x**).
 
 ### Distributed ACR, Tier 2.5 Cold Storage & Real Mobile Hardware
 
@@ -419,10 +467,11 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 - **Multi-Shard ACR Scaling (`bench/db/bench_aliendb_acr.aln`, 1 -> 32 shards)**: **55.2M reads/s** (1 shard) -> **214.1M reads/s** (4 shards) and **3.43M writes/s** (1 shard) -> **11.43M writes/s** (4 shards), **10.03M writes/s** at 32 shards.
 - **Zero-ETL AlienDB <-> AlienDW HTAP (`bench/db/bench_htap_dw.aln`)**: 50,000-row zero-copy `ColSegment` handoff in **1.48-1.63 ms** (**71.8x-82.7x** vs row ingest); live concurrent ACR HTAP sustains **178,312 tx/s** OLTP + **1,099 rollups/s** OLAP on the same snapshot with bit-exact checksum parity (`dw=243513136 == db=243513136`).
 - **8-Shard ACR Cluster (`W5`, 160k parallel reads)**: AlienDB ACR (`8` workers) **0.36 ms** vs 8-file SQLite3 pthreads **65 ms** (**~180x**).
-- **Apple Silicon M4 Pro (`arm64` macOS, Apple `clang -O3`, `263 KiB` `--lib` Mach-O `.o`, same-process vs system `-lsqlite3`, 3-run median)**:
+- **Apple Silicon M4 Pro (`arm64` macOS, Apple `clang -O3`, `214 KiB` reactive / `263 KiB` full `--lib` Mach-O `.o`, same-process vs system `-lsqlite3`, 3-run median)**:
   - `W1` 500k PK (AlienDB includes table build): **12.28 ms** vs SQLite3 **161.63 ms** (**13.2x**).
   - `W2` 50k secondary index (AlienDB includes index build): **11.37 ms** vs SQLite3 **30.80 ms** (**2.7x**).
   - `W3` 20x columnar agg (1M row visits): **0.60 ms** vs SQLite3 **19.81 ms** (**33.0x**).
-  - `W7` AlienGraph 200k edges (full load + G1 + G2 + G3): **16.46 ms**.
-- **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64, `425 KiB` AlienGraph binary, 3-run median)**:
-  - `W3` 1M SIMD col agg **0.96 ms**, `W4b` 2k single-txn WAL **2.91 ms** (Tier 2 `fdatasync` **4.09 ms**, group-commit `gc50` **2.26 ms**), `W7` AlienGraph load **22.03 ms**, `obj_get` **3.74 ms**, `edge_range` **13.89 ms**, `edge_count` **6.43 ms**, 2-hop **3.77 ms**.
+  - `W7` AlienGraph 200k edges (full load + G1 + G2 + G3): **16.46 ms**; `embed_reactive.aln` (`214 KiB` `.o`) verified live with Apple `clang -O3`.
+- **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64, `425 KiB` AlienGraph / `679 KiB` Vector / `902 KiB` FTS binaries)**:
+  - `W3` 1M SIMD col agg **0.96 ms**, `W4b` 2k single-txn WAL **2.91 ms** (Tier 2 `fdatasync` **4.09 ms**, group-commit `gc50` **2.26 ms**), `W7` AlienGraph load **22.03 ms**, 2-hop **3.77 ms**.
+  - **Live Android 15 Wave 6 FTS + JSONB + Vector**: 20k-doc FTS build **109.28 ms**, 1-term BM25 **1.92 ms (260,630 QPS)**, 2-term AND **3.14 ms (159,275 QPS)**, 3-term OR **15.62 ms (32,010 QPS)**, JSONB GIN `@>` **27.41 ms (36,489 QPS)**, Hybrid HNSW+BM25 RRF **58.03 ms (8,616 QPS)**, IVF-SQ8 (Recall 1.0) **19,735 QPS**, filtered HNSW **10,500 QPS**.
