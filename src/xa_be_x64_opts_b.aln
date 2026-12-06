@@ -384,7 +384,7 @@
       ((7 8) (if (and (not (null lbl-to-bid)) (not (null (get lbl-to-bid (nth 1 ins))))) 0 4039))
       ((9 59) 4039)
       ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 61 62
-        69 70 77 78 80 84 93 120 132 135 137 183 138 139 141 143 148 163)
+        69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163)
        (fxshl 1 (nth 1 ins)))
       ((76 140 145) (fxshl 1 (nth 2 ins)))
       ((72 73) (fxshl 1 (nth 3 ins)))
@@ -471,7 +471,7 @@
          (if (fx= d s) 'drop (list 1 d s))))
       ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 141)
        (list op (xa-be-x64-rcs-r (nth 1 ins) remap-m)))
-      ((4 10 11 12 13 15 16 31 32 33 34 35 36 70 80 84 93 132 137 183)
+      ((4 10 11 12 13 15 16 31 32 33 34 35 36 70 80 84 93 132 137)
        (list op (xa-be-x64-rcs-r (nth 1 ins) remap-m) (nth 2 ins)))
       ((17 71 79 92)
        (list op (nth 1 ins) (xa-be-x64-rcs-r (nth 2 ins) remap-m)))
@@ -543,7 +543,7 @@
          (xa-be-x64-rcs-can-strip-frame-p (cdr (cdr xs)) t))
         (t
          (let ((u (xa-be-x64-lv-sc-rw-mask ins 0)))
-           ;; Also check ops outside sc-rw-mask (`0, 5, 6, 7, 8, 21, 51, 52, 54, 55, 57, 58, 63..68, 69, 75, 78, 137, 138, 139, 183`)
+           ;; Also check ops outside sc-rw-mask (`0, 5, 6, 7, 8, 21, 51, 52, 54, 55, 57, 58, 63..68, 69, 75, 78, 137, 138, 139`)
            (cond
              ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 51) (fx= op 52)
                   (fx= op 54) (fx= op 55) (fx= op 68) (fx= op 75) (fx= op 82) (fx= op 83) (fx= op 85) (fx= op 86)
@@ -552,7 +552,7 @@
                   (fx= op 168) (fx= op 179) (fx= op 180) (fx= op 181))
               (xa-be-x64-rcs-can-strip-frame-p (cdr xs) seen-pro))
              ((or (fx= op 57) (fx= op 58) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 67)
-                  (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 137) (fx= op 183)
+                  (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 137)
                   (fx= op 138) (fx= op 151))
               (if (or (fx= (nth 1 ins) 4) (fx= (nth 1 ins) 5))
                 nil
@@ -658,7 +658,7 @@
       ((4 15 16 70) (cons 0 (fxshl 1 (nth 1 ins))))
       ((10 13) (cons (fxshl 1 (nth 1 ins)) 0))
       ((22 28) (cons (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))) 0))
-      ((11 12 31 32 33 34 35 36 61 62 137 183 138 141)
+      ((11 12 31 32 33 34 35 36 61 62 137 138 141)
        (let ((b (fxshl 1 (nth 1 ins)))) (cons b b)))
       ((23 24 25 26 37)
        (let ((db (fxshl 1 (nth 1 ins))))
@@ -1494,7 +1494,7 @@
   (let ((op (car ins)))
     (case op
       ((0 5 6 7 8 51 150) 0)
-      ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 137 183 138 141) (fxshl 1 (nth 1 ins)))
+      ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 137 138 141) (fxshl 1 (nth 1 ins)))
       ((17 71 79 92 140) (fxshl 1 (nth 2 ins)))
       ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
       ((2 14 38 135 143) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))

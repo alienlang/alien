@@ -4538,7 +4538,7 @@ xa_o2_pre_loop(Stk, Funs, Globs, Cspec, Intop) ->
                                                                                         end
                                                                                 end;
                                                                                 false -> case (Hn =:= "__xa_uniq") of
-                                                                                    true -> case ((Argc < 2) orelse (Argc > 3)) of
+                                                                                    true -> case ((Argc < 2) orelse (Argc > 4)) of
                                                                                         true -> error("Malformed __xa_uniq form");
                                                                                         false -> xa_o2_pre_loop(al_cons(al_cons(al_nth(1, Args), Lex), Rem), Funs, Globs, Cspec, Intop)
                                                                                     end;

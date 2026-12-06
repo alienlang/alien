@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in run: calling funcall requires effect !io not declared on run

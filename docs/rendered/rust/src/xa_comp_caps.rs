@@ -1037,7 +1037,9 @@ pub fn xa_fncap_fn_nom_evars_p(fn_: Val, stypes: Val) -> Val {
 }
 
 /// Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
-/// projection out of one, or a call to a function whose declared return type publishes an effect variable.
+/// projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose accessor would be
+/// tracked (the checker types the binder as that accessor call), or a call to a function whose declared return type
+/// publishes an effect variable.
 /// The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
 /// dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
 pub fn xa_fncap_eff_tracked_p(e: Val, bnd: Val, stypes: Val, depth: Val) -> Val {
@@ -1059,6 +1061,20 @@ pub fn xa_fncap_eff_tracked_p(e: Val, bnd: Val, stypes: Val, depth: Val) -> Val 
         None
     } else if (!(xa_sb_has_p(head(e).to_string(), bnd)).is_none()) {
         None
+    } else if ((head(e).to_string() == "__xa_uniq") && pairp(tail(tail(e)))) {
+        let spec = xa_gtyp_mfld_spec(tail(e));
+        al_or(
+            if (!spec.is_none()) {
+                if (xa_sb_has_p(head(spec).to_string(), bnd)).is_none() {
+                    xa_fncap_fn_ret_evars_p(head(spec).to_string(), stypes)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            || xa_fncap_eff_tracked_p(nth(2, e), bnd, stypes, (depth + 1))
+        )
     } else {
         let hn = string_downcase(head(e).to_string());
         if al_truthy(&(xa_fncap_fn_ret_evars_p(hn, stypes))) {

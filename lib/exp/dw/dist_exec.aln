@@ -23,7 +23,6 @@
     DwDistCluster make-dwdistcluster dwdistcluster-n-nodes dwdistcluster-workers
     dw-dist-cluster-start-synth
     dw-dist-cluster-stop
-    dw-dist-q1-one-shard
     dw-dist-cluster-q1
     dw-dist-cluster-shuffle-topn
     dw-dist-chaos-dst-verify)
@@ -124,10 +123,6 @@
                      (dist-q1-sel-ts ts amt qty sel 0 k ts-lo ts-hi min-a cnt sa sq))))
             (dist-q1-node-chunks ts reg amt qty e n ts-full ts-lo ts-hi reg-eq min-a
                                  (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))))))
-
-  ;; Public single-shard zone-map-pruned Q1 scan (used by loopback TCP workers in `exp.dw.dist_net`).
-  (def dw-dist-q1-one-shard ((sh DwDistNodeShard) (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-a f64)) -> DwDistQ1Res
-    (dist-q1-one-node sh ts-lo ts-hi reg-eq min-a))
 
   ;; Execute Q1 on one distributed worker node shard (with zone-map prune & full-inclusion skip!).
   (def- dist-q1-one-node ((sh DwDistNodeShard) (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-a f64)) -> DwDistQ1Res

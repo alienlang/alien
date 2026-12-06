@@ -2872,7 +2872,9 @@ func xalEffArgsPureP(targs any, allParams any) any {
 
 // Recognizes valid built-in, nullable, union, parameterized pid, length-indexed vec, tuple, future, effect-annotated fn, and user Alien type expressions.
 func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any) any {
-	if (expr == nil) {
+	if alTruthy(xalT14RefTypeP(expr)) {
+		return xalTypeExprPWithEff(alHead(alTail(expr)), tmap, epset, nil, nil)
+	} else if (expr == nil) {
 		return (inArg == nil)
 	} else if symbolp(expr) {
 		if (alEq(expr, true) || alEq(expr, alSym("_"))) {

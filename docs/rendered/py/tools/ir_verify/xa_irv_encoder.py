@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 59 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 10 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -165,13 +165,6 @@ def xav_gen_aluri_ops(ops: XaiIntList, regs: XaiIntList, imms: XaiIntList, acc: 
         return acc
     else:
         return xav_gen_aluri_ops(tail(ops), regs, imms, xav_gen_aluri_regs(head(ops), regs, imms, acc))
-
-# The integers lo, lo+1, ..., hi-1 in increasing order (operand sweeps for the encoder cross-check).
-def xav_int_range(lo: int, hi: int, acc: XaiIntList) -> XaiIntList:
-    if (lo >= hi):
-        return reverse(acc)
-    else:
-        return xav_int_range(al_wrap((lo + 1)), hi, cons(lo, acc))
 
 # Emit register-immediate tests for one ALU opcode across a list of target registers.
 def xav_gen_aluri_regs(op: int, regs: XaiIntList, imms: XaiIntList, acc: list[Any]) -> list[Any]:
@@ -448,21 +441,20 @@ def xav_build_enc_code_ir() -> list[Any]:
     a_63 = xav_gen_sse_mem(135, xregs, m_bases, m_disps, a_62)
     a_64 = xav_gen_sse_mem(136, xregs, m_bases, m_disps, a_63)
     a_65 = xav_gen_aluri_ops([137], [0, 1, 3, 8, 12, 15], [0, 1, 7, 13, 16, 31], a_64)
-    a_66 = xav_gen_aluri_ops([183], xav_int_range(0, 16, None), xav_int_range(1, 64, None), a_65)
-    a_67 = xav_push_insts(a_66, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
-    a_68 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_67)
-    a_69 = xav_push_insts(a_68, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
-    a_70 = xav_push_insts(a_69, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
-    a_71 = xav_push_insts(a_70, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
-    a_72 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_71)
-    a_73 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_72)
-    a_74 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_73)
-    a_75 = xav_push_insts(a_74, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
-    a_76 = xav_push_insts(a_75, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
-    a_77 = xav_push_insts(a_76, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
-    a_78 = xav_gen_r5_ops(ccs, a_77)
-    a_79 = xav_push_insts(a_78, 21(), 0(".Lfar"))
-    return reverse(a_79)
+    a_66 = xav_push_insts(a_65, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
+    a_67 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_66)
+    a_68 = xav_push_insts(a_67, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
+    a_69 = xav_push_insts(a_68, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
+    a_70 = xav_push_insts(a_69, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
+    a_71 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_70)
+    a_72 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_71)
+    a_73 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_72)
+    a_74 = xav_push_insts(a_73, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
+    a_75 = xav_push_insts(a_74, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
+    a_76 = xav_push_insts(a_75, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
+    a_77 = xav_gen_r5_ops(ccs, a_76)
+    a_78 = xav_push_insts(a_77, 21(), 0(".Lfar"))
+    return reverse(a_78)
 
 # Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).
 def xav_build_enc_all114_ir() -> list[Any]:

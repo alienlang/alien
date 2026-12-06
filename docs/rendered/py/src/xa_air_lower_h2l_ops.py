@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2796,44 +2796,10 @@ def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, va
     else:
         return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
 
-# True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
-# raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
-def xa_air_h2l_f64v_red_p(cname, args, dst, valtbl):
-    return (
-        al_bool((not (dst is None))) and
-        (
-            (
-                al_equal(cname, "rt_b_f64_vec_sum") and
-                (
-                    al_bool(al_num_eq(xa_list_len(args), 2)) and
-                    al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")
-                )
-            ) or
-            (
-                al_equal(cname, "rt_b_f64_vec_dot") and
-                (
-                    al_bool(al_num_eq(xa_list_len(args), 3)) and
-                    (
-                        al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
-                        al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")
-                    )
-                )
-            )
-        )
-    )
-
-# Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
-# checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.
-def xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st):
-    ur = xa_air_h2l_emit_fresh("f64", "call.rt", cons([sym("imm-sym"), (cname + "_u")], tail(args)), st)
-    return tail(xa_air_h2l_box_f64_to(head(ur), dst, facts, attrs, tail(ur)))
-
 # Specialize runtime container and byte operations before trying the numeric paths.
 # local
 def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, ak2, cname, tvk, tvk0, blop, cpred):
-    if al_truthy(xa_air_h2l_f64v_red_p(cname, args, dst, valtbl)):
-        return xa_air_h2l_emit_f64v_red(cname, args, dst, facts, attrs, st0)
-    elif (al_equal(cname, "rt_b_numberp") and
+    if (al_equal(cname, "rt_b_numberp") and
         al_num_eq(xa_list_len(args), 2) and
         al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
         if al_truthy(xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)):

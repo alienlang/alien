@@ -1298,7 +1298,6 @@ function xaBeA64PeepKillsGprP(ins, d) {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -1438,7 +1437,6 @@ function xaBeA64PeepFoldMovOp(d, s, ins1) {
     case sym("adds-i12"):
     case sym("subs-i12"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("ldur-x"):
     case sym("ldr-x"):
     case sym("ldur-w"):
@@ -1585,7 +1583,6 @@ function xaBeA64PeepNotReadsGprP(ins, d) {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -2327,7 +2324,6 @@ function xaBeA64PeepCopyProp(ins, copyM) {
       case sym("adds-i12"):
       case sym("subs-i12"):
       case sym("ror-i32"):
-      case sym("ror-i64"):
       case sym("ldur-x"):
       case sym("ldr-x"):
       case sym("ldur-w"):
@@ -2840,7 +2836,6 @@ function xaBeA64PeepPureRegMidP(mid) {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("adr-lbl"):
     case sym("adr-lbl-add"):
     {
@@ -2888,7 +2883,6 @@ function xaBeA64PeepMidReadsP(mid, r) {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     {
       return al_equal(nth(2n, mid), r);
     }
@@ -3082,7 +3076,6 @@ function xaBeA64PeepSingleGprDefP(op) {
     case sym("rorv"):
     case sym("rorv32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("ubfm"):
     case sym("sbfm"):
     case sym("rbit"):
@@ -3562,7 +3555,6 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -4381,7 +4373,6 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("rev"):
       case sym("rev32"):
       case sym("ror-i32"):
-      case sym("ror-i64"):
       case sym("add-i"):
       case sym("sub-i"):
       case sym("add-i12"):

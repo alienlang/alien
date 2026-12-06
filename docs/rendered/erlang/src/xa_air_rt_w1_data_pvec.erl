@@ -1239,7 +1239,47 @@ xa_air_rt_w1d_pvec_part_06() ->
             [[v, val]],
             '->',
             [val],
-            ['let', [[s, f64, [call, "rt_b_f64_vec_sum_u", v]]], [tailcall, "rt_f64_box", s]]
+            [
+                'let',
+                [[w, i64, ['val->i64', v]]],
+                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_f64v", w], [ret, [nil]]]],
+                [
+                    'let',
+                    [[ov, i64, ['-', w, 5]]],
+                    [
+                        'if',
+                        ['!=', ['and', [load, i64, ['i64->ptr', ov], 0], 248], 56],
+                        [progn, ['call-void', "rt_err_not_f64v", w], [ret, [nil]]]
+                    ],
+                    [
+                        'let',
+                        [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [acc, f64, [f, 0.0]]],
+                        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', n, 1]]],
+                        [
+                            'let',
+                            [[has_avx, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]]],
+                            [
+                                'if',
+                                ['>=', n, 16384],
+                                [
+                                    'let*',
+                                    [
+                                        [ch, i64, ['and', [shr, n, 2], -8]],
+                                        [c0, f64, [call, "rt_w1d_f64_sum_chunk", v, 0, ch, has_avx]],
+                                        [c1, f64, [call, "rt_w1d_f64_sum_chunk", v, ch, ch, has_avx]],
+                                        [c2, f64, [call, "rt_w1d_f64_sum_chunk", v, ['*', ch, 2], ch, has_avx]],
+                                        [s3, i64, ['*', ch, 3]],
+                                        [c3, f64, [call, "rt_w1d_f64_sum_chunk", v, s3, ['-', n, s3], has_avx]]
+                                    ],
+                                    ['set!', acc, [fadd, [fadd, c0, c1], [fadd, c2, c3]]]
+                                ],
+                                ['set!', acc, [call, "rt_w1d_f64_sum_chunk", v, 0, n, has_avx]]
+                            ]
+                        ],
+                        [tailcall, "rt_f64_box", acc]
+                    ]
+                ]
+            ]
         ]
     ].
 
@@ -1573,7 +1613,62 @@ xa_air_rt_w1d_pvec_part_08() ->
             [[a, val], [b, val]],
             '->',
             [val],
-            ['let', [[s, f64, [call, "rt_b_f64_vec_dot_u", a, b]]], [tailcall, "rt_f64_box", s]]
+            [
+                'let',
+                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', wa, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 56]
+                    ],
+                    [progn, ['call-void', "rt_err_not_f64v", wa], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', wb, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 56]
+                    ],
+                    [progn, ['call-void', "rt_err_not_f64v", wb], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [
+                        [na, i64, [load, i64, ['i64->ptr', ['-', wa, 5]], 8]],
+                        [nb, i64, [load, i64, ['i64->ptr', ['-', wb, 5]], 8]]
+                    ],
+                    ['if', ['!=', na, nb], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
+                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', na, 1]]],
+                    [
+                        'let',
+                        [
+                            [has_avx, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]],
+                            [acc, f64, [f, 0.0]]
+                        ],
+                        [
+                            'if',
+                            ['>=', na, 16384],
+                            [
+                                'let*',
+                                [
+                                    [ch, i64, ['and', [shr, na, 2], -8]],
+                                    [c0, f64, [call, "rt_w1d_f64_dot_chunk", a, b, 0, ch, has_avx]],
+                                    [c1, f64, [call, "rt_w1d_f64_dot_chunk", a, b, ch, ch, has_avx]],
+                                    [c2, f64, [call, "rt_w1d_f64_dot_chunk", a, b, ['*', ch, 2], ch, has_avx]],
+                                    [s3, i64, ['*', ch, 3]],
+                                    [c3, f64, [call, "rt_w1d_f64_dot_chunk", a, b, s3, ['-', na, s3], has_avx]]
+                                ],
+                                ['set!', acc, [fadd, [fadd, c0, c1], [fadd, c2, c3]]]
+                            ],
+                            ['set!', acc, [call, "rt_w1d_f64_dot_chunk", a, b, 0, na, has_avx]]
+                        ],
+                        [tailcall, "rt_f64_box", acc]
+                    ]
+                ]
+            ]
         ],
         [
             routine,

@@ -584,7 +584,7 @@ func xavAmirRtDataLblP(lbl any) bool {
 }
 
 // Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
-// FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
+// FSGSBASE 177..178, paddb 179);
 // `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
 func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet) any {
 	if (!pairp(ins)) {
@@ -592,14 +592,8 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 	} else {
 		op := alHead(ins)
 		alen := xavListLen(ins)
-		if ((!numberp(op)) ||
-			(op < 0) ||
-			(op > 183) ||
-			(op == 146) ||
-			(op == 147) ||
-			(op == 149) ||
-			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..183: ", alStr(op))
+		if ((!numberp(op)) || (op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..181: ", alStr(op))
 		} else if ((op == 177) || (op == 178)) {
 			if (!((alen == 2) && alTruthy(xavRegOkP(nth(1, ins))))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid FSGSBASE reg operand in op ", alStr(op))
@@ -774,16 +768,6 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 				return nil
 			} else {
 				return alCat(fnName, "@", alStr(idx), ": invalid xor-rr32 operands")
-			}
-		} else if (op == 183) {
-			if ((alen == 3) &&
-				alTruthy(xavRegOkP(nth(1, ins))) &&
-				numberp(nth(2, ins)) &&
-				(nth(2, ins) >= 0) &&
-				(nth(2, ins) <= 63)) {
-				return nil
-			} else {
-				return alCat(fnName, "@", alStr(idx), ": rotate immediate out of 0..63 in op 183")
 			}
 		} else {
 			return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, op, alen)

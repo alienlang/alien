@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1758,7 +1758,6 @@ fn xa_be_a64_selftest_encoder_bit_pattern_spot() -> Val {
         panic!("{}", "a64 mixed GPR/FP parcopy selftest failed")
     };
     let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
-    let _rotate_check = xa_be_a64_rotate_selftest();
     let _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest();
     let _r11_peep_check = if _r11_peep_fail.is_none() {
         true
@@ -3829,60 +3828,5 @@ fn xa_be_a64_selftest_adversarial_audit_regressions_bjoin(cmod0: Val, sb_tr_ir: 
         None
     };
     vec![r15_ok, adv_ok]
-}
-
-/// Counts of the 64-bit rotates `(ror-i64 rd rn k)` in an AArch64 IR list, in order.
-// local
-fn xa_be_a64_st_ror64_cnts(ir: Val, acc: Val) -> Val {
-    if ir.is_none() {
-        reverse(acc)
-    } else if (pairp(head(ir)) && al_eq(head(head(ir)), sym("ror-i64"))) {
-        xa_be_a64_st_ror64_cnts(tail(ir), cons(nth(3, head(ir)), acc))
-    } else {
-        xa_be_a64_st_ror64_cnts(tail(ir), acc)
-    }
-}
-
-/// The rotate idiom of `xa-be-x64-rot-selftest-src` lowers to one `ror xd, xn, #(64-k)` (EXTR, full and fast RA)
-/// and the near misses (BigInt shift counts included, Neon 98cef53d MEDIUM-1) get none; the EXTR words match GNU
-/// objdump and clang for sample registers and counts.
-pub fn xa_be_a64_rotate_selftest() -> Val {
-    let pr = xa_air_parse_str(xa_be_x64_rot_selftest_src());
-    let full = if al_truthy(&(head(pr))) {
-        xa_be_a64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true)
-    } else {
-        xa_air_err("rot parse")
-    };
-    let fast = if al_truthy(&(head(pr))) {
-        xa_be_a64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), true, true)
-    } else {
-        xa_air_err("rot parse")
-    };
-    let fi = (if al_truthy(&(xa_air_err_p(full))) { None } else { nth(0, tail(full)) });
-    let ai = (if al_truthy(&(xa_air_err_p(fast))) { None } else { nth(0, tail(fast)) });
-    if ((!al_truthy(&(xa_air_err_p(full)))) &&
-        (!al_truthy(&(xa_air_err_p(fast)))) &&
-        (xa_be_a64_st_ror64_cnts(nth(0, fi), None) == vec![33]) &&
-        (xa_be_a64_st_ror64_cnts(nth(1, fi), None) == vec![1]) &&
-        (xa_be_a64_st_ror64_cnts(nth(2, fi), None) == vec![57]) &&
-        (xa_be_a64_st_ror64_cnts(nth(0, ai), None) == vec![33]) &&
-        (xa_be_a64_st_ror64_cnts(nth(2, ai), None) == vec![57]) &&
-        (xa_be_a64_st_ror64_cnts(nth(3, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(4, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(5, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(6, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(7, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(8, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(9, fi), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(8, ai), None)).is_none() &&
-        (xa_be_a64_st_ror64_cnts(nth(9, ai), None)).is_none() &&
-        (xa_be_a64_inst_word(vec![sym("ror-i64"), 0, 1, 33], 0, None) == 2478933024) &&
-        (xa_be_a64_inst_word(vec![sym("ror-i64"), 28, 28, 1], 0, None) == 2480670620) &&
-        (xa_be_a64_inst_word(vec![sym("ror-i64"), 5, 30, 63], 0, None) == 2480865221) &&
-        (xa_be_a64_inst_word(vec![sym("ror-i64"), 17, 16, 32], 0, None) == 2479915537)) {
-        true
-    } else {
-        panic!("{}", "a64 selftest: 64-bit rotate idiom (ror/EXTR) regression");
-    }
 }
 

@@ -723,7 +723,6 @@ func xaBeX64RtFixedArityBLo(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_f64_eq") ||
 			alEqual(rtName, "rt_b_f64_vec_ref") ||
 			alEqual(rtName, "rt_b_f64_vec_dot") ||
-			alEqual(rtName, "rt_b_f64_vec_dot_u") ||
 			alEqual(rtName, "rt_b_f64_vec_add") ||
 			alEqual(rtName, "rt_b_f64_vec_mul") ||
 			alEqual(rtName, "rt_b_f64_vec_scale") ||
@@ -749,7 +748,6 @@ func xaBeX64RtFixedArityBLo(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_f64_vec_from_list") ||
 			alEqual(rtName, "rt_b_f64_vec_len") ||
 			alEqual(rtName, "rt_b_f64_vec_sum") ||
-			alEqual(rtName, "rt_b_f64_vec_sum_u") ||
 			alEqual(rtName, "rt_b_f32_vec_from_list") ||
 			alEqual(rtName, "rt_b_f32_vec_len") ||
 			alEqual(rtName, "rt_b_f32_vec_sum")) {
