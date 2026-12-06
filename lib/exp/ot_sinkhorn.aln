@@ -1,0 +1,352 @@
+;;; Entropic discrete optimal transport and separable grid barycenters.
+(module exp.ot_sinkhorn
+  (import result :as r)
+  (import exp.ot_emd :as ot)
+  (import exp.stats_num :as num)
+  (import exp.ml.math_pure :as math)
+  (export OtSinkhorn OtSinkhorn-plan OtSinkhorn-cost OtSinkhorn-objective OtSinkhorn-f OtSinkhorn-g
+          OtSinkhorn-iterations OtSinkhorn-row-error OtSinkhorn-col-error
+          ot-sinkhorn-log ot-sinkhorn-log-fixed ot-sinkhorn-unbalanced ot-sinkhorn-divergence ot-barycenter-2d)
+
+  ;; Exposes both the unregularized transport cost and the minimized regularized objective.
+  (struct OtSinkhorn (plan f64-vec) (cost f64) (objective f64) (f f64-vec) (g f64-vec)
+    (iterations int) (row-error f64) (col-error f64))
+
+  ;; Keeps the matrix and its contiguous transpose with the parameters of a solve.
+  (struct Problem (a f64-vec) (b f64-vec) (c f64-vec) (ct f64-vec) (eps f64) (tau f64) (rho f64) (tol f64))
+
+  ;; Transposes once so both potential updates traverse contiguous cost rows.
+  (def- transpose ((c f64-vec) (dst !f64-vec) (m i64) (n i64) (i i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx= i m) dst)
+      ((fx= j n) (transpose c dst m n (fx+ i 1) 0))
+      (t (transpose c (f64-vec-set dst (fx+ (fx* j m) i) (f64-vec-ref c (fx+ (fx* i n) j))) m n i (fx+ j 1)))))
+
+  ;; First log-sum-exp pass finds a reference in cost units, excluding zero-mass bins.
+  (def- lse-max ((c f64-vec) (w f64-vec) (g f64-vec) (off i64) (j i64) (end i64) (peak f64)) -> f64
+    (if (fx= j end) peak
+      (let ((p (if (f64> (f64-vec-ref w j) 0.0)
+                 (num/max-f peak (f64- (f64-vec-ref g j) (f64-vec-ref c (fx+ off j)))) peak)))
+        (lse-max c w g off (fx+ j 1) end p))))
+
+  ;; The centered exponentials are at most one and at least one of them equals one.
+  (def- lse-sum ((c f64-vec) (w f64-vec) (g f64-vec) (off i64) (j i64) (end i64)
+                 (peak f64) (eps f64) (s f64)) -> f64
+    (if (fx= j end) s
+      (let ((v (if (f64> (f64-vec-ref w j) 0.0)
+                 (f64+ s (math/exp (f64/ (f64- (f64- (f64-vec-ref g j) (f64-vec-ref c (fx+ off j))) peak) eps))) s)))
+        (lse-sum c w g off (fx+ j 1) end peak eps v))))
+
+  ;; Returns epsilon times log of the kernel-vector product without forming the kernel.
+  (def- lse ((c f64-vec) (w f64-vec) (g f64-vec) (i i64) (n i64) (eps f64)) -> f64
+    (let* ((off (fx* i n)) (peak (lse-max c w g off 0 n (f64/ -1.0 0.0))))
+      (f64+ peak (f64* eps (math/log (lse-sum c w g off 0 n peak eps 0.0))))))
+
+  ;; Computes one dual half-sweep, with zero on unused bins.
+  (def- update-dual ((c f64-vec) (a f64-vec) (b f64-vec) (g f64-vec) (out !f64-vec)
+                     (i i64) (m i64) (n i64) (eps f64) (rho f64)) -> !f64-vec
+    (if (fx= i m) out
+      (let* ((a0 (f64-vec-ref a i))
+             (x (if (f64> a0 0.0) (f64* rho (f64- (f64* eps (math/log a0)) (lse c b g i n eps))) 0.0)))
+        (update-dual c a b g (f64-vec-set out i x) (fx+ i 1) m n eps rho))))
+
+  ;; Computes log of a relaxed marginal lane without forming an exponential before multiplying by its mass.
+  (def- target-log ((w f64) (f f64) (tau f64)) -> f64
+    (f64- (math/log w) (f64/ f tau)))
+
+  ;; Stable online log-sum-exp for the total target mass of a relaxed side, ignoring empty bins.
+  (def- relaxed-log-mass ((w f64-vec) (f f64-vec) (tau f64) (i i64) (n i64) (peak f64) (sum f64)) -> f64
+    (if (fx= i n) (f64+ peak (math/log sum))
+      (let ((a (f64-vec-ref w i)))
+        (if (f64= a 0.0) (relaxed-log-mass w f tau (fx+ i 1) n peak sum)
+          (let ((x (target-log a (f64-vec-ref f i) tau)))
+            (if (f64> x peak)
+              (relaxed-log-mass w f tau (fx+ i 1) n x (f64+ 1.0 (f64* sum (math/exp (f64- peak x)))))
+              (relaxed-log-mass w f tau (fx+ i 1) n peak (f64+ sum (math/exp (f64- x peak))))))))))
+
+  ;; Shifts only active potentials, leaving the documented off-support placeholders at zero.
+  (def- shift-dual ((w f64-vec) (f f64-vec) (out !f64-vec) (i i64) (n i64) (by f64)) -> !f64-vec
+    (if (fx= i n) out
+      (let ((v (if (f64> (f64-vec-ref w i) 0.0) (f64+ (f64-vec-ref f i) by) 0.0)))
+        (shift-dual w f (f64-vec-set out i v) (fx+ i 1) n by))))
+
+  ;; Optimizes along (f + t, g - t): the plan is unchanged and the two relaxed target masses become equal.
+  ;; Eliminating this slow mass mode matters when tau is much larger than epsilon.
+  (def- recenter ((p Problem) (f f64-vec) (g f64-vec) (m i64) (n i64)) -> (values f64-vec f64-vec)
+    (let* ((a (Problem-a p)) (b (Problem-b p)) (tau (Problem-tau p)) (lo (f64/ -1.0 0.0))
+           (la (relaxed-log-mass a f tau 0 m lo 0.0)) (lb (relaxed-log-mass b g tau 0 n lo 0.0))
+           (shift (f64* tau (f64- (f64* 0.5 la) (f64* 0.5 lb)))))
+      (values (shift-dual a f (f64-vec-make m 0.0) 0 m shift)
+        (shift-dual b g (f64-vec-make n 0.0) 0 n (f64- 0.0 shift)))))
+
+  ;; Computes one side of the relaxed KKT residual in primal mass units without allocating a plan.
+  (def- kl-checkpoint ((c f64-vec) (w f64-vec) (other f64-vec) (f f64-vec) (g f64-vec)
+                       (i i64) (m i64) (n i64) (eps f64) (tau f64) (sum f64)) -> f64
+    (if (fx= i m) sum
+      (let ((a (f64-vec-ref w i)) (h (f64-vec-ref f i)))
+        (kl-checkpoint c w other f g (fx+ i 1) m n eps tau
+          (if (f64= a 0.0) sum
+            (f64+ sum (num/abs (f64- (math/exp (f64/ (f64+ h (lse c other g i n eps)) eps))
+                                 (math/exp (target-log a h tau))))))))))
+
+  ;; Computes a balanced marginal residual without materializing the dense plan each iteration.
+  (def- residual ((p Problem) (f f64-vec) (g f64-vec) (i i64) (m i64) (n i64) (s f64)) -> f64
+    (if (fx= i m) s
+      (let ((a (f64-vec-ref (Problem-a p) i)) (eps (Problem-eps p)))
+        (residual p f g (fx+ i 1) m n
+          (if (f64= a 0.0) s
+            (f64+ s (num/abs (f64- a (math/exp (f64/ (f64+ (f64-vec-ref f i) (lse (Problem-c p) (Problem-b p) g i n eps)) eps))))))))))
+
+  ;; Groups potential reads while materializing the plan and objective.
+  (struct State (p Problem) (f f64-vec) (g f64-vec) (m i64) (n i64))
+
+  ;; Returns exponent and mass for one active cell; inactive support is exactly zero.
+  (def- lane ((st State) (i i64) (j i64) (c f64)) -> (values f64 f64)
+    (let ((p (State-p st)))
+      (if (and (f64> (f64-vec-ref (Problem-a p) i) 0.0) (f64> (f64-vec-ref (Problem-b p) j) 0.0))
+        (let ((z (f64/ (f64+ (f64- (f64-vec-ref (State-f st) i) c) (f64-vec-ref (State-g st) j)) (Problem-eps p))))
+          (values z (math/exp z)))
+        (values 0.0 0.0))))
+
+  ;; Traverses the plan once to produce both marginals, transport cost and negative entropy.
+  (def- materialize ((st State) (out !f64-vec) (rows !f64-vec) (cols !f64-vec)
+                      (i i64) (j i64) (rs f64) (cs f64) (ent f64)) -> (values f64-vec f64-vec f64-vec f64 f64)
+    (cond
+      ((fx= i (State-m st)) (values out rows cols cs ent))
+      ((fx= j (State-n st)) (materialize st out (f64-vec-set rows i rs) cols (fx+ i 1) 0 0.0 cs ent))
+      (t (let* ((k (fx+ (fx* i (State-n st)) j)) (c (f64-vec-ref (Problem-c (State-p st)) k)))
+           (bind (z x) (lane st i j c)
+             (let ((cj (f64+ (f64-vec-ref cols j) x)))
+               (materialize st (f64-vec-set out k x) rows (f64-vec-set cols j cj) i (fx+ j 1) (f64+ rs x)
+                 (f64+ cs (f64* x c)) (if (f64= x 0.0) ent (f64+ ent (f64* x (f64- z 1.0)))))))))))
+
+  ;; Computes absolute marginal discrepancy or generalized KL, avoiding a division by small masses.
+  (def- marginal ((x f64-vec) (a f64-vec) (i i64) (n i64) (kl bool) (s f64)) -> f64
+    (if (fx= i n) s
+      (let* ((v (f64-vec-ref x i)) (w (f64-vec-ref a i))
+             (d (cond ((not kl) (num/abs (f64- v w))) ((f64= v 0.0) w)
+                  (t (f64+ (f64- w v) (f64* v (f64- (math/log v) (math/log w))))))))
+        (marginal x a (fx+ i 1) n kl (f64+ s d)))))
+
+  ;; Certifies one KKT side against the actual returned plan marginal, not a dual step-size heuristic.
+  (def- kl-certify ((x f64-vec) (w f64-vec) (f f64-vec) (tau f64) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let* ((a (f64-vec-ref w i)) (expected (if (f64= a 0.0) 0.0 (math/exp (target-log a (f64-vec-ref f i) tau)))))
+        (kl-certify x w f tau (fx+ i 1) n (f64+ sum (num/abs (f64- (f64-vec-ref x i) expected)))))))
+
+  ;; Rejects nonfinite output and certifies the relevant primal convergence condition.
+  (def- complete ((p Problem) (f f64-vec) (g f64-vec) (m i64) (n i64) (k i64) (mode sym)) -> (r/Result OtSinkhorn str)
+    (bind (plan rows cols cost ent)
+      (materialize (make-State p f g m n) (f64-vec-make (fx* m n) 0.0) (f64-vec-make m 0.0) (f64-vec-make n 0.0)
+        0 0 0.0 0.0 0.0)
+      (let* ((a (Problem-a p)) (b (Problem-b p)) (tol (Problem-tol p)) (tau (Problem-tau p))
+             (er (marginal rows a 0 m nil 0.0)) (ec (marginal cols b 0 n nil 0.0))
+             (reg (f64+ cost (f64* (Problem-eps p) ent)))
+             (obj (if (eq mode 'unbalanced)
+                    (f64+ reg (f64* tau (f64+ (marginal rows a 0 m t 0.0) (marginal cols b 0 n t 0.0)))) reg)))
+        (if (and (num/finite? er) (num/finite? ec) (num/finite? obj) (num/finite? cost)
+              (num/finite-vector? f) (num/finite-vector? g)
+              (cond ((eq mode 'balanced) (and (f64< er tol) (f64< ec tol)))
+                ((eq mode 'unbalanced) (f64< (f64+ (kl-certify rows a f tau 0 m 0.0) (kl-certify cols b g tau 0 n 0.0)) tol))
+                (t t)))
+          (r/Ok (make-OtSinkhorn plan cost obj f g k er ec))
+          (r/Err "ot-sinkhorn: nonfinite plan or marginal tolerance not attained")))))
+
+  ;; Alternates dual-coordinate updates and certifies relaxed KKT stationarity in mass units.
+  (def- iterate ((p Problem) (g f64-vec) (m i64) (n i64) (k i64) (limit i64) (mode sym))
+    -> (r/Result OtSinkhorn str)
+    (let* ((a (Problem-a p)) (b (Problem-b p)) (eps (Problem-eps p)) (rho (Problem-rho p)) (tau (Problem-tau p))
+           (f1 (update-dual (Problem-c p) a b g (f64-vec-make m 0.0) 0 m n eps rho))
+           (g1 (update-dual (Problem-ct p) b a f1 (f64-vec-make n 0.0) 0 n m eps rho)))
+      (bind (f g2) (if (eq mode 'unbalanced) (recenter p f1 g1 m n) (values f1 g1))
+        (cond
+          ((not (and (num/finite-vector? f) (num/finite-vector? g2))) (r/Err "ot-sinkhorn: nonfinite dual update"))
+          ((cond ((eq mode 'fixed) (fx= k limit))
+             ((eq mode 'unbalanced)
+              (f64< (f64+ (kl-checkpoint (Problem-c p) a b f g2 0 m n eps tau 0.0)
+                       (kl-checkpoint (Problem-ct p) b a g2 f 0 n m eps tau 0.0)) (Problem-tol p)))
+             (t (and (or (fx= k limit) (fx= (fxmod k 5) 0)) (f64< (residual p f g2 0 m n 0.0) (Problem-tol p)))))
+           (complete p f g2 m n k mode))
+          ((fx= k limit) (r/Err "ot-sinkhorn: iteration limit reached"))
+          (t (iterate p g2 m n (fx+ k 1) limit mode))))))
+
+  ;; Checks shape, scalar ranges and mass before a solver allocates any scratch workspace.
+  (def- solve ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (tau f64) (tol f64)
+               (iters int) (lim ot/OtLimits) (mode sym)) -> (r/Result OtSinkhorn str)
+    (let* ((m (f64-vec-len a)) (n (f64-vec-len b)) (unbal (eq mode 'unbalanced)))
+      (cond
+        ((not (and (ot/ot-size? m n lim) (ot/ot-iterations? iters lim) (fx= (f64-vec-len c) (fx* m n))))
+         (r/Err "ot-sinkhorn: invalid shape or limit"))
+        ((not (and (num/finite? eps) (f64> eps 0.0) (num/finite? tol) (f64> tol 0.0)
+                (or (not unbal) (and (num/finite? tau) (f64> tau 0.0)))))
+         (r/Err "ot-sinkhorn: epsilon, tolerance and KL strength must be positive and finite"))
+        (t (let* ((sa (ot/ot-mass a)) (sb (ot/ot-mass b)) (rho (if unbal (f64/ tau (f64+ tau eps)) 1.0)))
+             (if (and (num/finite-vector? c)
+                   (if unbal (and (f64> sa 0.0) (f64> sb 0.0) (f64> rho 0.0) (f64< rho 1.0))
+                     (and (ot/ot-unit? sa) (ot/ot-unit? sb))))
+               (iterate (make-Problem a b c (transpose c (f64-vec-make (fx* m n) 0.0) m n 0 0) eps tau rho tol)
+                 (f64-vec-make n 0.0) m n 1 (if (fixnump iters) iters 0) mode)
+               (r/Err "ot-sinkhorn: invalid mass, cost or KL scaling")))))))
+
+  ;; Solves balanced entropic transport, returning Err if either marginal misses the L1 tolerance.
+  (def ot-sinkhorn-log ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (tol f64) (iters int) (lim ot/OtLimits))
+    -> (r/Result OtSinkhorn str)
+    (solve a b c eps 0.0 tol iters lim 'balanced))
+
+  ;; Runs exactly the requested sweeps and returns residuals even if the iterate has not converged.
+  (def ot-sinkhorn-log-fixed ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (iters int) (lim ot/OtLimits))
+    -> (r/Result OtSinkhorn str)
+    (solve a b c eps 0.0 1.0 iters lim 'fixed))
+
+  ;; Relaxes each marginal with tau * KL and certifies the sum of the two KKT residuals in mass units.
+  (def ot-sinkhorn-unbalanced ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (tau f64) (tol f64) (iters int) (lim ot/OtLimits))
+    -> (r/Result OtSinkhorn str)
+    (solve a b c eps tau tol iters lim 'unbalanced))
+
+  ;; Adds squared differences over one pair of support points in canonical coordinate order.
+  (def- distance ((x f64-vec) (a i64) (b i64) (j i64) (d i64) (s f64)) -> f64
+    (if (fx= j d) s
+      (distance x a b (fx+ j 1) d (f64+ s (num/square (f64- (f64-vec-ref x (fx+ a j)) (f64-vec-ref x (fx+ b j))))))))
+
+  ;; Builds a symmetric squared Euclidean ground cost, whose Gibbs kernel is positive definite on distinct points.
+  (def- euclidean ((x f64-vec) (c !f64-vec) (i i64) (j i64) (n i64) (d i64)) -> !f64-vec
+    (cond
+      ((fx= i n) c)
+      ((fx= j n) (euclidean x c (fx+ i 1) (fx+ i 2) n d))
+      (t (let ((sq (distance x (fx* i d) (fx* j d) 0 d 0.0)))
+           (euclidean x (f64-vec-set (f64-vec-set c (fx+ (fx* i n) j) sq) (fx+ (fx* j n) i) sq) i (fx+ j 1) n d)))))
+
+  ;; Canonicalizes the cross solve so exchanging the two measures gives identical rounding.
+  (def- order ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> i64
+    (if (fx= i n) 0
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+        (cond ((f64< x y) -1) ((f64> x y) 1) (t (order a b (fx+ i 1) n))))))
+
+  ;; Debiases three converged solves and rejects negative results outside the numerical budget.
+  (def- debias ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (tol f64) (iters int) (lim ot/OtLimits)) -> (r/Result f64 str)
+    (match (ot-sinkhorn-log a b c eps tol iters lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok ab)
+       (match (ot-sinkhorn-log a a c eps tol iters lim)
+         ((r/Err e) (r/Err e))
+         ((r/Ok aa)
+          (match (ot-sinkhorn-log b b c eps tol iters lim)
+            ((r/Err e) (r/Err e))
+            ((r/Ok bb)
+             (let* ((x (OtSinkhorn-objective ab)) (y (OtSinkhorn-objective aa)) (z (OtSinkhorn-objective bb))
+                    (s (f64- x (f64+ (f64* 0.5 y) (f64* 0.5 z))))
+                    (scale (num/max-f 1.0 (num/max-f (num/abs x) (num/max-f (num/abs y) (num/abs z)))))
+                    (slack (f64* (f64+ 1.0e-14 (f64* 4.0 tol)) scale)))
+               (if (and (num/finite? s) (num/finite? slack) (not (f64< s (f64- 0.0 slack))))
+                 (r/Ok (num/max-f 0.0 s))
+                 (r/Err "ot-sinkhorn-divergence: numerical precision exhausted"))))))))))
+
+  ;; Computes the symmetric divergence on shared row-major Euclidean support points.
+  (def ot-sinkhorn-divergence ((a f64-vec) (b f64-vec) (points f64-vec) (dim int) (eps f64) (tol f64)
+                                (iters int) (lim ot/OtLimits)) -> (r/Result f64 str)
+    (let ((n (f64-vec-len a)) (d (if (fixnump dim) dim 0)))
+      (if (and (ot/ot-size? n n lim) (ot/ot-size? n d lim) (ot/ot-iterations? iters lim)
+            (fx= (f64-vec-len b) n) (fx= (f64-vec-len points) (fx* n d))
+            (num/finite? eps) (f64> eps 0.0) (num/finite? tol) (f64> tol 0.0)
+            (ot/ot-unit? (ot/ot-mass a)) (ot/ot-unit? (ot/ot-mass b)) (num/finite-vector? points))
+        (let ((o (order a b 0 n)))
+          (if (fx= o 0) (r/Ok 0.0)
+            (let ((c (euclidean points (f64-vec-make (fx* n n) 0.0) 0 1 n d)))
+              (if (fx< o 0) (debias a b c eps tol iters lim) (debias b a c eps tol iters lim)))))
+        (r/Err "ot-sinkhorn-divergence: invalid dimensions, mass, or parameters"))))
+
+  ;; Carries the compact Gaussian stencil, reused by both passes and every measure.
+  (struct Grid (h i64) (w i64) (size i64) (radius i64) (kernel f64-vec))
+
+  ;; Precomputes exp(-distance^2 / eps) at every integer stencil offset.
+  (def- gaussian ((out !f64-vec) (i i64) (n i64) (eps f64)) -> !f64-vec
+    (if (fx= i n) out
+      (gaussian (f64-vec-set out i (math/exp (f64/ (f64 (fx- 0 (fx* i i))) eps))) (fx+ i 1) n eps)))
+
+  ;; Sums one truncated, zero-extended Gaussian line segment.
+  (def- filter-line ((kernel f64-vec) (v f64-vec) (base i64) (stride i64) (off i64) (hi i64) (s f64)) -> f64
+    (if (fx> off hi) s
+      (let* ((d (if (fx< off 0) (fx- 0 off) off)) (k (f64-vec-ref kernel d)))
+        (filter-line kernel v base stride (fx+ off 1) hi (f64+ s (f64* k (f64-vec-ref v (fx+ base (fx* stride off)))))))))
+
+  ;; Applies the same stencil across rows or columns without a dense grid-to-grid kernel.
+  (def- filter-pass ((g Grid) (v f64-vec) (out !f64-vec) (i i64) (horizontal bool)) -> !f64-vec
+    (if (fx= i (Grid-size g)) out
+      (let* ((w (Grid-w g)) (rad (Grid-radius g))
+             (p (if horizontal (fxmod i w) (fx/ i w))) (dim (if horizontal w (Grid-h g)))
+             (lo (if (fx< p rad) (fx- 0 p) (fx- 0 rad))) (r0 (fx- (fx- dim p) 1))
+             (hi (if (fx< r0 rad) r0 rad)) (stride (if horizontal 1 w)))
+        (filter-pass g v (f64-vec-set out i (filter-line (Grid-kernel g) v i stride lo hi 0.0)) (fx+ i 1) horizontal))))
+
+  ;; Convolves horizontally then vertically in independent linear-size buffers.
+  (def- filter-grid ((g Grid) (v f64-vec)) -> !f64-vec
+    (let* ((z (Grid-size g)) (x (filter-pass g v (f64-vec-make z 0.0) 0 t)))
+      (filter-pass g x (f64-vec-make z 0.0) 0 nil)))
+
+  ;; Divides elementwise with the zero-mass convention: when the numerator is zero no scaling is required.
+  (def- quotient ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) out
+      (let ((x (f64-vec-ref a i)))
+        (quotient a b (f64-vec-set out i (if (f64= x 0.0) 0.0 (f64/ x (f64-vec-ref b i)))) (fx+ i 1) n))))
+
+  ;; Adds one measure's contribution to the log-geometric barycenter.
+  (def- log-add ((z f64-vec) (out !f64-vec) (w f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) out
+      (let* ((v (f64-vec-ref z i)) (s (f64-vec-ref out i)) (x (f64+ s (f64* w (math/log v)))))
+        (log-add z (f64-vec-set out i x) w (fx+ i 1) n))))
+
+  ;; Produces the intermediate convolutions at fixed input order and the geometric mean in log space.
+  (def- convolve-measures ((g Grid) (a (vec f64-vec)) (v (vec f64-vec)) (weights f64-vec) (acc !f64-vec)
+                           (zs (!vec f64-vec)) (i i64) (n i64)) -> (values (vec f64-vec) f64-vec)
+    (if (fx= i n) (values zs acc)
+      (let* ((size (Grid-size g)) (w (f64-vec-ref weights i)))
+        (if (f64= w 0.0) (convolve-measures g a v weights acc zs (fx+ i 1) n)
+          (let* ((den (filter-grid g (at v i)))
+                 (u (quotient (at a i) den (f64-vec-make size 0.0) 0 size))
+                 (z (filter-grid g u)))
+            (convolve-measures g a v weights (log-add z acc w 0 size) (put zs i z) (fx+ i 1) n))))))
+
+  ;; Converts the log-geometric mean into a density without changing the grid support.
+  (def- exp-grid ((x f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) out
+      (exp-grid x (f64-vec-set out i (math/exp (f64-vec-ref x i))) (fx+ i 1) n)))
+
+  ;; Updates the second marginal scalings after all measures have contributed to the barycenter.
+  (def- scale-measures ((q f64-vec) (zs (vec f64-vec)) (weights f64-vec) (v (!vec f64-vec)) (i i64) (n i64) (size i64)) -> (vec f64-vec)
+    (cond
+      ((fx= i n) v)
+      ((f64= (f64-vec-ref weights i) 0.0)
+       (scale-measures q zs weights v (fx+ i 1) n size))
+      (t
+       (scale-measures q zs weights (put v i (quotient q (at zs i) (f64-vec-make size 0.0) 0 size)) (fx+ i 1) n size))))
+
+  ;; Iterates the Solomon scaling equations, normalizing only the final returned density.
+  (def- bary-loop ((g Grid) (a (vec f64-vec)) (v (vec f64-vec)) (weights f64-vec) (k i64) (n i64)) -> (r/Result f64-vec str)
+    (let ((size (Grid-size g)))
+      (bind (zs logq) (convolve-measures g a v weights (f64-vec-make size 0.0) (vec-make n (f64-vec-make 0 0.0)) 0 n)
+        (let* ((q (exp-grid logq (f64-vec-make size 0.0) 0 size)) (s (ot/ot-mass q)))
+          (cond
+            ((not (f64> s 0.0)) (r/Err "ot-barycenter-2d: no common kernel support or numerical overflow"))
+            ((fx= k 1)
+             (let ((v0 (f64-vec-scale q (f64/ 1.0 s))))
+               (if (ot/ot-unit? (ot/ot-mass v0)) (r/Ok v0) (r/Err "ot-barycenter-2d: normalization failed"))))
+            (t (bary-loop g a (scale-measures q zs weights (vec-make n (f64-vec-make 0 0.0)) 0 n size) weights (fx- k 1) n)))))))
+
+  ;; Checks each measure independently before constructing convolution buffers.
+  (def- images? ((images (vec f64-vec)) (i i64) (n i64) (size i64)) -> bool
+    (or (fx= i n)
+      (let ((a (at images i)))
+        (and (fx= (f64-vec-len a) size) (ot/ot-unit? (ot/ot-mass a)) (images? images (fx+ i 1) n size)))))
+
+  ;; Uses a radius at most 64, giving O(K*H*W) per sweep for the bounded stencil.
+  (def ot-barycenter-2d ((images (vec f64-vec)) (weights f64-vec) (height int) (width int) (radius int)
+                          (eps f64) (iters int) (lim ot/OtLimits)) -> (r/Result f64-vec str)
+    (let* ((h (if (fixnump height) height 0)) (w (if (fixnump width) width 0))
+           (rad (if (fixnump radius) radius -1)) (n (len images)))
+      (if (and (ot/ot-size? h w lim) (ot/ot-size? n (fx* h w) lim)
+            (fx>= rad 0) (fx<= rad 64) (ot/ot-size? 1 (fx+ rad 1) lim) (ot/ot-iterations? iters lim)
+            (num/finite? eps) (f64> eps 0.0) (fx= n (f64-vec-len weights))
+            (ot/ot-unit? (ot/ot-mass weights)) (images? images 0 n (fx* h w)))
+        (let* ((size (fx* h w)) (nk (fx+ rad 1)) (g (make-Grid h w size rad (gaussian (f64-vec-make nk 0.0) 0 nk eps))))
+          (bary-loop g images (vec-make n (f64-vec-make size 1.0)) weights (if (fixnump iters) iters 0) n))
+        (r/Err "ot-barycenter-2d: invalid grid, mass, parameter or limit")))))
