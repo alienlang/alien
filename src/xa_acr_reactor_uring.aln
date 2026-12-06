@@ -204,11 +204,10 @@
       (ret (and (- (zext i64 (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 64)) 0))
                    (zext i64 (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 56)) 0))) 4294967295)))
 
-    ;; Bound the publication batch; a cancel barrier still flushes regardless of its size.
+    ;; Use the full SQ; a cancel barrier still flushes regardless of batch size.
     (routine "rt_acr_uring_batch_limit" ((r i64)) -> (i64)
       (attrs noguard)
-      (let ((cap i64 (load i64 (i64->ptr r) 88)))
-        (ret (if (and (> cap 32) (!= (load i64 (i64->ptr r) 4184) 0)) 32 cap))))
+      (ret (load i64 (i64->ptr r) 88)))
 
     ;; The integrated ring's only enter path. Count rejected issuers even if the ring retires.
     (routine "rt_acr_uring_enter" ((r i64) (n i64) (minc i64) (flags i64) (arg i64) (len i64)) -> (i64)
@@ -553,6 +552,11 @@
                 (call-void "rt_acr_reactor_cache_edge_locked" sp (and rev -5) taken)
                 (if (or (== more 0) (!= (load i64 (i64->ptr sp) 56) 0))
                   (call-void "rt_acr_uring_refresh_locked" r sp fd more))))))
+        ;; Two-phase RECV harvest: every CQE in this snapshot is stashed above before any
+        ;; parked reader is woken, so each fd is delivered once with the whole snapshot.
+        ;; Flush runs on every exit from the snapshot loop, including the readiness-error
+        ;; break, so stashed bytes are never left undelivered behind a dirty link.
+        (set! wake (call "rt_acr_upb_flush_dirty_locked" sb r wake))
         (if (!= more_count 0)
           (progn
             (store i64 (i64->ptr r) 200 (+ (load i64 (i64->ptr r) 200) more_count))
@@ -646,18 +650,20 @@
       (attrs noguard)
       (store i64 (i64->ptr r) 4160 (+ (load i64 (i64->ptr r) 4160) 1))
       (store i64 (i64->ptr r) 4168 (+ (load i64 (i64->ptr r) 4168) n))
-      (if (== ns 0)
-        (call-void "rt_acr_uring_submit_wait" r n 0)
+      ;; Even a zero-timeout GETEVENTS runs deferred kernel task work.
+      (store i64 (i64->ptr r) 4112 1)
+      (call-void "rt_spin_unlock" sb)
+      (call-void "rt_acr_uring_submit_wait" r n (if (or (< ns 0) (> ns 1000000)) 1000000 ns))
+      (let ((left i64 (call "rt_acr_uring_pending" r)))
+        (if (and (!= left 0) (== (load-acq i64 (i64->ptr r) 216) 0))
+          (call-void "rt_acr_uring_submit_wait" r left 0)))
+      (call-void "rt_spin_lock" sb)
+      ;; A persistent short submit cannot leave raw SQEs for a later poll after close.
+      (if (!= (call "rt_acr_uring_pending" r) 0)
         (progn
-          (store i64 (i64->ptr r) 4112 1)
-          (call-void "rt_spin_unlock" sb)
-          (call-void "rt_acr_uring_submit_wait" r n (if (or (< ns 0) (> ns 1000000)) 1000000 ns))
-          (call-void "rt_spin_lock" sb)))
-      (if (== (load-acq i64 (i64->ptr r) 216) 0) (call "rt_acr_uring_flush_locked" r))
-      ;; On failure leave no raw SQ for close to race: no SQPOLL and the issuer is back here.
-      (if (!= (load-acq i64 (i64->ptr r) 216) 0)
-        (store-rel i32 (i64->ptr (load i64 (i64->ptr r) 64)) 0
-          (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 56)) 0)))
+          (store-rel i64 (i64->ptr r) 216 1)
+          (store-rel i32 (i64->ptr (load i64 (i64->ptr r) 64)) 0
+            (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 56)) 0))))
       (store i64 (i64->ptr r) 4112 0))
 
     ;; After productive traffic, give the next edge a short chance to arrive before sleeping.
@@ -684,14 +690,15 @@
                (pfds i64 (ptr->i64 (alloca 512))) (waiters i64 (ptr->i64 (alloca 512)))
                (ts i64 (ptr->i64 (alloca 16))) (n i64 0) (visited i64 0))
           (while (and (!= w 0) (< visited 64))
-            (if (== (load i64 (i64->ptr w) 112) 2)
-              (let ((off i64 (shl n 3)) (em i64 (and (load i64 (i64->ptr w) 24) 65535)))
-                (store i64 (i64->ptr waiters) off w)
-                ;; Sample RDHUP for readers only: a writer woken by a peer's SHUT_WR would spin.
-                (store i64 (i64->ptr pfds) off
-                  (or (load i64 (i64->ptr w) 16) (shl (or em (if (!= (and em 1) 0) 8192 0)) 32)))
-                (set! n (+ n 1)))
-              (set! raw 1))
+            (let ((kind i64 (load i64 (i64->ptr w) 112)))
+              (if (or (== kind 2) (== kind 6))
+                (let ((off i64 (shl n 3)) (em i64 (if (== kind 6) 1 (and (load i64 (i64->ptr w) 24) 65535))))
+                  (store i64 (i64->ptr waiters) off w)
+                  ;; Sample RDHUP only for stream readers, not writers or listeners.
+                  (store i64 (i64->ptr pfds) off
+                    (or (load i64 (i64->ptr w) 16) (shl (or em (if (and (== kind 2) (!= (and em 1) 0)) 8192 0)) 32)))
+                  (set! n (+ n 1)))
+                (set! raw 1)))
             (set! w (load i64 (i64->ptr w) 0))
             (set! visited (+ visited 1)))
           (store i64 (i64->ptr r) 280 w)
@@ -705,7 +712,10 @@
                     (let ((ready i64 (load i64 (i64->ptr waiters) (shl i 3))))
                       (call-void "rt_acr_reactor_unlink_locked" whd ready)
                       (call-void "rt_acr_uring_writer_left_locked" sb ready)
-                      (store i64 (i64->ptr ready) 48 (if (!= (and rev 32) 0) -9 rev))
+                      (store i64 (i64->ptr ready) 48
+                        (if (== (load i64 (i64->ptr ready) 112) 6)
+                          (if (!= (and rev 1) 0) -1000 -9)
+                          (if (!= (and rev 32) 0) -9 rev)))
                       (store i64 (i64->ptr ready) 0 wake)
                       (set! wake ready))))
                 (set! i (+ i 1))))))
@@ -731,6 +741,7 @@
         ;; No SQ publication or shard-state work is needed for the common established-socket poll.
         (if (and (!= own 0) (== (load i64 (i64->ptr r) 176) 1)
                  (== (load-acq i64 (i64->ptr r) 392) 0) (== (load-acq i64 (i64->ptr r) 312) 0)
+                 (or (== ns 0) (== (load-acq i64 (i64->ptr r) 4200) 0))
                  (== (load-acq i64 (i64->ptr r) 216) 0)
                  (== (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 136)) 0) (trunc i32 0))
                  (== (call "rt_acr_uring_cq_ready" r) 0))
@@ -748,6 +759,11 @@
           (call-void "rt_spin_lock" sb)
           (if (!= (call "rt_acr_uring_cq_ready" r) 0)
             (set! wake (call "rt_acr_uring_harvest_locked" sb r wake)))
+          (if (and (!= own 0) (!= may_wait 0) (== (load-acq i64 (i64->ptr r) 216) 0))
+            (call-void "rt_acr_upb_accept_idle_locked" sb r))
+          (if (and (!= own 0) (!= pass 0) (!= (load i64 (i64->ptr r) 4184) 0)
+                   (!= (load i64 (i64->ptr r) 392) 0))
+            (call "rt_acr_uring_submit_locked" sb r))
           (if (and (!= own 0) (== pass 0)
                    (== (load-acq i64 (i64->ptr r) 216) 0)
                    (>= (load i64 (i64->ptr r) 160) 0)
@@ -770,7 +786,7 @@
                 (progn
                   (set! wake (call "rt_acr_uring_harvest_locked" sb r wake))
                   (if (== (load i64 (i64->ptr r) 176) 2) (set! may_wait 0))
-                  (if (and (== pass 0) (!= (load-acq i64 (i64->ptr r) 392) 0))
+                  (if (!= (load-acq i64 (i64->ptr r) 392) 0)
                     (call "rt_acr_uring_submit_locked" sb r))
                   (if (!= (load-acq i64 (i64->ptr r) 392) 0) (set! may_wait 0))))))
           (if (or (!= (load-acq i64 (i64->ptr r) 216) 0) (< (load i64 (i64->ptr r) 160) 0)
@@ -821,7 +837,7 @@
       (let* ((slot i64 (and tail (load i64 (i64->ptr r) 80)))
              (p ptr (i64->ptr (+ (load i64 (i64->ptr r) 24) (shl slot 6))))
              (arr ptr (i64->ptr (+ (load i64 (i64->ptr r) 72) (shl slot 2)))))
-        (store i64 p 0 (or (if (== op 13) (or op (shl 1 16)) op) (shl fd 32)))
+        (store i64 p 0 (or (if (== op 13) (or op (shl arg 16)) op) (shl fd 32)))
         (store i64 p 8 0)
         ;; ASYNC_CANCEL and POLL_REMOVE key on addr (+16); cancel_flags (+28) stays zero.
         (store i64 p 16 (if (or (== op 7) (== op 14)) arg 0))
