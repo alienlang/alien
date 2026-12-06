@@ -1986,8 +1986,8 @@
          (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null verify-p)))
          (par-fused-p (and (null sb) (null verify-p) (fx>= n-f0 64))))
     (if par-fused-p
-      (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-             (sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
+      (let* ((sr (xa-air-l-scan-cmod cmod0 top-fn nil))
+             (fn-lbl-map0 (xa-air-add-scan-def-lbls sr (xa-air-build-fn-lbl-map cmod0 top-fn))))
         (if (xa-air-err-p sr)
           (error (cdr sr))
           (let* ((fn-sigs (nth 0 (cdr sr)))
