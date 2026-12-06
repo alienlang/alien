@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -606,17 +606,29 @@ def xa_air_l_step_cond_clause(cls, env, in_tail, want_mv, jblk, jcnt, kstk, st):
                 st1 = tail(bre)
                 return xa_air_l_eval_cond(tst, env, thn_b, els_b, True, True, cons([sym("cond-after-test"), thn_b, els_b, body, rem, env, in_tail, want_mv, jblk, jcnt], kstk), st1)
 
-# Return t when `rt-name` is one of the 6 scalar FFI builtins lowered inline to AIR-L.
+# Return t when `rt-name` is one of the 10 scalar FFI builtins lowered inline to AIR-L.
 def xa_air_l_ffi_inline_p(rt_name):
     return (
         al_equal(rt_name, "rt_ffi_ptr_add") or
         (
             al_equal(rt_name, "rt_ffi_read_i64") or
             (
-                al_equal(rt_name, "rt_ffi_write_i64") or
+                al_equal(rt_name, "rt_ffi_read_i64_fx") or
                 (
-                    al_equal(rt_name, "rt_ffi_read_u8") or
-                    (al_equal(rt_name, "rt_ffi_write_u8") or al_equal(rt_name, "rt_ffi_write_f64"))
+                    al_equal(rt_name, "rt_ffi_write_i64") or
+                    (
+                        al_equal(rt_name, "rt_ffi_read_i32") or
+                        (
+                            al_equal(rt_name, "rt_ffi_read_u32") or
+                            (
+                                al_equal(rt_name, "rt_ffi_write_i32") or
+                                (
+                                    al_equal(rt_name, "rt_ffi_read_u8") or
+                                    (al_equal(rt_name, "rt_ffi_write_u8") or al_equal(rt_name, "rt_ffi_write_f64"))
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -747,7 +759,84 @@ def xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, st):
     resr = xa_air_l_fresh_val("ffr_", st1)
     return cons(head(resr), xa_air_l_open_blk(b_join, [[head(resr), "val", None]], None, tail(resr)))
 
-# Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+# Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_write_i32`) to inline AIR-L.
+# local
+def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
+    if al_equal(rt_name, "rt_ffi_write_i32"):
+        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, tail(gr))
+        iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], tail(vr))
+        adj = xa_air_l_emit1(
+            "ffa",
+            "i64",
+            "l.add",
+            [[sym("var"), head(iv)], [sym("imm-i"), 2147483648]],
+            tail(iv)
+        )
+        ok = xa_air_l_emit1(
+            "ffq",
+            "b1",
+            "l.ule",
+            [[sym("var"), head(adj)], [sym("imm-i"), 6442450943]],
+            tail(adj)
+        )
+        bok = xa_air_l_fresh_blk("ffok_", tail(ok))
+        st1 = xa_air_l_close_blk(
+            xa_air_mk_term(
+                "br",
+                [[sym("var"), head(ok)], [sym("blk-ref"), head(bok), None], [sym("blk-ref"), b_cold, None]],
+                None,
+                None
+            ),
+            tail(bok)
+        )
+        ptr = xa_air_l_emit_ffi_addr_ptr(cons(head(gr), xa_air_l_open_blk(head(bok), None, None, st1)))
+        wv = xa_air_l_emit1(
+            "ffw",
+            "i32",
+            "l.trunc",
+            [[sym("imm-type"), "i32"], [sym("var"), head(iv)]],
+            tail(ptr)
+        )
+        sts = xa_air_l_emit_0(
+            "l.store",
+            [[sym("imm-type"), "i32"], [sym("var"), head(ptr)], [sym("imm-i"), 0], [sym("var"), head(wv)]],
+            tail(wv)
+        )
+        nr = xa_air_l_emit_nil(sts)
+        stf = xa_air_l_close_blk(
+            xa_air_mk_term("jump", [[sym("blk-ref"), b_join, [[sym("var"), head(nr)]]]], None, None),
+            tail(nr)
+        )
+        return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
+    else:
+        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        ptr = xa_air_l_emit_ffi_addr_ptr(gr)
+        wr = xa_air_l_emit1(
+            "ffw",
+            "i32",
+            "l.load",
+            [[sym("imm-type"), "i32"], [sym("var"), head(ptr)], [sym("imm-i"), 0]],
+            tail(ptr)
+        )
+        exop = ("l.sext" if al_equal(rt_name, "rt_ffi_read_i32") else "l.zext")
+        xr = xa_air_l_emit1("ffz", "i64", exop, [[sym("imm-type"), "i64"], [sym("var"), head(wr)]], tail(wr))
+        sh = xa_air_l_emit1("ffh", "i64", "l.shl", [[sym("var"), head(xr)], [sym("imm-i"), 3]], tail(xr))
+        fwr = xa_air_l_emit1_attrs(
+            "ffx",
+            "val",
+            "l.fix.word",
+            [[sym("var"), head(sh)]],
+            [["tag0", True]],
+            tail(sh)
+        )
+        stf = xa_air_l_close_blk(
+            xa_air_mk_term("jump", [[sym("blk-ref"), b_join, [[sym("var"), head(fwr)]]]], None, None),
+            tail(fwr)
+        )
+        return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
+
+# Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 # using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
     bc = xa_air_l_fresh_blk("ffcl_", st)
@@ -757,7 +846,11 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
     st0 = (tail(bj) if al_equal(rt_name, "rt_ffi_ptr_add") else xa_air_l_emit_sb2_br(b_cold, tail(bj)))
     pv = nth(0, vnames)
     offv = nth(1, vnames)
-    if al_equal(rt_name, "rt_ffi_ptr_add"):
+    if (al_equal(rt_name, "rt_ffi_read_i32") or
+        al_equal(rt_name, "rt_ffi_read_u32") or
+        al_equal(rt_name, "rt_ffi_write_i32")):
+        return xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0)
+    elif al_equal(rt_name, "rt_ffi_ptr_add"):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, True, b_cold, st0)
         fwr = xa_air_l_emit1_attrs(
             "ffx",
@@ -772,7 +865,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
             tail(fwr)
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
-    elif al_equal(rt_name, "rt_ffi_read_i64"):
+    elif (al_equal(rt_name, "rt_ffi_read_i64") or al_equal(rt_name, "rt_ffi_read_i64_fx")):
         gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
         ptr = xa_air_l_emit_ffi_addr_ptr(gr)
         raw = xa_air_l_emit1(
