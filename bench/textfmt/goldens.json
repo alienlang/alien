@@ -1,0 +1,30 @@
+{
+  "yaml": {
+    "fixture": "fixture.yaml",
+    "input_bytes": 1545924,
+    "input_sha256": "983b8749b2e920bd87a55c2df390889b318dbf82b941fb0c5a8dd17d2676a731",
+    "output_sha256": "b0791eb9a1f65e4a5bcdb32e57ad7352ac118a1addfbf57414cbbcb183a27fbd",
+    "sample": "yaml:1200:10387"
+  },
+  "toml": {
+    "fixture": "fixture.toml",
+    "input_bytes": 1509185,
+    "input_sha256": "f1e988f324f73cf4598c659f69188d8ccdf6447dd4022d5d794cded88e3993cd",
+    "output_sha256": "a8ea549ddd0d162627012359159f3682857bba0378794e75be894146d3fe8c69",
+    "sample": "toml:1450:42872"
+  },
+  "xml": {
+    "fixture": "fixture.xml",
+    "input_bytes": 1815876,
+    "input_sha256": "5195d52bfe294d3ef3c4411460036cbe434154e665e68e4e8396aa548aa55e75",
+    "output_sha256": "6d11bfaf58a83b2780baada2c3d922f51fc2c2d0062808eb513998bc4915bd19",
+    "sample": "xml:1700:28152"
+  },
+  "markdown": {
+    "fixture": "fixture.md",
+    "input_bytes": 1543126,
+    "input_sha256": "e4b2438390c4a10e0e46dedf96e6f5556a3af08be1b371559b7a27fb33c46c19",
+    "output_sha256": "691bb9b47d25c8a2794b1a0e3536b3c8337ab084d0736723f7d08dd84a1cd9dc",
+    "sample": "3c3c4e2e676e20743e2f72707973746474643a6f6c6e7474613c3c65796773206c6b72267265207320672273746f64612920743c6f3d6530303e2f363c77206d:2377744"
+  }
+}
