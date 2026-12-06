@@ -263,7 +263,7 @@ func xaWordRtKind(rtn any) any {
 		return "f64"
 	} else if alEqual(rtn, "rt_b_f64_vec_make") {
 		return "f64-vec"
-	} else if alEqual(rtn, "rt_b_vec_make") {
+	} else if (alEqual(rtn, "rt_b_vec_make") || alEqual(rtn, "rt_b_list_to_vec")) {
 		return "vec"
 	} else if alTruthy(xaStrIn(
 		rtn,
@@ -391,6 +391,7 @@ func xaWordRtArity1P(rtn any) any {
 				rtn,
 				"rt_b_bytes_ascii_upcase",
 				"rt_b_bytes_ascii_downcase",
+				"rt_b_list_to_vec",
 				"rt_w1d_strbuf_writable",
 				"rt_w1d_vec_writable",
 				"rt_w1d_in_nursery",

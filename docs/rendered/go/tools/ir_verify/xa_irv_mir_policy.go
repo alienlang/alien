@@ -1329,7 +1329,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 	__xar_case_k := c5
 	switch __xar_case_k {
 	case 108:
-		if (alEqual(nm, "rt_b_len") || alEqual(nm, "rt_b_length")) {
+		if (alEqual(nm, "rt_b_len") || alEqual(nm, "rt_b_length") || alEqual(nm, "rt_b_list_to_vec")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_lt") || alEqual(nm, "rt_b_le")) {
 			return 2

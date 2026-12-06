@@ -597,6 +597,7 @@ xa_air_v_unique_alloc_rt_p(Cname) ->
         (Cname =:= "rt_b_vec_set") orelse
         (Cname =:= "rt_b_vec") orelse
         (Cname =:= "rt_b_vec_make") orelse
+        (Cname =:= "rt_b_list_to_vec") orelse
         (Cname =:= "rt_b_f64_vec_make") orelse
         (Cname =:= "rt_str_append2") orelse
         (Cname =:= "rt_b_string_append") orelse

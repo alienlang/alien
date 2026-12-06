@@ -459,10 +459,13 @@ function xaAirVUniqueAllocRtP(cname) {
         (
           al_equal(cname, "rt_b_vec_make") ||
           (
-            al_equal(cname, "rt_b_f64_vec_make") ||
+            al_equal(cname, "rt_b_list_to_vec") ||
             (
-              al_equal(cname, "rt_str_append2") ||
-              (al_equal(cname, "rt_b_string_append") || al_equal(cname, "rt_f64_box"))
+              al_equal(cname, "rt_b_f64_vec_make") ||
+              (
+                al_equal(cname, "rt_str_append2") ||
+                (al_equal(cname, "rt_b_string_append") || al_equal(cname, "rt_f64_box"))
+              )
             )
           )
         )

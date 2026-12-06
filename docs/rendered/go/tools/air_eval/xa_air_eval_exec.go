@@ -427,6 +427,16 @@ func xaireCallRtNumStr(rname string, vals XaaeAnyList, st XaaeState) any {
 						xairePackedApply("rt_b_vec_make", vecMake, []any{dn, nth(1, vals)}, astk, mem),
 					),
 				)
+			case "rt_b_list_to_vec":
+				return xaireReqArity(
+					1,
+					"rt_b_list_to_vec",
+					vals,
+					xaireOkStar(
+						(elems(xaireFlattenApplyTail(nth(0, vals), dgen, mem, nil)))(),
+						func() any { if (xaireListLen(elems) > 33554432) { return xaireTrap("bounds", "rt_b_list_to_vec: vector size out of range") }; return alValues(true, []any{xaireWrapArena(xaireListToVec(elems), astk)}) }(),
+					),
+				)
 			case "rt_b_vec_len", "rt_b_length":
 				return xaireReqArity(
 					1,
