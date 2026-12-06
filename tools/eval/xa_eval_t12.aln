@@ -536,18 +536,28 @@
 
 ;; Base type and `result` predicate of a refined trait method return, the split the compiler's `xa-ref-trait-ret` makes: a
 ;; refined alias or inline spec, or a two-element `(T pred)` over a refined type `T` (an alias, an inline spec or a
-;; nullable `(? ...)` of either); nil for any other return, a plain two-element `(T pred)` included, which stays in the
-;; signature as written.
+;; nullable `(? ...)` of either) whose `pred` is a call form or `result` (`xae-split-ret-refinement-tp`); nil for any
+;; other return, a plain two-element `(T pred)` and an ill-formed `(Even b)` included, which stay in the signature as
+;; written.
 (def xae-t12-trait-ret (ret smap tpset)
   (let ((rr (xae-t12-ret-refine ret smap tpset)))
     (cond
       ((not (null rr)) (cons (xae-t12-base-type ret smap tpset) (cdr rr)))
-      ((and (pairp ret) (fx= (xae-proper-list-len-loop ret 0) 2) (not (null (car ret))))
+      ((and (pairp ret) (fx= (xae-proper-list-len-loop ret 0) 2) (not (null (car ret)))
+            (xae-t12-ret-pred-form-p (cadr ret) smap tpset))
        (let ((aps (xae-t12-preds-for (car ret) smap tpset 'result)))
          (if (null aps)
            nil
            (cons (xae-t12-base-type (car ret) smap tpset) (xae-t12-conj (append aps (list (cadr ret))))))))
       (t nil))))
+
+;; True when the second element `p0` of a two-element `(T p0)` return can be its predicate, as
+;; `xae-split-ret-refinement-tp` splits one: a call form, or the bare `result` unless a type parameter or a 0-arity
+;; type of that name hides it.
+(def xae-t12-ret-pred-form-p (p0 smap tpset) -> bool
+  (or (pairp p0)
+      (and (eq p0 'result) (not (has tpset "result"))
+           (let ((ar (xae-lookup-tdecl-arity "result" smap))) (or (null ar) (not (fx= ar 0)))))))
 
 ;;; ============================================================================
 ;;; T12.4 Static audits: `case` exhaustiveness and `vec-set` on struct/ADT values
@@ -1536,14 +1546,15 @@
 
 ;; Alias-contributed predicates of a binder or return annotation over `to`, one `(let ((b to)) p ...)` per chain level
 ;; (`xae-t12-lvl-lets`): those of a refined alias name, of the refined alias base of an inline spec, of the inner type of
-;; a nullable `(? T)`, or (`ret`) of the type heading a two-element `(T pred)` return. A type parameter of `tpset` and any
-;; other annotation contribute nothing, and an inline predicate belongs to its own use site. Scanning each level under
-;; its own binder, never the renamed predicates, keeps `(p 1)` from reading as a call of `to`. Mirrors
-;; `xa-ref-alias-part`.
+;; a nullable `(? T)`, or (`ret`) of the type heading a two-element `(T pred)` return with a predicate-shaped `pred`
+;; (`xae-t12-ret-pred-form-p`). A type parameter of `tpset` and any other annotation contribute nothing, and an inline
+;; predicate belongs to its own use site. Scanning each level under its own binder, never the renamed predicates, keeps
+;; `(p 1)` from reading as a call of `to`. Mirrors `xa-ref-alias-part`.
 (def xae-t12-alias-part (rawt smap tpset to (ret bool))
   (cond
     ((xae-t12-opt-type-p rawt) (xae-t12-alias-part (cadr rawt) smap tpset to nil))
-    ((and ret (pairp rawt) (fx= (xae-proper-list-len-loop rawt 0) 2)) (xae-t12-alias-part (car rawt) smap tpset to nil))
+    ((and ret (pairp rawt) (fx= (xae-proper-list-len-loop rawt 0) 2) (xae-t12-ret-pred-form-p (cadr rawt) smap tpset))
+     (xae-t12-alias-part (car rawt) smap tpset to nil))
     (t
      (let ((r (cond
                 ((and (symbolp rawt) (not (null rawt))) (xae-t12-refine-of rawt smap tpset))
