@@ -1742,6 +1742,8 @@
                          "bench/linalg_fft/run_bench.aln"
                          "bench/graph_analytics/alien_arm.aln" "bench/graph_analytics/run.aln"
                          "bench/tensor_decomp/alien_arm.aln" "bench/tensor_decomp/run.aln"
+
+                         "bench/sig_stats/alien_arm.aln" "bench/sig_stats/run.aln"
                          "bench/bzip2_xz/run.aln" "bench/bzip2_xz/worker.aln"
                          "bench/audio/run.aln" "bench/audio/bench_audio.aln"
                          "bench/ot/run.aln" "bench/ot/alien_arm.aln"
@@ -1849,7 +1851,8 @@
                         "tests/exp_image_test.aln" "tests/exp_png_test.aln" "tests/exp_jpeg_test.aln" "tests/exp_image_scale_test.aln"
                         "tests/exp_sqlite_test.aln" "tests/exp_sqlite_scale_test.aln" "tests/exp_sqlite_oracle_test.aln"
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
-                        "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln" "tests/exp_trees_test.aln"
+                        "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln"
+                        "tests/exp_sig_stats_test.aln" "tests/exp_sig_stats_edge_test.aln" "tests/exp_sig_stats_review_test.aln" "tests/exp_trees_test.aln"
                         "tests/exp_cheb_test.aln" "tests/exp_cheb_edge_test.aln" "tests/exp_cheb_review_test.aln"
                         "tests/exp_combopt_test.aln" "tests/exp_combopt_edge_test.aln" "tests/exp_combopt_milp_review_test.aln"
                         "tests/exp_flatbuffers_test.aln" "tests/exp_arrow_ipc_test.aln" "tests/exp_arrow_ipc_hostile_test.aln"
@@ -2113,6 +2116,8 @@
   (list
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
+    (xrt-cmd-job "exp-sig-stats-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sig_stats")) env-s wd nil)
     (xrt-cmd-job "exp-graph-analytics-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "graph_comm")) env-s wd nil)
     (xrt-cmd-job "exp-cfd-test" ""
