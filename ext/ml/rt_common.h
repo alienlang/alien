@@ -214,7 +214,17 @@ static inline void rt_park_wake(_Atomic uint32_t *uaddr) {
 #define RT_MAX_BLOBS 2048
 #define RT_MAX_KERNELS 512
 #define RT_MAX_PLANS 256
-#define RT_MAX_POOL 2048
+/* CR5-W1: the device free-list pool must hold one buffer per plan op plus every plan input,
+ * because PLAN_RUN's pre-capture warm-up keeps all op outputs live and then frees them into
+ * cu_pool so the capture pass allocates nothing. A 2048-entry table silently forced every plan
+ * above 2,048 ops (4,000+ op training steps) to run eagerly. RT_MAX_POOL is the table capacity,
+ * 9216 == RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO (static-asserted in rt_plan.h; 16 bytes per entry,
+ * 144 KiB). Ordinary frees (eager plan expiry included) still park at most RT_POOL_EAGER_MAX
+ * blocks; only PLAN_RUN's pre-capture warm-up may park its own outputs above that limit
+ * (rt_cu_pool_limit), and PLAN_RUN trims the pool back to RT_POOL_EAGER_MAX entries once the
+ * run ends, so a session never keeps more freed VRAM parked than before. */
+#define RT_MAX_POOL 9216
+#define RT_POOL_EAGER_MAX 2048
 #define RT_HOST_POOL_MAX 256
 #define RT_HOST_POOL_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
 #define RT_HOST_POOL_BUCKETS 32
@@ -705,6 +715,9 @@ typedef struct {
     CUfunction l3_fn[16], sv_fn[13];
     bool sv_force_l3;
     void (*serve_prior_teardown)(void *st);
+    /* CR5-W1: block-tiled column reduction kernels (rt_cuda_colred.h RT_COLRED_FN_*). */
+    CUmodule colred_mod;
+    CUfunction fn_colred[5]; /* RT_COLRED_NFN */
 } CudaApi;
 
 typedef struct {
@@ -870,6 +883,9 @@ typedef struct {
     AlienKernelGridFn cpu_grid_fn;
     CUmodule cu_mod;
     CUfunction cu_fn;
+    /* CR5-W1: nonzero when this PTX kernel is a generated axis-sum kernel that
+     * rt_kernel_launch reroutes to the block-tiled column reduction (rt_cuda_colred.h). */
+    uint8_t colred;
     /* Launch ABI arity, or -1 when unknown: the C11 kernel's exported
      * alien_kernel_nparams (one AlienArg per parameter), or the number of
      * .param entries of the PTX .entry (two per slice, plus the checked-mode
@@ -1003,7 +1019,30 @@ typedef struct {
      * device free path once their last export is gone (alien_ml_rt.c). */
     struct RtDlPin *dl_zombies;
     struct RtLlama3Model *llama3_model;
+    /* CR5-W1: plan-owned partial-sum scratch lent to the next rerouted column reduction
+     * (0 = none: eager work uses the session buffer below, a caller's CGRAPH capture borrows a
+     * pooled block that CGRAPH_END pins), plus the number of rerouted launches this session. */
+    CUdeviceptr colred_ws;
+    size_t colred_ws_bytes;
+    uint64_t colred_launches;
+    /* CR5-W1: session-owned partial buffer of eager (uncaptured) reductions without plan scratch.
+     * Never pooled; colred_ev, recorded after each use on colred_ev_stream, orders a later use on
+     * another stream (or a regrowth) behind the last writer without a stream sync. */
+    CUdeviceptr colred_eager_ws;
+    size_t colred_eager_bytes;
+    size_t colred_eager_alloc;
+    CUevent colred_ev;
+    CUstream colred_ev_stream;
+    bool colred_ev_pending;
+    /* CR5-W1: nonzero only while PLAN_RUN parks its pre-capture warm-up outputs in cu_pool: the
+     * pool limit that admits every one of them (<= RT_MAX_POOL). Trimmed back after the run. */
+    int plan_pool_limit;
 } RtState;
+
+/* CR5-W1: how many freed device blocks cu_pool may park right now (see RT_POOL_EAGER_MAX). */
+static inline int rt_cu_pool_limit(const RtState *st) {
+    return st->plan_pool_limit > 0 ? st->plan_pool_limit : RT_POOL_EAGER_MAX;
+}
 
 static inline size_t rt_dtype_size(RtDtype dt) {
     switch (dt) {

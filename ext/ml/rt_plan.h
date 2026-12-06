@@ -14,6 +14,9 @@
 #define RT_PLAN_MAX_OPS 8192
 #define RT_PLAN_MAX_IO  1024
 #define RT_PLAN_MAX_CG_BUFS (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO)
+/* CR5-W1: the warm-up frees one buffer per op (plus the inputs) into cu_pool before capture. */
+_Static_assert(RT_MAX_POOL >= RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO,
+               "cu_pool must hold a full plan's warm-up buffers so any plan can be graph-captured");
 
 typedef enum {
     POP_FILL = 1,
@@ -193,6 +196,9 @@ struct RtCompiledPlan {
     bool cg_mutates_ext;
     uint64_t cg_captures;
     uint64_t cg_replays;
+    /* CR5-W1: rerouted column-reduction launches of successful eager / capture runs (counted when
+     * the run completes, so an abandoned capture and its eager rerun count once). */
+    uint64_t colred_launches;
     /* CR1-W2 begin */
     uint64_t run_count;
     /* CR1-W2 end */
@@ -692,7 +698,7 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
              "ops=%d cgraph=%d replays=%llu captures=%llu "
              "arena_bytes=%zu arena_runs=%llu arena_builds=%llu arena_last_host_allocs=%llu "
              "cg_bind=%d cg_binds=%llu cg_unbinds=%llu cg_in_copies=%llu cg_in_skipped=%llu cg_copy_batches=%llu "
-             "cg_bind_captures=%llu",
+             "cg_bind_captures=%llu colred=%llu",
              pl->n_ops, pl->cgraph_enable ? 1 : 0,
              (unsigned long long)pl->cg_replays,
              (unsigned long long)pl->cg_captures,
@@ -706,8 +712,34 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
              (unsigned long long)pl->cg_in_copies,
              (unsigned long long)pl->cg_in_skipped,
              (unsigned long long)pl->cg_copy_batches,
-             (unsigned long long)pl->cg_bind_captures);
+             (unsigned long long)pl->cg_bind_captures,
+             (unsigned long long)pl->colred_launches);
     /* CR1-W3 end */
+}
+
+/* CR5-W1: frees parked cu_pool blocks above `keep` entries, after draining every stream (a parked
+ * block may last have been used on any of them). PLAN_RUN calls it with RT_POOL_EAGER_MAX once a
+ * run ends, so the capture reservation never outlives the run. No-op mid-capture or poisoned. */
+static void rt_plan_pool_trim(RtState *st, int keep) {
+    if (!st->is_cuda || st->cu_pool_len <= keep || st->cu.is_capturing || st->poisoned || !st->cu.cuMemFree_v2)
+        return;
+    if (!rt_streams_drain_all(st, false)) return;
+    while (st->cu_pool_len > keep) {
+        CudaPoolEntry e = st->cu_pool[--st->cu_pool_len];
+        st->cu_pool_bytes -= e.alloc_bytes;
+        if (e.dev_ptr) (void)st->cu.cuMemFree_v2(e.dev_ptr);
+    }
+}
+
+/* CR5-W1: the cu_pool limit admitting all n pre-capture warm-up outputs (the capture's whole
+ * simultaneous working set). Older parked blocks are evicted first when the table cannot hold
+ * both, so the reservation holds however many blocks earlier work left parked. */
+static int rt_plan_warmup_pool_limit(RtState *st, int n) {
+    if (n > RT_MAX_POOL) n = RT_MAX_POOL;
+    if (st->cu_pool_len > RT_MAX_POOL - n) rt_plan_pool_trim(st, RT_MAX_POOL - n);
+    int lim = st->cu_pool_len + n;
+    if (lim < RT_POOL_EAGER_MAX) lim = RT_POOL_EAGER_MAX;
+    return lim < RT_MAX_POOL ? lim : RT_MAX_POOL;
 }
 
 static void rt_plans_free_all(RtState *st) {
@@ -1649,6 +1681,12 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
                 free(kl); snprintf(errbuf, errsz, "bad plan kernel arg kind"); return false;
             }
         }
+        /* CR5-W1: a rerouted column reduction keeps its partial sums in plan-owned scratch, so a
+         * captured graph never replays into a pooled block that a later allocation reuses. */
+        if (st->is_cuda && st->kernels[kid].colred &&
+            !(op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch)))) {
+            free(kl); snprintf(errbuf, errsz, "OOM"); return false;
+        }
         op->kind = POP_KERNEL_LAUNCH;
         op->klaunch = kl;
         return true;
@@ -2221,6 +2259,28 @@ static void rt_plan_kv_copy(const RtPlanKvUndo *u, bool restore) {
             memcpy(saved + u->head_bytes, v, u->head_bytes);
         }
     }
+}
+
+/* CR5-W1: lends a rerouted column reduction this op's plan-owned partial-sum scratch, grown
+ * only outside capture (the pre-capture warm-up runs every op first), so the captured graph
+ * replays into a buffer no other op or allocation can receive. True with st->colred_ws left 0
+ * when the launch is not rerouted or needs no partials; false (the op fails, so a capture is
+ * abandoned and the eager rerun reports it) when the scratch cannot be reserved, since a
+ * successful launch must never fall back to another summation order. */
+static bool rt_plan_colred_lend(RtState *st, const RtPlanOp *op, const RtPlanKernelLaunch *kl,
+                                const AlienArg *kargs, RtSlot *const *kslots,
+                                char *errcode, char *errbuf, size_t errsz) {
+    const RtKernel *k = &st->kernels[kl->kid];
+    int64_t dims[3];
+    CUdeviceptr in = 0, out = 0;
+    if (!rt_colred_try_route(k, kl->gx, kl->gy, kl->gz, kl->nargs, kargs, kslots, dims, &in, &out)) return true;
+    size_t need = rt_colred_scratch_bytes(dims[0], dims[1], dims[2], k->colred);
+    bool fresh = false;
+    if (need == 0) return true;
+    if (!rt_cuda_scratch_ensure(st, op->dscratch, need, &fresh, errcode, errbuf, errsz)) return false;
+    st->colred_ws = op->dscratch->ptr;
+    st->colred_ws_bytes = op->dscratch->bytes;
+    return true;
 }
 
 static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
@@ -2828,9 +2888,16 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             }
             uint32_t eflag = 0;
             bool submitted = false;
+            /* CR5-W1: inside a caller's CGRAPH capture the plan scratch must not be embedded (PLAN_FREE
+             * would free it under that graph); the reduction borrows a block CGRAPH_END pins instead. */
+            if (op->dscratch && !(st->cu.is_capturing && !st->plan_own_capture) &&
+                !rt_plan_colred_lend(st, op, kl, kargs, kslots, errcode, errbuf, errsz))
+                return false;
             bool ok = rt_kernel_launch(st, kl->kid, kl->gx, kl->gy, kl->gz, kl->bx, kl->by, kl->bz,
                                        kl->checked, false, true, kl->nargs, kargs, kslots, &eflag, &submitted,
                                        errcode, errbuf, errsz);
+            st->colred_ws = 0;
+            st->colred_ws_bytes = 0;
             if (submitted && writes_ext && mutated_ext) *mutated_ext = true;
             if (!ok) return false;
             /* CR1-W3 begin */
@@ -3234,6 +3301,7 @@ cg_replay_fail:
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     bool mutated_ext = false;
     int failed_at = 0, n_written = 0;
+    uint64_t colred_before = st->colred_launches; /* CR5-W1: reset at plan_exec */
     bool do_capture = (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                        !pl->cg_disabled && !cg_alias && rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
@@ -3315,13 +3383,18 @@ cg_replay_fail:
             st->plan_warmup_dry = false;
             if (warm_ok && rt_cuda_sync(st) != CUDA_SUCCESS) warm_ok = false;
             /* Free ALL warm-up outputs into st->cu_pool AFTER sync so capture
-             * finds buffers of every simultaneously-live size it will request. */
+             * finds buffers of every simultaneously-live size it will request.
+             * CR5-W1: the pool admits every one of them (rt_plan_warmup_pool_limit). */
+            int n_warm = 0;
+            for (int i = 0; i < pl->n_ops; ++i) n_warm += warm_reg_h[i] != 0;
+            st->plan_pool_limit = rt_plan_warmup_pool_limit(st, n_warm);
             for (int i = 0; i < pl->n_ops; ++i) {
                 if (warm_reg_h[i]) {
                     rt_free_slot_idx(st, rt_handle_slot(warm_reg_h[i]));
                     warm_reg_h[i] = 0;
                 }
             }
+            st->plan_pool_limit = 0;
             if (!warm_ok || st->poisoned) prep_ok = false;
         }
         /* Use a separate synthetic slot for every input position, even if caller
@@ -3398,6 +3471,7 @@ plan_exec:
      * first GEMV woke a subset of the workers. The next replay samples anew. */
     if (!st->is_cuda && pl->n_ops > 1)
         st->pool.plan_entry_parked = rt_pool_parked_snapshot(&st->pool);
+    colred_before = st->colred_launches; /* CR5-W1: committed to pl only on success */
     for (int i = 0; i < pl->n_ops; ++i) {
         failed_at = i;
         uint64_t out_h = 0;
@@ -3597,12 +3671,15 @@ plan_exec:
                 if (donate_bits[slot / 64] & (UINT64_C(1) << (slot % 64))) {
                     for (int k = 0; k < pl->cg_n_out; ++k)
                         if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
+                    rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1 */
                     send_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
             }
             for (uint64_t d = 0; d < nd; ++d) rt_free_slot_idx(st, donate_slots[d]);
         }
+        pl->colred_launches += st->colred_launches - colred_before; /* CR5-W1 */
+        rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1: drop the capture reservation */
         rt_plan_send_outputs(st, fd, req_id, out_hs, pl->cg_n_out);
         return;
     }
@@ -3704,6 +3781,8 @@ plan_exec:
         }
     }
     /* CR1-W3 end */
+    pl->colred_launches += st->colred_launches - colred_before; /* CR5-W1 */
+    rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1: a failed capture's warm-up reservation */
     rt_plan_send_outputs(st, fd, req_id, out_hs, pl->n_outputs);
     return;
 
@@ -3759,6 +3838,7 @@ plan_failed:
         failed_at = 0;
         goto plan_exec;
     }
+    rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1 */
     if (mutated_ext || st->poisoned) {
         st->poisoned = true;
         send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED", errbuf[0] ? errbuf : "plan failure");
